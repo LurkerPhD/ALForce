@@ -5664,6 +5664,19 @@ class LowerToCppIRPass(Pass):
         # of the producer is what list invariance rejects).
         unit_params: List[CppStatement] = list(
             self._build_unit_param_decls(ctx, hu))
+        # A PARAMETER's initializer may lower through the expression form of
+        # a lowering temporary (an elemental expansion's array operand is
+        # registered on ``pending_char_ret``), and that list belongs to the
+        # unit's PROLOGUE — the same place these declarations go.  The body
+        # lowerer opens its own scope and drops whatever it inherited, so an
+        # entry registered here was declared nowhere while the initializer
+        # named it (measured: gap_dg_index_6's
+        # ``integer, parameter :: i2(*) = index(s1, s2, back=[...])``).
+        from src.lowering.expr_hir import _char_ret_prelude as _crp
+        _lctx = self._build_lower_ctx()
+        if _lctx.pending_char_ret:
+            unit_params = list(_crp(_lctx.pending_char_ret)) + unit_params
+            _lctx.pending_char_ret = []
         if unit_params:
             # ``early_decls`` is the CppStatement prologue list (PARAMETER
             # consts + COMMON binds + deferred array decls); the new

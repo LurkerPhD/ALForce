@@ -27,11 +27,13 @@
 //     element through the accessor.  Materialsing here would silently write
 //     into a copy, which is why an expression form alone is not enough.
 //
-// The shape is rank-1 on purpose: this is the FLAT, column-major element
+// ``to_arr()`` is rank-1 on purpose: this is the FLAT, column-major element
 // order, which is the order every element-wise operator, comparison and
 // intrinsic already walks (``arr::flat_elem``).  A rank-N base is walked
 // through the same flat index, so ``a%c`` of a rank-2 ``a`` behaves
-// element-by-element exactly as the rank-2 section does.
+// element-by-element exactly as the rank-2 section does.  A context that
+// needs the SHAPE as well (the copy-in temporary a descriptor is built
+// over) asks ``to_arr_ranked()``, which is the same walk at the base's rank.
 // ═══════════════════════════════════════════════════════════════
 #pragma once
 #include <array>
@@ -146,6 +148,25 @@ struct part_ref_view {
     arr<value_type, 1> to_arr() const {
         const int n = capacity();
         arr<value_type, 1> r(n);
+        value_type* __restrict rp = r.data();
+        for (int i = 0; i < n; ++i) rp[i] = _acc((*_base).flat_elem(i));
+        return r;
+    }
+
+    // The same walk keeping the BASE's rank, for contexts that need the
+    // SHAPE and not only the elements — the copy-in temporary an
+    // assumed-shape dummy is associated through is the one of them
+    // (F2018 15.5.5.2): its descriptor states an extent per dimension, so a
+    // flat rank-1 temporary cannot describe ``a%c`` of a rank-2 ``a``.
+    // ``extent(d)`` is this class's own statement of the shape (the base's),
+    // and the flat order is column-major either way, so this is the same
+    // element sequence in the array the reference DENOTES.
+    template<int R = _part_rank<Base>::value>
+    arr<value_type, R> to_arr_ranked() const {
+        std::array<int, R> dims{};
+        for (int d = 0; d < R; ++d) dims[d] = extent(d);
+        arr<value_type, R> r(dims);
+        const int n = capacity();
         value_type* __restrict rp = r.data();
         for (int i = 0; i < n; ++i) rp[i] = _acc((*_base).flat_elem(i));
         return r;

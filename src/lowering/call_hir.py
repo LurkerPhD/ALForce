@@ -41,6 +41,7 @@ from src.lowering.expr_hir import (lower_expr, LowerContext, resolve_rename,
                                    _resolve_struct_name,
                                    _is_array_value_expr,
                                    _is_array_section_actual,
+                                   _is_part_ref_value,
                                    _section_value_expr,
                                    _array_value_descriptor,
                                    _array_element_value_descriptor,
@@ -585,8 +586,25 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
         # address of the initializer list's own temporary — a value with the
         # right bytes and no descriptor shape.  The dummy decides the ABI, so
         # ask it for such an actual too; the temporary is materialized below.
+        #
+        # A WHOLE-ARRAY PART REFERENCE (``a%j`` over an array of derived type,
+        # F2018 9.7.2) belongs to the same family and for the same reason: its
+        # lowered form is the ``f2c::part_ref`` VIEW, which is a strided walk
+        # over the base's elements and has no contiguous storage of its own.
+        # Left to the generic array arm it crossed as ``f2c_arg(view)`` — the
+        # scalar overload, i.e. the view OBJECT's address, which the callee
+        # read as a descriptor (its ``_base`` pointer became the extent):
+        # ``a = 1`` then walked a garbage shape (measured:
+        # gap_dg_aliasing_dummy_2, SIGSEGV in 3 of 10 runs, hang under ifort).
+        #
+        # Asked of the LOWERED form (``_is_part_ref_value``), not of the HIR
+        # flag: ``x%c%re`` over a COMPLEX array is the same view but its
+        # component is not a struct member, so only the derived-type spelling
+        # is flagged (measured: gap_dg_actual_array_subref's
+        # ``call fubar (x%z %re, x%z %im)``).
         _array_value = (_is_array_value_expr(ea, ctx)
-                        or _is_array_section_actual(ea, ctx))
+                        or _is_array_section_actual(ea, ctx)
+                        or _is_part_ref_value(arg_expr))
         if _array_value and callee_params and i < len(callee_params):
             _hp = callee_params[i]
             callee_dummy_assumed_shape = (

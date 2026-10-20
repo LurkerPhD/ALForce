@@ -10191,6 +10191,21 @@ def _is_array_section_actual(ea: Any, ctx: Optional["LowerContext"] = None) -> b
     return symbol_is_array(ctx.global_symbols.get((ea.name or "").lower()))
 
 
+def _is_part_ref_value(e: Optional[CppExpression]) -> bool:
+    """True when the LOWERED form of *e* is the ``f2c::part_ref`` VIEW.
+
+    The array-ness of a whole-array part reference lives in its lowered
+    form, not in the typed HIR: ``x%c%re`` over a ``complex`` array is a part
+    reference like ``x%c%a`` over a derived type, but only the latter's
+    component is a member of a struct, so only it is flagged by
+    ``ExprTypeResolutionPass`` (``part_ref_of_array``).  The emitted view is
+    the ONE form both reach, and it is the same authority the ac-value
+    handling of a constructor already reads (see
+    ``_lowered_is_array_ac_value``).
+    """
+    return isinstance(e, CppFunctionCall) and e.name == _rn("part_ref")
+
+
 def _section_value_expr(arg_expr: CppExpression) -> CppExpression:
     """A SECTION actual as an array VALUE the materializer can adopt.
 
@@ -10200,7 +10215,15 @@ def _section_value_expr(arg_expr: CppExpression) -> CppExpression:
     — rank-preserving (``to_arr_ranked``) when every subscript is a triplet,
     so the temporary has the SECTION's rank the descriptor must state; a
     rank-reducing section keeps the flat hook.
+
+    A WHOLE-ARRAY PART REFERENCE (``a%c`` over an array of derived type) is a
+    section of its base too (F2018 9.7.2 / 10.1.6: it denotes an array with
+    the BASE's rank and shape), and the runtime's ``f2c::part_ref`` view is
+    what lowers it.  Its flat ``to_arr()`` loses that rank, so the ranked
+    hook is the one a descriptor can be built over.
     """
+    if _is_part_ref_value(arg_expr):
+        return CppMethodCall(target=arg_expr, method="to_arr_ranked", args=[])
     if isinstance(arg_expr, CppSubstringRef) and arg_expr.numeric_slice \
             and not arg_expr.whole_array:
         # A rank-1 numeric section (the ``HirSubstringRef`` spelling) lowers

@@ -2170,7 +2170,17 @@ template<typename A, typename B, typename = array_like_rank1<A>,
          typename = array_like_rank1<B>>
 inline auto dot_product(const A& a, const B& b) {
     using T = std::remove_cv_t<std::remove_pointer_t<decltype(a.data())>>;
-    T s = T(0); for (int i = 0; i < (int)a.capacity(); i++) s += a.data()[i] * b.data()[i]; return s;
+    if constexpr (is_logical_elem<T>::value) {
+        // F2018 16.9.68: LOGICAL operands reduce with .OR. of .AND. — the
+        // arithmetic kernel below has no multiply for a LOGICAL.
+        for (int i = 0; i < (int)a.capacity(); i++)
+            if (static_cast<bool>(a.data()[i])
+                    && static_cast<bool>(b.data()[i]))
+                return T(F2C_LOGICAL_TRUE_4);
+        return T(0);
+    } else {
+        T s = T(0); for (int i = 0; i < (int)a.capacity(); i++) s += a.data()[i] * b.data()[i]; return s;
+    }
 }
 
 // ── MATMUL ──────────────────────────────────────────────────────

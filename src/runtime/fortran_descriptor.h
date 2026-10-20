@@ -180,6 +180,9 @@ template <typename T, int N> arr<T, N> abs(const arr<T, N>&);
 // Same forward, for the MASKL/MASKR mirrors below (identical reason).
 template <typename T, int N> arr<T, N> maskl(const arr<T, N>&);
 template <typename T, int N> arr<T, N> maskr(const arr<T, N>&);
+// ...and for the LOGICAL element trait, which says whether a reduction is
+// the ARITHMETIC one or the LOGICAL one (DOT_PRODUCT below).
+template <typename T> struct is_logical_elem;
 
 // Forward declaration of the NaN-aware extreme comparators.  The MAXVAL /
 // MINVAL / MAXLOC / MINLOC mirrors below are the descriptor half of the pair
@@ -2173,12 +2176,25 @@ inline void ptr_array_bind_section(ptr_array<typename SV::value_type>& p,
 // stays unambiguous.
 template <typename SV>
 inline typename SV::value_type dot_product(const SV& a, const SV& b) {
+    using T = typename SV::value_type;
     auto av = a.to_arr();
     auto bv = b.to_arr();
-    typename SV::value_type s = 0;
     int n = av.capacity() < bv.capacity() ? av.capacity() : bv.capacity();
-    for (int i = 0; i < n; ++i) s += av.data()[i] * bv.data()[i];
-    return s;
+    if constexpr (is_logical_elem<T>::value) {
+        // F2018 16.9.68: with LOGICAL operands the result is the OR of
+        // ``a(i) .AND. b(i)`` over all i — a LOGICAL reduction, so the
+        // arithmetic ``sum of products`` below does not apply (and does not
+        // compile: LOGICAL has no multiply).
+        for (int i = 0; i < n; ++i)
+            if (static_cast<bool>(av.data()[i])
+                    && static_cast<bool>(bv.data()[i]))
+                return T(F2C_LOGICAL_TRUE_4);
+        return T(0);
+    } else {
+        T s = 0;
+        for (int i = 0; i < n; ++i) s += av.data()[i] * bv.data()[i];
+        return s;
+    }
 }
 
 // ── ALLOCATED intrinsic for a native-Fortran array descriptor ──

@@ -2,8 +2,13 @@ C CODEGEN_CHECK
 C CHECK: HAS f2c::fstrs_view a(
 C CHECK: HAS a(i)
 C CHECK: HAS strings(i)({2, 2})
-C CHECK: HAS a({1, n}) = "ab"
-C CHECK: HAS a({1, n}) = "q"
+C     A CHARACTER-element array section write is lowered one element at a
+C     time (the element-loop path), so the assertion pins the loop body's
+C     store.  The section spelling it replaced (``a({1, n}) = "ab"``) is the
+C     same statement; what must hold either way is that the store lands on
+C     the ELEMENT designator ``a(<index>)``.
+C CHECK: HAS a(_lv0) = "ab"
+C CHECK: HAS a(_lv0) = "q"
 C CHECK: HAS ix(i)
 C CHECK: HAS f2c_arg(id)
 C CHECK: HAS elmtyp(i)({1, 5})
@@ -113,9 +118,9 @@ C     covered by run-and-diff twins (tests/e2e_single/string_array.f for
 C     the element substring, gap_derived_member_rank2_array.f90 for the
 C     derived member, gap_param_array_subscript.f and
 C     gap_param_array_data_call.f90 for the PARAMETER argument), and one
-C     shape has no runnable difference at all -- ``a({1, n}) = "ab"`` and a
-C     correct per-element loop print the same thing, so only the text
-C     separates them.
+C     shape has no runnable difference at all -- ``a(_lv0) = "ab"`` over a
+C     correct loop and a section write print the same thing, so only the
+C     text separates them.
 C
 C     Fixed form on purpose: every statement stays within column 72.  The
 C     CHARACTER initialiser below is 75 columns when written on one line,

@@ -11,8 +11,9 @@
 !
 ! 宽度不钉: i8 配置同时打开 REAL8, 默认 REAL 变 8 字节, 所以负例写成与类型名
 ! 无关的 `present_ = {0}` 形态。正向那条证明这个单元真的被转换过 (否则负例会
-! 空过)。
-! CHECK: HAS present_(y)
+! 空过)。`PRESENT` 对哑元内联成 ABI 槽 _p_<name> 上的谓词调用, 所以正向断言
+! 钉的是"运行时 helper 仍被调用, 实参是那个槽", 不是 Fortran 名字本身。
+! CHECK: HAS present_(_p_y)
 ! CHECK: NOT present_ = {0}
       SUBROUTINE SHOW(X, Y)
       INTEGER X, Y

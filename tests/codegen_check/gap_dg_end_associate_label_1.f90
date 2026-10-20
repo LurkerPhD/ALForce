@@ -7,6 +7,12 @@
 
 ! { dg-do compile }
 !
+! The label on END ASSOCIATE is a statement label like any other, so the
+! GOTO that names it must survive lowering and the label must still be
+! emitted at the end of the construct's body.
+! CHECK: HAS goto label_1;
+! CHECK: HAS label_1:;
+!
 ! PR fortran/50071
 ! A label in an END ASSOCIATE statement was ignored; as a result, a GOTO
 ! to such a label was rejected.

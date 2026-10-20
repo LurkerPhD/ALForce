@@ -500,6 +500,17 @@ struct namelist_read_builder {
     //: first as the second also poisoned every later ``add`` on the same
     //: builder, since the error is sticky.
     bool _group_found = false;
+    //: The stream ran out of records.  Set by the record sources, the one
+    //: place every byte this reader consumes passes through.
+    bool _eof_seen = false;
+    //: The group's terminator `/` was read (outside a quoted value).  F2018
+    //: 10.11.3.3 ends the group there, so a stream that stops AFTER it is a
+    //: complete group however abruptly the file ends; a stream that stops
+    //: BEFORE it is the end-of-file condition of 12.11.5 — the fact
+    //: ``was_eof`` reports and ``add`` cannot otherwise tell, because an
+    //: object whose data is simply absent from a complete group is NOT an
+    //: error (see ``_group_found``).
+    bool _group_ended = false;
     //: A record that names a WHOLE derived-type ELEMENT — ``tracer(1) = 'DIC
     //: ', .true.`` — and how many of its values have been consumed.  F2018
     //: 12.6.4.8 lets a group's data state such an element as one assignment
@@ -539,18 +550,33 @@ struct namelist_read_builder {
                 // read reported the "no such object" error).  Whatever is on
                 // this record after the name is therefore kept, not skipped.
                 _group_found = true;
+                _note_record(p);
                 _pending.push_back(std::string(p));
                 break;
             }
         }
+        // A stream that ends before the header is the same end condition as
+        // one that ends before the group's `/`: nothing of this group is
+        // there to read.
+        if (!_group_found) _eof_seen = true;
     }
 
     ~namelist_read_builder() {
-        iostat_ptr.assign(error_code);
+        // An END condition is NEGATIVE (F2018 12.11.5), and it is what the
+        // read reports when the stream stopped before the group's `/`: a
+        // caller testing `iostat /= 0` and a caller taking END= are both
+        // asking this same question.
+        iostat_ptr.assign(was_eof() ? -1 : error_code);
     }
 
     namelist_read_builder(const namelist_read_builder&) = delete;
     namelist_read_builder& operator=(const namelist_read_builder&) = delete;
+
+    //: Did the read run out of stream before the group's terminator?  The
+    //: END= branch and the negative IOSTAT are this one fact.
+    bool was_eof() const { return _eof_seen && !_group_ended; }
+    //: Did the read fail for a reason other than the end condition?
+    bool ok() const { return error_code == 0 && !was_eof(); }
 
     template<typename T>
     namelist_read_builder& iostat(T& v) {
@@ -618,9 +644,35 @@ struct namelist_read_builder {
         if (!_pending.empty()) {
             std::snprintf(buf, n, "%s", _pending.front().c_str());
             _pending.pop_front();
+            _note_record(buf);
             return true;
         }
-        return fgets(buf, (int)n, fp) != nullptr;
+        if (fgets(buf, (int)n, fp) == nullptr) {
+            _eof_seen = true;
+            return false;
+        }
+        _note_record(buf);
+        return true;
+    }
+
+    // Does this record state the group's terminating `/`?  A `/` inside a
+    // quoted CHARACTER value is the value's own character (``'/path'``),
+    // never the terminator, so the scan skips quoted runs.
+    static bool _record_has_group_end(const char* buf) {
+        for (const char* p = buf; *p && *p != '\n'; ++p) {
+            if (*p == '\'' || *p == '"') {
+                const char q = *p++;
+                while (*p && *p != q && *p != '\n') ++p;
+                if (!*p || *p == '\n') break;
+                continue;
+            }
+            if (*p == '/') return true;
+        }
+        return false;
+    }
+
+    void _note_record(const char* buf) {
+        if (_record_has_group_end(buf)) _group_ended = true;
     }
 
     // One record of the tail scan: the records the builder already holds are
@@ -632,7 +684,12 @@ struct namelist_read_builder {
             --queued;
             return _next_record(buf, n);
         }
-        return fgets(buf, (int)n, fp) != nullptr;
+        if (fgets(buf, (int)n, fp) == nullptr) {
+            _eof_seen = true;
+            return false;
+        }
+        _note_record(buf);
+        return true;
     }
 
     // Does the text at *p* begin THIS object's designator — the same name,
@@ -2051,6 +2108,11 @@ struct namelist_internal_read_builder {
         if (_b) _b->iostat(v);
         return *this;
     }
+    // The external reader's two conditions, forwarded: an internal file has
+    // records and an end just like a unit (F2018 12.6.2.2), so its END= and
+    // IOSTAT= answer the same question the external form does.
+    bool was_eof() const { return _b ? _b->was_eof() : true; }
+    bool ok() const { return _b ? _b->ok() : false; }
 };
 
 template<typename Target>

@@ -984,11 +984,33 @@ def _emit_read(stmt: CppReadStmt, lines: List[str], indent: int) -> None:
                          f'({stmt.internal_file}, "{stmt.nml_group}")']
         else:
             nml_parts = [f'{_RN('_READ_NAMELIST')}({unit}, "{stmt.nml_group}")']
-        for vn, vexpr in stmt.namelist_items:
-            nml_parts.append(f'.add("{vn}", {vexpr.render(emit_type)})')
-        if stmt.iostat_var:
-            nml_parts.append(f".iostat({_render_iostat_arg(stmt.iostat_var)})")
-        lines.append(ind + "".join(nml_parts) + ";")
+        adds = [f'.add("{vn}", {vexpr.render(emit_type)})'
+                for vn, vexpr in stmt.namelist_items]
+        iostat = (f".iostat({_render_iostat_arg(stmt.iostat_var)})"
+                  if stmt.iostat_var else "")
+        if stmt.err_label or stmt.end_label:
+            # END=/ERR= branch on the same two conditions every other READ
+            # branches on — "the stream ended" and "the read failed" — read
+            # off the builder after its whole group has been consumed.  The
+            # builder needs a NAME for that (the chain is otherwise one
+            # temporary), so it is bound to a local, exactly like the
+            # list-directed form in ``_emit_read_label_handling``.  A jump
+            # out of the block runs the destructor, which is what assigns
+            # IOSTAT=.
+            var = "_f2c_nml"
+            lines.append(ind + "{")
+            lines.append(ind + f"    auto {var} = {''.join(nml_parts)};")
+            for add in adds:
+                lines.append(ind + f"    {var}{add};")
+            if stmt.end_label:
+                lines.append(
+                    ind + f"    if ({var}.was_eof()) goto label_{stmt.end_label};")
+            if stmt.err_label:
+                lines.append(
+                    ind + f"    if (!{var}.ok()) goto label_{stmt.err_label};")
+            lines.append(ind + "}")
+            return
+        lines.append(ind + "".join(nml_parts + adds) + iostat + ";")
         return
 
     # ── Internal READ ──

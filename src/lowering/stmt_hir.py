@@ -6694,8 +6694,18 @@ def _lower_member_ptr_assign(stmt: HirPointerAssignment,
     # the TARGET's code symbol for a data object
     # (measured: gap_dg_alloc_comp_initializer_1's ``wee%ap => a`` emitted
     # ``&F2C_ABI_PROC(a)``).
-    return _lower_data_ptr_assign(stmt.target, lhs, ctx,
-                                  getattr(stmt.pointer_target, 'cpp_type', None))
+    #
+    # The component's DECLARED type is what the rule classifies: a member
+    # reference's ``cpp_type`` is its VALUE type, which for a pointer
+    # component is the POINTEE (the same convention
+    # ``_is_scalar_ptr_object_ref`` reads the declaration for).  Labeling the
+    # association with the pointee made ``this%x => this%find_x(...)`` take
+    # the address of the call's rvalue instead of sharing the descriptor the
+    # callee returns (measured: gap_dg_typebound_proc_20).
+    from src.lowering.expr_hir import _member_declared_type as _mdt
+    _declared = _mdt(ctx, stmt.pointer_target) \
+        or getattr(stmt.pointer_target, 'cpp_type', None)
+    return _lower_data_ptr_assign(stmt.target, lhs, ctx, _declared)
 
 
 def _is_slice_target(t: Optional[HirExpr]) -> bool:
@@ -6844,8 +6854,12 @@ def _lower_data_ptr_assign(target: Optional[HirExpr], lhs: CppExpression,
         KIND_SCALAR_PTR as _KSP2
     if isinstance(lhs_type, _CTpl2) and lhs_type.kind == _KSP2 \
             and _rhs_is_pointer_object(target, ctx):
-        return [CppExprStmt(expr_obj=CppBinaryOp(
-            left=lhs, op=" = ", right=rhs))]
+        # SHARE the descriptor's target, which is what ``p => q`` means
+        # (F2018 10.2.2).  ``lhs = rhs`` is the OTHER statement — the
+        # descriptor's copy assignment copies the POINTEE — so it associated
+        # ``p`` with a fresh copy that ``ASSOCIATED(p, q)`` does not
+        # recognise (measured: gap_dg_typebound_proc_20's STOP 3).
+        return _lower_ptr_object_alias(target, lhs, ctx)
     return [CppExprStmt(expr_obj=CppBinaryOp(
         left=lhs, op=" = ", right=CppAddrOf(inner=rhs)))]
 

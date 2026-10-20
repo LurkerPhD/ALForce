@@ -1346,7 +1346,27 @@ public:
         int lo, hi; _bound_of(t, dim, lo, hi); return range(lo, hi);
     }
     int _sec_arg(int, int v) const { return v; }
-    range _sec_arg(int, F2C_DESC_SEC_R il) const { return _sec_arg(il); }
+    range _sec_arg(int _d, F2C_DESC_SEC_R il) const {
+        // A brace's ELIDED end is the DIMENSION's own bound (F2018
+        // 9.5.3.2/9.5.3.3 R918): ``a(1, 1, :)`` and ``a(1, 1, :3)`` spell the
+        // missing half with the sentinel, and only the dimension knows it.
+        // The DIMENSION-aware overload therefore took the shape at face
+        // value, and ``a(1,1,{elided,elided})`` became a section from
+        // INT_MIN to INT_MIN — one element of garbage (measured:
+        // gap_dg_maxloc_with_mask_1's ``check_dependencies``, a write through
+        // that section blamed on the maxloc assignment).
+        range r = _sec_arg(il);
+        int lo, hi;
+        if (r.start == sec_elided) {
+            _bound_of(all_bound{}, _d, lo, hi);
+            r.start = lo;
+        }
+        if (r.end == sec_elided) {
+            _bound_of(all_bound{}, _d, lo, hi);
+            r.end = hi;
+        }
+        return r;
+    }
     range _sec_arg(int, range r) const { return r; }
 #define F2C_DESC_SEC_OP1(T1)                                                \
     template<int _R = Rank, std::enable_if_t<_R == 1, int> = 0>   \

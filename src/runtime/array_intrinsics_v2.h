@@ -260,7 +260,10 @@ template<typename M> struct is_scalar_mask
 template<typename A>
 inline constexpr bool is_array_operand_v =
     is_array_like<std::decay_t<A>>::value ||
-    is_abi_descriptor<std::decay_t<A>>::value;
+    is_abi_descriptor<std::decay_t<A>>::value ||
+    // A strided SECTION of a native descriptor: no data()/capacity(), not an
+    // ABI descriptor — its own marker states it is an array value.
+    is_array_section<A>::value;
 
 template<typename A>
 using array_operand = std::enable_if_t<is_array_operand_v<A>>;
@@ -269,6 +272,8 @@ template<typename A>
 inline auto array_operand_count(const A& a) {
     if constexpr (is_abi_descriptor<std::decay_t<A>>::value)
         return a.size();          // descriptor: its own element count
+    else if constexpr (is_array_section<A>::value)
+        return a.size();          // descriptor SECTION: its own triplet count
     else
         return a.capacity();      // container/view
 }
@@ -277,6 +282,8 @@ template<typename A>
 inline decltype(auto) array_operand_at(const A& a, int i) {
     if constexpr (is_abi_descriptor<std::decay_t<A>>::value)
         return a.flat_elem(i);    // descriptor: its own flat walk
+    else if constexpr (is_array_section<A>::value)
+        return a.flat_elem(i);    // descriptor SECTION: same flat walk
     else
         return a.data()[i];       // container/view: 0-based
 }
@@ -1808,9 +1815,17 @@ inline arr<R, 1> shape(const ptr_array<T>& a) {
 }
 
 // ── SIZE ────────────────────────────────────────────────────────
-template<typename R = f2c_i4, typename A, typename = array_like_rank1<A>>
+// The count is read through ``array_operand_count`` — the runtime's ONE
+// statement of "how many elements does this array value have" — so every
+// representation the operand trait admits (container, view, native
+// descriptor, and a strided SECTION of one) answers the same question the
+// same way.  Spelling ``a.capacity()`` here instead sent a descriptor
+// section to the SCALAR overload, which answered 1 (measured:
+// gap_dg_maxloc_with_mask_1's ``SIZE(a(1,1,:))`` on a 3-element section).
+template<typename R = f2c_i4, typename A, typename = array_operand<A>>
 inline R size(const A& a, int dim = 0) {
-    return dim > 0 ? (R)a.extent(dim - 1) : (R)a.capacity();
+    return dim > 0 ? static_cast<R>(a.extent(dim - 1))
+                   : static_cast<R>(array_operand_count(a));
 }
 
 // ── SIZE of a SCALAR ────────────────────────────────────────────

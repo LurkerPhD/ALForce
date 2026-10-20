@@ -819,6 +819,18 @@ public:
     template <int R>
     struct slice_view {
         using value_type = T;
+        // This view is an ARRAY OPERAND — a section of a native descriptor is
+        // a value of its own shape (F2018 9.5.3.2).  It carries no
+        // ``data()``/``capacity()`` (its elements are strided, so a flat data
+        // pointer would be a fiction) and it is not an ABI descriptor (it is a
+        // lowering-side value, never the object a native callee receives), so
+        // neither existing "is this an array" test reaches it.  Without this
+        // marker ``is_array_operand_v`` said NO and every intrinsic applied to
+        // such a section fell through to the SCALAR overload — measured:
+        // ``SIZE(a(1,1,:))`` answered 1 on a 3-element section, so an
+        // elementized call over it wrote one element per array
+        // (gap_dg_maxloc_with_mask_1's ``CALL set(a(1,1,:), maxloc(...))``).
+        static constexpr bool _f2c_is_array_section = true;
         fortran_array* _arr;
         int _dim[R];              // descriptor dim index of each range dim
         ptrdiff_t _base_off;      // flat offset from fixed (scalar) subscripts

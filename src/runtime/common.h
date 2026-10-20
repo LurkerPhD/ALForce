@@ -651,6 +651,21 @@ struct is_array_like<A, std::void_t<decltype(std::declval<const A&>().data(),
 // before the trait moved here, and it remains the ONE statement of the shape.
 template<typename A, typename = std::enable_if_t<is_array_like<A>::value>>
 using array_like_rank1 = void;
+
+// A STRIDED SECTION of a native-Fortran array descriptor
+// (``fortran_array<T,N>::slice_view<R>``) is an array value too, and it
+// answers neither of the two shape tests above: it has no
+// ``data()``/``capacity()`` (its elements are not contiguous, so a flat data
+// pointer would be a fiction) and it is not an ABI descriptor (it never
+// crosses the ABI — it is a lowering-side value).  The marker member is what
+// its own definition states, so the predicate is one specialization of
+// "does this type say it is a section?" rather than a name test.
+template<typename A, typename = void>
+struct is_array_section : std::false_type {};
+template<typename A>
+struct is_array_section<A,
+    std::enable_if_t<std::decay_t<A>::_f2c_is_array_section>>
+    : std::true_type {};
 }   // namespace f2c
 
 namespace f2c {

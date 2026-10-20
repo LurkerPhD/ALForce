@@ -3469,7 +3469,13 @@ struct write_builder {
                     // count only when the descriptor spelled Ee)
                     const char* start = s;
                     while (*s && (*s == '.' || (*s >= '0' && *s <= '9'))) s++;
-                    while (*s == ',') {
+                    // A trailing field is taken only when a field actually
+                    // FOLLOWS the comma.  The format's own text may hold a
+                    // comma right there — ``1H,`` is how a list writes a
+                    // separator (gap_neg_zero_d_format's
+                    // ``(1H,,D15.8,')')``) — and consuming it as an empty
+                    // optional field dropped the separator from the record.
+                    while (*s == ',' && (s[1] == '-' || (s[1] >= '0' && s[1] <= '9'))) {
                         // Include the optional field in the spec
                         s++;
                         if (*s == '-') s++; // negative scale

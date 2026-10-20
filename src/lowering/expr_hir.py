@@ -846,8 +846,20 @@ def _is_bare_int_literal(expr: Optional[HirExpr]) -> bool:
     the source and must keep it, and ``kind`` is where that fact lives
     (resolved by the parser or KindResolutionPass, never re-derived from the
     rendered text).
+
+    A NEGATED literal is the same constant (F2018 7.1.5: a literal is a
+    primary, and ``-1_KT`` is that primary with a unary sign in FRONT of it,
+    not a different kind).  The unary-minus lowering renders the operand's
+    text and prefixes ``-``, so leaving it out of this test emitted a bare
+    ``-1`` — an ``int`` — into a kind-intrinsic's operand: ``ISHFT(-1_KT,
+    LEN)`` shifted a 32-bit -1 and the result was already truncated before
+    ``NOT()`` saw it (measured: gap_dg_ibits_2's ``ibits_1`` answering
+    -1 where gfortran answers 4294967295).
     """
-    from src.hir.nodes import HirLiteral
+    from src.hir.nodes import HirLiteral, HirUnaryOp
+    if isinstance(expr, HirUnaryOp):
+        return (expr.op in ("-", "+")
+                and _is_bare_int_literal(expr.operand))
     return (isinstance(expr, HirLiteral)
             and (expr.lit_type or "").upper() == "INTEGER"
             and not expr.kind)

@@ -6421,7 +6421,17 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
                 from src.abi.types import type_to_string as _ttv
                 _ev = _detv(_st_t)
                 if _ev is not None:
-                    ae = CppStaticCast(target_type=_ttv(_ev) + "&",  # type: ignore[arg-type]
+                    # The cast keeps the OBJECT's constness: an INTENT(IN)
+                    # dummy (and a named constant) is bound as a const
+                    # reference in this unit, and spelling a non-const one
+                    # is an invalid cast of a const object (measured:
+                    # gap_deferred_length_char_intrinsic_dispatch's
+                    # ``scan(str, marker)`` over INTENT(IN) CHARACTERs).
+                    _cv = "const " if (
+                        getattr(_st_a, 'is_parameter', False)
+                        or str(getattr(_st_a, 'intent', '') or '').upper()
+                        == "IN") else ""
+                    ae = CppStaticCast(target_type=_cv + _ttv(_ev) + "&",  # type: ignore[arg-type]
                                        inner=ae)
         # A USE-imported external-module EXPLICIT-shape array operand is a
         # bare C array (``extern T F2C_ABI_MODULE(mod, name)[]``, no

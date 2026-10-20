@@ -6930,7 +6930,7 @@ def _poly_target_char_len(target: Any, rhs: CppExpression,
     fixed-length one's is its declared width — both read from the target's
     own type, the authority that states them.
     """
-    from src.cpp_ir.cpp_types import CppArrayType, CppStringType
+    from src.cpp_ir.cpp_types import CppArrayType
     t = getattr(target, 'cpp_type', None)
     if t is None:
         sym = ctx.global_symbols.get(getattr(target, 'name', '').lower())
@@ -7583,8 +7583,11 @@ def _lower_hir_data(stmt: HirDataStmt, hu: HirUnit, ctx: LowerContext) -> Option
         # ``data a(1:2) / myint(4), myint(2) /`` on ``integer a(5)`` became
         # ONE slice assignment and dropped the second value
         # (measured: gap_dg_data_array_1).
-        _is_char_target = isinstance(getattr(tsym, 'cpp_type', None),
-                                     CppStringType)
+        # The bounds are a CHARACTER SUBSTRING WINDOW (one value written
+        # into bytes) or an ARRAY SECTION's index range (one value per
+        # selected element, F2018 9.5.3.3).  The two spell identically, so
+        # the distinction comes from the designator that produced them.
+        _is_char_target = bool(getattr(pair, 'target_substr_is_window', False))
         if pair.target_substr_lo is not None \
                 and pair.target_substr_hi is not None:
             if not _is_char_target:

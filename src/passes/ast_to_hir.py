@@ -132,6 +132,41 @@ class FortranASTToHIRPass(Pass):
         return total
 
     @staticmethod
+    def _array_extents(dims: list) -> Optional[List[int]]:
+        """The EXTENT of each dimension of a declared array, or ``None``.
+
+        ``_compute_array_size`` answers the total element count; a DATA
+        SECTION target needs the per-dimension extent instead, because an
+        open bound (``a(:)``) means "every element of THAT dimension".
+        Returns None when any extent is not a constant.
+        """
+        if not dims:
+            return None
+        out: List[int] = []
+        for d in dims:
+            if isinstance(d, list):
+                if len(d) == 1:
+                    val = d[0]
+                    if isinstance(val, (int, float)):
+                        out.append(int(val))
+                    else:
+                        return None
+                elif len(d) == 2:
+                    lo = d[0].get("value") if isinstance(d[0], dict) else d[0]
+                    hi = d[1].get("value") if isinstance(d[1], dict) else d[1]
+                    if isinstance(lo, (int, float)) and isinstance(hi, (int, float)):
+                        out.append(max(0, int(hi) - int(lo) + 1))
+                    else:
+                        return None
+                else:
+                    return None
+            elif isinstance(d, (int, float)):
+                out.append(int(d))
+            else:
+                return None
+        return out
+
+    @staticmethod
     def _ast_int_value(expr: Any, param_values: Optional[Dict[str, Any]] = None) -> Optional[int]:
         """Fold a compile-time INTEGER expression from the raw parse tree.
 
@@ -623,6 +658,9 @@ class FortranASTToHIRPass(Pass):
                             # ``_convert_array_ref_expr``.
                             dims = vi.get("dimension", []) or dimensions
                             self._array_ranks[vname] = len(dims)
+                            _flat_dims = self._array_extents(dims)
+                            if _flat_dims is not None:
+                                self._known_array_dims[vname] = _flat_dims
                             elem_count = self._compute_array_size(dims)
                             if elem_count is None:
                                 total = 1
@@ -786,6 +824,7 @@ class FortranASTToHIRPass(Pass):
         host_arrays = self._known_arrays
         host_sizes = self._known_array_sizes
         host_ranks = self._array_ranks
+        host_dims = self._known_array_dims
         host_stmt_funcs = self._unit_stmt_funcs
         host_params = dict(self._param_values)
         for child in unit.get("contains", []):
@@ -794,6 +833,7 @@ class FortranASTToHIRPass(Pass):
                 inherited_arrays=host_arrays,
                 inherited_sizes=host_sizes,
                 inherited_ranks=host_ranks,
+                inherited_dims=host_dims,
                 inherited_stmt_funcs=host_stmt_funcs,
                 inherited_params=host_params,
             )
@@ -804,6 +844,7 @@ class FortranASTToHIRPass(Pass):
                       inherited_arrays: Optional[Set[str]] = None,
                       inherited_sizes: Optional[Dict[str, int]] = None,
                       inherited_ranks: Optional[Dict[str, int]] = None,
+                      inherited_dims: Optional[Dict[str, List[int]]] = None,
                       inherited_stmt_funcs: Optional[Set[str]] = None,
                       inherited_params: Optional[Dict[str, Any]] = None,
                       leading: Optional[List[HirStmt]] = None) -> Optional[HirUnit]:
@@ -845,6 +886,7 @@ class FortranASTToHIRPass(Pass):
         self._known_arrays: set = set(inherited_arrays or ())
         self._known_array_sizes: dict = dict(inherited_sizes or {})
         self._array_ranks: dict = dict(inherited_ranks or {})
+        self._known_array_dims: dict = dict(inherited_dims or {})
         self._unit_stmt_funcs: set = set(inherited_stmt_funcs or ())
         body_nodes = unit.get("body", [])
 
@@ -865,6 +907,7 @@ class FortranASTToHIRPass(Pass):
                 self._known_arrays.discard(_cname)
                 self._array_ranks.pop(_cname, None)
                 self._known_array_sizes.pop(_cname, None)
+                self._known_array_dims.pop(_cname, None)
 
         # Scan body for ENTRY points (Subroutine nodes embedded in body)
         optional_names = self._collect_optional_param_names(body_nodes)
@@ -1667,6 +1710,7 @@ class FortranASTToHIRPass(Pass):
                 t = targets[target_idx]
                 tname = self._data_target_name(t)
                 t_lo, t_hi = self._data_get_substring_bounds(t)
+                t_win = self._data_bounds_are_window(t)
                 if not tname:
                     # A component designator consumes the group's values the
                     # way a name target does; the nameless implied-DO is the
@@ -1691,6 +1735,24 @@ class FortranASTToHIRPass(Pass):
                     continue
                 # Determine how many values this target needs
                 vcount = self._data_target_value_count(t)
+                # A SECTION target (``b(:)(1:4)``) denotes several elements,
+                # each taking one value in array-element order.
+                _section = self._expand_data_section_target(t)
+                if _section:
+                    _n = nv - group_values_consumed \
+                        if ti_in_group == nt - 1 \
+                        else min(len(_section), nv - group_values_consumed)
+                    for _j in range(max(0, _n)):
+                        if vi + _j >= len(values):
+                            break
+                        _ve = self._convert_expr(values[vi + _j]) \
+                            if isinstance(values[vi + _j], dict) else None
+                        if _ve is not None:
+                            pairs.append(HirDataPair(target=_section[_j],
+                                                     value=_ve))
+                    vi += max(0, _n)
+                    group_values_consumed += max(0, _n)
+                    continue
                 r = self._pair_data_named_implied(
                     t, ti_in_group, nt, nv, vcount, group_values_consumed,
                     values, vi, pairs)
@@ -1706,10 +1768,12 @@ class FortranASTToHIRPass(Pass):
                     if len(consumed) > 1:
                         pairs.append(HirDataPair(target=tname, value=consumed[0],
                                                  target_substr_lo=t_lo, target_substr_hi=t_hi,
+                                                 target_substr_is_window=t_win,
                                                  array_values=consumed))
                     elif len(consumed) == 1:
                         pairs.append(HirDataPair(target=tname, value=consumed[0],
-                                                 target_substr_lo=t_lo, target_substr_hi=t_hi))
+                                                 target_substr_lo=t_lo, target_substr_hi=t_hi,
+                                                 target_substr_is_window=t_win))
                 vi += n_consume
                 group_values_consumed += n_consume
             group_target_start += nt
@@ -1783,6 +1847,7 @@ class FortranASTToHIRPass(Pass):
         for ti, t in enumerate(targets):
             tname = self._data_target_name(t)
             t_lo, t_hi = self._data_get_substring_bounds(t)
+            t_win = self._data_bounds_are_window(t)
             vcount = self._data_target_value_count(t)
             if not tname:
                 _member = self._pair_data_member(t, values, vi, 1, pairs)
@@ -1800,6 +1865,17 @@ class FortranASTToHIRPass(Pass):
                 if new_vi is not None:
                     vi = new_vi
                     continue
+            _section = self._expand_data_section_target(t)
+            if _section:
+                for _j, _designator in enumerate(_section):
+                    if vi + _j >= len(values):
+                        break
+                    _ve = self._convert_expr(values[vi + _j]) \
+                        if isinstance(values[vi + _j], dict) else None
+                    if _ve is not None:
+                        pairs.append(HirDataPair(target=_designator, value=_ve))
+                vi += len(_section)
+                continue
             # Single target — consume 1 value, or all remaining for last bare identifier
             if ti == len(targets) - 1 and vi < len(values):
                 remaining = []
@@ -1814,17 +1890,20 @@ class FortranASTToHIRPass(Pass):
                     ve: Optional[HirExpr] = remaining[0]
                     pairs.append(HirDataPair(target=tname, value=ve,
                                              target_substr_lo=t_lo, target_substr_hi=t_hi,
+                                             target_substr_is_window=t_win,
                                              array_values=remaining))
                 else:
                     ve = self._convert_expr(values[vi]) if isinstance(values[vi], dict) else None
                     if ve is not None:
                         pairs.append(HirDataPair(target=tname, value=ve,
-                                                 target_substr_lo=t_lo, target_substr_hi=t_hi))
+                                                 target_substr_lo=t_lo, target_substr_hi=t_hi,
+                                                 target_substr_is_window=t_win))
             elif vi < len(values):
                 ve = self._convert_expr(values[vi]) if isinstance(values[vi], dict) else None
                 if ve is not None:
                     pairs.append(HirDataPair(target=tname, value=ve,
-                                             target_substr_lo=t_lo, target_substr_hi=t_hi))
+                                             target_substr_lo=t_lo, target_substr_hi=t_hi,
+                                             target_substr_is_window=t_win))
             vi += 1
         return vi
 
@@ -1870,6 +1949,55 @@ class FortranASTToHIRPass(Pass):
             if ve is not None and j < len(expanded):
                 pairs.append(HirDataPair(target=expanded[j], value=ve))
         return vi + vcount
+
+    def _expand_data_section_target(self, t: Any) -> Optional[List[str]]:
+        """The ordered element targets of a DATA SECTION target, or ``None``.
+
+        ``data b(:)(1:4) / ... /`` names a SECTION: its elements take the
+        group's values in array-element order (F2018 9.5.3.2/R765), so the
+        target is the list of its element designators — each carrying the
+        substring window the section was written with.  ``None`` means the
+        target denotes a single object (no triplet in its subscript list), so
+        the ordinary one-value paths handle it.
+
+        An OPEN bound (``:``) means the whole dimension, and its extent is the
+        DECLARATION's — the same table ``_compute_array_size`` reads.
+        """
+        base = t
+        lo = hi = None
+        if isinstance(t, dict) and t.get("__type__") == "SubstringRef":
+            base = t.get("target")
+            lo, hi = t.get("start"), t.get("end")
+        if not (isinstance(base, dict) and base.get("__type__") == "ArrayRef"):
+            return None
+        indices = base.get("indices", [])
+        if not any(isinstance(idx, list) for idx in indices):
+            return None
+        name = (base.get("name", "") or "").lower()
+        extents = self._known_array_dims.get(name) or []
+        per_dim: List[List[str]] = []
+        for d, idx in enumerate(indices):
+            if not isinstance(idx, list):
+                per_dim.append([self._implied_do_call_arg_str(idx, {})])
+                continue
+            lo_v = self._ast_int_value(idx[0], self._param_values) \
+                if len(idx) > 0 and idx[0] is not None else 1
+            hi_v = self._ast_int_value(idx[1], self._param_values) \
+                if len(idx) > 1 and idx[1] is not None else None
+            if hi_v is None:
+                hi_v = extents[d] if d < len(extents) else None
+            if lo_v is None or hi_v is None:
+                return None
+            per_dim.append([str(v) for v in range(lo_v, hi_v + 1)])
+        out: List[str] = []
+        for combo in itertools.product(*per_dim):
+            designator = f"{name}({', '.join(combo)})"
+            if lo is not None and hi is not None:
+                lo_s = self._implied_do_call_arg_str(lo, {})
+                hi_s = self._implied_do_call_arg_str(hi, {})
+                designator += f"({lo_s}:{hi_s})"
+            out.append(designator)
+        return out or None
 
     def _pair_data_member(self, t: Any, values: List[Any], vi: int,
                           n_consume: int, pairs: List[HirDataPair]
@@ -1950,6 +2078,19 @@ class FortranASTToHIRPass(Pass):
             hi = self._convert_expr(t.get("end")) if isinstance(t.get("end"), dict) else None
             return lo, hi
         return None, None
+
+    @staticmethod
+    def _data_bounds_are_window(t: Any) -> bool:
+        """Whether a DATA target's bounds are a CHARACTER SUBSTRING window.
+
+        ``_data_get_substring_bounds`` reads both spellings of a parenthesised
+        range: a ``SubstringRef`` node is a byte window of ONE CHARACTER
+        object, while a triplet in an ``ArrayRef``'s subscript list is an
+        ARRAY SECTION (one value per element, F2018 9.5.3.3).  The consumers
+        lower different statements for the two, so the distinction travels
+        with the pair.
+        """
+        return isinstance(t, dict) and t.get("__type__") == "SubstringRef"
 
     def _data_target_value_count(self, t: dict) -> int:
         """Number of values this target consumes."""

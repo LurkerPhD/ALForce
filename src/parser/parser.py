@@ -6439,6 +6439,29 @@ class FortranParser(_ExprMixin):
         # either (with None for an open bound) — heterogeneous.
         indices: List[Any] = []
         while True:
+            # An OPEN-bounded range (``b(:)``, ``b(:5)``): the section's
+            # extent is the DECLARATION's, so the bound is recorded as absent
+            # and resolved where the declaration is known.  Without this the
+            # subscript list ended at the ':' and the rest of the DATA line
+            # (its values included) was dropped.
+            if self.match(TokenKind.DELIMITER, ":"):
+                self.advance()  # ':'
+                hi_open: Any = None
+                if self.peek().kind in (TokenKind.INTEGER_LIT,
+                                        TokenKind.REAL_LIT,
+                                        TokenKind.DOUBLE_LIT):
+                    hi_open = self.parse_literal()
+                elif self.peek().kind == TokenKind.IDENTIFIER:
+                    hi_open = {"__type__": "Identifier",
+                               "name": self.advance().value}
+                indices.append([None, hi_open])
+                if self.match(TokenKind.DELIMITER, ","):
+                    self.advance()
+                    continue
+                if self.match(TokenKind.DELIMITER, ")"):
+                    self.advance()
+                    break
+                break
             if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
                                     TokenKind.DOUBLE_LIT):
                 val = self.parse_literal()

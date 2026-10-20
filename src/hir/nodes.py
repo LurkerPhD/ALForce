@@ -1114,6 +1114,13 @@ class HirDataPair:
     target_designator: Optional[HirExpr] = None
     target_substr_lo: Optional[HirExpr] = None  # substring low bound (for s4(lo:hi))
     target_substr_hi: Optional[HirExpr] = None  # substring high bound
+    #: The bounds above are a CHARACTER SUBSTRING WINDOW (``s(lo:hi)`` /
+    #: ``a(i)(lo:hi)``) rather than an ARRAY SECTION's index range
+    #: (``a(lo:hi)``).  The two spell identically and mean different
+    #: statements — a window is one value written into bytes, a section is one
+    #: value per selected ELEMENT (F2018 9.5.3.3) — so the distinction is
+    #: carried from the designator that produced them.
+    target_substr_is_window: bool = False
     value: Optional[HirExpr] = None
     array_values: List[HirExpr] = field(default_factory=list)  # for array init
 

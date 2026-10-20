@@ -1378,6 +1378,15 @@ class FortranASTToHIRPass(Pass):
             # keep the existing internal-file detection path.
             internal_file = self._resolve_io_internal_file(
                 node, raw_unit, node.get("internal_file", None))
+            # An expression unit — ``write(2_8*int(huge(0_4),kind=8)+9_8,
+            # ...)`` — is NOT an internal file.  The parser records no
+            # internal_file slot for it, so the conversion above produced the
+            # unit expression itself; keep it in the unit slot instead of
+            # leaving the raw AST dict there (which lowering rendered
+            # verbatim as the call's first argument).
+            if node.get("internal_file", None) is None \
+                    and isinstance(raw_unit, dict) and internal_file is not None:
+                raw_unit = internal_file
         else:
             # OPEN/CLOSE/REWIND/BACKSPACE/ENDFILE/INQUIRE: the unit slot may
             # hold a full expression (array element, function call — parsed

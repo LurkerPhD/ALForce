@@ -8689,7 +8689,7 @@ class FortranParser(_ExprMixin):
             self.advance()
             # First argument: unit number (bare integer, no unit=)
             if self.peek().kind == TokenKind.INTEGER_LIT:
-                io.unit = int(self.advance().value)
+                io.unit = self._parse_positional_unit()
             elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                 ident = self.advance().value
                 if self.match(TokenKind.OPERATOR, "="):
@@ -8705,7 +8705,7 @@ class FortranParser(_ExprMixin):
                         self._parse_inquire_specifier_value(io, spec)
                 elif self.peek().kind == TokenKind.INTEGER_LIT:
                     if io.unit is None:
-                        io.unit = int(self.advance().value)
+                        io.unit = self._parse_positional_unit()
                     else:
                         self.advance()
                 elif self.match(TokenKind.DELIMITER, ","):
@@ -8823,7 +8823,8 @@ class FortranParser(_ExprMixin):
                     io.unit = "*"   # mark unit as handled (default = 6)
                 self.advance()
             elif self.peek().kind == TokenKind.INTEGER_LIT:
-                value = int(self.advance().value)
+                value = self._parse_positional_unit() if io.unit is None \
+                    else int(self.advance().value)
                 if io.unit is None:
                     io.unit = value
                 else:
@@ -8868,7 +8869,7 @@ class FortranParser(_ExprMixin):
             self.advance()
             while not self.match(TokenKind.DELIMITER, ")"):
                 if self.peek().kind == TokenKind.INTEGER_LIT:
-                    io.unit = int(self.advance().value)
+                    io.unit = self._parse_positional_unit()
                 elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                     saved = self.pos
                     name = self.advance().value
@@ -8887,6 +8888,11 @@ class FortranParser(_ExprMixin):
                         io.unit = self._io_expr_to_dict(expr)
                 elif self.match(TokenKind.DELIMITER, ","):
                     self.advance()
+                elif io.unit is None:
+                    # A unit operand may START with an operator — ``OPEN
+                    # (-10, FILE=...)`` is one scalar-int-expr, not a stray
+                    # sign token to discard (discarding it opened unit +10).
+                    io.unit = self._io_expr_to_dict(self.parse_expression())
                 else:
                     self.advance()
             self.expect(TokenKind.DELIMITER, ")")
@@ -8899,12 +8905,12 @@ class FortranParser(_ExprMixin):
         # element or function call — so the full expression must be kept:
         # REWIND(SCR(1)) must not lose its subscript.
         if self.peek().kind == TokenKind.INTEGER_LIT:
-            io.unit = int(self.advance().value)
+            io.unit = self._parse_positional_unit()
         elif self.match(TokenKind.DELIMITER, "("):
             self.advance()
             # First arg may be unit expression without 'unit='
             if self.peek().kind == TokenKind.INTEGER_LIT:
-                io.unit = int(self.advance().value)
+                io.unit = self._parse_positional_unit()
             elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                 saved = self.pos
                 name = self.advance().value
@@ -8919,7 +8925,7 @@ class FortranParser(_ExprMixin):
             while not self.match(TokenKind.DELIMITER, ")"):
                 if self.peek().kind == TokenKind.INTEGER_LIT:
                     if io.unit is None:
-                        io.unit = int(self.advance().value)
+                        io.unit = self._parse_positional_unit()
                     else:
                         self.advance()
                 elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
@@ -8929,6 +8935,11 @@ class FortranParser(_ExprMixin):
                         self._parse_io_specifier_value(io, spec)
                 elif self.match(TokenKind.DELIMITER, ","):
                     self.advance()
+                elif io.unit is None:
+                    # A unit operand may START with an operator — ``REWIND
+                    # (-10)`` is one scalar-int-expr, not a stray sign token
+                    # to discard (discarding it opened unit +10).
+                    io.unit = self._io_expr_to_dict(self.parse_expression())
                 else:
                     self.advance()
             self.expect(TokenKind.DELIMITER, ")")
@@ -8936,6 +8947,26 @@ class FortranParser(_ExprMixin):
             # Bare unit expression without parentheses: REWIND unit
             io.unit = self._io_expr_to_dict(self.parse_expression())
         return io
+    def _parse_positional_unit(self) -> Any:
+        """Parse a positional unit operand (no ``UNIT=`` keyword).
+
+        The unit is a scalar-int-expr (F2018 R1209), not one token: taking
+        only the leading INTEGER_LIT dropped the rest of the expression, so
+        ``OPEN(100+i, STATUS='SCRATCH')`` opened unit ``i`` (the ``+i`` was
+        consumed as further specifiers) and ``WRITE (2_8*int(...)+9_8, ...)``
+        emitted unit ``28``.  A value that continues as an expression is
+        parsed whole, through the same expression authority as every other
+        operand.  A plain literal loses its KIND suffix (``2_8`` is 2).
+        """
+        saved = self.pos
+        tok = self.advance()
+        nxt = self.peek() if self.pos < len(self.tokens) else None
+        if nxt is not None and nxt.kind == TokenKind.OPERATOR \
+                and nxt.value not in (",", ")"):
+            self.pos = saved
+            return self._io_expr_to_dict(self.parse_expression())
+        from src.type_mapping import split_literal_kind_suffix
+        return int(split_literal_kind_suffix(tok.value)[0])
 
     def _io_expr_to_dict(self, expr: Any) -> Any:
         """Convert an AST expression node to a JSON-compatible dict for IoStatement storage."""

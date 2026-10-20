@@ -161,6 +161,22 @@ KEYWORD_DUMMY_ORDER: Dict[str, Tuple[Tuple[str, ...],
     "IALL":    (("array", "dim", "mask"), {1: None, 2: None}),
     "IANY":    (("array", "dim", "mask"), {1: None, 2: None}),
     "IPARITY": (("array", "dim", "mask"), {1: None, 2: None}),
+    # F2018 16.9.121/124/160/172 — the VALUE reductions
+    # (SUM/PRODUCT/MAXVAL/MINVAL [, DIM] [, MASK]) and the transform
+    # reductions (ANY/ALL/COUNT/MASK [, DIM]).  Their MASK slot is the
+    # SECOND dummy when DIM is absent and the THIRD when it is written, which
+    # is why it is stated here rather than guessed at the call site: an
+    # absent OPTIONAL MASK actual means "all elements selected" (16.9.123 p3),
+    # not the LOGICAL zero value.  The filler is the same ``f2c_l4{true}``
+    # MAXLOC's entry states, so the keyword and the absent-dummy spellings of
+    # "no mask supplied" cannot disagree.
+    "SUM":     (("array", "dim", "mask"), {1: None, 2: "f2c_l4{true}"}),
+    "PRODUCT": (("array", "dim", "mask"), {1: None, 2: "f2c_l4{true}"}),
+    "MAXVAL":  (("array", "dim", "mask"), {1: None, 2: "f2c_l4{true}"}),
+    "MINVAL":  (("array", "dim", "mask"), {1: None, 2: "f2c_l4{true}"}),
+    "ANY":     (("mask", "dim"), {1: None}),
+    "ALL":     (("mask", "dim"), {1: None}),
+    "COUNT":   (("mask", "dim", "kind"), {1: None, 2: None}),
 }
 
 # name -> result RANK rule, for the result of an ARRAY TRANSFORM (the

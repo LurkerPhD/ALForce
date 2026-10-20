@@ -6368,9 +6368,71 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
                     and expr.name.upper() not in ("MAX", "MIN"):
                 from src.abi.types import type_to_string as _t2s
                 _ot = _abi_slot_type_name(a, ctx)
+                # An absent actual standing in a MASK slot is "all elements
+                # selected", NOT the type's zero value.  F2018 16.9.123 p3
+                # makes an omitted MASK mean "as if .TRUE.", and the same
+                # table that states that for a KEYWORD omission
+                # (``KEYWORD_DUMMY_ORDER``'s fillers) is the authority here —
+                # so the two spellings of "this mask is not supplied" cannot
+                # disagree.  Reading the LOGICAL default instead made
+                # ``sum(input, mask)`` with mask absent return IDENTITY:
+                # measured — gap_dg_optional_absent_4's sum_2 answered 0 for
+                # an input summing to 31.
+                from src.intrinsics import KEYWORD_DUMMY_ORDER as _KDO
+                _default = "{}"
+                # An absent MASK means "all elements selected" (F2018
+                # 16.9.123 p3), so its filler is ``true`` — the value
+                # MAXLOC's entry already states, so the keyword and
+                # absent-dummy spellings of "no mask" cannot disagree.
+                # Reading the LOGICAL zero instead made ``sum(input, mask)``
+                # with mask absent return the IDENTITY: measured,
+                # gap_dg_optional_absent_4's sum_2 answered 0 for an input
+                # summing to 31.
+                #
+                # WHICH dummy this actual binds to is answered by the
+                # actual's own TYPE, not by its position: the reductions
+                # spell two optional value dummies (DIM, an INTEGER selector,
+                # and MASK, a LOGICAL), so a written second actual is the
+                # MASK exactly when it is LOGICAL — position alone cannot
+                # tell them apart.
+                _slot_names = (_KDO.get(expr.name.upper()) or ((), {}))[0]
+                _is_scalar_mask = False
+                # An ABSENT actual is a dummy of the INTRINSIC, so it can only
+                # stand in a dummy that EXISTS in this intrinsic's list.  The
+                # TYPE decides which: DIM is an INTEGER selector and MASK is
+                # LOGICAL, so a LOGICAL here is the MASK.  (Position alone is
+                # not enough — SUM's second dummy is DIM, but a call written
+                # ``sum(a, m)`` passes the MASK in that same second slot.)
+                if "mask" in _slot_names:
+                    from src.cpp_ir.cpp_types import (
+                        is_logical_cpp_type as _is_logical_cpp_type)
+                    _atype = _declared_type_of(a, ctx)
+                    if _atype is not None and _is_logical_cpp_type(_atype):
+                        _is_scalar_mask = True
+                _dummy_of_i = "mask" if _is_scalar_mask else ""
+                if _dummy_of_i == "mask" and _is_scalar_mask:
+                    # A SCALAR mask's absent value is ``.TRUE.`` — "all
+                    # elements selected" (F2018 16.9.123 p3), the value
+                    # ``KEYWORD_DUMMY_ORDER`` states for the same question.
+                    # The zero value would deselect EVERYTHING, so
+                    # ``sum(a, mask)`` with mask absent returned the
+                    # identity (measured: gap_dg_optional_absent_4's sum_2
+                    # answered 0 for an input summing to 31).
+                    #
+                    # An ARRAY mask keeps its EMPTY initializer: the runtime
+                    # reads that as "no mask supplied" through
+                    # ``array_operand_absent``, and a ``{true}`` here would be
+                    # a bool initializing a descriptor (measured: the same
+                    # test's maxloc_1 failing to compile under i8).
+                    _default = "{true}"
+                else:
+                    # The substituted VALUE is inserted literally — no second
+                    # format pass — so the empty initializer is spelled as it
+                    # should appear in the emitted C++.
+                    _default = "{}"
                 ae = CppLiteral(value=(
-                    "({0} ? *static_cast<{1}*>({0}) : {1}{{}})"
-                    .format(_oslot, _ot)))
+                    "({0} ? *static_cast<{1}*>({0}) : {1}{2})"
+                    .format(_oslot, _ot, _default)))
         args_exprs.append(ae)
         arg_hir.append(a)
     # A PARENTHESIZED whole array is an EXPRESSION, not a whole array: it has

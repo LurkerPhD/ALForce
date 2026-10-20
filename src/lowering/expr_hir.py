@@ -6514,34 +6514,48 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
                 # MASK exactly when it is LOGICAL — position alone cannot
                 # tell them apart.
                 _slot_names = (_KDO.get(expr.name.upper()) or ((), {}))[0]
-                _is_scalar_mask = False
+                from src.cpp_ir.cpp_types import (
+                    is_logical_cpp_type as _is_logical_cpp_type,
+                    CppArrayType as _CppArrT)
+                _atype = _declared_type_of(a, ctx)
+                _is_logical = (_atype is not None
+                               and _is_logical_cpp_type(_atype))
+                _is_array_actual = isinstance(_atype, _CppArrT)
+                # A KEYWORD actual names its dummy, and that name is the
+                # authority for WHICH dummy it is.  Without it the TYPE
+                # decided alone, and MAXLOC's BACK — the other LOGICAL dummy
+                # in its list — got the MASK default: ``maxloc(a, dim=1,
+                # back=b)`` with ``b`` absent answered the LAST maximum's
+                # index where gfortran answers 2 for the same data
+                # (measured: gap_dg_maxloc_6 STOP 9, gap_dg_minloc_7).
+                _kw_dummy = {_j: str(_n).lower()
+                             for (_n, _j) in (getattr(expr, 'keyword_args', None) or [])}
+                _named_dummy = _kw_dummy.get(_i, "")
                 # An ABSENT actual is a dummy of the INTRINSIC, so it can only
-                # stand in a dummy that EXISTS in this intrinsic's list.  The
-                # TYPE decides which: DIM is an INTEGER selector and MASK is
-                # LOGICAL, so a LOGICAL here is the MASK.  (Position alone is
-                # not enough — SUM's second dummy is DIM, but a call written
-                # ``sum(a, m)`` passes the MASK in that same second slot.)
-                if "mask" in _slot_names:
-                    from src.cpp_ir.cpp_types import (
-                        is_logical_cpp_type as _is_logical_cpp_type)
-                    _atype = _declared_type_of(a, ctx)
-                    if _atype is not None and _is_logical_cpp_type(_atype):
-                        _is_scalar_mask = True
-                _dummy_of_i = "mask" if _is_scalar_mask else ""
-                if _dummy_of_i == "mask" and _is_scalar_mask:
-                    # A SCALAR mask's absent value is ``.TRUE.`` — "all
-                    # elements selected" (F2018 16.9.123 p3), the value
-                    # ``KEYWORD_DUMMY_ORDER`` states for the same question.
-                    # The zero value would deselect EVERYTHING, so
-                    # ``sum(a, mask)`` with mask absent returned the
-                    # identity (measured: gap_dg_optional_absent_4's sum_2
-                    # answered 0 for an input summing to 31).
-                    #
-                    # An ARRAY mask keeps its EMPTY initializer: the runtime
-                    # reads that as "no mask supplied" through
-                    # ``array_operand_absent``, and a ``{true}`` here would be
-                    # a bool initializing a descriptor (measured: the same
-                    # test's maxloc_1 failing to compile under i8).
+                # stand in a dummy that EXISTS in this intrinsic's list.  With
+                # no keyword, the TYPE decides which: DIM is an INTEGER
+                # selector and MASK is LOGICAL, so a LOGICAL here is the MASK.
+                # (Position alone is not enough — SUM's second dummy is DIM,
+                # but a call written ``sum(a, m)`` passes the MASK in that
+                # same second slot.)
+                if not _named_dummy and "mask" in _slot_names and _is_logical:
+                    _named_dummy = "mask"
+                # A SCALAR mask's absent value is ``.TRUE.`` — "all elements
+                # selected" (F2018 16.9.123 p3), the value
+                # ``KEYWORD_DUMMY_ORDER`` states for the same question.  The
+                # zero value would deselect EVERYTHING, so ``sum(a, mask)``
+                # with mask absent returned the identity (measured:
+                # gap_dg_optional_absent_4's sum_2 answered 0 for an input
+                # summing to 31).
+                #
+                # An ARRAY mask keeps its EMPTY initializer: the runtime reads
+                # that as "no mask supplied" through ``array_operand_absent``,
+                # and a ``{true}`` here would be a bool initializing a
+                # descriptor (measured: the same test's maxloc_1 failing to
+                # compile under i8).  Every other dummy's absent value is its
+                # type's zero — BACK's ``.FALSE.`` IS the zero value — which
+                # the empty initializer spells.
+                if _named_dummy == "mask" and _is_logical and not _is_array_actual:
                     _default = "{true}"
                 else:
                     # The substituted VALUE is inserted literally — no second

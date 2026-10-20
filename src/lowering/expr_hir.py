@@ -29,6 +29,7 @@ from src.cpp_ir.expressions import (
     CppInitializerList, CppAggregateInit, CppParenExpr, CppDataRef,
     CppAddrOf, CppDeref, CppPtrAdd,
     CppReinterpretCast, CppFortranArrayRef, CppFunctionPtrCall,
+    CppStaticCast,
     CppCommaExpr, CppLambdaExpr, CppPtrDeref, CppMethodCall,
     CppTemplateInstantiation, is_one_literal,
     OP_CALL, FLAT,
@@ -634,6 +635,14 @@ def optional_dummy_void_slot(name: str, ctx: LowerContext) -> Optional[str]:
 # The lowering spells the target width for these (intrinsics.
 # conversion_cast_width) and leaves the others alone.
 KIND_LESS_CONVERSIONS = ("REAL", "FLOAT", "DBLE", "SNGL")
+
+#: The conversion intrinsics whose RESULT is INTEGER.  A COMPLEX operand of
+#: one of these converts its REAL PART (F2018 16.9.109), so the cast the
+#: name table spells needs that part selected first — a complex is not a
+#: value ``static_cast<f2c_iN>`` has a candidate for.
+_INT_RESULT_CONVERSIONS = frozenset((
+    "INT", "IFIX", "IDINT", "INT1", "INT2", "INT4", "INT8",
+))
 
 
 def _boz_result_width(name: str, raw_args: List[Optional[HirExpr]],
@@ -6991,6 +7000,52 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
                 _conv, raw_args[0], ctx,
                 CppFunctionCall(name=c_name, args=args_exprs,
                                 is_intrinsic=True))
+        # A COMPLEX operand of an INTEGER-valued conversion (``INT``/``IFIX``/
+        # ``IDINT``/``INT2``/``INT4``/``INT8``): the standard's conversion is
+        # over the operand's REAL part (F2018 16.9.109 ``INT(A)`` with A
+        # complex is the integer nearest toward zero to the real component),
+        # and ``static_cast<f2c_i4>`` of a ``f2c_c8`` OBJECT has no candidate
+        # at all — the cast the table spells is a scalar conversion, which a
+        # complex is not (measured: gap_dg_char_result_6's
+        # ``character(len=int(c))``, "invalid 'static_cast' from type
+        # 'f2c::scalar_ptr<f2c_c8>' to type 'f2c_i4'").  The part is a member
+        # of the runtime's own complex struct (``COMPLEX_PART_FIELDS``), so
+        # no new runtime entry is invented here.
+        if len(args_exprs) == 1 and _conv in _INT_RESULT_CONVERSIONS:
+            from src.intrinsics import COMPLEX_PART_FIELDS as _CPF
+            from src.hir.owning import descriptor_element_type as _det
+            _raw_t = getattr(raw_args[0], 'cpp_type', None)
+            _op_t = _det(_raw_t) or _raw_t
+            if is_complex_cpp_type(_op_t):
+                # The part is a member of the COMPLEX VALUE.  When the
+                # operand is a POINTER/ALLOCATABLE descriptor the value is
+                # the object it holds, and member lookup does not reach it
+                # implicitly (C++ resolves a member in the operand's own
+                # type first, and ``scalar_ptr`` has no such member), so the
+                # descriptor is dereferenced through its own ``operator T&``
+                # — ``(*c).r``.  WHICH of the two the emitted operand is is
+                # a question about its DECLARATION, not about the HIR node's
+                # ``cpp_type``: the resolver types a component reference by
+                # the component's own type (``f2c_c8``) whatever descriptor
+                # stands in front of it, so the symbol table — the same
+                # authority every other "is this object a descriptor" answer
+                # reads — is asked here.
+                _nm = (getattr(raw_args[0], 'name', '') or '').lower()
+                _sym = ctx.global_symbols.get(_nm) if _nm else None
+                _decl_t = getattr(_sym, 'cpp_type', None) if _sym else None
+                _tgt = args_exprs[0]
+                if is_scalar_descriptor_type(_decl_t):
+                    # ``scalar_ptr``'s auto-dereference is a CONVERSION
+                    # OPERATOR, and C++ looks the member up in the operand's
+                    # own type before applying any conversion — so the
+                    # pointee is reached by spelling the conversion it
+                    # offers (``operator T&``), which is what a
+                    # ``static_cast`` to the element type does.
+                    from src.abi.types import type_to_string as _tts
+                    _tgt = CppStaticCast(
+                        target_type=_tts(_op_t) + "&",  # type: ignore[arg-type]
+                        inner=_tgt)
+                args_exprs = [CppMemberAccess(target=_tgt, member=_CPF["re"])]
         return CppFunctionCall(name=c_name, args=args_exprs, is_intrinsic=True)
     return CppFunctionCall(name=name, args=args_exprs, is_intrinsic=True)
 

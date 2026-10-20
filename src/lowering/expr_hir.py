@@ -4394,7 +4394,45 @@ def _lower_binary_op(expr: HirBinaryOp,
     left = _materialize_generator_operand(left, expr.left, expr.right, ctx)
     right = _materialize_generator_operand(right, expr.right, expr.left, ctx)
 
+    # A ONE-CHARACTER comparison outside the substring form: when one operand
+    # is a CHARACTER(1) VALUE that lowers to a C++ ``char`` (``CHAR(n)`` /
+    # ``ACHAR(n)`` map to ``static_cast<char>``), the literal side must be a
+    # C++ character constant too.  Emitted as a string literal it is a
+    # ``const char*``, and ``char != const char*`` is not a comparison C++
+    # has at all (measured: ``CHAR(254) /= 'þ'``,
+    # gfortran.dg/string_0xfe_0xff_1.f90).  The CHARACTER length is the
+    # operand's own resolved type — the authority — so this is a typed
+    # decision, not a spelling heuristic.
+    if op in _SUBSTR_COMPARE_RUNTIME:
+        left = _one_char_literal_for(expr.right, left)
+        right = _one_char_literal_for(expr.left, right)
+
     return CppBinaryOp(left=left, op=cpp_op, right=right)
+
+
+def _one_char_literal_for(other_hir: Any,
+                          literal_cpp: CppExpression) -> CppExpression:
+    """Rewrite *literal_cpp* to a C++ character constant when its Fortran
+    sibling operand is a CHARACTER(1) VALUE.
+
+    Returns *literal_cpp* unchanged unless it is a one-character string
+    literal AND *other_hir*'s resolved type is a scalar CHARACTER of length 1
+    (``CppStringType(length=1)``).  That type is what ``CHAR``/``ACHAR`` and
+    a ``CHARACTER(1)`` declaration both carry; the runtime classes for the
+    latter compare against a ``char`` with Fortran's blank-padding semantics,
+    so the comparison means the same thing for either representation.
+    """
+    from src.cpp_ir.cpp_types import CppStringType as _CST
+    if not isinstance(literal_cpp, CppStringLiteral):
+        return literal_cpp
+    t = getattr(other_hir, 'cpp_type', None)
+    if not isinstance(t, _CST) or getattr(t, 'deferred', False) \
+            or getattr(t, 'length', 0) != 1:
+        return literal_cpp
+    body = _char_constant_body(literal_cpp.interior())
+    if body is None:
+        return literal_cpp
+    return CppLiteral(value=f"'{body}'", lit_type="CHARACTER")
 
 
 def _array_operand_ref_and_rank(
@@ -5720,6 +5758,11 @@ def _elemental_loop_size_expr(raw_args: list, ctx: LowerContext,
                 r = _first_array_var(a.expr if hasattr(a, 'expr') else a)
                 if r is not None:
                     return r
+        from src.hir.nodes import HirBinaryOp as _HB, HirUnaryOp as _HU
+        if isinstance(e, _HB):
+            return _first_array_var(e.left) or _first_array_var(e.right)
+        if isinstance(e, _HU):
+            return _first_array_var(e.operand)
         return None
 
     for a in raw_args:
@@ -6449,6 +6492,15 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
                 ae = CppLiteral(value=(
                     "({0} ? *static_cast<{1}*>({0}) : {1}{2})"
                     .format(_oslot, _ot, _default)))
+        # A GENERATOR actual (an implied-DO / an elemental expansion over an
+        # array) is an array VALUE (F2018 R769/R771) but holds no storage:
+        # every runtime intrinsic that takes an array spells its operand as a
+        # container, so the generator must be walked into the array it denotes
+        # before the call — the same materialization the whole-array operators
+        # perform (``_materialize_generator_operand``).  Left as a generator,
+        # ``abs((/ (i, i=1,n) /))`` had no candidate at all (measured:
+        # gap_dg_array_constructor_10).
+        ae = _materialize_generator_operand(ae, a, None, ctx)
         args_exprs.append(ae)
         arg_hir.append(a)
     # A PARENTHESIZED whole array is an EXPRESSION, not a whole array: it has

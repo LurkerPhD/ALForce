@@ -14,6 +14,7 @@ from src.cpp_ir.cpp_types import (
     CppType, CppArrayType,
     CppStringType, is_void_cpp_type,
     is_auto_cpp_type,
+    is_scalar_descriptor_type,
 )
 from src.intrinsics import runtime_name as _RN
 from src.cpp_ir.nodes import (
@@ -1929,6 +1930,18 @@ def _structure_ctor_members(sd: CppStructDef,
             # braced-init-list is a non-deduced context, so the template is
             # not a candidate there and aggregate initialization still runs.
             if isinstance(t, CppArrayType) and t.extents:
+                array_member = True
+            # A deferred-length ALLOCATABLE CHARACTER component
+            # (``f2c::fortran_char``) is the SCALAR descriptor and has the
+            # same property: it takes a value only through ``operator=``,
+            # never through a constructor.  A struct containing one cannot
+            # stay an aggregate either — ``stuff{"Xe"}`` aggregate-initialized
+            # the descriptor OBJECT itself, and there is no constructor from
+            # a string ("could not convert 'const char [3]' to
+            # 'f2c::fortran_char'"; measured: gap_dg_pr82774's ``stuff('Xe')``
+            # and gap_dg_array_reference_2's ``foo('12')``).
+            # ``is_scalar_descriptor_type`` is the ONE predicate for that form.
+            if isinstance(t, CppStringType) and t.deferred and t.allocatable:
                 array_member = True
             params.append((m, t))
     return params if array_member else None

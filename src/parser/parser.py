@@ -1630,6 +1630,23 @@ class FortranParser(_ExprMixin):
         return_length = 0
         if not (self.peek().kind == TokenKind.OPERATOR
                 and self.peek().value == "*"):
+            # ``CHARACTER(len=20) FUNCTION f(...)`` — the PARENTHESIZED
+            # type-spec suffix.  A declaration has always parsed this
+            # spelling (``_parse_paren_length``); the typed-function header
+            # did not, so the ``(`` was handed to the function-name parser
+            # and the header was rejected ("Expected FUNCTION after type
+            # prefix"), leaving the procedure body to leak out as a second
+            # implied program (V005; gfortran.dg/achar_4.f90).  CHARACTER is
+            # the only intrinsic whose parenthesized suffix is a type
+            # parameter here — ``TYPE(t)`` / ``CLASS(t)`` are consumed by the
+            # caller — and the length/kind come from that ONE parser, so a
+            # folded literal, ``LEN(sym)`` and ``KIND=`` mean the same thing
+            # in a result type as in a declaration.
+            if return_type == "CHARACTER":
+                paren = self._parse_paren_length()
+                if paren is not None:
+                    char_len, char_kind = paren[0], paren[4]
+                    return char_kind, char_len
             return return_kind, return_length
         self.advance()  # skip *
         if self.peek().kind == TokenKind.INTEGER_LIT:
@@ -4884,7 +4901,18 @@ class FortranParser(_ExprMixin):
         length_inquiry = False
         length_expr = None
         length_deferred = False
+        length_specified = False
         if var_type == "CHARACTER":
+            # Whether a LEN suffix was WRITTEN at all — asked BEFORE the
+            # suffix is consumed, because ``length == 0`` afterwards cannot
+            # tell ``CHARACTER(LEN=0)`` from a bare ``CHARACTER`` (whose
+            # default LEN is 1, F2018 7.4.4.2).  Only a ``*`` or ``(`` right
+            # after the type keyword is a length/kind selector.
+            length_specified = (
+                (self.peek().kind == TokenKind.OPERATOR
+                 and self.peek().value == "*")
+                or (self.peek().kind == TokenKind.DELIMITER
+                    and self.peek().value == "("))
             (length, length_name, length_inquiry,
              length_expr, char_kind, char_kind_name) = \
                 self._parse_character_length(var_type)
@@ -4912,6 +4940,7 @@ class FortranParser(_ExprMixin):
                            length_inquiry=length_inquiry,
                            length_expr=length_expr,
                            length_deferred=length_deferred,
+                           length_specified=length_specified,
                            is_polymorphic=_was_class)
 
         # Handle F90 attributes before ::

@@ -2146,6 +2146,35 @@ inline const void* _transfer_src_bytes(const arr<V, K>& src, std::size_t& n) {
     return src.data();
 }
 
+// A concatenation / TRIM result — the runtime spells those as std::string
+// (``f2c::trim(s1) // '  JK'``), and its VALUE is its characters, not the
+// three pointers and a size the class object is made of.  Without this the
+// generic form transferred the container's fields and the result read back a
+// heap address (measured: gfortran.dg/transfer_array_intrinsic_4.f90's
+// ``TRANSFER(trim(s1)//'       JK', (/0_1/))``).
+inline const void* _transfer_src_bytes(const std::string& src,
+                                       std::size_t& n) {
+    n = src.size();
+    return src.data();
+}
+
+// The deferred-length CHARACTER ABI descriptor: same reason — its value is
+// the characters it designates.
+inline const void* _transfer_src_bytes(const fortran_char& src,
+                                       std::size_t& n) {
+    n = src.size();
+    return src.data();
+}
+
+// A CHARACTER LITERAL, written as an array of N bytes with a terminating
+// NUL: the value is N-1 characters.  The bracket form is a better match than
+// the generic ``const T&``, so it is selected without any trait.
+template<std::size_t N>
+inline const void* _transfer_src_bytes(const char (&src)[N], std::size_t& n) {
+    n = N - 1;
+    return src;
+}
+
 
 // Specialization: copy bits into fstring (CHARACTER result)
 template<typename T, size_t N>
@@ -2198,13 +2227,32 @@ inline arr<U, 1> transfer(const T& src, const U& /*mold*/, S size) {
 }
 
 // The same form with a CHARACTER LITERAL as MOLD (``transfer(s, "x", n)``):
-// the literal's type is an ARRAY of char in C++, and Fortran's MOLD there is
-// CHARACTER(1), so the result is that many one-byte characters — the element
-// type is ``char``, not the array type.
+// the literal's C++ type is an ARRAY of char, but Fortran's MOLD there is
+// CHARACTER(LEN=M-1) — a CHARACTER type, so the result's element type is
+// that CHARACTER, i.e. ``fstring<M-1>``, never a bare ``char``.  Returning
+// ``arr<char,1>`` produced a value the typed lowering could not consume
+// ("conversion from 'arr<char>' to 'arr<f2c::fstring<1>>'"; measured:
+// gap_dg_achar_4's ``transfer(string, "x", len(string))`` and
+// gap_dg_pr83864's ``transfer('abc','z',3)``).
+//
+// The element bytes ARE contiguous (``fstring<N>``'s only member is its
+// ``char[N]`` buffer), so the copy is one memcpy over the element storage,
+// exactly as the character-less overloads below do it.
 template<typename T, std::size_t M, typename S,
          typename std::enable_if_t<std::is_integral_v<S>, int> = 0>
-inline arr<char, 1> transfer(const T& src, const char (& /*mold*/)[M], S size) {
-    return transfer<T, char, S>(src, char{}, size);
+inline arr<fstring<(M > 0 ? M - 1 : 0)>, 1>
+transfer(const T& src, const char (& /*mold*/)[M], S size) {
+    using E = fstring<(M > 0 ? M - 1 : 0)>;
+    const int n = static_cast<int>(size);
+    arr<E, 1> r(std::array<int, 1>{n > 0 ? n : 1});
+    if (n <= 0) { r.clear(); return r; }
+    std::memset(r.data(), 0, static_cast<std::size_t>(n) * sizeof(E));
+    std::size_t src_bytes = 0;
+    const void* p = _transfer_src_bytes(src, src_bytes);
+    const std::size_t dst_bytes = static_cast<std::size_t>(n) * sizeof(E);
+    std::memcpy(reinterpret_cast<void*>(r.data()), p,
+                src_bytes < dst_bytes ? src_bytes : dst_bytes);
+    return r;
 }
 
 // MOLD written as an ARRAY CONSTRUCTOR — ``transfer(src, (/0d0/), n)``.  The

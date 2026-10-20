@@ -74,7 +74,17 @@ def write_json(work_dir: str, filename: str, data: dict) -> None:
     """
     path = Path(work_dir) / filename
     path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(data, ensure_ascii=False)
+    # ``ensure_ascii`` is required, not cosmetic: Fortran source is a BYTE
+    # stream (the default CHARACTER kind is bytes), so a literal such as
+    # ``"þ"`` holds a raw 0xFE byte that the preprocessor preserved through
+    # ``errors='surrogateescape'``.  Such a byte is a lone surrogate in the
+    # Python string, which the UTF-8 encoder cannot represent; escaping it as
+    # ``\udcfe`` keeps the intermediate readable as pure ASCII and makes the
+    # round-trip exact, where writing it raw raised or (before
+    # surrogateescape) destroyed the byte as U+FFFD — the literal then
+    # reached the emitted C++ as a replacement character (measured:
+    # gfortran.dg/string_0xfe_0xff_1.f90).
+    text = json.dumps(data, ensure_ascii=True)
     with open(path, "w", encoding="utf-8") as f:
         f.write(text)
 

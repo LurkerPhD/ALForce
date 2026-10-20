@@ -735,6 +735,27 @@ public:
         return fortran_compare(data_, N, s, std::strlen(s)) >= 0;
     }
 
+    // Compare with a std::string — TRIM/REPEAT/concatenation results, which
+    // are std::string by construction.  A MEMBER operator cannot serve the
+    // ``std::string op fstring`` order (the left operand's own class decides
+    // the lookup), and std::string has no conversion from fstring, so the
+    // comparison found no candidate at all (measured:
+    // ``TRIM(s1)//'  JK' .ne. s2`` → "no match for operator!=",
+    // gfortran.dg/transfer_array_intrinsic_4.f90).  Friends, both orders,
+    // with the same blank-padding rule as every other CHARACTER comparison.
+    friend bool operator==(const fstring& a, const std::string& b) {
+        return fortran_compare(a.data_, N, b.data(), b.size()) == 0;
+    }
+    friend bool operator==(const std::string& a, const fstring& b) {
+        return b == a;
+    }
+    friend bool operator!=(const fstring& a, const std::string& b) {
+        return !(a == b);
+    }
+    friend bool operator!=(const std::string& a, const fstring& b) {
+        return !(b == a);
+    }
+
     // Compare with single char (e.g. trim(s) != ' ')
     // Treats char as a 1-char string padded to N with spaces (Fortran semantics)
     bool operator==(char c) const {
@@ -1188,6 +1209,24 @@ public:
     template<size_t M>
     bool operator>=(const fstring<M>& other) const {
         return fortran_str_compare(data_, len_, other.data(), M) >= 0;
+    }
+
+    // Compare with a std::string — TRIM/REPEAT/concatenation results.  Same
+    // reason as fstring<N>'s pair: the ``std::string op view`` order needs a
+    // free function, and no member can serve it (measured:
+    // ``REPEAT(s,j) /= t`` in gfortran.dg/repeat_2.f90, where REPEAT returns
+    // std::string and the assumed-length dummy is this view).
+    friend bool operator==(const fstring_view& a, const std::string& b) {
+        return fortran_str_compare(a.data_, a.len_, b.data(), b.size()) == 0;
+    }
+    friend bool operator==(const std::string& a, const fstring_view& b) {
+        return b == a;
+    }
+    friend bool operator!=(const fstring_view& a, const std::string& b) {
+        return !(a == b);
+    }
+    friend bool operator!=(const std::string& a, const fstring_view& b) {
+        return !(b == a);
     }
 
     // Compare with single char (1-char string padded to len_ with spaces)

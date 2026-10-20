@@ -1209,6 +1209,17 @@ def _map_character_type(ft: FortranType) -> CppStringType:
         # CHARACTER*(*) — assumed-length (dynamic); use length=0 so call_site
         # generates std::string temp + .size() hidden param.
         return CppStringType(length=0, char_kind=kind)
+    # An EXPLICIT zero length is a zero-length CHARACTER, not the bare
+    # default: ``CHARACTER(LEN=0)`` declares an object that stores nothing
+    # and repeats to nothing, while a bare ``CHARACTER`` is LEN=1 (F2018
+    # 7.4.4.2).  Both arrive here with ``length == 0``; only the declaration
+    # records which one the source wrote (``length_specified``), so the
+    # distinction is read from that rather than guessed from the number.
+    # Collapsing them compiled ``character(len=0) :: t0`` as one blank, so
+    # ``REPEAT(t0,1)`` answered ' ' (measured:
+    # gfortran.dg/repeat_2.f90, STOP 6).
+    if ft.length == 0 and getattr(ft, 'length_specified', False):
+        return CppStringType(length=0, char_kind=kind)
     return CppStringType(length=ft.length if ft.length > 0 else 1,
                          char_kind=kind)
 
@@ -1586,6 +1597,42 @@ def procedure_designator_cpp_type() -> CppPointerType:
     """
     return CppPointerType(pointee_type=CppFundamentalType("void", 0),
                           is_proc_designator=True)
+
+
+def _init_value_is_array(init_value: Any) -> bool:
+    """True when a component's declared default denotes an ARRAY, not a scalar.
+
+    Two authorities, in order:
+
+    * the HIR node's resolved type, when this pass runs after expression
+      typing (a whole-array name, an operator over arrays);
+    * otherwise the CALL's own CLASS — ``src/intrinsics`` states which
+      intrinsics return an array from the call alone
+      (``ARRAY_TRANSFORM_INTRINSICS``; ``MOLD_TYPED_TRANSFORM_INTRINSICS`` is
+      a rank-one array exactly when its SIZE argument is written, F2018
+      16.9.209).  Needed because ``TypeDeclPass`` runs BEFORE
+      ``ExprTypeResolutionPass``, so a transform's node carries no type yet
+      (measured: ``character :: c(3) = transfer('abc','z',3)``,
+      gfortran.dg/pr83864.f90).
+    """
+    t = getattr(init_value, 'cpp_type', None)
+    if isinstance(t, CppArrayType):
+        return True
+    # The two shapes are recognized by the attributes that DEFINE them, not
+    # by their HIR types: this module sits below the HIR layer and must not
+    # import it (the layer contract).  An array constructor carries its
+    # ac-value list; a transform call carries ``is_intrinsic``.
+    if getattr(init_value, 'elements', None) is not None:
+        return True
+    if getattr(init_value, 'is_intrinsic', False):
+        from src.intrinsics import (ARRAY_TRANSFORM_INTRINSICS as _AT,
+                                    MOLD_TYPED_TRANSFORM_INTRINSICS as _MT)
+        name = (getattr(init_value, 'name', '') or "").upper()
+        if name in _MT:
+            return len(getattr(init_value, 'args', ()) or ()) > 2
+        if name in _AT:
+            return True
+    return False
 
 
 def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFlags] = None,
@@ -2066,7 +2113,8 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
     init_str = (render_init(member.initial_value, _init_target)
                 if render_init is not None and member.initial_value is not None
                 else None)
-    if init_str is not None and extents and init_str.lstrip()[:1] != "{":
+    if init_str is not None and extents and init_str.lstrip()[:1] != "{" \
+            and not _init_value_is_array(member.initial_value):
         # A component-init that is a SCALAR gives every element of an ARRAY
         # component that value (F2018 5.4.7 / 7.5.4.2 — the declared default
         # is the same rule an array constructor applies to a scalar value),
@@ -2074,6 +2122,13 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
         # takes.  The folded scalar alone does not compile as a container
         # initializer: measured ``integer, dimension(2) :: c1 = 0`` emitted
         # ``c1 = 0;`` in the struct (gap_dg_bounds_check_24).
+        #
+        # An ARRAY-valued initializer is NOT broadcast: it already denotes
+        # the whole component, and repeating it once per element turned
+        # ``character :: c(3) = transfer('abc','z',3)`` into three copies of
+        # the same call, each producing an ``arr<fstring<1>>`` where one
+        # ``fstring<1>`` belongs (measured: gfortran.dg/pr83864.f90).  The
+        # value's own resolved type is the authority for which case this is.
         try:
             _total = 1
             for _e in extents:

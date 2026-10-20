@@ -82,7 +82,7 @@ def _is_fixed_format(filepath: str) -> bool:
         _FORT_C_CONSTRUCTS = {'DO', 'IF', 'SELECT', 'WHERE', 'FORALL',
                               'INTERFACE', 'BLOCK', 'ASSOCIATE', 'TYPE'}
         try:
-            with open(filepath, 'r', encoding='utf-8', errors='replace') as f:
+            with open(filepath, 'r', encoding='utf-8', errors='surrogateescape') as f:
                 for line in f:
                     stripped = line.rstrip('\n\r')
                     if stripped and stripped[0] in 'Cc*':
@@ -953,7 +953,7 @@ def _inline_includes(text: str, filepath: str,
                 out.append(line)
                 continue
             try:
-                with open(inc_path, "r", encoding="utf-8", errors="replace") as f:
+                with open(inc_path, "r", encoding="utf-8", errors="surrogateescape") as f:
                     inc_text = f.read()
                 # Normalize line endings
                 inc_text = inc_text.replace("\r\n", "\n").replace("\r", "\n")
@@ -1009,7 +1009,7 @@ def preprocess_file(filepath: str, include_dirs: Optional[List[str]] = None,
     if source_dir not in include_dirs:
         include_dirs = [source_dir] + include_dirs
 
-    with open(filepath, "r", encoding="utf-8", errors="replace") as f:
+    with open(filepath, "r", encoding="utf-8", errors="surrogateescape") as f:
         raw_text = f.read()
 
     fpp = _detect_fpp(raw_text)

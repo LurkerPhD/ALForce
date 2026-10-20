@@ -588,6 +588,18 @@ ELEMENTAL_ARRAY_IMPLIED_DO = frozenset({
     # (measured: gap_dg_scan_3, gap_dg_verify_3).  Elementizing is the
     # standard's own answer (F2018 16.9.167 / 16.9.189).
     "SCAN", "VERIFY",
+    # MOD is elemental (F2018 16.9.135) and the runtime's helpers are the
+    # SCALAR ``mod_int`` / ``mod_real`` / ``mod_double`` — there is no array
+    # overload — so a whole-array operand must elementize through the
+    # generator.  Without the entry ``MOD(scalar, array-op)`` emitted one call
+    # with an ``f2c::arr`` operand: "cannot convert 'f2c::arr<float,1>' to
+    # 'f2c_r4'" (measured: gfortran.dg/pr35944-1.f90's
+    # ``MOD(1.1*(rda(1)-5.0), P=(rda-2.5))``).  AMOD/DMOD are the F77
+    # REAL/DOUBLE spellings of the same elemental.  MODULO is deliberately
+    # absent: it is elemental too, but no case in the set exercises it yet,
+    # and adding a name whose runtime overload set has not been checked would
+    # claim more than was measured.
+    "MOD", "AMOD", "DMOD",
 })
 
 # Union of both groups: the element-wise scalarization recursion inside the

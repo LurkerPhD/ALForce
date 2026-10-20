@@ -176,6 +176,17 @@ class FortranType:
     base: str = ""             # INTEGER, REAL, DOUBLE PRECISION, COMPLEX, LOGICAL, CHARACTER, TYPE(name)
     kind: int = 0              # KIND value (0 = default)
     length: int = 0            # CHARACTER length
+    length_specified: bool = False  # True when the declaration WROTE a LEN
+                               # (``CHARACTER(LEN=0)`` / ``CHARACTER*0``).
+                               # ``length == 0`` alone cannot say it: a bare
+                               # ``CHARACTER`` also carries 0 there, and the
+                               # standard gives that the default LEN of 1
+                               # (F2018 7.4.4.2).  Without this flag an
+                               # explicit zero length was silently compiled
+                               # as a 1-character object (measured:
+                               # ``character(len=0) :: t0``,
+                               # gfortran.dg/repeat_2.f90, where
+                               # ``REPEAT(t0,1)`` became one blank).
     deferred: bool = False     # True for CHARACTER(LEN=:) — the length type
                                # parameter is deferred (allocatable/pointer)
     is_array: bool = False
@@ -187,6 +198,7 @@ class FortranType:
             "base": self.base,
             "kind": self.kind,
             "length": self.length,
+            "length_specified": self.length_specified,
             "deferred": self.deferred,
             "is_array": self.is_array,
             "dimensions": list(self.dimensions),
@@ -222,7 +234,8 @@ class FortranType:
     @staticmethod
     def from_decl(var_type: str, kind: int, length: int,
                   dimension: Optional[list] = None,
-                  deferred: bool = False) -> 'FortranType':
+                  deferred: bool = False,
+                  length_specified: bool = False) -> 'FortranType':
         """Create from legacy Declaration fields, returning the best subtype.
 
         ``dimension`` is a list of dimension specs, so its absence is spelled
@@ -239,6 +252,7 @@ class FortranType:
         dims = list(dimension) if dimension else []
         if upper == "CHARACTER":
             return CharacterType(base="CHARACTER", kind=kind, length=length,
+                                 length_specified=length_specified,
                                  deferred=deferred, is_array=is_arr,
                                  dimensions=dims)
         if upper.startswith("TYPE("):
@@ -320,6 +334,13 @@ class Declaration(ASTNode):
     length_deferred: bool = False  # True for CHARACTER(LEN=:) — the length type
                              # parameter is deferred (allocatable/pointer); the
                              # length is set at ALLOCATE(CHARACTER(LEN=expr)).
+    length_specified: bool = False  # True when the declaration wrote a LEN
+                             # suffix at all (``(LEN=n)`` / ``(n)`` / ``*n``).
+                             # It is what makes ``length == 0`` unambiguous:
+                             # a bare ``CHARACTER`` also records 0 there and
+                             # means the default LEN of 1 (F2018 7.4.4.2),
+                             # while ``CHARACTER(LEN=0)`` means zero.  See
+                             # FortranType.length_specified.
     is_polymorphic: bool = False  # Declared CLASS(t) rather than TYPE(t): the
                              # entity is polymorphic (F2018 R702).  The
                              # declared type is normalized to TYPE(t), but a

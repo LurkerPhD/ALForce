@@ -2814,7 +2814,8 @@ class FortranASTToHIRPass(Pass):
                         var_type, kind, _payload, raw_dims)
                     return fortran_to_cpp_type(_ft_obj, flags)
                 return None
-            raw_length = cl if cl > 0 else 1  # bare CHARACTER → character*1
+            raw_length = (cl if cl >= 0 else 1) if node.get(
+                "length_specified", False) else (cl if cl > 0 else 1)
         # Array dimensions: use the RESOLVED dims (PARAMETER names inlined,
         # e.g. ``REAL :: arr(n)`` with ``n=3`` PARAMETER → extent ``3``),
         # never the raw symbolic dimension list — a non-constexpr extent
@@ -2857,7 +2858,9 @@ class FortranASTToHIRPass(Pass):
                 else:
                     resolved_dims.append(_upper)
             raw_dims = resolved_dims
-        ft_obj = FortranType.from_decl(var_type, kind, raw_length, raw_dims)
+        ft_obj = FortranType.from_decl(
+            var_type, kind, raw_length, raw_dims,
+            length_specified=bool(node.get("length_specified", False)))
         return fortran_to_cpp_type(ft_obj, flags)
 
     def _convert_selectors(self, selectors: list) -> List[HirCaseSelector]:

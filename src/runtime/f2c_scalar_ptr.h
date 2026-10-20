@@ -35,6 +35,7 @@
 // ═══════════════════════════════════════════════════════════════
 #pragma once
 #include <cstddef>
+#include <initializer_list>
 #include <type_traits>
 #include <utility>
 #include "f2c_null.h"
@@ -214,6 +215,19 @@ struct scalar_ptr {
     // exactly as it would on the target.
     T* operator->() { return ptr_; }
     const T* operator->() const { return ptr_; }
+
+    // Substring of the target: ``e(lo:hi)`` on a deferred-length CHARACTER
+    // descriptor is the POINTEE's substring (F2018 R1029 — the designator's
+    // substring is part of the target).  Forwarded rather than reimplemented
+    // so the character class keeps the only copy of the bound rule
+    // (measured: ``err_msg2(1:8)`` on an OPTIONAL deferred-length POINTER
+    // dummy, gfortran.dg/optional_deferred_char_1.f90).  The parameter is an
+    // explicit ``initializer_list<int>`` because a braced-init-list is a
+    // non-deduced context for a template.
+    auto operator()(std::initializer_list<int> il) { return (*ptr_)(il); }
+    auto operator()(std::initializer_list<int> il) const {
+        return (*ptr_)(il);
+    }
 
     // Explicit data() for runtime functions that need the raw pointer
     T* data() { return ptr_; }

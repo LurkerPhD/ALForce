@@ -2066,7 +2066,7 @@ def _resolve_reshape(expr: HirFunctionCall,
                      struct_types: Optional[Dict[str, list]],
                      renames: Optional[Mapping[str, str]],
                      flags: Optional[TypeMappingFlags],
-                     array_shape: Callable[[str], Optional[list]],
+                     array_shape: Optional[Callable[[str], Optional[list]]],
                      ) -> Optional[str]:
     """``RESHAPE(SOURCE, SHAPE[, PAD])`` as an element list, or ``None``.
 
@@ -2302,7 +2302,18 @@ def _resolve_call(expr: HirFunctionCall, param_values: Optional[Dict[str, str]],
                     return str(_vals[_sel - 1])
                 return "{" + ", ".join(str(v) for v in _vals) + "}"
         return None
-    if name == "RESHAPE" and array_shape is not None:
+    if name == "RESHAPE":
+        # Not gated on ``array_shape``: that callable answers the DECLARED
+        # shape of an array NAME, which only ``SHAPE(a)`` needs.  A literal
+        # SHAPE — ``reshape((/1.0,2.0,3.0,4.0/), (/2,2/))``, the ordinary
+        # way a component's rank-N default is written — is folded from its
+        # own arguments, and requiring the callable made the fold report
+        # nothing, leaving the runtime call in a member initializer where no
+        # constant can bind (the declared type then refused it: measured
+        # gap_dg_typebound_operator_15's ``r = reshape(...)`` component).
+        # ``_resolve_reshape`` receives whatever the caller has; an
+        # unresolvable SHAPE still answers None, which is the same loud
+        # fallback as before.
         return _resolve_reshape(expr, param_values, struct_types, renames,
                                 flags, array_shape)
     # ── TRANSFER onto a CHARACTER result (F2018 16.9.109) ──

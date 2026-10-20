@@ -669,11 +669,23 @@ class CallABIClassifierPass(Pass):
         # storage of its own whose contents are the address.
         if sym is not None and getattr(sym, 'is_proc_pointer', False):
             return "external_dummy"
-        # EXTERNAL function → external_func
+        # EXTERNAL function → external_func.  A name THIS scope declares as
+        # data is not that function: ``is_external`` is a project-wide answer
+        # (some unit's EXTERNAL declaration, or the symbol table's note that
+        # the spelling is a procedure somewhere), and Fortran's scoping rule
+        # (F2018 19.5.4) makes the local declaration the entity the reference
+        # denotes — a PROGRAM's own ``integer :: get_value`` sharing a module
+        # procedure's name is an INTEGER, and passing its code address made
+        # ``&<module>::get_value`` a function reference where an object was
+        # meant (gap_contained_ancestor_var_actual_unwrapped_variant).
         if sym and sym.is_external:
             if name in current_params:
                 # Dummy argument that is a function pointer — pass void* directly
                 return "external_dummy"
+            if cur_sym is not None and not getattr(cur_sym, 'is_external',
+                                                   False) \
+                    and not getattr(cur_sym, 'proc_interface', ''):
+                return "scalar"
             return "external_func"
         # A PROCEDURE dummy (``procedure(iface) :: cb``) forwarded as an
         # ACTUAL argument — ``call consume(cb)``, ``call e%run(cb)`` — is the

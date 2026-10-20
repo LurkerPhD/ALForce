@@ -1914,30 +1914,37 @@ def _lower_variable(expr: HirVariable, ctx: LowerContext) -> CppExpression:
     # address and a linker symbol's address — are the ones
     # ``wrap_proc_pointer_target`` already states, so this reads them from
     # there rather than spelling either again.
-    _pcur = ctx.global_symbols.lookup_current(name)
-    # This unit's OWN ``PROCEDURE(iface) :: name`` or interface-bodied
-    # declaration says the name is a procedure entity (F2018 R1512), so its
-    # value is the code address even though the symbol is also referenced
-    # like a variable (``used_as_variable`` — the annotation sees a name in
-    # an argument list, which is all an ASSOCIATED comparison looks like).
-    # A procedure-POINTER entity is excluded: its value is the variable that
-    # HOLDS an address, so it keeps the ordinary reference below.
+    # The entity this reference denotes is resolved along the ordinary scope
+    # chain — this unit's own declaration first, then HOST association
+    # (F2018 19.5.4).  ``lookup_current`` answers only the first half, so a
+    # name reached from a CONTAINS child came back None and the shadow test
+    # below could not fire (measured: gap_contained_ancestor_var_
+    # actual_unwrapped_variant's ``inner`` naming its PROGRAM's ``get_value``
+    # two hops out).
+    _pcur = ctx.global_symbols.get(name)
+    # The unit's OWN declaration wins over a procedure of the same spelling
+    # elsewhere in the project (F2018 19.5.4).  ``is_procedure`` answers a
+    # project-wide question — a file-level external function, or a module
+    # procedure some OTHER unit declares, stays "a procedure" by it even
+    # where this unit's declaration makes the name data.  Two declarations
+    # therefore keep the ordinary reference below: a DUMMY (gap_dg_f2c_1's
+    # REAL ``f`` against the external function ``f``), and a name used as a
+    # VARIABLE that this unit did not itself declare as a procedure entity
+    # (gap_contained_ancestor_var_actual_unwrapped_variant's ``get_value``, a
+    # PROGRAM's INTEGER sharing a module procedure's spelling).
+    #
+    # A ``PROCEDURE(iface) :: name`` declaration is the opposite case: it
+    # says the name IS a procedure entity (F2018 R1512), so a value position
+    # is a designator, and ``used_as_variable`` cannot tell that from a data
+    # read — ``ASSOCIATED(pp, sub2)`` looks exactly like one
+    # (gap_dg_proc_ptr_36).
     _declared_proc = (_pcur is not None
                       and bool(getattr(_pcur, 'proc_interface', ''))
-                      and not getattr(_pcur, 'is_proc_pointer', False))
-    # …and the unit's OWN declaration of the name wins over a procedure of
-    # the same spelling elsewhere in the project (F2018 19.5.4: an inner
-    # declaration shadows an outer one).  ``is_procedure`` is a project-wide
-    # question — a file-level external function stays a "procedure" by that
-    # answer even where a dummy of the same name is in scope — so a DUMMY
-    # that this scope declares is the entity the reference denotes, and it
-    # keeps the ordinary reference below (measured: gap_dg_f2c_1's
-    # ``double complex function d(e,f)``, whose REAL dummy ``f`` was lowered
-    # to the external function's code address).
-    _shadowed = _pcur is not None and bool(getattr(_pcur, 'is_dummy', False))
-    if not _shadowed and ctx.global_symbols.is_procedure(name) \
-            and (_declared_proc
-                 or not (_pcur is not None and _pcur.used_as_variable)):
+                      and not bool(getattr(_pcur, 'is_proc_pointer', False)))
+    _shadowed = _pcur is not None and not _declared_proc and (
+        bool(getattr(_pcur, 'is_dummy', False))
+        or bool(getattr(_pcur, 'used_as_variable', False)))
+    if not _shadowed and ctx.global_symbols.is_procedure(name):
         from src.abi.call_lowering import wrap_proc_pointer_target as _wppt2
         return _wppt2(name, is_param=False,
                       mod_name=module_proc_owner(name, ctx),

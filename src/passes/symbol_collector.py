@@ -974,8 +974,23 @@ class SymbolCollectorPass(Pass):
         if var_type in ("IMPLICIT", "NAMELIST"):
             for sym in stmt.variables:
                 vname = sym.name.lower()
-                if vname:
-                    self._add_or_update_symbol(vname)
+                if not vname:
+                    continue
+                if var_type == "NAMELIST":
+                    # A NAMELIST statement NAMES its objects; it does not
+                    # declare them (F2018 R1202 — every name in the list is
+                    # an existing entity, which may be reached by HOST
+                    # association: ``namelist /INPUT/ nxc`` in a CONTAINS
+                    # child naming its host's ``nxc``).  So this is a
+                    # REFERENCE, and the entity it denotes is the one the
+                    # host chain already holds — creating a current-scope
+                    # symbol instead left the child naming an untyped
+                    # variable of its own (measured: gap_dg_namelist_51's
+                    # H008).  A name the chain does not answer is still
+                    # registered, so the group is never silently short.
+                    if self._symbols.get(vname) is not None:
+                        continue
+                self._add_or_update_symbol(vname)
             return
 
         if not var_type:

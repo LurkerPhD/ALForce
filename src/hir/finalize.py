@@ -97,7 +97,7 @@ def finalization_actions(
         return []          # a cycle cannot exist by value; guard anyway
     actions: List[FinalAction] = []
 
-    own = _applicable_final(finals_of(name), rank, proc_rank,
+    own = applicable_final(finals_of(name), rank, proc_rank,
                             proc_is_elemental)
     if own is not None:
         actions.append((own, ()))
@@ -136,7 +136,7 @@ def is_finalizable(type_name: str,
     return False
 
 
-def _applicable_final(procs: List[str], rank: int,
+def applicable_final(procs: List[str], rank: int,
                       proc_rank: Callable[[str], int],
                       proc_is_elemental: Callable[[str], bool]
                       ) -> Optional[str]:

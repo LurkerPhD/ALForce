@@ -47,7 +47,7 @@ def dummy_decl_is_descriptor(attrs: Iterable[str]) -> bool:
 
 
 def interface_param_types(hir_units: Iterable[HirUnit],
-                          ) -> Dict[str, List[Tuple[str, str, int, bool]]]:
+                          ) -> Dict[str, List[Tuple[str, str, int, bool, list]]]:
     """``interface procedure name → [(dummy, type text, rank, optional)]``.
 
     A call THROUGH a ``procedure(iface)`` dummy binds its actuals by the
@@ -70,7 +70,7 @@ def interface_param_types(hir_units: Iterable[HirUnit],
     ``CALL f(2, o=4)`` against ``sub_template(i, j, o)`` with ``j``/``o``
     OPTIONAL, which bound 4 to ``j`` (gap_dg_proc_ptr_comp_11).
     """
-    out: Dict[str, List[Tuple[str, str, int, bool]]] = {}
+    out: Dict[str, List[Tuple[str, str, int, bool, list]]] = {}
 
     def _scan(hu: HirUnit) -> None:
         for stmt in getattr(hu, 'body', None) or []:
@@ -81,11 +81,13 @@ def interface_param_types(hir_units: Iterable[HirUnit],
                     continue
                 types = (stmt.proc_param_types or {}).get(proc) or {}
                 ranks = (stmt.proc_param_ranks or {}).get(proc) or {}
+                dims = (stmt.proc_param_dims or {}).get(proc) or {}
                 if not types:
                     continue
                 out[proc] = [
                     (name, types.get(name, ""), ranks.get(name, 0),
-                     "OPTIONAL" in {str(a).strip().upper() for a in attrs})
+                     "OPTIONAL" in {str(a).strip().upper() for a in attrs},
+                     list(dims.get(name) or ()))
                     for (name, attrs) in params]
         for child in getattr(hu, 'contains', None) or []:
             _scan(child)

@@ -359,7 +359,7 @@ class LowerContext:
     #: authority ``hir.iface_dummies.interface_return_types``).
     iface_return_types: Dict[str, str] = field(default_factory=dict)
     #: interface procedure name → [(dummy, type text, rank, optional)].
-    iface_param_types: Dict[str, List[Tuple[str, str, int, bool]]] = field(
+    iface_param_types: Dict[str, List[Tuple[str, str, int, bool, list]]] = field(
         default_factory=dict)
 
     # ── Module rename map (USE rename: local → original) ──
@@ -7015,6 +7015,46 @@ def _lower_array_as_call(name: str, raw_args: List[Optional[HirExpr]],
         _HirArrRef(name=local_name or name, indices=indices), ctx)
 
 
+class _IfaceDummyShape:
+    """A callee dummy's declaration, read from the interface a call binds by.
+
+    A callee this conversion has no signature for — a procedure POINTER
+    variable, a procedure DUMMY, a deferred binding — declares its dummies
+    only in the interface its declaration names (F2018 15.4.3.2).  Only the
+    facts an ABI slot depends on are modelled here, with the defaults every
+    other reader already assumes: whether the dummy is ASSUMED-shape (its
+    slot is a descriptor pointer) or not (its slot is the elements), whether
+    it is a CHARACTER dummy, and what its declared type is.  Stated as a
+    ``CppArrayType`` so ``_callee_dummy_is_assumed_shape`` — the one
+    predicate every call form asks — answers for it unchanged.
+    """
+
+    __slots__ = ("name", "cpp_type", "is_assumed_char", "intent")
+
+    def __init__(self, name: str, assumed_shape: bool,
+                 type_text: str = "") -> None:
+        from src.cpp_ir.cpp_types import (CppArrayType as _CATd,
+                                          CppFundamentalType as _CFT)
+        self.name = name
+        self.cpp_type = (_CATd(element_type=_CFT("void", 0), extents=[""],
+                               is_assumed_shape=True)
+                         if assumed_shape else None)
+        self.is_assumed_char = "CHARACTER" in str(type_text).upper()
+        self.intent = ""
+
+
+def _shape_is_assumed(dims: Any) -> bool:
+    """Whether an interface dummy's recorded dimension list is ``(:)``-style.
+
+    An assumed-shape dummy writes every dimension as a bare ``:`` (F2018
+    R825); an explicit-shape / assumed-size one writes a bound expression or
+    ``*``.  The interface body's own dimension list is that statement.
+    """
+    if not dims:
+        return False
+    return all(str(d).strip() == ":" for d in dims)
+
+
 def _collect_call_arg_exprs(name: str, raw_args: list,
                             callee_params: Any, is_stmt_func: bool,
                             callee_info: Any,
@@ -7031,6 +7071,36 @@ def _collect_call_arg_exprs(name: str, raw_args: list,
     gs = ctx.global_symbols
     args_with_len: List[CppExpression] = []
     hidden_len_args: List[CppExpression] = []
+    # A callee this conversion has no SIGNATURE for — a procedure POINTER
+    # variable, a procedure DUMMY, a deferred binding — declares its dummies
+    # only in the interface its declaration names (F2018 15.4.3.2).  Without
+    # them ``_get_callee_param`` answered None for every slot, so the ABI
+    # questions that ask the DUMMY (assumed-shape vs explicit-shape, the
+    # hidden CHARACTER length) fell to their defaults — and an assumed-shape
+    # dummy's descriptor got its ELEMENTS forwarded instead (measured:
+    # gap_dg_dummy_procedure_7's ``pcost(x)``).  Same authority as the
+    # statement form's keyword fallback.
+    _iface_sym = gs.lookup(name) if name else None
+    _iface_name = (getattr(_iface_sym, 'proc_interface', '')
+                   if _iface_sym is not None else '')
+    if not callee_params and _iface_name:
+        # The interface can be an EXPLICIT one this conversion does have a
+        # definition for — ``procedure(cost1), pointer :: pcost`` names a
+        # module function, so ``cost1``'s own signature IS the declaration
+        # of the dummies a call through ``pcost`` binds (F2018 R1512: the
+        # interface name denotes that procedure).  Asked first, and an
+        # INTERFACE BLOCK (no unit of that name) answers through the
+        # interface table below.
+        _isig = ((ctx.callee_signatures or {}).get(_iface_name.lower())
+                 or {}).get("params") or []
+        if _isig:
+            callee_params = _isig
+        else:
+            _idecl = (ctx.iface_param_types or {}).get(_iface_name) or []
+            if _idecl:
+                callee_params = [
+                    _IfaceDummyShape(name_i, _shape_is_assumed(dims_i), _t)
+                    for (name_i, _t, _r, _o, dims_i) in _idecl]
 
     def _get_callee_param(i: int) -> Optional[Any]:
         if callee_params and i < len(callee_params):
@@ -7351,8 +7421,22 @@ def _collect_call_arg_exprs(name: str, raw_args: list,
                         # over the descriptor's own address — gave the callee
                         # the descriptor's fields as elements
                         # (gap_dg_intent_out_16: ``zz(2)`` read the shape).
-                        args_with_len.append(CppMethodCall(
-                            target=arg_expr, method="base", args=[]))
+                        #
+                        # An ASSUMED-shape dummy is the opposite case and it
+                        # is the one whose slot IS a ``fortran_array*``: the
+                        # whole descriptor crosses BY ADDRESS, never its
+                        # element pointer.  Sending ``.base()`` made the
+                        # callee read the FIRST ELEMENT's bytes as the
+                        # descriptor — ``x.data`` took the value 3.0's bit
+                        # pattern and ``x.size()`` answered 34, so the
+                        # multiply walked garbage (measured:
+                        # gap_dg_dummy_procedure_7's ``pcost(x)`` forwarding
+                        # its own assumed-shape dummy).
+                        if _callee_dummy_is_assumed_shape(_get_callee_param(i)):
+                            args_with_len.append(CppAddrOf(inner=arg_expr))
+                        else:
+                            args_with_len.append(CppMethodCall(
+                                target=arg_expr, method="base", args=[]))
                     elif external_module_var_is_bare_array(ea.name.lower(), ctx):
                         # Cross-file module explicit-shape array → bare C
                         # array name (no .data() member): the name itself
@@ -8855,6 +8939,60 @@ def _proc_result_type_name(iface_name: str, ctx: LowerContext) -> str:
     return "void"
 
 
+def _array_ret_result_temp(temp_name: str, shape: Any,
+                           int_width: int) -> Tuple[Any, CppExpression,
+                                                    CppExpression]:
+    """```(declared type, initializer, ABI slot)`` for a caller-owned
+    array-result temporary.
+
+    An array-valued function's result crosses the ABI through a hidden FIRST
+    argument, and WHICH object that argument is comes from the result's
+    DECLARED form (``shape.owning_descriptor``, set by DeclResolutionPass
+    from the ALLOCATABLE/POINTER attribute):
+
+    * an ALLOCATABLE result is the compiler-layout DESCRIPTOR itself
+      (F2018 15.5.2.4: the result variable is unallocated on entry and the
+      callee ALLOCATEs it), so the temporary IS one, starts UNALLOCATED
+      (``{}``), and the slot is its own ADDRESS.  Declaring the ``f2c::arr``
+      container instead made the callee's result view reinterpret that
+      container's bytes as a descriptor, so ``resize(2)`` restated a bogus
+      internal extent and trampled the ring buffer's terminator (measured:
+      gap_dg_dummy_procedure_7, "*** stack smashing detected ***").
+    * every other shape is the honest ``f2c::arr`` container with the
+      declared extents, described through ``result_slot``.
+
+    ONE producer for the three call forms that prepend that slot — the direct
+    ``name(args)``, the function-pointer dummy, and the procedure-pointer
+    VARIABLE — so the rule cannot hold in one and drift in another (it did:
+    the first form grew the descriptor fix and the other two kept the
+    container).
+    """
+    from src.type_mapping import arr_type_name as _atn
+    from src.abi.types import type_to_string as _ets
+    _owning = bool(getattr(shape, 'owning_descriptor', False))
+    _rank = len(shape.extents)
+    _decl_type = _CAT(
+        element_type=shape.element_type,
+        extents=list(shape.extents),
+        lower_bounds=list(shape.lower_bounds) if shape.lower_bounds else [],
+        owning_descriptor=_owning)
+    if _owning:
+        return (_decl_type, CppLiteral(value="{}"),
+                CppAddrOf(inner=CppVariableRef(name=temp_name)))
+    _elem = _ets(shape.element_type)
+    _lbs = shape.lower_bounds or ["1"] * _rank
+    _init = CppLiteral(
+        value=f"{_atn(_elem, _rank)}("
+              f"std::array<int, {_rank}>{{"
+              f"{', '.join(str(e) for e in shape.extents)}}}, "
+              f"std::array<int, {_rank}>{{"
+              f"{', '.join(str(e) for e in _lbs)}}})")
+    return (_decl_type, _init,
+            _array_result_slot_expr(
+                CppDataRef(inner=CppVariableRef(name=temp_name)),
+                shape, shape))
+
+
 def _lower_func_ptr_call(name: str, args_with_len: list,
                          ctx: LowerContext, raw_args: Optional[list] = None
                          ) -> CppExpression:
@@ -8925,32 +9063,17 @@ def _lower_func_ptr_call(name: str, args_with_len: list,
             _iface_res2, list(raw_args or ()), ctx, args_with_len)
         if isinstance(shape2, _CAT):
             temp_name2 = _array_ret_temp_name(name, ctx)
-            from src.type_mapping import arr_type_name as _atn4
             from src.abi.types import type_to_string as _ets4
             _elem4 = _ets4(shape2.element_type)
-            _rank4 = len(shape2.extents)
-            _lbs4 = shape2.lower_bounds or ["1"] * _rank4
-            temp_type2 = _CAT(
-                element_type=shape2.element_type,
-                extents=list(shape2.extents),
-                lower_bounds=list(shape2.lower_bounds)
-                if shape2.lower_bounds else [])
-            temp_init2 = CppLiteral(
-                value=f"{_atn4(_elem4, _rank4)}("
-                      f"std::array<int, {_rank4}>{{"
-                      f"{', '.join(str(e) for e in shape2.extents)}}}, "
-                      f"std::array<int, {_rank4}>{{"
-                      f"{', '.join(str(e) for e in _lbs4)}}})")
-            _slot2 = _array_result_slot_expr(
-                CppDataRef(inner=CppVariableRef(name=temp_name2)),
-                shape2, shape2)
+            _tt2, _ti2, _slot2 = _array_ret_result_temp(
+                temp_name2, shape2, ctx.int_width)
             ctx.pending_char_ret.append(
-                (temp_name2, temp_type2,
+                (temp_name2, _tt2,
                  CppFunctionPtrCall(
                      ptr_name=ptr_name, return_type=_elem4,
                      n_args=len(args_with_len) + 1,
                      call_args=[_slot2] + list(args_with_len)),
-                 temp_init2, None))
+                 _ti2, None))
             return CppVariableRef(name=temp_name2)
     return CppFunctionPtrCall(
         ptr_name=ptr_name, return_type=ret_type,
@@ -10893,32 +11016,23 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
                 _iface_res, raw_args, ctx, args_with_len)
             if isinstance(shape, _CAT):
                 temp_name = _array_ret_temp_name(name, ctx)
-                from src.type_mapping import arr_type_name as _atn2
                 from src.abi.types import type_to_string as _ets2
                 _elem2 = _ets2(shape.element_type)
                 _rank2 = len(shape.extents)
-                _lbs2 = shape.lower_bounds or ["1"] * _rank2
-                temp_type = _CAT(
-                    element_type=shape.element_type,
-                    extents=list(shape.extents),
-                    lower_bounds=list(shape.lower_bounds)
-                    if shape.lower_bounds else [])
-                temp_init = CppLiteral(
-                    value=f"{_atn2(_elem2, _rank2)}("
-                          f"std::array<int, {_rank2}>{{"
-                          f"{', '.join(str(e) for e in shape.extents)}}}, "
-                          f"std::array<int, {_rank2}>{{"
-                          f"{', '.join(str(e) for e in _lbs2)}}})")
-                _slot = _array_result_slot_expr(
-                    CppDataRef(inner=CppVariableRef(name=temp_name)),
-                    shape, shape)
+                # An ALLOCATABLE result is the compiler-layout DESCRIPTOR at
+                # the ABI (F2018 15.5.2.4), so the temporary is one, started
+                # unallocated, and its slot is its ADDRESS — the same rule and
+                # the same spelling as the DIRECT and function-pointer call
+                # paths (``_array_ret_result_temp``).
+                _tt2, _ti2, _slot = _array_ret_result_temp(
+                    temp_name, shape, ctx.int_width)
                 _call = CppFunctionPtrCall(
                     ptr_expr=_ptr_ref,
                     return_type=_elem2,
                     n_args=len(args_with_len) + 1,
                     call_args=[_slot] + list(args_with_len))
                 ctx.pending_char_ret.append(
-                    (temp_name, temp_type, _call, temp_init, None))
+                    (temp_name, _tt2, _call, _ti2, None))
                 return CppVariableRef(name=temp_name)
         _ret = _proc_result_type_name(_iface, ctx)
         return CppFunctionPtrCall(

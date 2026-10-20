@@ -1251,7 +1251,7 @@ def _lower_component_call(stmt: HirCall,
             if _kwc:
                 stmt = _apply_keyword_args(
                     stmt, _kwc,
-                    [_IfaceDummy(_n, _o) for (_n, _t, _r, _o) in _idecl])
+                    [_IfaceDummy(_n, _o) for (_n, _t, _r, _o, _d) in _idecl])
     ptr_expr = lower_expr(stmt.called_via, ctx)
     if ptr_expr is None:
         return None
@@ -1306,7 +1306,7 @@ def bound_call_params(target: str, binding: Any,
     if not iface:
         return params
     decl = (ctx.iface_param_types or {}).get(iface) or []
-    return [_IfaceDummy(name, opt) for (name, _type, _rank, opt) in decl]
+    return [_IfaceDummy(name, opt) for (name, _type, _rank, opt, _d) in decl]
 
 
 def _bound_call_stmt(stmt: HirCall, target: str,
@@ -1621,7 +1621,7 @@ def lower_call(stmt: HirCall, ctx: LowerContext) -> Optional[List[CppStatement]]
         _sym = ctx.global_symbols.lookup(name)
         _iface = getattr(_sym, 'proc_interface', '') if _sym is not None else ''
         _decl = (ctx.iface_param_types or {}).get(_iface) or []
-        _kw_params = [_IfaceDummy(_n, _o) for (_n, _t, _r, _o) in _decl]
+        _kw_params = [_IfaceDummy(_n, _o) for (_n, _t, _r, _o, _d) in _decl]
     if _kw and _kw_params:
         stmt = _apply_keyword_args(stmt, _kw, _kw_params)
 

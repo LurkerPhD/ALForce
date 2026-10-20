@@ -519,6 +519,12 @@ ELEMENTAL_ARRAY_IMPLIED_DO = frozenset({
     "DABS", "SQRT", "DSQRT",
     "SIN", "DSIN", "COS", "DCOS", "TAN", "DTAN",
     "ASIN", "ACOS", "ATAN", "DATAN",
+    # ATAN2/DATAN2 are elemental (F2018 16.9.22), and their runtime helpers
+    # (``f2c::atan2`` / ``atan2_double``) take two REAL scalars only, so an
+    # ARRAY operand must elementize through the generator — the same rule the
+    # one-argument ATAN/DATAN above already follow (measured:
+    # gap_dg_array_constructor_24's ``atan2(f2c::arr<float,1>&, arr&)``).
+    "ATAN2", "DATAN2",
     "EXP", "DEXP", "LOG", "ALOG", "DLOG",
     "LOG10", "ALOG10", "DLOG10",
     # The kind-less conversions have scalar overloads only — but REAL must NOT
@@ -562,6 +568,12 @@ ELEMENTAL_ARRAY_IMPLIED_DO = frozenset({
     # emitted ``static_cast<f2c_i4>(arr&)`` (measured on
     # gap_dg_host_assoc_function_7's ``S_REAL_SUM_2(INT(RDA))``).
     "INT", "AINT", "ANINT", "NINT", "FLOOR", "CEILING", "ERF", "ERFC",
+    # The bit-wise logical intrinsics are ELEMENTAL too (F2018 16.9.94 /
+    # 16.9.96 / 16.9.103), and their ``bit_iand``/``bit_ior``/``bit_ieor``
+    # helpers take scalars only — an ARRAY operand therefore expands through
+    # the generator like the group above (measured:
+    # gap_dg_array_constructor_24's ``ieor([...], arr)``).
+    "IAND", "IOR", "IEOR",
     # LEN_TRIM / ADJUSTL / ADJUSTR are ELEMENTAL CHARACTER functions
     # (F2018 16.9.108): over an ARRAY argument each element is answered on its
     # own, which the runtime's scalar overloads already do.  Without the

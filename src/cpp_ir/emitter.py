@@ -29,7 +29,7 @@ from src.cpp_ir.nodes import (
     CppOmpDirective,
     CppFor, CppIf, CppWhile, CppGoto, CppContinue, CppBreak, CppLabel, CppSwitch,
     CppLambda,
-    CppWriteStmt, CppReadStmt, CppDefinedIoWriteStmt,
+    CppWriteStmt, CppReadStmt, CppDefinedIoWriteStmt, CppIolengthStmt,
     CppOpenStmt, CppCloseStmt, CppInquireStmt,
     CppRewindStmt, CppBackspaceStmt, CppEndfileStmt,
     CppWhereStmt, CppForallStmt, CppCommonBlock,
@@ -895,6 +895,20 @@ def _emit_internal_write(stmt: CppWriteStmt, fmt: str, lines: List[str],
 DTIO_IOMSG_LEN = 256
 
 
+def _emit_iolength(stmt: 'CppIolengthStmt', lines: List[str],
+                   indent: int) -> None:
+    """Emit ``INQUIRE (IOLENGTH = var) io-list`` as the length assignment.
+
+    The statement transfers no data: it assigns the item list's storage
+    length to the variable (F2018 R1216), so the generated code is one
+    assignment whose right-hand side the lowering already folded (a constant
+    for static shapes, a runtime sum otherwise).
+    """
+    ind = "    " * indent
+    length = stmt.length.render(emit_type) if stmt.length is not None else "0"
+    lines.append(ind + f"{stmt.target} = {length};")
+
+
 def _emit_defined_io_write(stmt: 'CppDefinedIoWriteStmt', lines: List[str],
                            indent: int) -> None:
     """Emit a WRITE of a derived-type item through its DEFINED-I/O procedure.
@@ -1750,6 +1764,7 @@ _EMIT_STMT_DISPATCH: Dict[type, Callable[[Any, List[str], int], None]] = {
     CppLambda: _emit_lambda,
     CppWriteStmt: _emit_write,
     CppDefinedIoWriteStmt: _emit_defined_io_write,
+    CppIolengthStmt: _emit_iolength,
     CppReadStmt: _emit_read,
     CppOpenStmt: _emit_open,
     CppCloseStmt: _emit_close,

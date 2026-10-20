@@ -8817,6 +8817,10 @@ class FortranParser(_ExprMixin):
                 else:
                     self.advance()
             self.expect(TokenKind.DELIMITER, ")")
+            if io.iolength_expr is not None:
+                # The IOLENGTH statement's own output-item-list (R1216).  It
+                # is the list the reported length is the sum over.
+                io.io_list = self._parse_io_list()
         return io
 
     def _parse_read_write_stmt(self, io: IoStatement) -> IoStatement:
@@ -9311,6 +9315,13 @@ class FortranParser(_ExprMixin):
             # FORMATTED was wired and UNFORMATTED/STREAM were not, so asking
             # for either produced no assignment at all.
             "UNFORMATTED": "unformatted_var", "STREAM": "stream_var",
+            # IOLENGTH= is the one result specifier whose operand sits INSIDE
+            # the parentheses and whose DATA LIST follows them (F2018 R1216:
+            # ``INQUIRE (IOLENGTH = scalar-int-variable) output-item-list``).
+            # Mapped here so the variable lands in a declared field instead of
+            # the ``setattr(io, "iolength", ...)`` default, which no consumer
+            # reads.
+            "IOLENGTH": "iolength_expr",
         }
         attr = spec_map.get(spec, spec.lower())
         # FILE can be a literal string or a variable — distinguish by kind.

@@ -1077,6 +1077,9 @@ class HirIoStmt(HirStmt):
     pad_var: Any = None
     unformatted_var: Any = None
     stream_var: Any = None
+    #: IOLENGTH= — the INTEGER variable the statement's own output-item-list
+    #: length is stored in (F2018 R1216).  ``io_list`` carries that list.
+    iolength_var: Any = None
     # ── OPEN specifiers ──
     newunit: str = ""
     # ── ADVANCE (non-advancing I/O) ──

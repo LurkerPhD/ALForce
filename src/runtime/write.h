@@ -7275,6 +7275,68 @@ inline void read_unformatted(int unit, void* data, size_t size) {
 }
 
 // ═══════════════════════════════════════════════════════════════
+// IOLENGTH= of an item with a run-time extent (F2018 R1216)
+//
+// The length of an item list is the sum of its items' FORTRAN storage sizes.
+// A size that is a compile-time constant is folded by the conversion; these
+// helpers answer the remaining shapes — an array or section whose element
+// count is a run-time value — as element size times element count, walked
+// through the SAME accessors every other array-operand path uses.
+//
+// The element size is the SCALAR's storage size, never ``sizeof`` of a
+// derived type: a Fortran object's size is the sum of its components, with
+// no inter-component padding (see the lowering's ``_static_storage_size``,
+// which folds every shape it can for this reason).
+// ═══════════════════════════════════════════════════════════════
+template<typename T, typename = void>
+struct io_scalar_length {
+    static long long value(const T&) { return (long long)sizeof(T); }
+};
+template<size_t N>
+struct io_scalar_length<fstring<N>> {
+    static long long value(const fstring<N>&) { return (long long)N; }
+};
+template<>
+struct io_scalar_length<fstring_view> {
+    static long long value(const fstring_view& v) { return (long long)v.len(); }
+};
+template<>
+struct io_scalar_length<fstring_dyn> {
+    static long long value(const fstring_dyn& v) { return (long long)v.size(); }
+};
+
+template<typename T,
+         std::enable_if_t<!has_size_and_bracket<T>::value
+                          && !std::is_array_v<T>, int> = 0>
+inline long long io_item_length(const T& v) {
+    return io_scalar_length<std::decay_t<T>>::value(v);
+}
+
+template<typename T, int D>
+inline long long io_item_length(const f2c::arr<T, D>& a) {
+    return (long long)a.capacity()
+           * io_scalar_length<std::decay_t<T>>::value(a.flat_elem(0));
+}
+
+template<typename T, int D>
+inline long long io_item_length(const f2c::fortran_array<T, D>& a) {
+    return (long long)a.size()
+           * io_scalar_length<std::decay_t<T>>::value(a(1));
+}
+
+// Any other array-shaped operand (a section view, a part reference, ...
+// the trait ``has_size_and_bracket`` names, the same one the internal-WRITE
+// arrays use).
+template<typename T,
+         std::enable_if_t<has_size_and_bracket<T>::value
+                          && !_is_arr_type<std::decay_t<T>>::value, int> = 0>
+inline long long io_item_length(const T& a) {
+    return (long long)a.size()
+           * io_scalar_length<std::decay_t<decltype(a.flat_elem(0))>>::value(
+                 a.flat_elem(0));
+}
+
+// ═══════════════════════════════════════════════════════════════
 // DEFINED-I/O internal transfer (F2018 12.6.4.8)
 //
 //   Fortran:  WRITE (msg, '(DT)') obj        ! obj has generic write(formatted)

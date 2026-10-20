@@ -3709,4 +3709,7 @@ def _io_inquire_specs(node: dict) -> dict:
         "position_var": node.get("position_var"),
         "delim_var": node.get("delim_var"),
         "pad_var": node.get("pad_var"),
+        # IOLENGTH= (R1216): its variable is an ordinary INQUIRE result slot;
+        # the list whose length it receives is the statement's io_list.
+        "iolength_var": node.get("iolength_expr"),
     }

@@ -708,6 +708,20 @@ class CppDefinedIoWriteStmt(CppStatement):
 
 
 @dataclass
+class CppIolengthStmt(CppStatement):
+    """``INQUIRE (IOLENGTH = var) io-list`` — the list's storage length.
+
+    F2018 R1216: the statement reports the number of file storage units the
+    item list would occupy, so it transfers nothing.  ``length`` is the
+    lowered length expression (a constant when every item's size is static —
+    the common case — and a runtime sum of array capacities otherwise).
+    """
+    target: str = ""
+    length: Optional['CppExpression'] = None
+    int_width: int = 4
+
+
+@dataclass
 class CppReadStmt(CppStatement):
     """A READ I/O statement — retains I/O semantics in CppIR.
 

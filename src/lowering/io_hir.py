@@ -14,7 +14,7 @@ import re
 
 from src.cpp_ir.nodes import (
     CppStatement, CppExprStmt, CppWriteStmt, CppReadStmt,
-    CppDefinedIoWriteStmt,
+    CppDefinedIoWriteStmt, CppIolengthStmt,
     CppOpenStmt, CppCloseStmt, CppInquireStmt,
     CppRewindStmt, CppBackspaceStmt, CppEndfileStmt,
 )
@@ -35,6 +35,7 @@ from src.hir.bindings import (DEFINED_IO_WRITE_FORMATTED,
                               defined_io_specific)
 from src.hir.owning import descriptor_element_type as _descriptor_element_type
 from src.hir.proc_owner import module_proc_owner as _module_proc_owner
+from src.pipeline_utils import try_int as _try_int
 from src.abi.mangle import safe_ident as _safe_ident
 from src.lowering.expr_hir import lower_expr, LowerContext, external_module_var_ref
 from src.intrinsics import (FORTRAN_INTRINSIC_TO_C, intrinsic_module_constant_ref,
@@ -1343,6 +1344,12 @@ def _dispatch_io_statement(io_type: str, stmt: HirIoStmt, ctx: LowerContext,
     elif io_type == "CLOSE":
         return _lower_close(stmt, unit, ctx)
     elif io_type == "INQUIRE":
+        # IOLENGTH= (F2018 R1216) transfers nothing: it reports the item
+        # list's storage length, so it is a different statement from the
+        # unit-based INQUIRE and has its own node.
+        iolength = _iolength(stmt, ctx)
+        if iolength is not None:
+            return iolength
         return _lower_inquire(stmt, unit, ctx)
     elif io_type == "REWIND":
         return _lower_rewind(stmt, unit, ctx)
@@ -1751,6 +1758,101 @@ def _lower_close(stmt: HirIoStmt, unit: str,
 # ═══════════════════════════════════════════════════════════════════
 # INQUIRE lowering
 # ═══════════════════════════════════════════════════════════════════
+
+def _iolength(stmt: HirIoStmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
+    """``INQUIRE (IOLENGTH=var) io-list`` (F2018 R1216), or ``None``.
+
+    The result is the number of file storage units the item list occupies,
+    which is the sum of the items' FORTRAN storage sizes — the declared
+    shapes, with no inter-component padding (a derived type is the sum of its
+    components, not the C++ struct's ``sizeof``).  A size that is static is
+    folded here; anything else (an item whose extent is a run-time value)
+    becomes the runtime's own walk over the item.
+
+    ``None`` means this is not an IOLENGTH statement — every other INQUIRE
+    keeps its unit-based lowering.
+    """
+    target = getattr(stmt, 'iolength_var', None)
+    if target is None:
+        return None
+    if isinstance(target, str):
+        name = _cpp_var_name(target, ctx)
+    else:
+        # An expression designator (``iolength = n%len``) is lowered through
+        # the one expression authority, like every other INQUIRE result slot.
+        _t = lower_expr(target, ctx)
+        name = _t.render() if _t is not None else ""
+    if not name:
+        return None
+    items = [i for i in (stmt.io_list or []) if i is not None]
+    terms: List[str] = []
+    for item in items:
+        size = _static_storage_size(getattr(item, 'cpp_type', None), ctx)
+        if size is not None and size > 0:
+            terms.append(str(size))
+            continue
+        expr = lower_expr(item, ctx)
+        if expr is None:
+            return None
+        terms.append(CppFunctionCall(
+            name=_rn("_IO_ITEM_LENGTH"), args=[expr]).render())
+    length = CppLiteral(value=" + ".join(terms) if terms else "0")
+    return [CppIolengthStmt(target=name, length=length,
+                            int_width=ctx.int_width)]
+
+
+def _static_storage_size(t: Any, ctx: LowerContext,
+                         seen: Tuple[str, ...] = ()) -> Optional[int]:
+    """The FORTRAN storage size of a declared type, or ``None`` if not static.
+
+    The rule is the standard's: an intrinsic occupies its kind's bytes, a
+    CHARACTER its length, an array its element size times its element count,
+    and a derived type the sum of its components (F2018 12.5.6.4 — a data
+    object's size, with no padding between components).  Reading the C++
+    ``sizeof`` instead would add a derived type's alignment padding
+    (``character(20)`` beside an ``integer`` is 24 by sum and 24 by
+    ``sizeof``, but ``character(3)`` beside one is 7 by sum and 8 by
+    ``sizeof``).
+    """
+    from src.cpp_ir.cpp_types import CppStringType as _CStr
+    if t is None:
+        return None
+    if isinstance(t, _CStr):
+        if t.deferred or not t.length:
+            return None
+        return int(t.length)
+    if isinstance(t, CppNamedType):
+        key = t.name.lower()
+        if key in seen:
+            return None
+        members = (ctx.struct_members or {}).get(key) or {}
+        total = 0
+        for mtype, extents in members.values():
+            elem = _static_storage_size(mtype, ctx, seen + (key,))
+            if elem is None:
+                return None
+            count = 1
+            for e in (extents or []):
+                n = _try_int(e)
+                if n is None:
+                    return None
+                count *= n
+            total += elem * count
+        return total or None
+    if isinstance(t, CppArrayType):
+        elem = _static_storage_size(t.element_type, ctx, seen)
+        if elem is None:
+            return None
+        count = 1
+        for e in (t.extents or []):
+            n = _try_int(e)
+            if n is None:
+                return None
+            count *= n
+        return elem * count
+    size = getattr(t, 'size', 0) or 0
+    return int(size) if size > 0 else None
+
 
 def _lower_inquire(stmt: HirIoStmt, unit: str,
                    ctx: LowerContext) -> List[CppStatement]:

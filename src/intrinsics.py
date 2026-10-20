@@ -1426,6 +1426,9 @@ FORTRAN_INTRINSIC_TO_C = {
     # file (see runtime/unit_manager.h): the runtime's own convention, so
     # the call site states it by name.
     "_INTERNAL_UNIT_NUMBER": "f2c::internal_unit_number",
+    # IOLENGTH= of an item whose extent is a run-time value (F2018 R1216):
+    # the runtime walks the item's own shape (see runtime/write.h).
+    "_IO_ITEM_LENGTH":   "f2c::io_item_length",
     "_DEFINED_IO_BEGIN": "f2c::internal_io_begin",
     "_DEFINED_IO_END":   "f2c::internal_io_end",
     "_SPRINTF":        "f2c::sprintf",

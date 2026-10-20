@@ -19,8 +19,9 @@ from src.cpp_ir.nodes import (
     CppRewindStmt, CppBackspaceStmt, CppEndfileStmt,
 )
 from src.cpp_ir.cpp_types import (
-    CppNamedType, CppArrayType, CppType, is_aliased_logical_cpp_type,
-    is_logical_cpp_type, is_scalar_descriptor_type,
+    CppNamedType, CppArrayType, CppStringType, CppType,
+    is_aliased_logical_cpp_type, is_logical_cpp_type,
+    is_scalar_descriptor_type,
 )
 from src.cpp_ir.expressions import (
     CppAsLogical, CppFunctionCall, CppLiteral, CppExpression, CppVariableRef,
@@ -1201,6 +1202,25 @@ def _resolve_internal_file(stmt: HirIoStmt, ctx: LowerContext
                 raise PipelineError(
                     "cannot lower internal-file member designator")
             return (_mref.render(), None, None, "", _is_arr)
+        if isinstance(internal_file, HirMemberAccess):
+            # A COMPONENT as the internal file (``write(tp%mess, *) x``,
+            # F2018 R1203 through a component).  Like the part-reference
+            # branch above, the designator is lowered by the expression
+            # authority and its RECORDS are its elements exactly when the
+            # component is an array — read from the DECLARED member type,
+            # never from the spelling.
+            from src.lowering.expr_hir import _member_declared_type
+            _mtype = _member_declared_type(ctx, internal_file)
+            _elem = _mtype.element_type \
+                if isinstance(_mtype, CppArrayType) else _mtype
+            if isinstance(_elem, CppStringType):
+                _mref = lower_expr(internal_file, ctx)
+                if _mref is None:
+                    from src.pipeline_utils import PipelineError
+                    raise PipelineError(
+                        "cannot lower internal-file component designator")
+                return (_mref.render(), None, None, "",
+                        isinstance(_mtype, CppArrayType))
         if hasattr(internal_file, 'name'):
             iname = internal_file.name.lower()
             substring_lo, substring_hi, has_substring = \

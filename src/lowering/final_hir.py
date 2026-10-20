@@ -1,0 +1,160 @@
+"""FINAL call sites — HIR→CppIR for the invocations F2018 9.7.3.2 mandates.
+
+The declaration lives on the type (``HirStructureDef.finals``) and the
+sequence a type's finalization consists of is folded in
+``src/hir/finalize.py``; this module turns that sequence into calls at the
+sites the standard names.  It is the lowering half of the pair — it decides
+nothing about WHICH subroutine applies, only how to invoke it.
+
+Every call is built as a ``HirCall`` and handed to the ordinary call lowerer,
+so a final subroutine crosses the ABI exactly like any other call (by
+reference for a ``void*`` dummy, descriptor for an array, ...).  A second
+path that emitted the call itself would be a second ABI authority.
+"""
+
+from __future__ import annotations
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from src.cpp_ir.cpp_types import CppArrayType, CppNamedType, CppType
+from src.cpp_ir.nodes import CppStatement
+from src.hir.finalize import finalization_actions, is_finalizable
+from src.hir.nodes import (
+    HirCall, HirCallArg, HirDeclaration, HirExpr, HirMemberAccess,
+    HirUnit, HirUnitKind, HirVariable,
+)
+
+
+def _members_of(ctx: Any) -> Callable[[str], Dict[str, CppType]]:
+    """A ``struct_members`` view: ``{member: CppType}`` for one struct."""
+    table = getattr(ctx, 'struct_members', None) or {}
+
+    def members(struct_name: str) -> Dict[str, CppType]:
+        return {m: t for m, (t, _extents)
+                in (table.get(struct_name) or {}).items()}
+    return members
+
+
+def _proc_rank(ctx: Any, proc: str) -> int:
+    """Rank of a final subroutine's sole dummy (0 when not declared)."""
+    params = ((getattr(ctx, 'callee_signatures', None) or {})
+              .get(proc, {}) or {}).get('params', [])
+    if not params:
+        return 0
+    dummy = getattr(params[0], 'cpp_type', None)
+    return 1 if isinstance(dummy, CppArrayType) else 0
+
+
+def _proc_is_elemental(ctx: Any, proc: str) -> bool:
+    """Whether the final subroutine is ELEMENTAL (F2018 7.5.3.2(3))."""
+    symtab = getattr(ctx, 'global_symbols', None)
+    sym = symtab.get(proc) if symtab is not None else None
+    return bool(getattr(sym, 'is_elemental', False))
+
+
+def finalization_sequence(ctx: Any, type_name: str, rank: int = 0
+                          ) -> List[Tuple[str, Tuple[str, ...]]]:
+    """The ``(procedure, component path)`` sequence for an object of a type."""
+    finals = getattr(ctx, 'struct_finals', None) or {}
+    return finalization_actions(
+        type_name, rank,
+        finals_of=lambda name: list(finals.get(name) or []),
+        members_of=_members_of(ctx),
+        proc_rank=lambda proc: _proc_rank(ctx, proc),
+        proc_is_elemental=lambda proc: _proc_is_elemental(ctx, proc))
+
+
+def is_finalizable_type(ctx: Any, type_name: str) -> bool:
+    """Whether a declared type is finalizable (F2018 9.7.3.2)."""
+    finals = getattr(ctx, 'struct_finals', None) or {}
+    return is_finalizable(type_name,
+                          lambda name: list(finals.get(name) or []),
+                          _members_of(ctx))
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Local objects at procedure exit
+# ═══════════════════════════════════════════════════════════════════
+
+def finalizable_locals(hu: HirUnit) -> List[Tuple[str, CppNamedType]]:
+    """The unit's local objects that are finalized when its scope ends.
+
+    A LOCAL non-dummy variable of a finalizable type (F2018 9.7.3.2 — the
+    entity's scope ends).  Excluded, each for its own reason:
+
+    * dummy arguments — a non-allocatable dummy is not finalized when the
+      procedure returns (its storage belongs to the caller);
+    * the function RESULT — the caller owns the result object; it is
+      finalized by the statement that consumes it, not on return;
+    * SAVE / COMMON / EQUIVALENCE storage — it outlives the scope;
+    * POINTER — a pointer is not finalizable (its target is);
+    * ALLOCATABLE and arrays — they need an allocated-check / rank
+      selection the first landing does not implement, so no call is
+      invented for them.
+    """
+    params = {p.name.lower() for p in (hu.params or []) if p.name}
+    if hu.kind == HirUnitKind.FUNCTION:
+        params.add((hu.result_name or hu.name or '').lower())
+    entries = []
+    for stmt in hu.body or []:
+        if not isinstance(stmt, HirDeclaration):
+            continue
+        for sym in stmt.variables or []:
+            name = (sym.name or '').lower()
+            ctype = getattr(sym, 'cpp_type', None)
+            if not name or name in params or not isinstance(ctype, CppNamedType):
+                continue
+            if (getattr(sym, 'is_save', False)
+                    or getattr(sym, 'is_common', False)
+                    or getattr(sym, 'is_equivalence', False)
+                    or getattr(sym, 'is_parameter', False)
+                    or getattr(sym, 'is_f90_pointer', False)
+                    or getattr(sym, 'is_allocatable', False)
+                    or getattr(sym, 'is_array', False)):
+                continue
+            entries.append((name, ctype))
+    return entries
+
+
+def scope_exit_finalization(
+        hu: HirUnit, ctx: Any,
+        call_lowerer: Callable[..., Optional[List[CppStatement]]]
+        ) -> List[CppStatement]:
+    """Statements finalizing the unit's local objects as its scope ends.
+
+    Emitted in reverse declaration order (a stack unwinding: the standard
+    leaves the order among distinct entities processor-dependent, while the
+    components of one entity are ordinal and come from
+    ``finalization_sequence``).
+    """
+    out: List[CppStatement] = []
+    for name, ctype in reversed(finalizable_locals(hu)):
+        if not is_finalizable_type(ctx, ctype.name):
+            continue
+        out.extend(finalize_object(name, ctype, 0, ctx, call_lowerer))
+    return out
+
+
+def finalize_object(name: str, ctype: CppType, rank: int, ctx: Any,
+                    call_lowerer: Callable[..., Optional[List[CppStatement]]],
+                    ) -> List[CppStatement]:
+    """Statements finalizing the named object (F2018 9.7.3.2 sequence)."""
+    base: HirExpr = HirVariable(name=name, cpp_type=ctype)
+    return _finalize_chain(base, getattr(ctype, 'name', ''), rank,
+                           ctx, call_lowerer)
+
+
+def _finalize_chain(expr: HirExpr, type_name: str, rank: int, ctx: Any,
+                    call_lowerer: Callable[..., Optional[List[CppStatement]]],
+                    ) -> List[CppStatement]:
+    out: List[CppStatement] = []
+    members = _members_of(ctx)(type_name)
+    for proc, path in finalization_sequence(ctx, type_name, rank):
+        actual = expr
+        for member in path:
+            actual = HirMemberAccess(target=actual, member=member,
+                                     cpp_type=members[member])
+        call = HirCall(name=proc, args=[HirCallArg(expr=actual)])
+        lowered = call_lowerer(call, ctx)
+        if lowered:
+            out.extend(lowered)
+    return out

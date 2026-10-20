@@ -16,7 +16,8 @@ This pass ONLY handles:
 
 from __future__ import annotations
 import re
-from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
+from typing import (Any, Callable, Dict, Iterator, List, Optional, Set,
+                    Tuple)
 import os
 
 from src.passes.infrastructure import (
@@ -48,6 +49,11 @@ from src.lowering.stmt_hir import lower_stmt as _lower_stmt
 from src.lowering.stmt_hir import attach_omp_directive, unmapped_omp_directives
 from src.lowering.stmt_hir import _is_deferred_char_object
 from src.lowering.call_hir import lower_call as _lower_call
+from src.lowering.final_hir import scope_exit_finalization as _scope_exit_finalization
+from src.lowering.final_hir import (
+    finalize_object as _finalize_object,
+    is_finalizable_type as _is_finalizable_type,
+)
 from src.lowering.decl_hir import build_implicit_decls as _build_implicit_decls
 from src.lowering.common_hir import build_common_bindings as _build_common_bindings
 from src.lowering.common_hir import collect_unit_common_order as _collect_unit_common_order
@@ -873,6 +879,10 @@ class LowerToCppIRPass(Pass):
         self._temp_do_trip_counter: int = 0
         self._temp_char_ret_counter: int = 0
         self._temp_select_counter: int = 0
+        #: Synthesized finalization temporaries (``_f2c_fin_<n>``) — a
+        #: function result of a finalizable type materialized so it can be
+        #: finalized after the assignment that consumes it.
+        self._temp_fin_counter: int = 0
         # file_id -> the ABI symbols of the procedures that file defines.
         # Built once per run (lazily, on the first file lowered) for the
         # COMMON/procedure name-collision opt-out; see
@@ -1284,6 +1294,7 @@ class LowerToCppIRPass(Pass):
         self._temp_do_trip_counter = 0
         self._temp_char_ret_counter = 0
         self._temp_select_counter = 0
+        self._temp_fin_counter = 0
         self._proc_syms_by_file = None
 
         # ── Direct HIR lowering (ONLY path) ──
@@ -5557,6 +5568,15 @@ class LowerToCppIRPass(Pass):
                     break
             result[insert_pos:insert_pos] = data_stmts
 
+        # ── Finalization of the unit's local objects ──
+        # F2018 9.7.3.2: when a local object's scope ends, each finalizable
+        # object is finalized.  This is the ONE scope boundary the lowering
+        # has (a unit body and a CONTAINS child body both arrive here), so
+        # the calls are appended once, after every executable statement and
+        # before the implicit return.
+        result.extend(_scope_exit_finalization(
+            hu, self._build_lower_ctx(), _lower_call))
+
         return result
 
     def _lower_hir_stmt(self, stmt: Any, hu: Any, ctx: PassContext,
@@ -5590,8 +5610,108 @@ class LowerToCppIRPass(Pass):
 
         # ── Delegate to stmt_hir ──
         do_flow_by_key = getattr(self, '_do_flow_by_key', {}) or {}
-        return _lower_stmt(stmt, hu, self._build_lower_ctx(), declared,
-                          call_lowerer=_lower_call, flow_info=do_flow_by_key)
+        lctx = self._build_lower_ctx()
+        # FINAL around an intrinsic assignment (F2018 7.5.6.3 / 9.7.3.2):
+        # the RHS is evaluated first, then the variable is finalized, then
+        # the assignment stores — and a function result of a finalizable
+        # type is finalized after the statement.  The HIR statement is
+        # rewritten for the duration of the lowering and restored
+        # afterwards (the HIR is an analysis product; lowering must not
+        # consume it).
+        pre, post, restore = self._finalization_around_assign(stmt, lctx,
+                                                             declared)
+        try:
+            lowered = _lower_stmt(stmt, hu, lctx, declared,
+                                  call_lowerer=_lower_call,
+                                  flow_info=do_flow_by_key)
+        finally:
+            restore()
+        if not pre and not post:
+            return lowered
+        out = list(pre)
+        if lowered:
+            out.extend(lowered)
+        out.extend(post)
+        return out
+
+    def _finalization_around_assign(self, stmt: Any, lctx: LowerContext,
+                                    declared: Dict[str, Any]
+                                    ) -> Tuple[List[CppStatement],
+                                               List[CppStatement],
+                                               Callable[[], None]]:
+        """Statements finalizing what an intrinsic assignment finalizes.
+
+        Returns ``(pre, post, restore)``: *pre* runs before the assignment,
+        *post* after it, and *restore* puts the HIR statement back.  Only an
+        INTRINSIC assignment is handled here — a defined one was already
+        rewritten to a ``HirCall`` by ``OperatorOverloadResolvePass``, whose
+        ``INTENT(OUT)`` dummy is finalized by the callee (F2018 9.7.3.2),
+        and whose function-result temporary is finalized at the call site.
+
+        The rules implemented are the ones a case demanded; each restriction
+        below is a case not yet handled rather than a semantic decision:
+
+        * the target must be a bare local variable of a non-allocatable,
+          scalar derived type — an array, an ALLOCATABLE (which is finalized
+          only when allocated, 7.5.6.3(1)) or a component/member target is
+          left alone;
+        * the RHS function result is materialized into a temporary only when
+          its type is finalizable — that is when the statement owes it a
+          call.
+        """
+        from src.hir.nodes import HirAssignment, HirFunctionCall, HirVariable
+        from src.cpp_ir.cpp_types import CppNamedType
+        from src.cpp_ir.nodes import CppVarDecl
+
+        if not isinstance(stmt, HirAssignment):
+            return [], [], lambda: None
+        if getattr(stmt, 'is_stmt_func', False) or \
+                getattr(stmt, 'is_assign_stmt', False):
+            return [], [], lambda: None
+        tgt = getattr(stmt, 'target', None)
+        val = getattr(stmt, 'value', None)
+        if not isinstance(tgt, HirVariable) or not tgt.name:
+            return [], [], lambda: None
+
+        pre: List[CppStatement] = []
+        post: List[CppStatement] = []
+        restore = lambda: None  # noqa: E731
+
+        # (a) a finalizable function result on the RHS → a named temporary
+        #     finalized AFTER the assignment (F2018 7.5.6.3(3)).
+        if isinstance(val, HirFunctionCall):
+            rt = getattr(val, 'cpp_type', None)
+            if isinstance(rt, CppNamedType) \
+                    and _is_finalizable_type(lctx, rt.name):
+                self._temp_fin_counter += 1
+                tmp = f"_f2c_fin_{self._temp_fin_counter}"
+                init = lower_expr(val, lctx)
+                if init is not None:
+                    pre.append(CppVarDecl(name=tmp, type=rt, init_expr=init))
+                    saved = stmt.value
+                    inner_restore = restore
+
+                    def restore() -> None:
+                        stmt.value = saved
+                        inner_restore()
+
+                    stmt.value = HirVariable(name=tmp, cpp_type=rt)
+                    post.extend(_finalize_object(tmp, rt, 0, lctx, _lower_call))
+
+        # (b) the variable itself, finalized before the assignment stores
+        #     (F2018 7.5.6.3(1): an unallocated ALLOCATABLE is exempt).
+        # The declared type comes from the lowering's per-unit ``declared``
+        # map (the flat symbol view cannot answer a name two units declare),
+        # and the attributes from the current unit's scope.
+        tsym = (lctx.global_symbols.lookup_current(tgt.name)
+                if lctx.global_symbols else None)
+        ttype = declared.get(tgt.name.lower()) or getattr(tsym, 'cpp_type', None)
+        if isinstance(ttype, CppNamedType) \
+                and not getattr(tsym, 'is_allocatable', False) \
+                and not getattr(tsym, 'is_array', False) \
+                and _is_finalizable_type(lctx, ttype.name):
+            pre.extend(_finalize_object(tgt.name, ttype, 0, lctx, _lower_call))
+        return pre, post, restore
 
     def _collect_data_stmt(self, stmt: Any, hu: Any,
                            ctx: PassContext) -> None:

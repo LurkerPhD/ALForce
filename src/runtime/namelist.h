@@ -720,9 +720,19 @@ struct namelist_read_builder {
 
     //: Did the read run out of stream before the group's terminator?  The
     //: END= branch and the negative IOSTAT are this one fact.
-    bool was_eof() const { return _eof_seen && !_group_ended; }
+    //:
+    //: The answer is only knowable after the group's data has been consumed:
+    //: an ``add`` stops at its own last value, so nothing looked at what
+    //: follows it.  The rest of the group is therefore read here — once, and
+    //: only while neither the terminator nor the end of the stream has been
+    //: seen — because a group is read THROUGH its `/` (F2018 10.11.3.3) and
+    //: the next READ starts after it.
+    bool was_eof() {
+        _drain_to_group_end();
+        return _eof_seen && !_group_ended;
+    }
     //: Did the read fail for a reason other than the end condition?
-    bool ok() const { return error_code == 0 && !was_eof(); }
+    bool ok() { return error_code == 0 && !was_eof(); }
 
     template<typename T>
     namelist_read_builder& iostat(T& v) {
@@ -819,6 +829,37 @@ struct namelist_read_builder {
 
     void _note_record(const char* buf) {
         if (_record_has_group_end(buf)) _group_ended = true;
+    }
+
+    // Read the records that follow the group's last object, up to and
+    // including its terminator, so ``was_eof`` can tell "the group ended"
+    // from "the stream ended".  See ``was_eof``.
+    //
+    // The drain stops at the record BEFORE a new group's header and puts the
+    // stream back where it started: that record belongs to whatever is read
+    // next, and a group's data is never terminated by the next group's `&`.
+    // The seek is skipped on a stream that cannot be repositioned (a pipe);
+    // the record has already been read there, which is the same behaviour a
+    // reader without a drain shows for an unterminated group.
+    void _drain_to_group_end() {
+        if (_group_ended || _eof_seen) return;
+        for (;;) {
+            // Only a record the FILE is about to supply can be put back; one
+            // served from the queue is already out of the stream.
+            const long pos = _pending.empty() ? std::ftell(fp) : -1;
+            char buf[4096];
+            if (!_next_record(buf, sizeof(buf))) return;   // EOF: _eof_seen
+            if (_group_ended) return;                      // `/` on this record
+            if (_is_blank_record(buf) || _is_comment_line(buf)) continue;
+            const char* q = buf;
+            while (*q == ' ' || *q == '\t') ++q;
+            if (*q == '&' || *q == '$') {
+                if (pos >= 0) std::fseek(fp, pos, SEEK_SET);
+                return;
+            }
+            // Any other record is this group's data (every add has already
+            // run), so it is consumed.
+        }
     }
 
     // One record of the tail scan: the records the builder already holds are

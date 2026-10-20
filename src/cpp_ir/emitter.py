@@ -1006,6 +1006,8 @@ def _emit_read(stmt: CppReadStmt, lines: List[str], indent: int) -> None:
             lines.append(ind + f"    auto {var} = {''.join(nml_parts)};")
             for add in adds:
                 lines.append(ind + f"    {var}{add};")
+            if iostat:
+                lines.append(ind + f"    {var}{iostat};")
             if stmt.end_label:
                 lines.append(
                     ind + f"    if ({var}.was_eof()) goto label_{stmt.end_label};")

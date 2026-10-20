@@ -86,6 +86,10 @@ class CppStructBinding:
     #: its result type (the interface statement is that procedure's
     #: declaration, F2018 15.4.3.2).
     iface: str = ""
+    #: ``DEFERRED`` (R446): the binding names an INTERFACE, not a procedure
+    #: of this code, so it has no callable target (see
+    #: ``hir.bindings.defined_io_specific``).
+    deferred: bool = False
 
 
 @dataclass
@@ -670,6 +674,37 @@ class CppWriteStmt(CppStatement):
     nml_group: str = ""
     namelist_items: List[Tuple[str, 'CppExpression']] = field(default_factory=list)
     unformatted: bool = False
+
+
+@dataclass
+class CppDefinedIoWriteStmt(CppStatement):
+    """A WRITE of a derived-type item through its DEFINED-I/O procedure.
+
+    F2018 12.6.4.8: when a type declares ``generic :: write(formatted) => p``,
+    a formatted or list-directed WRITE of an object of that type calls ``p``
+    with the fixed dummy list ``(dtv, unit, iotype, v_list, iostat, iomsg)``
+    instead of transferring the object's components.  ``iotype`` is the DT
+    edit descriptor's own iotype string (``"DT"``, ``"DTabc"``) or
+    ``"LISTDIRECTED"``; ``v_list`` is always empty (measured on both
+    reference processors, which pass a zero-size array).
+
+    ``internal_file`` names a CHARACTER internal-file target: the emitter
+    then installs the runtime's internal unit around the call, so the
+    procedure's own transfers land in that object (see the runtime's
+    ``internal_io_begin`` / ``internal_io_end``).  ``unit`` is the external
+    unit expression otherwise.
+    """
+    proc_symbol: str = ""
+    object_expr: Optional['CppExpression'] = None
+    #: The object expression is a POINTER/ALLOCATABLE descriptor
+    #: (``f2c::scalar_ptr``): the passed-object dummy is the plain type, so
+    #: the TARGET crosses (``f2c::target_object``), never the descriptor.
+    object_is_descriptor: bool = False
+    unit: str = ""
+    internal_file: Optional[str] = None
+    iotype: str = "DT"
+    iostat_var: Union[str, 'CppExpression', None] = None
+    int_width: int = 4
 
 
 @dataclass

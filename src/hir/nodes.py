@@ -521,6 +521,10 @@ class HirStructureBinding:
     #: the only identification of its procedure — and the interface statement
     #: is that procedure's declaration (F2018 15.4.3.2).
     iface: str = ""
+    #: ``DEFERRED`` (R446): the binding binds no procedure of this code — the
+    #: implementing procedure is chosen by the dynamic type.  A DEFINED-I/O
+    #: generic that dispatches to such a specific cannot be called statically.
+    deferred: bool = False
 
 
 @dataclass

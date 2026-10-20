@@ -171,6 +171,42 @@ def _extends_ancestor(actual_ident: str, dummy_ident: str,
         cur = extends.get(cur, '')
     return False
 
+#: The DEFINED-I/O generic-spec spellings (F2018 R501).  The mode word is part
+#: of the generic-spec, not a specific binding name — the parser records the
+#: full spelling as the binding's name (``"write(formatted)"``), exactly as it
+#: records ``"assignment(=)"`` for a defined assignment.
+DEFINED_IO_WRITE_FORMATTED = "write(formatted)"
+DEFINED_IO_READ_FORMATTED = "read(formatted)"
+
+
+def defined_io_specific(struct_bindings: Dict[str, Dict[str, Any]],
+                        type_name: str,
+                        generic_spec: str) -> Optional[str]:
+    """The procedure a derived type's DEFINED-I/O generic calls, or ``None``.
+
+    F2018 12.6.4.8: a type that declares ``generic :: write(formatted) => s``
+    has its I/O performed by ``s`` — the specific binding named in the
+    generic-spec (R501), resolved in the SAME type's binding table (R450).
+
+    ``None`` means the type declares no such generic, or its specific is
+    DEFERRED (it names an interface, not a procedure of this code), which is
+    exactly the case where no static call exists and the dynamic type would
+    have to choose the procedure.  The DECLARATION is the authority: no
+    consumer may guess from a name or from the presence of a procedure.
+    """
+    table = (struct_bindings or {}).get((type_name or '').lower()) or {}
+    generic = table.get((generic_spec or '').lower())
+    if generic is None:
+        return None
+    for name in (getattr(generic, 'generics', None) or []):
+        specific = table.get((name or '').lower())
+        if specific is None or getattr(specific, 'deferred', False):
+            continue
+        target = getattr(specific, 'target', '') or ''
+        if target:
+            return target
+    return None
+
 
 def select_generic_target(binding: Any, struct_bindings: Dict[str, Any],
                           actual_types: List[Optional[Any]],

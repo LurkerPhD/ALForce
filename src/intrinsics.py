@@ -1402,6 +1402,20 @@ FORTRAN_INTRINSIC_TO_C = {
     # CHARACTER array — so the builder needs the target, not a unit number.
     "_WRITE_NAMELIST_INTERNAL": "f2c::write_namelist_internal",
     "_READ_NAMELIST_INTERNAL":  "f2c::read_namelist_internal",
+    # A defined-I/O transfer of an INTERNAL file (F2018 12.6.4.8): the
+    # procedure's own writes go to the runtime's internal unit, and these
+    # two calls install / retire the frame that receives them and stores
+    # the result in the parent's CHARACTER object.
+    # The object a NON-descriptor dummy associates with, for an actual that
+    # IS a pointer/allocatable descriptor (F2018 15.5.2.4) — the same
+    # adapter the call path uses.
+    "_TARGET_OBJECT":    "f2c::target_object",
+    # The unit number a defined-I/O procedure is handed for an INTERNAL
+    # file (see runtime/unit_manager.h): the runtime's own convention, so
+    # the call site states it by name.
+    "_INTERNAL_UNIT_NUMBER": "f2c::internal_unit_number",
+    "_DEFINED_IO_BEGIN": "f2c::internal_io_begin",
+    "_DEFINED_IO_END":   "f2c::internal_io_end",
     "_SPRINTF":        "f2c::sprintf",
     "_SSCANF":        "f2c::sscanf",
     # An internal file that is a CHARACTER ARRAY: its records are its

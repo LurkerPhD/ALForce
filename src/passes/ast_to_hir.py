@@ -2451,6 +2451,7 @@ class FortranASTToHIRPass(Pass):
                     nopass=bool(b.get("nopass", False)),
                     pass_arg=(b.get("pass_arg", "") or "").lower(),
                     iface=(b.get("iface", "") or "").lower(),
+                    deferred=bool(b.get("deferred", False)),
                     generics=[str(g).lower()
                               for g in (b.get("generics", []) or [])],
                 )

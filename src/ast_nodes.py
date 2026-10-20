@@ -966,6 +966,10 @@ class TypeBoundProcedure:
     nopass: bool = False
     pass_arg: str = ""
     generics: list = field(default_factory=list)
+    #: ``DEFERRED`` (R446): the binding names an INTERFACE, not a procedure
+    #: of this code.  A defined-I/O generic whose specific is deferred has
+    #: no procedure this build could call (F2018 12.6.4.8.3).
+    deferred: bool = False
     #: ``procedure (iface-name) :: binding`` (R446): the interface-name names
     #: the binding's procedure when there is no ``=> target`` — in particular
     #: for a DEFERRED binding, whose implementing procedure is chosen at run

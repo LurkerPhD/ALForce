@@ -14,12 +14,13 @@ import re
 
 from src.cpp_ir.nodes import (
     CppStatement, CppExprStmt, CppWriteStmt, CppReadStmt,
+    CppDefinedIoWriteStmt,
     CppOpenStmt, CppCloseStmt, CppInquireStmt,
     CppRewindStmt, CppBackspaceStmt, CppEndfileStmt,
 )
 from src.cpp_ir.cpp_types import (
     CppNamedType, CppArrayType, CppType, is_aliased_logical_cpp_type,
-    is_logical_cpp_type,
+    is_logical_cpp_type, is_scalar_descriptor_type,
 )
 from src.cpp_ir.expressions import (
     CppAsLogical, CppFunctionCall, CppLiteral, CppExpression, CppVariableRef,
@@ -29,7 +30,10 @@ from src.hir.nodes import (
     HirMemberAccess, HirVariable, HirArrayRef, HirFunctionCall, HirExpr,
     HirIoStmt, HirStmt, HirSubstringRef, HirLiteral,
 )
+from src.hir.bindings import (DEFINED_IO_WRITE_FORMATTED,
+                              defined_io_specific)
 from src.hir.owning import descriptor_element_type as _descriptor_element_type
+from src.hir.proc_owner import module_proc_owner as _module_proc_owner
 from src.abi.mangle import safe_ident as _safe_ident
 from src.lowering.expr_hir import lower_expr, LowerContext, external_module_var_ref
 from src.intrinsics import (FORTRAN_INTRINSIC_TO_C, intrinsic_module_constant_ref,
@@ -1351,6 +1355,7 @@ def lower_io(stmt: HirIoStmt, ctx: LowerContext,
     io_type = stmt.io_type.upper()
     unit = _unit_str(stmt.unit, ctx, io_type)
     fmt_raw_orig = stmt.fmt or "*"
+    nml_group = getattr(stmt, 'nml_group', '') or ''
 
     fmt_raw, fmt_expr, fmt = _resolve_io_fmt(
         stmt, fmt_raw_orig, format_labels, ctx)
@@ -1378,6 +1383,17 @@ def lower_io(stmt: HirIoStmt, ctx: LowerContext,
             and fmt_raw_orig.strip() == "*"):
         logical_tag = _is_logical_item if internal_file_str \
             else _is_aliased_logical_item
+    # DEFINED DERIVED-TYPE I/O (F2018 12.6.4.8): a formatted or
+    # list-directed WRITE of an object whose type declares
+    # ``generic :: write(formatted)`` transfers it by CALLING that procedure
+    # (with unit / iotype / v_list / iostat / iomsg), not by handing the
+    # object to the ordinary writer.  Checked before the item expansion: a
+    # defined-I/O type's components are not its transfer representation.
+    if io_type in ("WRITE", "PRINT") and not nml_group:
+        dtio = _defined_io_write(stmt, ctx, fmt, fmt_expr, unit,
+                                 internal_file_str)
+        if dtio is not None:
+            return dtio
     item_exprs = _lower_io_items(io_type, io_items, ctx,
                                  is_formatted=is_formatted,
                                  logical_tag=logical_tag)
@@ -1402,6 +1418,135 @@ def lower_io(stmt: HirIoStmt, ctx: LowerContext,
 # ═══════════════════════════════════════════════════════════════════
 # WRITE / PRINT lowering
 # ═══════════════════════════════════════════════════════════════════
+
+# ── DEFINED DERIVED-TYPE I/O (F2018 12.6.4.8) ──────────────────────
+
+# A DT edit descriptor inside a format: ``DT``, ``DT'iotype'`` or
+# ``DT"iotype"``.  The mode word and the quoted iotype are the descriptor's
+# own syntax (R1306), and the iotype string handed to the defined-I/O
+# procedure is ``"DT"`` followed by that literal's characters (measured on
+# gfortran: ``(DT'abc')`` passes ``DTabc``).
+_DT_DESCRIPTOR_RE = re.compile(
+    r"(?i)(?<![A-Z0-9_])DT(?:'([^']*)'|\"([^\"]*)\")?(?=\s*[,)/])")
+
+
+def _dt_iotype(fmt_literal: str) -> Optional[str]:
+    """The iotype string of a literal format's DT edit descriptor, or ``None``.
+
+    ``None`` means the format carries no DT descriptor — the write is then an
+    ordinary formatted transfer, even for a type that declares defined I/O
+    (F2018 12.6.4.8 applies to the DT edit descriptor and to list-directed
+    formatting only).
+    """
+    if not fmt_literal or len(fmt_literal) < 2:
+        return None
+    if not (fmt_literal.startswith('"') and fmt_literal.endswith('"')):
+        return None
+    m = _DT_DESCRIPTOR_RE.search(fmt_literal[1:-1])
+    if m is None:
+        return None
+    if m.group(1) is not None:
+        return "DT" + m.group(1)
+    if m.group(2) is not None:
+        return "DT" + m.group(2)
+    return "DT"
+
+
+def _defined_io_write(stmt: HirIoStmt, ctx: LowerContext, fmt: str,
+                      fmt_expr: Optional[CppExpression], unit: str,
+                      internal_file: Optional[str]) -> Optional[List[CppStatement]]:
+    """Lower a WRITE of a defined-I/O object to a call of its procedure.
+
+    F2018 12.6.4.8.2: a formatted or list-directed WRITE of an object whose
+    type declares ``generic :: write(formatted) => p`` transfers it by calling
+    ``p(dtv, unit, iotype, v_list, iostat, iomsg)`` — never by transferring
+    the object's components, and never by handing the C++ struct to the
+    ordinary writer (which has no arm for it).
+
+    ``None`` means this statement is not that case: the item list is not the
+    single scalar object the call form handles, the type declares no such
+    generic, or its specific is DEFERRED (the implementing procedure is then
+    chosen by the dynamic type, which this build does not carry for a
+    ``class(t)`` dummy).  Every one of those is read from the declaration —
+    the binding table and the format's own DT descriptor — never inferred
+    from a name.
+    """
+    live = [i for i in (stmt.io_list or []) if i is not None]
+    if len(live) != 1 or fmt_expr is not None:
+        return None
+    # Every control specifier this node does not carry would be silently
+    # dropped, which is worse than leaving the statement to the path that
+    # fails loudly.  (None of them changes what the procedure is called
+    # with; they change what the statement does around it.)
+    if (getattr(stmt, 'err_label', 0) or getattr(stmt, 'end_label', 0)
+            or getattr(stmt, 'rec', None) or getattr(stmt, 'pos', None)
+            or (getattr(stmt, 'advance', '') or '')):
+        return None
+    # A list-directed transfer is the other defined-I/O case (F2018
+    # 12.6.4.8.2); iotype is LISTDIRECTED.  Anything else must carry a DT
+    # edit descriptor in a LITERAL format — a run-time format could hold one
+    # this translation cannot see, and guessing it would be wrong.
+    iotype: Optional[str] = None
+    if (getattr(stmt, 'fmt', '') or '') == "*" and not stmt.fmt_label:
+        iotype = "LISTDIRECTED"
+    else:
+        iotype = _dt_iotype(fmt)
+        if iotype is None:
+            return None
+    item = live[0]
+    t = getattr(item, 'cpp_type', None)
+    if not isinstance(t, CppNamedType) or not t.name:
+        return None
+    type_name = t.name.lower()
+    specific = defined_io_specific(ctx.struct_bindings, type_name,
+                                   DEFINED_IO_WRITE_FORMATTED)
+    if not specific:
+        return None
+    module = _module_proc_owner(
+        specific, ctx,
+        declaring_module=(ctx.struct_modules or {}).get(type_name, ''))
+    obj = lower_expr(item, ctx)
+    if obj is None:
+        return None
+    return [CppDefinedIoWriteStmt(
+        proc_symbol=_module_symbol(module, specific),
+        object_expr=obj,
+        object_is_descriptor=_is_pointer_object(item, ctx),
+        unit=unit,
+        internal_file=internal_file or None,
+        iotype=iotype,
+        iostat_var=_lower_iostat_spec(stmt.iostat_var or "", ctx) or None,
+        int_width=ctx.int_width,
+    )]
+
+
+def _is_pointer_object(item: HirExpr, ctx: LowerContext) -> bool:
+    """Whether an I/O item's DECLARED object is a pointer descriptor.
+
+    The item's own ``cpp_type`` is the object's declared TYPE (the derived
+    type), so it cannot answer this — a pointer and a plain object of the
+    same type have the same one.  The DECLARATION does, and it is the same
+    authority every other argument-association decision reads: the symbol
+    table for a name, the owning type's member table for a component.
+    """
+    if isinstance(item, HirVariable):
+        sym = ctx.global_symbols.get(item.name.lower())
+        return is_scalar_descriptor_type(getattr(sym, 'cpp_type', None))
+    if isinstance(item, HirMemberAccess) and item.target is not None:
+        tt = getattr(item.target, 'cpp_type', None)
+        if not isinstance(tt, CppNamedType) or not tt.name:
+            return False
+        table = (ctx.struct_members or {}).get(tt.name.lower()) or {}
+        info = table.get((item.member or '').lower())
+        return info is not None and is_scalar_descriptor_type(info[0])
+    return False
+
+
+def _module_symbol(module: str, name: str) -> str:
+    """The ABI symbol a module procedure is called through."""
+    from src.abi.target import DEFAULT_TARGET
+    return DEFAULT_TARGET.call_symbol(name, module)
+
 
 def _lower_write(stmt: HirIoStmt, ctx: LowerContext,
                  unit: str, fmt: str,

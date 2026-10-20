@@ -460,6 +460,60 @@ inline int f2c_unformatted_recl_unit() {
 #endif
 }
 
+// ═══════════════════════════════════════════════════════════════
+// The DEFINED-I/O internal unit (F2018 12.6.4.8)
+//
+// A defined-I/O procedure receives an INTEGER unit and transfers through it
+// (``write(unit, ...)`` / ``read(unit, ...)``).  For an INTERNAL file the
+// processor has no unit number: it hands the procedure a private one and
+// routes the procedure's transfers into the parent's internal file.
+// gfortran uses -10 for it (measured; ``runtime/f2c_dtio.h`` documents the
+// observation), so this runtime registers the same number.
+//
+// The frame is a thread-local STACK because defined I/O nests — a
+// procedure may write another object of a defined-I/O type, which calls
+// that type's procedure against the SAME unit (gap_dg_pr107872:
+// ``write(unit,'(dt)') this%next`` inside ``write_t``).
+//
+// Each WRITE statement inside the procedure formats its record into a
+// private memstream (``fp``), and the builder appends the statement's text
+// to ``text`` when the statement ends.  The record-break characters the
+// FORMAT carries ('/' → '\n') stay in that text because they are record
+// boundaries; a statement's own terminating newline does not, because
+// transfers to the internal unit of a defined-I/O procedure accumulate in
+// ONE record (measured on gfortran: two consecutive ``write(lun,'(a)')``
+// statements leave "A: 7X" in record 1, not one record each).  The
+// destination is filled by ``internal_io_end`` when the call returns.
+// ═══════════════════════════════════════════════════════════════
+// gfortran hands a defined-I/O procedure -10 for an internal file and ifort
+// hands it -6 (both measured by printing the UNIT= dummy).  The number only
+// has to match the processor a MIXED build's other side uses; a fully
+// converted program is self-consistent either way.
+#ifdef F2C_COMPILER_IFORT
+inline constexpr int internal_unit_number = -6;
+#else
+inline constexpr int internal_unit_number = -10;
+#endif
+
+struct internal_io_frame {
+    FILE* fp = nullptr;      // per-statement memstream (see the block above)
+    char* buf = nullptr;     // its buffer, updated by fflush
+    size_t size = 0;         // its current length, updated by fflush
+    std::string text;        // the accumulated formatted stream
+    internal_io_frame* prev = nullptr;
+};
+
+inline thread_local internal_io_frame* internal_io_top = nullptr;
+
+// The transfer stream for a defined-I/O procedure's internal unit, or
+// nullptr when no frame is active (a program that writes to a unit the
+// processor never handed out).
+inline FILE* internal_io_transfer_fp(int unit) {
+    if (unit != internal_unit_number || internal_io_top == nullptr)
+        return nullptr;
+    return internal_io_top->fp;
+}
+
 struct UnitInfo {
     FILE* fp = nullptr;
     std::string filename;
@@ -1507,6 +1561,11 @@ public:
     // error into a no-op on a freshly created empty file.  Only a transfer
     // makes the connection, which is exactly what the standard says.
     FILE* get_transfer_fp(int unit) {
+        // The DEFINED-I/O internal unit has no connection in this registry:
+        // its stream belongs to the active thread-local frame (see the
+        // internal_io_frame block above), and a transfer to it must reach
+        // that stream — never implicitly OPEN unit -10 as a file.
+        if (unit == internal_unit_number) return internal_io_transfer_fp(unit);
         FILE* fp = get_fp(unit);
         if (fp) return fp;
         // Unit 0 is the preconnected error unit and is not implicitly
@@ -2680,6 +2739,10 @@ inline UnitManager& units() { return UnitManager::instance(); }
 // pure-C++ programs are no-ops (registered_with_fortran is false /
 // weak symbols stay NULL).
 inline void f2c_sync_position_from_fortran(int unit) {
+    // The defined-I/O internal unit is this runtime's own frame, not a
+    // connection either compiler's runtime knows: flushing it there would
+    // flush an unrelated native unit -10.
+    if (unit == internal_unit_number) return;
     f2c_flush_fortran_unit(unit);
     UnitManager::instance().sync_position_from_fortran(unit);
 }

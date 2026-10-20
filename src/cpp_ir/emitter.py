@@ -29,7 +29,7 @@ from src.cpp_ir.nodes import (
     CppOmpDirective,
     CppFor, CppIf, CppWhile, CppGoto, CppContinue, CppBreak, CppLabel, CppSwitch,
     CppLambda,
-    CppWriteStmt, CppReadStmt,
+    CppWriteStmt, CppReadStmt, CppDefinedIoWriteStmt,
     CppOpenStmt, CppCloseStmt, CppInquireStmt,
     CppRewindStmt, CppBackspaceStmt, CppEndfileStmt,
     CppWhereStmt, CppForallStmt, CppCommonBlock,
@@ -889,6 +889,62 @@ def _emit_internal_write(stmt: CppWriteStmt, fmt: str, lines: List[str],
     _emit_io_body(body, decl, ind, lines)
 
 
+#: The IOMSG= buffer a defined-I/O procedure is handed.  The standard leaves
+#: its length to the caller (F2018 12.6.4.8.2 passes a CHARACTER dummy of
+#: whatever length the processor chose), so one width serves every call.
+DTIO_IOMSG_LEN = 256
+
+
+def _emit_defined_io_write(stmt: 'CppDefinedIoWriteStmt', lines: List[str],
+                           indent: int) -> None:
+    """Emit a WRITE of a derived-type item through its DEFINED-I/O procedure.
+
+    F2018 12.6.4.8.2: the procedure is called with the fixed dummy list
+    ``(dtv, unit, iotype, v_list, iostat, iomsg)``.  The generated callee is
+    an ordinary ABI subroutine, so every argument crosses by address; the
+    two CHARACTER dummies also carry their hidden lengths (a length slot is
+    always ``f2c_i4`` — ``type_mapping.f2c_len_type_name``).
+
+    An INTERNAL file has no unit number, so the block brackets the call with
+    the runtime's internal-unit frame: the procedure's own transfers then
+    reach the parent's CHARACTER object (see the runtime's
+    ``internal_io_begin`` / ``internal_io_end``).
+    """
+    ind = "    " * indent
+    itype = default_int_type_name(stmt.int_width)
+    obj = stmt.object_expr.render(emit_type) if stmt.object_expr else ""
+    iotype = stmt.iotype.replace('\\', '\\\\').replace('"', '\\"')
+    body: List[str] = []
+    if stmt.internal_file:
+        body.append(f"{_RN('_DEFINED_IO_BEGIN')}();")
+        unit_init = _RN('_INTERNAL_UNIT_NUMBER')
+    else:
+        unit_init = stmt.unit or "6"
+    body.append(f"{itype} _f2c_dtio_unit = {unit_init};")
+    from src.type_mapping import fortran_descriptor_type_name as _fdt
+    body.append(f"{_fdt(itype, 1)} _f2c_dtio_vlist = {{}};")
+    if stmt.iostat_var is not None:
+        iostat_arg = "&(" + _render_iostat_arg(stmt.iostat_var) + ")"
+    else:
+        body.append(f"{itype} _f2c_dtio_iostat = 0;")
+        iostat_arg = "&_f2c_dtio_iostat"
+    from src.type_mapping import fstring_type_name as _fst
+    body.append(f'{_fst(DTIO_IOMSG_LEN)} _f2c_dtio_iomsg = "";')
+    body.append(f'char _f2c_dtio_iotype[] = "{iotype}";')
+    if stmt.object_is_descriptor:
+        obj = f"{_RN('_TARGET_OBJECT')}({obj})"
+    else:
+        obj = f"(void*)(&({obj}))"
+    body.append(
+        f"{stmt.proc_symbol}({obj}, (void*)&_f2c_dtio_unit, "
+        f"(void*)_f2c_dtio_iotype, (void*)&_f2c_dtio_vlist, {iostat_arg}, "
+        f"(void*)_f2c_dtio_iomsg.data(), {len(stmt.iotype)}, "
+        f"{DTIO_IOMSG_LEN});")
+    if stmt.internal_file:
+        body.append(f"{_RN('_DEFINED_IO_END')}({stmt.internal_file});")
+    _emit_io_body(body, [], ind, lines, block=True)
+
+
 def _is_literal_direct_write(stmt: CppWriteStmt) -> bool:
     """True when a WRITE can use the f2c::write(..., f2c::literal) overload.
 
@@ -1686,6 +1742,7 @@ _EMIT_STMT_DISPATCH: Dict[type, Callable[[Any, List[str], int], None]] = {
     CppSwitch: _emit_switch,
     CppLambda: _emit_lambda,
     CppWriteStmt: _emit_write,
+    CppDefinedIoWriteStmt: _emit_defined_io_write,
     CppReadStmt: _emit_read,
     CppOpenStmt: _emit_open,
     CppCloseStmt: _emit_close,

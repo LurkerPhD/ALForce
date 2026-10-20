@@ -2556,6 +2556,25 @@ class FortranParser(_ExprMixin):
                     text = str(self.advance().value).lower()
                     if not name:
                         name = text
+                        # A DEFINED-I/O generic-spec (F2018 R501:
+                        # ``READ (FORMATTED)`` / ``WRITE (UNFORMATTED)``).
+                        # The parenthesised mode is part of the generic-spec
+                        # itself, not a specific binding: recording it as a
+                        # specific made ``generic :: write(formatted) => s``
+                        # indistinguishable from a generic with a specific
+                        # named ``formatted``, and the defined-I/O lookup
+                        # then had no way to name the binding it wants.  It
+                        # is recorded under its full spelling, exactly as
+                        # ``assignment(=)`` records its own spec above.
+                        if (text in ("read", "write")
+                                and self.peek().kind == TokenKind.DELIMITER
+                                and self.peek().value == "("):
+                            self.advance()  # '('
+                            if self.peek().kind in (TokenKind.IDENTIFIER,
+                                                    TokenKind.KEYWORD):
+                                name = (f"{text}("
+                                        f"{str(self.advance().value).lower()})")
+                            self.match(TokenKind.DELIMITER, ")")
                     else:
                         specifics.append(text)
                     continue
@@ -2605,6 +2624,11 @@ class FortranParser(_ExprMixin):
                     if depth == 0:
                         break
         nopass = False
+        # ``DEFERRED`` (R446): the binding binds no procedure of this code;
+        # its ``procedure(iface)`` declaration names an interface instead.
+        # Recorded because that is what tells a DEFINED-I/O lookup whether
+        # the specific it found has a procedure to call at all.
+        deferred = False
         # ``PASS [(arg-name)]`` (R447 pass-arg-spec): the name is the DUMMY of
         # the target that receives the passed object.  It is the binding
         # declaration's own answer to "which dummy is the passed object" —
@@ -2630,6 +2654,8 @@ class FortranParser(_ExprMixin):
                 break
             if str(tok.value).upper() == "NOPASS":
                 nopass = True
+            if str(tok.value).upper() == "DEFERRED":
+                deferred = True
             if str(tok.value).upper() == "PASS":
                 self.advance()
                 if self.peek().kind == TokenKind.DELIMITER \
@@ -2695,7 +2721,8 @@ class FortranParser(_ExprMixin):
                         target = str(self.advance().value).lower()
                 tdecl.bindings.append(TypeBoundProcedure(
                     name=binding_name, target=target, nopass=nopass,
-                    pass_arg=pass_arg, iface=iface_name))
+                    pass_arg=pass_arg, iface=iface_name,
+                    deferred=deferred))
                 continue
             self.advance()  # skip unexpected tokens
 

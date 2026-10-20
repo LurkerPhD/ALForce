@@ -4100,6 +4100,22 @@ struct inquire_unit_builder {
     bool exec() {
         if (_executed) return _ok;
         _executed = true;
+        // A DEFINED-I/O procedure's unit for an INTERNAL file is not a
+        // connection (see runtime/unit_manager.h's internal_io_frame block),
+        // so no specifier of it can be answered: INQUIRE reports its own
+        // "this is an internal file" error and leaves the answers undefined.
+        // Both reference processors were measured on the shape a defined-I/O
+        // procedure uses (``INQUIRE(UNIT=lun, SIZE=n, IOSTAT=ios)`` with
+        // ``lun`` the unit handed to it): gfortran answers 5018, ifort 90.
+        if (unit == internal_unit_number) {
+            _ok = false;
+#ifdef F2C_COMPILER_IFORT
+            if (iostat_ptr_.is_bound()) iostat_ptr_.assign(90);
+#else
+            if (iostat_ptr_.is_bound()) iostat_ptr_.assign(5018);
+#endif
+            return _ok;
+        }
         auto& info = units().get_info(unit);
         _ok = true;
         // EXIST= asks whether the UNIT exists, not whether it is currently

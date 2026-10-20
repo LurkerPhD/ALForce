@@ -2909,6 +2909,13 @@ struct write_builder {
     void _init_write_builder() {
         f2c_write_depth++;
         if (f2c_write_depth > 1) _suppressed = true;
+        // A DEFINED-I/O procedure's transfer to the internal unit: each
+        // STATEMENT formats into the frame's private memstream from the
+        // start (see runtime/unit_manager.h's internal_io_frame block).
+        if (unit_num == internal_unit_number && internal_io_top
+                && internal_io_top->fp) {
+            rewind(internal_io_top->fp);
+        }
         // One fetch of the process-lifetime singleton for the whole
         // preamble (it is constructed once and never replaced).
         UnitManager& U = units();
@@ -4503,6 +4510,30 @@ struct write_builder {
             iostat_ptr.assign(_reject_code);
             iomsg_ptr.assign(_reject_msg);
             _discard_batching();
+        }
+        // ── The DEFINED-I/O internal unit ──
+        // The statement's formatted text belongs to the frame the
+        // defined-I/O procedure is running under, not to any file.  A
+        // statement's own record terminator is dropped: transfers to this
+        // unit accumulate in ONE record (measured on gfortran; see
+        // runtime/unit_manager.h), while the record breaks the FORMAT
+        // carries ('/' → '\n') stay in the text.
+        if (unit_num == internal_unit_number) {
+            _flush_batched();
+            internal_io_frame* _fr = internal_io_top;
+            if (_fr && fp) {
+                fflush(fp);
+                size_t _n = _fr->size;
+                const char* _p = _fr->buf;
+                if (_n && _p) {
+                    size_t _len = _n;
+                    const bool _advancing =
+                        !(advance_val && std::strcmp(advance_val, "NO") == 0);
+                    if (_advancing && _len && _p[_len - 1] == '\n') --_len;
+                    _fr->text.append(_p, _len);
+                }
+                iostat_ptr.assign(0);
+            }
             return;
         }
         if (!fp) { write_error = true; iostat_ptr.assign(5007); return; }
@@ -7235,6 +7266,82 @@ inline void write_unformatted(int unit, const void* data, size_t size) {
 inline void read_unformatted(int unit, void* data, size_t size) {
     FILE* fp = units().get_transfer_fp(unit);
     if (fp) fread(data, 1, size, fp);
+}
+
+// ═══════════════════════════════════════════════════════════════
+// DEFINED-I/O internal transfer (F2018 12.6.4.8)
+//
+//   Fortran:  WRITE (msg, '(DT)') obj        ! obj has generic write(formatted)
+//   C++:      f2c::internal_io_begin();
+//             ...call the type's defined-I/O procedure with unit -10...
+//             f2c::internal_io_end(msg);
+//
+// The procedure's own transfers go through the ordinary write path with
+// the unit number the processor handed it (``internal_unit_number``), and
+// the builder appends each statement's formatted text to the frame's
+// ``text`` (see runtime/unit_manager.h).  ``internal_io_end`` distributes
+// that stream into the parent's CHARACTER internal file:
+//
+//   * a CHARACTER ARRAY is a file whose RECORDS are its elements (F2018
+//     12.6.2.2), so the text is split at the record breaks the FORMAT
+//     produced and one padded record is stored per element — the same
+//     distribution a whole-variable internal WRITE performs
+//     (``_sprintf_array_distribute``);
+//   * a scalar CHARACTER internal file has one record, so the whole text
+//     becomes it.  Measured on gfortran: several transfers inside the
+//     procedure concatenate into that one record.
+// ═══════════════════════════════════════════════════════════════
+// A CHARACTER ARRAY (as opposed to one CHARACTER object): its flat ELEMENT is
+// itself a string, i.e. it states a capacity of its own.  Asked of the element
+// because ``fstring<N>`` has a ``flat_elem`` too (it yields the raw ``char``),
+// and dispatching a scalar internal file down the array path would then
+// distribute one record per character.
+template<typename T, typename = void>
+struct is_char_array_like : std::false_type {};
+template<typename T>
+struct is_char_array_like<T, std::void_t<decltype(
+    std::declval<T&>().flat_elem(0).capacity())>> : std::true_type {};
+
+// Push a frame for one defined-I/O transfer of an INTERNAL file.  The
+// generated statement calls this immediately before the procedure and
+// ``internal_io_end`` immediately after it.
+inline void internal_io_begin() {
+    internal_io_frame* fr = new internal_io_frame();
+    fr->fp = open_memstream(&fr->buf, &fr->size);
+    fr->prev = internal_io_top;
+    internal_io_top = fr;
+}
+
+// Pop the frame and store its formatted stream into the CHARACTER
+// internal-file target *dest*.  ``Target&`` is `fstring<N>`,
+// `fstring_view`, `fstring_dyn`, or an array of them; nothing here names a
+// type, so no declaration in the generated code has to.
+template<typename Target>
+inline void internal_io_end(Target& dest) {
+    internal_io_frame* fr = internal_io_top;
+    if (fr == nullptr) return;
+    internal_io_top = fr->prev;
+    const std::string& text = fr->text;
+    if constexpr (is_char_array_like<Target>::value) {
+        // A CHARACTER ARRAY: one record per element, in element order.
+        _sprintf_array_distribute(dest, text.data(), text.size());
+    } else {
+        // A scalar internal file: its one record is the whole stream.  The
+        // record breaks a FORMAT carried are not characters of an internal
+        // file, so they are dropped (measured: gfortran concatenates the
+        // procedure's transfers into the one record).
+        std::string flat;
+        flat.reserve(text.size());
+        for (char c : text) if (c != '\n') flat.push_back(c);
+        const size_t cap = dest.capacity();
+        if (cap) {
+            std::memset(dest.data(), ' ', cap);
+            size_t n = flat.size() < cap ? flat.size() : cap;
+            if (n) std::memcpy(dest.data(), flat.data(), n);
+        }
+    }
+    if (fr->fp) fclose(fr->fp);
+    delete fr;
 }
 
 } // namespace f2c

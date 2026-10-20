@@ -3232,6 +3232,7 @@ class FortranASTToHIRPass(Pass):
         value = node.get("value")
         kind = node.get("kind", 0) or 0
         kind_name = node.get("kind_name", "") or ""
+        # ``raw`` is set ONLY for a radix (BOZ) literal — its source form
         if lit_type in ("COMPLEX", "DOUBLE_COMPLEX") and isinstance(value, list):
             # The result lands in ``HirLiteral.value`` (declared ``Any``: the
             # complex form is a two-element component list, every other form

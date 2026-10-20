@@ -1934,6 +1934,29 @@ class _DictScope:
         return self._symbol(name)
 
 
+def _real_component_width(target_cpp_type: Optional[Any]) -> Optional[int]:
+    """The REAL component width (bytes) of a real/complex *target*, or None.
+
+    ``f2c_r4``/``f2c_r8`` state their own width; ``f2c_c8``/``f2c_c16`` state
+    the COMPLEX width, so their component comes from the one table that
+    defines the mapping (``intrinsics._COMPLEX_COMPONENT_WIDTH``) rather than
+    from a second division here.
+    """
+    from src.cpp_ir.cpp_types import CppArrayType, is_complex_cpp_type, \
+        is_float_cpp_type
+    from src.intrinsics import _COMPLEX_COMPONENT_WIDTH
+    _t = target_cpp_type
+    if isinstance(_t, CppArrayType):
+        _t = _t.element_type
+    name = (getattr(_t, 'name', '') or '').lower()
+    if is_complex_cpp_type(_t):
+        return _COMPLEX_COMPONENT_WIDTH.get(name)
+    if is_float_cpp_type(_t):
+        m = re.search(r'(\d+)$', name)
+        return int(m.group(1)) if m else None
+    return None
+
+
 def _resolve_literal(expr: HirLiteral, target_cpp_type: Optional[Any], param_values: Optional[Dict[str, str]],
                      renames: Optional[Mapping[str, str]] = None) -> Optional[str]:
     """Resolve a HirLiteral to its C++ literal text."""

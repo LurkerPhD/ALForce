@@ -2432,6 +2432,25 @@ inline fstring<N> transfer(const arr<V, K>& src, const fstring<N>& /*mold*/) {
     return result;
 }
 
+// The same array source with a RUNTIME-LENGTH CHARACTER mold — a
+// ``std::string`` value (REPEAT/TRIM results, a deferred-length string).
+// The result has the MOLD's type and length (F2018 16.9.109), so the bytes
+// that travel are the elements' DATA, cut or blank-padded to that length.
+// Without this overload the generic bit copy took the CONTAINER for the
+// source: the std::string it produced held the array's first characters in
+// its own data pointer, and the copy-out segfaulted (measured:
+// gap_dg_achar_4's ``transfer(merge(...), repeat("x", len(s)))``).
+template<typename V, int K>
+inline std::string transfer(const arr<V, K>& src, const std::string& mold) {
+    const std::size_t n = mold.size();
+    std::string result(n, ' ');
+    const std::size_t src_bytes =
+        static_cast<std::size_t>(src.capacity()) * sizeof(V);
+    const std::size_t copy_n = src_bytes < n ? src_bytes : n;
+    if (copy_n) std::memcpy(&result[0], src.data(), copy_n);
+    return result;
+}
+
 // ── common_ref forwarding for INDEX ───────────────────────────
 // Template argument deduction does not consider user-defined implicit
 // conversions, so INDEX on a COMMON-block CHARACTER (a

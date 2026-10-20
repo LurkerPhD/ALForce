@@ -781,6 +781,10 @@ HIR_EXPR_CHILD_ATTRS = (
     # an expression tree, so a call or a name inside them must reach every
     # walker through the authority like any other child.
     'called_via', 'pointer_target',
+    # A DATA statement's target when it is a DESIGNATOR rather than a plain
+    # name (``data a%p / i /``, F2018 R765): an expression tree whose names
+    # and calls must reach every walker exactly like the two above.
+    'target_designator',
     *HIR_IO_CHAR_EXPR_ATTRS,
 )
 
@@ -1102,6 +1106,12 @@ class HirDataPair:
     """A single variable-initializer pair from DATA."""
     target: str = ""       # variable name
     target_offset: int = 0 # byte offset (for array elements)
+    #: The target as a DESIGNATOR, when it is not a plain variable name — a
+    #: structure component (``data a%p / i /``, F2018 R765).  The string
+    #: ``target`` cannot carry one: the designator needs its own resolved
+    #: type (a pointer component associates, a plain one is assigned), which
+    #: only the expression node has.
+    target_designator: Optional[HirExpr] = None
     target_substr_lo: Optional[HirExpr] = None  # substring low bound (for s4(lo:hi))
     target_substr_hi: Optional[HirExpr] = None  # substring high bound
     value: Optional[HirExpr] = None

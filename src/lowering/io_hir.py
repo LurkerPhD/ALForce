@@ -1532,14 +1532,8 @@ def _is_pointer_object(item: HirExpr, ctx: LowerContext) -> bool:
     if isinstance(item, HirVariable):
         sym = ctx.global_symbols.get(item.name.lower())
         return is_scalar_descriptor_type(getattr(sym, 'cpp_type', None))
-    if isinstance(item, HirMemberAccess) and item.target is not None:
-        tt = getattr(item.target, 'cpp_type', None)
-        if not isinstance(tt, CppNamedType) or not tt.name:
-            return False
-        table = (ctx.struct_members or {}).get(tt.name.lower()) or {}
-        info = table.get((item.member or '').lower())
-        return info is not None and is_scalar_descriptor_type(info[0])
-    return False
+    from src.lowering.expr_hir import _member_declared_type
+    return is_scalar_descriptor_type(_member_declared_type(ctx, item))
 
 
 def _module_symbol(module: str, name: str) -> str:

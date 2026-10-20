@@ -6403,7 +6403,18 @@ class FortranParser(_ExprMixin):
                     break  # not an implied-DO, skip the (
             elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                 name = self.advance().value
-                if self.match(TokenKind.DELIMITER, "("):
+                if self.match(TokenKind.DELIMITER, "%"):
+                    # A DATA target is a DESIGNATOR (F2018 R765), so a
+                    # component of a structure is one too: ``data a%p / i /``
+                    # associates the pointer component.  The chain is the
+                    # expression parser's own (one rule for both); the
+                    # optional ``(lo:hi)`` window of a CHARACTER component is
+                    # the same suffix an array-element target carries.
+                    node = self._parse_member_chain(name, "%")
+                    if self.match(TokenKind.DELIMITER, "("):
+                        node = self._parse_data_substring_suffix(node)
+                    targets.append(node)
+                elif self.match(TokenKind.DELIMITER, "("):
                     targets.append(self._parse_data_array_ref(name))
                 else:
                     targets.append(Identifier(name=name))
@@ -6473,8 +6484,12 @@ class FortranParser(_ExprMixin):
         arr_ref = {"__type__": "ArrayRef", "name": name, "indices": indices}
         return self._parse_data_substring_suffix(arr_ref)
 
-    def _parse_data_substring_suffix(self, arr_ref: dict) -> dict:
-        """Parse an optional ``(lo:hi)`` substring suffix after a DATA array ref."""
+    def _parse_data_substring_suffix(self, arr_ref: Any) -> Any:
+        """Parse an optional ``(lo:hi)`` substring suffix after a DATA target.
+
+        The target may be an array ref or any other designator dict (a
+        member-access chain); the window is attached to it unchanged.
+        """
         if not self.match(TokenKind.DELIMITER, "("):
             return arr_ref
         saved_pos = self.pos

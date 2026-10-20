@@ -7534,6 +7534,16 @@ def _lower_hir_data(stmt: HirDataStmt, hu: HirUnit, ctx: LowerContext) -> Option
 
     stmts: List[CppStatement] = []
     for pair in stmt.pairs:
+        # ── Component designator target: ``data a%p / i /`` (F2018 R765) ──
+        #
+        # The designator's own resolved type decides the statement: a
+        # POINTER component ASSOCIATES with the value (which names a
+        # target), any other component is assigned it.  Both rules already
+        # exist for the pointer-assignment spelling, so they are reused
+        # rather than restated here.
+        if getattr(pair, 'target_designator', None) is not None:
+            stmts.extend(_lower_data_designator(pair, ctx))
+            continue
         target_low = pair.target.lower()
         target_base = target_low.split('(')[0] if '(' in target_low else target_low
         gs = ctx.global_symbols
@@ -7602,6 +7612,32 @@ def _lower_hir_data(stmt: HirDataStmt, hu: HirUnit, ctx: LowerContext) -> Option
         else:
             stmts.extend(_lower_data_scalar(pair, ctx, target_base, tsym))
     return stmts if stmts else None
+
+
+def _lower_data_designator(pair: Any, ctx: LowerContext) -> List[CppStatement]:
+    """Lower a DATA pair whose target is a component DESIGNATOR.
+
+    The declaration of the component — its resolved C++ type — is the
+    authority for which statement the DATA line means: a pointer component is
+    a descriptor, so the value names its TARGET and the statement is the
+    association ``a%p => i`` writes; every other component takes the value.
+    """
+    from src.cpp_ir.cpp_types import is_scalar_descriptor_type
+    from src.lowering.expr_hir import _member_declared_type
+    designator = pair.target_designator
+    lhs = lower_expr(designator, ctx)
+    if lhs is None:
+        return []
+    # The DECLARED member, not the reference's value type: a pointer
+    # component's reference has its POINTEE's type, and only the declaration
+    # says the object is a descriptor (``expr_hir._member_declared_type``).
+    comp_type = _member_declared_type(ctx, designator)
+    if is_scalar_descriptor_type(comp_type):
+        return _lower_data_ptr_assign(pair.value, lhs, ctx, comp_type) or []
+    val = lower_expr(pair.value, ctx)
+    if val is None:
+        return []
+    return [CppExprStmt(expr_obj=CppBinaryOp(left=lhs, op=" = ", right=val))]
 
 
 def _lower_data_array_values(pair: Any, ctx: LowerContext, target_base: str

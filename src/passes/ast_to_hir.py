@@ -1668,6 +1668,18 @@ class FortranASTToHIRPass(Pass):
                 tname = self._data_target_name(t)
                 t_lo, t_hi = self._data_get_substring_bounds(t)
                 if not tname:
+                    # A component designator consumes the group's values the
+                    # way a name target does; the nameless implied-DO is the
+                    # other shapeless target.
+                    _n = nv - group_values_consumed \
+                        if ti_in_group == nt - 1 \
+                        else min(self._data_target_value_count(t),
+                                 nv - group_values_consumed)
+                    _new_vi = self._pair_data_member(t, values, vi, _n, pairs)
+                    if _new_vi is not None:
+                        group_values_consumed += _new_vi - vi
+                        vi = _new_vi
+                        continue
                     r = self._pair_data_nameless_implied(
                         t, ti_in_group, nt, nv, group_values_consumed,
                         values, vi, pairs)
@@ -1773,6 +1785,10 @@ class FortranASTToHIRPass(Pass):
             t_lo, t_hi = self._data_get_substring_bounds(t)
             vcount = self._data_target_value_count(t)
             if not tname:
+                _member = self._pair_data_member(t, values, vi, 1, pairs)
+                if _member is not None:
+                    vi = _member
+                    continue
                 new_vi = self._pair_implied_do_no_name(t, values, pairs, vi)
                 if new_vi is not None:
                     vi = new_vi
@@ -1854,6 +1870,38 @@ class FortranASTToHIRPass(Pass):
             if ve is not None and j < len(expanded):
                 pairs.append(HirDataPair(target=expanded[j], value=ve))
         return vi + vcount
+
+    def _pair_data_member(self, t: Any, values: List[Any], vi: int,
+                          n_consume: int, pairs: List[HirDataPair]
+                          ) -> Optional[int]:
+        """Pair a DATA target that is a structure COMPONENT designator.
+
+        ``data a%p / i /`` names a component, not a variable: the target is a
+        data-ref (F2018 R765), and only the expression layer can say what its
+        type is — a POINTER component associates with the value (which names a
+        target), any other component is assigned it.  So the designator is
+        converted as an expression and carried on the pair; the string target
+        stays empty (no symbol table entry is called ``a%p``).
+
+        Returns the new ``vi``, or ``None`` when *t* is not such a designator.
+        """
+        node = t.get("target") if isinstance(t, dict) \
+            and t.get("__type__") == "SubstringRef" else t
+        if not (isinstance(node, dict)
+                and node.get("__type__") == "MemberAccess"):
+            return None
+        designator = self._convert_expr(t) if isinstance(t, dict) else None
+        if designator is None:
+            return None
+        n_consume = max(0, min(n_consume, len(values) - vi))
+        if n_consume <= 0:
+            return vi
+        ve = self._convert_expr(values[vi]) \
+            if isinstance(values[vi], dict) else None
+        if ve is not None:
+            pairs.append(HirDataPair(target="", target_designator=designator,
+                                     value=ve))
+        return vi + n_consume
 
     def _data_target_name(self, t: dict) -> str:
         tname = t.get("name", "").lower() if isinstance(t, dict) else str(t).lower()

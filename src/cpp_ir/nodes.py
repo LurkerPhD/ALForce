@@ -638,6 +638,9 @@ class CppWriteStmt(CppStatement):
     int_width: int = 4
     real_width: int = 4
     iostat_var: Optional[Union[str, 'CppExpression']] = None
+    # IOMSG= (F2018 12.11.6): the CHARACTER variable the runtime states an
+    # error message through.  Same name-or-expression shape as IOSTAT=.
+    iomsg_var: Optional[Union[str, 'CppExpression']] = None
     err_label: Optional[int] = None
     end_label: Optional[int] = None
     advance: str = ""

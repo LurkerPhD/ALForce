@@ -263,10 +263,18 @@ struct namelist_write_builder {
     //: NAME counting as one.  The layout wraps a value list after it passes
     //: five (see ``_end_item``); the count restarts with every object.
     int num = 1;
+    //: The connection is FORM='UNFORMATTED', which a namelist group cannot be
+    //: written to (F2018 12.6.4.8: namelist formatting is defined for a
+    //: formatted connection only).  Nothing is written and the condition is
+    //: reported through IOSTAT=/IOMSG=, the same way gfortran reports it.
+    bool bad_form = false;
+    iostat_var iostat_ptr;
+    iomsg_var iomsg_ptr;
 
     namelist_write_builder(FILE* f, const char* gname, char d = '"',
-                           bool internal = false)
-        : fp(f), delim(d) {
+                           bool internal = false, bool unformatted = false)
+        : fp(f), delim(d), bad_form(unformatted) {
+        if (bad_form) return;
         std::string gn = gname;
         for (auto& c : gn) c = toupper((unsigned char)c);
         // The group's OWN record begins with `&NAME`; only an Internal file
@@ -281,14 +289,34 @@ struct namelist_write_builder {
     }
 
     ~namelist_write_builder() {
+        if (bad_form) {
+            // gfortran's own IOSTAT and IOMSG for this condition (measured on
+            // gfortran 15.2: 5001 and exactly this text).
+            iostat_ptr.assign(5001);
+            iomsg_ptr.assign(
+                "Namelist formatting for unit connected with FORM='UNFORMATTED'");
+            return;
+        }
         // Each object opened its record with a newline, so this one ends the
         // last object's record and writes the group terminator.
         std::fprintf(fp, "\n /\n");
         std::fflush(fp);
+        iostat_ptr.assign(0);
     }
 
     namelist_write_builder(const namelist_write_builder&) = delete;
     namelist_write_builder& operator=(const namelist_write_builder&) = delete;
+
+    template<typename T>
+    namelist_write_builder& iostat(T& v) {
+        iostat_ptr.bind(v);
+        return *this;
+    }
+    template<typename T>
+    namelist_write_builder& iomsg(T& v) {
+        iomsg_ptr.bind(v);
+        return *this;
+    }
 
     // Start one object's output: its own record, one leading blank, the name
     // up to date, and the separator after it.
@@ -348,6 +376,7 @@ struct namelist_write_builder {
     template<typename T,
         typename std::enable_if<std::is_integral<T>::value, int>::type = 0>
     namelist_write_builder& add(const char* varname, T value) {
+        if (bad_form) return *this;
         _begin_object(varname);
         _put_value(_nml_int_text((long long)value, _nml_int_width<T>()), 1,
                    false);
@@ -360,6 +389,7 @@ struct namelist_write_builder {
     template<typename T,
         typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
     namelist_write_builder& add(const char* varname, T value) {
+        if (bad_form) return *this;
         _begin_object(varname);
         _put_value(_nml_real_text((double)value), 1, false);
         ++num;
@@ -404,6 +434,7 @@ struct namelist_write_builder {
     // fstring write (character variable)
     template<size_t N>
     namelist_write_builder& add(const char* varname, const f2c::fstring<N>& value) {
+        if (bad_form) return *this;
         _begin_object(varname);
         _put_value(_delimited(value.data(), N), 1, true);
         ++num;
@@ -413,6 +444,7 @@ struct namelist_write_builder {
 
     // const char* write
     namelist_write_builder& add(const char* varname, const char* value) {
+        if (bad_form) return *this;
         _begin_object(varname);
         _put_value(value, 1, true);
         ++num;
@@ -447,6 +479,7 @@ struct namelist_write_builder {
     template<typename T,
         typename std::enable_if<is_f2c_logical<T>::value, int>::type = 0>
     namelist_write_builder& add(const char* varname, T value) {
+        if (bad_form) return *this;
         _begin_object(varname);
         std::fputc(' ', fp);          // the first value of a logical list
         _put_value(static_cast<bool>(value) ? "T" : "F", 1, false);
@@ -462,6 +495,7 @@ struct namelist_write_builder {
     // counts as TWO items on the record (the pair is two numbers), which is
     // how gfortran's own counter treats it.
     namelist_write_builder& add(const char* varname, f2c_c8 value) {
+        if (bad_form) return *this;
         _begin_object(varname);
         std::fputc(' ', fp);
         _put_value(_nml_complex_text((double)value.r, (double)value.i, 7), 1,
@@ -489,6 +523,7 @@ struct namelist_write_builder {
         std::enable_if_t<_nml_is_array_v<A>
                          && _nml_kind_of<T>() != _nml_kind::other, int> = 0>
     namelist_write_builder& add(const char* varname, const A& value) {
+        if (bad_form) return *this;
         _begin_object(varname);
         const int n = (int)value.size();
         constexpr bool is_char =
@@ -2079,8 +2114,21 @@ inline char namelist_delimiter(int unit) {
 }
 
 inline namelist_write_builder write_namelist(int unit, const char* group_name) {
-    FILE* fp = f2c::units().get_transfer_fp(unit);
-    return namelist_write_builder(fp, group_name, namelist_delimiter(unit));
+    // A namelist group is defined only for a FORMATTED connection (F2018
+    // 12.6.4.8), so an unformatted one is the "bad form" error the builder
+    // reports — checked here because this is the one place that knows the
+    // unit.
+    bool unformatted = false;
+    if (unit > 0) {
+        try {
+            std::string f = f2c::units().get_info(unit).form;
+            for (auto& c : f) c = (char)toupper((unsigned char)c);
+            unformatted = (f == "UNFORMATTED");
+        } catch (...) {}
+    }
+    FILE* fp = unformatted ? nullptr : f2c::units().get_transfer_fp(unit);
+    return namelist_write_builder(fp, group_name, namelist_delimiter(unit),
+                                  false, unformatted);
 }
 
 inline namelist_read_builder read_namelist(int unit, const char* group_name) {

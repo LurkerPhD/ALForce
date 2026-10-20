@@ -630,6 +630,10 @@ def _emit_write(stmt: CppWriteStmt, lines: List[str], indent: int) -> None:
             nml_parts = [f'{_RN('_WRITE_NAMELIST')}({unit}, "{stmt.nml_group}")']
         for vn, vexpr in stmt.namelist_items:
             nml_parts.append(f'.add("{vn}", {vexpr.render(emit_type)})')
+        if stmt.iostat_var:
+            nml_parts.append(f".iostat({_render_iostat_arg(stmt.iostat_var)})")
+        if stmt.iomsg_var:
+            nml_parts.append(f".iomsg({_render_iostat_arg(stmt.iomsg_var)})")
         lines.append(ind + "".join(nml_parts) + ";")
         return
 

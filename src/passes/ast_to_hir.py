@@ -1445,6 +1445,12 @@ class FortranASTToHIRPass(Pass):
         raw_iostat_var = node.get("iostat_var", "")
         iostat_var = self._convert_expr(raw_iostat_var) \
             if isinstance(raw_iostat_var, dict) else raw_iostat_var
+        # IOMSG= is the CHARACTER counterpart of IOSTAT=: a message the
+        # runtime states through the variable, so it is a designator the same
+        # way (a name here, an expression when it is a component).
+        raw_iomsg_var = node.get("iomsg_var", "")
+        iomsg_var = self._convert_expr(raw_iomsg_var) \
+            if isinstance(raw_iomsg_var, dict) else raw_iomsg_var
         # INQUIRE value specifiers are assigned after construction (not
         # splatted, so the kwargs stay type-checkable): an expression-dict
         # value becomes HIR so lowering renders the full designator
@@ -1486,8 +1492,9 @@ class FortranASTToHIRPass(Pass):
             err_label=node.get("err_label", 0),
             end_label=node.get("end_label", 0),
             iostat_var=iostat_var,
-            newunit=node.get("newunit", "") or "",
+            iomsg_var=iomsg_var,
             advance=node.get("advance", "") or "",
+            newunit=node.get("newunit", "") or "",
             nml_group=node.get("nml_group", "") or "",
             namelist_vars=node.get("namelist_vars", []) or [],
             label=label,

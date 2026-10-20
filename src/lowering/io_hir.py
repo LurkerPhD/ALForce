@@ -1420,6 +1420,8 @@ def _lower_write(stmt: HirIoStmt, ctx: LowerContext,
         fmt_expr_is_array=_fmt_operand_is_array(stmt),
         items=item_exprs,
         iostat_var=iostat_var if iostat_var else None,
+        iomsg_var=_render_io_input_ref(getattr(stmt, 'iomsg_var', None), ctx)
+        or None,
         err_label=err_label if err_label else None,
         end_label=end_label if end_label else None,
         advance=advance,

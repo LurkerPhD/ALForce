@@ -118,6 +118,34 @@ struct iostat_var {
     }
 };
 
+// ── Type-erased IOMSG variable ──
+// The CHARACTER counterpart of ``iostat_var``: an I/O statement's IOMSG=
+// target is any CHARACTER variable, and the runtime states the message
+// through that variable's own characters (F2018 12.11.6: the message is
+// blank-padded to the variable's length).  Binding through ``data()`` and
+// ``capacity()`` is the same contract every CHARACTER form here answers, so
+// the width is the target's own.
+struct iomsg_var {
+    char* ptr = nullptr;
+    size_t len = 0;
+
+    template<typename T>
+    void bind(T& v) {
+        ptr = v.data();
+        len = v.capacity();
+    }
+
+    // Place *msg* and blank-fill the rest; a message longer than the
+    // variable is truncated, which is what an assignment to a shorter
+    // CHARACTER object does.
+    void assign(const char* msg) {
+        if (!ptr) return;
+        size_t i = 0;
+        for (; i < len && msg[i]; ++i) ptr[i] = msg[i];
+        for (; i < len; ++i) ptr[i] = ' ';
+    }
+};
+
 // LOGICAL: distinct type for template dispatch.  The stored .TRUE. pattern is
 // the TARGET COMPILER's (F2C_LOGICAL_TRUE_4 — 1 for gfortran, -1 for ifort),
 // not a hardcoded one: the value is observable, since it is what crosses the

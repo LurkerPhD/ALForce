@@ -8967,7 +8967,7 @@ class FortranParser(_ExprMixin):
             "RECL": "recl", "BLANK": "blank", "POSITION": "position",
             "ACTION": "action", "DELIM": "delim", "PAD": "pad",
             "ADVANCE": "advance", "NML": "nml_group",
-            "POS": "pos",
+            "POS": "pos", "IOMSG": "iomsg_var",
         }
         attr = spec_map.get(spec, spec.lower())
         # The specifier value is genuinely heterogeneous — a stripped string

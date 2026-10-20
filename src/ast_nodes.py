@@ -583,6 +583,7 @@ class IoStatement(ASTNode):
     end_label: int = 0
     err_label: int = 0
     iostat_var: Any = ""
+    iomsg_var: Any = ""
     rec: Any = None
     pos: Any = None  # stream I/O position (POS=)
     file: str = ""

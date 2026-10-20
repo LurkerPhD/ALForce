@@ -1893,6 +1893,23 @@ def _lower_variable(expr: HirVariable, ctx: LowerContext) -> CppExpression:
     if ret is not None:
         return CppVariableRef(name=ret)
 
+    # An ARRAY-valued result variable names the body-local ``f2c::arr`` VIEW
+    # (``_apply_array_result_view``), which ``_ret_var_name`` declines to
+    # rename — the name already IS that declaration's identifier.  Declining
+    # is not the same as "not the result variable", though: control then ran
+    # on to the procedure-address arm below, so a function referring to its
+    # OWN array result (``function g3(); type(t) :: g3(3); ... g3%unit ...``,
+    # F2018 15.6.2.4: the function name denotes its result inside the body)
+    # emitted ``f2c::proc_address(g3)`` — the enclosing lambda, still under
+    # deduction, wrapped in a ``part_ref`` view (measured:
+    # gap_dg_derived_result_3's "use of 'g3' before deduction of 'auto'").
+    # The identifier is the one the view declaration carries, read here from
+    # the same symbol field that declaration reads.
+    if is_array_result_var(name, ctx):
+        _arv = ctx.global_symbols.get(name)
+        return CppVariableRef(
+            name=(getattr(_arv, 'cpp_name', '') or name))
+
     # A PROCEDURE DUMMY's value is the code address its own ``_p_*`` slot
     # holds (F2018 8.5.2) — there is no variable of that name in the body,
     # so a reference in a VALUE position (``ASSOCIATED(ss)``,

@@ -1974,6 +1974,12 @@ class FortranASTToHIRPass(Pass):
         if not any(isinstance(idx, list) for idx in indices):
             return None
         name = (base.get("name", "") or "").lower()
+        # A range on a SCALAR is not a section: on a CHARACTER scalar it is a
+        # SUBSTRING (``s4(1:2)`` is its first two characters, one value), and
+        # expanding it into ``s4(1)``/``s4(2)`` replaced the window with an
+        # array element.  Only an ARRAY's range selects elements.
+        if name not in self._known_arrays:
+            return None
         extents = self._known_array_dims.get(name) or []
         per_dim: List[List[str]] = []
         for d, idx in enumerate(indices):

@@ -7600,8 +7600,13 @@ def _lower_hir_data(stmt: HirDataStmt, hu: HirUnit, ctx: LowerContext) -> Option
         # The bounds are a CHARACTER SUBSTRING WINDOW (one value written
         # into bytes) or an ARRAY SECTION's index range (one value per
         # selected element, F2018 9.5.3.3).  The two spell identically, so
-        # the distinction comes from the designator that produced them.
-        _is_char_target = bool(getattr(pair, 'target_substr_is_window', False))
+        # they are told apart by what the range applies to: a range on a
+        # CHARACTER SCALAR's own name is its substring (``s4(1:2)``), and a
+        # window written after an element subscript is a substring of that
+        # element (``b(1)(5:5)``, the flag the designator carried).
+        _is_char_target = (
+            isinstance(getattr(tsym, 'cpp_type', None), CppStringType)
+            or bool(getattr(pair, 'target_substr_is_window', False)))
         if pair.target_substr_lo is not None \
                 and pair.target_substr_hi is not None:
             if not _is_char_target:

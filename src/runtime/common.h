@@ -826,8 +826,19 @@ struct common_ref {
 
     common_ref() : _ptr(nullptr) {}
 
-    // Bind to COMMON block memory at base+offset, updating offset
+    // Bind to COMMON block memory at base+offset, updating offset.
+    //
+    // The member starts on its type's NATURAL alignment boundary — a Fortran
+    // compiler places COMMON members that way (``COMMON I, X`` with INTEGER
+    // I and REAL(8) X binds X at byte 8, not 4), and the block layout the
+    // generator computes applies the same rule, so the sequential offsets
+    // here must reproduce it.  ``alignof(T)`` IS that alignment for every
+    // shape reaching this binder: a fundamental type aligns on its size, a
+    // COMPLEX on its REAL component's size, CHARACTER on 1, a derived type
+    // on its strictest component's.
     void _bind(char* base, int& offset) {
+        constexpr int _align = (int)alignof(T) > 0 ? (int)alignof(T) : 1;
+        offset = (offset + _align - 1) / _align * _align;
         _ptr = reinterpret_cast<T*>(base + offset);
         offset += static_cast<int>(sizeof(T));
     }

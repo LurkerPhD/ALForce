@@ -1676,7 +1676,15 @@ struct arr {
     const T* operator&() const { return data(); }
 
     // ── _bind: bind to COMMON block memory (for F2C_COMMON macro) ──
+    // The member starts on its ELEMENT type's natural alignment boundary,
+    // the rule a Fortran compiler applies inside a COMMON block (see
+    // ``common_ref::_bind``, the scalar half of the same rule).  The
+    // container's own ``alignof`` must NOT be used: it reflects the
+    // internal representation (a pointer member), not the Fortran element
+    // type, and would over-align an INTEGER(4) array to 8.
     void _bind(char* base, int& offset) {
+        constexpr int _align = (int)alignof(T) > 0 ? (int)alignof(T) : 1;
+        offset = (offset + _align - 1) / _align * _align;
         T* common_ptr = reinterpret_cast<T*>(base + offset);
         if (_is_view()) {
             _view_ptr = common_ptr;

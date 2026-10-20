@@ -96,6 +96,7 @@ class CommonLayoutPass(Pass):
 
             members = []
             offset = 0
+            max_align = 1
             unresolvable = None
             for sym in stmt.variables:
                 vname = sym.name.lower()
@@ -103,8 +104,9 @@ class CommonLayoutPass(Pass):
                     continue
                 gs_sym = symbols.get(vname) if symbols else None
                 try:
-                    vtype, mdims, _, total_size = self._common_member_entry(
-                        sym, gs_sym, flags, structures)
+                    vtype, mdims, _, total_size, align = \
+                        self._common_member_entry(
+                            sym, gs_sym, flags, structures)
                 except PipelineError as e:
                     # The member's byte size is not derivable: the Fortran
                     # type-string→size authority has no entry for it (a
@@ -132,6 +134,18 @@ class CommonLayoutPass(Pass):
                         f"(a derived type's size is its C++ struct layout, "
                         f"which this analysis cannot see) — {e}")
                     break
+                # Each member starts on its type's natural alignment boundary
+                # — the rule gfortran (and the other Fortran compilers that
+                # do not follow g77 here) apply inside a COMMON block.  It is
+                # what makes ``COMMON I, X, J, Y`` with INTEGER I/J and
+                # REAL(8) X/Y bind X at byte 8 and J at 16 rather than
+                # packing them back to back; packing them misplaces every
+                # later member relative to the reference compiler
+                # (gap_dg_common_align_2).  The block's own extent is then
+                # rounded up to the strictest member alignment, which is also
+                # how gfortran sizes the common symbol.
+                offset = _align_up(offset, align)
+                max_align = max(max_align, align)
                 members.append({
                     "name": vname,
                     "fortran_type": vtype,
@@ -153,7 +167,8 @@ class CommonLayoutPass(Pass):
                 continue
 
             self._merge_common_layout(
-                layouts, key, cpp_name, offset, members, hu, dc)
+                layouts, key, cpp_name, _align_up(offset, max_align),
+                members, hu, dc)
 
         for child in getattr(hu, 'contains', []):
             self._scan_hir_unit(child, layouts, flags, symbols, dc, structures)
@@ -161,8 +176,8 @@ class CommonLayoutPass(Pass):
     def _common_member_entry(self, sym: HirSymbol, gs_sym: Optional[HirSymbol],
                              flags: TypeMappingFlags,
                              structures: Optional[Dict[str, Any]] = None
-                             ) -> Tuple[str, List[Any], int, int]:
-        """Compute a COMMON member's (type, dims, elem_size, total_size)."""
+                             ) -> Tuple[str, List[Any], int, int, int]:
+        """A COMMON member's (type, dims, elem_size, total_size, alignment)."""
         vname = sym.name.lower()
         vtype, mdims = self._resolve_common_member(vname, sym, gs_sym, flags)
         if vtype.upper().startswith("TYPE("):
@@ -199,7 +214,8 @@ class CommonLayoutPass(Pass):
                     raise PipelineError(
                         f"no byte size for Fortran base '{vtype.upper()}' "
                         f"(a member array bound is not a literal)")
-            return vtype, mdims, _dsize, total
+            return vtype, mdims, _dsize, total, \
+                self._common_elem_alignment(vtype, _dsize, structures, flags)
         # The element size's SINGLE authority is the member's resolved C++
         # type (produced by type_mapping — f2c_c16 is 16 bytes, an i8 is
         # 8, etc.), NOT a hand-maintained Fortran-string→byte table.  A
@@ -237,7 +253,34 @@ class CommonLayoutPass(Pass):
                 total_size *= int(d[0])
             elif isinstance(d, (int, float)):
                 total_size *= int(d)
-        return vtype, mdims, elem_size, total_size
+        return vtype, mdims, elem_size, total_size, \
+            self._common_elem_alignment(vtype, elem_size, structures, flags)
+
+    def _common_elem_alignment(self, vtype: str, elem_size: int,
+                               structures: Optional[Dict[str, Any]],
+                               flags: TypeMappingFlags) -> int:
+        """Natural alignment of a COMMON member's element type.
+
+        THE rule a Fortran compiler applies when placing a COMMON member:
+        INTEGER/LOGICAL/REAL of width N align on N, a COMPLEX(k) aligns on
+        its REAL component's width (``COMPLEX*16`` is two REAL(8)s, so 8 —
+        NOT its 16-byte size), CHARACTER aligns on 1, and a derived type on
+        its strictest component's alignment.  Measured against gfortran for
+        every branch (``REAL(16)``→16, ``COMPLEX(16)``→32 bytes aligned 8,
+        ``LOGICAL(1)``→1, ``LOGICAL(8)``→8).
+        """
+        vt = (vtype or "").upper().strip()
+        if vt.startswith("TYPE(") and vt.endswith(")"):
+            align = self._derived_alignment(
+                vt[5:-1].strip(), structures or {}, flags, set())
+            return align if align and align > 0 else 1
+        if vt.startswith("CHARACTER"):
+            return 1
+        if vt.startswith("COMPLEX") or vt.startswith("DOUBLE COMPLEX"):
+            # COMPLEX(K) holds two REAL(K): its alignment is the REAL width,
+            # i.e. half the complex object's byte size.
+            return max(1, elem_size // 2)
+        return max(1, elem_size)
 
     @staticmethod
     def _collect_structures(units: List[HirUnit]) -> Dict[str, Any]:

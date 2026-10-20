@@ -625,12 +625,24 @@ class ExprTypeResolutionPass(Pass):
         # has the scope of the construct), and that binding is pushed BEFORE
         # the node itself is typed — the constructor's element type is the
         # body's type, which is asked while this binding is in effect.
+        #
+        # The binding's type is the do-variable's DECLARED type (F2018
+        # 19.4(6) makes the name denote the construct's variable; R770's
+        # constructor takes its element type from the ac-value, i.e. from
+        # this variable's own type).  It is NOT the start bound's type: the
+        # bounds of an implied-do are ordinary integer expressions of any
+        # kind, so ``(/ (i, i = l4, u8, step4) /)`` with ``integer(8) :: i``
+        # is an integer(8) constructor even though ``l4`` is default kind
+        # (measured: gap_dg_array_constructor_12, whose container was typed
+        # f2c_i4 while the lambda parameter -- lowered from the symbol
+        # table -- was f2c_i8).  An undeclared do-variable falls back to the
+        # implicit-integer default kind, which is what its implicit type is.
         _ido_var = None
         if isinstance(node, HirImpliedDo):
             _ido_var = (node.var or "").lower() or None
             if _ido_var:
-                _t: CppType = self._resolve(node.start) or \
-                    CppFundamentalType(F2C_INTEGER_CTOR, self._ctx.int_width)
+                _t: CppType = self._symbol_type(_ido_var) \
+                    or CppFundamentalType(F2C_INTEGER_CTOR, self._ctx.int_width)
                 if not is_integer_cpp_type(_t):
                     _t = CppFundamentalType(F2C_INTEGER_CTOR, self._ctx.int_width)
                 self._ido_bindings.append((_ido_var, _t))
@@ -1587,15 +1599,19 @@ class ExprTypeResolutionPass(Pass):
         """Bind every ac-implied-do do-variable in *node*'s value tree.
 
         F2018 19.4(6): the do-variable has the scope of the construct.  Its
-        type is the type of the initial parameter ``m1`` when that is an
-        integer (the construct is illegal otherwise), else the unit's default
-        INTEGER.  ``pushed`` records the names for the caller's matching pop,
-        so the stack is restored even when the fold below fails.
+        type is the do-variable's DECLARED type (the construct's name denotes
+        a scalar integer VARIABLE, whose type its declaration or the implicit
+        rule fixes) — never the type of the initial parameter ``m1``, whose
+        kind is independent of the variable's (measured:
+        gap_dg_array_constructor_12, ``integer(8) :: i`` with an
+        ``integer(4)`` start bound).  ``pushed`` records the names for the
+        caller's matching pop, so the stack is restored even when the fold
+        below fails.
         """
         if isinstance(node, HirImpliedDo):
             _var = (node.var or "").lower()
             if _var:
-                _t: CppType = self._resolve(node.start) or \
+                _t: CppType = self._symbol_type(_var) or \
                     CppFundamentalType(F2C_INTEGER_CTOR, self._ctx.int_width)
                 if not is_integer_cpp_type(_t):
                     _t = CppFundamentalType(F2C_INTEGER_CTOR,

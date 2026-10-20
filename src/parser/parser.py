@@ -9050,7 +9050,7 @@ class FortranParser(_ExprMixin):
                 and nxt.value not in (",", ")"):
             self.pos = saved
             return self._io_expr_to_dict(self.parse_expression())
-        from src.type_mapping import split_literal_kind_suffix
+        from src.ast_nodes import split_literal_kind_suffix
         return int(split_literal_kind_suffix(tok.value)[0])
 
     def _io_expr_to_dict(self, expr: Any) -> Any:
@@ -9174,7 +9174,7 @@ class FortranParser(_ExprMixin):
                 # DIGIT SEPARATOR — the value became the digits with the kind
                 # appended.  The suffix is split off by the same authority the
                 # expression path uses.
-                from src.type_mapping import split_literal_kind_suffix
+                from src.ast_nodes import split_literal_kind_suffix
                 _txt, _ = split_literal_kind_suffix(
                     self.tokens[saved_pos].value)
                 val = int(_txt)

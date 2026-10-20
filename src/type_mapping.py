@@ -14,7 +14,8 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 import re
 
-from src.ast_nodes import FortranType, ArrayType
+from src.ast_nodes import (FortranType, ArrayType,
+                          split_literal_kind_suffix)
 from src.cpp_ir.nodes import CppStructMember
 from src.pipeline_utils import PipelineError
 from src.cpp_ir.cpp_types import (
@@ -496,37 +497,6 @@ def cpp_name_to_fortran_base(cpp_name: str) -> Optional[str]:
     return _CPP_TO_FORTRAN_BASE.get(cpp_name)
 
 
-# A literal KIND suffix: ``_8`` (digit form, F2018 7.1.5.1 — the suffix is
-# a digit string naming the byte width) or ``_r8`` / ``_dp`` (named form).
-_LITERAL_KIND_SUFFIX_RE = re.compile(r'_(?P<suffix>\d+|[A-Za-z]\w*)$')
-
-
-def split_literal_kind_suffix(text: str) -> "tuple[str, int]":
-    """Split a Fortran literal KIND suffix off a literal's source text.
-
-    Returns ``(text_without_suffix, kind)``; *kind* is the byte width named
-    by a DIGIT suffix, or 0 when there is no suffix or the suffix is a named
-    KIND (``_r8`` / ``_dp`` — the parser folds those into the literal's
-    ``lit_type`` before lowering sees it).
-
-    Both spellings must be stripped before the value is emitted as a C++
-    literal: a leaked digit suffix turns the literal into an invalid
-    user-defined literal (``1.5E0_8f``, ``2.5_8``), which the C++ compiler
-    rejects while the pipeline still reports success.
-
-    Single authority for the strip — lowering (``expr_hir._lower_literal``)
-    and the PARAMETER renderer (``type_mapping.literal_to_cpp``) both call it,
-    so the two can never disagree about what a Fortran literal's text is.
-
-    ``'1.5'`` → ``('1.5', 0)``; ``'1.5_8'`` → ``('1.5', 8)``;
-    ``'1.5E0_8'`` → ``('1.5E0', 8)``; ``'1.5_r8'`` → ``('1.5', 0)``.
-    """
-    m = _LITERAL_KIND_SUFFIX_RE.search(text)
-    if m is None:
-        return text, 0
-    suffix = m.group('suffix')
-    kind = int(suffix) if suffix.isdigit() else 0
-    return text[:m.start()], kind
 
 
 # ═══════════════════════════════════════════════════════════════

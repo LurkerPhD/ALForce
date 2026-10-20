@@ -34,7 +34,7 @@ from src.hir.nodes import (
     HirUnit, HirCall, HirCallArg,
     HirFunctionCall, HirExpr, HirVariable, HirLiteral,
     HirArrayRef, HirStmt, hir_expr_positions,
-    HirMemberAccess,
+    HirMemberAccess, HirSubstringRef,
     # The shared authority for "which attributes hold a statement body" —
     # the expression side now goes through ``hir_expr_positions`` instead of
     # a flat attribute tuple (see ``_classify_stmt``).
@@ -652,6 +652,45 @@ class CallABIClassifierPass(Pass):
         # address of the field instead of the entry point.
         if isinstance(expr, HirMemberAccess) and _is_code_address(expr.cpp_type):
             return "external_dummy"
+
+        # An ARRAY VALUE that is not a plain name — a section
+        # (``a(n:1:-1)``), a component section, an array-valued function
+        # reference — crosses the ABI as an array, exactly like the named
+        # form below.  The trailing "not a HirVariable → literal" rule used
+        # to answer for these, which is the class of a scalar temporary with
+        # no addressable storage: the callee's ``void*`` then received the
+        # VIEW OBJECT's address (or, for a native descriptor section, its
+        # data pointer).  For a strided section the data pointer is not the
+        # contiguous buffer the dummy's explicit-shape declaration describes,
+        # so the callee read parent storage instead of the section (measured:
+        # gap_dg_internal_pack_19/20's ``CALL bar(a(n:1:-1), n)`` printed
+        # 10 33 0 <garbage> instead of 10 9 8 ...).  Fortran's answer is
+        # copy-IN of a non-contiguous section (F2018 15.5.5.2), which the
+        # array arm's wrapping already performs.
+        #
+        # The type comes from the expression's own resolved ``cpp_type``
+        # when the typer has already stated it, and otherwise from the
+        # expression's SHAPE and the name's declaration — the same two
+        # authorities the named arm below uses.  A section reaches this
+        # classifier before ExprTypeResolutionPass has always stamped it
+        # (measured: the generated call was unchanged by the type-only
+        # test), so the shape half is required, not decorative.
+        _et = getattr(expr, 'cpp_type', None)
+        if isinstance(_et, CppArrayType):
+            return "array"
+        if isinstance(expr, HirArrayRef):
+            _asym = gs.get(expr.name.lower()) if gs is not None else None
+            if _asym is not None and _asym.is_array:
+                return "array"
+        if isinstance(expr, HirSubstringRef):
+            # ``a(n:1:-1)`` over an ARRAY name is a SECTION (the stride is
+            # on the array, not on a CHARACTER element) — the shape whose
+            # copy-in the array arm performs.  A CHARACTER substring is a
+            # scalar of the element type and keeps the CHARACTER rules
+            # (``_classify_char_arg`` above has already claimed those).
+            _ssym = gs.get(expr.name.lower()) if gs is not None else None
+            if _ssym is not None and _ssym.is_array:
+                return "array"
 
         # Literal or expression → literal
         if isinstance(expr, HirLiteral) or not isinstance(expr, HirVariable):

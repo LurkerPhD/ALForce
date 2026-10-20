@@ -654,6 +654,26 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
             # in BANDIT_MODULE.f's IGNOR they went as raw ``f2c_i4*``
             # (6 call sites before that change, 17 after), and a raw pointer
             # carries no const for the copy to add.
+            # Streak A — a SECTION actual: F2018 15.5.5.2 requires copy-IN
+            # when the actual is not contiguous.  ``f2c_arg`` unwraps such a
+            # value to its ``data()``, which for a STRIDED section is the
+            # parent's storage at the section's first element — the callee
+            # then reads the parent's run, not the section's elements
+            # (measured: gap_dg_internal_pack_19/20's ``CALL bar(a(n:1:-1),
+            # n)`` printed the parent's leading zeros).  ``to_arr()`` is the
+            # runtime's one materialization hook (the same one
+            # ``pack_descriptor_slice`` uses for a native descriptor's
+            # section), and the temporary it returns is contiguous and in
+            # column-major order, which is exactly what the callee's
+            # explicit-shape dummy describes.
+            #
+            # Only a VIEW is materialized.  A whole array (``f2c::arr`` /
+            # descriptor) is already the storage the callee should write
+            # through, so copying it would lose INTENT(OUT) write-back.
+            if isinstance(arg_expr, (CppSubstringRef, CppSliceRef)) \
+                    and getattr(arg_expr, 'step', None) is not None:
+                arg_expr = CppMethodCall(target=arg_expr, method="to_arr",
+                                         args=[])
             wrapped = CppF2CArg(inner=arg_expr,
                                 int_width=int_width, real_width=real_width)
         # A whole CHARACTER array actual carries a hidden ELEMENT length

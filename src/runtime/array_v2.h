@@ -1985,6 +1985,13 @@ struct arr {
 
     // ── Slice proxy for range assignment ──
     struct slice_proxy {
+        // The element type, stated as every array-shaped operand in this
+        // runtime states it.  A section is an ARRAY VALUE (F2018 9.5.3.2),
+        // so a consumer that must name its element — the implied-DO's
+        // materialization takes the generator's leaf type — reads this same
+        // member it reads on ``arr`` (measured: gap_dg_array_simplify_3's
+        // ``(/(a(i:j), ...)/)``, whose leaf is a section).
+        using value_type = T;
         T* _start;
         int _count;
         // Flat distance between consecutive section elements.  Defaults to 1,

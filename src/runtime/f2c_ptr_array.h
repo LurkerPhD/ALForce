@@ -62,6 +62,12 @@ inline constexpr int _rank_of() { return _ptr_array_rank<std::decay_t<A>>::value
 
 template<typename T>
 struct ptr_array {
+    // The element type, stated as every array-shaped operand in the runtime
+    // states it: a POINTER array IS an array to Fortran, so a consumer that
+    // must name its element (the implied-DO's materialization takes the
+    // generator's leaf type) reads the same member it reads on ``arr``
+    // (measured: gap_dg_array_constructor_9's ``(/(gen(i), i=1,order)/)``).
+    using value_type = T;
     T* data_ = nullptr;
     std::size_t size_ = 0;
     // Lower bound of dimension 1.  ALLOCATE(p(lo:hi)) keeps ``lo`` as the

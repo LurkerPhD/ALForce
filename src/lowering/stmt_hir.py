@@ -5952,20 +5952,20 @@ def _find_where_loop_bound(stmt: HirWhere, ctx: LowerContext) -> str:
     return ""
 
 
-def _definable_actual_positions(call: Any, ctx: LowerContext) -> set:
-    """Positions of *call*'s actuals whose dummy is INTENT(OUT)/INOUT.
+def _actual_intents(call: Any, ctx: LowerContext) -> dict:
+    """Position of each of *call*'s actuals → its dummy's INTENT, uppercased.
 
-    A definable actual is a DESIGNATOR the callee writes through; copying it
-    into a temporary (as an array VALUE may be copied) would send the write
-    to the copy.  The dummy's INTENT is a fact of the DECLARATION, read from
-    the callee's signature — the same ``intent(in...)`` predicate the call
-    lowering uses — never guessed from the argument's shape.
+    The INTENT is a fact of the DECLARATION, read from the callee's
+    signature and then from the dummy's own symbol — the same
+    ``intent(in...)`` predicate the call lowering uses — never guessed from
+    the argument's shape.  A position with no declaration present is simply
+    absent from the answer.
     """
     _cname = (call.name or "").lower()
     sig = (ctx.callee_signatures or {}).get(_cname) or {}
     params = sig.get('params') or []
     _fid = sig.get('file_id', '') or ''
-    out: set = set()
+    out: dict = {}
     for _i, _p in enumerate(params):
         if _i >= len(call.args or []):
             break
@@ -5978,9 +5978,20 @@ def _definable_actual_positions(call: Any, ctx: LowerContext) -> set:
         except Exception:
             _sym = None
         _intent = str(getattr(_sym, 'intent', '') if _sym else '').upper()
-        if _intent in ("OUT", "INOUT", "IN OUT"):
-            out.add(_i)
+        if _intent:
+            out[_i] = _intent
     return out
+
+
+def _definable_actual_positions(call: Any, ctx: LowerContext) -> set:
+    """Positions of *call*'s actuals whose dummy is INTENT(OUT)/INOUT.
+
+    A definable actual is a DESIGNATOR the callee writes through; copying it
+    into a temporary (as an array VALUE may be copied) would send the write
+    to the copy.
+    """
+    return {_i for _i, _it in _actual_intents(call, ctx).items()
+            if _it in ("OUT", "INOUT", "IN OUT")}
 
 
 def _lower_where_body(body_stmts: List[HirStmt], hu: HirUnit, ctx: LowerContext, declared: Dict[str, Any],

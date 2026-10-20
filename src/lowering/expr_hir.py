@@ -4742,7 +4742,9 @@ def _elemental_loop_size(raw_args: List[Optional[HirExpr]],
 
 
 def _elemental_array_names(raw_args: List[Optional[HirExpr]],
-                           ctx: LowerContext) -> Dict[int, str]:
+                           ctx: LowerContext,
+                           copies: Optional[set] = None,
+                           prelude: Optional[list] = None) -> Dict[int, str]:
     """Materialize every array EXPRESSION actual into a named container.
 
     An elemental procedure applied to an array expression (F2018 10.1.5)
@@ -4757,6 +4759,14 @@ def _elemental_array_names(raw_args: List[Optional[HirExpr]],
     Returns ``{id(node): container name}``.  A concatenation is not
     materialized — it is elementized structurally (``_elementalize_expr``)
     and only its array operands are.
+
+    ``copies`` is the set of ACTUAL POSITIONS whose dummy is INTENT(IN).
+    Such an actual is a value to the callee, so a SECTION among them is
+    associated through a temporary (15.5.5.2) and must be copied here — the
+    statement-evaluation rule that makes ``x = x([2,3,1,...])`` a permutation
+    rather than a smear (F2018 10.2.1.4).  ``prelude`` receives the
+    declarations; ``None`` for both means the caller has no statement scope
+    and no section is copied.
     """
     from src.hir.nodes import (HirArrayConstructor as _HAC,
                                HirImpliedDo as _HID,
@@ -4818,11 +4828,40 @@ def _elemental_array_names(raw_args: List[Optional[HirExpr]],
             if isinstance(value, _CVR):
                 names[id(e)] = value.name
 
-    for a in raw_args:
+    for _pos, a in enumerate(raw_args):
         if isinstance(a, _HirVar) and a.name:
             sym = ctx.global_symbols.get(a.name.lower())
             if sym and sym.is_array and not sym.is_procedure:
                 continue  # the variable IS its own container
+        # A DEFINED ASSIGNMENT evaluates expr fully before defining any part
+        # of the variable (F2018 10.2.1.4 and its NOTE — the rule behind
+        # ``x = x([2,3,1,...])`` being a permutation and not a smear).  An
+        # ELEMENTAL defined assignment performs the statement element by
+        # element, so a SECTION actual that the loop does not write through
+        # is read in place while the loop overwrites the array it aliases.
+        # Such an actual is a VALUE to the callee, which Fortran associates
+        # through a temporary (15.5.5.2), so it is materialized ONCE here.
+        # ``copies`` is the caller's answer to "which actuals does this
+        # callee's declaration bind as INTENT(IN)" — the only ones a copy
+        # cannot rob of a write-back.
+        if (prelude is not None and copies is not None and _pos in copies
+                and _is_array_section_actual(a, ctx)):
+            _val_s = lower_expr(a, ctx)
+            if _val_s is not None:
+                # A SECTION lowers to a non-owning view (``slice_proxy`` /
+                # ``slice_view``); the temporary the statement associates it
+                # through is a copy by construction, so it materializes
+                # through the runtime's ONE hook — the same
+                # ``_section_value_expr`` the descriptor path uses, which
+                # also picks the rank-preserving form for a multi-subscript
+                # triplet section.
+                _val_s = _section_value_expr(_val_s)
+                ctx.char_ret_temp_counter += 1
+                _t_s = f"_f2c_arr_{ctx.char_ret_temp_counter}"
+                _emit_lowering_decl(
+                    _t_s, CppFundamentalType("auto", 0), _val_s, ctx, prelude)
+                names[id(a)] = _t_s
+                continue
         _walk(a)
     return names
 
@@ -5354,6 +5393,22 @@ def _elementalize_expr(expr: Optional[HirExpr], ctx: LowerContext,
                 _new_idx[_k] = _HirVar(name=_loop_var_name(loop_var))
                 return _lower_array_ref(
                     _HAR2(name=expr.name, indices=_new_idx), ctx)
+            if len(_ranged) >= 2:
+                # A section of rank two or more: its k-th ELEMENT in the
+                # standard's element order is the runtime section object's
+                # own flat element (``arrs_section::flat_elem`` walks the
+                # same _off/_step odometer ``operator()`` does, so a reversed
+                # or strided section stays addressable).  Elementizing only
+                # a ONE-dimension section left a rank-2 section crossing as
+                # ONE value into a scalar dummy (measured:
+                # gap_dg_elemental_subroutine_3's ``z(:, 3:2:-1)``).
+                _whole2 = lower_expr(expr, ctx)
+                if _whole2 is not None:
+                    return CppMethodCall(
+                        target=_whole2, method="flat_elem",
+                        args=[CppBinaryOp(left=loop_var, op=" - ",
+                                          right=CppLiteral(value="1",
+                                                           lit_type="INTEGER"))])
             # A VECTOR-SUBSCRIPTED actual (``p(p(k_lev:))``, F2018 9.5.3.3)
             # is one of these sections too, and its element is the k-th
             # SELECTED element.  The runtime states that access once —

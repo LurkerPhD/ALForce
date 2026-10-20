@@ -1815,7 +1815,18 @@ def _lower_elemental_call(name: str, stmt: HirCall,
     from src.lowering.expr_hir import (_elemental_loop_size_expr,
                                        _elemental_array_names,
                                        _elementalize_expr)
-    _operand_names = _elemental_array_names(raw_args, ctx)
+    # A defined assignment's array RHS is fully evaluated BEFORE any portion
+    # of the variable is defined (F2018 10.2.1.4 + NOTE 1).  Reading a
+    # SECTION element-by-element while the loop writes the same array reads
+    # elements the loop already overwrote (``x = x([2,3,1,...])``).  The
+    # definable actuals are the ones the loop writes THROUGH, so they stay
+    # designators; every other array-valued actual that is a section is
+    # materialized once.
+    from src.lowering.stmt_hir import _actual_intents as _ai
+    _copy_pos = {_p for _p, _it in _ai(stmt, ctx).items() if _it == "IN"}
+    _prelude: List[CppStatement] = []
+    _operand_names = _elemental_array_names(
+        raw_args, ctx, copies=_copy_pos or None, prelude=_prelude)
     array_size_expr = _elemental_loop_size_expr(raw_args, ctx, _operand_names)
 
     if isinstance(array_size_expr, CppLiteral) \
@@ -1849,7 +1860,7 @@ def _lower_elemental_call(name: str, stmt: HirCall,
     # Elemental CALL must run the per-element call immediately.  f2c::ido
     # is a lazy implied-DO (it only executes when consumed by for_each),
     # so emit a plain for loop over the element indices instead.
-    return [CppFor(
+    return _prelude + [CppFor(
         init=f"{default_int_type_name(ctx.int_width)} _i = 1",
         cond_obj=CppBinaryOp(
             left=CppVariableRef(name="_i"),

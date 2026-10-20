@@ -1456,7 +1456,9 @@ class FortranASTToHIRPass(Pass):
             if isinstance(raw_iostat_var, dict) else raw_iostat_var
         # IOMSG= is the CHARACTER counterpart of IOSTAT=: a message the
         # runtime states through the variable, so it is a designator the same
-        # way (a name here, an expression when it is a component).
+        # way — a bare name stays a string, an expression-dict value (array
+        # element, substring, component) becomes HIR.
+
         raw_iomsg_var = node.get("iomsg_var", "")
         iomsg_var = self._convert_expr(raw_iomsg_var) \
             if isinstance(raw_iomsg_var, dict) else raw_iomsg_var

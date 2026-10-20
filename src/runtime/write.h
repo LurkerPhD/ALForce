@@ -2845,10 +2845,22 @@ struct write_builder {
 
     // ── IOSTAT ──
     iostat_var iostat_ptr;
+    // ── IOMSG= (F2018 R1213) ──
+    iomsg_var iomsg_ptr;
+    // The statement was refused before any transfer (REC= on a STREAM
+    // connection, a record longer than the DIRECT RECL): the destructor
+    // reports its own code and message, and no data is written.
+    bool _rejected = false;
+    int _reject_code = 0;
+    const char* _reject_msg = nullptr;
 
     // ── Error tracking (for err= branches) ──
     bool write_error = false;
-    bool ok() const { return !write_error; }
+    bool ok() const { return !write_error && !_rejected; }
+    // No end-of-file condition exists on a WRITE, so END= (which a WRITE
+    // may carry for symmetry) never transfers; spelled as the same query a
+    // READ answers so the emitter's branch is statement-independent.
+    bool was_eof() const { return false; }
 
     // ── Direct access ──
     int rec_num = 0;
@@ -2868,6 +2880,9 @@ struct write_builder {
 
     bool _moved_out = false;  // true after move construction — destructor skips file ops
     bool _suppressed = false;  // nested write (depth>1) — suppress output per ifort convention
+    // Bytes transferred into the current DIRECT record (each direct WRITE
+    // seeks to its own record, so this is per statement).
+    long _unf_direct_written = 0;
 
     bool _is_stream() const {
         if (unit_num <= 0) return false;
@@ -3006,6 +3021,10 @@ struct write_builder {
           group_size(other.group_size),
           iter_trailing(std::move(other.iter_trailing)),
           iostat_ptr(other.iostat_ptr),
+          iomsg_ptr(other.iomsg_ptr),
+          _rejected(other._rejected),
+          _reject_code(other._reject_code),
+          _reject_msg(other._reject_msg),
           write_error(other.write_error),
           rec_num(other.rec_num),
           direct_seek_done(other.direct_seek_done),
@@ -3024,7 +3043,26 @@ struct write_builder {
     write_builder& unformatted()          { _discard_batching(); is_unformatted = true; return *this; }
     template<typename T>
     write_builder& iostat(T& v) { iostat_ptr.bind(v); return *this; }
-    write_builder& rec(int r)             { _discard_batching(); rec_num = r; return *this; }
+    // IOMSG= (F2018 R1213): the statement defines it to the message for the
+    // error condition it met.
+    template<typename S>
+    write_builder& iomsg(S& s) {
+        iomsg_ptr.bind(s.data(), (size_t)s.capacity());
+        return *this;
+    }
+    write_builder& rec(int r) {
+        _discard_batching();
+        rec_num = r;
+        // A STREAM connection has no record numbers (F2018 12.5.3.1).
+        // Refuse the statement instead of writing at a bogus offset.
+        if (r != 0 && _is_stream()) {
+            _rejected = true;
+            _reject_code = 5001;
+            _reject_msg = "Record number not allowed for stream access "
+                          "data transfer";
+        }
+        return *this;
+    }
     // POS= on a WRITE (F2018 12.6.2.2): a stream connection is positioned at
     // the 1-based offset BEFORE the transfer, and a WRITE with no data items
     // still leaves the connection there — gfortran answers INQUIRE(POS=) ==
@@ -3082,8 +3120,35 @@ struct write_builder {
     // fwrite straight to the stream as before.
     void _unf_append_bytes(const void* data, size_t size) {
         if (size == 0) return;
-        if (_unf_record_start < 0) { fwrite(data, 1, size, fp); return; }
-        auto& info = units().get_info(unit_num);
+        UnitManager& U = units();
+        if (_unf_record_start < 0) {
+            // DIRECT access: the record is FIXED-length, so a transfer that
+            // does not fit is refused (gfortran 5015) instead of running
+            // into the next record.  The check has to happen HERE, not in
+            // the destructor: a statement with ERR= tests ok() before the
+            // temporary is destroyed.
+            if (rec_num != 0 && !write_error) {
+                long recl = 0;
+                try { recl = (long)U.get_info(unit_num).recl; }
+                catch (...) {}
+                if (recl > 0
+                        && _unf_direct_written + (long)size > recl) {
+                    write_error = true;
+#ifdef F2C_COMPILER_IFORT
+                    iostat_ptr.assign(36);
+#else
+                    iostat_ptr.assign(5015);
+#endif
+                    iomsg_ptr.assign(
+                        "Write exceeds length of DIRECT access record");
+                    return;
+                }
+                _unf_direct_written += (long)size;
+            }
+            fwrite(data, 1, size, fp);
+            return;
+        }
+        auto& info = U.get_info(unit_num);
         const char* p = static_cast<const char*>(data);
         info.unf_buf.insert(info.unf_buf.end(), p, p + size);
     }
@@ -4094,7 +4159,7 @@ struct write_builder {
     // ── Array write (Fortran DIMENSION) ──
     template<typename T, size_t N>
     write_builder& operator,(const T (&arr)[N]) {
-        if (!fp || _suppressed) return *this;
+        if (!fp || _suppressed || _rejected) return *this;
         if (is_unformatted) {
             _unformatted_begin_record();
             _unf_append_bytes(arr, sizeof(T) * N);
@@ -4113,7 +4178,7 @@ struct write_builder {
     // ── operator, for std::vector (allocatable arrays) ──
     template<typename T>
     write_builder& operator,(const std::vector<T>& vec) {
-        if (!fp || _suppressed) return *this;
+        if (!fp || _suppressed || _rejected) return *this;
         if (is_unformatted) {
             _unformatted_begin_record();
             _unf_append_bytes(vec.data(), sizeof(T) * vec.size());
@@ -4132,7 +4197,7 @@ struct write_builder {
     // ── operator, for f2c::arr (unified array type, owns or view) ──
     template<typename T, int N>
     write_builder& operator,(const f2c::arr<T, N>& arr) {
-        if (!fp || _suppressed) return *this;
+        if (!fp || _suppressed || _rejected) return *this;
         if (is_unformatted) {
             _unformatted_begin_record();
             _unf_append_bytes(arr.data(), sizeof(T) * static_cast<size_t>(arr.capacity()));
@@ -4160,7 +4225,7 @@ struct write_builder {
     // size().  This mirrors the f2c::arr/ptr_array whole-array writes above.
     template<typename T, int N>
     write_builder& operator,(const f2c::fortran_array<T, N>& farr) {
-        if (!fp || _suppressed) return *this;
+        if (!fp || _suppressed || _rejected) return *this;
         ptrdiff_t _n = farr.size();
         if (is_unformatted) {
             _unformatted_begin_record();
@@ -4183,7 +4248,7 @@ struct write_builder {
     // ── operator, for f2c::ptr_array (F90 POINTER arrays) ──
     template<typename T>
     write_builder& operator,(const f2c::ptr_array<T>& parr) {
-        if (!fp || _suppressed) return *this;
+        if (!fp || _suppressed || _rejected) return *this;
         if (is_unformatted) {
             _unformatted_begin_record();
             // A stepped association is not a contiguous run, so its elements
@@ -4213,7 +4278,7 @@ struct write_builder {
     // Auto-dereference to the underlying value for write.
     template<typename T>
     write_builder& operator,(const f2c::scalar_ptr<T>& ptr) {
-        if (!fp || _suppressed) return *this;
+        if (!fp || _suppressed || _rejected) return *this;
         const T& val = *static_cast<const T*>(ptr.data());
         if (is_unformatted) {
             _unformatted_begin_record();
@@ -4229,7 +4294,7 @@ struct write_builder {
     // ── operator, for implied-DO with external var ref ──
     template<typename T>
     write_builder& operator,(const implied_do_ref<T>& ido) {
-        if (!fp || _suppressed) return *this;
+        if (!fp || _suppressed || _rejected) return *this;
         if (is_unformatted) {
             _unformatted_begin_record();
             ido.for_each([this](const T& val) { _unf_append_bytes(&val, sizeof(T)); });
@@ -4246,7 +4311,7 @@ struct write_builder {
     // ── operator, for implied-DO (formatted mode) ──
     template<typename F, typename R>
     write_builder& operator,(const implied_do<F, R>& ido) {
-        if (!fp || _suppressed) return *this;
+        if (!fp || _suppressed || _rejected) return *this;
         if (is_unformatted) {
             _unformatted_begin_record();
             ido.for_each([this](const auto& val) {
@@ -4291,7 +4356,7 @@ struct write_builder {
     // subsequent writes (gap_xcsa_2 cross-file type mismatch).
     template<typename T>
     write_builder& operator,(T val) {
-        if (!fp || write_error || _suppressed) return *this;
+        if (!fp || write_error || _suppressed || _rejected) return *this;
         if (is_unformatted) {
             _unformatted_begin_record();
             if constexpr (std::is_array_v<std::decay_t<T>>) {
@@ -4362,7 +4427,7 @@ struct write_builder {
 
     template<size_t N>
     write_builder& operator,(const char (&val)[N]) {
-        if (!fp || write_error || _suppressed) return *this;
+        if (!fp || write_error || _suppressed || _rejected) return *this;
         if (is_unformatted) {
             _unformatted_begin_record();
             _unf_append_bytes(val, N - 1);
@@ -4431,6 +4496,15 @@ struct write_builder {
             if (fp) fflush(fp);
             return;
         }
+        if (_rejected) {
+            // Refused before any transfer: report the condition's own code
+            // and message, and write nothing.
+            write_error = true;
+            iostat_ptr.assign(_reject_code);
+            iomsg_ptr.assign(_reject_msg);
+            _discard_batching();
+            return;
+        }
         if (!fp) { write_error = true; iostat_ptr.assign(5007); return; }
         // Check write access
         if (!U.can_write(unit_num)) {
@@ -4483,16 +4557,31 @@ struct write_builder {
                         _recl = U.get_info(unit_num).recl;
                         _seq = U.get_info(unit_num).is_sequential;
                     } catch (...) {}
-                    if (_seq && _recl > 0 && _written > (long)_recl) {
+                    if (_recl > 0 && _written > (long)_recl) {
                         write_error = true;
-                        // gfortran's ERROR_SHORT/record-too-long code; ifort's
-                        // generic record error, the same mapping the READ side
-                        // already records for a short record (5016 / 36).
+                        if (_seq) {
+                            // gfortran's record-too-long code; ifort's
+                            // generic record error, the same mapping the
+                            // READ side already records for a short record
+                            // (5016 / 36).
 #ifdef F2C_COMPILER_IFORT
-                        iostat_ptr.assign(36);
+                            iostat_ptr.assign(36);
 #else
-                        iostat_ptr.assign(5016);
+                            iostat_ptr.assign(5016);
 #endif
+                            iomsg_ptr.assign(
+                                "I/O past end of record on unformatted file");
+                        } else if (rec_num != 0) {
+                            // A DIRECT record is fixed-length: a longer
+                            // transfer is refused (gfortran 5015).
+#ifdef F2C_COMPILER_IFORT
+                            iostat_ptr.assign(36);
+#else
+                            iostat_ptr.assign(5015);
+#endif
+                            iomsg_ptr.assign(
+                                "Write exceeds length of DIRECT access record");
+                        }
                         // The refused record is not written: drop the bytes
                         // assembled for it and leave the unit unpositioned.
                         if (_unf_record_start >= 0) {
@@ -4603,6 +4692,13 @@ struct write_builder {
                             auto& _info = U.get_info(unit_num);
                             if (_info.recl > 0) {
                                 long _rec_start = (long)(rec_num - 1) * _info.recl;
+                                // A DIRECT record is FIXED-length: a longer
+                                // transfer is refused, not truncated to the
+                                // RECL — gfortran answers 5015 and leaves
+                                // the record unwritten.  The bytes belong to
+                                // this record alone (each direct WRITE seeks
+                                // to its own record), so the overrun is
+                                // measured from the record start.
                                 long _need = _rec_start + _info.recl - _pos;
                                 if (_need > 0) {
                                     static const char _zero[128] = {0};
@@ -4623,7 +4719,9 @@ struct write_builder {
                     try { U.get_info(unit_num).unformatted_rec_end = _pos; } catch (...) {}
                 }
             }
-            iostat_ptr.assign(0);
+            // A refused DIRECT transfer already stated its own code (5015)
+            // and message; a clean statement reports 0.
+            if (!write_error) iostat_ptr.assign(0);
             fflush(fp);
             // Mixed build: C++ DIRECT writes behind a gfortran runtime
             // connection leave its cached file size stale (INQUIRE SIZE=0,
@@ -5059,6 +5157,38 @@ inline write_builder write(int unit, const char* fmt) {
     _mark_write_transfer(unit);
     f2c_sync_position_from_fortran(unit);
     return write_builder(units().get_transfer_fp(unit), fmt, unit);
+}
+
+// ── Unit number that does not fit the unit table ──
+// UNIT= is a scalar-int-expr, so an INTEGER(8) operand can name a value no
+// unit may be (``2_8*int(huge(0_4),kind=8)+9_8``).  Converting it to int
+// silently wrapped to a small unit number and the WRITE "succeeded" on the
+// wrong unit.  A value that fits keeps the ordinary path; one that does not
+// is refused with the reference compiler's ERROR_UNIT (5005) and its
+// message, and no data is written.  The template is constrained to integer
+// types WIDER than the unit parameter so it never competes with
+// ``write(int)`` for an int operand.
+template<typename U, std::enable_if_t<std::is_integral_v<U>
+                                      && (sizeof(U) > sizeof(int)), int> = 0>
+inline write_builder write(U unit) {
+    if (unit >= 0 && (long long)unit <= 0x7fffffffLL)
+        return write(static_cast<int>(unit));
+    write_builder b(nullptr, -1);
+    b._rejected = true;
+    b._reject_code = 5005;
+    b._reject_msg = "Unit number in I/O statement too large";
+    return b;
+}
+template<typename U, std::enable_if_t<std::is_integral_v<U>
+                                      && (sizeof(U) > sizeof(int)), int> = 0>
+inline write_builder write(U unit, const char* fmt) {
+    if (unit >= 0 && (long long)unit <= 0x7fffffffLL)
+        return write(static_cast<int>(unit), fmt);
+    write_builder b(nullptr, fmt, -1);
+    b._rejected = true;
+    b._reject_code = 5005;
+    b._reject_msg = "Unit number in I/O statement too large";
+    return b;
 }
 
 // ── Literal-direct formatted WRITE (overload of write) ──

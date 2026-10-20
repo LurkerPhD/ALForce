@@ -1029,6 +1029,9 @@ class HirIoStmt(HirStmt):
     err_label: int = 0
     end_label: int = 0
     iostat_var: Any = ""
+    # IOMSG= (F2018 12.11.6): the default-CHARACTER variable the statement
+    # defines to the message of the error condition it met.  One field, two
+    # shapes (bare name or designator), the same contract as ``iostat_var``.
     iomsg_var: Any = ""
     # ── INQUIRE-specific specifiers (propagated from IoStatement) ──
     exist_var: Any = None

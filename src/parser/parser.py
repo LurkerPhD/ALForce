@@ -9008,6 +9008,7 @@ class FortranParser(_ExprMixin):
         spec_map = {
             "UNIT": "unit", "FMT": "fmt", "REC": "rec", "END": "end_label",
             "ERR": "err_label", "IOSTAT": "iostat_var", "FILE": "file",
+            "IOMSG": "iomsg_var",
             "STATUS": "status", "ACCESS": "access", "FORM": "form",
             "RECL": "recl", "BLANK": "blank", "POSITION": "position",
             "ACTION": "action", "DELIM": "delim", "PAD": "pad",

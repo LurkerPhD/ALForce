@@ -269,6 +269,23 @@ def _lower_iostat_spec(value: Any, ctx: LowerContext
     return lower_expr(value, ctx) or ""
 
 
+def _lower_iomsg_spec(value: Any, ctx: LowerContext) -> str:
+    """Render an IOMSG= target to the C++ object that names it.
+
+    IOMSG= is a default-CHARACTER variable (F2018 R1213), not an integer
+    code, so the emitted chain receives the OBJECT (the runtime sink binds
+    its data()/capacity()).  The name is resolved through the same reference
+    authority every other I/O object uses; an expression-dict designator
+    (array element / component) goes through ``lower_expr``.
+    """
+    if value is None or value == "":
+        return ""
+    if isinstance(value, str):
+        return _io_object_name(value, ctx)
+    expr = lower_expr(value, ctx)
+    return expr.render() if expr is not None else ""
+
+
 def _intrinsic_module_constant(name: str) -> Optional[str]:
     """C++ text for a USE, INTRINSIC-module named constant, else ``None``.
 
@@ -1428,8 +1445,8 @@ def _lower_write(stmt: HirIoStmt, ctx: LowerContext,
         fmt_expr_is_array=_fmt_operand_is_array(stmt),
         items=item_exprs,
         iostat_var=iostat_var if iostat_var else None,
-        iomsg_var=_render_io_input_ref(getattr(stmt, 'iomsg_var', None), ctx)
-        or None,
+        iomsg_var=_lower_iomsg_spec(getattr(stmt, 'iomsg_var', ''), ctx),
+
         err_label=err_label if err_label else None,
         end_label=end_label if end_label else None,
         advance=advance,
@@ -1484,6 +1501,7 @@ def _lower_read(stmt: HirIoStmt, ctx: LowerContext,
         fmt_expr_is_array=_fmt_operand_is_array(stmt),
         items=item_exprs,
         iostat_var=iostat_var if iostat_var else None,
+        iomsg_var=_lower_iomsg_spec(getattr(stmt, 'iomsg_var', ''), ctx),
         err_label=err_label if err_label else None,
         end_label=end_label if end_label else None,
         rec=rec_str if rec_str else None,
@@ -1643,6 +1661,7 @@ def _lower_rewind(stmt: HirIoStmt, unit: str,
         unit=unit,
         err_label=getattr(stmt, 'err_label', 0) or None,
         iostat_var=_lower_iostat_spec(getattr(stmt, 'iostat_var', '') or '', ctx),
+        iomsg_var=_lower_iomsg_spec(getattr(stmt, 'iomsg_var', ''), ctx),
     )]
 
 
@@ -1652,6 +1671,7 @@ def _lower_backspace(stmt: HirIoStmt, unit: str,
         unit=unit,
         err_label=getattr(stmt, 'err_label', 0) or None,
         iostat_var=_lower_iostat_spec(getattr(stmt, 'iostat_var', '') or '', ctx),
+        iomsg_var=_lower_iomsg_spec(getattr(stmt, 'iomsg_var', ''), ctx),
     )]
 
 
@@ -1661,4 +1681,5 @@ def _lower_endfile(stmt: HirIoStmt, unit: str,
         unit=unit,
         err_label=getattr(stmt, 'err_label', 0) or None,
         iostat_var=_lower_iostat_spec(getattr(stmt, 'iostat_var', '') or '', ctx),
+        iomsg_var=_lower_iomsg_spec(getattr(stmt, 'iomsg_var', ''), ctx),
     )]

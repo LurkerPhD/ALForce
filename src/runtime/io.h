@@ -522,6 +522,7 @@ struct rewind_builder {
     int unit;
     int err_label = 0;
     iostat_var iostat_ptr;
+    iomsg_var iomsg_ptr;
     bool _executed = false;
     bool _ok = true;
 
@@ -532,20 +533,41 @@ struct rewind_builder {
     rewind_builder& err(int lbl) { err_label = lbl; return *this; }
     template<typename T>
     rewind_builder& iostat(T& v) { iostat_ptr.bind(v); return *this; }
+    template<typename S>
+    rewind_builder& iomsg(S& s) {
+        iomsg_ptr.bind(s.data(), (size_t)s.capacity());
+        return *this;
+    }
+
+    bool _run() {
+        // REWIND is undefined on a DIRECT connection (F2018 12.5.3.3): a
+        // direct file has no "beginning" in the sequential sense, and the
+        // reference compiler refuses the statement with its own message.
+        try {
+            auto& _i = units().get_info(unit);
+            if (_i.is_open && strcasecmp(_i.access.c_str(), "DIRECT") == 0) {
+                iostat_ptr.assign(5002);
+                iomsg_ptr.assign(
+                    "Cannot REWIND a file opened for DIRECT access ");
+                return false;
+            }
+        } catch (...) {}
+        bool ok = units().rewind_unit(unit);
+        if (iostat_ptr.is_bound()) iostat_ptr.assign(ok ? 0 : 5001);
+        return ok;
+    }
 
     /// Execute rewind silently and return success.
     bool exec() {
         if (_executed) return _ok;
         _executed = true;
-        _ok = units().rewind_unit(unit);
-        if (iostat_ptr.is_bound()) iostat_ptr.assign(_ok ? 0 : 5001);
+        _ok = _run();
         return _ok;
     }
 
     ~rewind_builder() {
         if (!_executed) {
-            _ok = units().rewind_unit(unit);
-            if (iostat_ptr.is_bound()) iostat_ptr.assign(_ok ? 0 : 5001);
+            _ok = _run();
         }
     }
 };
@@ -561,6 +583,7 @@ struct backspace_builder {
     int unit;
     int err_label = 0;
     iostat_var iostat_ptr;
+    iomsg_var iomsg_ptr;
     bool _executed = false;
     bool _ok = true;
 
@@ -571,20 +594,48 @@ struct backspace_builder {
     backspace_builder& err(int lbl) { err_label = lbl; return *this; }
     template<typename T>
     backspace_builder& iostat(T& v) { iostat_ptr.bind(v); return *this; }
+    template<typename S>
+    backspace_builder& iomsg(S& s) {
+        iomsg_ptr.bind(s.data(), (size_t)s.capacity());
+        return *this;
+    }
+
+    bool _run() {
+        // BACKSPACE is undefined on a DIRECT connection (F2018 12.5.3.3),
+        // and an UNFORMATTED stream has no records to back over (its
+        // position is a byte offset, not a record sequence).  A FORMATTED
+        // stream IS positionable (measured: gfortran allows it).
+        try {
+            auto& _i = units().get_info(unit);
+            if (_i.is_open && strcasecmp(_i.access.c_str(), "DIRECT") == 0) {
+                iostat_ptr.assign(5001);
+                iomsg_ptr.assign(
+                    "Cannot BACKSPACE a file opened for DIRECT access");
+                return false;
+            }
+            if (_i.is_open && _i.is_stream && _i.is_unformatted) {
+                iostat_ptr.assign(5001);
+                iomsg_ptr.assign(
+                    "Cannot BACKSPACE an unformatted stream file");
+                return false;
+            }
+        } catch (...) {}
+        bool ok = units().backspace_unit(unit);
+        if (iostat_ptr.is_bound()) iostat_ptr.assign(ok ? 0 : 5001);
+        return ok;
+    }
 
     /// Execute backspace silently and return success.
     bool exec() {
         if (_executed) return _ok;
         _executed = true;
-        _ok = units().backspace_unit(unit);
-        if (iostat_ptr.is_bound()) iostat_ptr.assign(_ok ? 0 : 5001);
+        _ok = _run();
         return _ok;
     }
 
     ~backspace_builder() {
         if (!_executed) {
-            _ok = units().backspace_unit(unit);
-            if (iostat_ptr.is_bound()) iostat_ptr.assign(_ok ? 0 : 5001);
+            _ok = _run();
         }
     }
 };
@@ -598,10 +649,49 @@ inline backspace_builder backspace(int unit) {
 // ═══════════════════════════════════════════════════════════════
 struct endfile_builder {
     int unit;
+    iostat_var iostat_ptr;
+    iomsg_var iomsg_ptr;
+    bool _executed = false;
+    bool _ok = true;
     explicit endfile_builder(int u) : unit(u) {}
     endfile_builder(const endfile_builder&) = delete;
     endfile_builder& operator=(const endfile_builder&) = delete;
-    ~endfile_builder() { units().endfile_unit(unit); }
+
+    template<typename T>
+    endfile_builder& iostat(T& v) { iostat_ptr.bind(v); return *this; }
+    template<typename S>
+    endfile_builder& iomsg(S& s) {
+        iomsg_ptr.bind(s.data(), (size_t)s.capacity());
+        return *this;
+    }
+
+    bool _run() {
+        // ENDFILE is undefined on a DIRECT connection (F2018 12.5.3.3):
+        // a direct file has no endfile record.
+        try {
+            auto& _i = units().get_info(unit);
+            if (_i.is_open && strcasecmp(_i.access.c_str(), "DIRECT") == 0) {
+                iostat_ptr.assign(5001);
+                iomsg_ptr.assign(
+                    "Cannot perform ENDFILE on a file opened for DIRECT access");
+                return false;
+            }
+        } catch (...) {}
+        units().endfile_unit(unit);
+        if (iostat_ptr.is_bound()) iostat_ptr.assign(0);
+        return true;
+    }
+
+    bool exec() {
+        if (_executed) return _ok;
+        _executed = true;
+        _ok = _run();
+        return _ok;
+    }
+
+    ~endfile_builder() {
+        if (!_executed) { _ok = _run(); }
+    }
 };
 
 inline endfile_builder endfile(int unit) {
@@ -1459,6 +1549,9 @@ struct read_builder {
     direct_read_err direct_record_error = DIRECT_READ_OK;
     int rec_num = 0;                     // direct access record number (0 = sequential)
     int unit_num = 0;                    // Fortran unit number
+    // The record has been seeked to: the FIRST item of the statement
+    // positions the stream, later items continue from there.
+    bool _direct_seek_done = false;
     // Internal-source mode (sscanf from an in-memory CHARACTER buffer):
     // when _src != nullptr, formatted sequential reads come straight from
     // the buffer instead of a FILE*.  fp stays nullptr and every FILE*-based
@@ -1548,6 +1641,23 @@ struct read_builder {
     int32_t _unformatted_rec_data_size = -1;  // data size from header marker
     long _unformatted_rec_start_pos = -1;     // ftell at start of record (for header marker)
     bool _unformatted_rec_marker_read = false; // have we read the header marker?
+    // The statement's input list asked for MORE bytes than the current
+    // sequential record holds (F2018 12.6.4.2): an I/O error, reported as
+    // gfortran's 5016 / "I/O past end of record on unformatted file".  The
+    // short transfer itself is kept — the items the record did satisfy hold
+    // their values.
+    bool _unf_short_record = false;
+    // The record's own header marker promised more data than the file
+    // contains: the file's unformatted structure is broken (gfortran 5017),
+    // which is NOT an end-of-file condition even though the physical read
+    // runs into EOF.
+    bool _unf_corrupt = false;
+    // The statement was refused before any transfer (invalid REC=, unit out
+    // of range); the destructor reports its code and message.
+    bool _rejected = false;
+    int _reject_code = 0;
+    const char* _reject_msg = nullptr;
+    iomsg_var iomsg_ptr;
 
     // Adopted Fortran-runtime stream: pread at this tracked offset so the
     // shared kernel file offset stays exactly where the Fortran runtime
@@ -1652,6 +1762,11 @@ struct read_builder {
           _unformatted_rec_data_size(other._unformatted_rec_data_size),
           _unformatted_rec_start_pos(other._unformatted_rec_start_pos),
           _unformatted_rec_marker_read(other._unformatted_rec_marker_read),
+          _unf_short_record(other._unf_short_record),
+          _unf_corrupt(other._unf_corrupt),
+          _rejected(other._rejected), _reject_code(other._reject_code),
+          _reject_msg(other._reject_msg), iomsg_ptr(other.iomsg_ptr),
+          _direct_seek_done(other._direct_seek_done),
           _reversion_start(other._reversion_start), _pread_base(other._pread_base),
           _cached_rfmt(other._cached_rfmt),
           _src(other._src), _src_len(other._src_len), _src_pos(other._src_pos),
@@ -1697,6 +1812,13 @@ struct read_builder {
             _unformatted_rec_data_size = other._unformatted_rec_data_size;
             _unformatted_rec_start_pos = other._unformatted_rec_start_pos;
             _unformatted_rec_marker_read = other._unformatted_rec_marker_read;
+            _unf_short_record = other._unf_short_record;
+            _unf_corrupt = other._unf_corrupt;
+            _rejected = other._rejected;
+            _reject_code = other._reject_code;
+            _reject_msg = other._reject_msg;
+            iomsg_ptr = other.iomsg_ptr;
+            _direct_seek_done = other._direct_seek_done;
             _reversion_start = other._reversion_start;
             _pread_base = other._pread_base;
             other._pread_base = -1; // source must not write the offset back
@@ -1927,7 +2049,8 @@ struct read_builder {
         }
     }
 
-    bool ok() const { return !read_error; }
+    bool ok() const { return !read_error && !_unf_short_record
+                            && !_unf_corrupt && !_rejected; }
     bool was_eof() const { return end_of_file; }
     // Read one sequential record into _record_buf, returning the number of
     // bytes read (trailing newline excluded), or 0 when the stream is at
@@ -2199,7 +2322,23 @@ struct read_builder {
         return true;
     }
 
-    read_builder&& rec(int r) { rec_num = r; return std::move(*this); }
+    read_builder&& rec(int r) {
+        rec_num = r;
+        // A record number is meaningless on a STREAM connection (F2018
+        // 12.5.3.1); refuse the statement with the reference's code and
+        // message instead of reading at a bogus offset.
+        if (r != 0) {
+            try {
+                if (units().get_info(unit_num).is_stream) {
+                    _rejected = true;
+                    _reject_code = 5001;
+                    _reject_msg = "Record number not allowed for stream "
+                                  "access data transfer";
+                }
+            } catch (...) {}
+        }
+        return std::move(*this);
+    }
 
     // ── Is THIS statement a direct-access one on a SEQUENTIAL connection? ──
     // A record number is meaningful only on a DIRECT connection (F2018
@@ -2283,19 +2422,69 @@ struct read_builder {
     read_builder&& err(int lbl) { err_label = lbl; return std::move(*this); }
     template<typename T>
     read_builder&& iostat(T& v) { iostat_ptr.bind(v); return std::move(*this); }
+    // IOMSG= (F2018 R1213): the statement defines it to the message for the
+    // error condition it met.  Any CHARACTER object a call site can name
+    // answers data()/capacity() (fstring<N>, fstring_view, substr_proxy).
+    template<typename S>
+    read_builder&& iomsg(S& s) {
+        iomsg_ptr.bind(s.data(), (size_t)s.capacity());
+        return std::move(*this);
+    }
+
+    // ── Bytes left in the CURRENT unformatted sequential record ──
+    // -1 when this read is not a sequential unformatted record read (a
+    // DIRECT record is bounded by RECL, and a STREAM has no markers).
+    long _unf_seq_remaining() {
+        if (rec_num != 0 || _unformatted_rec_data_size < 0) return -1;
+        if (_is_stream()) return -1;
+        long here = _unf_pread()
+                  ? (long)(_pread_base - _unformatted_rec_start_pos)
+                  : (long)(ftell(fp) - _unformatted_rec_start_pos);
+        return (long)_unformatted_rec_data_size - here;
+    }
+
+    // Read up to *n* bytes of the current unformatted record's DATA,
+    // stopping at the record boundary: the trailer marker is not data, and
+    // reading into it both wrote garbage into the item and desynced the
+    // marker chain (measured: a 3-character list over a 1-byte record
+    // consumed the marker and the next record's header).
+    //   - the list asked for more than the record holds  → 5016 (short)
+    //   - the file ended inside a record that promised more → 5017 (corrupt)
+    size_t _unf_seq_read(void* p, size_t n) {
+        long rem = _unf_seq_remaining();
+        const bool seq = rem >= 0;
+        if (seq && (long)n > rem) {
+            n = rem > 0 ? (size_t)rem : 0;
+            _unf_short_record = true;
+        }
+        size_t got = _unf_pread() ? _unf_pread_bytes(p, n)
+                                  : std::fread(p, 1, n, fp);
+        // A physical shortfall INSIDE a record whose header promised more
+        // is a broken unformatted structure, never end-of-file.  A DIRECT
+        // record's shortfall is that record's own error (reported by the
+        // caller as DIRECT_READ_SHORT), so the flag stays sequential-only.
+        if (got < n && seq) _unf_corrupt = true;
+        return got;
+    }
 
     // ── Direct-access seek ──
+    // Once per STATEMENT: every item of a direct READ transfers from the
+    // SAME record, continuing where the previous item stopped.  Seeking
+    // per item sent each item back to the record start, so
+    // ``READ(10, rec=1) i, j`` read the first value twice and never
+    // noticed a record too short for its list.
     void _seek_to_record() {
-        if (rec_num != 0 && fp) {
-            auto& info = units().get_info(unit_num);
-            if (info.recl > 0) {
-                if (_unf_pread()) {
-                    // Adopted stream: reposition the TRACKED offset, never the
-                    // shared kernel offset (see _unf_pread).
-                    _pread_base = (int64_t)(rec_num - 1) * info.recl;
-                } else {
-                    fseeko(fp, (off_t)(rec_num - 1) * info.recl, SEEK_SET);
-                }
+        if (rec_num == 0 || !fp) return;
+        if (_direct_seek_done) return;
+        _direct_seek_done = true;
+        auto& info = units().get_info(unit_num);
+        if (info.recl > 0) {
+            if (_unf_pread()) {
+                // Adopted stream: reposition the TRACKED offset, never the
+                // shared kernel offset (see _unf_pread).
+                _pread_base = (int64_t)(rec_num - 1) * info.recl;
+            } else {
+                fseeko(fp, (off_t)(rec_num - 1) * info.recl, SEEK_SET);
             }
         }
     }
@@ -2369,16 +2558,11 @@ struct read_builder {
             // as "record does not exist" (_direct_record_oob).  Short-circuit
             // the request before calling fread.
             if (n == 0) return *this;
-            if (_unf_pread()) {
-                size_t _want = sizeof(T) * n;
-                size_t _got = _unf_pread_bytes(arr.data(), _want);
-                if (_got == 0) _direct_record_oob();
-                else if (_got < _want) _direct_record_short();
-            } else {
-                size_t _got = fread(arr.data(), sizeof(T), n, fp);
-                if (_got == 0) _direct_record_oob();
-                else if (_got < n) _direct_record_short();
-            }
+            size_t _want = sizeof(T) * n;
+            size_t _got = _unf_seq_read(arr.data(), _want);
+            if (_got == 0 && !_unf_short_record && !_unf_corrupt)
+                _direct_record_oob();
+            else if (_got < _want) _direct_record_short();
         } else {
             for (size_t _i = 0; _i < n; ++_i) {
                 (*this), arr.flat_elem(_i);
@@ -2472,21 +2656,15 @@ struct read_builder {
                 // (mirrors the WRITE side in write.h — sizeof(fstring_view)
                 // is 16, not the string length).
                 size_t _want = val.capacity();
-                if (_unf_pread()) {
-                    size_t _got = _unf_pread_bytes(val.data(), _want);
-                    if (_got == 0) _direct_record_oob();
-                    else if (_got < _want) _direct_record_short();
-                } else {
-                    size_t _got = fread(val.data(), 1, _want, fp);
-                    if (_got == 0) _direct_record_oob();
-                    else if (_got < _want) _direct_record_short();
-                }
-            } else if (_unf_pread()) {
-                if (_unf_pread_bytes(&val, sizeof(T)) != sizeof(T))
+                size_t _got = _unf_seq_read(val.data(), _want);
+                if (_got == 0 && !_unf_short_record && !_unf_corrupt)
                     _direct_record_oob();
+                else if (_got < _want) _direct_record_short();
             } else {
-                if (fread(&val, sizeof(T), 1, fp) == 0)
+                size_t _got = _unf_seq_read(&val, sizeof(T));
+                if (_got == 0 && !_unf_short_record && !_unf_corrupt)
                     _direct_record_oob();
+                else if (_got < sizeof(T)) _direct_record_short();
             }
         } else if (fmt) {
             // Formatted read: parse format once, then use record-based approach
@@ -3361,7 +3539,28 @@ struct read_builder {
                 }
             }
 
-            if (direct_record_error != DIRECT_READ_OK) {
+            if (_rejected) {
+                // Refused before any transfer (invalid REC= on this
+                // connection): report its own code and message.
+                read_error = true;
+                iostat_ptr.assign(_reject_code);
+                iomsg_ptr.assign(_reject_msg);
+            } else if (_unf_corrupt) {
+                // The record's header promised data the file does not hold.
+                // This is a broken structure, NOT end-of-file, even though
+                // the physical read ended at EOF (gfortran 5017).
+                read_error = true;
+                end_of_file = false;
+                iostat_ptr.assign(5017);
+                iomsg_ptr.assign("Unformatted file structure has been corrupted");
+            } else if (_unf_short_record) {
+                // The input list is longer than the record.  The items the
+                // record did satisfy keep their values (gfortran 5016).
+                read_error = true;
+                end_of_file = false;
+                iostat_ptr.assign(5016);
+                iomsg_ptr.assign("I/O past end of record on unformatted file");
+            } else if (direct_record_error != DIRECT_READ_OK) {
                 // Direct-access record read failure: compiler-specific
                 // positive IOSTAT.  OOB (record beyond EOF): gfortran 5002,
                 // ifort 36.  Short read (record shorter than requested):

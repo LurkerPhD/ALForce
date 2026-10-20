@@ -80,6 +80,39 @@ using f2c_r16     = long double; // REAL*16 (never affected by -r8)
 
 using f2c_ptr_int = intptr_t;     // Pointer-sized integer (for Cray pointers, LOC())
 
+// ── Type-erased IOMSG variable ──
+// The CHARACTER counterpart of ``iostat_var``: an I/O statement's IOMSG=
+// target is any default-CHARACTER variable, and the runtime states the
+// message through that variable's own characters (F2018 12.11.6: the
+// message is blank-padded to the variable's length).  Every CHARACTER
+// object at a call site is an fstring<N> (or a view), and binding through
+// ``data()``/``capacity()`` is the same contract every CHARACTER form here
+// answers, so the width is the target's own.
+struct iomsg_var {
+    char* ptr = nullptr;
+    size_t len = 0;
+
+    bool is_bound() const { return ptr != nullptr; }
+
+    template<typename T>
+    void bind(T& v) {
+        ptr = v.data();
+        len = v.capacity();
+    }
+
+    void bind(char* p, size_t n) { ptr = p; len = n; }
+
+    // Place *msg* and blank-fill the rest; a message longer than the
+    // variable is truncated, which is what an assignment to a shorter
+    // CHARACTER object does.
+    void assign(const char* msg) {
+        if (!ptr) return;
+        size_t i = 0;
+        for (; i < len && msg[i]; ++i) ptr[i] = msg[i];
+        for (; i < len; ++i) ptr[i] = ' ';
+    }
+};
+
 // ── Type-erased IOSTAT variable ──
 // Accepts both f2c_i4 (default kind) and explicitly-kinded integers
 // (e.g., f2c_i4) via template bind(). The IOSTAT value is always small
@@ -115,34 +148,6 @@ struct iostat_var {
         } else if (elem_size == sizeof(int8_t)) {
             *static_cast<int8_t*>(ptr) = static_cast<int8_t>(val);
         }
-    }
-};
-
-// ── Type-erased IOMSG variable ──
-// The CHARACTER counterpart of ``iostat_var``: an I/O statement's IOMSG=
-// target is any CHARACTER variable, and the runtime states the message
-// through that variable's own characters (F2018 12.11.6: the message is
-// blank-padded to the variable's length).  Binding through ``data()`` and
-// ``capacity()`` is the same contract every CHARACTER form here answers, so
-// the width is the target's own.
-struct iomsg_var {
-    char* ptr = nullptr;
-    size_t len = 0;
-
-    template<typename T>
-    void bind(T& v) {
-        ptr = v.data();
-        len = v.capacity();
-    }
-
-    // Place *msg* and blank-fill the rest; a message longer than the
-    // variable is truncated, which is what an assignment to a shorter
-    // CHARACTER object does.
-    void assign(const char* msg) {
-        if (!ptr) return;
-        size_t i = 0;
-        for (; i < len && msg[i]; ++i) ptr[i] = msg[i];
-        for (; i < len; ++i) ptr[i] = ' ';
     }
 };
 

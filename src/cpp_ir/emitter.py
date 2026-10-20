@@ -817,6 +817,8 @@ def _emit_internal_write(stmt: CppWriteStmt, fmt: str, lines: List[str],
             chain = (f"{_RN('_SPRINTF_ARRAY')}({stmt.internal_file}, {fmt})")
         if stmt.iostat_var:
             chain += f".iostat({_render_iostat_arg(stmt.iostat_var)})"
+        if stmt.iomsg_var:
+            chain += f".iomsg({stmt.iomsg_var})"
         item_renders = [item.render(emit_type)
                         for item in stmt.items if item is not None]
         if stmt.err_label:
@@ -855,6 +857,8 @@ def _emit_internal_write(stmt: CppWriteStmt, fmt: str, lines: List[str],
     # destructor, i.e. after the items below have been streamed.
     if stmt.iostat_var:
         chain += f".iostat({_render_iostat_arg(stmt.iostat_var)})"
+    if stmt.iomsg_var:
+        chain += f".iomsg({stmt.iomsg_var})"
     item_renders = [item.render(emit_type)
                     for item in stmt.items if item is not None]
     if stmt.err_label:
@@ -910,6 +914,8 @@ def _is_literal_direct_write(stmt: CppWriteStmt) -> bool:
         return False
     if stmt.advance and stmt.advance.upper() == "NO":
         return False
+    if getattr(stmt, 'iomsg_var', ""):
+        return False                     # IOMSG= needs the builder
     # stmt.fmt is a C++ string literal only when it carries no format
     # expression and is not a bare label reference; a quoted literal (the
     # fortran_fmt_to_cpp output) is what the overload expects.
@@ -930,6 +936,8 @@ def _write_chain_str(stmt: CppWriteStmt, unit: str, fmt: str) -> str:
         chain += f".pos({stmt.pos})"
     if stmt.iostat_var:
         chain += f".iostat({_render_iostat_arg(stmt.iostat_var)})"
+    if getattr(stmt, 'iomsg_var', ""):
+        chain += f".iomsg({stmt.iomsg_var})"
     if stmt.advance and stmt.advance.upper() == "NO":
         chain += '.advance("NO")'
     return chain
@@ -992,6 +1000,8 @@ def _emit_read(stmt: CppReadStmt, lines: List[str], indent: int) -> None:
                 for vn, vexpr in stmt.namelist_items]
         iostat = (f".iostat({_render_iostat_arg(stmt.iostat_var)})"
                   if stmt.iostat_var else "")
+        iomsg = (f".iomsg({_render_iostat_arg(stmt.iomsg_var)})"
+                 if stmt.iomsg_var else "")
         if stmt.err_label or stmt.end_label:
             # END=/ERR= branch on the same two conditions every other READ
             # branches on — "the stream ended" and "the read failed" — read
@@ -1008,6 +1018,8 @@ def _emit_read(stmt: CppReadStmt, lines: List[str], indent: int) -> None:
                 lines.append(ind + f"    {var}{add};")
             if iostat:
                 lines.append(ind + f"    {var}{iostat};")
+            if iomsg:
+                lines.append(ind + f"    {var}{iomsg};")
             if stmt.end_label:
                 lines.append(
                     ind + f"    if ({var}.was_eof()) goto label_{stmt.end_label};")
@@ -1016,7 +1028,7 @@ def _emit_read(stmt: CppReadStmt, lines: List[str], indent: int) -> None:
                     ind + f"    if (!{var}.ok()) goto label_{stmt.err_label};")
             lines.append(ind + "}")
             return
-        lines.append(ind + "".join(nml_parts + adds) + iostat + ";")
+        lines.append(ind + "".join(nml_parts + adds) + iostat + iomsg + ";")
         return
 
     # ── Internal READ ──
@@ -1068,6 +1080,8 @@ def _emit_internal_read(stmt: CppReadStmt, fmt: str, lines: List[str],
         chain = f"{_helper}({src}, {fmt})"
     if stmt.iostat_var:
         chain += f".iostat({_render_iostat_arg(stmt.iostat_var)})"
+    if stmt.iomsg_var:
+        chain += f".iomsg({stmt.iomsg_var})"
     # The END=/ERR= handler must be recorded on the builder HERE too — an
     # internal READ returns the same builder type, and the runtime's
     # "unhandled-EOF terminates the program" rule reads exactly this
@@ -1117,6 +1131,8 @@ def _read_chain_str(stmt: CppReadStmt, unit: str, fmt: str) -> str:
         chain += f".pos({stmt.pos})"
     if stmt.iostat_var:
         chain += f".iostat({_render_iostat_arg(stmt.iostat_var)})"
+    if getattr(stmt, 'iomsg_var', ""):
+        chain += f".iomsg({stmt.iomsg_var})"
     chain += _handler_chain(stmt)
     return chain
 
@@ -1297,9 +1313,15 @@ def _emit_rewind(stmt: CppRewindStmt, lines: List[str], indent: int) -> None:
         chain = f"{_RN('rewind')}({stmt.unit})"
         if has_iostat:
             chain += f".iostat({_render_iostat_arg(stmt.iostat_var)})"
+            if getattr(stmt, 'iomsg_var', ""):
+                chain += f".iomsg({stmt.iomsg_var})"
         lines.append(ind + f"if (!{chain}.exec()) goto label_{stmt.err_label};")
     elif has_iostat:
-        lines.append(ind + f"{_RN('rewind')}({stmt.unit}).iostat({_render_iostat_arg(stmt.iostat_var)});")
+        _ch = (f"{_RN('rewind')}({stmt.unit})"
+               f".iostat({_render_iostat_arg(stmt.iostat_var)})")
+        if stmt.iomsg_var:
+            _ch += f".iomsg({stmt.iomsg_var})"
+        lines.append(ind + _ch + ";")
     else:
         lines.append(ind + f"{_RN('rewind')}({stmt.unit});")
 
@@ -1314,9 +1336,15 @@ def _emit_backspace(stmt: CppBackspaceStmt, lines: List[str], indent: int) -> No
         chain = f"{_RN('backspace')}({stmt.unit})"
         if has_iostat:
             chain += f".iostat({_render_iostat_arg(stmt.iostat_var)})"
+            if getattr(stmt, 'iomsg_var', ""):
+                chain += f".iomsg({stmt.iomsg_var})"
         lines.append(ind + f"if (!{chain}.exec()) goto label_{stmt.err_label};")
     elif has_iostat:
-        lines.append(ind + f"{_RN('backspace')}({stmt.unit}).iostat({_render_iostat_arg(stmt.iostat_var)});")
+        _ch = (f"{_RN('backspace')}({stmt.unit})"
+               f".iostat({_render_iostat_arg(stmt.iostat_var)})")
+        if stmt.iomsg_var:
+            _ch += f".iomsg({stmt.iomsg_var})"
+        lines.append(ind + _ch + ";")
     else:
         lines.append(ind + f"{_RN('backspace')}({stmt.unit});")
 
@@ -1324,7 +1352,23 @@ def _emit_backspace(stmt: CppBackspaceStmt, lines: List[str], indent: int) -> No
 def _emit_endfile(stmt: CppEndfileStmt, lines: List[str], indent: int) -> None:
     """Emit an ENDFILE statement."""
     ind = "    " * indent
-    lines.append(ind + f"{_RN('endfile')}({stmt.unit});")
+    has_err = bool(stmt.err_label)
+    has_iostat = bool(stmt.iostat_var)
+    if has_err:
+        chain = f"{_RN('endfile')}({stmt.unit})"
+        if has_iostat:
+            chain += f".iostat({_render_iostat_arg(stmt.iostat_var)})"
+            if stmt.iomsg_var:
+                chain += f".iomsg({stmt.iomsg_var})"
+        lines.append(ind + f"if (!{chain}.exec()) goto label_{stmt.err_label};")
+    elif has_iostat:
+        chain = (f"{_RN('endfile')}({stmt.unit})"
+                 f".iostat({_render_iostat_arg(stmt.iostat_var)})")
+        if stmt.iomsg_var:
+            chain += f".iomsg({stmt.iomsg_var})"
+        lines.append(ind + chain + ";")
+    else:
+        lines.append(ind + f"{_RN('endfile')}({stmt.unit});")
 
 
 def _emit_where(stmt: CppWhereStmt, lines: List[str], indent: int) -> None:

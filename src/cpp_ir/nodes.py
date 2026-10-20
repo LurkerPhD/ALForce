@@ -709,6 +709,8 @@ class CppReadStmt(CppStatement):
     int_width: int = 4
     real_width: int = 4
     iostat_var: Optional[Union[str, 'CppExpression']] = None
+    # IOMSG= (see CppWriteStmt.iomsg_var).
+    iomsg_var: str = ""
     err_label: Optional[int] = None
     end_label: Optional[int] = None
     rec: Optional[str] = None
@@ -832,6 +834,7 @@ class CppRewindStmt(CppStatement):
     unit: str = ""
     err_label: Optional[int] = None
     iostat_var: Union[str, 'CppExpression'] = ""
+    iomsg_var: str = ""  # IOMSG= (see CppWriteStmt.iomsg_var)
 
 
 @dataclass
@@ -840,6 +843,7 @@ class CppBackspaceStmt(CppStatement):
     unit: str = ""
     err_label: Optional[int] = None
     iostat_var: Union[str, 'CppExpression'] = ""
+    iomsg_var: str = ""  # IOMSG= (see CppWriteStmt.iomsg_var)
 
 
 @dataclass
@@ -848,6 +852,7 @@ class CppEndfileStmt(CppStatement):
     unit: str = ""
     err_label: Optional[int] = None
     iostat_var: Union[str, 'CppExpression'] = ""
+    iomsg_var: str = ""  # IOMSG= (see CppWriteStmt.iomsg_var)
 
 
 # ═══════════════════════════════════════════════════════════════════

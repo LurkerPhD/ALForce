@@ -2815,6 +2815,16 @@ inline void fstring_view::release_owned() {
     if (owned_) { std::free(owned_); owned_ = nullptr; }
 }
 
+// ── ALLOCATED of a deferred-length CHARACTER scalar ──
+// An ALLOCATABLE CHARACTER dummy is bound as an ``fstring_view``, and its
+// DEALLOCATE above states "unallocated" as a null data pointer — so
+// ALLOCATED asks the same field the deallocation writes, which is what the
+// callee's ``IF (ALLOCATED(x))`` reads (measured:
+// gap_dg_allocatable_scalar_12).
+inline f2c_l4 allocated(const fstring_view& v) {
+    return f2c_l4(v.data() != nullptr ? F2C_LOGICAL_TRUE_4 : 0);
+}
+
 // ── Substring of a CHARACTER VALUE (F2018 9.4.2) ──
 //
 // ``'abcdef'(i:i)``, ``(a//b)(1:3)``, ``f(x)(2:)``: the parent of the

@@ -353,14 +353,22 @@ def _unit_str(unit: Any, ctx: Optional[LowerContext] = None,
             return ext_ref.render()
         return _cpp_var_name(unit.name, ctx)
     if isinstance(unit, str):
-        # Variable name as unit — resolve via symbol table cpp_name
+        # Variable name as unit — resolve through the ONE reference authority,
+        # not the symbol table's cpp_name column: a unit named by a bare
+        # identifier is that object, and the rules that rename it (the
+        # result-variable ``_ret_<unit>_`` mapping, own-module mangling,
+        # host association, keyword escapes) live in ``lower_expr``.  Asking
+        # cpp_name agreed on ordinary locals and disagreed on every renamed
+        # one — measured: gap_dg_make_unit's contained ``result(unit_number)``
+        # function counted ``_ret_get_unit_number_`` while INQUIRE/OPEN on
+        # the same name still read an undeclared ``unit_number``.
         c_ref = _intrinsic_module_constant(unit)
         if c_ref is not None:
             return c_ref
         ext_ref = external_module_var_ref(unit, ctx)
         if ext_ref is not None:
             return ext_ref.render()
-        return _cpp_var_name(unit, ctx)
+        return _io_object_name(unit, ctx)
     return str(unit)
 
 

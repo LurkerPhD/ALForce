@@ -3586,6 +3586,17 @@ def _lower_counted_do(stmt: HirDoLoop, ctx: LowerContext, body: List[CppStatemen
     var_sym = ctx.global_symbols.lookup(var) if ctx.global_symbols else None
     if var_sym and var_sym.cpp_name:
         var = var_sym.cpp_name
+    # The unit's own result variable (RESULT clause, the function name, or an
+    # ENTRY name) has no storage of its own: every reference maps to the
+    # function's ``_ret_<unit>_`` slot, which the prologue declares.  A DO
+    # loop over that variable must COUNT THE SAME OBJECT — counting a fresh
+    # local left the slot at its initial value while ``RETURN`` read it
+    # (measured: gap_dg_make_unit's contained ``result(unit_number)``
+    # function returned 0 for every call).
+    from src.lowering.expr_hir import _ret_var_name
+    _ret_loop = _ret_var_name(stmt.var_name.lower(), ctx)
+    if _ret_loop is not None:
+        var = _ret_loop
     start_s = expr_to_str(stmt.start, ctx) if stmt.start else "1"
     end_s = expr_to_str(stmt.end, ctx) if stmt.end else "1"
     step_s = expr_to_str(stmt.step, ctx) if stmt.step else None
@@ -3624,6 +3635,7 @@ def _lower_counted_do(stmt: HirDoLoop, ctx: LowerContext, body: List[CppStatemen
     # name it resolves only through the host chain or the global scope is not
     # this unit's to declare.
     _owns_loop_var = (var_sym is not None
+                      and _ret_loop is None
                       and ctx.global_symbols is not None
                       and ctx.global_symbols.lookup_current(
                           stmt.var_name.lower()) is not None

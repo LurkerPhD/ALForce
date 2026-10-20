@@ -570,25 +570,27 @@ public:
     // invokes it once) and ``_realloc_like`` is the single place the shape rule
     // is applied, so neither is re-derived here.
     //
-    // A generator is a flat sequence whose length the lowering takes from the
-    // FIRST array operand's first dimension (``expr_hir._elemental_loop_size_expr``),
-    // which denotes the operand only at rank one.  A higher rank therefore
-    // stays a loud compile error rather than a silently short fill: the shape
-    // an elemental expansion denotes is the operand's shape, so making it
-    // correct at rank > 1 means fixing that loop size, not guessing here.  A
-    // compile error is the better failure — the silent alternative is what the
-    // ``implied_do::data()`` note in f2c_implied_do.h records as unacceptable.
+    // A generator is a FLAT column-major sequence, and the descriptor's own
+    // element addressing (``_elem_ptr``) is the same flat order — so the
+    // assignment fills the target's existing storage position by position,
+    // exactly as ``f2c::arr``'s ``operator=(const implied_do&)`` does.  It
+    // must NOT reallocate: ``_realloc_like`` would take the source's SHAPE,
+    // and a flat generator has none (``extent(k)`` is 0 above k == 0), so a
+    // rank-2 target would be resized to (n, 0).  Conformance is the caller's
+    // obligation as it is for ``arr`` (F2018 10.2.2 requires the shapes to
+    // conform), and the fill stops at the target's own element count.
+    //
+    // Measured: ``a = int(2*n*r-n)`` over a rank-2 INTENT(OUT) dummy — the
+    // one shape whose target is a descriptor and whose RHS is an elemental
+    // expansion (gap_dg_cshift_2's ``fill``).
     template<typename Func, typename R>
     void fill(const implied_do<Func, R>& ido) {
-        static_assert(Rank == 1,
-                      "whole-array assignment from an elemental expansion "
-                      "(a = REAL(b) / a = SQRT(b)) is defined at rank 1 only");
-        arr<typename implied_do<Func, R>::leaf_type, 1> val = to_array(ido);
-        const ptrdiff_t n = static_cast<ptrdiff_t>(val.capacity());
-        _realloc_like(val);
-        const ptrdiff_t m = size() < n ? size() : n;
-        for (ptrdiff_t k = 0; k < m; ++k)
-            *_elem_ptr(k) = static_cast<T>(val.data()[k]);
+        ptrdiff_t k = 0;
+        const ptrdiff_t n = size();
+        ido.for_each([&](auto val) {
+            if (k >= n) return;
+            *_elem_ptr(k++) = static_cast<T>(val);
+        });
     }
 
     template<typename Func, typename R>

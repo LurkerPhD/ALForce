@@ -2999,6 +2999,26 @@ inline auto cshift(const A& a, const Sh& shift, int dim) {
     return cshift(a.to_arr(), shift, dim);
 }
 
+// The same pair where the SHIFT array crosses as ANY other array operand and
+// the ARRAY itself is an owning ``arr``.  The rank template above requires
+// SHIFT to be an ``arr`` too, and the bridge above requires ARRAY to be a
+// non-owning view, so a call with both an owning ARRAY and a native-descriptor
+// SHIFT — ``cshift(a, sh1, 1)`` where ``a`` is a fixed-shape array and ``sh1``
+// an ALLOCATABLE ``integer :: sh1(:,:)`` — had no candidate at all
+// (measured: gap_dg_cshift_2).  The shift walk reads SHIFT's elements in
+// column-major order (``shift.data()[k]`` is the same order for every
+// representation that answers data()), so it only needs the operand's flat
+// element count and pointer — which is exactly what ``array_operand_*``
+// states for every array kind in this runtime.
+template<typename A, typename Sh,
+         typename std::enable_if_t<
+             _is_owning_arr<std::decay_t<A>>::value
+             && _has_to_arr<std::decay_t<Sh>>::value
+             && !is_array_like<std::decay_t<Sh>>::value, int> = 0>
+inline auto cshift(const A& a, const Sh& shift, int dim) {
+    return cshift(a, shift.to_arr(), dim);
+}
+
 // ── EOSHIFT (end-off shift) ─────────────────────────────────────
 // The DEFAULT BOUNDARY of EOSHIFT (F2018 16.9.71: "zero if ARRAY is of type
 // integer, real, or complex; .FALSE. if logical; blank if character").  The

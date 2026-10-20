@@ -1893,6 +1893,47 @@ def _lower_variable(expr: HirVariable, ctx: LowerContext) -> CppExpression:
     if ret is not None:
         return CppVariableRef(name=ret)
 
+    # A PROCEDURE DUMMY's value is the code address its own ``_p_*`` slot
+    # holds (F2018 8.5.2) — there is no variable of that name in the body,
+    # so a reference in a VALUE position (``ASSOCIATED(ss)``,
+    # ``ASSOCIATED(ss, t)``) must spell the slot.  The symbol table is the
+    # authority for "this name is a procedure dummy", the same predicate the
+    # argument classifier and ``wrap_proc_pointer_target`` ask.
+    if ctx.global_symbols.is_dummy_procedure_symbol(name):
+        from src.abi.call_lowering import wrap_proc_pointer_target as _wppt
+        return _wppt(name, is_param=True)
+
+    # A NAMED procedure in a VALUE position is its code address.  Fortran
+    # gives a procedure name exactly one non-call meaning — the designator,
+    # which the ABI models as an opaque ``void*`` — and a variable reference
+    # is never lowered for a call (that is ``HirFunctionCall``), so reaching
+    # here for a procedure name means the value IS the entry point:
+    # ``ASSOCIATED(p, sub2)`` asked whether the pointer designates ``sub2``,
+    # and the bare identifier named no declaration at all (measured:
+    # gap_dg_proc_ptr_36).  The two spellings — a CONTAINS child's closure
+    # address and a linker symbol's address — are the ones
+    # ``wrap_proc_pointer_target`` already states, so this reads them from
+    # there rather than spelling either again.
+    _pcur = ctx.global_symbols.lookup_current(name)
+    # This unit's OWN ``PROCEDURE(iface) :: name`` or interface-bodied
+    # declaration says the name is a procedure entity (F2018 R1512), so its
+    # value is the code address even though the symbol is also referenced
+    # like a variable (``used_as_variable`` — the annotation sees a name in
+    # an argument list, which is all an ASSOCIATED comparison looks like).
+    # A procedure-POINTER entity is excluded: its value is the variable that
+    # HOLDS an address, so it keeps the ordinary reference below.
+    _declared_proc = (_pcur is not None
+                      and bool(getattr(_pcur, 'proc_interface', ''))
+                      and not getattr(_pcur, 'is_proc_pointer', False))
+    if ctx.global_symbols.is_procedure(name) \
+            and (_declared_proc
+                 or not (_pcur is not None and _pcur.used_as_variable)):
+        from src.abi.call_lowering import wrap_proc_pointer_target as _wppt2
+        return _wppt2(name, is_param=False,
+                      mod_name=module_proc_owner(name, ctx),
+                      is_internal=ctx.global_symbols.is_internal_procedure(
+                          name))
+
     # USE-imported variable from an external (unconverted) module: reference
     # its Fortran-mangled linker symbol (F2C_ABI_MODULE) instead of a bare name.
     ext_ref = external_module_var_ref(name, ctx)
@@ -8745,6 +8786,22 @@ def _proc_result_type_name(iface_name: str, ctx: LowerContext) -> str:
         # plain element and the cast could not return an address (measured:
         # gap_dg_pointer_init_10's ``integer, pointer :: the_proc`` result).
         return _emit_type_str(_rt)
+    # R1512 admits a declaration-type-spec in the interface slot, so
+    # ``procedure(integer), pointer :: p`` — a function returning INTEGER,
+    # with no interface name anywhere — must answer its own type rather than
+    # look the WORD up as a procedure.  Without this the slot fell through
+    # every table and answered ``void``, and the call through the pointer
+    # could not produce a value (measured: gap_dg_proc_ptr_5's ``i = x()``).
+    from src.type_mapping import is_intrinsic_type_name as _iitn
+    if _iitn(iface_name):
+        from src.type_mapping import (FortranType as _FTt,
+                                      fortran_to_cpp_type as _f2tt,
+                                      TypeMappingFlags as _TMFt)
+        _mt = _f2tt(_FTt.from_decl(iface_name.upper(), 0, 0),
+                    _TMFt(int_width=ctx.int_width, real_width=ctx.real_width,
+                          compiler=getattr(ctx, 'fortran_compiler', '')))
+        if _mt is not None:
+            return _emit_type_str(_mt)
     _ft = (getattr(ctx, 'iface_return_types', None) or {}).get(iface_name)
     if _ft:
         from src.type_mapping import (FortranType as _FTq,
@@ -8967,31 +9024,15 @@ def _char_ret_result_len_arg(name: str, raw_args: list,
     spec = (ctx.char_return_len_specs or {}).get(name)
     if spec is None:
         return None
-    # A LEN(<dummy>) leaf names a length the DUMMY's declaration fixes, not
-    # always the actual's — see ``_expand_callee_dummy_lens``.
-    spec = _expand_callee_dummy_lens(spec, name, ctx) or spec
-
-    callee_params = (ctx.callee_signatures.get(name) or {}).get("params", [])
-
-    def _bound_actual(dummy: str) -> Optional[Any]:
-        """The actual THIS call binds to the callee's dummy *dummy*."""
-        for i, hp in enumerate(callee_params):
-            if (getattr(hp, 'name', '') or '').lower() != dummy:
-                continue
-            if i >= len(raw_args):
-                return _UNBOUND_DUMMY
-            return getattr(raw_args[i], 'expr', raw_args[i])
-        return _host_visible_callee_name(name, dummy, ctx)
-
-    rewritten = _rewrite_len_spec(spec, _bound_actual, ctx)
-    if rewritten is None:
-        return None
-    # Lower the REWRITTEN specifier through the ordinary expression authority,
-    # so the arithmetic keeps every semantic the rest of the tree has — the
-    # ``**`` → ``f2c::pow`` mapping and the unary-operator table included.
-    # Hand-building the C++ arithmetic here would be a second statement of
-    # those rules (AGENTS invariant 1).
-    return lower_expr(rewritten, ctx)
+    # A specification expression may call a PURE procedure of the host scope
+    # (F2018 7.5.2 / 8.5.8.2), so a user call in the specifier is rendered
+    # exactly as the array-result path renders it — ``character(f(n))
+    # function usef(n)`` must size the buffer by CALLING ``f``, and refusing
+    # every user call left the caller emitting an undeclared
+    # ``_f2c_retbuf_<fn>`` reference (measured: gap_dg_spec_expr_7,
+    # gap_dg_result_in_spec_2, gap_dg_whole_file_23).  One rendering serves
+    # both, so this delegates rather than restating the rules.
+    return _result_len_for_caller(name, raw_args, ctx)
 
 
 def _names_visible_in_caller(expr: Any, ctx: LowerContext) -> bool:
@@ -10271,8 +10312,14 @@ def _array_ret_result_shape(name: str, raw_args: list, ctx: LowerContext,
         if (_ext and not _asum and not _ashp
                 and not _resolver.declined  # type: ignore[attr-defined]
                 and all(str(e).strip() for e in _ext)):
+            # Re-rendering the EXTENTS for the caller says nothing about how
+            # the object crosses the ABI: that is the defining side's
+            # declaration, and ``owning_descriptor`` is its statement of it.
+            _owning = (shape.owning_descriptor
+                       if isinstance(shape, _ArrT) else False)
             return _ArrT(element_type=_elem, extents=_ext,
-                         lower_bounds=_lbs), True
+                         lower_bounds=_lbs,
+                         owning_descriptor=_owning), True
     return (shape if isinstance(shape, _ArrT) else None), False
 
 
@@ -10467,6 +10514,17 @@ def _lower_array_ret_call(name: str, args_with_len: list, raw_args: list,
         # target is that very operation.
         ret_target_name = None
         ret_target_ref = None
+    if ret_target_name and shape.owning_descriptor:
+        # An ALLOCATABLE result is the callee's OWN allocation: it allocates
+        # the result object it was handed (F2018 9.7.1.2 — the function's
+        # result variable is unallocated on entry) and an ALLOCATE of an
+        # object that is already allocated is an error condition.  A caller
+        # buffer with storage therefore cannot be that object, whatever its
+        # shape; the temporary arm builds an UNALLOCATED descriptor, which
+        # is what the callee expects, and the enclosing assignment copies it
+        # out afterwards.
+        ret_target_name = None
+        ret_target_ref = None
     if ret_target_name and ret_target_may_alias_callee(
             ret_target_name, name, raw_args, ctx):
         # The target can designate storage the CALLEE also reads, so the
@@ -10536,7 +10594,13 @@ def _lower_array_ret_call(name: str, args_with_len: list, raw_args: list,
         element_type=shape.element_type,
         extents=list(shape.extents),
         lower_bounds=list(shape.lower_bounds)
-        if shape.lower_bounds else [])
+        if shape.lower_bounds else [],
+        # An ALLOCATABLE result crosses the ABI as its own DESCRIPTOR — the
+        # object the callee allocates INTO (see the branch above that
+        # declines the target for it).  So the temporary IS that descriptor,
+        # in the same unallocated state a body-local one starts in, and its
+        # address is the hidden argument.
+        owning_descriptor=shape.owning_descriptor)
     from src.type_mapping import arr_type_name as _atn
     from src.abi.types import type_to_string as _emit_type
     _elem = _emit_type(shape.element_type)
@@ -10545,7 +10609,8 @@ def _lower_array_ret_call(name: str, args_with_len: list, raw_args: list,
     _lbs = shape.lower_bounds or ["1"] * _rank
     _lb_str = ', '.join(str(e) for e in _lbs)
     temp_init = CppLiteral(
-        value=f"{_atn(_elem, _rank)}("
+        value="{}" if shape.owning_descriptor else
+              f"{_atn(_elem, _rank)}("
               f"std::array<int, {_rank}>{{{_dims}}}, "
               f"std::array<int, {_rank}>{{{_lb_str}}})")
     # ── A runtime-width CHARACTER element needs its WIDTH set ──
@@ -10568,8 +10633,19 @@ def _lower_array_ret_call(name: str, args_with_len: list, raw_args: list,
         _pre_stmts.append(_CppExprStmt(expr_obj=CppMethodCall(
             target=CppVariableRef(name=temp_name), method="resize_each",
             args=[_width])))
-    data_expr = CppDataRef(inner=CppVariableRef(name=temp_name))
-    args_with_len[0:0] = [_array_result_slot_expr(data_expr, shape, shape)]
+    if shape.owning_descriptor:
+        # The DESCRIPTOR OBJECT itself is the hidden argument — the same
+        # by-address form an allocatable dummy crosses the ABI by, and the
+        # only one through which the callee's ALLOCATE can reach the
+        # caller's object.  A ``result_slot`` wrapper would hand over a
+        # COPY of the descriptor's fields, so the callee would allocate
+        # storage the caller never sees (measured: gap_dg_proc_decl_15 —
+        # ``f()``'s own ALLOCATE landed in a throw-away descriptor and the
+        # caller read a null buffer).
+        args_with_len[0:0] = [CppAddrOf(inner=CppVariableRef(name=temp_name))]
+    else:
+        data_expr = CppDataRef(inner=CppVariableRef(name=temp_name))
+        args_with_len[0:0] = [_array_result_slot_expr(data_expr, shape, shape)]
     mod_name = module_proc_owner(name, ctx)
     ctx.pending_char_ret.append(
         (temp_name, temp_type,
@@ -11161,6 +11237,18 @@ def _constructor_container(expr: HirArrayConstructor,
     # container rather than an element — so both lists are walked by
     # ``f2c::ac_values``, whose visitor flattens exactly these two shapes.
     if _has_array_ac_value:
+        # …and when the element is a RUN-TIME-width CHARACTER, the list is
+        # assembled through the same spelling the scalar-ac-value case below
+        # uses — which is also the only one that can carry the constructor's
+        # STATED type parameters (F2018 R770).  Those govern EVERY ac-value,
+        # array ones included, so ``[character(len=n) :: words, 'three']``
+        # must apply ``n`` to the elements COPIED OUT of ``words`` as well;
+        # the plain ``ac_values`` walk converts each to the container's
+        # element type and would leave the width to the values themselves
+        # (measured: gap_dg_dependency_51, where the copied ``one``/``two``
+        # kept width 3 in a length-5 constructor).
+        if _runtime_width_char(ct.element_type):
+            return _ac_list_container(expr, elem_name, elements, ctx)
         return CppTemplateInstantiation(
             template_name=_rn("ac_values"),
             template_args=[elem_name],

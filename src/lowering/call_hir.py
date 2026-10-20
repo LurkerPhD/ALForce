@@ -1372,11 +1372,35 @@ def _build_call_expr(name: str, call_args: List[CppExpression],
             or (callee_sym and callee_sym.is_external)):
         # Function-pointer dummy parameter or EXTERNAL procedure → call
         # through the void* ABI parameter / mangled external symbol.
-        ptr_name = param_void_ptr_name(CppParam(
-            name=name, type=CppFundamentalType("void", 0), is_void_ptr=True))
+        #
+        # A PROCEDURE POINTER VARIABLE (``procedure(iface), pointer :: p``,
+        # or a ``POINTER`` attribute whose interface an interface block
+        # states) is the third producer: its value is the code address the
+        # VARIABLE holds, so the call goes through that object — not through
+        # a ``_p_*`` parameter slot, which exists only for a dummy, and not
+        # through the declaration's symbol, which is the RESULT type of the
+        # function it may designate.  ``wrap_proc_pointer_target`` states
+        # where each producer's address lives.
+        from src.abi.call_lowering import wrap_proc_pointer_target as _wppt
+        ptr_expr: Optional[CppExpression] = None
+        if callee_sym is not None and getattr(callee_sym, 'is_proc_pointer',
+                                              False):
+            if gs.is_dummy_param(name):
+                ptr_expr = _wppt(name, is_param=True)
+            else:
+                from src.lowering.expr_hir import (
+                    _own_module_var_ref as _omvr)
+                from src.abi.mangle import safe_ident as _si
+                ptr_expr = (_omvr(name, ctx)
+                            or CppVariableRef(name=_si(name)))
+        if ptr_expr is None:
+            ptr_name = param_void_ptr_name(CppParam(
+                name=name, type=CppFundamentalType("void", 0),
+                is_void_ptr=True))
+            ptr_expr = CppVariableRef(name=ptr_name)
         from src.type_mapping import int_type_name as _itn
         return CppFunctionPtrCall(
-            ptr_name=ptr_name,
+            ptr_expr=ptr_expr,
             return_type=(_itn(ctx.int_width) if alt_return_index else "void"),
             n_args=len(call_args), call_args=call_args)
     _child_ident = contained_ident(name, ctx)

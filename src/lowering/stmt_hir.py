@@ -6985,7 +6985,16 @@ def _is_null_intrinsic_call(target: Optional[HirExpr]) -> bool:
 
 def _lower_proc_pointer_value(target: Optional[HirExpr],
                               ctx: LowerContext) -> Optional[CppExpression]:
-    """The address stored by a procedure-pointer assignment's RHS."""
+    """The address stored by a procedure-pointer assignment's RHS.
+
+    Fortran's pointer assignment gives the LHS the association the RHS
+    DESIGNATES.  For a procedure target that is the entry point's address;
+    for a procedure POINTER (a variable, component or dummy of the same
+    kind) it is the ADDRESS THAT OBJECT ALREADY HOLDS — the association is
+    copied, never taken of the object.  ``is_proc_pointer`` is the symbol
+    table's statement of which one the name is, and it is the same flag the
+    reference and call paths read, so the three cannot disagree.
+    """
     from src.abi.call_lowering import wrap_proc_pointer_target
     from src.lowering.expr_hir import module_proc_owner
     if _is_null_intrinsic_call(target):
@@ -6993,6 +7002,18 @@ def _lower_proc_pointer_value(target: Optional[HirExpr],
     if isinstance(target, HirVariable):
         name = target.name.lower()
         gs = ctx.global_symbols
+        _sym = gs.get(name)
+        if _sym is not None and getattr(_sym, 'is_proc_pointer', False):
+            # ``q => p`` between two procedure pointers: q takes p's
+            # association.  A DUMMY's value lives in its ``_p_*`` slot (it
+            # has no variable of that name), everything else in the object
+            # itself — the two spellings ``wrap_proc_pointer_target`` states.
+            if gs.is_dummy_param(name):
+                return wrap_proc_pointer_target(name, is_param=True)
+            from src.lowering.expr_hir import (
+                _own_module_var_ref as _omvr)
+            from src.abi.mangle import safe_ident as _si
+            return _omvr(name, ctx) or CppVariableRef(name=_si(name))
         return wrap_proc_pointer_target(
             name, is_param=gs.is_dummy_param(name),
             mod_name=module_proc_owner(name, ctx),
@@ -7077,7 +7098,18 @@ def _alloc_object_decl_type(target: Optional[HirExpr], name: str,
     # name, or the RESULT clause's name — F2018 15.6.2.4).  A FUNCTION only:
     # a PROGRAM or SUBROUTINE of the same name has no result slot, and for it
     # the symbol table is the declaration.
+    #
+    # An ARRAY-valued result is the exception to the exception: the prologue
+    # does not declare it either — the body BINDS the caller's hidden
+    # descriptor by reference (``_apply_array_result_view``) — and the
+    # unit's ``return_type`` is then the ELEMENT type, not the object.  The
+    # declaration that object has is the one the symbol records, so that is
+    # what the statement must read (measured: gap_dg_proc_decl_15's
+    # ``allocate(f(1:3))`` saw a scalar element type, owed no resize, and
+    # the callee left the caller's descriptor unallocated).
     if (hu is not None and getattr(hu, 'kind', None) is HirUnitKind.FUNCTION
+            and not (ctx.array_result_var
+                     and lowered == ctx.array_result_var)
             and (lowered == ctx.unit_name or lowered in ctx.entry_names
                  or (ctx.result_name and lowered == ctx.result_name))):
         return getattr(hu, 'return_type', None)
@@ -7869,6 +7901,19 @@ def _decl_resolve_cpp_type(vname: str, sym: Any, ctx: LowerContext) -> tuple:
                     and not (sym.is_array and sym.dimensions):
                 sym.is_array = True
                 sym.dimensions = gs_sym.dimensions
+    # A PROCEDURE POINTER's STORAGE is a code address, whatever type its
+    # declaration states.  The declaration's own type is the RESULT type of
+    # the function the pointer may designate — that is what a call THROUGH
+    # it produces, and the symbol table keeps it for exactly that reason —
+    # so the object's C++ type is derived here from the ROLE instead
+    # (``REAL, EXTERNAL, POINTER :: fp`` declares a pointer to a REAL
+    # function; without this the object was declared ``f2c_r4 fp``, a
+    # value).  One producer, so the flags and the type cannot disagree.
+    _gs_role = ctx.global_symbols.get(vname) if ctx.global_symbols else None
+    if _gs_role is not None and getattr(_gs_role, 'is_proc_pointer', False) \
+            and not getattr(_gs_role, 'is_dummy', False):
+        from src.type_mapping import procedure_designator_cpp_type as _pdt
+        cpp_type = _pdt()
     return cpp_type, _gs_fallback
 
 

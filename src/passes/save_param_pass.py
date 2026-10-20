@@ -146,11 +146,22 @@ class SaveParamPass(Pass):
 
     @staticmethod
     def _mark_initialized_save(body: List[HirStmt], ctx: PassContext) -> None:
-        """F90 initialized data objects implicitly imply SAVE."""
+        """F90 initialized data objects implicitly imply SAVE.
+
+        ``is_meta`` statements are NOT excluded: a meta statement is one
+        whose ``var_type`` names an attribute rather than a Fortran type, and
+        ``PROCEDURE(iface), POINTER :: x => null()`` is exactly that shape —
+        an object WITH storage and an initializer, which F2018 8.5.16 makes
+        SAVEd.  Skipping every meta statement left ``x`` an automatic local
+        of its procedure, so each call re-initialized it and the association
+        made on one call was gone on the next (measured: gap_dg_proc_ptr_5,
+        where the second call's ``associated(x)`` answered FALSE).
+        ``is_parameter`` is the entity-level test that actually distinguishes
+        "has storage" — a named constant is the only initialized object here
+        that has none.
+        """
         for stmt in body:
             if not isinstance(stmt, HirDeclaration):
-                continue
-            if stmt.is_meta:
                 continue
             for sym in stmt.variables:
                 if sym.init_value is not None:
@@ -159,6 +170,8 @@ class SaveParamPass(Pass):
                         gs_sym = ctx.global_symbols[vname]
                         if gs_sym.is_parameter:
                             continue  # named constant — no storage, no SAVE
+                        if gs_sym.is_common:
+                            continue  # COMMON storage is always saved
                         gs_sym.is_save = True
 
     @staticmethod

@@ -2556,8 +2556,19 @@ class FortranASTToHIRPass(Pass):
                 vi.get("dimension", []) if isinstance(vi, dict) else False
                 for vi in node.get("variables", []))
             if not has_dims:
-                return None, None
-            var_type = "DIMENSION"
+                # An ATTRIBUTE statement (``pointer :: sp``, ``target :: t``)
+                # is typeless but still DECLARES its entities' attributes —
+                # it is not an empty declaration to drop.  F2018 8.5.16 makes
+                # ``pointer :: sp`` the declaration that gives ``sp`` a code
+                # address (when an interface body states its interface), and
+                # dropping it here left that fact nowhere: the collector
+                # reads HIR, so the attribute never reached the symbol and
+                # ``sp => e2`` was lowered as a data-pointer assignment
+                # (measured: gap_dg_proc_ptr_3).
+                if not node.get("attributes"):
+                    return None, None
+            else:
+                var_type = "DIMENSION"
         raw_length = node.get("length", 0)
         if var_type.upper() == "CHARACTER" and raw_length == "*":
             raw_length = -1

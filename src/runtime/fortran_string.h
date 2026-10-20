@@ -360,6 +360,16 @@ public:
     // here, defined after ``fstring_view`` (which is completed later).
     fstring(const fstring_view& v);
 
+    // The same conversion for a DEFERRED-length CHARACTER value: a
+    // character value has no length rules of its own, so converting one
+    // into a character object of length N is the assignment rule — pad with
+    // blanks or truncate (F2018 10.2.1.3) — exactly like the fixed-length
+    // and view forms above.  Without it the conversion fell to
+    // ``operator const char*``, which measures with ``strlen`` and therefore
+    // neither pads to N nor keeps a value holding an interior NUL.  Declared
+    // here because ``fstring_dyn`` is completed later.
+    fstring(const fstring_dyn& v);
+
     // A SECTION of another CHARACTER (``x(2)(99:1)``) as a VALUE — the
     // constructor whose absence made ``fstring<N> y = <section>`` unbuildable
     // (see the definition below, after ``substr_proxy``).
@@ -526,6 +536,15 @@ public:
 
     // Assign from fstring_view (CHARACTER*(*) parameter) — defined out-of-line below
     fstring& operator=(const fstring_view& other);
+
+    // Assign from a DEFERRED-length CHARACTER value.  Stated explicitly so
+    // this is the plain CHARACTER assignment (pad/truncate, F2018 10.2.1.3)
+    // and not a contest between ``operator=(const char*)`` — which would
+    // measure with ``strlen`` — and the copy assignment reached through the
+    // matching constructor above, which was AMBIGUOUS for exactly that
+    // reason (measured: gap_dg_string_array_constructor_4's
+    // ``elem = static_cast<T>(d[i])`` in the constructor's element walk).
+    fstring& operator=(const fstring_dyn& other);
 
     fstring& operator=(const char* s) {
         std::memset(data_, ' ', N);
@@ -1870,6 +1889,16 @@ public:
 
     explicit fstring_dyn(size_t n) { resize(n); }
 
+    // A CHARACTER VALUE of its own length — a TRIM/ADJUSTL/REPEAT result or
+    // any concatenation, which the runtime spells as std::string.  A
+    // deferred-length CHARACTER takes its length from such a value (it has
+    // no length of its own), and the value IS the bytes: reading them
+    // through ``operator const char*`` instead would strlen them, losing an
+    // interior NUL and, for the constructor path, not converting at all
+    // (measured: gap_dg_elemental_function_3's ``c = adjustl(c)``, where the
+    // implied-DO's element conversion had no candidate).
+    fstring_dyn(const std::string& s) : data_(s) {}
+
     // ALLOCATE(CHARACTER(LEN=n) :: var) — set the declared length.  The
     // content is undefined after ALLOCATE; space-fill so LEN_TRIM()/TRIM()
     // behave like an empty string (Fortran's space-padding convention).
@@ -2690,6 +2719,19 @@ inline fstring<N>::fstring(const fstring_view& v) {
     std::memset(data_, ' ', N);
     size_t copy = v.len() < N ? v.len() : N;
     if (copy) std::memcpy(data_, v.data(), copy);
+}
+template<size_t N>
+inline fstring<N>::fstring(const fstring_dyn& v) {
+    std::memset(data_, ' ', N);
+    size_t copy = v.len() < N ? v.len() : N;
+    if (copy) std::memcpy(data_, v.data(), copy);
+}
+template<size_t N>
+inline fstring<N>& fstring<N>::operator=(const fstring_dyn& v) {
+    std::memset(data_, ' ', N);
+    size_t copy = v.len() < N ? v.len() : N;
+    if (copy) std::memcpy(data_, v.data(), copy);
+    return *this;
 }
 inline void fstring_view::bind_to(const fstring_dyn& t) {
     data_ = const_cast<char*>(t.data()); len_ = t.len();

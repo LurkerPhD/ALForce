@@ -592,7 +592,8 @@ class SymbolCollectorPass(Pass):
         # declaration walk below and by _collect_external_decl.
         dummy_names: Set[str] = {hp.name.lower() for hp in hu.params
                                  if hp.name and not hp.is_alternate_return}
-        self._collect_declarations(hu.body, flags, dummy_names)
+        self._collect_declarations(hu.body, flags, dummy_names,
+                                   self._interface_body_names(hu.body))
 
         # ── EXTERNAL is a per-unit declaration ──
         self._collect_external_flags(hu)
@@ -803,7 +804,9 @@ class SymbolCollectorPass(Pass):
     # ── Recursive declaration collection ────────────────────────
 
     def _collect_declarations(self, body: List[HirStmt], flags: TypeMappingFlags,
-                              dummy_names: Set[str]) -> None:
+                              dummy_names: Set[str],
+                              iface_names: AbstractSet[str] = frozenset()
+                              ) -> None:
         """Collect HirDeclarations from *body* and every nested construct body.
 
         BLOCK constructs (F2008 8.1.4) are the only Fortran construct that
@@ -813,14 +816,36 @@ class SymbolCollectorPass(Pass):
         """
         from src.passes.hir_utils import CONSTRUCT_BODY_ATTRS
         for stmt in body:
-            self._collect_hir_declaration(stmt, flags, dummy_names=dummy_names)
+            self._collect_hir_declaration(stmt, flags, dummy_names=dummy_names,
+                                          iface_names=iface_names)
             for attr in CONSTRUCT_BODY_ATTRS:
                 block = getattr(stmt, attr, None)
                 if isinstance(block, list):
-                    self._collect_declarations(block, flags, dummy_names)
+                    self._collect_declarations(block, flags, dummy_names,
+                                               iface_names)
+
+    @staticmethod
+    def _interface_body_names(body: List[HirStmt]) -> Set[str]:
+        """Procedures this unit's INTERFACE blocks declare by an interface BODY.
+
+        ``INTERFACE / SUBROUTINE sp(a,b) ... / END INTERFACE`` names an
+        external procedure and states its interface; nothing else in the unit
+        declares it.  Combined with a ``POINTER`` attribute on the same name
+        it is what makes that name a PROCEDURE POINTER (F2018 8.5.16: the
+        POINTER statement's interface is the one the interface body states),
+        which is the fact the ABI needs — a code address, not a value.
+        """
+        from src.hir.nodes import HirInterfaceBlock
+        names: Set[str] = set()
+        for stmt in body:
+            if isinstance(stmt, HirInterfaceBlock):
+                names.update((p or "").lower() for p in stmt.procedures)
+        return names
 
     def _collect_hir_declaration(self, stmt: HirStmt, flags: TypeMappingFlags,
-                                 dummy_names: AbstractSet[str] = frozenset()) -> None:
+                                 dummy_names: AbstractSet[str] = frozenset(),
+                                 iface_names: AbstractSet[str] = frozenset()
+                                 ) -> None:
         """Extract symbols from a HIR Declaration statement.
 
         *dummy_names* is read-only here — it is only ever tested for
@@ -891,16 +916,42 @@ class SymbolCollectorPass(Pass):
                 if _a.upper().startswith("PROCEDURE(") and _a.endswith(")"):
                     iface_name = _a[len("PROCEDURE("):-1].strip().lower()
                     break
+            # F2018 R1512 gives the declaration two forms, and only ONE
+            # declares a procedure POINTER: with the ``POINTER`` attribute
+            # the entities hold a code address of their own; without it they
+            # are external procedures whose interface is being stated.  The
+            # attribute is the declaration's own word for which one it is —
+            # reading every PROCEDURE declaration as a pointer made
+            # ``procedure(ai) :: f`` (an external function's interface)
+            # lower its call as a call THROUGH a variable no declaration
+            # creates (measured: gap_dg_proc_decl_15's bare ``f``).
+            is_ptr = any(str(a).strip().upper() == "POINTER"
+                         for a in (stmt.attributes or []))
             for sym in stmt.variables:
                 vname = sym.name.lower()
                 if vname:
                     self._add_or_update_symbol(
                         vname, is_dummy=vname in dummy_names,
-                        used_as_function=True, is_proc_pointer=True)
+                        used_as_function=True, is_proc_pointer=is_ptr)
                     if iface_name:
                         _sym = self._symbols.get(vname)
                         if _sym is not None:
                             _sym.proc_interface = iface_name
+                    if not is_ptr and vname not in dummy_names:
+                        # Without POINTER the declaration names an EXTERNAL
+                        # procedure and states its interface (F2018 R1512) —
+                        # the same entity ``EXTERNAL :: name`` declares, so
+                        # it is registered the same way: a GLOBAL procedure
+                        # name.  ``is_procedure`` reads that global flag, and
+                        # the ABI classifier reads ``is_external`` to know a
+                        # reference to the name is a code address.
+                        _g = self._symbols.lookup_global(vname)
+                        if _g is None:
+                            self._symbols.declare_global(
+                                vname, HirSymbol(name=vname, cpp_name=vname,
+                                                 is_external=True))
+                        else:
+                            _g.is_external = True
             return
 
         if var_type == "SAVE":
@@ -927,10 +978,77 @@ class SymbolCollectorPass(Pass):
                     self._add_or_update_symbol(vname)
             return
 
+        if not var_type:
+            # A TYPELESS ATTRIBUTE statement (``pointer :: sp``, ``target ::
+            # t``): it declares its entities' ATTRIBUTES and nothing about
+            # their type, so no implicit rule applies to the type here — an
+            # entity with no other declaration takes its type from wherever
+            # else it is declared (or from the implicit rule at its first
+            # executable use, which is a different question).  Registering
+            # the attributes is what makes ``sp`` a POINTER, and — combined
+            # with an interface body of the same name — a PROCEDURE pointer
+            # (F2018 8.5.16); dropping the statement left the symbol table
+            # with no answer at all.
+            for sym in stmt.variables:
+                vname = sym.name.lower()
+                if not vname:
+                    continue
+                self._add_or_update_symbol(vname)
+                _s = self._symbols.get(vname)
+                if _s is not None:
+                    self._apply_decl_attributes(
+                        _s, list(stmt.attributes or []))
+                    _is_ptr_attr = any(
+                        str(_a).strip().upper() == "POINTER"
+                        for _a in (stmt.attributes or []))
+                    # POINTER + a PROCEDURE declaration of the same name is
+                    # a PROCEDURE POINTER whatever the order of the two
+                    # statements (F2018 8.5.16): ``procedure(sub) :: pp``
+                    # states the interface, ``pointer :: pp`` makes the
+                    # entity a pointer.  ``proc_interface`` is where the
+                    # PROCEDURE branch records the interface, and an
+                    # interface BODY of this name states it just as well.
+                    if _is_ptr_attr and (_s.proc_interface
+                                         or vname in iface_names):
+                        _s.is_proc_pointer = True
+                        _s.is_external = True
+                        _s.is_f90_pointer = False
+            return
+
         # Regular type declaration (INTEGER, REAL, CHARACTER, TYPE, ...)
         for sym in stmt.variables:
             self._collect_regular_decl(
                 sym, flags, stmt.kind, stmt.length, stmt.attributes)
+            # A name this unit's INTERFACE block declares by an interface
+            # BODY, or that carries the EXTERNAL attribute (a type-prefixed
+            # ``REAL, EXTERNAL :: f`` states a function's result type), and
+            # that ALSO carries the POINTER attribute is a PROCEDURE
+            # POINTER: F2018 8.5.16 gives such a name a code address, and
+            # the declaration is where its signature is written.  Both facts
+            # are on this declaration's unit, so they are combined here
+            # rather than re-derived by each consumer.  Without it the
+            # regular path typed the name from the scalar type declaration
+            # that preceded it (``REAL, EXTERNAL, POINTER :: fp``), which is
+            # the RESULT type of the function it may point at — not the
+            # object's storage (measured: gap_dg_proc_ptr_3's bare ``fp``).
+            _vn = sym.name.lower()
+            _attrs = {str(_a).strip().upper()
+                      for _a in (stmt.attributes or [])}
+            if _vn and "POINTER" in _attrs \
+                    and ("EXTERNAL" in _attrs or _vn in iface_names):
+                _s = self._symbols.get(_vn)
+                if _s is not None:
+                    # The ROLE only.  The symbol's TYPE stays what the
+                    # declaration states — the RESULT type of the function
+                    # the pointer may designate — because that is the type a
+                    # call THROUGH it produces; the object's own STORAGE is
+                    # the opaque code address, and the declaration site
+                    # derives that from this very role
+                    # (``stmt_hir._decl_resolve_cpp_type``).  Overwriting the
+                    # type here made ``fp(2.5)`` an untyped expression.
+                    _s.is_proc_pointer = True
+                    _s.is_external = True
+                    _s.is_f90_pointer = False
 
     def _collect_external_decl(self, stmt: HirDeclaration,
                                dummy_names: AbstractSet[str]) -> None:
@@ -1126,8 +1244,22 @@ class SymbolCollectorPass(Pass):
             _gsym.fortran_type = existing.fortran_type
 
     def _add_or_update_symbol(self, name: str, **kwargs: Any) -> None:
-        if name in self._symbols:
+        """Register a name DECLARED in the current unit's scope.
+
+        Resolved with ``lookup_current``, not the host-association-aware
+        ``get``: a DECLARATION is an entity of the scope that declares it, so
+        a CONTAINS child declaring a name its host also declares creates the
+        CHILD's own symbol (F2018 19.5.4 — the child's declaration is what a
+        reference inside it resolves to).  Testing ``name in self._symbols``
+        walked the host chain instead, found the HOST's entity and annotated
+        THAT, leaving the child with no symbol of its own — so its
+        ``PROCEDURE(sub), POINTER :: f`` dummy was invisible inside the
+        child's own body (measured: gap_dg_proc_ptr_comp_24's
+        ``o%f => f`` taking the address of a procedure that does not exist).
+        """
+        existing = self._symbols.lookup_current(name)
+        if existing is not None:
             for k, v in kwargs.items():
-                setattr(self._symbols[name], k, v)
+                setattr(existing, k, v)
         else:
             self._symbols[name] = HirSymbol(name=name, cpp_name=name, **kwargs)

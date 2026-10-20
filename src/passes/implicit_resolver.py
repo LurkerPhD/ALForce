@@ -238,7 +238,8 @@ class ImplicitResolverPass(Pass):
                            use_imported: Optional[Dict[Tuple[str, str], Set[str]]] = None,
                            host_declared: Optional[Set[str]] = None,
                            host_rules: Optional[Dict[str, Tuple[str, int]]] = None,
-                           host_implicit_none: bool = False) -> None:
+                           host_implicit_none: bool = False,
+                           host_procs: Optional[Set[str]] = None) -> None:
         """Resolve implicit types for a single HIR unit."""
         key = (hu.file_id, hu.name.lower())
         if cray_ptr_names is None:
@@ -247,6 +248,8 @@ class ImplicitResolverPass(Pass):
             external_result = {}
         if host_declared is None:
             host_declared = set()
+        if host_procs is None:
+            host_procs = set()
 
         # IMPLICIT typing is HOST ASSOCIATED (F2018 19.3.1): a CONTAINS
         # child is typed by its host's rules for letters it does not itself
@@ -278,11 +281,16 @@ class ImplicitResolverPass(Pass):
             # (round-25 audit, F1).
             declared, _ = self._collect_declared_names(hu)
             declared |= (use_imported or {}).get(key, set())
+            # The host's PROCEDURES cross the same way as its variables: a
+            # child naming one at a procedure dummy is host associated, not
+            # an implicitly typed variable (see the sibling note below).
+            _none_procs = self._collect_defined_procs(hu) | host_procs
             for child in getattr(hu, 'contains', []):
                 self._resolve_hir_unit(child, result, func_result, flags,
                                        cray_ptr_names, external_result,
                                        use_imported,
-                                       host_declared=host_declared | declared)
+                                       host_declared=host_declared | declared,
+                                       host_procs=_none_procs)
             return
 
         declared, unit_external = self._collect_declared_names(hu)
@@ -298,6 +306,13 @@ class ImplicitResolverPass(Pass):
         # host param minted as implicit REAL, making ``s(i:i)`` lower to
         # ``f2c_real.slice``).  Pass the accumulated host declarations down.
         declared |= host_declared
+        # …and a child sees the host's PROCEDURES the same way: a host
+        # CONTAINS child named at a procedure dummy is not an implicitly
+        # typed VARIABLE (F2018 14.6.1 makes it host associated).  Without
+        # this a ``procedure(integer) :: x`` set to the host's ``hello``
+        # minted ``f2c_r4 hello = {0};`` inside the child, shadowing the
+        # lambda (measured: gap_dg_proc_ptr_5).
+        _own_procs = self._collect_defined_procs(hu) | host_procs
 
         all_refs: Set[str] = set()
         first_locs: Dict[str, SourceLocation] = {}
@@ -308,7 +323,7 @@ class ImplicitResolverPass(Pass):
         unit_types = self._type_undeclared_vars(
             all_refs, declared, func_call_names, unit_external,
             rules, flags, cray_ptr_names, hu, first_locs,
-            unit_defined_procs=self._collect_defined_procs(hu))
+            unit_defined_procs=_own_procs)
         self._type_implicit_params(hu, unit_types, rules, flags)
         # A name that is already DECLARED — in this unit, or in a host or
         # module it is associated with — has a binding of its own, and
@@ -337,7 +352,8 @@ class ImplicitResolverPass(Pass):
                                     cray_ptr_names, external_result,
                                     use_imported, host_declared=declared,
                                     host_rules=rules,
-                                    host_implicit_none=is_implicit_none)
+                                    host_implicit_none=is_implicit_none,
+                                    host_procs=host_procs | _own_procs)
 
     @staticmethod
     def _collect_implicit_rules(hu: HirUnit) -> Tuple[Dict[str, Tuple[str, int]], bool]:

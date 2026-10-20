@@ -5185,7 +5185,21 @@ class LowerToCppIRPass(Pass):
         for _s in body:
             if isinstance(_s, CppVarDecl) \
                     and _s.name.lower() in (_res_name, _res_ident.lower()):
-                if isinstance(_s.type, _ArrT):
+                if isinstance(_s.type, _ArrT) and _s.type.owning_descriptor:
+                    # An ALLOCATABLE result IS the descriptor the caller
+                    # handed over: the callee ALLOCATEs that object
+                    # (F2018 9.7.1.2 — the result variable is unallocated on
+                    # entry), and the caller keeps the storage.  So the body
+                    # binds it BY REFERENCE rather than declaring a fresh
+                    # descriptor of its own — a local one would take the
+                    # allocation with it when the function returned.
+                    _view_decl = CppVarDecl(
+                        name=_s.name,
+                        type=CppReferenceType(pointee_type=_s.type),
+                        init_expr=CppLiteral(
+                            value=self._array_result_descriptor_ref(_s.type)))
+                    _new_body.append(_view_decl)
+                elif isinstance(_s.type, _ArrT):
                     _view_decl = CppVarDecl(
                         name=_s.name, type=_s.type,
                         init_expr=CppLiteral(
@@ -5201,12 +5215,36 @@ class LowerToCppIRPass(Pass):
             # The defining-side shape (ctx.array_result_shapes) is the
             # authority for element type + extents.
             _shape = (self._ctx.array_result_shapes or {}).get(_res_name)
-            if isinstance(_shape, _ArrT):
+            if isinstance(_shape, _ArrT) and _shape.owning_descriptor:
+                _new_body.insert(0, CppVarDecl(
+                    name=_res_ident,
+                    type=CppReferenceType(pointee_type=_shape),
+                    init_expr=CppLiteral(
+                        value=self._array_result_descriptor_ref(_shape))))
+            elif isinstance(_shape, _ArrT):
                 _new_body.insert(0, CppVarDecl(
                     name=_res_ident, type=_shape,
                     init_expr=CppLiteral(
                         value=self._array_result_view_init(_shape))))
         return _new_body
+
+    @staticmethod
+    def _array_result_descriptor_ref(atype: CppArrayType) -> str:
+        """Reference-init for an ALLOCATABLE array result.
+
+        The whole point of the DESCRIPTOR form is that the object outlives
+        the call: the callee allocates it and the caller reads the storage.
+        So the body binds the hidden FIRST ABI argument — which is that
+        descriptor's ADDRESS, not a data pointer — by reference, and every
+        body statement then acts on the caller's own object.
+        """
+        from src.abi.calling import param_void_ptr_name as _pvn
+        from src.abi.types import type_to_string as _emit_type
+        from src.cpp_ir.nodes import CppParam as _CP
+        from src.cpp_ir.cpp_types import CppFundamentalType as _CFT
+        _result_ptr = _pvn(_CP(name="_f2c_array_result_",
+                               type=_CFT("void", 0), is_void_ptr=True))
+        return (f"*static_cast<{_emit_type(atype)}*>({_result_ptr})")
 
     def _build_unit_signature(self, hu: Any, ctx: PassContext,
                               body: List[CppStatement], name: str,

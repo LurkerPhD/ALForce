@@ -65,6 +65,11 @@ namespace f2c {
 // ones in fortran_string.h, so there is still one implementation.
 inline size_t _slen(const char* s);
 inline size_t _slen(const std::string& s);
+// The address half of the same pair, for the same reason: a scalar broadcast
+// to deferred-length CHARACTER elements copies the value's CHARACTERS at the
+// elements' own width, which needs the bytes as well as the length.
+inline const char* _sptr(const char* s);
+inline const char* _sptr(const std::string& s);
 
 // The RESULT of MAXLOC/MINLOC when DIM is ABSENT (F2018 16.9.123 / 16.9.135):
 // a rank-one INTEGER array holding the SUBSCRIPTS of the extreme, one per
@@ -616,17 +621,22 @@ public:
               typename std::enable_if_t<!_has_to_arr<std::decay_t<U>>::value, int> = 0>
     fortran_array& operator=(const U& val) {
         ptrdiff_t n = size();
-        // A deferred-length CHARACTER element takes the VALUE's own width
-        // (F2018 10.2.1.3): its fresh storage is zero wide, and a
-        // zero-width assignment stores nothing.  ``static_cast`` is not
-        // even well-formed for another string class — ``fstring<N>``
-        // converts to both ``const char*`` and ``void*``, so the cast to
-        // a size-taking element is ambiguous.
-        constexpr bool kDynChar = std::is_same_v<T, fstring_dyn>;
+        // A SCALAR source does not touch the elements' length type
+        // parameter: the array's length was fixed by its ALLOCATE (or by the
+        // last array-valued assignment) and every element is padded or
+        // truncated to it (F2018 10.2.1.3).  Re-deriving the width from the
+        // value here SHRANK an array allocated CHARACTER(LEN=20) to the
+        // length of the literal assigned to it (measured:
+        // gap_dg_elemental_function_3's ``c = "  ab  "``, after which LEN(c)
+        // answered 6 against gfortran's 20).  The array-valued assignment
+        // below does take the source's length, because there the length
+        // type parameter comes from expr; a broadcast has only a scalar.
+        // The elements therefore take the value's CHARACTERS at their own
+        // width — ``assign`` pads/truncates — rather than being replaced by
+        // a string object of the value's width, which would re-length them.
         for (ptrdiff_t i = 0; i < n; ++i) {
-            if constexpr (kDynChar) {
-                _elem_ptr(i)->resize(_slen(val));
-                *_elem_ptr(i) = val;
+            if constexpr (std::is_same_v<T, fstring_dyn>) {
+                _elem_ptr(i)->assign(_sptr(val), _slen(val));
             } else {
                 *_elem_ptr(i) = static_cast<T>(val);
             }

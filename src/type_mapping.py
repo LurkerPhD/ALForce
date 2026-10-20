@@ -262,6 +262,24 @@ def fortran_scalar_size(ftype: str,
     return _fundamental_size(base, _resolve_width(base, flags), flags)
 
 
+def is_intrinsic_type_name(name: str) -> bool:
+    """Whether *name* is a Fortran intrinsic TYPE spelling this table maps.
+
+    F2018 R1512 writes a procedure interface as EITHER an
+    ``interface-name`` OR a ``declaration-type-spec`` — ``procedure(integer),
+    pointer :: p`` declares a function returning INTEGER, with no interface
+    name anywhere.  The two share one slot in the source, so a consumer that
+    needs to tell them apart asks whether the slot is a type; ``_BASE_MAP``
+    (this module's statement of every Fortran type spelling it maps) is that
+    answer, never a second keyword list.
+    """
+    base = str(name or "").strip().upper()
+    if base in _BASE_MAP:
+        return True
+    m = re.match(r"CHARACTER\*(\d+)$", base)
+    return bool(m)
+
+
 def fortran_scalar_cpp_name(ftype: str,
                             flags: Optional[TypeMappingFlags] = None) -> str:
     """C++ scalar type name for a Fortran type string — single authority.

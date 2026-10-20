@@ -914,6 +914,20 @@ inline f2c_l4 associated(T* ptr, T& target) {
     return f2c_l4(ptr == &target ? F2C_LOGICAL_TRUE_4 : 0);
 }
 
+// ASSOCIATED(P, T) where BOTH operands are CODE ADDRESSES — a procedure
+// pointer and a procedure as the TARGET (F2018 16.9.160: the target may be
+// "a procedure ... allowable as the target in a pointer assignment
+// statement").  The ABI models a code address as the opaque ``void*``
+// (``procedure_designator_cpp_type``), and two such values have no object to
+// compare addresses OF, so the question is whether they name the same
+// procedure.  Without this overload the pair matched the scalar-pointer
+// template above — which wants an lvalue target to take the address of —
+// and the reference's rvalue code address had no candidate at all
+// (measured: gap_dg_proc_ptr_36's ``associated(pp, sub2)``).
+inline f2c_l4 associated(void* p, void* target) {
+    return f2c_l4(p != nullptr && p == target ? F2C_LOGICAL_TRUE_4 : 0);
+}
+
 // Associated for F90 scalar_ptr (scalar POINTER)
 template<typename T>
 inline f2c_l4 associated(const f2c::scalar_ptr<T>& p) {

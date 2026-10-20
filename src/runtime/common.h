@@ -229,6 +229,17 @@ struct f2c_l8 {
     friend f2c_l8 operator||(f2c_l8 a, f2c_l4 b) { return f2c_l8(a.val || b.val ? F2C_LOGICAL_TRUE_8 : 0); }
     friend f2c_l8 operator&&(f2c_l4 a, f2c_l8 b) { return f2c_l8(a.val && b.val ? F2C_LOGICAL_TRUE_8 : 0); }
     friend f2c_l8 operator||(f2c_l4 a, f2c_l8 b) { return f2c_l8(a.val || b.val ? F2C_LOGICAL_TRUE_8 : 0); }
+    // The RELATIONAL pair has the same ambiguity and had no exact match, so
+    // ``l8 != l4`` was rejected outright.  It reaches generated code through
+    // the intrinsics whose result is DEFAULT logical while their operand's
+    // kind is LOGICAL*8 (``ASSOCIATED`` and ALLOCATED return ``f2c_l4`` —
+    // their own declared result — and a LOGICAL*8 variable compares against
+    // it), which is exactly a ``l8 OP l4`` pair (measured:
+    // gap_dg_proc_ptr_36 under -i8).
+    friend f2c_l8 operator==(f2c_l8 a, f2c_l4 b) { return f2c_l8((a.val != 0) == (b.val != 0) ? F2C_LOGICAL_TRUE_8 : 0); }
+    friend f2c_l8 operator!=(f2c_l8 a, f2c_l4 b) { return f2c_l8((a.val != 0) != (b.val != 0) ? F2C_LOGICAL_TRUE_8 : 0); }
+    friend f2c_l8 operator==(f2c_l4 a, f2c_l8 b) { return f2c_l8((a.val != 0) == (b.val != 0) ? F2C_LOGICAL_TRUE_8 : 0); }
+    friend f2c_l8 operator!=(f2c_l4 a, f2c_l8 b) { return f2c_l8((a.val != 0) != (b.val != 0) ? F2C_LOGICAL_TRUE_8 : 0); }
 };
 
 inline constexpr f2c_l8 F2C_TRUE8  = F2C_LOGICAL_TRUE_8;

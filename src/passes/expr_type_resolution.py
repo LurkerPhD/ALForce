@@ -509,21 +509,30 @@ class ExprTypeResolutionPass(Pass):
         found = self._procedure_actual_names(hu)
         declared = self._declared_names(hu)
         gs = self._ctx.global_symbols
-        for file_id, unit_name in self._units_in(hu):
-            bucket = (self._ctx.implicit_types or {}).get(
-                (file_id, unit_name)) or {}
-            gs.set_current_unit(unit_name, file_id=file_id or "")
-            for vname in found:
-                # ``bucket`` membership is the authority for "the implicit
-                # rule MINTED this one", and ``declared`` for "the unit
-                # declares it after all" — a ``procedure(iface)`` DUMMY is a
-                # declared parameter, and so is an EXTERNAL one the minting
-                # walk's own ``declared`` set misses.  Retracting a real
-                # declaration would leave the reference resolving to nothing
-                # and the H007 gate would report it.
-                if vname in bucket and vname not in declared:
-                    gs.retract_current(vname)
-                    bucket.pop(vname, None)
+        # ONE unit, its own facts.  The names *hu* passes at a procedure
+        # dummy are *hu*'s, and the set of names *hu* declares is *hu*'s —
+        # so both products of the correction are retracted from *hu*'s
+        # scope alone.  Applying them to the CONTAINS children too dropped
+        # a child's own ``PROCEDURE(iface), POINTER :: f`` dummy out of the
+        # child's scope whenever the parent also passed a procedure named
+        # ``f`` (measured: gap_dg_proc_ptr_comp_24, where the child's body
+        # then took the address of a procedure that does not exist).
+        # ``_resolve_unit`` recurses into each child, and the child's own
+        # call gets its own answer there.
+        bucket = (self._ctx.implicit_types or {}).get(
+            (hu.file_id or "", (hu.name or "").lower())) or {}
+        gs.set_current_unit(hu.name.lower(), file_id=hu.file_id or "")
+        for vname in found:
+            # ``bucket`` membership is the authority for "the implicit
+            # rule MINTED this one", and ``declared`` for "the unit
+            # declares it after all" — a ``procedure(iface)`` DUMMY is a
+            # declared parameter, and so is an EXTERNAL one the minting
+            # walk's own ``declared`` set misses.  Retracting a real
+            # declaration would leave the reference resolving to nothing
+            # and the H007 gate would report it.
+            if vname in bucket and vname not in declared:
+                gs.retract_current(vname)
+                bucket.pop(vname, None)
         gs.set_current_unit_context(self._ctx_before_drop)
 
     @staticmethod
@@ -594,14 +603,6 @@ class ExprTypeResolutionPass(Pass):
         for _stmt in body:
             _walk(_stmt)
         return out
-
-    @staticmethod
-    def _units_in(hu: HirUnit) -> List["tuple[str, str]"]:
-        """``(file_id, unit_name)`` keys of *hu* and its CONTAINS children."""
-        keys = [(hu.file_id or "", (hu.name or "").lower())]
-        for child in getattr(hu, 'contains', []):
-            keys.extend(ExprTypeResolutionPass._units_in(child))
-        return keys
 
     def _walk(self, node: object) -> None:
         """Recursively resolve every HirExpr in a statement tree."""

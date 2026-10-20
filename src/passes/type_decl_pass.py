@@ -135,6 +135,18 @@ class TypeDeclPass(Pass):
 
             if declared:
                 type_decls[key] = declared
+            # …and each CONTAINS child under ITS OWN key.  A child is a unit
+            # with a scope of its own, and DeclResolutionPass writes a
+            # declaration into the scope of the unit that DECLARES the name
+            # — the parent's scope does not contain a child's local, so the
+            # parent's entry above cannot type it.  Most child locals are
+            # typed by the HIR declaration itself and never notice; a
+            # ``PROCEDURE(iface) :: x`` is a META statement with no Fortran
+            # type, so this entry is the ONLY source of its code-address
+            # type and the name was left undeclared in the generated C++
+            # (measured: gap_dg_proc_ptr_5's ``x => hello``).
+            for child in getattr(hu, 'contains', []):
+                self._record_child_decls(child, type_decls, flags)
 
             # Collect STRUCTURE/TYPE definitions per file.  The collector
             # registers each struct in ``all_struct_defs`` as it builds it
@@ -188,6 +200,23 @@ class TypeDeclPass(Pass):
                 if k not in declared:
                     declared[k] = v
         return declared
+
+    def _record_child_decls(self, hu: HirUnit,
+                            type_decls: Dict[tuple, Dict[str, Optional[CppType]]],
+                            flags: TypeMappingFlags) -> None:
+        """Record a CONTAINS child's declarations under the child's own key.
+
+        ``_scan_hir_unit_decls`` already merges a child's names into its
+        PARENT's entry (so the parent's own declarations still outrank a
+        child's same-named one).  That entry is looked up in the PARENT's
+        scope, which does not hold the child's locals, so it types nothing
+        for them; the child's own key is what reaches the child's scope.
+        """
+        declared = self._scan_hir_unit_decls(hu, flags)
+        if declared:
+            type_decls[(hu.file_id, hu.name)] = declared
+        for child in getattr(hu, 'contains', []):
+            self._record_child_decls(child, type_decls, flags)
 
     def _scan_hir_body(self, body: List[Any],
                        declared: Dict[str, Optional[CppType]],

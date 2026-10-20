@@ -257,8 +257,16 @@ struct scalar_ptr {
     // ``new`` would leave ``ptr_`` pointing at freed storage, and the next
     // ``deallocate()`` would free it a second time.
     int resize() {
-        if (alloc_stat_has_stat && ptr_ != nullptr)
-            return alloc_stat_already_allocated;
+        // NO already-allocated error condition: this container IS the F90
+        // POINTER form, and ALLOCATE of an object that is already ASSOCIATED
+        // is not an error condition (F2018 7.5.6.3 — measured: gfortran 13
+        // and ifx 2021 both report STAT = 0 for the second ALLOCATE of a
+        // pointer, where the same program's ALLOCATABLE reports a positive
+        // value).  The array half of the same form states this rule in
+        // ``ptr_array::resize``; this one copied ALLOCATABLE's rule instead,
+        // so the second ``allocate(e, stat=ios)`` set ``ios`` non-zero and
+        // the program's own sign test failed (measured:
+        // gap_allocate_pointer_stat's "again ok = 0").
         T* fresh = new T();
         if (owned_) delete ptr_;
         ptr_ = fresh; owned_ = true;
@@ -283,8 +291,8 @@ struct scalar_ptr {
         static_assert(std::is_constructible_v<T, std::size_t>,
                       "ALLOCATE(CHARACTER(LEN=n) :: x) needs an element type "
                       "constructed from a length");
-        if (alloc_stat_has_stat && ptr_ != nullptr)
-            return alloc_stat_already_allocated;
+        // Same rule as ``resize()`` above: a POINTER's re-ALLOCATE is not
+        // an error condition (F2018 7.5.6.3).
         T* fresh = new T(static_cast<std::size_t>(n));
         if (owned_) delete ptr_;
         ptr_ = fresh; owned_ = true;

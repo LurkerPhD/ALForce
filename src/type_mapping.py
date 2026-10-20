@@ -1148,6 +1148,20 @@ def _map_type(ft: FortranType, flags: TypeMappingFlags) -> CppType:
     # name-resolution concern, performed by the declaration/HIR layers
     # (ast_to_hir / symbol_collector / type_decl_pass via
     # ``abi.mangle.derived_type_name``), never here.
+    # CLASS(name) → CppNamedType
+    # F2018 7.3.2: a ``CLASS(t)`` entity's DECLARED type is ``t`` (the
+    # polymorphism is an attribute, not a different type), so the syntactic
+    # mapping is the same one ``TYPE(t)`` takes.  CLASS(*) is answered above:
+    # it declares no type at all.  Without this the text reached
+    # ``_map_scalar_type`` as an unknown base and the whole conversion was
+    # refused — the result type of a ``function f(...) result(class(t))``
+    # interface, read through a deferred binding, has no other spelling to
+    # map from (measured: gap_dg_class_77's ``to_call%get()``).
+    if base.startswith("CLASS("):
+        m = re.match(r'CLASS\((\w+)\)', ft.base, re.IGNORECASE)
+        name = m.group(1) if m else ft.base
+        return CppNamedType(name=name)
+
     if base.startswith("TYPE("):
         m = re.match(r'TYPE\((\w+)\)', ft.base, re.IGNORECASE)
         name = m.group(1) if m else ft.base

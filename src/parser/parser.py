@@ -5048,7 +5048,12 @@ class FortranParser(_ExprMixin):
                 # states, which is also what the rank-erased ABI binds.
                 self.advance()   # first '.'
                 self.advance()   # second '.'
-                dims.append([":"])
+                # The marker is ".." — the assumed-shape ":" whose rank is
+                # NOT a compile-time fact.  Every consumer that only needs
+                # the rank-erased shape treats the two alike; a consumer
+                # that must know "is the rank stated here" (a SELECT RANK
+                # guard, RANK(x)) can tell them apart.
+                dims.append([".."])
             else:
                 bound = self._read_dim_expr()
                 if bound is None:

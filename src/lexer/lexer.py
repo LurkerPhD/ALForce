@@ -855,8 +855,21 @@ class FortranLexer:
                     j2 += 1
                 next_word = text[k:j2]
                 merged_so_far = text[i:j].replace(' ', '').replace('\t', '').upper()
-                if next_word.upper() in FORTRAN_KEYWORDS:
+                if (merged_so_far + next_word.upper()) in FORTRAN_KEYWORDS:
+                    # The blanks sit INSIDE one keyword ("END IF" ≡ ENDIF,
+                    # "DOUBLE PRECISION" ≡ DOUBLEPRECISION, "GOT O" ≡ GOTO).
                     j = j2
+                elif next_word.upper() in FORTRAN_KEYWORDS:
+                    # A keyword that follows a name is a SEPARATE token, not a
+                    # suffix of it: the two are distinct tokens in the source
+                    # and the statement needs them apart.  Merging on "the
+                    # next word is a keyword" alone joined
+                    # ``rank default`` into the single identifier
+                    # ``rankdefault``, so the SELECT RANK default branch was
+                    # never opened and its body was parsed as part of the
+                    # preceding branch (measured: gap_dg_PR100094, whose
+                    # ``rank default / stop 4`` executed on the rank(1) path).
+                    break
                 elif next_word.isdigit():
                     # A digit suffix joins an identifier ("CNT 1" → CNT1),
                     # but never a keyword ("GOT O 340" → GOTO + 340).

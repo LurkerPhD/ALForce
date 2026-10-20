@@ -773,7 +773,7 @@ class ExprTypeResolutionPass(Pass):
         sel_type = getattr(st.selector, 'cpp_type', None) \
             if st.selector is not None else None
         declared = self._guard_declared_class(sel_type)
-        rank = self._declared_array_rank(sel_type)
+        rank = self._selector_declared_rank(st)
         # An UNLIMITED polymorphic selector carries its dynamic type in its
         # descriptor (``runtime/f2c_class_desc.h``), so a guard the declared
         # type cannot answer is answered at RUN TIME from that tag.  This is
@@ -931,6 +931,62 @@ class ExprTypeResolutionPass(Pass):
         if isinstance(t, CppArrayType):
             return len(t.extents) if t.extents else 1
         return None
+
+    def _selector_declared_rank(self, st: HirSelectType) -> Optional[int]:
+        """The DECLARED rank of a SELECT RANK selector, or ``None``.
+
+        The resolved type answers it for a plain array, but NOT for a
+        POINTER/ALLOCATABLE array: its rank lives in the CONTAINER the
+        declaration wraps it in (``f2c::ptr_array<T>``, which states no
+        rank), and the declaration pass CLEARS ``is_array`` precisely so the
+        lowering does not re-wrap it.  The rank it was declared with is
+        still on the symbol — ``dimensions`` is the declaration's own answer
+        to "how many", the same authority ``_note_part_ref_of_array`` falls
+        back to for the identical reason.
+
+        Without this fallback an assumed-rank dummy (``integer :: a(..)``,
+        which the parser states as one assumed-shape dimension) answered
+        ``None`` here, so every ``RANK(n)`` guard was refused as
+        undecidable and the unit produced no C++ at all (measured:
+        gap_dg_PR100094's ``select rank(that)`` over
+        ``integer, pointer, intent(out) :: that(..)``).
+        """
+        rank = self._declared_array_rank(
+            getattr(st.selector, 'cpp_type', None)
+            if st.selector is not None else None)
+        if rank is not None:
+            return rank
+        # A rank-erased CONTAINER records the rank it was DECLARED with
+        # (``CppTemplateType.rank``, set by DeclResolutionPass before the
+        # declaration's ``dimensions`` are cleared) — the structured answer
+        # for exactly this question, since the container itself spells no
+        # rank.
+        sel_t = getattr(st.selector, 'cpp_type', None) \
+            if st.selector is not None else None
+        _rank = getattr(sel_t, 'rank', 0)
+        if isinstance(_rank, int) and _rank > 0:
+            return _rank
+        sel = st.selector
+        if not isinstance(sel, HirVariable) or not sel.name:
+            return None
+        sym = self._symbol(sel.name.lower())
+        if sym is None:
+            return None
+        # The SYMBOL's type is the declaration's own answer.  The reference's
+        # resolved type states the ELEMENT for a rank-erased container (the
+        # container IS the object, and a Fortran reference to it denotes the
+        # array as a value), so the rank lives only here.
+        _rank = getattr(getattr(sym, 'cpp_type', None), 'rank', 0)
+        if isinstance(_rank, int) and _rank > 0:
+            return _rank
+        dims = getattr(sym, 'dimensions', None) or []
+        if any(getattr(d, 'assumed_rank', False) for d in dims):
+            # ``a(..)`` states no rank at all (F2018 R825) — see
+            # _selector_declared_rank.  Answering the dimension COUNT would
+            # say "rank 1" for a dummy whose rank is whatever the caller
+            # passed.
+            return None
+        return len(dims) if dims else None
 
     def _resolve_associate_temp(self, decl: HirDeclaration) -> None:
         """Type the synthetic local an ASSOCIATE expression selector minted.

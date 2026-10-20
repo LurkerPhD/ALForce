@@ -2620,6 +2620,12 @@ class FortranASTToHIRPass(Pass):
         dims = []
         for d in vi.get("dimension", []):
             if isinstance(d, list):
+                if len(d) == 1 and d[0] == "..":
+                    # ``a(..)`` — ASSUMED RANK (F2018 R825).  The parser
+                    # spells it as the rank-erased marker; HIR records that
+                    # the rank is the ACTUAL's, not this declaration's.
+                    dims.append(HirDim(dim_expr=":", assumed_rank=True))
+                    continue
                 dims.append(self._convert_dim_pair(d))
             elif isinstance(d, int):
                 dims.append(HirDim(lower=None, upper=d))

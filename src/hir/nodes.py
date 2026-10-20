@@ -213,6 +213,14 @@ class HirDim:
     dim_expr: str = ""           # raw symbolic dimension expression (e.g. "size")
     lower_expr: Optional["HirExpr"] = None  # parsed non-trivial lower bound
     upper_expr: Optional["HirExpr"] = None  # parsed non-trivial upper bound
+    # ``a(..)`` — ASSUMED RANK (F2018 R825).  The dimension list states no
+    # bound at all: the rank is whatever the ACTUAL has, so it is not a
+    # compile-time fact about this declaration.  Recorded beside the
+    # assumed-shape marker it shares a spelling with (``dim_expr == ":"``),
+    # because the two answer every rank question differently — a consumer
+    # that cannot tell them apart answers "rank 1" for a dummy whose rank is
+    # whatever the caller passed.
+    assumed_rank: bool = False
 
 
 # ═══════════════════════════════════════════════════════════════════

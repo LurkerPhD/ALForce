@@ -1365,10 +1365,76 @@ struct _cx_tok {
     bool comma_after_number = false;
 };
 
-inline bool _cx_take(FILE* fp, _cx_tok& t) {
+inline bool _cx_take(FILE* fp, _cx_tok& t, list_repeat& rep) {
     char tok[512];
     t = _cx_tok();
-    if (!read_list_token(fp, tok, sizeof(tok))) return false;
+    // ``r*c`` repeats a COMPLEX value too (F2018 13.10.3.2 applies to every
+    // list item): the count is split off before the punctuation scan, so
+    // ``4*(1.0,2.0)`` feeds the same value four times.  Leaking the '4*'
+    // into the real part made the value malformed.
+    if (rep.remaining > 0) {
+        --rep.remaining;
+        if (rep.is_null) { t.empty = true; return true; }
+        std::snprintf(tok, sizeof(tok), "%s", rep.value.c_str());
+    } else {
+        if (!read_list_token(fp, tok, sizeof(tok))) return false;
+        if (std::strchr(tok, '!') == nullptr) {
+            long count = 1;
+            std::string value;
+            bool is_null = false;
+            split_list_repeat(tok, count, value, is_null);
+            if (count != 1) {
+                // A complex value may span a COMMA, and the tokenizer ends a
+                // token there, so ``4*(1.0,2.0)`` arrives as ``4*(1.0``.
+                // The repeat's value is therefore COMPLETED here: when the
+                // text so far opened a '(' it does not close, the following
+                // characters up to the closing ')' belong to the value.
+                int depth = 0;
+                for (char ch : value) {
+                    if (ch == '(') ++depth;
+                    else if (ch == ')') --depth;
+                }
+                if (depth > 0) {
+                    char more[512];
+                    size_t m = 0;
+                    int ch;
+                    while (m + 1 < sizeof(more)) {
+                        ch = std::getc(fp);
+                        if (ch == EOF) break;
+                        if (ch == '\n' || ch == ' ' || ch == '\t') {
+                            std::ungetc(ch, fp);
+                            break;
+                        }
+                        more[m++] = (char)ch;
+                        if (ch == ')') break;
+                    }
+                    more[m] = '\0';
+                    // The separator that ended the token WAS a comma, and
+                    // the tokenizer consumes it — it is part of this value,
+                    // not a value separator.
+                    if (m > 0) value += ',';
+                    value += more;
+                }
+                rep.remaining = count - 1;
+                rep.is_null = is_null;
+                rep.value = value;
+                if (is_null) { t.empty = true; return true; }
+                std::snprintf(tok, sizeof(tok), "%s", value.c_str());
+            }
+        }
+    }
+    // An EXCLAMATION MARK attached to the token is not a comment (F2018
+    // 13.10.2: a comment starts at a blank or at the record start), so the
+    // value is malformed — the same rule the plain-token path enforces by
+    // keeping the '!' inside the token.  Here the '!' sits AFTER the
+    // closing ')' the punctuation scan below stops at, so it would
+    // otherwise be dropped: measured `(51.25,87.75)!` read as a clean
+    // complex value where gfortran reports 5010.
+    if (std::strchr(tok, '!') != nullptr) {
+        t.empty = false;
+        t.number = false;
+        return true;                    // consumed junk
+    }
     char* p = tok;
     for (; *p; ++p) {
         if (*p == '(') { t.paren = true; continue; }
@@ -1434,13 +1500,14 @@ inline bool _cx_take(FILE* fp, _cx_tok& t) {
     return true;
 }
 
-inline int read_complex_pair(FILE* fp, double& re, double& im) {
+inline int read_complex_pair(FILE* fp, double& re, double& im,
+                             list_repeat& rep) {
     re = 0.0; im = 0.0;
     _cx_tok t;
-    if (!_cx_take(fp, t)) return 0;              // nothing there at all
+    if (!_cx_take(fp, t, rep)) return 0;         // nothing there at all
     if (t.empty) {
         // A bare `(` (or `,`) — the value continues in the next token.
-        if (!_cx_take(fp, t)) return -1;
+        if (!_cx_take(fp, t, rep)) return -1;
     }
     if (!t.number) return -1;                    // consumed junk
     re = t.value;
@@ -1459,7 +1526,7 @@ inline int read_complex_pair(FILE* fp, double& re, double& im) {
         if (t.closed) return 1;
         long pos2 = ftell(fp);
         _cx_tok c2;
-        if (_cx_take(fp, c2) && !c2.closed) {
+        if (_cx_take(fp, c2, rep) && !c2.closed) {
             if (pos2 >= 0) fseek(fp, pos2, SEEK_SET);
         }
         return 1;
@@ -1469,9 +1536,9 @@ inline int read_complex_pair(FILE* fp, double& re, double& im) {
 
     if (!t.comma) {
         // `( 1.5` — the comma (and the imaginary part) is in the next token.
-        if (!_cx_take(fp, t)) return -1;
+        if (!_cx_take(fp, t, rep)) return -1;
         if (t.empty) {
-            if (!_cx_take(fp, t)) return -1;
+            if (!_cx_take(fp, t, rep)) return -1;
         }
         if (t.comma && !t.comma_after_number) {
             // `(3.0 ,4.0)` — the input used a blank before the comma, so the
@@ -1491,16 +1558,16 @@ inline int read_complex_pair(FILE* fp, double& re, double& im) {
             if (t.closed) return 1;
             long pos = ftell(fp);
             _cx_tok c;
-            if (_cx_take(fp, c) && !c.closed) {
+            if (_cx_take(fp, c, rep) && !c.closed) {
                 if (pos >= 0) fseek(fp, pos, SEEK_SET);
             }
             return 1;
         }
         if (t.comma) {
-            if (!_cx_take(fp, t)) return -1;
+            if (!_cx_take(fp, t, rep)) return -1;
         }
     } else {
-        if (!_cx_take(fp, t)) return -1;
+        if (!_cx_take(fp, t, rep)) return -1;
     }
     if (t.empty || !t.number) return -1;
     im = t.value;
@@ -1509,7 +1576,7 @@ inline int read_complex_pair(FILE* fp, double& re, double& im) {
     // `( 1.5 , 2.5 )` — the ')' stands alone in a further token.
     long pos = ftell(fp);
     _cx_tok c;
-    if (_cx_take(fp, c) && !c.closed) {
+    if (_cx_take(fp, c, rep) && !c.closed) {
         if (pos >= 0) fseek(fp, pos, SEEK_SET);
     }
     return 1;
@@ -2163,6 +2230,11 @@ struct read_builder {
             if (nl != nullptr) {
                 n = (int)(nl - _record_buf);
                 saw_nl = true;
+                // A CR immediately before the newline is a DOS record
+                // TERMINATOR, not data (gfortran's extension): a record
+                // written as '1'//achar(13) is the value 1, and the field's
+                // trailing '\r' would otherwise make the numeric parse fail.
+                if (n > 0 && _record_buf[n - 1] == '\r') _record_buf[--n] = '\0';
             } else if (!feof(fp)) {
                 n = (int)strlen(_record_buf);
                 if (n < (int)sizeof(_record_buf) - 1) n = (int)sizeof(_record_buf) - 1;
@@ -2197,6 +2269,8 @@ struct read_builder {
             if (saw_nl) break;
         }
         _record_buf[n] = '\0';
+        if (saw_nl && n > 0 && _record_buf[n - 1] == '\r')
+            _record_buf[--n] = '\0';
         _record_ended_with_nl = saw_nl;
         // First read: decide the regime.  A NORMAL buffered stream keeps libc
         // read-ahead after a bulk fread (rdptr < rdend); a stream whose
@@ -2540,6 +2614,12 @@ struct read_builder {
     template<typename Arr,
              std::enable_if_t<is_read_array<Arr>::value, int> = 0>
     read_builder& operator,(Arr& arr) {
+        // The statement already met an error or the end of its input: F2018
+        // 12.11 makes that end the data transfer, so no LATER item may
+        // consume anything.  Without this the next item read the FOLLOWING
+        // record, so one malformed value silently ate a record
+        // (measured: gap_dg_read_bang's four reads of one scratch file).
+        if (read_error || end_of_file || _rejected) return *this;
         if (!fp && !_src) {
             // Reading from an unopened unit: always treat as an error (not EOF)
             read_error = true;
@@ -2605,6 +2685,7 @@ struct read_builder {
     template<typename T,
              std::enable_if_t<!is_read_array<T>::value, int> = 0>
     read_builder& operator,(T& val) {
+        if (read_error || end_of_file || _rejected) return *this;
         if constexpr (_has_to_arr<std::decay_t<T>>::value) {
             // An ARRAY operand with no storage of its own — a whole-array
             // part reference (``time%year``), a section view.  It is an
@@ -3308,7 +3389,7 @@ struct read_builder {
                 // the complex object, which both produced garbage values and
                 // left the stream short of the record boundary.
                 double cr = 0.0, ci = 0.0;
-                int r = read_complex_pair(fp, cr, ci);
+                int r = read_complex_pair(fp, cr, ci, _list_rep);
                 if (r > 0) { val = T((decltype(val.r))cr, (decltype(val.r))ci); n = 1; }
                 else if (r < 0) got_token = true;
             } else
@@ -3370,12 +3451,14 @@ struct read_builder {
             } else if (read_error) {
                 iostat_ptr.assign((rec_num != 0) ? 5001 : 5005);
             } else if (end_of_file) {
-                // Internal buffer exhausted.  gfortran internal files: EOF
-                // after successful reads is NOT an error (records pad with
-                // spaces).  ifort reports EOF (-1) when a further record is
-                // requested past the buffer end.
+                // Internal buffer exhausted.  A FORMATTED internal read pads
+                // a short record with spaces (PAD='YES'), so running out is
+                // not an error there; a LIST-DIRECTED one has no fields to
+                // pad — the value list simply has no more values, which is
+                // the end-of-file condition (measured: reading four reals
+                // from ' 1.0 1.0 1.0' answers -1 under gfortran).
 #if defined(F2C_COMPILER_GFORTRAN)
-                if (!read_error) iostat_ptr.assign(0);
+                if (!read_error && fmt) iostat_ptr.assign(0);
                 else iostat_ptr.assign(iostat_end);
 #else
                 iostat_ptr.assign(iostat_end);
@@ -3413,11 +3496,18 @@ struct read_builder {
                     f2c::f2c_sync_fortran_logical_position(unit_num, fp, units().adopted_read_offset(unit_num));
                     return;
                 }
-                // For empty-format READ (just advance record), consume until newline
+                // For empty-format READ (just advance record), consume until
+                // newline — but ONLY when the record read stopped short of
+                // it.  ``_consume_record`` already read the record through
+                // its newline, and consuming to the NEXT one swallowed a
+                // whole record per such READ (measured: gap_dg_read_x_eof
+                // lost its third record).
                 if (read_fmt_detail::fmt_is_dataless(fmt)) {
-                    int c;
-                    do { c = fgetc(fp); } while (c != '\n' && c != EOF);
-                    clearerr(fp);
+                    if (!_record_ended_with_nl) {
+                        int c;
+                        do { c = fgetc(fp); } while (c != '\n' && c != EOF);
+                        clearerr(fp);
+                    }
                 } else {
                     // The record-boundary probe below exists ONLY for
                     // records whose read stopped mid-record (longer than
@@ -3584,11 +3674,13 @@ struct read_builder {
 #endif
             } else if (end_of_file || was_eof) {
                 // End-of-file: iostat < 0
-                // gfortran internal files: EOF after successful reads is NOT an error.
-                // The records are padded with spaces (PAD='YES'), so reads succeed
-                // even if the underlying stream is exhausted.
+                // gfortran internal files: EOF after successful FORMATTED
+                // reads is NOT an error — the records are padded with spaces
+                // (PAD='YES'), so such reads succeed even when the stream is
+                // exhausted.  A LIST-DIRECTED internal read has no fields to
+                // pad: no more values is the end-of-file condition.
 #if defined(F2C_COMPILER_GFORTRAN)
-                if (unit_num == 0 && !read_error) {
+                if (unit_num == 0 && !read_error && fmt) {
                     iostat_ptr.assign(0);
                 } else
 #endif

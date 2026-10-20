@@ -1599,12 +1599,27 @@ def _lower_substring_assign(stmt: HirAssignment, tgt: HirExpr, ctx: LowerContext
             # reduction uses), so the walk reads a copy.
             if _mentions_name(val, raw_name):
                 from src.abi.names import char_value_fn_name as _cvn
+                from src.cpp_ir.cpp_types import CppArrayType as _CATv
                 ctx.char_ret_temp_counter += 1
                 _t = f"_f2c_wval_{ctx.char_ret_temp_counter}"
+                # The copy is the ONE the walk reads, so it must have the
+                # VALUE's own shape.  ``char_value`` is the SCALAR value form
+                # (the spelling the MIN/MAX reduction uses); an ARRAY value
+                # (``b(2:4)(i:i)`` — every element's substring, which is what
+                # an all-range designator selects) is a container already,
+                # and ``write_substr_all`` reads it element by element
+                # (``_ws_has_flat``).  Handing a container to the scalar form
+                # asked it for ``data()``/``size()`` on an ``arr``, which
+                # does not compile (measured: gap_dg_pr44592's
+                # ``char_value(f2c::elem_substr(...))``).
+                _is_arr_val = isinstance(
+                    getattr(stmt.value, 'cpp_type', None), _CATv)
+                _init = (CppMethodCall(target=val, method="to_arr", args=[])
+                         if _is_arr_val
+                         else CppFunctionCall(name=_cvn(), args=[val]))
                 return [CppVarDecl(name=_t,
                                    type=CppFundamentalType("auto", 0),
-                                   init_expr=CppFunctionCall(name=_cvn(),
-                                                             args=[val])),
+                                   init_expr=_init),
                         CppExprStmt(expr_obj=CppFunctionCall(
                             name=_wsa(),
                             args=[_elt, lo, _hi,

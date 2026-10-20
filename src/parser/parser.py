@@ -4039,27 +4039,36 @@ class FortranParser(_ExprMixin):
                 and toks[scan].value == "=")
 
     def _data_after_paren_is_data(self) -> bool:
-        """True when the token after DATA's first ``(...)`` is not ``=``."""
+        """Whether this statement is a DATA statement rather than an assignment.
+
+        The word that starts it is ambiguous: ``data`` is also a legal
+        variable name, and ``data(1,1)%i = 1`` is an assignment to a
+        component of an array element.  The standard settles it — a DATA
+        statement is a list of ``object-list / value-list /`` pairs (R837),
+        so it MUST carry the slashes, and the first top-level ``/`` comes
+        before any top-level ``=``.  Looking only at the token right after
+        DATA's first ``(...)`` (it had to be ``=``) missed every spelling
+        whose target continues past the subscript: the assignment was parsed
+        as a DATA statement and silently vanished (measured:
+        gap_dg_reshape_transpose_1's ``data(1,1)%i = 1``).
+        """
         toks = self.tokens
-        if self.pos + 1 >= len(toks) \
-                or toks[self.pos + 1].kind != TokenKind.DELIMITER \
-                or toks[self.pos + 1].value != "(":
-            return True
-        depth = 1
-        look_pos = self.pos + 2
-        while depth > 0 and look_pos < len(toks):
+        depth = 0
+        look_pos = self.pos + 1
+        while look_pos < len(toks):
             t = toks[look_pos]
-            if t.kind == TokenKind.DELIMITER:
-                if t.value == "(":
-                    depth += 1
-                elif t.value == ")":
-                    depth -= 1
+            if t.kind in (TokenKind.EOL, TokenKind.EOF):
+                break
+            if t.kind == TokenKind.DELIMITER and t.value == "(":
+                depth += 1
+            elif t.kind == TokenKind.DELIMITER and t.value == ")":
+                depth = max(0, depth - 1)
+            elif depth == 0:
+                if t.kind == TokenKind.OPERATOR and t.value == "=":
+                    return False          # ``data(i,j) = ...`` assignment
+                if t.value == "/":
+                    return True           # ``data ... /values/``
             look_pos += 1
-        if depth == 0 and look_pos < len(toks):
-            after = toks[look_pos]
-            # )/ → DATA implied-DO; )= → array assignment data(i,j)=...
-            if after.kind == TokenKind.OPERATOR and after.value == "=":
-                return False
         return True
 
     def _parse_continue_like(self, value: str, label: Optional[int]

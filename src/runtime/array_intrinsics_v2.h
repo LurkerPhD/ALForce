@@ -4469,9 +4469,30 @@ inline R lbound(const A& a, int dim) {
     return static_cast<R>(a.lbound(dim - 1));
 }
 
+// LBOUND / UBOUND of a SCALAR — the mirror of the scalar ``size`` overload
+// above, and for the same reason: gfortran accepts a non-array operand and
+// treats it as RANK 0, so its one dimension has LBOUND 1 and UBOUND 0 (the
+// extent-0 answer the same extension gives).  Without these, ``LBOUND(x, 1)``
+// on a scalar actual had no candidate at all (measured: gap_dg_shape_12's
+// `lbound<f2c_i4>(f2c_i4&)`, and the assumed-rank family's
+// `size<f2c_i4>(scalar_ptr<float>&, int)` once the dummy was rank-erased).
+// Constrained to exactly the types the array form cannot take, so every real
+// array keeps its own answer.
+template<typename R = f2c_i4, typename T,
+         typename std::enable_if_t<!is_array_operand_v<T>, int> = 0>
+inline R lbound(const T&, int dim) {
+    return dim == 1 ? R(1) : R(0);
+}
+
 template<typename R = f2c_i4, typename A, typename = array_like_bounds<A>>
 inline R ubound(const A& a, int dim) {
     return static_cast<R>(a.lbound(dim - 1) + a.extent(dim - 1) - 1);
+}
+
+template<typename R = f2c_i4, typename T,
+         typename std::enable_if_t<!is_array_operand_v<T>, int> = 0>
+inline R ubound(const T&, int dim) {
+    return dim == 1 ? R(0) : R(0);
 }
 
 template<typename R = f2c_i4, typename T, int N>

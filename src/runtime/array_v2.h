@@ -3566,6 +3566,25 @@ template<typename T, int N, typename S,
                           || std::is_same_v<S, T>, int> = 0>
 inline arr<T,N> operator*(S s, const arr<T,N>& a) { return a * static_cast<T>(s); }
 
+// A COMPLEX scalar against a REAL array (F2018 10.1.5 numeric promotion):
+// ``z = (1.0, 2.0) * [real :: 7.0]`` is a COMPLEX array, because the
+// scalar's type is the RESULT's and every element promotes.  The overloads
+// above refuse this pair on purpose — ``static_cast<f2c_r4>(complex)``
+// would truncate — so the promoted form is stated here (measured:
+// gap_dg_pr91553, gap_dg_pr91784).
+template<typename T, int N, typename S,
+         std::enable_if_t<
+             (std::is_same_v<S, f2c_c8> || std::is_same_v<S, f2c_c16>)
+             && std::is_arithmetic_v<T>, int> = 0>
+inline arr<S,N> operator*(S s, const arr<T,N>& a) {
+    arr<S,N> r(a.dims());
+    const int n = a.capacity();
+    const T* __restrict ap = a.data();
+    S* __restrict rp = r.data();
+    for (int i = 0; i < n; ++i) rp[i] = s * ap[i];
+    return r;
+}
+
 // Comparison operators return arr<f2c_l4, N>.  The true value must be the
 // TARGET COMPILER's canonical one, taken from F2C_LOGICAL_TRUE_4 — not a
 // spelled `-1`.  These six (and their scalar twins below) used to compute an

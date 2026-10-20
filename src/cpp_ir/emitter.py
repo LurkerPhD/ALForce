@@ -680,7 +680,8 @@ def _render_write_item(item: CppExpression, emit_type: Callable[[CppType], str],
 
 def _bind_format_expr(fmt_expr: Optional[CppExpression], fmt: str,
                       var: str = "_f2c_fmt",
-                      is_char: bool = True) -> Tuple[List[str], str]:
+                      is_char: bool = True,
+                      is_array: bool = False) -> Tuple[List[str], str]:
     """Bind an EXPRESSION FMT= operand to a name; return ``(decl_lines, operand)``.
 
     F2018 R1211/R1209 makes the format a ``default-char-expr``, so it is not
@@ -728,9 +729,31 @@ def _bind_format_expr(fmt_expr: Optional[CppExpression], fmt: str,
                  f"const std::string {var}_s("
                  f"reinterpret_cast<const char*>(&{var}), sizeof({var}));"],
                 f"{var}_s.c_str()")
+    if is_array:
+        # A CHARACTER ARRAY operand is a format by CONCATENATION of its
+        # elements (F2018 R1304 — an array of characters is a character
+        # expression), not by its own storage: ``.data()``/``.size()`` on it
+        # name an element pointer and an element count, and a
+        # ``std::string`` built from those is not a format at all.  The
+        # concatenation rule is stated ONCE, in the runtime
+        # (``f2c::_array_fmt_text``), which walks any array representation
+        # through the runtime's own array-operand accessors.
+        return ([f"const char* {var}_s = f2c::_array_fmt_text({fmt});"],
+                f"{var}_s")
     return ([f"const auto& {var} = {fmt};",
              f"const std::string {var}_s({var}.data(), {var}.size());"],
             f"{var}_s.c_str()")
+
+
+def _format_operand_is_array(fmt_type: Optional[CppType]) -> bool:
+    """Whether a FMT= operand's TYPE is an ARRAY of CHARACTER.
+
+    Such an operand is a format by CONCATENATION of its elements
+    (F2018 R1304), not by its own storage, so the binding that materializes
+    the format text differs from the scalar one.  Asked of the type, never of
+    the rendered C++.
+    """
+    return isinstance(fmt_type, CppArrayType)
 
 
 def _format_operand_is_char(fmt_type: Optional[CppType]) -> bool:
@@ -769,7 +792,8 @@ def _emit_internal_write(stmt: CppWriteStmt, fmt: str, lines: List[str],
                          ind: str) -> None:
     """Emit an internal-file WRITE via ``f2c::sprintf`` (substring-aware)."""
     decl, fmt = _bind_format_expr(stmt.fmt_expr, fmt,
-                                  is_char=stmt.fmt_expr_is_char)
+                                  is_char=stmt.fmt_expr_is_char,
+                                  is_array=stmt.fmt_expr_is_array)
     if stmt.internal_file_array:
         # A CHARACTER ARRAY internal file: its RECORDS are its elements in
         # array element order (F2018 12.6.2.2).  The runtime formats the
@@ -999,7 +1023,8 @@ def _emit_internal_read(stmt: CppReadStmt, fmt: str, lines: List[str],
     """
     src = stmt.internal_file or ""
     decl, fmt = _bind_format_expr(stmt.fmt_expr, fmt,
-                                  is_char=stmt.fmt_expr_is_char)
+                                  is_char=stmt.fmt_expr_is_char,
+                                  is_array=stmt.fmt_expr_is_array)
     _helper = _RN("_SSCANF_ARRAY") if stmt.internal_file_array \
         else _RN("_SSCANF")
     if not fmt or fmt == "*":

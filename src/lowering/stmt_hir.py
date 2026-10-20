@@ -6889,7 +6889,7 @@ def _lower_poly_ptr_assign(target: Optional[HirExpr], lhs: CppExpression,
         if _len is not None:
             _aargs.append(_len)
         return [CppExprStmt(expr_obj=CppFunctionCall(
-            name="f2c::poly_bind_ptr", args=_aargs))]
+            name=_rn("POLY_BIND_PTR"), args=_aargs))]
     _args: List[CppExpression] = [CppAddrOf(inner=rhs),
                                   CppLiteral(value=tag_expr)]
     if _len is not None:

@@ -1285,6 +1285,12 @@ FORTRAN_INTRINSIC_TO_C = {
     # 9.7.1.1).
     "PTR_ARRAY_BIND_WHOLE": "f2c::ptr_array_bind_whole",
     "VECTOR_SUBSCRIPT": "f2c::vector_subscript",
+    # A ``CLASS(*)`` POINTER association whose target is an ARRAY.  The
+    # array descriptor's own free function, beside the scalar
+    # ``poly::bind_ptr`` member: an array target's shape travels with the
+    # association, so the operation cannot be a member of the scalar
+    # descriptor.  Registered here so lowering never spells a runtime name.
+    "POLY_BIND_PTR": "f2c::poly_bind_ptr",
     # A subscript TRIPLET used as one selector of a vector subscript
     # (``a([2,3], :)``): the mixed gather takes a list of POSITIONS per
     # dimension, and a range is a run of them.

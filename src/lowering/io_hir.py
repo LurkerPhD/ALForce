@@ -488,6 +488,27 @@ def _fmt_operand_is_char(stmt: HirIoStmt) -> bool:
     return isinstance(t, _CSTf)
 
 
+def _fmt_operand_type(stmt: HirIoStmt) -> Any:
+    """The FMT= expression operand's declared C++ type (``None`` if unset)."""
+    return getattr(getattr(stmt, 'fmt_expr', None), 'cpp_type', None)
+
+
+def _fmt_operand_is_array(stmt: HirIoStmt) -> bool:
+    """Whether the FMT= expression operand is an ARRAY of CHARACTER.
+
+    Such an operand states its format by CONCATENATING its elements in array
+    element order (F2018 R1304 — an array of characters is a character
+    expression), so it is not read through a length the way a scalar
+    CHARACTER object is.  The element type decides it is a format at all
+    (a NUMERIC array is the Hollerith form), and the ARRAY-ness decides which
+    of the two character readings applies.
+    """
+    from src.cpp_ir.cpp_types import (
+        CppArrayType as _CATa, CppStringType as _CSTa)
+    t = _fmt_operand_type(stmt)
+    return isinstance(t, _CATa) and isinstance(t.element_type, _CSTa)
+
+
 def _resolve_io_fmt(stmt: HirIoStmt, fmt_raw_orig: str,
                     format_labels: Dict[int, str], ctx: LowerContext
                     ) -> Tuple[str, Optional[CppExpression], str]:
@@ -1320,6 +1341,7 @@ def _lower_write(stmt: HirIoStmt, ctx: LowerContext,
         fmt=fmt,
         fmt_expr=fmt_expr,
         fmt_expr_is_char=_fmt_operand_is_char(stmt),
+        fmt_expr_is_array=_fmt_operand_is_array(stmt),
         items=item_exprs,
         iostat_var=iostat_var if iostat_var else None,
         err_label=err_label if err_label else None,
@@ -1373,6 +1395,7 @@ def _lower_read(stmt: HirIoStmt, ctx: LowerContext,
         # or the plain name.  Mirrors the WRITE path.
         fmt_expr=fmt_expr,
         fmt_expr_is_char=_fmt_operand_is_char(stmt),
+        fmt_expr_is_array=_fmt_operand_is_array(stmt),
         items=item_exprs,
         iostat_var=iostat_var if iostat_var else None,
         err_label=err_label if err_label else None,

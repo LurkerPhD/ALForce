@@ -616,6 +616,13 @@ class CppWriteStmt(CppStatement):
     # storage bytes are).  Set by the lowering from the typed HIR, never
     # inferred from the rendered C++.
     fmt_expr_is_char: bool = True
+    # Whether the fmt_expr operand is an ARRAY of CHARACTER, whose format
+    # text is the CONCATENATION of its elements in array element order
+    # (F2018 R1304: an array of characters is a character expression).  Set
+    # by the lowering from the operand's type — never inferred from the
+    # rendered C++ — because the binding that materializes the text differs
+    # from the scalar one.
+    fmt_expr_is_array: bool = False
     items: List['CppExpression'] = field(default_factory=list)
     # The file's INTEGER/REAL widths.  An unformatted WRITE widens a bare C++
     # integer literal to the Fortran default INTEGER type, whose name is now
@@ -675,6 +682,8 @@ class CppReadStmt(CppStatement):
     fmt_expr: Optional['CppExpression'] = None
     # See CppWriteStmt.fmt_expr_is_char.
     fmt_expr_is_char: bool = True
+    # See CppWriteStmt.fmt_expr_is_array.
+    fmt_expr_is_array: bool = False
     items: List['CppExpression'] = field(default_factory=list)
     # The file's INTEGER/REAL widths.  An unformatted WRITE widens a bare C++
     # integer literal to the Fortran default INTEGER type, whose name is now

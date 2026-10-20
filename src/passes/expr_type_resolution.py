@@ -251,13 +251,20 @@ class ExprTypeResolutionPass(Pass):
                           "module_rename_owner",
                           # ``_call_type`` answers an array-valued function's
                           # reference with the DEFINING side's result layout,
-                          # which is ArrayResultPass's record (pass 21, before
+                          # which ArrayResultPass's record (pass 21, before
                           # this one at 28).  A READ — this pass does not write
                           # the field — so it belongs in ``requires``; listing it
                           # in ``produces`` would claim a write that never
                           # happens (AGENTS.md pass metadata: produces means
                           # written).
-                          "array_result_shapes"}
+                          "array_result_shapes",
+                          # The SET half of the same record: which functions
+                          # return an array.  ``_note_part_ref_of_array`` asks
+                          # it whether a call's result is an ARRAY base, so
+                          # ``f(...)%c`` is typed as a part reference over an
+                          # array (F2018 9.7.2) rather than a member lookup on
+                          # a value.
+                          "array_result_functions"}
     # ``implicit_types`` is also WRITTEN: a name this pass proves to be a
     # procedure designator is retracted from the bucket ImplicitResolverPass
     # minted it in (in-place mutation IS writing — AGENTS.md pass metadata).

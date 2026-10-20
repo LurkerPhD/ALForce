@@ -6537,6 +6537,74 @@ inline sprintf_builder<Target> sprintf(Target& target, size_t lo, size_t hi,
     return sprintf_builder<Target>(target, lo, hi, fmt.data());
 }
 
+// ── A CHARACTER ARRAY as the format operand ──
+// Fortran lets the format specification be a CHARACTER ARRAY
+// (F2018 R1304: ``fmt`` is a character expression, and an array of
+// characters is one by 10.1.2.3): ``CHARACTER(LEN=2) :: f(9) = [...]`` then
+// ``WRITE (line, f)``.  Its elements are concatenated IN ARRAY ELEMENT ORDER,
+// each at its declared length, and the trailing blanks the last element's
+// padding adds are ignored by the format processor — exactly the rule the
+// external-WRITE overload above states, and it is stated there ONCE for the
+// same reason: what makes an operand a format is its ELEMENT type, never the
+// container.
+//
+// The operand is walked through ``array_operand_count``/``array_operand_at``
+// (array_intrinsics_v2.h), the runtime's ONE statement of "this is an array
+// value" and of which element an index names — so a container, a native
+// DESCRIPTOR and a section all take this one path.  Naming the containers
+// instead (``capacity()`` + ``operator()``) left an assumed-shape dummy with
+// no candidate: a ``fortran_array`` has no ``capacity()`` and its element
+// accessor is ``flat_elem`` (measured: gap_dg_pr39865's ``WRITE (b, a)``
+// with ``CHARACTER(LEN=1) :: a(9)`` as a dummy — the array was taken for a
+// scalar and the format came out empty).
+//
+// Without this the internal WRITE passed the array itself to the
+// ``const char*`` form, which does not convert
+// (measured: gap_dg_parameter_array_format).
+//
+// The concatenated text is held in ``static thread_local`` storage for the
+// same reason the external overload uses it: the builder keeps a
+// ``const char*`` for its whole lifetime, so the string must outlive the
+// statement's temporary builder.
+template<typename A, typename = void>
+struct _fmt_array_elem { using type = void; };
+template<typename A>
+struct _fmt_array_elem<A, std::enable_if_t<is_array_operand_v<A>>> {
+    using type = std::decay_t<decltype(
+        array_operand_at(std::declval<const A&>(), 0))>;
+};
+
+template<typename FmtArr,
+         typename E = typename _fmt_array_elem<FmtArr>::type,
+         std::enable_if_t<is_fstring<E>::value, int> = 0>
+inline const char* _array_fmt_text(const FmtArr& fmt_arr) {
+    static thread_local std::string _fmt_buf;
+    _fmt_buf.clear();
+    const int cap = static_cast<int>(array_operand_count(fmt_arr));
+    for (int ai = 0; ai < cap; ++ai) {
+        const E& el = array_operand_at(fmt_arr, ai);
+        _fmt_buf.append(el.data(), el.capacity());
+    }
+    while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
+    return _fmt_buf.c_str();
+}
+
+template<typename Target, typename FmtArr,
+         typename E = typename _fmt_array_elem<FmtArr>::type,
+         std::enable_if_t<is_fstring<E>::value, int> = 0>
+inline sprintf_builder<Target> sprintf(Target& target, const FmtArr& fmt_arr) {
+    return sprintf_builder<Target>(target, _array_fmt_text(fmt_arr));
+}
+
+// The ranged form of the same operand: ``WRITE (str(lo:hi), fmt_arr) val``.
+template<typename Target, typename FmtArr,
+         typename E = typename _fmt_array_elem<FmtArr>::type,
+         std::enable_if_t<is_fstring<E>::value, int> = 0>
+inline sprintf_builder<Target> sprintf(Target& target, size_t lo, size_t hi,
+                                       const FmtArr& fmt_arr) {
+    return sprintf_builder<Target>(target, lo, hi, _array_fmt_text(fmt_arr));
+}
+
 // ── Array internal file, formatted ────────────────────────────────
 //
 // Fortran:  CHARACTER(LEN=n) :: r(4,2)

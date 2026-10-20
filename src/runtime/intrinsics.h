@@ -1960,10 +1960,30 @@ inline void system_clock(C* count = nullptr, R* rate = nullptr,
 inline void system_clock() {}
 
 // RAND — Sun/HP Fortran extension, returns uniform random in [0, 1)
-// Takes an integer seed argument; returns REAL.
-inline f2c_r4 rand(f2c_i4 seed) {
-    return static_cast<f2c_r4>((seed = seed * 1103515245 + 12345) & 0x7fffffff) / 2147483648.0f;
+//
+// The FLAG argument is OPTIONAL, and it is a RESET flag rather than a
+// seed: a non-zero value restarts the generator's sequence, a missing one
+// continues it.  So the state lives here, shared by the two spellings —
+// the source reference writes either ``rand(flag)`` or, as in
+// gap_dg_transfer_array_intrinsic_2's ``(/(rand(), i = 1, 16)/)``, a bare
+// ``rand()``, and the second one needs a zero-argument form to call at all.
+inline f2c_i4& _rand_state() {
+    static f2c_i4 state = 0;
+    return state;
 }
+
+inline f2c_r4 _rand_next() {
+    f2c_i4& state = _rand_state();
+    state = state * 1103515245 + 12345;
+    return static_cast<f2c_r4>(state & 0x7fffffff) / 2147483648.0f;
+}
+
+inline f2c_r4 rand(f2c_i4 flag) {
+    if (flag) _rand_state() = 0;
+    return _rand_next();
+}
+
+inline f2c_r4 rand() { return _rand_next(); }
 
 // (f2c_i4 IS int32_t, so a separate rand(int32_t) would be a redefinition
 // of the rand(f2c_i4) overload above.)

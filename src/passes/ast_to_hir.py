@@ -1549,6 +1549,11 @@ class FortranASTToHIRPass(Pass):
         raw_iomsg_var = node.get("iomsg_var", "")
         iomsg_var = self._convert_expr(raw_iomsg_var) \
             if isinstance(raw_iomsg_var, dict) else raw_iomsg_var
+        # SIZE= (non-advancing input) is a scalar-int-variable output — the
+        # same two shapes IOSTAT= carries.
+        raw_size_out = node.get("size_out_var", "")
+        size_out_var = self._convert_expr(raw_size_out) \
+            if isinstance(raw_size_out, dict) else raw_size_out
         # INQUIRE value specifiers are assigned after construction (not
         # splatted, so the kwargs stay type-checkable): an expression-dict
         # value becomes HIR so lowering renders the full designator
@@ -1591,6 +1596,8 @@ class FortranASTToHIRPass(Pass):
             end_label=node.get("end_label", 0),
             iostat_var=iostat_var,
             iomsg_var=iomsg_var,
+            eor_label=node.get("eor_label", 0) or 0,
+            size_out_var=size_out_var,
             advance=node.get("advance", "") or "",
             newunit=node.get("newunit", "") or "",
             nml_group=node.get("nml_group", "") or "",

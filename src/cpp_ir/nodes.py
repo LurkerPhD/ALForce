@@ -768,6 +768,16 @@ class CppReadStmt(CppStatement):
     iomsg_var: str = ""
     err_label: Optional[int] = None
     end_label: Optional[int] = None
+    # Non-advancing input (F2018 R1213): EOR= is the label an end-of-record
+    # condition transfers to, SIZE= the variable receiving the number of
+    # characters transferred.
+    eor_label: Optional[int] = None
+    # SIZE= takes the same two shapes IOSTAT= does: a bare name or a full
+    # designator (``size=a(i)``) that the lowering renders.
+    size_var: Union[str, 'CppExpression'] = ""
+    # ADVANCE= (F2018 R1213).  ADVANCE='NO' leaves the connection inside the
+    # record, so the next such statement continues it.
+    advance: str = ""
     rec: Optional[str] = None
     pos: Optional[str] = None
     internal_file: Optional[str] = None

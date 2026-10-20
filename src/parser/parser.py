@@ -9122,6 +9122,13 @@ class FortranParser(_ExprMixin):
             "ACTION": "action", "DELIM": "delim", "PAD": "pad",
             "ADVANCE": "advance", "NML": "nml_group",
             "POS": "pos", "IOMSG": "iomsg_var",
+            # Non-advancing input's own specifiers: EOR= names the label
+            # control transfers to at an end-of-record condition, and SIZE=
+            # receives the number of characters transferred.  SIZE= is
+            # distinct from the INQUIRE query of the same name
+            # (``size_var``, assigned by _parse_inquire_specifier_value),
+            # so it gets its own field.
+            "EOR": "eor_label", "SIZE": "size_out_var",
         }
         attr = spec_map.get(spec, spec.lower())
         # The specifier value is genuinely heterogeneous — a stripped string

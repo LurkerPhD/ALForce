@@ -622,6 +622,12 @@ class IoStatement(ASTNode):
     err_label: int = 0
     iostat_var: Any = ""
     iomsg_var: Any = ""  # IOMSG= CHARACTER target (F2018 R1213)
+    # Non-advancing input: EOR= is a statement label and SIZE= an INTEGER
+    # output variable (F2018 R1213).  size_out_var is NOT the INQUIRE query
+    # ``size_var`` — one name must not mean an output in one statement and a
+    # query in another.
+    eor_label: int = 0
+    size_out_var: Any = ""
     rec: Any = None
     pos: Any = None  # stream I/O position (POS=)
     file: str = ""

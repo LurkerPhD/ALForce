@@ -555,6 +555,18 @@ struct UnitInfo {
     // answers 1 after REWIND where a raw byte offset answers 0 (round-26
     // audit O3).
     bool bof_after_rewind = false;
+    // ── Pending non-advancing record (F2018 12.6.4.5) ──
+    // A READ with ADVANCE='NO' leaves the connection positioned INSIDE the
+    // record it read.  The next non-advancing READ on this unit resumes
+    // that record instead of loading a new one, so the record's bytes and
+    // the offset reached so far must outlive the statement's builder.
+    // ``nonadv_pending`` means "the next non-advancing statement resumes";
+    // a formatted, list-directed, REWIND, BACKSPACE or unit-position change
+    // ends it (an advancing statement consumes the rest of the record).
+    bool nonadv_pending = false;
+    char nonadv_buf[1024] = {0};
+    int nonadv_len = 0;
+    int nonadv_off = 0;
     std::string pad;     // YES / NO
     long unformatted_rec_end = -1;  // ftell() after last unformatted write/read; -1 = unknown
     // ── Sequential-WRITE truncate guard ──

@@ -1670,6 +1670,12 @@ def _lower_read(stmt: HirIoStmt, ctx: LowerContext,
         iomsg_var=_lower_iomsg_spec(getattr(stmt, 'iomsg_var', ''), ctx),
         err_label=err_label if err_label else None,
         end_label=end_label if end_label else None,
+        # Non-advancing input (F2018 R1213): EOR= transfers control at an
+        # end-of-record condition, SIZE= receives the character count.
+        eor_label=getattr(stmt, 'eor_label', 0) or None,
+        size_var=(_lower_iostat_spec(stmt.size_out_var, ctx)
+                  if getattr(stmt, 'size_out_var', '') else ""),
+        advance=getattr(stmt, 'advance', '') or "",
         rec=rec_str if rec_str else None,
         pos=pos_str if pos_str else None,
         internal_file=internal_file_str if internal_file_str else None,

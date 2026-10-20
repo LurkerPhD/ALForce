@@ -1128,7 +1128,14 @@ def _emit_read(stmt: CppReadStmt, lines: List[str], indent: int) -> None:
 
     item_renders = [item.render(emit_type) for item in stmt.items if item is not None]
 
-    if stmt.err_label or stmt.end_label:
+    if (stmt.err_label or stmt.end_label or stmt.iostat_var
+            or getattr(stmt, 'eor_label', None)):
+        # Every condition the statement can meet (ERR=, END=, EOR=, or a
+        # plain IOSTAT= that must be set BEFORE the next statement reads it)
+        # is decided in the builder's destructor, which runs after the
+        # enclosed statement.  Holding the builder in its own block makes
+        # that happen at the right point; without it IOSTAT=/SIZE= were
+        # written after the program had already tested them.
         _emit_read_label_handling(stmt, chain, item_renders, lines, ind)
     elif item_renders:
         lines.append(ind + f"{chain}, {', '.join(item_renders)};")
@@ -1211,6 +1218,15 @@ def _read_chain_str(stmt: CppReadStmt, unit: str, fmt: str) -> str:
         chain += f".iostat({_render_iostat_arg(stmt.iostat_var)})"
     if getattr(stmt, 'iomsg_var', ""):
         chain += f".iomsg({stmt.iomsg_var})"
+    # Non-advancing input (F2018 R1213): the statement resumes the record the
+    # previous non-advancing one left open, reports its character count, and
+    # raises the end-of-record condition EOR= catches.
+    if stmt.advance and stmt.advance.upper() == "NO":
+        chain += '.advance("NO")'
+    if getattr(stmt, 'eor_label', None):
+        chain += f".eor({stmt.eor_label})"
+    if getattr(stmt, 'size_var', ""):
+        chain += f".size({stmt.size_var})"
     chain += _handler_chain(stmt)
     return chain
 
@@ -1252,6 +1268,10 @@ def _emit_read_label_handling(stmt: CppReadStmt, chain: str,
         lines.append(ind + f"    {var}._consume_record();")
     if stmt.end_label:
         lines.append(ind + f"    if ({var}.was_eof()) goto label_{stmt.end_label};")
+    # EOR= (non-advancing input): the statement met the end of its record
+    # while more items were owed.
+    if getattr(stmt, 'eor_label', None):
+        lines.append(ind + f"    if ({var}.eor()) goto label_{stmt.eor_label};")
     if stmt.err_label:
         lines.append(ind + f"    if (!{var}.ok()) goto label_{stmt.err_label};")
     lines.append(ind + "}")

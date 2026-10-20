@@ -1084,6 +1084,9 @@ class HirIoStmt(HirStmt):
     newunit: str = ""
     # ── ADVANCE (non-advancing I/O) ──
     advance: str = ""
+    # Non-advancing input: EOR= label and SIZE= output (F2018 R1213).
+    eor_label: int = 0
+    size_out_var: Any = ""
     # ── NAMELIST ──
     nml_group: str = ""
     namelist_vars: List[str] = field(default_factory=list)

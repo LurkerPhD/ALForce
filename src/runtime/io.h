@@ -1689,6 +1689,50 @@ struct read_builder {
         return _cached_rfmt ? _cached_rfmt->spec_tab_col : _spec_tab_col;
     }
 
+    // ── Non-advancing completion (F2018 12.6.4.5) ──
+    // Publishes the resumed-or-consumed record state, sets SIZE=, and
+    // reports the end-of-record condition through the statement's own
+    // ERR=/EOR= class.  Called from the destructor so it runs once, after
+    // every item of the statement has been transferred.
+    void _finish_nonadv() {
+        if (!_adv_no || unit_num <= 0) return;
+        if (_nonadv_done) return;
+        _nonadv_done = true;
+        // SIZE= counts the characters the statement actually TRANSFERRED,
+        // i.e. those the record holds — not the WIDTH the format asked for
+        // (a field running past the record end is padded, not transferred).
+        long here = (long)_record_offset;
+        if (here > (long)_record_len) here = (long)_record_len;
+        long consumed = here - (long)_nonadv_base;
+        if (consumed < 0) consumed = 0;
+        size_out.assign(consumed);
+        // The record ran out while items were still owed: Fortran's
+        // end-of-record condition (F2018 12.11).  gfortran's code is -2, the
+        // same value ISO_FORTRAN_ENV names IOSTAT_EOR.  A statement that
+        // consumed exactly what it asked for met no such condition, even
+        // when it reached the record end.
+        _eor_cond = (_eor_cond
+                     || (_record_len > 0
+                         && (size_t)_record_offset > (size_t)_record_len));
+        if (_eor_cond) {
+            iostat_ptr.assign(iostat_eor);
+            // The end-of-record condition is NOT an error: `ok()` must stay
+            // true so ERR= does not also transfer control.
+            read_error = false;
+        }
+        try {
+            auto& _na = units().get_info(unit_num);
+            if (_eor_cond || _record_len <= 0) {
+                _na.nonadv_pending = false;
+            } else {
+                _na.nonadv_pending = true;
+                _na.nonadv_len = _record_len;
+                std::memcpy(_na.nonadv_buf, _record_buf, (size_t)_record_len);
+                _na.nonadv_off = _record_offset;
+            }
+        } catch (...) {}
+    }
+
     // ── Record-based read state ──
     char _record_buf[1024];
     int _record_offset = 0;
@@ -1719,6 +1763,25 @@ struct read_builder {
     // which is NOT an end-of-file condition even though the physical read
     // runs into EOF.
     bool _unf_corrupt = false;
+    // Non-advancing READ state (F2018 12.6.4.5).  ``_advance`` is the
+    // statement's ADVANCE= spelling; ``eor_label`` is its EOR= target and
+    // ``size_out`` the SIZE= sink.  ``_nonadv_active`` (per builder) means
+    // this statement RESUMED inside an existing record instead of loading a
+    // new one.
+    bool _adv_no = false;
+    int eor_label = 0;
+    f2c::detail::int_sink size_out;
+    bool _nonadv_active = false;
+    // The two completion passes each run once.  A query (ok()/was_eof()/
+    // eor()) publishes the non-advancing results FIRST, so a statement that
+    // branches on them after the read sees the final values rather than the
+    // ones from before the transfer.
+    bool _nonadv_done = false;
+    bool _finished = false;
+    size_t _nonadv_base = 0;   // _record_offset when this statement started
+    // Set when the statement met the END OF ITS RECORD while more items
+    // were still owed — the end-of-record condition EOR= catches.
+    bool _eor_cond = false;
     // The statement was refused before any transfer (invalid REC=, unit out
     // of range); the destructor reports its code and message.
     bool _rejected = false;
@@ -1834,6 +1897,9 @@ struct read_builder {
           _rejected(other._rejected), _reject_code(other._reject_code),
           _reject_msg(other._reject_msg), iomsg_ptr(other.iomsg_ptr),
           _direct_seek_done(other._direct_seek_done),
+          _adv_no(other._adv_no), eor_label(other.eor_label),
+          size_out(other.size_out), _nonadv_active(other._nonadv_active),
+          _nonadv_base(other._nonadv_base), _eor_cond(other._eor_cond),
           _reversion_start(other._reversion_start), _pread_base(other._pread_base),
           _cached_rfmt(other._cached_rfmt),
           _src(other._src), _src_len(other._src_len), _src_pos(other._src_pos),
@@ -1852,6 +1918,12 @@ struct read_builder {
         other.fp = nullptr;
         other.owns_fp = false;
         other.iostat_ptr = {};  // move semantics: source no longer owns it
+        other.iomsg_ptr = {};
+        other.size_out = {};
+        // The moved-from builder must not run its completion pass: it would
+        // report SIZE=/IOSTAT= for a statement that has not executed yet.
+        other._nonadv_done = true;
+        other._finished = true;
         other._pread_base = -1; // source must not write the offset back
         other._src = nullptr;
         other._src_pos = 0;
@@ -1864,6 +1936,10 @@ struct read_builder {
             end_label = other.end_label; err_label = other.err_label;
             iostat_ptr = other.iostat_ptr;
             other.iostat_ptr = {};  // move semantics: source no longer owns it
+            other.iomsg_ptr = {};
+            other.size_out = {};
+            other._nonadv_done = true;
+            other._finished = true;
             read_error = other.read_error;
             end_of_file = other.end_of_file;
             rec_num = other.rec_num;
@@ -1886,6 +1962,11 @@ struct read_builder {
             _reject_msg = other._reject_msg;
             iomsg_ptr = other.iomsg_ptr;
             _direct_seek_done = other._direct_seek_done;
+            _adv_no = other._adv_no; eor_label = other.eor_label;
+            size_out = other.size_out;
+            _nonadv_active = other._nonadv_active;
+            _nonadv_base = other._nonadv_base;
+            _eor_cond = other._eor_cond;
             _reversion_start = other._reversion_start;
             _pread_base = other._pread_base;
             other._pread_base = -1; // source must not write the offset back
@@ -2116,8 +2197,14 @@ struct read_builder {
         }
     }
 
-    bool ok() const { return !read_error && !_unf_short_record
-                            && !_unf_corrupt && !_rejected; }
+    bool ok() {
+        _finish_nonadv();
+        return !read_error && !_unf_short_record && !_unf_corrupt && !_rejected;
+    }
+    // The end-of-record condition a NON-ADVANCING statement reports through
+    // its EOR= label (F2018 12.6.4.5).  An advancing statement has no such
+    // condition.
+    bool eor() { _finish_nonadv(); return _eor_cond; }
     bool was_eof() const { return end_of_file; }
     // Read one sequential record into _record_buf, returning the number of
     // bytes read (trailing newline excluded), or 0 when the stream is at
@@ -2331,7 +2418,11 @@ struct read_builder {
             }
         } else {
             _record_len = _read_sequential_record();
-            if (_record_len == 0 && (feof(fp) || end_of_file)) {
+            // An EMPTY record terminates with its newline: it is a record
+            // of nothing, not end-of-file, even though the read-ahead has
+            // already set feof() past that newline.
+            if (_record_len == 0 && !_record_ended_with_nl
+                    && (feof(fp) || end_of_file)) {
                 end_of_file = true;
             } else if (ferror(fp)) {
                 read_error = true;
@@ -2381,7 +2472,11 @@ struct read_builder {
             }
         } else {
             _record_len = _read_sequential_record();
-            if (_record_len == 0 && (feof(fp) || end_of_file)) {
+            // An EMPTY record terminates with its newline: it is a record
+            // of nothing, not end-of-file, even though the read-ahead has
+            // already set feof() past that newline.
+            if (_record_len == 0 && !_record_ended_with_nl
+                    && (feof(fp) || end_of_file)) {
                 end_of_file = true;
                 iostat_ptr.assign(iostat_end);
                 return false;
@@ -2494,6 +2589,36 @@ struct read_builder {
     }
     read_builder&& end(int lbl) { end_label = lbl; return std::move(*this); }
     read_builder&& err(int lbl) { err_label = lbl; return std::move(*this); }
+    // ADVANCE='NO' (F2018 12.6.4.5): the statement leaves the connection
+    // positioned INSIDE the current record, so the next non-advancing READ
+    // continues it.  Resume the pending record now, at construction time —
+    // the builder cannot be moved into the generated statement's scope and
+    // still know that.
+    read_builder&& advance(const char* v) {
+        if (v && strcasecmp(v, "NO") == 0) {
+            _adv_no = true;
+            if (unit_num > 0) {
+                try {
+                    auto& _i = units().get_info(unit_num);
+                    if (_i.nonadv_pending) {
+                        _nonadv_active = true;
+                        _record_len = _i.nonadv_len;
+                        if (_record_len > (int)sizeof(_record_buf) - 1)
+                            _record_len = (int)sizeof(_record_buf) - 1;
+                        std::memcpy(_record_buf, _i.nonadv_buf, (size_t)_record_len);
+                        _record_buf[_record_len] = '\0';
+                        _record_offset = _i.nonadv_off;
+                        _record_ended_with_nl = true;
+                    }
+                } catch (...) {}
+            }
+            _nonadv_base = (size_t)_record_offset;
+        }
+        return std::move(*this);
+    }
+    read_builder&& eor(int lbl) { eor_label = lbl; return std::move(*this); }
+    template<typename T>
+    read_builder&& size(T& v) { size_out.bind(v); return std::move(*this); }
     template<typename T>
     read_builder&& iostat(T& v) { iostat_ptr.bind(v); return std::move(*this); }
     // IOMSG= (F2018 R1213): the statement defines it to the message for the
@@ -2836,7 +2961,15 @@ struct read_builder {
             // Load a record on first call. Fortran reads ONE record
             // per READ statement; remaining items read from the same record
             // with padding (PAD='YES' default).
-            if (item_index == 0) {
+            if (item_index == 0 && _nonadv_active) {
+                // NON-ADVANCING continuation: the statement resumes inside
+                // the record the PREVIOUS statement left — same buffer, same
+                // offset, and the format restarts at its first spec
+                // (F2018 12.6.4.5).  Loading a fresh record here would
+                // discard the rest of the line, which is what a
+                // character-at-a-time reader depends on.
+                _nonadv_active = false;
+            } else if (item_index == 0) {
                 _record_buf[0] = '\0';
                 _record_offset = 0;
                 _record_len = 0;
@@ -2871,7 +3004,11 @@ struct read_builder {
                     }
                 } else {
                     _record_len = _read_sequential_record();
-                    if (_record_len == 0 && (feof(fp) || end_of_file)) {
+                    // An EMPTY record terminates with its newline: it is a record
+            // of nothing, not end-of-file, even though the read-ahead has
+            // already set feof() past that newline.
+            if (_record_len == 0 && !_record_ended_with_nl
+                    && (feof(fp) || end_of_file)) {
                         // EOF or error: set end_of_file for was_eof() check
                         end_of_file = true;
                         iostat_ptr.assign(iostat_end);
@@ -2943,6 +3080,18 @@ struct read_builder {
                         _record_offset = _tab[item_index];
                 }
                 if (_record_offset < 0) _record_offset = 0;
+                // NON-ADVANCING input past the end of its record: the item
+                // cannot receive a value, and the condition is the
+                // END-OF-RECORD one (F2018 12.6.4.5) — reported as -2, never
+                // as an error, and never padded into a value the input does
+                // not hold.
+                if (_adv_no && _record_offset >= _record_len) {
+                    _record_offset = _record_len;
+                    _eor_cond = true;
+                    iostat_ptr.assign(iostat_eor);
+                    read_error = true;
+                    return *this;
+                }
                 if constexpr (is_fstring<T>::value
                               || is_fstring_dyn<T>::value) {
                     // A format: Fortran reads w characters from the record.
@@ -2965,7 +3114,19 @@ struct read_builder {
                             read_error = true;
                             return *this;
                         }
+                        // Non-advancing input that runs past the record end
+                        // meets the END-OF-RECORD condition (F2018 12.6.4.5):
+                        // the field is still PAD='YES'-padded into the
+                        // variable (the normal copy below does that), SIZE=
+                        // counts only the characters the record held, and the
+                        // statement reports -2 rather than an error.
+                        if (_adv_no) {
+                            _eor_cond = true;
+                            iostat_ptr.assign(iostat_eor);
+                        }
                     }
+                    if (_adv_no && _eor_cond && _record_offset > _record_len)
+                        _record_offset = _record_len;
                     // Build the w-char field (pad with spaces if record is short).
                     // w is a RUNTIME value from the format spec (e.g. FORMAT(1024A)
                     // in arpack-ng's mmio.f), so the field buffer is sized by w —
@@ -3436,6 +3597,13 @@ struct read_builder {
     }
 
     ~read_builder() {
+        _finish_nonadv();
+        _finish_body();
+    }
+
+    void _finish_body() {
+        if (_finished) return;
+        _finished = true;
         if (_src && !fp) {
             // Internal-source mode: no FILE* record-boundary fixup.  The
             // iostat decision mirrors the gfortran internal-file path below:
@@ -3703,9 +3871,19 @@ struct read_builder {
                 }
             } else if (ferror(fp)) {
                 iostat_ptr.assign(5007);
-            } else {
+            } else if (!_eor_cond) {
+                // A non-advancing statement that met its record's end has
+                // already reported that condition (-2); a clean one reports
+                // 0.  Overwriting here erased the end-of-record answer.
                 iostat_ptr.assign(0);
             }
+            // ── Non-advancing input (F2018 12.6.4.5) ──
+            // A statement that consumed part of a record but not all of it
+            // left the connection inside that record: publish it so the next
+            // non-advancing READ resumes there, report SIZE= as the number
+            // of characters this statement transferred, and raise the
+            // end-of-record condition when the record ran out while items
+            // were still owed.
             // Adopted Fortran-runtime stream: publish the byte offset where
             // this read stopped so the Fortran runtime's LOGICAL position
             // advances past the consumed record — a later native Fortran

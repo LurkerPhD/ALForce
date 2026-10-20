@@ -3606,6 +3606,39 @@ F2C_ARR_EQ_OP(==)
 F2C_ARR_EQ_OP(!=)
 #undef F2C_ARR_EQ_OP
 
+// ── Same-element arrays of DIFFERENT rank ───────────────────────────────
+// Fortran requires the two operands of an array comparison to be
+// CONFORMABLE (F2018 10.1.5.2.2), and conformance is a SHAPE fact the
+// program guarantees — not a C++ type fact.  The operands can still reach
+// this runtime as different ranks, because one of them is a rank-erased
+// container whose materialization is flat: a POINTER array is
+// ``ptr_array<T>`` (the rank is runtime state, see ``CppTemplateType.rank``)
+// and its ``to_arr()`` is a rank-1 flat copy, while the other side may be a
+// rank-2 ``arr``.  The comparison's own semantics — walk both in array
+// element order, which is the same column-major order — is unchanged by
+// that, so this overload performs it and answers at the LEFT operand's rank.
+// Measured (gfortran.dg/matmul_10.f90: ``any(a /= reshape(...))`` on
+// ``integer, pointer :: a(:,:)`` had no candidate).
+#define F2C_ARR_CROSS_RANK_EQ(OP)                                             \
+    template<typename T, int N, int M,                                        \
+             std::enable_if_t<(N != M) && _is_comparable_elem_v<T>, int> = 0> \
+    inline arr<f2c_l4, N> operator OP(const arr<T, N>& a,                     \
+                                      const arr<T, M>& b) {                   \
+        arr<f2c_l4, N> r(a.dims());                                           \
+        const int na = a.capacity();                                          \
+        const int nb = b.capacity();                                          \
+        const int n = na < nb ? na : nb;                                      \
+        const T* __restrict ap = a.data();                                    \
+        const T* __restrict bp = b.data();                                    \
+        f2c_l4* __restrict rp = r.data();                                     \
+        for (int i = 0; i < na; ++i)                                          \
+            rp[i] = f2c_l4((i < n && ap[i] OP bp[i]) ? F2C_LOGICAL_TRUE_4 : 0);\
+        return r;                                                             \
+    }
+F2C_ARR_CROSS_RANK_EQ(==)
+F2C_ARR_CROSS_RANK_EQ(!=)
+#undef F2C_ARR_CROSS_RANK_EQ
+
 // ── Cross-element-type array equality ───────────────────────────────────
 // Fortran compares two CHARACTER arrays of DIFFERENT declared element
 // lengths (``character(len=:) :: a(:)`` against ``character(len=1) :: b``)
@@ -5564,8 +5597,8 @@ inline void _assign_elem(D& d, const S& s) {
 // new storage, which is Fortran's conformability requirement failing visibly
 // instead of writing out of bounds.
 template<typename T>
-template<typename U>
-inline void ptr_array<T>::assign_elements(const arr<U, 1>& a) {
+template<typename U, int M>
+inline void ptr_array<T>::assign_elements(const arr<U, M>& a) {
     const int n = a.capacity();
     const bool _can_write_in_place =
         data_ != nullptr && (owns_ || static_cast<int>(size_) == n);

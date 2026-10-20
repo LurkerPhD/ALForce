@@ -289,6 +289,13 @@ class CppVarDecl(CppStatement):
     #: duplicate-declaration fold (``transform.dedup_cpp_var_decls``, which
     #: exists because Fortran has no block scoping) must therefore KEEP it.
     is_shadow: bool = False
+    #: The INITIALIZER is a SCALAR value being broadcast over the array's
+    #: elements (``real :: G(1,nState) = ZERO``), not an array value being
+    #: stored into it (``= RESHAPE(...)``).  The initializer's own Fortran
+    #: type decides this, at the lowering site that has it; the emitter
+    #: cannot, because a bare name (``zero``) and a whole-array variable
+    #: (``b``) are spelled identically.
+    init_is_scalar_fill: bool = False
 
     def __post_init__(self) -> None:
         # Auto-convert legacy string init to CppLiteral init_expr

@@ -187,6 +187,11 @@ KEYWORD_DUMMY_ORDER: Dict[str, Tuple[Tuple[str, ...],
 #   ``("len", i)``   the result's rank is the LENGTH of argument *i* —
 #                    RESHAPE, whose rank is SIZE(SHAPE), i.e. the number of
 #                    dimensions the SHAPE selector names
+#   ``("rank+1", i)`` the result has argument *i*'s rank PLUS one — SPREAD,
+#                    which inserts a dimension (F2018 16.9.180).  A SCALAR
+#                    SOURCE (rank 0) still spreads to rank one, which is why
+#                    ``ARRAY_TRANSFORM_SCALAR_SOURCE`` below also admits a
+#                    scalar first argument for this family.
 ARRAY_TRANSFORM_INTRINSICS = {
     "RESHAPE":   ("len", 1),
     "PACK":      1,
@@ -199,7 +204,15 @@ ARRAY_TRANSFORM_INTRINSICS = {
     # VECTOR x VECTOR is a SCALAR.  The rule kind is named rather than
     # encoded as an argument index because no single argument decides it.
     "MATMUL":   ("matmul", 0),
+    "SPREAD":   ("rank+1", 0),
 }
+
+# The transforms whose first argument may be a SCALAR (RANK 0).  Their
+# result's element type is then the SOURCE's own type rather than the element
+# type of an array — F2018 16.9.180: SPREAD's result "has the same type and
+# type parameters as SOURCE".  Stated beside the rank table so both facts
+# about a transform live in one place.
+ARRAY_TRANSFORM_SCALAR_SOURCE = frozenset({"SPREAD"})
 
 # name -> the position of the MOLD argument, for the transforms whose result
 # type comes from MOLD rather than from SOURCE.  A separate table because the

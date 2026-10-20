@@ -2639,6 +2639,7 @@ class ExprTypeResolutionPass(Pass):
         """
         from src.intrinsics import (ARRAY_SCALAR_INQUIRY_INTRINSICS,
                                     ARRAY_TRANSFORM_INTRINSICS,
+                                    ARRAY_TRANSFORM_SCALAR_SOURCE,
                                     ARRAY_INQUIRY_ARRAY_INTRINSICS,
                                     MOLD_TYPED_TRANSFORM_INTRINSICS,
                                     RANK_INQUIRY_INTRINSICS)
@@ -2683,7 +2684,8 @@ class ExprTypeResolutionPass(Pass):
         _ordered = self._intrinsic_dummy_order(expr, name)
         if _ordered is None:
             return None
-        element = self._array_source_element_type(_ordered)
+        element = self._array_source_element_type(
+            _ordered, allow_scalar=name in ARRAY_TRANSFORM_SCALAR_SOURCE)
         if element is None:
             return None
         rank = self._array_result_rank(_ordered, rule)
@@ -2853,7 +2855,8 @@ class ExprTypeResolutionPass(Pass):
         return CppArrayType(element_type=element, extents=["0"],
                             is_assumed_shape=True)
 
-    def _array_source_element_type(self, expr: HirFunctionCall
+    def _array_source_element_type(self, expr: HirFunctionCall,
+                                   allow_scalar: bool = False
                                    ) -> Optional[CppType]:
         """Element type an array transform takes from its FIRST argument.
 
@@ -2865,6 +2868,11 @@ class ExprTypeResolutionPass(Pass):
         argument answers ``None``: an array transform whose operand is not an
         array is a call this rule does not model, not one it should type with
         a guessed element.
+
+        *allow_scalar* is for the transforms whose SOURCE may have RANK 0
+        (``intrinsics.ARRAY_TRANSFORM_SCALAR_SOURCE``): there the result's
+        element type IS the SOURCE's own type, so an array argument still
+        unwraps and a scalar argument is answered as itself.
         """
         if not expr.args:
             return None
@@ -2881,7 +2889,9 @@ class ExprTypeResolutionPass(Pass):
             base = self._symbol_type(arg.name) if arg.name else None
             return base.element_type if isinstance(base, CppArrayType) else None
         t = self._resolve(arg)
-        return t.element_type if isinstance(t, CppArrayType) else None
+        if isinstance(t, CppArrayType):
+            return t.element_type
+        return t if allow_scalar else None
 
     def _array_expr_rank(self, expr: Any) -> Optional[int]:
         """RANK of an array EXPRESSION, as F2018 9.5.3.2 defines it.
@@ -3013,6 +3023,20 @@ class ExprTypeResolutionPass(Pass):
             return None
         if _kind == "arg":
             return self._array_expr_rank(arg)
+        if _kind == "rank+1":
+            # SPREAD inserts one result dimension (F2018 16.9.180), so
+            # RANK(RESULT) = RANK(SOURCE)+1 — a compile-time fact, and a
+            # SCALAR SOURCE (rank 0) still spreads to rank one.  Measured:
+            # gfortran.dg/spread_scalar_source.f90's ``jj(2:10:2) =
+            # spread(1, 1, 5)`` needs the result's ARRAYNESS — a strided
+            # section assignment chooses between the scalar loop and the
+            # positional array walk from this type, and an untyped SPREAD
+            # made it emit ``jj(_lv_st) = <arr>``.
+            r = self._array_expr_rank(arg)
+            if r is not None:
+                return r + 1
+            t = self._resolve(arg)
+            return 1 if t is not None else None
         if isinstance(arg, HirArrayConstructor):
             # The LENGTH of a compile-time SHAPE selector — F2018 7.4.4.2:
             # a constructor's length is the SUM of its ac-values' sizes, so
@@ -3385,6 +3409,17 @@ class ExprTypeResolutionPass(Pass):
         """
         if not target:
             return None
+        # An ARRAY-VALUED bound procedure: its result is an ARRAY, and the
+        # signature's ``return_type`` is only the result's ELEMENT type (the
+        # ABI returns arrays through the hidden slot).  Answering the element
+        # alone typed ``a%arr_function()`` as a SCALAR, so an index written
+        # with it — ``identity(a%arr_function())``, a vector subscript — was
+        # read as an element access (measured: gfortran.dg/associate_74.f90).
+        # Same authority and same order as ``_call_type``'s array-result
+        # check.
+        _arr_shape = (self._ctx.array_result_shapes or {}).get(target)
+        if isinstance(_arr_shape, CppArrayType):
+            return _arr_shape
         sig = (self._ctx.callee_signatures or {}).get(target)
         if sig is None:
             # A DEFERRED binding (``procedure (iface) :: name``) binds to NO

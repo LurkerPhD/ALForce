@@ -8316,7 +8316,19 @@ def _decl_emit_var(vname: str, sym: Any, cpp_type: Any, safe_name: str, gs_fallb
                 and is_zero_fillable_local_element_type(arr_type.element_type)
                 and vname not in (ctx.unit_param_names or set())):
             arr_type.zero_init = True
-        stmts.append(CppVarDecl(name=safe_name, type=arr_type, init=init_str))
+        stmts.append(CppVarDecl(
+            name=safe_name, type=arr_type, init=init_str,
+            # A SCALAR initializer fills every element (F2018 7.5.1 +
+            # 10.3: equivalently ``(/ (v, i=1,n) /)``), so the container's
+            # ``(dims, value)`` constructor is the right spelling.  The
+            # initializer's own type is the authority: measured
+            # (gfortran.dg/matmul_21.f90: ``real :: G(nCon,nState) = ZERO``
+            # with ZERO a named PARAMETER) — the name is neither a literal
+            # nor an array, and only the type separates it from ``= b``.
+            init_is_scalar_fill=bool(
+                sym.init_value is not None
+                and sym.init_value.cpp_type is not None
+                and not isinstance(sym.init_value.cpp_type, CppArrayType))))
         declared[vname] = arr_type
         # Array with initial value — fill all elements via scalar assignment.
         _decl_append_init(safe_name, sym, ctx, stmts)

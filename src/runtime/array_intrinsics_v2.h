@@ -2579,6 +2579,30 @@ inline arr<T, 1> spread(const T& source, D dim, C ncopies) {
     return r;
 }
 
+// A CHARACTER LITERAL source: written as a braced string its C++ type is
+// ``const char[M]`` (M includes the terminator), an ARRAY type — which the
+// scalar overload above would take as the element type, producing an
+// ``arr<char[M], 1>`` that cannot be stored.  A Fortran CHARACTER literal of
+// length N is the ``fstring<N>`` this runtime stores CHARACTER values in, so
+// that is the result's element type.  Measured
+// (gfortran.dg/spread_scalar_source.f90): ``spread("z", 1, 10)``.
+template<std::size_t M, typename D, typename C,
+         typename std::enable_if_t<std::is_integral<D>::value &&
+                                   std::is_integral<C>::value, int> = 0>
+inline arr<fstring<M - 1>, 1> spread(const char (&source)[M], D dim, C ncopies) {
+    (void)dim;  // RANK(SOURCE) == 0 ⇒ the standard fixes DIM to 1
+    const int n = static_cast<int>(ncopies);
+    arr<fstring<M - 1>, 1> r;
+    if (n <= 0) return r;
+    r._dims[0] = n;
+    r._lb.fill(1);
+    r._data.resize((std::size_t)n);
+    r._p = r._data.data();
+    const fstring<M - 1> v(source);
+    for (int i = 0; i < n; ++i) r._data.data()[i] = v;
+    return r;
+}
+
 // Any OTHER array representation (a SECTION view, a descriptor, the
 // POINTER-array shim) has no ``_dims`` of its own, so the rank-parameterized
 // walk cannot bind it.  ``to_arr()`` is the runtime's one materialization
@@ -2997,6 +3021,25 @@ template<typename A, typename Sh,
              && is_array_operand_v<Sh>, int> = 0>
 inline auto cshift(const A& a, const Sh& shift, int dim) {
     return cshift(a.to_arr(), shift, dim);
+}
+
+// The SAME pair where the ARRAY is an owning ``arr`` and SHIFT is a per-slice
+// INTEGER array of ANY other width.  The rank template above spells SHIFT as
+// ``arr<I, M>`` with ``I`` excluded from ``f2c_i4``, but it has NO DIM-less
+// arity — and the DIM-less form is Fortran's default DIM=1 (F2018 16.9.50).
+// Measured (gfortran.dg/shift-kind.f90: ``b = cshift(a, sh1)`` on a rank-2
+// ``a`` with ``integer(kind=1) :: sh1(3)``).  A ``f2c_i4`` SHIFT needs no
+// rule here: the DIM-less scalar/``arr<f2c_i4, M>`` forms above already
+// answer it.
+template<typename T, int N, int M, typename I,
+         typename std::enable_if_t<
+             !std::is_same<I, f2c_i4>::value, int> = 0>
+inline arr<T, N> cshift(const arr<T, N>& a, const arr<I, M>& shift) {
+    return cshift(a, shift, 1);
+}
+template<typename T, int N, int M>
+inline arr<T, N> cshift(const arr<T, N>& a, const arr<f2c_i4, M>& shift) {
+    return cshift(a, shift, 1);
 }
 
 // The same pair where the SHIFT array crosses as ANY other array operand and
@@ -3511,6 +3554,25 @@ inline arr<T, N> eoshift(const arr<T, N>& a, const arr<f2c_i4, M>& shift,
     return _eoshift_arr_boundary_impl(a, shift, boundary, 1);
 }
 
+// The same DIM-less pair with a SHIFT of any OTHER integer width: the walk
+// reads the shift flat (``sh[col]``, cast to int), so the width is only a
+// signature difference.  Without it such a call matched only the generic
+// array-operand form, which forwards to exactly this shape and therefore
+// recursed ("use of 'auto ...' before deduction of 'auto'" — measured:
+// gfortran.dg/shift-kind.f90's ``eoshift(a, shift=sh1, boundary=bo)`` with
+// ``integer(kind=1) :: sh1(3)``).
+template<typename T, int N, int M, typename I, typename B, int K,
+         typename std::enable_if_t<!std::is_same<I, f2c_i4>::value, int> = 0>
+inline arr<T, N> eoshift(const arr<T, N>& a, const arr<I, M>& shift,
+                         const arr<B, K>& boundary) {
+    arr<f2c_i4, 1> s4;
+    s4._dims = {static_cast<int>(shift.capacity())}; s4._lb = {1};
+    s4._data.resize((int)shift.capacity()); s4._p = s4._data.data();
+    for (long long i = 0; i < (long long)shift.capacity(); ++i)
+        s4._data.data()[i] = static_cast<f2c_i4>(shift.data()[i]);
+    return _eoshift_arr_boundary_impl(a, s4, boundary, 1);
+}
+
 template<typename T, int N, int M, typename B, int K>
 inline arr<T, N> eoshift(const arr<T, N>& a, const arr<f2c_i4, M>& shift,
                          int dim, const arr<B, K>& boundary) {
@@ -3593,9 +3655,17 @@ inline auto eoshift(const A& a, const Sh& shift, const Bd& boundary, D dim) {
 }
 
 // (ARRAY, SHIFT, BOUNDARY) with an array BOUNDARY and DIM absent.
+//
+// The descriptor ARRAY is EXCLUDED here: the earlier descriptor-specialised
+// overload states exactly this call (`is_abi_descriptor<A>`) and both
+// matched, so a rank-2 ALLOCATABLE base made the call AMBIGUOUS — measured
+// on gfortran.dg/shift-alloc.f90's ``integer, allocatable :: a(:,:)`` with
+// ``eoshift(a, shift=sh, boundary=bo)``.  One overload per shape: the
+// descriptor one wins for a descriptor, this one for every other array.
 template<typename A, typename Sh, typename Bd,
          typename std::enable_if_t<
-             is_array_operand_v<A> && is_array_operand_v<Sh>
+             !is_abi_descriptor<std::decay_t<A>>::value
+             && is_array_operand_v<A> && is_array_operand_v<Sh>
              && is_array_operand_v<Bd>, int> = 0>
 inline auto eoshift(const A& a, const Sh& shift, const Bd& boundary) {
     return eoshift(_eoshift_arg(a), _eoshift_arg(shift),
@@ -4155,8 +4225,39 @@ inline auto reshape(const A& source,
     using T = std::decay_t<decltype(array_operand_at(source, 0))>;
     int o[R]; int k = 0;
     for (auto x : order) if (k < R) o[k++] = x;
-    T pad_val = pad.size() > 0 ? _reshape_pad_value<T>(*pad.begin()) : T{};
-    return _reshape_r<R>(source, shape, pad_val, o);
+    // PAD is an ARRAY operand (F2018 16.9.163): its elements fill the
+    // positions past SOURCE, cycling from the first.  A brace list is one,
+    // so it is handed on as such — taking only its first element dropped
+    // every later PAD value (measured: gfortran.dg/pr68566.f90's
+    // ``reshape([1,2,3,4,5,6],[2,4],[0,0],[2,1])``, whose two padded
+    // positions take 0 and 0).
+    arr<T, 1> pad_arr(static_cast<int>(pad.size()));
+    for (int i = 0; i < static_cast<int>(pad.size()); ++i)
+        pad_arr.data()[i] = static_cast<T>(pad.begin()[i]);
+    return _reshape_r<R>(source, shape, pad_arr, o);
+}
+
+// The same call with ORDER given as a RUNTIME integer array (a variable, an
+// ARRAY constructor of a computed length, a descriptor) rather than a brace
+// list — ``reshape([1,2,3,4,5,6], [2,4], [0,0], n)`` with ``integer ::
+// n(2)``.  ORDER is an array of R integers; its ELEMENTS are read in array
+// element order, exactly as the brace-list form reads its list.  Measured
+// (gfortran.dg/pr68566.f90 stops 2 and 3).
+template<int R, typename A, typename O, typename = array_operand<A>,
+         std::enable_if_t<is_array_operand_v<O>, int> = 0>
+inline auto reshape(const A& source,
+                    std::initializer_list<int> shape,
+                    std::initializer_list<int> pad,
+                    const O& order) {
+    using T = std::decay_t<decltype(array_operand_at(source, 0))>;
+    int o[R];
+    const int no = array_operand_count(order);
+    for (int k = 0; k < R; ++k)
+        o[k] = k < no ? static_cast<int>(array_operand_at(order, k)) : k + 1;
+    arr<T, 1> pad_arr(static_cast<int>(pad.size()));
+    for (int i = 0; i < static_cast<int>(pad.size()); ++i)
+        pad_arr.data()[i] = static_cast<T>(pad.begin()[i]);
+    return _reshape_r<R>(source, shape, pad_arr, o);
 }
 
 // PAD written as a list of CHARACTER literals (``RESHAPE(s, [3,3], "a")``

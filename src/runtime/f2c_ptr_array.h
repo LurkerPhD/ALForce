@@ -404,8 +404,13 @@ struct ptr_array {
     // is legal Fortran and must write ``f2c_r4`` elements.  Fixing the
     // parameter at ``T`` made every such assignment a build failure
     // (measured: f90_pointer_allocate's ``p = (/1,2,3,4,5/)``).
-    template<typename U>
-    void assign_elements(const arr<U, 1>& a);
+    // ANY rank: intrinsic assignment writes the elements the pointer holds,
+    // in FLAT column-major order, and the shapes conform (Fortran rejects a
+    // mismatched assignment), so the rank only enters the source's type.
+    // Measured (gfortran.dg/reshape-alloc.f90: ``integer, pointer :: resh(:,:)``
+    // assigned a rank-2 RESHAPE result had no candidate at all).
+    template<typename U, int M>
+    void assign_elements(const arr<U, M>& a);
 
     // Alias to [first, last) — non-owning view
     void assign(T* first, T* last) {

@@ -303,14 +303,16 @@ def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int) -> None:
                 # and the file-scope path emit.
                 init = (f"(std::array<int, {len(cpp_type.extents)}>"
                         f"{{{dim_args}}}, {_iv})")
-            elif _is_scalar_fill_init(_iv):
+            elif _is_scalar_fill_init(_iv) or stmt.init_is_scalar_fill:
                 # A SCALAR initializer on an array declaration fills every
                 # element (F2018: equivalently ``(/ (v, i=1,n) /)``), which
                 # is the container's ``(dims, value)`` constructor.  The
                 # ``= value`` spelling below is for an ARRAY-VALUED
                 # initializer; a scalar there was a conversion no container
                 # has (``character(12) :: r(2,3,4) = '0123456789AB'``,
-                # gap_dg_arrayio_6).
+                # gap_dg_arrayio_6).  A bare NAME is decided by the
+                # initializer's type, not its text — see
+                # ``CppVarDecl.init_is_scalar_fill``.
                 if len(cpp_type.extents) == 1:
                     init = f"({dim_args}, {_iv})"
                 else:
@@ -338,7 +340,11 @@ def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int) -> None:
                 init = (f" = {_iv}" if len(cpp_type.extents) == 1
                         else f"(std::array<int, {len(cpp_type.extents)}>"
                              f"{{{dim_args}}}, {_iv})")
-            elif _is_scalar_fill_init(_iv):
+            elif _is_scalar_fill_init(_iv) or stmt.init_is_scalar_fill:
+                # The SAVE hoist moves an array declaration's ``init_expr``
+                # into the raw ``init`` field (so the emitter renders the
+                # array form), and a bare NAME carries no shape cue at all —
+                # the flag is what survives that move.
                 if len(cpp_type.extents) == 1:
                     init = f"({dim_args}, {_iv})"
                 else:

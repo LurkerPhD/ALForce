@@ -6284,6 +6284,32 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
             ae = lower_as_initializer(a, ctx) or CppLiteral(value="0")
         else:
             ae = lower_expr(a, ctx) or CppLiteral(value="0")
+            # A SCALAR descriptor actual — ``real, pointer :: r`` referenced
+            # as ``FLOOR(r)`` — denotes the object it designates, and the
+            # intrinsic is a VALUE operation over it (F2018 16.9.79: the
+            # result's type comes from the operand's).  The binding here is
+            # the descriptor, and the runtime helpers are TEMPLATES, so the
+            # implicit ``operator T&`` never fires: ``X`` deduced as
+            # ``scalar_ptr<float>`` and ``static_cast<X>(int)`` tried to build
+            # one from an integer (measured: gap_dg_char_result_6's
+            # ``f2c::floor<f2c_i4>(r)``, "invalid conversion from 'int' to
+            # 'float*'").  Spelling the conversion the descriptor offers is
+            # the same answer the COMPLEX part selects above.
+            _st_a = ctx.global_symbols.get(a.name.lower()) \
+                if isinstance(a, _HirVar) else None
+            _st_t = getattr(_st_a, 'cpp_type', None) if _st_a is not None else None
+            from src.intrinsics import (
+                DESCRIPTOR_ARG_INTRINSICS as _DESC_ARG,
+                ELEMENTAL_INTRINSICS as _ELEM_INTR)
+            if is_scalar_descriptor_type(_st_t) \
+                    and expr.name.upper() in _ELEM_INTR \
+                    and expr.name.upper() not in _DESC_ARG:
+                from src.hir.owning import descriptor_element_type as _detv
+                from src.abi.types import type_to_string as _ttv
+                _ev = _detv(_st_t)
+                if _ev is not None:
+                    ae = CppStaticCast(target_type=_ttv(_ev) + "&",  # type: ignore[arg-type]
+                                       inner=ae)
         # A USE-imported external-module EXPLICIT-shape array operand is a
         # bare C array (``extern T F2C_ABI_MODULE(mod, name)[]``, no
         # ``.to_arr()``), so no runtime array-intrinsic overload accepts it

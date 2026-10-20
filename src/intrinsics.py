@@ -579,6 +579,18 @@ ELEMENTAL_ARRAY_IMPLIED_DO = frozenset({
 # (SQRT(ABS(d)) elementizes the inner ABS(d) to f2c::abs(d(_i))).
 ELEMENTAL_INTRINSICS = ELEMENTAL_ARRAY_DIRECT | ELEMENTAL_ARRAY_IMPLIED_DO
 
+#: The intrinsics whose argument IS the DESCRIPTOR, never the object it
+#: designates.  ``ALLOCATED``/``ASSOCIATED`` ask whether the descriptor is
+#: bound at all and ``PRESENT`` asks an OPTIONAL's presence; ``LOC`` yields
+#: the address and ``MOVE_ALLOC`` moves the descriptor itself.  A caller that
+#: rewrites a scalar descriptor actual to its POINTEE — which it must for a
+#: value-taking intrinsic (F2018 16.9: the result's type comes from the
+#: operand's) — has to skip these, where the descriptor is the operand.
+DESCRIPTOR_ARG_INTRINSICS = frozenset({
+    "ALLOCATED", "ASSOCIATED", "PRESENT", "LOC",
+    "MOVE_ALLOC", "SAME_TYPE_AS", "EXTENDS_TYPE_OF",
+})
+
 
 # ── Fortran intrinsic → C++ runtime function mapping ──────────────
 # Keys are UPPER CASE Fortran intrinsic names.

@@ -47,7 +47,8 @@ from src.abi.call_lowering import pack_descriptor_slice as _pack_descriptor_slic
 from src.intrinsics import runtime_name as _rn, \
     intrinsic_module_constant_ref, ELEMENTAL_ARRAY_IMPLIED_DO, \
     ELEMENTAL_INTRINSICS, FORTRAN_INTRINSIC_TO_C, \
-    SHAPE_INQUIRY_INTRINSICS, KEYWORD_DUMMY_ORDER
+    SHAPE_INQUIRY_INTRINSICS, KEYWORD_DUMMY_ORDER, \
+    OPERAND_KIND_INTRINSICS, widest_integer_operand_width
 from src.type_mapping import (hollerith_type_name, hollerith_chars,
                               f2c_len_type_name, int_type_name,
                               split_literal_kind_suffix,
@@ -6734,7 +6735,21 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
     # A kind-less conversion intrinsic (INT(x), FLOAT(x)) stores through the
     # file's DEFAULT kind, so its target width comes from the file's flags —
     # resolved by the table's own authority, never re-spelled here.
-    c_name = _rn(expr.name, ctx.int_width, ctx.real_width)
+    #
+    # The bit family is the exception the table itself names: its ``{w}`` is
+    # the OPERAND's kind (OPERAND_KIND_INTRINSICS), so an INTEGER(8) operand
+    # instantiates the 8-byte helper whatever the file default is.  Reading
+    # it off the operand's own ``cpp_type`` is the type-resolution authority;
+    # a bare literal carries the file's default as its type, so the fallback
+    # below is the same answer for it.
+    _int_width = ctx.int_width
+    if expr.name.upper() in OPERAND_KIND_INTRINSICS:
+        _ow = widest_integer_operand_width(
+            getattr(_a, 'cpp_type', None) for _a in raw_args
+            if _a is not None)
+        if _ow is not None:
+            _int_width = _ow
+    c_name = _rn(expr.name, _int_width, ctx.real_width)
     # MAXLOC / MINLOC's KIND selector chooses the RESULT's integer width
     # (F2018 16.9.123: "the result is of type integer ... of the kind
     # KIND"), overriding the file's default width the table's ``{w}``

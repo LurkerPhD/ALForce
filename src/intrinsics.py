@@ -1800,6 +1800,54 @@ def dominant_type_key(cpp_types: Any) -> str | None:
     return best_key
 
 
+# ── Intrinsics whose ``{w}`` is the OPERAND's INTEGER kind ────────
+#
+# The ``{w}`` designator in FORTRAN_INTRINSIC_TO_C means two different
+# things, and the difference is a fact about the intrinsic:
+#
+#   * for NINT/FLOOR/LEN/SIZE/MAXLOC/... it is the RESULT's default kind,
+#     which appears nowhere in the arguments — the file's default is the
+#     only answer;
+#   * for the BIT family below it is the KIND OF THE OPERANDS.  F2018
+#     16.9.94 (IAND), 16.9.102 (IOR) and 16.9.97 (IEOR) state that the
+#     result's kind is the arguments' kind; BTEST/IBCLR/IBSET/ISHFT read I
+#     at I's own kind.  Resolving ``{w}`` as the file default instead
+#     instantiated a 4-byte helper for an 8-byte operand: measured,
+#     ``kind(iand(k, b'1111'))`` with ``INTEGER(8) k`` answered 4 where
+#     gfortran answers 8 (gap_dg_pr81509_1).
+#
+# The caller resolves the width from the operands' own ``cpp_type`` (the
+# type-resolution authority) and falls back to the file default only when no
+# operand carries a kind — which is what a bare literal means, since its
+# type IS the file's default integer.
+OPERAND_KIND_INTRINSICS = frozenset({
+    "AND", "OR", "XOR", "NOT",
+    "IAND", "IOR", "IEOR",
+    "BTEST", "IBCLR", "IBSET", "ISHFT",
+})
+
+
+def widest_integer_operand_width(cpp_types: Any) -> int | None:
+    """Width in BYTES of the widest INTEGER operand in *cpp_types*, or None.
+
+    The companion of :data:`OPERAND_KIND_INTRINSICS`: it answers the width
+    that intrinsic's ``{w}`` names.  ``None`` means no operand carried an
+    integer type, and the caller then keeps the file default.  An array
+    operand keys on its element type, exactly as ``dominant_type_key`` does.
+    """
+    from src.cpp_ir.cpp_types import CppArrayType, is_integer_cpp_type
+    best = None
+    for _t in cpp_types:
+        if isinstance(_t, CppArrayType):
+            _t = _t.element_type
+        if not is_integer_cpp_type(_t):
+            continue
+        _w = getattr(_t, "size", 0) or 0
+        if _w and (best is None or _w > best):
+            best = _w
+    return best
+
+
 # ── Complete set of Fortran intrinsic names handled by alforce ────
 # This is the union of:
 #   - FORTRAN_INTRINSIC_TO_C keys (mapped to runtime C++ functions)

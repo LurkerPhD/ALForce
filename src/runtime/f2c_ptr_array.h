@@ -95,6 +95,16 @@ struct ptr_array {
     // three).  ``lbs_`` is read through ``lbound(d)`` and the indexing
     // below; ``lb_`` remains the dimension-1 answer every flat site reads.
     int lbs_[7] = {1, 1, 1, 1, 1, 1, 1};
+    // ASSOCIATION STATUS — a fact of its own, not ``data_ != nullptr``.
+    //
+    // F2018 16.9.160 p1: a pointer is associated when its target is a
+    // zero-SIZED object too, and such an object has no element address.  A
+    // pointer bound to ``integer, target :: a(2,0)`` therefore has a null
+    // ``data_`` while being associated, and reading the pointer's value to
+    // answer the inquiry reported it disassociated (measured:
+    // gap_dg_associated_5's ``ptr => ILA1`` with ILA1(2, 4:3), and
+    // gap_dg_associated_2's ``a(2,0,2)``).
+    bool assoc_ = false;
     bool owns_ = false;   // true only when ``resize`` allocated the storage.
                           // ``data_`` may point at someone else's storage
                           // (``p => t`` / ``p => arr``), and freeing that is
@@ -345,6 +355,7 @@ struct ptr_array {
         if (owns_) delete[] data_;
         size_ = il.size();
         data_ = new (std::nothrow) T[size_]();
+        assoc_ = true;
         owns_ = data_ != nullptr;
         if (data_) {
             std::copy(il.begin(), il.end(), data_);
@@ -416,6 +427,7 @@ struct ptr_array {
     void assign(T* first, T* last) {
         data_ = first;
         size_ = last - first;
+        assoc_ = true;
         owns_ = false;
         stride_ = 1;
         lb_ = 1;
@@ -426,6 +438,7 @@ struct ptr_array {
     void assign(std::size_t count, const T& val) {
         data_ = nullptr;
         size_ = count;
+        assoc_ = false;
         owns_ = false;
         stride_ = 1;
     }
@@ -445,6 +458,7 @@ struct ptr_array {
         if (owns_) delete[] data_;
         data_ = new (std::nothrow) T[n]();
         size_ = data_ ? n : 0;
+        assoc_ = true;
         owns_ = data_ != nullptr;
         stride_ = 1;   // fresh storage is contiguous
         lb_ = 1;   // a fresh allocation has the default lower bound
@@ -516,6 +530,7 @@ struct ptr_array {
     void clear() {
         data_ = nullptr;
         size_ = 0;
+        assoc_ = false;
         owns_ = false;
         stride_ = 1;
     }
@@ -528,10 +543,14 @@ struct ptr_array {
     // Returns the Fortran status (F2018 9.7.3.3): nonzero when the pointer
     // was not associated, which ``STAT=`` reports.
     int deallocate() {
-        const bool was = (data_ != nullptr);
+        // F2018 9.7.3.3: DEALLOCATE disassociates the pointer, so the
+        // reported status is the association's — never ``data_ != nullptr``
+        // (a zero-sized association is associated with no address).
+        const bool was = assoc_;
         if (owns_) delete[] data_;
         data_ = nullptr;
         size_ = 0;
+        assoc_ = false;
         owns_ = false;
         stride_ = 1;
         return was ? 0 : 1;
@@ -541,6 +560,7 @@ struct ptr_array {
     void bind_to(T& target) {
         data_ = &target;
         size_ = 1;
+        assoc_ = true;
         owns_ = false;
         stride_ = 1;
     }
@@ -550,6 +570,7 @@ struct ptr_array {
     void bind_to(arr<T, N>& target) {
         data_ = target.data();
         size_ = static_cast<std::size_t>(target.capacity());
+        assoc_ = true;
         owns_ = false;
         stride_ = 1;
         // F2018 9.7.1.2: a whole-array target gives the pointer the TARGET's
@@ -582,6 +603,7 @@ struct ptr_array {
     void bind_to(Arr& target) {
         data_ = target.base();
         size_ = static_cast<std::size_t>(target.extent(0));
+        assoc_ = true;
         owns_ = false;
         stride_ = 1;
         // A descriptor-shaped target states its own rank (``_f2c_rank``, the
@@ -657,6 +679,7 @@ struct ptr_array {
         // accessor above performs.
         data_ = const_cast<T*>(target.data());
         size_ = target.size();
+        assoc_ = target.assoc_;
         owns_ = false;
         stride_ = target.stride_;
         // F2018 9.7.1.2: the pointer's bounds ARE the target's — a target
@@ -680,6 +703,7 @@ struct ptr_array {
             int hi = *it;
             data_ = arr.data() + (lo - 1);  // Fortran is 1-based
             size_ = static_cast<std::size_t>(hi - lo + 1);
+            assoc_ = true;
             owns_ = false;
             stride_ = 1;
         }
@@ -692,6 +716,7 @@ struct ptr_array {
     void nullify() {
         data_ = nullptr;
         size_ = 0;
+        assoc_ = false;
         owns_ = false;
         stride_ = 1;
     }

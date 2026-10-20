@@ -862,10 +862,43 @@ inline f2c_l4 associated(const std::vector<T>& v) {
     return f2c_l4(!v.empty() ? F2C_LOGICAL_TRUE_4 : 0);
 }
 
-// Associated for ptr_array (F90 POINTER array)
+// Associated for ptr_array (F90 POINTER array).
+//
+// The pointer's own ASSOCIATION STATUS answers it, not its element pointer:
+// a pointer bound to a zero-SIZED target is associated (F2018 16.9.160 p1)
+// and has no element address at all (gap_dg_associated_5's
+// ``ptr => ILA1`` with ILA1(2,4:3), gap_dg_associated_2's ``a(2,0,2)``).
 template<typename T>
 inline f2c_l4 associated(const f2c::ptr_array<T>& p) {
-    return f2c_l4(p.data() != nullptr ? F2C_LOGICAL_TRUE_4 : 0);
+    return f2c_l4(p.assoc_ ? F2C_LOGICAL_TRUE_4 : 0);
+}
+
+// Does a pointer's association denote a ZERO-SIZED object?
+//
+// F2018 16.9.160 case (ii): with TARGET present the answer is FALSE when the
+// pointer's target is zero-sized, and the size of a CHARACTER object counts
+// its element LENGTH — ``character(len=0), pointer :: a(:)`` designates two
+// elements of no bytes each and is zero-sized just as ``integer a(0)`` is.
+// Measured on gfortran 15.2: ``associated(b)`` is .TRUE. and
+// ``associated(b,a)`` is .FALSE. for both shapes (gap_dg_associated_2).
+//
+// An element type with no runtime length answers 1, so only the containers
+// whose length is a run-time property (the CHARACTER ones) can report zero.
+template<typename T, typename = void>
+struct _ptr_elem_len {
+    static std::size_t get(const T&) { return 1; }
+};
+template<typename T>
+struct _ptr_elem_len<T, std::void_t<decltype(std::declval<const T&>().len())>> {
+    static std::size_t get(const T& e) {
+        return static_cast<std::size_t>(e.len());
+    }
+};
+
+template<typename T>
+inline bool _ptr_zero_sized(const f2c::ptr_array<T>& p) {
+    if (p.size() == 0) return true;
+    return _ptr_elem_len<T>::get(p.flat_elem(0)) == 0;
 }
 
 // ASSOCIATED(P, TARGET) with both operands a POINTER ARRAY — the same rule the
@@ -878,7 +911,11 @@ inline f2c_l4 associated(const f2c::ptr_array<T>& p) {
 template<typename T>
 inline f2c_l4 associated(const f2c::ptr_array<T>& p,
                          const f2c::ptr_array<T>& target) {
-    return f2c_l4(p.data() != nullptr && p.data() == target.data()
+    // TARGET present: a zero-sized target answers FALSE (16.9.160 case ii)
+    // even when both pointers designate the same — empty — object.
+    if (_ptr_zero_sized(p)) return f2c_l4(0);
+    return f2c_l4(p.assoc_ && p.assoc_ == target.assoc_
+                      && p.data() == target.data()
                       ? F2C_LOGICAL_TRUE_4 : 0);
 }
 
@@ -909,9 +946,14 @@ inline f2c_l4 associated(const f2c::ptr_array<T>& p, const A& target) {
     // Compared as const void*: the TARGET may be a temporary (a section's
     // materialization), whose pointer spelling is the const one — and the
     // question here is identity of the designated object, not writability.
+    // TARGET present: a ZERO-SIZED pointer target answers FALSE even when
+    // the addresses agree — 16.9.160 case (ii), the same rule the
+    // pointer-array pair above applies (measured:
+    // gap_dg_associated_5's ``ptr => ILA1`` with ILA1(2, 4:3)).
+    if (_ptr_zero_sized(p)) return f2c_l4(0);
     const void* pt = p.data();
     const void* tt = _array_elems<A>::get(target);
-    return f2c_l4(pt != nullptr && pt == tt ? F2C_LOGICAL_TRUE_4 : 0);
+    return f2c_l4(p.assoc_ && pt == tt ? F2C_LOGICAL_TRUE_4 : 0);
 }
 
 // Associated for scalar pointers (f2c_r4*, f2c_i4*, etc.)

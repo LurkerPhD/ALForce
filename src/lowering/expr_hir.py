@@ -4966,13 +4966,23 @@ def _elemental_array_names(raw_args: List[Optional[HirExpr]],
                                HirImpliedDo as _HID,
                                HirFunctionCall as _HFC,
                                HirBinaryOp as _HBO,
+                               HirCallArg as _HirCallArg,
                                HirVariable as _HirVar)
     names: Dict[int, str] = {}
 
     def _walk(e: Any) -> None:
         if e is None or id(e) in names:
             return
-        if isinstance(e, _HBO) and e.op == "//":
+        if isinstance(e, _HBO) and _is_elemental_op(e.op):
+            # An intrinsic operator is ELEMENTAL (F2018 10.1.5), so its
+            # operands are evaluated at the same rank and an ARRAY-VALUED
+            # subexpression among them must be materialized HERE, or the
+            # element-wise walk below hands the whole container to the
+            # scalar helper and the loop bound resolves to nothing.  ``//``
+            # was the only spelling descended into, which left
+            # ``ACHAR(IACHAR(TRANSFER(s, "x", LEN(s))) - c)`` — an arithmetic
+            # operand over a rank-one TRANSFER result — with a zero-length
+            # generator (measured: gap_dg_achar_4).
             _walk(e.left)
             _walk(e.right)
             return
@@ -5021,6 +5031,20 @@ def _elemental_array_names(raw_args: List[Optional[HirExpr]],
             value = _materialize_call_array_value(e, ctx)
             if isinstance(value, _CVR):
                 names[id(e)] = value.name
+            return
+        if isinstance(e, _HFC) and e.is_intrinsic \
+                and (e.name or "").upper() in ELEMENTAL_INTRINSICS:
+            # A nested ELEMENTAL call is expanded STRUCTURALLY (its element is
+            # the scalar helper over its operands' elements), but an ARRAY
+            # VALUE among its arguments still has to be materialized here:
+            # the expansion's element walk reads ``container(_i)`` and the
+            # loop bound reads the same object, and an unmaterialized
+            # array-valued call there left the whole container in the scalar
+            # slot with a ZERO-length generator (measured: gap_dg_achar_4's
+            # ``ACHAR(IACHAR(TRANSFER(s, "x", LEN(s))) - c)``).
+            for _a in e.args:
+                _walk(_a.expr if isinstance(_a, _HirCallArg) else _a)
+            return
 
     for _pos, a in enumerate(raw_args):
         if isinstance(a, _HirVar) and a.name:
@@ -5184,7 +5208,8 @@ def _elemental_call_args(raw_args: List[Optional[HirExpr]], ctx: LowerContext,
 
 
 def _lower_intrinsic_elemental_call(c_name: str, raw_args: list,
-                                    ctx: LowerContext) -> CppExpression:
+                                    ctx: LowerContext,
+                                    intrinsic_name: str = "") -> CppExpression:
     """Elemental intrinsic with array args → f2c::ido implied-DO expansion.
 
     Mirrors ``_lower_elemental_expr_call`` (user elemental procs) but emits
@@ -5217,6 +5242,22 @@ def _lower_intrinsic_elemental_call(c_name: str, raw_args: list,
     call_expr = _conversion_result_cast(
         _conversion_fortran_name(c_name),
         raw_args[0] if raw_args else None, ctx, call_expr)
+    # A FIXED-LENGTH CHARACTER result (``CHAR``/``ACHAR``, LEN one) is a
+    # CHARACTER VALUE, and the array this expansion builds must hold THAT —
+    # the runtime's one-character string — not the bare ``char`` its SCALAR
+    # spelling uses.  An array of ``char`` is not an array of CHARACTER: it
+    # matched no MERGE overload against the ``f2c::arr<fstring<1>, 1>``
+    # another CHARACTER operand produces (measured: gap_dg_achar_4).  The
+    # table is ``intrinsics.CHARACTER_RESULT_INTRINSICS``'s fixed-length
+    # half — the same authority ``_is_fixed_len_char_call`` reads for the
+    # concatenation path.
+    if intrinsic_name:
+        from src.intrinsics import CHARACTER_RESULT_INTRINSICS as _CRI
+        _len = _CRI.get(intrinsic_name.upper())
+        if _len:
+            from src.type_mapping import fstring_type_name as _fstn
+            call_expr = CppFunctionCall(name=_fstn(_len), args=[call_expr],
+                                        is_intrinsic=True)
     lambda_body = CppLambdaExpr(
         capture="&",
         params=["int _i"],
@@ -6823,7 +6864,8 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
     # user elemental procs (铁律 0: elemental semantics are the authority,
     # not a per-intrinsic array overload).
     if expr.name.upper() == "INDEX" and _has_array_arg(raw_args, ctx):
-        return _lower_intrinsic_elemental_call(c_name, raw_args, ctx)
+        return _lower_intrinsic_elemental_call(c_name, raw_args, ctx,
+                                               intrinsic_name=expr.name)
 
     # Elemental MATH intrinsic with array args — SQRT(ABS(d)), SIN(x(:)),
     # ... — same expansion as INDEX: the runtime has scalar overloads only
@@ -6837,7 +6879,8 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
     # ``ABS(d)`` keeps the direct array call.
     if expr.name.upper() in ELEMENTAL_ARRAY_IMPLIED_DO \
             and _has_array_expr_arg(raw_args, ctx):
-        return _lower_intrinsic_elemental_call(c_name, raw_args, ctx)
+        return _lower_intrinsic_elemental_call(c_name, raw_args, ctx,
+                                               intrinsic_name=expr.name)
 
     # Inquiry intrinsics dispatch on the type of their argument, not its
     # value.  A bare C++ integer literal is always int (4 bytes); wrap it in

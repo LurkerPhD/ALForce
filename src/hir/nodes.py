@@ -155,6 +155,12 @@ class HirSymbol:
     # scope at the reference site.  Distinct from ``is_procedure`` (a program
     # unit / ENTRY point in the GLOBAL scope).
     is_proc_pointer: bool = False
+    # ── INTRINSIC statement (F2018 10.1.6.3) ──
+    # The name is declared INTRINSIC in its scoping unit, which is what a
+    # generic interface of the same spelling may not override (10.1.6.2 p3).
+    # Recorded on the symbol — the name→attribute authority — because the
+    # answer is unit-scoped and a reference site cannot see the statement.
+    is_intrinsic_name: bool = False
     # ── BIND(C) ──
     # A procedure DEFINED in the conversion set with the BIND(C) attribute
     # has that attribute in its linker symbol: the definition is emitted

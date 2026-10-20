@@ -5881,10 +5881,30 @@ class FortranParser(_ExprMixin):
         return decl
 
     def parse_intrinsic(self) -> ASTNode:
-        """Parse INTRINSIC statement."""
-        self.advance()
-        self.skip_to_eol()
-        return ASTNode(NodeType.DECLARATION)
+        """Parse INTRINSIC statement.
+
+        F2018 10.1.6.3: the statement makes the named procedures INTRINSIC
+        within the scoping unit, which outranks a generic interface of the
+        same name (10.1.6.2 p3 — a generic binding is what a name means when
+        it is not declared INTRINSIC).  The names are therefore a
+        DECLARATION-level fact and must reach the symbol table; discarding
+        the statement left ``intrinsic ichar`` in a module that also declares
+        ``interface ichar`` unresolvable (gap_dg_whole_file_35).
+        """
+        self.advance()  # INTRINSIC
+        decl = Declaration(var_type="INTRINSIC")
+        while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
+            if self.match(TokenKind.DELIMITER, ","):
+                self.advance()
+                continue
+            tok = self.peek()
+            if tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                name_tok = self.advance()
+                name = name_tok.value.lower() if name_tok.kind == TokenKind.KEYWORD else name_tok.value
+                decl.variables.append(VariableInfo(name=name))
+            else:
+                self.advance()  # skip unexpected tokens
+        return decl
 
     def parse_equivalence(self) -> dict:
         """Parse EQUIVALENCE statement.

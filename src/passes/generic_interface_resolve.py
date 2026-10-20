@@ -489,6 +489,19 @@ class GenericInterfaceResolvePass(Pass):
         specific_procs = interface_map.get(cname)
         if not specific_procs:
             return
+        # F2018 10.1.6.2 p3 / 10.1.6.3: a name the scoping unit declares
+        # INTRINSIC denotes the intrinsic there, whatever a generic interface
+        # of the same spelling is visible as.  Answering from the unit's own
+        # scope is what keeps that declaration authoritative: `intrinsic
+        # ichar` inside a module that also declares `interface ichar` makes
+        # `ichar(c)` the intrinsic (gap_dg_whole_file_35), and rewriting it
+        # to the specific produced a derived-type result inside an integer
+        # expression.
+        _gs = self._gs
+        if isinstance(_gs, ScopedSymbolTable) and unit_name:
+            _own = _gs.lookup_in_unit(unit_name, cname)
+            if _own is not None and getattr(_own, 'is_intrinsic_name', False):
+                return
 
         arg_types = self._get_arg_types(call, type_cache, int_width, real_width,
                                         unit_name, typer)

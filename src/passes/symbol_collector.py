@@ -896,6 +896,18 @@ class SymbolCollectorPass(Pass):
             self._collect_external_decl(stmt, dummy_names)
             return
 
+        if var_type == "INTRINSIC":
+            # F2018 10.1.6.3: the named procedures are INTRINSIC in THIS
+            # scoping unit, so a generic interface of the same spelling does
+            # not apply to a reference here (10.1.6.2 p3).  Registered in the
+            # declaring unit's scope — never globally: another unit may
+            # declare the same spelling as an external procedure.
+            for sym in stmt.variables:
+                vname = sym.name.lower()
+                if vname:
+                    self._add_or_update_symbol(vname, is_intrinsic_name=True)
+            return
+
         if var_type == "PROCEDURE":
             # ``PROCEDURE(iface) :: name`` — register the name ONLY.  Its
             # result type comes from the named abstract interface, which

@@ -449,6 +449,12 @@ class OperatorOverloadResolvePass(Pass):
                 HirCallArg(expr=stmt.target),
                 HirCallArg(expr=stmt.value),
             ],
+            # This CALL *is* an assignment statement: the left-hand variable
+            # is args[0] and the right-hand expression args[1].  The lowering
+            # needs that fact to apply the statement-level finalization rule
+            # (a function-result temporary is finalized after the assignment,
+            # F2018 7.5.6.3(3)) — a plain CALL has no such temporary.
+            is_defined_assignment=True,
         )
 
     def _component_defined_assignment(self, stmt: HirAssignment,

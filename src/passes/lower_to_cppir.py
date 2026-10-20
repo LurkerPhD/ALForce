@@ -50,6 +50,7 @@ from src.lowering.stmt_hir import attach_omp_directive, unmapped_omp_directives
 from src.lowering.stmt_hir import _is_deferred_char_object
 from src.lowering.call_hir import lower_call as _lower_call
 from src.lowering.final_hir import scope_exit_finalization as _scope_exit_finalization
+from src.lowering.final_hir import entry_finalization as _entry_finalization
 from src.lowering.final_hir import (
     finalize_object as _finalize_object,
     is_finalizable_type as _is_finalizable_type,
@@ -5576,6 +5577,12 @@ class LowerToCppIRPass(Pass):
         # before the implicit return.
         result.extend(_scope_exit_finalization(
             hu, self._build_lower_ctx(), _lower_call))
+        # ...and on ENTRY, the INTENT(OUT) dummies become undefined and are
+        # finalized before any executable statement runs (F2018 8.5.10 /
+        # 9.7.3.2).  Prepended: an entry action precedes the body.
+        entry = _entry_finalization(hu, self._build_lower_ctx(), _lower_call)
+        if entry:
+            result = list(entry) + result
 
         return result
 
@@ -5659,9 +5666,24 @@ class LowerToCppIRPass(Pass):
           its type is finalizable — that is when the statement owes it a
           call.
         """
-        from src.hir.nodes import HirAssignment, HirFunctionCall, HirVariable
+        from src.hir.nodes import (HirAssignment, HirCall, HirFunctionCall,
+                                   HirVariable)
         from src.cpp_ir.cpp_types import CppNamedType
         from src.cpp_ir.nodes import CppVarDecl
+
+        # A DEFINED assignment is a CALL to the specific, not a store: the
+        # left-hand variable is the callee's INTENT(OUT)/INTENT(INOUT) dummy,
+        # so the callee finalizes it (8.5.10) and the call site must not.
+        # The statement still owns its function-result temporary.
+        if isinstance(stmt, HirCall):
+            if not getattr(stmt, 'is_defined_assignment', False) \
+                    or len(stmt.args or []) < 2:
+                return [], [], lambda: None
+            return self._finalize_assignment_value(
+                stmt.args[1].expr,
+                lambda _old, new: setattr(stmt.args[1], 'expr', new),
+                lctx,
+                target_type=getattr(stmt.args[0].expr, 'cpp_type', None))
 
         if not isinstance(stmt, HirAssignment):
             return [], [], lambda: None
@@ -5679,24 +5701,11 @@ class LowerToCppIRPass(Pass):
 
         # (a) a finalizable function result on the RHS → a named temporary
         #     finalized AFTER the assignment (F2018 7.5.6.3(3)).
-        if isinstance(val, HirFunctionCall):
-            rt = getattr(val, 'cpp_type', None)
-            if isinstance(rt, CppNamedType) \
-                    and _is_finalizable_type(lctx, rt.name):
-                self._temp_fin_counter += 1
-                tmp = f"_f2c_fin_{self._temp_fin_counter}"
-                init = lower_expr(val, lctx)
-                if init is not None:
-                    pre.append(CppVarDecl(name=tmp, type=rt, init_expr=init))
-                    saved = stmt.value
-                    inner_restore = restore
-
-                    def restore() -> None:
-                        stmt.value = saved
-                        inner_restore()
-
-                    stmt.value = HirVariable(name=tmp, cpp_type=rt)
-                    post.extend(_finalize_object(tmp, rt, 0, lctx, _lower_call))
+        pre_val, post_val, restore = self._finalize_assignment_value(
+            val, lambda _old, new: setattr(stmt, 'value', new), lctx,
+            target_type=(declared or {}).get(tgt.name.lower()))
+        pre.extend(pre_val)
+        post.extend(post_val)
 
         # (b) the variable itself, finalized before the assignment stores
         #     (F2018 7.5.6.3(1): an unallocated ALLOCATABLE is exempt).
@@ -5712,6 +5721,49 @@ class LowerToCppIRPass(Pass):
                 and _is_finalizable_type(lctx, ttype.name):
             pre.extend(_finalize_object(tgt.name, ttype, 0, lctx, _lower_call))
         return pre, post, restore
+
+    def _finalize_assignment_value(self, val: Any, set_expr: Callable,
+                                   lctx: LowerContext,
+                                   target_type: Any = None
+                                   ) -> Tuple[List[CppStatement],
+                                              List[CppStatement],
+                                              Callable[[], None]]:
+        """Materialize a finalizable FUNCTION RESULT and finalize it after.
+
+        *val* is the assignment's right-hand expression and *set_expr(old,
+        new)* replaces it, returning the previous node (used to put it back).
+        F2018 7.5.6.3(3): the value assigned is a temporary of the function's
+        result type, and that temporary is finalized once the assignment has
+        completed.  Returns ``(pre, post, restore)``.
+
+        Only a SCALAR result is materialized.  An ELEMENTAL function over an
+        array lowers to a generator (``f2c::ido``), not to a value, so the
+        temporary this rule wants does not exist at that point — the array
+        case is left to a later landing rather than emitted as invalid C++
+        (measured: gap_dg_finalize_55).
+        """
+        from src.hir.nodes import HirFunctionCall, HirVariable
+        from src.cpp_ir.cpp_types import CppNamedType
+        from src.cpp_ir.nodes import CppVarDecl
+
+        if not isinstance(val, HirFunctionCall):
+            return [], [], lambda: None
+        if not isinstance(target_type, CppNamedType):
+            return [], [], lambda: None
+        rt = getattr(val, 'cpp_type', None)
+        if not isinstance(rt, CppNamedType) \
+                or not _is_finalizable_type(lctx, rt.name):
+            return [], [], lambda: None
+        self._temp_fin_counter += 1
+        tmp = f"_f2c_fin_{self._temp_fin_counter}"
+        init = lower_expr(val, lctx)
+        if init is None:
+            return [], [], lambda: None
+        saved = set_expr(None, HirVariable(name=tmp, cpp_type=rt))
+        pre: List[CppStatement] = [
+            CppVarDecl(name=tmp, type=rt, init_expr=init)]
+        post = _finalize_object(tmp, rt, 0, lctx, _lower_call)
+        return pre, post, lambda: set_expr(None, saved)
 
     def _collect_data_stmt(self, stmt: Any, hu: Any,
                            ctx: PassContext) -> None:

@@ -309,6 +309,14 @@ class HirCall(HirStmt):
     # which holds one owner per bare name and picks the wrong module when two
     # declare the same procedure (``use_24``).  Empty for a direct call.
     binding_module: str = ""
+    # True when this CALL is the lowering of an ASSIGNMENT statement through
+    # a DEFINED assignment (``assignment(=) => s``, F2018 7.5.6.3(2)), set by
+    # ``OperatorOverloadResolvePass``.  ``args[0]`` is the left-hand variable
+    # and ``args[1]`` the right-hand expression, so the call site can apply
+    # the rules that are about the STATEMENT rather than the call — in
+    # particular the finalization of a function-result temporary after the
+    # assignment completes (7.5.6.3(3)), which a plain CALL does not have.
+    is_defined_assignment: bool = False
 
 
 @dataclass

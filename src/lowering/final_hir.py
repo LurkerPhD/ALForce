@@ -125,9 +125,60 @@ def scope_exit_finalization(
     leaves the order among distinct entities processor-dependent, while the
     components of one entity are ordinal and come from
     ``finalization_sequence``).
+
+    A PROGRAM unit's locals are NOT finalized: F2018 7.5.3.2/9.7.3.2 list the
+    procedure return and the block-construct exit, not the termination of the
+    main program, and the reference compiler agrees — measured with a program
+    whose only finalizable local is never assigned: it prints 0 at END (and
+    gap_dg_finalize_42's ``mytype_final`` deliberately STOPs on an
+    already-assigned object, which a program-end call would turn into a false
+    failure).
     """
+    if hu.kind == HirUnitKind.PROGRAM:
+        return []
     out: List[CppStatement] = []
     for name, ctype in reversed(finalizable_locals(hu)):
+        if not is_finalizable_type(ctx, ctype.name):
+            continue
+        out.extend(finalize_object(name, ctype, 0, ctx, call_lowerer))
+    return out
+
+
+def entry_finalization(
+        hu: HirUnit, ctx: Any,
+        call_lowerer: Callable[..., Optional[List[CppStatement]]]
+        ) -> List[CppStatement]:
+    """Statements finalizing the procedure's INTENT(OUT) dummies on entry.
+
+    F2018 8.5.10: an ``INTENT(OUT)`` dummy becomes undefined on entry to the
+    procedure, and 9.7.3.2 finalizes an entity whose value becomes undefined
+    that way — which is why a defined assignment's left-hand object is
+    finalized by the callee, not by the statement that calls it.
+
+    Restrictions of this landing (a case not yet demanding them): the dummy
+    must be a non-allocatable scalar of a finalizable type.  An ALLOCATABLE
+    dummy is finalized only when it is allocated, and an array dummy needs
+    the rank-selected final subroutine; neither call is invented here.
+    """
+    out: List[CppStatement] = []
+    symtab = getattr(ctx, 'global_symbols', None)
+    if symtab is None:
+        return out
+    for param in hu.params or []:
+        name = (param.name or '').lower()
+        if not name:
+            continue
+        sym = symtab.lookup_in_unit(hu.name, name,
+                                    getattr(hu, 'file_id', '') or '')
+        if getattr(sym, 'intent', '') != 'OUT':
+            continue
+        ctype = getattr(sym, 'cpp_type', None) or getattr(param, 'cpp_type',
+                                                         None)
+        if not isinstance(ctype, CppNamedType):
+            continue
+        if getattr(sym, 'is_allocatable', False) \
+                or getattr(sym, 'is_array', False):
+            continue
         if not is_finalizable_type(ctx, ctype.name):
             continue
         out.extend(finalize_object(name, ctype, 0, ctx, call_lowerer))

@@ -13,7 +13,7 @@ path that emitted the call itself would be a second ABI authority.
 """
 
 from __future__ import annotations
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from src.cpp_ir.cpp_types import CppArrayType, CppNamedType, CppType
 from src.cpp_ir.nodes import CppStatement

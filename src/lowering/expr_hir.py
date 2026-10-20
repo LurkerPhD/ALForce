@@ -4448,6 +4448,25 @@ def _value_container_element(elem_type: Any, type_to_string: Any
     return elem_type, type_to_string(elem_type)
 
 
+def _narrower_than_int(cpp_type: Any) -> bool:
+    """True for an integer kind C++ PROMOTES to ``int`` in an expression.
+
+    F2018 10.1.4 gives a unary operator's result the operand's type and type
+    parameters, while C++ applies the integral PROMOTIONS — so ``-x`` on a
+    ``f2c_i1``/``f2c_i2`` operand is an ``int`` in the generated C++ even
+    though Fortran says the result is still ``INTEGER(1)``/``(2)``.  A
+    consumer that deduces its result width from the operand (the runtime's
+    ``ishft``) then works at the wrong width: measured ``-1_1`` reached
+    ``ishft`` as a 32-bit -1 and answered 2147483647 where a byte gives 127
+    (gap_dg_ishft_1).
+
+    Read from the type predicate, not from a rendered name: the same
+    structural test every other integer decision in lowering uses.
+    """
+    from src.cpp_ir.cpp_types import is_integer_cpp_type as _is_int
+    return _is_int(cpp_type) and cpp_type.name in ("f2c_i1", "f2c_i2")
+
+
 def _lower_unary_op(expr: HirUnaryOp,
                     ctx: LowerContext) -> Optional[CppExpression]:
     """Convert HirUnaryOp to CppUnaryOp."""
@@ -4482,6 +4501,22 @@ def _lower_unary_op(expr: HirUnaryOp,
         # rank-3 array).
         operand = _materialize_generator_operand(
             operand, expr.operand, None, ctx)
+        # The result has the OPERAND's kind (F2018 10.1.4: the result's type
+        # and type parameters are those of the operand), but C++ PROMOTES a
+        # narrow integer operand to ``int`` — so the kind was lost in the
+        # generated expression and a consumer that reads it (a runtime
+        # template deducing its result width, ``f2c::ishft``) answered at the
+        # WRONG width: ``-1_1`` reached ``ishft`` as a 32-bit -1 and shifted
+        # to 2147483647 where a byte gives 127 (gap_dg_ishft_1).  The cast
+        # restores a kind the HIR already states; it is needed only for a
+        # kind narrower than ``int``, which is exactly where promotion
+        # changes it.
+        _kind_ct = expr.cpp_type
+        if _kind_ct is not None and _narrower_than_int(_kind_ct):
+            from src.abi.types import type_to_string as _tts_u
+            from src.cpp_ir.expressions import CppStaticCast as _CSCu
+            return _CSCu(target_type=_tts_u(_kind_ct),
+                         inner=CppUnaryOp(op="-", operand=operand))
         return CppUnaryOp(op="-", operand=operand)
     if op == ".NOT.":
         return CppUnaryOp(op="!", operand=operand)
@@ -6568,14 +6603,29 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
     # -524288 where the INTEGER(8) answer is -2251799813685248.  Same cause,
     # same wrap, same reason as the six above — the literal's TYPE is part of
     # what the call asks.
-    if expr.name.upper() in ("HUGE", "KIND", "SIZEOF",
-                             "RADIX", "DIGITS", "RANGE",
-                             "ISHFTC", "MASKL", "MASKR"):
+    from src.intrinsics import VALUE_KIND_INTRINSICS as _VKI
+    if expr.name.upper() in frozenset({"HUGE", "KIND", "SIZEOF",
+                                       "RADIX", "DIGITS", "RANGE"}) \
+            or expr.name.upper() in _VKI:
         args_exprs = [
             CppFunctionCall(name=default_int_type_name(ctx.int_width), args=[a])
             if _is_bare_int_literal(arg_hir[_i]) else a
             for _i, a in enumerate(args_exprs)
         ]
+        # …and the VALUE operand's own KIND, when C++ would lose it.  Its
+        # result kind is the operand's (the same rule the literals above
+        # spell for the default width), and an INTEGER(1)/(2) expression in
+        # C++ is an ``int``: the runtime helper then deduces a 32-bit
+        # result.  The HIR states the kind (``cpp_type``); a static_cast
+        # back to it is what the standard says the type IS, not a
+        # conversion the program asked for.
+        if expr.name.upper() in _VKI and args_exprs and arg_hir:
+            _t0 = getattr(arg_hir[0], 'cpp_type', None)
+            if _t0 is not None and _narrower_than_int(_t0):
+                from src.abi.types import type_to_string as _tts_k
+                from src.cpp_ir.expressions import CppStaticCast as _CSCk
+                args_exprs[0] = _CSCk(target_type=_tts_k(_t0),
+                                      inner=args_exprs[0])
     # ``KIND(array)`` — F2018 16.9.100 makes the result the kind of the
     # ARGUMENT's type, and an ARRAY's type is an array (15.5.2.4 p2: rank is
     # part of the type), whose kind is its ELEMENT's.  The runtime helper

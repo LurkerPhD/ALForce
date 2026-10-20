@@ -296,6 +296,22 @@ KIND_SELECTOR_VALUE_ARITY = {
     "SCAN": 3, "VERIFY": 3, "COUNT": 2, "SIZE": 2,
 }
 
+# Intrinsics whose RESULT kind is the VALUE operand's own kind, and whose
+# runtime helper deduces that kind from the emitted operand.  One list, two
+# readers: lowering states the operand's kind explicitly when C++ would
+# otherwise lose it, and the same set names the intrinsics whose bare-literal
+# operand must carry the file's default kind.
+#
+#   ISHFT  16.9.96 — "the result has the same type and type parameters as I"
+#   ISHFTC 16.9.94 — the same, restricted to SIZE's bits
+#   MASKL / MASKR 16.9.126 / 16.9.127 — the leftmost / rightmost I bits
+#
+# Measured: ``ISHFT(96_1, 2)`` answered 384 where a 1-byte result is -128,
+# and ``ISHFT(-1_1, -1)`` answered 2147483647 where it is 127
+# (gap_dg_ishft_1) — C++ promoted the 1-byte operand to ``int`` and the
+# helper then deduced a 32-bit result.
+VALUE_KIND_INTRINSICS = frozenset({"ISHFT", "ISHFTC", "MASKL", "MASKR"})
+
 # ── Conversions whose BOZ actual is the RESULT's bit pattern ─────────
 # A BOZ literal constant has no type (F2018 7.4.6): it is a bit string, and
 # the construct that consumes it says what the bits mean.  As the actual of
@@ -734,11 +750,13 @@ FORTRAN_INTRINSIC_TO_C = {
     "BTEST": "f2c::btest",
     "IBCLR": "f2c::ibclr",
     "IBSET": "f2c::ibset",
-    # ISHFT operates at the KIND of its first argument — the default INTEGER,
-    # 8 bytes under -i8.  Emitting it bare made both operands `int`, so
-    # ISHFT(1, 31) shifted a 32-bit SIGNED value to -2147483648 where Fortran
-    # gives 2147483648 (gap_xgpibs_2).  The caller names the width.
-    "ISHFT":       "f2c::ishft<f2c_i{w}>",
+    # ISHFT's result has I's kind (F2018 16.9.96), so the width is deduced
+    # from the VALUE operand — the same rule ISHFTC below states, and for the
+    # same reason.  Naming the file's default width here forced a 1-byte I
+    # into a 32-bit shift: ``ISHFT(96_1, 2)`` answered 384 where the type
+    # says -128, and ``ISHFT(-1_1, -1)`` answered 2147483647 where it is 127
+    # (gap_dg_ishft_1).
+    "ISHFT":       "f2c::ishft",
     # ISHFTC(I, SHIFT [, SIZE]) engages the SAME kind rule as ISHFT — result
     # kind is I's — but the `{w}` spelling above is wrong for it: `{w}` is the
     # FILE's default integer width, and an explicitly kinded I would be

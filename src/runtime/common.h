@@ -1175,19 +1175,31 @@ template<typename T, typename S,
                                  std::is_integral<S>::value &&
                                  !std::is_same<T, S>::value, int>::type = 0>
 constexpr T ibset(T i, S pos) { return ibset(i, static_cast<T>(pos)); }
-// The RESULT takes the wider of the two operands, not the value operand's
-// own type: `ISHFT(1, n)` with an 8-byte count is a 64-bit shift, and typing
-// the result as the literal's `int` made |shift| >= 32 return 0 — the value
-// the corpus's external LSHIFT differs from (gap_xgpibs_7, where the same
-// expression through the intrinsic produced 0 while the EXTERNAL call
-// produced 2**34).
+// The RESULT has I's kind, never the count's (F2018 16.9.96 "Result
+// Characteristics: same type and type parameters as I"), and the COUNT is an
+// integer of any width.  So the mixed form keeps the value operand's type
+// and only reads the count — widening the result to `common_type` made
+// ``ISHFT(96_1, 2)`` answer a 32-bit 384 where a 1-byte I gives -128, and
+// ``ISHFT(-1_1, -1)`` answer 2147483647 where it gives 127
+// (gap_dg_ishft_1).  A count of magnitude at least BIT_SIZE(I) still returns
+// zero, whatever its own width.
 template<typename T, typename S,
          typename std::enable_if<std::is_integral<T>::value &&
                                  std::is_integral<S>::value &&
                                  !std::is_same<T, S>::value, int>::type = 0>
-constexpr typename std::common_type<T, S>::type ishft(T i, S shift) {
-    using R = typename std::common_type<T, S>::type;
-    return ishft<R>(static_cast<R>(i), static_cast<R>(shift));
+constexpr T ishft(T i, S shift) {
+    using UT = typename std::make_unsigned<T>::type;
+    constexpr int bits = static_cast<int>(sizeof(T) * 8);
+    if (shift > S(0)) {
+        if (shift >= S(bits)) return T(0);
+        return static_cast<T>(static_cast<UT>(i)
+                              << static_cast<unsigned>(shift));
+    } else if (shift < S(0)) {
+        if (-shift >= S(bits)) return T(0);
+        return static_cast<T>(static_cast<UT>(i)
+                              >> static_cast<unsigned>(-shift));
+    }
+    return i;
 }
 
 // Fortran ISHFTC(i, shift [, size]): circular shift of the rightmost `size`

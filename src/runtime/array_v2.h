@@ -3614,6 +3614,39 @@ F2C_ARR_EQ_OP(==)
 F2C_ARR_EQ_OP(!=)
 #undef F2C_ARR_EQ_OP
 
+// ── LOGICAL .AND. / .OR. over arrays (F2018 10.1.5.2.2) ─────────────────
+// A LOGICAL operator is elemental exactly as the comparisons above are: two
+// LOGICAL arrays of one shape give the LOGICAL array of the pairwise
+// combination.  C++'s built-in ``&&``/``||`` take bools only, so the array
+// form has to be stated here — without it ``a >= "a" .AND. a <= "z"`` (the
+// mask of a MERGE) emitted ``arr && arr`` and did not compile (measured:
+// gap_dg_achar_4).  "True" is a non-zero element, the representation every
+// LOGICAL width in this runtime holds.
+template <typename T>
+inline constexpr bool _is_logical_array_elem_v =
+    is_f2c_logical<std::remove_cv_t<T>>::value ||
+    std::is_same_v<std::remove_cv_t<T>, f2c_l1> ||
+    std::is_same_v<std::remove_cv_t<T>, f2c_l2>;
+
+#define F2C_ARR_LOGICAL_OP(OP)                                                \
+    template<typename T, int N,                                               \
+             std::enable_if_t<_is_logical_array_elem_v<T>, int> = 0>         \
+    inline arr<f2c_l4, N> operator OP(const arr<T,N>& a, const arr<T,N>& b) {  \
+        arr<f2c_l4, N> r(a.dims());                                            \
+        const int n = a.capacity();                                            \
+        const T* __restrict ap = a.data();                                     \
+        const T* __restrict bp = b.data();                                     \
+        f2c_l4* __restrict rp = r.data();                                      \
+        for (int i = 0; i < n; ++i)                                            \
+            rp[i] = f2c_l4(                                                    \
+                (static_cast<bool>(ap[i]) OP static_cast<bool>(bp[i]))         \
+                    ? F2C_LOGICAL_TRUE_4 : 0);                                 \
+        return r;                                                              \
+    }
+F2C_ARR_LOGICAL_OP(&&)
+F2C_ARR_LOGICAL_OP(||)
+#undef F2C_ARR_LOGICAL_OP
+
 // ── Same-element arrays of DIFFERENT rank ───────────────────────────────
 // Fortran requires the two operands of an array comparison to be
 // CONFORMABLE (F2018 10.1.5.2.2), and conformance is a SHAPE fact the

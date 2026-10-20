@@ -5998,7 +5998,7 @@ def _intrinsic_kind_arg(arg: Any, ctx: LowerContext) -> Optional[int]:
     here as the same literal — which is what they mean (F2018 16.9.x fixes
     the result kind from the selector's VALUE, whichever way it is written).
     """
-    from src.hir.nodes import HirLiteral, HirVariable
+    from src.hir.nodes import HirLiteral, HirVariable, HirArrayRef
     # ``KIND(<declared object>)`` is a selector written as an INQUIRY rather
     # than as a literal or a named constant (``int(0, kind(z))``,
     # ``count(m, kind(z))``).  Its value is the kind of the operand's
@@ -6021,7 +6021,12 @@ def _intrinsic_kind_arg(arg: Any, ctx: LowerContext) -> Optional[int]:
             except (ValueError, TypeError):
                 return None
         return None
-    if isinstance(arg, HirVariable):
+    if isinstance(arg, (HirVariable, HirArrayRef)):
+        # A named constant, or an ELEMENT of a PARAMETER array —
+        # ``int(0, i2(1))`` where ``i2`` is a constant array (F2018 7.1.11
+        # makes such a reference an allowed constant expression).  Both are
+        # the constant evaluator's question, so both go to the same authority
+        # rather than this call site deciding which shapes are constants.
         renames = (ctx.module_rename_map or {}).get(
             (ctx.file_id, ctx.unit_name), {})
         return eval_kind_constant(arg, ctx.global_symbols, renames=renames)
@@ -6785,6 +6790,21 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
     if expr.name.upper() in _CAST_INTRINSICS and len(raw_args) >= 2:
         kind_val = _intrinsic_kind_arg(raw_args[1], ctx)
         if kind_val is not None:
+            # A selector whose value came from ``KIND(<default-kind literal>)``
+            # evaluates to ``KIND_DEFAULT`` — 0, the marker ``kind_defaults``
+            # documents as "the build decides" — because ``kind`` is a
+            # field of the BUILD, not of the source (``-fdefault-real-8``
+            # makes ``KIND(1.e0)`` 8).  Spelling that marker literally named
+            # a type the runtime does not define: ``real(c, s)`` with
+            # ``s = kind(1.e0)`` emitted ``static_cast<f2c_r0>`` (measured:
+            # gap_dg_power1, gap_dg_parameter_array_element_2) — a C++
+            # compile error, while the SAME selector rendered as ``4`` in the
+            # declaration of ``s``.  The build's own width is the authority,
+            # and it is the one this context carries.
+            if kind_val == 0:
+                kind_val = (ctx.int_width
+                            if expr.name.upper() in ("INT", "IFIX", "IDINT")
+                            else ctx.real_width)
             args_exprs = [args_exprs[0]]
             if expr.name.upper() in ("INT", "IFIX", "IDINT"):
                 c_name = int_cast_type_name(kind_val)

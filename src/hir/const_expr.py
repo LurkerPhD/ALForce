@@ -28,7 +28,7 @@ from typing import Mapping, Optional, Protocol, Tuple
 
 from src.hir.nodes import (
     HirLiteral, HirSymbol, HirVariable, HirUnaryOp, HirBinaryOp, HirExpr,
-    HirFunctionCall,
+    HirFunctionCall, HirArrayRef,
 )
 
 
@@ -436,4 +436,30 @@ def eval_kind_constant(expr: Optional[HirExpr],
             # a constant value (SCONTR's LSETLN vs PENTIUM_II_KIND's BYTE).
             return None
         return eval_kind_constant(sym.init_value, gs, seen)
+    if isinstance(expr, HirArrayRef) and expr.name:
+        # ``i2(1)`` where i2 is a PARAMETER array — F2018 7.1.11 makes such a
+        # named constant an allowed constant expression, and it is how a kind
+        # selector is spelled here.  The symbol's ``init_value`` is the array
+        # constructor its declaration stated (the same authority the scalar
+        # case above reads), so the element is that constructor's element at
+        # the stated subscript.  Without this branch the selector resolved to
+        # nothing, so the enclosing conversion intrinsic kept the second
+        # operand and emitted ``static_cast<T>(x, selector)`` — a C++ COMMA
+        # expression, which compiles to the wrong value (measured:
+        # gap_dg_parameter_array_element_2's ``int(0, i2(1))``).
+        from src.hir.nodes import HirVariable as _HVa
+        from src.hir.nodes import HirArrayConstructor as _HACa
+        _name, _syma = bind_named_constant(
+            _HVa(name=expr.name), gs, seen, renames)
+        if _syma is None or not _syma.is_parameter:
+            return None
+        _init = _syma.init_value
+        if not isinstance(_init, _HACa):
+            return None
+        if len(expr.indices) != 1:
+            return None
+        _idx = eval_kind_constant(expr.indices[0], gs, set(seen), renames)
+        if _idx is None or not (1 <= _idx <= len(_init.elements)):
+            return None
+        return eval_kind_constant(_init.elements[_idx - 1], gs, set(seen), renames)
     return None

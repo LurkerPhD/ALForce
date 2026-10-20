@@ -1243,12 +1243,40 @@ class FortranASTToHIRPass(Pass):
                 **loc,
             }
         if base == "SubstringRef":
-            # ``associate (x => s(1)(1:4))`` then ``x(2:3)``: the name denotes
-            # the SELECTOR (F2018 11.1.3), so its own range selects characters
-            # inside that window — the selector's target, sliced at the
-            # shifted range.  Only a range qualifies: an element subscript of
-            # a CHARACTER denotes a one-character substring, which this shape
-            # does not state.
+            # The name denotes the SELECTOR (F2018 11.1.3).  Two selector
+            # shapes reach here and they index DIFFERENT things:
+            #
+            #  * the selector is an ARRAY OF CHARACTERS
+            #    (``associate (t => x(1:)(:))``): the name is an array, so a
+            #    subscript selects ELEMENTS and the selector's own character
+            #    window applies to each — ``t(3)`` is ``x(3)(:)``.  The
+            #    target is subscripted by the same helper every array
+            #    reference uses (so a section offset still shifts), and the
+            #    selector's start/end ride along unchanged.
+            #  * the selector is a scalar CHARACTER window
+            #    (``associate (x => s(1)(1:4))``): a range selects
+            #    characters inside that window, which the branch below shifts.
+            #
+            # Telling them apart by the TYPE of what is being subscripted is
+            # the only sound test: an array target takes element/section
+            # subscripts, a scalar one cannot (and must keep the character
+            # rule).  Without the array case the name fell through to the
+            # ordinary path, which reported an undeclared variable (H007) for
+            # ``t(3)(3:4)`` (measured: gap_dg_associate_70's tmp3/tmp4).
+            _sel_target = selector.get("target")
+            if isinstance(_sel_target, dict) and _sel_target.get("__type__") in (
+                    "ArrayRef", "MemberArrayRef"):
+                _elem = self._subscript_selector(_sel_target, indices, node)
+                if _elem is not None:
+                    return {
+                        "__type__": "SubstringRef",
+                        "target": _elem,
+                        "name": _sel_target.get("name", ""),
+                        "start": selector.get("start"),
+                        "end": selector.get("end"),
+                        **loc,
+                    }
+                return None
             if len(indices) != 1 or not isinstance(indices[0], list):
                 return None
             _lo = selector.get("start")
@@ -1353,6 +1381,15 @@ class FortranASTToHIRPass(Pass):
 
         lo_lit, i_lit = _lit(lo), _lit(idx)
         step_lit = 1 if step is None else _lit(step)
+        if lo is None and step is None:
+            # An ELIDED lower bound (``x(:)``) keeps the base's own — the
+            # section is the whole array, so the n-th element of the name IS
+            # the n-th element of the base, exactly as a direct ``x(n)``
+            # reference is spelled.  Answering None here left ``associate
+            # (t => x(:)) ... t(3)(i:j)`` with no expressible subscript, and
+            # the name reached the gate as an undeclared variable (H007;
+            # measured: gap_dg_associate_70's tmp4).
+            return idx
         if i_lit is None:
             if lo_lit == 1 and step is None:
                 return idx
@@ -2543,7 +2580,7 @@ class FortranASTToHIRPass(Pass):
         vt_upper = var_type.upper()
         is_meta = vt_upper in (
             "DIMENSION", "SAVE", "EXTERNAL", "NAMELIST", "PARAMETER",
-            "COMMON", "IMPLICIT", "PROCEDURE", "",
+            "COMMON", "IMPLICIT", "PROCEDURE", "INTRINSIC", "",
         )
 
         raw_len_expr = node.get("length_expr")
@@ -3325,19 +3362,52 @@ class FortranASTToHIRPass(Pass):
                 raw_idx = (target.get("indices", []) if t_tt == "ArrayRef"
                            else target.get("args", []))
                 found = self._resolve_assoc_name(bname)
+                # Whether the selector expansion already produced this
+                # node's designator: the fallback below re-spells the name
+                # and its subscripts, and running it after a successful
+                # expansion appended the raw subscript a SECOND time and
+                # overwrote the resolved name (``tmp2`` stayed unresolved
+                # with indices [2, 2] — gap_dg_associate_70).
+                _expanded = False
                 if found is not None:
                     scope, selector = found
                     del scope[bname]
                     try:
                         sub = self._subscript_selector(selector, raw_idx, target)
-                        if sub is not None:
+                        if sub is not None and sub.get("__type__") == "ArrayRef":
+                            # An ELEMENT of the selector's array is a
+                            # DESIGNATOR, and this node's own shape for one is
+                            # ``name`` + element ``indices`` (the
+                            # ``arr(i)(start:end)`` form its lowering already
+                            # handles).  Keeping it as a VALUE (``target``)
+                            # made the write path lose the assignment's
+                            # left-hand side entirely — measured:
+                            # gap_dg_associate_70 emitted ``({3, 4}) = "12"``.
+                            # A RANGE subscript stays a range entry, exactly as
+                            # the plain path below records it.
+                            _sub_name = (sub.get("name") or "").lower()
+                            _sub_idx: List[Any] = []
+                            for _i in sub.get("indices", []) or []:
+                                if isinstance(_i, list):
+                                    _sub_idx.append([
+                                        self._convert_expr(x)
+                                        if isinstance(x, dict) else None
+                                        for x in _i])
+                                else:
+                                    _c = self._convert_expr(_i)
+                                    if _c is not None:
+                                        _sub_idx.append(_c)
+                            name = _sub_name
+                            indices = _sub_idx
+                            _expanded = True
+                        elif sub is not None:
                             conv = self._convert_expr(sub)
                             if isinstance(conv, HirExpr):
                                 value_parent = conv
                                 name = ""
                     finally:
                         scope[bname] = selector
-                if value_parent is None:
+                if value_parent is None and not _expanded:
                     name = self._assoc_alias_name(bname) or bname
                     for idx in raw_idx:
                         # A RANGE subscript (`r(:)(i:i)`, `r(1:3)(i:i)`) is

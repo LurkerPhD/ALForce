@@ -22,7 +22,7 @@ from src.cpp_ir.cpp_types import CppNamedType
 from src.hir.nodes import (
     HirUnit, HirUnitKind, HirCall, HirCallArg,
     HirFunctionCall, HirLiteral, HirBinaryOp, HirUnaryOp, HirAssignment,
-    HirExpr, HirStmt, HirVariable, HirMemberAccess,
+    HirExpr, HirStmt, HirVariable, HirMemberAccess, HirDeclaration,
     HIR_EXPR_ATTRS_BY_CLASS,
 )
 
@@ -278,6 +278,21 @@ class OperatorOverloadResolvePass(Pass):
                                               int_width, real_width)
             if result is not None:
                 return result
+
+        # A DECLARATION's initializers are expression positions too.  They
+        # are held one level down, on each HirSymbol's ``init_value``, which
+        # the expression-authority descent cannot reach (a symbol is not an
+        # expression node).  The ASSOCIATE expression selector is exactly
+        # this shape — the bridge mints an ASSOCIATE_TEMP declaration whose
+        # initializer IS the selector — so ``associate (x => .op. obj)`` left
+        # the defined operator standing and the temp untyped (H008;
+        # measured: gap_dg_associate_75).
+        if isinstance(stmt, HirDeclaration):
+            for sym in getattr(stmt, 'variables', None) or []:
+                if getattr(sym, 'init_value', None) is not None:
+                    sym.init_value = self._resolve_expr_ops(
+                        sym.init_value, interface_map, contained_index, typer,
+                        int_width, real_width)
 
         # Through the shared authority: a private list left SELECT CASE
         # branches and ELSEWHERE unresolvable (round-21 audit, H-3).

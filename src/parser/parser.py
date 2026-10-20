@@ -5670,12 +5670,17 @@ class FortranParser(_ExprMixin):
         # (``PROCEDURE(),POINTER,INTENT(IN) :: p``), which then shadowed
         # same-named entities and left the real declarator untouched by any
         # attribute.  Consume it into ``attributes`` exactly like the
-        # component form below does.
+        # component form below does.  The set is CLOSED
+        # (``_PROC_DECL_ATTR_WORDS``, R1514), which is what tells an
+        # attribute from the first declarator when the ``::`` is absent — a
+        # spelling gfortran accepts.
         while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
             tok = self.peek()
             if tok.kind == TokenKind.DELIMITER and tok.value == ":":
                 break
             if tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                if str(tok.value).upper() not in _PROC_DECL_ATTR_WORDS:
+                    break          # the declarator list starts here
                 decl.attributes.append(str(tok.value).upper())
                 self.advance()
                 if self.peek().kind == TokenKind.DELIMITER \
@@ -9480,6 +9485,22 @@ _IFACE_DECL_ATTR_WORDS = frozenset((
     "EXTERNAL", "IN", "INOUT", "INTENT", "INTRINSIC", "NOPASS", "OPTIONAL",
     "OUT", "PARAMETER", "PASS", "POINTER", "PRIVATE", "PROTECTED", "PUBLIC",
     "SAVE", "TARGET", "VALUE", "VOLATILE",
+))
+
+#: The attribute words of a ``PROCEDURE(iface)`` declaration (F2018 R1514:
+#: access-spec, the language-binding spec, INTENT, OPTIONAL, POINTER, SAVE).
+#: The list is closed, and it is what tells an ATTRIBUTE from the first
+#: ENTITY: the ``::`` separator is not required by every compiler that
+#: accepts this statement (gfortran admits ``procedure(sub) x``), so a word
+#: outside this set begins the declarator list.  Reading such a word as an
+#: attribute left ``x`` with no declaration at all — it took the IMPLICIT
+#: type of its first letter and the ABI bound it ``f2c_r4&`` where a
+#: procedure dummy's slot holds a code address (measured:
+#: gap_dg_proc_ptr_result_3's "invalid 'static_cast' from
+#: 'f2c::scalar_ptr<f2c_c8>' to 'f2c_i4'").
+_PROC_DECL_ATTR_WORDS = frozenset((
+    "BIND", "INTENT", "OPTIONAL", "POINTER", "PRIVATE", "PROTECTED",
+    "PUBLIC", "SAVE",
 ))
 
 # Keywords that start a statement (anything else is an assignment).

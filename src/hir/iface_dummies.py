@@ -47,8 +47,8 @@ def dummy_decl_is_descriptor(attrs: Iterable[str]) -> bool:
 
 
 def interface_param_types(hir_units: Iterable[HirUnit],
-                          ) -> Dict[str, List[Tuple[str, str, int]]]:
-    """``interface procedure name → [(dummy, declared type text, rank)]``.
+                          ) -> Dict[str, List[Tuple[str, str, int, bool]]]:
+    """``interface procedure name → [(dummy, type text, rank, optional)]``.
 
     A call THROUGH a ``procedure(iface)`` dummy binds its actuals by the
     INTERFACE's declarations (F2018 15.4.3.2) — exactly as a direct call
@@ -61,8 +61,16 @@ def interface_param_types(hir_units: Iterable[HirUnit],
     by name (F2018 15.5.2.4).  The type text is the interface body's own
     spelling (``CLASS(*)``, ``INTEGER``, ``TYPE(t)``); the rank comes from the
     same entity declaration (``x(:)`` → 1, ``x(:,:)`` → 2), 0 for a scalar.
+
+    OPTIONAL travels with them because a named actual may SKIP a dummy, and
+    the slot that dummy owns must still be passed (as null) when it is
+    optional — the one attribute that decides whether the call is legal at
+    all (F2018 15.5.2.12).  Dropping it here made every interface-bound call
+    pass its keyword actuals positionally and omit the hole: measured
+    ``CALL f(2, o=4)`` against ``sub_template(i, j, o)`` with ``j``/``o``
+    OPTIONAL, which bound 4 to ``j`` (gap_dg_proc_ptr_comp_11).
     """
-    out: Dict[str, List[Tuple[str, str, int]]] = {}
+    out: Dict[str, List[Tuple[str, str, int, bool]]] = {}
 
     def _scan(hu: HirUnit) -> None:
         for stmt in getattr(hu, 'body', None) or []:
@@ -75,8 +83,10 @@ def interface_param_types(hir_units: Iterable[HirUnit],
                 ranks = (stmt.proc_param_ranks or {}).get(proc) or {}
                 if not types:
                     continue
-                out[proc] = [(name, types.get(name, ""), ranks.get(name, 0))
-                             for (name, _attrs) in params]
+                out[proc] = [
+                    (name, types.get(name, ""), ranks.get(name, 0),
+                     "OPTIONAL" in {str(a).strip().upper() for a in attrs})
+                    for (name, attrs) in params]
         for child in getattr(hu, 'contains', None) or []:
             _scan(child)
 

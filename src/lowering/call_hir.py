@@ -1229,8 +1229,29 @@ def _lower_component_call(stmt: HirCall,
     abi = _component_passed_object(stmt, ctx)
     if abi is not None:
         obj = getattr(getattr(stmt, 'called_via', None), 'target', None)
+        # The keyword indices are positions among the ACTUAL arguments, so
+        # each shifts by the object's insertion offset — the same rule
+        # ``_bound_call_stmt`` states for a type-bound call.  Leaving them
+        # unshifted made the reorder below bind the first keyword actual to
+        # the OBJECT's dummy (measured: gap_proc_ptr_component_pass_object's
+        # ``o%work(name='de', val=7)`` read the object's bytes as a string).
+        _kwc0 = list(getattr(stmt, 'keyword_args', None) or [])
         stmt = dataclasses.replace(
-            stmt, args=[HirCallArg(expr=obj, arg_abi=abi)] + list(stmt.args))
+            stmt, args=[HirCallArg(expr=obj, arg_abi=abi)] + list(stmt.args),
+            keyword_args=[(n, i + 1) for (n, i) in _kwc0])
+    # A component call is bound by its component's INTERFACE (F2018 R741:
+    # ``PROCEDURE(iface), POINTER``), so that interface's dummies are the
+    # callee's for the keyword reorder — the same authority the all-void*
+    # signature below is built from.  Without it ``c%s(3, o=6)`` passed 6 to
+    # the OPTIONAL dummy ``j`` (measured: gap_dg_proc_ptr_comp_11).
+    if decl is not None:
+        _idecl = (ctx.iface_param_types or {}).get(decl[2]) or []
+        if _idecl:
+            _kwc = getattr(stmt, 'keyword_args', None) or []
+            if _kwc:
+                stmt = _apply_keyword_args(
+                    stmt, _kwc,
+                    [_IfaceDummy(_n, _o) for (_n, _t, _r, _o) in _idecl])
     ptr_expr = lower_expr(stmt.called_via, ctx)
     if ptr_expr is None:
         return None
@@ -1247,18 +1268,23 @@ def _lower_component_call(stmt: HirCall,
 
 
 class _IfaceDummy:
-    """One dummy of an INTERFACE procedure, as ``passed_object_dummy`` reads it.
+    """One dummy of an INTERFACE procedure, as the call rules read it.
 
-    That rule matches a ``PASS(arg-name)`` spec against the dummy NAMES of the
-    reached procedure, and a callee this conversion has no signature for —
-    every DEFERRED binding — states its dummies only in the interface
-    (F2018 15.4.3.2).  One attribute is all the rule asks for.
+    ``passed_object_dummy`` matches a ``PASS(arg-name)`` spec against the
+    dummy NAMES of the reached procedure, and the keyword reorder asks which
+    dummies are OPTIONAL — a named actual may skip one, and its slot must
+    still be passed as null (F2018 15.5.2.12).  A callee this conversion has
+    no signature for — every DEFERRED binding, and every procedure POINTER
+    variable, which no unit defines — states its dummies only in the
+    interface (F2018 15.4.3.2), which is what ``ctx.iface_param_types``
+    records.
     """
 
-    __slots__ = ("name",)
+    __slots__ = ("name", "is_optional")
 
-    def __init__(self, name: str) -> None:
+    def __init__(self, name: str, is_optional: bool = False) -> None:
         self.name = name
+        self.is_optional = is_optional
 
 
 def bound_call_params(target: str, binding: Any,
@@ -1280,7 +1306,7 @@ def bound_call_params(target: str, binding: Any,
     if not iface:
         return params
     decl = (ctx.iface_param_types or {}).get(iface) or []
-    return [_IfaceDummy(name) for (name, _type, _rank) in decl]
+    return [_IfaceDummy(name, opt) for (name, _type, _rank, opt) in decl]
 
 
 def _bound_call_stmt(stmt: HirCall, target: str,
@@ -1387,7 +1413,18 @@ def _build_call_expr(name: str, call_args: List[CppExpression],
         return CppFunctionCall(name=c_name, args=call_args)
     if not gs.is_procedure(name) and (
             gs.is_dummy_param(name)
-            or (callee_sym and callee_sym.is_external)):
+            or (callee_sym and callee_sym.is_external)
+            # A PROCEDURE POINTER VARIABLE of this unit (``procedure(iface),
+            # pointer :: p``) is neither a dummy nor EXTERNAL, so the two
+            # arms above never saw it and the call fell through to the
+            # declared-symbol form — ``F2C_ABI_PROC(qsub)(&k)``, a reference
+            # to a linker symbol no scope defines.  The branch body below
+            # already states where this producer's address lives; only the
+            # GATE was missing it (measured: gap_dg_proc_ptr_result_3's
+            # ``qsub => get_sub(); call qsub(k)``, "undefined reference to
+            # 'qsub_'").
+            or (callee_sym is not None
+                and getattr(callee_sym, 'is_proc_pointer', False))):
         # Function-pointer dummy parameter or EXTERNAL procedure → call
         # through the void* ABI parameter / mangled external symbol.
         #
@@ -1463,7 +1500,7 @@ def _empty_arg_abi() -> str:
 
 
 def _apply_keyword_args(stmt: HirCall, kw_pairs: List[Tuple[str, int]],
-                        callee_params: List[HirParam]) -> HirCall:
+                        callee_params: List[Any]) -> HirCall:
     """Return *stmt* with ``args`` reordered so each value hits its dummy.
 
     Fortran keyword arguments name the DUMMY a value binds to: with
@@ -1570,9 +1607,23 @@ def lower_call(stmt: HirCall, ctx: LowerContext) -> Optional[List[CppStatement]]
     # the reorder happens at this point rather than in the parser (round-25
     # audit, F5).  Without it the keywords were passed positionally and the
     # values were silently swapped.
+    #
+    # A callee this conversion has NO signature for — a procedure POINTER
+    # variable (no unit defines it) or a procedure DUMMY — declares its
+    # dummies only in the interface its declaration names (F2018 15.4.3.2),
+    # which is the same authority ``bound_call_params`` and
+    # ``_callee_param_is_descriptor`` read.  Left empty, the reorder never ran
+    # and ``CALL f(2, o=4)`` against ``sub_template(i, j, o)`` with ``j``/``o``
+    # OPTIONAL passed 4 to ``j`` (measured: gap_dg_proc_ptr_comp_11's STOP 1).
     _kw = getattr(stmt, 'keyword_args', None) or []
-    if _kw and callee_params:
-        stmt = _apply_keyword_args(stmt, _kw, callee_params)
+    _kw_params = callee_params
+    if _kw and not _kw_params:
+        _sym = ctx.global_symbols.lookup(name)
+        _iface = getattr(_sym, 'proc_interface', '') if _sym is not None else ''
+        _decl = (ctx.iface_param_types or {}).get(_iface) or []
+        _kw_params = [_IfaceDummy(_n, _o) for (_n, _t, _r, _o) in _decl]
+    if _kw and _kw_params:
+        stmt = _apply_keyword_args(stmt, _kw, _kw_params)
 
     post_stmts: List[CppStatement] = []
     extra_stmts, call_args, n_present_visible = _build_call_args(

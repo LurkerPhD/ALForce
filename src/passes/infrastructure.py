@@ -328,7 +328,7 @@ class PassContext:
     iface_return_types: Dict[str, str] = field(default_factory=dict)
     # interface procedure name → [(dummy, declared type text, rank)].  What a
     # call through a ``procedure(iface)`` dummy binds each actual by.
-    iface_param_types: Dict[str, List[Tuple[str, str, int]]] = field(
+    iface_param_types: Dict[str, List[Tuple[str, str, int, bool]]] = field(
         default_factory=dict)
 
     # ── Derived analysis results (pre-computed by passes) ──

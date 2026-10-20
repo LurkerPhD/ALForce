@@ -358,8 +358,8 @@ class LowerContext:
     #: interface procedure name → its RESULT type text (the published
     #: authority ``hir.iface_dummies.interface_return_types``).
     iface_return_types: Dict[str, str] = field(default_factory=dict)
-    #: interface procedure name → [(dummy, declared type text, rank)].
-    iface_param_types: Dict[str, List[Tuple[str, str, int]]] = field(
+    #: interface procedure name → [(dummy, type text, rank, optional)].
+    iface_param_types: Dict[str, List[Tuple[str, str, int, bool]]] = field(
         default_factory=dict)
 
     # ── Module rename map (USE rename: local → original) ──

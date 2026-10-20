@@ -1166,8 +1166,21 @@ def _component_declaration(stmt: HirCall,
     sname = _resolve_struct_name(ctx, via.target)
     if sname is None:
         return None
-    return (ctx.struct_proc_components or {}).get(sname, {}).get(
+    found = (ctx.struct_proc_components or {}).get(sname, {}).get(
         via.member.lower())
+    if found is not None:
+        return found
+    # An INHERITED procedure component (EXTENDS, F2018 7.5.1) is declared on
+    # a PARENT type, so the child's table has no entry for it.  The typer
+    # already walked the EXTENDS chain to answer the reference and recorded
+    # the parents it found it through (``inherited_chain``), so that is the
+    # structure to read — one traversal, two consumers.
+    for parent in getattr(via, 'inherited_chain', None) or []:
+        found = (ctx.struct_proc_components or {}).get(parent, {}).get(
+            via.member.lower())
+        if found is not None:
+            return found
+    return None
 
 
 def _component_passed_object(stmt: HirCall, ctx: LowerContext) -> Optional[str]:

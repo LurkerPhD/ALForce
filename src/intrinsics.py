@@ -954,6 +954,46 @@ FORTRAN_INTRINSIC_TO_C = {
     "DGAMMA":      "std::tgamma",
     "ALGAMA":      "std::lgamma",
     "DLGAMA":      "std::lgamma",
+    # ── The rest of the F77 type-specific (D / CD / Z) spellings ───────
+    #
+    # The standard's own index pairs each generic name with the specific
+    # names a FORTRAN 77 program spells (COS beside DCOS, ACOSH beside
+    # DACOSH, and the COMPLEX/CD-/Z- triple of each complex-specific one),
+    # and gfortran keeps all of them as intrinsics.  Each maps to the SAME
+    # C++ helper its generic maps to: the runtime members and the std::
+    # functions are overloaded on the argument type, so the specific
+    # spelling states nothing the generic does not — it only picks the
+    # argument's kind at the call site.
+    #
+    # A name absent from here is an unknown EXTERNAL procedure to the call
+    # classifier (see the note above), which emits ``F2C_ABI_PROC(dacosh)``
+    # — a symbol nothing defines — and, when the name is used as an ACTUAL
+    # argument, takes the address of an identifier no declaration creates
+    # ("'dacosh' was not declared in this scope").  Both symptoms are this
+    # table's question alone (AGENTS.md rule #2), so the fix is here.
+    "DACOSH":      "std::acosh",
+    "DASINH":      "std::asinh",
+    "DATANH":      "std::atanh",
+    "DCOSH":       "f2c::cosh",
+    "DSINH":       "f2c::sinh",
+    # COMPLEX-typed specifics.  The C- prefixed ones name the DEFAULT
+    # complex, the CD- and Z- prefixed ones the DOUBLE COMPLEX; the runtime
+    # helper overloads on both, so one entry serves each pair.
+    "CDCOS":       "f2c::ccos",
+    "CDEXP":       "f2c::cexp",
+    "CDLOG":       "f2c::clog",
+    "CDSIN":       "f2c::csin",
+    "CDSQRT":      "f2c::csqrt",
+    "ZCOS":        "f2c::ccos",
+    "ZEXP":        "f2c::cexp",
+    "ZLOG":        "f2c::clog",
+    "ZSIN":        "f2c::csin",
+    "ZSQRT":       "f2c::csqrt",
+    # ABS of a COMPLEX value under its vendor spelling (the same pair
+    # CABS/CDABS above are), and the double-precision product of two
+    # default reals, which needs a runtime body of its own (intrinsics.h).
+    "ZABS":        "f2c::abs",
+    "DPROD":       "f2c::dprod",
     # ── The remaining F2008/F2018 numeric and bit intrinsics ───────────
     #
     # A name absent from this table is an unknown EXTERNAL procedure to the

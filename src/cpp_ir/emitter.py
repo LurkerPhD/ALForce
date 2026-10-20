@@ -1984,6 +1984,19 @@ def _emit_struct_defs(tu: CppTranslationUnit, lines: List[str]) -> None:
         return
     if any(_structure_ctor_needs(sd) for sd in tu.struct_defs):
         _emit_omitted_tag(lines)
+    # A derived type's components may name a type this file DEFINES LATER:
+    # a POINTER / ALLOCATABLE component is a ``scalar_ptr<T>``, whose
+    # template argument only has to be declared, and Fortran's own rule
+    # (F2018 7.5.1 — a type may be referenced by a component of another type
+    # through a pointer or allocatable) puts no order on the two
+    # declarations.  Emitting the definitions in declaration order left the
+    # earlier struct naming an undeclared type ("'decay_t' was not declared
+    # in this scope", measured: gap_dg_proc_ptr_comp_45, whose
+    # ``decay_term_t`` holds ``scalar_ptr<decay_t>`` four structs before
+    # ``decay_t`` is defined).  Declaring every type first is what C++ needs
+    # and costs one line each; the definitions below are unchanged.
+    for sd in tu.struct_defs:
+        lines.append(f"struct {sd.name};")
     for sd in tu.struct_defs:
         lines.append(f"struct {sd.name}" + " {")
         if sd.extends:

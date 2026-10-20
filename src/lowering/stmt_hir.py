@@ -6593,10 +6593,21 @@ def _lower_member_ptr_assign(stmt: HirPointerAssignment,
                                  ctx)
         if _lhs_target is None:
             return None
+        # An INHERITED component (EXTENDS, F2018 7.5.1) is declared on the
+        # PARENT type, so the designator reaches it through the parent
+        # COMPONENT the child object contains — the same chain the expression
+        # path spells.  The typer recorded it (``inherited_chain``).
+        _lhs_via = getattr(stmt.pointer_target, 'via_pointer', False)
+        for _i, _parent in enumerate(
+                getattr(stmt.pointer_target, 'inherited_chain', None) or []):
+            _lhs_target = _CMem(target=_lhs_target,
+                                member=_safe_ident(_parent),
+                                via_pointer=(_lhs_via if _i == 0 else False))
+            _lhs_via = False
         _lhs0: Optional[CppExpression] = _CMem(
             target=_lhs_target,
             member=_safe_ident(stmt.pointer_target.member),
-            via_pointer=getattr(stmt.pointer_target, 'via_pointer', False))
+            via_pointer=_lhs_via)
     else:
         _lhs0 = lower_expr(stmt.pointer_target, ctx)
     if _lhs0 is None:

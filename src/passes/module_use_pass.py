@@ -368,11 +368,24 @@ class ModuleUsePass(Pass):
                         # nothing (H007) and, worse, a bare ``USE`` missed it in
                         # ``module_use_map`` and the implicit resolver minted a
                         # same-named local that shadowed the constant.
-                        if sym.cpp_type is None:
-                            _tbl = ctx.global_symbols.lookup_in_unit(
-                                mname, vname, hu.file_id or "")
-                            if _tbl is not None and _tbl.cpp_type is not None:
-                                sym = _tbl
+                        #
+                        # The table wins whenever it has a TYPE, not only when
+                        # the node has none: the node's symbol is the AST
+                        # bridge's own and the ATTRIBUTES are stamped onto the
+                        # table's by SymbolCollectorPass (``_apply_decl_
+                        # attributes``), so a fact like ALLOCATABLE lives only
+                        # there.  Reading the node whenever it happened to be
+                        # typed made ``class(t), allocatable :: object`` a
+                        # module variable with ``is_allocatable`` FALSE in the
+                        # global scope — so its scalar-descriptor wrap was
+                        # skipped and every member reference through it was
+                        # spelled as a value lookup ("'struct decay_t' has no
+                        # member named 'obs1_int'", measured:
+                        # gap_dg_proc_ptr_comp_45).
+                        _tbl = ctx.global_symbols.lookup_in_unit(
+                            mname, vname, hu.file_id or "")
+                        if _tbl is not None and _tbl.cpp_type is not None:
+                            sym = _tbl
                         self._record_module_var(
                             sym, stmt, visibility, info_list, ctx,
                             default_private, explicit_public, explicit_private)

@@ -694,6 +694,17 @@ class DeclResolutionPass(Pass):
             if sym.cpp_type is None:
                 continue
             if isinstance(sym.cpp_type, CppTemplateType) \
+                    and sym.cpp_type.kind == KIND_SCALAR_PTR:
+                # Already the descriptor — the wrap is IDEMPOTENT.  One
+                # HirSymbol can be reachable from two scopes (the global
+                # scope holds the module variable, and the using unit's scope
+                # holds that same object after the USE binding), so this walk
+                # sees it twice; wrapping again built
+                # ``scalar_ptr<scalar_ptr<t>>`` and every member reference
+                # through the object was then untyped (measured:
+                # gap_dg_proc_ptr_comp_45's ``object%obs1_int``).
+                continue
+            if isinstance(sym.cpp_type, CppTemplateType) \
                     and sym.cpp_type.kind == KIND_POLY:
                 # ``class(*)`` is ALREADY the descriptor that carries the
                 # allocation state (``f2c::poly``: value, dynamic type and

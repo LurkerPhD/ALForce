@@ -222,6 +222,17 @@ inline R exponent(X a) {
 inline f2c_r4   anint(f2c_r4 a)         { return anint_real(a); }
 inline f2c_r8 anint(f2c_r8 a)       { return anint_double(a); }
 
+// ── DPROD(x, y) — F2018 16.9.57 ──────────────────────────────────
+// The DOUBLE PRECISION product of two DEFAULT REAL values.  Its whole point
+// is that the multiplication happens in the WIDER type: each operand is
+// converted to double PRECISION and the product is taken there, so the
+// result carries the exact product of the two single-precision values
+// rather than that product rounded back to single.  C++ has no helper for
+// it, and the operands' own type is what the conversion reads.
+inline f2c_r8 dprod(f2c_r4 x, f2c_r4 y) {
+    return static_cast<f2c_r8>(x) * static_cast<f2c_r8>(y);
+}
+
 // ── NEAREST(x, s) — the representable number adjacent to x, toward s ──
 //
 // Fortran: NEAREST(X, S) returns the processor-dependent number closest to X

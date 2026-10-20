@@ -12314,6 +12314,18 @@ def _proc_component_call(expr: HirMemberAccess,
     target = lower_expr(expr.target, ctx)
     if target is None:
         return None
+    # An INHERITED component (EXTENDS, F2018 7.5.1) lives in the parent
+    # COMPONENT the child object contains, so the address is reached through
+    # that nesting — the same chain the ordinary member path spells.  The
+    # typer recorded it (``inherited_chain``) when it resolved the component
+    # against the parent's declaration.
+    _via = expr.via_pointer
+    _chain = getattr(expr, 'inherited_chain', None) or []
+    for _i, _parent in enumerate(_chain):
+        target = CppMemberAccess(target=target,
+                                 member=_safe_ident(_parent),
+                                 via_pointer=(_via if _i == 0 else False))
+        _via = False
     from src.cpp_ir.expressions import CppFunctionPtrCall as _CFPC
     from src.type_mapping import (FortranType as _FT, fortran_to_cpp_type as _f2t,
                                   TypeMappingFlags as _TMF)
@@ -12322,7 +12334,7 @@ def _proc_component_call(expr: HirMemberAccess,
     visible = [i for i in expr.indices if isinstance(i, _HirExpr2)]
     _ptr = CppMemberAccess(target=target,
                            member=_safe_ident(expr.member),
-                           via_pointer=expr.via_pointer)
+                           via_pointer=_via)
     _iface_res = resolve_rename((iface_name or "").lower(), ctx)
     if _iface_res in (ctx.array_result_functions or set()):
         # The interface's function returns an ARRAY, so its result travels
@@ -12387,7 +12399,7 @@ def _proc_component_call(expr: HirMemberAccess,
     return _CFPC(
         ptr_expr=CppMemberAccess(target=target,
                                  member=_safe_ident(expr.member),
-                                 via_pointer=expr.via_pointer),
+                                 via_pointer=_via),
         return_type=ret_type,
         # The cast's parameter list is the call's OWN slots: a zero-argument
         # reference casts to ``void(*)()``, not ``void(*)(void*)`` (the

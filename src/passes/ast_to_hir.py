@@ -219,9 +219,16 @@ class FortranASTToHIRPass(Pass):
             end_raw = t.get("end", {})
             step_raw = t.get("step")
 
-            start = FortranASTToHIRPass._ast_int_value(start_raw, param_values)
-            end = FortranASTToHIRPass._ast_int_value(end_raw, param_values)
-            step = (FortranASTToHIRPass._ast_int_value(step_raw, param_values)
+            # An implied-DO bound may name an ENCLOSING implied-DO's variable
+            # (F2018 19.4: the inner construct's scope contains the outer's),
+            # so the already-bound values are part of the fold's environment.
+            # Without them ``((t(k,j), k=1,j-1), j=1,3)`` folded no bound at
+            # all and stored nothing (measured: gap_dg_data_implied_do_1).
+            env = dict(param_values or {})
+            env.update(bound_vars)
+            start = FortranASTToHIRPass._ast_int_value(start_raw, env)
+            end = FortranASTToHIRPass._ast_int_value(end_raw, env)
+            step = (FortranASTToHIRPass._ast_int_value(step_raw, env)
                     if step_raw is not None else 1)
             if start is None or end is None or step is None:
                 # Not foldable — is_constant_expr already rejected it upstream,

@@ -6772,8 +6772,15 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
             # call — folding it here keeps the two from disagreeing, and
             # gives an ARRAY argument (whose container has no ``kind``
             # overload) the element's answer (F2018 16.9.100).
-            args_exprs = [CppLiteral(value=str(_k),
-                                     lit_type="INTEGER")]
+            #
+            # The whole CALL is replaced, not just its operand.  Substituting
+            # the constant for the ARGUMENT left ``f2c::kind(<constant>)``,
+            # which asks the C++ literal for ITS kind: ``KIND(JJ)`` with
+            # ``IMPLICIT INTEGER*8 (J)`` emitted ``f2c::kind(8)`` and printed
+            # 4 — C++'s own ``int`` width — where the source says 8
+            # (measured: implicit_character_kind).  ``_k`` already IS the
+            # answer, so it is what the expression becomes.
+            return CppLiteral(value=str(_k), lit_type="INTEGER")
 
     # INT(x, KIND) / FLOAT(x, KIND) / REAL(x, KIND) — the kind selector picks
     # the cast target type; it is NOT a second cast operand (rendering

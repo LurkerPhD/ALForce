@@ -244,6 +244,11 @@ class ExprTypeResolutionPass(Pass):
                           # SymbolCollectorPass publishes.
                           "iface_param_types",
                           "module_rename_map",
+                          # ``_call_type`` resolves a USE-renamed alias's
+                          # result to the DEFINING module's record, and
+                          # ``module_rename_owner`` is the alias→module key
+                          # that lookup needs.  Read only.
+                          "module_rename_owner",
                           # ``_call_type`` answers an array-valued function's
                           # reference with the DEFINING side's result layout,
                           # which is ArrayResultPass's record (pass 21, before

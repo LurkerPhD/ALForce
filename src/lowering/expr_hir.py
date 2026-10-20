@@ -8120,6 +8120,18 @@ def _array_value_descriptor(ea: Any, value_expr: CppExpression,
                                      extra_stmts, elem_type=_elem_type)
     if _val is None:
         return None
+    # The materializer DECLARES an ``f2c::arr`` container for every spelling
+    # it converts, and passes an ALREADY-CONTAINER value through unchanged —
+    # an array-valued call's hidden result temporary, which for an
+    # ALLOCATABLE result IS the native descriptor (``_lower_array_ret_call``
+    # builds it that way, and says so in its own node type).  So the question
+    # "is the materialized object a descriptor?" is answered by whether the
+    # materializer handed its input back: that is the ONE value it did not
+    # declare, and its node type is the authority for what it is.
+    _val_is_desc = bool(
+        isinstance(value_expr, CppVariableRef)
+        and isinstance(getattr(ea, 'cpp_type', None), _CAT)
+        and getattr(ea.cpp_type, 'owning_descriptor', False))
     # The descriptor's element type and the buffer it is built over come from
     # ONE rule (``descriptor_arg_parts``) — the same one the named-variable
     # paths use: a CHARACTER array's runtime element length lives in the
@@ -8159,7 +8171,8 @@ def _array_value_descriptor(ea: Any, value_expr: CppExpression,
         _data = CppFunctionCall(name=char_array_elems_fn_name(),
                                 args=[_flat_ref])
     else:
-        _desc_elem, _data = descriptor_arg_parts(dummy_type, _val)
+        _desc_elem, _data = descriptor_arg_parts(
+            dummy_type, _val, actual_is_descriptor=_val_is_desc)
     desc_name = fortran_descriptor_type_name(_desc_elem, rank)
     # Each extent is read back off the TEMPORARY (``.extent(d)``), and only
     # the element count is fixed by this call, so a rank-2 actual reaches a
@@ -8446,6 +8459,31 @@ def _base_array_type(ea: Any, ctx: LowerContext) -> Optional[CppType]:
     return None
 
 
+def _is_descriptor_actual(an: str, ea: Any,
+                          ctx: Optional[LowerContext]) -> bool:
+    """True when the actual's C++ object IS a native-Fortran DESCRIPTOR.
+
+    Such an object's element pointer is ``base()``; ``data`` is its own
+    FIELD, so ``.data()`` does not exist on it.  Two sources, because the
+    actual reaches here in two shapes:
+
+    * a NAME the SCOPE declares — its symbol's ``cpp_type`` says so
+      (``owning_descriptor``, the same flag ``abi_descriptor_actual_ref``
+      and the declaration emitter read);
+    * a lowering TEMPORARY (``_f2c_retbuf_*``), which no symbol describes.
+      The node's own resolved type carries the flag instead: it is set from
+      the same ``owning_descriptor`` the temporary's declaration was built
+      with (``_lower_array_ret_call``), so the two cannot disagree.
+    """
+    _sym = ctx.global_symbols.get(an) if ctx is not None else None
+    _st = getattr(_sym, 'cpp_type', None) if _sym is not None else None
+    if isinstance(_st, _CAT) and getattr(_st, 'owning_descriptor', False):
+        return True
+    _nt = getattr(ea, 'cpp_type', None)
+    return bool(isinstance(_nt, _CAT)
+                and getattr(_nt, 'owning_descriptor', False))
+
+
 def _collect_assumed_shape_dims(a: Any, i: int,
                                 _get_callee_param: Callable[[int], Optional[Any]],
                                 args_with_len: list,
@@ -8527,7 +8565,15 @@ def _collect_assumed_shape_dims(a: Any, i: int,
                 _flat2.name, CppFundamentalType(_fdtn2(), 0), None,
                 CppFunctionCall(name=_cafn2(), args=[_carg])))
             _carg = _flat2
-        _elem_name, _data = descriptor_arg_parts(_cp_dims.cpp_type, _carg)
+        _elem_name, _data = descriptor_arg_parts(
+            _cp_dims.cpp_type, _carg,
+            # The actual's DECLARATION says whether its C++ object already
+            # IS the native descriptor (an allocatable array local, a
+            # cross-file module array) — the same fact
+            # ``abi_descriptor_actual_ref`` reads.  Its element pointer is
+            # ``base()``; ``data`` is that descriptor's own field, so
+            # ``.data()`` does not exist on it.
+            actual_is_descriptor=_is_descriptor_actual(_an, a, ctx))
         _desc_type = CppFundamentalType(
             fortran_descriptor_type_name(_elem_name, _rank), 0)
         # The descriptor temporary is registered on the lowering context's

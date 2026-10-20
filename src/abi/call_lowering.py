@@ -301,7 +301,8 @@ def descriptor_char_elem_len(dummy_type: CppType, actual: Any,
         char_array_elem_len(actual_t))
 
 
-def descriptor_arg_parts(dummy_type: CppType, arg_expr: CppExpression
+def descriptor_arg_parts(dummy_type: CppType, arg_expr: CppExpression,
+                         actual_is_descriptor: bool = False
                          ) -> Tuple[str, CppExpression]:
     """The ``(element type name, data expression)`` of an assumed-shape
     descriptor argument.
@@ -332,12 +333,19 @@ def descriptor_arg_parts(dummy_type: CppType, arg_expr: CppExpression
         return (fstring_type_name(0),
                 CppFunctionCall(name=char_array_elems_fn_name(),
                                 args=[arg_expr]))
-    # Every other element type's ``.data()`` is already the element pointer the
-    # descriptor wants.  The type is an array by construction (the caller
-    # reached here through the assumed-shape CppArrayType), so ``element_type``
-    # is present; ``CppType`` does not declare it, hence the narrowed read.
+    # An actual that IS ALREADY a native-Fortran descriptor — the caller's
+    # own ``f2c::array<T,N,f2c::abi>`` (an allocatable array result's buffer,
+    # a whole allocatable object) — names its element pointer ``base()``:
+    # ``data`` is that descriptor's own FIELD, not an accessor, so
+    # ``.data()`` does not exist on it (measured: gap_dg_class_to_type_2's
+    # ``_f2c_retbuf_g_2.data()``, "'f2c::array<foo, 1, f2c::abi>' has no
+    # member named 'data'").  *actual_is_descriptor* is the caller's read of
+    # the actual's DECLARATION, which is where that fact lives.
     from src.cpp_ir.cpp_types import CppArrayType
     assert isinstance(dummy_type, CppArrayType)
+    if actual_is_descriptor:
+        return (_tts(dummy_type.element_type),
+                CppMethodCall(target=arg_expr, method="base", args=[]))
     return _tts(dummy_type.element_type), CppDataRef(inner=arg_expr)
 
 

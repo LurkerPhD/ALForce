@@ -910,6 +910,13 @@ def _emit_defined_io_write(stmt: 'CppDefinedIoWriteStmt', lines: List[str],
     reach the parent's CHARACTER object (see the runtime's
     ``internal_io_begin`` / ``internal_io_end``).
     """
+    # Imported here for the same reason ``emit_type`` is (see its note):
+    # ``src.type_mapping`` imports this package, so a module-level import of
+    # it here closes a cycle that breaks whenever type_mapping is imported
+    # first (the parser does, lazily, from an I/O specifier path).
+    from src.type_mapping import (fstring_type_name,
+                                  fortran_descriptor_type_name)
+    abi_array_type_name = fortran_descriptor_type_name
     ind = "    " * indent
     itype = default_int_type_name(stmt.int_width)
     obj = stmt.object_expr.render(emit_type) if stmt.object_expr else ""

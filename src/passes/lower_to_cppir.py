@@ -1109,6 +1109,54 @@ class LowerToCppIRPass(Pass):
             select_counter=self._temp_select_counter,
         )
 
+    def _equiv_groups_for(self, ctx_pass: PassContext, file_id: str,
+                          unit_name: str) -> List[list]:
+        """EQUIVALENCE groups of one unit, by its identity.
+
+        Same authority and same key shape as
+        :meth:`_current_unit_equiv_groups` (EquivAnalyzerPass keys the table
+        by ``(file_id, unit_name)`` in the ORIGINAL case); this form exists
+        for the MODULE path, which must ask for a CONTAINS child's groups
+        BEFORE that child becomes the current unit.
+        """
+        for (fid, un), groups in (ctx_pass.equiv_groups or {}).items():
+            if fid == file_id and str(un).lower() == (unit_name or "").lower():
+                return groups
+        return []
+
+    def _module_common_info(self, ctx: PassContext, hu: Any,
+                            common_blocks: List[CppCommonBlock],
+                            names: Dict[str, Any]
+                            ) -> Dict[str, tuple]:
+        """A module's COMMON members as ``name → (block symbol, offset)``.
+
+        COMMON membership is the symbol table's own answer (``is_common`` /
+        ``common_name``, per-unit scope — the same fact SymbolCollectorPass
+        stamps for every unit); a member's byte offset is the block layout's
+        (``CppCommonBlock`` members, produced by CommonLoweringPass from the
+        COMMON declaration).  Nothing is re-derived here.
+        """
+        info: Dict[str, tuple] = {}
+        gs = ctx.global_symbols
+        if gs is None:
+            return info
+        by_block: Dict[str, CppCommonBlock] = {
+            (cb.name or "").lower(): cb for cb in (common_blocks or [])}
+        for vname in names:
+            sym = gs.lookup_in_unit(hu.name.lower(), vname, hu.file_id or "")
+            if sym is None or not getattr(sym, "is_common", False) \
+                    or not sym.common_name:
+                continue
+            cb = by_block.get(sym.common_name.lower())
+            if cb is None:
+                continue
+            member = next((m for m in cb.members
+                           if (m.name or "").lower() == vname), None)
+            if member is None:
+                continue
+            info[vname] = (cb.cpp_name, member.offset)
+        return info
+
     def _current_unit_equiv_groups(self, ctx_pass: PassContext) -> List[list]:
         """EQUIVALENCE groups of the unit currently being lowered.
 
@@ -2290,7 +2338,9 @@ class LowerToCppIRPass(Pass):
                     continue
                 seen.add((module, name))
                 global_vars.append(CppGlobalVar(
-                    name=name, module_name=module, type=cpp_type,
+                    name=name, module_name=module,
+                    type=self._external_module_var_type(ctx, module, name,
+                                                        cpp_type),
                     is_extern=True, init=None))
             for child in getattr(hu, 'contains', []):
                 _collect_unit(child)
@@ -2298,6 +2348,44 @@ class LowerToCppIRPass(Pass):
         for hu in units:
             _collect_unit(hu)
         return global_vars
+
+    def _external_module_var_type(self, ctx: PassContext, module: str,
+                                  name: str, cpp_type: CppType) -> CppType:
+        """Declared type of a USE-imported module variable, as its owner binds it.
+
+        A COMMON or EQUIVALENCE member of the DEFINING module is not an
+        independent object there: the module exports the NAME as a reference
+        into the block/component storage (see
+        ``src/lowering/equiv_hir.emit_module_storage_aliases``).  The using
+        translation unit must declare the same entity or it would read the
+        reference's own bytes as the variable's value.  Both facts are read
+        from their own authorities — ``is_common``/``common_name`` from the
+        per-unit scoped symbol table, EQUIVALENCE membership from
+        ``ctx.equiv_groups`` — for the module that DECLARES the name.
+        """
+        from src.hir.nodes import HirUnitKind as _HUK
+        from src.cpp_ir.cpp_types import CppReferenceType as _Ref
+        owner = (module or "").lower()
+        if not owner:
+            return cpp_type
+        for hu in (ctx.hir_units or ()):
+            if getattr(hu, 'kind', None) != _HUK.MODULE \
+                    or (hu.name or "").lower() != owner:
+                continue
+            gs = ctx.global_symbols
+            sym = gs.lookup_in_unit(owner, name.lower(), hu.file_id or "") \
+                if gs is not None else None
+            if sym is not None and getattr(sym, "is_common", False):
+                return _Ref(pointee_type=cpp_type)
+            for group in self._equiv_groups_for(
+                    ctx, hu.file_id, hu.name or ""):
+                for member in group:
+                    if isinstance(member, dict) \
+                            and (member.get("name") or "").lower() \
+                            == name.lower():
+                        return _Ref(pointee_type=cpp_type)
+            return cpp_type
+        return cpp_type
 
     def _build_file_storage(self, ctx: PassContext, units: List[Any],
                             source_path: str,
@@ -2586,6 +2674,55 @@ class LowerToCppIRPass(Pass):
             and not mv_info.get("is_parameter")
         }
 
+        # ── Storage-associated module names: COMMON / EQUIVALENCE ──
+        # A COMMON or EQUIVALENCE statement at MODULE scope declares these
+        # names over storage the module does not own as independent objects:
+        # the bytes belong to the COMMON block, or to the equivalence
+        # component's shared sequence.  Emitting each name as its own
+        # ``F2C_ABI_MODULE(mod, name)`` object makes them INDEPENDENT, so
+        # every write through one is invisible to the others
+        # (gap_dg_module_equivalence_2, gap_dg_module_blank_common,
+        # gap_dg_module_commons_3).  The storage authority is shared with the
+        # procedure-local path (src/lowering/equiv_hir.py): one block object /
+        # one component object, and each name exported as a reference bound
+        # into it — the export stays the name, so USE association and the
+        # cross-TU extern declarations keep working.
+        module_equiv_groups = self._equiv_groups_for(
+            ctx, hu.file_id, hu.name or "")
+        resolved_globals: Dict[str, Dict[str, Any]] = {}
+        for mv_info in mv_list:
+            vname = mv_info["name"]
+            if vname in resolved_globals or vname in param_global_names \
+                    or mv_info.get("is_parameter"):
+                continue
+            _mtype = _mangle_external_module_extents(
+                mv_info["cpp_type"], ctx.external_module_use,
+                hu.file_id, name, symbols=ctx.global_symbols,
+                lower_ctx=self._build_lower_ctx())
+            resolved_globals[vname] = {
+                "cpp_type": _mtype,
+                # The rendered initializer, through the SAME text transform the
+                # global emission applies below (Fortran literal spelling →
+                # C++ literal spelling), so the storage object and the
+                # reference views can never disagree about it.
+                "init": self._module_init_text(
+                    mv_info, _mtype, data_inits, vname,
+                    module_param_values, module_struct_types, module_renames),
+                "private": visibility.get(vname, "public") == "private",
+            }
+        module_common_info = self._module_common_info(
+            ctx, hu, common_blocks, resolved_globals)
+        from src.lowering.equiv_hir import (
+            emit_module_storage_aliases as _emit_module_storage_aliases)
+        _storage_globals, _storage_names = _emit_module_storage_aliases(
+            name,
+            {n: r["cpp_type"] for n, r in resolved_globals.items()},
+            {n: r["init"] for n, r in resolved_globals.items()},
+            {n for n, r in resolved_globals.items() if r["private"]},
+            module_equiv_groups, module_common_info,
+            symtab=ctx.global_symbols, int_width=ctx.int_width)
+        file_static_vars.extend(_storage_globals)
+
         # Second pass: emit globals with DATA inits
         for mv_info in mv_list:
             vname = mv_info["name"]
@@ -2595,32 +2732,39 @@ class LowerToCppIRPass(Pass):
             if vname in param_global_names:
                 declared[vname] = mv_info["cpp_type"]
                 continue
-            cpp_type = mv_info["cpp_type"]
-            # A module-global array's explicit-shape extent may reference a
-            # USE-imported named constant (``CCELDT(0:MELDTS-1)`` with MELDTS
-            # a PARAMETER of another module) — inline the constant exactly
-            # like the dummy/automatic-array paths do, otherwise the bare
-            # identifier is never declared in this TU and the generated
-            # header/footer reference fails to link (SUBCASE_PROC →
-            # MODEL_STUF.cceldt uses SCONTR's meldts=16).
-            cpp_type = _mangle_external_module_extents(
-                cpp_type, ctx.external_module_use, hu.file_id, name,
-                symbols=ctx.global_symbols,
-                lower_ctx=self._build_lower_ctx())
-            init_str = self._module_global_init_str(
-                mv_info.get("init_value"), data_inits, vname, cpp_type,
-                module_param_values, module_struct_types, module_renames)
+            _resolved = resolved_globals.get(vname)
+            if _resolved is not None:
+                cpp_type = _resolved["cpp_type"]
+                init_str = _resolved["init"]
+            else:
+                cpp_type = mv_info["cpp_type"]
+                # A module-global array's explicit-shape extent may reference a
+                # USE-imported named constant (``CCELDT(0:MELDTS-1)`` with MELDTS
+                # a PARAMETER of another module) — inline the constant exactly
+                # like the dummy/automatic-array paths do, otherwise the bare
+                # identifier is never declared in this TU and the generated
+                # header/footer reference fails to link (SUBCASE_PROC →
+                # MODEL_STUF.cceldt uses SCONTR's meldts=16).
+                cpp_type = _mangle_external_module_extents(
+                    cpp_type, ctx.external_module_use, hu.file_id, name,
+                    symbols=ctx.global_symbols,
+                    lower_ctx=self._build_lower_ctx())
+                init_str = self._module_init_text(
+                    mv_info, cpp_type, data_inits, vname,
+                    module_param_values, module_struct_types, module_renames)
             is_private = visibility.get(vname, "public") == "private"
+            if vname in _storage_names:
+                # Emitted above as the component's storage object or as a
+                # reference view of it — never also as an independent object.
+                declared[vname] = cpp_type
+                continue
             # PUBLIC → Fortran-mangled symbol; PRIVATE → bare file-scope
             # static identifier (module-internal linkage).
             mangled = "" if is_private else name
             if init_str:
-                cpp_init = self._param_init_text(
-                    _fortran_to_cpp_string(init_str)) \
-                    if isinstance(init_str, str) else init_str
                 file_static_vars.append(CppGlobalVar(
                     name=vname, type=cpp_type, is_static=is_private,
-                    module_name=mangled, init=cpp_init))
+                    module_name=mangled, init=init_str))
             else:
                 # The constant fold could not state this initializer.  A module
                 # PARAMETER is still the module's named constant, and its
@@ -2684,8 +2828,20 @@ class LowerToCppIRPass(Pass):
                 # COMMON members are lowered as plain locals, so an array
                 # member (``COMMON /B/ IPARAM(20)``) emits a scalar and array
                 # references fail to compile (gap_module_common_array_member).
+                #
+                # The child's OWN EQUIVALENCE groups travel the same way.  A
+                # CONTAINS child is a procedure in its own right, and its
+                # ``equivalence`` is its declaration (F2018 19.5.4) — the
+                # module's groups are not inherited.  EquivAnalyzerPass keys
+                # them by the child's identity, so they are looked up here
+                # (the child is not the current unit yet) instead of being
+                # passed as an empty list, which left every member of the
+                # group independent storage (gap_dg_module_equivalence_5).
                 child_funcs = self._lower_hir_unit_full(
-                    child_hu, ctx, [], list(common_blocks), file_static_vars,
+                    child_hu, ctx,
+                    self._equiv_groups_for(
+                        ctx, child_hu.file_id, child_hu.name or ""),
+                    list(common_blocks), file_static_vars,
                     child_hu.file_id, "")
                 for cf in child_funcs:
                     # BIND(C) children keep a bare C symbol — no module prefix.
@@ -2786,6 +2942,28 @@ class LowerToCppIRPass(Pass):
             values, ctx.external_module_use,
             getattr(hu, 'file_id', ''), hu.name.lower())
         return values
+
+    def _module_init_text(self, mv_info: Dict[str, Any], cpp_type: CppType,
+                          data_inits: Dict[str, Any], vname: str,
+                          param_values: Optional[Dict[str, str]] = None,
+                          struct_types: Optional[Dict[str, list]] = None,
+                          renames: Optional[Dict[str, str]] = None
+                          ) -> Optional[str]:
+        """A module global's initializer, rendered ONCE for every consumer.
+
+        ``_module_global_init_str`` states the value; the Fortran→C++ literal
+        transform (``_param_init_text``) makes it compilable.  Both the plain
+        module-global emission and the storage-association emitter (which may
+        keep a member as the component's storage object) read this one
+        spelling, so a member's initializer cannot differ depending on which
+        representation it landed in.
+        """
+        init_str = self._module_global_init_str(
+            mv_info.get("init_value"), data_inits, vname, cpp_type,
+            param_values, struct_types, renames)
+        if isinstance(init_str, str):
+            return self._param_init_text(_fortran_to_cpp_string(init_str))
+        return init_str
 
     def _module_global_init_str(self, init_val: Any,
                                 data_inits: Dict[str, Any], vname: str,

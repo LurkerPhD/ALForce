@@ -497,6 +497,12 @@ class CppGlobalVar:
     alignas: str = ""                    # alignment specifier, e.g. "16" → `alignas(16)`
     module_name: str = ""                # parent module (non-empty → F2C_ABI_MODULE)
     init: Optional[str] = None
+    #: Typed initializer.  Only a REFERENCE global (``type`` is a
+    #: ``CppReferenceType``) uses it: the global is then an alias bound to
+    #: storage another object owns, so its initializer is a C++ expression
+    #: (an address cast into the shared storage), not a value literal.  Every
+    #: other global keeps the ``init`` text form the existing call sites use.
+    ref_init: Optional['CppExpression'] = None
 
 
 @dataclass

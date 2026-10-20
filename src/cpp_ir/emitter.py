@@ -15,6 +15,7 @@ from src.cpp_ir.cpp_types import (
     CppStringType, is_void_cpp_type,
     is_auto_cpp_type,
     is_scalar_descriptor_type,
+    CppReferenceType,
 )
 from src.intrinsics import runtime_name as _RN
 from src.cpp_ir.nodes import (
@@ -2270,6 +2271,22 @@ def _global_var_name(gv: CppGlobalVar) -> str:
     return DEFAULT_TARGET.global_var_symbol(gv.name, gv.module_name)
 
 
+def _module_var_type_text(t: CppType) -> str:
+    """C++ spelling of a module-scope variable's type (the ABI authority's).
+
+    A storage-association REFERENCE to a module variable must name the same
+    type the variable is declared with, in the defining translation unit and
+    in every using one — see ``abi.types.module_var_type_to_string``.
+    """
+    from src.abi.types import module_var_type_to_string
+    return module_var_type_to_string(t)
+
+
+def _reference_type_text(t: CppReferenceType) -> str:
+    """``<module variable type>&`` — the type of a storage-association view."""
+    return f"{_module_var_type_text(t.pointee_type)}&"
+
+
 def _emit_header_global_vars(tu: CppTranslationUnit, lines: List[str]) -> None:
     """Emit file-scope global variable declarations into the header."""
     for gv in tu.global_vars:
@@ -2280,6 +2297,17 @@ def _emit_header_global_vars(tu: CppTranslationUnit, lines: List[str]) -> None:
             # linkage; declaring it `extern` here would both conflict with that
             # definition and expose a name the linker cannot resolve.  The
             # definition is the single declaration.
+            continue
+        # A REFERENCE global is the module's storage-association VIEW (a
+        # COMMON member or an EQUIVALENCE member): the storage lives in the
+        # block/component object and this name is a reference bound to it.
+        # Every using translation unit must declare it as a reference too —
+        # a plain object declaration here would make the consumer read the
+        # reference's own bytes as the variable's value.
+        if isinstance(gv.type, CppReferenceType):
+            lines.append(
+                f"extern {_reference_type_text(gv.type)} "
+                f"{_global_var_name(gv)};")
             continue
         if gv.is_constexpr:
             prefix = "constexpr "
@@ -2585,6 +2613,23 @@ def _emit_global_var(gv: CppGlobalVar, lines: List[str]) -> None:
     """Emit one file-scope global variable definition."""
     if gv.is_constexpr:
         return  # constexpr goes in header only
+    # ── REFERENCE global (module storage association) ──
+    # A COMMON member or EQUIVALENCE member declared at MODULE scope is not
+    # independent storage: it is a view of the block / shared component.  The
+    # definition binds the Fortran name to that storage; ``ref_init`` is the
+    # address expression (typed by lowering).  Written before every other
+    # branch because those branches answer "how does this object store its
+    # bytes", and a reference has no bytes of its own (its extern declaration
+    # in the header must be a reference too — see _emit_header_global_vars).
+    if isinstance(gv.type, CppReferenceType):
+        if gv.is_extern and gv.ref_init is None:
+            return  # declaration only — the header carries the extern
+        prefix = "static " if gv.is_static else ""
+        init = gv.ref_init.render() if gv.ref_init is not None else "{}"
+        lines.append(
+            f"{prefix}{_reference_type_text(gv.type)} "
+            f"{_global_var_name(gv)} = {init};")
+        return
     if gv.is_constexpr_def:
         # A PARAMETER: a named compile-time constant.  Namespace-scope
         # constexpr is implicitly const and internally linked, so it needs

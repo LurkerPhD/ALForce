@@ -93,3 +93,30 @@ def type_to_string(t: CppType) -> str:
 
 # Backward-compatible alias for old code that imports emit_type
 emit_type = type_to_string
+
+
+def module_var_type_to_string(t: CppType) -> str:
+    """C++ spelling of a MODULE-scope variable's type, as its declaration writes it.
+
+    A module explicit-shape array is declared ``f2c::farrs`` (inline storage;
+    see ``src.type_mapping.module_array_is_farrs``) rather than the generic
+    ``f2c::array<T, N>`` that ``type_to_string`` renders a bare
+    ``CppArrayType`` to.  The two are different C++ types with different
+    members and different layouts, so any second declaration of the same
+    symbol — a storage-association REFERENCE bound into the variable, in the
+    defining unit or in a using one — must spell the same type.
+
+    This is the ONE spelling for that decision; the emitter's reference and
+    definition renderers and lowering's alias target type all read it.
+    """
+    # Lazy imports: ``type_mapping`` and ``abi.names`` both sit downstream of
+    # the type system, and this module is imported during their init.
+    from src.type_mapping import module_array_is_farrs
+    if isinstance(t, CppArrayType) and t.extents and module_array_is_farrs(t):
+        from src.abi.names import farrs_type_name
+        _lbs = [str(b).strip() for b in (t.lower_bounds or [])]
+        _spec = ", ".join(
+            [str(e).strip() for e in t.extents]
+            + (_lbs if len(_lbs) == len(t.extents) else ["1"] * len(t.extents)))
+        return farrs_type_name(type_to_string(t.element_type), _spec)
+    return type_to_string(t)

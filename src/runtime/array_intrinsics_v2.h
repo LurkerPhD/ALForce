@@ -85,6 +85,33 @@ inline auto dconjg(const A& a) -> decltype(f2c::dconjg(a.to_arr())) {
     return f2c::dconjg(a.to_arr());
 }
 
+// ── AIMAG / DIMAG ────────────────────────────────────────────────
+// AIMAG is ELEMENTAL (F2018 16.9.13), so an array argument gives an array of
+// the element-wise imaginary parts, exactly as CONJG above does.  Its scalar
+// helper in intrinsics.h takes only a complex value, so the array form must
+// live here: ``any(aimag(c4) /= 0._4)`` reached the scalar-only overload and
+// the file did not compile (gap_dg_internal_pack_1).  The result's element
+// type is the scalar overload's own result type, not a hardcoded width:
+// AIMAG of a COMPLEX(4) is a REAL(4) and of a COMPLEX(8) a REAL(8).
+template<typename T, int N>
+inline arr<std::remove_cv_t<decltype(aimag(std::declval<T>()))>, N>
+aimag(const arr<T, N>& a) {
+    using R = std::remove_cv_t<decltype(aimag(std::declval<T>()))>;
+    arr<R, N> r; int n = a.capacity();
+    r._data.resize(n); r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data();
+    for (int i = 0; i < n; i++) r._data[i] = aimag(a.data()[i]);
+    return r;
+}
+template<typename T, int N>
+inline arr<std::remove_cv_t<decltype(dimag(std::declval<T>()))>, N>
+dimag(const arr<T, N>& a) {
+    using R = std::remove_cv_t<decltype(dimag(std::declval<T>()))>;
+    arr<R, N> r; int n = a.capacity();
+    r._data.resize(n); r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data();
+    for (int i = 0; i < n; i++) r._data[i] = dimag(a.data()[i]);
+    return r;
+}
+
 // ── Array-kind accepts ───────────────────────────────────────────
 // Every rank-1 array runtime class exposes data()/capacity(), so the
 // element-wise intrinsics below are written once over that shape instead

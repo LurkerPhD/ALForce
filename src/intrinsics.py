@@ -419,6 +419,15 @@ ELEMENTAL_ARRAY_DIRECT = frozenset({
     # for.
     "MASKL", # f2c::maskl
     "MASKR", # f2c::maskr
+    # AIMAG/DIMAG are elemental (F2018 16.9.13) and their array form lives in
+    # the runtime beside CONJG's, so an array argument keeps the direct call
+    # and yields an ``arr`` the whole-array operators accept.  The IMPLIED_DO
+    # group could not serve: their scalar helper takes only a complex value,
+    # and this test compares the result against a scalar
+    # (``any(aimag(c4) /= 0._4)``, gap_dg_internal_pack_1).
+    "AIMAG", # f2c::aimag
+    "DIMAG", # f2c::dimag
+    "IMAG",  # f2c::aimag — the vendor spelling of the same operation
 })
 
 # Inquiry intrinsics whose result is a DEFAULT INTEGER.  Fortran decides
@@ -1789,6 +1798,7 @@ def dominant_type_key(cpp_types: Any) -> str | None:
         if best_rank is None or _rank > best_rank:
             best_rank, best_key = _rank, _key
     return best_key
+
 
 # ── Complete set of Fortran intrinsic names handled by alforce ────
 # This is the union of:

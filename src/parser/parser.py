@@ -5031,6 +5031,24 @@ class FortranParser(_ExprMixin):
                 # assumed-shape dimension (no explicit lower bound)
                 self.advance()
                 dims.append([":"])
+            elif (self.peek().kind == TokenKind.DELIMITER
+                  and self.peek().value == "."
+                  and self.pos + 1 < len(self.tokens)
+                  and self.tokens[self.pos + 1].kind == TokenKind.DELIMITER
+                  and self.tokens[self.pos + 1].value == "."):
+                # ASSUMED-RANK dummy ``a(..)`` (F2018 R825): the rank is
+                # whatever the actual has, so it is not a list of bounds at
+                # all.  Left to ``_read_dim_expr`` the first ``.`` was taken
+                # as a bound expression and the parse stopped there, so the
+                # declaration carried NO dimensions — the dummy became a
+                # SCALAR, ``SIZE(a)`` answered 1, and SELECT RANK lost the
+                # selector rank it exists to switch on (measured:
+                # gap_dg_PR96726/7/8 and the assumed_rank family).  The
+                # marker is the same ``":"`` an assumed-shape dimension
+                # states, which is also what the rank-erased ABI binds.
+                self.advance()   # first '.'
+                self.advance()   # second '.'
+                dims.append([":"])
             else:
                 bound = self._read_dim_expr()
                 if bound is None:

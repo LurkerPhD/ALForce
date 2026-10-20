@@ -8116,6 +8116,18 @@ def _array_value_materializer(ea: Any, elem_name: str, rank: int,
         # temporary being declared here is a copy by construction anyway.
         value_expr = CppMethodCall(target=value_expr, method="to_arr",
                                    args=[])
+    if isinstance(value_expr, CppMethodCall) \
+            and value_expr.method == "to_arr_ranked" \
+            and rank == 1 and value_expr.target is not None:
+        # The RANK-PRESERVING hook keeps the SECTION's rank for the
+        # descriptor, which is right only when the temporary is declared at
+        # that rank.  A rank-ONE container (a rank-one dummy — including an
+        # assumed-rank one, which this ABI carries as a rank-one descriptor)
+        # takes the flat hook: the two walks differ only in the rank they
+        # produce, and a rank-two section cannot initialize a rank-one
+        # ``arr`` (measured: gap_dg_PR95196, gap_dg_assumed_rank_25).
+        value_expr = CppMethodCall(target=value_expr.target,
+                                   method="to_arr", args=[])
     ctx.char_ret_temp_counter += 1
     _name = f"_f2c_arr_{ctx.char_ret_temp_counter}"
     # ── A CHARACTER element whose width is a RUN-TIME value ──

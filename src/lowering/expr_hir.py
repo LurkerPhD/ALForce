@@ -9385,7 +9385,7 @@ def _lower_func_ptr_call(name: str, args_with_len: list,
             return CppVariableRef(name=temp_name2)
     return CppFunctionPtrCall(
         ptr_name=ptr_name, return_type=ret_type,
-        n_args=max(len(args_with_len), 1), call_args=args_with_len)
+        n_args=len(args_with_len), call_args=args_with_len)
 
 def _expand_callee_dummy_lens(expr: Optional[HirExpr], callee: str,
                               ctx: LowerContext,

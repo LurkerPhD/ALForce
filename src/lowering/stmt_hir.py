@@ -1588,6 +1588,27 @@ def _lower_substring_assign(stmt: HirAssignment, tgt: HirExpr, ctx: LowerContext
             if _elt is None:
                 return None
             _hi = hi if tgt.end is not None else CppLiteral(value="-1")
+            # F2018 10.2.1.3: the value is evaluated before any part of the
+            # variable is defined.  One runtime call walks the elements, so a
+            # value that READS this same array is visited while it is being
+            # overwritten — ``c(:)(1:2) = c(2)(2:3)`` read ``c(2)`` after
+            # ``c(2)`` had already been rewritten, giving ``2334`` where the
+            # statement must give ``23yz`` (gap_dg_dependency_45).  Such a
+            # value is materialized once, in the runtime's ONE CHARACTER
+            # value form (``f2c::char_value``, the spelling the MIN/MAX
+            # reduction uses), so the walk reads a copy.
+            if _mentions_name(val, raw_name):
+                from src.abi.names import char_value_fn_name as _cvn
+                ctx.char_ret_temp_counter += 1
+                _t = f"_f2c_wval_{ctx.char_ret_temp_counter}"
+                return [CppVarDecl(name=_t,
+                                   type=CppFundamentalType("auto", 0),
+                                   init_expr=CppFunctionCall(name=_cvn(),
+                                                             args=[val])),
+                        CppExprStmt(expr_obj=CppFunctionCall(
+                            name=_wsa(),
+                            args=[_elt, lo, _hi,
+                                  CppVariableRef(name=_t)]))]
             return [CppExprStmt(expr_obj=CppFunctionCall(
                 name=_wsa(),
                 args=[_elt, lo, _hi, val]))]

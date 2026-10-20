@@ -262,6 +262,25 @@ class _ExprMixin(_ExprHost):
                                                     min_prec)
             if operand is None:
                 return None
+            # The OPERAND is a primary, and a part-ref / substring suffix
+            # belongs to it — ``.TR. this%base`` is ``.TR.(this%base)``, not
+            # ``(.TR. this)%base`` (measured: gfortran rejects
+            # ``.tw. a%v`` when ``.tw.`` takes the whole object, i.e. it
+            # reads the component as the operand).  Leaving the suffix to the
+            # enclosing expression loop attached it to the UnaryOp instead,
+            # and the member's base then had no type (H008 on
+            # gap_dg_typebound_operator_15).  Everything looser than the
+            # operator (``**`` and up) is still left to the caller, which is
+            # what makes ``.TWICE. a ** 2`` mean ``(.TWICE. a) ** 2``.
+            while True:
+                if self.match(TokenKind.DELIMITER, "%") \
+                        or self.match(TokenKind.DELIMITER, "."):
+                    operand = self._parse_member_suffix(operand)
+                    continue
+                sub = self._maybe_substring_suffix(operand)
+                if sub is operand:
+                    break
+                operand = sub
             return UnaryOp(op=tok.value.upper(), operand=operand)
         return self.parse_primary()
 

@@ -1848,28 +1848,6 @@ def widest_integer_operand_width(cpp_types: Any) -> int | None:
     return best
 
 
-# ── Intrinsics whose REAL/COMPLEX dummy reads a BOZ's BITS ────────
-#
-# A BOZ literal constant has no type of its own (F2018 7.9).  Used as an
-# actual argument, gfortran converts it to the type and kind of the dummy
-# argument — and for a REAL or COMPLEX dummy that conversion is by TRANSFER
-# of the bit pattern (gfortran's documented BOZ extension; measured on 15.2:
-# ``REAL(Z'50CB9F09')`` is 2.732958e10, the float whose bits those are, while
-# ``INT(Z'3333')`` is the VALUE 13107).  The conversions below are the ones
-# whose value argument may be a real, so a BOZ actual reaching them is
-# reinterpreted; every other intrinsic's BOZ actual keeps its VALUE (INT,
-# IAND, IOR, ...), which is the other half of the same rule.
-#
-# The name set states the RULE, not a list tuned to one fixture: a conversion
-# whose result is REAL or COMPLEX is exactly the family F2018 16.9 gives a
-# type-conversion argument that may be REAL.
-BOZ_BIT_ARG_INTRINSICS = frozenset({
-    "REAL", "FLOAT", "SNGL",       # -> default REAL kind
-    "DBLE", "DFLOAT",              # -> DOUBLE PRECISION
-    "CMPLX", "COMPLEX",            # component kind from KIND= or default
-    "DCMPLX",                      # -> DOUBLE COMPLEX
-})
-
 # ── Complete set of Fortran intrinsic names handled by alforce ────
 # This is the union of:
 #   - FORTRAN_INTRINSIC_TO_C keys (mapped to runtime C++ functions)

@@ -6328,8 +6328,7 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
                           raw_args: List[Optional[HirExpr]],
                           ctx: LowerContext) -> CppExpression:
     """Lower an intrinsic function call to C++ runtime call."""
-    from src.hir.nodes import HirVariable as _HirVar, \
-        HirLiteral as _HirLiteral
+    from src.hir.nodes import HirVariable as _HirVar
     args_exprs = []
     # The HIR node each lowered argument came from, index-aligned with
     # ``args_exprs``.  Keying a decision on the lowered CppExpression alone
@@ -7036,10 +7035,8 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
             args_exprs = [args_exprs[0]]
             if expr.name.upper() in ("INT", "IFIX", "IDINT"):
                 c_name = int_cast_type_name(kind_val)
-                _boz_real_width = None
             else:
                 c_name = real_cast_type_name(kind_val)
-                _boz_real_width = kind_val
 
     # CMPLX(x, y, KIND) — the result KIND is COMPLEX's own, not REAL's or
     # INT's: it names the COMPONENT width and picks a DIFFERENT constructor.

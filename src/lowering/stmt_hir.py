@@ -7014,10 +7014,12 @@ def _lower_proc_pointer_value(target: Optional[HirExpr],
                 _own_module_var_ref as _omvr)
             from src.abi.mangle import safe_ident as _si
             return _omvr(name, ctx) or CppVariableRef(name=_si(name))
+        from src.lowering.expr_hir import defined_bind_c_symbol as _dbcs
         return wrap_proc_pointer_target(
             name, is_param=gs.is_dummy_param(name),
             mod_name=module_proc_owner(name, ctx),
-            is_internal=gs.is_internal_procedure(name))
+            is_internal=gs.is_internal_procedure(name),
+            bind_c_name=_dbcs(name, ctx))
     # A component or another procedure pointer already holds the address.
     return lower_expr(target, ctx)
 

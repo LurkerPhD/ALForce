@@ -1942,7 +1942,8 @@ def _lower_variable(expr: HirVariable, ctx: LowerContext) -> CppExpression:
         return _wppt2(name, is_param=False,
                       mod_name=module_proc_owner(name, ctx),
                       is_internal=ctx.global_symbols.is_internal_procedure(
-                          name))
+                          name),
+                      bind_c_name=defined_bind_c_symbol(name, ctx))
 
     # USE-imported variable from an external (unconverted) module: reference
     # its Fortran-mangled linker symbol (F2C_ABI_MODULE) instead of a bare name.
@@ -8851,7 +8852,16 @@ def _lower_func_ptr_call(name: str, args_with_len: list,
     sym = ctx.global_symbols.get(name)
     ret_type = default_real_type_name(ctx.real_width)  # F77 implicit REAL
     _sym_t = getattr(sym, 'cpp_type', None) if sym is not None else None
-    if _sym_t is not None:
+    # A PROCEDURE entity's cpp_type is its STORAGE — the opaque code address
+    # (``procedure_designator_cpp_type``) — never what a call THROUGH it
+    # returns.  Reading it as the result type cast the call to
+    # ``void*(*)(...)`` and the caller compared that against a REAL
+    # (measured: gap_dg_proc_ptr_10's ``procedure(real), pointer :: arg1``
+    # with ``arg1(0) /= 7``).  The honest answer when nothing else states
+    # one is the implicit first-letter type below, which is exactly the
+    # Fortran rule for a procedure whose result type was never declared.
+    from src.hir.type_identity import is_procedure_cpp_type as _ipcd
+    if _sym_t is not None and not _ipcd(_sym_t):
         ret_type = _emit_type_str(_sym_t)
     # The dummy's INTERFACE states the result type (F2018 15.4.3.2), and
     # that declaration outranks the IMPLICIT first-letter rule: a

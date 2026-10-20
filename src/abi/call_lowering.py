@@ -792,7 +792,8 @@ def _wrap_external_dummy(ea: object,
 
 def wrap_proc_pointer_target(name: str, is_param: bool,
                              mod_name: str = "",
-                             is_internal: bool = False) -> CppExpression:
+                             is_internal: bool = False,
+                             bind_c_name: str = "") -> CppExpression:
     """C++ value for the right-hand side of a procedure-pointer assignment.
 
     A procedure pointer's value is a code address, and the whole ABI models
@@ -832,7 +833,8 @@ def wrap_proc_pointer_target(name: str, is_param: bool,
     return CppReinterpretCast(
         target_type="void*",
         inner=CppAddrOf(inner=CppVariableRef(
-            name=DEFAULT_TARGET.declared_symbol(name, mod_name))))
+            name=bind_c_name or DEFAULT_TARGET.declared_symbol(
+                name, mod_name))))
 
 
 def _wrap_char_star(arg_expr: CppExpression, ea: object, temp_counter: int,

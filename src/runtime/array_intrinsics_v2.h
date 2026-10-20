@@ -2981,6 +2981,31 @@ template<typename T> inline T eoshift_default_boundary() {
     return eoshift_boundary_for(T{});
 }
 
+// ── "BOUNDARY was not written" as a VALUE ────────────────────────────────
+//
+// EOSHIFT's optional arguments are ``[BOUNDARY] [, DIM]`` (F2018 16.9.71), so
+// a call that writes DIM by keyword may omit BOUNDARY — and the C++
+// spelling the lowering emits is POSITIONAL.  There, a third argument that
+// is an INTEGER is ambiguous by construction: ``eoshift(a, shift, 3)`` is
+// "DIM = 3" when BOUNDARY is absent and "BOUNDARY = 3" when it is not, and
+// the runtime's BOUNDARY parameter has no tag to tell them apart.  Dropping
+// the absent slot produced exactly that short call, and an INTEGER element
+// BOUNDARY could then be read as DIM (measured: gap_dg_shift-kind_2 and
+// gap_dg_optional_dim_3 both shifted along dimension 0).
+//
+// So the lowering fills the slot instead, with THIS value: the element
+// type's default boundary, as a type that converts to whatever the callee's
+// BOUNDARY parameter is.  One value, no overload and no table of element
+// types — ``eoshift_default_boundary<T>()`` is the single authority for
+// "what an absent BOUNDARY means", and it is already overloaded per element
+// family (the string header replaces ``T{}`` with blanks).
+struct default_boundary_t {
+    template<typename T>
+    operator T() const { return eoshift_default_boundary<T>(); }
+};
+inline constexpr default_boundary_t default_boundary{};
+
+
 // No-DIM form (Fortran default DIM=1): legal for any rank.
 template<typename T, int N>
 inline arr<T, N> eoshift(const arr<T, N>& a, f2c_i4 shift) {

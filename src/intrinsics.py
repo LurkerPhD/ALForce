@@ -133,7 +133,16 @@ KEYWORD_DUMMY_ORDER: Dict[str, Tuple[Tuple[str, ...],
     # it, so the slot is DROPPED rather than guessed here; an omitted DIM is
     # the standard's 1.
     "CSHIFT":  (("array", "shift", "dim"), {2: "1"}),
-    "EOSHIFT": (("array", "shift", "boundary", "dim"), {2: None, 3: "1"}),
+    # EOSHIFT's BOUNDARY slot is FILLED, not dropped, even though the
+    # runtime's own no-boundary overloads state the default: the emitted call
+    # is POSITIONAL, so a DIM sitting where BOUNDARY would be is the same
+    # spelling as an INTEGER boundary (F2018 16.9.71 lists BOUNDARY first).
+    # ``f2c::default_boundary`` is that default as a VALUE — it converts to
+    # the callee's boundary parameter of whatever element type ARRAY has.
+    # Measured: ``eoshift(r, shift=s1, dim=d1)`` shifted along dimension 0
+    # (gap_dg_shift-kind_2, gap_dg_optional_dim_3).
+    "EOSHIFT": (("array", "shift", "boundary", "dim"),
+                {2: "f2c::default_boundary", 3: "1"}),
     # F2018 16.9.170 — SELECTED_REAL_KIND([P, R, RADIX]).  Every dummy has a
     # VALUE default (0, 0 and 2), and a positional C++ call cannot skip a
     # leading one: without the fill, ``selected_real_kind(radix=2)`` bound

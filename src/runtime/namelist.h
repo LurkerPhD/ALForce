@@ -802,15 +802,30 @@ struct namelist_read_builder {
     }
 
     // Integer read
+    //
+    // The value must BE an integer: an INTEGER object takes an integer
+    // literal (sign, digits, optional kind suffix — F2018 10.11.6 makes
+    // blanks in an input field insignificant), and anything else is the
+    // conversion error 12.11.5 reports through IOSTAT.  ``atoll`` instead
+    // stops at the first character it cannot use and returns what it has —
+    // it read the deck's ``42.36`` into an INTEGER component as 42 and
+    // reported success (measured: gap_dg_namelist_96's second group).
     template<typename T,
         typename std::enable_if<std::is_integral<T>::value, int>::type = 0>
     namelist_read_builder& add(const char* varname, T& value) {
         if (error_code) return *this;
         _subs subs;
         char v[4096];
-        if (_scan_group(varname, subs, v, sizeof(v)))
-            value = (T)std::atoll(_clean_real(_token(v).c_str()).c_str());
-        else if (!_group_found) error_code = 1;   // no such group in the stream
+        if (_scan_group(varname, subs, v, sizeof(v))) {
+            long long iv = 0;
+            if (!_nml_int_value(_token(v).c_str(), iv)) {
+                error_code = 4;
+                return *this;
+            }
+            value = (T)iv;
+        } else if (!_group_found) {
+            error_code = 1;   // no such group in the stream
+        }
         return *this;
     }
 
@@ -1878,18 +1893,46 @@ private:
         return p;
     }
 
+    // ONE INTEGER value from *s*: an optional sign, digits, an optional kind
+    // suffix (``1_8``), blanks between any of them (F2018 10.11.6 makes
+    // blanks in an input field insignificant).  False when the text states
+    // anything else — it is the caller's whole value that must be an
+    // integer, not the prefix ``atoll`` happens to accept.
+    static bool _nml_int_value(const char* s, long long& out) {
+        const char* p = s;
+        bool neg = false, any = false;
+        while (*p == ' ' || *p == '\t') ++p;
+        if (*p == '+' || *p == '-') { neg = (*p == '-'); ++p; }
+        long long v = 0;
+        for (; *p && *p != '_'; ++p) {
+            if (*p == ' ' || *p == '\t') continue;
+            if (!_is_digit(*p)) return false;
+            any = true;
+            v = v * 10 + (*p - '0');
+        }
+        if (*p == '_') {
+            ++p;
+            if (!_is_digit(*p)) return false;
+            while (_is_digit(*p) || *p == ' ' || *p == '\t') ++p;
+            if (*p) return false;
+        }
+        if (!any) return false;
+        out = neg ? -v : v;
+        return true;
+    }
+
+    // The ONE value at the start of *p*, read by the same end-of-value rule
+    // every other scanner here uses (``_value_end``): a blank separates
+    // namelist values exactly as a comma does (F2018 10.11.3.3), so a token
+    // runs on past a blank only inside quotes.  Scanning to the next comma
+    // instead made ``chan = 1   '#1 '    10`` one "token" of ``1   '#1 '
+    // 10`` for the INTEGER component, and ``atoll`` read 1 out of that and
+    // never saw the rest (measured: gap_dg_namelist_96).
     static std::string _token(char* p) {
         while (*p == ' ' || *p == '\t') ++p;
-        if (*p == '\'' || *p == '"') {
-            char quote = *p++;
-            char* end = strchr(p, quote);
-            return end ? std::string(p, end - p) : std::string(p);
-        }
-        char* end = p;
-        while (*end && *end != ',' && *end != '\n' && *end != '/') ++end;
-        char* e = end;
-        while (e > p && (e[-1] == ' ' || e[-1] == '\t')) --e;
-        return std::string(p, e - p);
+        char* const start = p;
+        char* const end = _value_end(p);
+        return _unquote(std::string(start, end - start));
     }
 
     // Strip one layer of surrounding quotes, if present (the array run's

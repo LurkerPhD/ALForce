@@ -75,6 +75,16 @@ struct scalar_ptr {
     // be two.
     scalar_ptr(null_ptr_t) : ptr_(nullptr) {}
 
+    // A structure constructor's ALLOCATABLE component: ``t{value}`` stores
+    // the value IN the component, so the descriptor ALLOCATES it (F2018
+    // 7.5.6 / 10.2.1.3 — the same rule ``operator=(const T&)`` below
+    // states for an intrinsic assignment, and the same one a bare
+    // assignment to an unallocated allocatable has).  Without it the braced
+    // initializer had no way to reach the component's storage and the
+    // whole constructor failed to compile (measured:
+    // gap_dg_finalize_38's ``notfinalizable{simple{42}}``).
+    scalar_ptr(const T& v) : ptr_(new T(v)), owned_(true) {}
+
     // Fortran pointer assignment: p => target  →  p = &target
     scalar_ptr& operator=(T* p) { ptr_ = p; owned_ = false; return *this; }
     scalar_ptr& operator=(std::nullptr_t) {

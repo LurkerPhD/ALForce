@@ -4222,6 +4222,27 @@ def _lower_hir_select_type(stmt: HirSelectType, hu: HirUnit,
         return _lower_dynamic_select_type(stmt, hu, ctx, declared,
                                           call_lowerer, flow_info)
 
+    # A selector bound to a synthetic designator is evaluated ONCE here
+    # (F2018 11.1.3), whether or not a guard needs the run-time type: the
+    # branch bodies refer to that name, and the selector's own expression is
+    # not re-evaluated per reference.
+    prelude: List[CppStatement] = []
+    if stmt.bind_name and stmt.selector is not None:
+        sel_expr = lower_expr(stmt.selector, ctx)
+        if sel_expr is not None:
+            # A SECTION selector is a view VALUE (a descriptor plus offsets),
+            # not an object: it is materialized once here and is safe to copy
+            # into the designator, while ``auto&`` cannot bind it at all
+            # ("cannot bind non-const lvalue reference ... to an rvalue").
+            from src.cpp_ir.expressions import CppSliceRef as _CSlR
+            _by_value = isinstance(sel_expr, _CSlR)
+            prelude = [CppVarDecl(
+                name=stmt.bind_name,
+                type=(CppFundamentalType("auto", 0) if _by_value
+                      else CppReferenceType(
+                          pointee_type=CppFundamentalType("auto", 0))),
+                init_expr=sel_expr)]
+
     # Walk the branches from the LAST to the first: a statically-true guard
     # wins over every branch after it, and the earliest true guard wins.
     chain: List[CppStatement] = []
@@ -4246,7 +4267,7 @@ def _lower_hir_select_type(stmt: HirSelectType, hu: HirUnit,
     if reachable:
         chain = _lower_body(stmt.default_body, hu, ctx, declared,
                             call_lowerer, flow_info)
-    return chain or None
+    return (prelude + chain) if chain else None
 
 
 def _lower_dynamic_select_type(stmt: HirSelectType, hu: HirUnit,
@@ -4316,17 +4337,22 @@ def _lower_dynamic_select_type(stmt: HirSelectType, hu: HirUnit,
             # even be tested (F2018 11.1.3.3 evaluates guards in order, but
             # a false one has no effect on the selected branch).
             continue
-        if br.dynamic and isinstance(stmt.selector, HirVariable):
+        if br.dynamic and (bind_name or isinstance(stmt.selector, HirVariable)):
             # The typed view below SHADOWS the associate name inside this
             # branch (F2018 11.1.3), and the HIR keeps the selector's type —
             # so the strategies that read a statement's HIR type must be told
-            # the name denotes the guard's type here.
-            ctx.dyn_branch_shadow.add(stmt.selector.name.lower())
+            # the name denotes the guard's type here.  The name they must be
+            # told about is the one the body's references lower to: the
+            # synthetic designator when the selector was bound to one.
+            _shadow = bind_name or (
+                stmt.selector.name.lower()
+                if isinstance(stmt.selector, HirVariable) else "")
+            ctx.dyn_branch_shadow.add(_shadow)
             try:
                 body = _lower_body(br.body, hu, ctx, declared,
                                    call_lowerer, flow_info)
             finally:
-                ctx.dyn_branch_shadow.discard(stmt.selector.name.lower())
+                ctx.dyn_branch_shadow.discard(_shadow)
         else:
             body = _lower_body(br.body, hu, ctx, declared, call_lowerer,
                                flow_info)
@@ -4351,15 +4377,18 @@ def _dynamic_select_bind_name(stmt: HirSelectType,
                               ctx: LowerContext) -> str:
     """The C++ identifier a dynamic SELECT TYPE branch must SHADOW.
 
-    The AST→HIR bridge binds the associate name to the SELECTOR's own
-    designator, so a reference inside the branch lowers to the selector's
-    name (``select type (x)``: ``x``; ``select type (d => x)``: also ``x``).
-    The typed view is therefore declared under THAT name, and the branch body
-    — which the emitter writes inside the guard's braces — sees it instead of
-    the descriptor.  Empty when the selector is not a plain name: there is
-    nothing to shadow, and the branch body is left as the alias lowering
-    spelled it.
+    The associate name denotes the SELECTOR's value, never a re-spelling of
+    its syntax (F2018 11.1.3: it is a variable, and inside a branch it has
+    the guard's declared type).  The AST→HIR bridge therefore binds it to a
+    synthetic designator (``HirSelectType.bind_name``) that the construct
+    declares once, holding the selector's value; the typed view is declared
+    under THAT name, and the branch body — which the emitter writes inside
+    the guard's braces — sees it instead of the descriptor.  Empty when the
+    selector is not a designator: there is nothing to shadow, and the branch
+    body keeps whatever the source spelled.
     """
+    if stmt.bind_name:
+        return stmt.bind_name
     if not isinstance(stmt.selector, HirVariable):
         return ""
     fname = stmt.selector.name.lower()
@@ -6349,9 +6378,18 @@ def _lower_hir_pointer_assign(stmt: HirPointerAssignment, ctx: LowerContext) -> 
     pname = stmt.pointer_name
     if not pname:
         return None
-    safe_p = _safe_ident(pname)
     gs = ctx.global_symbols
     psym = gs.get(pname.lower())
+    # The LHS identifier is the symbol's own, exactly as every other
+    # reference to it is: `DeclResolutionPass` records the ONE spelling the
+    # declaration used, and for an ARRAY-valued function result that spelling
+    # is the escaped ``cpp_name`` (``_apply_array_result_view`` declares the
+    # view under it, because a lambda of the same name exists in scope).
+    # Spelling ``_safe_ident(name)`` here named the LAMBDA — "use of
+    # 'return_pointer' before deduction of 'auto'" (measured:
+    # gap_dg_unlimited_polymorphic_21's ``return_pointer => this%component``).
+    safe_p = ((getattr(psym, 'cpp_name', '') or '') if psym is not None
+              else '') or _safe_ident(pname)
     # The LHS is a reference like any other, so a function RESULT variable
     # (``f => target`` inside ``function f()``) takes the same ``_ret_<name>_``
     # identity the reference side reads from ``_ret_var_name`` — the ONE
@@ -6553,7 +6591,9 @@ def _lower_member_ptr_assign(stmt: HirPointerAssignment,
     if _is_scalar_ptr_object_ref(stmt.target, ctx):
         return _lower_ptr_object_alias(stmt.target, lhs, ctx)
     if _is_poly_object_type(getattr(stmt.pointer_target, 'cpp_type', None)):
-        return _lower_poly_ptr_assign(stmt.target, lhs, ctx)
+        return _lower_poly_ptr_assign(stmt.target, lhs, ctx,
+                                      getattr(stmt.pointer_target,
+                                              'cpp_type', None))
     # An ARRAY-pointer component is the container ``f2c::ptr_array<T>``, so
     # the statement is that container's own binding operation — the same
     # ``bind_to`` a named array pointer uses.  The KIND is read off the
@@ -6675,7 +6715,7 @@ def _lower_data_ptr_assign(target: Optional[HirExpr], lhs: CppExpression,
     if target is None:
         return None
     if _is_poly_object_type(lhs_type):
-        return _lower_poly_ptr_assign(target, lhs, ctx)
+        return _lower_poly_ptr_assign(target, lhs, ctx, lhs_type)
     if _is_null_intrinsic_call(target):
         # ``null()`` is the only spelling Fortran gives a disassociated
         # pointer, and it is a target in NEITHER sense below — there is no
@@ -6777,7 +6817,9 @@ def _is_poly_object_type(t: Any) -> bool:
 
 
 def _lower_poly_ptr_assign(target: Optional[HirExpr], lhs: CppExpression,
-                           ctx: LowerContext) -> Optional[List[CppStatement]]:
+                           ctx: LowerContext,
+                           lhs_type: Any = None
+                           ) -> Optional[List[CppStatement]]:
     """``p => target`` where ``p`` is a ``CLASS(*)`` pointer.
 
     The association SHARES the target (F2018 10.2.2), and an unlimited
@@ -6787,6 +6829,11 @@ def _lower_poly_ptr_assign(target: Optional[HirExpr], lhs: CppExpression,
 
     A target that is itself a polymorphic object has its own token, so it is
     shared with ``bind_from`` (a pointer assignment never copies its target).
+
+    RANK matters to the spelling: a scalar descriptor's ``bind_ptr`` takes a
+    single object, while an ARRAY pointer's descriptor has to take the whole
+    shape (``f2c::poly_bind_ptr``), so the LHS type — the pointer object's
+    own declared type — selects between them.
     """
     from src.type_mapping import poly_tag_for_cpp_type
     if target is None:
@@ -6794,6 +6841,8 @@ def _lower_poly_ptr_assign(target: Optional[HirExpr], lhs: CppExpression,
     rhs = lower_expr(target, ctx)
     if rhs is None:
         return None
+    from src.cpp_ir.cpp_types import CppArrayType as _CArrT
+    _lhs_is_array = isinstance(lhs_type, _CArrT)
     if _is_null_intrinsic_call(target):
         return [CppExprStmt(expr_obj=CppBinaryOp(
             left=lhs, op=" = ", right=CppLiteral(value="nullptr")))]
@@ -6812,9 +6861,18 @@ def _lower_poly_ptr_assign(target: Optional[HirExpr], lhs: CppExpression,
     # same length a native descriptor carries.  Without it ``p => s`` left the
     # association zero-length and every read through a ``character(*)`` guard
     # saw an empty string (measured: gap_dg_class_result_5).
+    _len = _poly_target_char_len(target, rhs, ctx)
+    if _lhs_is_array:
+        # An ARRAY pointer's descriptor takes the target's SHAPE with it, so
+        # the association is the array descriptor's own operation rather than
+        # a member (the scalar target is not an object it could take).
+        _aargs: List[CppExpression] = [lhs, rhs, CppLiteral(value=tag_expr)]
+        if _len is not None:
+            _aargs.append(_len)
+        return [CppExprStmt(expr_obj=CppFunctionCall(
+            name="f2c::poly_bind_ptr", args=_aargs))]
     _args: List[CppExpression] = [CppAddrOf(inner=rhs),
                                   CppLiteral(value=tag_expr)]
-    _len = _poly_target_char_len(target, rhs, ctx)
     if _len is not None:
         _args.append(_len)
     return [CppExprStmt(expr_obj=CppMethodCall(

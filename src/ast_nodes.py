@@ -971,6 +971,11 @@ class TypeDeclaration(ASTNode):
     # resolves up the chain).  Recorded from the type statement's
     # type-attr-spec-list, which is where the standard puts it.
     extends: str = ""
+    #: ``FINAL :: name [, name]...`` (R454): the finalization subroutines of
+    #: this type.  They are not callable bindings — the standard applies them
+    #: at the points F2018 7.5.6.3 lists — so they are recorded on their own
+    #: rather than as ``bindings``.
+    finals: list = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.TYPE_DECLARATION

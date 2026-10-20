@@ -377,6 +377,14 @@ struct poly {
     size_t len = 0;          // CHARACTER length of the dynamic value
     bool owns = true;        // false for an association (``p => q``)
 
+    poly() = default;
+    // ``class(*), pointer :: p => NULL()`` — the DISASSOCIATED state, which
+    // is a state of this descriptor (no value, no tag).  Spelled as a
+    // constructor so a declaration's initializer keeps the one
+    // ``null_ptr()`` form every pointer declaration uses.
+    poly(null_ptr_t) {}
+    poly(std::nullptr_t) {}
+
     // The number of storage units this value's ``destroy``/``clone`` take.
     size_t stretch() const {
         return (type && type->category == poly_character) ? len : 1;
@@ -422,6 +430,12 @@ struct poly {
         return *this;
     }
     poly& operator=(std::nullptr_t) {
+        data = nullptr;
+        type = nullptr;
+        len = 0;
+        return *this;
+    }
+    poly& operator=(null_ptr_t) {
         data = nullptr;
         type = nullptr;
         len = 0;
@@ -807,6 +821,24 @@ inline void poly_move_alloc(poly_array<N>& from, poly_array<N>& to) {
     from.deallocate();
 }
 
+// MOVE_ALLOC(FROM, TO) with a CONCRETE array source and an unlimited-
+// polymorphic array target (F2018 16.9.137).  Same statement as the scalar
+// overload above, one rank up: TO takes FROM's allocation, shape and
+// dynamic type, and FROM is left deallocated.  The dynamic type is FROM's
+// DECLARED type — the token the lowering supplies, because the C++ type
+// alone cannot state it.  FROM is an ABI descriptor or an owning array, so
+// the transfer is spelled through the target's own ``assign_from`` (which
+// reads the container's storage) and the source's own ``deallocate``.
+template<typename A, int N>
+inline void poly_move_alloc(A& from, poly_array<N>& to, const poly_type* tag) {
+    if (!allocated(from)) {
+        to.deallocate();
+        return;
+    }
+    to.assign_from(from, tag);
+    from.deallocate();
+}
+
 // The array-shaped surface the view builder reads, whichever container the
 // actual is: an owning ``arr`` answers ``to_arr()`` with itself, while a
 // ``ptr_array``/descriptor answers the same members directly.
@@ -923,6 +955,28 @@ inline poly_array<N> make_poly_array(
     return p;
 }
 
+// ``p => target`` where ``p`` is a ``CLASS(*), POINTER :: p(:)`` and the
+// target is an ARRAY DESIGNATOR (F2018 10.2.2): the descriptor SHARES the
+// target's storage — it allocates nothing and copies nothing — and takes
+// the target's shape and lower bounds.  The tag is the target's declared
+// type, supplied by the lowering (the one layer that knows it), exactly as
+// the scalar ``poly::bind_ptr`` receives it.
+template<int N, typename A>
+inline void poly_bind_ptr(poly_array<N>& p, const A& target,
+                          const poly_type* tag,
+                          size_t elen = POLY_LEN_FROM_VALUE) {
+    const auto& a = poly_arr_of(target);
+    p._data = const_cast<void*>(poly_data_of(a));
+    p.type = tag;
+    p.len = (elen == POLY_LEN_FROM_VALUE) ? poly_first_elem_len(a) : elen;
+    for (int d = 0; d < N; ++d) {
+        p._ext[d] = static_cast<ptrdiff_t>(a.extent(d));
+        p._lb[d] = static_cast<ptrdiff_t>(a.lbound(d));
+    }
+    p.has_lower = true;
+    p.owns = false;      // the target owns its storage, not this association
+}
+
 // A NON-OWNING descriptor over an actual's own storage — the association an
 // assumed-shape class(*) dummy needs (F2018 15.5.2.4: the dummy denotes the
 // actual's elements, so a write through it must land on them).
@@ -988,14 +1042,19 @@ inline bool poly_type_is(const poly& p, const poly_type* guard, int guard_kind) 
 }
 
 // ``CLASS IS (spec)``: the dynamic type is the guard's or an extension of it.
-inline bool poly_class_is(const poly& p, const poly_type* guard) {
+// ``guard_kind`` is the guard's KIND when it states one and 0 otherwise —
+// the same rule ``poly_type_is`` uses (F2018 11.1.3.3: an un-kinded spec
+// matches any kind), which is why the two predicates take the same argument
+// list.
+inline bool poly_class_is(const poly& p, const poly_type* guard,
+                          int guard_kind = 0) {
     if (p.data == nullptr) return false;
     if (!poly_tag_matches(p.type)) return false;
     if (p.type->category != guard->category) return false;
     if (p.type->category != poly_derived) {
         // An intrinsic type extends nothing: CLASS IS is the same answer as
         // TYPE IS for it.
-        return p.type == guard || p.type->kind == guard->kind;
+        return detail::poly_token_eq(p.type, guard, guard_kind);
     }
     for (const poly_type* t = p.type; t != nullptr; t = t->extends) {
         if (t == guard) return true;
@@ -1015,12 +1074,13 @@ inline bool poly_type_is(const poly_array<N>& p, const poly_type* guard,
 }
 
 template<int N>
-inline bool poly_class_is(const poly_array<N>& p, const poly_type* guard) {
+inline bool poly_class_is(const poly_array<N>& p, const poly_type* guard,
+                          int guard_kind = 0) {
     if (p._data == nullptr) return false;
     if (!poly_tag_matches(p.type)) return false;
     if (p.type->category != guard->category) return false;
     if (p.type->category != poly_derived) {
-        return p.type == guard || p.type->kind == guard->kind;
+        return detail::poly_token_eq(p.type, guard, guard_kind);
     }
     for (const poly_type* t = p.type; t != nullptr; t = t->extends) {
         if (t == guard) return true;
@@ -1033,6 +1093,21 @@ inline bool poly_class_is(const poly_array<N>& p, const poly_type* guard) {
 // ALLOCATED() of a polymorphic entity (F2018 16.9.16).
 inline f2c_l4 allocated(const poly& p) {
     return p.data != nullptr ? F2C_TRUE4 : F2C_FALSE4;
+}
+
+// ASSOCIATED() of a polymorphic POINTER (F2018 16.9.160).  A
+// ``class(*), pointer`` and a ``class(*), allocatable`` share this
+// descriptor, and the two intrinsics ask the same question of it — whether
+// it holds a value — exactly as ``allocated(scalar_ptr)`` and
+// ``associated(scalar_ptr)`` do for the typed descriptors.  Without this
+// overload the reference had no candidate (measured:
+// gap_dg_unlimited_polymorphic_21/23's ``associated(e%info)``).
+inline f2c_l4 associated(const poly& p) {
+    return p.data != nullptr ? F2C_TRUE4 : F2C_FALSE4;
+}
+template<int N>
+inline f2c_l4 associated(const poly_array<N>& p) {
+    return p._data != nullptr ? F2C_TRUE4 : F2C_FALSE4;
 }
 template<int N>
 inline f2c_l4 allocated(const poly_array<N>& p) {

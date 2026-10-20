@@ -681,9 +681,30 @@ class ExprTypeResolutionPass(Pass):
         if sel is not None:
             self._walk(sel)
         self._resolve_select_type_guards(node)
-        sel_name = (sel.name.lower()
-                    if isinstance(sel, HirVariable) and sel.name else "")
+        # The name the branch bodies' references lower to: the synthetic
+        # designator the associate name is bound to when the bridge minted
+        # one, else the selector's own name.
+        sel_name = (node.bind_name or
+                    (sel.name.lower()
+                     if isinstance(sel, HirVariable) and sel.name else ""))
         sel_type = getattr(sel, 'cpp_type', None) if sel is not None else None
+        if node.bind_name:
+            # The designator holds the SELECTOR's value, so outside a guarded
+            # block a reference to the associate name has the selector's
+            # type.  Inside a branch the guard's binding below is pushed
+            # later and therefore wins (the stack is searched innermost
+            # first).
+            if sel_type is not None:
+                self._select_bindings.append((node.bind_name, sel_type))
+        try:
+            self._walk_select_branches(node, sel_name, sel_type)
+        finally:
+            if node.bind_name:
+                self._select_bindings.pop()
+
+    def _walk_select_branches(self, node: HirSelectType, sel_name: str,
+                              sel_type: Optional[CppType]) -> None:
+        """Walk every branch body under its own guard binding."""
 
         def _walk_body(body: Any) -> None:
             for stmt in body or []:

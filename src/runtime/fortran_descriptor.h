@@ -929,6 +929,36 @@ public:
             return *_arr->_elem_ptr(off);
         }
 
+        // The 1-based Fortran element accessor, mirroring ``flat_elem``.
+        // A SECTION is an array VALUE of its own rank (F2018 9.5.3.2), and
+        // every other array type in this runtime answers ``v(i, ...)`` —
+        // ``arr``, ``arrs_section``, the descriptor itself and the
+        // whole-array part reference.  Without it an element of a section
+        // could not be named at all, which is what an associate name bound
+        // to a section selector needs (F2018 11.1.3: inside the construct
+        // the name denotes that array; measured: gap_dg_select_type_42's
+        // ``associate_name(2)`` over ``bag%component_array(1,:)``).
+        template<typename... I,
+                 std::enable_if_t<(sizeof...(I) >= 1)
+                     && ((sizeof...(I) == R) || sizeof...(I) == 1)
+                     && (std::is_convertible_v<std::decay_t<I>, int> && ...),
+                     int> = 0>
+        T& operator()(I... idx) const {
+            int is[] = {static_cast<int>(idx)...};
+            int n = static_cast<int>(sizeof...(I));
+            if (n == 1) return flat_elem(is[0] - 1);
+            // Multi-subscript: one subscript per SECTION dimension, in
+            // Fortran order (column-major within the section's own shape —
+            // the same order ``flat_elem`` walks).
+            ptrdiff_t off = _base_off;
+            for (int k = 0; k < R; ++k) {
+                int d = _dim[k];
+                off += (_start[k] + (is[k] - 1) * _step[k]
+                        - _arr->_lbound(d)) * _arr->_stride_elems(d);
+            }
+            return *_arr->_elem_ptr(off);
+        }
+
         // Column-major element-wise traversal (innermost dim varies fastest),
         // addressing through the descriptor's own strides so non-contiguous
         // views are covered too.  Each range dim traverses its own
@@ -1242,9 +1272,21 @@ public:
     // returned as a value copy lost every LHS write).  Read paths consume
     // it through to_arr() (contiguous sections → non-owning view, otherwise
     // a copy in column-major order).
+    // A SECTION-TAG subscript: the brace notations and the elided bounds.
+    // One predicate, read by the count of remaining dimensions and by the
+    // accessor's "this is a section, not an element" clause — the two halves
+    // of the same rule, so they cannot disagree about what a tag is.
+    template<typename A>
+    static constexpr bool is_section_tag_v =
+        std::is_same_v<std::decay_t<A>, range>
+        || std::is_same_v<std::decay_t<A>, std::initializer_list<int>>
+        || std::is_same_v<std::decay_t<A>, upto_bound>
+        || std::is_same_v<std::decay_t<A>, from_bound>
+        || std::is_same_v<std::decay_t<A>, all_bound>;
+
     template<typename... Args>
     static constexpr int _slice_range_count =
-        (0 + ... + (std::is_same_v<std::decay_t<Args>, range> ? 1 : 0));
+        (0 + ... + (is_section_tag_v<Args> ? 1 : 0));
 
     template<typename... Args,
              std::enable_if_t<(sizeof...(Args) >= 2) && (sizeof...(Args) == Rank)
@@ -1303,6 +1345,7 @@ public:
     }
     int _sec_arg(int, int v) const { return v; }
     range _sec_arg(int, F2C_DESC_SEC_R il) const { return _sec_arg(il); }
+    range _sec_arg(int, range r) const { return r; }
 #define F2C_DESC_SEC_OP1(T1)                                                \
     template<int _R = Rank, std::enable_if_t<_R == 1, int> = 0>   \
     auto operator()(T1 x1) {\
@@ -1401,6 +1444,30 @@ public:
     F2C_DESC_SEC_OP5(F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_I)
     F2C_DESC_SEC_OP5(F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_R)
 
+    // ... and one form for every subscript that DEDUCES: the typed section
+    // tags (``:``, ``lo:``, ``:hi``) and fixed indices, in any mixture.
+    //
+    // The brace spellings above are enumerated only because C++ cannot
+    // deduce a parameter from a braced-init-list — that is a property of the
+    // language, not of the Fortran rule.  The rule itself is stated ONCE:
+    // each subscript is either a section tag or a fixed index, its position
+    // is its dimension, and the count is the base's rank.  Enumerating
+    // (tag, fixed) COMBINATIONS instead stated a second, narrower rule, and
+    // the two disagreed wherever a combination had not been written down:
+    // ``bag%component_array(1, :)`` — a fixed first subscript beside an
+    // elided second — had no candidate at all, so a whole section of a
+    // native descriptor failed to compile (gap_dg_select_type_42).
+    template<typename... Ts>
+    auto operator()(Ts... args)
+        -> std::enable_if_t<(static_cast<int>(sizeof...(Ts)) == Rank)
+                                && ((std::is_convertible_v<std::decay_t<Ts>, int>
+                                     || is_section_tag_v<std::decay_t<Ts>>)
+                                    && ...)
+                                && (is_section_tag_v<std::decay_t<Ts>> || ...),
+                            slice_view<_slice_range_count<Ts...>>> {
+        return _slice_desc_impl(std::index_sequence_for<Ts...>{}, args...);
+    }
+
     template<typename... Args, size_t... Is>
     slice_view<_slice_range_count<Args...>> _slice_desc_impl(
         std::index_sequence<Is...>, Args... args) {
@@ -1411,12 +1478,16 @@ public:
         int r_idx = 0;
         auto norm = [&](auto arg, int dim) {
             using AT = std::decay_t<decltype(arg)>;
-            if constexpr (std::is_same_v<AT, range>) {
-                ptrdiff_t lb = _lbound(dim);
-                ptrdiff_t ub = lb + _extent(dim) - 1;
-                starts[r_idx] = (int)(arg.start == sec_elided ? lb : arg.start);
-                ends[r_idx]   = (int)(arg.end   == sec_elided ? ub : arg.end);
-                steps[r_idx]  = arg.step;
+            if constexpr (is_section_tag_v<AT>) {
+                // Every tag resolves through the ONE bound authority, which
+                // is also what the row/column section API above reads: a
+                // brace states its own two ends, an elided one takes the
+                // dimension's own bounds, and ``all_bound`` is the whole
+                // dimension (F2018 9.5.3.3 R918).
+                range r = _sec_arg(dim, arg);
+                starts[r_idx] = r.start;
+                ends[r_idx]   = r.end;
+                steps[r_idx]  = r.step;
                 dims[r_idx]   = dim;
                 ++r_idx;
             } else {

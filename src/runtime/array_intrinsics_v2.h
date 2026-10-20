@@ -1547,6 +1547,24 @@ inline auto sum(const A& a) {
     T s = T(0); auto* d = a.data(); for (int i = 0; i < (int)a.capacity(); i++) s += d[i]; return s;
 }
 
+// SUM over any OTHER array representation (a SECTION view, a descriptor, or a
+// whole-array PART REFERENCE).  None of them carries the ``data()`` +
+// ``capacity()`` pair the form above is written against, and each carries
+// ``to_arr()`` — the runtime's ONE materialization hook — so the answer is
+// that form over the materialized value.  The exclusion is the form above's
+// own admit (``is_array_like``): without it every container that has BOTH a
+// ``data()``/``capacity()`` pair and a ``to_arr()`` became ambiguous, since
+// both candidates matched equally well (measured: ``sum(ptr_array)`` and
+// ``sum(implied_do)``).
+// Measured need: ``sum(c%i)``, where the part reference is the array that
+// ``a%c`` denotes over an array base (F2018 9.7.2), had no candidate at all
+// (gap_dg_select_type_48).
+template<typename A,
+         typename std::enable_if_t<
+             _has_to_arr<std::decay_t<A>>::value
+             && !is_array_like<std::decay_t<A>>::value, int> = 0>
+inline auto sum(const A& a) { return f2c::sum(a.to_arr()); }
+
 // ── SHAPE(a) — shape of an array (Fortran inquiry function) ──
 // Fortran standard: SHAPE returns a rank-1 integer array whose elements
 // are the extents of each dimension of a (length == RANK(a)), e.g.

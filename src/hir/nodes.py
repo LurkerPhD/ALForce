@@ -615,9 +615,15 @@ class HirSelectType(HirStmt):
     that denotes it inside the branches (the written one, or the selector's
     own name).  ``branches`` replaces SELECT CASE's selector values with type
     guards; ``default_body`` is ``CLASS DEFAULT`` / ``RANK DEFAULT``.
+
+    ``bind_name`` is the C++ identifier the associate name RESOLVES to: a
+    synthetic designator holding the selector's value, which the branches
+    then shadow with a view of the guard's type (F2018 11.1.3).  It is empty
+    when the selector is not a designator this build can alias.
     """
     selector: Optional[HirExpr] = None
     name: str = ""
+    bind_name: str = ""
     is_rank: bool = False
     branches: List["HirTypeBranch"] = field(default_factory=list)
     default_body: List[HirStmt] = field(default_factory=list)

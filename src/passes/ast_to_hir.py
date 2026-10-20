@@ -1141,6 +1141,14 @@ class FortranASTToHIRPass(Pass):
             return True
         if tt == "MemberAccess":
             return self._is_alias_designator(node.get("target"))
+        if tt == "MemberArrayRef":
+            # A component ELEMENT or SECTION of an array component
+            # (``t%a(1,:)``).  Both are designators; the caller's syntax can
+            # carry the name, and the lowering spells the value — measured:
+            # gap_dg_select_type_42's selector is exactly this shape, and
+            # without it the name stayed a re-spelling of the syntax and the
+            # branch body called a function named after the associate name.
+            return self._is_alias_designator(node.get("target"))
         if tt == "ArrayRef":
             # An ARRAY SECTION (``a(1:2)``) is a variable designator exactly
             # like an element: assignment through the associate name writes
@@ -1871,10 +1879,18 @@ class FortranASTToHIRPass(Pass):
     def _convert_select_type(self, node: dict, label: int) -> HirSelectType:
         """Convert SELECT TYPE / SELECT RANK (F2018 11.1.3).
 
-        The associate name denotes the selector inside every branch, so the
-        same alias mechanism ASSOCIATE uses is pushed while the branches
-        convert.  The SELECTOR is converted BEFORE the binding exists: a
-        name is not in scope in its own selector.
+        The associate name is a VARIABLE distinct from the selector: the
+        selector is evaluated once on entry, and inside a branch the name
+        has the GUARD's declared type — which differs from the selector's
+        own type whenever the guard is `TYPE IS` of an extension.  It is
+        therefore bound to a synthetic designator that denotes the
+        selector's VALUE (the same "expression selector" shape ASSOCIATE
+        uses), never to the selector's syntax: binding the syntax made every
+        reference in the body re-spell the selector, so a branch's typed
+        view had no name to shadow and the body compared/assigned through
+        the polymorphic descriptor (measured: gap_dg_unlimited_polymorphic_26
+        emitted `t.key != "foo"`).  The SELECTOR is converted BEFORE the
+        binding exists: a name is not in scope in its own selector.
         """
         selector_ast = node.get("selector")
         name = (node.get("name") or "").lower()
@@ -1883,11 +1899,29 @@ class FortranASTToHIRPass(Pass):
             name = (selector_ast.get("name") or "").lower()
         selector = self._convert_expr(selector_ast)
         scope: Dict[str, Any] = {}
+        bind_name = ""
         if name and isinstance(selector_ast, dict):
-            scope[name] = selector_ast
+            if self._is_alias_designator(selector_ast):
+                self._assoc_temp_counter += 1
+                bind_name = f"_f2c_selsel_{name}_{self._assoc_temp_counter}"
+                scope[name] = {
+                    "__type__": "Identifier",
+                    "name": bind_name,
+                    "is_associate_temp": True,
+                    "line": selector_ast.get("line", 0),
+                    "col": selector_ast.get("col", 0),
+                    "source_file": selector_ast.get("source_file", ""),
+                    "label": 0,
+                }
+            else:
+                # Not a designator this build can alias: keep the selector's
+                # own syntax so the reference reports its usual diagnostic
+                # instead of silently reading a name that is never declared.
+                scope[name] = selector_ast
         self._assoc_scopes.append(scope)
         try:
             st = HirSelectType(selector=selector, name=name,
+                               bind_name=bind_name,
                                is_rank=bool(node.get("is_rank", False)),
                                label=label)
             for br in node.get("branches", []):
@@ -3105,7 +3139,15 @@ class FortranASTToHIRPass(Pass):
         # indices=[j])).
         conv_target = self._convert_expr(target_node) \
             if isinstance(target_node, dict) else None
-        if raw_indices and isinstance(raw_indices[0], list):
+        # The RANGE test is "does ANY subscript carry a triplet", not "is the
+        # first one a list": a member section's dimension order is arbitrary
+        # (``a(1,:)``, ``a(:,2:n)``, ``a(k,1:m)``), and reading only the
+        # first spelled a trailing triplet through ``_convert_expr``, which
+        # answers nothing for a bound list — the subscript then vanished and
+        # the member came out as the WHOLE array (measured: ``sum(bag%a(1,:))``
+        # emitted ``f2c::sum(bag.a)``).
+        _any_range = any(isinstance(i, (list, tuple)) for i in raw_indices)
+        if raw_indices and _any_range:
             # A single 1-D range is a slice of the member array (kept as
             # HirSubstringRef so reads/writes lower through the slice paths,
             # including the f2c::ido member projection); multi-dimensional

@@ -986,6 +986,12 @@ class TypeDeclaration(ASTNode):
     # (list of TypeBoundProcedure).  Without them a call ``obj%binding(...)``
     # has no declaration to resolve against at all.
     bindings: list = field(default_factory=list)
+    # FINAL procedure names declared in the type's CONTAINS block
+    # (``final :: s1, s2``, F2018 R454), lowercased, in declaration order.
+    # The subroutines are INVOKED — not called by name — when an object of
+    # this type is finalized (F2018 7.5.3.2 / 9.7.3.2), so they are not
+    # bindings: they have no ``%name`` a reference could write.
+    finals: list = field(default_factory=list)
     # EXTENDS(parent) — the parent type's name (lower case, empty when the
     # type has none).  A derived type EXTENDS another in F2018 7.5.1: the
     # child object CONTAINS the parent component, and every component of the

@@ -322,6 +322,14 @@ class LowerContext:
     # resolve to and would lower as a (nonexistent) struct field.
     struct_bindings: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
+    # ── FINAL procedure names (from PassContext struct_defs) ──
+    # struct_name → [final subroutine names] in declaration order (F2018
+    # R454).  ``src/hir/finalize.py`` folds the finalization sequence from
+    # this table plus ``struct_members``; the call sites (scope exit,
+    # DEALLOCATE, assignment) must resolve them through the declared type,
+    # never through a name-keyed side table.
+    struct_finals: Dict[str, List[str]] = field(default_factory=dict)
+
     # ── Procedure-pointer components (from PassContext struct_defs) ──
     # struct_name → member_name → (nopass, declared-init procedure name).
     # A call ``o%p(...)`` through such a component is NOT a type-bound call

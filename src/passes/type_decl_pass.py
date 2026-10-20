@@ -621,6 +621,8 @@ class TypeDeclPass(Pass):
                 name=stmt.name, members=members,
                 extends=getattr(stmt, 'extends', '') or '',
                 module=getattr(stmt, 'module', '') or '',
+                finals=[str(f).lower()
+                        for f in (getattr(stmt, 'finals', None) or [])],
                 bindings=[CppStructBinding(
                     name=b.name, target=b.target, nopass=b.nopass,
                     pass_arg=getattr(b, 'pass_arg', ''),

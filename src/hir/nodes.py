@@ -517,6 +517,14 @@ class HirStructureDef(HirStmt):
     # Type-bound procedure bindings (HirStructureBinding), from the type's
     # CONTAINS block.
     bindings: List[HirStructureBinding] = field(default_factory=list)
+    # FINAL procedure names declared in the type's CONTAINS block
+    # (``final :: s1, s2``, F2018 R454), lowercased, in declaration order.
+    # They are not bindings: finalization INVOKES these subroutines when an
+    # object of the type is finalized (F2018 7.5.3.2 / 9.7.3.2), so no
+    # reference can name them as ``%binding``.  This is the one place the
+    # list lives — the call sites (scope exit, DEALLOCATE, assignment,
+    # dummy entry) ask ``src/hir/finalize.py`` about the declared type.
+    finals: List[str] = field(default_factory=list)
     # EXTENDS(parent) (F2018 7.5.1): the parent type's name, empty when the
     # type is not an extension.  A child object CONTAINS the parent component,
     # so every parent component is a component of the child — the fact the

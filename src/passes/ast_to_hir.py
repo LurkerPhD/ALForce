@@ -2410,6 +2410,9 @@ class FortranASTToHIRPass(Pass):
             ]
             return HirStructureDef(name=name, members=members,
                                    bindings=bindings, label=label,
+                                   finals=[str(f).lower()
+                                           for f in
+                                           (node.get("finals", []) or [])],
                                    extends=derived_type_name(
                                        (node.get("extends") or "").lower()),
                                    # The scoping unit that declares the type

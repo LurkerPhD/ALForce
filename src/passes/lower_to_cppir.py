@@ -61,6 +61,7 @@ from src.lowering.unit_hir import (
     finalize_params as _finalize_params,
 )
 from src.hir.bindings import build_struct_bindings
+from src.hir.finalize import struct_finals
 from src.hir.entries import entry_names_of
 from src.hir.struct_ctor import struct_type_map as _struct_type_map
 from src.abi.names import F2C_INTEGER_CTOR
@@ -766,6 +767,17 @@ def _build_struct_bindings(ctx_pass: PassContext) -> Dict[str, Dict[str, Any]]:
     return build_struct_bindings(ctx_pass)
 
 
+def _struct_finals(ctx_pass: PassContext) -> Dict[str, List[str]]:
+    """``{struct_name: [final subroutine names]}`` — ``hir.finalize``'s fold.
+
+    The FINAL declarations live on the type definition beside its bindings,
+    so the finalization call sites read them from the same authority.  The
+    fold itself is shared (``src/hir/finalize.py``) so a future consumer
+    cannot answer "which subroutines finalize this type" its own way.
+    """
+    return struct_finals(ctx_pass)
+
+
 def _is_equiv_view_alias(s: Any) -> bool:
     """True for an EQUIVALENCE view alias declaration.
 
@@ -1052,6 +1064,7 @@ class LowerToCppIRPass(Pass):
             struct_members=_build_struct_members(ctx_pass),
             struct_modules=_build_struct_modules(ctx_pass),
             struct_bindings=_build_struct_bindings(ctx_pass),
+            struct_finals=_struct_finals(ctx_pass),
             struct_proc_components=_build_struct_proc_components(ctx_pass),
             format_labels=fmt_labels,
             module_proc_map=ctx_pass.module_proc_map or {},

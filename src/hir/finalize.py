@@ -1,0 +1,155 @@
+"""FINAL procedure bindings — the single fold (F2018 7.5.3.2 / 9.7.3.2).
+
+A derived type declares ``final :: s1, s2`` in its CONTAINS block (R454).
+Those subroutines are not bindings a reference can name: they are INVOKED
+when an object of the type is finalized.  This module answers the one
+question the call sites ask — "which invocations does finalizing an object of
+this declared type consist of?" — from the type declaration itself
+(``ctx.struct_defs``, the same authority ``hir.bindings`` reads the bindings
+from), so the lowering cannot fold it a second way.
+
+F2018 9.7.3.2 makes finalization of an entity a SEQUENCE:
+
+1. if the type declares a final subroutine applicable to the entity's rank,
+   invoke it with the entity;
+2. finalize each finalizable component of the entity (in component order);
+3. if the type is an extension whose parent is finalizable, finalize the
+   parent component (the parent is the object's component, F2018 7.5.1).
+
+A type is finalizable when it declares a final subroutine or has a
+finalizable component.  ``finalization_actions`` returns the sequence as
+``(procedure name, member path)`` pairs: the path is empty for the entity
+itself and names the component chain for a component's finalization
+(``nde`` → ``[("sld", ("r",))]``).
+
+Rank (F2018 7.5.3.2(3)): a final subroutine whose sole dummy is scalar
+applies to an array entity only when it is ELEMENTAL.  ``proc_rank`` and
+``proc_is_elemental`` are supplied by the caller (the lowering, which has
+``callee_signatures`` / the symbol table); an unknown rank is -1 and only
+matches a scalar entity.
+
+Deliberate limits of this first landing (each extended when a case demands
+it), stated here so a missing call is not mistaken for a rule:
+
+* only a BY-VALUE scalar component (``CppNamedType``) is followed; an
+  allocatable/pointer component of a finalizable type is not finalized yet;
+* ``rank`` is the object's declared rank, so an ARRAY entity selects the
+  array/elemental form only when the call site knows it is an array.
+"""
+
+from __future__ import annotations
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from src.cpp_ir.cpp_types import CppNamedType
+
+#: ``(final subroutine name, component path)`` — the path is empty when the
+#: entity itself is the actual argument.
+FinalAction = Tuple[str, Tuple[str, ...]]
+
+
+def struct_finals(ctx: Any) -> Dict[str, List[str]]:
+    """``{struct_name: [final procedure names]}`` for every derived type.
+
+    Read from the type declarations (``ctx.struct_defs`` — types of converted
+    modules — and ``ctx.external_struct_defs`` — types of native ones), the
+    same two tables ``hir.bindings.build_struct_bindings`` reads.  Types that
+    declare no final subroutine are absent.  A name declared by several types
+    (a local type of the same name in two units) keeps the first definition,
+    matching ``_build_struct_modules`` — a struct name denotes one emitted
+    entity.
+    """
+    result: Dict[str, List[str]] = {}
+    for source in (getattr(ctx, 'struct_defs', None) or {},
+                   getattr(ctx, 'external_struct_defs', None) or {}):
+        for file_defs in source.values():
+            for sd in file_defs:
+                names = [str(f).lower()
+                         for f in (getattr(sd, 'finals', None) or [])]
+                if names:
+                    result.setdefault(sd.name.lower(), names)
+    return result
+
+
+def finalization_actions(
+        type_name: str, rank: int,
+        finals_of: Callable[[str], List[str]],
+        members_of: Callable[[str], Dict[str, Any]],
+        proc_rank: Optional[Callable[[str], int]] = None,
+        proc_is_elemental: Optional[Callable[[str], bool]] = None,
+        _seen: Tuple[str, ...] = ()) -> List[FinalAction]:
+    """The finalization sequence for a SCALAR or ``rank``-rank entity.
+
+    *type_name* is the declared (mangled) type of the entity, *finals_of*
+    returns a type's declared final procedure names, and *members_of* returns
+    a type's components as ``{component: CppType}`` — both keyed by the
+    struct name.  *proc_rank* / *proc_is_elemental* answer for a final
+    procedure (see the module docstring); omitted, every final procedure is
+    taken as scalar and non-elemental.
+
+    The result is in F2018 9.7.3.2 order: the entity's own final subroutine,
+    its components' finalization in declaration order, then the parent
+    component.
+    """
+    proc_rank = proc_rank or (lambda _p: 0)
+    proc_is_elemental = proc_is_elemental or (lambda _p: False)
+    name = (type_name or '').lower()
+    if not name or name in _seen:
+        return []          # a cycle cannot exist by value; guard anyway
+    actions: List[FinalAction] = []
+
+    own = _applicable_final(finals_of(name), rank, proc_rank,
+                            proc_is_elemental)
+    if own is not None:
+        actions.append((own, ()))
+
+    for member, mtype in (members_of(name) or {}).items():
+        if not isinstance(mtype, CppNamedType):
+            continue       # allocatable / pointer / array component: deferred
+        for proc, path in finalization_actions(
+                mtype.name, 0, finals_of, members_of, proc_rank,
+                proc_is_elemental, _seen + (name,)):
+            actions.append((proc, (member,) + path))
+    return actions
+
+
+def is_finalizable(type_name: str,
+                   finals_of: Callable[[str], List[str]],
+                   members_of: Callable[[str], Dict[str, Any]],
+                   _seen: Tuple[str, ...] = ()) -> bool:
+    """Whether an object of *type_name* is finalized at all (F2018 9.7.3.2).
+
+    True when the type declares a final subroutine or holds a by-value
+    component whose type is finalizable.  The components this landing does
+    not follow yet (allocatable/pointer) are still counted as making the type
+    finalizable when their own type is — the property is a fact about the
+    type, independent of which call sites are implemented.
+    """
+    name = (type_name or '').lower()
+    if not name or name in _seen:
+        return False
+    if finals_of(name):
+        return True
+    for mtype in (members_of(name) or {}).values():
+        if isinstance(mtype, CppNamedType) and is_finalizable(
+                mtype.name, finals_of, members_of, _seen + (name,)):
+            return True
+    return False
+
+
+def _applicable_final(procs: List[str], rank: int,
+                      proc_rank: Callable[[str], int],
+                      proc_is_elemental: Callable[[str], bool]
+                      ) -> Optional[str]:
+    """The declared final subroutine applicable to an entity of *rank*.
+
+    F2018 7.5.3.2: a final subroutine has exactly one dummy, and the ones
+    with a scalar dummy apply to an array entity only when ELEMENTAL.  The
+    first applicable declaration wins (a type may declare one per rank).
+    """
+    for proc in procs or []:
+        r = proc_rank(proc)
+        if r == rank:
+            return proc
+        if rank > 0 and r == 0 and proc_is_elemental(proc):
+            return proc
+    return None

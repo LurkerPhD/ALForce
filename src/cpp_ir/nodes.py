@@ -31,6 +31,13 @@ class CppStructDef:
     # authority as ``members``: a call ``obj%name(...)`` resolves ``name``
     # through the declared type, so the table travels with the struct.
     bindings: List['CppStructBinding'] = field(default_factory=list)
+    # FINAL procedure names declared by the Fortran type (``final :: s1, s2``,
+    # F2018 R454), lowercased, in declaration order.  Like the bindings they
+    # are not C++ fields but they belong to the same declaration authority:
+    # finalization invokes them for an object of this type, so the call sites
+    # resolve them through the declared type — never through a name-keyed
+    # side table (``src/hir/finalize.py`` is the one fold).
+    finals: List[str] = field(default_factory=list)
     # EXTENDS(parent): the C++ struct name of the parent type, empty when the
     # Fortran type is not an extension.  The emitter spells the containment
     # the standard defines (F2018 7.5.1): a child object CONTAINS the parent

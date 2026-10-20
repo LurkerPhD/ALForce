@@ -2487,20 +2487,34 @@ class FortranParser(_ExprMixin):
         """Parse one binding statement of a TYPE block's CONTAINS section.
 
         F2018 R446 ``procedure [(interface-name)] [, binding-attr-list] ::
-        binding-name [=> procedure-name]`` and R450 ``generic :: generic-name
-        => binding-name-list``.  ``final`` (R454) declares a finalization
-        subroutine, which has no callable binding name; it is consumed and
-        dropped.
+        binding-name [=> procedure-name]``, R450 ``generic :: generic-name
+        => binding-name-list`` and R454 ``final :: final-subroutine-name-list``.
 
         A binding's declaration lives in the type that owns it (that is the
         Fortran rule: the binding is a component of the derived type), so it
         is recorded on ``tdecl.bindings`` — the same place the type's members
-        are recorded — rather than in any name-keyed side table.
+        are recorded — rather than in any name-keyed side table.  A FINAL
+        binding names a procedure but declares no callable ``%name``, so its
+        names go in ``tdecl.finals`` (R454's own list), which is what the
+        finalization call sites are derived from (F2018 7.5.3.2 / 9.7.3.2).
         """
         from src.ast_nodes import TypeBoundProcedure
         kw = self.peek().value.upper()
         if kw == "FINAL":
-            self.skip_to_eol()
+            # ``final :: s1, s2`` — the ``::`` is required by R454, and the
+            # list is comma-separated procedure names.  A name may be spelled
+            # like a keyword (Fortran has no reserved words), so both token
+            # kinds are accepted, the same reading GENERIC uses.
+            self.advance()  # FINAL
+            self._skip_type_colons_for_bindings()
+            while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
+                tok = self.peek()
+                if tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                    name = str(self.advance().value).lower()
+                    if name not in tdecl.finals:
+                        tdecl.finals.append(name)
+                    continue
+                self.advance()  # ',' separator
             return
         if kw == "GENERIC":
             self.advance()

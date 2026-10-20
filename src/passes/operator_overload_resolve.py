@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple, Union
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.lexer.lexer import operator_name as operator_interface_name
 from src.hir.bindings import (build_struct_bindings, select_type_bound_generic,
-                              select_type_bound_operator)
+                              select_type_bound_operator, build_struct_extends)
 from src.hir.type_identity import (cpp_type_identity, literal_cpp_type,
                                    elemental_actual_identity)
 from src.passes.expr_type_resolution import ExprTypeResolutionPass
@@ -177,6 +177,12 @@ class OperatorOverloadResolvePass(Pass):
         # for (55e76b90: a call site that silently dropped them).
         int_width = ctx.int_width
         real_width = ctx.real_width
+        # The EXTENDS chain a polymorphic dummy's compatibility test walks:
+        # ``h1 + m2`` with ``h1`` of a type EXTENDING the type that declares
+        # ``operator(+)`` is compatible with the parent's dummy (F2018
+        # 15.5.2.4), so the specific is selected through the type
+        # definitions' own chain.
+        self._struct_extends = build_struct_extends(ctx)
         typer = ExprTypeResolutionPass()
         typer.prepare(ctx)
 
@@ -434,7 +440,8 @@ class OperatorOverloadResolvePass(Pass):
             matched = select_type_bound_generic(
                 key, [tgt_cpp, val_cpp],
                 self._struct_bindings,
-                self._ctx.callee_signatures)
+                self._ctx.callee_signatures,
+                extends=self._struct_extends)
 
         if matched is None:
             # Neither producer binds the TARGET's own type.  It may still be a
@@ -686,7 +693,7 @@ class OperatorOverloadResolvePass(Pass):
             matched = select_type_bound_operator(
                 expr.op, [left_type, right_type],
                 self._struct_bindings,
-                self._ctx.callee_signatures)
+                self._ctx.callee_signatures, extends=self._struct_extends)
         if matched is None:
             return None
 
@@ -735,7 +742,7 @@ class OperatorOverloadResolvePass(Pass):
                 return None
             matched = select_type_bound_operator(
                 expr.op, [operand_cpp], self._struct_bindings,
-                self._ctx.callee_signatures)
+                self._ctx.callee_signatures, extends=self._struct_extends)
             if matched is None:
                 return None
             return HirFunctionCall(

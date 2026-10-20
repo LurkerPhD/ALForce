@@ -40,7 +40,8 @@ from src.hir.nodes import (
     HirStmt, HirDeclaration, HirSelectType, CONSTRUCT_BODY_ATTRS,
 )
 from src.hir.params import collect_unit_param_decls
-from src.hir.bindings import build_struct_bindings, select_generic_target
+from src.hir.bindings import (build_struct_bindings, select_generic_target,
+                              build_struct_extends)
 from src.hir.call_args import call_actual_dummies, dummy_is_procedure
 from src.hir.type_identity import literal_cpp_type, array_value_cpp_type
 from src.cpp_ir.cpp_types import (
@@ -433,16 +434,14 @@ class ExprTypeResolutionPass(Pass):
 
     @staticmethod
     def _build_struct_extends(ctx: PassContext) -> Dict[str, str]:
-        """``{struct_name: parent_struct_name}`` for every EXTENDS type."""
-        result: Dict[str, str] = {}
-        for source in (getattr(ctx, 'struct_defs', None) or {},
-                       getattr(ctx, 'external_struct_defs', None) or {}):
-            for file_defs in source.values():
-                for sd in file_defs:
-                    parent = getattr(sd, 'extends', '') or ''
-                    if parent:
-                        result[sd.name.lower()] = parent.lower()
-        return result
+        """``{struct_name: parent_struct_name}`` for every EXTENDS type.
+
+        Delegated to ``hir.bindings.build_struct_extends``: the generic
+        matchers that decide whether an actual's type extends a polymorphic
+        dummy read the same chain, and a second fold here would be a second
+        answer waiting to drift.
+        """
+        return build_struct_extends(ctx)
 
     def _extends_chain(self, sname: str) -> List[str]:
         """Parent struct names of *sname*, nearest first (empty when none)."""
@@ -2214,6 +2213,25 @@ class ExprTypeResolutionPass(Pass):
         # not typed REAL off the dummy's letter.
         _psym = self._symbol(expr.name.lower())
         _iface = getattr(_psym, 'proc_interface', '') if _psym is not None else ''
+        # ``PROCEDURE(iface), POINTER :: f`` and a procedure DUMMY both call
+        # THROUGH an interface, and ``iface`` may name a procedure of this
+        # program (F2018 R1512: the interface is the named procedure's own).
+        # Its result is then the interface's result, read from the SAME two
+        # authorities a direct call to ``iface`` reads — the array-result
+        # shape first (the ABI returns it through the hidden slot, so the
+        # signature's return_type is only the ELEMENT type), then the
+        # signature.  Reading only the symbol's own name left ``sum(f(2.,4.)
+        # - triple(2.,4.))`` untyped (H008, gap_dg_proc_ptr_18): ``f`` is no
+        # function of the program, so neither table had an entry under it.
+        if _iface:
+            _iface_shape = (self._ctx.array_result_shapes or {}).get(_iface)
+            if isinstance(_iface_shape, CppArrayType):
+                return _iface_shape
+            _iface_sig = (self._ctx.callee_signatures or {}).get(_iface)
+            if _iface_sig is not None:
+                _iface_ret = _iface_sig.get("return_type")
+                if _iface_ret is not None:
+                    return None if is_void_cpp_type(_iface_ret) else _iface_ret
         _iface_ft = (self._ctx.iface_return_types or {}).get(_iface) \
             if _iface else None
         if _iface_ft:
@@ -3380,7 +3398,8 @@ class ExprTypeResolutionPass(Pass):
             target = select_generic_target(
                 binding, self._struct_bindings.get(_binding_type, {}),
                 _ats,
-                self._ctx.callee_signatures, keyword_pairs) or ''
+                self._ctx.callee_signatures, keyword_pairs,
+                extends=self._struct_extends) or ''
         # The procedure the reference calls is recorded on the node in BOTH
         # cases, not only for a generic: ``bound_target`` is the answer to
         # "which procedure does ``o%b`` reach", and the binding's own target

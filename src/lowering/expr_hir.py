@@ -10037,14 +10037,47 @@ def _lower_char_ret_call(name: str, args_with_len: list,
         args_with_len[0:0] = ret_args
         return None
     if result_len is None:
-        # The result width is not answerable from this call's own actuals —
-        # keep the historical fallback.  A silently wrong width-1 type is
-        # forbidden by the char-len invariant.
+        # The result width is not answerable from the callee's specifier, but
+        # the CALLER's own declaration can still state it: a
+        # ``CHARACTER*(*)`` function declared here as ``character(4),
+        # external :: g`` has that declaration as its only width, and it is
+        # the caller's (F2018 15.5.2.4 — the caller creates the result
+        # object).  Reading it from the symbol keeps the buffer exactly as
+        # wide as the object the source names.
+        _rsym = ctx.global_symbols.get(name.lower())
+        _rt = getattr(_rsym, 'cpp_type', None)
+        _declared_len = (getattr(_rt, 'length', 0)
+                         if isinstance(_rt, CppStringType) else 0)
+        if isinstance(_declared_len, int) and _declared_len > 0:
+            result_len = CppLiteral(value=str(_declared_len))
+    if result_len is None:
+        # Still unknown: the buffer has to EXIST anyway.  A CHARACTER*(*)
+        # result is a caller-owned hidden buffer, so naming one without
+        # declaring it emitted a reference to a variable no scope defines
+        # (measured: gap_dg_parent_result_ref_2's ``F2C_ABI_PROC(g)
+        # (_f2c_retbuf_g, 0)``, "‘_f2c_retbuf_g’ was not declared in this
+        # scope").  The SAME temporaries the answered case builds are used
+        # here, with the runtime-length string carrying whatever width the
+        # callee's own declaration states at run time.
+        _temp_name_u = _char_ret_temp_name(name, ctx)
+        _temp_type_u: CppType = CppStringType(length=0, deferred=True,
+                                              char_kind=char_kind)
+        _temp_init_u: Optional[CppExpression] = CppFunctionCall(
+            name=f2c_retbuf_name(), args=[CppLiteral(value="0")])
         args_with_len[0:0] = [
-            CppVariableRef(name=f"_f2c_retbuf_{name}"),
-            CppLiteral(value="0"),
+            CppDataRef(inner=CppVariableRef(name=_temp_name_u)),
+            _CppStaticCast(
+                inner=CppFunctionCall(
+                    name=f"{_temp_name_u}.capacity", args=[]),
+                target_type=f2c_len_type_name()),
         ]
-        return None
+        ctx.pending_char_ret.append(
+            (_temp_name_u, _temp_type_u,
+             CppF2CAbiCall(name=name, args=args_with_len,
+                           mod_name=module_proc_owner(name, ctx),
+                           symbol=call_symbol_override(name, ctx)),
+             _temp_init_u))
+        return CppVariableRef(name=_temp_name_u)
     # Expression context without LHS: materialize a function-scoped temporary
     # buffer, sized to the SAME length the hidden slot carries, and return its
     # reference as the expression value.  The body lowerer emits the

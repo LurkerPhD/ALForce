@@ -12667,7 +12667,7 @@ def _lower_member_access(expr: HirMemberAccess,
     # other runtime call.  The accessor is a lambda, so the derived type is
     # never named in C++ either.
     if getattr(expr, 'part_ref_of_array', False):
-        return CppFunctionCall(
+        _view = CppFunctionCall(
             name=_rn("PART_REF"),
             args=[
                 target,
@@ -12694,6 +12694,22 @@ def _lower_member_access(expr: HirMemberAccess,
             # a preceding GOTO.
             is_intrinsic=True,
         )
+        if not expr.indices:
+            return _view
+        # A SUBSCRIPTED part reference — ``a%c(k)`` (and the per-position
+        # form a WHERE body rewrites to): the view already answers element
+        # access with the section's own 1-based ``operator()``, so the
+        # subscript applies to the VIEW.  Without this the view was returned
+        # whole and the subscript vanished (measured: gap_dg_dependency_23's
+        # ``tla2l(1:3,1:2)%l`` inside WHERE).
+        _vi = [lower_expr(i, ctx) for i in expr.indices
+               if not isinstance(i, (list, tuple))]
+        if len(_vi) == len(expr.indices) and all(
+                _e is not None for _e in _vi):
+            return CppFunctionCall(
+                name=_view.render(),
+                args=[_e for _e in _vi if _e is not None],
+                is_intrinsic=True)
     # A CALL through a derived type's procedure-POINTER component, written as
     # an expression: ``n%my_f_ptr(x)`` / ``NewType(2)%my_f_ptr(3.0)``.  The
     # parser records the reference as a member access carrying subscripts —

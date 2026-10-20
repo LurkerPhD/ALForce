@@ -5938,7 +5938,15 @@ def _element_wise_member(expr: Any, ctx: LowerContext, index_var: str) -> Any:
         _decl = _mdt(ctx, expr)
         if isinstance(_decl, _CATm):
             _idx = [HirVariable(name=index_var)]
-    return HirMemberAccess(
+        elif getattr(expr, 'part_ref_of_array', False):
+            # A WHOLE-ARRAY PART REFERENCE is an array too (F2018 9.7.2),
+            # but its DECLARED type is the scalar component — the array-ness
+            # is the base's, which is what the flag records.  Asking only the
+            # declaration left ``where (m) a(1:3,:)%l = ...`` assigning the
+            # whole component array at every selected position (measured:
+            # gap_dg_dependency_23's ``tla2l = tla2l(1:3, 1:2)%l``).
+            _idx = [HirVariable(name=index_var)]
+    _out = HirMemberAccess(
         target=_make_element_wise(expr.target, ctx, index_var)
         if expr.target else None,
         member=expr.member,
@@ -5946,6 +5954,17 @@ def _element_wise_member(expr: Any, ctx: LowerContext, index_var: str) -> Any:
         has_subscript=bool(getattr(expr, 'has_subscript', False)) or bool(_idx),
         keyword_args=list(getattr(expr, 'keyword_args', None) or []),
     )
+    # The TYPE layer's answers travel with the node (invariant 7): a rebuilt
+    # node without them is a different expression.  ``part_ref_of_array``
+    # especially — it is what tells the lowering that this member of an array
+    # base denotes an ARRAY of the component rather than a member of the
+    # container (F2018 9.7.2), and dropping it emitted a member lookup on the
+    # section (measured: gap_dg_dependency_23's WHERE body
+    # ``tla2l(1:3,1:2)%l`` → ``tla2l({1, 3}, {1, 2}).l``).
+    for _attr in ('part_ref_of_array', 'via_pointer', 'cpp_type'):
+        if hasattr(expr, _attr):
+            setattr(_out, _attr, getattr(expr, _attr))
+    return _out
 
 
 def _first_array_name_in_expr(ctx: LowerContext, expr: Any) -> Optional[str]:

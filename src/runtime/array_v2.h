@@ -3895,6 +3895,20 @@ struct vector_subscript_proxy {
         return const_cast<vector_subscript_proxy*>(this)->operator()(k);
     }
 
+    // The 0-based FLAT accessor — the interface every array value in this
+    // runtime answers (``arr``, ``farrs``, ``arrs_section``, the descriptor
+    // and its section, the whole-array part reference).  A vector-subscripted
+    // section IS an array value of its own shape (F2018 9.5.3.3), and a
+    // whole-array part reference over it reads its elements through
+    // ``flat_elem``; without it the member walk could not bind this base at
+    // all (measured: gap_dg_char_length_15's ``a(iv)%c``).
+    T& flat_elem(int i) const {
+        return const_cast<vector_subscript_proxy*>(this)
+            ->operator()(static_cast<long long>(i) + 1);
+    }
+    // The element count, spelled as the shape contract's other half.
+    long long size() const { return total_; }
+
     // Fortran evaluates the right-hand side before storing any element, so a
     // scalar source needs no temporary; an array source is read through its
     // own storage while elements are being overwritten, which Fortran

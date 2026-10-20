@@ -1129,6 +1129,21 @@ class ExprTypeResolutionPass(Pass):
                           for _i in (target.indices or []))
             if not _is_sec:
                 return
+        elif isinstance(target, HirFunctionCall):
+            # ``f(...)%c`` where f's RESULT is an ARRAY (or where ``f(i,j)``
+            # is the Fortran call-vs-array ambiguity over an array).  The base
+            # object is an array in both spellings, so the component denotes
+            # an array of it (F2018 9.7.2) — emitting ``f(...).c`` is a member
+            # lookup on the result value, which for a SECTION the call
+            # returned has no such member (measured: gap_dg_dependency_23's
+            # ``tla2l({1,3},{1,2})%l``).  The array-result set is the type
+            # layer's own record of which functions return arrays, so nothing
+            # is re-derived here.
+            _rtype = getattr(target, 'cpp_type', None)
+            if not (isinstance(_rtype, CppArrayType)
+                    or (target.name or "").lower()
+                    in (self._ctx.array_result_functions or set())):
+                return
         else:
             return
         struct_name = self._resolve_struct_name(target)

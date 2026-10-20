@@ -1961,6 +1961,16 @@ def _lower_elemental_call(name: str, stmt: HirCall,
                if a is not None else _NULLPTR),
         int_width=ctx.int_width, real_width=ctx.real_width)
         for a in raw_args]
+    # The loop body is the SAME ABI call the scalar path makes, so it takes
+    # the SAME slot layout: a callee with a trailing OPTIONAL dummy is still
+    # called with one void* slot per dummy, and an omitted one is an absent
+    # argument whose slot must exist as a null pointer (F2018 15.5.2.12).
+    # Building the list one-for-one from the written actuals emitted two
+    # slots for a three-dummy callee ("too few arguments to function",
+    # measured: gap_dg_bounds_check_9's ``call set_optional(ivec_, (/1,2/))``).
+    call_args = _pad_call_args(
+        call_args, len(raw_args), name, ctx,
+        ctx.callee_signatures.get(name, {}).get("params", []))
     call_expr = _call_expr(call_args)
 
     # Elemental CALL must run the per-element call immediately.  f2c::ido

@@ -1115,6 +1115,13 @@ public:
             close_unit(unit);
         }
 
+        // A user-specified UNIT= is never negative (F2018 12.5.6: only a
+        // NEWUNIT=-assigned unit may be).  Rejecting it here — before the
+        // default file name and the fopen — keeps OPEN from creating a file
+        // for a unit the program could not then address (measured:
+        // ``open(-10, FILE=...)`` succeeded and created the file).
+        if (unit < 0) return false;
+
         UnitInfo info;
         // Fortran default filename when none specified: fort.<unit>
         if (!filename || !*filename) {

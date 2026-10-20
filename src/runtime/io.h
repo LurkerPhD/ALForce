@@ -250,6 +250,8 @@ struct open_builder {
     // and the connection stores it as int64_t.
     int64_t recl_ = 0;
     iostat_var iostat_ptr_;
+    // NEWUNIT= target: assigned in exec() only when the connection succeeded.
+    f2c::detail::int_sink newunit_ptr_;
     bool _executed = false;
     bool _ok = true;
 
@@ -265,18 +267,23 @@ struct open_builder {
     // UnitManager::is_preconnected) and any low units a program may have
     // opened explicitly, with headroom for hand-picked units.
     // NEWUNIT's target is the file's default INTEGER (f2c_i4 or f2c_i8).
+    //
+    // The variable is assigned only when the OPEN SUCCEEDS (F2018 12.5.6.4:
+    // "the unit ... is connected").  Assigning it here — before the
+    // connection exists — left a failed OPEN (STATUS='OLD' on a missing
+    // file) reporting a unit number, so a caller's "if (un /= 0)" saw a
+    // value for a unit that was never connected.
     template<typename V>
     open_builder& newunit(V& v) {
+        newunit_ptr_.bind(v);
         for (int u = 10; u < 1000; u++) {
             if (!f2c::units().is_connected(u)) {
                 unit = u;
-                v = u;
                 return *this;
             }
         }
         // Fallback — should not normally reach here
         unit = 0;
-        v = 0;
         return *this;
     }
 
@@ -416,6 +423,7 @@ struct open_builder {
                                 recl_,
                                 delim_.empty() ? nullptr : delim_.c_str(),
                                 pad_.empty() ? nullptr : pad_.c_str());
+        if (_ok && newunit_ptr_.bound()) newunit_ptr_.assign(unit);
         if (iostat_ptr_.is_bound()) {
             if (!_ok) {
                 // OPEN failed: set iostat based on status
@@ -3895,7 +3903,13 @@ struct inquire_unit_builder {
         _executed = true;
         auto& info = units().get_info(unit);
         _ok = true;
-        exist_.assign(info.fp != nullptr);
+        // EXIST= asks whether the UNIT exists, not whether it is currently
+        // connected (F2018 12.10.2.13: "the unit exists").  A non-negative
+        // unit number is a valid external unit whether or not anything is
+        // connected to it (gfortran answers true for every one of 10..100 on
+        // an unopened unit), while a negative one is not a unit a program may
+        // address at all (measured: gfortran answers false for -42).
+        exist_.assign(unit >= 0);
         opened_.assign(info.is_open);
         number_.assign(unit);
         named_.assign(!info.filename.empty());
@@ -4103,7 +4117,16 @@ struct inquire_unit_builder {
         if (delim_ && delim_len > 0) {
             std::string d = units().get_info(unit).delim;
             for (auto& c : d) c = toupper((unsigned char)c);
-            _inq_copy(delim_, delim_len, d.empty() ? "NONE" : d);
+            // DELIM= is defined only for a connected FORMATTED unit; an
+            // unformatted (or unconnected) one answers UNDEFINED, which is
+            // what gfortran reports — the OPEN's stored NONE is not the
+            // answer for a connection where delimiters cannot apply.
+            auto& in8 = units().get_info(unit);
+            if (!in8.is_open || in8.is_unformatted) {
+                _inq_copy(delim_, delim_len, "UNDEFINED");
+            } else {
+                _inq_copy(delim_, delim_len, d.empty() ? "NONE" : d);
+            }
         }
         if (pad_ && pad_len > 0) {
             std::string q = units().get_info(unit).pad;

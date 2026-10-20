@@ -1089,13 +1089,26 @@ class FortranLexer:
         # was never resolved.  An array constructor can never begin with
         # ``/`` — there is no unary divide — so a ``/`` immediately after
         # ``(/`` proves this is not one.
+        # ``(/)`` is the same parenthesised spelling of the defined operator
+        # ``/`` (``INTERFACE OPERATOR(/)``, ``PUBLIC :: OPERATOR(/)``): an
+        # ac-value-list cannot be EMPTY, so a ``)`` right after the ``/``
+        # proves this is not a constructor either.  Both conveniences must
+        # stand aside for it — the OPEN one here and the CLOSE one below —
+        # or the spec lexed as ``(/`` ``)`` (or ``(`` ``/)``), the generic
+        # was named ``operator`` and every ``/`` reference stayed unresolved
+        # (measured: gap_dg_elemental_scalar_args_1).
         if c == "(" and i + 1 < len(text) and text[i + 1] == "/" \
                 and not (i + 2 < len(text)
-                         and text[i + 2] in "//="):
+                         and text[i + 2] in "//=)"):
             self.tokens.append(Token(TokenKind.DELIMITER, "(/", line, col, self.source_file))
             return i + 2
         # Array constructor end: /)
-        if c == "/" and i + 1 < len(text) and text[i + 1] == ")":
+        #
+        # A ``/)`` immediately preceded by the ``(`` is the operator spec
+        # ``(/)``, never the close of a constructor (an empty ac-value-list
+        # is not Fortran), so the convenience stands aside there too.
+        if c == "/" and i + 1 < len(text) and text[i + 1] == ")" \
+                and not (i > 0 and text[i - 1] == "("):
             self.tokens.append(Token(TokenKind.DELIMITER, "/)", line, col, self.source_file))
             return i + 2
         if c not in "+-*/=<>":

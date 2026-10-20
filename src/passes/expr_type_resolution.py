@@ -1388,13 +1388,17 @@ class ExprTypeResolutionPass(Pass):
             if _psym is not None and getattr(_psym, 'is_proc_pointer', False):
                 from src.type_mapping import procedure_designator_cpp_type
                 return procedure_designator_cpp_type()
-            if _psym is None:
+            if _psym is None or getattr(_psym, 'is_intrinsic_name', False):
                 # An INTRINSIC name used as a bare VALUE is a procedure
                 # designator (``call sub(sin)``, F2018 15.5.2.4): it denotes
-                # the intrinsic procedure itself, and no symbol for it
-                # exists in the unit.  Only when the name resolves to NOTHING
-                # — a unit that declares a variable of that name shadows the
-                # intrinsic and is answered by ``_symbol_type`` below.
+                # the intrinsic procedure itself.  That is the answer both
+                # for a name with no symbol (an implicit intrinsic) and for
+                # one an INTRINSIC statement declared (F2018 10.1.6.3) — the
+                # declaration registers the name, so it must be read here or
+                # the designator stays untyped (H008 on
+                # gap_dg_intrinsic_actual_4).  A unit that declares a
+                # VARIABLE of that name shadows the intrinsic and is
+                # answered by ``_symbol_type`` below.
                 from src.intrinsics import INTRINSIC_NAMES
                 if (expr.name or "").upper() in INTRINSIC_NAMES:
                     from src.type_mapping import procedure_designator_cpp_type

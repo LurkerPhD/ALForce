@@ -244,26 +244,103 @@ static inline std::string _nml_real_text(double value) {
     return field;
 }
 
+// The `(re,im)` spelling of one COMPLEX value, at the component kind's own
+// precision (a COMPLEX*8 component holds 4 bytes, so printing it at a REAL*8
+// precision would state digits the value never had).
+static inline std::string _nml_complex_text(double re, double im, int prec) {
+    char buf[128];
+    std::snprintf(buf, sizeof(buf), "(%.*g,%.*g)", prec, re, prec, im);
+    return std::string(buf);
+}
+
 struct namelist_write_builder {
     FILE* fp;
     //: The DELIM= in force for CHARACTER values — see ``_delimiter``.  A
     //: member rather than a lookup because the builder is handed a FILE*,
     //: and the CALLER (``write_namelist``) is the one that knows the unit.
     char delim = '"';
-    namelist_write_builder(FILE* f, const char* gname, char d = '"')
+    //: How many items this object has put on the CURRENT record, the object
+    //: NAME counting as one.  The layout wraps a value list after it passes
+    //: five (see ``_end_item``); the count restarts with every object.
+    int num = 1;
+
+    namelist_write_builder(FILE* f, const char* gname, char d = '"',
+                           bool internal = false)
         : fp(f), delim(d) {
         std::string gn = gname;
         for (auto& c : gn) c = toupper((unsigned char)c);
-        fprintf(fp, " &%s\n", gn.c_str());
+        // The group's OWN record begins with `&NAME`; only an Internal file
+        // states the leading blank that a formatted record otherwise carries
+        // (gfortran writes `&FOO` to a unit and ` &FOO` into a CHARACTER
+        // object).  The leading blank used to be unconditional, which made
+        // the first record of every external group ` &FOO` — a byte the
+        // caller can see with `read(unit,'(a)')` (measured:
+        // gap_dg_namelist_38).
+        if (internal) std::fputc(' ', fp);
+        std::fprintf(fp, "&%s", gn.c_str());
     }
 
     ~namelist_write_builder() {
-        fprintf(fp, " /\n");
-        fflush(fp);
+        // Each object opened its record with a newline, so this one ends the
+        // last object's record and writes the group terminator.
+        std::fprintf(fp, "\n /\n");
+        std::fflush(fp);
     }
 
     namelist_write_builder(const namelist_write_builder&) = delete;
     namelist_write_builder& operator=(const namelist_write_builder&) = delete;
+
+    // Start one object's output: its own record, one leading blank, the name
+    // up to date, and the separator after it.
+    void _begin_object(const char* varname) {
+        std::string vn = varname;
+        for (auto& c : vn) c = toupper((unsigned char)c);
+        std::fprintf(fp, "\n %s=", vn.c_str());
+        num = 1;
+    }
+
+    // The separator that follows ONE value, and the line wrap.
+    //
+    // A value is followed by the value separator — except an UNDELIMITED
+    // CHARACTER value, whose fixed-width padding is the separator already
+    // (F2018 12.5.6.8: with DELIM='NONE' the value states its own width).
+    // Once the record carries more than five items the list continues on the
+    // next record, which begins with one blank; there the undelimited
+    // CHARACTER form does get its comma, because a blank record boundary has
+    // to be distinguishable from the value's own padding.  Both halves are
+    // gfortran's `nml_write_obj` verbatim, down to the second comma it writes
+    // when DELIM='NONE' (measured: `i=1,...,5          ,,` under DELIM='NONE').
+    void _end_item(bool character) {
+        if (!character || _delimiter() != '\0') std::fputc(',', fp);
+        if (num > 5) {
+            num = 0;
+            if (_delimiter() == '\0') std::fputc(',', fp);
+            std::fputc('\n', fp);
+            std::fputc(' ', fp);
+        }
+    }
+
+    // One value, preceded by its repeat count when the list stated one.
+    //
+    // The count is written as ` r*` and it REPLACES the value's leading
+    // blanks, which move to the end of the field: gfortran suppresses the
+    // value's leading blank and pads after it instead, so
+    // `z= 10*42.0000000      ,` keeps the same 16-column field the single
+    // value `z=  42.0000000    ,` uses (measured: gap_dg_namelist_31).
+    void _put_value(const std::string& text, int rep, bool character) {
+        if (rep > 1) {
+            std::fprintf(fp, " %d*", rep);
+            if (!character) {
+                std::size_t b = 0;
+                while (b < text.size() && text[b] == ' ') ++b;
+                std::string moved = text.substr(b);
+                moved.append(b, ' ');
+                std::fputs(moved.c_str(), fp);
+                return;
+            }
+        }
+        std::fputs(text.c_str(), fp);
+    }
 
     // Integer write — left-justified in the kind's field (see above).  The
     // value is written at ITS OWN width: the old form went through
@@ -271,11 +348,11 @@ struct namelist_write_builder {
     template<typename T,
         typename std::enable_if<std::is_integral<T>::value, int>::type = 0>
     namelist_write_builder& add(const char* varname, T value) {
-        std::string vn = varname;
-        for (auto& c : vn) c = toupper((unsigned char)c);
-        fprintf(fp, " %s=", vn.c_str());
-        fprintf(fp, "%s,\n",
-                _nml_int_text((long long)value, _nml_int_width<T>()).c_str());
+        _begin_object(varname);
+        _put_value(_nml_int_text((long long)value, _nml_int_width<T>()), 1,
+                   false);
+        ++num;
+        _end_item(false);
         return *this;
     }
 
@@ -283,12 +360,10 @@ struct namelist_write_builder {
     template<typename T,
         typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
     namelist_write_builder& add(const char* varname, T value) {
-        std::string vn = varname;
-        for (auto& c : vn) c = toupper((unsigned char)c);
-        // The field's own leading blank is part of the layout, so the name
-        // is followed by "=" and the 16-column field supplies the rest.
-        fprintf(fp, " %s=", vn.c_str());
-        fprintf(fp, "%16s,\n", _nml_real_text((double)value).c_str());
+        _begin_object(varname);
+        _put_value(_nml_real_text((double)value), 1, false);
+        ++num;
+        _end_item(false);
         return *this;
     }
 
@@ -329,20 +404,19 @@ struct namelist_write_builder {
     // fstring write (character variable)
     template<size_t N>
     namelist_write_builder& add(const char* varname, const f2c::fstring<N>& value) {
-        std::string vn = varname;
-        for (auto& c : vn) c = toupper((unsigned char)c);
-        fprintf(fp, " %s=", vn.c_str());
-        // Write as space-padded string, delimited (see ``_delimited``).
-        fprintf(fp, "%s", _delimited(value.data(), N).c_str());
-        fprintf(fp, ",\n");
+        _begin_object(varname);
+        _put_value(_delimited(value.data(), N), 1, true);
+        ++num;
+        _end_item(true);
         return *this;
     }
 
     // const char* write
     namelist_write_builder& add(const char* varname, const char* value) {
-        std::string vn = varname;
-        for (auto& c : vn) c = toupper((unsigned char)c);
-        fprintf(fp, " %s=%s,\n", vn.c_str(), value);
+        _begin_object(varname);
+        _put_value(value, 1, true);
+        ++num;
+        _end_item(true);
         return *this;
     }
 
@@ -373,22 +447,27 @@ struct namelist_write_builder {
     template<typename T,
         typename std::enable_if<is_f2c_logical<T>::value, int>::type = 0>
     namelist_write_builder& add(const char* varname, T value) {
-        std::string vn = varname;
-        for (auto& c : vn) c = toupper((unsigned char)c);
-        fprintf(fp, " %s= %s,\n", vn.c_str(),
-                static_cast<bool>(value) ? "T" : "F");
+        _begin_object(varname);
+        std::fputc(' ', fp);          // the first value of a logical list
+        _put_value(static_cast<bool>(value) ? "T" : "F", 1, false);
+        ++num;
+        _end_item(false);
         return *this;
     }
 
     // Complex write (f2c_c8 / f2c_c16) — `(re,im)`, the form a Fortran list
     // reads back.  COMPLEX is an intrinsic type a namelist group may name
     // (F2018 10.11.2), and like LOGICAL it is neither integral nor floating
-    // in C++, so neither scalar overload above can serve it.
+    // in C++, so neither scalar overload above can serve it.  A COMPLEX value
+    // counts as TWO items on the record (the pair is two numbers), which is
+    // how gfortran's own counter treats it.
     namelist_write_builder& add(const char* varname, f2c_c8 value) {
-        std::string vn = varname;
-        for (auto& c : vn) c = toupper((unsigned char)c);
-        fprintf(fp, " %s= (%.7g,%.7g),\n", vn.c_str(),
-                (double)value.r, (double)value.i);
+        _begin_object(varname);
+        std::fputc(' ', fp);
+        _put_value(_nml_complex_text((double)value.r, (double)value.i, 7), 1,
+                   false);
+        num += 2;
+        _end_item(false);
         return *this;
     }
 
@@ -410,62 +489,80 @@ struct namelist_write_builder {
         std::enable_if_t<_nml_is_array_v<A>
                          && _nml_kind_of<T>() != _nml_kind::other, int> = 0>
     namelist_write_builder& add(const char* varname, const A& value) {
-        std::string vn = varname;
-        for (auto& c : vn) c = toupper((unsigned char)c);
-        fprintf(fp, " %s=", vn.c_str());
+        _begin_object(varname);
         const int n = (int)value.size();
-        for (int i = 0; i < n; ++i) {
-            if constexpr (_nml_kind_of<T>() == _nml_kind::character) {
-                // A CHARACTER element is written padded to its OWN length and
-                // nothing more: for a fixed-length element the padding IS the
-                // delimiter, so a blank between them would add a character
-                // the element does not have (gfortran's own `delim='none'`
-                // output for `character(5) :: s(5)` is
-                // `s=mon  tue  wed  thu  fri  ,` — five 5-character fields
-                // and one closing comma, not six characters per field).
-                // Every CHARACTER form this runtime has answers
-                // `size()`/`data()` (fstring, fstring_dyn, substr_proxy), so
-                // the width is the element's own.
-                const std::size_t L = value.flat_elem(i).size();
-                // With a delimiter the value carries its own boundary, so a
-                // comma separates elements; with DELIM='NONE' the PADDING is
-                // the separator and only the group's closing comma follows
-                // (F2018 12.5.6.8 — gfortran writes `m=mon  tue  wed  thu
-                // fri  ,` for `character(5) :: m(5)`).
-                const std::string ev = _delimited(
-                    value.flat_elem(i).data(), L);
-                if (_delimiter() == '\0') fprintf(fp, "%s", ev.c_str());
-                else fprintf(fp, "%s,", ev.c_str());
-            } else if constexpr (_nml_kind_of<T>() == _nml_kind::logical) {
-                fprintf(fp, "%s,", static_cast<bool>(value.flat_elem(i)) ? "T" : "F");
-            } else if constexpr (_nml_kind_of<T>() == _nml_kind::complex) {
-                // The `(re,im)` spelling the scalar overload writes and
-                // `_nml_complex_token` reads back, at the ELEMENT's own
-                // component width: a COMPLEX*8 component holds 4 bytes, so
-                // printing it at a REAL*8 precision would state digits the
-                // value never had.
-                const auto& e = value.flat_elem(i);
-                if constexpr (std::is_same_v<T, f2c_c8>)
-                    fprintf(fp, "(%.7g,%.7g),", (double)e.r, (double)e.i);
-                else
-                    fprintf(fp, "(%.16g,%.16g),", (double)e.r, (double)e.i);
-            } else if constexpr (std::is_floating_point_v<T>) {
-                fprintf(fp, "%16s,",
-                        _nml_real_text((double)value.flat_elem(i)).c_str());
-            } else {
-                fprintf(fp, "%s,",
-                        _nml_int_text((long long)value.flat_elem(i),
-                                      _nml_int_width<T>()).c_str());
-            }
+        constexpr bool is_char =
+            _nml_kind_of<T>() == _nml_kind::character;
+        for (int i = 0; i < n; ) {
+            // A run of IDENTICAL consecutive elements is written once with a
+            // repeat count (F2018 12.6.4.8: `r*c`), and it counts as ONE item
+            // for the wrap.  gfortran compares the elements byte for byte;
+            // here the comparison is on the value the element spells, which
+            // is what the repeat has to reproduce.
+            int run = 1;
+            while (i + run < n && _same_element(value, i + run - 1, i + run))
+                ++run;
+            const int last = i + run - 1;
+            _put_value(_element_text(value, last), run, is_char);
+            ++num;
+            _end_item(is_char);
+            i += run;
         }
-        // Every arm wrote a separator after its value EXCEPT the undelimited
-        // CHARACTER arm, where the padding is the separator and the group's
-        // own closing comma still has to follow.
-        if constexpr (_nml_kind_of<T>() == _nml_kind::character) {
-            if (_delimiter() == '\0') fprintf(fp, ",");
-        }
-        fprintf(fp, "\n");
         return *this;
+    }
+
+private:
+    // The one spelling of ONE array element, whichever kind it is.
+    template<typename A,
+        typename T = std::decay_t<decltype(std::declval<A&>().flat_elem(0))>>
+    std::string _element_text(const A& value, int i) const {
+        if constexpr (_nml_kind_of<T>() == _nml_kind::character) {
+            // A CHARACTER element is written padded to its OWN length and
+            // nothing more: for a fixed-length element the padding IS the
+            // delimiter, so a blank between them would add a character the
+            // element does not have (gfortran's own `delim='none'` output for
+            // `character(5) :: s(5)` is `s=mon  tue  wed  thu  fri  ,` —
+            // five 5-character fields and one closing comma, not six
+            // characters per field).  Every CHARACTER form this runtime has
+            // answers `size()`/`data()` (fstring, fstring_dyn, substr_proxy),
+            // so the width is the element's own.
+            const std::size_t L = value.flat_elem(i).size();
+            return _delimited(value.flat_elem(i).data(), L);
+        } else if constexpr (_nml_kind_of<T>() == _nml_kind::logical) {
+            return static_cast<bool>(value.flat_elem(i)) ? "T" : "F";
+        } else if constexpr (_nml_kind_of<T>() == _nml_kind::complex) {
+            // The `(re,im)` spelling the scalar overload writes and
+            // `_nml_complex_token` reads back, at the ELEMENT's own component
+            // width: a COMPLEX*8 component holds 4 bytes, so printing it at a
+            // REAL*8 precision would state digits the value never had.
+            const auto& e = value.flat_elem(i);
+            if constexpr (std::is_same_v<T, f2c_c8>)
+                return _nml_complex_text((double)e.r, (double)e.i, 7);
+            else
+                return _nml_complex_text((double)e.r, (double)e.i, 16);
+        } else if constexpr (std::is_floating_point_v<T>) {
+            return _nml_real_text((double)value.flat_elem(i));
+        } else {
+            return _nml_int_text((long long)value.flat_elem(i),
+                                 _nml_int_width<T>());
+        }
+    }
+
+    // Do two array elements spell the same value?  The repeat count states
+    // that the values are equal, so the comparison is on the value, not on
+    // the bytes (a CHARACTER element's padding is part of its value, so the
+    // string comparison is the byte comparison for it).
+    template<typename A,
+        typename T = std::decay_t<decltype(std::declval<A&>().flat_elem(0))>>
+    bool _same_element(const A& value, int a, int b) const {
+        if constexpr (_nml_kind_of<T>() == _nml_kind::character)
+            return _element_text(value, a) == _element_text(value, b);
+        else if constexpr (_nml_kind_of<T>() == _nml_kind::complex) {
+            const auto& x = value.flat_elem(a);
+            const auto& y = value.flat_elem(b);
+            return x.r == y.r && x.i == y.i;
+        } else
+            return value.flat_elem(a) == value.flat_elem(b);
     }
 };
 
@@ -1936,11 +2033,21 @@ private:
     }
 
     // Strip one layer of surrounding quotes, if present (the array run's
-    // values, whose quotes the whole-line scanner does not remove).
+    // values, whose quotes the whole-line scanner does not remove), and fold
+    // a DOUBLED delimiter back into one character: that is how a value which
+    // contains the delimiter is written (F2018 12.5.6.8, and the same rule
+    // reads it back), so `"a""a"` is the value `a"a`.
     static std::string _unquote(const std::string& s) {
         if (s.size() >= 2 && (s.front() == '\'' || s.front() == '"')
-            && s.back() == s.front())
-            return s.substr(1, s.size() - 2);
+            && s.back() == s.front()) {
+            const char q = s.front();
+            std::string out;
+            for (std::size_t i = 1; i + 1 < s.size(); ++i) {
+                if (s[i] == q && i + 2 < s.size() && s[i + 1] == q) ++i;
+                out.push_back(s[i]);
+            }
+            return out;
+        }
         return s;
     }
 
@@ -2094,7 +2201,7 @@ struct namelist_internal_write_builder {
     namelist_internal_write_builder(Target& t, const char* group_name)
         : _target(t) {
         _fp = open_memstream(&_buf, &_size);
-        if (_fp) _b.reset(new namelist_write_builder(_fp, group_name));
+        if (_fp) _b.reset(new namelist_write_builder(_fp, group_name, '"', true));
     }
     ~namelist_internal_write_builder() {
         _b.reset();                    // flushes the stream and the ` /` record

@@ -23,14 +23,18 @@ from src.cpp_ir.cpp_types import (
 )
 from src.cpp_ir.expressions import (
     CppAsLogical, CppFunctionCall, CppLiteral, CppExpression, CppVariableRef,
+    CppLambdaExpr, CppMemberAccess,
 )
 from src.hir.nodes import (
     HirMemberAccess, HirVariable, HirArrayRef, HirFunctionCall, HirExpr,
     HirIoStmt, HirStmt, HirSubstringRef, HirLiteral,
 )
+from src.hir.owning import descriptor_element_type as _descriptor_element_type
+from src.abi.mangle import safe_ident as _safe_ident
 from src.lowering.expr_hir import lower_expr, LowerContext, external_module_var_ref
 from src.intrinsics import (FORTRAN_INTRINSIC_TO_C, intrinsic_module_constant_ref,
                            intrinsic_module_constant_value)
+from src.intrinsics import runtime_name as _rn
 
 
 # ── Fortran format string → C++ string literal conversion ─────────
@@ -619,11 +623,28 @@ def _lower_io_items(io_type: str, io_items: List[Optional[HirExpr]],
     ctx.in_io_list = True
     if io_type == "READ":
         ctx.is_read_context = True
-    item_exprs = []
+    item_exprs: List[CppExpression] = []
     for item in io_items:
         if item is None:
             continue
         for sub in _expand_derived_type_item(item, ctx, is_formatted):
+            # An ARRAY of a derived type is expanded component-wise too
+            # (F2018 12.6.4.8: each element contributes its components, in
+            # element order).  ``_expand_derived_type_item`` cannot state
+            # that for a CARRIER it cannot subscript — an array-valued
+            # function result, a section — so the component walk is spelled
+            # here as the runtime's ``part_ref`` view over the whole array,
+            # which is the same view a whole-array part reference over a
+            # named array emits.  The runtime has no Fortran knowledge of a
+            # struct's fields, which is why this must happen here.
+            _paths = _derived_array_component_paths(sub, ctx) \
+                if is_formatted else None
+            if _paths:
+                _arr = lower_expr(sub, ctx)
+                if _arr is not None:
+                    item_exprs.extend(
+                        _part_ref_component(_arr, path) for path in _paths)
+                    continue
             e = lower_expr(sub, ctx)
             if e is not None:
                 if logical_tag is not None and logical_tag(sub):
@@ -673,10 +694,22 @@ def _derived_type_components(expr: HirExpr, ctx: LowerContext
     t = getattr(expr, 'cpp_type', None)
     if not isinstance(t, CppNamedType) or not t.name:
         return None
-    sm = (ctx.struct_members or {}).get(t.name.lower())
+    return _components_of_type(t.name, ctx)
+
+
+def _components_of_type(type_name: str, ctx: LowerContext
+                        ) -> Optional[List[Tuple[Tuple[str, ...],
+                                                 CppType, list]]]:
+    """``_derived_type_components``' answer for a named type.
+
+    Split out because an I/O list item can be an ARRAY of a derived type
+    whose own ``cpp_type`` is the container, not the element — the
+    component layout it needs is the ELEMENT type's.
+    """
+    sm = (ctx.struct_members or {}).get(type_name.lower())
     if not sm:
         return None
-    order = (ctx.struct_types or {}).get(t.name.lower())
+    order = (ctx.struct_types or {}).get(type_name.lower())
     if not order:
         return None
     comps: List[Tuple[Tuple[str, ...], CppType, list]] = []
@@ -706,6 +739,49 @@ def _derived_type_components(expr: HirExpr, ctx: LowerContext
                 continue
             comps.append(((mname,), info[0], list(info[1]) if info[1] else []))
     return comps or None
+
+
+def _derived_array_component_paths(item: HirExpr, ctx: LowerContext
+                                   ) -> Optional[List[Tuple[str, ...]]]:
+    """Component paths of an ARRAY of a derived type, or ``None``.
+
+    The rule is ``_expand_derived_type_item``'s, applied to the array's
+    ELEMENT type: an array of a derived type contributes every element's
+    components, in element order (F2018 12.6.4.8).  Answering the paths
+    (rather than spelled member accesses) lets the caller emit the runtime's
+    ``part_ref`` view over the whole array, which is the one form that works
+    when the array is not a nameable designator — an array-valued function
+    result or a section.
+
+    An intrinsic-element array answers ``None``: it is one item already.
+    """
+    t = getattr(item, 'cpp_type', None)
+    t = _descriptor_element_type(t) if t is not None else None
+    if not isinstance(t, CppArrayType):
+        return None
+    elem = t.element_type
+    if not _is_struct_cpp_type(elem, ctx):
+        return None
+    if not isinstance(elem, CppNamedType):
+        return None
+    comps = _components_of_type(elem.name, ctx)
+    if comps is None:
+        return None
+    return [path for path, _mtype, _ext in comps]
+
+
+def _part_ref_component(arr: CppExpression,
+                        path: Tuple[str, ...]) -> CppExpression:
+    """``f2c::part_ref(arr, [](auto& _e) { return _e.<path>; })``."""
+    body: Any = "_e"
+    for mname in path:
+        body = CppMemberAccess(target=CppLiteral(value=body),
+                               member=_safe_ident(mname))
+    return CppFunctionCall(
+        name=_rn("PART_REF"),
+        args=[arr, CppLambdaExpr(capture="&", params=["auto& _e"], body=body,
+                                 return_type="auto&")],
+        is_intrinsic=True)
 
 
 def _component_access(item: HirExpr, path: Tuple[str, ...],

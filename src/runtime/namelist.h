@@ -652,6 +652,20 @@ struct namelist_read_builder {
     //: takes the k-th value.  Reset whenever a different record is seen.
     std::string _derived_record;
     int _derived_pos = 0;
+    //: The value list of a whole derived-type ARRAY stated WITHOUT subscripts
+    //: (``x = 3, 4, 'dd', …``), which gives every element's components in
+    //: array element order (F2018 12.6.4.8) — the compact form gfortran both
+    //: writes for an array and accepts on input.  It differs from
+    //: ``_derived_record`` in two ways that need their own state: it spans the
+    //: WHOLE array (each ``add`` takes only its own component's values), and,
+    //: like any namelist value list, it may continue on the records that
+    //: follow (F2018 10.11.3.3).  ``_element_off`` is the byte offset of the
+    //: next unconsumed value, so the position survives between ``add`` calls
+    //: without re-parsing what was already taken.
+    std::string _element_base_name;
+    std::string _element_record;
+    std::size_t _element_off = 0;
+    bool _element_open = false;
 
     namelist_read_builder(FILE* f, const char* gname)
         : fp(f) {
@@ -1123,7 +1137,21 @@ struct namelist_read_builder {
         _subs subs;
         int remaining = -1;
         char buf[4096];
+        // A whole-array element stream this add is a component of hands it
+        // its own values before any record is read (see
+        // ``_element_stream_fill``).  The main loop is then not entered: the
+        // object was stated by that stream, not by a record of its own, and
+        // any further records are other objects' (the tail scan below still
+        // hunts for LATER statements of this same object).
+        bool from_stream = false;
+        if (_element_matches(varname)) {
+            if (_element_stream_fill(value) > 0) {
+                any = true;
+                from_stream = true;
+            }
+        }
         for (;;) {
+            if (from_stream) break;
             if (!_next_record(buf, sizeof(buf))) break;
             if (_is_group_end(buf)) {
                 // The `/` closes the group: it is NOT part of the value list,
@@ -1140,6 +1168,17 @@ struct namelist_read_builder {
             if (cursor < 0) {
                 p = _value_of(buf, sizeof(buf), varname, subs);
                 if (!p) {
+                    // Before giving up on the record: does it state the WHOLE
+                    // array this key is a component of — ``x = 3, 4, 'dd', …``
+                    // with no subscripts?  Then it is not an object of its
+                    // own; its values belong to the elements' components in
+                    // order, this add takes the first of them, and the rest
+                    // stay on the stream for the `add`s that follow.
+                    if (!_element_open && _start_element_stream(buf, varname)) {
+                        if (_element_stream_fill(value) > 0) any = true;
+                        from_stream = true;
+                        break;
+                    }
                     // Another object's record: kept for the next `add`, so it
                     // can still find it.  A record no object can claim is
                     // consumed instead — keeping it would have every `add`
@@ -1170,7 +1209,9 @@ struct namelist_read_builder {
             }
             {
                 const int _before = cursor;
-                cursor = _fill_run(value, p, cursor, run_step, remaining);
+                cursor = _fill_run(value, p, cursor, run_step, remaining,
+                                   subs.has_sub ? subs.sub_lo : -1,
+                                   subs.has_sub ? subs.sub_hi : -1);
                 if (remaining > 0)
                     remaining -= (cursor - _before + run_step - 1) / run_step;
             }
@@ -1188,7 +1229,9 @@ struct namelist_read_builder {
                 const int st = q ? _start_slot(value, more) : -2;
                 if (q == nullptr || st < 0) break;
                 cursor = _fill_run(value, q, st, _slot_step(value, more),
-                                   _range_count(value, more));
+                                   _range_count(value, more),
+                                   more.has_sub ? more.sub_lo : -1,
+                                   more.has_sub ? more.sub_hi : -1);
                 p = q;
                 subs = more;
                 run_step = _slot_step(value, more);
@@ -1249,7 +1292,9 @@ struct namelist_read_builder {
                 for (;;) {
                     cur = _fill_run(value, q, cur,
                                     _slot_step(value, again),
-                                    _range_count(value, again));
+                                    _range_count(value, again),
+                                    again.has_sub ? again.sub_lo : -1,
+                                    again.has_sub ? again.sub_hi : -1);
                     if (!_begin_same_designator(q, varname)) break;
                     _subs more;
                     char* q2 = _find_assign(q, varname, more);
@@ -1308,6 +1353,15 @@ private:
         //: into the next row, silently.
         int hi[7] = {0, 0, 0, 0, 0, 0, 0};
         bool has_hi[7] = {false, false, false, false, false, false, false};
+        //: A SUBSTRING range after the subscripts — ``ch(2)(1:1)`` names the
+        //: first character of element 2.  Fortran states the subscripts and
+        //: the substring in two paren groups, so a second group is never a
+        //: second dimension; it is the character range the value goes into,
+        //: and the rest of the element keeps its characters (F2018
+        //: 10.2.1.3).  1-based and inclusive.
+        bool has_sub = false;
+        int sub_lo = 1;
+        int sub_hi = 0;
     };
 
     // Read the group's remaining records looking for ONE object, and hand
@@ -1474,9 +1528,28 @@ private:
     // list — see the caller's ``_pending`` handoff).  *limit* is the number
     // of VALUES the designator can take (``_range_count``), or -1 for the
     // object's own extent.
+    // Assign *s* into the SUBSTRING [lo, hi] of one CHARACTER element,
+    // leaving the characters outside the range alone: F2018 10.2.1.3 replaces
+    // exactly that many positions, truncating a longer value and blank-filling
+    // a shorter one.  ``ch(2)(1:1) = 'q'`` is ``"qi"`` for a ``"ii"`` element,
+    // not ``"q"``.
+    template<typename E>
+    static void _assign_substring(E& el, const std::string& s, int lo, int hi) {
+        const int n = (int)el.size();
+        if (lo < 1) lo = 1;
+        if (hi > n) hi = n;
+        if (hi < lo) return;
+        std::string buf(el.data(), (std::size_t)n);
+        for (int k = lo; k <= hi; ++k) {
+            const std::size_t vi = (std::size_t)(k - lo);
+            buf[(std::size_t)(k - 1)] = vi < s.size() ? s[vi] : ' ';
+        }
+        el = buf.c_str();
+    }
+
     template<typename A>
     static int _fill_run(A& value, char*& p, int cursor, int step = 1,
-                         int limit = -1) {
+                         int limit = -1, int sub_lo = -1, int sub_hi = -1) {
         using T = std::decay_t<decltype(value.flat_elem(0))>;
         const int n = (int)value.size();
         if (step < 1) step = 1;
@@ -1519,8 +1592,13 @@ private:
                     s.assign(start, p - start);
                 }
                 for (int r = 0; r < repeat && cursor < n && cursor < stop_at;
-                     ++r, cursor += step)
-                    value.flat_elem(cursor) = s.c_str();
+                     ++r, cursor += step) {
+                    if (sub_lo >= 1)
+                        _assign_substring(value.flat_elem(cursor), s, sub_lo,
+                                          sub_hi);
+                    else
+                        value.flat_elem(cursor) = s.c_str();
+                }
             } else if constexpr (_nml_kind_of<T>() == _nml_kind::complex) {
                 // `(re,im)` — or a bare real for a pair the deck omitted —
                 // through the same token parser the scalar overloads use, so
@@ -1725,6 +1803,7 @@ private:
 
     static char* _find_assign(char* buf, const char* name, _subs& subs) {
         subs.n = 0;
+        subs.has_sub = false;
         for (char* p = buf; *p; ++p) {
             if (p > buf && (_is_alpha(p[-1]) || _is_digit(p[-1]))) continue;
             size_t i = 0;
@@ -1832,6 +1911,45 @@ private:
                 if (*q == ')') ++q;
                 while (*q == ' ' || *q == '\t') ++q;
             }
+            // A SECOND paren group right after the subscripts is the
+            // SUBSTRING the value is assigned into — Fortran writes every
+            // subscript of a designator in ONE group, so two consecutive
+            // groups are ``name(i)(lo:hi)`` and never a second dimension.
+            if (*q == '(') {
+                ++q;
+                int lo = 0, hi = 0;
+                bool has_lo = false, has_hi = false, has_colon = false;
+                while (*q == ' ' || *q == '\t') ++q;
+                if (_is_digit(*q)) {
+                    has_lo = true;
+                    while (_is_digit(*q)) lo = lo * 10 + (*q++ - '0');
+                    while (*q == ' ' || *q == '\t') ++q;
+                }
+                if (*q == ':') {
+                    has_colon = true;
+                    ++q;
+                    while (*q == ' ' || *q == '\t') ++q;
+                    if (_is_digit(*q)) {
+                        has_hi = true;
+                        while (_is_digit(*q)) hi = hi * 10 + (*q++ - '0');
+                    }
+                } else if (has_lo) {
+                    hi = lo;          // a single position, ``ch(1)(2)``
+                    has_hi = true;
+                }
+                while (*q == ' ' || *q == '\t') ++q;
+                if (*q != ')' || !has_lo || (has_colon && !has_hi)) {
+                    // Not a range this reader models (an elided bound needs
+                    // the object's own length, which `_subs` cannot know).
+                    subs.has_sub = false;
+                } else {
+                    subs.has_sub = true;
+                    subs.sub_lo = lo;
+                    subs.sub_hi = hi;
+                }
+                if (*q == ')') ++q;
+                while (*q == ' ' || *q == '\t') ++q;
+            }
             if (*q != '=') continue;                   // not an assignment
             ++q;
             while (*q == ' ' || *q == '\t') ++q;
@@ -1901,6 +2019,90 @@ private:
         const char* p = std::strchr(varname, '%');
         return p ? std::string(varname, (size_t)(p - varname))
                  : std::string();
+    }
+
+    // Is *varname* a component of the object whose whole-array element stream
+    // is open?  ``x(1)%i`` and ``x(2)%m(1)%ch`` are both components of ``x``.
+    bool _element_matches(const char* varname) const {
+        if (!_element_open) return false;
+        const std::string el = _element_of(varname);
+        if (el.empty()) return false;
+        return _element_base(el) == _element_base_name;
+    }
+
+    // The value offset of a record that states `name =` with NO subscript and
+    // no component part — the spelling that names a whole ARRAY (F2018
+    // 12.6.4.8), as opposed to a designator of one of its elements.
+    // ``std::string::npos`` when the record is not that assignment.
+    static std::size_t _bare_assign_offset(const char* buf,
+                                           const std::string& name) {
+        if (name.empty()) return std::string::npos;
+        for (const char* p = buf; *p; ++p) {
+            if (p > buf && (_is_alpha(p[-1]) || _is_digit(p[-1]))) continue;
+            std::size_t i = 0;
+            while (name[i] && toupper((unsigned char)p[i])
+                              == toupper((unsigned char)name[i])) ++i;
+            if (name[i] != '\0') continue;
+            const char* q = p + i;
+            // `x(1)%i` is a component's designator, not the whole array's.
+            if (_is_alpha(*q) || _is_digit(*q) || *q == '(' || *q == '%')
+                continue;
+            while (*q == ' ' || *q == '\t') ++q;
+            if (*q != '=') continue;
+            ++q;
+            while (*q == ' ' || *q == '\t') ++q;
+            return (std::size_t)(q - buf);
+        }
+        return std::string::npos;
+    }
+
+    // Open the whole-array element stream if *buf* states one for this add's
+    // object.  The values of such a record belong to the ELEMENTS' components
+    // in array element order, so the record is not an object of its own: it is
+    // consumed one component at a time by the ``add`` calls that follow.
+    bool _start_element_stream(const char* buf, const char* varname) {
+        const std::string el = _element_of(varname);
+        if (el.empty()) return false;
+        const std::string base = _element_base(el);
+        const std::size_t off = _bare_assign_offset(buf, base);
+        if (off == std::string::npos) return false;
+        _element_base_name = base;
+        _element_record = buf;
+        _element_off = off;
+        _element_open = true;
+        return true;
+    }
+
+    // Fill *value* from the open element stream, pulling the records the
+    // value list continues on.  Returns how many elements were filled; the
+    // stream is closed when the list ends (the record does not continue, or
+    // what follows begins a new object's assignment) or the group ends.
+    template<typename A>
+    int _element_stream_fill(A& value) {
+        const int n = (int)value.size();
+        int cursor = 0;
+        while (cursor < n) {
+            char* p = &_element_record[_element_off];
+            cursor = _fill_run(value, p, cursor);
+            _element_off = (std::size_t)(p - &_element_record[0]);
+            if (cursor >= n) break;
+            if (!_record_continues(_element_record.c_str())) {
+                _element_open = false;
+                break;
+            }
+            char buf[4096];
+            if (!_next_record(buf, sizeof(buf)) || _is_group_end(buf)
+                || _is_comment_line(buf) || _is_blank_record(buf)
+                || _begins_designator(buf)) {
+                if (buf[0] && (_is_group_end(buf) || _begins_designator(buf)))
+                    _pending.push_front(std::string(buf));
+                _element_open = false;
+                break;
+            }
+            _element_record = buf;
+            _element_off = 0;
+        }
+        return cursor;
     }
 
     // The OBJECT NAME of an element key: ``tracer(1)`` -> ``tracer``.

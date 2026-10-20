@@ -303,7 +303,19 @@ class TypeDeclPass(Pass):
     def _decl_type_for(self, sym: Any, ft: str, kind: Any, length: Any,
                        flags: TypeMappingFlags) -> Optional[CppType]:
         """Resolve one declaration variable's CppType from its Fortran type."""
-        cl = sym.is_assumed_char if hasattr(sym, 'is_assumed_char') else False
+        # ``is_assumed_char`` is set by CharLenPass (pass 20), i.e. AFTER this
+        # pass (14), so it cannot answer for the declaration being typed here.
+        # The DECLARATION states the same fact itself: ``ast_to_hir`` carries
+        # ``CHARACTER*(*)`` as length ``-1`` (the ``LEN=*`` marker), which is
+        # the HIR's own statement of an assumed length.  Reading only the
+        # later flag typed every assumed-length dummy as a length-1 object;
+        # that answer used to be inert because this entry was never looked up
+        # in a child's scope, and recording children under their own keys
+        # (``_record_child_decls``) made it live — a contained
+        # ``character(len=*), intent(in) :: s`` then sized a concatenation
+        # buffer ``1 + 1`` instead of ``len(s) + len(s)``
+        # (measured: gap_char_func_result_name_in_body, ifort configs).
+        cl = bool(getattr(sym, 'is_assumed_char', False)) or length == -1
         if not ft:
             return None
         if ft.startswith("CHARACTER"):

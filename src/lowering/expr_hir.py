@@ -1925,7 +1925,17 @@ def _lower_variable(expr: HirVariable, ctx: LowerContext) -> CppExpression:
     _declared_proc = (_pcur is not None
                       and bool(getattr(_pcur, 'proc_interface', ''))
                       and not getattr(_pcur, 'is_proc_pointer', False))
-    if ctx.global_symbols.is_procedure(name) \
+    # …and the unit's OWN declaration of the name wins over a procedure of
+    # the same spelling elsewhere in the project (F2018 19.5.4: an inner
+    # declaration shadows an outer one).  ``is_procedure`` is a project-wide
+    # question — a file-level external function stays a "procedure" by that
+    # answer even where a dummy of the same name is in scope — so a DUMMY
+    # that this scope declares is the entity the reference denotes, and it
+    # keeps the ordinary reference below (measured: gap_dg_f2c_1's
+    # ``double complex function d(e,f)``, whose REAL dummy ``f`` was lowered
+    # to the external function's code address).
+    _shadowed = _pcur is not None and bool(getattr(_pcur, 'is_dummy', False))
+    if not _shadowed and ctx.global_symbols.is_procedure(name) \
             and (_declared_proc
                  or not (_pcur is not None and _pcur.used_as_variable)):
         from src.abi.call_lowering import wrap_proc_pointer_target as _wppt2

@@ -650,7 +650,16 @@ class CallABIClassifierPass(Pass):
         # ``literal`` class and was wrapped in ``f2c_arg`` — whose
         # address-of overload handed the callee a ``void**``, i.e. the
         # address of the field instead of the entry point.
-        if isinstance(expr, HirMemberAccess) and _is_code_address(expr.cpp_type):
+        #
+        # A member that carries SUBSCRIPTS is a CALL through the component
+        # (``o%f(1.,2.)``), not the component itself: its value is the
+        # callee's result and crosses like any other value.  Claiming it
+        # handed the enclosing call the raw member expression — unwrapped,
+        # so the dummy's ``void*`` slot received a REAL (measured:
+        # gap_dg_proc_ptr_comp_18/_19).
+        if isinstance(expr, HirMemberAccess) \
+                and not getattr(expr, 'has_subscript', False) \
+                and _is_code_address(expr.cpp_type):
             return "external_dummy"
 
         # An ARRAY VALUE that is not a plain name — a section

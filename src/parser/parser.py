@@ -4151,7 +4151,17 @@ class FortranParser(_ExprMixin):
         # "Duplicate function name: MAIN__").  The block declares NAMED
         # CONSTANTS with consecutive INTEGER values, which is what the
         # declaration it produces says (F2018 7.6.3).
-        if tok.kind == TokenKind.IDENTIFIER and tok.value.upper() == "ENUM":
+        #
+        # The COMMA is part of the statement (R765 spells ``ENUM , BIND ( C )``)
+        # and is what separates the two readings: ``enum = 1`` is an ordinary
+        # assignment to a variable named ``enum`` (no reserved words), while
+        # ``enum, bind(c)`` can only be the block.  Dispatching on the name
+        # alone swallowed the rest of the program as enumerators and lost
+        # every statement after it (measured: identifier_prefix).
+        if tok.kind == TokenKind.IDENTIFIER and tok.value.upper() == "ENUM" \
+                and self.pos + 1 < len(self.tokens) \
+                and self.tokens[self.pos + 1].kind == TokenKind.DELIMITER \
+                and self.tokens[self.pos + 1].value == ",":
             return self._parse_enum_block()
 
         # Assignments: handle both IDENTIFIER and KEYWORD-as-identifier (e.g., FMT, UNIT, STAT)

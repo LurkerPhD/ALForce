@@ -586,9 +586,11 @@ class OperatorOverloadResolvePass(Pass):
             # No component declares a binding: the statement IS the intrinsic
             # assignment and is left exactly as written.
             return None
+        temp_decl = None
         if is_expr:
             decl, temp = self._mint_value_temp(value)
             prelude.append(decl)
+            temp_decl = (temp, tgt_cpp)
             replan = self._defined_component_calls(
                 HirVariable(name=stmt.target.name),
                 HirVariable(name=temp), tgt_cpp.name)
@@ -608,16 +610,23 @@ class OperatorOverloadResolvePass(Pass):
             node.compiled = stmt.compiled
         # The expansion REPLACES the intrinsic assignment, so the rules the
         # standard states about that assignment must travel with it: the
-        # first statement carries the whole-object designator, and the
-        # lowering finalizes the variable before anything is defined
-        # (F2018 7.5.6.3(1)).  Without it the whole-object finalization was
-        # simply lost — only the component's own INTENT(OUT) call remained
-        # (measured: gap_dg_finalize_46's ``b = a``, whose gfortran run
-        # finalizes ``b%x`` twice: once for the object, once for the
-        # defined assignment's dummy).
+        # first statement of the EXPANSION proper carries the whole-object
+        # designator and the RHS temporary, and the lowering finalizes the
+        # variable before anything is defined (F2018 7.5.6.3(1)) and the
+        # temporary after the statement completes (7.5.6.3(3)/(5)).  Attached
+        # to the plan's first statement and not to the temporary's own
+        # declaration, which must be evaluated BEFORE the variable is
+        # finalized (7.5.6.3: expr's value is computed first).  Without it
+        # the whole-object finalization was simply lost — only the
+        # component's own INTENT(OUT) call remained (measured:
+        # gap_dg_finalize_46's ``b = a``, whose gfortran run finalizes
+        # ``b%x`` twice: once for the object, once for the defined
+        # assignment's dummy).
         expansion = prelude + plan
         if expansion:
-            expansion[0].expansion_of = stmt.target
+            first = plan[0] if plan else expansion[0]
+            first.expansion_of = stmt.target
+            first.expansion_temp = temp_decl
         return expansion
 
     def _target_allocation(self, name: str) -> Optional[Any]:

@@ -180,21 +180,28 @@ def is_finalizable(type_name: str,
     return False
 
 
+#: ``proc_rank``'s answer for an ASSUMED-RANK final subroutine's dummy
+#: (``x(..)``): it applies to an entity of ANY rank (F2018 7.5.6.2 p1).
+ANY_RANK = -2
+
+
 def applicable_final(procs: List[str], rank: int, type_name: str,
                       proc_rank: Callable[[str, str], int],
                       proc_is_elemental: Callable[[str, str], bool]
                       ) -> Optional[str]:
     """The declared final subroutine applicable to an entity of *rank*.
 
-    F2018 7.5.3.2: a final subroutine has exactly one dummy, and the ones
-    with a scalar dummy apply to an array entity only when ELEMENTAL.  The
-    first applicable declaration wins (a type may declare one per rank).
+    F2018 7.5.6.2: a final subroutine has exactly one dummy, and it applies
+    when that dummy is the entity's own rank, when the entity is an ARRAY and
+    the subroutine is ELEMENTAL with a scalar dummy, or when the dummy is
+    ASSUMED-RANK (then any rank).  The first applicable declaration wins (a
+    type may declare one per rank).
     *type_name* is the type declaring them, which is where *proc_rank* and
     *proc_is_elemental* read each declaration.
     """
     for proc in procs or []:
         r = proc_rank(proc, type_name)
-        if r == rank:
+        if r == ANY_RANK or r == rank:
             return proc
         if rank > 0 and r == 0 and proc_is_elemental(proc, type_name):
             return proc

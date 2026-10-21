@@ -20,7 +20,8 @@ from src.cpp_ir.cpp_types import (
     is_scalar_descriptor_type, is_void_cpp_type)
 from src.cpp_ir.expressions import CppFunctionCall
 from src.cpp_ir.nodes import CppIf, CppStatement, CppVarDecl
-from src.hir.finalize import finalization_actions, is_finalizable
+from src.hir.finalize import (
+    ANY_RANK, finalization_actions, is_finalizable)
 from src.hir.owning import descriptor_element_type
 from src.hir.nodes import (
     HirAssignment, HirCall, HirCallArg, HirDeclaration, HirExpr,
@@ -78,6 +79,13 @@ def _proc_rank(ctx: Any, proc: str, module: str = "") -> int:
 
     Read from the subROUTINE's declaration in its own module — the same
     authority a call's actual is classified against.
+
+
+    An ASSUMED-RANK dummy (``x(..)``) is answered with ``ANY_RANK``: F2018
+    7.5.6.2 p1 makes such a subroutine applicable to an entity of ANY rank,
+    so reading it as rank 1 selected it for array entities only (measured:
+    gap_dg_finalize_51's ``dimension(..)`` finalize, whose rank-0
+    ``a = finalizable_type(42)`` never called it).
     """
     sym = _proc_symbol(ctx, proc, module)
     sig = (getattr(ctx, 'callee_signatures', None) or {}).get(proc, {})
@@ -85,14 +93,14 @@ def _proc_rank(ctx: Any, proc: str, module: str = "") -> int:
         sig = ((getattr(ctx, 'callee_signatures_by_module', None) or {})
                .get((module, proc), sig))
     params = (sig or {}).get('params', [])
-    if not params and sym is not None:
-        cpp = getattr(sym, 'cpp_type', None)
-        return (len(getattr(cpp, 'extents', None) or []) or 1
-                if isinstance(cpp, CppArrayType) else 0)
-    if not params:
-        return 0
-    dummy = getattr(params[0], 'cpp_type', None)
-    return 1 if isinstance(dummy, CppArrayType) else 0
+    dummy = getattr(params[0], 'cpp_type', None) if params else None
+    if dummy is None and sym is not None:
+        dummy = getattr(sym, 'cpp_type', None)
+    if isinstance(dummy, CppArrayType):
+        if getattr(dummy, 'is_assumed_rank', False):
+            return ANY_RANK
+        return len(getattr(dummy, 'extents', None) or []) or 1
+    return 0
 
 
 def _proc_is_elemental(ctx: Any, proc: str, module: str = "") -> bool:
@@ -529,13 +537,19 @@ def finalization_around_statement(
         restores.append(r)
 
     # A COMPONENT-WISE EXPANSION of an intrinsic derived-type assignment
-    # (F2018 10.2.1.3) replaced the source statement, so rule (1) — the
-    # variable is finalized before it is defined — travels with the
-    # expansion's first statement (``HirStmt.expansion_of``).
+    # (F2018 10.2.1.3) replaced the source statement, so the rules about that
+    # assignment travel with the expansion's first statement: (1) finalizes
+    # the variable before it is defined, and (3)/(5) finalizes the result
+    # temporary the expansion materialized for the source's RHS once the
+    # statement completes.
     expansion_target = getattr(stmt, 'expansion_of', None)
     if expansion_target is not None:
         _merge(_finalize_designator(expansion_target, ctx, declared,
                                     call_lowerer))
+        _exp_temp = getattr(stmt, 'expansion_temp', None)
+        if _exp_temp is not None:
+            post[:0] = finalize_object(_exp_temp[0], _exp_temp[1], 0, ctx,
+                                       call_lowerer)
 
     if isinstance(stmt, HirCall) and \
             getattr(stmt, 'is_defined_assignment', False) \
@@ -797,7 +811,11 @@ def _finalizable_result_type(ctx: Any, val: Any) -> Optional[Any]:
     rt = getattr(val, 'cpp_type', None)
     if rt is None:
         return None
-    elem = descriptor_element_type(rt)
+    # An ARRAY result is finalized through its ELEMENT type, at its own rank
+    # (F2018 9.7.3.2): the array is the temporary (``f2c::to_array`` of the
+    # generator, or the result buffer the array-valued call wrote into).
+    elem = rt.element_type if isinstance(rt, CppArrayType) \
+        else descriptor_element_type(rt)
     if not isinstance(elem, CppNamedType) or not is_finalizable_type(
             ctx, elem.name):
         return None
@@ -838,6 +856,30 @@ def _elemental_result_rank(ctx: Any, val: Any) -> int:
                 if r:
                     return r
     return 0
+
+
+def _declare_temp(ctx: Any, name: str, ctype: Any,
+                  is_array: bool = False) -> None:
+    """Register a synthesized result temporary in the CURRENT unit's scope.
+
+    A lowering-synthesized name has no ``HirDeclaration``, and the questions
+    a later argument classification asks about an actual — its RANK above
+    all (``call_hir._assumed_rank_actual_descriptor`` reads the symbol) — are
+    symbol-table questions (AGENTS §8).  Without the registration an array
+    temporary looked like a SCALAR whose element type was the container, so
+    the rank-N final subroutine received a rank-0 descriptor over the array
+    object (measured: gap_dg_finalize_51's ``b = finalizable_type([42,43])``).
+
+    The same mechanism the AST→HIR bridge's ASSOCIATE temporary and
+    ``OperatorOverloadResolvePass._mint_value_temp`` use: one symbol,
+    declared in the unit whose body is being lowered.
+    """
+    symtab = getattr(ctx, 'global_symbols', None)
+    if symtab is None:
+        return
+    from src.hir.nodes import HirSymbol
+    symtab.declare_current(name, HirSymbol(
+        name=name, cpp_name=name, cpp_type=ctype, is_array=is_array))
 
 
 def _materialize_result(
@@ -883,18 +925,17 @@ def _materialize_result(
         if isinstance(init, CppFunctionCall) and init.name == _rn("ido"):
             init = CppFunctionCall(name=_rn("to_array"), args=[init],
                                    is_intrinsic=True)
-        # ``auto`` is exact here: the materialized generator's container type
-        # is the RUNTIME's (``f2c::to_array`` decides it from the element
-        # type), and naming it again would be a second authority.
-        saved = set_expr(None, HirVariable(name=tmp,
-                                           cpp_type=CppArrayType(
-                                               element_type=rt.element_type,
-                                               extents=list(rt.extents or ['']))))
-        pre: List[CppStatement] = [CppVarDecl(
-            name=tmp, type=CppFundamentalType("auto", 0), init_expr=init)]
-        post = finalize_object(tmp, rt, len(rt.extents) or 1, ctx,
-                               call_lowerer,
-                               sequence_type=rt.element_type)
+        # The temporary is the OWING container: an array-valued call's result
+        # already arrives as a result buffer (a descriptor mirror), and the
+        # assignment the statement performs copies it the same way.
+        arr_t = CppArrayType(element_type=rt.element_type,
+                             extents=[''] * (len(rt.extents) or 1))
+        _declare_temp(ctx, tmp, arr_t, is_array=True)
+        saved = set_expr(None, HirVariable(name=tmp, cpp_type=arr_t))
+        pre: List[CppStatement] = [CppVarDecl(name=tmp, type=arr_t,
+                                              init_expr=init)]
+        post = finalize_object(tmp, arr_t, len(rt.extents) or 1, ctx,
+                               call_lowerer, sequence_type=rt.element_type)
         return pre, post, lambda: set_expr(None, saved)
     saved = set_expr(None, HirVariable(name=tmp, cpp_type=rt))
     pre = [CppVarDecl(name=tmp, type=rt, init_expr=init)]

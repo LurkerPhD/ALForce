@@ -9057,6 +9057,7 @@ def _decl_array_type(cpp_type: Any, sym: Any, gs_fallback: Any, ctx: LowerContex
         return cpp_type
     extents = []
     _len_resolver = _result_var_len_resolver(sym, ctx)
+    _deferred = False
     for d in sym.dimensions:
         if d.upper is not None and d.upper > 0:
             extents.append(str(d.upper))
@@ -9065,11 +9066,45 @@ def _decl_array_type(cpp_type: Any, sym: Any, gs_fallback: Any, ctx: LowerContex
                 d.upper_expr,
                 lambda n: cpp_name_of(ctx.global_symbols, n),
                 resolve_call=_len_resolver) or "0")
+        elif d.dim_expr in (":", "*"):
+            # A DEFERRED dimension (F2018 R821 — the shape is set by
+            # ALLOCATE, never by the declaration).  It is a RANK marker, not
+            # an extent: spelling it as one emitted ``f2c::array<parent>
+            # left(:)``, which is not C++ (gap_dg_defined_assignment_9).  An
+            # ALLOCATABLE/POINTER object with a deferred shape IS the native
+            # descriptor that owns its storage, which is what
+            # ``owning_descriptor`` says — the same object the emitter
+            # declares ``= {}`` with no dimension arguments.
+            _deferred = True
+            extents.append("0")
         elif d.dim_expr:
             extents.append(d.dim_expr)
         else:
             extents.append("0")
-    return _CppArrType(element_type=cpp_type, extents=extents)
+    return _CppArrType(
+        element_type=cpp_type, extents=extents,
+        owning_descriptor=(_deferred and _owns_deferred_storage(sym, ctx)))
+
+
+def _owns_deferred_storage(sym: Any, ctx: LowerContext) -> bool:
+    """Whether a deferred-shape declaration OWNS the storage it will allocate.
+
+    ALLOCATABLE/POINTER is the declaration's own attribute (F2018 R821: a
+    deferred shape needs one of them), and the SCOPED SYMBOL TABLE is the
+    authority that carries it — a declaration statement's ``HirSymbol`` is a
+    snapshot, and for a BLOCK-scoped object it can hold neither the attribute
+    nor the dimensions (measured: gap_dg_defined_assignment_9's two blocks
+    each declare ``left``).  The same precedence ``_decl_resolve_cpp_type``
+    already states.
+    """
+    if getattr(sym, 'is_allocatable', False) \
+            or getattr(sym, 'is_f90_pointer', False):
+        return True
+    name = (getattr(sym, 'name', '') or '').lower()
+    gs_sym = ctx.global_symbols.get(name) if (name and ctx.global_symbols) else None
+    return bool(gs_sym is not None and (
+        getattr(gs_sym, 'is_allocatable', False)
+        or getattr(gs_sym, 'is_f90_pointer', False)))
 
 
 def _decl_append_init(safe_name: str, sym: Any, ctx: LowerContext, stmts: List[CppStatement]) -> None:

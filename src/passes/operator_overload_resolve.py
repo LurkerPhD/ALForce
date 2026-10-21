@@ -13,8 +13,10 @@ from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.lexer.lexer import operator_name as operator_interface_name
 from src.hir.bindings import (build_struct_bindings, select_type_bound_generic,
                               select_type_bound_operator, build_struct_extends)
-from src.hir.type_identity import (cpp_type_identity, literal_cpp_type,
-                                   elemental_actual_identity)
+from src.hir.call_args import dummy_is_unlimited_polymorphic
+from src.hir.type_identity import (literal_cpp_type,
+                                   elemental_actual_identity,
+                                   association_identity)
 from src.passes.expr_type_resolution import ExprTypeResolutionPass
 from src.passes.hir_utils import CONSTRUCT_BODY_ATTRS
 from src.symbol_table import unit_scope_key
@@ -464,8 +466,8 @@ class OperatorOverloadResolvePass(Pass):
             # A module-level ``INTERFACE ASSIGNMENT(=)`` in scope.  Its
             # candidates are compared on type IDENTITY (``_match_procedure``
             # identifies the dummy itself).
-            tgt_type = cpp_type_identity(tgt_cpp)
-            val_type = cpp_type_identity(val_cpp)
+            tgt_type = association_identity(tgt_cpp)
+            val_type = association_identity(val_cpp)
             if tgt_type and val_type:
                 # An operand whose identity is unknown cannot select a
                 # specific — the same rule the type-bound path below
@@ -805,8 +807,8 @@ class OperatorOverloadResolvePass(Pass):
             # A module-level ``INTERFACE OPERATOR(.myop.)`` in scope.  Its
             # candidates are compared on type IDENTITY (``_match_procedure``
             # identifies the dummy itself).
-            left_ident = cpp_type_identity(left_type)
-            right_ident = cpp_type_identity(right_type)
+            left_ident = association_identity(left_type)
+            right_ident = association_identity(right_type)
             if left_ident is None or right_ident is None:
                 # An operand whose identity is unknown cannot select a
                 # specific — the same rule the type-bound path below
@@ -967,7 +969,16 @@ class OperatorOverloadResolvePass(Pass):
                        typer: ExprTypeResolutionPass,
                        int_width: int, real_width: int) -> Optional[str]:
         """Comparable TYPE IDENTITY of an actual argument."""
-        return cpp_type_identity(
+        # ``association_identity``, not ``cpp_type_identity``: a scalar
+        # ALLOCATABLE/POINTER operand is REPRESENTED by a descriptor while
+        # its declared type is the pointee's, and the attributes are not part
+        # of the type a specific is selected by (F2018 15.5.2.4 p2).  Reading
+        # the descriptor's own template name compared it against the dummy's
+        # plain type, so a defined operator applied to such an actual stayed
+        # unresolved and the intrinsic one was emitted on it (measured:
+        # gap_dg_pr114012's ``i = -(neg(i))``, ``neg`` returning
+        # ``class(custom_int), allocatable``).
+        return association_identity(
             OperatorOverloadResolvePass._get_expr_cpp_type(
                 expr, typer, int_width, real_width))
 
@@ -1019,12 +1030,19 @@ class OperatorOverloadResolvePass(Pass):
                 # derived type and did not compile (gap_dg_pr114012).
                 if elemental:
                     atype = elemental_actual_identity(atype) or atype
-                if atype is None:
-                    match = False
-                    break
-                if getattr(hp, 'is_polymorphic', False):
+                if dummy_is_unlimited_polymorphic(hp):
+                    # ``CLASS(*)`` declares NO type, so it is compatible with
+                    # an actual of any type (F2018 15.5.2.4 p1) — asking it
+                    # for an identity compares the descriptor's own name
+                    # against the actual's and can only ever answer "no".  A
+                    # defined assignment whose second dummy is ``class(*)``
+                    # (the shape an assignment that dispatches on its source's
+                    # dynamic type has) therefore selected no specific at all
+                    # and the statement stayed an intrinsic one
+                    # (gap_dg_pr114012's ``i = 1`` on ``type(custom_int)``).
                     continue
-                if cpp_type_identity(hp.cpp_type) != atype:
+                if atype is None \
+                        or association_identity(hp.cpp_type) != atype:
                     match = False
                     break
             if match:

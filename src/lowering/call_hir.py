@@ -600,7 +600,7 @@ def _call_arg_is_bare_c_array(ea: Optional[HirExpr], ctx: LowerContext) -> bool:
     return external_module_var_is_bare_array(ea.name.lower(), ctx)
 
 
-def _callee_param_is_descriptor(callee_params: List[HirParam], i: int,
+def _callee_param_is_descriptor(callee_params: Optional[List[HirParam]], i: int,
                                 ctx: Optional[Any] = None,
                                 callee_name: str = "",
                                 iface_flags: Optional[List[bool]] = None) -> bool:

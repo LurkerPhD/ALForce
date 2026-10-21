@@ -23,7 +23,8 @@ from __future__ import annotations
 from typing import Any, Callable, Dict, List, Optional
 
 from src.hir.keyword_args import associate_actuals
-from src.hir.call_args import passed_object_dummy, without_passed_object
+from src.hir.call_args import (passed_object_dummy, without_passed_object,
+                               dummy_is_unlimited_polymorphic)
 from src.hir.owning import descriptor_element_type
 from src.hir.type_identity import cpp_type_identity
 from src.cpp_ir.cpp_types import is_scalar_descriptor_type, CppArrayType
@@ -503,6 +504,15 @@ def _params_match(params: List[Any],
                 return False
             continue
         dummy_ident = _ident(getattr(hp, 'cpp_type', None))
+        if dummy_is_unlimited_polymorphic(hp):
+            # ``CLASS(*)`` declares NO type, so it is compatible with an
+            # actual of any type (F2018 15.5.2.4 p1) and there is nothing to
+            # compare.  Its identity is the descriptor's own name, which no
+            # actual ever equals — so without this a defined assignment (or
+            # generic) whose dummy is unlimited polymorphic selected no
+            # specific at all and the reference stayed intrinsic
+            # (gap_dg_pr114012's ``i = 1`` on ``type(custom_int)``).
+            continue
         if dummy_ident is None:
             return False
         actual_ident = _ident(actual_types[slot])

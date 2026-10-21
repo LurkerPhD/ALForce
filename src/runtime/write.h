@@ -3153,7 +3153,11 @@ struct write_builder {
     }
 
     void _maybe_start_batching() {
-        if (fp && !_batched && !write_error && !_suppressed &&
+        // A DIRECT statement is excluded: its records are FIXED-length slots
+        // in the file, so each format record break must pad the current slot
+        // and seek to the next one (see _fmt_end_record) — a memstream of
+        // newline-separated text cannot express that.
+        if (fp && !_batched && !write_error && !_suppressed && rec_num == 0 &&
             !active_batched_write) {
             FILE* ms = _f2c_batch_ms.acquire();
             if (ms) {
@@ -3387,8 +3391,18 @@ struct write_builder {
     void _unformatted_begin_record() {
         if (_unformatted_data_start >= 0) return;  // already started
         if (!fp) return;
-        _seek_to_record();  // handle direct access positioning (no-op for sequential)
-        if (rec_num != 0) return;  // direct access doesn't use markers
+        if (rec_num != 0) {
+            // DIRECT access has no record markers; the record slot is
+            // entered ONCE per statement.  _unformatted_data_start stays -1
+            // on this path (nothing was begun), so it cannot guard the seek:
+            // every data item called this and re-seeking put the next item
+            // back at the record start, silently OVERWRITING the previous
+            // one (measured: writing three sections into record 3 left only
+            // the last section's bytes — gap_dg_direct_io_10).
+            if (!direct_seek_done) { _seek_to_record(); direct_seek_done = true; }
+            return;
+        }
+        _seek_to_record();  // no-op for sequential, which has no record numbers
         if (_is_stream()) { _unformatted_data_start = ftell(fp); if (_unformatted_data_start < 0) _unformatted_data_start = 0; return; }
         if (_unf_use_buffer()) {
             UnitManager& U = units();

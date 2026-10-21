@@ -92,7 +92,8 @@ inline void _append_uint(std::string& s, unsigned v) {
 // reversion ('(3(2x,i4/)/3(3x,i6/))' in arrayio_1/2/6 read six values from a
 // two-spec list).
 inline void _ffmt_translate_level(const char*& p, std::string& result,
-                                  const std::string& int_fmt) {
+                                  const std::string& int_fmt,
+                                  const char* fmt_base = nullptr) {
     while (*p && *p != ')') {
         // Fortran format processor ignores blanks between edit descriptors
         while (*p == ' ') p++;
@@ -116,7 +117,7 @@ inline void _ffmt_translate_level(const char*& p, std::string& result,
             const int reps = unlimited ? 1 : repeat;
             for (int r = 0; r < reps; ++r) {
                 p = body_start;
-                _ffmt_translate_level(p, result, int_fmt);
+                _ffmt_translate_level(p, result, int_fmt, fmt_base);
             }
             if (*p == ')') ++p;
             continue;
@@ -274,7 +275,7 @@ inline std::string fortran_format_to_scanf(const char* fmt) {
     const std::string int_fmt = "%d";
     const char* p = fmt;
     if (*p == '(') p++;
-    _ffmt_translate_level(p, result, int_fmt);
+    _ffmt_translate_level(p, result, int_fmt, fmt);
     return result;
 }
 
@@ -1743,6 +1744,15 @@ struct read_builder {
     // format start).  Populated by _parse_record_breaks().
     int _reversion_start = 0;
 
+    // The spec index at which a DT edit descriptor edited an item that came
+    // with no defined-I/O procedure (-1 = none).  A DT descriptor names the
+    // item's OWN defined-I/O procedure (F2018 13.7.6), and a defined-I/O
+    // transfer never reaches the runtime with a DT format — the lowering
+    // emits a direct call to that procedure — so a DT descriptor here can
+    // only be editing an item that has none: the error condition gfortran
+    // reports as 5006 (see _dt_spec_error and ~read_builder).
+    int _dt_spec = -1;
+
     // ── Format-cache alias (read analog of write_builder::_cached_fmt) ──
     // On a format-cache hit this points at the immutable cache entry and the
     // four read-only spec vectors below (r_decimals, _spec_widths, r_specs,
@@ -1986,6 +1996,7 @@ struct read_builder {
           size_out(other.size_out), _nonadv_active(other._nonadv_active),
           _nonadv_base(other._nonadv_base), _eor_cond(other._eor_cond),
           _reversion_start(other._reversion_start), _pread_base(other._pread_base),
+          _dt_spec(other._dt_spec),
           _cached_rfmt(other._cached_rfmt),
           _src(other._src), _src_len(other._src_len), _src_pos(other._src_pos),
           _owned_src(std::move(other._owned_src)),
@@ -2054,6 +2065,7 @@ struct read_builder {
             _nonadv_base = other._nonadv_base;
             _eor_cond = other._eor_cond;
             _reversion_start = other._reversion_start;
+            _dt_spec = other._dt_spec;
             _pread_base = other._pread_base;
             other._pread_base = -1; // source must not write the offset back
             _cached_rfmt = other._cached_rfmt;
@@ -2201,6 +2213,37 @@ struct read_builder {
                         // translation is the consumer authority).
                         p++;
                         while (*p == ' ') p++;  // blanks are ignored
+                        // DT is the DERIVED-TYPE descriptor (F2018 13.7.6) —
+                        // ONE item, with an optional char-string and an
+                        // optional parenthesized v-list that are part of it,
+                        // never further descriptors (the translator emits one
+                        // marker spec for it; see _ffmt_translate_level).
+                        if (c == 'D' && (*p == 'T' || *p == 't')) {
+                            p++;
+                            while (*p == ' ') p++;
+                            if (*p == '\'' || *p == '"') {
+                                char _q = *p++;
+                                while (*p && *p != _q) p++;
+                                if (*p) p++;
+                            }
+                            while (*p == ' ') p++;
+                            if (*p == '(') {
+                                int _depth = 0;
+                                do {
+                                    if (*p == '(') _depth++;
+                                    else if (*p == ')') _depth--;
+                                    p++;
+                                } while (*p && _depth > 0);
+                            }
+                            if (spec_count < n_specs) {
+                                _spec_x_skip[spec_count] = pending_x;
+                                _spec_tab_col[spec_count] = pending_tab;
+                            }
+                            spec_count += 1;
+                            pending_x = 0;
+                            pending_tab = -1;
+                            continue;
+                        }
                         while (*p >= '0' && *p <= '9') p++; // width
                         if (*p == '.') { p++; while (*p >= '0' && *p <= '9') p++; } // decimals
                         for (int rep = 0; rep < repeat; rep++)
@@ -2290,6 +2333,28 @@ struct read_builder {
             case 'z': return 16;
             default: return 10;
         }
+    }
+
+    // A DT edit descriptor edits its item through the item's OWN defined-I/O
+    // procedure, naming it in the format (F2018 13.7.6).  This transpiler
+    // lowers a defined-I/O transfer to a direct call on that procedure, so a
+    // DT descriptor that reaches the runtime is always editing an item that
+    // has none — an intrinsic item, which is exactly the condition gfortran
+    // reports: 5006 with "Missing DTIO procedure or intrinsic type passed
+    // for item N in formatted transfer", followed by the format text and a
+    // caret under the descriptor.  The statement ends at that item.
+    //
+    // The spec the translator emits for DT is the marker "%<col>T": <col> is
+    // the caret's 0-based column (it rides in the width slot, which no
+    // numeric conversion reads because this spec is never scanf-converted).
+    bool _dt_spec_error() {
+        if (read_error || end_of_file || _rejected) return false;
+        if (item_index < 0 || item_index >= (int)_r_specs().size()) return false;
+        const std::string& sp = _r_specs()[item_index];
+        if (sp.size() < 2 || sp[0] != '%' || sp.back() != 'T') return false;
+        _dt_spec = item_index;
+        read_error = true;
+        return true;
     }
 
     void _parse_format_specs() {
@@ -2973,6 +3038,29 @@ struct read_builder {
             // as "record does not exist" (_direct_record_oob).  Short-circuit
             // the request before calling fread.
             if (n == 0) return *this;
+            // A SECTION's elements need not be adjacent: a strided section
+            // (``bda(1:9:2)``) is a proxy whose ``data()`` is its FIRST
+            // element and whose next element sits ``stride`` slots away.
+            // Reading one contiguous run into ``data()`` therefore filled the
+            // backing store sequentially and left every second element of the
+            // section untouched (measured: gap_dg_direct_io_10's DIRECT
+            // round-trip, whose three sections — two strided — came back
+            // shifted).  The operand's own element accessor is the authority
+            // on where element i lives, so a non-contiguous operand is read
+            // element by element through it; a contiguous one keeps the
+            // single bulk transfer.
+            bool _contiguous = true;
+            if constexpr (has_size_and_bracket<Arr>::value) {
+                if (n > 1)
+                    _contiguous = static_cast<const void*>(&arr.flat_elem(1))
+                               == static_cast<const void*>(arr.data() + 1);
+            }
+            if (!_contiguous) {
+                for (size_t _i = 0; _i < n; ++_i) {
+                    (*this), arr.flat_elem(static_cast<int>(_i));
+                }
+                return *this;
+            }
             size_t _want = sizeof(T) * n;
             size_t _got = 0;
             if constexpr (_is_arr_type<std::decay_t<Arr>>::value) {
@@ -3189,6 +3277,12 @@ struct read_builder {
                 read_fmt_cache_store(fmt, std::move(fresh));
                 }
             }
+            // A DT edit descriptor cannot be executed by the runtime — see
+            // _dt_spec_error().  Detected BEFORE the record is loaded, so the
+            // format error is the condition the statement reports even when
+            // the connection has nothing to read (gfortran answers 5006, not
+            // end-of-file, for `read(10,'(dt)') i` on a fresh unit).
+            if (_dt_spec_error()) return *this;
             // Load a record on first call. Fortran reads ONE record
             // per READ statement; remaining items read from the same record
             // with padding (PAD='YES' default).
@@ -4184,6 +4278,28 @@ struct read_builder {
                 read_error = true;
                 iostat_ptr.assign(_reject_code);
                 iomsg_ptr.assign(_reject_msg);
+            } else if (_dt_spec >= 0) {
+                // A DT descriptor edited an item that has no defined-I/O
+                // procedure (see _dt_spec_error).  gfortran's message names
+                // the item's 1-based position in the I/O list, then repeats
+                // the format with a caret under the descriptor.
+                read_error = true;
+                end_of_file = false;
+                iostat_ptr.assign(5006);
+                std::string _m =
+                    "Missing DTIO procedure or intrinsic type passed for item ";
+                _append_uint(_m, (unsigned)(_dt_spec + 1));
+                _m += " in formatted transfer\n";
+                if (fmt) _m += fmt;
+                _m += '\n';
+                {
+                    int _col = 0;
+                    if (_dt_spec < (int)_r_widths().size())
+                        _col = _r_widths()[_dt_spec];
+                    if (_col > 0) _m.append((size_t)_col, ' ');
+                }
+                _m += '^';
+                iomsg_ptr.assign(_m.c_str());
             } else if (_unf_corrupt) {
                 // The record's header promised data the file does not hold.
                 // This is a broken structure, NOT end-of-file, even though

@@ -2164,12 +2164,14 @@ class LowerToCppIRPass(Pass):
         (``_decl_should_skip``: "PARAMETER global"; ``build_implicit_decls``:
         ``_should_skip_implicit_decl``).
 
-        An ARRAY PARAMETER is NOT given this fallback: its declaration is a
-        container whose C++ initializer must be an element list, so a scalar
-        expression is the wrong shape for it (and the fold, which does render
-        array constructors, is the only authority that can produce the list).
-        Such an entry keeps the previous behaviour — no declaration, and the
-        body's references fail loudly.
+        An ARRAY PARAMETER is only given this fallback for an ARRAY-VALUED
+        initializer: its declaration is a container, so a SCALAR expression
+        is the wrong shape for it (the fold, which does render array
+        constructors, is the authority for an element LIST).  A value whose
+        own resolved type is an array (a call returning one, a whole-array
+        component, another whole array) copy-initializes the container and is
+        stated here; anything else keeps the previous behaviour — no
+        declaration, and the body's references fail loudly.
 
         *name* selects the CONSTANT within *decl*.  One declaration may declare
         several (``integer, parameter :: upper(2) = ubound(f), lower(2) =
@@ -2217,38 +2219,50 @@ class LowerToCppIRPass(Pass):
                 # (never ``lower_as_initializer``, whose braced-list form
                 # cannot stand where an array value is meant) produces
                 # ``f2c::pow(...)``/``f2c::ac_values<T>(...)``, whose type is
-                # exactly the declaration's.  An ELEMENTAL call over an array
-                # argument lowers to the ``f2c::ido`` GENERATOR — a lazy
-                # stream with no storage, which a container's initializer
-                # cannot take (gap_dg_len_trim's
+                # exactly the declaration's.
+                #
+                # An ELEMENTAL call over an array argument lowers to the
+                # ``f2c::ido`` GENERATOR — a lazy stream with no storage, which
+                # a container's initializer cannot take (gap_dg_len_trim's
                 # ``integer, parameter :: l4(1) = len_trim(a)``) — so it goes
-                # through ``f2c::to_array``, the runtime's materialization,
-                # the same one every other array-value position uses.  A bare
-                # C-array declaration has no such constructor and keeps the
-                # loud refusal.  Fortran has no scalar-valued initializer for
-                # an array constant (F2018 R769 requires an array value), so
-                # anything that does not lower to an array value keeps the
-                # previous behaviour: no declaration, and the body's
-                # references fail loudly.
+                # through ``f2c::to_array``, the runtime's materialization, the
+                # same one every other array-value position uses.
+                #
+                # "Is an array value" is the VALUE's resolved TYPE — the same
+                # ``cpp_type`` the emitted container is declared from — not the
+                # node class that carries it.  A call returning an array
+                # (``f2c::maxloc<f2c_i4>(i1)``), a whole-array component
+                # (``x(1)%a``) and a whole named array are the same Fortran
+                # value; testing for ``CppFunctionCall`` alone dropped the
+                # others, leaving the constant undeclared (measured:
+                # gap_dg_pr102817's ``integer, parameter :: p(1,2) = (x(1)%a)``).
+                # A VIEW (section / substring / row / column) is excluded: it
+                # owns no storage, so a container declaration has nothing to
+                # copy-initialize from.  A bare C-array declaration has no such
+                # constructor and keeps the loud refusal.  Fortran has no
+                # scalar-valued initializer for an array constant (F2018 R769
+                # requires an array value), so anything else keeps the previous
+                # behaviour — no declaration, and the body's references fail
+                # loudly.
                 if not isinstance(sym.cpp_type, _CppArr) \
                         or getattr(sym.cpp_type, 'is_c_array', False):
                     return None
+                from src.cpp_ir.expressions import (
+                    CppSliceRef as _CSlice, CppSubstringRef as _CSub,
+                    CppRowRef as _CRow, CppColRef as _CCol)
                 from src.lowering.expr_hir import (
                     _materialize_generator_operand as _mat_gen)
                 _av = lower_expr(sym.init_value, self._build_lower_ctx())
                 if _av is None:
                     return None
+                if isinstance(_av, (_CSlice, _CSub, _CRow, _CCol)):
+                    return None
+                if not isinstance(getattr(sym.init_value, 'cpp_type', None),
+                                  _CppArr):
+                    return None
                 return _mat_gen(_av, sym.init_value, None,
                                 self._build_lower_ctx())
             # The result is a ``CppVarDecl``'s initializer, so the declaration
-            # The result is a ``CppVarDecl``'s initializer, so the declaration
-            # supplies the target type: lowered as one (see
-            # ``lower_as_initializer``).  A scalar declaration is an
-            # initialized OBJECT in C++, so it accepts an expression whose
-            # operands are runtime calls (``f2c::epsilon(1.0e0)``).
-            _expr = lower_as_initializer(sym.init_value, self._build_lower_ctx())
-            if _expr is None:
-                continue
             return _expr
         return None
 

@@ -1558,7 +1558,7 @@ inline std::string fortran_format_to_printf(const char* fmt,
                 // unscaled (PR38285: `(f14.0, 4pf14.0)` printed 0.3742).
                 // E/D format preserves the scale (it was set by the previous nP)
                 // If digits were followed by non-format char, backtrack
-                if (p > num_start && *p && !strchr("IFEEDALGXZifedalgxzHh(", *p)) {
+                if (p > num_start && *p && !strchr("IFEEDALGXZifedalgxzHh(/", *p)) {
                     p = num_start;
                     repeat = 1;
                     // fall through to default
@@ -1568,6 +1568,17 @@ inline std::string fortran_format_to_printf(const char* fmt,
                 if (!c || c == ')' || c == ',') break;
 
                 switch (c) {
+                    case '/': {
+                        // n/ — n record breaks (F2018 13.8.4).  The bare '/'
+                        // form is handled above; here the repeat count has
+                        // already been consumed, and dropping it collapsed
+                        // `2/` to one break (gap_dg_slash_1: the writer
+                        // produced one blank record where the format asked
+                        // for two, so the reader fell out of step).
+                        p++;
+                        for (int r = 0; r < repeat; r++) result += "\n";
+                        break;
+                    }
                     case 'B': case 'b': {
                         // BN / BZ — blank interpretation.  A MODIFIER: it
                         // consumes no data item and prints nothing.  Falling
@@ -1799,6 +1810,16 @@ inline std::string fortran_format_to_printf(const char* fmt,
                         for (int r = 0; r < repeat; r++) {
                             // ES/EN format is not affected by P scale factor: always use scale=0
                             int eff_scale = (spec_type == 'S' || spec_type == 'N') ? 0 : current_scale;
+                            // An EXPLICIT `.0` is legal only with scale 1: the
+                            // number of significant digits is d+k for k < 1,
+                            // so d=0,k=0 has none (F2018 13.8.2.6).  gfortran
+                            // files it as an error condition of the statement
+                            // — IOSTAT 5006, nothing transferred
+                            // (gap_dg_fmt_zero_digits).
+                            if (d_given && d == 0 && eff_scale != 1) {
+                                result += "\x01!";
+                                continue;
+                            }
                             result += "\x01" + std::string(1, spec_type) + std::to_string(w) + "." + std::to_string(d) + "," + std::to_string(eff_scale);
                             // Third field only when the format gave Ee, so
                             // every marker without one stays byte-identical.
@@ -1848,6 +1869,10 @@ inline std::string fortran_format_to_printf(const char* fmt,
                                     || (current_scale == 0 && d == 0)))
                             invalid = true;
                         for (int r = 0; r < repeat; r++) {
+                            if (d_given && d == 0 && current_scale != 1) {
+                                result += "\x01!";
+                                continue;
+                            }
                             result += "\x01" "D" + std::to_string(w) + "." + std::to_string(d) + "," + std::to_string(current_scale);
                         }
                         break;
@@ -1984,9 +2009,15 @@ inline std::string fortran_format_to_printf(const char* fmt,
                                 && (current_scale >= d + 2
                                     || (current_scale == 0 && d == 0)))
                             invalid = true;
+                        // An explicit `.0` under a scale factor other than 1
+                        // is the value-dependent form the runtime answers with
+                        // 5006 (the marker "\x01!"); d must be read BEFORE
+                        // the default above rewrites it.
+                        const bool g_bad = d_given && d == 0 && current_scale != 1;
                         std::string gmark = "\x01" "G" + std::to_string(w) + "." + std::to_string(d);
                         if (ew > 0) gmark += "," + std::to_string(ew);
-                        for (int r = 0; r < repeat; r++) result += gmark;
+                        for (int r = 0; r < repeat; r++)
+                            result += g_bad ? std::string("\x01!") : gmark;
                         break;
                     }
                     case '(': {
@@ -3106,6 +3137,11 @@ struct write_builder {
         // One fetch of the process-lifetime singleton for the whole
         // preamble (it is constructed once and never replaced).
         UnitManager& U = units();
+        // A WRITE is a data transfer at the current position: it ends the
+        // "positioned past the end-of-file record" state a failed READ
+        // leaves behind, so the next BACKSPACE returns THIS record rather
+        // than stepping back onto the (now stale) end-of-file record.
+        if (unit_num > 0) U.get_info(unit_num).eof_read_pending = false;
         if (fp && unit_num > 0 && !U.can_write(unit_num))
             write_error = true;
         if (_suppressed && active_batched_write && active_batched_write != this)
@@ -3837,6 +3873,35 @@ struct write_builder {
             _fmt_resolve_tab(fp);   // a Tn in the prefix positions THIS value
             const auto& fmt_spec = _spc[item_index];
 
+            // A COMPLEX item is TWO real values under a numeric edit
+            // descriptor, so it must be split BEFORE the descriptor is
+            // dispatched: the marker formatter has no real arm for a complex
+            // item and answers a blank field, which is why
+            // `write(74,'(1P,E13.5)') a` produced 13 spaces and never reached
+            // the per-component recursion below (gap_dg_complex_write).  With
+            // one descriptor per record the second part opens the NEXT record
+            // through normal format reversion (F2018 13.4.3).
+            if constexpr (std::is_same_v<std::decay_t<T>, f2c_c8> ||
+                          std::is_same_v<std::decay_t<T>, f2c_c16> ||
+                          std::is_same_v<std::decay_t<T>, f2c_c32>) {
+                write_one_fmt(val.r);
+                write_one_fmt(val.i);
+                return;
+            }
+
+            // \x01! marks an E/D/G descriptor with an explicit zero digit
+            // count under a scale factor other than 1 — a bad format that
+            // gfortran files as an ERROR CONDITION of the statement (IOSTAT
+            // 5006) and transfers nothing for (gap_dg_fmt_zero_digits).  The
+            // item is consumed so the rest of the list stays aligned.
+            if (fmt_spec == "\x01!") {
+                write_error = true;
+                if (iostat_ptr.is_bound()) iostat_ptr.assign(5006);
+                iomsg_ptr.assign(
+                    "Scale factor out of range in format specifier 'E' or 'D'");
+                item_index++;
+                return;
+            }
             // Custom Fortran G / Z / E / D / ES / EN / kP-scaled F format
             // markers: dispatch to the shared marker formatter (single source
             // of truth shared with the internal-WRITE sprintf_builder path).
@@ -3888,6 +3953,11 @@ struct write_builder {
                 }
             }
             else if constexpr (std::is_same_v<std::decay_t<T>, f2c_c8>) {
+                // A COMPLEX item is TWO real values, so a format that gives
+                // one descriptor per record puts the imaginary part on the
+                // NEXT record (format reversion, F2018 13.4.3) — and that is
+                // what the read side sees: `write(74,'(1P,E13.5)') a` leaves
+                // one value per record (gap_dg_complex_write).
                 write_one_fmt(val.r);
                 write_one_fmt(val.i);
                 return;
@@ -5986,6 +6056,12 @@ struct sprintf_builder {
         internal_write_iostat(iostat_ptr, 1, 0);
         if (internal_overflow_is_error && err_flag) *err_flag = true;
     }
+    // The ARRAY internal file ran out of RECORDS (more records than
+    // elements): its END-OF-FILE answer, gfortran -1.  An end condition, so
+    // ERR= never catches it.
+    void report_record_end() {
+        if (iostat_ptr.is_bound()) iostat_ptr.assign(iostat_end);
+    }
     // ``finish()`` runs at most once (destructor and an explicit caller).
     bool _finished = false;
     // Keep the record-break characters a format ENDS with.  An ARRAY
@@ -6326,6 +6402,14 @@ struct sprintf_builder {
         // Dispatch the marker to the shared formatter (same semantics as the
         // external-WRITE path).  The marker is the whole spec — any literal
         // prefix has already been emitted above.
+        // `spec` is a const char*, so the marker is compared by CONTENT.
+        if (std::strcmp(spec, "\x01!") == 0) {
+            // Bad E/D/G: explicit d=0 under a scale factor other than 1
+            // (see the external path).  Error condition, nothing written.
+            err_met = true;
+            fmt_invalid = true;
+            return *this;
+        }
         const char* marker = std::strchr(spec, '\x01');
         if (marker) {
             std::string s = fortran_marker_to_string(marker, val);
@@ -7117,14 +7201,15 @@ struct sprintf_sink {
 // which is what `ierr` observed: gap_dg_arrayio_3 writes a format whose
 // record is wider than its 12-character element and gfortran answers -2.
 template<typename Target>
-inline bool _sprintf_array_distribute(Target& target, const char* p, size_t n) {
+inline int _sprintf_array_distribute(Target& target, const char* p, size_t n) {
     const int nrec = static_cast<int>(target.size());
     int rec = 0;
     bool overflow = false;
+    bool past_end = false;
     size_t start = 0;
     for (size_t i = 0; i <= n; ++i) {
         if (i < n && p[i] != '\n') continue;
-        if (rec >= nrec) break;
+        if (rec >= nrec) { past_end = true; break; }
         auto&& el = target.flat_elem(rec);
         const size_t cap = el.capacity();
         std::memset(el.data(), ' ', cap);
@@ -7134,7 +7219,10 @@ inline bool _sprintf_array_distribute(Target& target, const char* p, size_t n) {
         ++rec;
         start = i + 1;
     }
-    return overflow;
+    // 1 = a record wider than its element (END-OF-RECORD); 2 = more records
+    // than elements (the internal file's END-OF-FILE, gfortran -1).
+    if (past_end) return 2;
+    return overflow ? 1 : 0;
 }
 
 template<typename Target>
@@ -7189,8 +7277,9 @@ struct sprintf_array_builder {
     // gap_dg_arrayio_3, where gfortran answers -2.
     ~sprintf_array_builder() {
         _b.finish();
-        if (_sprintf_array_distribute(target, _b.text(), _b.text_size()))
-            _b.report_record_overflow();
+        const int _ar = _sprintf_array_distribute(target, _b.text(), _b.text_size());
+        if (_ar == 2) _b.report_record_end();
+        else if (_ar == 1) _b.report_record_overflow();
     }
 };
 
@@ -7255,6 +7344,11 @@ struct sprintf_list_builder {
         if (!iostat_ptr.is_bound() && !err_flag) return;
         internal_write_iostat(iostat_ptr, 1, 0);
         if (internal_overflow_is_error && err_flag) *err_flag = true;
+    }
+    // The ARRAY internal file ran out of RECORDS: its END-OF-FILE answer
+    // (gfortran -1), which ERR= does not catch.
+    void report_record_end() {
+        if (iostat_ptr.is_bound()) iostat_ptr.assign(iostat_end);
     }
 
     sprintf_list_builder(const sprintf_list_builder&) = delete;
@@ -7526,8 +7620,10 @@ struct sprintf_array_list_builder {
 
     ~sprintf_array_list_builder() {
         _b.finish();
-        if (_sprintf_array_distribute(target, _sink.buf, std::strlen(_sink.buf)))
-            _b.report_record_overflow();
+        const int _ar = _sprintf_array_distribute(
+            target, _sink.buf, std::strlen(_sink.buf));
+        if (_ar == 2) _b.report_record_end();
+        else if (_ar == 1) _b.report_record_overflow();
     }
 };
 

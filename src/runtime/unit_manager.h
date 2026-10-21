@@ -2366,6 +2366,7 @@ public:
         // subsequent REWIND + READ will detect EOF correctly.
         clearerr(fp);
         fseek(fp, 0, SEEK_SET);
+        get_info(unit).eof_read_pending = false;
     }
 
     // ── Get UnitInfo reference ──

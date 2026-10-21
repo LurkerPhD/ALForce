@@ -259,6 +259,16 @@ def entry_default_init(hu: HirUnit, ctx: Any) -> List[HirStmt]:
                                     getattr(hu, 'file_id', '') or '')
         if getattr(sym, 'intent', '') != 'OUT':
             continue
+        # An OPTIONAL dummy has NO named object in the body: its every use is
+        # inlined over the ``_p_<name>`` slot (``if (_p_x) *static_cast<T*>
+        # (_p_x) = ...``), and the declaration layer's own entry action
+        # (``abi.calling._emit_intent_out_default_inits``) already re-applies
+        # the default under the same guard.  A HIR assignment here names a
+        # variable nothing declares (measured: gap_dg_class_array_14's
+        # ``y1`` — the reset was emitted twice, once guarded on the slot and
+        # once as a write to a non-existent ``y1``).
+        if getattr(sym, 'is_optional', False):
+            continue
         if getattr(sym, 'is_allocatable', False) \
                 or getattr(sym, 'is_f90_pointer', False):
             continue

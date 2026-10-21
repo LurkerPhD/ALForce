@@ -2277,6 +2277,21 @@ struct read_builder {
             _reversion_start = 0;
     }
 
+    // The radix a data-editable descriptor's field is written in: 10 for a
+    // decimal descriptor, 2/8/16 for Bw/Ow/Zw (the read converter appends
+    // the radix as the spec's last character — see fortran_format_to_scanf).
+    int _field_radix(int idx) const {
+        if (idx < 0 || idx >= (int)_r_specs().size()) return 10;
+        const std::string& sp = _r_specs()[idx];
+        if (sp.empty()) return 10;
+        switch (sp.back()) {
+            case 'b': return 2;
+            case 'o': return 8;
+            case 'z': return 16;
+            default: return 10;
+        }
+    }
+
     void _parse_format_specs() {
         // Build scanf format from Fortran format, then split into individual specs
         std::string full = fortran_format_to_scanf(fmt);
@@ -3398,6 +3413,29 @@ struct read_builder {
                 }
                 if constexpr (is_fstring<T>::value
                               || is_fstring_dyn<T>::value) {
+                    // Bw/Ow/Zw on a CHARACTER: the field is a radix integer
+                    // whose low byte is the character's first byte, which is
+                    // how gfortran writes it (`character 'g' -> Z0 "67"`).
+                    if (const int _rdx = _field_radix(item_index); _rdx != 10) {
+                        int _w = _r_widths()[item_index];
+                        if (_w <= 0) _w = (int)val.capacity();
+                        int _avail = std::max(0, _record_len - _record_offset);
+                        int _cp = std::min(_w, _avail);
+                        std::string _fld((size_t)_cp, ' ');
+                        if (_cp > 0)
+                            std::memcpy(_fld.data(), _record_buf + _record_offset,
+                                        (size_t)_cp);
+                        std::string _digits;
+                        for (char _ch : _fld)
+                            if (_ch != ' ') _digits += _ch;
+                        unsigned long long _uv = _digits.empty()
+                            ? 0ull : std::strtoull(_digits.c_str(), nullptr, _rdx);
+                        std::memset(val.data(), ' ', val.capacity());
+                        if (val.capacity() > 0)
+                            val.data()[0] = (char)(unsigned char)(_uv & 0xFFu);
+                        _record_offset += _w;
+                        return *this;
+                    }
                     // A format: Fortran reads w characters from the record.
                     // If the record has fewer than w characters (and PAD='YES',
                     // which is the default), the field is padded with spaces to
@@ -3605,7 +3643,28 @@ struct read_builder {
                             }
                         }
                     } else if constexpr (std::is_floating_point_v<T>) {
-                    if (is_a_format) {
+                    // Bw/Ow/Zw on a REAL: the field is the item's bit
+                    // pattern, which gfortran (an extension) stores back into
+                    // it unchanged (measured: real(4) written with Z0 and read
+                    // with Z32 round-trips).
+                    if (const int _rdx = _field_radix(item_index); _rdx != 10) {
+                        char _proc[128];
+                        int _pi = 0;
+                        for (int _fi = 0; field[_fi] && _pi < (int)sizeof(_proc) - 1; _fi++)
+                            if (field[_fi] != ' ') _proc[_pi++] = field[_fi];
+                        _proc[_pi] = '\0';
+                        unsigned long long _uv = std::strtoull(_proc, nullptr, _rdx);
+                        // The integer's VALUE is the item's bit pattern with
+                        // the field's leftmost digit as the item's most
+                        // significant bit, so the bytes go in from the low
+                        // address upward (little-endian storage).
+                        for (size_t _bi = 0; _bi < sizeof(T); ++_bi) {
+                            ((unsigned char*)&val)[_bi] = (unsigned char)(_uv & 0xFFu);
+                            _uv >>= 8;
+                        }
+                        n = 1;
+                        _record_offset += w;
+                    } else if (is_a_format) {
                         // Fortran A format into floating point: copy raw bytes
                         // directly into the variable (Hollerith semantics).
                         // When the record contains raw binary bytes (from a
@@ -4166,6 +4225,17 @@ struct read_builder {
                                                 : (fmt ? 5005 : 5010));
 #endif
             } else if (end_of_file || was_eof) {
+                // The READ ran out of data: the logical position is now PAST
+                // the end-of-file record (see UnitInfo::eof_read_pending),
+                // which changes what the next BACKSPACE means.  Sequential
+                // connections only (a DIRECT/STREAM read past the end is an
+                // error, and an adopted stream's record bookkeeping belongs
+                // to the Fortran runtime, whose own BACKSPACE is delegated).
+                if (unit_num > 0 && rec_num == 0) {
+                    auto& _eof_info = units().get_info(unit_num);
+                    if (!_eof_info.is_stream && !_eof_info.is_adopted)
+                        _eof_info.eof_read_pending = true;
+                }
                 // End-of-file: iostat < 0
                 // gfortran internal files: EOF after successful FORMATTED
                 // reads is NOT an error — the records are padded with spaces

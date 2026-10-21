@@ -416,6 +416,18 @@ F2C_PART_REF_CMP_SCALAR(<=)
 F2C_PART_REF_CMP_SCALAR(>=)
 #undef F2C_PART_REF_CMP_SCALAR
 
+// ── Logical NOT, elementally ─────────────────────────────────────
+// ``.NOT. a%c`` over a LOGICAL component is an array operator (F2018
+// 10.1.5), so the result is a LOGICAL array of the same shape.  ``arr`` has
+// the same overload keyed on its own concrete type, so the part reference
+// had none (measured: gap_dg_finalize_50's ``any(.not. results%outcome)``).
+// The to_arr() materialization is the one every other operator on this view
+// already goes through.
+template<typename Base, typename Acc>
+inline auto operator!(const part_ref_view<Base, Acc>& a) {
+    return !a.to_arr();
+}
+
 // ── A POINTER bound to a whole-array part reference ─────────────────
 // ``vtab%rvar => x%r`` associates a pointer array with an array of the
 // COMPONENT (F2018 9.7.2 makes the reference an array).  The components sit

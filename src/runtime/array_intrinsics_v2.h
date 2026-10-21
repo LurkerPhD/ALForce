@@ -4632,6 +4632,19 @@ template<typename A>
 using array_like_bounds = decltype(std::declval<const A&>().extent(0),
                                    std::declval<const A&>().lbound(0), void());
 
+// Does the operand answer BOUNDS?  The scalar fallbacks below are stated as
+// "not an array", but "array" for them means the concrete representations
+// ``is_array_operand_v`` names — and a PART REFERENCE is none of those while
+// still being an array of a stated shape (``a%c``, F2018 9.7.2).  The two
+// constraints therefore overlapped and ``lbound(a%c, 1)`` was ambiguous
+// (measured: gap_dg_associate_24).  This is the same predicate the array
+// overloads accept, so the two arms are disjoint by construction.
+template<typename A, typename = void>
+struct _has_array_bounds : std::false_type {};
+template<typename A>
+struct _has_array_bounds<A, std::void_t<array_like_bounds<A>>>
+    : std::true_type {};
+
 // ── The rank to REPORT for an array-shaped operand ─────────────────
 //
 // Most representations fix their rank in the TYPE (``arr<T,N>``,
@@ -4680,7 +4693,8 @@ inline R lbound(const A& a, int dim) {
 // Constrained to exactly the types the array form cannot take, so every real
 // array keeps its own answer.
 template<typename R = f2c_i4, typename T,
-         typename std::enable_if_t<!is_array_operand_v<T>, int> = 0>
+         typename std::enable_if_t<!is_array_operand_v<T>
+                                  && !_has_array_bounds<T>::value, int> = 0>
 inline R lbound(const T&, int dim) {
     return dim == 1 ? R(1) : R(0);
 }
@@ -4691,7 +4705,8 @@ inline R ubound(const A& a, int dim) {
 }
 
 template<typename R = f2c_i4, typename T,
-         typename std::enable_if_t<!is_array_operand_v<T>, int> = 0>
+         typename std::enable_if_t<!is_array_operand_v<T>
+                                  && !_has_array_bounds<T>::value, int> = 0>
 inline R ubound(const T&, int dim) {
     return dim == 1 ? R(0) : R(0);
 }

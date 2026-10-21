@@ -430,6 +430,29 @@ ELEMENTAL_ARRAY_DIRECT = frozenset({
     "IMAG",  # f2c::aimag — the vendor spelling of the same operation
 })
 
+# ── Inquiries that read the TYPE of their argument, never its VALUE ──
+# HUGE / TINY / EPSILON and the numeric MODEL inquiries (F2018 16.9.98,
+# 16.9.132, 16.9.166...) are defined on the argument's TYPE: the standard
+# says the value is not used, and each runtime helper is
+# ``template<typename T> T f(T)`` reading ``std::numeric_limits<T>``.
+# BIT_SIZE is the same shape (16.9.31, "the value of the argument is not
+# used") over the integer model.
+#
+# An ARRAY argument is therefore legal Fortran — ``abs(x) > epsilon(cs)``
+# with ``real :: cs(:)`` — and its TYPE is the element's (15.5.2.4 p2: rank
+# is part of the type).  Handing the container to the scalar helper deduces
+# ``T = arr<...>`` and the inquiry answers nonsense (measured:
+# gap_dg_array_2's ``epsilon(cs)``).  The lowering supplies a value of the
+# ELEMENT type instead, which keeps the answer with the one helper that
+# defines it.
+#
+# Keys are UPPER CASE Fortran names (铁律 6c).
+TYPE_ONLY_INQUIRY_INTRINSICS = frozenset({
+    "HUGE", "TINY", "EPSILON",
+    "RADIX", "DIGITS", "PRECISION", "RANGE",
+    "MINEXPONENT", "MAXEXPONENT", "BIT_SIZE",
+})
+
 # Inquiry intrinsics whose result is a DEFAULT INTEGER.  Fortran decides
 # `x**n` by the exponent's type, so rendering an unfoldable constant
 # expression needs to know whether a call is an integer: the alternative is
@@ -629,11 +652,14 @@ ELEMENTAL_ARRAY_IMPLIED_DO = frozenset({
     # with an ``f2c::arr`` operand: "cannot convert 'f2c::arr<float,1>' to
     # 'f2c_r4'" (measured: gfortran.dg/pr35944-1.f90's
     # ``MOD(1.1*(rda(1)-5.0), P=(rda-2.5))``).  AMOD/DMOD are the F77
-    # REAL/DOUBLE spellings of the same elemental.  MODULO is deliberately
-    # absent: it is elemental too, but no case in the set exercises it yet,
-    # and adding a name whose runtime overload set has not been checked would
-    # claim more than was measured.
-    "MOD", "AMOD", "DMOD",
+    # REAL/DOUBLE spellings of the same elemental.
+    #
+    # MODULO is the same elemental with the same overload set (F2018 16.9.130:
+    # the result has the sign of P rather than of A), and its helpers
+    # ``modulo_int`` / ``modulo_real`` are likewise scalar only — checked now
+    # that a case exercises it (measured: gap_dg_intrinsic_modulo_1's
+    # ``modulo(ar, br)`` over two rank-1 arrays).
+    "MOD", "AMOD", "DMOD", "MODULO",
 })
 
 # Union of both groups: the element-wise scalarization recursion inside the

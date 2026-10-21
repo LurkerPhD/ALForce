@@ -6833,7 +6833,23 @@ class FortranParser(_ExprMixin):
                     name = self.advance().value
                 else:
                     name = ""
-                designator = MemberAccess(target=designator, member=name.lower())
+                if self._subscript_followed_by_percent():
+                    # A SUBSCRIPTED intermediate member (``CALL self%v(i)%f%destroy()``
+                    # / ``CALL ast%rast(i)%write(unit)``).  The parentheses
+                    # here are that member's subscript — the ``%`` after the
+                    # matching ``)`` proves it — so they must not be left for
+                    # the argument-list branch below, which took them as the
+                    # call's own actuals and dropped every later part-ref
+                    # (measured: gap_dg_pr86760's ``self%v(i)%f%destroy()``
+                    # emitted ``...self.v)(&i)``).
+                    self.advance()  # (
+                    idx = self._parse_expression_list()
+                    self.expect(TokenKind.DELIMITER, ")")
+                    designator = self._make_member_array_ref(
+                        designator, name.lower(), idx)
+                else:
+                    designator = MemberAccess(target=designator,
+                                              member=name.lower())
             called_via = designator
 
         if self.match(TokenKind.DELIMITER, "("):
@@ -6932,21 +6948,39 @@ class FortranParser(_ExprMixin):
         ``CALL suites(i)%collect(...)`` say yes, ``CALL foo(1)`` says no —
         the parentheses there are the call's own argument list.
         """
+        tok = self.tokens[self.pos] if self.pos < len(self.tokens) else None
+        if tok is not None and tok.kind == TokenKind.DELIMITER \
+                and tok.value == "%":
+            return True
+        return self._subscript_followed_by_percent()
+
+    def _subscript_followed_by_percent(self) -> bool:
+        """True when the ``(`` at the cursor closes before a ``%``.
+
+        That is the ONE fact separating a member/main-object SUBSCRIPT
+        (``a%b(i)%c`` — the parentheses belong to ``b``) from a CALL's own
+        argument list (``a%b(i)`` — nothing follows the ``)``).  Both the
+        base-subscript check and the per-member check read it here so the
+        two cannot disagree about the same parentheses.  A cursor that is
+        not on ``(`` is not a subscript at all.
+        """
         p = self.pos
-        if p < len(self.tokens) and self.tokens[p].kind == TokenKind.DELIMITER \
-                and self.tokens[p].value == "(":
-            depth = 0
-            while p < len(self.tokens):
-                t = self.tokens[p]
-                if t.kind == TokenKind.DELIMITER:
-                    if t.value == "(":
-                        depth += 1
-                    elif t.value == ")":
-                        depth -= 1
-                        if depth == 0:
-                            break
-                p += 1
-            p += 1  # step past the matching ')'
+        if not (p < len(self.tokens)
+                and self.tokens[p].kind == TokenKind.DELIMITER
+                and self.tokens[p].value == "("):
+            return False
+        depth = 0
+        while p < len(self.tokens):
+            t = self.tokens[p]
+            if t.kind == TokenKind.DELIMITER:
+                if t.value == "(":
+                    depth += 1
+                elif t.value == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
+            p += 1
+        p += 1  # step past the matching ')'
         return (p < len(self.tokens)
                 and self.tokens[p].kind == TokenKind.DELIMITER
                 and self.tokens[p].value == "%")

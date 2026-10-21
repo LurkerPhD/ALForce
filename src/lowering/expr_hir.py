@@ -5284,7 +5284,18 @@ def _elemental_call_args(raw_args: List[Optional[HirExpr]], ctx: LowerContext,
                 inner=_elementalize_expr(a, ctx, loop_var, names),
                 int_width=ctx.int_width, real_width=ctx.real_width))
             continue
-        lowered = lower_expr(a, ctx) or CppLiteral(value="")
+        lowered = lower_expr(a, ctx)
+        if lowered is None:
+            # No expression at this position is an OMITTED OPTIONAL actual
+            # (the keyword reorder leaves the slot in place so every later
+            # actual keeps its own, F2018 15.5.2.12).  Its slot is a bare
+            # null pointer — the same spelling ``wrap_call_arg``'s ``omitted``
+            # arm emits.  ``f2c_arg()`` has no overload: the wrapper needs a
+            # VALUE to take the address of (measured:
+            # gap_dg_elemental_optional_args_7's ``five(a, nonopt2=i,
+            # opt2=opt)``, whose absent ``opt1`` slot emitted ``f2c_arg()``).
+            call_args.append(CppLiteral(value="nullptr"))
+            continue
         if callee_params and _idx < len(callee_params):
             # The DESCRIPTOR question is about the actual's DECLARED object
             # (``scalar_ptr<T>`` / ``fortran_char``), not the value type its
@@ -6060,6 +6071,45 @@ def _elemental_loop_size_expr(raw_args: list, ctx: LowerContext,
     return CppLiteral(value="0", lit_type="INTEGER")
 
 
+def _append_elemental_char_lengths(call_args: List[CppExpression],
+                                   name: str, ctx: LowerContext) -> None:
+    """Append the hidden CHARACTER length slots of an element-wise expansion.
+
+    Every CHARACTER dummy carries one (gfortran's ABI: ``void f(..., int
+    _len_xx, int _len_yy)``, the lengths AFTER all visible arguments), and
+    the length is a PER-CALL fact — the caller must state it.  The
+    element-wise expansion replaces a whole-array actual with one ELEMENT,
+    so the slot carries that element's width — the runtime inquiry answers
+    it for every CHARACTER shape (``fstring<N>`` / ``fstring_dyn`` / a
+    view), exactly as the whole-argument path asks the array for its
+    element width.
+
+    Both element-wise producers read this ONE rule: the expression form
+    (``_lower_elemental_expr_call``) and the statement form
+    (``call_hir._lower_elemental_call``).  The statement form used to omit
+    them and let ``_pad_call_args`` fill the slots with a literal 0, so every
+    CHARACTER dummy became a ZERO-LENGTH view — ``ast%name`` was assigned
+    nothing and the program silently printed blanks (measured:
+    gap_dg_elemental_subroutine_10).
+    """
+    _callee_params = (ctx.callee_signatures.get(name) or {}).get("params", [])
+    if not _callee_params or len(_callee_params) != len(call_args):
+        return
+    from src.cpp_ir.cpp_types import CppStringType as _CStrT
+    for _i, _p in enumerate(_callee_params):
+        _pt = getattr(_p, 'cpp_type', None)
+        _is_char = bool(getattr(_p, 'is_assumed_char', False)) or \
+            isinstance(_pt, _CStrT) or (
+                isinstance(_pt, _CAT) and isinstance(
+                    getattr(_pt, 'element_type', None), _CStrT))
+        if not _is_char:
+            continue
+        _inner = getattr(call_args[_i], 'inner', call_args[_i])
+        call_args.append(CppFunctionCall(
+            name=_rn("LEN", int_width=ctx.int_width),
+            args=[_inner], is_intrinsic=True))
+
+
 def _lower_elemental_expr_call(name: str, raw_args: List[Optional[HirExpr]],
                                ctx: LowerContext,
                                local_name: str = "") -> CppExpression:
@@ -6090,27 +6140,19 @@ def _lower_elemental_expr_call(name: str, raw_args: List[Optional[HirExpr]],
     # wrapper needs — see ``_elemental_call_args``.
     call_args = _elemental_call_args(raw_args, ctx, loop_var, _operand_names,
                                      _callee_params, name)
-    # The hidden CHARACTER length slots.  Every CHARACTER dummy carries one
-    # (gfortran's ABI: ``void f(..., int _len_xx, int _len_yy)``, the lengths
-    # AFTER all visible arguments).  The element-wise expansion replaces the
-    # whole-array actual with one ELEMENT, so the slot carries that element's
-    # width — the runtime inquiry answers it for every CHARACTER shape
-    # (``fstring<N>`` / ``fstring_dyn`` / a view), exactly as the
-    # whole-argument path asks the array for its element width.
-    if _callee_params and len(_callee_params) == len(call_args):
-        from src.cpp_ir.cpp_types import CppStringType as _CStrT
-        for _i, _p in enumerate(_callee_params):
-            _pt = getattr(_p, 'cpp_type', None)
-            _is_char = bool(getattr(_p, 'is_assumed_char', False)) or \
-                isinstance(_pt, _CStrT) or (
-                    isinstance(_pt, _CAT) and isinstance(
-                        getattr(_pt, 'element_type', None), _CStrT))
-            if not _is_char:
-                continue
-            _inner = getattr(call_args[_i], 'inner', call_args[_i])
-            call_args.append(CppFunctionCall(
-                name=_rn("LEN", int_width=ctx.int_width),
-                args=[_inner], is_intrinsic=True))
+    # Trailing OPTIONAL dummies the source did not write still own an ABI
+    # slot (a null pointer says "absent", F2018 15.5.2.12), and a shorter
+    # list is a different C++ signature — ``f1(aa(_i))`` against a
+    # two-dummy lambda did not compile at all (measured:
+    # gap_dg_elemental_optional_args_2's ``rr=f1(aa)``).  The statement form
+    # has always padded through ``_pad_call_args``; this path reads the same
+    # rule from the same function.
+    from src.lowering.call_hir import _pad_call_args as _pca
+    call_args = _pca(call_args, len(raw_args), name, ctx, _callee_params)
+    # The hidden CHARACTER length slots, read from the ONE rule both
+    # element-wise producers share: the expansion replaces a whole-array
+    # actual with one ELEMENT, so the slot carries that element's width.
+    _append_elemental_char_lengths(call_args, name, ctx)
 
     # A CONTAINS (internal) procedure is lowered to a C++ LAMBDA, so the
     # element-wise reference must name the lambda — exactly as the scalar
@@ -7132,6 +7174,24 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
                 from src.cpp_ir.expressions import CppStaticCast as _CSCk
                 args_exprs[0] = _CSCk(target_type=_tts_k(_t0),
                                       inner=args_exprs[0])
+    # HUGE / TINY / EPSILON / the numeric MODEL inquiries read the argument's
+    # TYPE, never its value (F2018 16.9.98/132/166; ``BIT_SIZE`` 16.9.31 says
+    # so outright), so an ARRAY argument is legal and its type is the
+    # ELEMENT's — the same rank-is-part-of-the-type rule the KIND branch
+    # below states.  The runtime helper is ``template<typename T> T f(T)``
+    # reading ``std::numeric_limits<T>``, so handing it the container deduced
+    # ``T = arr<...>`` and the inquiry answered nonsense (measured:
+    # gap_dg_array_2's ``abs(CS(1) - sqrt(...)) > epsilon(cs)``, which
+    # produced an ``arr<f2c_l4>`` where the comparison needed a bool).
+    # A value-initialized element stands in: the helper never reads it.
+    from src.intrinsics import TYPE_ONLY_INQUIRY_INTRINSICS as _TOI
+    if expr.name.upper() in _TOI and len(args_exprs) == 1:
+        from src.cpp_ir.cpp_types import CppArrayType as _CATi
+        _inq_t = _declared_type_of(raw_args[0] if raw_args else None, ctx)
+        if isinstance(_inq_t, _CATi) and _inq_t.element_type is not None:
+            from src.abi.types import type_to_string as _tts_i
+            args_exprs[0] = CppLiteral(
+                value=f"{_tts_i(_inq_t.element_type)}{{}}")
     # ``KIND(array)`` — F2018 16.9.100 makes the result the kind of the
     # ARGUMENT's type, and an ARRAY's type is an array (15.5.2.4 p2: rank is
     # part of the type), whose kind is its ELEMENT's.  The runtime helper
@@ -13156,45 +13216,54 @@ def _lower_member_access(expr: HirMemberAccess,
     # the CONTAINER for the component (``b.array.n(k)``: "farrs has no member
     # named 'n'").  The part-reference view already answers element access
     # with its own Fortran 1-based ``operator()``, so the statement keeps the
-    # shape the source has.  Restricted to ONE scalar subscript: the view is
-    # rank-1 (it walks the base's flat order), so a multi-dimensional or
-    # ranged subscript would need a rank the view does not have — those keep
-    # the member path rather than silently flattening.
-    if expr.indices and len(expr.indices) == 1 \
-            and not isinstance(expr.indices[0], (list, tuple)) \
+    # shape the source has.
+    #
+    # The subscript list is the COMPONENT's, entire.  F2018 C928 allows at
+    # most one part-ref of nonzero rank, and here it is the component that
+    # keeps its rank while the base's is reduced to zero, so every subscript
+    # written belongs to the component — a rank-2 component takes
+    # ``s%a(1,1)`` and yields a rank-2 array over the base (measured:
+    # gap_dg_aliasing_dummy_4's ``call test_sub(s%a(1,1), 1000)``, which read
+    # the base container's ``a`` member).  Ranged subscripts still keep the
+    # member path: the view walks the base's flat order, so it cannot carry a
+    # section of a component.
+    _pr_idx = [i for i in expr.indices
+               if not isinstance(i, (list, tuple))]
+    if _pr_idx and len(_pr_idx) == len(expr.indices) \
             and _is_array_designator(expr.target, ctx):
         _comp_is_array = _member_is_array_member(
             ctx, expr.target, expr.member)
-        _idx = lower_expr(expr.indices[0], ctx)
-        if _idx is not None:
-            if _comp_is_array:
-                # The COMPONENT is itself an array, so which part-ref owns
-                # the subscript is not free: F2018 9.7.2 (C927/C928) forbids
-                # two part-refs with nonzero rank, so a legal data-ref has
-                # exactly one — and here the base keeps its rank while the
-                # component's is reduced to zero.  ``c%b(1)`` over
-                # ``type(dt) :: c(:)`` with ``b(2)`` in dt is therefore
-                # [c(1)%b(1), c(2)%b(1), ...]: the subscript selects within
-                # EACH element's component, and the result is still an array
-                # over the base.  Applying it to the VIEW instead selected
-                # the base's element and left the component whole, so
-                # ``c%b(1)`` read as the rank-1 array ``c(1)%b`` — the
-                # comparison then elementized over two values and reported
-                # a difference that does not exist (measured:
-                # gap_dg_char_array_structure_constructor's
-                # ``any(c%b(1) /= "abcd")``).  The subscript rides in the
-                # accessor, which is where per-element projection belongs.
-                return CppFunctionCall(
-                    name=_rn("PART_REF"),
-                    args=[target,
-                          CppLambdaExpr(
-                              capture="&", params=["auto& _e"],
-                              body=CppMemberAccess(
-                                  target=CppLiteral(value="_e"),
-                                  member=_cpp_member,
-                                  indices=[_idx]),
-                              return_type="auto&")],
-                    is_intrinsic=True)
+        _idx_list = [lower_expr(i, ctx) for i in _pr_idx]
+        if _comp_is_array and all(_e is not None for _e in _idx_list):
+            _idx_ok = [e for e in _idx_list if e is not None]
+            # The COMPONENT is itself an array, so which part-ref owns the
+            # subscript is not free: F2018 9.7.2 (C927/C928) forbids two
+            # part-refs with nonzero rank, so a legal data-ref has exactly
+            # one — and here the base keeps its rank while the component's is
+            # reduced.  ``c%b(1)`` over ``type(dt) :: c(:)`` with ``b(2)`` in
+            # dt is therefore [c(1)%b(1), c(2)%b(1), ...]: the subscript
+            # selects within EACH element's component, and the result is
+            # still an array over the base.  Applying it to the VIEW instead
+            # selected the base's element and left the component whole, so
+            # ``c%b(1)`` read as the rank-1 array ``c(1)%b`` — the comparison
+            # then elementized over two values and reported a difference that
+            # does not exist (measured:
+            # gap_dg_char_array_structure_constructor's
+            # ``any(c%b(1) /= "abcd")``).  The subscript rides in the
+            # accessor, which is where per-element projection belongs.
+            return CppFunctionCall(
+                name=_rn("PART_REF"),
+                args=[target,
+                      CppLambdaExpr(
+                          capture="&", params=["auto& _e"],
+                          body=CppMemberAccess(
+                              target=CppLiteral(value="_e"),
+                              member=_cpp_member,
+                              indices=_idx_ok),
+                          return_type="auto&")],
+                is_intrinsic=True)
+        if len(_idx_list) == 1 and _idx_list[0] is not None:
+            _idx = _idx_list[0]
             _view = CppFunctionCall(
                 name=_rn("PART_REF"),
                 args=[target,

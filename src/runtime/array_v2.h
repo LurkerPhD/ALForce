@@ -469,8 +469,14 @@ struct arr {
     // ``character(len=3), parameter :: e(...) = reshape([(repeat(...), i=...)], ...)``,
     // whose ac-values carry a run-time length).  It takes the SOURCE's shape
     // — the value being initialized decides it.
-    template<int M, typename U,
-             std::enable_if_t<(M == N) && !std::is_same<U, T>::value
+    //
+    // The rank is the CLASS's (the parameter says ``arr<U, N>``), so there is
+    // no second rank to state: a leading ``int M`` template parameter here
+    // was never deducible from that parameter and made the whole constructor
+    // unselectable, which is why the declaration above still had no
+    // candidate (measured: gap_dg_simplify_eoshift_1).
+    template<typename U,
+             std::enable_if_t<!std::is_same<U, T>::value
                               && std::is_convertible_v<const U&, T>, int> = 0>
     arr(const arr<U, N>& o) : _view_ptr(nullptr), _owns(true),
                               _dims(o._dims), _lb(o._lb) {
@@ -2736,13 +2742,24 @@ public:
 
     // The element accessor is this class's OWN: the compile-time offset fold
     // is the entire reason the type exists (measured 0.42 ms vs arr's 4.8).
-    template<typename... I>
+    //
+    // Constrained on every slot being convertible to ``int``, exactly as
+    // ``arr``'s is: an OPEN-BOUND TAG is not a subscript, and a tag section
+    // (``a(f2c::sec::all)``) must reach the section overload below instead.
+    // Left unconstrained, the tag arm failed inside the body —
+    // ``static_cast<int>(all_bound)`` — rather than yielding to the section
+    // (measured: gap_dg_aliasing_dummy_4's ``s(l,m)%a(:,:)``).
+    template<typename... I,
+             std::enable_if_t<(std::is_convertible_v<std::decay_t<I>, int>
+                               && ...), int> = 0>
     __attribute__((always_inline)) T& operator()(I... idx) {
         static_assert(sizeof...(I) == R, "farrs: one subscript per dimension");
         int is[R] = {static_cast<int>(idx)...};
         return _buf[_off<0>(is)];
     }
-    template<typename... I>
+    template<typename... I,
+             std::enable_if_t<(std::is_convertible_v<std::decay_t<I>, int>
+                               && ...), int> = 0>
     __attribute__((always_inline)) const T& operator()(I... idx) const {
         static_assert(sizeof...(I) == R, "farrs: one subscript per dimension");
         int is[R] = {static_cast<int>(idx)...};
@@ -2840,6 +2857,12 @@ public:
 
     // Fortran section notation A(2:3) → A({2,3}), exactly as arr/farrs_view.
     static range _as_range(int v) { return range(v, v, 1, true); }
+    // The open-bound tags carry no bounds, so they pass through UNCHANGED for
+    // ``_sec_scan`` to resolve against this array's own extent — the same
+    // three overloads ``arr::_as_range`` states.
+    static all_bound  _as_range(all_bound t)  { return t; }
+    static upto_bound _as_range(upto_bound t) { return t; }
+    static from_bound _as_range(from_bound t) { return t; }
     static range _as_range(F2C_SEC_R il) {
         auto it = il.begin();
         switch (il.size()) {
@@ -2887,6 +2910,22 @@ public:
 #undef F2C_FARRS_SEC_OP1
 #undef F2C_FARRS_SEC_OP2
 #undef F2C_FARRS_SEC_OP3
+
+    // A section whose dims are all BARE — no braced bound anywhere, at least
+    // one open-bound tag (``a(:)`` → ``a(f2c::sec::all)``, ``a(:, 2)``).
+    // Same rule as ``arr``'s identically-named overload, and the same
+    // constraints: every slot is deduced and at least one is a tag, which is
+    // what keeps this clear of the element accessor (whose slots all convert
+    // to int).  The braced family above cannot serve a call with no brace at
+    // all, so without this overload the call fell to the element accessor.
+    template<typename... A,
+             std::enable_if_t<(sizeof...(A) == R)
+                 && (_is_sec_slot<std::decay_t<A>>::value && ...)
+                 && (_is_open_tag<std::decay_t<A>>::value || ...), int> = 0>
+    auto operator()(A... a) {
+        int _o[R], _s[R], _c[R], _e[R];
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _as_range(a)...);
+        return arrs_section<T, R>(_buf, _o, _s, _c, _e); }
 
 private:
     arr<T, R> _as_arr() const {
@@ -3596,15 +3635,26 @@ inline arr<T,N> operator*(S s, const arr<T,N>& a) { return a * static_cast<T>(s)
 // above refuse this pair on purpose — ``static_cast<f2c_r4>(complex)``
 // would truncate — so the promoted form is stated here (measured:
 // gap_dg_pr91553, gap_dg_pr91784).
+//
+// The element need not be REAL for that rule to apply: ``(0.0d0, 1.0d0) *
+// p`` with ``complex(16) :: p`` is the same promotion one step up (c8 × c16
+// → c16), and the arithmetic overload above refuses it for the same reason
+// (``static_cast<f2c_c16>(f2c_c8)`` would be a truncation in the other
+// direction).  The result type is therefore whatever the scalar's and the
+// element's own ``operator*`` yields — the promotion is the standard's, not
+// a second table of widths here.  ``is_same_v<S,T>`` is excluded because the
+// same-type case is the earlier overload's, exactly.
 template<typename T, int N, typename S,
          std::enable_if_t<
              (std::is_same_v<S, f2c_c8> || std::is_same_v<S, f2c_c16>)
-             && std::is_arithmetic_v<T>, int> = 0>
-inline arr<S,N> operator*(S s, const arr<T,N>& a) {
-    arr<S,N> r(a.dims());
+             && !std::is_same_v<S, T>, int> = 0>
+inline auto operator*(S s, const arr<T,N>& a)
+    -> arr<std::decay_t<decltype(std::declval<S>() * std::declval<T>())>, N> {
+    using R = std::decay_t<decltype(std::declval<S>() * std::declval<T>())>;
+    arr<R,N> r(a.dims());
     const int n = a.capacity();
     const T* __restrict ap = a.data();
-    S* __restrict rp = r.data();
+    R* __restrict rp = r.data();
     for (int i = 0; i < n; ++i) rp[i] = s * ap[i];
     return r;
 }

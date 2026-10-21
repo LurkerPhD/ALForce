@@ -291,6 +291,23 @@ def _arg_is_named_var(ea: Optional[HirExpr]) -> TypeGuard[HirVariable]:
     """
     return isinstance(ea, _HirVar)
 
+
+def _designator_root_name(ea: Optional[HirExpr]) -> Optional[str]:
+    """The name at the BASE of a designator chain, or ``None``.
+
+    ``ast%rast(i)`` / ``arr(i)%comp`` denote part of the object the ROOT
+    names, and it is that object's declaration (INTENT, PARAMETER) that
+    decides the emitted expression's cv-qualification.  Reads ``target``
+    down the HIR chain — the node shape itself, no body scan.
+    """
+    _seen = 0
+    while ea is not None and _seen < 64:
+        if isinstance(ea, _HirVar):
+            return ea.name.lower()
+        ea = getattr(ea, 'target', None)
+        _seen += 1
+    return None
+
 def _lower_call_arg_expr(ea: Optional[HirExpr], ctx: LowerContext) -> CppExpression:
     """Lower a call-argument expression, unwrapping COMMON CHARACTER refs."""
     # A COMMON-block CHARACTER member is bound as f2c::common_ref<T>
@@ -725,8 +742,18 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
         # itself (``f2c_descriptor_object``), which is what lets a descriptor
         # COMPONENT of an INTENT(IN) dummy be passed at all.
         is_const_lvalue = False
-        if abi in ("scalar", "char_star") and _arg_is_named_var(ea):
-            _a_sym = ctx.global_symbols.get(ea.name.lower())
+        if abi in ("scalar", "char_star"):
+            # The const-ness belongs to the DESIGNATOR'S ROOT, not to the
+            # written spelling: ``ast%rast(i)`` over an INTENT(IN) dummy
+            # ``ast`` is a designator through a ``const T`` object, so its
+            # element accessor returns ``const elt&`` and ``&ast.rast(i)``
+            # cannot bind the callee's ``void*`` (measured:
+            # gap_dg_elemental_subroutine_10's
+            # ``call ast%rast(i)%write(unit)``).  Reading only a bare name
+            # missed every component/element actual.
+            _root = (ea.name.lower() if _arg_is_named_var(ea)
+                     else _designator_root_name(ea))
+            _a_sym = ctx.global_symbols.get(_root) if _root else None
             if _a_sym is not None \
                     and str(getattr(_a_sym, 'intent', '')).upper() == "IN":
                 is_const_lvalue = True
@@ -2230,6 +2257,16 @@ def _lower_elemental_call(name: str, stmt: HirCall,
     # Building the list one-for-one from the written actuals emitted two
     # slots for a three-dummy callee ("too few arguments to function",
     # measured: gap_dg_bounds_check_9's ``call set_optional(ivec_, (/1,2/))``).
+    #
+    # The hidden CHARACTER lengths are NOT padding: they are a per-call fact
+    # the caller states, and the expression form has always appended them
+    # (see ``expr_hir._append_elemental_char_lengths``).  Omitting them here
+    # let the padding below fill the slot with a literal 0, i.e. a
+    # ZERO-LENGTH view for every CHARACTER dummy (measured:
+    # gap_dg_elemental_subroutine_10).
+    from src.lowering.expr_hir import (
+        _append_elemental_char_lengths as _aecl)
+    _aecl(call_args, name, ctx)
     call_args = _pad_call_args(
         call_args, len(raw_args), name, ctx,
         ctx.callee_signatures.get(name, {}).get("params", []))

@@ -715,6 +715,17 @@ public:
         return *this;
     }
 
+    // A STRUCTURE CONSTRUCTOR's NULL() for an ALLOCATABLE component
+    // (``vehicle_t1(NULL())``): the component it initializes holds NO
+    // storage, which is this descriptor's deallocated state — not a VALUE
+    // broadcast to every element.  NULL() denotes a disassociated pointer
+    // (F2018 16.9.141), and its one meaning as a component initializer is
+    // "unallocated".  Taken by its own type so it outranks the scalar
+    // broadcast template above, which would otherwise convert the sentinel
+    // to the ELEMENT type (measured: gap_dg_transfer_null_1, whose
+    // ``static_cast<f2c_i4>(null_ptr_t)`` was the whole failure).
+    fortran_array& operator=(null_ptr_t) { deallocate(); return *this; }
+
     // Whole-array assignment from an ARRAY CONSTRUCTOR — the mirror of
     // ``fill(std::initializer_list)`` above, for the ``=`` spelling.  A
     // rank-1 ALLOCATABLE whose shape differs from the constructor's is
@@ -3034,6 +3045,24 @@ inline void move_alloc(F& from, T& to) {
     }
     to = from;
     from.deallocate();
+}
+
+// MOVE_ALLOC between two SCALAR descriptors — the transfer the generic form
+// above can only approximate.
+//
+// Its ``to = from`` is an intrinsic ASSIGNMENT: it copies the pointee and
+// leaves FROM allocated until the ``deallocate`` that follows.  For two
+// descriptors of the SAME element type that is merely a wasted copy, which
+// is why the generic form is written that way.  For DIFFERENT ones it is
+// not merely wasteful but impossible: ``class(bar), allocatable :: to``
+// taking ``type(bar2), allocatable :: from`` has no assignment at all (a
+// copy would also slice the extension), while MOVE_ALLOC's whole meaning is
+// that the SAME allocation now belongs to TO (F2018 16.9.137, and the
+// target's dynamic type becomes the source's).  The storage therefore
+// changes hands — the container's own operation (gap_dg_move_alloc_5).
+template<typename F, typename T>
+inline void move_alloc(scalar_ptr<F>& from, scalar_ptr<T>& to) {
+    to.take_alloc_from(from);
 }
 
 // MOVE_ALLOC into an owning ``f2c::arr`` — the ONE target whose assignment

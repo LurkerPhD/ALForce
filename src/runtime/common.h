@@ -910,6 +910,33 @@ struct common_ref {
     // way Fortran does — ``hdr(2:4)`` — and that reaches the string's own
     // operator() through ``operator T&`` or the section operator above.
     // Measured: zero call sites in generated code.)
+
+    // A POINTER member of a COMMON block (``real, pointer :: p(:)`` in
+    // ``COMMON /block/ p``) is a runtime pointer container living in the
+    // block, and ``p => target`` is that container's own association
+    // operation.  The wrapper hands it over the same way it hands over
+    // ``len()`` and the section spelling: the member's operation is reached
+    // through ``operator T&``, which a MEMBER call does not consider — C++
+    // looks a member up in the wrapper's own class first — so the wrapper
+    // must state the forwarding (measured: gap_dg_common_pointer_1's
+    // ``x.bind_to(a)`` had no member).
+    template<typename A, typename U = T>
+    auto bind_to(A& target) -> decltype(std::declval<U&>().bind_to(target)) {
+        return _ptr->bind_to(target);
+    }
+
+    // The array-VALUE hook (``to_arr()``) of a member that IS an array
+    // (``ptr_array`` above all): a pointer array denotes its TARGET, which
+    // is an array, so a whole-array operation over ``p`` must read it as
+    // one.  Forwarding it is also what keeps ``p /= (/1.,2./)`` from being
+    // read as ``scalar != array`` — the elementwise family excludes an
+    // operand that HAS ``to_arr()`` from its scalar side, and without the
+    // forwarding this wrapper looked like a scalar to it and the two
+    // families tied (gap_dg_common_pointer_1).
+    template<typename U = T>
+    auto to_arr() const -> decltype(std::declval<const U&>().to_arr()) {
+        return _ptr->to_arr();
+    }
 };
 
 // common_ref<T> overloads for intrinsics that use template argument deduction.
@@ -963,84 +990,48 @@ template<typename T> struct is_common_ref<common_ref<T>> : std::true_type {};
 // asymmetric one would make the reversal observable.
 template<typename T, typename U,
          typename = std::enable_if_t<
-             !is_common_ref<typename std::decay<U>::type>::value>>
-inline bool operator==(const common_ref<T>& a, const U& b) {
+             !is_common_ref<typename std::decay<U>::type>::value &&
+             !is_scalar_ptr<typename std::decay<U>::type>::value>>
+inline auto operator==(const common_ref<T>& a, const U& b)
+    -> decltype(b == static_cast<const T&>(a)) {
     return b == static_cast<const T&>(a);
 }
 template<typename T, typename U,
          typename = std::enable_if_t<
-             !is_common_ref<typename std::decay<U>::type>::value>>
-inline bool operator==(const U& a, const common_ref<T>& b) {
-    return a == static_cast<const T&>(b);
-}
-template<typename T, typename U,
-         typename = std::enable_if_t<
-             !is_common_ref<typename std::decay<U>::type>::value>>
-inline bool operator!=(const common_ref<T>& a, const U& b) {
-    return b != static_cast<const T&>(a);
-}
-template<typename T, typename U,
-         typename = std::enable_if_t<
-             !is_common_ref<typename std::decay<U>::type>::value>>
-inline bool operator!=(const U& a, const common_ref<T>& b) {
-    return a != static_cast<const T&>(b);
-}
-
-// ── VALUE comparisons with a descriptor operand ────────────────
-//
-// ``str /= 'abc'`` where ``str`` is a CHARACTER ALLOCATABLE/POINTER: the
-// statement compares the POINTEE's value, which is what the conversion
-// operator above does everywhere else.  It cannot be reached through that
-// conversion here, because C++ looks up a MEMBER ``operator!=`` only in the
-// LEFT operand's class — ``scalar_ptr`` has none for a value, so the
-// ``fstring`` members were never candidates and the comparison had no match
-// at all (gap_dg_allocatable_scalar_8).
-//
-// Shape-keyed (``is_scalar_ptr``) like the logical operators below, and
-// constrained on the comparison actually EXISTING between the two value
-// types, so a descriptor of an element type with no such operator simply
-// finds no candidate instead of failing to instantiate.  ``nullptr`` is
-// excluded because the member overloads above state that comparison (a
-// null test, not a pointee read).
-template<typename T, typename U,
-         std::enable_if_t<!is_scalar_ptr<std::decay_t<U>>::value
-                          && !std::is_same_v<std::decay_t<U>, std::nullptr_t>
-                          && !std::is_same_v<std::decay_t<U>, std::nullptr_t>
-                          && !is_common_ref<std::decay_t<U>>::value,
-                          int> = 0>
-inline auto operator==(const scalar_ptr<T>& a, const U& b)
-    -> decltype(static_cast<const T&>(a) == b) {
-    return static_cast<const T&>(a) == b;
-}
-template<typename T, typename U,
-         std::enable_if_t<!is_scalar_ptr<std::decay_t<U>>::value
-                          && !std::is_same_v<std::decay_t<U>, std::nullptr_t>
-                          && !is_common_ref<std::decay_t<U>>::value,
-                          int> = 0>
-inline auto operator!=(const scalar_ptr<T>& a, const U& b)
-    -> decltype(static_cast<const T&>(a) != b) {
-    return static_cast<const T&>(a) != b;
-}
-template<typename T, typename U,
-         std::enable_if_t<!is_scalar_ptr<std::decay_t<U>>::value
-                          && !std::is_same_v<std::decay_t<U>, std::nullptr_t>
-                          && !is_common_ref<std::decay_t<U>>::value,
-                          int> = 0>
-inline auto operator==(const U& a, const scalar_ptr<T>& b)
+             !is_common_ref<typename std::decay<U>::type>::value &&
+             !is_scalar_ptr<typename std::decay<U>::type>::value>>
+inline auto operator==(const U& a, const common_ref<T>& b)
     -> decltype(a == static_cast<const T&>(b)) {
     return a == static_cast<const T&>(b);
 }
 template<typename T, typename U,
-         std::enable_if_t<!is_scalar_ptr<std::decay_t<U>>::value
-                          && !std::is_same_v<std::decay_t<U>, std::nullptr_t>
-                          && !is_common_ref<std::decay_t<U>>::value,
-                          int> = 0>
-inline auto operator!=(const U& a, const scalar_ptr<T>& b)
+         typename = std::enable_if_t<
+             !is_common_ref<typename std::decay<U>::type>::value &&
+             !is_scalar_ptr<typename std::decay<U>::type>::value>>
+inline auto operator!=(const common_ref<T>& a, const U& b)
+    -> decltype(b != static_cast<const T&>(a)) {
+    return b != static_cast<const T&>(a);
+}
+template<typename T, typename U,
+         typename = std::enable_if_t<
+             !is_common_ref<typename std::decay<U>::type>::value &&
+             !is_scalar_ptr<typename std::decay<U>::type>::value>>
+inline auto operator!=(const U& a, const common_ref<T>& b)
     -> decltype(a != static_cast<const T&>(b)) {
     return a != static_cast<const T&>(b);
 }
 
-
+// ── Where the SCALAR-descriptor value comparison lives ──────────
+//
+// ``str /= 'abc'`` where ``str`` is a CHARACTER ALLOCATABLE/POINTER compares
+// the POINTEE's value (F2018 10.1.4.1).  That set lives in f2c_scalar_ptr.h,
+// beside the container it describes (``operator T&()``); it was once
+// duplicated HERE, which made every ``scalar_ptr<T> != value`` ambiguous — a
+// single value accessor must have a single definition.
+//
+// What this header states is the tie between the two wrappers: the set above
+// excludes a ``scalar_ptr`` operand, so ``p == c`` resolves in the
+// container's own set instead of competing with it.
 
 // common_ref<f2c_l4> overloads for logical operators.
 // Without these, `a || b` where both are common_ref<f2c_l4> is ambiguous
@@ -1661,6 +1652,13 @@ struct logical_sink {
 
 } // namespace f2c
 
+// Trait: type exposes a pointer-returning data() (array views/temporaries)
+template<typename T, typename = void>
+struct f2c_has_data_ptr : std::false_type {};
+template<typename T>
+struct f2c_has_data_ptr<T, std::void_t<decltype(std::declval<T&>().data())>>
+    : std::is_pointer<decltype(std::declval<T&>().data())> {};
+
 namespace f2c {
 // ═══════════════════════════════════════════════════════════════
 //  Which object a descriptor actual hands over — the DUMMY decides
@@ -1758,6 +1756,22 @@ inline void* descriptor_object(T& d) {
         static_cast<const void*>(&d)));
 }
 
+// The same for a CALL RESULT (``call field_data_set(this, get_ptr())``): a
+// function returning a descriptor is a PRVALUE, which no lvalue-reference
+// parameter can bind.  The temporary it materializes lives until the end of
+// the full-expression — the call — which is the identical lifetime argument
+// the ``fstring_view`` overload below states; a callee that writes through
+// an INTENT(OUT) descriptor writes into that temporary and the write is
+// discarded, exactly as a function result passed to an INTENT(OUT) dummy
+// would be.  ``const T&&`` so it binds rvalues ONLY and never competes with
+// the lvalue form (gap_dg_pr99602b's ``descriptor_object(get_par_data_ptr(...))``).
+template<typename T, typename D = std::decay_t<T>,
+         std::enable_if_t<is_abi_descriptor<D>::value, int> = 0>
+inline void* descriptor_object(const T&& d) {
+    return const_cast<void*>(static_cast<const volatile void*>(
+        static_cast<const void*>(&d)));
+}
+
 // A CHARACTER POINTER's (address, length) object: the association IS the
 // object its ``void*`` slot carries, exactly like the descriptors above —
 // but ``fstring_view`` is ALSO the assumed-length CHARACTER parameter view,
@@ -1783,6 +1797,27 @@ inline void* descriptor_object(const fstring_view& v) {
 // scalar_ptr overload).  Defined here so ``fstring_view`` is complete.
 template<typename T, std::enable_if_t<
              std::is_same_v<std::decay_t<T>, fstring_view>, int>>
+inline void* target_object(const T& v) {
+    return const_cast<void*>(static_cast<const volatile void*>(
+        static_cast<const void*>(v.data())));
+}
+
+
+// The DESIGNATED object of a non-descriptor-dummy actual: the bytes the
+// object holds, not the wrapper object that holds them.
+//
+// ``scalar_ptr`` and ``fstring_view`` state their own answer above; this is
+// the remaining shape — a descriptor whose storage is reached through
+// ``data()``, of which a deferred-length CHARACTER variable
+// (``fortran_char``) is the case calls actually reach.  Without it the call
+// site had to spell ``f2c_arg(x.data())``, and ``f2c_arg``'s scalar overload
+// takes the ADDRESS of its argument — so the callee received the address of
+// a temporary pointer instead of the CHARACTER bytes (or, for a derived-type
+// descriptor, instead of the object).  ``fstring_view`` is excluded because
+// its overload above has the same parameter form and the two would tie.
+template<typename T, typename D = std::decay_t<T>,
+         std::enable_if_t<f2c_has_data_ptr<D>::value, int> = 0,
+         std::enable_if_t<!std::is_same_v<D, fstring_view>, int> = 0>
 inline void* target_object(const T& v) {
     return const_cast<void*>(static_cast<const volatile void*>(
         static_cast<const void*>(v.data())));
@@ -1830,12 +1865,7 @@ inline void* descriptor_object(null_ptr_t) { return nullptr; }
 //  above.
 // ═══════════════════════════════════════════════════════════════
 
-// Trait: type exposes a pointer-returning data() (array views/temporaries)
-template<typename T, typename = void>
-struct f2c_has_data_ptr : std::false_type {};
-template<typename T>
-struct f2c_has_data_ptr<T, std::void_t<decltype(std::declval<T&>().data())>>
-    : std::is_pointer<decltype(std::declval<T&>().data())> {};
+
 
 // Trait: type exposes a pointer-returning base() — the gfortran-layout array
 // DESCRIPTOR (``fortran_array`` / ``f2c::array<T,N,f2c::abi>``) and its

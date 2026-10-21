@@ -109,6 +109,17 @@ struct scalar_ptr {
         ptr_ = p ? &static_cast<T&>(*p) : nullptr;
         owned_ = false; return *this;
     }
+    // The same association where the target is reached through a
+    // const-qualified expression: ``ptr => model%par_real(i)`` with ``model``
+    // a ``class(t), intent(in)`` dummy, which crosses the ABI as a const
+    // reference, so the component's address is a ``const T*``.  A POINTER has
+    // no const qualification in Fortran — the qualifier belongs to the
+    // designator it was read through, not to the pointer — so the
+    // association is well formed and the constness ends here (measured:
+    // gap_dg_pr99602b).
+    scalar_ptr& operator=(const T* p) {
+        ptr_ = const_cast<T*>(p); owned_ = false; return *this;
+    }
     scalar_ptr& operator=(std::nullptr_t) {
         ptr_ = nullptr; owned_ = false; return *this;
     }
@@ -231,6 +242,36 @@ struct scalar_ptr {
         if (ptr_) *ptr_ = *rhs.ptr_;
         else { ptr_ = new T(*rhs.ptr_); owned_ = true; }
         return *this;
+    }
+
+    // MOVE_ALLOC(FROM, TO) — TO takes FROM's ALLOCATION and FROM becomes
+    // unallocated (F2018 16.9.137).  This is not an assignment: nothing is
+    // copied, the storage changes hands, so it cannot be expressed by
+    // ``operator=`` (which is intrinsic assignment — it copies the pointee
+    // and leaves FROM allocated).
+    //
+    // The element types may DIFFER: ``class(bar), allocatable :: to`` may
+    // take ``type(bar2), allocatable :: from``, and the allocation's dynamic
+    // type is the source's.  Storing the address as ``T*`` keeps the whole
+    // object (no slicing), which is what a polymorphic allocatable holds.
+    template<typename U>
+    void take_alloc_from(scalar_ptr<U>& from) {
+        static_assert(std::is_convertible_v<U&, T&>,
+                      "MOVE_ALLOC needs the source's type to be an extension "
+                      "of the destination's");
+        if (owned_) delete ptr_;
+        if constexpr (std::is_convertible_v<U*, T*>) {
+            ptr_ = from.ptr_;
+        } else {
+            // An EXTENDS relationship crosses as the parent stored in the
+            // extension (its first subobject), so the base address is the
+            // extension's own — obtained through the conversion the
+            // generated type states, not by reinterpreting the pointer.
+            ptr_ = from.ptr_ ? &static_cast<T&>(*from.ptr_) : nullptr;
+        }
+        owned_ = from.owned_;
+        from.ptr_ = nullptr;
+        from.owned_ = false;
     }
 
     // Auto-dereference in value context: write(*,*) p  →  reads *p
@@ -417,11 +458,57 @@ struct scalar_ptr {
     bool operator!=(std::nullptr_t) const { return ptr_ != nullptr; }
 };
 
-// The value-comparison set (``scalar_ptr<T> ==/!= <value>``) lives in
-// ``common.h``, which is the header every translation unit includes first and
-// the one that can see both the descriptor and the string value types.
-// Declaring it here as well made every such comparison AMBIGUOUS between two
-// identical templates (measured: gap_dg_associate_62's ``ip /= 1``).
+// ── scalar_ptr<T> comparisons against a VALUE ───────────────────
+//
+// A POINTER in an expression denotes its TARGET's value (F2018 10.1.4.1), so
+// ``p /= 7`` compares the pointee, exactly as ``operator T&()`` reads it
+// everywhere else.  That conversion cannot deliver the comparison on its own:
+// a pointee whose comparison is a MEMBER operator (``fstring``) is never
+// looked up from a wrapped left operand, and the built-in operators need
+// arithmetic or pointer operands.  Measured: ``x%a /= "c"`` on
+// ``character, pointer :: a`` — a ``scalar_ptr<fstring<1>>`` — had no
+// ``operator!=`` at all; once these exist, ``scalar_ptr<int> != 7`` was
+// AMBIGUOUS between them, the built-in, and a second copy of this same set
+// that lived in common.h.  This is the ONE set: the value accessor belongs to
+// the container that holds the pointer, beside ``operator T&()``.
+//
+// The other operand excludes a ``scalar_ptr`` (two descriptors compare through
+// ``operator T&()`` instead of recursing here) and ``nullptr_t`` (the member
+// overloads above state a null test, which is about the POINTER, not its
+// value).  Only ``==`` and ``!=`` are defined: a pointer's value comparison is
+// the pointee's, and every other operator already reaches it by conversion.
+template<typename T, typename U,
+         typename = std::enable_if_t<
+             !is_scalar_ptr<typename std::decay<U>::type>::value &&
+             !std::is_same_v<typename std::decay<U>::type, std::nullptr_t>>>
+inline auto operator==(const scalar_ptr<T>& a, const U& b)
+    -> decltype(static_cast<const T&>(a) == b) {
+    return static_cast<const T&>(a) == b;
+}
+template<typename T, typename U,
+         typename = std::enable_if_t<
+             !is_scalar_ptr<typename std::decay<U>::type>::value &&
+             !std::is_same_v<typename std::decay<U>::type, std::nullptr_t>>>
+inline auto operator==(const U& a, const scalar_ptr<T>& b)
+    -> decltype(a == static_cast<const T&>(b)) {
+    return a == static_cast<const T&>(b);
+}
+template<typename T, typename U,
+         typename = std::enable_if_t<
+             !is_scalar_ptr<typename std::decay<U>::type>::value &&
+             !std::is_same_v<typename std::decay<U>::type, std::nullptr_t>>>
+inline auto operator!=(const scalar_ptr<T>& a, const U& b)
+    -> decltype(static_cast<const T&>(a) != b) {
+    return static_cast<const T&>(a) != b;
+}
+template<typename T, typename U,
+         typename = std::enable_if_t<
+             !is_scalar_ptr<typename std::decay<U>::type>::value &&
+             !std::is_same_v<typename std::decay<U>::type, std::nullptr_t>>>
+inline auto operator!=(const U& a, const scalar_ptr<T>& b)
+    -> decltype(a != static_cast<const T&>(b)) {
+    return a != static_cast<const T&>(b);
+}
 
 // ── Logical operators with a descriptor operand ────────────────
 //

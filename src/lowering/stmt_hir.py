@@ -7429,12 +7429,19 @@ def _lower_member_ptr_assign(stmt: HirPointerAssignment,
         if rhs is None:
             return None
         return [CppExprStmt(expr_obj=CppBinaryOp(left=lhs, op=" = ", right=rhs))]
-    if _is_scalar_ptr_object_ref(stmt.target, ctx):
-        return _lower_ptr_object_alias(stmt.target, lhs, ctx)
+    # The LHS container decides WHICH operation the statement is: a
+    # ``CLASS(*)`` pointer's descriptor also records the target's DYNAMIC
+    # TYPE, and that tag is the target DECLARATION's, which only this layer
+    # knows (``_lower_poly_ptr_assign``).  Asking the RHS first sent
+    # ``my%ptr => ip`` — a poly descriptor associated with a scalar pointer
+    # object — to the plain alias spelling, which has no tag and therefore no
+    # ``poly`` overload at all (measured: gap_dg_pr88688).
     if _is_poly_object_type(getattr(stmt.pointer_target, 'cpp_type', None)):
         return _lower_poly_ptr_assign(stmt.target, lhs, ctx,
                                       getattr(stmt.pointer_target,
                                               'cpp_type', None))
+    if _is_scalar_ptr_object_ref(stmt.target, ctx):
+        return _lower_ptr_object_alias(stmt.target, lhs, ctx)
     # An ARRAY-pointer component is the container ``f2c::ptr_array<T>``, so
     # the statement is that container's own binding operation — the same
     # ``bind_to`` a named array pointer uses.  The KIND is read off the
@@ -7726,8 +7733,14 @@ def _lower_poly_ptr_assign(target: Optional[HirExpr], lhs: CppExpression,
             _aargs.append(_len)
         return [CppExprStmt(expr_obj=CppFunctionCall(
             name=_rn("POLY_BIND_PTR"), args=_aargs))]
-    _args: List[CppExpression] = [CppAddrOf(inner=rhs),
-                                  CppLiteral(value=tag_expr)]
+    # A pointer OBJECT as the target denotes ITS TARGET (F2018 10.1.4.1), so
+    # the association shares that pointee rather than the descriptor object:
+    # ``p => ip`` on ``integer, pointer :: ip`` associates with whatever ip
+    # designates, exactly as ``q => ip`` does between two scalar pointers.
+    _addr: CppExpression = (
+        CppMethodCall(target=rhs, method="data", args=[])
+        if _is_scalar_ptr_object_ref(target, ctx) else CppAddrOf(inner=rhs))
+    _args: List[CppExpression] = [_addr, CppLiteral(value=tag_expr)]
     if _len is not None:
         _args.append(_len)
     return [CppExprStmt(expr_obj=CppMethodCall(

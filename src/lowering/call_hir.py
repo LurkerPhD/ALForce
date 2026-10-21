@@ -1571,6 +1571,14 @@ def _empty_call_stmt(name: str, ctx: LowerContext) -> List[CppStatement]:
     _child_ident = contained_ident(name, ctx)
     if _child_ident is not None:
         return [CppExprStmt(expr_obj=CppFunctionCall(name=_child_ident, args=[]))]
+    # A procedure-POINTER dummy/object holds the address under its own
+    # identifier (see ``proc_pointer_address_name``); a plain procedure
+    # dummy's address is its ``_p_`` slot.
+    from src.abi.call_lowering import proc_pointer_address_name
+    _pp_ref = proc_pointer_address_name(name, ctx.global_symbols)
+    if _pp_ref is not None:
+        return [CppExprStmt(expr_obj=CppFunctionPtrCall(
+            ptr_name=_pp_ref, return_type="void", n_args=0, call_args=[]))]
     if not ctx.global_symbols.is_procedure(name) and ctx.global_symbols.is_dummy_param(name):
         # Function pointer parameter with zero args → call through _p_<name>
         ptr_name = param_void_ptr_name(CppParam(
@@ -1635,8 +1643,14 @@ def _pad_call_args(call_args: List[CppExpression], n_present_visible: int,
 
 def _component_declaration(stmt: HirCall,
                            ctx: LowerContext) -> Optional[tuple]:
-    """The ``(nopass, init_target, iface_name)`` of the component this CALL
-    names, or None when the designator is not a procedure-pointer component."""
+    """The component's declaration tuple, or None when the designator is not
+    a procedure-pointer component.
+
+    ``(nopass, init_target, iface_name, pass_arg)`` — the component's own
+    ``NOPASS`` / ``PASS(arg-name)`` specs (F2018 R742) and the interface it
+    is declared with.  ``pass_arg`` names WHICH interface dummy receives the
+    object; empty means the first.
+    """
     from src.hir.nodes import HirMemberAccess
     via = getattr(stmt, 'called_via', None)
     if not isinstance(via, HirMemberAccess) or not via.member:
@@ -1683,10 +1697,45 @@ def _component_passed_object(stmt: HirCall, ctx: LowerContext) -> Optional[str]:
     decl = _component_declaration(stmt, ctx)
     if decl is None:
         return None
-    nopass, init_target, _iface = decl
+    nopass, init_target, _iface = decl[:3]
+    dec = decl
     if nopass:
         return None
-    return passed_object_arg_abi(init_target, ctx)
+    # Which procedure's declaration states the object's ABI class: the
+    # component's ``=> target`` when it has one, else the INTERFACE it is
+    # declared with (a component with no default target still declares one),
+    # and WHICH of its dummies receives the object (``PASS(arg-name)``).
+    return passed_object_arg_abi(
+        init_target or _iface, ctx,
+        _component_pass_index(dec, _iface, ctx))
+
+
+def _component_pass_index(decl: Optional[tuple],
+                          iface_name: str,
+                          ctx: LowerContext) -> int:
+    """The slot a component call injects the object at (0 when unspecified).
+
+    ``PASS(arg-name)`` (F2018 R742) names the interface dummy; the omitted
+    spec means the FIRST.  The interface's dummy list is the authority for
+    the position — the same list the call's actuals bind to — so the
+    question is asked through the ONE rule a type-bound binding uses
+    (``hir.call_args.passed_object_dummy``), never re-derived here.
+    """
+    named = (decl[3] if decl is not None and len(decl) > 3 else '') or ''
+    if not named:
+        return 0
+    # The dummy ORDER is the interface's own declaration — the list the
+    # call's written actuals bind to.  ``callee_signatures`` answers for a
+    # procedure this conversion DEFINES, which the interface of a
+    # ``procedure(iface)`` component need not be (an abstract interface in a
+    # PROGRAM has none).
+    names = [str(d[0]).lower()
+             for d in ((ctx.iface_param_types or {}).get(iface_name) or [])]
+    if not names:
+        names = [str(getattr(p, 'name', '')).lower()
+                 for p in ((ctx.callee_signatures or {}).get(iface_name)
+                           or {}).get("params", [])]
+    return names.index(named) if named in names else 0
 
 
 def _reject_deferred_bound_call(binding: Any, via: Any) -> None:
@@ -1752,16 +1801,26 @@ def _lower_component_call(stmt: HirCall,
     abi = _component_passed_object(stmt, ctx)
     if abi is not None:
         obj = getattr(getattr(stmt, 'called_via', None), 'target', None)
+        # ``PASS(arg-name)`` (F2018 R742) decides WHICH slot receives the
+        # object; the omitted spec means the first.  Inserting at slot 0
+        # regardless shifted every written actual one position for
+        # ``PASS(x)`` on ``subroutine obp(w, x)`` (gap_dg_proc_ptr_comp_pass_3).
+        _pos = _component_pass_index(decl, decl[2] if decl else '', ctx)
+        _pos = min(_pos, len(stmt.args))
         # The keyword indices are positions among the ACTUAL arguments, so
-        # each shifts by the object's insertion offset — the same rule
-        # ``_bound_call_stmt`` states for a type-bound call.  Leaving them
-        # unshifted made the reorder below bind the first keyword actual to
-        # the OBJECT's dummy (measured: gap_proc_ptr_component_pass_object's
-        # ``o%work(name='de', val=7)`` read the object's bytes as a string).
+        # each shifts by one when the object lands at or before it — the
+        # same rule ``_bound_call_stmt`` states for a type-bound call.
+        # Leaving them unshifted made the reorder below bind the first
+        # keyword actual to the OBJECT's dummy (measured:
+        # gap_proc_ptr_component_pass_object's ``o%work(name='de', val=7)``
+        # read the object's bytes as a string).
         _kwc0 = list(getattr(stmt, 'keyword_args', None) or [])
+        _new_args = list(stmt.args)
+        _new_args.insert(_pos, HirCallArg(expr=obj, arg_abi=abi))
         stmt = dataclasses.replace(
-            stmt, args=[HirCallArg(expr=obj, arg_abi=abi)] + list(stmt.args),
-            keyword_args=[(n, i + 1) for (n, i) in _kwc0])
+            stmt, args=_new_args,
+            keyword_args=[(n, i + (1 if i >= _pos else 0))
+                          for (n, i) in _kwc0])
     # A component call is bound by its component's INTERFACE (F2018 R741:
     # ``PROCEDURE(iface), POINTER``), so that interface's dummies are the
     # callee's for the keyword reorder — the same authority the all-void*
@@ -1881,7 +1940,8 @@ def _bound_call_stmt(stmt: HirCall, target: str,
                                    stmt.called_via, ctx))
 
 
-def passed_object_arg_abi(target: str, ctx: LowerContext) -> str:
+def passed_object_arg_abi(target: str, ctx: LowerContext,
+                          pos: int = 0) -> str:
     """The ABI class of the passed-object argument a type-bound call inserts.
 
     The argument has no written actual, so no classifier pass ever sees it —
@@ -1901,7 +1961,25 @@ def passed_object_arg_abi(target: str, ctx: LowerContext) -> str:
     from src.hir.call_args import dummy_uses_class_descriptor
     sig = (ctx.callee_signatures or {}).get(target or "")
     params = (sig or {}).get("params") or []
-    if params and dummy_uses_class_descriptor(params[0], sig):
+    if not params:
+        # The callee may be an ABSTRACT INTERFACE (a procedure-pointer
+        # component's, or a ``PROCEDURE(iface)`` dummy's) rather than a
+        # procedure of this conversion.  Its dummies are published by
+        # ``ctx.iface_param_types``, and the class-descriptor question is
+        # the same: a ``class(t)`` dummy takes the two-word descriptor
+        # (F2018 R702).  Answering ``scalar`` here handed ``&a`` to a
+        # descriptor slot (gap_dg_proc_ptr_comp_pass_3 read the object's
+        # bytes as a class_desc and SEGV'd).
+        _idecl = (ctx.iface_param_types or {}).get((target or "").lower()) or []
+        _dummy = _idecl[pos] if pos < len(_idecl) else (
+            _idecl[0] if _idecl else None)
+        if _dummy is not None and str(_dummy[1] or "").replace(
+                " ", "").upper().startswith("CLASS("):
+            return "class_descriptor_tagged"
+        return "scalar"
+    _pd = params[pos] if 0 <= pos < len(params) else (
+        params[0] if params else None)
+    if _pd is not None and dummy_uses_class_descriptor(_pd, sig):
         # A converted callee's dummy IS the descriptor and reads the actual's
         # dynamic type from its tag; a native one gets a null tag.
         if (sig or {}).get("external_module"):
@@ -1972,11 +2050,17 @@ def _build_call_expr(name: str, call_args: List[CppExpression],
         # function it may designate.  ``wrap_proc_pointer_target`` states
         # where each producer's address lives.
         from src.abi.call_lowering import wrap_proc_pointer_target as _wppt
+        from src.abi.call_lowering import (proc_pointer_address_name
+                                           as _ppan)
         ptr_expr: Optional[CppExpression] = None
         if callee_sym is not None and getattr(callee_sym, 'is_proc_pointer',
                                               False):
-            if gs.is_dummy_param(name):
-                ptr_expr = _wppt(name, is_param=True)
+            _pp_ref = _ppan(name, gs)
+            if _pp_ref is not None:
+                # A DUMMY pointer: the prologue binds the caller's pointer
+                # object under the dummy's own identifier — the ``_p_`` slot
+                # holds its ADDRESS (see ``_emit_proc_pointer_bindings``).
+                ptr_expr = CppVariableRef(name=_pp_ref)
             else:
                 from src.lowering.expr_hir import (
                     _own_module_var_ref as _omvr)

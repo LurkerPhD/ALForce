@@ -683,7 +683,7 @@ class SymbolCollectorPass(Pass):
                 self._symbols.declare_current(cname, sym)
             sym.used_as_function = True
 
-        for vname in sorted(collect_hir_var_names(hu.body)):
+        for vname in sorted(collect_hir_var_names(hu.body, gs=self._symbols)):
             sym = self._symbols.lookup_current(vname)
             if sym is not None:
                 sym.used_as_variable = True

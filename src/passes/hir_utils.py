@@ -53,9 +53,14 @@ class _HirVarCollector:
     a function call.
     """
 
-    def __init__(self, include_call_args: bool = True) -> None:
+    def __init__(self, include_call_args: bool = True,
+                 gs: Any = None) -> None:
         self.names: Set[str] = set()
         self.include_call_args = include_call_args
+        # Optional symbol table: the only authority for "is the object on the
+        # left of ``=>`` a PROCEDURE pointer?" (see the pointer-assignment
+        # branch of ``_visit_condition_exprs``).
+        self._gs = gs
 
     def collect(self, body: List[HirStmt]) -> Set[str]:
         """Walk the statement body and return the collected variable names."""
@@ -151,7 +156,19 @@ class _HirVarCollector:
                 self._visit_expr(_idx.step)
             self._visit_expr(stmt.mask)
         elif isinstance(stmt, HirPointerAssignment):
-            self._visit_expr(stmt.target)
+            # The RHS of a PROCEDURE-pointer assignment is a procedure
+            # DESIGNATOR (F2018 10.2.4), never a data reference: ``p => abs``
+            # associates p with the intrinsic procedure ABS, and counting
+            # ``abs`` as a variable use made the implicit resolver mint
+            # ``f2c_r4 abs_ = {0}`` and the association take the address of
+            # that phantom local (gap_dg_proc_ptr_6 called junk).
+            _pointee_is_proc = bool(
+                self._gs is not None
+                and getattr(self._gs.lookup(
+                    (getattr(stmt, 'pointer_name', '') or '').lower()),
+                    'is_proc_pointer', False))
+            if not _pointee_is_proc:
+                self._visit_expr(stmt.target)
             for _b in getattr(stmt, 'array_bounds', []) or []:
                 self._visit_expr(_b)
         elif isinstance(stmt, HirAllocate):
@@ -214,7 +231,8 @@ class _HirVarCollector:
             for e in expr.body:
                 self._visit_expr(e)
 
-def collect_hir_var_names(body: List[HirStmt], include_call_args: bool = True) -> Set[str]:
+def collect_hir_var_names(body: List[HirStmt], include_call_args: bool = True,
+                          gs: Any = None) -> Set[str]:
     """Collect all variable names referenced in an HIR statement body.
 
     Returns names of variables used as DATA targets, HirVariable refs,
@@ -228,7 +246,7 @@ def collect_hir_var_names(body: List[HirStmt], include_call_args: bool = True) -
     names passed as dummy arguments).  The remaining set is the names
     used as variables in a definitive variable context.
     """
-    return _HirVarCollector(include_call_args).collect(body)
+    return _HirVarCollector(include_call_args, gs).collect(body)
 
 def reached_call_name(node: Any) -> str:
     """The procedure a CALL node reaches, lowercased — ``""`` when none.

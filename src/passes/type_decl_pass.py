@@ -59,6 +59,27 @@ def _procedure_storage_type() -> CppType:
     return procedure_designator_cpp_type()
 
 
+def _procedure_interface_of(stmt: Any) -> tuple:
+    """``(iface_name, type_spec_text)`` of a ``PROCEDURE(...)`` declaration.
+
+    R1512 states the parenthesized part once, as a ``proc-interface``: an
+    ``interface-name`` or a ``declaration-type-spec``.  Exactly one of the
+    two answers is non-empty; the parser records which in the declaration's
+    attribute list (``PROCEDURE(iface)`` / ``PROCEDURE_TYPE(spec)``), so
+    every reader of that list asks here instead of scanning it again.
+    """
+    iface_name = ""
+    type_spec = ""
+    for attr in (getattr(stmt, 'attributes', None) or []):
+        _a = str(attr).strip()
+        _u = _a.upper()
+        if _u.startswith("PROCEDURE_TYPE(") and _a.endswith(")"):
+            type_spec = _a[len("PROCEDURE_TYPE("):-1].strip()
+        elif _u.startswith("PROCEDURE(") and _a.endswith(")"):
+            iface_name = _a[len("PROCEDURE("):-1].strip().lower()
+    return iface_name, type_spec
+
+
 class TypeDeclPass(Pass):
     """Collect explicit type declarations from all units."""
 
@@ -72,7 +93,7 @@ class TypeDeclPass(Pass):
                           "module_rename_owner", "module_proc_imports"}
     produces: Set[str] = {"type_decls", "struct_defs", "interface_map",
                           "bind_c_interface_names", "bind_c_interface_params",
-                          "bind_c_results"}
+                          "bind_c_results", "proc_result_types"}
 
     # The diagnostic collector, created at construction rather than only in
     # ``run`` so a derivation entry point called on its own reports the same
@@ -121,6 +142,12 @@ class TypeDeclPass(Pass):
         # ``_scan_hir_unit_decls`` below.  Keyed by interface PROCEDURE name
         # (the name in the ``LOGICAL FUNCTION <name>(...)`` head).
         self._iface_return_types: Dict[str, str] = {}
+        # ``(file_id, unit) → {procedure name: RESULT CppType}`` — what a
+        # CALL through a ``PROCEDURE`` declaration returns, published beside
+        # the storage types those symbols carry (see
+        # ``_procedure_result_type``).  DeclResolutionPass writes it onto the
+        # symbol as ``proc_result_type``.
+        proc_result_types: Dict[tuple, Dict[str, CppType]] = {}
         self._rename_map = ctx.module_rename_map or {}
         for hu in ctx.hir_units:
             self._iface_return_types = {}
@@ -131,7 +158,8 @@ class TypeDeclPass(Pass):
                                      compiler=file_flags.compiler,
                                      mixed_build=ctx.mixed_build)
             key = (hu.file_id, hu.name)
-            declared = self._scan_hir_unit_decls(hu, flags)
+            declared = self._scan_hir_unit_decls(hu, flags,
+                                                 proc_result_types)
 
             if declared:
                 type_decls[key] = declared
@@ -146,7 +174,8 @@ class TypeDeclPass(Pass):
             # type and the name was left undeclared in the generated C++
             # (measured: gap_dg_proc_ptr_5's ``x => hello``).
             for child in getattr(hu, 'contains', []):
-                self._record_child_decls(child, type_decls, flags)
+                self._record_child_decls(child, type_decls, flags,
+                                         proc_result_types)
 
             # Collect STRUCTURE/TYPE definitions per file.  The collector
             # registers each struct in ``all_struct_defs`` as it builds it
@@ -184,10 +213,12 @@ class TypeDeclPass(Pass):
         ctx.bind_c_interface_names = bind_c_names
         ctx.bind_c_interface_params = bind_c_params
         ctx.bind_c_results = bind_c_results
+        ctx.proc_result_types = proc_result_types
         return PassResult.success(input_data, diagnostics=self._dc)
 
     def _scan_hir_unit_decls(self, hu: HirUnit,
-                             flags: TypeMappingFlags
+                             flags: TypeMappingFlags,
+                             results: Optional[Dict[tuple, Dict[str, CppType]]] = None,
                              ) -> Dict[str, Optional[CppType]]:
         """Scan a HIR unit body for Declaration statements and build type map.
 
@@ -199,15 +230,23 @@ class TypeDeclPass(Pass):
         symbol's existing type; ``collect_named_type_names`` ignores it).
         """
         declared: Dict[str, Optional[CppType]] = {}
+        # What a call THROUGH each PROCEDURE declaration of this unit
+        # RETURNS, keyed by the name it declares.  Published beside the
+        # storage types because both come from the same declaration and only
+        # one of them is the symbol's own ``cpp_type`` (see
+        # ``_procedure_result_type``).
+        result_type: Dict[str, CppType] = {}
         _saved_renames = self._unit_renames
         self._unit_renames = self._rename_map.get(
             (hu.file_id, (hu.name or "").lower()), {})
         try:
-            self._scan_hir_body(hu.body, declared, flags)
+            self._scan_hir_body(hu.body, declared, flags, result_type)
         finally:
             self._unit_renames = _saved_renames
+        if results is not None and result_type:
+            results[(hu.file_id, (hu.name or "").lower())] = result_type
         for child in getattr(hu, 'contains', []):
-            child_decls = self._scan_hir_unit_decls(child, flags)
+            child_decls = self._scan_hir_unit_decls(child, flags, results)
             for k, v in child_decls.items():
                 if k not in declared:
                     declared[k] = v
@@ -215,7 +254,10 @@ class TypeDeclPass(Pass):
 
     def _record_child_decls(self, hu: HirUnit,
                             type_decls: Dict[tuple, Dict[str, Optional[CppType]]],
-                            flags: TypeMappingFlags) -> None:
+                            flags: TypeMappingFlags,
+                            proc_result_types: Optional[
+                                Dict[tuple, Dict[str, CppType]]] = None
+                            ) -> None:
         """Record a CONTAINS child's declarations under the child's own key.
 
         ``_scan_hir_unit_decls`` already merges a child's names into its
@@ -224,15 +266,18 @@ class TypeDeclPass(Pass):
         scope, which does not hold the child's locals, so it types nothing
         for them; the child's own key is what reaches the child's scope.
         """
-        declared = self._scan_hir_unit_decls(hu, flags)
+        declared = self._scan_hir_unit_decls(hu, flags, proc_result_types)
         if declared:
             type_decls[(hu.file_id, hu.name)] = declared
         for child in getattr(hu, 'contains', []):
-            self._record_child_decls(child, type_decls, flags)
+            self._record_child_decls(child, type_decls, flags,
+                                     proc_result_types)
 
     def _scan_hir_body(self, body: List[Any],
                        declared: Dict[str, Optional[CppType]],
-                       flags: TypeMappingFlags) -> None:
+                       flags: TypeMappingFlags,
+                       result_type: Optional[Dict[str, CppType]] = None,
+                       ) -> None:
         for stmt in body:
             if not isinstance(stmt, HirDeclaration):
                 continue
@@ -252,6 +297,7 @@ class TypeDeclPass(Pass):
             # through it falls back to implicit REAL — a LOGICAL result lives
             # in EAX, an implicit-REAL call reads XMM0 (sgees.f:412).
             if var_type.upper() == "PROCEDURE":
+                _iface_nm, _type_spec = _procedure_interface_of(stmt)
                 for sym in stmt.variables:
                     vname = sym.name.lower()
                     if not vname:
@@ -265,6 +311,10 @@ class TypeDeclPass(Pass):
                     # dummy with the result made every actual bound to it a
                     # plain scalar.
                     declared[vname] = _procedure_storage_type()
+                    if result_type is None:
+                        continue
+                    result_type[vname] = self._procedure_result_type(
+                        _iface_nm, _type_spec, stmt, flags)
                 continue
 
             if stmt.is_meta and var_type != "DIMENSION":
@@ -286,6 +336,29 @@ class TypeDeclPass(Pass):
                     new_type = self._wrap_decl_dims(new_type, dims)
                 self._merge_declared_type(
                     declared, vname, new_type, dims, has_explicit_type)
+
+    def _procedure_result_type(self, iface_name: str, type_spec: str,
+                               stmt: Any,
+                               flags: TypeMappingFlags) -> Optional[CppType]:
+        """What a CALL through this ``PROCEDURE`` declaration RETURNS.
+
+        Two sources, and the declaration itself says which applies: a
+        ``declaration-type-spec`` states the result in full (type keyword,
+        kind and length — ``procedure(character(len=5)), pointer :: pp``),
+        while an interface NAME defers to the abstract interface's head
+        (``_procedure_decl_type``).  Neither is the ENTITY's own type — that
+        is its storage, the opaque code address.
+        """
+        if type_spec:
+            from src.ast_nodes import FortranType as _FT
+            from src.type_mapping import fortran_to_cpp_type as _f2c
+            _ft = _FT.from_decl(type_spec, getattr(stmt, 'kind', 0) or 0,
+                                getattr(stmt, 'length', 0) or 0,
+                                deferred=bool(getattr(stmt,
+                                                      'length_deferred',
+                                                      False)))
+            return _f2c(_ft, flags)
+        return self._procedure_decl_type(iface_name, flags)
 
     def _procedure_decl_type(self, iface_name: str,
                              flags: TypeMappingFlags) -> Optional[CppType]:

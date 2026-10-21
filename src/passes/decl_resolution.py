@@ -58,7 +58,7 @@ class DeclResolutionPass(Pass):
     output_type = dict
     requires: Set[str] = {"global_symbols", "type_decls", "implicit_types",
                           "module_vars", "external_module_use", "hir_units",
-                          "module_rename_map"}
+                          "module_rename_map", "proc_result_types"}
     produces: Set[str] = {"global_symbols", "module_vars",
                           "external_module_use"}
 
@@ -103,6 +103,23 @@ class DeclResolutionPass(Pass):
                     # (from SymbolCollectorPass) — keep existing type
                     if not sym.cpp_name:
                         sym.cpp_name = safe_ident(vname)
+
+    def _merge_proc_result_types(self, gs: ScopedSymbolTable,
+                                 proc_result_types: dict) -> None:
+        """Record what a CALL through each PROCEDURE declaration returns.
+
+        The symbol's own ``cpp_type`` is that entity's STORAGE — a code
+        address — so the result type has nowhere else to live on it.  Both
+        facts come from one declaration (TypeDeclPass reads them together),
+        and a call through the name needs the second one to shape its cast.
+        """
+        for (file_id, uname), decls in proc_result_types.items():
+            gs.set_current_unit(uname, file_id=file_id or "")
+            for vname, res in decls.items():
+                sym = gs.get(vname)
+                if sym is not None and res is not None:
+                    sym.proc_result_type = res
+        gs.set_current_unit(None)
 
     def _merge_implicit_types(self, gs: ScopedSymbolTable,
                               implicit_types: dict) -> None:
@@ -1043,6 +1060,7 @@ class DeclResolutionPass(Pass):
 
         # ── Merge type_decls / implicit_types into HirSymbol ──
         self._merge_type_decls(gs, type_decls, implicit_types)
+        self._merge_proc_result_types(gs, ctx.proc_result_types or {})
         self._merge_implicit_types(gs, implicit_types)
 
         # ── cpp_name + array type normalization ──

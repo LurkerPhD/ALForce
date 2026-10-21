@@ -60,9 +60,14 @@ class ImplicitResolverPass(Pass):
 
     def __init__(self) -> None:
         self._dc = DiagnosticCollector()
+        # The scoped symbol table of the current run — the authority for
+        # "is the object on the left of ``=>`` a PROCEDURE pointer?"
+        # (``_proc_designator_names``).
+        self._gs: Any = None
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         self._dc = DiagnosticCollector()
+        self._gs = ctx.global_symbols
         cray_ptr_names = self._collect_cray_ptr_names(ctx)
 
         implicit_types: Dict[tuple, Dict[str, CppType]] = {}
@@ -345,7 +350,9 @@ class ImplicitResolverPass(Pass):
         unit_types = self._type_undeclared_vars(
             all_refs, declared, func_call_names, unit_external,
             rules, flags, cray_ptr_names, hu, first_locs,
-            unit_defined_procs=_own_procs)
+            unit_defined_procs=_own_procs,
+            designator_only=self._proc_designator_names(
+                hu, self._gs))
         self._type_implicit_params(hu, unit_types, rules, flags)
         # A name that is already DECLARED — in this unit, or in a host or
         # module it is associated with — has a binding of its own, and
@@ -573,6 +580,79 @@ class ImplicitResolverPass(Pass):
                 procs.add(child.name.lower())
         return procs
 
+    @staticmethod
+    def _proc_designator_names(hu: HirUnit, gs: Any) -> Set[str]:
+        """Names written as the TARGET of a procedure-pointer assignment.
+
+        ``p => abs`` associates the pointer p with the procedure ABS
+        (F2018 10.2.4): the right-hand side is a procedure DESIGNATOR, not a
+        data reference, so it has no variable type to infer — even when the
+        name is an intrinsic's (ABS) or a procedure defined elsewhere.  The
+        declaration walk counts it as a referenced name (it is one), so the
+        fact that separates the two readings is asked of the symbol table
+        here: the object on the left of ``=>`` is a procedure pointer.
+        Typing it as an implicit variable minted ``f2c_r4 abs_ = {0}`` and
+        made the association take that phantom local's address
+        (gap_dg_proc_ptr_6).
+        """
+        if gs is None:
+            return set()
+        out: Set[str] = set()
+        # The LHS is resolved in ITS OWN unit's scope: a procedure-pointer
+        # dummy is declared by the CONTAINS child that owns it, so reading
+        # the name from whichever scope happens to be current answers
+        # nothing (and the walk below descends into children).
+        from src.symbol_table import unit_scope_key as _usk
+        _saved = gs.current_unit_context()
+        gs.set_current_unit(hu.name.lower() if hu.name else None,
+                            file_id=hu.file_id or "")
+        try:
+            out |= ImplicitResolverPass._designators_in_body(
+                getattr(hu, 'body', None), gs)
+        finally:
+            gs.set_current_unit_context(_saved)
+
+        for child in getattr(hu, 'contains', None) or []:
+            out |= ImplicitResolverPass._proc_designator_names(child, gs)
+        return out
+
+    @staticmethod
+    def _designators_in_body(body: Any, gs: Any) -> Set[str]:
+        """The procedure DESIGNATOR names of one unit body (see above)."""
+        out: Set[str] = set()
+
+        def _walk(stmts: Any) -> None:
+            for stmt in stmts or []:
+                if not isinstance(stmt, HirStmt):
+                    continue
+                if isinstance(stmt, HirPointerAssignment):
+                    _lhs = (getattr(stmt, 'pointer_name', '') or '').lower()
+                    _sym = gs.lookup(_lhs) if _lhs else None
+                    # A MEMBER target (``x%p => cos``) names no variable: the
+                    # object on the left is a procedure-pointer COMPONENT,
+                    # whose resolved type is a code address
+                    # (``is_procedure_cpp_type``) — the same answer the
+                    # lowering's member rule reads.
+                    from src.hir.type_identity import (
+                        is_procedure_cpp_type as _ipc)
+                    _member_proc = (
+                        getattr(stmt, 'pointer_target', None) is not None
+                        and _ipc(getattr(stmt.pointer_target, 'cpp_type',
+                                         None)))
+                    if _member_proc or (
+                            _sym is not None
+                            and getattr(_sym, 'is_proc_pointer', False)):
+                        _tgt = getattr(stmt, 'target', None)
+                        if isinstance(_tgt, HirVariable) and _tgt.name:
+                            out.add(_tgt.name.lower())
+                for _attr in CONSTRUCT_BODY_ATTRS:
+                    _blk = getattr(stmt, _attr, None)
+                    if isinstance(_blk, list):
+                        _walk(_blk)
+
+        _walk(body)
+        return out
+
     def _type_undeclared_vars(self, all_refs: Set[str], declared: Set[str],
                               func_call_names: Set[str],
                               unit_external: Set[str],
@@ -580,13 +660,20 @@ class ImplicitResolverPass(Pass):
                               flags: TypeMappingFlags,
                               cray_ptr_names: Set[str], hu: HirUnit,
                               first_locs: Dict[str, SourceLocation],
-                              unit_defined_procs: Optional[Set[str]] = None
+                              unit_defined_procs: Optional[Set[str]] = None,
+                              designator_only: Optional[Set[str]] = None
                               ) -> Dict[str, CppType]:
         """Compute implicit types for undeclared variables (Step 4)."""
         _defined_procs = unit_defined_procs or set()
+        _designators = designator_only or set()
         unit_types: Dict[str, CppType] = {}
         for vname in sorted(all_refs):
             if vname in declared or vname in func_call_names:
+                continue
+            if vname in _designators:
+                # A procedure DESIGNATOR, not a variable (see
+                # ``_proc_designator_names``): implicit typing must not give
+                # it a value type.
                 continue
             if vname in _defined_procs:
                 # This unit DEFINES a procedure of this name (a statement

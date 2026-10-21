@@ -2717,6 +2717,7 @@ class FortranASTToHIRPass(Pass):
                         is_allocatable=m.get("is_allocatable", False),
                         is_polymorphic=bool(m.get("is_polymorphic", False)),
                         nopass=bool(m.get("nopass", False)),
+                        pass_arg=(m.get("pass_arg", "") or "").lower(),
                     ))
             bindings = [
                 HirStructureBinding(

@@ -139,6 +139,10 @@ class CppStructMember:
     # interface's first dummy is the passed-object dummy, so a call through
     # the component passes the object as its first actual argument.
     nopass: bool = False
+    # The component's ``PASS(arg-name)`` spec (F2018 R742): WHICH interface
+    # dummy receives the object.  Empty means the first — the same rule a
+    # type-bound binding follows (``hir.call_args.passed_object_dummy``).
+    pass_arg: str = ""
     # The interface the component is declared with (``PROCEDURE(iface)``).
     # The component's declaration IS a callee declaration: a call through the
     # component reads each dummy's attributes — descriptor vs target, and
@@ -252,6 +256,13 @@ class CppParam:
     # type (not a BIND(C) by-address param, or a non-interoperable shape).
     bind_c_abi_type: Optional[CppType] = None
     default_value: Optional[str] = None  # default value in function signature
+    # ``PROCEDURE(iface), POINTER :: p`` — a procedure-POINTER dummy.  Its
+    # slot holds the ADDRESS of the caller's pointer object (the reference
+    # compiler passes ``T (**p)()``), so the prologue binds a ``void*&``
+    # reference to it: an association in the body (``p => abs``) then defines
+    # the caller's pointer, as F2018 15.5.2.4 requires.  See
+    # ``abi.calling._emit_proc_pointer_binding``.
+    is_proc_pointer: bool = False
 
 
 # ═══════════════════════════════════════════════════════════════════

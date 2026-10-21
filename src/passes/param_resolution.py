@@ -227,6 +227,10 @@ class ParamTypeResolutionPass(Pass):
         # dummy uses — whether or not the unit happens to CALL through it
         # (``INTENT(OUT) :: p`` + ``p => abs`` never calls it, and the
         # implicit-typing fallback then declared the slot as a REAL).
+        # Because it is a VARIABLE of the caller (F2018 5.3.16), the slot
+        # carries the ADDRESS of that variable — recorded on the param so
+        # the signature builder and the binder spell it one way
+        # (``_resolve_one_param`` sets ``hp.is_proc_pointer``).
         if gs_sym is not None and getattr(gs_sym, 'is_proc_pointer', False):
             return True
         _cur = gs.lookup_current(pname) if gs else None
@@ -326,6 +330,11 @@ class ParamTypeResolutionPass(Pass):
         # 3/4) EXTERNAL / called-as-function → void* (function pointer)
         if self._is_void_ptr_param(pname, gs_sym, gs):
             hp.cpp_type = CppFundamentalType("void", 0)
+            # A procedure POINTER dummy is an OBJECT of the caller, so its
+            # slot carries the address of that object (see HirParam).
+            hp.is_proc_pointer = bool(
+                gs_sym is not None
+                and getattr(gs_sym, 'is_proc_pointer', False))
             return
 
         # 5) Check global_symbols for cpp_type (resolved against this unit's

@@ -864,6 +864,15 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
         # A procedure-pointer ACTUAL — pass the value, never its address.
         return (_wrap_external_dummy(ea, arg_expr, is_dummy_actual),
                 extra_stmts, tc, None)
+    if abi == "proc_pointer_ref":
+        # The actual is bound to a PROCEDURE-POINTER dummy: that dummy is a
+        # pointer OBJECT of the caller, so its slot receives the ADDRESS of
+        # the actual's own pointer variable (the callee binds it by
+        # reference and may associate it — F2018 15.5.2.4).  See
+        # ``arg_classes`` and ``passes.call_abi_classifier._is_pointer_object``.
+        if arg_expr is None:
+            return CppLiteral(value="nullptr"), extra_stmts, tc, None
+        return CppAddrOf(inner=arg_expr), extra_stmts, tc, None
     if abi == "literal":
         # A non-contiguous section of a native-Fortran descriptor array
         # (USE-imported module ALLOCATABLE/POINTER) must be packed into a
@@ -1113,6 +1122,35 @@ def _wrap_external_dummy(ea: object,
     if not is_dummy_actual:
         return arg_expr if arg_expr is not None else CppLiteral(value="nullptr")
     return CppVariableRef(name=f"_p_{ea_name}")
+
+
+def proc_pointer_address_name(name: str, gs: Any) -> Optional[str]:
+    """The C++ identifier holding the CODE ADDRESS a pointer entity names.
+
+    A procedure pointer is an OBJECT whose value is a code address, so a
+    call through it, a reference to it, and an association of it all read
+    and write ONE ``void*``.  Where that ``void*`` lives is the only thing
+    the producers differ in:
+
+    * a LOCAL pointer (``procedure(iface), pointer :: p``) — the variable
+      the unit declares, spelled with its escaped ``cpp_name``;
+    * a pointer DUMMY — the ``void*&`` reference the prologue binds to the
+      caller's pointer object (``abi.calling._emit_proc_pointer_bindings``),
+      spelled under the dummy's own identifier.  Its ``_p_<name>`` slot
+      carries the ADDRESS of that object, not the address itself, so naming
+      the slot here would call through a ``void**``.
+
+    ``None`` for every other name (a plain procedure dummy's slot is the
+    address itself and keeps ``_p_<name>``; a named procedure has no
+    storage), so a caller can fall back to the convention its arm owns.
+    """
+    if gs is None:
+        return None
+    sym = gs.lookup(name.lower())
+    if sym is None or not getattr(sym, 'is_proc_pointer', False):
+        return None
+    from src.abi.mangle import safe_ident
+    return sym.cpp_name or safe_ident(name.lower())
 
 
 def wrap_proc_pointer_target(name: str, is_param: bool,

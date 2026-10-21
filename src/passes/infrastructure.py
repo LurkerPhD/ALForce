@@ -335,6 +335,13 @@ class PassContext:
     # same walk (``hir.iface_dummies.interface_return_types``): a call through
     # a ``PROCEDURE(iface)`` dummy reads its result type here.
     iface_return_types: Dict[str, str] = field(default_factory=dict)
+    # (file_id, unit) → {procedure name: RESULT CppType} for the unit's
+    # ``PROCEDURE`` declarations.  A procedure entity's own ``cpp_type`` is
+    # its STORAGE (a code address); what a CALL through it returns is this,
+    # TypeDeclPass's answer from the interface or the declaration type-spec
+    # (``procedure(character(len=5)), pointer :: pp``).
+    proc_result_types: Dict[Tuple[str, str], Dict[str, Any]] = field(
+        default_factory=dict)
     # interface procedure name → [(dummy, declared type text, rank)].  What a
     # call through a ``procedure(iface)`` dummy binds each actual by.
     iface_param_types: Dict[str, List[Tuple[str, str, int, bool, list]]] = field(

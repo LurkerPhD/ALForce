@@ -5965,17 +5965,44 @@ class FortranParser(_ExprMixin):
         """
         self.advance()  # PROCEDURE
         iface_name = ""
+        decl_extra_attrs: List[str] = []
+        decl_kind = 0
+        decl_length = 0
+        decl_length_expr = None
         if self.peek().kind == TokenKind.DELIMITER and self.peek().value == "(":
             self.advance()  # (
-            if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                iface_name = self.advance().value
-            while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF) \
-                    and self.peek().value != ")":
-                self.advance()
-            if self.peek().value == ")":
-                self.advance()  # )
-        decl = Declaration(var_type="PROCEDURE",
-                           attributes=[f"PROCEDURE({iface_name})"])
+            if self.peek().kind == TokenKind.KEYWORD \
+                    and str(self.peek().value or "").upper() \
+                    in _PROC_TYPE_SPEC_KEYWORDS:
+                # R1502's other form: the parentheses hold a
+                # ``declaration-type-spec`` (``PROCEDURE(INTEGER)``,
+                # ``PROCEDURE(CHARACTER(LEN=5))``, ``PROCEDURE(REAL(8))``),
+                # which states an IMPLICIT interface whose RESULT is that
+                # type.  Reading it as an interface NAME matched nothing, so
+                # the entity's result type was unknown and a
+                # ``procedure(character(len=5)), pointer`` was called through
+                # an ``fstring<1>`` cast (gap_dg_proc_ptr_23).
+                _spec = self.parse_declaration()
+                decl_kind = _spec.kind
+                decl_length = _spec.length
+                decl_length_expr = _spec.length_expr
+                if self.peek().kind == TokenKind.DELIMITER \
+                        and self.peek().value == ")":
+                    self.advance()  # )
+                decl_extra_attrs.append(
+                    f"PROCEDURE_TYPE({_spec.var_type.upper()})")
+            else:
+                if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                    iface_name = self.advance().value
+                while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF) \
+                        and self.peek().value != ")":
+                    self.advance()
+                if self.peek().value == ")":
+                    self.advance()  # )
+        decl = Declaration(var_type="PROCEDURE", kind=decl_kind,
+                           length=decl_length, length_expr=decl_length_expr,
+                           attributes=[f"PROCEDURE({iface_name})"]
+                           + decl_extra_attrs)
         # proc-decl-attr-spec-list (F2018 R1514: POINTER / INTENT / OPTIONAL /
         # SAVE / ...) sits between the interface name and the ``::``.  It is
         # an attribute list, not a name list: reading it as names registered
@@ -6042,15 +6069,27 @@ class FortranParser(_ExprMixin):
         """
         self.advance()  # PROCEDURE
         iface_name = ""
+        decl_type_spec = ""
         if self.peek().kind == TokenKind.DELIMITER and self.peek().value == "(":
             self.advance()  # (
-            if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                iface_name = self.advance().value
-            while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF) \
-                    and self.peek().value != ")":
-                self.advance()
-            if self.peek().value == ")":
-                self.advance()  # )
+            if self.peek().kind == TokenKind.KEYWORD \
+                    and str(self.peek().value or "").upper() \
+                    in _PROC_TYPE_SPEC_KEYWORDS:
+                # ``declaration-type-spec`` form (R1502), as in the
+                # non-component statement — the component's RESULT type.
+                _spec = self.parse_declaration()
+                decl_type_spec = _spec.var_type
+                if self.peek().kind == TokenKind.DELIMITER \
+                        and self.peek().value == ")":
+                    self.advance()  # )
+            else:
+                if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                    iface_name = self.advance().value
+                while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF) \
+                        and self.peek().value != ")":
+                    self.advance()
+                if self.peek().value == ")":
+                    self.advance()  # )
         # proc-component-attr-spec-list (R742: access-spec | NOPASS | PASS |
         # POINTER) up to the ``::``.  NOPASS is the one spec that changes what
         # a CALL through the component MEANS: without it the interface's first
@@ -6064,6 +6103,7 @@ class FortranParser(_ExprMixin):
         # the Declaration's attribute list, the shape ``_append_type_members``
         # already reads ALLOCATABLE from.
         nopass = False
+        pass_arg = ""
         while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
             if self.peek().kind == TokenKind.DELIMITER \
                     and self.peek().value == ":":
@@ -6071,12 +6111,34 @@ class FortranParser(_ExprMixin):
             _attr = str(self.peek().value or "").upper()
             if _attr == "NOPASS":
                 nopass = True
+            elif _attr == "PASS":
+                # ``PASS(x)`` (R742): x is the interface dummy that receives
+                # the object.  Recorded, not assumed to be the first —
+                # ``PASS(x)`` on ``subroutine obp(w, x)`` passes the object
+                # SECOND (gap_dg_proc_ptr_comp_pass_3).
+                self.advance()
+                if self.peek().kind == TokenKind.DELIMITER \
+                        and self.peek().value == "(":
+                    self.advance()
+                    if self.peek().kind in (TokenKind.IDENTIFIER,
+                                            TokenKind.KEYWORD):
+                        pass_arg = str(self.advance().value).lower()
+                    while self.peek().kind not in (TokenKind.EOL,
+                                                   TokenKind.EOF) \
+                            and self.peek().value != ")":
+                        self.advance()
+                    if self.peek().value == ")":
+                        self.advance()
+                continue
             self.advance()
         self._skip_type_colons()
 
-        decl = Declaration(var_type=f"PROCEDURE({iface_name})")
+        decl = Declaration(
+            var_type=f"PROCEDURE({decl_type_spec or iface_name})")
         if nopass:
             decl.attributes.append("NOPASS")
+        if pass_arg:
+            decl.attributes.append(f"PASS({pass_arg})")
         while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
             tok = self.peek()
             if tok.kind == TokenKind.DELIMITER and tok.value == ",":
@@ -10082,6 +10144,18 @@ _PROC_DECL_ATTR_WORDS = frozenset((
     "PUBLIC", "SAVE",
 ))
 
+#: The keywords that open a ``declaration-type-spec`` (F2018 R702), i.e. the
+#: ``proc-interface`` form R1502 admits in place of an interface NAME:
+#: ``PROCEDURE(INTEGER)``, ``PROCEDURE(CHARACTER(LEN=5))``,
+#: ``PROCEDURE(REAL(8))``.  Which of the two a parenthesized token is must be
+#: decided here, in the parser, from the syntax alone — ``PROCEDURE(REAL)``
+#: declares an implicit interface returning REAL even when a procedure named
+#: REAL exists, because a type-spec keyword is not an identifier.
+_PROC_TYPE_SPEC_KEYWORDS = frozenset((
+    "INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX",
+    "DOUBLECOMPLEX", "LOGICAL", "CHARACTER", "TYPE", "CLASS", "BYTE",
+))
+
 # Keywords that start a statement (anything else is an assignment).
 _ASSIGNMENT_KEYWORDS = frozenset((
     "INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX", "LOGICAL",
@@ -10116,6 +10190,14 @@ def _append_type_members(tdecl: Union[TypeDeclaration, StructureDeclaration],
     """
     is_allocatable = "ALLOCATABLE" in getattr(mem_decl, "attributes", [])
     nopass = "NOPASS" in getattr(mem_decl, "attributes", [])
+    # ``PASS(arg-name)`` (R742): which interface dummy receives the object.
+    # Absent it, the first — the same rule a type-bound binding follows
+    # (``hir.call_args.passed_object_dummy``).
+    pass_arg = ""
+    for _a in getattr(mem_decl, "attributes", []) or []:
+        _t = str(_a).strip()
+        if _t.upper().startswith("PASS(") and _t.endswith(")"):
+            pass_arg = _t[len("PASS("):-1].strip().lower()
     for vi in getattr(mem_decl, "variables", []):
         tdecl.members.append(TypeMember(
             name=vi.name,
@@ -10139,6 +10221,7 @@ def _append_type_members(tdecl: Union[TypeDeclaration, StructureDeclaration],
             is_allocatable=is_allocatable,
             is_polymorphic=bool(getattr(mem_decl, "is_polymorphic", False)),
             nopass=nopass,
+            pass_arg=pass_arg,
         ))
 
 

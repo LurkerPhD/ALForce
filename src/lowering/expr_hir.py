@@ -9938,7 +9938,8 @@ def _lower_entry_call(name: str, args_with_len: list,
                          symbol=call_symbol_override(name, ctx))
     return CppCommaExpr(left=call, right=CppLiteral(value="0"))
 
-def _proc_result_type_name(iface_name: str, ctx: LowerContext) -> str:
+def _proc_result_type_name(iface_name: str, ctx: LowerContext,
+                           name: str = "") -> str:
     """C++ return type of a call through a procedure whose interface is
     *iface_name*.
 
@@ -9952,7 +9953,34 @@ def _proc_result_type_name(iface_name: str, ctx: LowerContext) -> str:
     through a procedure dummy, a procedure-pointer VARIABLE and a
     procedure-pointer COMPONENT cannot spell three different signatures for
     one interface.
+
+    *name* is the entity the call goes through, when it is not itself the
+    interface: a procedure POINTER's result type is published on its own
+    symbol (``proc_result_type``, TypeDeclPass) because a
+    ``PROCEDURE(character(len=5))`` declaration states it with no interface
+    name at all — and its ``cpp_type`` is the STORAGE, so it cannot answer
+    here.
     """
+    if name:
+        _own = (ctx.global_symbols.lookup(name)
+                if ctx.global_symbols is not None else None)
+        _prt = getattr(_own, 'proc_result_type', None) if _own else None
+        if _prt is not None and not is_void_cpp_type(_prt):
+            return _emit_type_str(_prt)
+    # An INTERNAL (CONTAINS) array-valued function returns its array BY VALUE
+    # from the closure, so the cast's result type is the whole array type —
+    # not the element type ``callee_signatures`` records for the NATIVE
+    # array-return ABI (whose result rides a hidden first argument).
+    # ``f2c::proc_address`` publishes exactly the closure's signature, so the
+    # two must agree (gap_dg_proc_ptr_comp_9: casting an ``f2c::arr`` return
+    # as ``f2c_r4`` read the wrong value and then segfaulted).
+    if iface_name and ctx.global_symbols is not None \
+            and ctx.global_symbols.is_internal_procedure(iface_name):
+        _arr = (ctx.array_result_shapes or {}).get(iface_name)
+        if _arr is not None:
+            from src.abi.types import type_to_string as _etsq
+            from src.type_mapping import arr_type_name as _atnq
+            return _atnq(_etsq(_arr.element_type), len(_arr.extents))
     _sig = (getattr(ctx, 'callee_signatures', None) or {}).get(iface_name) or {}
     _rt = _sig.get('return_type')
     from src.hir.type_identity import is_procedure_cpp_type as _ipcq0
@@ -10070,6 +10098,15 @@ def _lower_func_ptr_call(name: str, args_with_len: list,
     # (`logical function SELECT(wr, wi)` in sgees.f/sgeesx.f).
     ptr_name = _pvn(_CppParam(name=_si(name), type=CppFundamentalType("void", 0),
                               is_void_ptr=True))
+    # A procedure-POINTER dummy is a pointer OBJECT of the caller: its
+    # ``_p_`` slot carries the ADDRESS of that object, and the prologue
+    # binds the address itself under the dummy's own identifier
+    # (``abi.calling._emit_proc_pointer_bindings``).  Calling through the
+    # slot would call a ``void**``.
+    from src.abi.call_lowering import proc_pointer_address_name as _ppan
+    _pp_ref = _ppan(name, ctx.global_symbols)
+    if _pp_ref is not None:
+        ptr_name = _pp_ref
     # Determine return type from the function's declared type
     sym = ctx.global_symbols.get(name)
     ret_type = default_real_type_name(ctx.real_width)  # F77 implicit REAL
@@ -10118,7 +10155,8 @@ def _lower_func_ptr_call(name: str, args_with_len: list,
     # array through the caller's first actual (measured:
     # gap_dg_dummy_procedure_7's SEGV and its ``cost1``/``cost`` mix-up).
     _iface_res2 = resolve_rename((_iface or "").lower(), ctx)
-    if _iface_res2 in (ctx.array_result_functions or set()):
+    if _iface_res2 in (ctx.array_result_functions or set()) \
+            and not ctx.global_symbols.is_internal_procedure(_iface_res2):
         shape2, _cr2 = _array_ret_result_shape(
             _iface_res2, list(raw_args or ()), ctx, args_with_len)
         if isinstance(shape2, _CAT):
@@ -10135,6 +10173,11 @@ def _lower_func_ptr_call(name: str, args_with_len: list,
                      call_args=[_slot2] + list(args_with_len)),
                  _ti2, None))
             return CppVariableRef(name=temp_name2)
+    if ctx.global_symbols.is_internal_procedure(_iface_res2):
+        # An INTERNAL array-valued function's closure returns the ARRAY by
+        # value (its signature is its own dummy list), which is what
+        # ``f2c::proc_address`` publishes — the cast must say so.
+        ret_type = _proc_result_type_name(_iface_res2, ctx)
     return CppFunctionPtrCall(
         ptr_name=ptr_name, return_type=ret_type,
         n_args=len(args_with_len), call_args=args_with_len)
@@ -12277,11 +12320,19 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
     # layout.
     n_visible = len(args_with_len)
     args_with_len.extend(hidden_len_args)
-    if callee_info:
-        from src.lowering.call_hir import _pad_call_args
-        args_with_len = _pad_call_args(
-            args_with_len, n_visible, name, ctx,
-            callee_info.get("params", []))
+    # ALWAYS pad — including an UNKNOWN callee, whose forward declaration is
+    # the all-``void*`` fallback sized to the largest call the unit makes
+    # (``forward_decls._count_call_args``).  A shorter call to the same name
+    # then had too few arguments for that declaration and the unit did not
+    # compile at all (gap_dg_reduce_4: ``reduce(mat, add)`` after
+    # ``reduce(mat, add, 1)`` — "too few arguments to function
+    # 'reduce_(void*, void*, void*)'").  ``_pad_call_args`` already owns the
+    # unknown-callee rule (plain nullptr appends); the ``if callee_info``
+    # guard here was the only thing keeping it from running.
+    from src.lowering.call_hir import _pad_call_args
+    args_with_len = _pad_call_args(
+        args_with_len, n_visible, name, ctx,
+        (callee_info or {}).get("params", []))
 
     # ── Statement function call ──
     if is_stmt_func:
@@ -12313,13 +12364,21 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
         # gap_dg_dummy_procedure_7's ``pcost``).
         _ptr_ref = (_own_module_var_ref(name, ctx)
                     or CppVariableRef(name=_safe_ident(name)))
-        if _iface_res in (ctx.array_result_functions or set()):
+        if _iface_res in (ctx.array_result_functions or set()) \
+                and not ctx.global_symbols.is_internal_procedure(_iface_res):
             # The interface's function returns an ARRAY: its result travels
             # through the hidden FIRST argument (ArrayResultPass), so the
             # call through the stored address owes that slot too.  Without
             # it the cast said the function returned a scalar element and
             # the callee wrote its array through the first actual
             # (measured: gap_dg_proc_ptr_22's ``sum(f2c_r8)``).
+            #
+            # An INTERNAL (CONTAINS) function is the exception: it is lowered
+            # to a closure whose signature is its own dummy list and which
+            # returns the array BY VALUE, and ``f2c::proc_address`` publishes
+            # exactly that signature.  Adding the native result slot here
+            # shifted every actual one position and the callee read the
+            # buffer as its first dummy (gap_dg_proc_ptr_comp_9).
             shape, _cr = _array_ret_result_shape(
                 _iface_res, raw_args, ctx, args_with_len)
             if isinstance(shape, _CAT):
@@ -12342,7 +12401,7 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
                 ctx.pending_char_ret.append(
                     (temp_name, _tt2, _call, _ti2, None))
                 return CppVariableRef(name=temp_name)
-        _ret = _proc_result_type_name(_iface, ctx)
+        _ret = _proc_result_type_name(_iface, ctx, name)
         return CppFunctionPtrCall(
             ptr_expr=_ptr_ref,
             return_type=_ret,
@@ -13454,7 +13513,8 @@ def _proc_component_call(expr: HirMemberAccess,
     decl = _component_declaration(_fake, ctx)
     if decl is None:
         return None
-    nopass, _init_target, iface_name = decl
+    nopass, _init_target, iface_name, *_decl_rest = decl
+    from src.lowering.call_hir import _component_pass_index as _cpi
     target = lower_expr(expr.target, ctx)
     if target is None:
         return None
@@ -13480,13 +13540,19 @@ def _proc_component_call(expr: HirMemberAccess,
                            member=_safe_ident(expr.member),
                            via_pointer=_via)
     _iface_res = resolve_rename((iface_name or "").lower(), ctx)
-    if _iface_res in (ctx.array_result_functions or set()):
+    if _iface_res in (ctx.array_result_functions or set()) \
+            and not ctx.global_symbols.is_internal_procedure(_iface_res):
         # The interface's function returns an ARRAY, so its result travels
         # through the hidden FIRST argument (ArrayResultPass) — the same
         # slot the direct-call path prepends.  Without it this call said
         # the component's address returns a scalar and the callee wrote its
         # array through the first actual (measured:
         # gap_dg_proc_ptr_comp_12's ``sum(f2c_r8)``).
+        #
+        # An INTERNAL (CONTAINS) function is the exception, for the same
+        # reason as the procedure-pointer variable arm: it lowers to a
+        # closure that returns the array BY VALUE, and ``f2c::proc_address``
+        # publishes that very signature (gap_dg_proc_ptr_comp_9).
         shape, _cr = _array_ret_result_shape(
             _iface_res, visible, ctx)
         if isinstance(shape, _CAT):
@@ -13511,17 +13577,24 @@ def _proc_component_call(expr: HirMemberAccess,
                 CppDataRef(inner=CppVariableRef(name=temp_name)),
                 shape, shape)
             _call_args: List[CppExpression] = []
-            if not nopass:
+            _pos3 = None if nopass else _cpi(decl, iface_name, ctx)
+            for _i3, _a3 in enumerate(visible):
+                if _pos3 is not None and _i3 == _pos3:
+                    _o3 = lower_expr(expr.target, ctx)
+                    if _o3 is not None:
+                        _call_args.append(CppF2CArg(
+                            inner=_o3, int_width=ctx.int_width,
+                            real_width=ctx.real_width))
+                _e3 = lower_expr(_a3, ctx)
+                _call_args.append(CppF2CArg(
+                    inner=_e3 or CppLiteral(value="0"),
+                    int_width=ctx.int_width, real_width=ctx.real_width))
+            if _pos3 is not None and _pos3 >= len(visible):
                 _o3 = lower_expr(expr.target, ctx)
                 if _o3 is not None:
                     _call_args.append(CppF2CArg(
                         inner=_o3, int_width=ctx.int_width,
                         real_width=ctx.real_width))
-            for _a3 in visible:
-                _e3 = lower_expr(_a3, ctx)
-                _call_args.append(CppF2CArg(
-                    inner=_e3 or CppLiteral(value="0"),
-                    int_width=ctx.int_width, real_width=ctx.real_width))
             ctx.pending_char_ret.append(
                 (temp_name, temp_type,
                  _CFPC(ptr_expr=_ptr, return_type=_elem3,
@@ -13530,16 +13603,30 @@ def _proc_component_call(expr: HirMemberAccess,
                  temp_init))
             return CppVariableRef(name=temp_name)
     call_args: List[CppExpression] = []
-    if not nopass:
-        _obj = lower_expr(expr.target, ctx)
-        if _obj is not None:
-            call_args.append(CppF2CArg(inner=_obj, int_width=ctx.int_width,
-                                       real_width=ctx.real_width))
-    for _a in visible:
+    # ``PASS(arg-name)`` (F2018 R742) decides WHICH slot receives the
+    # object; the omitted spec means the first (F2018 7.5.1.1).  Injecting
+    # it at slot 0 regardless shifted every written actual one position for
+    # ``PASS(x)`` on ``subroutine obp(w, x)`` — the callee read the object's
+    # address as ``w`` and the integer as a ``class(t)`` descriptor
+    # (gap_dg_proc_ptr_comp_pass_3 SEGV'd).
+    _pos = None if nopass else _cpi(decl, iface_name, ctx)
+    for _i, _a in enumerate(visible):
+        if _pos is not None and _i == _pos:
+            _obj = lower_expr(expr.target, ctx)
+            if _obj is not None:
+                call_args.append(CppF2CArg(inner=_obj,
+                                           int_width=ctx.int_width,
+                                           real_width=ctx.real_width))
         _e = lower_expr(_a, ctx)
         call_args.append(CppF2CArg(inner=_e or CppLiteral(value="0"),
                                    int_width=ctx.int_width,
                                    real_width=ctx.real_width))
+    if _pos is not None and _pos >= len(visible):
+        _obj = lower_expr(expr.target, ctx)
+        if _obj is not None:
+            call_args.append(CppF2CArg(inner=_obj,
+                                       int_width=ctx.int_width,
+                                       real_width=ctx.real_width))
     return _CFPC(
         ptr_expr=CppMemberAccess(target=target,
                                  member=_safe_ident(expr.member),

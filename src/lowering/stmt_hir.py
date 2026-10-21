@@ -59,7 +59,8 @@ from src.lowering.expr_hir import (
     _arr_extents_constant_nonzero, _elem_is_numeric,
 )
 from src.hir.dim_expr import dim_bound_to_str, cpp_name_of, constant_extent
-from src.intrinsics import runtime_name as _rn, ARRAY_VALUED_INTRINSICS
+from src.intrinsics import (runtime_name as _rn, ARRAY_VALUED_INTRINSICS,
+                            INTRINSIC_NAMES, intrinsic_module_entity)
 from src.abi.mangle import safe_ident as _safe_ident
 from src.cpp_ir.analysis import body_has_goto_to, body_defines_label
 from src.param_expr import resolve_hir_param_expr
@@ -7406,8 +7407,25 @@ def _lower_hir_pointer_assign(stmt: HirPointerAssignment, ctx: LowerContext) -> 
     # creates inside the unit.
     if psym is not None and getattr(psym, 'is_proc_pointer', False):
         from src.abi.call_lowering import wrap_proc_pointer_target as _wpt
+        from src.abi.call_lowering import (proc_pointer_address_name
+                                           as _ppan)
         from src.lowering.expr_hir import module_proc_owner as _mpo
-        if gs.is_dummy_param(pname.lower()):
+        _pp_lhs = _ppan(pname.lower(), gs)
+        if _ret_p is not None:
+            # ``function foo() result(bar)`` + ``bar => iabs``: the pointer IS
+            # the function's return value, whose slot is ``_ret_<unit>_`` —
+            # the same identity ``_ret_var_name`` gives every other reference
+            # (line above).  Spelling the Fortran name declared nothing.
+            p_ref = CppVariableRef(name=_ret_p)
+        elif _pp_lhs is not None:
+            # The name has ONE ``void*`` that holds its code address: the
+            # prologue binds a DUMMY's to the caller's pointer object, and a
+            # local's is the unit's own variable — either way the LHS is
+            # that object, spelled under the name itself.  The ``_p_`` slot
+            # of a pointer dummy holds the object's ADDRESS, so writing it
+            # would overwrite the slot a by-value copy of.
+            p_ref = CppVariableRef(name=_pp_lhs)
+        elif gs.is_dummy_param(pname.lower()):
             p_ref = _wpt(pname.lower(), is_param=True)
         rhs = _lower_proc_pointer_value(stmt.target, ctx)
         if rhs is None:
@@ -8009,6 +8027,33 @@ def _lower_proc_pointer_value(target: Optional[HirExpr],
                 _own_module_var_ref as _omvr)
             from src.abi.mangle import safe_ident as _si
             return _omvr(name, ctx) or CppVariableRef(name=_si(name))
+        # An INTRINSIC used as the TARGET denotes the intrinsic PROCEDURE
+        # (F2018 16.9): ``procedure(real), pointer :: p; p => abs`` stores
+        # the address of ABS.  Its runtime helper takes VALUES while this
+        # ABI calls through a ``void*`` per dummy, so the address is the
+        # standard-interface THUNK — the same one a procedure ACTUAL of the
+        # intrinsic is handed (``intrinsic_procedure_address``), so the two
+        # spellings of one intrinsic can never disagree.  Left to the named
+        # address, the RHS took ``&abs_`` of an implicit local no procedure
+        # defines (gap_dg_proc_ptr_12: ``bar => iabs`` then called a junk
+        # address).
+        # "This name denotes an INTRINSIC here" — the rule the intrinsic
+        # actual wrapper uses: the scope holds no DATA entity of the
+        # spelling.  A unit's own procedure or variable sharing an
+        # intrinsic's name is a real entity and keeps the named-address
+        # path; an implicit or INTRINSIC-declared name is the intrinsic.
+        _is_intrinsic_here = (
+            name.upper() in INTRINSIC_NAMES
+            and not getattr(_sym, 'is_proc_pointer', False)
+            and (getattr(_sym, 'is_intrinsic_name', False)
+                 or _sym is None
+                 or getattr(_sym, 'cpp_type', None) is None))
+        if _is_intrinsic_here:
+            from src.abi.call_lowering import intrinsic_procedure_address
+            _thunk = intrinsic_procedure_address(
+                name, ctx.int_width, ctx.real_width)
+            if _thunk is not None:
+                return _thunk
         from src.lowering.expr_hir import defined_bind_c_symbol as _dbcs
         return wrap_proc_pointer_target(
             name, is_param=gs.is_dummy_param(name),

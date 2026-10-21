@@ -312,6 +312,7 @@ def expand_void_params(params: Iterable[CppParam]) -> Tuple[List[str], List[str]
 
     deref_lines = ["// Restore typed references from void*"]
     used_void_names: Set[str] = set()
+    _emit_proc_pointer_bindings(void_params, used_void_names, deref_lines)
     _emit_scalar_derefs(void_params, used_void_names, deref_lines)
     _emit_array_derefs(void_params, used_void_names, deref_lines)
     _emit_assumed_char_derefs(assumed_char_params, used_void_names, deref_lines)
@@ -393,6 +394,39 @@ def _emit_intent_out_deallocs(params: Iterable[CppParam],
                 and not (t.deferred and t.allocatable):
             continue
         deref_lines.append(f"{_safe_param_name(p)}.deallocate();")
+
+
+def _emit_proc_pointer_bindings(void_params: Iterable[CppParam],
+                                used_void_names: Set[str],
+                                deref_lines: List[str]) -> None:
+    """Bind each procedure-POINTER dummy to the caller's pointer object.
+
+    ``procedure(iface), pointer :: p`` declares a POINTER OBJECT (F2018
+    R1512 + 5.3.16): the caller owns the variable, and the callee may
+    ASSOCIATE it (``p => abs``), which defines the actual (15.5.2.4).  So
+    what crosses the ABI is the address of that object, and the prologue
+    binds it by REFERENCE — ``void*& p = *static_cast<void**>(_p_p)`` — so
+    an association in the body writes the caller's pointer instead of a
+    by-value copy of the address (measured: gap_dg_proc_ptr_6's
+    ``call s_out(ptr2)`` left ``ptr2`` null and the program called address
+    0).  The reference compiler's own tree states the same convention:
+    ``void s_out (real(kind=4) (*<T685>) () * p)`` / ``*p = ...``.
+
+    The scalar-deref phase below SKIPS a void-typed parameter (a procedure
+    value has no typed view to restore), which is why this binding is
+    emitted here, first: it is not a dereference of the dummy's value but
+    the name the body's own references use.
+    """
+    for p in void_params:
+        if not getattr(p, 'is_proc_pointer', False) or not p.name:
+            continue
+        vname = param_void_ptr_name(p, used_void_names)
+        used_void_names.add(vname)
+        safe_pname = _safe_param_name(p)
+        const_q = "const " if p.is_const else ""
+        deref_lines.append(
+            f"void*{const_q}& {safe_pname} = "
+            f"*static_cast<void**>({vname});")
 
 
 def _emit_scalar_derefs(void_params: Iterable[CppParam],

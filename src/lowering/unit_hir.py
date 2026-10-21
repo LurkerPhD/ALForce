@@ -199,6 +199,7 @@ def build_unit_params(hu: HirUnit, ctx: LowerContext, has_alt_return: bool,
                                is_value=_is_value,
                                is_value_copy=_is_value_copy,
                                is_bind_c_byaddr=_is_byaddr,
+                               is_proc_pointer=bool(hp.is_proc_pointer),
                                **ownership_attrs(_sym),
                                **intent_out_reset(
                                    _sym, cpp_type, _struct_type_map(

@@ -1007,6 +1007,13 @@ class TypeMember:
     # call through the component passes the object as its first actual
     # argument.  NOPASS says it does not.
     nopass: bool = False
+    # ``PASS(arg-name)`` (F2018 R742 pass-arg-spec) on a procedure-pointer
+    # component: WHICH dummy of the interface receives the object.  Absent
+    # the spec the first dummy does; naming another (``PASS(x)`` on
+    # ``subroutine obp(w, x)``) makes it THAT one, and a call that always
+    # injects the object first shifts every written actual one slot left
+    # (gap_dg_proc_ptr_comp_pass_3).
+    pass_arg: str = ""
 
 
 @dataclass

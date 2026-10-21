@@ -1790,6 +1790,7 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
             proc_init=proc_init,
             is_proc_component=True,
             nopass=bool(getattr(member, 'nopass', False)),
+            pass_arg=str(getattr(member, 'pass_arg', '') or '').lower(),
             proc_iface=var_type[len("PROCEDURE("):-1].strip().lower()
                        if var_type.endswith(")") else "")
     # ISO_C_BINDING's C_PTR / C_FUNPTR are TYPE(...) in the source but they

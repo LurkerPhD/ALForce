@@ -839,7 +839,7 @@ def _build_struct_component_defaults(ctx_pass: PassContext
 
 def _build_struct_proc_components(ctx_pass: PassContext
                                   ) -> Dict[str, Dict[str, tuple]]:
-    """``{struct_name: {member_name: (nopass, init_target)}}``.
+    """``{struct_name: {member_name: (nopass, init_target, iface, pass_arg)}}``.
 
     Only the PROCEDURE-POINTER components of each derived type.  A call
     through one of them is an indirect call of a code address the OBJECT
@@ -864,7 +864,8 @@ def _build_struct_proc_components(ctx_pass: PassContext
                 init_target = (m.proc_init[1] if m.proc_init else '')
                 result.setdefault(sd.name, {})[m.name] = (
                     bool(getattr(m, 'nopass', False)), init_target,
-                    getattr(m, 'proc_iface', ''))
+                    getattr(m, 'proc_iface', ''),
+                    getattr(m, 'pass_arg', '') or '')
     return result
 
 
@@ -4357,6 +4358,7 @@ class LowerToCppIRPass(Pass):
                 is_void_ptr=True, is_optional=hp.is_optional,
                 is_assumed_char=hp.is_assumed_char,
                 assumed_char_len_expr=_c_declared_len,
+                is_proc_pointer=bool(hp.is_proc_pointer),
                 is_value_copy=value_copy_flag(hp, child_hu.is_bind_c),
                 **_own_attrs(_csym),
                 **_io_reset(_csym, ptype, _struct_type_map(

@@ -158,6 +158,15 @@ class HirSymbol:
     # than re-scanned from HIR at the call site: name → attribute is the
     # symbol table's question (AGENTS.md §8).
     proc_interface: str = ""
+    # What a CALL THROUGH this procedure entity RETURNS, for a
+    # ``PROCEDURE(iface)`` declaration — the interface's result type, or the
+    # ``declaration-type-spec`` form's own type (``procedure(character(len=5))
+    # , pointer :: pp``).  Distinct from ``cpp_type``, which for a procedure
+    # POINTER is its STORAGE (the opaque code address).  Published by
+    # TypeDeclPass and read by the call lowering, so a call through a pointer
+    # whose interface is a bare type-spec cannot lose its result type
+    # (gap_dg_proc_ptr_23: a CHARACTER(5) result cast as fstring<1>).
+    proc_result_type: Optional[CppType] = None
     # A ``PROCEDURE(iface) [, attrs] :: name`` declaration declares a
     # PROCEDURE POINTER (or a procedure dummy): its value is the entry point
     # itself, not data.  Recorded here because "is this name data or code?"
@@ -201,6 +210,15 @@ class HirParam:
     is_polymorphic: bool = False        # declared CLASS(t): a native caller
                                         # passes the {data, type_info}
                                         # descriptor, not the object address
+    # ``PROCEDURE(iface), POINTER :: p`` — a procedure-POINTER dummy, i.e. a
+    # POINTER OBJECT whose value is a code address (F2018 R1512 + 5.3.16),
+    # not a procedure.  Unlike a plain procedure dummy (whose slot carries
+    # the address itself), such a dummy is a VARIABLE of the caller: an
+    # assignment to it (``p => abs``) defines the actual (15.5.2.4), so what
+    # crosses the ABI is the address of the pointer object — the reference
+    # compiler passes ``T (**p)()`` (verified with gfortran dump-tree:
+    # ``void s_out (real(kind=4) (*<T685>) () * p)``).
+    is_proc_pointer: bool = False
 
 
 @dataclass
@@ -536,6 +554,10 @@ class HirStructureMember:
     # meaningful when *var_type* is ``PROCEDURE(iface)`` — see
     # ``ast_nodes.TypeMember.nopass``.
     nopass: bool = False
+    # The component's ``PASS(arg-name)`` spec (F2018 R742): WHICH interface
+    # dummy receives the object.  Empty means the first — see
+    # ``ast_nodes.TypeMember.pass_arg``.
+    pass_arg: str = ""
 
 
 @dataclass

@@ -629,6 +629,26 @@ class CallABIClassifierPass(Pass):
         if expr is None:
             return "scalar"
 
+        # A PROCEDURE-POINTER dummy is a POINTER OBJECT of the CALLER (F2018
+        # R1512 + 5.3.16), so what crosses its slot is the ADDRESS of the
+        # actual's pointer variable — the reference compiler passes
+        # ``T (**p)()`` (gfortran dump-tree: ``void s_out (real(kind=4)
+        # (*<T685>) () * p)`` / ``*p = ...``).  Inside the callee the
+        # prologue binds it by reference, so an association there defines the
+        # caller's pointer (15.5.2.4).  Passing the code-address VALUE (the
+        # procedure-dummy convention) left the caller's pointer untouched
+        # (gap_dg_proc_ptr_6: ``call s_out(ptr2)`` then called address 0).
+        #
+        # Read from the CALLEE's dummy, never from the actual: the same name
+        # crosses by value for a plain procedure dummy and by reference for a
+        # pointer one.  Only an actual that IS an object (a pointer variable
+        # or a pointer component) can be addressed; anything else keeps the
+        # value convention.
+        _pos_is_pp = any(getattr(d, 'is_proc_pointer', False)
+                         for d in (dummies or []))
+        if _pos_is_pp and self._is_pointer_object(expr, gs):
+            return "proc_pointer_ref"
+
         # A scalar descriptor (POINTER/ALLOCATABLE scalar) is checked BEFORE
         # the CHARACTER arm: a deferred-length CHARACTER one would otherwise
         # take ``char_star``, whose wrapper passes the ``data()`` FIELD — for
@@ -965,6 +985,25 @@ class CallABIClassifierPass(Pass):
         if _ct is None or not isinstance(_ct, CppArrayType):
             return False
         return isinstance(_ct.element_type, _CppStringType)
+
+    @staticmethod
+    def _is_pointer_object(expr: Any, gs: ScopedSymbolTable) -> bool:
+        """True when *expr* IS a procedure-pointer OBJECT (has storage).
+
+        A ``procedure(iface), pointer`` variable, or a procedure-pointer
+        COMPONENT, is a variable of the caller whose value is a code
+        address.  Only such an actual can have its ADDRESS handed to a
+        POINTER dummy (``proc_pointer_ref``); a bare procedure name or a
+        function reference has no storage to associate (F2018 15.5.2.4
+        requires a definable actual there, and the tests that pass one pass
+        a pointer variable or a component).
+        """
+        if isinstance(expr, HirMemberAccess):
+            return _is_code_address(getattr(expr, 'cpp_type', None))
+        if not isinstance(expr, HirVariable):
+            return False
+        sym = gs.lookup(expr.name.lower()) if gs is not None else None
+        return sym is not None and bool(getattr(sym, 'is_proc_pointer', False))
 
     @staticmethod
     def _is_character_expr(expr: Any, gs: ScopedSymbolTable) -> bool:

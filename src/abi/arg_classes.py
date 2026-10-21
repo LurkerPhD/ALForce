@@ -61,6 +61,13 @@ ARG_ABI_CLASSES: FrozenSet[str] = frozenset({
                        # dummy of a CONVERTED callee: the tag-carrying
                        # descriptor (``runtime/f2c_class_desc.h``), built
                        # from the actual's declared type
+    "proc_pointer_ref",  # actual bound to a PROCEDURE-POINTER dummy
+                       # (``procedure(iface), pointer :: p``): that dummy is
+                       # a POINTER OBJECT of the caller, so the ADDRESS of
+                       # the actual's pointer variable crosses the slot
+                       # (``void**``) — the reference compiler does the same
+                       # (``T (**p)()``), and it is what lets the callee's
+                       # ``p => abs`` define the caller's pointer
     "scalar",          # ordinary scalar: address-of
 })
 
@@ -70,7 +77,7 @@ ARG_ABI_CLASSES: FrozenSet[str] = frozenset({
 #
 # The floor is the count above, written out rather than derived from the set:
 # a truncated set must fail loudly instead of agreeing with itself.
-MIN_ARG_ABI_CLASSES = 13
+MIN_ARG_ABI_CLASSES = 14
 
 
 def is_known_arg_abi(name: str) -> bool:

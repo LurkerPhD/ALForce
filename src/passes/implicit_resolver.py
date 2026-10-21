@@ -272,6 +272,12 @@ class ImplicitResolverPass(Pass):
         # redeclare, and a host's IMPLICIT NONE applies inside it.
         rules, is_implicit_none = collect_implicit_rules(
             hu, host_rules, host_implicit_none)
+        # A CHARACTER rule may state its length as a specification
+        # expression (``IMPLICIT CHARACTER(LEN(ouch)) (X)``, F2018 R865).
+        # The parser cannot fold it (it has no symbol table) and marks it,
+        # so it is folded HERE, where the names it mentions have their
+        # lengths — before any entity is typed.
+        rules = self._resolve_rule_lengths(hu, rules)
 
         if is_implicit_none:
             # Same-named units of one file share ONE symbol-table scope by
@@ -375,6 +381,122 @@ class ImplicitResolverPass(Pass):
     def _collect_implicit_rules(hu: HirUnit) -> Tuple[Dict[str, Tuple[str, int]], bool]:
         """Collect IMPLICIT rules from HIR declarations (single shared walk)."""
         return collect_implicit_rules(hu)
+
+    def _resolve_rule_lengths(self, hu: HirUnit,
+                              rules: Dict[str, Tuple]) -> Dict[str, Tuple]:
+        """Fold each CHARACTER rule's non-constant LENGTH into an integer.
+
+        ``IMPLICIT CHARACTER(<length-spec>) (letter-spec-list)`` allows the
+        length to be any specification expression of the scoping unit
+        (F2018 R865 / C868): ``IMPLICIT CHARACTER(LEN(ouch)) (X)`` makes
+        every X-name exactly as long as ``ouch``'s result, and
+        ``IMPLICIT CHARACTER(LEN(x)+1) (Y)`` one character more than ``x``.
+        The parser folds only literals; anything else arrives as the rule's
+        third element (``len_spec`` — the same two spellings a DECLARATION
+        carries: a ``LEN(name)`` inquiry, or an unresolved expression tree).
+
+        The answer is this unit's own: a declared entity's CHARACTER length,
+        or — for a name with no declaration — the implicit rule its first
+        letter takes (which is what types it), so ``LEN(x)+1`` resolves once
+        x's own rule does.  The rules are folded to a fixed point for that
+        reason.  A specifier still unresolvable after that keeps the
+        assumed-length marker the parse left: the entity then takes its
+        length from wherever it is used, exactly as ``CHARACTER(LEN=*)``
+        does — never a silently wrong constant width.
+        """
+        def _length_of_name(name: str, lens: Dict[str, int]) -> Optional[int]:
+            if not name:
+                return None
+            known = lens.get(name.lower())
+            if known is not None:
+                return known
+            # No declaration: the name is typed by its first letter's rule,
+            # so that rule's resolved length (if any) IS its length.
+            rule = rules.get(name[:1].lower())
+            if rule is not None and len(rule) >= 2 \
+                    and isinstance(rule[1], int) and rule[1] > 0:
+                return rule[1]
+            return None
+
+        def _fold(expr: Any, lens: Dict[str, int]) -> Optional[int]:
+            from src.hir.nodes import HirLiteral as _Lit
+            if expr is None:
+                return None
+            if isinstance(expr, _Lit):
+                return expr.value if isinstance(expr.value, int) else None
+            if isinstance(expr, HirVariable):
+                return _length_of_name(expr.name, lens)
+            if isinstance(expr, HirFunctionCall) \
+                    and (expr.name or "").upper() == "LEN" \
+                    and len(expr.args) == 1:
+                arg = expr.args[0]
+                inner = arg.expr if hasattr(arg, 'expr') else arg
+                if isinstance(inner, _Lit) and isinstance(inner.value, str):
+                    return len(inner.value)
+                if isinstance(inner, HirVariable):
+                    return _length_of_name(inner.name, lens)
+                return None
+            if isinstance(expr, HirBinaryOp):
+                left = _fold(expr.left, lens)
+                right = _fold(expr.right, lens)
+                if left is None or right is None:
+                    return None
+                op = (expr.op or "").strip()
+                if op == "+":
+                    return left + right
+                if op == "-":
+                    return left - right
+                if op == "*":
+                    return left * right
+                if op == "/" and right:
+                    return left // right
+                return None
+            if isinstance(expr, HirUnaryOp) and (expr.op or "").strip() == "-":
+                negated = _fold(expr.operand, lens)
+                return None if negated is None else -negated
+            return None
+
+        pending = [k for k, r in rules.items()
+                   if len(r) >= 3 and isinstance(r[2], dict)]
+        if not pending:
+            return rules
+        # CHARACTER lengths this unit STATES, by name: a declaration's own
+        # length, and the unit's own name when it is a CHARACTER function
+        # (``LEN(ouch)`` inside ``ouch`` asks that function's result length).
+        lens: Dict[str, int] = {}
+        for stmt in hu.body:
+            if not isinstance(stmt, HirDeclaration):
+                continue
+            if not (stmt.var_type or "").upper().startswith("CHARACTER"):
+                continue
+            if not stmt.length or stmt.length < 1 \
+                    or stmt.length_name or stmt.length_expr is not None:
+                continue
+            for sym in stmt.variables:
+                if sym.name:
+                    lens[sym.name.lower()] = stmt.length
+        from src.cpp_ir.cpp_types import CppStringType as _StrT
+        _ret_t = getattr(hu, 'return_type', None)
+        if hu.name and isinstance(_ret_t, _StrT) and _ret_t.length > 0:
+            lens[hu.name.lower()] = _ret_t.length
+        out = dict(rules)
+        changed = True
+        while changed and pending:
+            changed = False
+            for letter in list(pending):
+                spec = out[letter][2]
+                value: Optional[int] = None
+                if spec.get("name"):
+                    if spec.get("inquiry"):
+                        value = _length_of_name(spec["name"], lens)
+                else:
+                    value = _fold(spec.get("expr"), lens)
+                if value is None or value < 0:
+                    continue
+                out[letter] = (out[letter][0], value)
+                pending.remove(letter)
+                changed = True
+        return out
 
     @staticmethod
     def _collect_declared_names(hu: HirUnit) -> Tuple[Set[str], Set[str]]:

@@ -1285,6 +1285,21 @@ public:
         write_substr(lo, hi, s.data(), s.size());
     }
 
+    // From any other CHARACTER value by its own buffer — the one rule every
+    // substring writer in this header follows (``fstring``'s overload set
+    // states it beside this one).  Without it an element of a
+    // ``fstrs_view`` section written with an ARRAY of CHARACTER values was
+    // ambiguous: ``fstring<N>`` converts to ``char`` too, so the single-char
+    // overload competed with nothing else that matched.
+    template<typename S,
+             typename = decltype(std::declval<const S&>().data()),
+             typename = decltype(std::declval<const S&>().size()),
+             std::enable_if_t<!std::is_same_v<std::decay_t<S>, fstring_view>,
+                              int> = 0>
+    void write_substr(size_t lo, size_t hi, const S& src) {
+        write_substr(lo, hi, src.data(), src.size());
+    }
+
 private:
     char* data_;
     size_t len_;
@@ -1542,6 +1557,15 @@ public:
         return fstring_view(data() + off * size(), size());
     }
 
+    // The 0-based FLAT element accessor — the interface every array
+    // representation in this runtime carries, and what the shared array
+    // walks (``elem_substr``, ``write_substr_all``, ``_ws_has_flat``) ask
+    // for.  The element COUNT is ``count()``: on this view ``size()`` is the
+    // ELEMENT LENGTH (the hidden ABI argument).
+    fstring_view flat_elem(int i) const {
+        return fstring_view(data() + static_cast<size_t>(i) * size(), size());
+    }
+
     // A section of elements — the Fortran ``X(1:N) = 'ab'``, which assigns the
     // whole CHARACTER to each ELEMENT (not one character per element).
     //
@@ -1557,6 +1581,16 @@ public:
         section(char* start, size_t elem, int count)
             : _start(start), _elem(elem), _count(count > 0 ? count : 0) {}
         int size() const { return _count; }
+        // The element length every element of the section shares — the
+        // parent's, which is what LEN of the section answers.
+        size_t elem_len() const { return _elem; }
+        // The 0-based FLAT element accessor: the interface every array
+        // representation in this runtime carries, so the shared CHARACTER
+        // walks (``elem_substr``, ``write_substr_all``) reach a section by
+        // the same member they reach ``arr`` and the descriptor by.
+        fstring_view flat_elem(int i) const {
+            return fstring_view(_start + static_cast<size_t>(i) * _elem, _elem);
+        }
 
         // Every element gets the same CHARACTER, space-padded to the element
         // length — Fortran's scalar broadcast over a CHARACTER array.
@@ -1597,6 +1631,15 @@ public:
         if (it != il.end()) lo = *it++;
         if (it != il.end()) hi = *it;
         else hi = lo;
+        // An ELIDED bound is the runtime's marker, resolved against THIS
+        // view's own span — the rule every other array container in this
+        // runtime states (``arr::_sec_scan``, ``ptr_array``).  Taken
+        // literally it made ``x(:)`` a ZERO-extent section (INT_MIN - 1 + 1
+        // elements), so a whole-array section of an assumed-length CHARACTER
+        // dummy was empty (measured: gap_dg_associate_70's
+        // ``associate (t => x(1:)(:))``).
+        if (lo == sec_elided) lo = 1;
+        if (hi == sec_elided) hi = static_cast<int>(count());
         return section(data() + static_cast<size_t>(lo - 1) * size(), size(),
                        hi - lo + 1);
     }
@@ -3934,6 +3977,16 @@ template<typename R = f2c_i4>
 inline R len(const fstrs_view& s) {
     return static_cast<R>(s.capacity());
 }
+// LEN of a SECTION of that view (``len(x(1:))`` over an assumed-length
+// CHARACTER array): the same answer, because a section's elements all have
+// the parent's element length, which is what ``_elem`` IS.  The section is a
+// separate type carrying no ``data``/``capacity``, so the container overload
+// below cannot see it and the call had no candidate (measured:
+// gap_dg_associate_70's ``associate (t => x(1:)); len(t)``).
+template<typename R = f2c_i4>
+inline R len(const fstrs_view::section& s) {
+    return static_cast<R>(s.elem_len());
+}
 // SIZE of that same view is its SHAPE — one extent per dimension, which the
 // dummy's own declaration (or the descriptor it was bound over) stated.  It
 // needs its own overload because the shape-based ``size`` in
@@ -4978,15 +5031,16 @@ template <typename Arr, typename Val,
           std::enable_if_t<!std::is_arithmetic_v<std::decay_t<Val>>,
                            int>>
 inline void write_substr_all(const Arr& a, int lo, int hi, const Val& value) {
-    const int n = static_cast<int>(a.size());
-    for (int i = 0; i < n; ++i) {
-        // The element is WRITTEN, while the designator arrives by const
-        // reference (a section handle is a temporary).  The elements are the
-        // caller's own — the same "const view, writable elements" contract
-        // the I/O views state.
-        using _Elem = std::remove_cv_t<std::remove_reference_t<
-            decltype(a.flat_elem(0))>>;
-        auto &elem = const_cast<_Elem&>(a.flat_elem(i));
+    // The element is WRITTEN, while the designator arrives by const reference
+    // (a section handle is a temporary).  The elements are the caller's own —
+    // the same "const view, writable elements" contract the I/O views state.
+    //
+    // TWO element kinds reach here, and the difference is the CONTAINER's:
+    // ``arr``'s ``flat_elem`` is a REFERENCE into its storage (the const_cast
+    // is what makes the const designator writable), while a CHARACTER view's
+    // is a VALUE — an ``fstring_view`` proxy that already aliases the
+    // caller's characters.  The write is the same; only the binding differs.
+    auto _store = [&](auto& elem, int i) {
         int end = hi;
         if (end < 0) end = static_cast<int>(elem.len());
         if constexpr (_ws_has_flat<Val>::value) {
@@ -4997,21 +5051,39 @@ inline void write_substr_all(const Arr& a, int lo, int hi, const Val& value) {
             elem.write_substr(static_cast<std::size_t>(lo),
                               static_cast<std::size_t>(end), value);
         }
+    };
+    const int n = static_cast<int>(a.size());
+    for (int i = 0; i < n; ++i) {
+        if constexpr (std::is_reference_v<decltype(a.flat_elem(0))>) {
+            using _Elem = std::remove_cv_t<std::remove_reference_t<
+                decltype(a.flat_elem(0))>>;
+            _store(const_cast<_Elem&>(a.flat_elem(i)), i);
+        } else {
+            auto elem = a.flat_elem(i);
+            _store(elem, i);
+        }
     }
 }
 
 template <typename Arr>
 inline void write_substr_all(const Arr& a, int lo, int hi, char value) {
-    const int n = static_cast<int>(a.size());
-    for (int i = 0; i < n; ++i) {
-        using _Elem = std::remove_cv_t<std::remove_reference_t<
-            decltype(a.flat_elem(0))>>;
-        auto &elem = const_cast<_Elem&>(a.flat_elem(i));
+    auto _store = [&](auto& elem) {
         int end = hi;
         if (end < 0) end = static_cast<int>(elem.len());
         elem.write_substr(static_cast<std::size_t>(lo),
                           static_cast<std::size_t>(end),
                           std::string(1, value));
+    };
+    const int n = static_cast<int>(a.size());
+    for (int i = 0; i < n; ++i) {
+        if constexpr (std::is_reference_v<decltype(a.flat_elem(0))>) {
+            using _Elem = std::remove_cv_t<std::remove_reference_t<
+                decltype(a.flat_elem(0))>>;
+            _store(const_cast<_Elem&>(a.flat_elem(i)));
+        } else {
+            auto elem = a.flat_elem(i);
+            _store(elem);
+        }
     }
 }
 

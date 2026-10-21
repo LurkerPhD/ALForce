@@ -4698,6 +4698,48 @@ inline size_t c_sizeof(const A& a) {
     return size_of(a);
 }
 
+// ── IS_CONTIGUOUS(ARRAY) — F2018 16.9.96 ────────────────────────
+//
+// "Is ARRAY contiguous?" — a property of the OBJECT, so it is answered by
+// the representation that has the fact:
+//
+//   * an OWNING array (``arr`` / ``farrs`` / a native descriptor) stores its
+//     elements in one dense column-major run by construction, so the answer
+//     is YES.  That is not an assumption about the caller: the storage was
+//     allocated as one run.
+//   * a SECTION or a POINTER ASSOCIATION may skip elements (F2018 9.5.3.2 /
+//     9.7.1 R927).  Each of those types states its own answer in a
+//     ``contiguous()`` member, computed from the stride metadata it
+//     records — ``arr``'s section proxies, ``arrs_section``,
+//     ``fortran_array::slice_view`` and ``ptr_array``.
+//
+// The trait is what keeps the two apart: a section proxy ALSO exposes
+// ``data()``/``capacity()`` (unlike the descriptor's slice_view), so
+// ``is_array_like`` alone would answer YES for a strided section.  The
+// member, where the type states one, always wins.
+//
+// This is also why the LOWERING must hand a section over AS WRITTEN
+// (``intrinsics.OPERAND_AS_WRITTEN_INTRINSICS``): materializing it (the
+// ``to_arr()`` hook every value-reading intrinsic takes) produces a fresh
+// dense temporary, which erases exactly the fact being asked about.
+template<typename A, typename = void>
+struct _states_contiguity : std::false_type {};
+template<typename A>
+struct _states_contiguity<A, std::void_t<
+    decltype(std::declval<const A&>().contiguous())>> : std::true_type {};
+
+template<typename A, typename = array_like_rank1<A>,
+         typename = std::enable_if_t<!_states_contiguity<A>::value>>
+inline bool is_contiguous(const A&) {
+    return true;
+}
+
+template<typename A, typename = std::enable_if_t<
+    _states_contiguity<A>::value>>
+inline bool is_contiguous(const A& a) {
+    return a.contiguous();
+}
+
 // ── LBOUND / UBOUND — F2018 16.9.109 / 16.9.196 ─────────────────
 //
 // The lower / upper bound of ARRAY in dimension DIM.  Both answers come

@@ -23,6 +23,7 @@
 namespace f2c {
 
 template<typename T, int N> struct arr;
+template<typename T, int N> class arrs_section;   // array_v2.h
 struct all_bound;    // array_v2.h: the open-bound section tags
 struct upto_bound;
 struct from_bound;
@@ -155,6 +156,12 @@ struct ptr_array {
     // elements between them instead.  Asked here, every such consumer makes
     // the same decision ``flat_elem`` does.
     int elem_stride() const { return stride_; }
+    // IS_CONTIGUOUS's answer for the object this pointer designates
+    // (F2018 16.9.96).  A whole association is one dense run exactly when
+    // its elements are adjacent — the same fact ``elem_stride`` states for
+    // the I/O path — so ``p => a(1:9:2)`` is not contiguous and a fresh
+    // allocation is.
+    bool contiguous() const { return stride_ == 1; }
     // ── Bounds, for the LBOUND/UBOUND inquiries ───────────────────────
     // A pointer array's own bounds are the ones its allocation/target gave
     // it.  This representation records only the element COUNT, so the
@@ -309,6 +316,55 @@ struct ptr_array {
     f2c::arr<T, 1> operator()(all_bound) const;
     f2c::arr<T, 1> operator()(upto_bound t) const;
     f2c::arr<T, 1> operator()(from_bound t) const;
+
+    // ── Rank-N section notation: p({lo,hi}, {lo,hi}...) ─────────────
+    // A pointer array is a rank-N object when its allocation recorded a
+    // shape, and the same brace subscript a plain array accepts has to work
+    // on it — the emitter writes braces for EVERY array shape.  The arity is
+    // the section's rank (F2018 9.5.3.2), and the result is the same lazy
+    // section handle ``arr`` produces, over this pointer's storage.
+    //
+    // The slots are written exactly as ``arr``'s are: a braced bound pair is
+    // ``std::initializer_list<int>`` (a braced-init-list does not take part
+    // in template argument deduction, so that type is spelled out), and
+    // every other slot is DEDUCED — a fixed subscript (int) or an open-bound
+    // tag.  One overload per combination, as in ``arr``; the arities used by
+    // the corpora are 1 (already above), 2 and 3.
+    //
+    // Defined in array_v2.h, where ``arrs_section`` and the section scan are
+    // complete — the same arrangement the open-bound tags above use.
+    f2c::arrs_section<T, 2> operator()(std::initializer_list<int> x1,
+                                       std::initializer_list<int> x2) const;
+    template<typename A2>
+    f2c::arrs_section<T, 2> operator()(std::initializer_list<int> x1,
+                                       A2 x2) const;
+    template<typename A1>
+    f2c::arrs_section<T, 2> operator()(A1 x1,
+                                       std::initializer_list<int> x2) const;
+    f2c::arrs_section<T, 3> operator()(std::initializer_list<int> x1,
+                                       std::initializer_list<int> x2,
+                                       std::initializer_list<int> x3) const;
+    template<typename A3>
+    f2c::arrs_section<T, 3> operator()(std::initializer_list<int> x1,
+                                       std::initializer_list<int> x2,
+                                       A3 x3) const;
+    template<typename A2>
+    f2c::arrs_section<T, 3> operator()(std::initializer_list<int> x1, A2 x2,
+                                       std::initializer_list<int> x3) const;
+    template<typename A1>
+    f2c::arrs_section<T, 3> operator()(A1 x1,
+                                       std::initializer_list<int> x2,
+                                       std::initializer_list<int> x3) const;
+    template<typename A2, typename A3>
+    f2c::arrs_section<T, 3> operator()(std::initializer_list<int> x1, A2 x2,
+                                       A3 x3) const;
+    template<typename A1, typename A3>
+    f2c::arrs_section<T, 3> operator()(A1 x1,
+                                       std::initializer_list<int> x2,
+                                       A3 x3) const;
+    template<typename A1, typename A2>
+    f2c::arrs_section<T, 3> operator()(A1 x1, A2 x2,
+                                       std::initializer_list<int> x3) const;
 
     T* begin() { return data_; }
     T* end() { return data_ + size_; }

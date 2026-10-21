@@ -47,7 +47,7 @@ from src.abi.call_lowering import pack_descriptor_slice as _pack_descriptor_slic
 from src.intrinsics import runtime_name as _rn, \
     intrinsic_module_constant_ref, ELEMENTAL_ARRAY_IMPLIED_DO, \
     ELEMENTAL_INTRINSICS, FORTRAN_INTRINSIC_TO_C, \
-    SHAPE_INQUIRY_INTRINSICS, KEYWORD_DUMMY_ORDER, \
+    OPERAND_AS_WRITTEN_INTRINSICS, KEYWORD_DUMMY_ORDER, \
     OPERAND_KIND_INTRINSICS, widest_integer_operand_width
 from src.type_mapping import (hollerith_type_name, hollerith_chars,
                               f2c_len_type_name, int_type_name,
@@ -2449,6 +2449,21 @@ def _lower_array_slice(expr: HirArrayRef, sym: Optional[HirSymbol],
         if getattr(_sym_cat, 'owning_descriptor', False) \
                 or is_descriptor_view(_sym_cat):
             is_descriptor = True
+    # A POINTER array's shape lives in its CONTAINER, not in the symbol's
+    # declared dims (the declaration pass clears them), so a dimension
+    # written ``:`` has no compile-time bound to expand.  It is a run-time
+    # property of the OBJECT — asked of the object, exactly as the descriptor
+    # branch asks it: the ELIDED marker, never a literal 1 (which silently
+    # read one element: measured, gap_dg_matmul_10's ``a(:,1:4)`` →
+    # ``a({1,1},{1,4})``).  The container is NOT the native descriptor,
+    # though: its section is the brace section of ``ptr_array``, not a
+    # descriptor ``slice_view``, so ``descriptor_slice`` stays false and the
+    # section is not packed.
+    _ptr_shape = False
+    if sym is not None:
+        from src.cpp_ir.cpp_types import (
+            is_ptr_array_descriptor_type as _is_ptr_t)
+        _ptr_shape = _is_ptr_t(getattr(sym, 'cpp_type', None))
     # An ``external_module_use`` record's cpp_type is a CppArrayType whenever
     # it is set at all (ModuleUsePass writes a descriptor or a bare
     # explicit-shape array), so the local shape check below is the honest
@@ -2487,7 +2502,7 @@ def _lower_array_slice(expr: HirArrayRef, sym: Optional[HirSymbol],
                 # per-unit symbol) before the unit's symbol.  ``_lb_s``
                 # defaults to "1" so a local array's ':' (no extents/lbs)
                 # still emits lo=1.
-                if is_descriptor:
+                if is_descriptor or _ptr_shape:
                     # Module descriptor (``f2c::fortran_array``): an ELIDED
                     # bound is the runtime's own marker, resolved against the
                     # object's bounds — the name authority, never a literal
@@ -2559,7 +2574,7 @@ def _lower_array_slice(expr: HirArrayRef, sym: Optional[HirSymbol],
             # array itself can resolve it).
             if lo:
                 lo_s = lo.render()
-            elif is_descriptor:
+            elif is_descriptor or _ptr_shape:
                 from src.abi.names import sec_elided_name as _sen2
                 lo_s = _sen2()
             else:
@@ -6925,8 +6940,8 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
     # place that sees the parentheses); the rewrite is the WHOLE-ARRAY SECTION
     # the standard groups with it, so `(x2)` and `x2(:,:)` answer alike and
     # the runtime needs no new API.  The section arm below then keeps the
-    # section spelling for exactly these three inquiries.
-    if expr.name.upper() in SHAPE_INQUIRY_INTRINSICS:
+    # section spelling for exactly these inquiries.
+    if expr.name.upper() in OPERAND_AS_WRITTEN_INTRINSICS:
         from src.hir.nodes import HirArrayRef as _HARpar
         for _i, _ah in enumerate(arg_hir):
             if _ah is None or not getattr(_ah, 'parenthesized', False):
@@ -7528,8 +7543,15 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
     # section form alone (numeric_slice, not whole_array), never on the step.
     for _i, _ae in enumerate(args_exprs):
         if isinstance(_ae, CppSubstringRef) and _ae.numeric_slice:
+            if expr.name.upper() == "IS_CONTIGUOUS":
+                # The SECTION's own strides ARE the answer (F2018 16.9.96),
+                # and a materialized copy is dense by construction — so the
+                # section is handed over as written and the runtime answers
+                # from the handle (``intrinsics.OPERAND_AS_WRITTEN_INTRINSICS``
+                # states why every such inquiry must be).
+                _refuse_contiguity_of_a_pointer_section(raw_args[_i], ctx)
             if _ae.whole_array \
-                    and expr.name.upper() in SHAPE_INQUIRY_INTRINSICS:
+                    and expr.name.upper() in OPERAND_AS_WRITTEN_INTRINSICS:
                 # A WHOLE-array 1-D section (``A(:)`` / ``A(lb:)``) renders as
                 # the BARE array — a value optimization that is exactly right
                 # for a consumer reading elements, and exactly WRONG for an
@@ -7549,8 +7571,13 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
                 _ae.lo = None
                 _ae.hi = None
             elif not _ae.whole_array:
-                args_exprs[_i] = CppMethodCall(target=_ae, method="to_arr",
-                                               args=[])
+                if expr.name.upper() == "IS_CONTIGUOUS":
+                    # Keep the SECTION: its strides are the answer, and the
+                    # materialized copy would answer for the temporary.
+                    pass
+                else:
+                    args_exprs[_i] = CppMethodCall(target=_ae, method="to_arr",
+                                                   args=[])
         # The MULTI-subscript section form (``a(i, {0,0})`` — a CppSliceRef,
         # not a CppSubstringRef) needs the same materialization, and it is the
         # form that actually needs it MOST: its runtime result is the lazy
@@ -7565,17 +7592,17 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
         # materialized).  to_arr() is the existing materialization hook, and
         # it returns an owning 1-based arr in column-major order — exactly
         # what these intrinsics read.
-        # The ONE exception is the inquiries whose result IS the operand's
-        # own SHAPE (``intrinsics.SHAPE_INQUIRY_INTRINSICS``): they ask the
-        # section what its rank and extents are, and this materialization is
-        # exactly what throws both away — it is a flat rank-1 temporary.
-        # Measured: ``SHAPE(a(1:1, i:j:1))`` answered ``(0)`` where gfortran
-        # answers ``(1, 0)``.  The section states both facts itself
-        # (``arrs_section::section_rank/section_extent``), so it is passed on
-        # as written and the runtime's section overloads of SHAPE/LBOUND/
-        # UBOUND read them.
+        # The ONE exception is the inquiries whose result IS a property of the
+        # operand itself (``intrinsics.OPERAND_AS_WRITTEN_INTRINSICS``): they
+        # ask the section for its rank, extents or strides, and this
+        # materialization is exactly what throws those away — it is a flat
+        # rank-1 temporary.  Measured: ``SHAPE(a(1:1, i:j:1))`` answered
+        # ``(0)`` where gfortran answers ``(1, 0)``.  The section states
+        # those facts itself (``arrs_section::section_rank/section_extent``,
+        # its own steps), so it is passed on as written and the runtime's
+        # section overloads of SHAPE/LBOUND/UBOUND/IS_CONTIGUOUS read them.
         elif isinstance(_ae, CppSliceRef) and not _ae.raw_array \
-                and expr.name.upper() not in SHAPE_INQUIRY_INTRINSICS:
+                and expr.name.upper() not in OPERAND_AS_WRITTEN_INTRINSICS:
             # A section whose EVERY subscript is a triplet keeps the parent's
             # rank (F2018 9.5.3.2), and an intrinsic with a DIM= argument has
             # to see that rank (``MINLOC(b(::2,::2), DIM=1)``).  A native
@@ -7842,7 +7869,12 @@ def _collect_call_arg_exprs(name: str, raw_args: list,
         # (same rule as ``_substring_len_added`` above).
         _elem_desc_added = False
         ea = a.expr if hasattr(a, 'expr') else a
-        abi = getattr(a, 'arg_abi', '') or "scalar"
+        # A parenthesized actual denotes a VALUE (F2018 9.4.2): its slot is
+        # the value's, so every designator-keyed classification below is
+        # skipped and the generic ``f2c_arg(value_of(...))`` arm is taken.
+        _paren_actual = bool(getattr(ea, 'parenthesized', False))
+        abi = _parenthesized_actual_abi(
+            getattr(a, 'arg_abi', '') or "scalar", ea)
         char_len = getattr(a, 'char_len', 0) or 0
         if abi == "omitted" or ea is None:
             # An OPTIONAL dummy the call omits (the statement form's reorder
@@ -7855,6 +7887,10 @@ def _collect_call_arg_exprs(name: str, raw_args: list,
         arg_expr = lower_expr(ea, ctx)
         if arg_expr is None:
             arg_expr = CppLiteral(value="")
+        # A parenthesized actual denotes a VALUE (F2018 9.4.2), so the
+        # callee must not be handed the enclosed variable's storage.
+        if getattr(ea, 'parenthesized', False):
+            arg_expr = _parenthesized_actual_value(ea, arg_expr, ctx)
 
         _cp_char = _get_callee_param(i)
         if _cp_char is not None and _cp_char.is_assumed_char:
@@ -8052,7 +8088,7 @@ def _collect_call_arg_exprs(name: str, raw_args: list,
                 args_with_len.append(CppF2CArg(
                     inner=arg_expr, int_width=ctx.int_width,
                     real_width=ctx.real_width))
-        elif hasattr(ea, 'name'):
+        elif hasattr(ea, 'name') and not _paren_actual:
             a_gs = gs.get(ea.name.lower())
             # A POINTER array actual bound to a POINTER array dummy: both
             # denote a ``f2c::ptr_array`` DESCRIPTOR, and the callee's slot
@@ -8257,8 +8293,23 @@ def _collect_call_arg_exprs(name: str, raw_args: list,
                         # (slice_view — no data()) is packed to a contiguous
                         # temporary first (Fortran copy-in; see
                         # pack_descriptor_slice).
+                        #
+                        # A NON-CONTIGUOUS section bound to the same
+                        # bare-pointer dummy is the same association
+                        # (F2018 15.5.5.2) and is packed here too: ``f2c_arg``
+                        # would hand over the PARENT's storage at the
+                        # section's first element, and the callee's unit-stride
+                        # addressing then reads the parent's run (measured:
+                        # gap_dg_array_return_value_1's
+                        # ``Function_Test(Array(1,:))`` read [1,4,2] for the
+                        # row [1,2,3]).
+                        _sec_in = arg_expr
+                        if _is_array_section_actual(ea, ctx) \
+                                and not _section_contiguous(ea):
+                            _sec_in = CppMethodCall(
+                                target=arg_expr, method="to_arr", args=[])
                         args_with_len.append(CppF2CArg(
-                            inner=_pack_descriptor_slice(arg_expr), int_width=ctx.int_width, real_width=ctx.real_width))
+                            inner=_pack_descriptor_slice(_sec_in), int_width=ctx.int_width, real_width=ctx.real_width))
             elif a_gs and a_gs.is_assumed_char:
                 args_with_len.append(CppDataRef(inner=arg_expr))
             elif a_gs and is_scalar_descriptor_type(a_gs.cpp_type):
@@ -10306,6 +10357,38 @@ def _rewrite_len_spec(expr: Optional[HirExpr],
             _base = _HVs(name=expr.name)
         else:
             _base = getattr(expr, 'target', None)
+        # A designator whose BASE is one of the callee's DUMMIES is a
+        # reference to that dummy, so it is bound to this call's actual by
+        # the same rule every other dummy reference follows — the base is
+        # the actual and the subscripts/member hang off it unchanged.  This
+        # is what makes an integer-VALUED specifier expressible at all: a
+        # result width written ``size(s%string)`` (a component's extent, not
+        # a LEN) names the callee's dummy at the base, and refusing it left
+        # the caller's buffer at the fallback width 1 (measured:
+        # gap_dg_module_read_2's ``character(len=size(s%string))``).
+        _bound_base = None
+        if isinstance(_base, _HVs):
+            _act = bound_actual((_base.name or "").lower())
+            if _act is not None and _act is not _UNBOUND_DUMMY:
+                if not (_hir_is_repeatable(_act, ctx)
+                        or _is_pure_inquiry(_act, ctx)):
+                    return None
+                _bound_base = _act
+        if _bound_base is not None:
+            if isinstance(expr, _HMAs):
+                return _HMAs(target=_bound_base, member=expr.member,
+                             indices=[],
+                             via_pointer=expr.via_pointer,
+                             cpp_type=getattr(expr, 'cpp_type', None))
+            if not _names_visible_in_caller(_bound_base, ctx):
+                # A caller expression that is not a plain name (a call, a
+                # section) cannot head an ARRAYREF/SUBSTRING spelling here.
+                return None
+            if isinstance(expr, _HARs):
+                return _HARs(name=getattr(_bound_base, 'name', ''),
+                             indices=list(expr.indices or []),
+                             cpp_type=getattr(expr, 'cpp_type', None))
+            return None
         if _base is None or not _names_visible_in_caller(_base, ctx):
             return None
         if isinstance(expr, _HARs):
@@ -11240,6 +11323,56 @@ def _is_array_section_actual(ea: Any, ctx: Optional["LowerContext"] = None) -> b
     return symbol_is_array(ctx.global_symbols.get((ea.name or "").lower()))
 
 
+def _section_contiguous(ea: Any) -> bool:
+    """Is this array-section actual's storage PROVABLY contiguous?
+
+    An array section is contiguous (F2018 9.5.4) when its subscripts are
+    scalar or unit-stride triplets and, wherever a triplet is not a full
+    range, everything in front of it covers whole dimensions.  Only forms
+    this layer can decide WITHOUT the array's own extents are accepted — a
+    triplet written ``a:b`` might or might not cover the dimension, so it is
+    treated as partial.  Answering "not contiguous" costs a copy; answering
+    "contiguous" wrongly makes the callee read the parent's memory instead of
+    the section's elements.
+    """
+    idxs = list(getattr(ea, 'indices', None) or [])
+    if not idxs:
+        return False
+
+    def _is_range(i: Any) -> bool:
+        return isinstance(i, (list, tuple))
+
+    def _is_full(i: Any) -> bool:
+        if not _is_range(i) or len(i) < 2:
+            return False
+        if i[0] is not None or i[1] is not None:
+            return False
+        return len(i) < 3 or i[2] is None
+
+    def _unit_step(i: Any) -> bool:
+        if not _is_range(i) or len(i) < 3 or i[2] is None:
+            return True
+        from src.hir.nodes import HirLiteral as _HL
+        return isinstance(i[2], _HL) and str(i[2].value) == "1"
+
+    # The LAST subscript that is not a full range has to be the only partial
+    # one, everything in front of it must cover its whole dimension, and
+    # everything behind it must be a scalar (a triplet there would multiply
+    # the element stride).
+    d = None
+    for k, i in enumerate(idxs):
+        if not _is_full(i):
+            d = k
+    if d is None:
+        return True                      # every dimension is a full range
+    for k in range(d):
+        if not _is_full(idxs[k]):
+            return False
+    if not _unit_step(idxs[d]):
+        return False
+    return all(not _is_range(i) for i in idxs[d + 1:])
+
+
 def _is_part_ref_value(e: Optional[CppExpression]) -> bool:
     """True when the LOWERED form of *e* is the ``f2c::part_ref`` VIEW.
 
@@ -11253,6 +11386,40 @@ def _is_part_ref_value(e: Optional[CppExpression]) -> bool:
     ``_lowered_is_array_ac_value``).
     """
     return isinstance(e, CppFunctionCall) and e.name == _rn("part_ref")
+
+
+def _refuse_contiguity_of_a_pointer_section(operand: Any,
+                                            ctx: LowerContext) -> None:
+    """Refuse ``IS_CONTIGUOUS(section)`` over a POINTER/ALLOCATABLE array.
+
+    A section of an ``f2c::ptr_array`` is MATERIALIZED at the section
+    boundary (``ptr_array::operator()`` returns an owning ``arr``: a
+    unit-step section of a unit-stride association is a non-owning view, but
+    a STEPPED one is a copy), so by the time the runtime sees the operand
+    the strides — which ARE the answer (F2018 16.9.96) — are gone.  The
+    rank-N section form keeps a lazy handle and is answered there; the rank-1
+    form does not yet.
+
+    Raising keeps the failure LOUD: answering ``true`` for ``a(::2)`` would
+    be a wrong value that compiles and runs (measured against gfortran in
+    tests/e2e_single/gap_dg_is_contiguous_1.f90, whose golden answer is
+    false).  The fix is a rank-1 pointer-section handle that carries its own
+    step, like the rank-N ``arrs_section`` already does — not a guess here.
+    """
+    ea = operand.expr if hasattr(operand, 'expr') else operand
+    name = (getattr(ea, 'name', '') or '').lower()
+    sym = ctx.global_symbols.get(name) if name else None
+    if sym is None:
+        return
+    from src.cpp_ir.cpp_types import is_ptr_array_descriptor_type
+    if not is_ptr_array_descriptor_type(getattr(sym, 'cpp_type', None)):
+        return
+    from src.pipeline_utils import PipelineError
+    raise PipelineError(
+        "IS_CONTIGUOUS of a section of a POINTER/ALLOCATABLE array: the "
+        f"section of '{name}' is materialized at the section boundary, so "
+        "its strides do not reach the runtime and the answer cannot be "
+        "stated (a materialized copy is dense by construction)")
 
 
 def _section_value_expr(arg_expr: CppExpression) -> CppExpression:
@@ -11299,6 +11466,49 @@ def _section_value_expr(arg_expr: CppExpression) -> CppExpression:
                                  template_args=[str(_kept)], args=[])
         return CppMethodCall(target=arg_expr, method="to_arr", args=[])
     return arg_expr
+
+
+def _parenthesized_actual_abi(abi: str, ea: Any) -> str:
+    """The ABI class a parenthesized actual crosses by.
+
+    The classifier's class describes the ACTUAL's own object (a POINTER
+    variable is a ``descriptor``; a variable is a ``scalar``; a whole array
+    is an ``array``), but ``f2c::value_of`` has already collapsed a
+    parenthesized actual to its VALUE (F2018 9.4.2), and a value has no
+    descriptor to hand over.  Only the ``descriptor`` class is therefore
+    replaced — by the ``scalar`` slot its value uses.  Every other class
+    already describes the value: an array stays an array, a CHARACTER keeps
+    its hidden length.
+    """
+    if getattr(ea, 'parenthesized', False) and abi == "descriptor":
+        return "scalar"
+    return abi
+
+
+def _parenthesized_actual_value(ea: Any, arg_expr: CppExpression,
+                                ctx: "LowerContext") -> CppExpression:
+    """The VALUE of a parenthesized actual argument.
+
+    ``(x)`` in an argument list is an EXPRESSION, not the designator it
+    encloses (F2018 9.4.2): it has a value but no variable identity, so the
+    dummy must not alias the enclosed variable and a definition of the dummy
+    cannot reach it (15.5.2.4 — the actual is not definable).  The parser
+    records the parentheses (``HirExpr.parenthesized``, the only layer that
+    sees them); this is the call-site consumer that turns them into the value
+    they denote.  Without it ``call tryme((i), i)`` handed the callee the
+    SAME storage twice, so its write through the second dummy was read back
+    through the first (measured: gap_dg_parens_3, j == 999 where gfortran
+    answers 3).
+
+    A SECTION already lowers to an independent value (``to_arr*``), so it is
+    used as it stands; every other designator is copied through the runtime's
+    ``value_of``, which is also where a POINTER actual's value is stated (its
+    target's value, not the descriptor).
+    """
+    if _is_array_section_actual(ea, ctx) or _is_part_ref_value(arg_expr):
+        return _section_value_expr(arg_expr)
+    return CppFunctionCall(name=_rn("VALUE_OF"), args=[arg_expr],
+                           is_intrinsic=True)
 
 
 def _render_lowered_bound_actual(e: Optional[CppExpression]) -> Optional[str]:
@@ -13365,6 +13575,12 @@ def _lower_member_access(expr: HirMemberAccess,
     _bound = _type_bound_binding(expr, ctx)
     if _bound is not None and bound_target(_bound, expr):
         return _bound_call_expr(_bound, expr, ctx)
+    if _bound is not None:
+        # A DEFERRED binding: the same answer as the CALL-statement form,
+        # from the same guard, so the two spellings of one construct cannot
+        # differ (see ``call_hir._reject_deferred_bound_call``).
+        from src.lowering.call_hir import _reject_deferred_bound_call
+        _reject_deferred_bound_call(_bound, expr)
     # The component's C++ FIELD spelling.  A derived type's component is a
     # struct field, and a Fortran component name is not a C++ identifier
     # (F2018 6.3.2 reserves nothing): ``integer :: int`` — 017-toml-f's

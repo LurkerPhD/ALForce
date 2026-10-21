@@ -2130,6 +2130,13 @@ struct arr {
         }
         int size() const { return _count; }
         int capacity() const { return _count; }
+        // IS_CONTIGUOUS's answer for THIS section (F2018 16.9.96).  The
+        // section's elements lie ``_stride`` flat elements apart, so they
+        // are adjacent exactly when that step is 1 — and this is the ONLY
+        // place the fact survives: materializing the section (``to_arr()``)
+        // produces a fresh dense run, whose contiguity says nothing about
+        // the section's (measured: ``is_contiguous(a(::2))`` must be false).
+        bool contiguous() const { return _stride == 1; }
         // Rank-1 shape inquiries.  A slice_proxy IS an array of one
         // dimension (the section the bracket notation denotes), and the
         // runtime's generic ``size(a, dim)`` reads ``extent`` from every
@@ -4918,6 +4925,22 @@ public:
     int lbound(int) const { return 1; }
     int size() const { return _count(); }
     int capacity() const { return _count(); }
+    // IS_CONTIGUOUS's answer for THIS section (F2018 16.9.96): walking the
+    // section in array element order, each dimension's step must be the
+    // running count of the ones before it.  A dim with step 0 was a SCALAR
+    // subscript — dropped from the section's rank (F2018 9.5.3.2), so it
+    // contributes neither a step nor an extent.  The answer is stated here
+    // because it is the only place it survives: the materialized form
+    // (``to_arr``) is a dense temporary by construction.
+    bool contiguous() const {
+        long long run = 1;
+        for (int d = 0; d < R; ++d) {
+            if (_step[d] == 0) continue;
+            if (_step[d] != run) return false;
+            run *= _cnt[d];
+        }
+        return true;
+    }
     // A CONTIGUOUS section (every step == the dimension's flat stride) is
     // already linear in storage, so its first element is a valid buffer and
     // the rank-1 intrinsics (sum/product/maxval — they read data()+capacity)
@@ -5520,6 +5543,14 @@ inline void _sec_scan(const Shape& shape, int* off, int* step, int* cnt,
     if constexpr (std::is_same_v<AT, range>) {
         lo = a0.start; hi = a0.end; st = a0.step ? a0.step : 1;
         bare = a0.scalar;
+        // The ELIDED marker survives the brace -> range conversion
+        // (``_as_range``), so it is resolved HERE against the array's own
+        // bounds — the same rule the initializer_list branch below states.
+        // Without it a whole-dimension slot in a multi-dimensional brace
+        // section addressed offset (INT_MIN - lb): measured,
+        // gap_dg_matmul_10's ``a({sec_elided, sec_elided}, {1, 4})``.
+        if (lo == sec_elided) lo = lb;
+        if (hi == sec_elided) hi = ub;
     } else if constexpr (std::is_same_v<AT, all_bound>) {
         lo = lb; hi = ub; st = 1;
     } else if constexpr (std::is_same_v<AT, upto_bound>) {
@@ -5755,16 +5786,89 @@ inline arr<T, 1> ptr_array<T>::operator()(from_bound t) const {
     return ptr_array_open_section_impl(data_, size_, t, lb_, stride_);
 }
 
-// The pointer array's materialization (declared in f2c_ptr_array.h): a copy
-// of its elements as the ordinary array value, which is what every consumer
-// of ``to_arr()`` — whole-array assignment, element-wise operators, the
-// section scan — expects an array-shaped operand to hand back.
+// The rank-N section (declared in f2c_ptr_array.h).  The scan is the ONE
+// implemented by ``arr`` (``_sec_scan``), fed this pointer's own recorded
+// shape, so a pointer section and a plain-array section resolve their
+// subscripts by the same rule.  The result is the lazy section handle over
+// the pointer's storage; the pointer's rank-N associations are dense and
+// column-major (``stride_`` is 1 for every one of them, and only a rank-1
+// association ever sets it), which is what the handle walks.
 template<typename T>
-inline arr<T, 1> ptr_array<T>::to_arr() const {
-    arr<T, 1> r(static_cast<int>(size_));
-    if (data_ != nullptr)
-        for (std::size_t i = 0; i < size_; ++i) r.data()[i] = flat_elem(i);
-    return r;
+struct _ptr_array_shape {
+    const ptr_array<T>* p;
+    int ext(int d) const { return p->extent(d); }
+    int lb(int d) const { return p->lbound(d); }
+};
+
+template<typename T, int R, typename... Sels>
+inline arrs_section<T, R> _ptr_array_sec(const ptr_array<T>& p, Sels... sel) {
+    int _o[R], _s[R], _c[R], _e[R];
+    _sec_scan<R>(_ptr_array_shape<T>{&p}, _o, _s, _c, _e,
+                 arr<T, R>::_as_range(sel)...);
+    return arrs_section<T, R>(const_cast<T*>(p.data()), _o, _s, _c, _e);
+}
+
+template<typename T>
+inline arrs_section<T, 2> ptr_array<T>::operator()(
+        std::initializer_list<int> x1, std::initializer_list<int> x2) const {
+    return _ptr_array_sec<T, 2>(*this, x1, x2);
+}
+template<typename T>
+template<typename A2>
+inline arrs_section<T, 2> ptr_array<T>::operator()(
+        std::initializer_list<int> x1, A2 x2) const {
+    return _ptr_array_sec<T, 2>(*this, x1, x2);
+}
+template<typename T>
+template<typename A1>
+inline arrs_section<T, 2> ptr_array<T>::operator()(
+        A1 x1, std::initializer_list<int> x2) const {
+    return _ptr_array_sec<T, 2>(*this, x1, x2);
+}
+template<typename T>
+inline arrs_section<T, 3> ptr_array<T>::operator()(
+        std::initializer_list<int> x1, std::initializer_list<int> x2,
+        std::initializer_list<int> x3) const {
+    return _ptr_array_sec<T, 3>(*this, x1, x2, x3);
+}
+template<typename T>
+template<typename A3>
+inline arrs_section<T, 3> ptr_array<T>::operator()(
+        std::initializer_list<int> x1, std::initializer_list<int> x2,
+        A3 x3) const {
+    return _ptr_array_sec<T, 3>(*this, x1, x2, x3);
+}
+template<typename T>
+template<typename A2>
+inline arrs_section<T, 3> ptr_array<T>::operator()(
+        std::initializer_list<int> x1, A2 x2,
+        std::initializer_list<int> x3) const {
+    return _ptr_array_sec<T, 3>(*this, x1, x2, x3);
+}
+template<typename T>
+template<typename A1>
+inline arrs_section<T, 3> ptr_array<T>::operator()(
+        A1 x1, std::initializer_list<int> x2,
+        std::initializer_list<int> x3) const {
+    return _ptr_array_sec<T, 3>(*this, x1, x2, x3);
+}
+template<typename T>
+template<typename A2, typename A3>
+inline arrs_section<T, 3> ptr_array<T>::operator()(
+        std::initializer_list<int> x1, A2 x2, A3 x3) const {
+    return _ptr_array_sec<T, 3>(*this, x1, x2, x3);
+}
+template<typename T>
+template<typename A1, typename A3>
+inline arrs_section<T, 3> ptr_array<T>::operator()(
+        A1 x1, std::initializer_list<int> x2, A3 x3) const {
+    return _ptr_array_sec<T, 3>(*this, x1, x2, x3);
+}
+template<typename T>
+template<typename A1, typename A2>
+inline arrs_section<T, 3> ptr_array<T>::operator()(
+        A1 x1, A2 x2, std::initializer_list<int> x3) const {
+    return _ptr_array_sec<T, 3>(*this, x1, x2, x3);
 }
 
 // The pointer-valued form of the same statement (declared in
@@ -5775,7 +5879,6 @@ inline void ptr_array<T>::assign_elements(const ptr_array& v) {
     assign_elements(v.to_arr());
 }
 
-// ── One element of an INTRINSIC array assignment (F2018 10.2.1.3) ──────
 // Two things the standard states here that C++ conversion-construction does
 // not: the value is ASSIGNED to the target element (so the target's own
 // assignment operator decides), and for a CHARACTER element the target's
@@ -5794,11 +5897,52 @@ struct _elem_takes_src_len<D, S, std::void_t<
     decltype(std::declval<D&>().resize(std::size_t{})),
     decltype(std::declval<const S&>().capacity())>> : std::true_type {};
 
+// One element of an INTRINSIC array assignment (F2018 10.2.1.3).
+//
+// ```fstring_view`` is a REFERENCE, not storage: its ``operator=`` is the
+// Character assignment ("write these characters into MY buffer"), and a
+// default-constructed view has none — so storing a view into a fresh slot
+// with ``=`` silently wrote nothing and left a zero-length view (measured:
+// ``ptr_array<fstring_view>::to_arr()`` returned blanks, and
+// gap_dg_auto_pointer_array_result_1's ``explicit_result = join_1(source)``
+// produced two all-blank strings).  The VALUE of a view is the
+// (address, length) pair it denotes, so storing one REBINDS the
+// destination.  Every other destination keeps Character/assignment
+// semantics, which is what the standard says an element store is.
+// The VIEW shape, stated structurally: a destination that can be REBOUND to
+// the source is a reference, not storage.  Asked this way rather than
+// against a named type because the CHARACTER view class is declared by a
+// header this one is included from.
+template<typename D, typename S, typename = void>
+struct _elem_is_view : std::false_type {};
+template<typename D, typename S>
+struct _elem_is_view<D, S, std::void_t<
+    decltype(std::declval<D&>().bind_to(std::declval<const S&>()))>>
+    : std::true_type {};
+
 template<typename D, typename S>
 inline void _assign_elem(D& d, const S& s) {
-    if constexpr (_elem_takes_src_len<D, S>::value)
+    if constexpr (_elem_is_view<D, S>::value) {
+        d.bind_to(s);
+    } else if constexpr (_elem_takes_src_len<D, S>::value) {
         d.resize(static_cast<std::size_t>(s.capacity()));
-    d = s;
+        d = s;
+    } else {
+        d = s;
+    }
+}
+
+// The pointer array's materialization (declared in f2c_ptr_array.h): a copy
+// of its elements as the ordinary array value, which is what every consumer
+// of ``to_arr()`` — whole-array assignment, element-wise operators, the
+// section scan — expects an array-shaped operand to hand back.
+template<typename T>
+inline arr<T, 1> ptr_array<T>::to_arr() const {
+    arr<T, 1> r(static_cast<int>(size_));
+    if (data_ != nullptr)
+        for (std::size_t i = 0; i < size_; ++i)
+            _assign_elem(r.data()[i], flat_elem(i));
+    return r;
 }
 
 // Intrinsic assignment to a pointer object: the statement's variable IS the

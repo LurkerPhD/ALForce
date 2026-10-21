@@ -5613,6 +5613,7 @@ class FortranParser(_ExprMixin):
             # typing honors REAL*8 instead of silently demoting to single
             # precision (audit round 9 F2).
             kind = 0
+            len_spec = None
             if self.match(TokenKind.OPERATOR, "*"):
                 self.advance()
                 if self.peek().kind == TokenKind.INTEGER_LIT:
@@ -5626,10 +5627,10 @@ class FortranParser(_ExprMixin):
                 # own '(' was taken for the letter-range group, so its first
                 # token was read as a letter — ``ord('LEN')`` blew up with a
                 # TypeError out of the parser (gap_dg_implicit_12).
-                kind = self._parse_implicit_type_spec_selector(var_type,
-                                                               self.peek())
+                kind, len_spec = self._parse_implicit_type_spec_selector(
+                    var_type, self.peek())
 
-            self._parse_implicit_letter_ranges(rules, var_type, kind)
+            self._parse_implicit_letter_ranges(rules, var_type, kind, len_spec)
 
             # Next rule or end
             if not self.match(TokenKind.DELIMITER, ","):
@@ -5678,31 +5679,39 @@ class FortranParser(_ExprMixin):
         return False
 
     def _parse_implicit_type_spec_selector(self, var_type: str,
-                                           sel_tok: Optional[Token]) -> int:
-        """Consume an IMPLICIT type-spec selector, returning the rule's kind.
+                                           sel_tok: Optional[Token]
+                                           ) -> Tuple[int, Optional[dict]]:
+        """Consume an IMPLICIT type-spec selector → ``(kind, len_spec)``.
 
-        The rule VALUE is a ``(type, kind)`` tuple, so only a selector that
-        folds to one integer survives it: for CHARACTER that integer is the
-        LENGTH (``CHARACTER(LEN=8)`` ≡ ``CHARACTER*8``), for every other type
-        the KIND (``REAL(KIND=8)`` ≡ ``REAL*8``).  The syntax is read by the
-        declaration path's own helpers (``_parse_paren_length`` /
+        The rule VALUE is a ``(type, kind)`` tuple: for CHARACTER that integer
+        is the LENGTH (``CHARACTER(LEN=8)`` ≡ ``CHARACTER*8``), for every
+        other type the KIND (``REAL(KIND=8)`` ≡ ``REAL*8``).  The syntax is
+        read by the declaration path's own helpers (``_parse_paren_length`` /
         ``_parse_type_kind``) — one grammar, not a second one here.
 
-        A selector the tuple cannot carry is reported as E012 (unsupported
-        syntax construct) and raises ``ParseError``: an ASSUMED character
-        length (``LEN=*``) takes its length from each entity's own
-        declaration, which no single rule value can state, and a length that
-        is still a symbol or a specification expression at parse time has no
-        resolver on the rule path (CharLenResolutionPass resolves
-        declaration lengths, not rule widths).  Recording the default width
-        instead would silently type the letters as length-1 CHARACTER — a
-        wrong length that reaches codegen — so the statement is refused
-        instead.  ``E012`` is what fails this file's conversion downstream
-        (step6_transpile), which is why the refusal is not silent: the unit
-        the parser drops (ordinary ParseError recovery) can never be emitted.
+        A CHARACTER length the tuple cannot carry as an integer is returned as
+        ``len_spec`` instead — the rule then records it as a third element:
+
+        * a ``LEN(sym)`` inquiry (``IMPLICIT CHARACTER(LEN(ouch)) (X)``) is
+          the width of *sym*, which the entity's own scope answers; and
+        * any other specification expression (``LEN(x)+1``) is folded once
+          those names have their declared widths.
+
+        Both are the same two spellings a DECLARATION carries
+        (``length_name`` + ``length_inquiry``, or ``length_expr``), and both
+        are resolved per unit by CharLenResolutionPass — the pass that already
+        owns "what is this name's CHARACTER length".  Refusing them dropped
+        the whole unit instead (E012, tests/e2e_single/
+        gap_dg_argument_checking_8.f90), and recording the default width
+        would silently type the letters as length-1 CHARACTER — a wrong
+        length that reaches codegen.  Neither is acceptable.
+
+        A KIND selector that is not a constant, and an assumed CHARACTER
+        length (``LEN=*``, carried as the ``-1`` marker exactly as a
+        declaration carries it and resolved per entity), stay as they were.
         """
         if var_type == "CHARACTER":
-            char_len, length_name, _inquiry, length_expr, char_kind, \
+            char_len, length_name, length_inquiry, length_expr, char_kind, \
                 char_kind_name = self._parse_paren_length() or (0, "", False,
                                                                 None, 0, "")
             # A length of ``*`` is LEGAL here (F2018 R865): "If the IMPLICIT
@@ -5715,15 +5724,20 @@ class FortranParser(_ExprMixin):
             # dropped the whole unit, so a module whose IMPLICIT statement
             # used it vanished and every PARAMETER it declared resolved to
             # no symbol (gap_dg_implicit_12).
+            len_spec = None
             if length_name or length_expr is not None:
-                self._reject_implicit_selector(
-                    "a character length that is not a constant at parse time "
-                    f"({'LEN=' + length_name if length_name else 'a length '
-                       'specification expression'})", sel_tok)
+                # A LENGTH that is not constant at parse time.  The -1
+                # assumed-length marker keeps the rule's own width "not
+                # stated": the entity's width comes from ``len_spec`` alone,
+                # never from a width-1 placeholder.
+                len_spec = {"name": length_name,
+                            "inquiry": bool(length_inquiry),
+                            "expr": length_expr}
+                char_len = -1
             if char_kind_name or (char_kind and char_kind != KIND_CHARACTER):
                 self._reject_implicit_selector(
                     "a non-default CHARACTER kind selector", sel_tok)
-            return char_len
+            return char_len, len_spec
         # Non-character type: ``(KIND=N)`` / ``(N)`` — the same suffix
         # ``_parse_type_kind`` reads on a declaration.
         kind, kind_name = self._parse_type_kind(var_type)
@@ -5731,7 +5745,7 @@ class FortranParser(_ExprMixin):
             self._reject_implicit_selector(
                 f"a kind selector that is not a constant at parse time "
                 f"(KIND={kind_name})", sel_tok)
-        return kind
+        return kind, None
 
     def _reject_implicit_selector(self, reason: str,
                                   tok: Optional[Token]) -> None:
@@ -5755,7 +5769,8 @@ class FortranParser(_ExprMixin):
             Diagnostic.error(E_PARSE_UNSUPPORTED, message, loc))
 
     def _parse_implicit_letter_ranges(self, rules: dict, var_type: str,
-                                      kind: int = 0) -> None:
+                                      kind: int = 0,
+                                      len_spec: Optional[dict] = None) -> None:
         """Parse ``(A-Z)`` / ``(A-H, O-Z)`` letter ranges into *rules*.
 
         Rule values are ``(type, kind)`` tuples so implicit typing honors an
@@ -5763,6 +5778,11 @@ class FortranParser(_ExprMixin):
         silently demoting to the default width (audit round 9 F2).  A kind of
         0 (the default) keeps the historical bare-type consumers working via a
         single helper (see collect_implicit_rules).
+
+        A CHARACTER rule whose length is NOT a constant at parse time carries
+        that length as a THIRD element (``len_spec``) — the same three
+        spellings a declaration's markers use, resolved per unit by
+        CharLenResolutionPass (see ``_parse_implicit_type_spec_selector``).
 
         Every token in the group must be a single LETTER: a rule key is a
         letter, and ``ord()``/``chr()`` on anything else either raised
@@ -5789,7 +5809,8 @@ class FortranParser(_ExprMixin):
                 self._emit_parse_error(msg, tok)
                 raise ParseError(msg, tok)
             for c in range(ord(letter1), ord(letter2) + 1):
-                rules[chr(c)] = (var_type, kind)
+                rules[chr(c)] = ((var_type, kind) if len_spec is None
+                                 else (var_type, kind, len_spec))
         if self.match(TokenKind.DELIMITER, ")"):
             self.advance()
 

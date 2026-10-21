@@ -1111,6 +1111,28 @@ struct poly_array {
         return r;
     }
 
+    // Fortran SUBSCRIPT notation, the protocol every array container in this
+    // runtime states: ``s({lo, hi[, st]})`` is the brace section ``slice``
+    // already implements, and an ELIDED bound is one of the open-bound tags
+    // — each resolved here against this object's own span, exactly as
+    // ``ptr_array``'s overloads resolve them.  A designator of a ``class``
+    // array therefore lowers to the same spelling as one of any other array;
+    // without the call operator the emitted ``this_(f2c::sec::from(ic))``
+    // had no candidate (measured: gap_dg_pointer_array_4).
+    poly_array<1> operator()(std::initializer_list<int> il) const {
+        return slice(il);
+    }
+    poly_array<1> operator()(all_bound) const {
+        return slice({static_cast<int>(_lb[0]),
+                      static_cast<int>(_lb[0] + _ext[0] - 1)});
+    }
+    poly_array<1> operator()(upto_bound t) const {
+        return slice({static_cast<int>(_lb[0]), t.hi});
+    }
+    poly_array<1> operator()(from_bound t) const {
+        return slice({t.lo, static_cast<int>(_lb[0] + _ext[0] - 1)});
+    }
+
     // The CHARACTER view: an element length that is a run-time value is
     // exactly what ``fstrs_view`` carries.
     fstrs_view char_view() const {
@@ -1133,6 +1155,31 @@ struct poly_array {
 
 template <int N>
 struct is_abi_descriptor<poly_array<N>> : std::true_type {};
+
+// ── A POINTER ARRAY associated with a POLYMORPHIC section ──
+// ``v => this(ic:)`` where ``this`` is ``class(*), target :: this(:)``.
+// Inside a SELECT TYPE branch the associate name has the BRANCH's declared
+// type (F2018 11.1.3), so the polymorphic buffer is that type's storage and
+// the association takes the section's own bounds (1-based, F2018 9.7.1.1).
+// The sibling overloads bind an ``arr`` section and a descriptor
+// ``slice_view``; without this one the call had no candidate (measured:
+// gap_dg_pointer_array_4).
+template <typename T, int N>
+inline void ptr_array_bind_section(ptr_array<T>& p, const poly_array<N>& s) {
+    const std::size_t n = s.capacity();
+    p.data_ = n > 0 ? static_cast<T*>(s.data()) : nullptr;
+    p.size_ = n;
+    p.owns_ = false;
+    p.stride_ = 1;
+    p.lb_ = 1;
+    p.lbs_[0] = 1;
+    int _e[7] = {0, 0, 0, 0, 0, 0, 0};
+    for (int k = 0; k < N && k < 7; ++k) {
+        _e[k] = static_cast<int>(s.extent(k));
+        p.lbs_[k] = 1;
+    }
+    p.set_shape(N, _e);
+}
 
 // The ARRAY descriptor half of the array-constructor shape answer
 // (``is_array_descriptor``, declared in fortran_descriptor.h beside the

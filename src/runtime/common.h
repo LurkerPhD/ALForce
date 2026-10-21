@@ -1923,6 +1923,31 @@ inline void* f2c_arg(T&& val) {
     return const_cast<void*>(static_cast<const volatile void*>(&val));
 }
 
+// ── value_of — the VALUE of a parenthesized actual argument ──────────────
+//
+// ``(x)`` in an argument list is an EXPRESSION, not the designator it
+// encloses (F2018 9.4.2 / 15.5.2.4): it has a value but no variable
+// identity, so the dummy argument must not alias the enclosed variable and
+// a definition of the dummy cannot reach it.  The call site spells that as
+// ``f2c_arg(f2c::value_of(x))``: ``value_of`` returns a fresh object (a
+// prvalue), whose address ``f2c_arg`` takes, and the temporary lives until
+// the end of the full expression — the call.
+//
+// The generic form is a copy, which is the answer for every object that IS
+// its own value (a scalar, an owning array, a CHARACTER string).
+namespace f2c {
+template<typename T>
+inline T value_of(const T& v) { return v; }
+
+// A POINTER's value is its TARGET's value, not the descriptor: copying the
+// descriptor would keep the association and let the callee write through
+// the copy into the target (measured: ``tryme((k), k)`` wrote 999 into
+// ``l`` through the copy where gfortran answers 5).
+template<typename T>
+inline T value_of(const scalar_ptr<T>& p) { return *p.ptr_; }
+} // namespace f2c
+
+
 
 // C_F_POINTER(CPTR, FPTR [, SHAPE]) — F2018 16.9.46, the inverse of C_LOC:
 // associate the Fortran POINTER FPTR with the C address CPTR.
@@ -1966,6 +1991,19 @@ inline void c_f_pointer(void* cptr, ptr_array<T>& fptr) {
 template<typename T>
 inline void c_f_pointer(void* cptr, scalar_ptr<T>& fptr) {
     fptr = static_cast<T*>(cptr);
+}
+
+// C_F_PROCPOINTER(CFUNPTR, FPROCPTR) — F2018 16.9.47, C_F_POINTER's
+// procedure-pointer counterpart: FPROCPTR becomes associated with the C
+// function whose address CFUNPTR holds.  Unlike C_F_POINTER there is no
+// target TYPE to interpret and no SHAPE: a procedure pointer designates
+// code, and this transpiler models a code address as the same opaque
+// ``void*`` the ISO_C_BINDING C_FUNPTR maps to (``type_mapping.
+// procedure_designator_cpp_type``), so the association is the assignment
+// itself.  FPROCPTR is the POINTER OBJECT, so it is taken by reference —
+// the argument strategy is "passthrough" for exactly that reason.
+inline void c_f_procpointer(void* cfunptr, void*& fprocptr) {
+    fprocptr = cfunptr;
 }
 } // namespace f2c
 

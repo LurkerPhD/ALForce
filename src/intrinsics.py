@@ -71,17 +71,21 @@ ARRAY_SCALAR_INQUIRY_INTRINSICS = frozenset({
     "COUNT",   # COUNT(MASK[,DIM][,KIND])  -> INTEGER scalar (default kind)
 })
 
-# ── Inquiries whose result IS the operand's own SHAPE ──────────────
+# ── Inquiries whose result IS a property of the OPERAND ITSELF ─────
 # SHAPE(ARRAY) is ARRAY's extents and LBOUND/UBOUND(ARRAY[,DIM]) are its
 # bounds — the operand's RANK and EXTENTS are the answer (F2018 16.9.109 /
-# 16.9.168 / 16.9.196), not a reduction of its values.  The distinction is
-# what makes the ARRAY SECTION form answer differently from every other
-# intrinsic: the lowering materializes an array expression operand through
-# its own ``to_arr()`` hook (a flat rank-1 temporary) because a value-reading
-# intrinsic wants the elements, and that materialization is exactly what
-# DESTROYS the two facts these three report.  Measured:
-# ``SHAPE(a(1:1, i:j:1))`` emitted ``f2c::shape(<section>.to_arr())`` and
-# answered ``(0)`` where gfortran answers ``(1, 0)``.
+# 16.9.168 / 16.9.196), not a reduction of its values.  IS_CONTIGUOUS(ARRAY)
+# asks about the operand's own STRIDES (16.9.96), which is the same kind of
+# fact.  The distinction is what makes the ARRAY SECTION form answer
+# differently from every other intrinsic: the lowering materializes an array
+# expression operand through its own ``to_arr()`` hook (a flat rank-1
+# temporary) because a value-reading intrinsic wants the elements, and that
+# materialization is exactly what DESTROYS the facts these report — a
+# temporary's elements are always adjacent, whatever the section's strides
+# were.  Measured: ``SHAPE(a(1:1, i:j:1))`` emitted
+# ``f2c::shape(<section>.to_arr())`` and answered ``(0)`` where gfortran
+# answers ``(1, 0)``; ``IS_CONTIGUOUS(a(::2))`` answered true for a strided
+# section (tests/e2e_single/gap_dg_is_contiguous_1.f90).
 #
 # So these are the names whose operand must be handed over AS WRITTEN.  The
 # set states the rule; it is not a list of cases that happened to agree with
@@ -91,10 +95,11 @@ ARRAY_SCALAR_INQUIRY_INTRINSICS = frozenset({
 #
 # Keys are UPPER CASE Fortran names (铁律 6c) — never the resolved C++
 # runtime name.
-SHAPE_INQUIRY_INTRINSICS = frozenset({
-    "SHAPE",   # SHAPE(ARRAY[,KIND])            -> ARRAY's extents
-    "LBOUND",  # LBOUND(ARRAY[,DIM][,KIND])     -> ARRAY's lower bounds
-    "UBOUND",  # UBOUND(ARRAY[,DIM][,KIND])     -> ARRAY's upper bounds
+OPERAND_AS_WRITTEN_INTRINSICS = frozenset({
+    "SHAPE",          # SHAPE(ARRAY[,KIND])       -> ARRAY's extents
+    "LBOUND",         # LBOUND(ARRAY[,DIM][,KIND])-> ARRAY's lower bounds
+    "UBOUND",         # UBOUND(ARRAY[,DIM][,KIND])-> ARRAY's upper bounds
+    "IS_CONTIGUOUS",  # IS_CONTIGUOUS(ARRAY)       -> ARRAY's strides
 })
 
 # Inquiries whose result is the OPERAND's RANK, a compile-time fact of the
@@ -911,6 +916,13 @@ FORTRAN_INTRINSIC_TO_C = {
     # external path and emitted ``rank_``, a symbol nothing defines
     # (gap_dg_assumed_rank_16/17).
     "RANK": "f2c::rank",
+    # IS_CONTIGUOUS(ARRAY) — F2018 16.9.96: a LOGICAL inquiry on the ARRAY
+    # itself, so the result carries no kind selector and the runtime reads
+    # the object's own metadata (see the entry in array_intrinsics_v2.h).
+    # Unmapped, the call took the external path and emitted
+    # ``is_contiguous_``, a symbol nothing defines
+    # (tests/e2e_single/gap_dg_select_contiguous.f90).
+    "IS_CONTIGUOUS": "f2c::is_contiguous",
     # IBITS(I, POS, LEN) — F2018 16.9.90: the sequence of LEN bits of I
     # starting at position POS.  Result kind is I's (the standard's own
     # rule for a bit intrinsic), so — like ISHFTC/SHIFTL above — the runtime
@@ -995,6 +1007,16 @@ FORTRAN_INTRINSIC_TO_C = {
     # external-procedure path and emitted ``c_sizeof_``, a symbol nothing
     # defines (tests/e2e_single/gap_dg_c_sizeof_6.f90).
     "C_SIZEOF":     "f2c::c_sizeof",
+    # C_F_PROCPOINTER(CFUNPTR, FPROCPTR) — F2018 16.9.47, the procedure-
+    # pointer half of C_F_POINTER: associate the Fortran procedure pointer
+    # FPROCPTR with the C function address CFUNPTR.  Same ISO_C_BINDING
+    # PROCEDURE entity as C_LOC/C_SIZEOF above, and the same consequence of
+    # a missing entry — the call fell through to the external-procedure path
+    # and emitted ``c_f_procpointer_``, which no module, header or runtime
+    # defines (tests/e2e_single/gap_dg_c_f_pointer_tests_3.f90).  FPROCPTR
+    # is the POINTER OBJECT, so the runtime takes it by reference; see
+    # BUILTIN_ARG_STRATEGY below.
+    "C_F_PROCPOINTER": "f2c::c_f_procpointer",
     # NULL() — F2018 16.9.141: a DISASSOCIATED POINTER.  The standard gives
     # the result no type of its own (its type is the pointer it is used
     # with), and the transpiler has no such context at the call site, so the
@@ -1415,6 +1437,9 @@ FORTRAN_INTRINSIC_TO_C = {
     # initializes from this helper (F2018 R742 — the initializer names the
     # target).  See char_assoc in fortran_string.h.
     "CHAR_ASSOC":  "f2c::char_assoc",
+    # The VALUE of a parenthesized actual argument — ``call p((x))`` passes
+    # x's value, not the variable (F2018 9.4.2).  See common.h's value_of.
+    "VALUE_OF":    "f2c::value_of",
     # The runtime's non-owning POINTER-array wrappers (a POINTER dummy bound
     # to an array actual, and the section binder of a pointer assignment).
     "PTR_ARRAY_VIEW": "f2c::ptr_array_view",
@@ -2082,6 +2107,11 @@ BUILTIN_ARG_STRATEGY = {
     # hand C_F_POINTER the data rather than the descriptor it must reassign.
     # CPTR and SHAPE are INTENT(IN) and are read as written.
     "c_f_pointer":    "passthrough",
+    # C_F_PROCPOINTER(CFUNPTR, FPROCPTR): the same two-object shape as
+    # C_F_POINTER — FPROCPTR is the procedure-pointer OBJECT the runtime
+    # must reassign (it crosses as an opaque code address, the runtime's
+    # ``void*``), and CFUNPTR is INTENT(IN).  Both are read as written.
+    "c_f_procpointer": "passthrough",
 }
 
 # ── Intrinsics whose C++ runtime parameter is an ``std::initializer_list`` ──

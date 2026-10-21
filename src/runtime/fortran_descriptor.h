@@ -315,6 +315,22 @@ struct fortran_array {
         }
     }
 
+    // IS_CONTIGUOUS's answer for THIS object (F2018 16.9.96): each
+    // dimension's element stride must be the running product of the extents
+    // before it.  Answered from the descriptor's OWN recorded strides —
+    // never assumed — because a native module's array may be a view whose
+    // storage is not one dense run, and because an ASSUMED-SHAPE dummy's
+    // descriptor is the caller's.
+    bool contiguous() const {
+        long long run = 1;
+        for (int k = 0; k < Rank; ++k) {
+            const long long st = static_cast<long long>(_stride_elems(k));
+            if (st != run) return false;
+            run *= static_cast<long long>(_extent(k));
+        }
+        return true;
+    }
+
     // ── Element addressing ──────────────────────────────────────
     // A native-Fortran descriptor records its element byte size in the
     // ``span`` (gfortran) / ``elem_len`` (ifx) field — the ONLY authority
@@ -959,6 +975,25 @@ public:
         static constexpr int _f2c_rank = R;
         int extent(int k) const { return static_cast<int>(_count(k)); }
         int lbound(int) const { return 1; }
+
+        // IS_CONTIGUOUS's answer for THIS section (F2018 16.9.96): walking
+        // the section in array element order, each dimension's step — its
+        // subscript step times the descriptor's element stride for that
+        // dimension — must be the running product of the counts before it.
+        // Stated here because it is the only place the fact survives: a
+        // materialized section (``to_arr``) is a dense temporary whose own
+        // contiguity says nothing about the section's.
+        bool contiguous() const {
+            long long run = 1;
+            for (int k = 0; k < R; ++k) {
+                if (_step[k] == 0) continue;   // a scalar subscript
+                if (static_cast<long long>(_step[k])
+                        * _arr->_stride_elems(_dim[k]) != run)
+                    return false;
+                run *= _count(k);
+            }
+            return true;
+        }
 
         // Flat (0-based, column-major) element access — the same member
         // ``f2c::arr``'s section proxies expose, and for the same reason: the

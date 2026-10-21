@@ -218,26 +218,7 @@ def dim_bound_to_str(expr: Optional[HirExpr],
         return _array_element_to_str(expr, resolve_name, is_raw_array,
                                      resolve_call)
     if isinstance(expr, HirMemberAccess):
-        # A COMPONENT reference is a legal specification expression (F2018
-        # 8.5.8.2: a bound may be built from named constants, variables and
-        # structure components), and it is how an array-valued function
-        # states a result extent in terms of a derived-type dummy —
-        # ``type(t) :: f(self); type(string) :: f(self%n_foo_s)``.
-        # Returning None here left the caller's ``or "0"`` fallback to size
-        # the hidden result buffer to zero (measured: gap_dg_pr92586's
-        # ``bar = data%data_get_foo_s(1)`` produced an empty array).
-        base = dim_bound_to_str(expr.target, resolve_name, is_raw_array,
-                                resolve_call)
-        if base is None or not expr.member:
-            return None
-        if expr.indices:
-            # A subscripted component (``self%k(i)``) is an array-element
-            # bound, whose container spelling is ``_array_element_to_str``'s
-            # question — not one this case answers.
-            return None
-        from src.abi.mangle import safe_ident as _safe_ident
-        op = "->" if getattr(expr, 'via_pointer', False) else "."
-        return f"{_operand_str(expr.target, base)}{op}{_safe_ident(expr.member)}"
+        return _member_to_str(expr, resolve_name, is_raw_array, resolve_call)
     if isinstance(expr, HirFunctionCall):
         if resolve_call is not None:
             # A call the caller can answer as a whole (the result variable's
@@ -273,6 +254,46 @@ def dim_bound_to_str(expr: Optional[HirExpr],
             args.append(s)
         return f"{c_name}({', '.join(args)})"
     return None
+
+
+def _member_to_str(expr: Any,
+                   resolve_name: Callable[[str], Optional[str]],
+                   is_raw_array: Optional[Callable[[str], bool]],
+                   resolve_call: Optional[Callable[[Any], Optional[str]]] = None
+                   ) -> Optional[str]:
+    """Render a derived-type COMPONENT used as an array bound.
+
+    A component of a scalar object is a legal specification expression
+    (F2018 8.5.8.2) — ``INTEGER :: y(x%i1)`` takes its extent from a
+    component of another dummy.  Without this case the bound rendered as
+    ``None`` and the caller's ``or "0"`` fallback silently produced a
+    ZERO-LENGTH dummy: measured on gap_dg_nested_modules_3, where ``y`` was
+    bound as a view of extent 0 and ``y = 1`` wrote nothing (STOP 1).
+
+    The component is a struct FIELD, so the spelling is the same
+    ``target.member`` the expression lowering emits: the target through the
+    caller's name resolver, the member through the identifier escape the
+    struct DEFINITION uses (``AbiTarget.safe_ident``), so the declaration and
+    the use cannot disagree.
+
+    Declined (``None``) when the bound is not a scalar component: a PART
+    REFERENCE (``a%c`` over an array of derived type) denotes an ARRAY whose
+    value is not an integer bound, and an array-valued member
+    (``x%v(i)``) is a call/element this subset does not reduce either.
+    """
+    if expr.part_ref_of_array or expr.indices \
+            or getattr(expr, 'inherited_chain', None):
+        return None
+    target = dim_bound_to_str(expr.target, resolve_name, is_raw_array,
+                              resolve_call)
+    if target is None:
+        return None
+    from src.abi.target import DEFAULT_TARGET
+    member = DEFAULT_TARGET.safe_ident(expr.member)
+    # Member access binds tighter than every operator this renderer emits,
+    # so a computed target is the only one that needs grouping.
+    return (f"{_operand_str(expr.target, target, None)}"
+            f"{'->' if expr.via_pointer else '.'}{member}")
 
 
 def _array_element_to_str(expr: HirArrayRef,

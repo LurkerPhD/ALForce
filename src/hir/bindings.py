@@ -87,7 +87,20 @@ def bound_target(binding: Any, node: Any) -> str:
     the node by ``ExprTypeResolutionPass`` (``select_generic_target`` below)
     — the same answer the pass typed the reference with.  Empty when the
     reference is not a type-bound call at all.
+
+    A DEFERRED binding (``PROCEDURE(iface), DEFERRED``) reaches NO procedure
+    of this code — the implementor is chosen at run time from the object's
+    dynamic type (F2018 15.5.2.4), so there is no name to call.  The parser
+    records the binding's own name in ``target`` for such a declaration
+    (there is nothing else to record: the interface-name is a separate
+    field), and a reader that took it for a callee emitted that name as an
+    EXTERNAL procedure — ``F2C_ABI_PROC(description)``, a symbol nothing
+    defines (gap_dg_typebound_proc_25/35).  The declaration is the authority
+    that it names an INTERFACE, so the answer here is empty and each form's
+    lowering refuses it with a diagnosis instead.
     """
+    if getattr(binding, 'deferred', False):
+        return ''
     return (getattr(binding, 'target', '') or
             getattr(node, 'bound_target', '') or '')
 

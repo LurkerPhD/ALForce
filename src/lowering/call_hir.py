@@ -794,7 +794,18 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
     for i, a in enumerate(stmt.args):
         ea = a.expr if isinstance(a, HirCallArg) else a
         arg_expr = _lower_call_arg_expr(ea, ctx)
-        abi = getattr(a, 'arg_abi', '') or "scalar"
+        # A parenthesized actual denotes a VALUE (F2018 9.4.2), so the callee
+        # must not be handed the enclosed variable's storage.  Nothing may be
+        # copied back into an expression either, hence ``_paren_actual`` at
+        # every copy-out site below.
+        _paren_actual = bool(getattr(ea, 'parenthesized', False))
+        if _paren_actual:
+            from src.lowering.expr_hir import (
+                _parenthesized_actual_value as _pav)
+            arg_expr = _pav(ea, arg_expr, ctx)
+        from src.lowering.expr_hir import (
+            _parenthesized_actual_abi as _paa)
+        abi = _paa(getattr(a, 'arg_abi', '') or "scalar", ea)
         # An actual that IS this unit's OPTIONAL dummy carries its presence in
         # its own ABI slot: when the dummy is absent the callee's dummy must be
         # absent too (F2018 15.5.2.12), and only a null slot says that.  The
@@ -1072,7 +1083,7 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
                 _hp_sec = (callee_params[i] if i < len(callee_params)
                            else None)
                 if (str(getattr(_hp_sec, 'intent', '') or '').upper() != "IN"
-                        and post_stmts is not None):
+                        and post_stmts is not None and not _paren_actual):
                     _tmp = _vtemp
                     _cb = _elem_substr_copy_back(ea, ctx, _tmp)
                     if _cb is not None:
@@ -1150,7 +1161,10 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
                              # storage — Fortran's copy-out applies to a
                              # designator, and ``value = ...`` on a generator
                              # does not even compile.
-                             and not _is_array_value_expr(ea, ctx))
+                             and not _is_array_value_expr(ea, ctx)
+                             # A PARENTHESIZED actual is a value too — an
+                             # expression has no storage to write back to.
+                             and not _paren_actual)
                 if _writable and post_stmts is not None:
                     _cb = _elem_substr_copy_back(ea, ctx, _vtemp)
                     if _cb is not None:
@@ -1369,7 +1383,7 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
                         f"({_rn('PRESENT')}({absent_slot})"
                         f" ? {_slot.render()} : nullptr)"))
                 call_args.append(_slot)
-            if _flat_ref is not None and _dummy_is_char \
+            if _flat_ref is not None and _dummy_is_char and not _paren_actual \
                     and str(getattr(callee_params[i] if i < len(callee_params)
                                     else None, 'intent', '')
                             or '').upper() != "IN":
@@ -1657,6 +1671,38 @@ def _component_passed_object(stmt: HirCall, ctx: LowerContext) -> Optional[str]:
     if nopass:
         return None
     return passed_object_arg_abi(init_target, ctx)
+
+
+def _reject_deferred_bound_call(binding: Any, via: Any) -> None:
+    """Refuse a call through a DEFERRED type-bound binding.
+
+    A binding declared ``PROCEDURE(iface), DEFERRED`` names an INTERFACE,
+    not a procedure of this code (F2018 R446): which implementor a reference
+    ``o%name(...)`` reaches is decided at RUN TIME by the object's DYNAMIC
+    type (15.5.2.4).  This transpiler has no dispatch — a polymorphic entity
+    carries no dynamic-type slot of its own, so the answer cannot be looked
+    up from the object at the call site.
+
+    Without this, the reference fell through to the procedure-pointer
+    COMPONENT path and emitted the BINDING NAME as an external procedure
+    (``F2C_ABI_PROC(description)``) — a symbol nothing defines, so the
+    failure surfaced as a link error about generated C++ instead of as a
+    Fortran-level "unsupported".  Refusing keeps the diagnosis at the
+    construct that is unimplemented.
+
+    A binding that is NOT deferred always has a target (its declaration
+    states it), so reaching here with a non-deferred binding means the
+    generic selection could not place the actuals — that stays the ordinary
+    unresolved path, not this one.
+    """
+    if binding is None or not getattr(binding, 'deferred', False):
+        return
+    from src.pipeline_utils import PipelineError
+    raise PipelineError(
+        "a reference through the DEFERRED type-bound binding "
+        f"'{getattr(binding, 'name', '')}' (F2018 R446) needs dynamic "
+        "dispatch on the object's dynamic type, which this transpiler does "
+        "not implement (the reference has no static target)")
 
 
 def _lower_component_call(stmt: HirCall,
@@ -2044,6 +2090,7 @@ def lower_call(stmt: HirCall, ctx: LowerContext) -> Optional[List[CppStatement]]
         if target:
             stmt = _bound_call_stmt(stmt, target, binding, ctx)
         else:
+            _reject_deferred_bound_call(binding, via)
             return _lower_component_call(stmt, ctx)
 
     name = resolve_rename(stmt.name.lower(), ctx)

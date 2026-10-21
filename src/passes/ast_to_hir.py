@@ -1220,6 +1220,14 @@ class FortranASTToHIRPass(Pass):
             idx = node.get("indices", [])
             if all(not isinstance(i, list) for i in idx):
                 return True
+            # A SECTION of a known ARRAY is a designator at ANY rank: the
+            # rank-N spelling is a subscript list, and the parser states a
+            # whole dimension as ``[None, None]`` — ``x(:, 1)`` is an
+            # ArrayRef with one range and one scalar.  The single-range rule
+            # below is the CHARACTER-substring shape (``s(1:3)``), which
+            # applies only when the name is not an array.
+            if (node.get("name", "") or "").lower() in self._known_arrays:
+                return True
             return (len(idx) == 1 and isinstance(idx[0], list))
         if tt == "FunctionCall":
             args = node.get("args", [])
@@ -1360,38 +1368,61 @@ class FortranASTToHIRPass(Pass):
             # binds as an alias (a section is a variable).  Subscripting the
             # name indexes INTO THE SECTION (F2018 11.1.3: the name denotes
             # the selector), so each subscript is shifted from the section's
-            # lower bound.  Only the rank-1 contiguous form is expressible
-            # with the AST the caller consumes; anything else keeps the
-            # ordinary path and is reported rather than mis-indexed.
+            # lower bound.  The shift is written back as the BASE array's own
+            # subscript list: every fixed subscript of the selector rides
+            # along unchanged, and the n-th RANGE dimension takes the n-th
+            # subscript of the name.  A rank-1 section (``x(1:)``) is the
+            # one-range case of that rule; a rank-2 designator with a whole
+            # dimension (``x(:, 1)``, one range of two dimensions) shifts
+            # only that dimension and keeps ``1`` fixed, so ``i1(1)`` is
+            # ``x(1, 1)``.  Anything the shift cannot express (a subscript
+            # count that does not match the section's rank, a stepped shape
+            # with a symbolic index) keeps the ordinary path and is reported
+            # rather than mis-indexed.
             sel_idx = selector.get("indices") or []
-            if len(sel_idx) != 1 or len(indices) != 1:
+            _n_ranges = sum(1 for d in sel_idx if isinstance(d, list))
+            if _n_ranges == 0 or len(indices) != _n_ranges:
                 return None
-            rng = sel_idx[0]
-            if not isinstance(rng, list) or len(rng) < 2:
+            if _n_ranges != 1 and any(isinstance(i, list) for i in indices):
+                # A sliced name (``i1(1:2)``) over a rank-N section is a
+                # shape this AST cannot state; the scalar shifts below are
+                # exact at every rank.
                 return None
-            lo = rng[0]
-            step = rng[2] if len(rng) > 2 and rng[2] is not None else None
-            idx = indices[0]
-            if isinstance(idx, list):
-                # ``name(i:j)`` on a section: an OPEN end keeps the section's
-                # own end (``t(:)`` IS the whole section), a finite one is
-                # shifted from the section's lower bound.
-                lo_i = idx[0]
-                hi_i = idx[1] if len(idx) > 1 else None
-                new_lo = (rng[0] if lo_i is None
-                          else self._shift_section_subscript(lo_i, lo, step))
-                new_hi = (rng[1] if hi_i is None
-                          else self._shift_section_subscript(hi_i, lo, step))
-                if new_lo is None or new_hi is None:
+            _out: List[Any] = []
+            _r = 0
+            for _d in sel_idx:
+                if not isinstance(_d, list):
+                    _out.append(_d)      # a fixed subscript is not indexed
+                    continue
+                if len(_d) < 2:
                     return None
-                return {"__type__": "ArrayRef",
-                        "name": selector.get("name", ""),
-                        "indices": [[new_lo, new_hi]], **loc}
-            shifted = self._shift_section_subscript(idx, lo, step)
-            if shifted is None:
-                return None
-            return {"__type__": "ArrayRef", "name": selector.get("name", ""),
-                    "indices": [shifted], **loc}
+                _dlo = _d[0]
+                _dstep = _d[2] if len(_d) > 2 and _d[2] is not None else None
+                _idx = indices[_r]
+                _r += 1
+                if isinstance(_idx, list):
+                    # ``name(i:j)`` on the section's ONE range: an OPEN end
+                    # keeps the section's own end (``t(:)`` IS the whole
+                    # section), a finite one is shifted from its lower bound.
+                    _lo_i = _idx[0]
+                    _hi_i = _idx[1] if len(_idx) > 1 else None
+                    _new_lo = (_d[0] if _lo_i is None
+                               else self._shift_section_subscript(
+                                   _lo_i, _dlo, _dstep))
+                    _new_hi = (_d[1] if _hi_i is None
+                               else self._shift_section_subscript(
+                                   _hi_i, _dlo, _dstep))
+                    if _new_lo is None or _new_hi is None:
+                        return None
+                    _out.append([_new_lo, _new_hi])
+                    continue
+                _shifted = self._shift_section_subscript(_idx, _dlo, _dstep)
+                if _shifted is None:
+                    return None
+                _out.append(_shifted)
+            return {"__type__": "ArrayRef",
+                    "name": selector.get("name", ""),
+                    "indices": _out, **loc}
         return None
 
     def _shift_char_range(self, idx: Any, lo: Any) -> Any:
@@ -3645,6 +3676,58 @@ class FortranASTToHIRPass(Pass):
                             name = _sub_name
                             indices = _sub_idx
                             _expanded = True
+                        elif (sub is not None
+                              and sub.get("__type__") == "SubstringRef"
+                              and isinstance(sub.get("target"), dict)
+                              and sub["target"].get("__type__") == "ArrayRef"):
+                            # The selector applies a character WINDOW to an
+                            # array (``associate (t => x(1:)(:))``): the name
+                            # denotes that window of the ELEMENT the subscript
+                            # selects, so this node's designator is a substring
+                            # of the base array's element — name + indices +
+                            # window, exactly the ``arr(i)(lo:hi)`` shape the
+                            # write path needs.  Keeping it a VALUE lost the
+                            # assignment's left-hand side (measured:
+                            # gap_dg_associate_70's tmp3/tmp4 writes emitted
+                            # ``({3, 4}) = "56"``).
+                            _tgt = sub["target"]
+                            _sub_name = (_tgt.get("name") or "").lower()
+                            _sub_idx = []
+                            for _i in _tgt.get("indices", []) or []:
+                                if isinstance(_i, list):
+                                    _sub_idx.append([
+                                        self._convert_expr(x)
+                                        if isinstance(x, dict) else None
+                                        for x in _i])
+                                else:
+                                    _c = self._convert_expr(_i)
+                                    if _c is not None:
+                                        _sub_idx.append(_c)
+                            name = _sub_name
+                            indices = _sub_idx
+                            _expanded = True
+                            # The selector's window shifts this node's own
+                            # range, exactly as a substring of a substring
+                            # does: position n of the window is window_lo+n-1
+                            # of the element.  An elided node end keeps the
+                            # window's end, which is the whole element when
+                            # the selector elided it too.
+                            _w_lo = sub.get("start")
+                            _w_hi = sub.get("end")
+                            if _w_lo is not None or _w_hi is not None:
+                                _s = node.get("start")
+                                _e = node.get("end")
+                                _node_start = (_s if _s is not None
+                                               else _w_lo)
+                                _node_end = (_e if _e is not None
+                                             else _w_hi)
+                                _new_start = self._shift_char_range(
+                                    _node_start, _w_lo)
+                                _new_end = self._shift_char_range(
+                                    _node_end, _w_lo)
+                                if _new_start is not None:
+                                    node = dict(node, start=_new_start,
+                                                end=_new_end)
                         elif sub is not None:
                             conv = self._convert_expr(sub)
                             if isinstance(conv, HirExpr):

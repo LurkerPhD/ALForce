@@ -4079,6 +4079,14 @@ def _lower_counted_do_tripcount(stmt: HirDoLoop, ctx: LowerContext, body: List[C
     # use that type when the symbol table resolved one.
     _ctrl_t = (loop_var_type if loop_var_type is not None
                else CppFundamentalType(int_t, int_w))
+    # The iteration counter and the trip count are COUNTS, so they are
+    # integers even when the control type is REAL: the standard's iteration
+    # count is ``INT((e2 - e1 + e3) / e3)`` evaluated in the DO variable's
+    # type (F2018 11.1.7.4.1).  A REAL ``_do_trip`` would compare against an
+    # integer counter through a lossy conversion and a REAL ``_do_it`` would
+    # be incremented in floating point.
+    _trip_t = (_ctrl_t if is_integer_cpp_type(_ctrl_t)
+               else CppFundamentalType(int_t, int_w))
 
     # A REAL control variable (Fortran's REAL DO) evaluates the trip count in
     # its OWN type (F2018 11.1.7.4) and only then converts it to an integer

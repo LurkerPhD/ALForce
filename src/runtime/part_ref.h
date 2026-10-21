@@ -416,16 +416,28 @@ F2C_PART_REF_CMP_SCALAR(<=)
 F2C_PART_REF_CMP_SCALAR(>=)
 #undef F2C_PART_REF_CMP_SCALAR
 
-// ── Logical NOT, elementally ─────────────────────────────────────
-// ``.NOT. a%c`` over a LOGICAL component is an array operator (F2018
-// 10.1.5), so the result is a LOGICAL array of the same shape.  ``arr`` has
-// the same overload keyed on its own concrete type, so the part reference
-// had none (measured: gap_dg_finalize_50's ``any(.not. results%outcome)``).
-// The to_arr() materialization is the one every other operator on this view
-// already goes through.
+// ── Logical NOT of a part reference, elementally ────────────────────
+// ``.NOT. x%c`` over an array of derived type is a LOGICAL array operation
+// (F2018 10.1.5), and the view's flat materialization is exactly the operand
+// ``arr``'s own ``operator!`` takes — the same one-rule answer the
+// comparison set above gives.  Without it ``any(.not. results%outcome)`` had
+// no candidate (measured: gap_dg_finalize_50, "no match for 'operator!'").
 template<typename Base, typename Acc>
 inline auto operator!(const part_ref_view<Base, Acc>& a) {
     return !a.to_arr();
+}
+
+// ── ALLOCATED of a part reference ───────────────────────────────────
+// ``ALLOCATED(x%a)`` asks the COMPONENT's allocation status, and the
+// component is what the accessor projects — one per base element.  A
+// component that is itself an array is one entry per element, so the
+// question is asked of the first element: the form the standard allows is a
+// SCALAR allocatable component, and the scalar is modelled here as a
+// one-element array.  Asking the view (no such overload) failed to compile
+// (measured: gap_dg_class_48's ``allocated(one%a%x)``).
+template<typename Base, typename Acc>
+inline f2c_l4 allocated(const part_ref_view<Base, Acc>& a) {
+    return allocated(a.flat_elem(0));
 }
 
 // ── A POINTER bound to a whole-array part reference ─────────────────

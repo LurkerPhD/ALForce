@@ -23,16 +23,23 @@ from src.cpp_ir.cpp_types import CppFundamentalType
 from src.hir.nodes import HirUnit
 
 
-def _rule(base: Union[str, Tuple[str, int]], kind: int = 0) -> Tuple[str, int]:
-    """Normalize an implicit-rule value to ``(type, kind)``.
+def _rule(base: Union[str, Tuple[str, int]], kind: int = 0) -> Tuple:
+    """Normalize an implicit-rule value to ``(type, kind[, len_spec])``.
 
     Rule values are ``(type, kind)`` tuples — kind 0 = the default width
     (audit round 9 F2 threads an explicit ``IMPLICIT REAL*8`` kind into the
     rule).  Accepts a bare type string (historical form) and the JSON
     round-trip ``[type, kind]`` list form for robustness.
+
+    A CHARACTER rule whose length is not a constant at parse time carries a
+    THIRD element — the parser's ``len_spec`` dict, which spells the length
+    that ``kind`` can only mark as not stated (see
+    ``parser._parse_implicit_type_spec_selector``).  It is preserved here so
+    the entity-level reader sees it; the consumers that only ask for
+    ``(type, kind)`` read the first two elements and keep working.
     """
-    if isinstance(base, (tuple, list)) and len(base) == 2:
-        return (base[0], base[1])
+    if isinstance(base, (tuple, list)) and len(base) >= 2:
+        return tuple(base)
     return (base, kind)
 
 

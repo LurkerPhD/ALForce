@@ -107,12 +107,28 @@ def dummy_uses_class_descriptor(dummy: Any, callee_sig: Any) -> bool:
     is the compiler's own vtype slot there, and an alforce token in it would
     be read as one).  Both are still the same two-word descriptor by ADDRESS,
     which is what a native CALLER builds too, so the shape is right in either
-    direction.  Read from the declarations — ``is_polymorphic`` from the dummy
-    (the parser records CLASS before normalizing the type-spec),
-    ``external_module`` from the callee signature — never inferred from a name
-    or a shape.
+    direction.
+
+    A rank is what decides WHICH descriptor: this one is the SCALAR entity
+    (word 0 is the object), while a ``class(t)`` ARRAY dummy associates with
+    an array descriptor whose element type the container states — the same
+    shape every other array dummy crosses as (F2018 15.5.2.4).  So the answer
+    is read from the declarations — ``is_polymorphic`` from the dummy (the
+    parser records CLASS before normalizing the type-spec), rank from the
+    dummy's own resolved type — never inferred from a name or a shape.
     """
-    return bool(getattr(dummy, 'is_polymorphic', False))
+    if dummy is None or not getattr(dummy, 'is_polymorphic', False):
+        return False
+    t = getattr(dummy, 'cpp_type', None)
+    if t is None:
+        return True
+    from src.cpp_ir.cpp_types import (CppArrayType, CppTemplateType,
+                                      KIND_PTR_ARRAY)
+    if isinstance(t, CppArrayType):
+        return False
+    if isinstance(t, CppTemplateType) and t.kind == KIND_PTR_ARRAY:
+        return False
+    return True
 
 
 def dummy_is_unlimited_polymorphic(dummy: Any) -> bool:

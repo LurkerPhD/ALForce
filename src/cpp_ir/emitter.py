@@ -2280,6 +2280,27 @@ def _emit_struct_defs(tu: CppTranslationUnit, lines: List[str]) -> None:
         _emit_structure_ctor(sd, lines)
         lines.append("};")
         lines.append("")
+    _emit_poly_parents(tu, lines)
+
+
+def _emit_poly_parents(tu: CppTranslationUnit, lines: List[str]) -> None:
+    """Declare each derived type's EXTENDS parent to the polymorphic runtime.
+
+    The runtime's dynamic-type token carries its EXTENDS chain as the type
+    DECLARATION's own trait — ``poly_parent<T>``, defaulted to ``void`` — so
+    ``CLASS IS (parent)`` matches an object whose dynamic type is a child
+    (F2018 11.1.3.3).  The chain is a fact about the declaration, which is
+    why it is emitted here beside the struct and not spelled at any call
+    site.  A root type needs no specialization: the default already says it
+    extends nothing.
+    """
+    for sd in tu.struct_defs:
+        if not sd.extends:
+            continue
+        lines.append(
+            f"namespace f2c {{ template<> struct poly_parent<{sd.name}> "
+            f"{{ using type = {sd.extends}; }}; }}")
+    lines.append("")
 
 
 def _emit_structure_ctor(sd: CppStructDef, lines: List[str]) -> None:

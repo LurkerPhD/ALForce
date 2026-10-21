@@ -1450,7 +1450,11 @@ def poly_tag_for_cpp_type(cpp_type: Optional[CppType]) -> Optional[Tuple[str, in
     if isinstance(cpp_type, CppStringType):
         return _poly_intrinsic_tag("character", 1)
     if isinstance(cpp_type, CppNamedType):
-        return (f"f2c::poly_tag_derived<{cpp_type.name}>()", 0)
+        # The token names the DECLARATION, so it is spelled through the one
+        # mangling authority — the same call the struct definition and every
+        # other ``TYPE(x)`` reference use (compiler invariant 4).
+        from src.abi.mangle import derived_type_name as _dtn
+        return (f"f2c::poly_tag_derived<{_dtn(cpp_type.name.lower())}>()", 0)
     if isinstance(cpp_type, CppFundamentalType):
         size = int(cpp_type.size or 0)
         if is_integer_cpp_type(cpp_type):

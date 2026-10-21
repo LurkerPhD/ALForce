@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 import re
 
-from src.ast_nodes import (FortranType, ArrayType,
+from src.ast_nodes import (FortranType, ArrayType, CharacterType,
                           split_literal_kind_suffix)
 from src.cpp_ir.nodes import CppStructMember
 from src.pipeline_utils import PipelineError
@@ -1276,9 +1276,11 @@ def _map_array_type(ft: FortranType, flags: TypeMappingFlags) -> CppArrayType:
             m_kind = re.match(r'(\w+)\*(\d+)', base)
             if m_kind:
                 elem_kind = int(m_kind.group(2))
-        elem_ft = FortranType(base=clean_base, kind=elem_kind,
-                              length=ft.length,
-                              deferred=ft.deferred)
+        elem_ft = CharacterType(base=clean_base, kind=elem_kind,
+                                length=ft.length,
+                                length_specified=getattr(
+                                    ft, 'length_specified', False),
+                                deferred=ft.deferred)
     elem_cpp = _map_type(elem_ft, flags)
     # Convert dimensions to string extents (+ per-dimension lower bounds).
     # ``lower_bounds`` is part of the Fortran array type (F2018 8.5.8.3:

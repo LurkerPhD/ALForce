@@ -1574,19 +1574,23 @@ TYPE_DIRECTED_INTRINSICS = {
               "f2c_c32": "f2c::cacosh"},
     "ATANH": {"f2c_c8": "f2c::catanh", "f2c_c16": "f2c::catanh",
               "f2c_c32": "f2c::catanh"},
-    # The remaining elementary functions are generic in the same way, and
-    # take the same trap: their flat entries name ``std::`` functions that a
-    # ``f2c_c8`` reaches through its REAL conversion, so the call COMPILES
-    # and drops the imaginary part (``LOG((-1,0))`` gave ``log(-1) = NaN``
-    # where the complex logarithm is ``(0, pi)`` — gap_dg_associate_65's
-    # selector ``x => log(cmplx(-1,0))``; ``tan((1,1))`` came out as
-    # ``tan(1) = 1.557`` where the standard's complex tangent is
-    # ``(0.2718,1.0839)`` — gap_dg_complex_intrinsic_3).  The complex
-    # helpers are the same ``std::complex`` wrappers ccos/cexp/csqrt use.
-    # SINH/COSH/TANH need no entry: ``f2c::sinh``/``cosh``/``tanh`` already
-    # carry complex overloads.
-    "EXP":   {"f2c_c8": "f2c::cexp", "f2c_c16": "f2c::cexp"},
-    "LOG":   {"f2c_c8": "f2c::clog", "f2c_c16": "f2c::clog"},
+    # The remaining element-wise math generics are generic in exactly the
+    # same way (F2018 16.9.189 SIN, 16.9.37 COS, 16.9.193 TAN, 16.9.77 EXP,
+    # 16.9.109 LOG), and for exactly the same reason: the flat table names the
+    # C standard's REAL helper, and ``f2c_c8``'s implicit ``operator f2c_r4``
+    # makes ``std::tan(complex)`` COMPILE and answer the real part.  Measured
+    # on gap_dg_complex_intrinsic_3: ``tan((1,1))`` was emitted as
+    # ``std::tan`` and returned tan(1) = 1.557408 instead of (0.271753,
+    # 1.083923).  A real operand has no key here and keeps the flat entry,
+    # which is correct for it.  ``LOG((-1,0))`` likewise gave ``log(-1) =
+    # NaN`` where the complex logarithm is ``(0, pi)`` — gap_dg_associate_65's
+    # selector.  The complex helpers are the same ``std::complex`` wrappers
+    # ccos/cexp/csqrt use.  SINH/COSH/TANH need no entry: ``f2c::sinh``/
+    # ``cosh``/``tanh`` already carry complex overloads.
+    "EXP":   {"f2c_c8": "f2c::cexp", "f2c_c16": "f2c::cexp",
+              "f2c_c32": "f2c::cexp"},
+    "LOG":   {"f2c_c8": "f2c::clog", "f2c_c16": "f2c::clog",
+              "f2c_c32": "f2c::clog"},
     "LOG10": {"f2c_c8": "f2c::clog10", "f2c_c16": "f2c::clog10"},
     "SIN":   {"f2c_c8": "f2c::csin", "f2c_c16": "f2c::csin",
               "f2c_c32": "f2c::csin"},
@@ -1594,6 +1598,14 @@ TYPE_DIRECTED_INTRINSICS = {
               "f2c_c32": "f2c::ccos"},
     "TAN":   {"f2c_c8": "f2c::ctan", "f2c_c16": "f2c::ctan",
               "f2c_c32": "f2c::ctan"},
+    # MATMUL's element operations follow the operand's TYPE, and for LOGICAL
+    # they are ``.AND.``/``.OR.`` rather than ``*``/``+`` (F2018 16.9.127) —
+    # operations an INTEGER*1/2 array cannot express, because LOGICAL*1,
+    # LOGICAL*2 and LOGICAL*16 ARE the corresponding INTEGER C++ types.  The
+    # runtime kernel therefore takes the answer as a template argument, and
+    # the FORTRAN declaration — which the lowering knows and the C++ type does
+    # not — states it.  No numeric key here: those keep the flat entry.
+    "MATMUL": {"logical": "f2c::matmul_logical"},
 }
 
 # The subset above whose result type is a pure function of its ARGUMENTS'
@@ -1761,6 +1773,44 @@ def type_directed_runtime_name(fortran_name: str,
     behaviour rather than guessing.
     """
     return TYPE_DIRECTED_INTRINSICS.get(fortran_name.upper(), {}).get(type_key)
+
+
+def logical_operand_type_key(cpp_types: Any) -> str | None:
+    """The ``"logical"`` key when EVERY typed operand is LOGICAL, else None.
+
+    LOGICAL is not a NUMERIC class, so ``dominant_type_key`` deliberately does
+    not rank it (it answers *which numeric class dominates*).  It is still a
+    class the dispatch table needs, because one intrinsic's definition differs
+    by it — MATMUL uses ``.AND.``/``.OR.`` for LOGICAL and ``*``/``+`` for
+    everything else (F2018 16.9.127).
+
+    The answer comes from the CppType's recorded NAME, never from the storage
+    type: LOGICAL*1 IS ``int8_t`` (``f2c_l1`` is an alias of ``f2c_i1``), so
+    the runtime cannot recover logical-ness from the value, and only the
+    declaration — which the HIR carries as the name — knows it.
+
+    ``None`` unless at least one operand carries a usable type AND all of them
+    are LOGICAL: a call mixing LOGICAL with anything else is not conforming
+    (F2018 16.9.127 requires both operands of the same type), so guessing is
+    never better than keeping the flat entry.
+    """
+    from src.cpp_ir.cpp_types import CppArrayType, is_logical_cpp_type
+
+    saw = False
+    for _t in cpp_types:
+        if isinstance(_t, CppArrayType):
+            _t = _t.element_type
+        if _t is None:
+            continue
+        if not is_logical_cpp_type(_t):
+            # A NUMERIC or CHARACTER operand makes this not a LOGICAL call;
+            # an operand of no class at all (a FUNCTION result, a
+            # constructor) carries no information either way and is skipped.
+            if type_key_of_cpp_type(_t) is not None:
+                return None
+            continue
+        saw = True
+    return "logical" if saw else None
 
 
 def type_key_of_cpp_type(cpp_type: Any) -> str | None:

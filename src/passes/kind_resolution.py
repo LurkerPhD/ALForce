@@ -94,6 +94,10 @@ class KindResolutionPass(Pass):
                           "external_module_use"}
     produces: Set[str] = {"hir_units", "global_symbols", "module_vars",
                            "external_module_use"}
+    # module name → {PARAMETER name: its declaration}, and the PUBLIC subset
+    # of that table (built by ``_build_module_param_table`` in ``run``).
+    _module_params: Dict[str, Dict[str, HirSymbol]] = {}
+    _module_public_params: Dict[str, Set[str]] = {}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         gs = ctx.global_symbols
@@ -110,7 +114,8 @@ class KindResolutionPass(Pass):
         # makes "which module does this name come from" answerable per USE
         # statement (F2018 8.4.1.2): the imported name denotes the entity of
         # the module that was named, not whatever the flat table last held.
-        self._module_params = self._build_module_param_table(ctx.hir_units)
+        self._module_params, self._module_public_params = \
+            self._build_module_param_table(ctx.hir_units)
 
         for hu in ctx.hir_units:
             self._resolve_tree(hu, gs, flags, ctx, host_key=None)
@@ -147,32 +152,93 @@ class KindResolutionPass(Pass):
         return params
 
     @classmethod
-    def _build_module_param_table(cls, h_units: list) -> Dict[str, Dict[str, HirSymbol]]:
-        """module name (lower) → {PARAMETER name (lower): its declaration}."""
+    def _build_module_param_table(cls, h_units: list) -> Tuple[Dict[str, Dict[str, HirSymbol]], Dict[str, Set[str]]]:
+        """module name (lower) → {PARAMETER name (lower): its declaration},
+        and the PUBLIC subset of it.
+
+        An ONLY: list states what it imports by naming it, but a BARE
+        ``use m`` imports every public name the module offers, and answering
+        that needs the module's visibility — a property of the DECLARING
+        unit, not of the using one.
+        """
         table: Dict[str, Dict[str, HirSymbol]] = {}
+        public: Dict[str, Set[str]] = {}
         for hu in h_units:
             if hu.kind != HirUnitKind.MODULE or not hu.name:
                 continue
             params = cls._collect_params(hu)
             if params:
                 table.setdefault(hu.name.lower(), {}).update(params)
-        return table
+                public.setdefault(hu.name.lower(), set()).update(
+                    cls._public_param_names(hu, params))
+        return table, public
+
+    @staticmethod
+    def _public_param_names(hu: HirUnit, params: Dict[str, HirSymbol]) -> Set[str]:
+        """Which of *hu*'s PARAMETERs use association may import.
+
+        Visibility is resolved by ``hir.use_visibility.var_visibility`` — the
+        one rule shared with ModuleUsePass's export sets — from the
+        declaration's own attr-spec (a HIR declaration's symbol copy does not
+        carry the ``PRIVATE``/``PUBLIC`` flag, so the statement's attribute
+        list is read the way ``_collect_params`` reads ``PARAMETER``) and the
+        module's name lists / default.
+        """
+        from src.hir.use_visibility import var_visibility
+        explicit_public = {n.lower() for n in getattr(hu, 'public_names', [])}
+        explicit_private = {n.lower() for n in getattr(hu, 'private_names', [])}
+        default_private = bool(getattr(hu, 'private_default', False))
+        attrs_by_name: Dict[str, Set[str]] = {}
+        for stmt in hu.body:
+            if not isinstance(stmt, HirDeclaration):
+                continue
+            if not branch_scope.is_compiled(stmt):
+                continue
+            _a = {str(x).upper() for x in (stmt.attributes or [])}
+            for sym in stmt.variables:
+                attrs_by_name.setdefault(sym.name.lower(), set()).update(_a)
+        out: Set[str] = set()
+        for name, sym in params.items():
+            _a = attrs_by_name.get(name, set())
+            if var_visibility(
+                    name,
+                    bool(getattr(sym, 'is_private', False))
+                    or "PRIVATE" in _a,
+                    bool(getattr(sym, 'is_public', False))
+                    or "PUBLIC" in _a,
+                    default_private, explicit_public,
+                    explicit_private) == "public":
+                out.add(name)
+        return out
 
     def _imported_params(self, hu: HirUnit) -> Dict[str, tuple]:
         """Names this unit's USE statements import → (module, declaration).
 
-        Only names an ONLY: list (or a rename) spells out are recorded, and
-        that is sufficient for correctness: an ONLY: clause may name only a
-        PUBLIC entity, so the list itself is the authority for what is
-        imported — no visibility lookup is needed.  A bare ``USE m`` (no ONLY
-        clause) imports everything and carries no name list, so it is left to
-        the historical name-keyed path rather than guessed at here.
+        An ONLY: list names exactly what it imports, so it is its own
+        authority — no visibility lookup is needed (an ONLY: entry can only
+        name a PUBLIC entity).
+
+        A BARE ``USE m`` (no ONLY clause) imports every PUBLIC name the module
+        offers, and carries no list.  Leaving those to the name-keyed global
+        table made the answer depend on which module registered the spelling
+        first: ``use m1, only: i2`` then ``use m2`` (whose ``i1`` is 8) read
+        gfortran's 8 as m1's ``i1`` = 1, and the function was declared
+        1-byte-integer — measured on gap_dg_function_kinds_4, and again in the
+        CONTAINS child of gap_dg_function_charlen_2 where ``character(len=l)``
+        took the host's 5 instead of the module's 2.
+
+        A name two bare-used modules both offer is ambiguous (an invalid
+        program, F2018 11.2.2); it is then withdrawn so the historical
+        name-keyed fallback answers, rather than one module silently winning
+        by file order.
 
         The module is carried alongside the declaration: a parameter defined in
         terms of another parameter must be chained through ITS OWN module's
         table, or the chain walks back into the polluted global one.
         """
         imported: Dict[str, tuple] = {}
+        bare: Dict[str, tuple] = {}
+        ambiguous: Set[str] = set()
         for stmt in hu.body:
             if not isinstance(stmt, HirUseStmt):
                 continue
@@ -188,6 +254,20 @@ class KindResolutionPass(Pass):
                 # be a kind selector.
                 if sym is not None and local not in imported:
                     imported[local] = (mod, sym)
+            if getattr(stmt, 'only_flag', False):
+                continue
+            # The rename pairs of a bare USE were recorded above; the rest of
+            # the module's public constants are imported under their own
+            # spelling.
+            for name in self._module_public_params.get(mod, ()):
+                if name in imported:
+                    continue
+                if name in bare and bare[name][0] != mod:
+                    ambiguous.add(name)
+                bare.setdefault(name, (mod, mod_params[name]))
+        for name, entry in bare.items():
+            if name not in ambiguous:
+                imported.setdefault(name, entry)
         return imported
 
     def _eval_param(self, sym: HirSymbol, params: Dict[str, HirSymbol],

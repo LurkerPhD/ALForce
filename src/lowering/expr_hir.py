@@ -6457,6 +6457,16 @@ def _type_directed_name(name: str, raw_args: List[Optional[HirExpr]]) -> Optiona
     from src.intrinsics import type_directed_runtime_name, dominant_type_key
     _key = dominant_type_key(getattr(_a, 'cpp_type', None) for _a in raw_args)
     if _key is None:
+        # No NUMERIC class dominates.  LOGICAL is not one (it is not ranked
+        # among the numeric classes), but it is still a class the table may
+        # key on — MATMUL is defined with ``.AND.``/``.OR.`` for LOGICAL and
+        # with ``*``/``+`` otherwise, and its operands' storage type cannot
+        # tell the two apart (LOGICAL*1 IS ``int8_t``).  Asked only when the
+        # numeric answer is absent, so a numeric call is unchanged.
+        from src.intrinsics import logical_operand_type_key
+        _key = logical_operand_type_key(
+            getattr(_a, 'cpp_type', None) for _a in raw_args)
+    if _key is None:
         return None
     # A non-integral operand makes the whole expression real, as in Fortran,
     # and among reals the widest decides — but a COMPLEX operand outranks a
@@ -6587,6 +6597,19 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
                           ctx: LowerContext) -> CppExpression:
     """Lower an intrinsic function call to C++ runtime call."""
     from src.hir.nodes import HirVariable as _HirVar
+    # WHICH intrinsic a reference denotes is the name name resolution binds it
+    # to, not the local spelling.  The HIR's ``is_intrinsic`` flag is set from
+    # the local spelling (Phase 1 runs before USE association is known), so a
+    # USE-rename alias that happens to spell an intrinsic name is marked
+    # intrinsic here even though the alias denotes the USE-name:
+    # ``use reduction5, min => max, max => min`` makes ``max(1,5)`` the
+    # module's ``min`` (F2018 11.2.2 — the local name IS the use-associated
+    # entity).  ``name`` is the already-resolved spelling; reading
+    # ``expr.name`` below instead emitted max_int and the reference answered 5
+    # where gfortran answers 1 (gap_dg_use_rename_2).
+    if name and name.lower() != (expr.name or "").lower():
+        from dataclasses import replace as _dc_replace
+        expr = _dc_replace(expr, name=name)
     args_exprs = []
     # The HIR node each lowered argument came from, index-aligned with
     # ``args_exprs``.  Keying a decision on the lowered CppExpression alone

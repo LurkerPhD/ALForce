@@ -72,6 +72,29 @@ def module_proc_owner(name: str, ctx: Any, declaring_module: str = "") -> str:
     _caller = ctx.global_symbols.lookup_current(name.lower())
     if _caller is not None and getattr(_caller, 'is_external', False):
         return ""
+    # A LOCAL DATA declaration of the name outranks the map for the same
+    # reason an EXTERNAL one does, and by the same rule (F2018 15.4.3: a
+    # declaration in the unit's own scoping unit shadows every use- and
+    # host-associated entity of that name).  ``integer :: setbd`` inside a
+    # module's subroutine declares ``setbd`` there as an INTEGER — the
+    # declaration doubles as the (implicitly external) function's type — so
+    # the call reaches the top-level ``setbd``, not the module's ENTRY point
+    # of the same spelling.  A name the unit merely IMPORTED is not a local
+    # declaration: ModuleUsePass installs the module's OWN symbol, which for a
+    # module procedure carries ``is_procedure``, and an array actual never
+    # reaches here (the array-as-call arm claims it first).  So "a unit-scope
+    # symbol that is none of those" is exactly a local data declaration.
+    # Measured: gap_dg_contained_3 — nxtstg2's ``i = setbd()`` answered the
+    # module's 99 instead of the external 42.
+    if _caller is not None and not (
+            getattr(_caller, 'is_procedure', False)
+            or getattr(_caller, 'is_array', False)
+            or getattr(_caller, 'is_dummy', False)
+            or getattr(_caller, 'is_stmt_func', False)
+            or getattr(_caller, 'is_proc_pointer', False)
+            or getattr(_caller, 'is_parameter', False)
+            or getattr(_caller, 'is_bind_c', False)):
+        return ""
     if declaring_module:
         _decl = declaring_module.lower()
         _decl_members = ctx.module_proc_members.get(_decl)

@@ -48,8 +48,8 @@ from src.hir.nodes import (
     HirVariable, HirStructureDef, HirUnit, HirExpr, HirStructureMember,
     HirSymbol,
 )
-from src.cpp_ir.cpp_types import (CppArrayType, CppStringType, CppType,
-                                  char_kind_of)
+from src.cpp_ir.cpp_types import (CppArrayType, CppNamedType, CppStringType,
+                                  CppType, char_kind_of)
 
 
 class CharLenResolutionPass(Pass):
@@ -79,6 +79,7 @@ class CharLenResolutionPass(Pass):
         units = self._flatten_units(ctx.hir_units)
         self._decl_index: Optional[Dict[str, List[HirDeclaration]]] = \
             self._build_decl_index(units)
+        self._struct_defs = self._build_struct_def_index(units)
         try:
             for _round in range(len(units) + 1):
                 progress = False
@@ -157,6 +158,63 @@ class CharLenResolutionPass(Pass):
                 for sym in stmt.variables:
                     index.setdefault(sym.name.lower(), []).append(stmt)
         return index
+
+    @staticmethod
+    def _build_struct_def_index(units: List[HirUnit]) -> Dict[str, Any]:
+        """Derived-type name → its HirStructureDef.
+
+        A constant's VALUE may be a part reference (``z%name`` over a
+        constant array of a derived type), and the element's length is then
+        the MEMBER's declared CHARACTER length — a fact of the type's own
+        definition, which this pass can read before TypeDeclPass maps it.
+        """
+        out: Dict[str, Any] = {}
+        for hu in units:
+            for stmt in hu.body:
+                if isinstance(stmt, HirStructureDef) and stmt.name:
+                    out.setdefault(stmt.name.lower(), stmt)
+        return out
+
+    def _member_part_length(self, init: Any,
+                            ctx: PassContext) -> Optional[int]:
+        """Element CHARACTER length of a part reference over a constant.
+
+        ``character(len=*), parameter :: names2(2) = z%name`` (F2018 7.4.4.2:
+        the value is the part reference, and its length is the length of the
+        part) — the member's OWN declaration states it, so it is read from the
+        type definition rather than guessed from the (absent) character
+        channel, which answers a part reference of a non-scalar with None.
+        ``None`` when the operand is not such a reference, or the member is
+        not a CHARACTER with a compile-time length.
+        """
+        from src.hir.nodes import HirMemberAccess
+
+        node = init
+        # ``z%name`` may arrive with subscripts on the member itself.
+        if not isinstance(node, HirMemberAccess):
+            return None
+        target = node.target
+        name = getattr(target, 'name', None)
+        if not name:
+            return None
+        sym = ctx.global_symbols.get(str(name).lower())
+        cpp_type = getattr(sym, 'cpp_type', None)
+        while isinstance(cpp_type, CppArrayType):
+            cpp_type = cpp_type.element_type
+        if not isinstance(cpp_type, CppNamedType):
+            return None
+        struct = self._struct_defs.get((cpp_type.name or '').lower())
+        if struct is None:
+            return None
+        member_name = (node.member or '').lower()
+        for member in struct.members:
+            if (member.name or '').lower() != member_name:
+                continue
+            if not (member.var_type or '').upper().startswith("CHARACTER"):
+                return None
+            length = getattr(member, 'char_len', 0) or 0
+            return length if length > 0 else None
+        return None
 
     def _provider_pending(self, name: str) -> bool:
         """True when a LEN(sym) target's own length is not finalized yet.
@@ -380,6 +438,11 @@ class CharLenResolutionPass(Pass):
             if elem_len:
                 self._retype_symbol(sym, elem_len, ctx)
                 resolved = True
+                continue
+            part_len = self._member_part_length(sym.init_value, ctx)
+            if part_len:
+                self._retype_symbol(sym, part_len, ctx)
+                resolved = True
         return resolved
 
     @staticmethod
@@ -444,8 +507,18 @@ class CharLenResolutionPass(Pass):
         """
         from src.hir.const_expr import character_constant_value
         from src.hir.nodes import HirArrayConstructor, HirImpliedDo
-        if not isinstance(init, HirArrayConstructor) or not init.elements:
+        if not isinstance(init, HirArrayConstructor):
             return None
+        if not init.elements:
+            # An EMPTY constructor still states its element type when it
+            # carries a type-spec, and F2018 7.4.4.2 makes that spec the
+            # element's length: ``character(*), parameter :: t(*) =
+            # [ character(31) :: ]`` declares LEN 31 with zero elements.
+            # Reading the values instead answered 0, so LEN(t) was 0 where
+            # gfortran answers 31 (measured: gap_dg_pr65429, STOP 2).
+            _spec = getattr(init, 'type_spec', None)
+            _len = getattr(_spec, 'length', None) if _spec is not None else None
+            return _len if isinstance(_len, int) and _len > 0 else None
         longest = 0
         for elem in init.elements:
             if elem is None:

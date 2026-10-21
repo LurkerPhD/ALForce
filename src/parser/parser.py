@@ -18,8 +18,8 @@ from src.ast_nodes import (
     Stop, IoStatement, Format, DataStmt, SelectCase, SelectType,
     WhereConstruct, ForallConstruct,
     BinaryOp, UnaryOp, Literal, Identifier, ArrayRef, FunctionCall,
-    SubstringRef, ImpliedDo, ArrayConstructor, Allocate, Deallocate,
-    NullifyStmt, UseStmt,
+    ArrayConstructor,
+    SubstringRef, ImpliedDo, Allocate, Deallocate, NullifyStmt, UseStmt,
     MemberAccess, TypeDeclaration, TypeMember,
     StructureDeclaration, InterfaceBlock,
     FortranType,
@@ -141,12 +141,61 @@ class FortranParser(_ExprMixin):
         self.diagnostics = diagnostics
         # Accumulated PARAMETER values: name.lower() -> int
         self._param_values: Dict[str, int] = {}
+        # Names in ``_param_values`` declared by a HOST of the unit being
+        # parsed, i.e. reachable only by host association.  See
+        # ``_param_value`` for why such a name must not be folded into a
+        # declaration of the inner unit.
+        self._host_param_names: set = set()
         # Accumulated NAMELIST group names: group_name.lower() -> bool
         self._namelist_groups: set = set()
         # Top-level cpp directives met BEFORE a unit, waiting for the unit
         # that follows (see :meth:`_flush_directives`).  A directive is not a
         # Fortran statement, so it must not start an implied program.
         self._pending_directives: list = []
+
+    def _record_param_value(self, name: str, value: int) -> None:
+        """Record a named constant DECLARED by the unit being parsed.
+
+        The single write point for ``_param_values``, so "this name is the
+        current unit's OWN constant" is recorded beside the value: a name this
+        unit declares stops being a host-associated name (see
+        ``_param_value``) — its own declaration is what it now denotes.
+        """
+        low = name.lower()
+        self._param_values[low] = value
+        self._host_param_names.discard(low)
+
+    def _param_value(self, name: str) -> Optional[int]:
+        """The PARAMETER value *name* may be folded to at PARSE time, or None.
+
+        ``_param_values`` is ONE flat table for the whole top-level unit, so a
+        CONTAINS child's table also holds the HOST's named constants.  A host
+        constant is reachable in the child by host association — but a name
+        the child itself USE-associates denotes the used module's entity and
+        SHADOWS the host one (F2018 19.5.4; ``use m2`` after a host
+        ``integer, parameter :: i1 = 4`` makes ``i1`` the module's 8).  The
+        used module's constants are not visible at parse time, so a host name
+        folded here is a GUESS that the later resolution passes cannot undo —
+        the fold erases the marker.
+
+        Answering None for such a name keeps the symbol in the declaration as
+        a length / kind MARKER, which is the representation the resolution
+        passes (``CharLenResolutionPass`` / ``KindResolutionPass``) read with
+        the scoped symbol table — where the USE-imported constant has already
+        been installed and host association is the fallback rather than the
+        authority.  The value is therefore never lost, only resolved one
+        layer later, where the question can be answered correctly.
+
+        Measured: gap_dg_function_kinds_4's ``integer(i1) function two()``
+        folded the host's ``i1 = 4`` and answered KIND 4 where the unit's
+        ``use m2`` makes it 8; gap_dg_function_charlen_2's
+        ``character(len = l) function f()`` folded the host's ``l = 5``
+        where its ``use m`` declares 2.
+        """
+        low = name.lower()
+        if low in self._host_param_names:
+            return None
+        return self._param_values.get(low)
 
     def _eval_param_expr(self, expr: ASTNode) -> Optional[int]:
         """Recursively evaluate a PARAMETER value expression to an integer.
@@ -161,7 +210,7 @@ class FortranParser(_ExprMixin):
             except (ValueError, TypeError):
                 return None
         if isinstance(expr, Identifier):
-            return self._param_values.get(expr.name.lower())
+            return self._param_value(expr.name)
         if isinstance(expr, UnaryOp):
             operand = self._eval_param_expr(expr.operand)
             if operand is not None and expr.op == "-":
@@ -258,7 +307,7 @@ class FortranParser(_ExprMixin):
             except (ValueError, TypeError):
                 return None
         if isinstance(a0, Identifier):
-            return self._param_values.get(a0.name.lower())
+            return self._param_value(a0.name)
         return None
 
     def peek(self) -> Token:
@@ -451,6 +500,7 @@ class FortranParser(_ExprMixin):
         B's CHARACTER*(N).
         """
         self._param_values = {}
+        self._host_param_names = set()
         self._namelist_groups = set()
         if hasattr(self, '_pending_decls'):
             self._pending_decls: List[ASTNode] = []
@@ -1301,7 +1351,7 @@ class FortranParser(_ExprMixin):
                     lit = _Lit(value=value, lit_type="INTEGER")
                     decl.variables.append(
                         _VI(name=name, initial_value=lit))
-                    self._param_values[name.lower()] = value
+                    self._record_param_value(name, value)
                     value += 1
                     if self.match(TokenKind.DELIMITER, ","):
                         self.advance()
@@ -1830,7 +1880,21 @@ class FortranParser(_ExprMixin):
 
         ``func`` is whatever hosts the CONTAINS section (a Program,
         Subroutine or Function); only its ``contains`` list is written.
+
+        Entering the child marks every constant currently visible as
+        HOST-associated, and leaving restores the host's own view: a name the
+        child declares becomes its own again (``_record_param_value``), and a
+        name it only inherits must not be folded into the child's
+        declarations (see ``_param_value``).
         """
+        _outer_host = self._host_param_names
+        self._host_param_names = set(self._param_values)
+        try:
+            self._parse_one_contained_body(func)
+        finally:
+            self._host_param_names = _outer_host
+
+    def _parse_one_contained_body(self, func: _HasContains) -> None:
         is_elemental, is_pure = self._skip_func_prefixes()
         if self.peek().kind != TokenKind.KEYWORD:
             return  # stray token after prefixes — loop re-checks
@@ -4698,8 +4762,9 @@ class FortranParser(_ExprMixin):
                 # PARAMETER, and it is routed through it rather than folded
                 # a second time here.
                 return self._fold_kind_inquiry(ident)
-            if ident.lower() in self._param_values:
-                return self._param_values[ident.lower()], ""
+            _pv = self._param_value(ident)
+            if _pv is not None:
+                return _pv, ""
             return 0, ident
         return 0, ""
 
@@ -4912,7 +4977,7 @@ class FortranParser(_ExprMixin):
                 if _vi.initial_value is not None and isinstance(_vi.initial_value, (Literal, UnaryOp, BinaryOp, FunctionCall)):
                     _resolved = self._eval_param_expr(_vi.initial_value)
                     if _resolved is not None:
-                        self._param_values[_vi.name.lower()] = _resolved
+                        self._record_param_value(_vi.name, _resolved)
 
     def _populate_fortran_types(self, decl: Declaration, var_type: str,
                                 kind: int, length: int) -> None:
@@ -5492,14 +5557,14 @@ class FortranParser(_ExprMixin):
             # Store numeric PARAMETER values for CHARACTER length resolution
             if isinstance(value, Literal) and value.lit_type == "INTEGER":
                 try:
-                    self._param_values[name.lower()] = int(value.value)
+                    self._record_param_value(name, int(value.value))
                 except (ValueError, TypeError):
                     pass
             elif value is not None:
                 # Try to recursively resolve compound expressions (e.g., size=base-1)
                 resolved = self._eval_param_expr(value)
                 if resolved is not None:
-                    self._param_values[name.lower()] = resolved
+                    self._record_param_value(name, resolved)
             decl.variables.append(VariableInfo(name=name, initial_value=value))
         return decl
 

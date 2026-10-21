@@ -2293,12 +2293,18 @@ void cblas_zgemm(int, int, int, int, int, int, const void*, const void*, int,
 // ── The two element operations a matrix product is built from ──
 // F2018 16.9.110 gives MATMUL a definition per element type, and for LOGICAL
 // the product is ``.AND.`` and the sum is ``.OR.`` (there is no LOGICAL
-// MULTIPLY, so ``*``/``+`` are not available at all — ``f2c_l4`` defines
-// neither, and the generic kernel below failed to instantiate).  Every
-// kernel in this file builds its result out of these two operations, so the
-// rule is stated once and no kernel can be right for one element type and
-// wrong for another.
-template<typename T, bool = is_logical_elem<T>::value>
+// MULTIPLY, so ``*``/``+`` are not available at all).  Every kernel in this
+// file builds its result out of these two operations, so the rule is stated
+// once and no kernel can be right for one element type and wrong for another.
+//
+// The default is ARITHMETIC: ``is_logical_elem<T>`` cannot answer for the
+// LOGICAL kinds whose storage aliases an INTEGER (``f2c_l1`` IS ``f2c_i1``),
+// so asking it turned every INTEGER*1/INTEGER*2 MATMUL into a boolean product
+// — ``matmul(a,a)`` on ``integer(kind=1) :: a(2,2)`` answered 1 where gfortran
+// answers 7 (measured: gap_dg_intrinsic_intkinds_1, STOP 5).  The Fortran
+// DECLARATION is the authority, the lowering knows it, and it states a
+// LOGICAL MATMUL by calling ``matmul_logical`` (below).
+template<typename T, bool = false>
 struct _mm_ops {
     static T mul(const T& a, const T& b) { return a * b; }
     static T add(const T& a, const T& b) { return a + b; }
@@ -2323,10 +2329,18 @@ struct _mm_ops<T, true> {
 // destination by their contiguous index, so it needs no blocking to be
 // memory-friendly, and it is trivially correct for element types that have
 // only * and + — or, for LOGICAL, only ``.AND.`` and ``.OR.`` (_mm_ops).
-template<typename T>
+//
+// ``LOGICAL`` is a TEMPLATE argument, not the defaulted one, because the
+// type cannot always answer it: ``f2c_l1``/``f2c_l2`` ARE ``f2c_i1``/``f2c_i2``
+// (the aliased LOGICAL kinds), so ``is_logical_elem<int8_t>`` is true for an
+// INTEGER*1 array too and the defaulted ops turned every INTEGER*1 MATMUL into
+// a boolean product — ``matmul(a,a)`` on ``integer(kind=1) :: a(2,2)`` answered
+// 1 where gfortran answers 7 (measured: gap_dg_intrinsic_intkinds_1, STOP 5).
+// The caller that KNOWS the semantic type states it (``matmul_logical``).
+template<typename T, bool LOGICAL = false>
 inline void _mm_portable(T* __restrict c, const T* __restrict a,
                          const T* __restrict b, int m, int k, int n) {
-    using O = _mm_ops<T>;
+    using O = _mm_ops<T, LOGICAL>;
     for (int i = 0; i < m * n; ++i) c[i] = T(0);
     for (int l = 0; l < k; ++l) {
         const T* __restrict ap = a + (size_t)l * m;
@@ -2442,6 +2456,56 @@ template<typename T>
 inline arr<T, 1> matmul(const arr<T, 2>& a, const arr<T, 1>& b) { return _matmul_mv(a, b); }
 template<typename T>
 inline arr<T, 1> matmul(const arr<T, 1>& a, const arr<T, 2>& b) { return _matmul_vm(a, b); }
+
+// ── MATMUL over LOGICAL operands — the semantic type stated by the CALLER ──
+// F2018 16.9.127 gives a LOGICAL MATMUL ``.AND.``/``.OR.`` semantics, and a
+// LOGICAL*1 or LOGICAL*2 array is the same C++ type as INTEGER*1 / INTEGER*2,
+// so the element type cannot select the operations (see ``_mm_portable``).
+// The Fortran DECLARATION is the authority, and the lowering knows it, so it
+// emits these spellings instead.  Same three shapes as ``matmul``.
+template<typename T>
+inline arr<T, 2> _matmul_2d_logical(const arr<T, 2>& a, const arr<T, 2>& b) {
+    const int m = a.extent(0), k = a.extent(1), n = b.extent(1);
+    arr<T, 2> r(std::array<int, 2>{m, n});
+    _mm_portable<T, true>(r._data.data(), a.data(), b.data(), m, k, n);
+    return r;
+}
+
+template<typename T>
+inline arr<T, 1> _matmul_mv_logical(const arr<T, 2>& a, const arr<T, 1>& b) {
+    const int m = a.extent(0), n = a.extent(1);
+    arr<T, 1> r(std::array<int, 1>{m});
+    _mm_portable<T, true>(r._data.data(), a.data(), b.data(), m, n, 1);
+    return r;
+}
+
+template<typename T>
+inline arr<T, 1> _matmul_vm_logical(const arr<T, 1>& a, const arr<T, 2>& b) {
+    using O = _mm_ops<T, true>;
+    const int n = a.extent(0), m = b.extent(1);
+    arr<T, 1> r(std::array<int, 1>{m});
+    T* __restrict rp = r._data.data();
+    for (int j = 0; j < m; ++j) {
+        const T* __restrict bp = b.data() + (size_t)j * n;
+        T s = T(0);
+        for (int i = 0; i < n; ++i) s = O::add(s, O::mul(a.data()[i], bp[i]));
+        rp[j] = s;
+    }
+    return r;
+}
+
+template<typename T>
+inline arr<T, 2> matmul_logical(const arr<T, 2>& a, const arr<T, 2>& b) {
+    return _matmul_2d_logical(a, b);
+}
+template<typename T>
+inline arr<T, 1> matmul_logical(const arr<T, 2>& a, const arr<T, 1>& b) {
+    return _matmul_mv_logical(a, b);
+}
+template<typename T>
+inline arr<T, 1> matmul_logical(const arr<T, 1>& a, const arr<T, 2>& b) {
+    return _matmul_vm_logical(a, b);
+}
 
 // ── MATMUL between arrays of DIFFERENT element types ───────────
 // F2018 16.9.127 does not require the two operands to share a type: the

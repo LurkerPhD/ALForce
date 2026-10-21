@@ -18,6 +18,7 @@
 #include <mutex>
 #include <unistd.h>
 #include "f2c_data.h"
+#include "part_ref.h"      // part_ref_rows — the derived-array I/O item group
 #include "unit_manager.h"
 
 namespace f2c {
@@ -4321,6 +4322,33 @@ struct write_builder {
         return *this;
     }
 
+    // ── operator, for a GROUP of part references over one array ──
+    // An array of a derived type contributes EACH ELEMENT's components, in
+    // element order (F2018 12.6.4.8).  Emitting one ``part_ref`` per
+    // component walked the array once per component instead, which is
+    // component-major (measured: gap_dg_array_memcpy_5's ``print *, a`` gave
+    // ``0 0 uvwxyz`` where gfortran gives ``0 uvw 0 xyz``).  The group walks
+    // the base once and hands every component of an element over before
+    // advancing — see ``part_ref_rows`` in part_ref.h.
+    template<typename Base, typename... Accs>
+    write_builder& operator,(const f2c::part_ref_rows<Base, Accs...>& rows) {
+        if (!fp || _suppressed || _rejected) return *this;
+        if (is_unformatted) {
+            _unformatted_begin_record();
+            rows.for_each([this](const auto& val) {
+                _unf_append_bytes(&val, sizeof(std::decay_t<decltype(val)>));
+            });
+        } else if (fmt) {
+            rows.for_each([this](const auto& val) { write_one_fmt(val); });
+        } else {
+            rows.for_each([this](const auto& val) {
+                this->write_one_default(val);
+            });
+            first = false;
+        }
+        return *this;
+    }
+
     // ── operator, for implied-DO (formatted mode) ──
     template<typename F, typename R>
     write_builder& operator,(const implied_do<F, R>& ido) {
@@ -6529,6 +6557,18 @@ struct sprintf_builder {
         return *this;
     }
 
+    // ── A GROUP of part references over one array ──
+    // The internal-file twin of write_builder's overload: an array of a
+    // derived type contributes each ELEMENT's components, in element order
+    // (F2018 12.6.4.8).  See ``part_ref_rows`` in part_ref.h.
+    template<typename Base, typename... Accs>
+    sprintf_builder& operator,(const f2c::part_ref_rows<Base, Accs...>& rows) {
+        rows.for_each([this](const auto& val) {
+            (*this), val;
+        });
+        return *this;
+    }
+
     // ── Implied-DO ──
     template<typename Func, typename R>
     sprintf_builder& operator,(const implied_do<Func, R>& ido) {
@@ -6991,6 +7031,17 @@ struct sprintf_list_builder {
         if (et > 0 && p) memcpy(_buf + _pos, p, et);
         _pos += et;
         _buf[_pos] = '\0';
+    }
+
+    // ── A GROUP of part references over one array ──
+    // The list-directed internal-file twin: an array of a derived type
+    // contributes each ELEMENT's components, in element order (F2018
+    // 12.6.4.8).  See ``part_ref_rows`` in part_ref.h.
+    template<typename Base, typename... Accs>
+    sprintf_list_builder& operator,(
+            const f2c::part_ref_rows<Base, Accs...>& rows) {
+        rows.for_each([this](const auto& v) { (*this), v; });
+        return *this;
     }
 
     template<typename T>

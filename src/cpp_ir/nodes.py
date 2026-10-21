@@ -217,6 +217,14 @@ class CppParam:
     # (and hence the caller's actual, F2018 15.5.2.4) DEALLOCATED on entry.
     # The prologue states it once, where the dummy is bound.
     is_intent_out: bool = False
+    # INTENT(OUT) on a derived-type dummy whose type DECLARES a default
+    # initializer: F2018 8.5.10 makes the dummy's components undefined on
+    # entry "except that any component that has default initialization
+    # becomes defined with its default initialization", and the prologue
+    # applies that default to the CALLER's object (15.5.2.4).  Decided by
+    # ``abi.calling.resets_default_init`` — the declaration layer that holds
+    # the type table — so the emitter spells a statement, never a rule.
+    resets_default_init: bool = False
     is_value: bool = False               # BIND(C) VALUE: passed by value (not void*)
     # Fortran VALUE attribute on a NON-BIND(C) dummy.  Such a dummy is a copy
     # of the actual (F2018 8.5.9: no association with it, so a definition in

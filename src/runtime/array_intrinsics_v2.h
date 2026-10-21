@@ -806,6 +806,10 @@ F2C_BEST_REDUCTION_DESC(minval, reduce_step_min, reduce_finish_min)
              typename std::enable_if_t<Rank == 1, int> = 0>                     \
     inline arr<R, 1> NAME(const fortran_array<T, Rank>& a, M m) {               \
         if (!static_cast<bool>(m)) return _index_vector<R>(R(0));               \
+        /* A zero-size ARRAY has no element to select (16.9.123): the         \
+           answer is 0, not the first position the fold below would report.   \
+           Same rule the DIM-absent whole-array form states. */                \
+        if (a.size() <= 0) return _index_vector<R>(R(0));                       \
         int idx = 0;                                                            \
         for (ptrdiff_t i = 1; i < a.size(); ++i)                                \
             if (GT(a.flat_elem(static_cast<int>(i)), a.flat_elem(idx)))         \
@@ -1751,6 +1755,8 @@ inline R minloc(const A& a, int dim) {
         using T = std::remove_cv_t<std::remove_pointer_t<decltype(a.data())>>;\
         if (!static_cast<bool>(m))                                             \
             return _index_vector<R>(R(0));   /* nothing selected */            \
+        /* A zero-size ARRAY selects nothing either — 0, not position 1. */  \
+        if (a.capacity() <= 0) return _index_vector<R>(R(0));                  \
         auto* d = a.data(); int idx = 0;                                       \
         for (int i = 1; i < (int)a.capacity(); i++)                            \
             if (GT(d[i], d[idx])) idx = i;                                     \

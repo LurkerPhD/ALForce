@@ -4040,6 +4040,7 @@ class LowerToCppIRPass(Pass):
             # dummy deallocates the caller's actual on entry exactly as a
             # top-level one does.
             from src.abi.calling import ownership_attrs as _own_attrs
+            from src.lowering.unit_hir import intent_out_reset as _io_reset
             # The child's CHARACTER dummy keeps the length its DECLARATION
             # states (F2018 8.5.8), rendered in the child's own scope —
             # exactly as ``unit_hir.build_unit_params`` does for a top-level
@@ -4062,7 +4063,9 @@ class LowerToCppIRPass(Pass):
                 is_assumed_char=hp.is_assumed_char,
                 assumed_char_len_expr=_c_declared_len,
                 is_value_copy=value_copy_flag(hp, child_hu.is_bind_c),
-                **_own_attrs(_csym)))
+                **_own_attrs(_csym),
+                **_io_reset(_csym, ptype, _struct_type_map(
+                    getattr(ctx, 'struct_defs', None)))))
             if needs_hidden_char_len(hp.is_assumed_char, ptype):
                 # Same hidden-length ABI as top-level units
                 # (unit_hir.build_unit_params — fixed-length CHARACTER
@@ -5886,7 +5889,14 @@ class LowerToCppIRPass(Pass):
         tgt = getattr(stmt, 'target', None)
         val = getattr(stmt, 'value', None)
         if not isinstance(tgt, HirVariable) or not tgt.name:
-            return [], [], lambda: None
+            # An ARRAY SECTION target (``b(2:3) = c``) is a designator of
+            # finalizable elements too, and F2018 7.5.6.3(1) finalizes the
+            # variable the assignment defines — here, the SECTION, which the
+            # rank-N final subroutine receives whole.  Measured:
+            # gap_dg_finalize_40's ``b(2:3) = c`` never called the rank-1
+            # final, so ``final_calls`` stayed 0.
+            pre_sec = self._finalize_section_target(tgt, declared, lctx)
+            return pre_sec, [], lambda: None
 
         pre: List[CppStatement] = []
         post: List[CppStatement] = []
@@ -5914,6 +5924,50 @@ class LowerToCppIRPass(Pass):
                 and _is_finalizable_type(lctx, ttype.name):
             pre.extend(_finalize_object(tgt.name, ttype, 0, lctx, _lower_call))
         return pre, post, restore
+
+    def _finalize_section_target(self, tgt: Any, declared: Dict[str, Any],
+                                 lctx: LowerContext) -> List[CppStatement]:
+        """Statements finalizing an ARRAY SECTION the assignment defines.
+
+        F2018 7.5.6.3(1) finalizes the variable before the store, and for
+        ``b(2:3) = c`` that variable is the SECTION: its elements are the
+        ones being replaced, and the RANK-N final subroutine is the one taken
+        (F2018 9.7.3.2).  The section designator is read for what it IS —
+        the number of range subscripts states its rank (a scalar subscript
+        drops its dimension) — and handed to ``finalize_expression``.
+
+        ``[]`` for anything else: a scalar-subscripted element is a
+        different designator (``b(2) = c`` defines one element, whose
+        rank-0 final the existing object path states).
+        """
+        from src.hir.nodes import HirArrayRef, HirSubstringRef
+        from src.cpp_ir.cpp_types import (CppArrayType as _ArrT,
+                                          CppNamedType as _NamedT)
+        from src.lowering.final_hir import finalize_expression as _fin_expr
+
+        if not isinstance(tgt, (HirArrayRef, HirSubstringRef)):
+            return []
+        if not tgt.name:
+            return []
+        if isinstance(tgt, HirSubstringRef):
+            # A rank-ONE section is spelled as the substring node by the
+            # parser (the same node the whole runtime treats as a 1-D
+            # section), so its section-ness is that a range is written.
+            if tgt.start is None and tgt.end is None:
+                return []
+            rank = 1
+        else:
+            idx = getattr(tgt, 'indices', None) or []
+            rank = sum(1 for i in idx if isinstance(i, (list, tuple)))
+        if rank <= 0:
+            return []
+        arr_t = declared.get(tgt.name.lower())
+        if not isinstance(arr_t, _ArrT):
+            return []
+        elem = arr_t.element_type
+        if not isinstance(elem, _NamedT)                 or not _is_finalizable_type(lctx, elem.name):
+            return []
+        return _fin_expr(tgt, elem.name, rank, lctx, _lower_call)
 
     def _finalize_assignment_value(self, val: Any, set_expr: Callable,
                                    lctx: LowerContext,

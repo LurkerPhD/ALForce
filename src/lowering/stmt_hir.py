@@ -6606,24 +6606,27 @@ def _lower_hir_pointer_assign(stmt: HirPointerAssignment, ctx: LowerContext) -> 
                     name=_rn("PTR_ARRAY_BIND_WHOLE"),
                     args=[p_ref, _base]))]
             from src.lowering.expr_hir import _is_array_value_expr as _iav
+            # A WHOLE-ARRAY PART REFERENCE (``p => t1%i``, F2018 9.7.2)
+            # denotes an array whose elements are a COMPONENT of every base
+            # element, so they live in the BASE's storage at a constant
+            # offset and a constant distance apart.  Materializing it —
+            # what the section path below does — copies them into a
+            # temporary, and the pointer then designates memory no write can
+            # reach: measured on gap_dg_subref_array_pointer_4, whose
+            # ``Q(1:3:2) = 999`` through ``P => T1%I`` left T1 untouched
+            # (STOP 1).  The runtime's ``ptr_array::bind_to(part_ref_view)``
+            # is exactly this association (a strided, non-owning view of the
+            # base), so the view is bound directly.
+            if getattr(stmt.target, 'part_ref_of_array', False):
+                return [CppExprStmt(expr_obj=CppMethodCall(
+                    target=p_ref, method="bind_to", args=[target_expr]))]
             if stmt.is_array or _is_slice_target(stmt.target) \
-                    or getattr(stmt.target, 'part_ref_of_array', False) \
                     or _iav(stmt.target, ctx):
-                # A WHOLE-ARRAY PART REFERENCE (``array1d => solution%x``,
-                # F2018 9.7.2) denotes an array too.  Its elements are the
-                # component of every element of the base, so they are not a
-                # contiguous run of the pointer's element type — the
-                # association is over the materialized value, exactly like
-                # the section below.  Read from the flag the type pass set on
-                # the node (``part_ref_of_array``), never from the spelling:
-                # the member reference is TYPED as the component's scalar.
-                # ``p => a(lo:hi, j)`` — the target is a SECTION, and an
-                # array pointer binds to an ARRAY (``bind_to``), not to an
-                # element address.  A section that is not a plain name is
-                # materialized ONCE into a block-lived temporary, so the
-                # association outlives the full expression (the scalar
-                # fallback's ``p = &target`` took the address of a prvalue
-                # and did not compile at all).
+                # A SECTION is not a designator of the base's storage in the
+                # shape the pointer can record (its rank, strides and bounds
+                # are the section's own), so it is materialized ONCE into a
+                # block-lived temporary and the pointer binds to that — the
+                # association then outlives the full expression.
                 ctx.select_counter += 1
                 tmp = f"_f2c_ptrtmp_{ctx.select_counter}"
                 # A SECTION's own rank is the number of SUBSCRIPTED dims

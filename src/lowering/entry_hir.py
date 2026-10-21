@@ -26,15 +26,16 @@ from src.cpp_ir.cpp_types import (
 from src.hir.implicit import default_implicit_cpp_type
 from src.hir.nodes import HirEntry, HirDeclaration, HirUnit, HirUnitKind
 from src.hir.entries import entry_names_of
+from src.hir.struct_ctor import struct_type_map as _struct_type_map
 from src.lowering.stmt_hir import _lower_hir_decl
-from src.lowering.unit_hir import finalize_params
+from src.lowering.unit_hir import finalize_params, intent_out_reset
 
 if TYPE_CHECKING:
     from src.passes.infrastructure import PassContext
 from src.abi.mangle import safe_ident as _safe_ident
 from src.abi.calling import (
-    needs_hidden_char_len, is_hidden_len_param, hidden_len_param_name,
-    ownership_attrs, value_copy_flag,
+    needs_hidden_char_len, is_hidden_len_param,
+    hidden_len_param_name, ownership_attrs, value_copy_flag,
 )
 from src.abi.names import F2C_INTEGER_CTOR
 from src.type_mapping import f2c_len_type_name, bind_c_interop_element_type
@@ -409,6 +410,10 @@ def _build_entry_params(entry: HirEntry, hu: HirUnit, ctx: PassContext,
                                      is_value_copy=value_copy_flag(hp, hu.is_bind_c),
                                      is_bind_c_byaddr=_is_byaddr,
                                      **ownership_attrs(gs_sym),
+                                     **intent_out_reset(
+                                         gs_sym, ptype, _struct_type_map(
+                                             getattr(ctx, 'struct_defs',
+                                                     None))),
                                      bind_c_abi_type=_c_abi))
         if _needs_len:
             # The hidden CHARACTER-length slot name derives from the SAME

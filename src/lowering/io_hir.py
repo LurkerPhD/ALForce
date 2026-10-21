@@ -664,17 +664,23 @@ def _lower_io_items(io_type: str, io_items: List[Optional[HirExpr]],
             # element order).  ``_expand_derived_type_item`` cannot state
             # that for a CARRIER it cannot subscript — an array-valued
             # function result, a section — so the component walk is spelled
-            # here as the runtime's ``part_ref`` view over the whole array,
-            # which is the same view a whole-array part reference over a
-            # named array emits.  The runtime has no Fortran knowledge of a
+            # here as the runtime's ``part_ref_rows`` group over the whole
+            # array, which is the same view family a whole-array part
+            # reference emits.  The runtime has no Fortran knowledge of a
             # struct's fields, which is why this must happen here.
+            #
+            # ONE group, not one view per component: the elements are the
+            # OUTER walk (F2018 12.6.4.8 — "in element order"), so emitting
+            # a separate view per component made the write path visit the
+            # array once per component, i.e. component-major (measured:
+            # gap_dg_array_memcpy_5's ``print *, a`` gave ``0 0 uvwxyz``
+            # where gfortran gives ``0 uvw 0 xyz``).
             _paths = _derived_array_component_paths(sub, ctx) \
                 if is_formatted else None
             if _paths:
                 _arr = lower_expr(sub, ctx)
                 if _arr is not None:
-                    item_exprs.extend(
-                        _part_ref_component(_arr, path) for path in _paths)
+                    item_exprs.append(_part_ref_row_group(_arr, _paths))
                     continue
             e = lower_expr(sub, ctx)
             if e is not None:
@@ -804,15 +810,35 @@ def _derived_array_component_paths(item: HirExpr, ctx: LowerContext
 def _part_ref_component(arr: CppExpression,
                         path: Tuple[str, ...]) -> CppExpression:
     """``f2c::part_ref(arr, [](auto& _e) { return _e.<path>; })``."""
+    return CppFunctionCall(
+        name=_rn("PART_REF"),
+        args=[arr, _part_accessor(path)],
+        is_intrinsic=True)
+
+
+def _part_ref_row_group(arr: CppExpression,
+                        paths: List[Tuple[str, ...]]) -> CppExpression:
+    """``f2c::part_ref_rows_of(arr, <accessor>, <accessor>, ...)``.
+
+    ONE item whose walk is PER ELEMENT over every accessor — what a
+    derived-type array's I/O list contribution requires (F2018 12.6.4.8:
+    each element's components, in element order).  See ``part_ref_rows`` in
+    part_ref.h for why per-component views cannot state that.
+    """
+    return CppFunctionCall(
+        name=_rn("PART_REF_ROWS"),
+        args=[arr] + [_part_accessor(path) for path in paths],
+        is_intrinsic=True)
+
+
+def _part_accessor(path: Tuple[str, ...]) -> CppExpression:
+    """``[](auto& _e) -> auto& { return _e.<path>; }`` — one component."""
     body: Any = "_e"
     for mname in path:
         body = CppMemberAccess(target=CppLiteral(value=body),
                                member=_safe_ident(mname))
-    return CppFunctionCall(
-        name=_rn("PART_REF"),
-        args=[arr, CppLambdaExpr(capture="&", params=["auto& _e"], body=body,
-                                 return_type="auto&")],
-        is_intrinsic=True)
+    return CppLambdaExpr(capture="&", params=["auto& _e"], body=body,
+                         return_type="auto&")
 
 
 def _component_access(item: HirExpr, path: Tuple[str, ...],

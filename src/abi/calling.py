@@ -316,8 +316,48 @@ def expand_void_params(params: Iterable[CppParam]) -> Tuple[List[str], List[str]
     _emit_array_derefs(void_params, used_void_names, deref_lines)
     _emit_assumed_char_derefs(assumed_char_params, used_void_names, deref_lines)
     _emit_intent_out_deallocs(params, deref_lines)
+    _emit_intent_out_default_inits(params, deref_lines)
 
     return deref_lines, decl_lines
+
+
+def _emit_intent_out_default_inits(params: Iterable[CppParam],
+                                   deref_lines: List[str]) -> None:
+    """Re-apply a derived type's default initialization to INTENT(OUT) dummies.
+
+    F2018 8.5.10: an ``INTENT(OUT)`` dummy "becomes undefined on entry to the
+    procedure, except that any component that has default initialization
+    becomes defined with its default initialization".  The dummy denotes the
+    CALLER's object (15.5.2.4), so this is a write the caller observes.
+
+    Without it an ``INTENT(OUT)`` dummy kept whatever the caller's object last
+    held — measured on gap_dg_class_array_14, whose ``class(typ1),
+    intent(out), optional :: y1`` must reset ``i`` to its default 6 and left
+    it at the caller's 77 (STOP 1).
+
+    The DECISION is the declaration layer's (``resets_default_init``, carried
+    on the parameter); this only spells it.
+    """
+    from src.cpp_ir.cpp_types import CppNamedType
+    for p in params:
+        if not (p.is_void_ptr and p.resets_default_init):
+            continue
+        if not p.name:
+            continue
+        t = p.type
+        if not isinstance(t, CppNamedType) or not t.name:
+            continue
+        if p.is_optional:
+            # An OPTIONAL dummy has no unconditional binding (its slot may
+            # be null), so the entry action is guarded on the slot — the
+            # same reason the deref block leaves optional dummies inline.
+            vname = param_void_ptr_name(p)
+            deref_lines.append(
+                f"if ({vname}) *static_cast<{t.name}*>({vname}) = "
+                f"{t.name}{{}};")
+            continue
+        name = _safe_param_name(p)
+        deref_lines.append(f"{name} = {t.name}{{}};")
 
 
 def _emit_intent_out_deallocs(params: Iterable[CppParam],
@@ -676,6 +716,31 @@ def _emit_array_derefs(void_params: Iterable[CppParam],
             continue
 
         n = len(p.type.extents)
+        # An UNLIMITED POLYMORPHIC array dummy ALWAYS binds the tag-carrying
+        # descriptor (``f2c::poly_array<N>``), whatever its shape: the CALL
+        # SITE builds exactly that object for any ``class(*)`` array actual
+        # (``abi.call_lowering.poly_array_arg``), and the descriptor carries
+        # both the dynamic type and the run-time shape.  Binding an
+        # EXPLICIT-shape one as ``f2c::array<f2c::poly, N>`` — what the
+        # generic arm below would produce — made the callee read the
+        # descriptor's own bytes as elements (measured:
+        # gap_dg_unlimited_polymorphic_18's ``class(*), intent(in) :: vec(n)``
+        # read element 3's ``poly`` from the descriptor header, so SELECT TYPE
+        # took the CLASS DEFAULT branch).
+        from src.cpp_ir.cpp_types import is_poly_cpp_type
+        if is_poly_cpp_type(p.type.element_type):
+            desc_type = f"f2c::poly_array<{n}>"
+            if p.is_optional:
+                _abs = f"_f2c_absent_{safe_pname}"
+                deref_lines.append(f"{desc_type} {_abs}{{}};")
+                deref_lines.append(
+                    f"{desc_type}& {safe_pname} = {vname} "
+                    f"? *{_boundary_cast(p, desc_type, vname)} : {_abs};")
+                continue
+            deref_lines.append(
+                f"{desc_type}& {safe_pname} "
+                f"= *{_boundary_cast(p, desc_type, vname)};")
+            continue
         # Assumed-shape arrays → bind the native-Fortran descriptor view.
         # The unified assumed-shape ABI: the slot is a pointer to a
         # ``f2c::fortran_array<T, N>`` (byte-exact mirror of the gfortran/

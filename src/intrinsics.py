@@ -1361,6 +1361,13 @@ FORTRAN_INTRINSIC_TO_C = {
     # name (see part_ref.h for the two halves of the Fortran meaning it
     # carries — a value on the right, a section of the base on the left).
     "PART_REF":    "f2c::part_ref",
+    # A GROUP of part references over ONE array base, for a construct that
+    # must visit a derived-type array's components ELEMENT-major (F2018
+    # 12.6.4.8 — an I/O list item of derived-type array type contributes
+    # each element's components, in element order).  One ``part_ref`` per
+    # component walks the array once per component, which is
+    # component-major; see ``part_ref_rows`` in part_ref.h.
+    "PART_REF_ROWS": "f2c::part_ref_rows_of",
     # The runtime's non-owning POINTER-array wrappers (a POINTER dummy bound
     # to an array actual, and the section binder of a pointer assignment).
     "PTR_ARRAY_VIEW": "f2c::ptr_array_view",

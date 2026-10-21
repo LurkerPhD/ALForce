@@ -5145,7 +5145,9 @@ def _elementalize_char_ret_call(name: str, expr: Any, ctx: LowerContext,
         _CppStaticCast(
             inner=CppFunctionCall(name=f"{_buf}.capacity", args=[]),
             target_type=f2c_len_type_name()),
-    ] + _elemental_call_args(_raw, ctx, loop_var, names),
+    ] + _elemental_call_args(
+        _raw, ctx, loop_var, names,
+        (ctx.callee_signatures.get(name) or {}).get("params", []), name),
         mod_name=module_proc_owner(name, ctx))
     return CppCommaExpr(left=_call, right=CppVariableRef(name=_buf))
 
@@ -5183,7 +5185,9 @@ def _elemental_char_ret_buffer(name: str, raw_args: list,
 
 def _elemental_call_args(raw_args: List[Optional[HirExpr]], ctx: LowerContext,
                          loop_var: CppExpression,
-                         names: Optional[Dict[int, str]] = None) -> list:
+                         names: Optional[Dict[int, str]] = None,
+                         callee_params: Optional[list] = None,
+                         callee_name: str = "") -> list:
     """Build ABI call args: array args indexed by *loop_var*, scalars as-is.
 
     An argument that is an array EXPRESSION (a nested elemental intrinsic
@@ -5192,11 +5196,22 @@ def _elemental_call_args(raw_args: List[Optional[HirExpr]], ctx: LowerContext,
     user elemental call and an intrinsic one scalarize their operands
     identically.  *names* maps an array-expression node (by identity) to the
     container it was materialized into (``_elemental_array_names``).
+
+    A SCALAR actual that is itself a descriptor (a POINTER/ALLOCATABLE, or a
+    deferred-length CHARACTER) takes the same two-object split the scalar
+    call path applies (F2018 15.5.2.4): ``descriptor_arg_object`` decides by
+    the CALLEE's dummy, so *callee_params* is required for such an actual.
+    Without it the argument went through ``f2c_arg``, which hands a
+    descriptor over by ADDRESS — correct only for a descriptor dummy.  For a
+    plain dummy the callee then read the descriptor's first word as the
+    value (measured: gap_dg_elemental_optional_args_3, whose
+    ``INTEGER, OPTIONAL :: b`` dummy received ``&scalar_ptr`` and computed
+    garbage elements).
     """
     from src.hir.nodes import HirVariable as _HirVar
     gs = ctx.global_symbols
-    call_args = []
-    for a in raw_args:
+    call_args: list = []
+    for _idx, a in enumerate(raw_args):
         if isinstance(a, _HirVar) and a.name:
             sym = gs.get(a.name.lower())
             if sym and sym.is_array:
@@ -5210,6 +5225,20 @@ def _elemental_call_args(raw_args: List[Optional[HirExpr]], ctx: LowerContext,
                 int_width=ctx.int_width, real_width=ctx.real_width))
             continue
         lowered = lower_expr(a, ctx) or CppLiteral(value="")
+        if callee_params and _idx < len(callee_params):
+            # The DESCRIPTOR question is about the actual's DECLARED object
+            # (``scalar_ptr<T>`` / ``fortran_char``), not the value type its
+            # reference carries — the same distinction the call classifier
+            # draws, so the same helper answers it.
+            from src.lowering.call_hir import (_callee_param_is_descriptor,
+                                               _call_arg_declared_type)
+            if is_scalar_descriptor_type(_call_arg_declared_type(a, ctx)):
+                from src.abi.call_lowering import descriptor_arg_object
+                call_args.append(descriptor_arg_object(
+                    lowered,
+                    _callee_param_is_descriptor(callee_params, _idx, ctx,
+                                                callee_name)))
+                continue
         call_args.append(CppF2CArg(inner=lowered, int_width=ctx.int_width, real_width=ctx.real_width))
     return call_args
 
@@ -5994,7 +6023,13 @@ def _lower_elemental_expr_call(name: str, raw_args: List[Optional[HirExpr]],
         # Fallback: emit normal call
         return _lower_user_call(name, raw_args, ctx, local_name=local_name)
 
-    call_args = _elemental_call_args(raw_args, ctx, loop_var, _operand_names)
+    _callee_params = (ctx.callee_signatures.get(name) or {}).get("params", [])
+    # A scalar descriptor actual (a POINTER/ALLOCATABLE or a deferred-length
+    # CHARACTER) hands the callee one of two objects depending on the DUMMY
+    # (F2018 15.5.2.4), so the callee's signature is what the argument
+    # wrapper needs — see ``_elemental_call_args``.
+    call_args = _elemental_call_args(raw_args, ctx, loop_var, _operand_names,
+                                     _callee_params, name)
     # The hidden CHARACTER length slots.  Every CHARACTER dummy carries one
     # (gfortran's ABI: ``void f(..., int _len_xx, int _len_yy)``, the lengths
     # AFTER all visible arguments).  The element-wise expansion replaces the
@@ -6002,7 +6037,6 @@ def _lower_elemental_expr_call(name: str, raw_args: List[Optional[HirExpr]],
     # width — the runtime inquiry answers it for every CHARACTER shape
     # (``fstring<N>`` / ``fstring_dyn`` / a view), exactly as the
     # whole-argument path asks the array for its element width.
-    _callee_params = (ctx.callee_signatures.get(name) or {}).get("params", [])
     if _callee_params and len(_callee_params) == len(call_args):
         from src.cpp_ir.cpp_types import CppStringType as _CStrT
         for _i, _p in enumerate(_callee_params):

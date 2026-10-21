@@ -19,12 +19,42 @@ from src.cpp_ir.cpp_types import (
 from src.abi.mangle import safe_ident
 from src.hir.nodes import HirUnit
 from src.abi.calling import (
-    needs_hidden_char_len, is_hidden_len_param, hidden_len_param_name,
-    ownership_attrs, value_copy_flag,
+    needs_hidden_char_len, is_hidden_len_param,
+    hidden_len_param_name, ownership_attrs, value_copy_flag,
 )
+from src.hir.struct_ctor import struct_type_map as _struct_type_map
 from src.lowering.expr_hir import LowerContext, mangle_external_module_extents
 from src.abi.names import F2C_INTEGER_CTOR
 from src.type_mapping import f2c_len_type_name, bind_c_interop_element_type
+
+
+def intent_out_reset(sym: Any, cpp_type: Any, cpp_type_table: Any) -> dict:
+    """The ``CppParam`` attributes an INTENT(OUT) dummy's entry action needs.
+
+    F2018 8.5.10: an ``INTENT(OUT)`` derived-type dummy "becomes undefined on
+    entry to the procedure, except that any component that has default
+    initialization becomes defined with its default initialization".  The
+    dummy denotes the CALLER's object (F2018 15.5.2.4), so the callee
+    re-applies that default.
+
+    A type that declares NO default initializer has no entry action at all,
+    and an ARRAY dummy's defaults are per ELEMENT (which the container does
+    not carry) — neither is invented here.
+
+    The rule is decided in the DECLARATION layer because that is where the
+    type table lives; the flag travels on the parameter, so ``abi`` (which
+    the architecture forbids from importing ``hir``) only spells the
+    statement.  ``cpp_type_table`` is ``hir.struct_ctor.struct_type_map``'s
+    answer, the same table the structure constructor binds components from.
+    """
+    from src.cpp_ir.cpp_types import CppArrayType, CppNamedType
+    from src.hir.struct_ctor import has_default_initialization
+    _reset = False
+    if str(getattr(sym, 'intent', '')).upper() == 'OUT' \
+            and isinstance(cpp_type, CppNamedType) \
+            and not isinstance(cpp_type, CppArrayType):
+        _reset = has_default_initialization(cpp_type_table, cpp_type.name)
+    return {"resets_default_init": _reset}
 
 
 def is_deferred_char_return(hu: HirUnit, is_func: bool) -> bool:
@@ -170,6 +200,9 @@ def build_unit_params(hu: HirUnit, ctx: LowerContext, has_alt_return: bool,
                                is_value_copy=_is_value_copy,
                                is_bind_c_byaddr=_is_byaddr,
                                **ownership_attrs(_sym),
+                               **intent_out_reset(
+                                   _sym, cpp_type, _struct_type_map(
+                                       getattr(ctx, 'struct_defs', None))),
                                bind_c_abi_type=_c_abi))
         if _needs_len:
             # The hidden CHARACTER-length slot name derives from the SAME

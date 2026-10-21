@@ -194,6 +194,20 @@ def finalize_object(name: str, ctype: CppType, rank: int, ctx: Any,
                            ctx, call_lowerer)
 
 
+def finalize_expression(expr: HirExpr, type_name: str, rank: int, ctx: Any,
+                        call_lowerer: Callable[..., Optional[List[CppStatement]]],
+                        ) -> List[CppStatement]:
+    """Statements finalizing an arbitrary OBJECT DESIGNATOR.
+
+    ``finalize_object`` states the rule for a named object; this is the same
+    sequence applied to a designator that is not a bare name — an array
+    SECTION (``b(2:3) = c``), whose elements the rank-N final subroutine is
+    given.  The actual is handed to the ordinary call lowerer unchanged, so
+    a section crosses the ABI exactly as it does for any other call.
+    """
+    return _finalize_chain(expr, type_name, rank, ctx, call_lowerer)
+
+
 def _finalize_chain(expr: HirExpr, type_name: str, rank: int, ctx: Any,
                     call_lowerer: Callable[..., Optional[List[CppStatement]]],
                     ) -> List[CppStatement]:

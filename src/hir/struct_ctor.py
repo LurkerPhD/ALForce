@@ -274,3 +274,24 @@ def _bind_actuals(args: Sequence[Any], components: Sequence[Component],
         else:
             bound.append(None)
     return bound
+
+
+def has_default_initialization(struct_types: Any, name: str) -> bool:
+    """Whether *name* declares a default initializer on any component.
+
+    F2018 8.5.10: an ``INTENT(OUT)`` derived-type dummy "becomes undefined"
+    on entry, "except that any component that has default initialization
+    becomes defined with its default initialization".  A type with NO such
+    component therefore has no entry action at all, which is what this
+    answers — the emitter must not re-initialize a type whose components
+    are only declared undefined.
+
+    ``StructComponents`` is already the FLAT component list (an EXTENDS
+    parent's components lead it), so a parent's defaults are seen here
+    without a second traversal.
+    """
+    comps = (struct_types or {}).get((name or '').lower())
+    for _cname, default in (comps or ()):
+        if default is not None:
+            return True
+    return False

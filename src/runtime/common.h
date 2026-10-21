@@ -2366,6 +2366,28 @@ inline arr<char, 1> transfer(const T& src, const substr_proxy<S>& /*mold*/,
     return transfer<T, char, N>(src, char{}, size);
 }
 
+// MOLD that is a POINTER ARRAY: the result is the rank-one array of the
+// mould ELEMENT that holds SOURCE's bits (F2018 16.9.209 — "MOLD ...
+// determines the type and type parameters of the result").  Without this
+// the whole-object overload matched, returned a value of the CONTAINER's
+// own type — an empty one — and SIZE answered 0 where gfortran answers 1
+// (measured: gap_dg_transfer_simplify_5's ``size(transfer(1, t%i))`` on an
+// unallocated POINTER array).
+//
+// Spelled for the container rather than for "any array-like mould"
+// because the whole-object overload takes a bare ``const U&``: a second
+// unconstrained template with the same parameter list is AMBIGUOUS with it
+// (partial ordering cannot separate them), and excluding the array-like set
+// from that overload instead turned three working scalar-mould cases into
+// build failures.
+template<typename T, typename U>
+inline arr<U, 1> transfer(const T& src, const ptr_array<U>& /*mold*/) {
+    std::size_t src_bytes = 0;
+    (void)_transfer_src_bytes(src, src_bytes);
+    const int n = static_cast<int>((src_bytes + sizeof(U) - 1) / sizeof(U));
+    return transfer<T, U, int>(src, U{}, n > 0 ? n : 1);
+}
+
 // MOLD's TYPE, NO SIZE: F2018 16.9.209 makes the result the smallest
 // rank-one array that can hold SOURCE's bits — ``transfer(1d0, [.true.])``
 // has TWO elements (8 bytes of SOURCE in 4-byte elements), not MOLD's own

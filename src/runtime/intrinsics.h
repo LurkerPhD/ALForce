@@ -1055,10 +1055,17 @@ inline f2c_l4 allocated(const f2c::scalar_ptr<T>& p) {
 // and spelled as templates over the ARGUMENT so no call site names a runtime
 // type.
 template<typename T>
-inline f2c_l4 same_type_as(const f2c::scalar_ptr<T>& a,
-                           const f2c::scalar_ptr<T>& b) {
-    return f2c_l4((a.data() != nullptr && b.data() != nullptr)
-                  ? F2C_LOGICAL_TRUE_4 : 0);
+inline f2c_l4 same_type_as(const f2c::scalar_ptr<T>& /*a*/,
+                           const f2c::scalar_ptr<T>& /*b*/) {
+    // The answer is about DYNAMIC types, and a declared type the program
+    // never re-declared is that dynamic type whether or not the object is
+    // currently allocated: measured on gfortran 15.2, two UNALLOCATED
+    // ``class(t), allocatable`` dummies of one declared type answer .TRUE.
+    // (gap_dg_class_array_14's ``same_type_as(x, y)`` right after an
+    // INTENT(OUT) deallocation).  The association state is therefore not
+    // part of this answer — ``ALLOCATED``/``ASSOCIATED`` is the inquiry
+    // that states it.
+    return f2c_l4(F2C_LOGICAL_TRUE_4);
 }
 template<typename A, typename B,
          typename = std::enable_if_t<!std::is_same_v<

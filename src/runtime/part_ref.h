@@ -41,6 +41,7 @@
 #include <initializer_list>
 #include <memory>       // std::addressof — see the constructor
 #include <optional>
+#include <tuple>        // std::tuple/std::apply — see part_ref_rows
 #include <type_traits>
 #include <utility>
 
@@ -294,6 +295,49 @@ template<typename Base, typename Acc,
          std::enable_if_t<!std::is_lvalue_reference_v<Base>, int> = 0>
 inline part_ref_view<Base, Acc> part_ref(Base&& base, Acc acc) {
     return part_ref_view<Base, Acc>(std::move(base), acc);
+}
+
+// ── A GROUP of part references over ONE base, walked ELEMENT-MAJOR ──
+// ``a%i`` and ``a%c`` name two SECTIONS of the same array.  A construct that
+// must visit them per ELEMENT — an I/O list, where F2018 12.6.4.8 makes an
+// array of a derived type contribute each element's components in element
+// order — cannot be built from one ``part_ref_view`` per component: writing
+// them one after another walks the array once per component, which emits
+// "every element's i, then every element's c".  Measured on
+// gap_dg_array_memcpy_5: ``print *, a`` gave ``0 0 uvwxyz`` where gfortran
+// gives ``0 uvw 0 xyz``.
+//
+// The group is the same lazy view, one rank up: the base is held once and
+// every accessor is applied to the SAME element before the walk advances.
+// It knows nothing about Fortran — the accessors are lambdas the lowering
+// supplies — so the rule it implements is the container's ``flat_elem``
+// order, which is the array element order every other path already uses.
+template<typename Base, typename... Accs>
+struct part_ref_rows {
+    Base* _base;
+    std::tuple<Accs...> _accs;
+
+    part_ref_rows(Base& base, Accs... accs)
+        : _base(std::addressof(base)), _accs(accs...) {}
+
+    int size() const { return static_cast<int>(_base->size()); }
+
+    // ``f(component)`` for every component of element 0, then element 1, ...
+    template<typename F>
+    void for_each(F&& f) const {
+        const int n = size();
+        for (int i = 0; i < n; ++i) {
+            auto&& e = _base->flat_elem(i);
+            std::apply([&](auto&... acc) { (f(acc(e)), ...); }, _accs);
+        }
+    }
+};
+
+// ``part_ref_rows(a, acc_i, acc_c)`` — see the class comment.
+template<typename Base, typename... Accs>
+inline part_ref_rows<Base, Accs...> part_ref_rows_of(Base& base,
+                                                     Accs... accs) {
+    return part_ref_rows<Base, Accs...>(base, accs...);
 }
 
 // ── Comparison against a SCALAR ──────────────────────────────────

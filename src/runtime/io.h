@@ -130,7 +130,36 @@ inline void _ffmt_translate_level(const char*& p, std::string& result,
                 }
                 break;
             case 'F': case 'f': case 'E': case 'e': case 'D': case 'd':
-                { int w = 0, d = 0; p++; while (*p == ' ') p++;
+                // DT is the DEFINED-I/O edit descriptor (F2018 13.7.6), not
+                // the D one: `DT [iotype] [(v_list)]`.  It consumes ONE data
+                // item, so it takes a spec of its own — the item loop is what
+                // checks that the item can actually be transferred by it.
+                if ((c == 'D' || c == 'd') && toupper((unsigned char)p[1]) == 'T') {
+                    p += 2;
+                    // optional iotype: a character literal, or a bare name
+                    while (*p == ' ') p++;
+                    if (*p == '\'' || *p == '"') {
+                        char q = *p++;
+                        while (*p && *p != q) p++;
+                        if (*p) p++;
+                    } else {
+                        while (*p && (std::isalnum((unsigned char)*p) || *p == '_')) p++;
+                    }
+                    // optional (v_list)
+                    while (*p == ' ') p++;
+                    if (*p == '(' ) {
+                        int dep = 0;
+                        while (*p) {
+                            if (*p == '(') dep++;
+                            else if (*p == ')') { if (--dep == 0) { p++; break; } }
+                            p++;
+                        }
+                    }
+                    for (int r = 0; r < repeat; r++) result += "%dt";
+                    break;
+                }
+                p++;  // skip the descriptor letter itself
+                { int w = 0, d = 0; while (*p == ' ') p++;
                   // ES/EN edit descriptors (ESw.d / ENw.d) carry an S/N
                   // prefix between the letter and the field width; skip it
                   // before scanning the width (mirrors the write-side
@@ -981,6 +1010,11 @@ namespace read_fmt_detail {
                 p += 2;   // BN / BZ blank modifier — not a data descriptor
                 continue;
             }
+            // DT is the defined-I/O descriptor: one data item.
+            if (c == 'D' && toupper((unsigned char)p[1]) == 'T') {
+                has_data = true;
+                break;
+            }
             if (c == 'I' || c == 'F' || c == 'E' || c == 'D' ||
                 c == 'A' || c == 'L' || c == 'G' ||
                 c == 'B' || c == 'O' || c == 'Z') {
@@ -1642,6 +1676,12 @@ struct read_builder {
     int err_label = 0;
     iostat_var iostat_ptr;
     bool read_error = false;             // set when fscanf fails (triggers err=)
+    // A DT edit descriptor met an item that cannot be transferred by defined
+    // I/O (F2018 13.7.6 + 12.6.4.8): the statement's own error condition,
+    // reported with the processor's message rather than as a generic read
+    // failure.  Distinguished from read_error because the CODE differs
+    // (gfortran 5006 for this, 5005 for a field/format mismatch).
+    bool dtio_error = false;
     bool end_of_file = false;            // set when fp is null (triggers end=)
     // Direct-access record read failure kind.  A direct READ that cannot
     // satisfy the requested data is an I/O error (ERR= branch) with a
@@ -1737,6 +1777,11 @@ struct read_builder {
         if (!_adv_no || unit_num <= 0) return;
         if (_nonadv_done) return;
         _nonadv_done = true;
+        // A DT item's error condition is already the statement's answer; the
+        // record bookkeeping below must not turn it into an end-of-record.
+        // SIZE= still reports what the statement transferred, i.e. nothing
+        // (measured: gfortran answers SIZE=0 alongside the 5006).
+        if (dtio_error) { size_out.assign(0); return; }
         // SIZE= counts the characters the statement actually TRANSFERRED,
         // i.e. those the record holds — not the WIDTH the format asked for
         // (a field running past the record end is padded, not transferred).
@@ -1922,6 +1967,7 @@ struct read_builder {
         : fp(other.fp), owns_fp(other.owns_fp), fmt(other.fmt),
           is_unformatted(other.is_unformatted), end_label(other.end_label),
           err_label(other.err_label), iostat_ptr(other.iostat_ptr), read_error(other.read_error),
+          dtio_error(other.dtio_error),
           end_of_file(other.end_of_file), rec_num(other.rec_num), unit_num(other.unit_num),
           direct_record_error(other.direct_record_error),
           item_index(other.item_index), n_specs(other.n_specs), specs_parsed(other.specs_parsed),
@@ -1980,6 +2026,7 @@ struct read_builder {
             other._nonadv_done = true;
             other._finished = true;
             read_error = other.read_error;
+            dtio_error = other.dtio_error;
             end_of_file = other.end_of_file;
             rec_num = other.rec_num;
             unit_num = other.unit_num;
@@ -2110,6 +2157,41 @@ struct read_builder {
                         p += 2;   // BN / BZ blank modifier — no data item
                         continue;
                     }
+                    // DT [iotype] [(v_list)] — the DEFINED-I/O descriptor
+                    // (F2018 13.7.6).  It consumes one data item, so it must
+                    // be counted here or the spec index and the item index
+                    // drift apart (the scanf translator emits one "%dt").
+                    if (c == 'D' && toupper((unsigned char)p[1]) == 'T') {
+                        p += 2;
+                        while (*p == ' ') p++;
+                        if (*p == '\'' || *p == '"') {
+                            char q = *p++;
+                            while (*p && *p != q) p++;
+                            if (*p) p++;
+                        } else {
+                            while (*p && (std::isalnum((unsigned char)*p) || *p == '_')) p++;
+                        }
+                        while (*p == ' ') p++;
+                        if (*p == '(') {
+                            int dep = 0;
+                            while (*p) {
+                                if (*p == '(') dep++;
+                                else if (*p == ')' && --dep == 0) { p++; break; }
+                                p++;
+                            }
+                        }
+                        for (int rep = 0; rep < repeat; rep++)
+                            if (spec_count + rep < n_specs) {
+                                _spec_x_skip[spec_count + rep] =
+                                    (rep == 0) ? pending_x : 0;
+                                _spec_tab_col[spec_count + rep] =
+                                    (rep == 0) ? pending_tab : -1;
+                            }
+                        spec_count += repeat;
+                        pending_x = 0;
+                        pending_tab = -1;
+                        continue;
+                    }
                     if (c == 'I' || c == 'F' || c == 'E' || c == 'D' ||
                         c == 'A' || c == 'L' || c == 'G' ||
                         c == 'B' || c == 'O' || c == 'Z') {
@@ -2224,6 +2306,8 @@ struct read_builder {
                 if (*s) {
                     if ((*s == 'l' || *s == 'L') && *(s+1) && std::isalpha((unsigned char)*(s+1)))
                         s += 2;
+                    else if (*s == 'd' && s[1] == 't')
+                        s += 2;   // %dt — the DEFINED-I/O descriptor, one word
                     else if (*s == '*')
                         s += 3; // %*c (skip)
                     else
@@ -2785,6 +2869,67 @@ struct read_builder {
               && !is_fstring<std::decay_t<X>>::value
               && !is_fstring_dyn<std::decay_t<X>>::value> {};
 
+    // Does the format text carry a DT edit descriptor?  A cheap pre-test so
+    // the parse below runs only for the formats that can answer _dt_item();
+    // every other format keeps the ordinary parse its own path performs (with
+    // the BN/BZ/P scan that goes with it).
+    bool _fmt_has_dt() const {
+        if (!fmt) return false;
+        for (const char* q = fmt; *q; ++q) {
+            if (*q == '\'' || *q == '"') {          // quoted literal text
+                char quote = *q++;
+                while (*q && *q != quote) ++q;
+                if (!*q) break;
+                continue;
+            }
+            if (toupper((unsigned char)q[0]) != 'D') continue;
+            if (toupper((unsigned char)q[1]) != 'T') continue;
+            // `DT` is the descriptor, not the `D` one followed by a literal
+            // `T`: the next character must not continue a descriptor body.
+            char n = q[2];
+            if (n == '\0' || n == ',' || n == ')' || n == '/' || n == ' ' ||
+                n == '\'' || n == '"' || n == '(' ||
+                std::isalpha((unsigned char)n) || n == '_')
+                return true;
+        }
+        return false;
+    }
+
+    // Does the spec at the current item index say the item is transferred by
+    // a DT edit descriptor?  Answered by the FORMAT alone, so it is checked
+    // before anything about the unit: gfortran reports the descriptor/item
+    // mismatch as the statement's first condition, even on a unit that is not
+    // connected (measured: `read(10,fmt='(dt)',iostat=ios) i` is 5006 with
+    // unit 10 closed).
+    bool _dt_item() {
+        if (!fmt || is_unformatted) return false;
+        if (!_fmt_has_dt()) return false;
+        if (!specs_parsed) {
+            // Only a DT-bearing format reaches here, so taking the parse now
+            // (with the record breaks the ordinary path would have computed
+            // in the same block) leaves that path nothing to redo.
+            _parse_format_specs();
+            _parse_record_breaks();
+            specs_parsed = true;
+        }
+        if (item_index >= n_specs) return false;
+        const std::string& sp = _r_specs()[item_index];
+        return sp == "%dt";
+    }
+    // A DT item that no defined-I/O procedure can transfer: the error
+    // condition of F2018 13.7.6 / 12.6.4.8, reported with the processor's own
+    // message.  Measured on gfortran 15.2: IOSTAT 5006 and IOMSG =
+    // "Missing DTIO procedure or intrinsic type passed for item 1 in
+    // formatted transfer".
+    void _dtio_reject() {
+        dtio_error = true;
+        read_error = true;
+        iostat_ptr.assign(5006);
+        iomsg_ptr.assign(
+            "Missing DTIO procedure or intrinsic type passed for item 1 in "
+            "formatted transfer");
+    }
+
     template<typename Arr,
              std::enable_if_t<is_read_array<Arr>::value, int> = 0>
     read_builder& operator,(Arr& arr) {
@@ -2794,6 +2939,7 @@ struct read_builder {
         // record, so one malformed value silently ate a record
         // (measured: gap_dg_read_bang's four reads of one scratch file).
         if (read_error || end_of_file || _rejected) return *this;
+        if (_dt_item()) { _dtio_reject(); return *this; }
         if (!fp && !_src) {
             // Reading from an unopened unit: always treat as an error (not EOF)
             read_error = true;
@@ -2880,6 +3026,7 @@ struct read_builder {
              std::enable_if_t<!is_read_array<T>::value, int> = 0>
     read_builder& operator,(T& val) {
         if (read_error || end_of_file || _rejected) return *this;
+        if (_dt_item()) { _dtio_reject(); return *this; }
         if constexpr (_has_to_arr<std::decay_t<T>>::value) {
             // An ARRAY operand with no storage of its own — a whole-array
             // part reference (``time%year``), a section view.  It is an
@@ -3788,6 +3935,9 @@ struct read_builder {
 #else
                 iostat_ptr.assign(direct_record_error == DIRECT_READ_OOB ? 5002 : 5016);
 #endif
+            } else if (dtio_error) {
+                // The DT item condition, with the code and message
+                // _dtio_reject already assigned.
             } else if (read_error) {
                 iostat_ptr.assign((rec_num != 0) ? 5001 : 5005);
             } else if (end_of_file) {
@@ -4000,6 +4150,9 @@ struct read_builder {
 #else
                 iostat_ptr.assign(direct_record_error == DIRECT_READ_OOB ? 5002 : 5016);
 #endif
+            } else if (dtio_error) {
+                // The DT item condition, with the code and message
+                // _dtio_reject already assigned.
             } else if (read_error) {
                 // Format mismatch or field parse failure: iostat > 0.
                 // A LIST-DIRECTED input error reports gfortran's

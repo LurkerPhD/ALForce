@@ -622,6 +622,22 @@ public:
     // expansion (gap_dg_cshift_2's ``fill``).
     template<typename Func, typename R>
     void fill(const implied_do<Func, R>& ido) {
+        if constexpr (Rank == 1) {
+            // Intrinsic assignment to an UNALLOCATED allocatable ALLOCATES it
+            // with the value's shape (F2018 10.2.1.3).  A flat generator
+            // states no shape of its own, but a rank-one target's shape IS
+            // its element count, which ``to_arr()`` — the runtime's single
+            // one-walk materializer — already knows.  The values are then
+            // copied from that one materialization, never re-walked.
+            if (_data_ptr() == nullptr) {
+                const auto vals = ido.to_arr();
+                resize(static_cast<ptrdiff_t>(vals.capacity()));
+                const ptrdiff_t n = size();
+                for (ptrdiff_t i = 0; i < n; ++i)
+                    *_elem_ptr(i) = static_cast<T>(vals(i + 1));
+                return;
+            }
+        }
         ptrdiff_t k = 0;
         const ptrdiff_t n = size();
         ido.for_each([&](auto val) {

@@ -700,18 +700,6 @@ struct is_array_section<A,
     std::enable_if_t<std::decay_t<A>::_f2c_is_array_section>>
     : std::true_type {};
 
-// The same idea for the ELEMENT type: an array-like container that states
-// ``value_type`` describes a sequence of elements of that type, which is what
-// a by-element consumer (bytes-of-an-array rules) needs to name.  A
-// CHARACTER-array VIEW (``fstrs_view``) has ``data()``/``capacity()`` but no
-// single element type — its elements are CHARACTER(LEN=n), whose width is a
-// runtime fact — so it is not one of these.
-template<typename A, typename = void>
-struct is_element_typed_array : std::false_type {};
-template<typename A>
-struct is_element_typed_array<
-    A, std::void_t<typename std::decay_t<A>::value_type>>
-    : std::bool_constant<is_array_like<std::decay_t<A>>::value> {};
 }   // namespace f2c
 
 namespace f2c {
@@ -2199,449 +2187,432 @@ inline f2c_r4 hollerith_to_real(const char* bytes, size_t count) {
     return result;
 }
 
-// ── TRANSFER intrinsic (bit-level copy) ───────────────────────
-
-// The BYTES a TRANSFER source carries (F2018 16.9.209: "the bits of the
-// SOURCE").  A CHARACTER source's value IS its characters — its C++ object
-// also holds the pointer and the length, so copying ``sizeof`` transferred
-// those FIELDS and the result read back a heap address (measured:
-// gap_dg_transfer_intrinsic_2's ``transfer(string, "xy", len(string))``).
-// An ARRAY source is the same story one level down: what travels is its
-// elements' data, never the container's own fields.  Stated generically for
-// every array representation (``arr``, ``farrs``, ``ptr_array``, the bracket
-// SECTION proxy) — a representation-specific overload below overrides it
-// where its element count is not ``capacity()``.
+// ── TRANSFER intrinsic — F2018 16.9.204 ───────────────────────
 //
-// A STRIDED section proxy exposes ``data()`` at its FIRST element only, so
-// it must be materialized before it reaches here; the lowering emits
-// ``.to_arr()`` for a stepped section (F2018 9.5.3.2 makes a section an
-// array VALUE, so that materialization is the semantic one).
-template<typename T>
-inline const void* _transfer_src_bytes(const T& src, std::size_t& n) {
-    if constexpr (is_fstring_like_v<std::decay_t<T>>) {
-        n = src.size();
-        return src.data();
-    } else if constexpr (is_element_typed_array<T>::value) {
-        n = static_cast<std::size_t>(src.capacity())
-            * sizeof(typename std::decay_t<T>::value_type);
-        return src.data();
+// The standard defines TRANSFER by ONE rule and nothing else: the result has
+// MOLD's type and type parameters, and its bits are SOURCE's.  This block
+// therefore answers exactly two questions, and answers each ONCE:
+//
+//   (1) which BYTES does SOURCE denote?            ``transfer_bits``
+//   (2) how is a value of MOLD's type and shape
+//       built from those bytes?                    the ``transfer`` overloads
+//
+// Both are asked of the Fortran VALUE SHAPES — a CHARACTER value is its
+// CHARACTERS, an array value is its elements' bytes in element order, a
+// scalar is its own storage — never of the C++ spellings that happen to
+// reach here.  The previous overload set was one arm per CONTAINER type, so
+// every container it did not name (``poly_array``, a native descriptor, a
+// section proxy, an assumed-length CHARACTER dummy) fell through to the
+// generic arm and copied the CONTAINER's own fields instead of the value's.
+namespace tr_detail {
+
+template<typename A, typename = void> struct has_flat_elem : std::false_type {};
+template<typename A> struct has_flat_elem<A, std::void_t<decltype(
+    std::declval<const A&>().flat_elem(0))>> : std::true_type {};
+
+template<typename A, typename = void> struct has_to_arr : std::false_type {};
+template<typename A> struct has_to_arr<A, std::void_t<decltype(
+    std::declval<const A&>().to_arr())>> : std::true_type {};
+
+template<typename A, typename = void> struct has_base : std::false_type {};
+template<typename A> struct has_base<A, std::void_t<decltype(
+    std::declval<const A&>().base())>> : std::true_type {};
+
+template<typename A, typename = void> struct has_count : std::false_type {};
+template<typename A> struct has_count<A, std::void_t<decltype(
+    std::declval<const A&>().count())>> : std::true_type {};
+
+template<typename A, typename = void> struct has_size : std::false_type {};
+template<typename A> struct has_size<A, std::void_t<decltype(
+    std::declval<const A&>().size())>> : std::true_type {};
+
+template<typename A, typename = void> struct has_data : std::false_type {};
+template<typename A> struct has_data<A, std::void_t<decltype(
+    std::declval<const A&>().data())>> : std::true_type {};
+
+// Is A an ARRAY VALUE?  One member states it: a Fortran array answers
+// ``extent(d)``, and no scalar shape in this runtime does.  ``arr``,
+// ``farrs``/``farrs_view``, ``ptr_array``, the section proxies,
+// ``fortran_array``, ``poly_array``, ``fstrs_view`` and an implied-DO all
+// satisfy it; a CHARACTER VALUE (``fstring<N>``, ``fstring_view``,
+// ``fstring_dyn``) does not.
+template<typename A, typename = void>
+struct is_array_value : std::false_type {};
+template<typename A>
+struct is_array_value<A, std::void_t<
+    decltype(std::declval<const A&>().extent(0))>> : std::true_type {};
+
+// The ELEMENT COUNT of an array value.  ``count()`` first — it is the only
+// spelling that means ELEMENTS where ``capacity()`` may mean the CHARACTER
+// element LENGTH (``fstrs_view``) — then ``size()`` (the native descriptor's
+// product), then ``capacity()`` (``arr`` and the rank-one views).
+template<typename A>
+inline std::size_t element_count(const A& a) {
+    if constexpr (has_count<A>::value) {
+        return static_cast<std::size_t>(a.count());
+    } else if constexpr (has_size<A>::value) {
+        return static_cast<std::size_t>(a.size());
     } else {
-        n = sizeof(T);
-        return &src;
+        return static_cast<std::size_t>(a.capacity());
     }
 }
 
-template<typename V, int K>
-inline const void* _transfer_src_bytes(const arr<V, K>& src, std::size_t& n) {
-    n = static_cast<std::size_t>(src.capacity()) * sizeof(V);
-    return src.data();
+// Element *i*, read through the accessor the SHAPE itself states, so a
+// STRIDED view (a section proxy, a descriptor section) contributes its own
+// elements rather than the parent's run of storage.  Returned BY VALUE: the
+// ``to_arr()`` route materializes a temporary whose element must not be
+// referenced after it dies.
+template<typename A>
+inline auto element_at(const A& a, std::size_t i) {
+    if constexpr (has_flat_elem<A>::value) {
+        return a.flat_elem(static_cast<int>(i));
+    } else if constexpr (has_to_arr<A>::value) {
+        auto av = a.to_arr();
+        return av.flat_elem(static_cast<int>(i));
+    } else if constexpr (has_base<A>::value) {
+        return a.base()[i];
+    } else {
+        return a.data()[i];
+    }
 }
 
-// The ABI DESCRIPTOR form (an assumed-shape dummy's array).  It states its
-// element span separately from ``sizeof(T)`` — a CHARACTER array's is the
-// hidden length argument — so the byte count is ``size() * elem_len_bytes()``.
-template<typename V, int K>
-inline const void* _transfer_src_bytes(const fortran_array<V, K>& src,
-                                       std::size_t& n) {
-    n = static_cast<std::size_t>(src.size())
-        * static_cast<std::size_t>(src.elem_len_bytes());
-    return src.base();
+// The CHARACTERS of one element, appended to *out*.  A CHARACTER element
+// contributes its CHARACTERS (its C++ object's pointer and length are not
+// its value), a bare ``char`` one byte, everything else its storage.
+template<typename E>
+inline void append_element_bits(std::string& out, const E& e) {
+    using D = std::decay_t<E>;
+    if constexpr (std::is_same_v<D, char>) {
+        out.push_back(e);
+    } else if constexpr (std::is_same_v<D, std::string>) {
+        out.append(e);
+    } else if constexpr (is_fstring_like<D>::value) {
+        if (e.data()) out.append(e.data(), e.size());
+    } else {
+        out.append(reinterpret_cast<const char*>(&e), sizeof(E));
+    }
 }
 
-// A concatenation / TRIM result — the runtime spells those as std::string
-// (``f2c::trim(s1) // '  JK'``), and its VALUE is its characters, not the
-// three pointers and a size the class object is made of.  Without this the
-// generic form transferred the container's fields and the result read back a
-// heap address (measured: gfortran.dg/transfer_array_intrinsic_4.f90's
-// ``TRANSFER(trim(s1)//'       JK', (/0_1/))``).
-inline const void* _transfer_src_bytes(const std::string& src,
-                                       std::size_t& n) {
-    n = src.size();
-    return src.data();
+// ── the MOLD's element: its C++ type, its storage width, its characters ──
+
+// The element type MOLD stores, read from the element pointer the container
+// itself exposes (``data()``, or ``base()`` for a native descriptor).
+// ``fstrs_view`` is the one array value whose element is not a stored
+// container type: its elements are runtime-length CHARACTER values, which is
+// exactly what ``fstring_dyn`` is.
+template<typename M, std::enable_if_t<has_data<M>::value, int> = 0>
+inline auto mold_elem_probe(const M& m)
+    -> std::remove_cv_t<std::remove_pointer_t<decltype(m.data())>>;
+template<typename M, std::enable_if_t<!has_data<M>::value
+                                      && has_base<M>::value, int> = 0>
+inline auto mold_elem_probe(const M& m)
+    -> std::remove_cv_t<std::remove_reference_t<decltype(m.base()[0])>>;
+
+template<typename M, typename = void> struct mold_elem { using type = void; };
+template<typename M>
+struct mold_elem<M, std::void_t<decltype(
+    mold_elem_probe(std::declval<const M&>()))>> {
+    using type = decltype(mold_elem_probe(std::declval<const M&>()));
+};
+template<> struct mold_elem<fstrs_view, void> { using type = fstring_dyn; };
+
+template<typename E>
+inline constexpr bool is_char_elem_v =
+    std::is_same_v<std::decay_t<E>, char>
+    || is_fstring_like<std::decay_t<E>>::value
+    || std::is_same_v<std::decay_t<E>, std::string>;
+
+// The BYTES one element of the mold occupies: a CHARACTER element's LEN type
+// parameter (a RUN-TIME value for an assumed-length element, which is why it
+// is read from the mold), everything else its storage size.
+template<typename E, typename M>
+inline std::size_t mold_elem_bytes(const M& mold) {
+    if constexpr (std::is_same_v<std::decay_t<E>, char>) {
+        (void)mold;
+        return 1;
+    } else if constexpr (std::is_array_v<M>) {
+        // A CHARACTER LITERAL mold is ``character(len=M-1)``.
+        (void)mold;
+        return std::extent_v<M> - 1;
+    } else if constexpr (is_fstring_like<std::decay_t<E>>::value) {
+        return char_array_elem_len(mold);
+    } else {
+        (void)mold;
+        return sizeof(E);
+    }
 }
 
-// An ASSUMED-LENGTH CHARACTER ARRAY (``character(*) :: a(:)``): its bytes are
-// ``count()`` elements of ``size()`` characters each.  ``capacity()`` on this
-// view is the ELEMENT length (the hidden ABI length argument), so the
-// generic array rule above would count one element's worth for the whole
-// array (measured: gap_dg_transfer_array_intrinsic_2's ``transfer(ch1, ic)``
-// on ``character(*) :: ch1(2)``).
-inline const void* _transfer_src_bytes(const fstrs_view& src,
-                                       std::size_t& n) {
-    n = static_cast<std::size_t>(src.count()) * src.size();
-    return src.data();
+template<typename D, typename = void> struct has_resize : std::false_type {};
+template<typename D> struct has_resize<D, std::void_t<decltype(
+    std::declval<D&>().resize(std::size_t(0)))>> : std::true_type {};
+
+// The writable CHARACTER buffer of one result element, blank-filled to its
+// length.  A fixed-width ``fstring<N>`` already has its N characters; a
+// runtime-length element takes its length from the mold.
+template<typename E>
+inline char* element_char_buffer(E& e, std::size_t len) {
+    using D = std::decay_t<E>;
+    if constexpr (std::is_same_v<D, char>) {
+        (void)len;
+        return &e;
+    } else {
+        if constexpr (has_resize<D>::value) e.resize(len);
+        std::memset(e.data(), ' ', e.size());
+        return e.data();
+    }
 }
 
-// The deferred-length CHARACTER ABI descriptor: same reason — its value is
-// the characters it designates.
-inline const void* _transfer_src_bytes(const fortran_char& src,
-                                       std::size_t& n) {
-    n = src.size();
-    return src.data();
+// Build the rank-one result: SIZE elements when SIZE is present, else "the
+// number of elements of MOLD needed to hold the bits of SOURCE"
+// (F2018 16.9.204).  A CHARACTER element takes its own CHARACTERS from the
+// source's byte sequence; a numeric one takes ``sizeof`` bytes.
+template<typename E, typename M>
+inline arr<E, 1> make_array_result(const std::string& bits, const M& mold,
+                                   long long given_size) {
+    const std::size_t elem_bytes = mold_elem_bytes<E>(mold);
+    const long long n = (given_size >= 0)
+        ? given_size
+        : (elem_bytes
+               ? static_cast<long long>((bits.size() + elem_bytes - 1)
+                                        / elem_bytes)
+               : 0);
+    arr<E, 1> r(std::array<int, 1>{n > 0 ? static_cast<int>(n) : 1});
+    if (n <= 0) {
+        r.clear();
+        return r;
+    }
+    if constexpr (is_char_elem_v<E>) {
+        std::size_t pos = 0;
+        for (long long i = 0; i < n; ++i) {
+            char* dst = element_char_buffer(r.data()[i], elem_bytes);
+            const std::size_t left = bits.size() - pos;
+            const std::size_t take =
+                left < elem_bytes ? left : elem_bytes;
+            if (take) std::memcpy(dst, bits.data() + pos, take);
+            pos += elem_bytes;
+        }
+    } else {
+        const std::size_t dst_bytes =
+            static_cast<std::size_t>(n) * sizeof(E);
+        std::memset(r.data(), 0, dst_bytes);
+        std::memcpy(r.data(), bits.data(),
+                    bits.size() < dst_bytes ? bits.size() : dst_bytes);
+    }
+    return r;
 }
 
-// A CHARACTER LITERAL, written as an array of N bytes with a terminating
-// NUL: the value is N-1 characters.  The bracket form is a better match than
-// the generic ``const T&``, so it is selected without any trait.
+}  // namespace tr_detail
+
+// ── (1) the BYTES SOURCE denotes ──────────────────────────────
+
+// A CHARACTER VALUE: its characters.  ``fstring<N>``, the runtime-length
+// ``fstring_view``/``fstring_dyn``, a substring proxy and the deferred-length
+// descriptor all spell the same two accessors.
+template<typename T, std::enable_if_t<
+    is_fstring_like<std::decay_t<T>>::value, int> = 0>
+inline std::string transfer_bits(const T& v) {
+    if (!v.data()) return std::string();
+    return std::string(v.data(), v.size());
+}
+
+// A runtime-width CHARACTER VALUE (a concatenation / TRIM / REPEAT result):
+// its characters, exactly as above.
+inline std::string transfer_bits(const std::string& v) { return v; }
+
+// The DEFERRED-LENGTH descriptor: its value is the characters it designates.
+inline std::string transfer_bits(const fortran_char& v) {
+    if (!v.data()) return std::string();
+    return std::string(static_cast<const char*>(v.data()), v.size());
+}
+
+// A CHARACTER LITERAL: N-1 characters (the bracket carries a terminating NUL).
 template<std::size_t N>
-inline const void* _transfer_src_bytes(const char (&src)[N], std::size_t& n) {
-    n = N - 1;
-    return src;
+inline std::string transfer_bits(const char (&v)[N]) {
+    return std::string(v, N - 1);
 }
 
+// An ASSUMED-LENGTH CHARACTER ARRAY (``fstrs_view``) is a FLAT buffer of
+// ``count() * LEN`` characters — its ``capacity()`` is the element LENGTH.
+inline std::string transfer_bits(const fstrs_view& v) {
+    if (!v.data()) return std::string();
+    return std::string(v.data(), v.count() * v.size());
+}
 
-// Specialization: copy bits into fstring (CHARACTER result)
-template<typename T, size_t N>
+// An UNLIMITED-POLYMORPHIC value: the bytes of its DYNAMIC value, which only
+// its tag knows (the descriptor holds a pointer, a tag and a length, never
+// the value itself).
+inline std::string transfer_bits(const poly& v) {
+    if (!v.data || !v.type) return std::string();
+    const std::size_t n = (v.type->category == poly_character)
+                              ? v.len : v.type->size;
+    return std::string(static_cast<const char*>(v.data), n);
+}
+template<int N>
+inline std::string transfer_bits(const poly_array<N>& v) {
+    if (!v.data()) return std::string();
+    return std::string(static_cast<const char*>(v.data()),
+                       v.capacity() * v.stride());
+}
+
+// An ARRAY VALUE of any spelling: its ELEMENTS' bytes, in element order.
+// A CHARACTER element contributes its CHARACTERS, so a CHARACTER array
+// denotes exactly the concatenation of its elements.
+template<typename A, std::enable_if_t<
+    tr_detail::is_array_value<std::decay_t<A>>::value, int> = 0>
+inline std::string transfer_bits(const A& a) {
+    std::string out;
+    const std::size_t n = tr_detail::element_count(a);
+    for (std::size_t i = 0; i < n; ++i) {
+        tr_detail::append_element_bits(out, tr_detail::element_at(a, i));
+    }
+    return out;
+}
+
+// A SCALAR: its own storage — the one case where the C++ object IS the value.
+template<typename T, std::enable_if_t<
+    !is_fstring_like<std::decay_t<T>>::value
+    && !std::is_same_v<std::decay_t<T>, std::string>
+    && !std::is_array_v<T>
+    && !tr_detail::is_array_value<std::decay_t<T>>::value, int> = 0>
+inline std::string transfer_bits(const T& v) {
+    return std::string(reinterpret_cast<const char*>(&v), sizeof(T));
+}
+
+// ── (2) the RESULT, keyed on MOLD's type and shape ────────────
+
+// MOLD is a CHARACTER of COMPILE-TIME length: the result is that CHARACTER,
+// holding SOURCE's bits.
+template<typename T, std::size_t N>
 inline fstring<N> transfer(const T& src, const fstring<N>& /*mold*/) {
-    std::size_t src_bytes = 0;
-    const void* p = _transfer_src_bytes(src, src_bytes);
+    const std::string bits = transfer_bits(src);
     fstring<N> result;
-    const std::size_t copy_n = src_bytes < N ? src_bytes : N;
-    if (copy_n) std::memcpy(result.data(), p, copy_n);
+    const std::size_t copy_n = bits.size() < N ? bits.size() : N;
+    if (copy_n) std::memcpy(result.data(), bits.data(), copy_n);
     return result;
 }
 
-// An ARRAY VALUE (an implied-DO / constructor generator) whose elements are
-// CHARACTER values, transferred into a CHARACTER mold.
-//
-// F2018 16.9.203: TRANSFER's result has MOLD's type and the source's bit
-// sequence.  A generator is not an object, so the generic overload above
-// would copy the generator's own representation (a callable plus bounds) —
-// the elements were never read.  Each element is a CHARACTER value of its own
-// declared width, so the byte sequence they denote is their concatenation,
-// which is what ``_concat_operand`` states for every string representation
-// and for a bare one-character value.  The overload is constrained to those
-// element types, so a NUMERIC generator still takes the generic (bit) form.
-template<typename Func, size_t N,
-         typename V = typename implied_do<Func>::value_type,
-         std::enable_if_t<_is_substr_proxy_v<V> || _is_strish_v<V>
-                          || std::is_same_v<std::decay_t<V>, char>, int> = 0>
-inline fstring<N> transfer(const implied_do<Func>& src, const fstring<N>&) {
-    std::string bytes;
-    src.for_each([&](auto&& v) { bytes += _concat_operand(v); });
-    fstring<N> result;
-    size_t copy_n = bytes.size() < N ? bytes.size() : N;
-    if (copy_n) std::memcpy(result.data(), bytes.data(), copy_n);
+// MOLD is a CHARACTER of RUN-TIME length — an assumed-length dummy
+// (``fstring_view``), a deferred-length variable (``fstring_dyn``) or the
+// adopted-length descriptor.  The result has that length, so it must be an
+// OWNING runtime-length string: returning the MOLD's own view type would
+// rebind the mold instead of filling it (measured: gap_dg_transfer_simplify_8's
+// ``a = transfer('Sample#2', a)`` on a ``character(len=*)`` dummy).
+template<typename T, typename M, std::enable_if_t<
+    std::is_same_v<std::decay_t<M>, fstring_view>
+    || std::is_same_v<std::decay_t<M>, fstring_dyn>
+    || std::is_same_v<std::decay_t<M>, fortran_char>, int> = 0>
+inline fstring_dyn transfer(const T& src, const M& mold) {
+    fstring_dyn result(mold.size());
+    const std::string bits = transfer_bits(src);
+    result.assign(bits.data(), bits.size());
     return result;
 }
 
-// The same specialization for a mold whose CHARACTER length is a RUNTIME
-// value (an assumed-length ``character(*)`` dummy, a deferred-length one, or
-// a concatenation result).  The result is a CHARACTER value of the MOLD's
-// length (F2018 16.9.209), so the length is read from the mold and the bytes
-// are zero-filled past the source's end — exactly what the fixed-length form
-// does with its N.
-template<typename T>
-inline fstring_dyn transfer(const T& src, const fstring_view& mold) {
-    const std::size_t n = mold.size();
-    std::size_t src_bytes = 0;
-    const void* p = _transfer_src_bytes(src, src_bytes);
-    fstring_dyn result(n);
-    if (n) std::memset(result.data(), 0, n);
-    const std::size_t copy_n = src_bytes < n ? src_bytes : n;
-    if (copy_n) std::memcpy(result.data(), p, copy_n);
+// An ARRAY VALUE as MOLD: the result is the rank-one array of MOLD's element
+// type (F2018 16.9.204).  This is ONE arm for every array spelling — owning
+// ``arr``, inline ``farrs``, the native descriptor, a pointer array, a
+// section view — because the question it answers is MOLD's ELEMENT, which
+// every one of them states through its own element pointer.
+template<typename T, typename M, std::enable_if_t<
+    tr_detail::is_array_value<std::decay_t<M>>::value
+    && !std::is_void_v<typename tr_detail::mold_elem<
+        std::decay_t<M>>::type>, int> = 0,
+    typename E = typename tr_detail::mold_elem<std::decay_t<M>>::type>
+inline arr<E, 1> transfer(const T& src, const M& mold) {
+    return tr_detail::make_array_result<E>(transfer_bits(src), mold, -1);
+}
+template<typename T, typename M, typename S, std::enable_if_t<
+    tr_detail::is_array_value<std::decay_t<M>>::value
+    && std::is_integral_v<S>
+    && !std::is_void_v<typename tr_detail::mold_elem<
+        std::decay_t<M>>::type>, int> = 0,
+    typename E = typename tr_detail::mold_elem<std::decay_t<M>>::type>
+inline arr<E, 1> transfer(const T& src, const M& mold, S size) {
+    return tr_detail::make_array_result<E>(transfer_bits(src), mold,
+                                           static_cast<long long>(size));
+}
+
+// The same with an explicit SIZE: a rank-one array of MOLD's CHARACTER
+// (F2018 16.9.204 — with SIZE the result is always an array).
+template<typename T, std::size_t N, typename S, std::enable_if_t<
+    std::is_integral_v<S>, int> = 0>
+inline arr<fstring<N>, 1> transfer(const T& src, const fstring<N>& mold,
+                                   S size) {
+    return tr_detail::make_array_result<fstring<N>>(
+        transfer_bits(src), mold, static_cast<long long>(size));
+}
+
+// MOLD is a CHARACTER LITERAL: ``character(len=M-1)``, so the result is that
+// many characters holding SOURCE's bits.
+template<typename T, std::size_t M>
+inline fstring<(M > 0 ? M - 1 : 0)> transfer(const T& src,
+                                             const char (& /*mold*/)[M]) {
+    using R = fstring<(M > 0 ? M - 1 : 0)>;
+    const std::string bits = transfer_bits(src);
+    R result;
+    const std::size_t copy_n = bits.size() < result.size()
+        ? bits.size() : result.size();
+    if (copy_n) std::memcpy(result.data(), bits.data(), copy_n);
     return result;
 }
 
-template<typename T>
-inline fstring_dyn transfer(const T& src, const fstring_dyn& mold) {
-    return transfer(src, fstring_view(mold.data(), mold.size()));
-}
-
-// MOLD is an ARRAY (F2018 16.9.209): with no SIZE the result is a rank-one
-// array of the MOLD's ELEMENT type, long enough to hold SOURCE's bits.  The
-// mold contributes its element TYPE and rank only — never its own extent,
-// which is why a disassociated POINTER-array mold still yields one element
-// for a one-element source.  Without this overload the call fell to the
-// scalar form with U = the CONTAINER, and the result was a copy of the mold
-// itself (measured: gap_dg_transfer_simplify_5's ``size(transfer(1, t%i))``
-// answered the mold's own size, 0, instead of 1).
-//
-// A CHARACTER value is array-LIKE (``data()``/``capacity()``) but is a
-// scalar mold, so it is excluded — the same exclusion ``is_array_like``'s
-// readers all need.
-template<typename T, typename U,
-         typename std::enable_if_t<is_array_like<std::decay_t<U>>::value
-                                   && !is_fstring_like_v<std::decay_t<U>>,
-                                   int> = 0>
-inline arr<typename std::decay_t<U>::value_type, 1>
-transfer(const T& src, const U& /*mold*/) {
-    using E = typename std::decay_t<U>::value_type;
-    std::size_t src_bytes = 0;
-    const void* p = _transfer_src_bytes(src, src_bytes);
-    const int n = static_cast<int>((src_bytes + sizeof(E) - 1) / sizeof(E));
-    arr<E, 1> r(std::array<int, 1>{n > 0 ? n : 1});
-    if (n <= 0) { r.clear(); return r; }
-    std::memset(r.data(), 0, static_cast<std::size_t>(n) * sizeof(E));
-    const std::size_t dst_bytes = static_cast<std::size_t>(n) * sizeof(E);
-    std::memcpy(r.data(), p, src_bytes < dst_bytes ? src_bytes : dst_bytes);
-    return r;
-}
-
-// General: bit-level copy between POD types
-template<typename T, typename U,
-         typename std::enable_if_t<!is_array_like<std::decay_t<U>>::value
-                                   || is_fstring_like_v<std::decay_t<U>>,
-                                   int> = 0>
-inline U transfer(const T& src, const U& /*mold*/) {
-    // VALUE-INITIALIZED, not ``U{0}``: a CHARACTER-typed result (``fstring``)
-    // has both a char and a ``const char*`` constructor, so the literal 0
-    // makes the braced init AMBIGUOUS — and a container mould (``farrs``)
-    // takes no such initializer at all.  ``U{}`` is the same zeroed value for
-    // a POD and the only form that names no constructor argument, so one
-    // spelling serves both.
-    std::size_t src_bytes = 0;
-    const void* p = _transfer_src_bytes(src, src_bytes);
-    U result{};
-    const std::size_t copy_n =
-        src_bytes < sizeof(U) ? src_bytes : sizeof(U);
-    if (copy_n) std::memcpy(&result, p, copy_n);
-    return result;
-}
-
-// ── TRANSFER with an explicit RESULT SIZE (F2018 16.9.209) ─────
-// ``TRANSFER(SOURCE, MOLD, SIZE)`` is the rank-one array of SIZE elements of
-// MOLD's type whose bits are SOURCE's, zero-filled past SOURCE's end (the
-// standard leaves those bits undefined; a zero is the deterministic reading
-// and is what the element buffer starts as).  Without this overload the
-// three-argument form — how a portable ``transfer(s, "x", len(s))`` is
-// written — had no candidate at all (measured: gap_dg_achar_4).
-template<typename T, typename U, typename S,
-         typename std::enable_if_t<std::is_integral_v<S>, int> = 0>
-inline arr<U, 1> transfer(const T& src, const U& /*mold*/, S size) {
-    const int n = static_cast<int>(size);
-    arr<U, 1> r(std::array<int, 1>{n > 0 ? n : 1});
-    if (n <= 0) { r.clear(); return r; }
-    std::memset(r.data(), 0, static_cast<std::size_t>(n) * sizeof(U));
-    std::size_t src_bytes = 0;
-    const void* p = _transfer_src_bytes(src, src_bytes);
-    const std::size_t dst_bytes = static_cast<std::size_t>(n) * sizeof(U);
-    std::memcpy(r.data(), p, src_bytes < dst_bytes ? src_bytes : dst_bytes);
-    return r;
-}
-
-// The same form with a CHARACTER LITERAL as MOLD (``transfer(s, "x", n)``):
-// the literal's C++ type is an ARRAY of char, but Fortran's MOLD there is
-// CHARACTER(LEN=M-1) — a CHARACTER type, so the result's element type is
-// that CHARACTER, i.e. ``fstring<M-1>``, never a bare ``char``.  Returning
-// ``arr<char,1>`` produced a value the typed lowering could not consume
-// ("conversion from 'arr<char>' to 'arr<f2c::fstring<1>>'"; measured:
-// gap_dg_achar_4's ``transfer(string, "x", len(string))`` and
-// gap_dg_pr83864's ``transfer('abc','z',3)``).
-//
-// The element bytes ARE contiguous (``fstring<N>``'s only member is its
-// ``char[N]`` buffer), so the copy is one memcpy over the element storage,
-// exactly as the character-less overloads below do it.
-template<typename T, std::size_t M, typename S,
-         typename std::enable_if_t<std::is_integral_v<S>, int> = 0>
-inline arr<fstring<(M > 0 ? M - 1 : 0)>, 1>
-transfer(const T& src, const char (& /*mold*/)[M], S size) {
-    using E = fstring<(M > 0 ? M - 1 : 0)>;
-    const int n = static_cast<int>(size);
-    arr<E, 1> r(std::array<int, 1>{n > 0 ? n : 1});
-    if (n <= 0) { r.clear(); return r; }
-    std::memset(r.data(), 0, static_cast<std::size_t>(n) * sizeof(E));
-    std::size_t src_bytes = 0;
-    const void* p = _transfer_src_bytes(src, src_bytes);
-    const std::size_t dst_bytes = static_cast<std::size_t>(n) * sizeof(E);
-    std::memcpy(reinterpret_cast<void*>(r.data()), p,
-                src_bytes < dst_bytes ? src_bytes : dst_bytes);
-    return r;
-}
-
-// MOLD written as an ARRAY CONSTRUCTOR — ``transfer(src, (/0d0/), n)``.  The
-// standard reads MOLD's TYPE, never its value (F2018 16.9.209), and the
-// result of a SIZE-bearing TRANSFER is a rank-one array of that type, so the
-// mold's ELEMENT type is what the call means.  Without this overload the
-// container itself was deduced as ``U`` and the function tried to return an
-// ``arr<arr<double,1>,1>`` (measured: gap_dg_pr32136).
-template<typename T, typename U, int M, typename S,
-         typename std::enable_if_t<std::is_integral_v<S>, int> = 0>
-inline arr<U, 1> transfer(const T& src, const arr<U, M>& /*mold*/, S size) {
-    return transfer<T, U, S>(src, U{}, size);
-}
-
-// The SOURCE of a TRANSFER may itself be an array VALUE (``transfer([.true.],
-// [0d0], 1)``) — the standard copies the BITS of the source's elements, so
-// what travels is the array's DATA, never its descriptor.  Copying ``&src``
-// transferred the container's own fields (a heap pointer) and the caller then
-// read whatever it pointed at (measured: SIGSEGV, gap_dg_pr32136).
-template<typename U, int M, typename V, int K, typename S,
-         typename std::enable_if_t<std::is_integral_v<S>, int> = 0>
-inline arr<U, 1> transfer(const arr<V, K>& src, const arr<U, M>& mold, S size) {
-    const int n = static_cast<int>(size);
-    arr<U, 1> r(std::array<int, 1>{n > 0 ? n : 1});
-    if (n <= 0) { r.clear(); return r; }
-    std::memset(r.data(), 0, static_cast<std::size_t>(n) * sizeof(U));
-    const std::size_t src_bytes =
-        static_cast<std::size_t>(src.capacity()) * sizeof(V);
-    const std::size_t dst_bytes = static_cast<std::size_t>(n) * sizeof(U);
-    std::memcpy(r.data(), src.data(), src_bytes < dst_bytes ? src_bytes
-                                                            : dst_bytes);
-    return r;
-}
-// MOLD written as a CHARACTER SECTION (``transfer(i, str(1:4))``).  The mold
-// is a CHARACTER whose LEN is ``size()`` — a RUN-TIME value — so the result
-// is the runtime's dynamic-width string; the general ``transfer(const T&,
-// const U&)`` instead deduced the PROXY type and tried to default-construct
-// it, which no proxy is (measured: gap_dg_transfer_check_2's "no matching
-// function for substr_proxy(<brace-enclosed initializer list>)").  Bytes past
-// SOURCE are zero-filled, the same deterministic reading the other overloads
-// take for the bits the standard leaves undefined.
+// MOLD is a CHARACTER SECTION — a CHARACTER whose LEN is a RUN-TIME value.
+// The result is the runtime's dynamic-width string, as before.
 template<typename T, typename S>
 inline std::string transfer(const T& src, const substr_proxy<S>& mold) {
     std::string r(mold.size(), '\0');
+    const std::string bits = transfer_bits(src);
+    const std::size_t copy_n = bits.size() < r.size() ? bits.size() : r.size();
+    if (copy_n) std::memcpy(&r[0], bits.data(), copy_n);
+    return r;
+}
+
+// SIZE present, CHARACTER-LITERAL mold: a rank-one array of that CHARACTER.
+template<typename T, std::size_t M, typename S, std::enable_if_t<
+    std::is_integral_v<S>, int> = 0>
+inline arr<fstring<(M > 0 ? M - 1 : 0)>, 1>
+transfer(const T& src, const char (&mold)[M], S size) {
+    return tr_detail::make_array_result<fstring<(M > 0 ? M - 1 : 0)>>(
+        transfer_bits(src), mold, static_cast<long long>(size));
+}
+
+// SIZE present, CHARACTER-SECTION mold: as above, one element per SIZE.
+template<typename T, typename P, typename S, std::enable_if_t<
+    std::is_integral_v<S>, int> = 0>
+inline arr<char, 1> transfer(const T& src, const substr_proxy<P>& /*mold*/,
+                             S size) {
+    return tr_detail::make_array_result<char>(transfer_bits(src), char{},
+                                              static_cast<long long>(size));
+}
+
+// MOLD is a SCALAR: the result is a value of ITS type — the smallest object
+// that can hold SOURCE's bits, i.e. ``min(sizeof MOLD, sizeof SOURCE)`` bytes
+// copied into a zero-initialized value.
+template<typename U, typename T, std::enable_if_t<
+    !is_fstring_like<std::decay_t<U>>::value
+    && !std::is_same_v<std::decay_t<U>, std::string>
+    && !std::is_array_v<U>
+    && !tr_detail::is_array_value<std::decay_t<U>>::value, int> = 0>
+inline U transfer(const T& src, const U& /*mold*/) {
+    const std::string bits = transfer_bits(src);
+    U result{};
     const std::size_t copy_n =
-        sizeof(T) < r.size() ? sizeof(T) : r.size();
-    if (copy_n) std::memcpy(&r[0], &src, copy_n);
-    return r;
-}
-
-// The same mold with an explicit SIZE: a rank-one CHARACTER array of SIZE
-// elements, exactly what the CHARACTER-LITERAL mold overload produces.
-template<typename T, typename S, typename N,
-         typename std::enable_if_t<std::is_integral_v<N>, int> = 0>
-inline arr<char, 1> transfer(const T& src, const substr_proxy<S>& /*mold*/,
-                             N size) {
-    return transfer<T, char, N>(src, char{}, size);
-}
-
-// MOLD that is a POINTER ARRAY: the result is the rank-one array of the
-// mould ELEMENT that holds SOURCE's bits (F2018 16.9.209 — "MOLD ...
-// determines the type and type parameters of the result").  Without this
-// the whole-object overload matched, returned a value of the CONTAINER's
-// own type — an empty one — and SIZE answered 0 where gfortran answers 1
-// (measured: gap_dg_transfer_simplify_5's ``size(transfer(1, t%i))`` on an
-// unallocated POINTER array).
-//
-// Spelled for the container rather than for "any array-like mould"
-// because the whole-object overload takes a bare ``const U&``: a second
-// unconstrained template with the same parameter list is AMBIGUOUS with it
-// (partial ordering cannot separate them), and excluding the array-like set
-// from that overload instead turned three working scalar-mould cases into
-// build failures.
-template<typename T, typename U>
-inline arr<U, 1> transfer(const T& src, const ptr_array<U>& /*mold*/) {
-    std::size_t src_bytes = 0;
-    (void)_transfer_src_bytes(src, src_bytes);
-    const int n = static_cast<int>((src_bytes + sizeof(U) - 1) / sizeof(U));
-    return transfer<T, U, int>(src, U{}, n > 0 ? n : 1);
-}
-
-// MOLD's TYPE, NO SIZE: F2018 16.9.209 makes the result the smallest
-// rank-one array that can hold SOURCE's bits — ``transfer(1d0, [.true.])``
-// has TWO elements (8 bytes of SOURCE in 4-byte elements), not MOLD's own
-// extent of one.  Taking MOLD's capacity truncated SOURCE to the mold's size,
-// so a round trip through a narrower mold lost the upper bits (measured:
-// gap_dg_pr32136's ``transfer(transfer(sqrt(2d0), [.true.]), [0d0], 1)``
-// returned 8.5e-315 instead of sqrt(2)).
-template<typename T, typename U, int M>
-inline arr<U, 1> transfer(const T& src, const arr<U, M>& /*mold*/) {
-    const std::size_t bytes = sizeof(T);
-    const int n = static_cast<int>((bytes + sizeof(U) - 1) / sizeof(U));
-    return transfer<T, U, int>(src, U{}, n);
-}
-
-// The NO-SIZE form with an ARRAY SOURCE: the bytes that travel are the
-// source's ELEMENT DATA, so the count is its capacity times its element size.
-// Without this the general scalar overload above would take ``sizeof(arr)``
-// — the container's own fields — and read a heap pointer as data.
-template<typename V, int K, typename U, int M>
-inline arr<U, 1> transfer(const arr<V, K>& src, const arr<U, M>& /*mold*/) {
-    const std::size_t src_bytes =
-        static_cast<std::size_t>(src.capacity()) * sizeof(V);
-    const int n = static_cast<int>((src_bytes + sizeof(U) - 1) / sizeof(U));
-    arr<U, 1> r(std::array<int, 1>{n > 0 ? n : 1});
-    if (n <= 0) { r.clear(); return r; }
-    std::memset(r.data(), 0, static_cast<std::size_t>(n) * sizeof(U));
-    const std::size_t dst_bytes = static_cast<std::size_t>(n) * sizeof(U);
-    std::memcpy(r.data(), src.data(), src_bytes < dst_bytes ? src_bytes
-                                                            : dst_bytes);
-    return r;
-}
-
-// The same form with a CHARACTER LITERAL as MOLD and NO SIZE
-// (``transfer(i, "wxyz")``): the mold's Fortran type is CHARACTER(4), so the
-// result is that many characters holding the source's bits (F2018 16.9.209).
-// The general ``transfer(const T&, const U&)`` cannot serve an array mold —
-// it would have to RETURN the array type — so the literal spelling has its
-// own overload (measured: gap_dg_equiv_7's big-endian probe).
-template<typename T, std::size_t M>
-inline fstring<M - 1> transfer(const T& src, const char (& /*mold*/)[M]) {
-    constexpr std::size_t N = M - 1;
-    fstring<N> result;
-    const std::size_t copy_n = sizeof(T) < N ? sizeof(T) : N;
-    std::memcpy(result.data(), &src, copy_n);
+        bits.size() < sizeof(U) ? bits.size() : sizeof(U);
+    if (copy_n) std::memcpy(&result, bits.data(), copy_n);
     return result;
 }
 
-// The same literal mold with an ARRAY SOURCE (``transfer(a, "xy")``).  The
-// bits that travel are the elements' DATA, not the container object: copying
-// ``sizeof(arr)`` transferred the container's own fields — a heap pointer —
-// and the caller read whatever it pointed at (measured:
-// gap_dg_transfer_intrinsic_2's ``transfer(merge(...), "xy")`` came back as
-// garbage instead of the source's first two characters).
-template<typename V, int K, std::size_t M>
-inline fstring<M - 1> transfer(const arr<V, K>& src,
-                               const char (& /*mold*/)[M]) {
-    constexpr std::size_t N = M - 1;
-    fstring<N> result;
-    const std::size_t src_bytes =
-        static_cast<std::size_t>(src.capacity()) * sizeof(V);
-    const std::size_t copy_n = src_bytes < N ? src_bytes : N;
-    std::memcpy(result.data(), src.data(), copy_n);
-    return result;
-}
-
-// The same array source with a fixed-width fstring mold.
-//
-// The bytes that travel are the ELEMENTS' DATA (F2018 16.9.203: the bits of
-// the SOURCE).  For a CHARACTER element that is the characters it denotes,
-// concatenated — never the C++ objects that hold them: a runtime-width
-// string carries its own pointer and length, so ``capacity() * sizeof(V)``
-// copied those fields and the result read back garbage (measured:
-// gap_dg_pr89077's ``transfer([(s(i:i), i=1,len(s))], s)``).  A fixed-width
-// element's raw bytes already ARE its characters, so the two branches agree
-// there; the split exists for the runtime-width one.
-template<typename V, int K, std::size_t N>
-inline fstring<N> transfer(const arr<V, K>& src, const fstring<N>& /*mold*/) {
-    fstring<N> result;
-    if constexpr (is_fstring_like_v<V>) {
-        std::size_t pos = 0;
-        const int n = src.capacity();
-        for (int i = 0; i < n && pos < N; ++i) {
-            const V& e = src.data()[i];
-            const std::size_t take =
-                e.size() < N - pos ? e.size() : N - pos;
-            if (take) std::memcpy(result.data() + pos, e.data(), take);
-            pos += take;
-        }
-        return result;
-    }
-    const std::size_t src_bytes =
-        static_cast<std::size_t>(src.capacity()) * sizeof(V);
-    const std::size_t copy_n = src_bytes < N ? src_bytes : N;
-    std::memcpy(result.data(), src.data(), copy_n);
-    return result;
-}
-
-// The same array source with a RUNTIME-LENGTH CHARACTER mold — a
-// ``std::string`` value (REPEAT/TRIM results, a deferred-length string).
-// The result has the MOLD's type and length (F2018 16.9.109), so the bytes
-// that travel are the elements' DATA, cut or blank-padded to that length.
-// Without this overload the generic bit copy took the CONTAINER for the
-// source: the std::string it produced held the array's first characters in
-// its own data pointer, and the copy-out segfaulted (measured:
-// gap_dg_achar_4's ``transfer(merge(...), repeat("x", len(s)))``).
-template<typename V, int K>
-inline std::string transfer(const arr<V, K>& src, const std::string& mold) {
-    const std::size_t n = mold.size();
-    std::string result(n, ' ');
-    const std::size_t src_bytes =
-        static_cast<std::size_t>(src.capacity()) * sizeof(V);
-    const std::size_t copy_n = src_bytes < n ? src_bytes : n;
-    if (copy_n) std::memcpy(&result[0], src.data(), copy_n);
-    return result;
+// SIZE present with a SCALAR mold: a rank-one array of SIZE elements of its
+// type (F2018 16.9.204).
+template<typename U, typename T, typename S, std::enable_if_t<
+    std::is_integral_v<S>
+    && !is_fstring_like<std::decay_t<U>>::value
+    && !std::is_same_v<std::decay_t<U>, std::string>
+    && !std::is_array_v<U>
+    && !tr_detail::is_array_value<std::decay_t<U>>::value, int> = 0>
+inline arr<U, 1> transfer(const T& src, const U& /*mold*/, S size) {
+    return tr_detail::make_array_result<U>(transfer_bits(src), U{},
+                                           static_cast<long long>(size));
 }
 
 // ── common_ref forwarding for INDEX ───────────────────────────

@@ -1446,9 +1446,11 @@ def _lower_substring_assign(stmt: HirAssignment, tgt: HirExpr, ctx: LowerContext
     _base_t = getattr(_bsym, 'cpp_type', None) if _bsym is not None else None
     _base_is_char_array = (isinstance(_base_t, _CATsub)
                            and isinstance(_base_t.element_type, _CSTsub))
+    # A STEP is part of the ELEMENT range, not a substring marker: the range
+    # ``ch(3:2:-1)`` selects the same elements in the other order, and F2018
+    # 9.4.2 still puts a substring's range only AFTER the element designator.
     _array_range_form = (tgt.indices == []
                          and tgt.target is None
-                         and tgt.step is None
                          and tgt.start is not None
                          and tgt.end is not None)
     if _base_is_char_array and _array_range_form:
@@ -1464,8 +1466,9 @@ def _lower_substring_assign(stmt: HirAssignment, tgt: HirExpr, ctx: LowerContext
         # subscripted reference (gap_dg_deferred_character_28).
         import copy as _copy
         _sec = _copy.copy(stmt)
-        _sec.target = HirArrayRef(
-            name=tgt.name, indices=[[tgt.start, tgt.end]])
+        _range = ([tgt.start, tgt.end] if tgt.step is None
+                  else [tgt.start, tgt.end, tgt.step])
+        _sec.target = HirArrayRef(name=tgt.name, indices=[_range])
         return _lower_hir_slice_assign(_sec, ctx)
     if (not tgt.indices and _base_is_char_array
             and tgt.start is not None and tgt.step is None):

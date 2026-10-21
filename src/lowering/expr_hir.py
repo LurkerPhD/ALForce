@@ -6227,12 +6227,16 @@ def _lower_elemental_expr_call(name: str, raw_args: List[Optional[HirExpr]],
     # gap_dg_elemental_optional_args_2's ``rr=f1(aa)``).  The statement form
     # has always padded through ``_pad_call_args``; this path reads the same
     # rule from the same function.
-    from src.lowering.call_hir import _pad_call_args as _pca
-    call_args = _pca(call_args, len(raw_args), name, ctx, _callee_params)
     # The hidden CHARACTER length slots, read from the ONE rule both
     # element-wise producers share: the expansion replaces a whole-array
     # actual with one ELEMENT, so the slot carries that element's width.
+    # They are APPENDED before the padding, exactly as the statement form
+    # does: ``_pad_call_args`` fills a missing hidden slot with a literal 0,
+    # so padding first left every CHARACTER dummy a ZERO-LENGTH view (the
+    # rule then saw a list longer than the declaration and declined).
     _append_elemental_char_lengths(call_args, name, ctx)
+    from src.lowering.call_hir import _pad_call_args as _pca
+    call_args = _pca(call_args, len(raw_args), name, ctx, _callee_params)
 
     # A CONTAINS (internal) procedure is lowered to a C++ LAMBDA, so the
     # element-wise reference must name the lambda — exactly as the scalar

@@ -3608,10 +3608,21 @@ inline arr<T,N> _arr_ew_neg(const arr<T,N>& a) {
 
 // Scalar-array operators (arithmetic element types only).  Same shape as the
 // binary ones: one loop over the backing store, written element by element.
+//
+// The RESULT element type is C++'s promotion of the pair, which is the same
+// one Fortran's numeric operator rules ask for (F2018 10.1.5): a REAL scalar
+// times an INTEGER array is a REAL array.  Converting the scalar DOWN to the
+// element type instead — which this loop used to do — answered
+// ``4.5 * [integer :: 2, 2, 3]`` with ``[8, 8, 12]`` (gap_dg_pr69514_2's
+// ``mri``).  A non-arithmetic element (COMPLEX) is not part of that
+// promotion — ``std::common_type`` is ambiguous for it — so those pairs keep
+// the element type and the same-type conversion, exactly as before.
 #define F2C_ARR_SCALAR_OP(OP)                                                 \
     template<typename T, int N, typename S,                                   \
              std::enable_if_t<_is_array_elem_v<T>                             \
-                 && (std::is_arithmetic_v<S> || std::is_same_v<S, T>),        \
+                 && (std::is_same_v<S, T>                                     \
+                     || (std::is_arithmetic_v<S>                              \
+                         && !std::is_arithmetic_v<T>)),                       \
                  int> = 0>                                                    \
     inline arr<T,N> operator OP(const arr<T,N>& a, S s) {                     \
         arr<T,N> r(a.dims());                                                 \
@@ -3620,6 +3631,19 @@ inline arr<T,N> _arr_ew_neg(const arr<T,N>& a) {
         const T* __restrict ap = a.data();                                    \
         T* __restrict rp = r.data();                                          \
         for (int i = 0; i < n; ++i) rp[i] = ap[i] OP sv;                      \
+        return r;                                                             \
+    }                                                                         \
+    template<typename T, int N, typename S,                                   \
+             std::enable_if_t<_is_array_elem_v<T>                             \
+                 && std::is_arithmetic_v<T> && std::is_arithmetic_v<S>        \
+                 && !std::is_same_v<T, S>, int> = 0>                          \
+    inline arr<std::common_type_t<T, S>, N> operator OP(const arr<T,N>& a, S s) { \
+        using R = std::common_type_t<T, S>;                                   \
+        arr<R,N> r(a.dims());                                                 \
+        const int n = a.capacity();                                           \
+        const T* __restrict ap = a.data();                                    \
+        R* __restrict rp = r.data();                                          \
+        for (int i = 0; i < n; ++i) rp[i] = R(ap[i]) OP R(s);                 \
         return r;                                                             \
     }
 F2C_ARR_SCALAR_OP(+)
@@ -3640,13 +3664,36 @@ F2C_ARR_SCALAR_OP(/)
 // `is_arithmetic_v<S> || is_same_v<S, T>` admits the same-type scalar
 // (f2c_c8/f2c_c16) while still refusing an unrelated type.
 template<typename T, int N, typename S,
-         std::enable_if_t<std::is_arithmetic_v<S>
-                          || std::is_same_v<S, T>, int> = 0>
+         std::enable_if_t<std::is_same_v<S, T>
+                          || (std::is_arithmetic_v<S>
+                              && !std::is_arithmetic_v<T>), int> = 0>
 inline arr<T,N> operator+(S s, const arr<T,N>& a) { return a + static_cast<T>(s); }
 template<typename T, int N, typename S,
-         std::enable_if_t<std::is_arithmetic_v<S>
-                          || std::is_same_v<S, T>, int> = 0>
+         std::enable_if_t<std::is_same_v<S, T>
+                          || (std::is_arithmetic_v<S>
+                              && !std::is_arithmetic_v<T>), int> = 0>
 inline arr<T,N> operator*(S s, const arr<T,N>& a) { return a * static_cast<T>(s); }
+
+// The promoted spelling of the same two: an ARITHMETIC scalar against an
+// ARITHMETIC array of a different type (F2018 10.1.5).  Delegating to the
+// array-first operator above keeps ONE element loop for both orders, and
+// that operator now promotes (see F2C_ARR_SCALAR_OP).
+template<typename T, int N, typename S,
+         std::enable_if_t<_is_array_elem_v<T>
+                          && std::is_arithmetic_v<T>
+                          && std::is_arithmetic_v<S>
+                          && !std::is_same_v<T, S>, int> = 0>
+inline arr<std::common_type_t<T, S>, N> operator+(S s, const arr<T,N>& a) {
+    return a + s;
+}
+template<typename T, int N, typename S,
+         std::enable_if_t<_is_array_elem_v<T>
+                          && std::is_arithmetic_v<T>
+                          && std::is_arithmetic_v<S>
+                          && !std::is_same_v<T, S>, int> = 0>
+inline arr<std::common_type_t<T, S>, N> operator*(S s, const arr<T,N>& a) {
+    return a * s;
+}
 
 // A COMPLEX scalar against a REAL array (F2018 10.1.5 numeric promotion):
 // ``z = (1.0, 2.0) * [real :: 7.0]`` is a COMPLEX array, because the

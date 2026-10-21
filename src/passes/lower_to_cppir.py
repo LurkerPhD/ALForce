@@ -31,7 +31,8 @@ from src.cpp_ir.nodes import (CppTranslationUnit, CppExternBlock,
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppType,
     CppArrayType, CppReferenceType, CppStringType,
     CppTemplateType, KIND_COMMON_REF, is_auto_cpp_type, is_void_cpp_type,
-    collect_named_type_names, char_kind_of)
+    collect_named_type_names, char_kind_of,
+    is_numeric_fundamental_cpp_type)
 from src.cpp_ir.expressions import CppBinaryOp, CppVariableRef, CppLiteral, CppFunctionCall, CppF2CCommonBind, CppTemplateInstantiation, CppMethodCall, contains_call, is_zero_init, CppExpression
 from dataclasses import fields as dataclass_fields
 from src.cpp_ir.emitter import emit_abi_func_name, emit_fwd_decl
@@ -1040,7 +1041,18 @@ class LowerToCppIRPass(Pass):
 
         Used only by the two sites that hand a context to a mutating callee;
         every read-only site keeps the cached ``_build_lower_ctx``.
+
+        The rebuild must HARVEST the discarded context's counters first.
+        ``_temp_*`` is the pass-level seed the rebuild starts from, and it is
+        written only by ``_harvest_lctx_counters`` — so discarding the cache
+        without it restarted the synthesized-temp sequence at 1 while the
+        discarded context's temps were already emitted into the SAME function
+        (measured: gap_dg_pr69514_2 emitted ``_f2c_arr_1 … _f2c_arr_9`` twice
+        in one body — "redeclaration of '_f2c_arr_1'"; the unit's PARAMETER
+        initializers are lowered through this rebuilt context, after the body
+        has already used the counter).
         """
+        self._harvest_lctx_counters()
         self._lctx_cache = None
         return self._build_lower_ctx()
 
@@ -3190,6 +3202,21 @@ class LowerToCppIRPass(Pass):
         if isinstance(init_val, str):
             return init_val
         if isinstance(init_val, HirArrayConstructor):
+            # A stated ``type-spec`` (F2018 R770) makes each ac-value the
+            # SPEC's type, and that conversion is an explicit one.  Rendered
+            # element-by-element below instead, the values kept their written
+            # types and the container's brace list had to convert them —
+            # which C++ REFUSES as narrowing ("narrowing conversion of
+            # '2.5e+0' from 'double' to 'int'", gap_dg_pr69514_2).  The
+            # conversion lives in the constructor's lowering
+            # (``_apply_constructor_type_spec``), so delegate the whole
+            # constructor to it rather than spelling a second one here.
+            if is_numeric_fundamental_cpp_type(
+                    getattr(init_val, 'type_spec', None)):
+                from src.lowering.expr_hir import (
+                    lower_as_initializer as _lai_ts)
+                _e_ts = _lai_ts(init_val, self._build_lower_ctx())
+                return _e_ts.render() if _e_ts is not None else None
             # Render every element through the lowering authority
             # (expr_to_str → lower_expr), never str(elem.value): a CHARACTER
             # literal's Fortran single quotes must become a C++ string

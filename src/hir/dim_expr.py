@@ -352,6 +352,23 @@ def has_assumed_rank(dimensions: List[HirDim]) -> bool:
     return any(getattr(d, 'assumed_rank', False) for d in dimensions)
 
 
+def _has_div(expr: Any) -> bool:
+    """Whether an expression tree contains an integer DIVISION operator.
+
+    ``const_extent.fold_const_extent`` excludes ``/`` from its textual fold
+    for the same reason: Fortran truncates integer division toward zero and
+    the constant evaluator floors, so a negative operand would fold to a
+    different value.  A dimension bound is not the place to introduce that
+    divergence, so such a bound is left to the regular rendering.
+    """
+    from src.hir.nodes import HirBinaryOp as _HBO
+    if isinstance(expr, _HBO):
+        if (expr.op or '').strip() == '/':
+            return True
+        return _has_div(expr.left) or _has_div(expr.right)
+    return False
+
+
 def array_layout(dimensions: List[HirDim], gs: Optional[ScopedSymbolTable],
                  name_resolver: Optional[Callable[[str], Optional[str]]] = None,
                  call_resolver: Optional[Callable[[Any], Optional[str]]] = None
@@ -406,6 +423,25 @@ def array_layout(dimensions: List[HirDim], gs: Optional[ScopedSymbolTable],
         return cpp_name_of(gs, n)
 
     def _bound_to_str(expr: HirExpr) -> str:
+        # A bound that IS a compile-time constant expression must be FOLDED,
+        # not rendered: ``b(a(1))`` over a PARAMETER array, or
+        # ``d(a(1)+a(2))``, is a constant because the value of a named
+        # constant array element is a constant (F2018 19.3).  Rendered as
+        # text, ``param_array_storage_type`` sees a "runtime" shape and
+        # declares a raw C array whose extent C++ cannot fold —
+        # ``static f2c_i4 b[a(1)] = 3;``, "storage size of 'b' isn't
+        # constant" (gap_dg_pr91661).  The evaluation is
+        # ``hir.const_expr.eval_kind_constant``'s — the one authority both
+        # constant channels use — so a bound it cannot state keeps the
+        # previous rendering.  Division is excluded the same way
+        # ``const_extent.fold_const_extent`` excludes it: Fortran truncates
+        # integer division toward zero where the evaluator floors, and a
+        # bound is the wrong place to invent that divergence.
+        if gs is not None and not _has_div(expr):
+            from src.hir.const_expr import eval_kind_constant as _ekc
+            _v = _ekc(expr, gs)
+            if isinstance(_v, int) and not isinstance(_v, bool):
+                return str(_v)
         return dim_bound_to_str(expr, _resolve_name,
                                 lambda n: is_param_array(gs, n),
                                 call_resolver) or "0"

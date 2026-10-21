@@ -11280,12 +11280,24 @@ def _section_value_expr(arg_expr: CppExpression) -> CppExpression:
         # materialization hook.  A whole-array read is already the array.
         return CppMethodCall(target=arg_expr, method="to_arr", args=[])
     if isinstance(arg_expr, CppSliceRef) and not arg_expr.raw_array:
-        _all_ranges = (len(arg_expr.slices) >= 2
-                       and not arg_expr.descriptor_slice
-                       and all(r.kind == "range" for r in arg_expr.slices))
-        return CppMethodCall(
-            target=arg_expr,
-            method=("to_arr_ranked" if _all_ranges else "to_arr"), args=[])
+        # The hook is decided by the SECTION'S OWN RANK, which is the number
+        # of RANGE subscripts — a scalar subscript drops its dimension
+        # (F2018 9.5.3.2).  "Every subscript is a triplet" is a different
+        # test, and it is FALSE for exactly the sections that most need the
+        # ranked hook: ``u(:,:,m)`` keeps rank two out of a rank-three parent,
+        # and the flat hook returned a rank-one ``arr`` that could not
+        # initialize the rank-two temporary the descriptor is built over
+        # (measured: gap_dg_pr65450's ``foo(u(:,:,m))``).  The rank is passed
+        # EXPLICITLY because ``to_arr_ranked``'s default ``SR`` is the
+        # PARENT's rank, which is the section's only when no subscript is a
+        # scalar.  A rank-one section keeps the flat hook: the two walks agree
+        # there, and a rank-two section cannot initialize a rank-one ``arr``
+        # (gap_dg_PR95196, gap_dg_assumed_rank_25).
+        _kept = sum(1 for r in arg_expr.slices if r.kind == "range")
+        if not arg_expr.descriptor_slice and _kept > 1:
+            return CppMethodCall(target=arg_expr, method="to_arr_ranked",
+                                 template_args=[str(_kept)], args=[])
+        return CppMethodCall(target=arg_expr, method="to_arr", args=[])
     return arg_expr
 
 
@@ -12141,10 +12153,57 @@ def _lower_array_constructor(expr: HirArrayConstructor,
         return ido or CppLiteral(value="0")
     elements = [_constructor_element(v, ctx, lower_expr(v, ctx))
                 for v in expr.elements]
+    elements = _apply_constructor_type_spec(expr, elements, ctx)
     init = CppInitializerList(elements=elements)
     if ctx.in_initializer and not _has_array_ac_value(expr, elements, ctx):
         return init
     return _constructor_container(expr, init, elements, ctx) or init
+
+
+def _apply_constructor_type_spec(expr: HirArrayConstructor,
+                                 elements: List[CppExpression],
+                                 ctx: LowerContext) -> List[CppExpression]:
+    """Convert every ac-value to the constructor's stated ELEMENT type.
+
+    F2018 R770 ``[type-spec ::] ac-value-list`` makes the values' type the
+    SPEC's: each ac-value's value is converted to it (7.4.4.2), and the
+    conversion is the ordinary Fortran one (INT/REAL/CMPLX), a truncation for
+    an INTEGER spec — ``[integer :: 2, 2.5, (1.5,2.5)]`` is ``[2, 2, 1]``.
+
+    Leaving the values at their written types made the container's own
+    initializer do the conversion instead, and a C++ brace list REFUSES it:
+    ``f2c::array<f2c_i4,1>({2, 2.5f, f2c_c8(3.5f, 4.0f)})`` does not compile
+    ("narrowing conversion of '2.5e+0f' from 'float' to 'int'", gap_dg_pr69514_2).
+    An explicit conversion is what the standard asks for anyway, so the
+    authority here is the spec itself — not the C++ narrowing rule.
+
+    Only SCALAR ac-values are converted: an ac-value that is itself an ARRAY
+    (a nested constructor, a section, an implied-DO) contributes ELEMENTS,
+    and C7110 already requires them to have the target type, so there is
+    nothing to convert and a cast would not compile.  A non-arithmetic spec
+    (CHARACTER, derived type) is left alone — its conversion is not an
+    arithmetic one and has its own spelling.
+    """
+    spec = getattr(expr, 'type_spec', None)
+    if spec is None or not is_numeric_fundamental_cpp_type(spec):
+        return elements
+    spec_name = _emit_type_str(spec)
+    out: List[CppExpression] = []
+    for v, el in zip(expr.elements or [], elements):
+        if isinstance(el, CppInitializerList) \
+                or isinstance(el, (CppSliceRef, CppSubstringRef)) \
+                or _is_array_typed_ac_value(v, _CAT, ctx) \
+                or (isinstance(el, CppFunctionCall)
+                    and el.name in (_rn("part_ref"), _rn("ido"),
+                                    _rn("ac_values"))):
+            out.append(el)
+            continue
+        _own = getattr(v, 'cpp_type', None)
+        if _own is not None and _emit_type_str(_own) == spec_name:
+            out.append(el)
+            continue
+        out.append(CppStaticCast(target_type=spec_name, inner=el))
+    return out
 
 
 def _is_array_typed_ac_value(e: Any, cat_cls: Any,

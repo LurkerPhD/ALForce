@@ -4166,6 +4166,14 @@ inline arr<_pow_scalar_t<T, U>, N> pow(const arr<T, N>& a, U y) {
     using R = _pow_scalar_t<T, U>;
     int n = a.capacity(); auto* d = a.data();
     arr<R, N> r; r._dims = a.dims(); r._data.resize(n); r._p = r._data.data();
+    // The element is the SCALAR power of the same pair, so its result type
+    // and its arithmetic are the ones that rule already states — including
+    // the COMPLEX cases: a COMPLEX base raised to a REAL exponent stays
+    // COMPLEX and keeps its imaginary part (F2018 10.1.4), and R is deduced
+    // from exactly that call (``_pow_scalar_t``).  A ``static_cast<R>(double)``
+    // could not express it: it is AMBIGUOUS for a complex R and the only
+    // conversion that does exist, ``operator f2c_r4``, would DISCARD the
+    // imaginary part.
     for (int i = 0; i < n; i++) r._data[i] = f2c::pow(d[i], y);
     return r;
 }
@@ -4203,9 +4211,16 @@ inline arr<T, R> pow(const fortran_array<T, R>& a, f2c_r8 y) {
     for (int k = 0; k < R; ++k) dims[k] = a.extent(k);
     arr<T, R> r(dims);
     const int n = static_cast<int>(a.size());
-    for (int i = 0; i < n; i++)
-        r.data()[i] = static_cast<T>(std::pow(
-            static_cast<f2c_r8>(a.flat_elem(i)), y));
+    for (int i = 0; i < n; i++) {
+        // Same COMPLEX rule as the ``arr`` overload above.
+        if constexpr (std::is_same_v<T, f2c_c8>)
+            r.data()[i] = f2c::pow(a.flat_elem(i), static_cast<f2c_r4>(y));
+        else if constexpr (std::is_same_v<T, f2c_c16>)
+            r.data()[i] = f2c::pow(a.flat_elem(i), y);
+        else
+            r.data()[i] = static_cast<T>(std::pow(
+                static_cast<f2c_r8>(a.flat_elem(i)), y));
+    }
     return r;
 }
 

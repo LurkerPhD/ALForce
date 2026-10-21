@@ -1434,6 +1434,18 @@ def _resolve_array_constructor(expr: HirArrayConstructor, param_values: Optional
     denotes the SEQUENCE of values its body produces rather than one value.
     """
     parts: List[str] = []
+    # F2018 R770 ``[type-spec ::] ac-value-list``: the SPEC states the
+    # element type, and each ac-value's value is converted to it (7.4.4.2) —
+    # ``[integer :: 2, 2.5]`` is ``[2, 2]``.  Stated only in the VALUES' own
+    # types, the brace list had to convert them and C++ REFUSES that as
+    # narrowing ("narrowing conversion of '2.5e+0' from 'double' to 'int'",
+    # gap_dg_pr69514_2).  The conversion is the explicit one the lowering
+    # emits for the same spec (``_apply_constructor_type_spec``, via
+    # ``CppStaticCast``), so both producers of a constructor's element list
+    # spell the same Fortran rule the same way.
+    _spec = getattr(expr, 'type_spec', None)
+    _want = (_emit_type_text(_spec)
+             if _is_numeric_spec(_spec) else None)
     for elem in expr.elements:
         if isinstance(elem, HirImpliedDo):
             sub = _implied_do_elements(elem, param_values,
@@ -1441,7 +1453,7 @@ def _resolve_array_constructor(expr: HirArrayConstructor, param_values: Optional
                                        const_exprs, array_shape, array_lbound)
             if sub is None:
                 return None
-            parts.extend(sub)
+            parts.extend(_convert_to(_want, v) for v in sub)
             continue
         if _elem_is_array_valued(elem, array_shape, const_exprs):
             # An ARRAY ac-value contributes ALL its elements, in
@@ -1464,8 +1476,35 @@ def _resolve_array_constructor(expr: HirArrayConstructor, param_values: Optional
                                    array_lbound=array_lbound)
         if s is None:
             return None
-        parts.append(s)
+        parts.append(_convert_to(_want, s))
     return "{" + ", ".join(parts) + "}"
+
+
+def _is_numeric_spec(spec: Optional[Any]) -> bool:
+    """Whether a constructor's stated ``type-spec`` is a NUMERIC one."""
+    if spec is None:
+        return False
+    from src.cpp_ir.cpp_types import is_numeric_fundamental_cpp_type
+    return is_numeric_fundamental_cpp_type(spec)
+
+
+def _emit_type_text(spec: Any) -> str:
+    """The C++ type NAME of a stated ``type-spec``, through the ABI authority."""
+    from src.abi.types import type_to_string
+    return type_to_string(spec)
+
+
+def _convert_to(want: Optional[str], text: str) -> str:
+    """*text* converted to the stated element type *want* (an explicit cast).
+
+    The same spelling ``CppStaticCast`` renders, for the same reason: a
+    braced element list performs no conversion that narrows, while Fortran's
+    type-spec conversion (7.4.4.2) is precisely a conversion OF THE VALUE.
+    ``want`` of None leaves the text as it is.
+    """
+    if not want:
+        return text
+    return f"static_cast<{want}>({text})"
 
 
 def _array_value_text(expr: Optional[HirExpr],

@@ -455,11 +455,26 @@ def eval_kind_constant(expr: Optional[HirExpr],
             return None
         _init = _syma.init_value
         if not isinstance(_init, _HACa):
-            return None
+            # A PARAMETER ARRAY declared with a SCALAR initializer
+            # (``integer, parameter :: a(2) = 2``) has that value in EVERY
+            # element — the scalar expansion of F2018 C.10.1, equivalently
+            # ``(/ (2, i=1,2) /)``.  Requiring a constructor here made
+            # ``a(1)`` unstateable, so an extent spelled from it stayed a
+            # "runtime fact" (measured: gap_dg_pr91661's ``b(a(1))`` — a raw
+            # C array with a non-constant size).  A non-array symbol is not
+            # this case: ``x(1)`` on a scalar names nothing.
+            if not getattr(_syma, 'is_array', False) \
+                    or not getattr(_syma, 'dimensions', None):
+                return None
         if len(expr.indices) != 1:
             return None
         _idx = eval_kind_constant(expr.indices[0], gs, set(seen), renames)
-        if _idx is None or not (1 <= _idx <= len(_init.elements)):
+        if _idx is None or _idx < 1:
             return None
-        return eval_kind_constant(_init.elements[_idx - 1], gs, set(seen), renames)
+        if isinstance(_init, _HACa):
+            if _idx > len(_init.elements):
+                return None
+            return eval_kind_constant(_init.elements[_idx - 1], gs, set(seen),
+                                      renames)
+        return eval_kind_constant(_init, gs, set(seen), renames)
     return None

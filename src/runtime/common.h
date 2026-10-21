@@ -333,6 +333,16 @@ struct f2c_c8  {
     f2c_c8() : r(0), i(0) {}
     f2c_c8(int v) : r(static_cast<f2c_r4>(v)), i(0) {}
     f2c_c8(f2c_r4 vr, f2c_r4 vi = 0) : r(vr), i(vi) {}
+    // A DOUBLE literal or operand: without this, ``f2c_c8(2.5)`` is
+    // AMBIGUOUS — ``double -> f2c_r4`` and ``double -> int`` are both plain
+    // conversions, so neither constructor outranks the other (measured:
+    // ``static_cast<f2c_c8>(2.5)`` from a REAL(8) ac-value under an
+    // ``[complex :: ...]`` type-spec, gap_dg_pr69514_2).  DELIBERATELY
+    // one-argument only: a two-argument double form would compete with the
+    // float pair for ``f2c_c8{3, 4}``, where both ``int -> f2c_r4`` and
+    // ``int -> f2c_r8`` are plain conversions and the braced call is again
+    // ambiguous (measured: parameters_2).
+    f2c_c8(f2c_r8 v) : r(static_cast<f2c_r4>(v)), i(0) {}
     // Any integer width other than `int` — see the note on f2c_c16's
     // templated constructor: `long` is equally convertible to `int` and to
     // `f2c_r4`, so `f2c_c8(long)` is AMBIGUOUS without this.

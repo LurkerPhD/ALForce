@@ -1294,41 +1294,43 @@ inline f2c_c16 pow(f2c_c16 x, f2c_r8 y) {
     return {r_y * std::cos(theta_y), r_y * std::sin(theta_y)};
 }
 
-// Double-complex base with integer exponent — use binary exponentiation
-// to match Fortran COMPLEX**INTEGER semantics.
-inline f2c_c16 pow(f2c_c16 x, f2c_i4 m) {
-    return pow_int(x, m);
-}
-
-// ── COMPLEX exponent: x**y with a COMPLEX y ─────────────────────
-// F2018 16.9.179: the result is COMPLEX when either operand is COMPLEX.
-// Computed as exp(y * log x) in polar form, the same construction the
-// real-exponent complex overloads above use, with y's imaginary part
-// contributing the angle: log x = ln|x| + i·arg(x), and the product
-// y·log x is a complex multiplication.
+// ── COMPLEX ** COMPLEX (F2018 10.1.4: both operands complex) ──
+// Neither same-kind overload above covers this pair: ``f2c_c8`` converts to
+// its real part (``operator f2c_r4``), so ``pow(z, w)`` had TWO viable
+// candidates — ``pow(f2c_c8, f2c_r4)`` and ``pow(f2c_c8, f2c_r8)`` — and was
+// AMBIGUOUS.  Measured as the array case it was hiding in:
+// ``pow(const arr<f2c_c8,N>&, f2c_r8)`` instantiated ``f2c_c8(double)``
+// (gap_dg_pr107680).  Written as the polar form the real-exponent overloads
+// already use, generalised to a complex exponent:
+//   x**y = exp(y·log x),  log x = ln r + i·theta
+//   → modulus exp(yr·ln r − yi·theta), argument yr·theta + yi·ln r.
 inline f2c_c8 pow(f2c_c8 x, f2c_c8 y) {
     f2c_r8 r = std::hypot(static_cast<f2c_r8>(x.r),
                           static_cast<f2c_r8>(x.i));
     f2c_r8 theta = std::atan2(static_cast<f2c_r8>(x.i),
                               static_cast<f2c_r8>(x.r));
     f2c_r8 lr = std::log(r);
-    // (y.r + i·y.i) * (lr + i·theta)
-    f2c_r8 a = static_cast<f2c_r8>(y.r) * lr
-             - static_cast<f2c_r8>(y.i) * theta;
-    f2c_r8 b = static_cast<f2c_r8>(y.r) * theta
+    f2c_r8 m = std::exp(static_cast<f2c_r8>(y.r) * lr
+                        - static_cast<f2c_r8>(y.i) * theta);
+    f2c_r8 t = static_cast<f2c_r8>(y.r) * theta
              + static_cast<f2c_r8>(y.i) * lr;
-    f2c_r8 m = std::exp(a);
-    return f2c_c8(static_cast<f2c_r4>(m * std::cos(b)),
-                  static_cast<f2c_r4>(m * std::sin(b)));
+    return {static_cast<f2c_r4>(m * std::cos(t)),
+            static_cast<f2c_r4>(m * std::sin(t))};
 }
 
 inline f2c_c16 pow(f2c_c16 x, f2c_c16 y) {
-    f2c_r8 lr = std::log(std::hypot(x.r, x.i));
+    f2c_r8 r = std::hypot(x.r, x.i);
     f2c_r8 theta = std::atan2(x.i, x.r);
-    f2c_r8 a = y.r * lr - y.i * theta;
-    f2c_r8 b = y.r * theta + y.i * lr;
-    f2c_r8 m = std::exp(a);
-    return f2c_c16(m * std::cos(b), m * std::sin(b));
+    f2c_r8 lr = std::log(r);
+    f2c_r8 m = std::exp(y.r * lr - y.i * theta);
+    f2c_r8 t = y.r * theta + y.i * lr;
+    return {m * std::cos(t), m * std::sin(t)};
+}
+
+// Double-complex base with integer exponent — use binary exponentiation
+// to match Fortran COMPLEX**INTEGER semantics.
+inline f2c_c16 pow(f2c_c16 x, f2c_i4 m) {
+    return pow_int(x, m);
 }
 
 // A REAL or INTEGER base with a COMPLEX exponent is a COMPLEX power: the

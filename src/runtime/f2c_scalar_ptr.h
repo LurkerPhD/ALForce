@@ -387,49 +387,11 @@ struct scalar_ptr {
     bool operator!=(std::nullptr_t) const { return ptr_ != nullptr; }
 };
 
-// ── scalar_ptr<T> comparisons against a VALUE ───────────────────
-// The same deduction limitation ``common_ref`` documents: a pointee whose
-// comparison is a MEMBER operator (``fstring``/``fstring_view``) finds no
-// candidate when the other side is wrapped, because deduction never considers
-// a conversion operator and the built-in operators need arithmetic or pointer
-// operands.  Measured: ``x%a /= "c"`` on ``character, pointer :: a`` — a
-// ``scalar_ptr<fstring<1>>`` — had no ``operator!=`` at all.
-//
-// The wrapped side is unwrapped and compared in the POINTEE's operand order,
-// which is where the candidate exists (``"c" != fstring<1>``; ``fstring``
-// declares no ``operator!=(const char*, ...)`` of its own).  Only ``==`` and
-// ``!=`` are defined: they are symmetric, so the reversal is unobservable,
-// while an asymmetric operator would expose it.  The other operand excludes a
-// ``scalar_ptr`` so two descriptors keep comparing through ``operator T&()``
-// instead of recursing into this template.
-template<typename T, typename U,
-         typename = std::enable_if_t<
-             !is_scalar_ptr<typename std::decay<U>::type>::value>>
-inline auto operator==(const scalar_ptr<T>& a, const U& b)
-    -> decltype(b == std::declval<const T&>()) {
-    return b == static_cast<const T&>(a);
-}
-template<typename T, typename U,
-         typename = std::enable_if_t<
-             !is_scalar_ptr<typename std::decay<U>::type>::value>>
-inline auto operator==(const U& a, const scalar_ptr<T>& b)
-    -> decltype(a == std::declval<const T&>()) {
-    return a == static_cast<const T&>(b);
-}
-template<typename T, typename U,
-         typename = std::enable_if_t<
-             !is_scalar_ptr<typename std::decay<U>::type>::value>>
-inline auto operator!=(const scalar_ptr<T>& a, const U& b)
-    -> decltype(b != std::declval<const T&>()) {
-    return b != static_cast<const T&>(a);
-}
-template<typename T, typename U,
-         typename = std::enable_if_t<
-             !is_scalar_ptr<typename std::decay<U>::type>::value>>
-inline auto operator!=(const U& a, const scalar_ptr<T>& b)
-    -> decltype(a != std::declval<const T&>()) {
-    return a != static_cast<const T&>(b);
-}
+// The value-comparison set (``scalar_ptr<T> ==/!= <value>``) lives in
+// ``common.h``, which is the header every translation unit includes first and
+// the one that can see both the descriptor and the string value types.
+// Declaring it here as well made every such comparison AMBIGUOUS between two
+// identical templates (measured: gap_dg_associate_62's ``ip /= 1``).
 
 // ── Logical operators with a descriptor operand ────────────────
 //

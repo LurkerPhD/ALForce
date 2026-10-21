@@ -233,6 +233,10 @@ class LowerContext:
     pending_char_ret: List[_PendingCharRet] = field(default_factory=list)
     char_ret_temp_counter: int = 0  # snapshot of the pass-level counter (see
                                     # LowerToCppIRPass._temp_char_ret_counter)
+    # Counter for the integer temporaries a subscripted part reference hoists
+    # its subscript into.  A per-unit counter, like the one above: the name
+    # only has to be unique within the body that declares it.
+    part_ref_idx_counter: int = 0
     # HIR call NODE identity → the result-buffer temporary THIS statement
     # already materialized for it (``_lower_char_ret_call``, expression
     # context).  A CHARACTER*(*) call's value is a buffer the CALL SITE owns,
@@ -7627,6 +7631,20 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
     # it takes the SAME materialization; the wrap therefore keys on the
     # section form alone (numeric_slice, not whole_array), never on the step.
     for _i, _ae in enumerate(args_exprs):
+        if isinstance(_ae, CppFunctionCall) and _ae.name == _rn("PART_REF") \
+                and expr.name.upper() not in OPERAND_AS_WRITTEN_INTRINSICS:
+            # A whole-array PART REFERENCE (``sum(a%c)``) is a PROJECTION over
+            # the base, not a container: it exposes ``size()`` but no
+            # contiguous ``data()``, so the buffer-reading intrinsics'
+            # ``array_like_rank1`` accept does not bind it ("no matching
+            # function for call to sum(part_ref_view<...>)").  ``to_arr()`` is
+            # the runtime's one materialization hook for exactly this shape —
+            # a value-reading use of a non-owning array reference — and it
+            # walks the projection in flat column-major order, which is the
+            # order these reductions read.  Shape inquiries keep the view
+            # (same exception as the sections below): materializing is a flat
+            # rank-1 temporary and would lose the base's shape.
+            args_exprs[_i] = CppMethodCall(target=_ae, method="to_arr", args=[])
         if isinstance(_ae, CppSubstringRef) and _ae.numeric_slice:
             if expr.name.upper() == "IS_CONTIGUOUS":
                 # The SECTION's own strides ARE the answer (F2018 16.9.96),
@@ -13882,13 +13900,60 @@ def _lower_member_access(expr: HirMemberAccess,
         if not expr.indices:
             return _view
         # A SUBSCRIPTED part reference — ``a%c(k)`` (and the per-position
-        # form a WHERE body rewrites to): the view already answers element
-        # access with the section's own 1-based ``operator()``, so the
-        # subscript applies to the VIEW.  Without this the view was returned
-        # whole and the subscript vanished (measured: gap_dg_dependency_23's
-        # ``tla2l(1:3,1:2)%l`` inside WHERE).
+        # form a WHERE body rewrites to).  WHICH axis the subscript walks is
+        # decided by the COMPONENT's own rank (F2018 9.7.2: the part-ref's
+        # dimensions are the component's first, then the base's):
+        #
+        #  * SCALAR component — the only axis is the base's, so the
+        #    subscript applies to the VIEW, whose own 1-based
+        #    ``operator()`` is that element.  Without this the view was
+        #    returned whole and the subscript vanished (measured:
+        #    gap_dg_dependency_23's ``tla2l(1:3,1:2)%l`` inside WHERE);
+        #  * ARRAY component — its own axis leads, so the subscript selects
+        #    within the component and the result is still the whole view
+        #    (``a%field(2)`` of a rank-1 base is the rank-1 array
+        #    ``[a(1)%field(2), a(2)%field(2)]`` — gap_dg_pr19928-2, where
+        #    gfortran's ``sum(a%field(2))`` is 304, not the 1015 an
+        #    element-of-the-base reading would give).
+        #
+        # ``ExprTypeResolutionPass`` records which of the two this reference
+        # is, from the component's DECLARED type; a reference it did not
+        # classify keeps the view-subscript reading.
         _vi = [lower_expr(i, ctx) for i in expr.indices
                if not isinstance(i, (list, tuple))]
+        _vi_ok = [e for e in _vi if e is not None]
+        if getattr(expr, 'part_ref_subscript_in_component', False) \
+                and _vi_ok and len(_vi_ok) == len(expr.indices):
+            # The subscript rides INSIDE the accessor, which the view calls
+            # once per element — so writing the source expression there
+            # would evaluate it once per element, where Fortran evaluates a
+            # subscript once per statement (measured: gfortran's PR19928
+            # expects ``foo(calls)`` to run once, and the per-element form
+            # ran it twice -> ``calls != 1``).  Each index is therefore
+            # hoisted into a temporary declared ahead of the statement by
+            # the same pending-prelude mechanism the CHARACTER-result
+            # temporaries use.
+            _idx: List[CppExpression] = []
+            for _e in _vi_ok:
+                _n = ctx.part_ref_idx_counter
+                ctx.part_ref_idx_counter = _n + 1
+                _tmp = f"_f2c_pr_idx_{_n}"
+                ctx.pending_char_ret.append((
+                    _tmp,
+                    CppFundamentalType(int_type_name(ctx.int_width),
+                                       ctx.int_width),
+                    None, _e))
+                _idx.append(CppVariableRef(name=_tmp))
+            return CppFunctionCall(
+                name=_rn("PART_REF"),
+                args=[target,
+                      CppLambdaExpr(
+                          capture="&", params=["auto& _e"],
+                          body=CppMemberAccess(
+                              target=CppLiteral(value="_e"),
+                              member=_cpp_member, indices=_idx),
+                          return_type="auto&")],
+                is_intrinsic=True)
         if len(_vi) == len(expr.indices) and all(
                 _e is not None for _e in _vi):
             return CppFunctionCall(

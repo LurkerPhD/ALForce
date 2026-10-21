@@ -9344,8 +9344,25 @@ def _decl_emit_var(vname: str, sym: Any, cpp_type: Any, safe_name: str, gs_fallb
             arr_type, ctx.external_module_use, ctx.file_id, ctx.unit_name,
             ctx.parent_unit_name, ctx.global_symbols, ctx.own_module_vars,
             lower_ctx=ctx)
-        init_str = expr_to_init_str(sym.init_value, ctx, arr_type) \
-            if sym.init_value else None
+        # The initializer's SPELLING follows what it denotes.  An ARRAY value
+        # (``a = [1,2]``, ``a = f()``) is an element list — the emitter's
+        # brace-init form, whose type the declaration already states.  A
+        # SCALAR value is broadcast to every element (F2018 10.2.1.3) and
+        # must keep its scalar spelling, which the emitter writes as the fill
+        # constructor ``arr<T> v(dims, <value>)``: rendering it as an
+        # initializer turned a derived-type constructor into its COMPONENT
+        # brace list (``ilist(count=-2)`` → ``{-2}``), and
+        # ``f2c::array<ilist> v = {-2}`` initializes one element from an int
+        # (measured: gap_dg_derived_result_5).
+        from src.cpp_ir.cpp_types import CppArrayType as _DeclArr
+        _init_is_array = isinstance(
+            getattr(sym.init_value, 'cpp_type', None), _DeclArr)
+        if sym.init_value and not _init_is_array:
+            _scalar_init = lower_expr(sym.init_value, ctx)
+            init_str = _scalar_init.render() if _scalar_init is not None else None
+        else:
+            init_str = expr_to_init_str(sym.init_value, ctx, arr_type) \
+                if sym.init_value else None
         # --finit-local-zero: declaration = assignment (zero fill), mirroring
         # gfortran's opt-in flag.  Default (flag off): the owning constructors
         # leave the array uninitialized, exactly gfortran's default.  Only an

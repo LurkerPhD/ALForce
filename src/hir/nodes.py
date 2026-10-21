@@ -1531,6 +1531,16 @@ class HirMemberAccess(HirExpr):
     # — so the lowering spells the same chain the type says
     # (``child.parent.<member>``) instead of re-deriving it.
     inherited_chain: List[str] = field(default_factory=list)
+    # For a SUBSCRIPTED part reference (``a%c(i)`` of an array ``a``): True
+    # when a single subscript belongs to the COMPONENT's own axis rather than
+    # the base's.  F2018 9.7.2 orders the part-ref's dimensions as the
+    # component's first, then the base's, so an ARRAY component consumes the
+    # subscript itself (``a%field(2)`` of a rank-1 base is the rank-1 array
+    # [a(1)%field(2), a(2)%field(2)]) while a SCALAR component leaves it to
+    # the base (``a%c(2)`` is ``a(2)%c``).  Recorded beside
+    # ``part_ref_of_array`` by the same pass, from the component's declared
+    # type — the lowering must not re-answer it.
+    part_ref_subscript_in_component: bool = False
     # The procedure this reference calls when the member is a GENERIC
     # type-bound binding (``o%gen(x)`` with ``GENERIC :: gen => s1, s2``):
     # the specific whose dummies match the ACTUALS, selected once by

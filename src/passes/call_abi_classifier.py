@@ -501,16 +501,23 @@ class CallABIClassifierPass(Pass):
             # passed-object slot is one to the right of it.
             _written = _slot_of.get(i, i)
             di = _written if (_k is None or _written < _k) else _written + 1
-            # A written actual bound to a POLYMORPHIC (``class(t)``) dummy of
-            # a NATIVE module procedure crosses as the compiler's descriptor,
-            # not as the object's address (see ``abi/arg_classes.py``
-            # ``class_descriptor`` and the runtime's ``f2c::class_desc``).
+            # A written actual bound to a POLYMORPHIC (``class(t)``) dummy
+            # crosses as the two-word descriptor, not as the object's address
+            # (see ``abi/arg_classes.py`` ``class_descriptor`` and the
+            # runtime's ``f2c::class_desc``).  Whether the callee is NATIVE
+            # or converted decides only the TAG WORD: a converted callee's
+            # dummy IS the descriptor and reads the actual's dynamic type from
+            # it, while a native callee is handed a null tag (that word is
+            # the compiler's own vtype slot there).
             # The passed-object argument of a TYPE-BOUND call has no written
             # actual to mark here — it is synthesized at lowering, which
             # applies the same rule through the same predicate.
             if any(dummy_uses_class_descriptor(d, callee_sig)
                    for d in (dummies[i] if i < len(dummies) else [])):
-                a.arg_abi = "class_descriptor"
+                if (callee_sig or {}).get("external_module"):
+                    a.arg_abi = "class_descriptor"
+                else:
+                    a.arg_abi = "class_descriptor_tagged"
                 continue
             # An actual bound to a ``CLASS(*)`` dummy (on a CONVERTED callee —
             # both sides f2c-generated) crosses as the tag-carrying

@@ -7120,6 +7120,7 @@ class FortranParser(_ExprMixin):
         mold = None
         errmsg = None
         char_len = None
+        alloc_type_name = ""
         while not self.match(TokenKind.DELIMITER, ")"):
             # R928 alloc-opt.  Answered before the allocation item, because
             # the two productions start with the same kind of token.
@@ -7149,12 +7150,15 @@ class FortranParser(_ExprMixin):
                 if ts_len is not None:
                     char_len = ts_len
                     continue
-                if self._try_parse_allocate_general_type_spec():
+                alloc_type = self._try_parse_allocate_general_type_spec()
+                if alloc_type is not False:
+                    alloc_type_name = alloc_type
                     continue
             item = self._parse_allocate_item()
             if item is not None:
                 allocations.append({"name": item[0], "shape": item[1],
-                                    "target": item[2], "char_len": char_len})
+                                    "target": item[2], "char_len": char_len,
+                                    "alloc_type": alloc_type_name})
             elif self._skip_allocate_unknown():
                 break
             else:
@@ -7166,7 +7170,7 @@ class FortranParser(_ExprMixin):
         return Allocate(allocations=allocations, stat_var=stat_var,
                         source=source, mold=mold, errmsg=errmsg)
 
-    def _try_parse_allocate_general_type_spec(self) -> bool:
+    def _try_parse_allocate_general_type_spec(self) -> Any:
         """Consume a non-CHARACTER ALLOCATE type-spec (F2018 R927).
 
         ``ALLOCATE(t3 :: x)``, ``ALLOCATE(class(foo) :: x)``,
@@ -7183,13 +7187,12 @@ class FortranParser(_ExprMixin):
         unallocated, which is exactly what the program's next statement
         inspected.
 
-        Returns True when a spec was consumed (through its ``::``), and
-        restores the position and returns False otherwise.  The spec itself
-        is not recorded: what the allocation needs from it is the DYNAMIC
-        TYPE, and that only matters for a ``class(...)`` target — a case the
-        existing allocation lowering already answers from the target's own
-        declaration.  Recording it here without a consumer would be a second,
-        unused statement of the same fact.
+        Returns the declared TYPE NAME of the spec (``""`` for
+        ``class(...)``, whose dynamic type the target's own descriptor
+        holds), and restores the position and returns False otherwise.  The
+        name IS recorded and carried to the allocation item: it is the
+        DYNAMIC type a ``class(t)`` target takes (F2018 9.7.1.2), which the
+        target's declaration cannot answer.
         """
         tok = self.peek()
         if tok.kind not in (TokenKind.KEYWORD, TokenKind.IDENTIFIER):
@@ -7202,6 +7205,7 @@ class FortranParser(_ExprMixin):
                 self.pos = save
                 return False
             self.advance()  # (
+            _words = []
             depth = 1
             while depth and self.peek().kind not in (TokenKind.EOF,
                                                      TokenKind.EOL):
@@ -7210,13 +7214,20 @@ class FortranParser(_ExprMixin):
                     depth += 1
                 elif t.kind == TokenKind.DELIMITER and t.value == ")":
                     depth -= 1
+                elif depth == 1:
+                    _words.append(str(t.value))
             if depth:
                 self.pos = save
                 return False
+            # ``class(t)`` states no type: the target's dynamic type may be
+            # any extension of ``t`` and only its tag says which.
+            type_name = ("" if word == "CLASS"
+                         else "".join(_words).strip().lower())
         else:
             # A bare derived-type name: a name followed by ``,`` or ``)`` is
             # an allocation TARGET, not a type-spec, and only ``::`` settles
             # the difference.
+            type_name = str(tok.value).strip().lower()
             self.advance()
         if not (self.match(TokenKind.DELIMITER, ":")
                 and self.pos + 1 < len(self.tokens)
@@ -7226,7 +7237,7 @@ class FortranParser(_ExprMixin):
             return False
         self.advance()
         self.advance()
-        return True
+        return type_name
 
     def _try_parse_allocate_type_spec(self) -> Optional[Any]:
         """Parse an ALLOCATE type-spec ``CHARACTER(char-selector) ::``.
@@ -10047,6 +10058,7 @@ def _append_type_members(tdecl: Union[TypeDeclaration, StructureDeclaration],
             initial_value=vi.initial_value,
             is_pointer=is_pointer,
             is_allocatable=is_allocatable,
+            is_polymorphic=bool(getattr(mem_decl, "is_polymorphic", False)),
             nopass=nopass,
         ))
 

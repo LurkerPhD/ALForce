@@ -2167,6 +2167,18 @@ inline R c_associated(const void* c, const void* t) {
 
 namespace f2c {
 
+// A FINITE polymorphic (``class(t)``) entity's designated object — the same
+// question ``target_object`` answers for a ``scalar_ptr``, and the same
+// answer: a dummy that is not itself a descriptor associates with the
+// TARGET, so the descriptor hands over word 0.  Defined here because
+// ``class_desc`` is complete only after f2c_class_desc.h.
+template<typename T>
+inline void* target_object(const class_desc<T>& p) {
+    return const_cast<void*>(static_cast<const volatile void*>(
+        static_cast<const void*>(p.data)));
+}
+
+
 // Out-of-line definition of the assignment fstring declares (see
 // fortran_string.h): a CHARACTER member of a COMMON block — bound as
 // ``common_ref<fstring<M>>`` — assigned into a differently sized CHARACTER

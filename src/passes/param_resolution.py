@@ -298,6 +298,15 @@ class ParamTypeResolutionPass(Pass):
             _owning = owning_descriptor_type(gs_sym)
             if _owning is not None and not is_void_cpp_type(_owning):
                 hp.cpp_type = _owning
+            elif getattr(hp, 'is_polymorphic', False) \
+                    and gs_sym is not None \
+                    and not is_void_cpp_type(gs_sym.cpp_type):
+                # A ``class(t)`` dummy: the declaration's type is the
+                # declared one, but the DUMMY crosses the ABI as the
+                # descriptor that also carries its dynamic type
+                # (``DeclResolutionPass._wrap_polymorphic_types``, which is
+                # the one place that type is decided).
+                hp.cpp_type = gs_sym.cpp_type
             return
 
         # 2) Check global_symbols for array info (param declared with DIMENSION)

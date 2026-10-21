@@ -56,7 +56,8 @@ from src.type_mapping import (TypeMappingFlags, poly_tag_for_guard_spec,
                               poly_guard_cpp_type)
 from src.cpp_ir.cpp_types import is_poly_cpp_type as _is_poly_cpp_type
 from src.hir.owning import (descriptor_element_type as _descriptor_element_type,
-                            is_scalar_owning_descriptor)
+                            is_scalar_owning_descriptor,
+                            selector_entity_type as _selector_entity_type)
 from src.cpp_ir.cpp_types import is_integer_cpp_type, is_float_cpp_type, \
     is_complex_cpp_type, is_scalar_descriptor_type, is_logical_cpp_type
 
@@ -72,6 +73,21 @@ def _is_unlimited_polymorphic(t: Optional[CppType]) -> bool:
     if isinstance(t, CppArrayType):
         return _is_unlimited_polymorphic(t.element_type)
     return _is_poly_cpp_type(t)
+
+
+def _is_finite_polymorphic(t: Optional[CppType]) -> bool:
+    """Whether *t* is a ``CLASS(t)`` entity — the tag-carrying descriptor.
+
+    Asked of the TYPE for the same reason as ``_is_unlimited_polymorphic``:
+    the declaration's polymorphic-ness is what selects this descriptor
+    (``type_mapping.class_desc_type_name``), so the type answers the
+    question wherever the entity is reached from — a dummy, a variable, a
+    component, a SELECT TYPE associate name.
+    """
+    from src.cpp_ir.cpp_types import CppTemplateType, KIND_CLASS_DESC
+    if isinstance(t, CppArrayType):
+        return _is_finite_polymorphic(t.element_type)
+    return isinstance(t, CppTemplateType) and t.kind == KIND_CLASS_DESC
 
 
 def _literal_int_from_text(text: str) -> Optional[int]:
@@ -340,6 +356,17 @@ class ExprTypeResolutionPass(Pass):
         #: the guard-typed view instead (``stmt_hir._dynamic_branch_bind``),
         #: which is why the entry is only pushed when no branch is dynamic.
         self._select_static_objects: List[Tuple[str, bool]] = []
+        #: The associate names whose C++ object is a POLYMORPHIC DESCRIPTOR.
+        #: A SELECT TYPE over a polymorphic selector declares its designator
+        #: as an alias of the descriptor itself, so a member reference through
+        #: it reaches the OBJECT through the descriptor's first word — the
+        #: fact ``_note_descriptor_reach`` records for a variable that has a
+        #: symbol (this designator has none).
+        self._select_descriptor_binds: List[str] = []
+        #: How many enclosing branches have RE-BOUND an associate name to the
+        #: GUARD's type (a dynamic branch declares a typed view over the
+        #: value, so the name is then a value, not the descriptor).
+        self._dynamic_bind_depth: Dict[str, int] = {}
 
     def enter_unit(self, hu: HirUnit,
                    host_key: Optional[Tuple[str, str]] = None) -> None:
@@ -723,6 +750,8 @@ class ExprTypeResolutionPass(Pass):
                      if isinstance(sel, HirVariable) and sel.name else ""))
         sel_type = getattr(sel, 'cpp_type', None) if sel is not None else None
         sel_type = self._selector_value_type(sel, sel_type)
+        _desc_bind = bool(node.bind_name) and _is_finite_polymorphic(
+            self._selector_declared_type(node))
         if node.bind_name:
             # The designator holds the SELECTOR's value, so outside a guarded
             # block a reference to the associate name has the selector's
@@ -741,10 +770,14 @@ class ExprTypeResolutionPass(Pass):
             and is_scalar_descriptor_type(self._declared_object_type(sel)))
         if node.bind_name:
             self._select_static_objects.append((node.bind_name, _static_object))
+            if _desc_bind:
+                self._select_descriptor_binds.append(node.bind_name)
         try:
             self._walk_select_branches(node, sel_name, sel_type)
         finally:
             if node.bind_name:
+                if _desc_bind:
+                    self._select_descriptor_binds.pop()
                 self._select_bindings.pop()
                 self._select_static_objects.pop()
 
@@ -838,9 +871,12 @@ class ExprTypeResolutionPass(Pass):
                     is_assumed_size=sel_type.is_assumed_size,
                     owning_descriptor=sel_type.owning_descriptor)
             self._select_bindings.append((sel_name, gt))
+            self._dynamic_bind_depth[sel_name] = \
+                self._dynamic_bind_depth.get(sel_name, 0) + 1
             try:
                 _walk_body(br.body)
             finally:
+                self._dynamic_bind_depth[sel_name] -= 1
                 self._select_bindings.pop()
         _walk_body(node.default_body)
 
@@ -873,18 +909,36 @@ class ExprTypeResolutionPass(Pass):
         "character": "character", "byte": "integer",
     }
 
+    def _selector_declared_type(self, st: HirSelectType) -> Optional[CppType]:
+        """The SELECTOR's DECLARED type, descriptor included.
+
+        A guard is a question about the selector's declared type and its
+        run-time dynamic type (F2018 11.1.3.3), so it must read the ENTITY'S
+        type, not the VALUE the reference denotes.  For a scalar
+        POINTER/ALLOCATABLE those differ on purpose: ``_symbol_type``
+        answers the pointee (a reference to it denotes the object), while
+        the descriptor is what carries the entity's own declared and
+        dynamic type.  A polymorphic selector is therefore typed from the
+        DECLARATION here — the one place a descriptor's element is the wrong
+        answer.
+        """
+        return _selector_entity_type(
+            st.selector, lambda n: self._symbol(n))
+
     def _resolve_select_type_guards(self, st: HirSelectType) -> None:
-        sel_type = getattr(st.selector, 'cpp_type', None) \
-            if st.selector is not None else None
+        sel_type = self._selector_declared_type(st)
         declared = self._guard_declared_class(sel_type)
         rank = self._selector_declared_rank(st)
-        # An UNLIMITED polymorphic selector carries its dynamic type in its
-        # descriptor (``runtime/f2c_class_desc.h``), so a guard the declared
-        # type cannot answer is answered at RUN TIME from that tag.  This is
-        # the one selector shape the runtime can answer: a ``class(t)`` dummy
-        # of a converted unit crosses as the object's address and carries no
-        # tag, so its descendant guards stay refused.
-        dynamic_ok = _is_unlimited_polymorphic(sel_type)
+        # A selector whose entity is POLYMORPHIC carries its dynamic type in
+        # its descriptor (``runtime/f2c_class_desc.h``): ``class(*)`` has no
+        # declared type at all, so every guard is a run-time question, and a
+        # ``class(t)`` entity's declared type ``t`` is only the ANCESTOR
+        # bound — a ``type is (child)`` guard on it is answered from the same
+        # tag (F2018 11.1.3.3).  Both are asked of the TYPE, so a
+        # ``class(t)`` dummy, variable, component and associate name answer
+        # alike.
+        dynamic_ok = (_is_unlimited_polymorphic(sel_type)
+                      or _is_finite_polymorphic(sel_type))
         for br in st.branches:
             br.decided = None
             br.undecidable = ""
@@ -911,10 +965,11 @@ class ExprTypeResolutionPass(Pass):
             if declared is None:
                 if dynamic_ok:
                     br.dynamic = True
+                    _rspec = self._resolved_guard_spec(br.spec)
                     parsed = poly_tag_for_guard_spec(
-                        br.spec, self._flags.int_width, self._flags.real_width)
+                        _rspec, self._flags.int_width, self._flags.real_width)
                     br.guard_cpp_type = poly_guard_cpp_type(
-                        br.spec, self._flags.int_width, self._flags.real_width)
+                        _rspec, self._flags.int_width, self._flags.real_width)
                     if parsed is not None and br.guard_cpp_type is not None:
                         br.tag_expr, br.tag_kind = parsed
                         continue
@@ -936,11 +991,39 @@ class ExprTypeResolutionPass(Pass):
             spec_is_ancestor = spec[1] in self._extends_chain(declared[1])
             declared_is_ancestor = declared[1] in self._extends_chain(spec[1])
             if same:
+                # The declared type IS the guard's.  ``CLASS IS`` matches it
+                # and every extension (F2018 11.1.3.3), so it is statically
+                # true — but ``TYPE IS`` requires the EXACT type, and a
+                # polymorphic entity's dynamic type may be an extension, so
+                # only the tag can answer that one.
+                if dynamic_ok and br.kind == "type_is":
+                    br.dynamic = True
+                    _rspec = self._resolved_guard_spec(br.spec)
+                    parsed = poly_tag_for_guard_spec(
+                        _rspec, self._flags.int_width, self._flags.real_width)
+                    br.guard_cpp_type = poly_guard_cpp_type(
+                        _rspec, self._flags.int_width, self._flags.real_width)
+                    if parsed is not None and br.guard_cpp_type is not None:
+                        br.tag_expr, br.tag_kind = parsed
+                        continue
+                    br.dynamic = False
                 br.decided = True
             elif declared_is_ancestor:
                 # The declared type is an ANCESTOR of the guard: the dynamic
                 # type could be the guard's type or any type below it.  Only
-                # the run-time tag can answer this.
+                # the run-time tag can answer this — and a polymorphic
+                # selector's descriptor carries it.
+                if dynamic_ok:
+                    br.dynamic = True
+                    _rspec = self._resolved_guard_spec(br.spec)
+                    parsed = poly_tag_for_guard_spec(
+                        _rspec, self._flags.int_width, self._flags.real_width)
+                    br.guard_cpp_type = poly_guard_cpp_type(
+                        _rspec, self._flags.int_width, self._flags.real_width)
+                    if parsed is not None and br.guard_cpp_type is not None:
+                        br.tag_expr, br.tag_kind = parsed
+                        continue
+                    br.dynamic = False
                 br.undecidable = (
                     f"the selector's declared type '{declared[1]}' does not "
                     f"determine whether its dynamic type is "
@@ -955,6 +1038,27 @@ class ExprTypeResolutionPass(Pass):
                 # Unrelated types: the dynamic type extends the declared
                 # type, so it can never become an unrelated one.
                 br.decided = False
+
+    def _resolved_guard_spec(self, spec: str) -> str:
+        """A guard's type-spec with its USE-rename alias resolved.
+
+        ``type is (Alias)`` names the same entity as ``type is (Original)``
+        (F2018 11.2.2), so the TOKEN and the C++ type the branch binds must
+        spell the DECLARED name — the one the type table and the emitted
+        struct use.  ``_guard_spec_class`` already resolves it for the static
+        comparison; the dynamic path reads the same table through this, so a
+        renamed guard cannot dispatch against a token nobody spells.
+        """
+        text = (spec or "").strip()
+        base = text.split("(", 1)[0].strip()
+        if not base or base in self._INTRINSIC_SPECS or base in ("class",
+                                                                 "type"):
+            return text
+        rkey = (getattr(self, '_current_key', ("", ""))[0], self._current_unit)
+        resolved = (self._ctx.module_rename_map or {}).get(rkey, {}).get(base)
+        if not resolved or resolved == base:
+            return text
+        return text.replace(base, resolved, 1)
 
     def _guard_spec_class(self, spec: str) -> Optional[tuple]:
         """Classify a guard's type-spec text.
@@ -1257,7 +1361,17 @@ class ExprTypeResolutionPass(Pass):
             t = self._member_type(target)
         else:
             return
-        if is_scalar_descriptor_type(t):
+        _tname = (node.target.name.lower()
+                  if isinstance(node.target, HirVariable)
+                  and node.target.name else "")
+        if is_scalar_descriptor_type(t) \
+                or (_tname in self._select_descriptor_binds
+                    and not self._dynamic_bind_depth.get(_tname, 0)):
+            # The second half: a SELECT TYPE designator over a POLYMORPHIC
+            # selector aliases the descriptor itself (it has no symbol of its
+            # own), and the member is reached through its first word — UNLESS
+            # an enclosing branch re-bound the name to the guard's type
+            # (F2018 11.1.3), where the name is a value again.
             node.via_pointer = True
 
     def _symbol_for(self, target: HirExpr) -> Optional[HirSymbol]:

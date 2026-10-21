@@ -2231,6 +2231,7 @@ class FortranASTToHIRPass(Pass):
                 if a.get("target") else None,
                 char_len=self._convert_expr(a.get("char_len"))
                 if a.get("char_len") else None,
+                alloc_type=(a.get("alloc_type") or "").lower(),
             ))
         return HirAllocate(
             allocations=allocs,
@@ -2668,6 +2669,7 @@ class FortranASTToHIRPass(Pass):
                             m.get("initial_value")),
                         is_pointer=m.get("is_pointer", False),
                         is_allocatable=m.get("is_allocatable", False),
+                        is_polymorphic=bool(m.get("is_polymorphic", False)),
                         nopass=bool(m.get("nopass", False)),
                     ))
             bindings = [
@@ -2842,13 +2844,15 @@ class FortranASTToHIRPass(Pass):
             cpp_type = self._convert_decl_cpp_type(
                 var_type, is_meta, node, vi, dims)
             decl.variables.append(self._make_decl_symbol(
-                vname, vi, dims, init_val, cpp_type, is_meta, var_type))
+                vname, vi, dims, init_val, cpp_type, is_meta, var_type,
+                is_polymorphic=bool(node.get("is_polymorphic", False))))
 
         return decl
 
     def _make_decl_symbol(self, vname: str, vi: Dict[str, Any], dims: List[HirDim],
                           init_val: Optional[HirExpr], cpp_type: Optional[CppType],
-                          is_meta: bool, var_type: str) -> HirSymbol:
+                          is_meta: bool, var_type: str,
+                          is_polymorphic: bool = False) -> HirSymbol:
         """Build one HirSymbol from a declaration variable."""
         return HirSymbol(
             name=vname,
@@ -2859,6 +2863,7 @@ class FortranASTToHIRPass(Pass):
             dimensions=dims,
             init_value=init_val,
             is_common=var_type.upper() == "COMMON",
+            is_polymorphic=is_polymorphic,
         )
 
     def _normalize_decl_header(self, node: dict) -> tuple:

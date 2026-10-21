@@ -196,6 +196,24 @@ def _poly_assign_stmt(tgt: CppExpression, tgt_type: Any, val: CppExpression,
     type, so both owe the same tag.  Returns None when the assignment is an
     ordinary one (the target is not polymorphic, or both sides already are).
     """
+    if _is_finite_polymorphic(tgt_type):
+        # A ``class(t)`` entity stores the value AND the source's declared
+        # type as its dynamic type.  Both spellings go through the ONE
+        # runtime entry that keeps the value's own type: a polymorphic
+        # source forwards its descriptor (its tag is a run-time fact), a
+        # concrete one is stored as the type it was declared with.
+        if _is_finite_polymorphic(val_type) or _is_poly_object_type(val_type):
+            return None   # ordinary descriptor assignment (operator=)
+        from src.type_mapping import poly_tag_for_cpp_type
+        parsed = poly_tag_for_cpp_type(val_type)
+        if parsed is None:
+            raise PipelineError(
+                "assigning to a polymorphic entity needs the value's "
+                f"dynamic-type tag, and '{val_name or 'the value'}' has a "
+                "type this build cannot tag")
+        return CppExprStmt(expr_obj=CppMethodCall(
+            target=tgt, method="assign_value",
+            args=[val, CppLiteral(value=parsed[0])]))
     if not _is_poly_object_type(tgt_type):
         return None
     if _is_poly_object_type(val_type):
@@ -4547,7 +4565,9 @@ def _lower_dynamic_select_type(stmt: HirSelectType, hu: HirUnit,
         raise PipelineError(
             f"SELECT TYPE selector in {ctx.unit_name} could not be lowered")
 
-    sel_type = getattr(stmt.selector, 'cpp_type', None)
+    from src.hir.owning import selector_entity_type as _sel_entity_type
+    sel_type = _sel_entity_type(
+        stmt.selector, ctx.global_symbols.get)
     sel_is_array = isinstance(sel_type, CppArrayType)
     bind_name = _dynamic_select_bind_name(stmt, ctx)
     # The selector is evaluated ONCE (F2018 11.1.3) and every guard reads the
@@ -4564,6 +4584,19 @@ def _lower_dynamic_select_type(stmt: HirSelectType, hu: HirUnit,
                    type=CppReferenceType(
                        pointee_type=CppFundamentalType("auto", 0)),
                    init_expr=sel_expr)]
+    if bind_name:
+        # OUTSIDE a guarded block the associate name denotes the SELECTOR's
+        # value with the selector's own type (F2018 11.1.3) — which is what
+        # the default body and any reference between branches read.  The
+        # guarded branches declare their own typed view under the same name
+        # (a C++ shadow), so this declaration is what they shadow; without
+        # it a default body that names the selector referred to an
+        # identifier no scope declared (measured: gap_dg_dtio_7's
+        # ``class default`` write of ``dtv%name``).
+        prelude.append(CppVarDecl(
+            name=bind_name,
+            type=CppReferenceType(pointee_type=CppFundamentalType("auto", 0)),
+            init_expr=CppVariableRef(name=sel_name)))
     sel: CppExpression = CppVariableRef(name=sel_name)
 
     chain: List[CppStatement] = _lower_body(
@@ -4654,6 +4687,17 @@ def _dynamic_select_bind_name(stmt: HirSelectType,
     return _safe_ident(fname)
 
 
+def _is_finite_polymorphic(t: Any) -> bool:
+    """Whether *t* is a FINITE POLYMORPHIC (``class(t)``) descriptor.
+
+    The descriptor carrying a declared AND a dynamic type
+    (``runtime/f2c_class_desc.h``) — asked of the type, so a selector's
+    dummy, variable, component and associate name answer alike.
+    """
+    from src.cpp_ir.cpp_types import CppTemplateType, KIND_CLASS_DESC
+    return isinstance(t, CppTemplateType) and t.kind == KIND_CLASS_DESC
+
+
 def _dynamic_branch_bind(br: Any, sel: CppExpression, sel_is_array: bool,
                          sel_type: Any, bind_name: str,
                          ctx: LowerContext) -> List[CppStatement]:
@@ -4700,11 +4744,24 @@ def _dynamic_branch_bind(br: Any, sel: CppExpression, sel_is_array: bool,
                                                           member="data")),
                       CppMemberAccess(target=sel, member="len")]))]
     gname = _emit_type_str(gt)
+    # A FINITE polymorphic descriptor holds a pointer to the DECLARED type,
+    # and the guard's type is a downstream one — a downcast C++ does not
+    # express between these structs, because an extension is emitted as
+    # CONTAINMENT (``struct ext { struct base base; ... }``), not as
+    # inheritance.  ``reinterpret_cast`` is the operation the tag check just
+    # made sound: the branch runs only when the dynamic type IS the guard's,
+    # and an extension's storage begins with its parent's, which is exactly
+    # what makes the two pointers designate the same object (F2018 7.3.2).
+    # A ``class(*)`` descriptor holds ``void*``, where the ordinary
+    # ``static_cast`` states the same thing.
+    from src.cpp_ir.expressions import CppReinterpretCast
+    _cast = (CppReinterpretCast if _is_finite_polymorphic(sel_type)
+             else CppStaticCast)
     return [CppVarDecl(
         name=bind_name,
         type=CppReferenceType(pointee_type=gt),
         is_shadow=True,
-        init_expr=CppDeref(inner=CppStaticCast(
+        init_expr=CppDeref(inner=_cast(
             target_type=f"{gname}*",
             inner=CppMemberAccess(target=sel, member="data"))))]
 
@@ -5397,6 +5454,7 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
         and _rhs_is_array_valued(opt_expr, ctx)
         and not isinstance(opt_cpp, CppInitializerList))
     source_copy = stmt.source is not None and opt_cpp is not None
+    opt_is_mold = stmt.mold is not None and stmt.source is None
 
     def _elem_len_from_operand(obj_type: Optional[Any],
                                own_bounds: List[CppExpression],
@@ -5437,11 +5495,56 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
             args=[CppFunctionCall(name=char_array_elem_len_fn_name(),
                                   args=[operand])]))]
 
+    def _operand_declared_type(expr: Any, ctx: LowerContext) -> Any:
+        """The DECLARED type of an alloc-opt operand.
+
+        A reference denotes the VALUE (the pointee of a descriptor), while a
+        MOLD/SOURCE operand's contribution is what its DECLARATION says —
+        for a polymorphic one, the descriptor that carries its dynamic type.
+        """
+        if expr is None:
+            return None
+        name = (getattr(expr, 'name', '') or '').lower()
+        if name and isinstance(expr, HirVariable):
+            sym = ctx.global_symbols.get(name)
+            st = getattr(sym, 'cpp_type', None)
+            if st is not None:
+                return st
+        return getattr(expr, 'cpp_type', None)
+
+    def _derived_name(name: str) -> str:
+        """The C++ struct name a Fortran type-spec names.
+
+        One mangling authority (``abi.mangle.derived_type_name``), so the
+        type a type-spec allocates is spelled exactly as the struct the
+        header declares.
+        """
+        from src.abi.mangle import derived_type_name as _dtn
+        return _dtn((name or "").strip().lower())
+
+
+    def _alloc_is_pointer(name: str, ctx: LowerContext) -> bool:
+        """Whether the ALLOCATE target is a POINTER (F2018 9.7.1).
+
+        The attribute decides what the statement does to the object's
+        previous state: a POINTER's earlier target stays allocated (the
+        statement has no error condition, and other pointers may still
+        designate it), while an ALLOCATABLE's re-ALLOCATE is an error
+        condition.  Read from the symbol table — the declaration's own
+        record.
+        """
+        sym = ctx.global_symbols.get((name or "").lower()) if name else None
+        return bool(sym is not None
+                    and getattr(sym, 'is_f90_pointer', False))
+
+
     def _shape_resize(target: CppExpression,
                       own_bounds: List[CppExpression],
                       obj_type: Optional[Any],
                       operand: Optional[CppExpression],
-                      is_allocatable: bool = False
+                      is_allocatable: bool = False,
+                      is_pointer: bool = False,
+                      opt_type_spec: str = ""
                       ) -> Optional[CppExpression]:
         """The ALLOCATE's resize — chosen from the object's OWN representation.
 
@@ -5485,6 +5588,46 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
                 target=target, method="resize",
                 args=[CppLiteral(value="{" + ", ".join(
                     b.render() for b in own_bounds) + "}")])
+        if _is_finite_polymorphic(obj_type):
+            # A ``class(t)`` target takes its dynamic type from the statement:
+            # the type-spec's, the SOURCE='s, or the MOLD's (F2018 9.7.1.2),
+            # and only the bare ``resize()`` falls back to the DECLARED type.
+            # ``mould_from`` states the MOLD rule in the runtime, where the
+            # operand's shape decides how its type is read (a polymorphic
+            # operand carries it, a concrete one IS its type).
+            if opt_type_spec:
+                # ALLOCATE(t :: x): the type-spec IS the dynamic type, and the
+                # storage must be the spec's own type — an extension may be
+                # larger than the declared one.
+                from src.abi.names import (
+                    class_descriptor_tag_of_fn_name as _tag_of_fn)
+                return CppMethodCall(
+                    target=target, method="resize_as",
+                    args=[CppLiteral(value="%s<%s>()" % (
+                        _tag_of_fn(), _derived_name(opt_type_spec)))])
+            if own_bounds or operand is None:
+                return CppMethodCall(target=target,
+                                     method=("resize_ptr" if is_pointer
+                                             else "resize"),
+                                     args=own_bounds)
+            if opt_is_mold:
+                from src.type_mapping import poly_tag_for_cpp_type
+                _src_t = _operand_declared_type(opt_expr, ctx)
+                if _is_finite_polymorphic(_src_t):
+                    # The operand's dynamic type is a run-time fact ITS OWN
+                    # descriptor states, so the descriptor is the argument.
+                    return CppMethodCall(target=target, method="mould_from",
+                                         args=[operand])
+                if _is_poly_object_type(_src_t):
+                    from src.abi.names import (
+                        class_descriptor_mould_from_poly_fn_name as _mf)
+                    return CppFunctionCall(name=_mf(),
+                                           args=[target, operand])
+                _parsed = poly_tag_for_cpp_type(_src_t)
+                if _parsed is not None:
+                    return CppMethodCall(
+                        target=target, method="mould_from",
+                        args=[operand, CppLiteral(value=_parsed[0])])
         if obj_type is not None and not _alloc_object_owns_shape(obj_type):
             return None
         if own_bounds:
@@ -5506,17 +5649,23 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
             return CppFunctionCall(
                 name=resize_like_fn_name(), args=[target, operand])
         if not opt_is_shaped_array or operand is None:
-            # An ALLOCATABLE scalar takes the entry point that reports the
-            # already-allocated ERROR CONDITION (F2018 7.5.6.3): the same
-            # container also represents a POINTER, whose re-ALLOCATE is not
-            # an error, so the statement's own attribute decides which rule
-            # applies (gap_dg_allocatable_scalar_6's second
-            # ``ALLOCATE(a, STAT=)``).
+            # Which rule applies is the DECLARATION's own attribute, not the
+            # container's type: the same container represents both.  A
+            # POINTER's ALLOCATE leaves the PREVIOUS target allocated (F2018
+            # 9.7.1 — no error condition, and any other pointer still
+            # designating it must keep working; measured: gap_dg_select_type_4,
+            # whose list holds a pointer to every node while the program
+            # re-ALLOCATEs the same one).  An ALLOCATABLE's re-ALLOCATE IS an
+            # error condition (F2018 7.5.6.3), reported by ``resize_alloc``
+            # (gap_dg_allocatable_scalar_6's second ``ALLOCATE(a, STAT=)``).
             from src.cpp_ir.cpp_types import is_scalar_descriptor_type
             if is_allocatable and is_scalar_descriptor_type(obj_type):
                 return CppMethodCall(target=target, method="resize_alloc",
                                      args=own_bounds)
-            return CppMethodCall(target=target, method="resize", args=own_bounds)
+            return CppMethodCall(
+                target=target,
+                method=("resize_ptr" if is_pointer else "resize"),
+                args=own_bounds)
         return CppFunctionCall(
             name=resize_like_fn_name(), args=[target, operand])
 
@@ -5633,7 +5782,10 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
                                                      False)
                     stmts.extend(_pre)
                     _shape_stmt(_shape_resize(tgt, dim_exprs, _obj_type,
-                                              _operand))
+                                              _operand,
+                                              is_pointer=_alloc_is_pointer(
+                                                  alloc.name, ctx),
+                                              opt_type_spec=alloc.alloc_type))
                     # The operand also states the ELEMENT length of a
                     # deferred-length CHARACTER array; it must be applied
                     # BEFORE the SOURCE= copy, whose assignment keeps each
@@ -5726,7 +5878,9 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
         stmts.extend(_pre)
         _shape_stmt(_shape_resize(
             tgt_ref, dim_exprs, _obj_type, _operand,
-            bool(getattr(_asym, 'is_allocatable', False))))
+            is_allocatable=bool(getattr(_asym, 'is_allocatable', False)),
+            is_pointer=_alloc_is_pointer(alloc.name, ctx),
+            opt_type_spec=alloc.alloc_type))
         # The element LENGTH a deferred-length CHARACTER array takes from the
         # alloc-opt (SOURCE= or MOLD=) is applied BEFORE the copy, whose
         # assignment keeps each element's width — and only when the ALLOCATE
@@ -7170,8 +7324,8 @@ def _lower_data_ptr_assign(target: Optional[HirExpr], lhs: CppExpression,
                     else "bind_address"),
             args=[rhs]))]
     from src.cpp_ir.cpp_types import CppTemplateType as _CTpl2, \
-        KIND_SCALAR_PTR as _KSP2
-    if isinstance(lhs_type, _CTpl2) and lhs_type.kind == _KSP2 \
+        is_scalar_ptr_like as _is_sp_like2
+    if isinstance(lhs_type, _CTpl2) and _is_sp_like2(lhs_type) \
             and _rhs_is_pointer_object(target, ctx):
         # SHARE the descriptor's target, which is what ``p => q`` means
         # (F2018 10.2.2).  ``lhs = rhs`` is the OTHER statement — the
@@ -7321,11 +7475,17 @@ def _is_scalar_ptr_object_ref(target: Optional[HirExpr],
     takes.
     """
     from src.cpp_ir.cpp_types import (
-        CppTemplateType as _CTplType, KIND_SCALAR_PTR as _KSP)
+        CppTemplateType as _CTplType, is_scalar_ptr_like as _is_sp_like3)
     tname = getattr(target, "name", "")
     t = None
     if tname:
-        t = owning_descriptor_type(ctx.global_symbols.get(tname.lower()))
+        _sym = ctx.global_symbols.get(tname.lower())
+        t = owning_descriptor_type(_sym)
+        if t is None and getattr(_sym, 'is_polymorphic', False):
+            # A ``class(t)`` entity is a descriptor for EVERY attribute —
+            # the declaration records that in its type, not in a POINTER or
+            # ALLOCATABLE flag (``DeclResolutionPass._wrap_polymorphic_types``).
+            t = getattr(_sym, 'cpp_type', None)
     if t is None:
         # A member reference's ``cpp_type`` is its VALUE type (the pointee of
         # a descriptor component), so the DECLARED member type is read from
@@ -7335,7 +7495,7 @@ def _is_scalar_ptr_object_ref(target: Optional[HirExpr],
         t = _member_declared_type(ctx, target)
     if t is None:
         t = getattr(target, "cpp_type", None)
-    return isinstance(t, _CTplType) and t.kind == _KSP
+    return isinstance(t, _CTplType) and _is_sp_like3(t)
 
 
 def _rhs_is_pointer_object(target: Optional[HirExpr],
@@ -7349,7 +7509,7 @@ def _rhs_is_pointer_object(target: Optional[HirExpr],
     resolved (``bound_target`` for a type-bound call, the name otherwise).
     """
     from src.cpp_ir.cpp_types import CppTemplateType as _CT, \
-        KIND_SCALAR_PTR as _KSP
+        is_scalar_ptr_like as _is_sp_like4
     name = ''
     if isinstance(target, HirMemberAccess):
         name = (getattr(target, 'bound_target', '') or '').lower()
@@ -7368,7 +7528,7 @@ def _rhs_is_pointer_object(target: Optional[HirExpr],
     _sigs = ctx.callee_signatures or {}
     sig = _sigs.get(name) or (_sigs.get(_iface) if _iface else None) or {}
     return_type = sig.get('return_type')
-    return (isinstance(return_type, _CT) and return_type.kind == _KSP)
+    return (isinstance(return_type, _CT) and _is_sp_like4(return_type))
 
 
 def _rhs_returns_view(target: Optional[HirExpr],
@@ -8803,9 +8963,10 @@ def _decl_emit_var(vname: str, sym: Any, cpp_type: Any, safe_name: str, gs_fallb
         # types (scalar_ptr / ptr_array) use a default init.
         is_struct_type = isinstance(cpp_type, CppNamedType) \
             and cpp_type.name in ctx.struct_types
+        from src.cpp_ir.cpp_types import is_scalar_ptr_like as _is_sp_like
         _is_ptr_type = isinstance(cpp_type, CppTemplateType) and (
             cpp_type.kind == KIND_PTR_ARRAY
-            or cpp_type.kind == KIND_SCALAR_PTR)
+            or _is_sp_like(cpp_type))
         from src.hir.type_identity import is_procedure_cpp_type
         _inline_null = bool(sym.init_value) \
             and is_procedure_cpp_type(cpp_type) \
@@ -8833,7 +8994,7 @@ def _decl_emit_var(vname: str, sym: Any, cpp_type: Any, safe_name: str, gs_fallb
             # shares its association instead, which is a statement rather
             # than an initializer and keeps its established path.
             _ptr_assoc = (
-                _is_ptr_type and cpp_type.kind == KIND_SCALAR_PTR
+                _is_ptr_type and _is_sp_like(cpp_type)
                 and not _is_null_intrinsic_call(sym.init_value)
                 and not _is_scalar_ptr_object_ref(sym.init_value, ctx))
             _target_s = (expr_to_str(sym.init_value, ctx)

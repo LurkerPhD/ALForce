@@ -866,11 +866,18 @@ def _part_ref_row_group(arr: CppExpression,
 
 
 def _part_accessor(path: Tuple[str, ...]) -> CppExpression:
-    """``[](auto& _e) -> auto& { return _e.<path>; }`` — one component."""
-    body: Any = "_e"
+    """``[](auto& _e) -> auto& { return _e.<path>; }`` — one component.
+
+    The accessor is a CHAIN of member accesses rooted at the lambda
+    parameter; each link takes the previous NODE as its target.  Wrapping it
+    in a ``CppLiteral`` again rendered the node's own repr, so a path of two
+    or more links emitted ``CppMemberAccess(target=CppLiteral(...),
+    member='a').b`` — an expression the C++ compiler cannot parse (measured:
+    gap_dg_dtio_7's inherited component of an array of an extension type).
+    """
+    body: CppExpression = CppLiteral(value="_e")
     for mname in path:
-        body = CppMemberAccess(target=CppLiteral(value=body),
-                               member=_safe_ident(mname))
+        body = CppMemberAccess(target=body, member=_safe_ident(mname))
     return CppLambdaExpr(capture="&", params=["auto& _e"], body=body,
                          return_type="auto&")
 

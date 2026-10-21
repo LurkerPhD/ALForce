@@ -99,6 +99,16 @@ class HirSymbol:
     # ── F90 POINTER / TARGET ──
     is_f90_pointer: bool = False       # POINTER attribute (F90 pointer)
     is_f90_target: bool = False        # TARGET attribute (can be pointed to)
+    # ── Polymorphism ──
+    # Declared ``CLASS(t)`` (F2018 R702): a POLYMORPHIC entity, whose dynamic
+    # type may be the declared one or any extension of it.  The parser
+    # records it where it reads the type-spec and then normalizes the name to
+    # the equivalent ``TYPE(t)`` — the declared type is the same either way,
+    # and only the polymorphism differs, so this flag is the sole authority
+    # for it.  A ``class(t)`` VARIABLE and COMPONENT take the tag-carrying
+    # descriptor (``runtime/f2c_class_desc.h``); a DUMMY's ABI shape is
+    # ``HirParam.is_polymorphic``, decided from the same declaration.
+    is_polymorphic: bool = False
     # ── F90 ALLOCATABLE ──
     is_allocatable: bool = False       # ALLOCATABLE attribute
     # ── F90 INTENT ──
@@ -505,6 +515,12 @@ class HirStructureMember:
     initial_value: Any = None
     is_pointer: bool = False
     is_allocatable: bool = False
+    # Declared ``CLASS(t)`` (F2018 R702): the component is POLYMORPHIC, so it
+    # takes the tag-carrying descriptor beside its declared type — see
+    # ``HirSymbol.is_polymorphic``.  The declared type name is normalized to
+    # the equivalent ``TYPE(t)``, so this flag is the only place the
+    # polymorphism survives.
+    is_polymorphic: bool = False
     # Procedure-pointer component (F2018 R741) declared NOPASS.  Only
     # meaningful when *var_type* is ``PROCEDURE(iface)`` — see
     # ``ast_nodes.TypeMember.nopass``.
@@ -1219,6 +1235,11 @@ class HirAllocation:
     shape: List[Optional[HirExpr]] = field(default_factory=list)
     target: Optional[HirExpr] = None
     char_len: Optional[HirExpr] = None
+    #: The ALLOCATE's type-spec name (``allocate(t3 :: x)``), which is the
+    #: DYNAMIC type the object is allocated with (F2018 9.7.1.2).  Empty for
+    #: no spec and for ``class(...)``, whose dynamic type is the target's own
+    #: run-time fact.
+    alloc_type: str = ""
 
 
 @dataclass

@@ -100,17 +100,19 @@ def dummy_uses_class_descriptor(dummy: Any, callee_sig: Any) -> bool:
     address — the rule ``abi/arg_classes.py``'s ``class_descriptor`` names and
     ``runtime/f2c_class_desc.h`` implements.
 
-    The NATIVE half is what makes this an *ABI* question rather than a
-    language one and it is not an optimisation: a dummy of a unit IN this
-    conversion is lowered to the same flat ``void*`` shape every other dummy
-    is, so both sides of that call agree on the plain data pointer, and
-    passing a descriptor to it would be as wrong as the reverse.  Both halves
-    are read from the declarations — ``is_polymorphic`` from the dummy (the
-    parser records CLASS before normalizing the type-spec), ``external_module``
-    from the callee signature — never inferred from a name or a shape.
+    BOTH halves are the descriptor, and only its type-tag word differs: a
+    converted callee's dummy is typed ``f2c::class_desc<T>`` by
+    ``DeclResolutionPass`` (the tag IS what its SELECT TYPE guard reads), while
+    a NATIVE callee is handed a null tag (see ``make_class_desc`` — the word
+    is the compiler's own vtype slot there, and an alforce token in it would
+    be read as one).  Both are still the same two-word descriptor by ADDRESS,
+    which is what a native CALLER builds too, so the shape is right in either
+    direction.  Read from the declarations — ``is_polymorphic`` from the dummy
+    (the parser records CLASS before normalizing the type-spec),
+    ``external_module`` from the callee signature — never inferred from a name
+    or a shape.
     """
-    return bool(callee_sig and callee_sig.get("external_module")
-                and getattr(dummy, 'is_polymorphic', False))
+    return bool(getattr(dummy, 'is_polymorphic', False))
 
 
 def dummy_is_unlimited_polymorphic(dummy: Any) -> bool:

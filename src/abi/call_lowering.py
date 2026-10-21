@@ -64,7 +64,9 @@ def pack_descriptor_slice(arg_expr: CppExpression) -> CppExpression:
 
 
 def class_descriptor_arg(arg_expr: CppExpression, int_width: int,
-                         real_width: int) -> CppExpression:
+                         real_width: int, tagged: bool = False,
+                         actual_cpp_type: Optional[CppType] = None
+                         ) -> CppExpression:
     """Wrap an actual bound to a POLYMORPHIC (``class(t)``) dummy.
 
     Every supported compiler passes such a dummy to a NATIVE module procedure
@@ -76,13 +78,29 @@ def class_descriptor_arg(arg_expr: CppExpression, int_width: int,
     lifetime is the full call expression, exactly as a native caller's own
     stack descriptor.
 
+    ``tagged`` selects the builder for a CONVERTED callee: its dummy is
+    ``f2c::class_desc<T>`` and its SELECT TYPE reads the actual's DYNAMIC type
+    from the tag word.  The untagged form leaves that word null, because for a
+    native callee it is the compiler's own vtype slot.
+
+    An actual that ALREADY IS that descriptor (a ``class(t)`` variable being
+    forwarded) crosses as ITSELF: the callee denotes the caller's object
+    (F2018 15.5.2.4), so a freshly built descriptor would be a copy, and a
+    statement the callee executes on it (MOVE_ALLOC, an assignment) would be
+    lost.
+
     One function so the two call forms (a CALL statement's wrapper and an
     expression-form call's) cannot spell the runtime helper differently.
     """
-    from src.abi.names import class_descriptor_make_fn_name
+    from src.abi.names import (class_descriptor_make_fn_name,
+                               class_descriptor_make_tagged_fn_name)
+    if _is_finite_polymorphic_descriptor(actual_cpp_type):
+        return CppF2CArg(inner=arg_expr, int_width=int_width,
+                         real_width=real_width)
+    _fn = (class_descriptor_make_tagged_fn_name() if tagged
+           else class_descriptor_make_fn_name())
     return CppF2CArg(
-        inner=CppFunctionCall(name=class_descriptor_make_fn_name(),
-                              args=[arg_expr]),
+        inner=CppFunctionCall(name=_fn, args=[arg_expr]),
         int_width=int_width, real_width=real_width)
 
 
@@ -145,6 +163,12 @@ def poly_descriptor_arg(arg_expr: CppExpression,
         call = CppFunctionCall(name=poly_pack_fn_name(),
                                args=[arg_expr, CppLiteral(value=tag_expr)])
     return CppF2CArg(inner=call, int_width=int_width, real_width=real_width)
+
+
+def _is_finite_polymorphic_descriptor(t: Optional[CppType]) -> bool:
+    """Whether *t* IS the ``class(t)`` tag-carrying descriptor."""
+    from src.cpp_ir.cpp_types import CppTemplateType, KIND_CLASS_DESC
+    return isinstance(t, CppTemplateType) and t.kind == KIND_CLASS_DESC
 
 
 def _is_poly_descriptor(t: Optional[CppType]) -> bool:
@@ -517,8 +541,20 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
                 extra_stmts, tc, None)
     if abi == "class_descriptor":
         # The actual is bound to a POLYMORPHIC (``class(t)``) dummy of a
-        # NATIVE module procedure — see ``class_descriptor_arg``.
-        return (class_descriptor_arg(arg_expr, int_width, real_width),
+        # NATIVE module procedure — see ``class_descriptor_arg``.  The tag
+        # word is null: a native callee would read its own vtype there.
+        return (class_descriptor_arg(arg_expr, int_width, real_width,
+                                     actual_cpp_type=(actual_cpp_type
+                                                      or declared_cpp_type)),
+                extra_stmts, tc, None)
+    if abi == "class_descriptor_tagged":
+        # The same descriptor for a CONVERTED callee, whose
+        # ``f2c::class_desc<T>`` dummy reads the actual's DYNAMIC type from
+        # the tag word (``runtime/f2c_class_desc.h``).
+        return (class_descriptor_arg(arg_expr, int_width, real_width,
+                                     tagged=True,
+                                     actual_cpp_type=(actual_cpp_type
+                                                      or declared_cpp_type)),
                 extra_stmts, tc, None)
     if abi == "descriptor":
         # A scalar POINTER/ALLOCATABLE actual: which object crosses its

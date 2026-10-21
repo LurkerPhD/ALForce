@@ -321,6 +321,20 @@ struct scalar_ptr {
         return resize();
     }
 
+    // ALLOCATE(p) where *p* is a POINTER: the statement has no error
+    // condition for an already-associated pointer (F2018 9.7.1), and the
+    // PREVIOUS target stays allocated — it merely becomes unreachable
+    // through this pointer, while any other pointer still designating it
+    // must keep working (measured: gap_dg_select_type_4, whose list holds a
+    // pointer to every node while the program re-ALLOCATEs the same one).
+    // Releasing it here invalidated exactly those associations, so this
+    // entry point allocates WITHOUT touching the old target.
+    int resize_ptr() {
+        ptr_ = new T();
+        owned_ = true;
+        return 0;
+    }
+
     // ALLOCATE(CHARACTER(LEN=n) :: e) — the deferred-length CHARACTER form,
     // where the statement supplies the declared LENGTH as well as the
     // storage.  The element type states that constructor (``fstring_dyn``

@@ -376,6 +376,21 @@ def is_poly_cpp_type(t: Optional[CppType]) -> bool:
     return isinstance(t, CppTemplateType) and t.kind == KIND_POLY
 
 
+def is_scalar_ptr_like(t: Optional[CppType]) -> bool:
+    """True when *t* is a SCALAR descriptor of pointer/allocatable SHAPE.
+
+    ``f2c::scalar_ptr<T>`` and its polymorphic counterpart
+    ``f2c::class_desc<T>`` state the same object (one element, possibly
+    absent) and the same operations — ALLOCATE / DEALLOCATE / nullify /
+    pointer association / intrinsic assignment.  The two differ in ONE fact,
+    the dynamic type the polymorphic one carries, so every consumer that asks
+    "is this a scalar descriptor I may ALLOCATE / associate / assign?" must
+    answer alike for both; only a SELECT TYPE guard asks the other question.
+    """
+    return isinstance(t, CppTemplateType) and t.kind in (
+        KIND_SCALAR_PTR, KIND_CLASS_DESC)
+
+
 def is_scalar_descriptor_type(t: Optional[CppType]) -> bool:
     """True when *t* is a SCALAR descriptor whose value IS the ABI object.
 
@@ -393,7 +408,7 @@ def is_scalar_descriptor_type(t: Optional[CppType]) -> bool:
     Stated once here, on the type, because the classifier and the lowering
     wrappers both need it and may not import each other.
     """
-    if isinstance(t, CppTemplateType) and t.kind == KIND_SCALAR_PTR:
+    if is_scalar_ptr_like(t):
         return True
     if isinstance(t, CppStringType) and getattr(t, 'pointer_view', False):
         # A CHARACTER POINTER is the (address, length) object itself: its
@@ -481,6 +496,12 @@ KIND_SCALAR_PTR = "scalar_ptr"
 # length (``runtime/f2c_class_desc.h``).  Its own kind, not a
 # ``CppNamedType``, so it is never resolved as a derived type.
 KIND_POLY = "poly"
+# ``f2c::class_desc<T>`` — the FINITE POLYMORPHIC (``class(t)``) scalar
+# descriptor: the object's address and the token naming its DYNAMIC type
+# (``runtime/f2c_class_desc.h``).  Distinct from ``KIND_SCALAR_PTR`` because
+# the two differ in exactly the fact a SELECT TYPE guard reads, and distinct
+# from ``KIND_POLY`` because the declared type is part of the entity.
+KIND_CLASS_DESC = "class_desc"
 KIND_DESC_ARRAY = "desc_array"
 
 

@@ -85,26 +85,7 @@
 
 namespace f2c {
 
-template<typename T>
-struct class_desc {
-    T* data;        // the object the passed-object dummy is bound to
-    void* type_info;  // dynamic type; null (see the header comment)
-};
-
-// Wrap an object the caller already owns as the passed-object argument of a
-// ``class(t)`` dummy.  Deduced from the object, so the generated call site
-// reads ``f2c::make_class_desc(c)`` and never names the type itself.
-template<typename T>
-inline class_desc<T> make_class_desc(T& obj) {
-    return class_desc<T>{&obj, nullptr};
-}
-
-// ``class_desc`` IS an ABI descriptor: its whole value is the object the
-// native Fortran side defines for a polymorphic dummy, so it must cross the
-// ABI by ADDRESS — ``f2c_arg`` hands over ``&desc`` (a temporary whose
-// lifetime is the full call expression), never the ``data`` field.
-template <typename T>
-struct is_abi_descriptor<class_desc<T>> : std::true_type {};
+struct poly_type;   // the dynamic-type token, defined below
 
 // ═══════════════════════════════════════════════════════════════
 // Dynamic type tags (unlimited polymorphic)
@@ -242,6 +223,11 @@ struct poly_type {
     void (*destroy_array)(void*);
     void* (*clone_array)(const void*, size_t);
     void* (*alloc_array)(size_t);
+    // A DEFAULT-CONSTRUCTED storage element — what ``ALLOCATE(t :: x)``
+    // needs, where the type is the type-spec's and the caller only has its
+    // token.  ``clone`` cannot answer it (it copies an existing value) and
+    // the byte count alone cannot construct one.
+    void* (*create)();
 };
 
 // A value's storage: the element type is the TAG's declared one, so an
@@ -291,6 +277,18 @@ inline void* poly_alloc_array(size_t bytes) {
     return new E[bytes > 0 ? bytes : 1]();
 }
 
+// A DEFAULT-CONSTRUCTED element of the tag's type: the storage ALLOCATE's
+// type-spec asks for, built by the type that knows its own constructor.
+template<typename T>
+inline void* poly_create_scalar() {
+    using E = typename poly_elem<T>::type;
+    if constexpr (std::is_same_v<E, char>) {
+        return new char[1]();
+    } else {
+        return new E();
+    }
+}
+
 // A NATIVE compiler's type_info in the descriptor's second word.  See the
 // header comment: null is "no dynamic type", ours is a valid token, anything
 // else is foreign and must not be interpreted.
@@ -328,6 +326,7 @@ inline const poly_type* poly_tag_scalar() {
         nullptr, nullptr,
         &poly_destroy_scalar<T>, &poly_clone_scalar<T>,
         &poly_destroy_array<T>, &poly_clone_array<T>, &poly_alloc_array<T>,
+        &poly_create_scalar<T>,
     };
     return &tag;
 }
@@ -360,9 +359,287 @@ inline const poly_type* poly_tag_derived() {
         poly_tag_derived_parent<T>(), nullptr,
         &poly_destroy_scalar<T>, &poly_clone_scalar<T>,
         &poly_destroy_array<T>, &poly_clone_array<T>, &poly_alloc_array<T>,
+        &poly_create_scalar<T>,
     };
     return &tag;
 }
+
+// The DECLARED type of a polymorphic entity (``class(t)``): its own token,
+// which is what ALLOCATE without a type-spec makes the dynamic type.
+// Defined after ``poly_tag_derived`` (its definition), declared here for the
+// descriptor below.
+template<typename T>
+inline const poly_type* tag_of();
+
+// ── The finite-polymorphic entity (``class(t)``) ───────────────
+//
+// A ``class(t)`` VARIABLE, COMPONENT and DUMMY all hold the same
+// two-word descriptor a compiler builds for them:
+//
+//     struct { T* data; const poly_type* type_info; }
+//
+// which is what the ABI section above describes for a NATIVE callee — the
+// same two words, in the same order, for the same reason.  Word 0 is the
+// object; word 1 is its DYNAMIC type.
+//
+// Word 1 is where this runtime departs from the native compiler, and it
+// departs the same way the ``class(*)`` descriptor below does: the slot
+// holds an f2c tag token instead of the compiler's vtype, told apart by the
+// token's own ``magic``.  A native caller never produces one (its word 1 is
+// a vtype, which no f2c matcher interprets), and a native callee is handed
+// the null ``make_class_desc`` builds — the shapes this build converts never
+// make a native side observe the dynamic type of a ``class(t)`` dummy.
+//
+// A NULL word 1 means "the dynamic type is not known" (an entity that was
+// never associated, or one whose tag no producer established).  F2018
+// 11.1.3.3 then selects no ``TYPE IS``/``CLASS IS`` guard and runs the
+// ``CLASS DEFAULT`` branch — the same answer the declaration alone can give.
+//
+// The container is deliberately NOT ``scalar_ptr<T>`` with a field added:
+// a ``class(t)`` component sits in a derived type whose layout a native
+// module also defines, and gfortran's layout for exactly this declaration is
+// these two words (measured with DWARF: ``class(base), pointer :: p`` inside
+// a type is 16 bytes, ``{data, vptr}``).  A third word would move every
+// following component.
+template<typename T>
+struct class_desc {
+    T* data = nullptr;               // the object this descriptor designates
+    const poly_type* type_info = nullptr;   // its dynamic type (see above)
+
+    class_desc() = default;
+    class_desc(std::nullptr_t) {}
+    class_desc(null_ptr_t) {}
+    // A bare object address states no dynamic type; the tagged builder below
+    // is what a site that knows the type uses.
+    class_desc(T* p) : data(p) {}
+    class_desc(T* p, const poly_type* tag) : data(p), type_info(tag) {}
+
+    // ── Association (``p => target``, F2018 10.2.2) ──
+    // ``p => target`` where the target is a CONCRETE object: the target's
+    // declared type IS the association's dynamic type, and the lowering —
+    // the layer that knows that type — states it.  A descriptor-to-descriptor
+    // association carries the source's own tag, because a polymorphic
+    // target's dynamic type is a run-time fact.
+    void bind_ptr(T* p, const poly_type* tag) { data = p; type_info = tag; }
+    void bind_ptr(const class_desc& other) {
+        data = other.data;
+        type_info = other.type_info;
+    }
+
+    class_desc& operator=(T* p) { data = p; type_info = nullptr; return *this; }
+    class_desc& operator=(std::nullptr_t) {
+        data = nullptr; type_info = nullptr; return *this;
+    }
+    class_desc& operator=(null_ptr_t) {
+        data = nullptr; type_info = nullptr; return *this;
+    }
+
+    // ``b = a`` — intrinsic assignment between two polymorphic entities:
+    // the VALUE is copied and the target takes the source's dynamic type.
+    class_desc& operator=(const class_desc& rhs) {
+        if (this != &rhs) assign_from(rhs);
+        return *this;
+    }
+
+    // ``x = value`` — intrinsic assignment from a CONCRETE value.  A value
+    // only ever has the type it was declared with, so its own type IS the
+    // dynamic type the descriptor must now state; an unallocated descriptor
+    // is allocated by the assignment (F2018 10.2.1.3), the same rule
+    // ``scalar_ptr::operator=`` states.
+    class_desc& operator=(const T& v) {
+        assign_value(v, tag_of<T>());
+        return *this;
+    }
+
+    void assign_from(const class_desc& rhs) {
+        if (rhs.data == nullptr) {
+            deallocate();
+            return;
+        }
+        if (data != nullptr && type_info != nullptr) {
+            type_info->destroy(data, 1);
+        } else {
+            delete data;
+        }
+        data = nullptr;
+        if (rhs.type_info != nullptr && rhs.type_info->clone != nullptr) {
+            data = static_cast<T*>(rhs.type_info->clone(rhs.data, 1));
+            type_info = rhs.type_info;
+        } else {
+            // No tag on the source: the value's DECLARED type is the only
+            // type this descriptor knows, and a copy of exactly that type is
+            // the declared-type answer.
+            data = new T(*rhs.data);
+            type_info = nullptr;
+        }
+    }
+
+    // An UNALLOCATED target takes the value AND its dynamic type; an
+    // allocated one is REPLACED by the value, because the value's type is
+    // what the descriptor must now state (F2018 10.2.1.3).
+    //
+    // The value's own C++ type U is the storage's type too: a ``type(ext)``
+    // source stored into a ``class(base)`` entity keeps its ``ext`` parts,
+    // which is what makes a later ``type is (ext)`` branch able to read them.
+    // An extension is emitted as CONTAINMENT whose first member is the
+    // parent, so its storage begins where the parent's does — the address is
+    // the same object either way.
+    template<typename U>
+    void assign_value(const U& v, const poly_type* tag) {
+        static_assert(std::is_convertible_v<U&, T&>,
+                      "only the descriptor's declared type or an extension of "
+                      "it can be stored into it");
+        U* fresh = new U(v);
+        if (data != nullptr && type_info != nullptr) type_info->destroy(data, 1);
+        else delete data;
+        data = reinterpret_cast<T*>(fresh);
+        if (tag != nullptr) type_info = tag;
+    }
+
+    // ── Value context ──
+    operator T&() { return *data; }
+    operator const T&() const { return *data; }
+    T* operator->() { return data; }
+    const T* operator->() const { return data; }
+
+    T* ptr() { return data; }
+    const T* ptr() const { return data; }
+
+    // ── ALLOCATE / DEALLOCATE ──
+    //
+    // ALLOCATE(x) keeps the DECLARED type as the dynamic type (F2018
+    // 9.7.1.2 p3 — the type is the declared one unless the type-spec or
+    // MOLD/SOURCE states another).
+    int resize() {
+        T* fresh = new T();
+        if (data != nullptr && type_info != nullptr) type_info->destroy(data, 1);
+        else delete data;
+        data = fresh;
+        type_info = tag_of<T>();
+        return 0;
+    }
+
+    // ALLOCATE(p) where *p* is a POINTER — see
+    // ``scalar_ptr::resize_ptr``: the previous target stays allocated, so
+    // this allocates without releasing it.
+    int resize_ptr() {
+        data = new T();
+        type_info = tag_of<T>();
+        return 0;
+    }
+
+    // ALLOCATE(t :: x) — the type-spec IS the dynamic type (F2018 9.7.1.2
+    // p4), and the allocated object may be LARGER than the declared type.
+    // The storage therefore comes from the tag's own ``create`` (the same
+    // table the ``class(*)`` descriptor allocates through), and the object
+    // is reached as a ``T`` because every extension starts with its parent.
+    int resize_as(const poly_type* tag) {
+        if (tag == nullptr || tag->create == nullptr) return resize();
+        T* fresh = static_cast<T*>(tag->create());
+        if (data != nullptr && type_info != nullptr) type_info->destroy(data, 1);
+        else delete data;
+        data = fresh;
+        type_info = tag;
+        return 0;
+    }
+
+    // MOLD=: the target takes the operand's DYNAMIC type (F2018 9.7.1.2) and
+    // none of its value — a polymorphic operand's dynamic type is a run-time
+    // fact its own descriptor states, while a concrete one's is its declared
+    // type (verified against gfortran: ``allocate(x, mold=e)`` with
+    // ``type(ext) :: e`` selects ``type is (ext)``).
+    void mould_from(const class_desc& src) {
+        resize_as(src.type_info);
+    }
+    template<typename U>
+    void mould_from(const U&, const poly_type* tag) {
+        resize_as(tag);
+    }
+
+    int deallocate() {
+        const bool was = (data != nullptr);
+        if (data != nullptr && type_info != nullptr) type_info->destroy(data, 1);
+        else delete data;
+        data = nullptr;
+        type_info = nullptr;
+        return was ? 0 : 1;
+    }
+
+    void nullify() { data = nullptr; type_info = nullptr; }
+};
+
+// The DECLARED type of a polymorphic entity (``class(t)``), defined: its own
+// token, which is what ALLOCATE without a type-spec makes the dynamic type.
+template<typename T>
+inline const poly_type* tag_of() {
+    if constexpr (std::is_class_v<T>) {
+        return poly_tag_derived<T>();
+    } else {
+        return nullptr;
+    }
+}
+
+// Wrap an object the caller already owns as the argument of a ``class(t)``
+// dummy.  A CONCRETE object's declared type is the dynamic type it carries
+// (a value only ever has the type it was declared with), so the tag is the
+// object's own; a polymorphic actual already holds its tag, which the second
+// overload forwards.  The no-tag form is the NATIVE call's: a native callee
+// is handed the object it declared and is never asked for the dynamic type
+// through an alforce token.
+template<typename T>
+inline class_desc<T> make_class_desc(T& obj) {
+    return class_desc<T>(&obj, nullptr);
+}
+
+// The TAGGED builders (a CONVERTED callee's ``f2c::class_desc<T>`` dummy,
+// whose SELECT TYPE guard reads the tag).  One per SHAPE an actual can have,
+// because the dynamic type is a property of the OBJECT and each shape keeps
+// the object somewhere else:
+//
+//   * a concrete object — it IS the object, so its own declared type is the
+//     dynamic type (a value only ever has the type it was declared with);
+//   * a ``scalar_ptr<U>`` (``type(u), pointer/allocatable``) — the object is
+//     the POINTEE, whose declared type ``U`` is the dynamic type;
+//   * a ``class_desc<U>`` — already carries both, so it is forwarded.
+// ``T&&`` (forwarding): an INTENT(IN) actual arrives as a const alias and a
+// class dummy may also be bound to an EXPRESSION, whose temporary lives until
+// the end of the full call expression — exactly the lifetime the descriptor's
+// address is used for.
+template<typename T, typename = std::enable_if_t<
+             !is_abi_descriptor<std::decay_t<T>>::value>>
+inline class_desc<std::decay_t<T>> make_class_desc_tagged(T&& obj) {
+    using U = std::decay_t<T>;
+    return class_desc<U>(const_cast<U*>(&obj), tag_of<U>());
+}
+
+template<typename U>
+inline class_desc<U> make_class_desc_tagged(const scalar_ptr<U>& p) {
+    return class_desc<U>(const_cast<U*>(p.data()), tag_of<U>());
+}
+
+// A ``class(t)`` ACTUAL is forwarded AS ITSELF: the dummy denotes the
+// caller's object (F2018 15.5.2.4), so a copy would swallow every statement
+// the callee executes on it (MOVE_ALLOC, an assignment).  Returning a
+// reference is what makes ``f2c_arg`` hand over the ADDRESS of the caller's
+// descriptor instead of a fresh temporary's.
+template<typename U>
+inline class_desc<U>& make_class_desc_tagged(class_desc<U>& src) {
+    return src;
+}
+
+// A const or temporary descriptor has no caller object to denote, so the
+// value is what crosses.
+template<typename U>
+inline class_desc<U> make_class_desc_tagged(const class_desc<U>& src) {
+    return src;
+}
+
+// ``class_desc`` IS an ABI descriptor: its whole value is the object the
+// native Fortran side defines for a polymorphic dummy, so it must cross the
+// ABI by ADDRESS — ``f2c_arg`` hands over ``&desc``, never the ``data``
+// field.
+template <typename T>
+struct is_abi_descriptor<class_desc<T>> : std::true_type {};
 
 // ── The unlimited-polymorphic scalar descriptor ────────────────
 //
@@ -489,6 +766,54 @@ struct poly {
 // descriptor's ADDRESS, never as its data field.
 template <>
 struct is_abi_descriptor<poly> : std::true_type {};
+
+// MOVE_ALLOC(FROM, TO) where TO is a ``class(t)`` entity (F2018 16.9.137):
+// the allocation AND its dynamic type are TRANSFERRED — TO takes FROM's
+// storage and tag, FROM is left deallocated, and nothing is copied.  A
+// concrete FROM's declared type IS its dynamic type, which the caller passes
+// as the token; a polymorphic one carries it in its own descriptor, so the
+// second overload takes none.
+template<typename F, typename T>
+inline void class_move_alloc_class(F& from, class_desc<T>& to,
+                                   const poly_type* tag) {
+    to.deallocate();
+    if constexpr (std::is_same_v<std::decay_t<F>, class_desc<T>>) {
+        to.data = from.ptr();
+        to.type_info = from.type_info;
+    } else {
+        to.data = static_cast<T*>(static_cast<void*>(from.data()));
+        to.type_info = tag;
+    }
+    if (allocated(from)) from.nullify();
+}
+
+template<typename F, typename T>
+inline void class_move_alloc_class(F& from, class_desc<T>& to) {
+    to.deallocate();
+    to.data = from.data;
+    to.type_info = from.type_info;
+    from.nullify();
+}
+
+// MOVE_ALLOC with the FINITE polymorphic descriptor on either side.
+template<typename F, typename T>
+inline void class_move_alloc(F& from, class_desc<T>& to,
+                             const poly_type* tag) {
+    class_move_alloc_class(from, to, tag);
+}
+
+template<typename F, typename T>
+inline void class_move_alloc(F& from, class_desc<T>& to) {
+    class_move_alloc_class(from, to);
+}
+
+// MOLD= from an UNLIMITED polymorphic operand: its dynamic type is the one
+// its own descriptor holds (F2018 9.7.1.2), which is the only place that
+// fact lives.  Declared here, after ``poly``, for that reason.
+template<typename T>
+inline void class_desc_mould_from_poly(class_desc<T>& dst, const poly& src) {
+    dst.resize_as(src.type);
+}
 
 // A descriptor for a concrete actual bound to a ``class(*)`` dummy.  The
 // temporary lives until the end of the full call expression (``f2c_arg``
@@ -1088,6 +1413,33 @@ inline bool poly_class_is(const poly_array<N>& p, const poly_type* guard,
     return false;
 }
 
+// The FINITE polymorphic form: the same two questions asked of the
+// ``class(t)`` descriptor's own tag.  A null tag is "the dynamic type is not
+// known", which matches no guard and therefore selects ``class default`` —
+// the same answer the matchers above give a null ``class(*)`` tag.
+template<typename T>
+inline bool poly_type_is(const class_desc<T>& p, const poly_type* guard,
+                         int guard_kind) {
+    if (p.data == nullptr) return false;
+    if (!poly_tag_matches(p.type_info)) return false;
+    return detail::poly_token_eq(p.type_info, guard, guard_kind);
+}
+
+template<typename T>
+inline bool poly_class_is(const class_desc<T>& p, const poly_type* guard,
+                          int guard_kind = 0) {
+    if (p.data == nullptr) return false;
+    if (!poly_tag_matches(p.type_info)) return false;
+    if (p.type_info->category != guard->category) return false;
+    if (p.type_info->category != poly_derived) {
+        return detail::poly_token_eq(p.type_info, guard, guard_kind);
+    }
+    for (const poly_type* t = p.type_info; t != nullptr; t = t->extends) {
+        if (t == guard) return true;
+    }
+    return false;
+}
+
 // ── Intrinsic support ──────────────────────────────────────────
 
 // ALLOCATED() of a polymorphic entity (F2018 16.9.16).
@@ -1112,6 +1464,19 @@ inline f2c_l4 associated(const poly_array<N>& p) {
 template<int N>
 inline f2c_l4 allocated(const poly_array<N>& p) {
     return p._data != nullptr ? F2C_TRUE4 : F2C_FALSE4;
+}
+
+// ALLOCATED() / ASSOCIATED() of a FINITE polymorphic entity: the same
+// question about the same word (whether the descriptor designates an
+// object), which is why it shares these predicates with the ``class(*)``
+// descriptor above.
+template<typename T>
+inline f2c_l4 allocated(const class_desc<T>& p) {
+    return p.data != nullptr ? F2C_TRUE4 : F2C_FALSE4;
+}
+template<typename T>
+inline f2c_l4 associated(const class_desc<T>& p) {
+    return p.data != nullptr ? F2C_TRUE4 : F2C_FALSE4;
 }
 
 // LEN() of a polymorphic CHARACTER value: the descriptor's length word.

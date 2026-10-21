@@ -7880,16 +7880,21 @@ def _collect_call_arg_exprs(name: str, raw_args: list,
                                      _texpr)
             continue
 
-        if abi == "class_descriptor":
+        if abi in ("class_descriptor", "class_descriptor_tagged"):
             # A polymorphic (``class(t)``) dummy of a NATIVE module procedure
             # takes the compiler's descriptor, not the object's address.  The
             # SHAPE-based ``hasattr(ea, 'name')`` branch below would otherwise
             # claim the actual (it is a plain named variable) and pass the
             # data pointer — the same wrapper the statement form uses answers
-            # this, so the two call forms cannot disagree.
+            # this, so the two call forms cannot disagree.  ``tagged`` marks
+            # the CONVERTED callee, whose dummy reads the actual's dynamic
+            # type from the tag word.
             from src.abi.call_lowering import class_descriptor_arg
             args_with_len.append(
-                class_descriptor_arg(arg_expr, ctx.int_width, ctx.real_width))
+                class_descriptor_arg(arg_expr, ctx.int_width, ctx.real_width,
+                                     tagged=(abi == "class_descriptor_tagged"),
+                                     actual_cpp_type=getattr(
+                                         ea, 'cpp_type', None)))
         elif abi == "poly_descriptor":
             # An actual bound to an UNLIMITED POLYMORPHIC (``class(*)``)
             # dummy: the callee's SELECT TYPE reads the value's dynamic type

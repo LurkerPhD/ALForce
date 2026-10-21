@@ -470,6 +470,50 @@ def class_descriptor_make_fn_name() -> str:
     return "f2c::make_class_desc"
 
 
+def class_descriptor_make_tagged_fn_name() -> str:
+    """The same builder for a CONVERTED callee.
+
+    A converted callee's ``class(t)`` dummy is ``f2c::class_desc<T>`` — the
+    descriptor whose tag word its SELECT TYPE guard reads — so the actual is
+    tagged with its own declared type.  The untagged form above leaves that
+    word null, because to a NATIVE callee it is the compiler's vtype slot.
+    Single authority for the spelling, beside the other one.
+    """
+    return "f2c::make_class_desc_tagged"
+
+
+def class_move_alloc_fn_name() -> str:
+    """C++ runtime helper for ``MOVE_ALLOC`` into a ``class(t)`` target.
+
+    The allocation AND its dynamic type transfer together (F2018 16.9.137):
+    a polymorphic source states the type in its own descriptor, a concrete
+    one is its declared type — the token the caller passes.  Single authority
+    for the spelling (see ``range_type_name``).
+    """
+    return "f2c::class_move_alloc"
+
+
+def class_descriptor_tag_of_fn_name() -> str:
+    """The DYNAMIC-TYPE TOKEN of a declared type, as the runtime spells it.
+
+    ``f2c::tag_of<T>()`` is the token ``ALLOCATE(t :: x)`` stores: the
+    type-spec's own type (F2018 9.7.1.2 p4).  Single authority for the
+    spelling (see ``range_type_name``).
+    """
+    return "f2c::tag_of"
+
+
+def class_descriptor_mould_from_poly_fn_name() -> str:
+    """C++ runtime helper for ``ALLOCATE(x, MOLD=y)`` where *y* is ``class(*)``.
+
+    An unlimited polymorphic operand supplies its DYNAMIC type from its own
+    descriptor (F2018 9.7.1.2), which a plain tag argument cannot state, so
+    the transfer names this helper.  Single authority for the spelling (see
+    ``range_type_name``).
+    """
+    return "f2c::class_desc_mould_from_poly"
+
+
 def poly_type_is_fn_name() -> str:
     """C++ runtime predicate answering a ``TYPE IS`` guard (F2018 11.1.3.3).
 

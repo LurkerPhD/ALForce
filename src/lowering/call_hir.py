@@ -1834,14 +1834,17 @@ def passed_object_arg_abi(target: str, ctx: LowerContext) -> str:
     construct.  NOTE: which dummy that is must come from the binding; this
     function reads the FIRST dummy's class, which is right only because a
     ``class(t)`` passed-object dummy is the first one in every binding that
-    reaches a NATIVE procedure here (a converted procedure's ``class(t)``
-    dummy is lowered to the same flat ``void*`` every other dummy is).
+    reaches this path.
     """
     from src.hir.call_args import dummy_uses_class_descriptor
     sig = (ctx.callee_signatures or {}).get(target or "")
     params = (sig or {}).get("params") or []
     if params and dummy_uses_class_descriptor(params[0], sig):
-        return "class_descriptor"
+        # A converted callee's dummy IS the descriptor and reads the actual's
+        # dynamic type from its tag; a native one gets a null tag.
+        if (sig or {}).get("external_module"):
+            return "class_descriptor"
+        return "class_descriptor_tagged"
     return "scalar"
 
 
@@ -2212,6 +2215,30 @@ _WRAPPERS: Dict[str, _ArgWrapper] = {
 }
 
 
+def _mould_arg_declared_type(ea: Any, ctx: LowerContext) -> Any:
+    """The DECLARED type of a whole-OBJECT argument (MOVE_ALLOC's operands).
+
+    ``_call_arg_declared_type`` answers the CALL association's question, and
+    is narrowed to the shapes the ABI slots need.  A statement that moves or
+    retypes the OBJECT itself asks the DECLARATION, so a polymorphic entity
+    answers with its descriptor — the type its own declaration emitted, which
+    the symbol table records.
+    """
+    from src.hir.nodes import HirVariable as _HV
+    from src.cpp_ir.cpp_types import (CppTemplateType as _CT,
+                                      KIND_CLASS_DESC as _KCD)
+    t = _call_arg_declared_type(ea, ctx)
+    _et = t.element_type if hasattr(t, 'element_type') and t is not None else t
+    if isinstance(_et, _CT) and _et.kind == _KCD:
+        return t
+    if isinstance(ea, _HV) and ea.name:
+        _sym = ctx.global_symbols.get(ea.name.lower())
+        _st = getattr(_sym, 'cpp_type', None)
+        if _st is not None:
+            return _st
+    return t if t is not None else getattr(ea, 'cpp_type', None)
+
+
 def _lower_builtin_runtime(name: str, stmt: HirCall,
                            ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower special runtime calls to CppFunctionCall nodes. Returns None if not a builtin."""
@@ -2252,11 +2279,40 @@ def _lower_builtin_runtime(name: str, stmt: HirCall,
         # descriptor must also learn the value's dynamic type — FROM's
         # declared type, read here from the expression's resolved type.
         _args = [_wrap_arg_passthrough(a, ctx) for a in stmt.args]
-        _to_t = (getattr(stmt.args[1].expr, 'cpp_type', None)
-                 if len(stmt.args) > 1 else None)
         from src.cpp_ir.cpp_types import CppArrayType as _CAT
-        _to_et = (_to_t.element_type if isinstance(_to_t, _CAT) else _to_t)
         from src.cpp_ir.cpp_types import is_poly_cpp_type as _is_poly
+        from src.cpp_ir.cpp_types import (CppTemplateType as _CT,
+                                          KIND_CLASS_DESC as _KCD)
+        _to_t = (_mould_arg_declared_type(stmt.args[1].expr, ctx)
+                 if len(stmt.args) > 1 else None)
+        _to_et = (_to_t.element_type if isinstance(_to_t, _CAT) else _to_t)
+        if isinstance(_to_et, _CT) and _to_et.kind == _KCD \
+                and len(_args) == 2:
+            # MOVE_ALLOC into a FINITE polymorphic target (``class(t)``):
+            # the allocation and its DYNAMIC type are transferred, and the
+            # source's descriptor states both when it is polymorphic
+            # (F2018 16.9.137).  A concrete source's declared type is its
+            # dynamic type, which the same runtime entry takes as a token.
+            from src.hir.owning import is_polymorphic_descriptor as _isp
+            _src_t = _mould_arg_declared_type(stmt.args[0].expr, ctx)
+            from src.abi.names import class_move_alloc_fn_name as _cma
+            _from_abi = _cma()
+            if _isp(_src_t):
+                return [CppExprStmt(expr_obj=CppFunctionCall(
+                    name=_from_abi, args=[_args[0], _args[1]]))]
+            from src.type_mapping import poly_tag_for_cpp_type as _tag2
+            # A concrete POINTER/ALLOCATABLE source is a descriptor: the
+            # value it holds is the POINTEE, whose declared type is the
+            # dynamic type that moves.
+            _src_val_t = _src_t
+            if isinstance(_src_t, _CT) and _src_t.kind != _KCD:
+                _src_val_t = _src_t.element_type
+            _parsed2 = _tag2(_src_val_t)
+            if _parsed2 is not None:
+                return [CppExprStmt(expr_obj=CppFunctionCall(
+                    name=_from_abi,
+                    args=[_args[0], _args[1],
+                          CppLiteral(value=_parsed2[0])]))]
         if _is_poly(_to_et) and len(_args) == 2:
             from src.type_mapping import poly_tag_for_cpp_type as _tag
             # The source's DECLARED type: the expression's own resolved type

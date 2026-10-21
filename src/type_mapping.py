@@ -1014,6 +1014,15 @@ def scalar_ptr_type_name(elem_name: str) -> str:
     return f"f2c::scalar_ptr<{elem_name}>"
 
 
+def class_desc_type_name(elem_name: str) -> str:
+    """C++ runtime type name for a FINITE POLYMORPHIC (``class(t)``) entity.
+
+    The declared type names the element; the descriptor adds the DYNAMIC type
+    a SELECT TYPE guard reads (``runtime/f2c_class_desc.h``).
+    """
+    return f"f2c::class_desc<{elem_name}>"
+
+
 def hollerith_type_name(inner_name: str) -> str:
     """C++ runtime type name for a HOLLERITH literal wrapper."""
     return f"f2c::hollerith<{inner_name}>"
@@ -1720,7 +1729,7 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
     unit bound is a property of that unit's USE statements, which this module
     cannot see.  Without a resolver the written spelling is used as-is.
     """
-    from src.cpp_ir.cpp_types import CppTemplateType, KIND_PTR_ARRAY, KIND_DESC_ARRAY, KIND_SCALAR_PTR
+    from src.cpp_ir.cpp_types import CppTemplateType, KIND_PTR_ARRAY, KIND_DESC_ARRAY, KIND_SCALAR_PTR, KIND_CLASS_DESC
     from src.cpp_ir.nodes import CppStructMember
 
     var_type = (member.var_type or "").upper()
@@ -1954,9 +1963,20 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
             # the identical representation at both sites.  Without this the
             # member fell through to its bare element type (``f2c_i4 q``),
             # which is not disassociable and cannot accept a null assignment.
-            ptr_type = CppTemplateType(kind=KIND_SCALAR_PTR,
-                                       name=scalar_ptr_type_name(elem_name),
-                                       element_type=cpp_elem)
+            #
+            # A POLYMORPHIC one (``class(t), pointer``) takes the descriptor
+            # that carries its DYNAMIC type, because that is what a SELECT
+            # TYPE guard asks of it — see the ALLOCATABLE branch below, which
+            # states the same rule.
+            if getattr(member, 'is_polymorphic', False):
+                ptr_type = CppTemplateType(
+                    kind=KIND_CLASS_DESC,
+                    name=class_desc_type_name(elem_name),
+                    element_type=cpp_elem)
+            else:
+                ptr_type = CppTemplateType(kind=KIND_SCALAR_PTR,
+                                           name=scalar_ptr_type_name(elem_name),
+                                           element_type=cpp_elem)
         return CppStructMember(name=member.name.lower(), type=ptr_type,
                                array_extents=[], init=None)
 
@@ -2010,6 +2030,20 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
         if var_type == "CHARACTER" and (member.char_len or 0) <= 0:
             alloc_type: CppType = CppStringType(
                 length=0, deferred=True, allocatable=True)
+        elif getattr(member, 'is_polymorphic', False):
+            # ``class(t), allocatable`` — a POLYMORPHIC entity's declared type
+            # is ``t``, but its DYNAMIC type may be any extension, and that is
+            # what a SELECT TYPE guard asks.  The scalar descriptor carrying
+            # the tag beside the object is therefore the component's type
+            # (``runtime/f2c_class_desc.h``); the ALLOCATE / intrinsic
+            # assignment / pointer-association operations are the same ones
+            # ``scalar_ptr`` implements, so nothing else about the component
+            # changes.  Its two words are also the native layout for this
+            # declaration (DWARF: 16 bytes, ``{data, vptr}``).
+            alloc_type = CppTemplateType(
+                kind=KIND_CLASS_DESC,
+                name=class_desc_type_name(type_to_string(cpp_elem)),
+                element_type=cpp_elem)
         else:
             alloc_type = CppTemplateType(
                 kind=KIND_SCALAR_PTR,

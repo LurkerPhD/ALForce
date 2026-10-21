@@ -994,6 +994,11 @@ class TypeMember:
     initial_value: Any = None
     is_pointer: bool = False
     is_allocatable: bool = False
+    # Declared ``CLASS(t)`` (F2018 R702): the component is polymorphic.  The
+    # type NAME is normalized to the equivalent ``TYPE(t)`` (the declared type
+    # is the same either way), so this flag is the only place the polymorphism
+    # survives — see ``HirStructureMember.is_polymorphic``.
+    is_polymorphic: bool = False
     # Procedure-pointer component (F2018 R741) declared NOPASS.  Only
     # meaningful when *var_type* is ``PROCEDURE(iface)``: absent the spec, the
     # interface's FIRST dummy is the passed-object dummy (F2018 7.5.1.1), so a

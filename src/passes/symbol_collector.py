@@ -1236,6 +1236,14 @@ class SymbolCollectorPass(Pass):
         # imported constant worked and a local one did not.
         if sym.init_value is not None and existing.init_value is None:
             existing.init_value = sym.init_value
+        if sym.is_polymorphic:
+            # ``CLASS(t)`` (F2018 R702): the declaration's own fact, synced
+            # onto the name→attribute authority like every other one.  The
+            # parser normalizes the type NAME to the equivalent ``TYPE(t)``
+            # (the declared type is the same), so this flag is the only place
+            # the polymorphism survives — and it is what makes the entity take
+            # the tag-carrying descriptor (``runtime/f2c_class_desc.h``).
+            existing.is_polymorphic = True
         self._apply_decl_attributes(existing, attributes)
         for _a in attributes:
             _au = _a.upper()

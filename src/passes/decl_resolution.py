@@ -17,7 +17,7 @@ from src.cpp_ir.cpp_types import (
     is_void_cpp_type,
     CppFundamentalType, CppArrayType, CppStringType,
     CppTemplateType, CppNamedType, KIND_PTR_ARRAY, KIND_SCALAR_PTR,
-    KIND_POLY, char_kind_of,
+    KIND_POLY, KIND_CLASS_DESC, char_kind_of,
 )
 from src.abi.mangle import safe_ident
 from src.abi.names import F2C_INTEGER_CTOR
@@ -27,7 +27,7 @@ from src.hir.dim_expr import (
 )
 from src.type_mapping import (
     ptr_array_type_name, scalar_ptr_type_name, fortran_char_type_name,
-    fstring_view_type_name,
+    fstring_view_type_name, class_desc_type_name,
 )
 
 def _resolve_dim_expr(dim_expr: str, gs: ScopedSymbolTable) -> str:
@@ -644,7 +644,20 @@ class DeclResolutionPass(Pass):
                         and sym.cpp_type.kind == KIND_POLY:
                     # ``class(*), pointer`` — ``f2c::poly`` is its own
                     # descriptor (see ``_wrap_scalar_allocatable_types``).
+                    # ``class(*)`` is polymorphic too, so this test comes
+                    # FIRST: its dynamic type is already in that descriptor.
                     continue
+                elif getattr(sym, 'is_polymorphic', False):
+                    # ``class(t), pointer`` — the entity's DYNAMIC type may be
+                    # any extension of ``t``, and that is what a SELECT TYPE
+                    # guard asks of it, so the descriptor carries the tag
+                    # beside the object (``runtime/f2c_class_desc.h``).  The
+                    # association / ALLOCATE / nullify operations are the ones
+                    # ``scalar_ptr`` already states.
+                    sym.cpp_type = CppTemplateType(
+                        kind=KIND_CLASS_DESC,
+                        name=class_desc_type_name(elem_str),
+                        element_type=sym.cpp_type)
                 elif isinstance(sym.cpp_type, CppStringType):
                     # A CHARACTER POINTER (F2018 7.4.4.2/9.7.2).  The
                     # association carries the TARGET's address and a length —
@@ -727,7 +740,8 @@ class DeclResolutionPass(Pass):
             if sym.cpp_type is None:
                 continue
             if isinstance(sym.cpp_type, CppTemplateType) \
-                    and sym.cpp_type.kind == KIND_SCALAR_PTR:
+                    and sym.cpp_type.kind in (KIND_SCALAR_PTR,
+                                              KIND_CLASS_DESC):
                 # Already the descriptor — the wrap is IDEMPOTENT.  One
                 # HirSymbol can be reachable from two scopes (the global
                 # scope holds the module variable, and the using unit's scope
@@ -745,6 +759,17 @@ class DeclResolutionPass(Pass):
                 # it in ``scalar_ptr<f2c::poly>`` would put a second
                 # descriptor around the one that knows its own dynamic type,
                 # and the tag would be left behind on ALLOCATE/assignment.
+                continue
+            if getattr(sym, 'is_polymorphic', False):
+                # ``class(t), allocatable`` — the same rule as the POINTER
+                # branch above: the entity's DYNAMIC type is what a SELECT
+                # TYPE guard reads, so the descriptor carries it
+                # (``runtime/f2c_class_desc.h``).  Its two words are also the
+                # native layout for this declaration (DWARF: 16 bytes).
+                sym.cpp_type = CppTemplateType(
+                    kind=KIND_CLASS_DESC,
+                    name=class_desc_type_name(type_to_string(sym.cpp_type)),
+                    element_type=sym.cpp_type)
                 continue
             if isinstance(sym.cpp_type, CppStringType):
                 # Deferred-length CHARACTER: the deferred marker IS the
@@ -774,6 +799,58 @@ class DeclResolutionPass(Pass):
             sym.cpp_type = CppTemplateType(
                 kind=KIND_SCALAR_PTR,
                 name=scalar_ptr_type_name(type_to_string(sym.cpp_type)),
+                element_type=sym.cpp_type)
+
+    def _wrap_polymorphic_types(self, gs: ScopedSymbolTable) -> None:
+        """Give a FINITE POLYMORPHIC (``class(t)``) entity its tag-carrying type.
+
+        A ``class(t)`` entity's DECLARED type is ``t``, but its DYNAMIC type
+        may be ``t`` or any extension of it (F2018 7.3.2), and that is
+        precisely what a SELECT TYPE guard asks (F2018 11.1.3.3).  The type
+        that answers it is the descriptor: the object plus its dynamic-type
+        token (``runtime/f2c_class_desc.h``).
+
+        What is wrapped here is the entity whose declaration is polymorphic
+        but whose attributes do not already select a descriptor: a DUMMY
+        (``class(t) :: x`` — it crosses the ABI as the descriptor, so the
+        callee observes the actual's dynamic type) and a plain polymorphic
+        variable.  The POINTER and ALLOCATABLE forms are wrapped by the two
+        passes above, which know the polymorphism from the same flag.
+
+        One pass over the symbols, not one per consumer: the declaration
+        (which emits the slot) and every use read this record.
+        """
+        from src.abi.types import type_to_string
+        from src.cpp_ir.cpp_types import is_poly_cpp_type
+        for _unit, vname, sym in gs.items_each_scope():
+            if not getattr(sym, 'is_polymorphic', False):
+                continue
+            if not getattr(sym, 'is_dummy', False):
+                # A plain ``class(t)`` VARIABLE, COMPONENT or function result
+                # is polymorphic by declaration but its dynamic type is
+                # ALWAYS the declared one — an extension can only get into a
+                # POINTER, an ALLOCATABLE or a dummy (F2018 7.3.2.3), and the
+                # three attributes are wrapped by the passes above.  Wrapping
+                # a value as well would change its representation for a
+                # distinction it cannot make.
+                continue
+            if sym.cpp_type is None or sym.is_array or sym.is_cray_pointee:
+                # An ARRAY's dynamic type is a descriptor-level fact the
+                # array path states (``poly_array``/``arr``); a Cray pointee
+                # aliases storage its own fixup pass owns.
+                continue
+            if isinstance(sym.cpp_type, CppTemplateType) \
+                    and sym.cpp_type.kind == KIND_CLASS_DESC:
+                continue      # already wrapped (one symbol, two scopes)
+            if isinstance(sym.cpp_type, CppStringType) \
+                    or is_poly_cpp_type(sym.cpp_type):
+                # ``class(*)`` has its own descriptor; a polymorphic
+                # CHARACTER is not a derived type and carries no EXTENDS
+                # chain to dispatch on.
+                continue
+            sym.cpp_type = CppTemplateType(
+                kind=KIND_CLASS_DESC,
+                name=class_desc_type_name(type_to_string(sym.cpp_type)),
                 element_type=sym.cpp_type)
 
     def _sync_module_var_types(self, gs: ScopedSymbolTable,
@@ -963,6 +1040,7 @@ class DeclResolutionPass(Pass):
         self._wrap_cray_pointee_types(gs, ctx)
         self._wrap_f90_pointer_types(gs, ctx)
         self._wrap_scalar_allocatable_types(gs)
+        self._wrap_polymorphic_types(gs)
         # A FUNCTION's result IS the entity its own declaration names, so a
         # POINTER/ALLOCATABLE result takes the descriptor just wrapped — the
         # return type, the ``_ret_`` slot and the call sites all read
@@ -1005,8 +1083,8 @@ class DeclResolutionPass(Pass):
         (CharLenPass); neither is a by-value descriptor return.
         """
         from src.hir.nodes import HirUnitKind
-        from src.cpp_ir.cpp_types import (CppTemplateType, KIND_SCALAR_PTR,
-                                          KIND_PTR_ARRAY)
+        from src.cpp_ir.cpp_types import (CppTemplateType,
+                                          KIND_PTR_ARRAY, is_scalar_ptr_like)
 
         def visit(hu: Any) -> None:
             for child in getattr(hu, 'contains', []) or []:
@@ -1021,8 +1099,8 @@ class DeclResolutionPass(Pass):
             if sym is None:
                 return
             ct = getattr(sym, 'cpp_type', None)
-            if isinstance(ct, CppTemplateType) and ct.kind in (
-                    KIND_SCALAR_PTR, KIND_PTR_ARRAY):
+            if isinstance(ct, CppTemplateType) and (
+                    is_scalar_ptr_like(ct) or ct.kind == KIND_PTR_ARRAY):
                 hu.return_type = ct
             elif isinstance(ct, CppStringType) \
                     and getattr(ct, 'pointer_view', False):

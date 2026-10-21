@@ -2139,10 +2139,19 @@ class FortranParser(_ExprMixin):
             pranks = (stmt.proc_param_ranks or {}).get(low, {})
             plens = (stmt.proc_param_lengths or {}).get(low, {})
             pdims = (stmt.proc_param_dims or {}).get(low, {})
-            for dname, attrs in order:
+
+            def _iface_decl(dname: str, attrs: Any) -> "Optional[Declaration]":
+                """The declaration the interface body wrote for *dname*.
+
+                F2018 15.4.3.2: the interface body IS the procedure's
+                declaration, and it states the RESULT variable exactly as it
+                states a dummy (``real :: z(n+1)``).  Both are read here so
+                the reconstructed specification part is the interface's own,
+                not a subset of it.
+                """
                 ttext = ptypes.get(dname, "")
                 if not ttext:
-                    continue
+                    return None
                 upper_t = ttext.upper()
                 # ``CLASS(t)`` and ``TYPE(t)`` declare the same entity; the
                 # parser's own declaration path normalizes CLASS to TYPE and
@@ -2163,7 +2172,7 @@ class FortranParser(_ExprMixin):
                 # assumed/deferred length is the marker the declaration layer
                 # reads (-1 / -2), a fixed width is that width.
                 clen = int(plens.get(dname, 0) or 0)
-                dummy_decls.append(Declaration(
+                return Declaration(
                     var_type=upper_t,
                     length=clen,
                     length_deferred=(clen == -2),
@@ -2171,7 +2180,20 @@ class FortranParser(_ExprMixin):
                     attributes=list(attrs or ()),
                     variables=[var],
                     fortran_type=FortranType.from_decl(upper_t, 0, clen, dim),
-                ))
+                )
+
+            for dname, attrs in order:
+                _d = _iface_decl(dname, attrs)
+                if _d is not None:
+                    dummy_decls.append(_d)
+            # The RESULT variable's declaration is part of the same interface
+            # body.  Without it the separate module procedure's result fell to
+            # implicit typing — an array result (``real :: z(n+1)``) became a
+            # scalar (gap_dg_pr96087).
+            if is_func and result_name:
+                _r = _iface_decl(result_name, ())
+                if _r is not None:
+                    dummy_decls.append(_r)
             break
 
         # ``MODULE PROCEDURE name(d1, d2)`` may also state the list inline.
@@ -3470,6 +3492,7 @@ class FortranParser(_ExprMixin):
         the caller's own ``skip_to_eol`` is a no-op after a match.
         """
         toks: List[Any] = []
+        toks_start = self.pos
         while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
             toks.append(self.peek())
             self.advance()
@@ -3590,27 +3613,22 @@ class FortranParser(_ExprMixin):
                 # The SHAPE, not only its rank: ``a(:)`` and ``a(3:)`` are
                 # both rank 1 but the lower bound is part of the dummy's
                 # declaration (F2018 15.4.3.2), and a body reconstructed from
-                # this interface must reproduce it.
+                # this interface must reproduce it.  The bounds are a full
+                # Fortran expression (F2018 8.5.8.2), so they are read by the
+                # declaration path's own dimension parser — the ONE authority
+                # for that grammar — on a rewind to this entity's ``(``.
+                # Flattening the tokens to strings (`_dims_from_spec`) lost
+                # the expression: a RESULT declared ``real :: z(n+1)`` came
+                # back as a three-item bound list and its extent could not be
+                # rendered (gap_dg_pr96087).
                 if k + 1 < len(toks) \
                         and toks[k + 1].kind == TokenKind.DELIMITER \
                         and toks[k + 1].value == "(":
-                    _spec: List[Any] = []
-                    _d = 0
-                    for _t2 in toks[k + 1:]:
-                        if _t2.kind == TokenKind.DELIMITER and _t2.value == "(":
-                            _d += 1
-                            if _d == 1:
-                                continue
-                        elif _t2.kind == TokenKind.DELIMITER and _t2.value == ")":
-                            _d -= 1
-                            if _d == 0:
-                                break
-                        if _d == 1:
-                            if _t2.kind == TokenKind.DELIMITER \
-                                    and _t2.value == ",":
-                                continue
-                            _spec.append(_t2)
-                    dims[_name] = [_dims_from_spec(_spec)]
+                    _spec_pos = toks_start + k + 1
+                    _after = self.pos
+                    self.pos = _spec_pos
+                    dims[_name] = self._parse_var_dims()
+                    self.pos = _after
                 elif dim_rank:
                     dims[_name] = [[":"] for _ in range(dim_rank)]
             k += 1
@@ -10118,24 +10136,3 @@ def _append_type_members(tdecl: Union[TypeDeclaration, StructureDeclaration],
         ))
 
 
-def _dims_from_spec(spec: List[Any]) -> List[Any]:
-    """Turn one dimension's token spec into the declaration's dimension item.
-
-    ``":"`` (assumed shape) stays the marker string the declaration layer
-    already reads; an integer literal becomes that number; anything else is
-    kept as its source text, which is what a deferred/symbolic bound has
-    always travelled as.
-    """
-    # Each item keeps the TYPE the declaration layer branches on: an int for a
-    # literal bound, the ``":"`` marker for a deferred/assumed one, and the
-    # source text for a symbolic bound.  Flattening everything to strings lost
-    # an explicit lower bound (``a(3:)`` became "" instead of 3).
-    def _one(t: Any) -> Any:
-        if t.kind == TokenKind.DELIMITER and t.value == ":":
-            return ":"
-        if t.kind == TokenKind.INTEGER_LIT:
-            return int(t.value)
-        return str(t.value).lower()
-    if len(spec) == 1:
-        return _one(spec[0])
-    return [_one(t) for t in spec]

@@ -4852,6 +4852,18 @@ def _lower_hir_return(stmt: HirReturn, hu: HirUnit, ctx: LowerContext) -> List[C
             return [CppReturn(value="")]
         func_name = ctx.unit_name
         if func_name in (ctx.array_result_functions or set()):
+            # An internal (CONTAINS) procedure is lowered as a C++ lambda
+            # that RETURNS its result by value (``_lower_one_contained``'s
+            # tail ``return <result>;``); only an ABI-level array-valued
+            # function (external / module procedure) writes through the
+            # hidden result slot and returns void.  The convention is decided
+            # by how THIS unit is lowered — ``parent_unit_name`` is set
+            # exactly for a CONTAINS child — so RETURN must agree with the
+            # lambda's own signature instead of assuming the slot form.
+            if ctx.parent_unit_name and ctx.array_result_var:
+                _arv_sym = ctx.global_symbols.get(ctx.array_result_var)
+                return [CppReturn(value=(getattr(_arv_sym, 'cpp_name', '')
+                                         or ctx.array_result_var))]
             # Array-valued function: the result is written through the hidden
             # result slot (void return) — a plain return, not a scalar value.
             return [CppReturn(value="")]

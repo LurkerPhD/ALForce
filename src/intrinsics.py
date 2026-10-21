@@ -1685,6 +1685,14 @@ OPERAND_TYPE_INTRINSICS = frozenset({
     # rather than a choice between them.
     "SQRT", "SIN", "COS", "TAN", "ASIN", "ACOS", "ATAN", "ATAN2",
     "SINH", "COSH", "TANH", "EXP", "LOG", "LOG10",
+    # MOD/MODULO: "the value of the result is ...; the type and kind type
+    # parameter are those of the arguments" (F2018 16.9.117 / 16.9.130) — the
+    # same rule as the math generics above, and their TYPE_DIRECTED_INTRINSICS
+    # entry already dispatches on the ARGUMENTS' type.  Without the type a
+    # call written as another call's argument — ``COS(2*PI*MOD(i*k,N)/N)``
+    # inside an ac-implied-do — left the enclosing constructor untyped, so
+    # the array it denotes could not be materialized (gap_dg_function_optimize_11).
+    "MOD", "MODULO",
 })
 
 # Type-CONVERSION intrinsics whose result type is fixed by the call's KIND

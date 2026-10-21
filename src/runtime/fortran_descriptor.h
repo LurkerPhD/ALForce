@@ -1676,6 +1676,16 @@ public:
     // repeated or multi-dimensional calls accumulate correctly.
     void set_lbound(int dim_idx, int val) {
         if (dim_idx < 0 || dim_idx >= Rank) return;
+        // An EMPTY dimension reports the reference compiler's bounds, LBOUND
+        // 1 and UBOUND 0, and stores the declared bound nowhere: the shape
+        // has no elements for a bound to describe (F2018 8.5.8.3's MAX rule
+        // gives the extent; the bound PAIR of an empty dimension is 1:0).
+        // This is the same rule ``arr::set_lbound`` states for the container
+        // form — one rule, both representations.  Shifting the pair here
+        // made ``ALLOCATE(a(3:0))`` report LBOUND 3 / UBOUND 2, so SHAPE's
+        // zero-extent inquiry answered a non-empty range (measured:
+        // gap_dg_shape_12's ``lbound(a) /= [1]``).
+        if (_extent(dim_idx) <= 0) return;
 #ifdef F2C_ABI_IFORT
         // ifx carries the bound in the dim record alone — there is no
         // separate offset field to keep in step.

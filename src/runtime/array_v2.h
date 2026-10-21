@@ -718,18 +718,27 @@ struct arr {
 
     // Non-owning: construct from non-const pointer + dims (view, no copy)
     arr(T* src, std::array<int, N> dims)
-        : _view_ptr(src), _dims(dims) { _lb.fill(1); _p = _view_ptr; _owns = false; }
+        : _view_ptr(src), _dims(dims) {
+        _normalize_dims();
+        _lb.fill(1); _p = _view_ptr; _owns = false;
+    }
 
     // Non-owning 1D view over a raw C array section: arr(base + lo - 1, cnt)
     // — used for fixed-size derived-type member sections (Fortran
     // ``member(lo:hi)`` where the member is ``T member[N]``, which has no
     // .slice()).  Writes through the view land in the member's storage.
     template<int M = N, std::enable_if_t<M == 1, int> = 0>
-    arr(T* src, int cnt) : _view_ptr(src), _dims{cnt} { _lb.fill(1); _p = _view_ptr; _owns = false; }
+    arr(T* src, int cnt) : _view_ptr(src), _dims{cnt} {
+        _normalize_dims();
+        _lb.fill(1); _p = _view_ptr; _owns = false;
+    }
 
     // Non-owning: construct from pointer + dims + lower bounds (view, no copy)
     arr(T* src, std::array<int, N> dims, std::array<int, N> lb)
-        : _view_ptr(src), _dims(dims), _lb(lb) { _p = _view_ptr; _owns = false; }
+        : _view_ptr(src), _dims(dims), _lb(lb) {
+        _normalize_dims();
+        _p = _view_ptr; _owns = false;
+    }
 
     // Move from storage (owning)
     arr(Storage&& data, std::array<int, N> dims)
@@ -1682,7 +1691,10 @@ struct arr {
 
     int extent(int dim) const { return _dims[dim]; }
     const std::array<int, N>& shape() const { return _dims; }
-    int lbound(int dim) const { return _lb[dim]; }
+    // The bound pair of an EMPTY dimension is 1:0 whatever construction path
+    // recorded it (see ``set_lbound`` below and ``_normalize_dims``), so the
+    // accessor states that rule once instead of each caller remembering it.
+    int lbound(int dim) const { return _dims[dim] > 0 ? _lb[dim] : 1; }
     // A dimension of ZERO extent reports the reference compiler's bounds:
     // ``LBOUND`` is 1 and ``UBOUND`` is 0 (measured on gfortran 15 for
     // ``integer :: soda(b:c)`` with ``b > c``), so a declared lower bound

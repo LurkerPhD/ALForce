@@ -553,7 +553,8 @@ class CallABIClassifierPass(Pass):
                 current_name=current_name,
                 entry_names=entry_names,
                 local_var_refs=local_var_refs,
-                dummies=dummies[i] if i < len(dummies) else [])
+                dummies=dummies[i] if i < len(dummies) else [],
+                callee_name=callee_name)
             if a.arg_abi == "char_star" \
                     or (a.arg_abi == "array" and self._is_char_array_arg(ea, gs)) \
                     or (a.arg_abi == "descriptor"
@@ -584,6 +585,29 @@ class CallABIClassifierPass(Pass):
                 # semantic length otherwise.
                 a.char_len = self._get_char_len(ea, declared_char_len)
 
+    @staticmethod
+    def _dummy_declared_external(gs: ScopedSymbolTable, callee_name: str,
+                                 dummy: Any) -> bool:
+        """Whether the CALLEE's own declaration makes *dummy* a procedure.
+
+        ``INTEGER, EXTERNAL :: f`` (F2018 R802) declares a procedure dummy
+        whose INTEGER is its RESULT type, so the parameter carries no
+        code-address marker and ``dummy_is_procedure`` (the
+        ``procedure(iface)`` spelling) cannot see it.  The role lives in the
+        DECLARING unit's own scope — the name is one of its dummies and it is
+        marked EXTERNAL — so the question is asked there, by the scoped
+        table's own accessor, rather than inferred from the parameter shape.
+
+        Measured: gap_dg_interface_25's ``call recsum(a, b, test1, sumInts)``
+        passed ``sumInts`` as a data pointer, so the callee called through the
+        address of a variable.
+        """
+        name = (getattr(dummy, 'name', '') or '').lower()
+        if gs is None or not callee_name or not name:
+            return False
+        sym = gs.lookup_in_unit(callee_name, name)
+        return sym is not None and bool(getattr(sym, 'is_external', False))
+
     def _classify_arg(self, expr: Any, idx: int, ac_set: Set[int],
                        gs: ScopedSymbolTable, unit_names: Set[str],
                        current_params: Set[str], all_params: Dict[str, Set[str]],
@@ -592,7 +616,8 @@ class CallABIClassifierPass(Pass):
                        entry_names: Optional[Set[str]] = None,
                        local_var_refs: AbstractSet[str] = frozenset(),
                        callee_dummy_is_char_descriptor: bool = False,
-                       dummies: Optional[List[Any]] = None) -> str:
+                       dummies: Optional[List[Any]] = None,
+                       callee_name: str = "") -> str:
         """Classify a single call argument's ABI."""
         if expr is None:
             return "scalar"
@@ -761,8 +786,10 @@ class CallABIClassifierPass(Pass):
         # The DUMMY decides, never the name: the same name is a variable
         # actual for an INTEGER dummy and a code address for a procedure
         # one (F2018 15.5.2.4).
-        _code_address_dummy = any(dummy_is_procedure(d)
-                                  for d in (dummies or []))
+        _code_address_dummy = any(
+            dummy_is_procedure(d)
+            or self._dummy_declared_external(gs, callee_name, d)
+            for d in (dummies or []))
         if gs.is_dummy_procedure_symbol(name):
             return "external_dummy"
         # A CONTAINS (internal) procedure named where the callee's dummy is a

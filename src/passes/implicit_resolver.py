@@ -158,6 +158,15 @@ class ImplicitResolverPass(Pass):
         # declaration is the semantic authority.
         if vname in unit_external:
             return
+        # A name the table already records as a PROCEDURE denotes that
+        # procedure, never a datum (F2018 7.8: implicit typing applies to
+        # data entities).  Minting one here made a module procedure written
+        # as an ACTUAL argument ("call recsum(a, b, test1, sumInts)") a
+        # unit-local REAL, so the call passed the address of that variable
+        # to a procedure dummy instead of the entry point, and the callee
+        # jumped through it (measured: gap_dg_interface_25 SIGSEGV).
+        if gs.is_procedure(vname):
+            return
         sym = HirSymbol(name=vname, cpp_name=safe_ident(vname),
                         cpp_type=cpp_type, used_as_variable=True)
         gs[vname] = sym

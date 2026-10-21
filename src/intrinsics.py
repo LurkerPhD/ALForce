@@ -1309,6 +1309,14 @@ FORTRAN_INTRINSIC_TO_C = {
     # ── Additional intrinsics (lowered by call_hir / expr_hir) ──
     # (FREE is already mapped above, next to MALLOC — its C-runtime partner.)
     "ETIME":       "f2c::etime",
+    # LTIME / GMTIME — g77 extensions `CALL LTIME(TIME, VALUES)` /
+    # `CALL GMTIME(TIME, VALUES)` (gfortran intrinsic.texi).  Subroutine-only,
+    # like ETIME above, so the CALL statement routes through
+    # BUILTIN_ARG_STRATEGY; without an entry the reference was an unknown
+    # EXTERNAL procedure and the call emitted ``F2C_ABI_PROC(ltime)``, a
+    # symbol nothing defines (measured: gap_dg_ltime_gmtime_1).
+    "LTIME":       "f2c::ltime",
+    "GMTIME":      "f2c::gmtime",
     "DATE":        "f2c::date",
     "TIME":        "f2c::time",
     "CPU_TIME":    "f2c::cpu_time",
@@ -2007,6 +2015,11 @@ BUILTIN_ARG_STRATEGY = {
     "random_init":    "passthrough",
     "date_and_time":  "deref_array",
     "itime":          "addr_for_scalar",
+    # LTIME / GMTIME (g77 extensions) decode a TIME() value into a 9-element
+    # INTEGER array; the runtime entry is templated on both kinds, so the
+    # scalar crosses by address and the array by its data pointer.
+    "ltime":          "addr_for_scalar",
+    "gmtime":         "addr_for_scalar",
     "idate":          "addr_for_scalar",
     "second":         "passthrough",
     "getarg":         "passthrough",

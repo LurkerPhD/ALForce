@@ -5737,6 +5737,22 @@ def _elementalize_expr(expr: Optional[HirExpr], ctx: LowerContext,
             _m2 = _copy.copy(_mem)
             _m2.indices = [loop_var]
             return _m2
+        if _is_part_ref_value(_mem):
+            # A WHOLE-ARRAY PART REFERENCE over an array base (``z%re`` of a
+            # COMPLEX array, ``a%c`` of a derived-type array) does not lower
+            # to a member of a container: it lowers to the runtime's
+            # ``part_ref`` VIEW, whose ``flat_elem`` is the element walk
+            # (F2018 9.7.2/10.1.6).  Emitting the view itself inside the
+            # expansion's lambda made one iteration's value the WHOLE array,
+            # so the scalar intrinsic could not consume it (measured:
+            # gap_dg_allocate_with_source_28's ``nint(cmp% re)``, where
+            # ``f2c::nint`` then compared an ``arr<f2c_c8,1>`` against 0).
+            # ``flat_elem`` is 0-based, the loop variable is 1-based.
+            return CppMethodCall(
+                target=_mem, method="flat_elem",
+                args=[CppBinaryOp(left=loop_var, op=" - ",
+                                  right=CppLiteral(value="1",
+                                                   lit_type="INTEGER"))])
         return _mem or CppLiteral(value="0")
     if _is_array_section_actual(expr, ctx):
         # A SECTION actual has no storage the callee can be handed as a
@@ -11139,7 +11155,8 @@ def _is_array_section_actual(ea: Any, ctx: Optional["LowerContext"] = None) -> b
     element (a scalar value), which the element paths handle.
     """
     from src.hir.nodes import (
-        HirArrayRef as _HAR, HirSubstringRef as _HSR)
+        HirArrayRef as _HAR, HirSubstringRef as _HSR,
+        HirMemberAccess as _HMAsec)
     if isinstance(ea, _HAR):
         from src.cpp_ir.cpp_types import CppArrayType as _CATsec
         # A subscript that is itself an ARRAY is a VECTOR SUBSCRIPT — a
@@ -11155,6 +11172,21 @@ def _is_array_section_actual(ea: Any, ctx: Optional["LowerContext"] = None) -> b
         return (any(isinstance(i, (list, tuple)) for i in (ea.indices or []))
                 or any(isinstance(getattr(i, 'cpp_type', None), _CATsec)
                        for i in (ea.indices or [])))
+    if isinstance(ea, _HMAsec):
+        # A COMPONENT's subscripts select a section of the component by the
+        # same rule and the same structural fact (F2018 9.5.3.2): in
+        # ``s(1,1)%a(:, :)`` the ranges are on the MEMBER access, and the
+        # node's own type says array — while ``s%a(1, 1)``, whose subscripts
+        # are all scalars, is a PART REFERENCE (each element is a scalar) and
+        # has its own arm (``_is_part_ref_value``).  Missing the member form
+        # left the section to the generic array wrap, so an assumed-shape
+        # dummy received ``f2c_arg(section)`` — a data pointer where its slot
+        # is a descriptor (measured: gap_dg_aliasing_dummy_4's
+        # ``call test_sub(s(1, 1)%a(:, :), 1000)``, SIGSEGV in the callee).
+        from src.cpp_ir.cpp_types import CppArrayType as _CATm
+        return (any(isinstance(i, (list, tuple)) for i in (ea.indices or []))
+                or any(isinstance(getattr(i, 'cpp_type', None), _CATm)
+                       for i in (ea.indices or [])))
     # The rank-1 section spelling (``t(1:8:2)``) is the same construct: the
     # node carries a RANGE (any of start/end/step).  An OPEN-ENDED section
     # (``a(101:)`` — only START written) is one too, but the same node kind
@@ -11163,6 +11195,17 @@ def _is_array_section_actual(ea: Any, ctx: Optional["LowerContext"] = None) -> b
     # context can ask it; without one, the open form is left to the ranged
     # cases below rather than guessed.
     if not isinstance(ea, _HSR):
+        return False
+    # The node's RESOLVED TYPE is the authority for which construct this is,
+    # and it already distinguishes them: a section of an ARRAY base resolves
+    # to the array type, while a substring of a scalar CHARACTER resolves to
+    # a (deferred/fixed) CHARACTER — one value (F2018 9.4.2).  Judging by the
+    # presence of a range instead made every CLOSED substring (``char_a(5:5)``,
+    # ``x%c(2:4)``) an "array section", so an elemental defined assignment
+    # expanded element-wise over a scalar and emitted ``substr_proxy(i)``
+    # (measured: gap_dg_alloc_comp_assign_6's ``res = char_a(5:5)``).
+    from src.cpp_ir.cpp_types import CppStringType as _CSTsec
+    if isinstance(getattr(ea, 'cpp_type', None), _CSTsec):
         return False
     if ea.end is not None or ea.step is not None:
         return True
@@ -11725,7 +11768,19 @@ def _lower_bind_c_call(c_name: str, name: str, raw_args: list,
         if e is None:
             e = CppLiteral(value="0")
         p = params[idx] if idx < len(params) else None
-        c_val_type = p[1] if p else "void*"
+        # A dummy whose declaration records no C VALUE type (a `TYPE(t)` of a
+        # derived type, `type(*), dimension(..)`) is erased to `void`, so the
+        # non-VALUE rule below spells the parameter `void*`.  It must NOT be
+        # `void*` here: that is already a POINTER, and the rule's trailing
+        # `*` then made `void**` — "address of a pointer object" — while the
+        # argument emitted is the OBJECT's address (`&buf`, a
+        # `fortran_array<T,N>*`), so the two disagreed and the cast did not
+        # compile (measured: gap_dg_ISO_Fortran_binding_14's assumed-rank
+        # `type(*), dimension(..) :: buf`, and gap_dg_bind_c_dts_5's
+        # `TYPE(info_t) :: link_info`).  `type(c_ptr)` keeps its recorded
+        # `void*` VALUE type and still crosses as `void**`, which is the
+        # address of the pointer object (F2018 18.3.1).
+        c_val_type = p[1] if p else "void"
         is_value = bool(p[2]) if p else False
         if is_value:
             arg_types.append(c_val_type)

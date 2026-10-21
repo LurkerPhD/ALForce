@@ -483,11 +483,23 @@ class OperatorOverloadResolvePass(Pass):
             return self._component_defined_assignment(stmt, tgt_cpp, val_cpp,
                                                       int_width, real_width)
 
+        # The RIGHT-HAND SIDE is resolved before the call is built.  The
+        # statement is rewritten into a CALL here, and this walk dispatches on
+        # NODE KIND — a freshly built ``HirCall`` is not re-visited, so without
+        # this the RHS kept its operator spelling and the emitted C++ asked
+        # the C++ compiler for ``res + char_a(6:6)`` instead of calling the
+        # defined specific (measured: gap_dg_alloc_comp_assign_6's
+        # ``res = res//char_a(6:6)``).  Bottom-up is the same order
+        # ``_resolve_expr_ops`` states: the operand's own operators are
+        # resolved before the caller that consumes its value.
+        _value = self._resolve_expr_ops(stmt.value, interface_map,
+                                        contained_index, typer,
+                                        int_width, real_width)
         return HirCall(
             name=matched,
             args=[
                 HirCallArg(expr=stmt.target),
-                HirCallArg(expr=stmt.value),
+                HirCallArg(expr=_value),
             ],
             # This CALL *is* an assignment statement: the left-hand variable
             # is args[0] and the right-hand expression args[1].  The lowering

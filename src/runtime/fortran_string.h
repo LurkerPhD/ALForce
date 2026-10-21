@@ -4469,6 +4469,60 @@ inline void time(fstring<N>& t) {
     t = buf;
 }
 
+// TIME — the FUNCTION form (the GNU extension ``R = TIME()``): the same
+// intrinsic name is also a legacy SUBROUTINE returning the clock as text
+// above, and both spellings are one table entry (``BUILTIN_ARG_STRATEGY``
+// routes the CALL form).  The result is INTEGER(4) in gfortran whatever the
+// compiler's default INTEGER is (see its LTIME/GMTIME/TIME doc entry), and
+// it is the value LTIME/GMTIME decode.
+inline f2c_i4 time() {
+    return static_cast<f2c_i4>(std::time(nullptr));
+}
+
+// LTIME / GMTIME — the g77 extensions `CALL LTIME(TIME, VALUES)` and
+// `CALL GMTIME(TIME, VALUES)`: VALUES(1:9) receives the fields of
+// localtime(3) / gmtime(3) in that order — seconds, minutes, hours, day of
+// month, months since January, years since 1900, days since Sunday, days
+// since January 1, and the daylight-savings indicator — which is exactly the
+// order gfortran's manual states.
+//
+// Both are templated on the caller's integer KINDS: TIME is a scalar whose
+// width is the caller's default INTEGER (8 bytes under -i8), and VALUES is
+// an array of its DECLARED kind, so a fixed f2c_i4* wrote 4 of every 8 bytes
+// and left the high halves zero (the same defect idate/itime were fixed for).
+namespace detail {
+template<typename S, typename V, typename TmFn>
+inline void ltime_gmtime(S* time_val, V* values, TmFn tm_of) {
+    std::time_t t = static_cast<std::time_t>(*time_val);
+    std::tm* tm = tm_of(&t);
+    if (tm == nullptr) {
+        return;
+    }
+    values[0] = static_cast<V>(tm->tm_sec);
+    values[1] = static_cast<V>(tm->tm_min);
+    values[2] = static_cast<V>(tm->tm_hour);
+    values[3] = static_cast<V>(tm->tm_mday);
+    values[4] = static_cast<V>(tm->tm_mon);
+    values[5] = static_cast<V>(tm->tm_year);
+    values[6] = static_cast<V>(tm->tm_wday);
+    values[7] = static_cast<V>(tm->tm_yday);
+    values[8] = static_cast<V>(tm->tm_isdst);
+}
+} // namespace detail
+
+template<typename S, typename V>
+inline void ltime(S* time_val, V* values) {
+    detail::ltime_gmtime(time_val, values, [](std::time_t* t) {
+        return std::localtime(t);
+    });
+}
+template<typename S, typename V>
+inline void gmtime(S* time_val, V* values) {
+    detail::ltime_gmtime(time_val, values, [](std::time_t* t) {
+        return std::gmtime(t);
+    });
+}
+
 // DATE_AND_TIME — Fortran 90/95 intrinsic subroutine
 // CALL DATE_AND_TIME(DATE, TIME, ZONE, VALUES)
 // DATE: CHARACTER*8, returns CCYYMMDD

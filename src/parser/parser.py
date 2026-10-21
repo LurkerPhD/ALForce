@@ -3707,6 +3707,7 @@ class FortranParser(_ExprMixin):
         is_value = False
         is_const = False
         varname = ""
+        _attr_start = i
         while i < len(toks):
             t = toks[i]
             if t.kind == TokenKind.IDENTIFIER \
@@ -3729,6 +3730,23 @@ class FortranParser(_ExprMixin):
                     varname = toks[i + 2].value
                 break
             i += 1
+        if not varname:
+            # IMPLICIT-STYLE declaration: the double colon is optional
+            # (F2018 R801), and a BIND(C) interface body commonly writes the
+            # FUNCTION's result this way (``INTEGER(c_int) liter_cb``).  The
+            # line was then dropped entirely, so the result type had no
+            # statement at all and the call site cast the C symbol to
+            # ``void(...)``: the value of ``WRITE(*,*) liter_cb(x)`` was lost
+            # (measured: gap_dg_bind_c_dts_5).  The declared NAME is the last
+            # non-attribute identifier after the type selector — the
+            # selector's own tokens are before ``_attr_start``.
+            for _t in reversed(toks[_attr_start:]):
+                if _t.kind != TokenKind.IDENTIFIER:
+                    continue
+                if _t.value.upper() in _IFACE_DECL_ATTRS:
+                    continue
+                varname = _t.value
+                break
         if not varname:
             return None
         # C type of the parameter at the C boundary.  The BIND(C) interface IS
@@ -9904,6 +9922,14 @@ _FUNC_PREFIX_WORDS = frozenset(("ELEMENTAL", "PURE", "RECURSIVE", "IMPURE"))
 _TYPE_KEYWORDS = ("INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX",
                   "LOGICAL", "CHARACTER", "BYTE", "TYPE", "DOUBLECOMPLEX",
                   "CLASS")
+
+# Declaration attributes that may appear between the type selector and the
+# declared name without a ``::`` separator.  Used only to tell an
+# attribute apart from the NAME in such an implicit-style declaration.
+_IFACE_DECL_ATTRS = frozenset({
+    "VALUE", "INTENT", "IN", "OUT", "INOUT", "OPTIONAL", "DIMENSION",
+    "POINTER", "ALLOCATABLE", "TARGET", "CONTIGUOUS", "SAVE",
+})
 
 _IO_KEYWORDS = ("READ", "WRITE", "PRINT", "OPEN", "CLOSE", "REWIND",
                 "BACKSPACE", "ENDFILE", "INQUIRE")

@@ -284,13 +284,35 @@ template<typename M> struct is_scalar_mask
 // are read from it.  A walk written in terms of them serves every
 // representation and cannot disagree with another walk about which element an
 // index names.
+//
+// A PART REFERENCE VIEW (``a%c`` / ``z%re`` over an array base, the runtime's
+// ``part_ref_view``) is the third representation with neither a ``data()``
+// nor an ABI descriptor's layout: it is a strided walk through the base's
+// accessor, and part_ref.h itself states that it IS an array (F2018 9.4.2).
+// It was outside this predicate, so every rank-1 array intrinsic spelled with
+// one took the SCALAR overload — ``SIZE(cmp%re)`` answered 1 where gfortran
+// answers 3, and an elemental expansion of ``nint(cmp%re)`` therefore
+// materialized one element (measured: gap_dg_allocate_with_source_28's
+// STOP 22).  The shape it is recognized by is the one it shares with the
+// descriptor mirror: the rank marker every array representation carries, a
+// ``flat_elem`` walk and its own ``size``.
+template<typename A, typename = void>
+struct is_flat_element_array : std::false_type {};
+template<typename A>
+struct is_flat_element_array<A, std::void_t<
+    decltype(std::integral_constant<int, std::decay_t<A>::_f2c_rank>{}),
+    decltype(std::declval<const A&>().flat_elem(0)),
+    decltype(std::declval<const A&>().size())>> : std::true_type {};
+
 template<typename A>
 inline constexpr bool is_array_operand_v =
     is_array_like<std::decay_t<A>>::value ||
     is_abi_descriptor<std::decay_t<A>>::value ||
     // A strided SECTION of a native descriptor: no data()/capacity(), not an
     // ABI descriptor — its own marker states it is an array value.
-    is_array_section<A>::value;
+    is_array_section<A>::value ||
+    // A PART REFERENCE VIEW — see above.
+    is_flat_element_array<std::decay_t<A>>::value;
 
 template<typename A>
 using array_operand = std::enable_if_t<is_array_operand_v<A>>;
@@ -301,8 +323,10 @@ inline auto array_operand_count(const A& a) {
         return a.size();          // descriptor: its own element count
     else if constexpr (is_array_section<A>::value)
         return a.size();          // descriptor SECTION: its own triplet count
-    else
+    else if constexpr (is_array_like<std::decay_t<A>>::value)
         return a.capacity();      // container/view
+    else
+        return a.size();          // part reference: its own count
 }
 
 template<typename A>
@@ -311,8 +335,10 @@ inline decltype(auto) array_operand_at(const A& a, int i) {
         return a.flat_elem(i);    // descriptor: its own flat walk
     else if constexpr (is_array_section<A>::value)
         return a.flat_elem(i);    // descriptor SECTION: same flat walk
-    else
+    else if constexpr (is_array_like<std::decay_t<A>>::value)
         return a.data()[i];       // container/view: 0-based
+    else
+        return a.flat_elem(i);    // part reference: its own flat walk
 }
 
 // "This is the representation of an ABSENT argument" — the value the lowering

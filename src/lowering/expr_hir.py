@@ -352,6 +352,15 @@ class LowerContext:
     # (``ido_ref``); everywhere else it is local to the construct.  See
     # ``_lower_implied_do`` and ``_lower_io_items``.
     in_io_list: bool = False
+    # ── Enclosing implied-DO loop variables, innermost last ──
+    # A nested implied-DO lowers to an inner ``f2c::ido`` value RETURNED from
+    # the outer lambda.  That value is consumed after the outer lambda has
+    # returned, so anything it captures by reference — in particular the outer
+    # loop variable — is already dead (measured: ASan stack-use-after-return
+    # on ``j`` in ``read(10) ((two_d(i,j), i=1,nvalues(j)), j=1,3)``, which
+    # left the whole array unread).  The chain is what ``_implied_do_capture``
+    # turns into by-value captures for exactly those variables.
+    implied_do_vars: List[str] = field(default_factory=list)
     # ── INITIALIZER context: True when the C++ construct being produced
     # supplies the target type itself, so a braced-init-list is legal here ──
     # An array constructor lowers to the container its ac-value-list denotes
@@ -6816,7 +6825,13 @@ def _lower_implied_do(expr: HirImpliedDo,
     denotes an array value — the counter is local to the construct and the
     lambda form is used instead, which shadows it with its own parameter.
     """
-    body_exprs = [lower_expr(e, ctx) for e in expr.body]
+    body_exprs = []
+    _outer_do_vars = list(ctx.implied_do_vars)
+    ctx.implied_do_vars.append(_implied_do_var_name(expr, ctx))
+    try:
+        body_exprs = [lower_expr(e, ctx) for e in expr.body]
+    finally:
+        ctx.implied_do_vars.pop()
     is_bare_var = _is_implied_do_bare_var(body_exprs, expr)
 
     start = lower_expr(expr.start, ctx)
@@ -6838,7 +6853,7 @@ def _lower_implied_do(expr: HirImpliedDo,
     if is_bare_var and ctx.in_io_list:
         return _lower_implied_do_ref(expr, start, end, step)
 
-    lam = _implied_do_lambda(body_exprs, expr, ctx)
+    lam = _implied_do_lambda(body_exprs, expr, ctx, _outer_do_vars)
     ido_args = [start, end]
     if step is not None and not is_one_literal(step):
         ido_args.append(step)
@@ -6891,14 +6906,35 @@ def _implied_do_var_type(var_name: str, ctx: LowerContext) -> str:
     return "int"
 
 
+def _implied_do_var_name(expr: Any, ctx: LowerContext) -> str:
+    """The C++ spelling of an implied-DO's loop variable.
+
+    The lambda param must be spelled EXACTLY as the body references the loop
+    variable.  The body is lowered through ``lower_expr``, which reads the
+    symbol's cpp_name; under --fno-automatic ``_disambiguate_file_scope_names``
+    renames a loop variable that collides with another at file scope, so the
+    raw name no longer matches.  Measured on GP_FORCE_BALANCE_PROC: the loop
+    variable `i` was renamed to `i__`, the body rendered `char_pct(i__)`, but
+    the param stayed `i` -- so the param shadowed nothing and the body read the
+    enclosing `i__`, printing one value six times.
+    """
+    raw_name = expr.var.lower()
+    _lsym = ctx.global_symbols.get(raw_name) if ctx.global_symbols else None
+    return (_lsym.cpp_name
+            if _lsym is not None and getattr(_lsym, 'cpp_name', None)
+            else raw_name)
+
+
 def _implied_do_lambda(body_exprs: list, expr: Any,
-                       ctx: LowerContext) -> CppLambdaExpr:
+                       ctx: LowerContext,
+                       outer_do_vars: Optional[List[str]] = None) -> CppLambdaExpr:
     """Build the f2c::ido lambda for an implied-DO.
 
-    READ must write results back into the original variables, so it uses
-    std::forward_as_tuple (reference-preserving) with a ``&`` capture;
-    WRITE/PRINT only reads values, so it uses std::make_tuple (value copy)
-    with a ``=`` capture (avoids dangling references for nested implied-DO).
+    READ must write results back into the original variables, so it captures
+    by reference; WRITE/PRINT only reads values and captures by value.
+    *outer_do_vars* are the loop variables of the ENCLOSING implied-DOs (see
+    ``LowerContext.implied_do_vars``); they are captured by value in every
+    context, because this generator outlives the enclosing lambda's frame.
     """
     if len(body_exprs) == 1:
         body_inner = body_exprs[0]
@@ -6909,19 +6945,8 @@ def _implied_do_lambda(body_exprs: list, expr: Any,
         body_inner = CppLiteral(value=f"{tuple_fn}({args})")
     raw_name = expr.var.lower()
     var_type = _implied_do_var_type(raw_name, ctx)
-    # The lambda param must be spelled EXACTLY as the body references the loop
-    # variable.  The body is lowered through ``lower_expr``, which reads the
-    # symbol's cpp_name; under --fno-automatic ``_disambiguate_file_scope_names``
-    # renames a loop variable that collides with another at file scope, so the
-    # raw name no longer matches.  Measured on GP_FORCE_BALANCE_PROC: the loop
-    # variable `i` was renamed to `i__`, the body rendered `char_pct(i__)`, but
-    # the param stayed `i` -- so the param shadowed nothing and the body read the
-    # enclosing `i__`, printing one value six times.
-    _lsym = ctx.global_symbols.get(raw_name) if ctx.global_symbols else None
-    var_name = (_lsym.cpp_name
-                if _lsym is not None and getattr(_lsym, 'cpp_name', None)
-                else raw_name)
-    capture = _implied_do_capture(expr.body, ctx)
+    var_name = _implied_do_var_name(expr, ctx)
+    capture = _implied_do_capture(expr.body, ctx, outer_do_vars or [])
     return CppLambdaExpr(
         capture=capture,
         params=[f"{var_type} {var_name}"],
@@ -6930,23 +6955,34 @@ def _implied_do_lambda(body_exprs: list, expr: Any,
     )
 
 
-def _implied_do_capture(body_hir: List[HirExpr], ctx: LowerContext) -> str:
+def _implied_do_capture(body_hir: List[HirExpr], ctx: LowerContext,
+                        outer_do_vars: Optional[List[str]] = None) -> str:
     """Capture spec for an implied-DO lambda.
 
     READ must write results back into the original variables, so it captures
     by reference (``&``).  WRITE/PRINT only reads values and uses the
-    by-value default ``=``, which keeps nested implied-DO lambdas safe: the
-    inner lambda's ``f2c::ido`` value is consumed after the outer lambda
-    returns, so the outer loop variable must be captured by value, never by
-    reference.  A cross-file module explicit-shape array is an exception:
-    it lowers to a bare C array (``extern T F2C_ABI_MODULE(mod, name)[]``)
-    bound to a local reference alias (``bind_module_aliases``), and C++
-    forbids capturing an array by value — so every such array referenced in
-    the body is captured by reference explicitly (``[=, &name]``); the
-    by-value default still protects the outer loop variables.
+    by-value default ``=``.
+
+    In BOTH contexts an enclosing implied-DO's loop variable must be captured
+    by VALUE, because the ``f2c::ido`` value an inner lambda is stored in is
+    consumed after the OUTER lambda has returned: a by-reference capture
+    dangles (READ of a nested implied-DO used to crash with
+    stack-use-after-return and read nothing).  The WRITE side's by-value
+    DEFAULT (``=``) already does that, so only the READ side — which must
+    capture by reference to write results back — names the outer loop
+    variables explicitly.  A cross-file module explicit-shape array is an
+    exception on the WRITE side: it lowers to a bare C array
+    (``extern T F2C_ABI_MODULE(mod, name)[]``) bound to a local reference
+    alias (``bind_module_aliases``), and C++ forbids capturing an array by
+    value — so every such array referenced in the body is captured by
+    reference explicitly (``[=, &name]``); the by-value default still
+    protects the outer loop variables.
     """
     if ctx.is_read_context:
-        return "&"
+        outer = list(outer_do_vars or [])
+        if not outer:
+            return "&"
+        return "&, " + ", ".join(outer)
     names = _collect_bare_c_array_names(body_hir, ctx)
     if not names:
         return "="

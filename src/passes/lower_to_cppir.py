@@ -33,7 +33,7 @@ from src.cpp_ir.cpp_types import (CppFundamentalType, CppType,
     CppTemplateType, KIND_COMMON_REF, is_auto_cpp_type, is_void_cpp_type,
     collect_named_type_names, char_kind_of,
     is_numeric_fundamental_cpp_type)
-from src.cpp_ir.expressions import CppBinaryOp, CppVariableRef, CppLiteral, CppFunctionCall, CppF2CCommonBind, CppTemplateInstantiation, CppMethodCall, contains_call, is_zero_init, CppExpression
+from src.cpp_ir.expressions import CppAggregateInit, CppBinaryOp, CppVariableRef, CppLiteral, CppFunctionCall, CppF2CCommonBind, CppTemplateInstantiation, CppMethodCall, contains_call, is_zero_init, CppExpression
 from dataclasses import fields as dataclass_fields
 from src.cpp_ir.emitter import emit_abi_func_name, emit_fwd_decl
 from src.abi.mangle import safe_ident as _safe_ident, unique_suffix as _unique_suffix
@@ -5778,6 +5778,29 @@ class LowerToCppIRPass(Pass):
                     name=_res_ident, type=_shape,
                     init_expr=CppLiteral(
                         value=self._array_result_view_init(_shape))))
+                _view_decl = _new_body[0]
+        if _view_decl is not None:
+            _def_init = self._result_element_default_init(_view_decl.type)
+            if _def_init is not None:
+                # The result variable is DEFAULT-INITIALIZED on entry to the
+                # function (F2018 8.5.9 / 7.5.3.2 for a derived type with
+                # default initialization), and a result whose storage is the
+                # caller's buffer — the array-result ABI — gets that
+                # initialization here: the view construction above only
+                # ALIASES the buffer, so without this the elements keep
+                # whatever the caller happened to hold.  Measured on
+                # gap_dg_derived_result_5: ``empty_ilist()`` must yield
+                # ``count = 42`` (the component default), and
+                # ``make_list(i)`` must leave the elements it does not write
+                # at 42 as well.
+                #
+                # The broadcast is ``arr``'s own scalar assignment, so it
+                # writes every element of the view (buffer included) without
+                # a second storage rule.
+                _idx = _new_body.index(_view_decl) + 1
+                _new_body.insert(_idx, CppExprStmt(expr_obj=CppBinaryOp(
+                    left=CppVariableRef(name=_view_decl.name),
+                    op=" = ", right=_def_init)))
         return _new_body
 
     @staticmethod
@@ -5797,6 +5820,35 @@ class LowerToCppIRPass(Pass):
         _result_ptr = _pvn(_CP(name="_f2c_array_result_",
                                type=_CFT("void", 0), is_void_ptr=True))
         return (f"*static_cast<{_emit_type(atype)}*>({_result_ptr})")
+
+    def _result_element_default_init(self, atype: Any):
+        """The default-initialized element of an array result, or None.
+
+        A derived type with DEFAULT INITIALIZATION states it on its
+        components (``INTEGER :: count = 42``), and the struct definition
+        carries exactly those defaults (``CppStructMember.init`` /
+        ``init_expr``, read here from ``ctx.struct_defs`` — the same
+        declaration authority the constructor binder uses).  A type with NO
+        defaulted component is left alone: Fortran gives its components no
+        value, and writing zeros would be a decision the standard does not
+        make.
+        """
+        from src.cpp_ir.cpp_types import (CppArrayType as _ArrT2,
+                                          CppNamedType as _Named)
+        if not isinstance(atype, _ArrT2):
+            return None
+        elem = atype.element_type
+        if not isinstance(elem, _Named):
+            return None
+        for file_defs in list((self._ctx.struct_defs or {}).values()) + \
+                list((self._ctx.external_struct_defs or {}).values()):
+            for sd in file_defs:
+                if sd.name.lower() != elem.name.lower():
+                    continue
+                if any(m.init is not None or m.init_expr is not None
+                       for m in sd.members):
+                    return CppAggregateInit(type_name=elem.name)
+        return None
 
     def _build_unit_signature(self, hu: Any, ctx: PassContext,
                               body: List[CppStatement], name: str,

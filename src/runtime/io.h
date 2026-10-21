@@ -65,7 +65,7 @@ inline f2c_l4 is_iostat_eor(T i) {
 }
 
 // Forward declarations needed by this header
-template<typename Func> struct implied_do;
+template<typename Func, typename T> struct implied_do;
 
 // ── Format conversion: Fortran → scanf ────────────────────────
 // Use platform-appropriate format specifiers.
@@ -83,20 +83,30 @@ inline void _append_uint(std::string& s, unsigned v) {
     do { *--w = (char)('0' + v % 10); v /= 10; } while (v);
     s.append(w, (size_t)(e - w));
 }
-inline std::string fortran_format_to_scanf(const char* fmt) {
-    // No format string means a default-kind INTEGER read.  The caller's own
-    // type decides the specifier — f2c_i4 is int32_t, f2c_i8 is int64_t.
-    if (!fmt || !*fmt) return "%d";
-    std::string result;
-    // Each edit descriptor expands to a %-spec ~2-4x its Fortran text, so
-    // reserve ahead to avoid reallocation during the repeated appends below.
-    if (fmt) result.reserve(std::strlen(fmt) * 3 + 8);
-    // Integer scanf specifier.  f2c_i4 (int32_t) and f2c_i8 (int64_t) are
-    // distinct types, so the 8-byte form is selected per type below rather
-    // than from a build-time default-kind macro.
-    std::string int_fmt = "%d";
-    const char* p = fmt;
-    if (*p == '(') p++;
+// Ew.dEe / Dw.dEe / Gw.dEe / ESw.dEe / ENw.dEe: the `E<digits>` suffix is the
+// descriptor's own EXPONENT DIGIT COUNT (F2018 13.7.2.3), not a following E
+// descriptor.  BOTH read-side parsers must consume it — the scanf translation
+// below and the spec counter (_parse_record_breaks) — or it becomes a phantom
+// data item that shifts every later field: `2(G10.4E2,1X)` counted 12 specs
+// for 8 items (measured, gap_dg_past_eor).  The write-side translator already
+// consumes it (fortran_format_to_printf's E arm).
+inline void _ffmt_skip_exp_width(const char*& p) {
+    if ((*p == 'E' || *p == 'e') && p[1] >= '0' && p[1] <= '9') {
+        p++;
+        while (*p >= '0' && *p <= '9') p++;
+    }
+}
+// Translate one format level's edit descriptors, advancing `p` past the
+// level's closing ')' (or to the end of the format).  A repeated group
+// `n(...)` is expanded n times, as the Fortran format processor does.  The
+// read side derives its spec count AND its record-break map from this
+// translation, so counting a group once leaves n_specs short of the format's
+// data descriptors: every item past the first group then falls into format
+// reversion ('(3(2x,i4/)/3(3x,i6/))' in arrayio_1/2/6 read six values from a
+// two-spec list).
+inline void _ffmt_translate_level(const char*& p, std::string& result,
+                                  const std::string& int_fmt,
+                                  const char* fmt_base = nullptr) {
     while (*p && *p != ')') {
         // Fortran format processor ignores blanks between edit descriptors
         while (*p == ' ') p++;
@@ -107,8 +117,24 @@ inline std::string fortran_format_to_scanf(const char* fmt) {
         int repeat = 0;
         while (*p >= '0' && *p <= '9') { repeat = repeat * 10 + (*p - '0'); p++; }
         if (repeat == 0) repeat = 1;
+        bool unlimited = false;
+        if (*p == '*') { unlimited = true; p++; }
         char c = *p;
         if (!c || c == ')' || c == ',') break;
+        if (c == '(') {
+            // A repeated group.  An unlimited group `*(...)` is driven by
+            // format reversion — one pass here, exactly as
+            // _parse_record_breaks counts it.
+            ++p;
+            const char* body_start = p;
+            const int reps = unlimited ? 1 : repeat;
+            for (int r = 0; r < reps; ++r) {
+                p = body_start;
+                _ffmt_translate_level(p, result, int_fmt, fmt_base);
+            }
+            if (*p == ')') ++p;
+            continue;
+        }
         switch (c) {
             case 'I': case 'i':
                 { int w = 0; p++; while (*p == ' ') p++;
@@ -118,7 +144,36 @@ inline std::string fortran_format_to_scanf(const char* fmt) {
                 }
                 break;
             case 'F': case 'f': case 'E': case 'e': case 'D': case 'd':
-                { int w = 0, d = 0; p++; while (*p == ' ') p++;
+                // DT is the DEFINED-I/O edit descriptor (F2018 13.7.6), not
+                // the D one: `DT [iotype] [(v_list)]`.  It consumes ONE data
+                // item, so it takes a spec of its own — the item loop is what
+                // checks that the item can actually be transferred by it.
+                if ((c == 'D' || c == 'd') && toupper((unsigned char)p[1]) == 'T') {
+                    p += 2;
+                    // optional iotype: a character literal, or a bare name
+                    while (*p == ' ') p++;
+                    if (*p == '\'' || *p == '"') {
+                        char q = *p++;
+                        while (*p && *p != q) p++;
+                        if (*p) p++;
+                    } else {
+                        while (*p && (std::isalnum((unsigned char)*p) || *p == '_')) p++;
+                    }
+                    // optional (v_list)
+                    while (*p == ' ') p++;
+                    if (*p == '(' ) {
+                        int dep = 0;
+                        while (*p) {
+                            if (*p == '(') dep++;
+                            else if (*p == ')') { if (--dep == 0) { p++; break; } }
+                            p++;
+                        }
+                    }
+                    for (int r = 0; r < repeat; r++) result += "%dt";
+                    break;
+                }
+                p++;  // skip the descriptor letter itself
+                { int w = 0, d = 0; while (*p == ' ') p++;
                   // ES/EN edit descriptors (ESw.d / ENw.d) carry an S/N
                   // prefix between the letter and the field width; skip it
                   // before scanning the width (mirrors the write-side
@@ -129,6 +184,7 @@ inline std::string fortran_format_to_scanf(const char* fmt) {
                       p++;
                   while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
                   if (*p == '.') { p++; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
+                  _ffmt_skip_exp_width(p);
                   if (w == 0) w = 12;
                   // Use %wlf for scanf. The decimal count is stored separately
                   // in the spec string using a custom suffix: %wlf_DEC
@@ -161,16 +217,80 @@ inline std::string fortran_format_to_scanf(const char* fmt) {
                 }
                 break;
             case 'X': case 'x': p++; break;
+            // Tn / TLn / TRn position the record cursor; they emit no scanf
+            // conversion, but their ARGUMENT must be consumed here or the
+            // digits are read as the next descriptor's repeat count and the
+            // ',' that follows ends this whole walk (`(A,T1,A)` emitted ONE
+            // conversion — gap_dg_fmt_t_2).  The cursor move itself is
+            // applied by the reader from `_spec_tab_col` / `_spec_x_skip`;
+            // this translator only keeps the two parsers in step.
+            case 'T': case 't':
+                { p++;
+                  if (*p == 'L' || *p == 'l' || *p == 'R' || *p == 'r') p++;
+                  while (*p == ' ') p++;
+                  while (*p >= '0' && *p <= '9') p++;
+                }
+                break;
+            case 'B': case 'b': case 'O': case 'o': case 'Z': case 'z':
+                // Bw / Ow / Zw — the RADIX edit descriptors (F2008 10.7.2.3,
+                // and the B/O/Z input forms gfortran implements): the field
+                // is read as a binary / octal / hexadecimal digit string.
+                // BN/BZ are MODIFIERS, not data descriptors, so they are
+                // told apart by the letter that follows (the write-side
+                // translation makes the same distinction).
+                //
+                // The spec carries the radix as its LAST character
+                // ("%<w>lb" / "%<w>lo" / "%<w>lz"), which is where the
+                // reader takes it from: scanf itself has no such
+                // conversion, and the reader converts from the field text
+                // rather than through scanf.
+                {
+                    char _c = (char)toupper((unsigned char)c);
+                    if (_c == 'B' && p[1] &&
+                        (toupper((unsigned char)p[1]) == 'N' ||
+                         toupper((unsigned char)p[1]) == 'Z')) {
+                        p += 2;   // BN / BZ: blank interpretation, no data
+                        break;
+                    }
+                    int w = 0;
+                    p++; while (*p == ' ') p++;
+                    while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                    if (*p == '.') { p++; while (*p >= '0' && *p <= '9') p++; }
+                    char _radix = (_c == 'B' ? 'b' : (_c == 'O' ? 'o' : 'z'));
+                    for (int r = 0; r < repeat; r++) {
+                        result += '%'; _append_uint(result, (unsigned)w);
+                        result += 'l'; result += _radix;
+                    }
+                }
+                break;
             case 'G': case 'g':
                 { int w = 0, d = 0; p++; while (*p == ' ') p++;
                   while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
                   if (*p == '.') { p++; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
+                  _ffmt_skip_exp_width(p);
                   for (int r = 0; r < repeat; r++) { result += '%'; _append_uint(result, (unsigned)w); result += '.'; _append_uint(result, (unsigned)d); result += "lg"; }
                 }
                 break;
             default: p++; break;
         }
     }
+}
+
+inline std::string fortran_format_to_scanf(const char* fmt) {
+    // No format string means a default-kind INTEGER read.  The caller's own
+    // type decides the specifier — f2c_i4 is int32_t, f2c_i8 is int64_t.
+    if (!fmt || !*fmt) return "%d";
+    std::string result;
+    // Each edit descriptor expands to a %-spec ~2-4x its Fortran text, so
+    // reserve ahead to avoid reallocation during the repeated appends below.
+    result.reserve(std::strlen(fmt) * 3 + 8);
+    // Integer scanf specifier.  f2c_i4 (int32_t) and f2c_i8 (int64_t) are
+    // distinct types, so the 8-byte form is selected per type below rather
+    // than from a build-time default-kind macro.
+    const std::string int_fmt = "%d";
+    const char* p = fmt;
+    if (*p == '(') p++;
+    _ffmt_translate_level(p, result, int_fmt, fmt);
     return result;
 }
 
@@ -201,9 +321,16 @@ struct open_builder {
     std::string position_;
     std::string action_;
     std::string delim_;
+    std::string sign_;
+    std::string decimal_;
     std::string pad_;
-    int recl_ = 0;
+    // RECL= is a scalar-int-expr (F2018 R1209): a 64-bit value is
+    // legal and necessary (``recl=12345678901_8``, gap_dg_large_recl),
+    // and the connection stores it as int64_t.
+    int64_t recl_ = 0;
     iostat_var iostat_ptr_;
+    // NEWUNIT= target: assigned in exec() only when the connection succeeded.
+    f2c::detail::int_sink newunit_ptr_;
     bool _executed = false;
     bool _ok = true;
 
@@ -219,18 +346,23 @@ struct open_builder {
     // UnitManager::is_preconnected) and any low units a program may have
     // opened explicitly, with headroom for hand-picked units.
     // NEWUNIT's target is the file's default INTEGER (f2c_i4 or f2c_i8).
+    //
+    // The variable is assigned only when the OPEN SUCCEEDS (F2018 12.5.6.4:
+    // "the unit ... is connected").  Assigning it here — before the
+    // connection exists — left a failed OPEN (STATUS='OLD' on a missing
+    // file) reporting a unit number, so a caller's "if (un /= 0)" saw a
+    // value for a unit that was never connected.
     template<typename V>
     open_builder& newunit(V& v) {
+        newunit_ptr_.bind(v);
         for (int u = 10; u < 1000; u++) {
             if (!f2c::units().is_connected(u)) {
                 unit = u;
-                v = u;
                 return *this;
             }
         }
         // Fallback — should not normally reach here
         unit = 0;
-        v = 0;
         return *this;
     }
 
@@ -343,11 +475,21 @@ struct open_builder {
     template<size_t N>
     open_builder& delim(const fstring<N>& s) { store_spec(delim_, s); return *this; }
     open_builder& delim(const fstring_view& s) { store_spec(delim_, s); return *this; }
+    // SIGN= (F2018 12.5.6.8): 'PLUS', 'SUPPRESS' or 'PROCESSOR_DEFINED'.
+    open_builder& sign(const char* s) { store_spec(sign_, s); return *this; }
+    template<size_t N>
+    open_builder& sign(const fstring<N>& s) { store_spec(sign_, s); return *this; }
+    open_builder& sign(const fstring_view& s) { store_spec(sign_, s); return *this; }
+    // DECIMAL= (F2018 12.5.6.7): 'POINT' (default) or 'COMMA'.
+    open_builder& decimal(const char* d) { store_spec(decimal_, d); return *this; }
+    template<size_t N>
+    open_builder& decimal(const fstring<N>& s) { store_spec(decimal_, s); return *this; }
+    open_builder& decimal(const fstring_view& s) { store_spec(decimal_, s); return *this; }
     open_builder& pad(const char* p) { store_spec(pad_, p); return *this; }
     template<size_t N>
     open_builder& pad(const fstring<N>& s) { store_spec(pad_, s); return *this; }
     open_builder& pad(const fstring_view& s) { store_spec(pad_, s); return *this; }
-    open_builder& recl(int r)           { recl_ = r;     return *this; }
+    open_builder& recl(int64_t r)       { recl_ = r;     return *this; }
 
     /// Execute the OPEN eagerly and return success.  Mirrors the
     /// rewind/backspace builders so an ERR= branch can check the result
@@ -369,7 +511,10 @@ struct open_builder {
                                 position_.empty() ? nullptr : position_.c_str(),
                                 recl_,
                                 delim_.empty() ? nullptr : delim_.c_str(),
-                                pad_.empty() ? nullptr : pad_.c_str());
+                                pad_.empty() ? nullptr : pad_.c_str(),
+                                sign_.empty() ? nullptr : sign_.c_str(),
+                                decimal_.empty() ? nullptr : decimal_.c_str());
+        if (_ok && newunit_ptr_.bound()) newunit_ptr_.assign(unit);
         if (iostat_ptr_.is_bound()) {
             if (!_ok) {
                 // OPEN failed: set iostat based on status
@@ -468,6 +613,7 @@ struct rewind_builder {
     int unit;
     int err_label = 0;
     iostat_var iostat_ptr;
+    iomsg_var iomsg_ptr;
     bool _executed = false;
     bool _ok = true;
 
@@ -478,20 +624,41 @@ struct rewind_builder {
     rewind_builder& err(int lbl) { err_label = lbl; return *this; }
     template<typename T>
     rewind_builder& iostat(T& v) { iostat_ptr.bind(v); return *this; }
+    template<typename S>
+    rewind_builder& iomsg(S& s) {
+        iomsg_ptr.bind(s.data(), (size_t)s.capacity());
+        return *this;
+    }
+
+    bool _run() {
+        // REWIND is undefined on a DIRECT connection (F2018 12.5.3.3): a
+        // direct file has no "beginning" in the sequential sense, and the
+        // reference compiler refuses the statement with its own message.
+        try {
+            auto& _i = units().get_info(unit);
+            if (_i.is_open && strcasecmp(_i.access.c_str(), "DIRECT") == 0) {
+                iostat_ptr.assign(5002);
+                iomsg_ptr.assign(
+                    "Cannot REWIND a file opened for DIRECT access ");
+                return false;
+            }
+        } catch (...) {}
+        bool ok = units().rewind_unit(unit);
+        if (iostat_ptr.is_bound()) iostat_ptr.assign(ok ? 0 : 5001);
+        return ok;
+    }
 
     /// Execute rewind silently and return success.
     bool exec() {
         if (_executed) return _ok;
         _executed = true;
-        _ok = units().rewind_unit(unit);
-        if (iostat_ptr.is_bound()) iostat_ptr.assign(_ok ? 0 : 5001);
+        _ok = _run();
         return _ok;
     }
 
     ~rewind_builder() {
         if (!_executed) {
-            _ok = units().rewind_unit(unit);
-            if (iostat_ptr.is_bound()) iostat_ptr.assign(_ok ? 0 : 5001);
+            _ok = _run();
         }
     }
 };
@@ -507,6 +674,7 @@ struct backspace_builder {
     int unit;
     int err_label = 0;
     iostat_var iostat_ptr;
+    iomsg_var iomsg_ptr;
     bool _executed = false;
     bool _ok = true;
 
@@ -517,20 +685,48 @@ struct backspace_builder {
     backspace_builder& err(int lbl) { err_label = lbl; return *this; }
     template<typename T>
     backspace_builder& iostat(T& v) { iostat_ptr.bind(v); return *this; }
+    template<typename S>
+    backspace_builder& iomsg(S& s) {
+        iomsg_ptr.bind(s.data(), (size_t)s.capacity());
+        return *this;
+    }
+
+    bool _run() {
+        // BACKSPACE is undefined on a DIRECT connection (F2018 12.5.3.3),
+        // and an UNFORMATTED stream has no records to back over (its
+        // position is a byte offset, not a record sequence).  A FORMATTED
+        // stream IS positionable (measured: gfortran allows it).
+        try {
+            auto& _i = units().get_info(unit);
+            if (_i.is_open && strcasecmp(_i.access.c_str(), "DIRECT") == 0) {
+                iostat_ptr.assign(5001);
+                iomsg_ptr.assign(
+                    "Cannot BACKSPACE a file opened for DIRECT access");
+                return false;
+            }
+            if (_i.is_open && _i.is_stream && _i.is_unformatted) {
+                iostat_ptr.assign(5001);
+                iomsg_ptr.assign(
+                    "Cannot BACKSPACE an unformatted stream file");
+                return false;
+            }
+        } catch (...) {}
+        bool ok = units().backspace_unit(unit);
+        if (iostat_ptr.is_bound()) iostat_ptr.assign(ok ? 0 : 5001);
+        return ok;
+    }
 
     /// Execute backspace silently and return success.
     bool exec() {
         if (_executed) return _ok;
         _executed = true;
-        _ok = units().backspace_unit(unit);
-        if (iostat_ptr.is_bound()) iostat_ptr.assign(_ok ? 0 : 5001);
+        _ok = _run();
         return _ok;
     }
 
     ~backspace_builder() {
         if (!_executed) {
-            _ok = units().backspace_unit(unit);
-            if (iostat_ptr.is_bound()) iostat_ptr.assign(_ok ? 0 : 5001);
+            _ok = _run();
         }
     }
 };
@@ -544,10 +740,49 @@ inline backspace_builder backspace(int unit) {
 // ═══════════════════════════════════════════════════════════════
 struct endfile_builder {
     int unit;
+    iostat_var iostat_ptr;
+    iomsg_var iomsg_ptr;
+    bool _executed = false;
+    bool _ok = true;
     explicit endfile_builder(int u) : unit(u) {}
     endfile_builder(const endfile_builder&) = delete;
     endfile_builder& operator=(const endfile_builder&) = delete;
-    ~endfile_builder() { units().endfile_unit(unit); }
+
+    template<typename T>
+    endfile_builder& iostat(T& v) { iostat_ptr.bind(v); return *this; }
+    template<typename S>
+    endfile_builder& iomsg(S& s) {
+        iomsg_ptr.bind(s.data(), (size_t)s.capacity());
+        return *this;
+    }
+
+    bool _run() {
+        // ENDFILE is undefined on a DIRECT connection (F2018 12.5.3.3):
+        // a direct file has no endfile record.
+        try {
+            auto& _i = units().get_info(unit);
+            if (_i.is_open && strcasecmp(_i.access.c_str(), "DIRECT") == 0) {
+                iostat_ptr.assign(5001);
+                iomsg_ptr.assign(
+                    "Cannot perform ENDFILE on a file opened for DIRECT access");
+                return false;
+            }
+        } catch (...) {}
+        units().endfile_unit(unit);
+        if (iostat_ptr.is_bound()) iostat_ptr.assign(0);
+        return true;
+    }
+
+    bool exec() {
+        if (_executed) return _ok;
+        _executed = true;
+        _ok = _run();
+        return _ok;
+    }
+
+    ~endfile_builder() {
+        if (!_executed) { _ok = _run(); }
+    }
 };
 
 inline endfile_builder endfile(int unit) {
@@ -731,6 +966,9 @@ struct ParsedReadFmt {
     std::vector<std::string> r_specs;
     std::vector<char> spec_record_break;
     std::vector<int> spec_x_skip;
+    //: Absolute target column (0-based) a Tn descriptor positions to before
+    //: the spec at that index; -1 when the position is not absolute.
+    std::vector<int> spec_tab_col;
     int n_specs = 0;
     int reversion_start = 0;
     int blank_mode = 0;
@@ -772,13 +1010,10 @@ namespace read_fmt_detail {
             if (it != rfm_dataless().end()) return it->second;
         }
         // Scan the Fortran format for a data edit descriptor — the exact set
-        // fortran_format_to_scanf emits specs for (I/F/E/D/A/L/G; note Z is
-        // NOT handled there and falls through to "no spec", so a Z-only
-        // format currently counts as data-less for the empty-format decision
-        // and must stay that way here to preserve behavior).  Everything else
-        // (X, H, T, P, BN/BZ, /, :, quotes, $, literals) is not data, so a
-        // format with only those reads no values (its READ merely advances a
-        // record).
+        // fortran_format_to_scanf emits specs for (I/F/E/D/A/L/G/B/O/Z).
+        // Everything else (X, H, T, P, BN/BZ, /, :, quotes, $, literals) is
+        // not data, so a format with only those reads no values (its READ
+        // merely advances a record).
         bool has_data = false;
         const char* p = fmt;
         if (*p == '(') p++;
@@ -796,12 +1031,27 @@ namespace read_fmt_detail {
             while (*p >= '0' && *p <= '9') p++;
             if (!*p || *p == ')' || *p == ',') break;
             char c = (char)toupper((unsigned char)*p);
-            if (c == 'I' || c == 'F' || c == 'E' || c == 'D' ||
-                c == 'A' || c == 'L' || c == 'G') {
+            // BN / BZ are blank-interpretation MODIFIERS, not the BINARY
+            // descriptor Bw; the p[1] guard keeps the scan from reading
+            // past the terminating NUL.
+            if (c == 'B' && p[1] &&
+                (toupper((unsigned char)p[1]) == 'N' ||
+                 toupper((unsigned char)p[1]) == 'Z')) {
+                p += 2;   // BN / BZ blank modifier — not a data descriptor
+                continue;
+            }
+            // DT is the defined-I/O descriptor: one data item.
+            if (c == 'D' && toupper((unsigned char)p[1]) == 'T') {
                 has_data = true;
                 break;
             }
-            p++;  // X/H/T/P/BN/BZ/Z/unknown — not data, continue
+            if (c == 'I' || c == 'F' || c == 'E' || c == 'D' ||
+                c == 'A' || c == 'L' || c == 'G' ||
+                c == 'B' || c == 'O' || c == 'Z') {
+                has_data = true;
+                break;
+            }
+            p++;  // X/H/T/P/unknown — not data, continue
         }
         {
             std::lock_guard<std::mutex> lg(rfm_cache_mutex());
@@ -929,10 +1179,12 @@ inline const char* fortran_number_to_c(const char* tok, char* out,
         }
     }
     if (!seen_digit) return nullptr;
-    // Exponent: `E`/`e` (C already), `D`/`d` (Fortran), or a bare sign
-    // directly after the mantissa (`2.5+1` == 2.5e1).
+    // Exponent: `E`/`e` (C already), `D`/`d` (Fortran), `Q`/`q` (the
+    // -fdec vendor extension: measured gfortran reads "1.0q0" as 1.0), or a
+    // bare sign directly after the mantissa (`2.5+1` == 2.5e1).
     const char* mantissa_end = p;
-    if (*p == 'E' || *p == 'e' || *p == 'D' || *p == 'd') {
+    if (*p == 'E' || *p == 'e' || *p == 'D' || *p == 'd'
+            || *p == 'Q' || *p == 'q') {
         if (o + 1 < cap) out[o++] = 'E';
         ++p;
         if (*p == '+' || *p == '-') {
@@ -966,6 +1218,58 @@ inline const char* fortran_number_to_c(const char* tok, char* out,
     return p;
 }
 
+// ── r*c and r* repeat counts (F2018 13.10.3.2) ────────────────────────
+//
+// A list-directed value list may write a value as ``r*c``: the value ``c``
+// repeated ``r`` times, and ``r*`` (no c) is ``r`` NULL values — slots that
+// leave their item unchanged.  The count REPLACES the value in the input, so
+// the item sequence still has one entry per value it denotes; ``2*4.0``
+// therefore feeds two items, not one.
+//
+// One repeat is pending at a time and it lives on the READER (not on the
+// parse of a single item), because the counts span items: the item that
+// introduces ``2*4.0`` takes the first 4.0, the NEXT item takes the second.
+// ``c`` is re-read from the repeat's own text — a repeat is a value, not a
+// prefix, so it must parse exactly as the bare token would have.
+struct list_repeat {
+    long remaining = 0;     // items still owed from this repeat
+    bool is_null = false;   // ``r*`` — those items are nulls, not values
+    std::string value;      // the text of ``c`` (empty when is_null)
+    // A ``/`` ended the value list (F2018 13.10.3.2): every remaining item of
+    // THIS statement is a null, and nothing further is read — the record's
+    // tail is discarded by ~read_builder.
+    bool ended = false;
+};
+
+// Split ``tok`` into (count, value-text) when it carries an ``r*c``/``r*``
+// repeat.  A token with no repeat answers count 1 and itself.  Only a
+// DECIMAL count is a repeat; a ``*`` anywhere else (the assumed-size marker
+// inside a dimension, a stray asterisk) is left in the value for the
+// ordinary parse to reject, which is what makes malformed input visible.
+inline void split_list_repeat(const char* tok, long& count,
+                              std::string& value, bool& is_null) {
+    count = 1;
+    is_null = false;
+    value = tok;
+    const char* star = nullptr;
+    for (const char* p = tok; *p; ++p) {
+        if (*p == '*') { star = p; break; }
+    }
+    if (star == nullptr || star == tok) return;
+    for (const char* p = tok; p < star; ++p) {
+        if (*p < '0' || *p > '9') return;   // not a count: leave it alone
+    }
+    long n = std::strtol(std::string(tok, star - tok).c_str(), nullptr, 10);
+    if (n < 0) return;
+    count = n;
+    value.assign(star + 1);
+    is_null = value.empty();
+    // A BLANK-padded trailing part is the same value: `2* 4.0` is illegal
+    // (the blank ends the token) but `2*4.0 ` tokenizes without the blank.
+    while (!value.empty() && (value.back() == ' ' || value.back() == '\t'))
+        value.pop_back();
+}
+
 // Skip blanks, then read one list-directed token into *tok*.  Returns
 // false on a failed conversion (nothing consumed — NOT an end-of-file
 // indicator; the caller decides), true otherwise.  Any failing input is
@@ -977,30 +1281,187 @@ inline const char* fortran_number_to_c(const char* tok, char* out,
 // next one (that is how `READ(10,*) r1` / `READ(10,*) r2` reads one value
 // per record).  Stopping at '\n' would hand the newline back as the next
 // token and fail the read — the regression this comment pins.
+// DECIMAL= (F2018 R1215) as the list-directed tokenizer sees it.
+//
+// The setting swaps two characters' roles, and nothing else:
+//
+//   DECIMAL=   value separator   decimal point
+//   'POINT'    ,                 .              (the default)
+//   'COMMA'    ;                 ,
+//
+// So under 'COMMA' a comma is part of a NUMBER ("3,5" is 3.5) and `;`
+// separates values, while under 'POINT' the comma separates and `;` is
+// ordinary data in a CHARACTER value and a bad character in a numeric one.
+// Measured on gfortran 15.2: a list-directed read of "33;44" into a
+// CHARACTER gives "33;44", of "33,44" gives "33", and with DECIMAL='comma'
+// "a;b c" still gives "a;b" while "33,44" is 5010
+// ("Comma not allowed as separator with DECIMAL='comma'").
+//
+// The tokenizer has no access to the statement's builder, so the mode is
+// published as this flag, set by the reader around its list-directed parse.
+inline bool& list_decimal_comma() {
+    static thread_local bool comma = false;
+    return comma;
+}
+
 inline bool read_list_token(FILE* fp, char* tok, size_t cap) {
     int c;
     do {
         c = std::getc(fp);
         if (c == EOF) return false;
     } while (c == ' ' || c == '\t' || c == '\n' || c == '\r');
+    // A COMMA is a value SEPARATOR, not part of the token (F2018 13.10.2: a
+    // value list is delimited by commas, blanks, or the record end).  Kept
+    // inside the token it made the whole line "10,20,30,40" one
+    // unparseable token, so every item of a comma-separated list-directed
+    // read failed.  A comma in the VALUE position is a NULL value — an empty
+    // slot that leaves its item unchanged — so it answers an EMPTY token
+    // (n == 0) rather than "no value"; the caller distinguishes the two.
+    // A separator in the value position is a NULL value (an empty slot that
+    // leaves its item unchanged).  Which of the two it is depends on
+    // DECIMAL= (see list_decimal_comma).
+    if ((c == ',' && !list_decimal_comma()) || (c == ';' && list_decimal_comma())) {
+        tok[0] = '\0';
+        return true;
+    }
+    // An EXCLAMATION MARK in the value position starts a comment that runs
+    // to the end of the record (F2018 13.10.2 / the `!` extension), so the
+    // record carries no further value: answer an EMPTY token (a null value,
+    // which leaves its item unchanged) and leave the stream at the record
+    // end.  The NEXT item's call crosses the newline, so the value list
+    // continues on the following record — but nothing is read from that
+    // record here, which a look-ahead (the complex reader) must not do.
+    if (c == '!') {
+        while ((c = std::getc(fp)) != EOF && c != '\n') {}
+        if (c == '\n') std::ungetc(c, fp);
+        tok[0] = '\0';
+        return true;
+    }
     size_t n = 0;
     if (n + 1 < cap) tok[n++] = (char)c;
+    // A QUOTED value is ONE token, delimiters included: blanks, commas and
+    // `!` inside the quotes are DATA (F2018 13.10.3.2), and a doubled quote
+    // is an escaped one.  Without this the tokenizer split `'  !klmnopq!'`
+    // at the blank and treated the `!` as a comment (measured: the second
+    // character value came back as `"'"`).
+    if (c == '\'' || c == '"') {
+        const char q = (char)c;
+        while ((c = std::getc(fp)) != EOF) {
+            if (n + 1 < cap) tok[n++] = (char)c;
+            if (c == q) {
+                int c2 = std::getc(fp);
+                if (c2 == q) { if (n + 1 < cap) tok[n++] = (char)c2; continue; }
+                if (c2 != EOF) std::ungetc(c2, fp);
+                break;
+            }
+        }
+        tok[n] = '\0';
+        return true;
+    }
     while ((c = std::getc(fp)) != EOF) {
         if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
-            // Give the separator back, exactly as `fscanf` does: it stops AT
-            // the character that ends the conversion and leaves it in the
-            // stream.  The record-boundary fixup in ~read_builder() probes
-            // (and may rewind one character) from wherever the read ended,
-            // so consuming the separator here shifts every following read
-            // by one byte — enough to change which token the next read sees.
-            // (LAPACK's `sec` driver spun on that shift.)
-            std::ungetc(c, fp);
+            // Blanks around a value are not part of it, and a COMMA after
+            // them terminates THIS value rather than introducing the next
+            // one (F2018 13.10.3.2: blanks preceding or following a value
+            // are not part of it).  Leaving that comma in the stream made
+            // the next item read it as a NULL, so `2.0 , 3.0` produced
+            // 2.0, null, 3.0 (measured: gap_dg_list_read_4).
+            //
+            // With no comma the first non-blank is given back, exactly as
+            // `fscanf` does: the record-boundary fixup in ~read_builder()
+            // probes (and may rewind one character) from wherever the read
+            // ended, so consuming a non-separator here shifts every
+            // following read by one byte — enough to change which token the
+            // next read sees.  (LAPACK's `sec` driver spun on that shift.)
+            int c2 = c;
+            while (c2 == ' ' || c2 == '\t' || c2 == '\r') c2 = std::getc(fp);
+            // A separator AFTER blanks terminates THIS value rather than
+            // introducing the next one.
+            if ((c2 == ',' && !list_decimal_comma())
+                    || (c2 == ';' && list_decimal_comma())) {
+                break;                        // consumed: this value's terminator
+            }
+            if (c2 != EOF) std::ungetc(c2, fp);
+            else c = EOF;
+            break;
+        }
+        // The separator itself is consumed, not data.
+        if ((c == ',' && !list_decimal_comma())
+                || (c == ';' && list_decimal_comma())) break;
+        if (c == '!') {
+            // A `!` ATTACHED to a token makes that token malformed (it is
+            // not a separator here): measured `"10  1!2"` gives 5010 with
+            // BOTH items unchanged.  Keeping it inside the token is what
+            // makes the numeric parse reject it, which is the point.
+            if (n + 1 < cap) tok[n++] = (char)c;
+            while ((c = std::getc(fp)) != EOF && c != '\n') {}
+            if (c == '\n') std::ungetc(c, fp);
             break;
         }
         if (n + 1 < cap) tok[n++] = (char)c;
     }
     tok[n] = '\0';
     return n > 0;
+}
+
+// The value of one list-directed item: the pending repeat's cached text when
+// one is outstanding, otherwise the next token.  Returns false when there is
+// no value at all (end of input); *is_null* marks a null item, which leaves
+// its target unchanged.
+inline bool next_list_value(FILE* fp, list_repeat& rep, char* tok,
+                            size_t cap, bool& is_null) {
+    if (rep.ended) { is_null = true; tok[0] = '\0'; return true; }
+    if (rep.remaining > 0) {
+        --rep.remaining;
+        is_null = rep.is_null;
+        if (rep.is_null) { tok[0] = '\0'; return true; }
+        std::snprintf(tok, cap, "%s", rep.value.c_str());
+        return true;
+    }
+    if (!read_list_token(fp, tok, cap)) return false;
+    // A ``/`` TERMINATES the value list (F2018 13.10.3.2): it is not a
+    // value, and every item still owing takes no value.  Reading it as a
+    // value consumed one item and let the next item run into the FOLLOWING
+    // record (measured: gap_dg_read_repeat's " 2*1  3*2 /" fed 12 to the
+    // last element instead of leaving it alone).
+    {
+        const char* q = tok;
+        while (*q == ' ' || *q == '\t') ++q;
+        if (*q == '/') { rep.ended = true; is_null = true; return true; }
+    }
+    // An EMPTY token is a NULL value — the `c,,c` spelling (a separator with
+    // nothing between, F2018 13.10.3.2) or a comment.  It leaves its item
+    // UNCHANGED, which is a successful read of "no value", not an error.
+    if (tok[0] == '\0') { is_null = true; return true; }
+    long count = 1;
+    std::string value;
+    split_list_repeat(tok, count, value, is_null);
+    if (count > 1) {
+        rep.remaining = count - 1;
+        rep.is_null = is_null;
+        rep.value = value;
+        std::snprintf(tok, cap, "%s", value.c_str());
+    }
+    return true;
+}
+
+// DECIMAL='COMMA' makes the comma the DECIMAL POINT of a numeric value
+// ("3,5" is 3.5) instead of a value separator.  Normalize the token for the
+// C parsers, which only know '.'.  A token carrying BOTH separators has two
+// decimal points and is not a number.
+inline bool normalize_decimal_point(char* tok) {
+    if (!list_decimal_comma()) return true;
+    bool seen = false;
+    for (char* q = tok; *q; ++q) {
+        if (*q == ',') {
+            if (seen) return false;
+            seen = true;
+            *q = '.';
+        } else if (*q == '.') {
+            return false;   // '.' is not part of a value under DECIMAL='comma'
+        }
+    }
+    return true;
 }
 
 // Parse the token already in *tok* (see read_list_token) as a Fortran
@@ -1062,10 +1523,76 @@ struct _cx_tok {
     bool comma_after_number = false;
 };
 
-inline bool _cx_take(FILE* fp, _cx_tok& t) {
+inline bool _cx_take(FILE* fp, _cx_tok& t, list_repeat& rep) {
     char tok[512];
     t = _cx_tok();
-    if (!read_list_token(fp, tok, sizeof(tok))) return false;
+    // ``r*c`` repeats a COMPLEX value too (F2018 13.10.3.2 applies to every
+    // list item): the count is split off before the punctuation scan, so
+    // ``4*(1.0,2.0)`` feeds the same value four times.  Leaking the '4*'
+    // into the real part made the value malformed.
+    if (rep.remaining > 0) {
+        --rep.remaining;
+        if (rep.is_null) { t.empty = true; return true; }
+        std::snprintf(tok, sizeof(tok), "%s", rep.value.c_str());
+    } else {
+        if (!read_list_token(fp, tok, sizeof(tok))) return false;
+        if (std::strchr(tok, '!') == nullptr) {
+            long count = 1;
+            std::string value;
+            bool is_null = false;
+            split_list_repeat(tok, count, value, is_null);
+            if (count != 1) {
+                // A complex value may span a COMMA, and the tokenizer ends a
+                // token there, so ``4*(1.0,2.0)`` arrives as ``4*(1.0``.
+                // The repeat's value is therefore COMPLETED here: when the
+                // text so far opened a '(' it does not close, the following
+                // characters up to the closing ')' belong to the value.
+                int depth = 0;
+                for (char ch : value) {
+                    if (ch == '(') ++depth;
+                    else if (ch == ')') --depth;
+                }
+                if (depth > 0) {
+                    char more[512];
+                    size_t m = 0;
+                    int ch;
+                    while (m + 1 < sizeof(more)) {
+                        ch = std::getc(fp);
+                        if (ch == EOF) break;
+                        if (ch == '\n' || ch == ' ' || ch == '\t') {
+                            std::ungetc(ch, fp);
+                            break;
+                        }
+                        more[m++] = (char)ch;
+                        if (ch == ')') break;
+                    }
+                    more[m] = '\0';
+                    // The separator that ended the token WAS a comma, and
+                    // the tokenizer consumes it — it is part of this value,
+                    // not a value separator.
+                    if (m > 0) value += ',';
+                    value += more;
+                }
+                rep.remaining = count - 1;
+                rep.is_null = is_null;
+                rep.value = value;
+                if (is_null) { t.empty = true; return true; }
+                std::snprintf(tok, sizeof(tok), "%s", value.c_str());
+            }
+        }
+    }
+    // An EXCLAMATION MARK attached to the token is not a comment (F2018
+    // 13.10.2: a comment starts at a blank or at the record start), so the
+    // value is malformed — the same rule the plain-token path enforces by
+    // keeping the '!' inside the token.  Here the '!' sits AFTER the
+    // closing ')' the punctuation scan below stops at, so it would
+    // otherwise be dropped: measured `(51.25,87.75)!` read as a clean
+    // complex value where gfortran reports 5010.
+    if (std::strchr(tok, '!') != nullptr) {
+        t.empty = false;
+        t.number = false;
+        return true;                    // consumed junk
+    }
     char* p = tok;
     for (; *p; ++p) {
         if (*p == '(') { t.paren = true; continue; }
@@ -1131,13 +1658,14 @@ inline bool _cx_take(FILE* fp, _cx_tok& t) {
     return true;
 }
 
-inline int read_complex_pair(FILE* fp, double& re, double& im) {
+inline int read_complex_pair(FILE* fp, double& re, double& im,
+                             list_repeat& rep) {
     re = 0.0; im = 0.0;
     _cx_tok t;
-    if (!_cx_take(fp, t)) return 0;              // nothing there at all
+    if (!_cx_take(fp, t, rep)) return 0;         // nothing there at all
     if (t.empty) {
         // A bare `(` (or `,`) — the value continues in the next token.
-        if (!_cx_take(fp, t)) return -1;
+        if (!_cx_take(fp, t, rep)) return -1;
     }
     if (!t.number) return -1;                    // consumed junk
     re = t.value;
@@ -1156,7 +1684,7 @@ inline int read_complex_pair(FILE* fp, double& re, double& im) {
         if (t.closed) return 1;
         long pos2 = ftell(fp);
         _cx_tok c2;
-        if (_cx_take(fp, c2) && !c2.closed) {
+        if (_cx_take(fp, c2, rep) && !c2.closed) {
             if (pos2 >= 0) fseek(fp, pos2, SEEK_SET);
         }
         return 1;
@@ -1166,9 +1694,9 @@ inline int read_complex_pair(FILE* fp, double& re, double& im) {
 
     if (!t.comma) {
         // `( 1.5` — the comma (and the imaginary part) is in the next token.
-        if (!_cx_take(fp, t)) return -1;
+        if (!_cx_take(fp, t, rep)) return -1;
         if (t.empty) {
-            if (!_cx_take(fp, t)) return -1;
+            if (!_cx_take(fp, t, rep)) return -1;
         }
         if (t.comma && !t.comma_after_number) {
             // `(3.0 ,4.0)` — the input used a blank before the comma, so the
@@ -1188,16 +1716,16 @@ inline int read_complex_pair(FILE* fp, double& re, double& im) {
             if (t.closed) return 1;
             long pos = ftell(fp);
             _cx_tok c;
-            if (_cx_take(fp, c) && !c.closed) {
+            if (_cx_take(fp, c, rep) && !c.closed) {
                 if (pos >= 0) fseek(fp, pos, SEEK_SET);
             }
             return 1;
         }
         if (t.comma) {
-            if (!_cx_take(fp, t)) return -1;
+            if (!_cx_take(fp, t, rep)) return -1;
         }
     } else {
-        if (!_cx_take(fp, t)) return -1;
+        if (!_cx_take(fp, t, rep)) return -1;
     }
     if (t.empty || !t.number) return -1;
     im = t.value;
@@ -1206,7 +1734,7 @@ inline int read_complex_pair(FILE* fp, double& re, double& im) {
     // `( 1.5 , 2.5 )` — the ')' stands alone in a further token.
     long pos = ftell(fp);
     _cx_tok c;
-    if (_cx_take(fp, c) && !c.closed) {
+    if (_cx_take(fp, c, rep) && !c.closed) {
         if (pos >= 0) fseek(fp, pos, SEEK_SET);
     }
     return 1;
@@ -1233,6 +1761,12 @@ struct read_builder {
     int err_label = 0;
     iostat_var iostat_ptr;
     bool read_error = false;             // set when fscanf fails (triggers err=)
+    // A DT edit descriptor met an item that cannot be transferred by defined
+    // I/O (F2018 13.7.6 + 12.6.4.8): the statement's own error condition,
+    // reported with the processor's message rather than as a generic read
+    // failure.  Distinguished from read_error because the CODE differs
+    // (gfortran 5006 for this, 5005 for a field/format mismatch).
+    bool dtio_error = false;
     bool end_of_file = false;            // set when fp is null (triggers end=)
     // Direct-access record read failure kind.  A direct READ that cannot
     // satisfy the requested data is an I/O error (ERR= branch) with a
@@ -1246,6 +1780,9 @@ struct read_builder {
     direct_read_err direct_record_error = DIRECT_READ_OK;
     int rec_num = 0;                     // direct access record number (0 = sequential)
     int unit_num = 0;                    // Fortran unit number
+    // The record has been seeked to: the FIRST item of the statement
+    // positions the stream, later items continue from there.
+    bool _direct_seek_done = false;
     // Internal-source mode (sscanf from an in-memory CHARACTER buffer):
     // when _src != nullptr, formatted sequential reads come straight from
     // the buffer instead of a FILE*.  fp stays nullptr and every FILE*-based
@@ -1253,6 +1790,85 @@ struct read_builder {
     const char* _src = nullptr;
     size_t _src_len = 0;
     size_t _src_pos = 0;                 // consumed offset into _src
+    // Set when *this* builder owns the source text (an ARRAY internal file,
+    // whose records are its elements and therefore have to be materialized
+    // into one buffer with record separators).  A move re-points _src at the
+    // moved-to member: the pointer must never dangle into a moved-from or
+    // destroyed std::string.
+    std::string _owned_src;
+    bool _src_owned = false;
+    // A pending ``r*c`` / ``r*`` repeat from the list-directed input
+    // (F2018 13.10.3.2).  It lives on the READER rather than on one item's
+    // parse because the count spans ITEMS: ``read(u,*) a, b`` over
+    // ``2*4.0`` feeds 4.0 to each.  See ``next_list_value``.
+    list_repeat _list_rep;
+    // At least one item of THIS statement's list-directed read took a value
+    // (a value, a null, or a complex pair).  The destructor needs it to tell
+    // "the records ended and the file did too" — a SUCCESSFUL read whose
+    // last record carries no newline, which is how an internal file always
+    // looks — from "nothing could be read at all", which is end-of-file
+    // (F2018 12.11).
+    bool _list_item_ok = false;
+    // 1-based ordinal of the list-directed item being read, for the IOMSG=
+    // text a bad value produces.  libgfortran counts the same way
+    // (list_formatted_read: item_count++ once per element, before the read),
+    // and every one of its list-input messages names it:
+    //   "Bad integer for item 3 in list input"
+    //   "Bad real number in item 4 of list input"
+    //   "Bad logical value while reading item 4"
+    //   "Bad repeat count in item 3 of list input"
+    //   "Bad complex floating point number for item 2"
+    // (gap_dg_pr59700 asserts all five).
+    int _list_item_no = 0;
+    // DECIMAL= (F2018 R1215): 'POINT' (the default) or 'COMMA'.  It names the
+    // character that separates a decimal fraction — and therefore the one
+    // that CANNOT separate values: with DECIMAL='COMMA' a comma is part of
+    // the number and the semicolon is the separator, and vice versa.  A
+    // separator of the wrong kind is an input error (gfortran's IOSTAT 5010),
+    // not a silently accepted value.
+    int _decimal_comma = 0;      // 1 = DECIMAL='COMMA'
+    // A STATEMENT specifier overrides the one the connection was opened with
+    // (F2018 12.5.6.7: OPEN's DECIMAL= applies "unless a DECIMAL= specifier
+    // is present in the data transfer statement"), so the connection's value
+    // is consulted only when the statement names none.
+    bool _decimal_stmt = false;
+
+    // Apply a DECIMAL= specifier value.  One setter for both the statement
+    // form (READ(..., DECIMAL=)) and the connection form (OPEN(DECIMAL=)).
+    void _set_decimal(const char* v, bool from_statement = true) {
+        if (!v) return;
+        std::string s(v);
+        for (auto& c : s) c = (char)toupper((unsigned char)c);
+        while (!s.empty() && s.back() == ' ') s.pop_back();
+        if (s.empty()) return;
+        if (from_statement) _decimal_stmt = true;
+        else if (_decimal_stmt) return;   // the statement's value wins
+        _decimal_comma = (s == "COMMA") ? 1 : 0;
+    }
+    template<size_t N>
+    void _set_decimal(const fstring<N>& v) {
+        std::string s(v.data(), v.capacity());
+        _set_decimal(s.c_str());
+    }
+    void _set_decimal(const fstring_view& v) {
+        if (!v.data()) return;
+        std::string s(v.data(), v.capacity());
+        _set_decimal(s.c_str());
+    }
+    enum list_input_err { LIE_INTEGER, LIE_REAL, LIE_LOGICAL, LIE_COMPLEX, LIE_REPEAT };
+    void _list_bad(list_input_err kind) {
+        const char* f = "";
+        switch (kind) {
+            case LIE_INTEGER: f = "Bad integer for item %d in list input"; break;
+            case LIE_REAL:    f = "Bad real number in item %d of list input"; break;
+            case LIE_LOGICAL: f = "Bad logical value while reading item %d"; break;
+            case LIE_COMPLEX: f = "Bad complex floating point number for item %d"; break;
+            case LIE_REPEAT:  f = "Bad repeat count in item %d of list input"; break;
+        }
+        char _m[96];
+        std::snprintf(_m, sizeof(_m), f, _list_item_no);
+        iomsg_ptr.assign(_m);
+    }
 
     // ── Parsed formatted read state ──
     int item_index = 0;
@@ -1266,10 +1882,20 @@ struct read_builder {
     bool specs_parsed = false;
     std::vector<char> _spec_record_break; // true = read a new record before this spec
     std::vector<int> _spec_x_skip;        // X-editing width to skip before this spec
+    std::vector<int> _spec_tab_col;       // Tn's absolute column (-1 = none)
     // Fortran format reversion point: when the format is exhausted mid-read,
     // processing resumes at the start of the innermost format group (not the
     // format start).  Populated by _parse_record_breaks().
     int _reversion_start = 0;
+
+    // The spec index at which a DT edit descriptor edited an item that came
+    // with no defined-I/O procedure (-1 = none).  A DT descriptor names the
+    // item's OWN defined-I/O procedure (F2018 13.7.6), and a defined-I/O
+    // transfer never reaches the runtime with a DT format — the lowering
+    // emits a direct call to that procedure — so a DT descriptor here can
+    // only be editing an item that has none: the error condition gfortran
+    // reports as 5006 (see _dt_spec_error and ~read_builder).
+    int _dt_spec = -1;
 
     // ── Format-cache alias (read analog of write_builder::_cached_fmt) ──
     // On a format-cache hit this points at the immutable cache entry and the
@@ -1292,6 +1918,58 @@ struct read_builder {
     const std::vector<int>& _r_xskip() const {
         return _cached_rfmt ? _cached_rfmt->spec_x_skip : _spec_x_skip;
     }
+    const std::vector<int>& _r_tabcol() const {
+        return _cached_rfmt ? _cached_rfmt->spec_tab_col : _spec_tab_col;
+    }
+
+    // ── Non-advancing completion (F2018 12.6.4.5) ──
+    // Publishes the resumed-or-consumed record state, sets SIZE=, and
+    // reports the end-of-record condition through the statement's own
+    // ERR=/EOR= class.  Called from the destructor so it runs once, after
+    // every item of the statement has been transferred.
+    void _finish_nonadv() {
+        if (!_adv_no || unit_num <= 0) return;
+        if (_nonadv_done) return;
+        _nonadv_done = true;
+        // A DT item's error condition is already the statement's answer; the
+        // record bookkeeping below must not turn it into an end-of-record.
+        // SIZE= still reports what the statement transferred, i.e. nothing
+        // (measured: gfortran answers SIZE=0 alongside the 5006).
+        if (dtio_error) { size_out.assign(0); return; }
+        // SIZE= counts the characters the statement actually TRANSFERRED,
+        // i.e. those the record holds — not the WIDTH the format asked for
+        // (a field running past the record end is padded, not transferred).
+        long here = (long)_record_offset;
+        if (here > (long)_record_len) here = (long)_record_len;
+        long consumed = here - (long)_nonadv_base;
+        if (consumed < 0) consumed = 0;
+        size_out.assign(consumed);
+        // The record ran out while items were still owed: Fortran's
+        // end-of-record condition (F2018 12.11).  gfortran's code is -2, the
+        // same value ISO_FORTRAN_ENV names IOSTAT_EOR.  A statement that
+        // consumed exactly what it asked for met no such condition, even
+        // when it reached the record end.
+        _eor_cond = (_eor_cond
+                     || (_record_len > 0
+                         && (size_t)_record_offset > (size_t)_record_len));
+        if (_eor_cond) {
+            iostat_ptr.assign(iostat_eor);
+            // The end-of-record condition is NOT an error: `ok()` must stay
+            // true so ERR= does not also transfer control.
+            read_error = false;
+        }
+        try {
+            auto& _na = units().get_info(unit_num);
+            if (_eor_cond || _record_len <= 0) {
+                _na.nonadv_pending = false;
+            } else {
+                _na.nonadv_pending = true;
+                _na.nonadv_len = _record_len;
+                std::memcpy(_na.nonadv_buf, _record_buf, (size_t)_record_len);
+                _na.nonadv_off = _record_offset;
+            }
+        } catch (...) {}
+    }
 
     // ── Record-based read state ──
     char _record_buf[1024];
@@ -1312,6 +1990,42 @@ struct read_builder {
     int32_t _unformatted_rec_data_size = -1;  // data size from header marker
     long _unformatted_rec_start_pos = -1;     // ftell at start of record (for header marker)
     bool _unformatted_rec_marker_read = false; // have we read the header marker?
+    // The statement's input list asked for MORE bytes than the current
+    // sequential record holds (F2018 12.6.4.2): an I/O error, reported as
+    // gfortran's 5016 / "I/O past end of record on unformatted file".  The
+    // short transfer itself is kept — the items the record did satisfy hold
+    // their values.
+    bool _unf_short_record = false;
+    // The record's own header marker promised more data than the file
+    // contains: the file's unformatted structure is broken (gfortran 5017),
+    // which is NOT an end-of-file condition even though the physical read
+    // runs into EOF.
+    bool _unf_corrupt = false;
+    // Non-advancing READ state (F2018 12.6.4.5).  ``_advance`` is the
+    // statement's ADVANCE= spelling; ``eor_label`` is its EOR= target and
+    // ``size_out`` the SIZE= sink.  ``_nonadv_active`` (per builder) means
+    // this statement RESUMED inside an existing record instead of loading a
+    // new one.
+    bool _adv_no = false;
+    int eor_label = 0;
+    f2c::detail::int_sink size_out;
+    bool _nonadv_active = false;
+    // The two completion passes each run once.  A query (ok()/was_eof()/
+    // eor()) publishes the non-advancing results FIRST, so a statement that
+    // branches on them after the read sees the final values rather than the
+    // ones from before the transfer.
+    bool _nonadv_done = false;
+    bool _finished = false;
+    size_t _nonadv_base = 0;   // _record_offset when this statement started
+    // Set when the statement met the END OF ITS RECORD while more items
+    // were still owed — the end-of-record condition EOR= catches.
+    bool _eor_cond = false;
+    // The statement was refused before any transfer (invalid REC=, unit out
+    // of range); the destructor reports its code and message.
+    bool _rejected = false;
+    int _reject_code = 0;
+    const char* _reject_msg = nullptr;
+    iomsg_var iomsg_ptr;
 
     // Adopted Fortran-runtime stream: pread at this tracked offset so the
     // shared kernel file offset stays exactly where the Fortran runtime
@@ -1355,6 +2069,34 @@ struct read_builder {
         _blank_mode = 0; _scale_factor = 0;
     }
 
+    // Owning form: an ARRAY internal file's records (its elements) joined
+    // into one buffer, one record per line.  Taking the string by value and
+    // keeping it ALIVE for the builder's lifetime is what makes the _src
+    // pointer safe: the reads happen in this object's destructor, after the
+    // caller's full-expression temporaries would already be gone.
+    read_builder(std::string&& src, const char* fm)
+        : fp(nullptr), fmt(fm), unit_num(0), _owned_src(std::move(src)),
+          _src_owned(true) {
+        if (!fm) {
+            // LIST-DIRECTED has no format to walk, so the item reader is the
+            // token scanner, which reads from a STREAM — and `_src` is a
+            // buffer.  Falling into the `_src` mode left `fp` null and the
+            // scanner dereferenced it (measured: gap_dg_arrayio_10's
+            // `read(arraydata,*) tmp` SIGSEGV).  A memory stream over the
+            // SAME owned buffer is the same object the formatted path reads,
+            // with a FILE* the scanner can consume; `_owned_src` keeps it
+            // alive for the builder's lifetime.
+            fp = fmemopen(const_cast<char*>(_owned_src.data()),
+                          _owned_src.size(), "r");
+            owns_fp = fp != nullptr;
+            return;
+        }
+        _src = _owned_src.data();
+        _src_len = _owned_src.size();
+        _record_buf[0] = '\0'; _record_offset = 0; _record_len = 0;
+        _blank_mode = 0; _scale_factor = 0;
+    }
+
     // Adopted streams: start the tracked pread offset at the position the
     // Fortran runtime CURRENTLY is.  resync_adopted_read_offset() re-queries
     // the runtime's logical position (FTELL/FLUSH+ftell) so a native
@@ -1379,6 +2121,7 @@ struct read_builder {
         : fp(other.fp), owns_fp(other.owns_fp), fmt(other.fmt),
           is_unformatted(other.is_unformatted), end_label(other.end_label),
           err_label(other.err_label), iostat_ptr(other.iostat_ptr), read_error(other.read_error),
+          dtio_error(other.dtio_error),
           end_of_file(other.end_of_file), rec_num(other.rec_num), unit_num(other.unit_num),
           direct_record_error(other.direct_record_error),
           item_index(other.item_index), n_specs(other.n_specs), specs_parsed(other.specs_parsed),
@@ -1388,20 +2131,39 @@ struct read_builder {
           _unformatted_rec_data_size(other._unformatted_rec_data_size),
           _unformatted_rec_start_pos(other._unformatted_rec_start_pos),
           _unformatted_rec_marker_read(other._unformatted_rec_marker_read),
+          _unf_short_record(other._unf_short_record),
+          _unf_corrupt(other._unf_corrupt),
+          _rejected(other._rejected), _reject_code(other._reject_code),
+          _reject_msg(other._reject_msg), iomsg_ptr(other.iomsg_ptr),
+          _direct_seek_done(other._direct_seek_done),
+          _adv_no(other._adv_no), eor_label(other.eor_label),
+          size_out(other.size_out), _nonadv_active(other._nonadv_active),
+          _nonadv_base(other._nonadv_base), _eor_cond(other._eor_cond),
           _reversion_start(other._reversion_start), _pread_base(other._pread_base),
+          _dt_spec(other._dt_spec),
           _cached_rfmt(other._cached_rfmt),
-          _src(other._src), _src_len(other._src_len), _src_pos(other._src_pos) {
+          _src(other._src), _src_len(other._src_len), _src_pos(other._src_pos),
+          _owned_src(std::move(other._owned_src)),
+          _src_owned(other._src_owned) {
+        if (_src_owned) { _src = _owned_src.data(); _src_len = _owned_src.size(); }
         std::memcpy(_record_buf, other._record_buf, sizeof(_record_buf));
         r_specs = std::move(other.r_specs);
         r_decimals = std::move(other.r_decimals);
         _spec_widths = std::move(other._spec_widths);
         _spec_record_break = std::move(other._spec_record_break);
         _spec_x_skip = std::move(other._spec_x_skip);
+        _spec_tab_col = std::move(other._spec_tab_col);
         other.n_specs = 0;  // source is moved-from: spec vectors are empty
         other._cached_rfmt = nullptr;
         other.fp = nullptr;
         other.owns_fp = false;
         other.iostat_ptr = {};  // move semantics: source no longer owns it
+        other.iomsg_ptr = {};
+        other.size_out = {};
+        // The moved-from builder must not run its completion pass: it would
+        // report SIZE=/IOSTAT= for a statement that has not executed yet.
+        other._nonadv_done = true;
+        other._finished = true;
         other._pread_base = -1; // source must not write the offset back
         other._src = nullptr;
         other._src_pos = 0;
@@ -1414,7 +2176,12 @@ struct read_builder {
             end_label = other.end_label; err_label = other.err_label;
             iostat_ptr = other.iostat_ptr;
             other.iostat_ptr = {};  // move semantics: source no longer owns it
+            other.iomsg_ptr = {};
+            other.size_out = {};
+            other._nonadv_done = true;
+            other._finished = true;
             read_error = other.read_error;
+            dtio_error = other.dtio_error;
             end_of_file = other.end_of_file;
             rec_num = other.rec_num;
             unit_num = other.unit_num;
@@ -1429,17 +2196,34 @@ struct read_builder {
             _unformatted_rec_data_size = other._unformatted_rec_data_size;
             _unformatted_rec_start_pos = other._unformatted_rec_start_pos;
             _unformatted_rec_marker_read = other._unformatted_rec_marker_read;
+            _unf_short_record = other._unf_short_record;
+            _unf_corrupt = other._unf_corrupt;
+            _rejected = other._rejected;
+            _reject_code = other._reject_code;
+            _reject_msg = other._reject_msg;
+            iomsg_ptr = other.iomsg_ptr;
+            _direct_seek_done = other._direct_seek_done;
+            _adv_no = other._adv_no; eor_label = other.eor_label;
+            size_out = other.size_out;
+            _nonadv_active = other._nonadv_active;
+            _nonadv_base = other._nonadv_base;
+            _eor_cond = other._eor_cond;
             _reversion_start = other._reversion_start;
+            _dt_spec = other._dt_spec;
             _pread_base = other._pread_base;
             other._pread_base = -1; // source must not write the offset back
             _cached_rfmt = other._cached_rfmt;
             other._cached_rfmt = nullptr;
+            _owned_src = std::move(other._owned_src);
+            _src_owned = other._src_owned;
+            if (_src_owned) { _src = _owned_src.data(); _src_len = _owned_src.size(); }
             std::memcpy(_record_buf, other._record_buf, sizeof(_record_buf));
             r_specs = std::move(other.r_specs);
             r_decimals = std::move(other.r_decimals);
             _spec_widths = std::move(other._spec_widths);
             _spec_record_break = std::move(other._spec_record_break);
             _spec_x_skip = std::move(other._spec_x_skip);
+            _spec_tab_col = std::move(other._spec_tab_col);
             other.n_specs = 0;  // source is moved-from: spec vectors are empty
             other.fp = nullptr; other.owns_fp = false;
         }
@@ -1462,100 +2246,263 @@ struct read_builder {
         // both parsers walk the same Fortran format and must agree.
         _spec_record_break.assign(n_specs, 0);
         _spec_x_skip.assign(n_specs, 0);
+        _spec_tab_col.assign(n_specs, -1);
         const char* p = fmt;
         int spec_count = 0;
         int pending_x = 0;   // X-editing width accumulated before the next data spec
+        int pending_tab = -1; // Tn's absolute column, -1 when not positioned
         int depth = 0;       // group nesting depth (outer format paren = depth 1)
         int innermost_start = -1;  // spec index at the innermost nested group start
-        while (*p) {
-            if (*p == '(') {
-                depth++;
-                // depth >= 2 = a genuinely nested group (the outermost paren
-                // is the format container itself).  The innermost nested group
-                // is the reversion point.
-                if (depth >= 2) innermost_start = spec_count;
-                p++;
-                continue;
+
+        // A REPEATED GROUP (`3(2x,i4/)`) must be walked once per repetition:
+        // every iteration carries its own edit descriptors AND its own '/'
+        // record breaks.  The group body is scanned positionally, so a body
+        // that starts after '(' can be re-scanned by resetting the cursor to
+        // it.  The outermost paren is the format container; a group reached
+        // from inside is the reversion point.
+        std::function<void(int)> scan_body = [&](int reps) {
+            const char* body_start = p;
+            for (int r = 0; r < reps; ++r) {
+                p = body_start;
+                while (*p && *p != ')') {
+                    if (*p == ',' || *p == ' ') { p++; continue; }
+                    if (*p == '/') {
+                        // '/' means a record break before the NEXT data item.
+                        // A new record starts at offset 0, so the X
+                        // accumulation resets as well.  COUNTED, not flagged:
+                        // consecutive record terminators ('.../ /...', e.g.
+                        // the '/' at the end of a repeated group followed by
+                        // the '/' that separates groups) skip through an
+                        // empty record, so one spec can need two advances.
+                        if (spec_count < n_specs) _spec_record_break[spec_count]++;
+                        pending_x = 0;
+                        p++;
+                        continue;
+                    }
+                    // Skip optional sign for P scale factor
+                    int sign = 1;
+                    if (*p == '+' || *p == '-') {
+                        if (*p == '-') sign = -1;
+                        p++;
+                    }
+                    // Read repeat count
+                    int repeat = 0;
+                    while (*p >= '0' && *p <= '9') { repeat = repeat * 10 + (*p - '0'); p++; }
+                    bool unlimited = false;
+                    if (*p == '*') { unlimited = true; p++; }
+                    if (repeat == 0) repeat = 1;
+                    if (!*p) return;
+                    if (*p == '(') {
+                        // A GROUP, repeated `repeat` times (unlimited groups
+                        // are driven by format reversion, one pass here).
+                        p++;
+                        depth++;
+                        if (depth >= 2) innermost_start = spec_count;
+                        scan_body(unlimited ? 1 : repeat);
+                        if (*p == ')') p++;
+                        depth--;
+                        continue;
+                    }
+                    char c = (char)toupper((unsigned char)*p);
+                    // BN / BZ are blank-interpretation MODIFIERS, not the
+                    // BINARY edit descriptor Bw that this scan now counts;
+                    // the p[1] guard keeps the scan inside the string.
+                    if (c == 'B' && p[1] &&
+                        (toupper((unsigned char)p[1]) == 'N' ||
+                         toupper((unsigned char)p[1]) == 'Z')) {
+                        p += 2;   // BN / BZ blank modifier — no data item
+                        continue;
+                    }
+                    // DT [iotype] [(v_list)] — the DEFINED-I/O descriptor
+                    // (F2018 13.7.6).  It consumes one data item, so it must
+                    // be counted here or the spec index and the item index
+                    // drift apart (the scanf translator emits one "%dt").
+                    if (c == 'D' && toupper((unsigned char)p[1]) == 'T') {
+                        p += 2;
+                        while (*p == ' ') p++;
+                        if (*p == '\'' || *p == '"') {
+                            char q = *p++;
+                            while (*p && *p != q) p++;
+                            if (*p) p++;
+                        } else {
+                            while (*p && (std::isalnum((unsigned char)*p) || *p == '_')) p++;
+                        }
+                        while (*p == ' ') p++;
+                        if (*p == '(') {
+                            int dep = 0;
+                            while (*p) {
+                                if (*p == '(') dep++;
+                                else if (*p == ')' && --dep == 0) { p++; break; }
+                                p++;
+                            }
+                        }
+                        for (int rep = 0; rep < repeat; rep++)
+                            if (spec_count + rep < n_specs) {
+                                _spec_x_skip[spec_count + rep] =
+                                    (rep == 0) ? pending_x : 0;
+                                _spec_tab_col[spec_count + rep] =
+                                    (rep == 0) ? pending_tab : -1;
+                            }
+                        spec_count += repeat;
+                        pending_x = 0;
+                        pending_tab = -1;
+                        continue;
+                    }
+                    if (c == 'I' || c == 'F' || c == 'E' || c == 'D' ||
+                        c == 'A' || c == 'L' || c == 'G' ||
+                        c == 'B' || c == 'O' || c == 'Z') {
+                        // Data edit descriptor → consumes spec_count items.
+                        // Kept in sync with the descriptors that
+                        // fortran_format_to_scanf actually emits (the scanf
+                        // translation is the consumer authority).
+                        p++;
+                        while (*p == ' ') p++;  // blanks are ignored
+                        // DT is the DERIVED-TYPE descriptor (F2018 13.7.6) —
+                        // ONE item, with an optional char-string and an
+                        // optional parenthesized v-list that are part of it,
+                        // never further descriptors (the translator emits one
+                        // marker spec for it; see _ffmt_translate_level).
+                        if (c == 'D' && (*p == 'T' || *p == 't')) {
+                            p++;
+                            while (*p == ' ') p++;
+                            if (*p == '\'' || *p == '"') {
+                                char _q = *p++;
+                                while (*p && *p != _q) p++;
+                                if (*p) p++;
+                            }
+                            while (*p == ' ') p++;
+                            if (*p == '(') {
+                                int _depth = 0;
+                                do {
+                                    if (*p == '(') _depth++;
+                                    else if (*p == ')') _depth--;
+                                    p++;
+                                } while (*p && _depth > 0);
+                            }
+                            if (spec_count < n_specs) {
+                                _spec_x_skip[spec_count] = pending_x;
+                                _spec_tab_col[spec_count] = pending_tab;
+                            }
+                            spec_count += 1;
+                            pending_x = 0;
+                            pending_tab = -1;
+                            continue;
+                        }
+                        while (*p >= '0' && *p <= '9') p++; // width
+                        if (*p == '.') { p++; while (*p >= '0' && *p <= '9') p++; } // decimals
+                        // The `E<digits>` suffix belongs to THIS descriptor
+                        // (see _ffmt_skip_exp_width).
+                        if (c == 'E' || c == 'D' || c == 'G')
+                            _ffmt_skip_exp_width(p);
+                        for (int rep = 0; rep < repeat; rep++)
+                            // A repeat count expands to independent edit
+                            // descriptors (1X,2A1 == 1X,A1,A1): the
+                            // accumulated X-skip applies only to the first
+                            // instance — the X edit is a single point in
+                            // the format-control stream, executed once.
+                            if (spec_count + rep < n_specs) {
+                                _spec_x_skip[spec_count + rep] =
+                                    (rep == 0) ? pending_x : 0;
+                                _spec_tab_col[spec_count + rep] =
+                                    (rep == 0) ? pending_tab : -1;
+                            }
+                        spec_count += repeat;
+                        pending_x = 0;
+                        pending_tab = -1;
+                    } else if (c == 'X') {
+                        p++;
+                        // X skip: accumulate width for the next data spec
+                        pending_x += repeat;
+                    } else if (c == 'T') {
+                        // Tn / TLn / TRn position the record cursor.  Tn is
+                        // ABSOLUTE (F2018 13.7.4: "the next character is
+                        // transferred to or from position n of the record"),
+                        // so it cannot ride in the relative X count; TLn and
+                        // TRn are relative — backwards and forwards — and do.
+                        p++;
+                        char _m = (char)toupper((unsigned char)*p);
+                        bool _tl = (_m == 'L'), _tr = (_m == 'R');
+                        if (_tl || _tr) p++;
+                        while (*p == ' ') p++;
+                        int _col = 0;
+                        while (*p >= '0' && *p <= '9') {
+                            _col = _col * 10 + (*p - '0'); p++;
+                        }
+                        if (_tl) pending_x -= _col;
+                        else if (_tr) pending_x += _col;
+                        else pending_tab = (_col > 0 ? _col - 1 : 0);
+                    } else if (c == 'P') {
+                        p++;
+                        // scale factor: no spec counted
+                    } else if (c == 'H') {
+                        p++;
+                        // Hollerith: skip repeat chars (also skipped in the record)
+                        int hc = repeat;
+                        while (*p && hc > 0) { p++; hc--; }
+                        pending_x += repeat;
+                    } else if (c == '\'' || c == '"') {
+                        // String literal: its characters occupy input width
+                        // and are skipped in the record, like X editing.
+                        char q = c; p++;
+                        const char* lit_start = p;
+                        while (*p && *p != q) p++;
+                        pending_x += (int)(p - lit_start);
+                        if (*p) p++;
+                    } else if (c == ':' || c == '$') {
+                        p++;
+                    } else {
+                        // Unknown: skip char
+                        p++;
+                    }
+                }
             }
-            if (*p == ')') {
-                if (depth > 0) depth--;
-                p++;
-                continue;
-            }
-            if (*p == ',' || *p == ' ') { p++; continue; }
-            if (*p == '/') {
-                // '/' means a record break before the NEXT data item.
-                // A new record starts at offset 0, so the X accumulation
-                // resets as well.
-                if (spec_count < n_specs) _spec_record_break[spec_count] = 1;
-                pending_x = 0;
-                p++;
-                continue;
-            }
-            // Skip optional sign for P scale factor
-            int sign = 1;
-            if (*p == '+' || *p == '-') {
-                if (*p == '-') sign = -1;
-                p++;
-            }
-            // Read repeat count
-            int repeat = 0;
-            while (*p >= '0' && *p <= '9') { repeat = repeat * 10 + (*p - '0'); p++; }
-            if (repeat == 0) repeat = 1;
-            if (!*p) break;
-            char c = (char)toupper((unsigned char)*p);
-            if (c == 'I' || c == 'F' || c == 'E' || c == 'D' || c == 'A' ||
-                c == 'L' || c == 'G') {
-                // Data edit descriptor → consumes spec_count items.
-                // Kept in sync with the descriptors that
-                // fortran_format_to_scanf actually emits (the scanf
-                // translation is the consumer authority).
-                p++;
-                while (*p == ' ') p++;  // blanks are ignored by the format processor
-                while (*p >= '0' && *p <= '9') p++; // width
-                if (*p == '.') { p++; while (*p >= '0' && *p <= '9') p++; } // decimals
-                for (int r = 0; r < repeat; r++)
-                    // A repeat count expands to independent edit descriptors
-                    // (1X,2A1 == 1X,A1,A1): the accumulated X-skip applies
-                    // only to the first instance — the X edit is a single
-                    // point in the format-control stream, executed once.
-                    if (spec_count + r < n_specs)
-                        _spec_x_skip[spec_count + r] = (r == 0) ? pending_x : 0;
-                spec_count += repeat;
-                pending_x = 0;
-            } else if (c == 'X') {
-                p++;
-                // X skip: accumulate width for the next data spec
-                pending_x += repeat;
-            } else if (c == 'P') {
-                p++;
-                // scale factor: no spec counted
-            } else if (c == 'H') {
-                p++;
-                // Hollerith: skip repeat chars (also skipped in the record)
-                int hc = repeat;
-                while (*p && hc > 0) { p++; hc--; }
-                pending_x += repeat;
-            } else if (c == '\'' || c == '"') {
-                // String literal: its characters occupy input width and are
-                // skipped in the record, like X editing.
-                char q = c; p++;
-                const char* lit_start = p;
-                while (*p && *p != q) p++;
-                pending_x += (int)(p - lit_start);
-                if (*p) p++;
-            } else if (c == ':' || c == '$') {
-                p++;
-            } else {
-                // Unknown: skip char
-                p++;
-            }
-        }
+            if (*p == ')') p++;
+        };
+
+        if (*p == '(') { p++; depth++; scan_body(1); }
+        else scan_body(1);
         // Reversion point: innermost nested group if any, else format start.
         if (innermost_start >= 0 && innermost_start < n_specs)
             _reversion_start = innermost_start;
         else
             _reversion_start = 0;
+    }
+
+    // The radix a data-editable descriptor's field is written in: 10 for a
+    // decimal descriptor, 2/8/16 for Bw/Ow/Zw (the read converter appends
+    // the radix as the spec's last character — see fortran_format_to_scanf).
+    int _field_radix(int idx) const {
+        if (idx < 0 || idx >= (int)_r_specs().size()) return 10;
+        const std::string& sp = _r_specs()[idx];
+        if (sp.empty()) return 10;
+        switch (sp.back()) {
+            case 'b': return 2;
+            case 'o': return 8;
+            case 'z': return 16;
+            default: return 10;
+        }
+    }
+
+    // A DT edit descriptor edits its item through the item's OWN defined-I/O
+    // procedure, naming it in the format (F2018 13.7.6).  This transpiler
+    // lowers a defined-I/O transfer to a direct call on that procedure, so a
+    // DT descriptor that reaches the runtime is always editing an item that
+    // has none — an intrinsic item, which is exactly the condition gfortran
+    // reports: 5006 with "Missing DTIO procedure or intrinsic type passed
+    // for item N in formatted transfer", followed by the format text and a
+    // caret under the descriptor.  The statement ends at that item.
+    //
+    // The spec the translator emits for DT is the marker "%<col>T": <col> is
+    // the caret's 0-based column (it rides in the width slot, which no
+    // numeric conversion reads because this spec is never scanf-converted).
+    bool _dt_spec_error() {
+        if (read_error || end_of_file || _rejected) return false;
+        if (item_index < 0 || item_index >= (int)_r_specs().size()) return false;
+        const std::string& sp = _r_specs()[item_index];
+        if (sp.size() < 2 || sp[0] != '%' || sp.back() != 'T') return false;
+        _dt_spec = item_index;
+        read_error = true;
+        return true;
     }
 
     void _parse_format_specs() {
@@ -1587,6 +2534,8 @@ struct read_builder {
                 if (*s) {
                     if ((*s == 'l' || *s == 'L') && *(s+1) && std::isalpha((unsigned char)*(s+1)))
                         s += 2;
+                    else if (*s == 'd' && s[1] == 't')
+                        s += 2;   // %dt — the DEFINED-I/O descriptor, one word
                     else if (*s == '*')
                         s += 3; // %*c (skip)
                     else
@@ -1609,7 +2558,14 @@ struct read_builder {
         }
     }
 
-    bool ok() const { return !read_error; }
+    bool ok() {
+        _finish_nonadv();
+        return !read_error && !_unf_short_record && !_unf_corrupt && !_rejected;
+    }
+    // The end-of-record condition a NON-ADVANCING statement reports through
+    // its EOR= label (F2018 12.6.4.5).  An advancing statement has no such
+    // condition.
+    bool eor() { _finish_nonadv(); return _eor_cond; }
     bool was_eof() const { return end_of_file; }
     // Read one sequential record into _record_buf, returning the number of
     // bytes read (trailing newline excluded), or 0 when the stream is at
@@ -1722,6 +2678,11 @@ struct read_builder {
             if (nl != nullptr) {
                 n = (int)(nl - _record_buf);
                 saw_nl = true;
+                // A CR immediately before the newline is a DOS record
+                // TERMINATOR, not data (gfortran's extension): a record
+                // written as '1'//achar(13) is the value 1, and the field's
+                // trailing '\r' would otherwise make the numeric parse fail.
+                if (n > 0 && _record_buf[n - 1] == '\r') _record_buf[--n] = '\0';
             } else if (!feof(fp)) {
                 n = (int)strlen(_record_buf);
                 if (n < (int)sizeof(_record_buf) - 1) n = (int)sizeof(_record_buf) - 1;
@@ -1756,6 +2717,8 @@ struct read_builder {
             if (saw_nl) break;
         }
         _record_buf[n] = '\0';
+        if (saw_nl && n > 0 && _record_buf[n - 1] == '\r')
+            _record_buf[--n] = '\0';
         _record_ended_with_nl = saw_nl;
         // First read: decide the regime.  A NORMAL buffered stream keeps libc
         // read-ahead after a bulk fread (rdptr < rdend); a stream whose
@@ -1778,6 +2741,17 @@ struct read_builder {
             // Unopened unit: always an error condition (not EOF)
             read_error = true;
             end_of_file = false;
+            return;
+        }
+        if (_reject_rec_on_sequential()) {
+            // REC= requires a DIRECT connection (F2018 12.5.3.1: the
+            // specifier "shall not appear unless the connection is ...
+            // direct"), so a sequential connection makes the statement an
+            // ERROR, never a transfer.  Seeking and reading the file anyway
+            // answered IOSTAT 0 — and an unopened unit is implicitly given a
+            // SEQUENTIAL connection, which is exactly the state this case
+            // starts in (measured: read_rec_iostat's ``read(11, rec=21,
+            // iostat=ios, err=15)`` fell through instead of taking ERR=).
             return;
         }
         if (rec_num != 0) {
@@ -1805,7 +2779,11 @@ struct read_builder {
             }
         } else {
             _record_len = _read_sequential_record();
-            if (_record_len == 0 && (feof(fp) || end_of_file)) {
+            // An EMPTY record terminates with its newline: it is a record
+            // of nothing, not end-of-file, even though the read-ahead has
+            // already set feof() past that newline.
+            if (_record_len == 0 && !_record_ended_with_nl
+                    && (feof(fp) || end_of_file)) {
                 end_of_file = true;
             } else if (ferror(fp)) {
                 read_error = true;
@@ -1821,6 +2799,11 @@ struct read_builder {
     bool _read_next_record() {
         _record_buf[0] = '\0';
         _record_len = 0;
+        if (_reject_rec_on_sequential()) {
+            // Same rule as ``_consume_record``: REC= on a sequential
+            // connection is an error, not a transfer.
+            return false;
+        }
         if (rec_num != 0) {
             rec_num++;
             _seek_to_record();
@@ -1850,7 +2833,11 @@ struct read_builder {
             }
         } else {
             _record_len = _read_sequential_record();
-            if (_record_len == 0 && (feof(fp) || end_of_file)) {
+            // An EMPTY record terminates with its newline: it is a record
+            // of nothing, not end-of-file, even though the read-ahead has
+            // already set feof() past that newline.
+            if (_record_len == 0 && !_record_ended_with_nl
+                    && (feof(fp) || end_of_file)) {
                 end_of_file = true;
                 iostat_ptr.assign(iostat_end);
                 return false;
@@ -1865,7 +2852,53 @@ struct read_builder {
         return true;
     }
 
-    read_builder&& rec(int r) { rec_num = r; return std::move(*this); }
+    read_builder&& rec(int r) {
+        rec_num = r;
+        // A record number is meaningless on a STREAM connection (F2018
+        // 12.5.3.1); refuse the statement with the reference's code and
+        // message instead of reading at a bogus offset.
+        if (r != 0) {
+            try {
+                if (units().get_info(unit_num).is_stream) {
+                    _rejected = true;
+                    _reject_code = 5001;
+                    _reject_msg = "Record number not allowed for stream "
+                                  "access data transfer";
+                }
+            } catch (...) {}
+        }
+        return std::move(*this);
+    }
+
+    // ── Is THIS statement a direct-access one on a SEQUENTIAL connection? ──
+    // A record number is meaningful only on a DIRECT connection (F2018
+    // 12.5.3.1), so REC= on any other connection is an error the statement
+    // reports — never a transfer.  The connection's OWN flag is the
+    // authority (``UnitInfo::is_sequential``, assigned only by
+    // ``set_access``); re-parsing the access string here would be a second
+    // statement of the same fact (see the flags' note in unit_manager.h).
+    // An unopened unit is implicitly connected as SEQUENTIAL by
+    // ``get_transfer_fp``, so it answers true here too — which is what
+    // gfortran reports (IOSTAT 5001 for both the implicit and an explicit
+    // ``ACCESS='SEQUENTIAL'`` unit, verified against the reference
+    // compiler).
+    bool _rec_on_sequential_connection() const {
+        if (rec_num == 0 || unit_num <= 0) return false;
+        try { return units().get_info(unit_num).is_sequential; }
+        catch (...) { return false; }
+    }
+    // The one statement of the rule, called at the head of every transfer
+    // path (no-item, scalar item, array item, record advance).  Rejecting
+    // the statement here — rather than merely answering a different IOSTAT
+    // afterwards — also keeps the invalid REC= from moving the sequential
+    // stream, which is the difference between an error and a silent
+    // transfer of the wrong record.
+    bool _reject_rec_on_sequential() {
+        if (!_rec_on_sequential_connection()) return false;
+        read_error = true;
+        end_of_file = false;
+        return true;
+    }
     read_builder&& pos(f2c_i4 p) { 
         // Fortran stream POS= is 1-based byte position → C: seek to (p-1)
         if (fp && p > 0) { fseeko(fp, (off_t)(p - 1), SEEK_SET); clearerr(fp); }
@@ -1915,23 +2948,109 @@ struct read_builder {
         if (r > 0) _pread_base += r;
         return r < 0 ? 0 : static_cast<size_t>(r);
     }
+    // DECIMAL= (F2018 R1215) as a statement specifier.
+    template<typename S>
+    read_builder&& decimal(const S& v) {
+        _set_decimal(v);
+        return std::move(*this);
+    }
     read_builder&& end(int lbl) { end_label = lbl; return std::move(*this); }
     read_builder&& err(int lbl) { err_label = lbl; return std::move(*this); }
+    // ADVANCE='NO' (F2018 12.6.4.5): the statement leaves the connection
+    // positioned INSIDE the current record, so the next non-advancing READ
+    // continues it.  Resume the pending record now, at construction time —
+    // the builder cannot be moved into the generated statement's scope and
+    // still know that.
+    read_builder&& advance(const char* v) {
+        if (v && strcasecmp(v, "NO") == 0) {
+            _adv_no = true;
+            if (unit_num > 0) {
+                try {
+                    auto& _i = units().get_info(unit_num);
+                    if (_i.nonadv_pending) {
+                        _nonadv_active = true;
+                        _record_len = _i.nonadv_len;
+                        if (_record_len > (int)sizeof(_record_buf) - 1)
+                            _record_len = (int)sizeof(_record_buf) - 1;
+                        std::memcpy(_record_buf, _i.nonadv_buf, (size_t)_record_len);
+                        _record_buf[_record_len] = '\0';
+                        _record_offset = _i.nonadv_off;
+                        _record_ended_with_nl = true;
+                    }
+                } catch (...) {}
+            }
+            _nonadv_base = (size_t)_record_offset;
+        }
+        return std::move(*this);
+    }
+    read_builder&& eor(int lbl) { eor_label = lbl; return std::move(*this); }
+    template<typename T>
+    read_builder&& size(T& v) { size_out.bind(v); return std::move(*this); }
     template<typename T>
     read_builder&& iostat(T& v) { iostat_ptr.bind(v); return std::move(*this); }
+    // IOMSG= (F2018 R1213): the statement defines it to the message for the
+    // error condition it met.  Any CHARACTER object a call site can name
+    // answers data()/capacity() (fstring<N>, fstring_view, substr_proxy).
+    template<typename S>
+    read_builder&& iomsg(S& s) {
+        iomsg_ptr.bind(s.data(), (size_t)s.capacity());
+        return std::move(*this);
+    }
+
+    // ── Bytes left in the CURRENT unformatted sequential record ──
+    // -1 when this read is not a sequential unformatted record read (a
+    // DIRECT record is bounded by RECL, and a STREAM has no markers).
+    long _unf_seq_remaining() {
+        if (rec_num != 0 || _unformatted_rec_data_size < 0) return -1;
+        if (_is_stream()) return -1;
+        long here = _unf_pread()
+                  ? (long)(_pread_base - _unformatted_rec_start_pos)
+                  : (long)(ftell(fp) - _unformatted_rec_start_pos);
+        return (long)_unformatted_rec_data_size - here;
+    }
+
+    // Read up to *n* bytes of the current unformatted record's DATA,
+    // stopping at the record boundary: the trailer marker is not data, and
+    // reading into it both wrote garbage into the item and desynced the
+    // marker chain (measured: a 3-character list over a 1-byte record
+    // consumed the marker and the next record's header).
+    //   - the list asked for more than the record holds  → 5016 (short)
+    //   - the file ended inside a record that promised more → 5017 (corrupt)
+    size_t _unf_seq_read(void* p, size_t n) {
+        long rem = _unf_seq_remaining();
+        const bool seq = rem >= 0;
+        if (seq && (long)n > rem) {
+            n = rem > 0 ? (size_t)rem : 0;
+            _unf_short_record = true;
+        }
+        size_t got = _unf_pread() ? _unf_pread_bytes(p, n)
+                                  : std::fread(p, 1, n, fp);
+        // A physical shortfall INSIDE a record whose header promised more
+        // is a broken unformatted structure, never end-of-file.  A DIRECT
+        // record's shortfall is that record's own error (reported by the
+        // caller as DIRECT_READ_SHORT), so the flag stays sequential-only.
+        if (got < n && seq) _unf_corrupt = true;
+        return got;
+    }
 
     // ── Direct-access seek ──
+    // Once per STATEMENT: every item of a direct READ transfers from the
+    // SAME record, continuing where the previous item stopped.  Seeking
+    // per item sent each item back to the record start, so
+    // ``READ(10, rec=1) i, j`` read the first value twice and never
+    // noticed a record too short for its list.
     void _seek_to_record() {
-        if (rec_num != 0 && fp) {
-            auto& info = units().get_info(unit_num);
-            if (info.recl > 0) {
-                if (_unf_pread()) {
-                    // Adopted stream: reposition the TRACKED offset, never the
-                    // shared kernel offset (see _unf_pread).
-                    _pread_base = (int64_t)(rec_num - 1) * info.recl;
-                } else {
-                    fseeko(fp, (off_t)(rec_num - 1) * info.recl, SEEK_SET);
-                }
+        if (rec_num == 0 || !fp) return;
+        if (_direct_seek_done) return;
+        _direct_seek_done = true;
+        auto& info = units().get_info(unit_num);
+        if (info.recl > 0) {
+            if (_unf_pread()) {
+                // Adopted stream: reposition the TRACKED offset, never the
+                // shared kernel offset (see _unf_pread).
+                _pread_base = (int64_t)(rec_num - 1) * info.recl;
+            } else {
+                fseeko(fp, (off_t)(rec_num - 1) * info.recl, SEEK_SET);
             }
         }
     }
@@ -1984,15 +3103,84 @@ struct read_builder {
               && !is_fstring<std::decay_t<X>>::value
               && !is_fstring_dyn<std::decay_t<X>>::value> {};
 
+    // Does the format text carry a DT edit descriptor?  A cheap pre-test so
+    // the parse below runs only for the formats that can answer _dt_item();
+    // every other format keeps the ordinary parse its own path performs (with
+    // the BN/BZ/P scan that goes with it).
+    bool _fmt_has_dt() const {
+        if (!fmt) return false;
+        for (const char* q = fmt; *q; ++q) {
+            if (*q == '\'' || *q == '"') {          // quoted literal text
+                char quote = *q++;
+                while (*q && *q != quote) ++q;
+                if (!*q) break;
+                continue;
+            }
+            if (toupper((unsigned char)q[0]) != 'D') continue;
+            if (toupper((unsigned char)q[1]) != 'T') continue;
+            // `DT` is the descriptor, not the `D` one followed by a literal
+            // `T`: the next character must not continue a descriptor body.
+            char n = q[2];
+            if (n == '\0' || n == ',' || n == ')' || n == '/' || n == ' ' ||
+                n == '\'' || n == '"' || n == '(' ||
+                std::isalpha((unsigned char)n) || n == '_')
+                return true;
+        }
+        return false;
+    }
+
+    // Does the spec at the current item index say the item is transferred by
+    // a DT edit descriptor?  Answered by the FORMAT alone, so it is checked
+    // before anything about the unit: gfortran reports the descriptor/item
+    // mismatch as the statement's first condition, even on a unit that is not
+    // connected (measured: `read(10,fmt='(dt)',iostat=ios) i` is 5006 with
+    // unit 10 closed).
+    bool _dt_item() {
+        if (!fmt || is_unformatted) return false;
+        if (!_fmt_has_dt()) return false;
+        if (!specs_parsed) {
+            // Only a DT-bearing format reaches here, so taking the parse now
+            // (with the record breaks the ordinary path would have computed
+            // in the same block) leaves that path nothing to redo.
+            _parse_format_specs();
+            _parse_record_breaks();
+            specs_parsed = true;
+        }
+        if (item_index >= n_specs) return false;
+        const std::string& sp = _r_specs()[item_index];
+        return sp == "%dt";
+    }
+    // A DT item that no defined-I/O procedure can transfer: the error
+    // condition of F2018 13.7.6 / 12.6.4.8, reported with the processor's own
+    // message.  Measured on gfortran 15.2: IOSTAT 5006 and IOMSG =
+    // "Missing DTIO procedure or intrinsic type passed for item 1 in
+    // formatted transfer".
+    void _dtio_reject() {
+        dtio_error = true;
+        read_error = true;
+        iostat_ptr.assign(5006);
+        iomsg_ptr.assign(
+            "Missing DTIO procedure or intrinsic type passed for item 1 in "
+            "formatted transfer");
+    }
+
     template<typename Arr,
              std::enable_if_t<is_read_array<Arr>::value, int> = 0>
     read_builder& operator,(Arr& arr) {
+        // The statement already met an error or the end of its input: F2018
+        // 12.11 makes that end the data transfer, so no LATER item may
+        // consume anything.  Without this the next item read the FOLLOWING
+        // record, so one malformed value silently ate a record
+        // (measured: gap_dg_read_bang's four reads of one scratch file).
+        if (read_error || end_of_file || _rejected) return *this;
+        if (_dt_item()) { _dtio_reject(); return *this; }
         if (!fp && !_src) {
             // Reading from an unopened unit: always treat as an error (not EOF)
             read_error = true;
             end_of_file = false;
             return *this;
         }
+        if (_reject_rec_on_sequential()) return *this;
         using T = std::remove_pointer_t<decltype(std::declval<Arr&>().data())>;
         size_t n = static_cast<size_t>(arr.capacity());
         if (is_unformatted) {
@@ -2004,16 +3192,54 @@ struct read_builder {
             // as "record does not exist" (_direct_record_oob).  Short-circuit
             // the request before calling fread.
             if (n == 0) return *this;
-            if (_unf_pread()) {
-                size_t _want = sizeof(T) * n;
-                size_t _got = _unf_pread_bytes(arr.data(), _want);
-                if (_got == 0) _direct_record_oob();
-                else if (_got < _want) _direct_record_short();
-            } else {
-                size_t _got = fread(arr.data(), sizeof(T), n, fp);
-                if (_got == 0) _direct_record_oob();
-                else if (_got < n) _direct_record_short();
+            // A SECTION's elements need not be adjacent: a strided section
+            // (``bda(1:9:2)``) is a proxy whose ``data()`` is its FIRST
+            // element and whose next element sits ``stride`` slots away.
+            // Reading one contiguous run into ``data()`` therefore filled the
+            // backing store sequentially and left every second element of the
+            // section untouched (measured: gap_dg_direct_io_10's DIRECT
+            // round-trip, whose three sections — two strided — came back
+            // shifted).  The operand's own element accessor is the authority
+            // on where element i lives, so a non-contiguous operand is read
+            // element by element through it; a contiguous one keeps the
+            // single bulk transfer.
+            bool _contiguous = true;
+            if constexpr (has_size_and_bracket<Arr>::value) {
+                if (n > 1)
+                    _contiguous = static_cast<const void*>(&arr.flat_elem(1))
+                               == static_cast<const void*>(arr.data() + 1);
             }
+            if (!_contiguous) {
+                for (size_t _i = 0; _i < n; ++_i) {
+                    (*this), arr.flat_elem(static_cast<int>(_i));
+                }
+                return *this;
+            }
+            size_t _want = sizeof(T) * n;
+            size_t _got = 0;
+            if constexpr (_is_arr_type<std::decay_t<Arr>>::value) {
+                // An OWNING (or whole-array view) operand: its elements are
+                // one contiguous run, so the record transfers in one read.
+                _got = _unf_seq_read(arr.data(), _want);
+            } else {
+                // A SECTION-shaped operand (``a(1:9:2)``, a part reference):
+                // it states its own element sequence through flat_elem, and
+                // a stepped section's elements are NOT adjacent.  Reading the
+                // record into data() therefore wrote the run CONTIGUOUSLY
+                // from the section's first element — measured on
+                // gap_dg_direct_io_10: `read(48,rec=3) bda(1:9:2), ...`
+                // filled bda(1..5) with the two interleaved sections' values
+                // instead of bda(1),bda(3),... The elements are transferred
+                // in array element order (F2018 9.5.3.3), one at a time.
+                for (size_t _i = 0; _i < n; ++_i) {
+                    size_t _one = _unf_seq_read(&arr.flat_elem((int)_i), sizeof(T));
+                    _got += _one;
+                    if (_one < sizeof(T)) break;
+                }
+            }
+            if (_got == 0 && !_unf_short_record && !_unf_corrupt)
+                _direct_record_oob();
+            else if (_got < _want) _direct_record_short();
         } else {
             for (size_t _i = 0; _i < n; ++_i) {
                 (*this), arr.flat_elem(_i);
@@ -2022,6 +3248,33 @@ struct read_builder {
         return *this;
     }
 
+    // A READ item that is an ARRAY OPERAND through the runtime's
+    // ``to_arr()`` hook but owns no storage of its own — a whole-array part
+    // reference (``time%year``), a section view.  It is an array to Fortran
+    // (F2018 9.7.2), so the item reads into its elements; the materialized
+    // temporary is read and then written back through the reference's own
+    // assignment, which walks the base.  Without this the operand fell to the
+    // SCALAR item path and the READ transferred nothing (measured:
+    // gap_dg_arrayio_12's ``read (cdate(:)(1:4),'(i4)') time%year``).
+    // A READ item that the generated C++ renders as a PROXY PRVALUE — an
+    // array section (``a(1:3)``, ``a(1:9:2)``) or a substring (``s(1:n)``) —
+    // cannot bind to the lvalue item overloads below, so overload resolution
+    // fell through to the BUILT-IN comma operator and the READ transferred
+    // nothing (measured: ``read(10) str1(1:len)`` left the target blank, and
+    // every array section in a READ list was dropped).  A proxy is a WRITABLE
+    // HANDLE into the object it names, so binding the temporary is exact: the
+    // writes go through to that array or string, which outlives the
+    // statement.  Restricted to prvalues so the lvalue overloads keep owning
+    // the ordinary case (and so neither template can be ambiguous with them).
+    template<typename Arr, std::enable_if_t<
+        is_read_array<Arr>::value && std::is_rvalue_reference_v<Arr&&>
+        && !is_implied_do<std::decay_t<Arr>>::value, int> = 0>
+    read_builder& operator,(Arr&& arr) { return (*this), arr; }
+
+    template<typename T, std::enable_if_t<
+        !is_read_array<T>::value && std::is_rvalue_reference_v<T&&>
+        && !is_implied_do<std::decay_t<T>>::value, int> = 0>
+    read_builder& operator,(T&& val) { return (*this), val; }
     // Scalar item.  Explicitly NOT for an array-shaped operand: the array
     // overload above deduces equally well for ``f2c::arr`` / ``farrs_view``,
     // so without this the two are ambiguous.  Both sides ask the SAME
@@ -2029,6 +3282,21 @@ struct read_builder {
     template<typename T,
              std::enable_if_t<!is_read_array<T>::value, int> = 0>
     read_builder& operator,(T& val) {
+        if (read_error || end_of_file || _rejected) return *this;
+        if (_dt_item()) { _dtio_reject(); return *this; }
+        if constexpr (_has_to_arr<std::decay_t<T>>::value) {
+            // An ARRAY operand with no storage of its own — a whole-array
+            // part reference (``time%year``), a section view.  It is an
+            // array to Fortran (F2018 9.7.2), so the item reads into its
+            // elements: the materialized temporary is read and then written
+            // back through the reference's own assignment, which walks the
+            // base.  Without this the operand fell to the scalar path and
+            // the READ transferred nothing (measured: gap_dg_arrayio_12).
+            auto _tmp = val.to_arr();
+            (*this), _tmp;
+            val = _tmp;
+            return *this;
+        }
         if (!fp && !_src) {
             // No file attached / no internal source: reading from an unopened unit.
             // gfortran: sequential → END= branch (end_of_file), direct → ERR= branch (read_error)
@@ -2047,6 +3315,7 @@ struct read_builder {
 #endif
             return *this;
         }
+        if (_reject_rec_on_sequential()) return *this;
         // COMMON block members are f2c::common_ref<T>, a transparent
         // non-owning reference wrapper.  Unwrap to the underlying value
         // so the integral/floating/string branches below read into the
@@ -2057,6 +3326,24 @@ struct read_builder {
             using _VT = typename std::decay_t<T>::value_type;
             return (*this), static_cast<_VT&>(val);
         }
+        // A COMPLEX item under a FORMAT is transferred by TWO successive real
+        // edit descriptors — real part, then imaginary part (F2018 13.7.5.2.3
+        // with 12.6.4), each consuming one descriptor of the format and, when
+        // it has only one, its own record through reversion.  The split must
+        // precede the descriptor dispatch, which has no numeric arm for a
+        // complex and would otherwise transfer NOTHING (measured:
+        // gap_dg_read_float_3's `(2F6.2,2E10.3,2E11.4,2E8.1)` over four
+        // COMPLEX items read eight zero components).  The list-directed path
+        // is untouched: there a complex IS one item, taken as a (re,im) pair
+        // by read_complex_pair below.
+        if constexpr (std::is_same_v<std::decay_t<T>, f2c_c8> ||
+                      std::is_same_v<std::decay_t<T>, f2c_c16>) {
+            if (fmt && !is_unformatted) {
+                (*this), val.r;
+                (*this), val.i;
+                return *this;
+            }
+        }
         if (is_unformatted) {
             _unformatted_read_marker();
             _seek_to_record();
@@ -2066,21 +3353,15 @@ struct read_builder {
                 // (mirrors the WRITE side in write.h — sizeof(fstring_view)
                 // is 16, not the string length).
                 size_t _want = val.capacity();
-                if (_unf_pread()) {
-                    size_t _got = _unf_pread_bytes(val.data(), _want);
-                    if (_got == 0) _direct_record_oob();
-                    else if (_got < _want) _direct_record_short();
-                } else {
-                    size_t _got = fread(val.data(), 1, _want, fp);
-                    if (_got == 0) _direct_record_oob();
-                    else if (_got < _want) _direct_record_short();
-                }
-            } else if (_unf_pread()) {
-                if (_unf_pread_bytes(&val, sizeof(T)) != sizeof(T))
+                size_t _got = _unf_seq_read(val.data(), _want);
+                if (_got == 0 && !_unf_short_record && !_unf_corrupt)
                     _direct_record_oob();
+                else if (_got < _want) _direct_record_short();
             } else {
-                if (fread(&val, sizeof(T), 1, fp) == 0)
+                size_t _got = _unf_seq_read(&val, sizeof(T));
+                if (_got == 0 && !_unf_short_record && !_unf_corrupt)
                     _direct_record_oob();
+                else if (_got < sizeof(T)) _direct_record_short();
             }
         } else if (fmt) {
             // Formatted read: parse format once, then use record-based approach
@@ -2160,6 +3441,7 @@ struct read_builder {
                 fresh.r_specs = r_specs;
                 fresh.spec_record_break = _spec_record_break;
                 fresh.spec_x_skip = _spec_x_skip;
+                fresh.spec_tab_col = _spec_tab_col;
                 fresh.n_specs = n_specs;
                 fresh.reversion_start = _reversion_start;
                 fresh.blank_mode = _blank_mode;
@@ -2167,10 +3449,24 @@ struct read_builder {
                 read_fmt_cache_store(fmt, std::move(fresh));
                 }
             }
+            // A DT edit descriptor cannot be executed by the runtime — see
+            // _dt_spec_error().  Detected BEFORE the record is loaded, so the
+            // format error is the condition the statement reports even when
+            // the connection has nothing to read (gfortran answers 5006, not
+            // end-of-file, for `read(10,'(dt)') i` on a fresh unit).
+            if (_dt_spec_error()) return *this;
             // Load a record on first call. Fortran reads ONE record
             // per READ statement; remaining items read from the same record
             // with padding (PAD='YES' default).
-            if (item_index == 0) {
+            if (item_index == 0 && _nonadv_active) {
+                // NON-ADVANCING continuation: the statement resumes inside
+                // the record the PREVIOUS statement left — same buffer, same
+                // offset, and the format restarts at its first spec
+                // (F2018 12.6.4.5).  Loading a fresh record here would
+                // discard the rest of the line, which is what a
+                // character-at-a-time reader depends on.
+                _nonadv_active = false;
+            } else if (item_index == 0) {
                 _record_buf[0] = '\0';
                 _record_offset = 0;
                 _record_len = 0;
@@ -2205,7 +3501,11 @@ struct read_builder {
                     }
                 } else {
                     _record_len = _read_sequential_record();
-                    if (_record_len == 0 && (feof(fp) || end_of_file)) {
+                    // An EMPTY record terminates with its newline: it is a record
+            // of nothing, not end-of-file, even though the read-ahead has
+            // already set feof() past that newline.
+            if (_record_len == 0 && !_record_ended_with_nl
+                    && (feof(fp) || end_of_file)) {
                         // EOF or error: set end_of_file for was_eof() check
                         end_of_file = true;
                         iostat_ptr.assign(iostat_end);
@@ -2255,17 +3555,153 @@ struct read_builder {
                     return *this;
                 }
             }
-            // Record break from '/' in Fortran format: read a new record
-            // before processing this spec
-            if (item_index < n_specs && _spec_record_break[item_index]) {
-                _record_offset = 0;
-                if (!_read_next_record()) return *this;
+            // Record break(s) from '/' in the Fortran format: advance the
+            // stated number of records before processing this spec.  A
+            // single spec can carry more than one break (consecutive record
+            // terminators leave an empty record between them).
+            if (item_index < n_specs) {
+                for (int nb = (int)_spec_record_break[item_index]; nb > 0; --nb) {
+                    _record_offset = 0;
+                    if (!_read_next_record()) return *this;
+                }
             }
             // Read the next value
             if (item_index < n_specs) {
-                // Apply X-editing skip accumulated before this spec (1X, 3X, ...)
+                // Apply X-editing skip accumulated before this spec (1X, 3X,
+                // TRn/TLn, ...) and then a Tn's ABSOLUTE column: Tn replaces
+                // the position rather than advancing it (F2018 13.7.4).
                 _record_offset += _r_xskip()[item_index];
-                if constexpr (is_fstring<T>::value) {
+                {
+                    const auto& _tab = _r_tabcol();
+                    if (item_index < (int)_tab.size() && _tab[item_index] >= 0)
+                        _record_offset = _tab[item_index];
+                }
+                if (_record_offset < 0) _record_offset = 0;
+                // NON-ADVANCING input past the end of its record: the item
+                // cannot receive a value, and the condition is the
+                // END-OF-RECORD one (F2018 12.6.4.5) — reported as -2, never
+                // as an error, and never padded into a value the input does
+                // not hold.
+                if (_adv_no && _record_offset >= _record_len) {
+                    _record_offset = _record_len;
+                    _eor_cond = true;
+                    iostat_ptr.assign(iostat_eor);
+                    read_error = true;
+                    return *this;
+                }
+                // BOZ edit descriptor on INPUT: the field is a bit string in
+                // base 2, 8 or 16 and its VALUE is transferred to the item's
+                // storage (F2018 13.7.2.4).  gfortran extends that to any
+                // item type — a REAL receives the pattern, a CHARACTER
+                // receives the character with that code — which is what the
+                // reference's own round-trip test relies on.  The letter the
+                // scanf translator emitted names the base.
+                int boz_base = 0;
+                {
+                    const std::string& _sp = _r_specs()[item_index];
+                    if (!_sp.empty()) {
+                        switch (_sp.back()) {
+                            case 'b': boz_base = 2;  break;
+                            case 'o': boz_base = 8;  break;
+                            case 'z': boz_base = 16; break;
+                            default: break;
+                        }
+                    }
+                }
+                if (boz_base) {
+                    int w = _r_widths()[item_index];
+                    // Bw with no width (B0) is not a legal INPUT descriptor:
+                    // gfortran reports a format error for it.
+                    if (w <= 0) { read_error = true; return *this; }
+                    int avail = std::max(0, _record_len - _record_offset);
+                    int copy = std::min(w, avail);
+                    // BN (the default) drops embedded blanks, BZ reads them
+                    // as zeros — measured: `(b7)` over "1010 11" is 43, and
+                    // `(bz,b7)` over the same field is 83.
+                    unsigned long long uval = 0;
+                    bool neg = false;
+                    bool seen_digit = false;
+                    for (int _i = 0; _i < w; _i++) {
+                        char _c = (_i < copy) ? _record_buf[_record_offset + _i] : ' ';
+                        if (_c == ' ') {
+                            if (_blank_mode != 2) continue;   // BN: skip
+                            _c = '0';
+                        }
+                        // A sign may precede the digits (measured: `(b2)` over
+                        // "-1" is -1); it negates the bit string and is not a
+                        // bit itself.
+                        if (!seen_digit && (_c == '+' || _c == '-')) {
+                            neg = (_c == '-');
+                            continue;
+                        }
+                        int digit;
+                        if (_c >= '0' && _c <= '9') digit = _c - '0';
+                        else if (_c >= 'a' && _c <= 'f') digit = _c - 'a' + 10;
+                        else if (_c >= 'A' && _c <= 'F') digit = _c - 'A' + 10;
+                        else { read_error = true; break; }          // not a digit
+                        if (digit >= boz_base) { read_error = true; break; }
+                        uval = uval * (unsigned)boz_base + (unsigned long long)digit;
+                        seen_digit = true;
+                    }
+                    // An all-blank field is the value 0 (measured), not an
+                    // input error.
+                    if (neg) uval = (unsigned long long)(-(long long)uval);
+                    _record_offset += w;
+                    if (read_error) return *this;
+                    if constexpr (is_fstring<T>::value
+                                  || is_fstring_dyn<T>::value) {
+                        // CHARACTER item: the character with that code, then
+                        // blanks to the end of the variable (measured: reading
+                        // `(z2)` "67" into character(4) gives "g   ").
+                        std::memset(val.data(), ' ', val.capacity());
+                        if (val.capacity() > 0)
+                            val.data()[0] = (char)(uval & 0xFFu);
+                    } else if constexpr (std::is_floating_point_v<T>) {
+                        // REAL item: the bit pattern.  Built byte by byte with
+                        // the low-order byte first, so it does not depend on
+                        // the host's endianness.
+                        T tmp = static_cast<T>(0);
+                        unsigned char* dst = reinterpret_cast<unsigned char*>(&tmp);
+                        for (size_t _b = 0; _b < sizeof(T); ++_b)
+                            dst[_b] = (unsigned char)((uval >> (8 * _b)) & 0xFFu);
+                        val = tmp;
+                    } else if constexpr (std::is_integral_v<T>) {
+                        // INTEGER item: two's complement in the item's own
+                        // width (`(b32)` all ones is -1, `(z10)` into an 8-byte
+                        // integer keeps all ten hex digits).
+                        val = static_cast<T>(uval);
+                    } else {
+                        read_error = true;
+                    }
+                    if (read_error) return *this;
+                    item_index++;
+                    return *this;
+                }
+                if constexpr (is_fstring<T>::value
+                              || is_fstring_dyn<T>::value) {
+                    // Bw/Ow/Zw on a CHARACTER: the field is a radix integer
+                    // whose low byte is the character's first byte, which is
+                    // how gfortran writes it (`character 'g' -> Z0 "67"`).
+                    if (const int _rdx = _field_radix(item_index); _rdx != 10) {
+                        int _w = _r_widths()[item_index];
+                        if (_w <= 0) _w = (int)val.capacity();
+                        int _avail = std::max(0, _record_len - _record_offset);
+                        int _cp = std::min(_w, _avail);
+                        std::string _fld((size_t)_cp, ' ');
+                        if (_cp > 0)
+                            std::memcpy(_fld.data(), _record_buf + _record_offset,
+                                        (size_t)_cp);
+                        std::string _digits;
+                        for (char _ch : _fld)
+                            if (_ch != ' ') _digits += _ch;
+                        unsigned long long _uv = _digits.empty()
+                            ? 0ull : std::strtoull(_digits.c_str(), nullptr, _rdx);
+                        std::memset(val.data(), ' ', val.capacity());
+                        if (val.capacity() > 0)
+                            val.data()[0] = (char)(unsigned char)(_uv & 0xFFu);
+                        _record_offset += _w;
+                        return *this;
+                    }
                     // A format: Fortran reads w characters from the record.
                     // If the record has fewer than w characters (and PAD='YES',
                     // which is the default), the field is padded with spaces to
@@ -2286,7 +3722,19 @@ struct read_builder {
                             read_error = true;
                             return *this;
                         }
+                        // Non-advancing input that runs past the record end
+                        // meets the END-OF-RECORD condition (F2018 12.6.4.5):
+                        // the field is still PAD='YES'-padded into the
+                        // variable (the normal copy below does that), SIZE=
+                        // counts only the characters the record held, and the
+                        // statement reports -2 rather than an error.
+                        if (_adv_no) {
+                            _eor_cond = true;
+                            iostat_ptr.assign(iostat_eor);
+                        }
                     }
+                    if (_adv_no && _eor_cond && _record_offset > _record_len)
+                        _record_offset = _record_len;
                     // Build the w-char field (pad with spaces if record is short).
                     // w is a RUNTIME value from the format spec (e.g. FORMAT(1024A)
                     // in arpack-ng's mmio.f), so the field buffer is sized by w —
@@ -2419,8 +3867,23 @@ struct read_builder {
                                 }
                             }
                             processed[pi] = '\0';
+                            // Bw/Ow/Zw carry their RADIX as the spec's last
+                            // character (see fortran_format_to_scanf); every
+                            // other integer descriptor is decimal.
+                            int _radix = 10;
+                            {
+                                const std::string& _sp = _r_specs()[item_index];
+                                if (!_sp.empty()) {
+                                    switch (_sp.back()) {
+                                        case 'b': _radix = 2; break;
+                                        case 'o': _radix = 8; break;
+                                        case 'z': _radix = 16; break;
+                                        default: break;
+                                    }
+                                }
+                            }
                             char* end = nullptr;
-                            long v = std::strtol(processed, &end, 10);
+                            long v = std::strtol(processed, &end, _radix);
                             bool complete = (end != processed);
                             if (complete) {
                                 for (const char* p = end; *p; p++) {
@@ -2446,7 +3909,28 @@ struct read_builder {
                             }
                         }
                     } else if constexpr (std::is_floating_point_v<T>) {
-                    if (is_a_format) {
+                    // Bw/Ow/Zw on a REAL: the field is the item's bit
+                    // pattern, which gfortran (an extension) stores back into
+                    // it unchanged (measured: real(4) written with Z0 and read
+                    // with Z32 round-trips).
+                    if (const int _rdx = _field_radix(item_index); _rdx != 10) {
+                        char _proc[128];
+                        int _pi = 0;
+                        for (int _fi = 0; field[_fi] && _pi < (int)sizeof(_proc) - 1; _fi++)
+                            if (field[_fi] != ' ') _proc[_pi++] = field[_fi];
+                        _proc[_pi] = '\0';
+                        unsigned long long _uv = std::strtoull(_proc, nullptr, _rdx);
+                        // The integer's VALUE is the item's bit pattern with
+                        // the field's leftmost digit as the item's most
+                        // significant bit, so the bytes go in from the low
+                        // address upward (little-endian storage).
+                        for (size_t _bi = 0; _bi < sizeof(T); ++_bi) {
+                            ((unsigned char*)&val)[_bi] = (unsigned char)(_uv & 0xFFu);
+                            _uv >>= 8;
+                        }
+                        n = 1;
+                        _record_offset += w;
+                    } else if (is_a_format) {
                         // Fortran A format into floating point: copy raw bytes
                         // directly into the variable (Hollerith semantics).
                         // When the record contains raw binary bytes (from a
@@ -2599,9 +4083,33 @@ struct read_builder {
             // until its `0` sentinel spins forever.  See
             // fortran_number_to_c above.
             int n = 0;
+            ++_list_item_no;   // the ordinal the IOMSG= text names
+            // Publish the rule for the tokenizer: the separator the ACTIVE
+            // DECIMAL= does not allow (see list_foreign_separator).  It stays
+            // set past this item because the rule holds for the whole
+            // statement, and is restored by ~read_builder.
+            if (unit_num > 0) {
+                try {
+                    const std::string& _ds = units().get_info(unit_num).decimal;
+                    if (!_ds.empty()) _set_decimal(_ds.c_str(), false);
+                } catch (...) {}
+            }
+            list_decimal_comma() = (_decimal_comma != 0);
             bool got_token = false;      // a token was read but not parsed
-            if constexpr (is_fstring<T>::value) {
-                std::memset(val.data(), ' ', val.capacity());
+            // A NULL value was read (``c,,c`` or ``r*``).  It leaves its
+            // item unchanged, which is a SUCCESSFUL read — without this the
+            // "a token arrived but would not convert" test below saw the
+            // consumed separator and set read_error.
+            bool got_null = false;
+            if constexpr (is_fstring<T>::value
+                          || is_fstring_dyn<T>::value) {
+                // NOTE: the target is blanked only once a value has actually
+                // been obtained (below).  A NULL value — `c,,c`, a separator
+                // in the value position — leaves its item UNCHANGED
+                // (F2018 13.10.3.2), so blanking here first destroyed the
+                // value the statement was supposed to preserve (measured:
+                // gap_dg_pr121234's `read("  ;;33 ,44 ",*,decimal='comma') a`
+                // must leave `a` as it was).
                 // A delimited character value: F2018 13.10.3.2 — in
                 // list-directed input a character value may be written as
                 // `'abc'` or `"abc"`, and the delimiters are NOT part of the
@@ -2617,9 +4125,24 @@ struct read_builder {
                 // carry the SAME character is what distinguishes a delimited
                 // value from a value that merely starts or ends with a quote.
                 char tok[512];
-                if (read_list_token(fp, tok, sizeof(tok))) {
+                if (next_list_value(fp, _list_rep, tok, sizeof(tok),
+                                    got_null) && !got_null && tok[0]) {
+                    // Under DECIMAL='COMMA' the comma is the DECIMAL POINT,
+                    // so it is neither a separator nor data in a CHARACTER
+                    // value: libgfortran reports it and leaves the item
+                    // alone (measured on gfortran 15.2: a list-directed read
+                    // of "33,44" into CHARACTER with DECIMAL='comma' is
+                    // 5010 and the variable keeps its old value).
+                    if (list_decimal_comma() && std::strchr(tok, ',')) {
+                        got_token = true;
+                        iomsg_ptr.assign(
+                            "Comma not allowed as separator with DECIMAL='comma'");
+                    } else {
+                    std::memset(val.data(), ' ', val.capacity());
                     const char* src = tok;
                     size_t len = std::strlen(tok);
+                    // The tokenizer already keeps a quoted value whole (see
+                    // read_list_token), so only the delimiters are stripped.
                     if (len >= 2 && (tok[0] == '\'' || tok[0] == '"')
                             && tok[len - 1] == tok[0]) {
                         tok[len - 1] = '\0';
@@ -2631,6 +4154,7 @@ struct read_builder {
                     std::memcpy(val.data(), src,
                                 std::min(std::strlen(src), val.capacity()));
                     n = 1;
+                    }
                 }
             } else if constexpr (is_f2c_logical<T>::value) {
                 // List-directed LOGICAL: the token is T/t/F/f, or the
@@ -2640,30 +4164,58 @@ struct read_builder {
                 // the bare `fscanf("%s")` at the end of this chain and its raw
                 // bytes were written straight into the logical object.
                 char tok[256];
-                if (read_list_token(fp, tok, sizeof(tok))) {
+                if (next_list_value(fp, _list_rep, tok, sizeof(tok),
+                                    got_null) && !got_null && tok[0]) {
                     const char* q = tok;
                     while (*q == ' ' || *q == '.') ++q;
-                    val = static_cast<T>((*q == 'T' || *q == 't') ? F2C_LOGICAL_TRUE_4 : 0);
-                    n = 1;
+                    // A logical input value is T/F (optionally dotted, and
+                    // optionally followed by the rest of the word).  Any
+                    // OTHER token is an input error — the old rule accepted
+                    // every token as .FALSE., so a malformed record read
+                    // "successfully" and took no ERR= branch (measured:
+                    // `READ(10,*,ERR=80) ltype` on "dddd dddd" succeeded).
+                    const char _c = (char)toupper((unsigned char)*q);
+                    if (_c == 'T' || _c == 'F') {
+                        val = static_cast<T>(_c == 'T' ? F2C_LOGICAL_TRUE_4 : 0);
+                        n = 1;
+                    } else {
+                        got_token = true;
+                        // A token that BEGINS with a digit was taken as a
+                        // repeat count first (libgfortran's parse_repeat runs
+                        // before the logical body): `3.4` is the digits "3"
+                        // followed by something that is not '*', which is the
+                        // Bad-repeat-count condition, not a bad logical.
+                        _list_bad((tok[0] >= '0' && tok[0] <= '9')
+                                  ? LIE_REPEAT : LIE_LOGICAL);
+                    }
                 }
-            } else if constexpr (std::is_same_v<T, f2c_i4>
-                                 || std::is_same_v<T, int>) {
+            } else if constexpr (std::is_integral_v<T>) {
+                // EVERY integer kind reads as a decimal TOKEN: the Fortran
+                // value is a number, and the storage width is a property of
+                // the declaration, not of how the item is read.  Listing the
+                // kinds was a second, narrower statement of "this is an
+                // integer" and it missed INTEGER*1 / INTEGER*2, which fell to
+                // the byte-wise ``fscanf("%s")`` below — that wrote the
+                // token's CHARACTERS into the two-byte object, so
+                // gap_dg_unit_1's ``read(lun,*) anum`` over an INTEGER(KIND=2)
+                // turned the written 5 into 53 (the bytes '5' and '\0').
+                // The WRITE side carries dedicated small-kind branches; the
+                // read side needs none, because strtoll already answers the
+                // value for any width.
                 char tok[256];
-                if (read_list_token(fp, tok, sizeof(tok))) {
+                if (next_list_value(fp, _list_rep, tok, sizeof(tok),
+                                    got_null) && !got_null && tok[0]) {
+                    if (!normalize_decimal_point(tok)) {
+                        got_token = true;
+                        _list_bad(LIE_INTEGER);
+                    } else {
                     char* stop = nullptr;
                     long long iv = std::strtoll(tok, &stop, 10);
                     // A REAL-looking token assigned to an INTEGER is a
                     // conversion error, not a silent truncation.
                     if (stop != tok && *stop == '\0') { val = (T)iv; n = 1; }
-                    else got_token = true;
-                }
-            } else if constexpr (std::is_same_v<T, f2c_i8>) {
-                char tok[256];
-                if (read_list_token(fp, tok, sizeof(tok))) {
-                    char* stop = nullptr;
-                    long long iv = std::strtoll(tok, &stop, 10);
-                    if (stop != tok && *stop == '\0') { val = (T)iv; n = 1; }
-                    else got_token = true;
+                    else { got_token = true; _list_bad(LIE_INTEGER); }
+                    }
                 }
             } else if constexpr (std::is_same_v<T, f2c_r4>
                                  || std::is_same_v<T, float>
@@ -2671,9 +4223,11 @@ struct read_builder {
                                  || std::is_same_v<T, double>) {
                 char tok[256];
                 double dv = 0.0;
-                if (read_list_token(fp, tok, sizeof(tok))) {
-                    if (parse_fortran_number(tok, dv)) { val = (T)dv; n = 1; }
-                    else got_token = true;
+                if (next_list_value(fp, _list_rep, tok, sizeof(tok),
+                                    got_null) && !got_null && tok[0]) {
+                    if (normalize_decimal_point(tok)
+                            && parse_fortran_number(tok, dv)) { val = (T)dv; n = 1; }
+                    else { got_token = true; _list_bad(LIE_REAL); }
                 }
             } else if constexpr (std::is_same_v<T, f2c_c8>
                                  || std::is_same_v<T, f2c_c16>) {
@@ -2684,11 +4238,12 @@ struct read_builder {
                 // the complex object, which both produced garbage values and
                 // left the stream short of the record boundary.
                 double cr = 0.0, ci = 0.0;
-                int r = read_complex_pair(fp, cr, ci);
+                int r = read_complex_pair(fp, cr, ci, _list_rep);
                 if (r > 0) { val = T((decltype(val.r))cr, (decltype(val.r))ci); n = 1; }
-                else if (r < 0) got_token = true;
+                else if (r < 0) { got_token = true; _list_bad(LIE_COMPLEX); }
             } else
                 n = fscanf(fp, "%s", reinterpret_cast<char*>(&val));
+            if (n >= 1 || got_null) _list_item_ok = true;
             if (n >= 1) clearerr(fp);
             // A token that arrived but would not convert is an error on its
             // own account — the `!feof` test below must not excuse it.  It
@@ -2699,7 +4254,7 @@ struct read_builder {
             // the record "20. *" took the success branch).  The `!feof`
             // form remains right for the `fscanf` branches above, where a
             // failed conversion consumes nothing and so cannot reach EOF.
-            else if (got_token || !feof(fp)) read_error = true;
+            else if (got_token || (!got_null && !feof(fp))) read_error = true;
             // Nothing was available because the input is exhausted: that is
             // end-of-file, and `READ(u,*,END=n)` must be able to see it.
             // The formatted paths set `end_of_file` themselves (via
@@ -2721,8 +4276,8 @@ struct read_builder {
         return *this;
     }
 
-    template<typename Func>
-    read_builder& operator,(const implied_do<Func>& ido) {
+    template<typename Func, typename R>
+    read_builder& operator,(const implied_do<Func, R>& ido) {
         ido.for_each([this](auto&& val) {
             (*this), val;
         });
@@ -2730,6 +4285,16 @@ struct read_builder {
     }
 
     ~read_builder() {
+        _finish_nonadv();
+        _finish_body();
+    }
+
+    void _finish_body() {
+        if (_finished) return;
+        _finished = true;
+        // The tokenizer's DECIMAL= rule belongs to this statement (see
+        // list_decimal_comma); nothing outside it may inherit it.
+        list_decimal_comma() = false;
         if (_src && !fp) {
             // Internal-source mode: no FILE* record-boundary fixup.  The
             // iostat decision mirrors the gfortran internal-file path below:
@@ -2742,15 +4307,20 @@ struct read_builder {
 #else
                 iostat_ptr.assign(direct_record_error == DIRECT_READ_OOB ? 5002 : 5016);
 #endif
+            } else if (dtio_error) {
+                // The DT item condition, with the code and message
+                // _dtio_reject already assigned.
             } else if (read_error) {
                 iostat_ptr.assign((rec_num != 0) ? 5001 : 5005);
             } else if (end_of_file) {
-                // Internal buffer exhausted.  gfortran internal files: EOF
-                // after successful reads is NOT an error (records pad with
-                // spaces).  ifort reports EOF (-1) when a further record is
-                // requested past the buffer end.
+                // Internal buffer exhausted.  A FORMATTED internal read pads
+                // a short record with spaces (PAD='YES'), so running out is
+                // not an error there; a LIST-DIRECTED one has no fields to
+                // pad — the value list simply has no more values, which is
+                // the end-of-file condition (measured: reading four reals
+                // from ' 1.0 1.0 1.0' answers -1 under gfortran).
 #if defined(F2C_COMPILER_GFORTRAN)
-                if (!read_error) iostat_ptr.assign(0);
+                if (!read_error && fmt) iostat_ptr.assign(0);
                 else iostat_ptr.assign(iostat_end);
 #else
                 iostat_ptr.assign(iostat_end);
@@ -2788,11 +4358,18 @@ struct read_builder {
                     f2c::f2c_sync_fortran_logical_position(unit_num, fp, units().adopted_read_offset(unit_num));
                     return;
                 }
-                // For empty-format READ (just advance record), consume until newline
+                // For empty-format READ (just advance record), consume until
+                // newline — but ONLY when the record read stopped short of
+                // it.  ``_consume_record`` already read the record through
+                // its newline, and consuming to the NEXT one swallowed a
+                // whole record per such READ (measured: gap_dg_read_x_eof
+                // lost its third record).
                 if (read_fmt_detail::fmt_is_dataless(fmt)) {
-                    int c;
-                    do { c = fgetc(fp); } while (c != '\n' && c != EOF);
-                    clearerr(fp);
+                    if (!_record_ended_with_nl) {
+                        int c;
+                        do { c = fgetc(fp); } while (c != '\n' && c != EOF);
+                        clearerr(fp);
+                    }
                 } else {
                     // The record-boundary probe below exists ONLY for
                     // records whose read stopped mid-record (longer than
@@ -2849,6 +4426,18 @@ struct read_builder {
                 // is exhausted, where the file is simply exhausted too).
                 if (!end_of_file) {
                     int c = fgetc(fp);
+                    // Nothing was consumed by this statement AT ALL and the
+                    // input is already exhausted: that is the end-of-file
+                    // condition (F2018 12.11), which an empty list
+                    // (`read(u,*,iostat=ios)`) is defined to report.  Without
+                    // this the discard loop below skipped to EOF and the read
+                    // still answered 0, so a driver looping until `ios /= 0`
+                    // spun forever (measured: gap_dg_list_read_8's `i /= 4`).
+                    // A read that DID take values keeps its success: a last
+                    // record without a trailing newline ends here too.
+                    if (c == EOF && !_list_item_ok && !read_error) {
+                        end_of_file = true;
+                    }
                     while (c != '\n' && c != EOF)
                         c = fgetc(fp);
                     clearerr(fp);
@@ -2902,7 +4491,50 @@ struct read_builder {
                 }
             }
 
-            if (direct_record_error != DIRECT_READ_OK) {
+            if (_rejected) {
+                // Refused before any transfer (invalid REC= on this
+                // connection): report its own code and message.
+                read_error = true;
+                iostat_ptr.assign(_reject_code);
+                iomsg_ptr.assign(_reject_msg);
+            } else if (_dt_spec >= 0) {
+                // A DT descriptor edited an item that has no defined-I/O
+                // procedure (see _dt_spec_error).  gfortran's message names
+                // the item's 1-based position in the I/O list, then repeats
+                // the format with a caret under the descriptor.
+                read_error = true;
+                end_of_file = false;
+                iostat_ptr.assign(5006);
+                std::string _m =
+                    "Missing DTIO procedure or intrinsic type passed for item ";
+                _append_uint(_m, (unsigned)(_dt_spec + 1));
+                _m += " in formatted transfer\n";
+                if (fmt) _m += fmt;
+                _m += '\n';
+                {
+                    int _col = 0;
+                    if (_dt_spec < (int)_r_widths().size())
+                        _col = _r_widths()[_dt_spec];
+                    if (_col > 0) _m.append((size_t)_col, ' ');
+                }
+                _m += '^';
+                iomsg_ptr.assign(_m.c_str());
+            } else if (_unf_corrupt) {
+                // The record's header promised data the file does not hold.
+                // This is a broken structure, NOT end-of-file, even though
+                // the physical read ended at EOF (gfortran 5017).
+                read_error = true;
+                end_of_file = false;
+                iostat_ptr.assign(5017);
+                iomsg_ptr.assign("Unformatted file structure has been corrupted");
+            } else if (_unf_short_record) {
+                // The input list is longer than the record.  The items the
+                // record did satisfy keep their values (gfortran 5016).
+                read_error = true;
+                end_of_file = false;
+                iostat_ptr.assign(5016);
+                iomsg_ptr.assign("I/O past end of record on unformatted file");
+            } else if (direct_record_error != DIRECT_READ_OK) {
                 // Direct-access record read failure: compiler-specific
                 // positive IOSTAT.  OOB (record beyond EOF): gfortran 5002,
                 // ifort 36.  Short read (record shorter than requested):
@@ -2912,20 +4544,54 @@ struct read_builder {
 #else
                 iostat_ptr.assign(direct_record_error == DIRECT_READ_OOB ? 5002 : 5016);
 #endif
+            } else if (dtio_error) {
+                // The DT item condition, with the code and message
+                // _dtio_reject already assigned.
             } else if (read_error) {
-                // Format mismatch or field parse failure: iostat > 0
+                // Format mismatch or field parse failure: iostat > 0.
+                // A LIST-DIRECTED input error reports gfortran's
+                // ERROR_LIST_DIRECTED_READ (5010) rather than the formatted
+                // read error (5005) — measured: `read(15,*,iostat=ios) i, j`
+                // on "10  1!2" gives 5010, and the fixture asserts it.
+#ifdef F2C_COMPILER_IFORT
                 iostat_ptr.assign((rec_num != 0) ? 5001 : 5005);
+#else
+                iostat_ptr.assign((rec_num != 0) ? 5001
+                                                : (fmt ? 5005 : 5010));
+#endif
             } else if (end_of_file || was_eof) {
+                // The READ ran out of data: the logical position is now PAST
+                // the end-of-file record (see UnitInfo::eof_read_pending),
+                // which changes what the next BACKSPACE means.  Sequential
+                // connections only (a DIRECT/STREAM read past the end is an
+                // error, and an adopted stream's record bookkeeping belongs
+                // to the Fortran runtime, whose own BACKSPACE is delegated).
+                if (unit_num > 0 && rec_num == 0) {
+                    auto& _eof_info = units().get_info(unit_num);
+                    if (!_eof_info.is_stream && !_eof_info.is_adopted)
+                        _eof_info.eof_read_pending = true;
+                }
                 // End-of-file: iostat < 0
-                // gfortran internal files: EOF after successful reads is NOT an error.
-                // The records are padded with spaces (PAD='YES'), so reads succeed
-                // even if the underlying stream is exhausted.
+                // gfortran internal files: EOF after successful FORMATTED
+                // reads is NOT an error — the records are padded with spaces
+                // (PAD='YES'), so such reads succeed even when the stream is
+                // exhausted.  A LIST-DIRECTED internal read has no fields to
+                // pad: no more values is the end-of-file condition.
 #if defined(F2C_COMPILER_GFORTRAN)
-                if (unit_num == 0 && !read_error) {
+                if (unit_num == 0 && !read_error && fmt) {
                     iostat_ptr.assign(0);
                 } else
 #endif
-                iostat_ptr.assign(iostat_end);
+                {
+                    iostat_ptr.assign(iostat_end);
+                    // Leave the unit in the "an EOF read was the last
+                    // transfer" state: the BACKSPACE that follows does not
+                    // move (see UnitInfo::eof_read_pending).
+                    if (unit_num > 0) {
+                        try { units().get_info(unit_num).eof_read_pending = true; }
+                        catch (...) {}
+                    }
+                }
                 // No handler at all — no END=, no ERR=, no IOSTAT= — means
                 // Fortran's own behaviour applies: a READ that runs out of
                 // input TERMINATES the program.  gfortran prints
@@ -2944,9 +4610,19 @@ struct read_builder {
                 }
             } else if (ferror(fp)) {
                 iostat_ptr.assign(5007);
-            } else {
+            } else if (!_eor_cond) {
+                // A non-advancing statement that met its record's end has
+                // already reported that condition (-2); a clean one reports
+                // 0.  Overwriting here erased the end-of-record answer.
                 iostat_ptr.assign(0);
             }
+            // ── Non-advancing input (F2018 12.6.4.5) ──
+            // A statement that consumed part of a record but not all of it
+            // left the connection inside that record: publish it so the next
+            // non-advancing READ resumes there, report SIZE= as the number
+            // of characters this statement transferred, and raise the
+            // end-of-record condition when the record ran out while items
+            // were still owed.
             // Adopted Fortran-runtime stream: publish the byte offset where
             // this read stopped so the Fortran runtime's LOGICAL position
             // advances past the consumed record — a later native Fortran
@@ -3013,7 +4689,7 @@ inline read_builder read(int unit, const char* fmt) {
     // below and the C++-write-side f2c_sync_position_from_fortran() in
     // write.h (weak symbol: pure-C++ programs skip the pull).
     f2c::f2c_sync_position_from_fortran(unit);
-    return read_builder(units().get_fp(unit), fmt, unit);
+    return read_builder(units().get_transfer_fp(unit), fmt, unit);
 }
 
 inline read_builder read(int unit) {
@@ -3030,7 +4706,7 @@ inline read_builder read(int unit) {
     // C++-write-side f2c_sync_position_from_fortran() in write.h.  Weak
     // symbol: pure-C++ programs (no gfortran runtime) skip the flush.
     f2c::f2c_sync_position_from_fortran(unit);
-    auto r = read_builder(units().get_fp(unit), unit);
+    auto r = read_builder(units().get_transfer_fp(unit), unit);
     // Auto-detect unformatted mode from unit info
     try {
         if (units().get_info(unit).is_unformatted)
@@ -3063,7 +4739,7 @@ inline read_builder read(int unit, const f2c::arr<f2c_i4, N>& fmt_arr) {
     // Mixed build: pull the Fortran runtime's logical position before
     // reading (see read(int, const char*) above).
     f2c::f2c_sync_position_from_fortran(unit);
-    return read_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
+    return read_builder(units().get_transfer_fp(unit), _fmt_buf.c_str(), unit);
 }
 
 // A Hollerith format array whose element type is the file's DEFAULT INTEGER
@@ -3121,7 +4797,7 @@ inline read_builder read(int unit, const f2c::fixed_arr<f2c_i4, N>& fmt_arr) {
     // Mixed build: pull the Fortran runtime's logical position before
     // reading (see read(int, const char*) above).
     f2c::f2c_sync_position_from_fortran(unit);
-    return read_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
+    return read_builder(units().get_transfer_fp(unit), _fmt_buf.c_str(), unit);
 }
 
 // ── Hollerith format from REAL array ──
@@ -3148,7 +4824,7 @@ inline read_builder read(int unit, const f2c::arr<f2c_r4, N>& fmt_arr) {
     // Mixed build: pull the Fortran runtime's logical position before
     // reading (see read(int, const char*) above).
     f2c::f2c_sync_position_from_fortran(unit);
-    return read_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
+    return read_builder(units().get_transfer_fp(unit), _fmt_buf.c_str(), unit);
 }
 
 // ── Hollerith format from fixed_arr<f2c_r4> (SAVE-local REAL format arr) ──
@@ -3172,7 +4848,7 @@ inline read_builder read(int unit, const f2c::fixed_arr<f2c_r4, N>& fmt_arr) {
     // Mixed build: pull the Fortran runtime's logical position before
     // reading (see read(int, const char*) above).
     f2c::f2c_sync_position_from_fortran(unit);
-    return read_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
+    return read_builder(units().get_transfer_fp(unit), _fmt_buf.c_str(), unit);
 }
 
 // ── Character array format ──
@@ -3207,7 +4883,7 @@ inline read_builder read(int unit, const FmtArr& fmt_arr) {
     // Mixed build: pull the Fortran runtime's logical position before
     // reading (see read(int, const char*) above).
     f2c::f2c_sync_position_from_fortran(unit);
-    return read_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
+    return read_builder(units().get_transfer_fp(unit), _fmt_buf.c_str(), unit);
 }
 
 // Read from internal file (CHARACTER variable)
@@ -3247,6 +4923,33 @@ inline read_builder sscanf(const fstring_view& buf, const fstring_view& fmt) {
     return read_builder(buf.data(), buf.len(), fmt.data());
 }
 
+// Read from an ARRAY internal file (F2018 12.6.2.2: the records of an
+// internal file that is a CHARACTER ARRAY are its elements, in array element
+// order).  The elements are joined with a record separator — newline, the
+// separator the formatted internal reader already understands — each padded
+// to its own length, which IS its record length.  Generic over the array-like
+// operand so a whole array, a section and a strided section all take this one
+// path (every such view exposes ``size``/``flat_elem``).
+template<typename Target>
+inline read_builder sscanf_array(const Target& buf, const char* fmt = nullptr) {
+    std::string src;
+    const int n = static_cast<int>(buf.size());
+    src.reserve(static_cast<size_t>(n) * 16 + 1);
+    for (int i = 0; i < n; ++i) {
+        auto&& el = buf.flat_elem(i);
+        if (i) src.push_back('\n');
+        src.append(el.data(), el.capacity());
+    }
+    return read_builder(std::move(src), fmt);
+}
+
+// An assumed-length CHARACTER format operand (FMT= dummy) — see the
+// internal-WRITE ``sprintf`` view overload for why the view cannot convert.
+template<typename Target>
+inline read_builder sscanf_array(const Target& buf, const fstring_view& fmt) {
+    return sscanf_array(buf, fmt.data());
+}
+
 // Read from internal file - std::string overload (for substrings)
 inline read_builder sscanf(const std::string& buf, const char* fmt = nullptr) {
     if (fmt) {
@@ -3265,6 +4968,23 @@ inline read_builder sscanf(const std::string& buf, const char* fmt = nullptr) {
 inline read_builder sscanf(const fstring_dyn& buf, const char* fmt = nullptr) {
     if (fmt) {
         // Fast path: formatted internal read straight from the source buffer.
+        return read_builder(buf.data(), buf.len(), fmt);
+    }
+    FILE* fp = fmemopen(const_cast<char*>(buf.data()), buf.len(), "r");
+    read_builder r(fp); r.owns_fp = true;
+    return r;
+}
+
+// Read from an internal file that is a DEFERRED-length CHARACTER
+// (``character(:), allocatable :: msg``) — the compiler's own descriptor
+// object, which is what such a variable IS in this runtime.  The record
+// length is the LEN parameter's current value, read off the descriptor
+// exactly as the ``fstring_dyn`` overload above reads it off its own; the
+// bytes are its allocated storage.  Without this overload the internal READ
+// had no candidate at all (measured: gap_dg_newunit_5's ``read(message, *)
+// this`` on ``character(len=:), allocatable :: message``).
+inline read_builder sscanf(const fortran_char& buf, const char* fmt = nullptr) {
+    if (fmt) {
         return read_builder(buf.data(), buf.len(), fmt);
     }
     FILE* fp = fmemopen(const_cast<char*>(buf.data()), buf.len(), "r");
@@ -3389,31 +5109,63 @@ struct inquire_unit_builder {
     bool exec() {
         if (_executed) return _ok;
         _executed = true;
+        // A DEFINED-I/O procedure's unit for an INTERNAL file is not a
+        // connection (see runtime/unit_manager.h's internal_io_frame block),
+        // so no specifier of it can be answered: INQUIRE reports its own
+        // "this is an internal file" error and leaves the answers undefined.
+        // Both reference processors were measured on the shape a defined-I/O
+        // procedure uses (``INQUIRE(UNIT=lun, SIZE=n, IOSTAT=ios)`` with
+        // ``lun`` the unit handed to it): gfortran answers 5018, ifort 90.
+        if (unit == internal_unit_number) {
+            _ok = false;
+#ifdef F2C_COMPILER_IFORT
+            if (iostat_ptr_.is_bound()) iostat_ptr_.assign(90);
+#else
+            if (iostat_ptr_.is_bound()) iostat_ptr_.assign(5018);
+#endif
+            return _ok;
+        }
         auto& info = units().get_info(unit);
         _ok = true;
-        exist_.assign(info.fp != nullptr);
+        // EXIST= asks whether the UNIT exists, not whether it is currently
+        // connected (F2018 12.10.2.13: "the unit exists").  A non-negative
+        // unit number is a valid external unit whether or not anything is
+        // connected to it (gfortran answers true for every one of 10..100 on
+        // an unopened unit), while a negative one is not a unit a program may
+        // address at all (measured: gfortran answers false for -42).
+        exist_.assign(unit >= 0);
         opened_.assign(info.is_open);
         number_.assign(unit);
         named_.assign(!info.filename.empty());
         if (name_ && name_len > 0)
             _inq_copy(name_, name_len, info.filename);
+        // ACCESS= is the connection's own access mode (F2018 12.10.2.22),
+        // upper-cased: the OPEN that established the unit is the authority.
+        // Only DIRECT/otherwise were distinguished, so every STREAM
+        // connection answered "SEQUENTIAL" (measured on gfortran 15.2: a
+        // unit opened ACCESS='STREAM' inquires "STREAM").  For a unit that is
+        // not connected the standard says UNDEFINED / UNKNOWN / UNKNOWN, which
+        // is also what gfortran answers (measured on unit 99).
         if (access_ && access_len > 0) {
             std::string acc = info.access;
             for (auto& c : acc) c = toupper((unsigned char)c);
-            std::string val = (acc == "DIRECT") ? "DIRECT" : "SEQUENTIAL";
-            _inq_copy(access_, access_len, val);
+            _inq_copy(access_, access_len, info.is_open ? acc : "UNDEFINED");
         }
+        // A STREAM connection is neither SEQUENTIAL nor DIRECT: gfortran
+        // answers NO to both (measured on formatted and unformatted streams).
         if (sequential_ && sequential_len > 0) {
             std::string acc = info.access;
             for (auto& c : acc) c = toupper((unsigned char)c);
-            std::string val = (acc == "DIRECT") ? "NO" : "YES";
-            _inq_copy(sequential_, sequential_len, val);
+            _inq_copy(sequential_, sequential_len,
+                      !info.is_open ? "UNKNOWN"
+                                    : ((acc == "SEQUENTIAL") ? "YES" : "NO"));
         }
         if (direct_ && direct_len > 0) {
             std::string acc = info.access;
             for (auto& c : acc) c = toupper((unsigned char)c);
-            std::string val = (acc == "DIRECT") ? "YES" : "NO";
-            _inq_copy(direct_, direct_len, val);
+            _inq_copy(direct_, direct_len,
+                      !info.is_open ? "UNKNOWN"
+                                    : ((acc == "DIRECT") ? "YES" : "NO"));
         }
         if (blank_ && blank_len > 0)
             _inq_copy(blank_, blank_len, "NULL");
@@ -3423,9 +5175,35 @@ struct inquire_unit_builder {
             // connections (× RECL unit); FORMATTED RECL is in characters
             // (== bytes) and stored as-is.  INQUIRE(RECL=) must answer in
             // the user's original unit.
-            bool _unf = info2.is_unformatted;
-            recl_.assign(info2.recl / (_unf ? f2c_unformatted_recl_unit() : 1));
-            if (recl_.value() <= 0) recl_.assign(40);  // default from test case
+            //
+            // An UNCONNECTED unit has no record length: the standard fixes
+            // the answer as -1 (F2018 12.10.2.26, N2137), and a connected
+            // FORMATTED SEQUENTIAL one has no limit — gfortran answers
+            // ``huge(0_8) - huge(0_4) - 1`` for the 8-byte query and
+            // ``huge(0)`` for the 4-byte one, so the value IS the field's
+            // width, not a constant (measured:
+            // gap_dg_inquire_recl_f2018's first three checks).
+            if (!info2.is_open) {
+                recl_.assign(-1);
+            } else if (info2.is_stream) {
+                // F2018 12.10.2.26 (N2137): a STREAM connection has no
+                // record length — the answer is -2, distinct from the -1 of
+                // an unconnected unit.
+                recl_.assign(-2);
+            } else if (!info2.is_unformatted && info2.is_sequential
+                       && info2.recl <= 0) {
+                // The 8-byte answer is gfortran's own arithmetic on the two
+                // kinds' maxima (``huge(0_8) - huge(0_4) - 1``); the 4-byte
+                // one is simply the target's ``huge``.
+                recl_.assign(recl_.width() >= 8
+                             ? (long long)0x7fffffffffffffffLL - 0x7fffffffLL - 1
+                             : (long long)0x7fffffffLL);
+            } else {
+                recl_.assign(info2.recl
+                             / (info2.is_unformatted
+                                ? f2c_unformatted_recl_unit() : 1));
+                if (recl_.value() <= 0) recl_.assign(40);
+            }
         }
         if (nextrec_.bound()) {
             // NEXTREC is defined only for DIRECT access (F2018 12.11.1);
@@ -3483,35 +5261,56 @@ struct inquire_unit_builder {
         }
         if (size_.bound()) {
             auto& in5 = units().get_info(unit);
-            long end = 0;
-            if (in5.fp) {
+            // An UNCONNECTED unit has no size: the standard fixes the answer
+            // as -1 (F2018 12.10.2.26, N2137), the same value it gives
+            // RECL= below.  Measured on gfortran 15.2 and ifort 2021.4: a
+            // never-connected unit AND a CLOSEd one both answer -1.  The
+            // previous form measured ``ftell(nullptr)`` as 0, i.e. it
+            // reported an empty file for a unit that has no file at all.
+            long end = -1;
+            if (in5.is_open && in5.fp) {
+                // A sequential-UNFORMATTED connection keeps whole records in
+                // the user-space buffer (unit_manager), so the FILE* is
+                // short of what the program has written.  A SIZE= inquiry is
+                // a sync point for both reference compilers (gfortran
+                // documents the implicit flush), so the buffered records
+                // must land before the length is read — otherwise a program
+                // that wrote 100 records and asks their size is told about
+                // the ones that happen to have overflowed the buffer.
+                units().flush_unf_buf(unit);
                 long cur = ftell(in5.fp);
                 if (fseek(in5.fp, 0, SEEK_END) == 0) end = ftell(in5.fp);
                 if (cur >= 0) fseek(in5.fp, cur, SEEK_SET);   // restore
             }
-            if (end < 0) end = 0;
+            if (end < 0) end = -1;
             size_.assign((long long)end);
         }
         if (formatted_ && formatted_len > 0) {
             auto& info3 = units().get_info(unit);
+            // The FORM flag, not the stored spelling: OPEN records what the
+            // program wrote (a lower-case form= reached here verbatim), so
+            // comparing the string case-sensitively answered "YES" for an
+            // unformatted connection (measured: form="unformatted").
             std::string val = info3.is_open
-                ? ((info3.form == "UNFORMATTED") ? "NO" : "YES")
+                ? (info3.is_unformatted ? "NO" : "YES")
                 : "UNKNOWN";
             _inq_copy(formatted_, formatted_len, val);
         }
-        // Round-26 audit, R26-7.  UNFORMATTED= and STREAM= are the same
-        // question a third time; both come from the connection.  STREAM is
-        // NO for every unit this runtime opens (it never opens ACCESS=STREAM),
-        // and UNKNOWN when the unit is not connected — matching gfortran.
+        // UNFORMATTED= and STREAM= are the same question a third time; both
+        // come from the connection, and both are UNKNOWN when the unit is not
+        // connected — matching gfortran.  STREAM= reads the connection class
+        // (is_stream): this runtime DOES open ACCESS='STREAM' units, so the
+        // old constant "NO" was wrong for every one of them.
         if (unformatted_ && unformatted_len > 0) {
             auto& info6 = units().get_info(unit);
             std::string uf = !info6.is_open ? "UNKNOWN"
-                : ((info6.form == "UNFORMATTED") ? "YES" : "NO");
+                : (info6.is_unformatted ? "YES" : "NO");
             _inq_copy(unformatted_, unformatted_len, uf);
         }
         if (stream_ && stream_len > 0) {
             auto& info7 = units().get_info(unit);
-            _inq_copy(stream_, stream_len, info7.is_open ? "NO" : "UNKNOWN");
+            _inq_copy(stream_, stream_len,
+                      !info7.is_open ? "UNKNOWN" : (info7.is_stream ? "YES" : "NO"));
         }
         if (form_ && form_len > 0) {
             // FORM= of the connection, from UnitInfo.form — the same
@@ -3542,7 +5341,16 @@ struct inquire_unit_builder {
         if (delim_ && delim_len > 0) {
             std::string d = units().get_info(unit).delim;
             for (auto& c : d) c = toupper((unsigned char)c);
-            _inq_copy(delim_, delim_len, d.empty() ? "NONE" : d);
+            // DELIM= is defined only for a connected FORMATTED unit; an
+            // unformatted (or unconnected) one answers UNDEFINED, which is
+            // what gfortran reports — the OPEN's stored NONE is not the
+            // answer for a connection where delimiters cannot apply.
+            auto& in8 = units().get_info(unit);
+            if (!in8.is_open || in8.is_unformatted) {
+                _inq_copy(delim_, delim_len, "UNDEFINED");
+            } else {
+                _inq_copy(delim_, delim_len, d.empty() ? "NONE" : d);
+            }
         }
         if (pad_ && pad_len > 0) {
             std::string q = units().get_info(unit).pad;
@@ -3592,6 +5400,10 @@ struct inquire_file_builder {
     int   blank_len  = 0;
     char* formatted_buf = nullptr;
     int   formatted_len = 0;
+    char* unformatted_buf = nullptr;
+    int   unformatted_len = 0;
+    char* stream_buf = nullptr;
+    int   stream_len = 0;
     iostat_var iostat_ptr_;
     bool _executed = false;
     bool _ok = true;
@@ -3632,6 +5444,13 @@ struct inquire_file_builder {
     inquire_file_builder& sequential(char* buf, int len) { sequential_buf = buf; sequential_len = len; return *this; }
     inquire_file_builder& blank(char* buf, int len)  { blank_buf = buf; blank_len = len; return *this; }
     inquire_file_builder& formatted(char* buf, int len) { formatted_buf = buf; formatted_len = len; return *this; }
+    // UNFORMATTED= / STREAM= — the two remaining CHARACTER queries, the same
+    // pair the unit builder answers (F2018 12.10.2.31 / 12.10.2.30).  They
+    // were wired on the unit side only, so ``INQUIRE(FILE=..., STREAM=s)``
+    // did not compile at all ("'inquire_file_builder' has no member named
+    // 'stream'").
+    inquire_file_builder& unformatted(char* buf, int len) { unformatted_buf = buf; unformatted_len = len; return *this; }
+    inquire_file_builder& stream(char* buf, int len)      { stream_buf = buf; stream_len = len; return *this; }
     template<typename T>
     inquire_file_builder& iostat(T& v) { iostat_ptr_.bind(v); return *this; }
 
@@ -3710,8 +5529,26 @@ struct inquire_file_builder {
             // (× RECL unit); FORMATTED RECL is in characters (== bytes) and
             // stored as-is.  INQUIRE(RECL=) must answer in the user's
             // original unit.
-            bool _unf = info.is_unformatted;
-            recl_.assign(info.recl / (_unf ? f2c_unformatted_recl_unit() : 1));
+            //
+            // An INQUIRE by FILE asks about an UNCONNECTED file when no open
+            // unit matches — and even when the file is open, the same three
+            // answers the unit query gives apply (F2018 12.10.2.26 / N2137):
+            // -1 connected to nothing, -2 for STREAM, the field's own
+            // ``huge`` for an unbounded FORMATTED SEQUENTIAL connection.
+            if (unit_num <= 0 || !info.is_open) {
+                recl_.assign(-1);
+            } else if (info.is_stream) {
+                recl_.assign(-2);
+            } else if (!info.is_unformatted && info.is_sequential
+                       && info.recl <= 0) {
+                recl_.assign(recl_.width() >= 8
+                             ? (long long)0x7fffffffffffffffLL - 0x7fffffffLL - 1
+                             : (long long)0x7fffffffLL);
+            } else {
+                recl_.assign(info.recl
+                             / (info.is_unformatted
+                                ? f2c_unformatted_recl_unit() : 1));
+            }
             nextrec_.assign(0);
             // POS=/SIZE= for an OPEN file (round-24 audit, F-8).
             if (pos_.bound()) {
@@ -3721,17 +5558,23 @@ struct inquire_file_builder {
                 pos_.assign((long long)(here < 0 ? 0 : here));
             }
             if (size_.bound()) {
+                // The same sync point as the unit builder's: buffered
+                // sequential-UNFORMATTED records are on the program's side
+                // of the FILE*, and a SIZE= inquiry must see them.
+                units().flush_unf_buf(unit_num);
                 long end = 0, cur = info.fp ? ftell(info.fp) : -1;
                 if (info.fp && fseek(info.fp, 0, SEEK_END) == 0)
                     end = ftell(info.fp);
                 if (cur >= 0) fseek(info.fp, cur, SEEK_SET);
                 size_.assign((long long)(end < 0 ? 0 : end));
             }
-            // Derive access/sequential/direct from info.access
+            // Derive access/sequential/direct from info.access.  Same rules
+            // as the unit builder: ACCESS= is the connection's own mode, and
+            // a STREAM connection is neither SEQUENTIAL nor DIRECT.
             std::string acc = info.access;
             for (auto& c : acc) c = toupper((unsigned char)c);
-            _inq_copy(access_buf, access_len, (acc == "DIRECT") ? "DIRECT" : "SEQUENTIAL");
-            _inq_copy(sequential_buf, sequential_len, (acc == "DIRECT") ? "NO" : "YES");
+            _inq_copy(access_buf, access_len, acc);
+            _inq_copy(sequential_buf, sequential_len, (acc == "SEQUENTIAL") ? "YES" : "NO");
             _inq_copy(direct_buf, direct_len, (acc == "DIRECT") ? "YES" : "NO");
             // Derive form/formatted from info.form
             std::string f = info.form;
@@ -3740,18 +5583,39 @@ struct inquire_file_builder {
             _inq_copy(form_buf, form_len, is_unformatted ? "UNFORMATTED" : "FORMATTED");
             _inq_copy(formatted_buf, formatted_len, is_unformatted ? "NO" : "YES");
             _inq_copy(blank_buf, blank_len, info.blank.empty() ? "NULL" : info.blank);
+            // UNFORMATTED= / STREAM= for a CONNECTED file — the connection's
+            // own flags, exactly as the unit builder reports them.  Measured
+            // on gfortran 15.2: an ACCESS='STREAM' unit inquires STREAM=YES
+            // and UNFORMATTED=NO/YES by FORM=.
+            _inq_copy(unformatted_buf, unformatted_len,
+                      info.is_unformatted ? "YES" : "NO");
+            _inq_copy(stream_buf, stream_len, info.is_stream ? "YES" : "NO");
         } else {
-            recl_.assign(0);
+            // No unit is connected to this file: it has no record length,
+            // and the standard's answer for an unconnected unit is -1
+            // (F2018 12.10.2.26 / N2137 — gfortran answers -1 for
+            // INQUIRE(FILE=...) on a closed file too).
+            recl_.assign(-1);
             nextrec_.assign(0);
             // A file that is not open has no stream position; its SIZE is the
             // on-disk length (0 when the file does not exist), which is what
             // gfortran reports.
             if (pos_.bound()) pos_.assign(0);
             if (size_.bound()) {
-                long end = 0;
+                // A file that does not exist has no size: the answer is -1,
+                // not 0.  Measured on gfortran 15.2 and ifort 2021.4 —
+                // ``INQUIRE(FILE="absent", SIZE=i)`` leaves i at -1, which
+                // is also what EXIST= reports about the same path.  An
+                // EXISTING but closed file answers its on-disk length, so
+                // the two cases are distinguished by whether it opens at
+                // all, never by a default.
+                long end = -1;
                 FILE* f2 = fopen(filename_.c_str(), "rb");
-                if (f2) { fseek(f2, 0, SEEK_END); end = ftell(f2); fclose(f2); }
-                size_.assign((long long)(end < 0 ? 0 : end));
+                if (f2) {
+                    if (fseek(f2, 0, SEEK_END) == 0) end = ftell(f2);
+                    fclose(f2);
+                }
+                size_.assign((long long)(end < 0 ? -1 : end));
             }
             _inq_copy(form_buf, form_len, "UNDEFINED");
             _inq_copy(access_buf, access_len, "UNDEFINED");
@@ -3759,6 +5623,11 @@ struct inquire_file_builder {
             _inq_copy(sequential_buf, sequential_len, "NO");
             _inq_copy(blank_buf, blank_len, "UNDEFINED");
             _inq_copy(formatted_buf, formatted_len, "UNDEFINED");
+            // Measured on gfortran 15.2 for INQUIRE(FILE=...) on a path with
+            // no connection (an absent file, or a closed one): both of these
+            // answer UNKNOWN, never "NO".
+            _inq_copy(unformatted_buf, unformatted_len, "UNKNOWN");
+            _inq_copy(stream_buf, stream_len, "UNKNOWN");
         }
         if (iostat_ptr_.is_bound()) {
             iostat_ptr_.assign(0);

@@ -79,7 +79,8 @@ MIN_INQUIRE_RESULT_VARS = 15
 # sides instead: every member must be a real ``IoStatement`` field (no stale
 # names), and the consuming parser branch must match it exactly.
 CHAR_EXPR_IO_SPECS: FrozenSet[str] = frozenset({
-    "status", "access", "form", "blank", "position", "action", "delim", "pad",
+    "status", "access", "form", "blank", "position", "action", "delim",
+    "sign", "decimal", "pad",
 })
 
-MIN_CHAR_EXPR_IO_SPECS = 8
+MIN_CHAR_EXPR_IO_SPECS = 10

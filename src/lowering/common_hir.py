@@ -20,6 +20,7 @@ from src.abi.types import type_to_string
 from src.abi.names import F2C_INTEGER_CTOR, F2C_INTEGER_NAME
 from src.symbol_table import ScopedSymbolTable
 from src.hir.nodes import HirStmt
+from src.hir.dim_expr import constant_extent
 
 
 def _block_lead_comment(first_decl: bool, cb: CppCommonBlock) -> str:
@@ -280,9 +281,9 @@ def _emit_common_member_binding(m: Optional[CppCommonMember], mname: str,
                 dims = _usym.dimensions
                 extents = []
                 for d in dims:
-                    lb = d.lower if d.lower is not None else 1
-                    if d.upper is not None:
-                        extents.append(str(d.upper - lb + 1))
+                    _const = constant_extent(d)
+                    if _const is not None:
+                        extents.append(str(_const))
                     elif getattr(d, 'dim_expr', ''):
                         extents.append(d.dim_expr if d.dim_expr not in ("*", ":") else "0")
                     else:

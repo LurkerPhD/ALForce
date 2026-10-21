@@ -216,6 +216,25 @@ class CppArrayType(CppType):
     is_c_array: bool = False  # raw C array syntax `T name[N]` (byte buffers, no runtime wrapper)
     is_assumed_size: bool = False
     is_assumed_shape: bool = False  # True → Fortran assumed-shape (:), extent unknown
+    # True → this array IS a Cray pointee: its storage lives at the address
+    # held in a separate pointer variable (``POINTER (p, x)``), so the
+    # declaration is a non-owning container the fixup binds with ``set_ptr``,
+    # never inline storage.  A DECLARATION property, not a shape one.
+    is_cray_pointee: bool = False
+    # True → the dummy is ASSUMED RANK (``x(..)``, F2018 R825).  ``extents`` is
+    # then EMPTY — there is no compile-time rank — and the ABI is the sibling
+    # of assumed-shape's: a pointer to the compiler's array descriptor, typed
+    # ``f2c::array<T, 0, f2c::abi>`` whose accessors read rank/extents from
+    # the descriptor header at run time.  An assumed-rank dummy is also
+    # ``is_assumed_shape`` (same slot, same object); this flag is what says
+    # the rank itself is a runtime fact.
+    is_assumed_rank: bool = False
+    # True → this ASSUMED-RANK dummy is a POINTER/ALLOCATABLE one, so it is
+    # associated with the caller's own object and keeps its BOUNDS (F2018
+    # 15.5.5.2), where an ordinary assumed-rank dummy's index space is fixed
+    # at 1.  The descriptor the call site builds reads it from here, so the
+    # declaration remains the one authority for the attribute.
+    keeps_actual_bounds: bool = False
     # Non-empty → declare as a NON-OWNING view over externally-owned storage:
     # `arr<T> name((T*)::BASE, {extents})`.  BASE is the ABI symbol name
     # (e.g. "bigblk_" — the COMMON block base; the emitter adds the `::`
@@ -276,6 +295,52 @@ class CppStringType(CppType):
                         # different character set, which is a different
                         # Fortran type — the only thing that tells two
                         # ``character(kind=...)`` type specs apart.
+    pointer_view: bool = False  # True for a CHARACTER POINTER whose LEN is
+                                # not a compile-time constant
+                                # (``character(:), pointer`` and
+                                # ``character(len=expr), pointer``).  The
+                                # association carries the TARGET's address
+                                # and length (F2018 7.4.4.2/9.7.2), which is
+                                # exactly ``f2c::fstring_view`` — an owning
+                                # string descriptor could only COPY the
+                                # target, which is the opposite of what a
+                                # pointer assignment means.
+
+
+def fundamental_kind(cpp_type: Optional[CppType]) -> Optional[int]:
+    """The Fortran KIND of a declared type, or ``None`` when not a fact.
+
+    ONE authority for "what kind is this type", so ``KIND(x)`` and every
+    kind selector that names a typed object agree with the declaration
+    (F2018 16.9.100: the result is the kind of the argument's type).
+
+    * an ARRAY's kind is its ELEMENT's — rank is part of a Fortran type
+      (15.5.2.4 p2), not a different kind;
+    * a rank-erased container (``ptr_array``/``fortran_array``) states its
+      element inside the template;
+    * a fundamental's kind is the TRAILING width of its ABI name
+      (``f2c_i4``/``f2c_r8``/``f2c_l4``), the same convention
+      ``param_expr`` reads for the same question;
+    * a CHARACTER's kind is its ``char_kind``.
+
+    ``None`` — never a guessed default — for a derived type, an
+    unspelled name, or anything this rule does not model.
+    """
+    if cpp_type is None:
+        return None
+    if isinstance(cpp_type, CppArrayType):
+        if cpp_type.element_type is cpp_type:
+            return None
+        return fundamental_kind(cpp_type.element_type)
+    if isinstance(cpp_type, CppTemplateType):
+        return fundamental_kind(cpp_type.element_type)
+    if isinstance(cpp_type, CppStringType):
+        return cpp_type.char_kind or 1
+    if isinstance(cpp_type, CppFundamentalType):
+        import re as _re
+        m = _re.search(r"(\d+)$", cpp_type.name or "")
+        return int(m.group(1)) if m else None
+    return None
 
 
 def char_kind_of(cpp_type: Optional[CppType]) -> int:
@@ -300,6 +365,32 @@ def char_kind_of(cpp_type: Optional[CppType]) -> int:
     return 0
 
 
+def is_poly_cpp_type(t: Optional[CppType]) -> bool:
+    """True when *t* is the UNLIMITED POLYMORPHIC (``CLASS(*)``) descriptor.
+
+    ``KIND_POLY`` rather than a name test: the type is a descriptor whose
+    value carries its own DYNAMIC type (``runtime/f2c_class_desc.h``), and a
+    consumer that asks this question is asking whether the dynamic type is
+    not statically known — not how the type is spelled.
+    """
+    return isinstance(t, CppTemplateType) and t.kind == KIND_POLY
+
+
+def is_scalar_ptr_like(t: Optional[CppType]) -> bool:
+    """True when *t* is a SCALAR descriptor of pointer/allocatable SHAPE.
+
+    ``f2c::scalar_ptr<T>`` and its polymorphic counterpart
+    ``f2c::class_desc<T>`` state the same object (one element, possibly
+    absent) and the same operations — ALLOCATE / DEALLOCATE / nullify /
+    pointer association / intrinsic assignment.  The two differ in ONE fact,
+    the dynamic type the polymorphic one carries, so every consumer that asks
+    "is this a scalar descriptor I may ALLOCATE / associate / assign?" must
+    answer alike for both; only a SELECT TYPE guard asks the other question.
+    """
+    return isinstance(t, CppTemplateType) and t.kind in (
+        KIND_SCALAR_PTR, KIND_CLASS_DESC)
+
+
 def is_scalar_descriptor_type(t: Optional[CppType]) -> bool:
     """True when *t* is a SCALAR descriptor whose value IS the ABI object.
 
@@ -317,9 +408,27 @@ def is_scalar_descriptor_type(t: Optional[CppType]) -> bool:
     Stated once here, on the type, because the classifier and the lowering
     wrappers both need it and may not import each other.
     """
-    if isinstance(t, CppTemplateType) and t.kind == KIND_SCALAR_PTR:
+    if is_scalar_ptr_like(t):
+        return True
+    if isinstance(t, CppStringType) and getattr(t, 'pointer_view', False):
+        # A CHARACTER POINTER is the (address, length) object itself: its
+        # ``void*`` slot receives THAT object (the association), never its
+        # data field — handing over the field drops the length and makes the
+        # callee bind somebody else's bytes as the pointer.
         return True
     return isinstance(t, CppStringType) and t.deferred and t.allocatable
+
+
+def is_ptr_array_descriptor_type(t: Optional[CppType]) -> bool:
+    """True when *t* is ``f2c::ptr_array<T>`` — a POINTER/allocatable array.
+
+    Such a dummy is bound as a REFERENCE to the caller's ``ptr_array``
+    object, so the ABI slot is the ADDRESS OF THE DESCRIPTOR.  A null slot
+    therefore means "disassociated", which is a state the body can ask about
+    (``ASSOCIATED``/``ALLOCATED``) — distinct from the storage a plain array
+    dummy receives.
+    """
+    return isinstance(t, CppTemplateType) and t.kind == KIND_PTR_ARRAY
 
 
 def is_fortran_character_cpp_type(t: Optional[CppType]) -> bool:
@@ -382,6 +491,17 @@ class CppReferenceType(CppType):
 KIND_COMMON_REF = "common_ref"
 KIND_PTR_ARRAY = "ptr_array"
 KIND_SCALAR_PTR = "scalar_ptr"
+# ``f2c::poly`` — the UNLIMITED POLYMORPHIC (``CLASS(*)``) scalar descriptor:
+# the value's address, the token naming its DYNAMIC type, and its CHARACTER
+# length (``runtime/f2c_class_desc.h``).  Its own kind, not a
+# ``CppNamedType``, so it is never resolved as a derived type.
+KIND_POLY = "poly"
+# ``f2c::class_desc<T>`` — the FINITE POLYMORPHIC (``class(t)``) scalar
+# descriptor: the object's address and the token naming its DYNAMIC type
+# (``runtime/f2c_class_desc.h``).  Distinct from ``KIND_SCALAR_PTR`` because
+# the two differ in exactly the fact a SELECT TYPE guard reads, and distinct
+# from ``KIND_POLY`` because the declared type is part of the entity.
+KIND_CLASS_DESC = "class_desc"
 KIND_DESC_ARRAY = "desc_array"
 
 
@@ -408,6 +528,13 @@ class CppTemplateType(CppType):
     kind: str = ""
     name: str = ""
     element_type: Optional[CppType] = None
+    # The RANK a rank-erased container was DECLARED with, when the Fortran
+    # declaration stated one.  ``f2c::ptr_array<T>`` spells no rank (the
+    # object records its shape at run time), so a Fortran-level question
+    # about the DECLARED rank — ``RANK(p)``, ``SHAPE(p)``'s length, which
+    # fixes RESHAPE's result rank — has no other structured answer.  ``0``
+    # means "not modelled" (every other template), never "rank 0".
+    rank: int = 0
 
     def __post_init__(self) -> None:
         # A semantic kind without rendered text would silently emit an

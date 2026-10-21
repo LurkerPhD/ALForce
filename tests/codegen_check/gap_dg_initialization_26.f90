@@ -11,12 +11,15 @@
 ! Verify that the outer do-loop counter 'j' is accepted as
 ! as end-expression of the inner loop.
 !
-! The size is folded from the nested array constructor, so the assertion is
-! the folded value itself: a parse that dropped the inner implied-do would
-! emit a shape with the wrong extents (or none at all).  The folded size is
-! TYPED by the integer width, so the assertion is stated per width.
-! CHECK[I4]: f2c::size<f2c_i4>({{1}, {2, 4}});
-! CHECK[I8]: f2c::size<f2c_i8>({{1}, {2, 4}});
+! The constructor lowers to the nested GENERATOR, so the assertion pins the
+! two spans the case is about: the outer implied-do runs 1..2 and the inner
+! one's end-expression is the OUTER loop counter j.  A parse that
+! dropped the inner implied-do, or folded j away, changes one of them.
+! The inquiry is TYPED by the integer width, so it is stated per width.
+! CHECK[I4]: f2c::size<f2c_i4>(f2c::to_array(f2c::ido(1, 2,
+! CHECK[I4]: f2c::ido(1, j, [=](f2c_i4 i){ return i * j; })
+! CHECK[I8]: f2c::size<f2c_i8>(f2c::to_array(f2c::ido(1, 2,
+! CHECK[I8]: f2c::ido(1, j, [=](f2c_i4 i){ return i * j; })
 
   integer i, j
   integer, parameter :: n = size( [( [(i*j,i=1,j)], j=1,2)] )

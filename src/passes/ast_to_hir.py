@@ -12,6 +12,7 @@ subsequent passes that consume the typed HIR.
 """
 
 from __future__ import annotations
+import itertools
 import os
 from typing import Dict, List, Set, Any, Optional, Sequence, Tuple
 
@@ -23,7 +24,8 @@ from src.hir.nodes import (
     HirStmt, HirAssignment, HirCall, HirCallArg, HirIf, HirElseIf,
     HirArithmeticIf, HirDoLoop, HirGoto, HirReturn, HirStop,
     HirContinue, HirCycle, HirExit, HirSelectCase, HirCase,
-    HirCaseSelector, HirIoStmt, HirFormat, HirDataStmt, HirDataPair,
+    HirCaseSelector, HirSelectType, HirTypeBranch, HirIoStmt, HirFormat,
+    HirDataStmt, HirDataPair,
     HirAllocate, HirAllocation, HirDeallocate, HirWhere, HirElsewhere,
     HirForall, HirForallIndex,
     HirPointerAssignment, HirNullify,
@@ -76,9 +78,21 @@ class FortranASTToHIRPass(Pass):
         # associate name (lowercased) to its selector's AST node; references
         # to the name inside the construct resolve through it (F2003 8.1.3).
         self._assoc_scopes: List[Dict[str, Any]] = []
+        # Monotonic counter for the temporaries an expression SELECTOR needs
+        # (see ``_convert_associate``).  Per bridge instance, like the
+        # lowering side's ``select_counter``: a name reused across two
+        # constructs in one unit would collide in ``_dedup_unit_body``.
+        self._assoc_temp_counter = 0
         # The current file's compiled-line set (``None`` = no conditional
         # answer for it); bound per file in ``run``, read by ``_line_compiled``.
         self._compiled_lines: Optional[frozenset] = None
+        # The unit whose body is being converted, and whether it is a MODULE.
+        # A derived type declared in a module is owned by that module's
+        # scoping unit — the module a type-bound binding's target is resolved
+        # in (F2018 C774), which no post-lowering table can recover once the
+        # type's name is all that is left (``HirStructureDef.module``).
+        self._current_unit_name: str = ""
+        self._current_unit_is_module: bool = False
 
     @staticmethod
     def _compute_array_size(dims: list) -> Optional[int]:
@@ -116,6 +130,41 @@ class FortranASTToHIRPass(Pass):
             else:
                 return None
         return total
+
+    @staticmethod
+    def _array_extents(dims: list) -> Optional[List[int]]:
+        """The EXTENT of each dimension of a declared array, or ``None``.
+
+        ``_compute_array_size`` answers the total element count; a DATA
+        SECTION target needs the per-dimension extent instead, because an
+        open bound (``a(:)``) means "every element of THAT dimension".
+        Returns None when any extent is not a constant.
+        """
+        if not dims:
+            return None
+        out: List[int] = []
+        for d in dims:
+            if isinstance(d, list):
+                if len(d) == 1:
+                    val = d[0]
+                    if isinstance(val, (int, float)):
+                        out.append(int(val))
+                    else:
+                        return None
+                elif len(d) == 2:
+                    lo = d[0].get("value") if isinstance(d[0], dict) else d[0]
+                    hi = d[1].get("value") if isinstance(d[1], dict) else d[1]
+                    if isinstance(lo, (int, float)) and isinstance(hi, (int, float)):
+                        out.append(max(0, int(hi) - int(lo) + 1))
+                    else:
+                        return None
+                else:
+                    return None
+            elif isinstance(d, (int, float)):
+                out.append(int(d))
+            else:
+                return None
+        return out
 
     @staticmethod
     def _ast_int_value(expr: Any, param_values: Optional[Dict[str, Any]] = None) -> Optional[int]:
@@ -205,9 +254,16 @@ class FortranASTToHIRPass(Pass):
             end_raw = t.get("end", {})
             step_raw = t.get("step")
 
-            start = FortranASTToHIRPass._ast_int_value(start_raw, param_values)
-            end = FortranASTToHIRPass._ast_int_value(end_raw, param_values)
-            step = (FortranASTToHIRPass._ast_int_value(step_raw, param_values)
+            # An implied-DO bound may name an ENCLOSING implied-DO's variable
+            # (F2018 19.4: the inner construct's scope contains the outer's),
+            # so the already-bound values are part of the fold's environment.
+            # Without them ``((t(k,j), k=1,j-1), j=1,3)`` folded no bound at
+            # all and stored nothing (measured: gap_dg_data_implied_do_1).
+            env = dict(param_values or {})
+            env.update(bound_vars)
+            start = FortranASTToHIRPass._ast_int_value(start_raw, env)
+            end = FortranASTToHIRPass._ast_int_value(end_raw, env)
+            step = (FortranASTToHIRPass._ast_int_value(step_raw, env)
                     if step_raw is not None else 1)
             if start is None or end is None or step is None:
                 # Not foldable — is_constant_expr already rejected it upstream,
@@ -236,6 +292,29 @@ class FortranASTToHIRPass(Pass):
                 return [f"{name}({', '.join(idx_strs)})"]
             return [name]
 
+        # A CHARACTER SUBSTRING of an element (``DATA (a(i)(k:k),i=1,2)``):
+        # the designator is an element with a character window, and both
+        # halves are decided by the enclosing implied-DO's binding.  Dropping
+        # it fell through to ``return []``, which is SILENT — the whole DATA
+        # list then paired nothing and the array kept zeros (measured:
+        # gap_dg_data_char_3, ``data ((a(I)(k:k),I=1,2),k=1,2)``).
+        if tt == "SubstringRef":
+            expanded = FortranASTToHIRPass._expand_implied_do_target(
+                t.get("target", {}), bound_vars, param_values)
+            _lo_raw, _hi_raw = t.get("start"), t.get("end")
+            if not expanded or not isinstance(_lo_raw, dict) \
+                    or not isinstance(_hi_raw, dict):
+                return []
+            _lo_s = FortranASTToHIRPass._implied_do_call_arg_str(
+                _lo_raw, bound_vars)
+            _hi_s = FortranASTToHIRPass._implied_do_call_arg_str(
+                _hi_raw, bound_vars)
+            if not _lo_s or not _hi_s or "?" in (_lo_s, _hi_s):
+                return []
+            return [f"{e}({_lo_s}:{_hi_s})" for e in expanded]
+
+        # An ARRAY element target carries its OWN subscript list, and the
+
         # An ARRAY element target carries its OWN subscript list, and the
         # bound variables must be substituted INTO it — not replaced by it.
         # `DATA ( MM( 1, J ), J = 1, 4 )` is `MM(1,1) MM(1,2) MM(1,3) MM(1,4)`,
@@ -249,10 +328,37 @@ class FortranASTToHIRPass(Pass):
         if tt == "ArrayRef":
             name = t.get("name", "").lower()
             indices = t.get("indices", [])
-            idx_strs = [FortranASTToHIRPass._implied_do_call_arg_str(idx, bound_vars)
-                        for idx in indices]
-            if idx_strs:
-                return [f"{name}({', '.join(idx_strs)})"]
+            # A TRIPLET subscript (``A(i:i+2:i+1)``) in a DATA implied-DO
+            # target selects SEVERAL elements, which take the group's values in
+            # array-element order (F2018 9.5.3.2 — a section's elements are its
+            # values).  It expands here, with the DO variable already bound,
+            # into one element target per selected index — the same shape every
+            # other DATA target has, so the value pairing below needs no
+            # second rule.  Left unexpanded the list reached the generated
+            # code as its Python repr (measured: gap_dg_impl_do_var_data).
+            per_dim: List[List[str]] = []
+            for idx in indices:
+                if isinstance(idx, list):
+                    merged = dict(param_values or {})
+                    merged.update(bound_vars)
+                    lo = FortranASTToHIRPass._ast_int_value(
+                        idx[0] if len(idx) > 0 else None, merged)
+                    hi = FortranASTToHIRPass._ast_int_value(
+                        idx[1] if len(idx) > 1 else None, merged)
+                    st = FortranASTToHIRPass._ast_int_value(idx[2], merged) \
+                        if len(idx) > 2 and idx[2] is not None else 1
+                    if lo is None or hi is None or not st:
+                        return []
+                    per_dim.append([str(v) for v in range(
+                        lo, hi + (1 if st > 0 else -1), st)])
+                else:
+                    per_dim.append([FortranASTToHIRPass._implied_do_call_arg_str(
+                        idx, bound_vars)])
+            if per_dim:
+                out: List[str] = []
+                for combo in itertools.product(*per_dim):
+                    out.append(f"{name}({', '.join(combo)})")
+                return out
             return [name]
 
         return []
@@ -365,7 +471,13 @@ class FortranASTToHIRPass(Pass):
         ret_kind = unit.get("return_kind", 0)
         if ret_type in ("INTEGER", "REAL", "COMPLEX", "LOGICAL"):
             hir.return_type = self._scalar_cpp_type(ret_type, ret_kind)
-        elif ret_type in ("DOUBLE PRECISION", "DOUBLE"):
+        elif ret_type in ("DOUBLE PRECISION", "DOUBLE", "DOUBLE COMPLEX"):
+            # DOUBLE COMPLEX is the type keyword of ``double complex
+            # function d()`` (F2018 R703 type-spec, a single KEYWORD the
+            # parser keeps whole).  Left out of this list it fell through
+            # every arm and the function returned the implicit-REAL answer
+            # (``f2c_r4 d()``) — a WRONG ABI for a COMPLEX(8) result
+            # (gap_dg_f2c_1).
             hir.return_type = self._scalar_cpp_type(ret_type, 0)
         elif ret_type.upper().startswith("CHARACTER"):
             import re
@@ -377,16 +489,15 @@ class FortranASTToHIRPass(Pass):
                     else (ret_kind if ret_kind > 0 else 1)
             hir.return_type = CppStringType(length=length)
         elif ret_type.startswith("TYPE(") and ret_type.endswith(")"):
-            from src.abi.mangle import derived_type_name
-            hir.return_type = CppNamedType(
-                name=derived_type_name(ret_type[5:-1].strip().lower()))
+            hir.return_type = self._type_ref_cpp_type(ret_type)
         elif not ret_type:
             # No explicit return type — scan body declarations for a variable
             # matching the function (or RESULT) name.
             hir.return_type = self._return_type_from_body_decl(unit)
 
     def _scalar_cpp_type(self, var_type: str, kind: int,
-                         length: int = 0) -> CppType:
+                         length: int = 0,
+                         length_specified: bool = False) -> CppType:
         """Map a scalar Fortran declaration to CppType via the type-mapping
         authority (src/type_mapping.py).
 
@@ -396,6 +507,12 @@ class FortranASTToHIRPass(Pass):
         8-byte double).  Hand-built names drift — REAL+kind=8 emitted as
         ``f2c_real`` (4-byte float in the default i4 config) corrupts the ABI
         when a native-Fortran caller reads an 8-byte double return value.
+
+        *length_specified* says the source WROTE a LEN, which is the only way
+        to tell ``CHARACTER(0)`` from a bare ``CHARACTER`` (whose default LEN
+        is 1, F2018 7.4.4.2) — both arrive as ``length == 0``.  A caller that
+        has the declaration in hand passes it; the ones that only have a type
+        keyword keep the bare defaults.
         """
         from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
         from src.ast_nodes import FortranType
@@ -406,7 +523,35 @@ class FortranASTToHIRPass(Pass):
             compiler=file_flags.compiler,
         )
         return fortran_to_cpp_type(
-            FortranType.from_decl(var_type, kind, length), flags)
+            FortranType.from_decl(var_type, kind, length,
+                                  length_specified=length_specified), flags)
+
+    def _type_ref_cpp_type(self, var_type: str) -> CppType:
+        """Map a ``TYPE(name)`` reference — a return type, a body declaration
+        of the result variable — to its C++ type.
+
+        Through the ONE type-mapping authority, never a hand-built
+        ``CppNamedType``: an ISO_C_BINDING ``TYPE(C_PTR)`` is the C pointer
+        (``void*``), and naming it after its Fortran spelling declared a
+        function returning a type that does not exist (``c_ptr kill_c_ptr();``
+        — gap_dg_c_ptr_tests_17).  Every OTHER derived type keeps its derived-
+        type name, which is what a ``type(A):: f`` result must be: routing it
+        through ``fortran_to_cpp_type`` instead answered ``A`` for a type
+        declared as ``type A`` (gap_dg_alloc_comp_assign_5).
+        """
+        from src.abi.mangle import derived_type_name
+        from src.type_mapping import (FortranType as _FT,
+                                      fortran_to_cpp_type as _f2t,
+                                      TypeMappingFlags as _TMF,
+                                      ISO_C_POINTER_TYPE_NAMES)
+        if var_type[5:-1].strip().upper() in ISO_C_POINTER_TYPE_NAMES:
+            return _f2t(
+                _FT.from_decl(var_type, 0, 0),
+                _TMF(int_width=self._ctx.int_width,
+                     real_width=self._ctx.real_width,
+                     compiler=getattr(self._ctx, 'fortran_compiler', '')))
+        return CppNamedType(
+            name=derived_type_name(var_type[5:-1].strip().lower()))
 
     def _return_type_from_body_decl(self, unit: Dict[str, Any]) -> Optional[CppType]:
         """Resolve a FUNCTION return type from its body declarations."""
@@ -422,10 +567,7 @@ class FortranASTToHIRPass(Pass):
                 if vname != func_name and vname != result_name:
                     continue
                 if var_type.startswith("TYPE(") and var_type.endswith(")"):
-                    from src.abi.mangle import derived_type_name
-                    return CppNamedType(
-                        name=derived_type_name(
-                            var_type[5:-1].strip().lower()))
+                    return self._type_ref_cpp_type(var_type)
                 if var_type == "CHARACTER":
                     char_len = vi.get("char_len", 1)
                     if char_len == -1 or char_len == "*":
@@ -469,6 +611,19 @@ class FortranASTToHIRPass(Pass):
                     return self._scalar_cpp_type(var_type, vkind)
                 if var_type in ("DOUBLE PRECISION", "DOUBLE"):
                     return self._scalar_cpp_type(var_type, 0)
+                if var_type.upper() == "PROCEDURE":
+                    # ``procedure(iface), pointer :: f`` as a RESULT: the
+                    # function returns a CODE ADDRESS, i.e. the ABI's opaque
+                    # ``void*`` — never an implicit-typed value.
+                    from src.type_mapping import procedure_designator_cpp_type
+                    return procedure_designator_cpp_type()
+                if var_type.upper() == "CLASS(*)":
+                    # ``class(*), pointer :: y`` as a RESULT: the function
+                    # returns the tag-carrying descriptor, not a value type.
+                    # Without this arm the result fell through to the
+                    # IMPLICIT rule (Y → REAL).
+                    from src.type_mapping import unlimited_polymorphic_cpp_type
+                    return unlimited_polymorphic_cpp_type()
         return None
 
     def _precollect_param_values(self, body_nodes: List[Any]) -> None:
@@ -511,6 +666,9 @@ class FortranASTToHIRPass(Pass):
                             # ``_convert_array_ref_expr``.
                             dims = vi.get("dimension", []) or dimensions
                             self._array_ranks[vname] = len(dims)
+                            _flat_dims = self._array_extents(dims)
+                            if _flat_dims is not None:
+                                self._known_array_dims[vname] = _flat_dims
                             elem_count = self._compute_array_size(dims)
                             if elem_count is None:
                                 total = 1
@@ -583,7 +741,9 @@ class FortranASTToHIRPass(Pass):
                                                      polymorphic_names)
                 body_pos = len(body_stmts)  # position in the body where entry starts
                 entry_list.append(HirEntry(name=ename, params=entry_params,
-                                          body_index=body_pos))
+                                          body_index=body_pos,
+                                          result_name=(node.get("result_name")
+                                                       or "").lower()))
                 # Don't add the Subroutine node itself — _convert_body will filter it out
                 # (Subroutine/Function returns None from _convert_stmt).
                 # The body after this point belongs to the entry.
@@ -616,6 +776,7 @@ class FortranASTToHIRPass(Pass):
                 params=self._convert_params(entry.get("params", []),
                                             optional_names),
                 body_index=corrected_pos,
+                result_name=(entry.get("result_name") or "").lower(),
             ))
 
     def _build_hir_unit(self, unit: Dict[str, Any], kind: HirUnitKind, source_file: str,
@@ -629,6 +790,10 @@ class FortranASTToHIRPass(Pass):
         directives a dropped sibling unit left behind (``run``), which must
         stay in the file's ``#ifdef``/``#endif`` stream.
         """
+        # The unit whose body is converted next: a type defined in it is
+        # owned by that scoping unit (see ``_current_unit_name``).
+        self._current_unit_name = (unit.get("name", "") or "").lower()
+        self._current_unit_is_module = kind == HirUnitKind.MODULE
         body = list(leading or []) + self._convert_body(body_stmts)
         hir = HirUnit(
             kind=kind,
@@ -670,6 +835,7 @@ class FortranASTToHIRPass(Pass):
         host_arrays = self._known_arrays
         host_sizes = self._known_array_sizes
         host_ranks = self._array_ranks
+        host_dims = self._known_array_dims
         host_stmt_funcs = self._unit_stmt_funcs
         host_params = dict(self._param_values)
         for child in unit.get("contains", []):
@@ -678,6 +844,7 @@ class FortranASTToHIRPass(Pass):
                 inherited_arrays=host_arrays,
                 inherited_sizes=host_sizes,
                 inherited_ranks=host_ranks,
+                inherited_dims=host_dims,
                 inherited_stmt_funcs=host_stmt_funcs,
                 inherited_params=host_params,
             )
@@ -688,6 +855,7 @@ class FortranASTToHIRPass(Pass):
                       inherited_arrays: Optional[Set[str]] = None,
                       inherited_sizes: Optional[Dict[str, int]] = None,
                       inherited_ranks: Optional[Dict[str, int]] = None,
+                      inherited_dims: Optional[Dict[str, List[int]]] = None,
                       inherited_stmt_funcs: Optional[Set[str]] = None,
                       inherited_params: Optional[Dict[str, Any]] = None,
                       leading: Optional[List[HirStmt]] = None) -> Optional[HirUnit]:
@@ -729,12 +897,28 @@ class FortranASTToHIRPass(Pass):
         self._known_arrays: set = set(inherited_arrays or ())
         self._known_array_sizes: dict = dict(inherited_sizes or {})
         self._array_ranks: dict = dict(inherited_ranks or {})
+        self._known_array_dims: dict = dict(inherited_dims or {})
         self._unit_stmt_funcs: set = set(inherited_stmt_funcs or ())
         body_nodes = unit.get("body", [])
 
         self._precollect_param_values(body_nodes)
         self._precollect_array_decls(body_nodes)
         self._precollect_stmt_funcs(body_nodes)
+
+        # An internal procedure's name is a local entity of its host and
+        # shadows a host-associated entity of that name (F2018 19.5.4), so
+        # ``x(...)`` written in the host denotes the child even when the host
+        # also sees an array ``x`` (module variable, PR30746,
+        # gap_dg_host_assoc_function_1).  The parser's array-vs-call
+        # disambiguation reads ``_known_arrays``; the shadowed array must not
+        # be visible to it.
+        for _child in unit.get("contains", []) or []:
+            _cname = (_child.get("name", "") or "").lower()
+            if _cname:
+                self._known_arrays.discard(_cname)
+                self._array_ranks.pop(_cname, None)
+                self._known_array_sizes.pop(_cname, None)
+                self._known_array_dims.pop(_cname, None)
 
         # Scan body for ENTRY points (Subroutine nodes embedded in body)
         optional_names = self._collect_optional_param_names(body_nodes)
@@ -926,21 +1110,27 @@ class FortranASTToHIRPass(Pass):
     def _convert_associate(self, node: dict) -> List[HirStmt]:
         """Expand an ASSOCIATE construct (F2003 8.1.3) into its body.
 
-        Each associate name denotes its selector inside the block; the name
-        is NOT a fresh variable, so the body's references to it must resolve
-        to the selector.  The alias scope is pushed while the body converts
-        (``_convert_expr_inner`` resolves through it), which also gives the
-        right nesting for ASSOCIATE inside ASSOCIATE.
+        Each associate name denotes its selector inside the block.  When the
+        selector is a DESIGNATOR the name is an alias for it: the alias scope
+        is pushed while the body converts (``_convert_expr_inner`` resolves
+        through it), which also gives the right nesting for ASSOCIATE inside
+        ASSOCIATE.
 
-        Only a variable selector — a designator — is an alias.  A selector
-        that is an expression (a function reference, an arithmetic
-        expression, an array section) makes the name a NEW variable whose
-        value is the expression, which needs a type-inferred temporary;
-        lowering such a name as if it were the expression would be silently
-        wrong (e.g. an assignment to the name would target the expression),
-        so it is refused loudly instead.
+        When the selector is an EXPRESSION (a function reference, an
+        arithmetic expression, an array constructor/section, ...), the
+        associate name is a NEW VARIABLE whose value is that expression
+        (F2018 11.1.3), not an alias: Fortran evaluates the selector once,
+        the variable owns its own value, and assigning to the name does not
+        touch the selector.  That variable is materialized as a synthetic
+        local (``_f2c_assoc_<name>_<n>``, a spelling no Fortran identifier
+        can be — a name starts with a letter) initialized with the selector,
+        and the associate name is bound to that local.  Its type is the
+        expression's own type — including an array's rank/extents and a
+        CHARACTER's length, which are carried by the lowering's ``auto``
+        declaration — so no type has to be guessed here.
         """
         scope: Dict[str, Any] = {}
+        prelude: List[HirStmt] = []
         for assoc in node.get("associations", []):
             if not isinstance(assoc, dict):
                 continue
@@ -948,14 +1138,48 @@ class FortranASTToHIRPass(Pass):
             target = assoc.get("target")
             if not aname or not isinstance(target, dict):
                 continue
-            if not self._is_alias_designator(target):
+            if self._is_alias_designator(target):
+                scope[aname] = target
+                continue
+            # The selector is evaluated with the aliases bound SO FAR (the
+            # name being defined is not in scope in its own selector).
+            init = self._convert_expr(target)
+            if init is None:
                 raise PipelineError(
-                    f"ASSOCIATE selector for '{aname}' is not a variable "
-                    f"designator (expression selectors are not supported)")
-            scope[aname] = target
+                    f"ASSOCIATE selector for '{aname}' could not be "
+                    f"converted to a typed expression")
+            self._assoc_temp_counter += 1
+            temp = f"_f2c_assoc_{aname}_{self._assoc_temp_counter}"
+            prelude.append(HirDeclaration(
+                var_type="ASSOCIATE_TEMP",
+                variables=[HirSymbol(name=temp, cpp_name=temp,
+                                     init_value=init)],
+                # Not a Fortran declaration of this unit: the type is taken
+                # from the selector expression by ExprTypeResolutionPass, and
+                # the symbol must not fall through to the IMPLICIT rule.
+                is_meta=True,
+            ))
+            scope[aname] = {
+                "__type__": "Identifier",
+                "name": temp,
+                "is_associate_temp": True,
+                "line": target.get("line", 0),
+                "col": target.get("col", 0),
+                "source_file": target.get("source_file", ""),
+                "label": 0,
+            }
         self._assoc_scopes.append(scope)
         try:
-            return self._convert_body(node.get("body", []))
+            body = prelude + self._convert_body(node.get("body", []))
+            # A LABEL on END ASSOCIATE is a GOTO target denoting the
+            # statement just after the construct (F2018 11.1.6.6).  The
+            # construct has no HIR node of its own (its body is flattened),
+            # so the label rides on a CONTINUE placed after it — the same
+            # "label, no code" shape the statement lowers to.
+            _end_label = int(node.get("end_label", 0) or 0)
+            if _end_label:
+                body = body + [HirContinue(label=_end_label)]
+            return body
         finally:
             self._assoc_scopes.pop()
 
@@ -978,11 +1202,33 @@ class FortranASTToHIRPass(Pass):
             return True
         if tt == "MemberAccess":
             return self._is_alias_designator(node.get("target"))
+        if tt == "MemberArrayRef":
+            # A component ELEMENT or SECTION of an array component
+            # (``t%a(1,:)``).  Both are designators; the caller's syntax can
+            # carry the name, and the lowering spells the value — measured:
+            # gap_dg_select_type_42's selector is exactly this shape, and
+            # without it the name stayed a re-spelling of the syntax and the
+            # branch body called a function named after the associate name.
+            return self._is_alias_designator(node.get("target"))
         if tt == "ArrayRef":
-            # An element designator has scalar subscripts; a range (a list
-            # entry) is a section, which is not an aliasable variable.
-            return all(not isinstance(i, list)
-                       for i in node.get("indices", []))
+            # An ARRAY SECTION (``a(1:2)``) is a variable designator exactly
+            # like an element: assignment through the associate name writes
+            # the selected elements (F2018 11.1.3 — the associate name is a
+            # variable when the selector is one).  A range on a name that is
+            # NOT an array is a CHARACTER substring, which is also a
+            # designator (F2018 9.4.2).
+            idx = node.get("indices", [])
+            if all(not isinstance(i, list) for i in idx):
+                return True
+            # A SECTION of a known ARRAY is a designator at ANY rank: the
+            # rank-N spelling is a subscript list, and the parser states a
+            # whole dimension as ``[None, None]`` — ``x(:, 1)`` is an
+            # ArrayRef with one range and one scalar.  The single-range rule
+            # below is the CHARACTER-substring shape (``s(1:3)``), which
+            # applies only when the name is not an array.
+            if (node.get("name", "") or "").lower() in self._known_arrays:
+                return True
+            return (len(idx) == 1 and isinstance(idx[0], list))
         if tt == "FunctionCall":
             args = node.get("args", [])
             return (node.get("name", "").lower() in self._known_arrays
@@ -990,6 +1236,26 @@ class FortranASTToHIRPass(Pass):
         if tt == "SubstringRef":
             return self._is_alias_designator(node.get("target"))
         return False
+
+    def _assoc_alias_name(self, low: str) -> Optional[str]:
+        """The variable name an associate name denotes, when it is a name.
+
+        True for both binding shapes that carry a name: a designator
+        selector (``associate (s => text)`` → ``text``) and the synthetic
+        local an expression selector was materialized into (see
+        ``_convert_associate``).  None when *low* is not an associate name,
+        or when its selector is a component chain — the caller's syntax can
+        only carry a NAME, so those keep their ordinary path and are
+        reported (H007) rather than guessed at.
+        """
+        found = self._resolve_assoc_name(low)
+        if found is None:
+            return None
+        _scope, selector = found
+        if isinstance(selector, dict) and selector.get("__type__") == "Identifier":
+            alias = (selector.get("name") or "").lower()
+            return alias or None
+        return None
 
     def _resolve_assoc_name(self, low: str
                             ) -> Optional[Tuple[Dict[str, Any], Any]]:
@@ -1027,7 +1293,13 @@ class FortranASTToHIRPass(Pass):
         loc = {k: node.get(k) for k in ("line", "col", "source_file", "label")}
         if base == "Identifier":
             name = selector.get("name", "")
-            if name.lower() not in self._known_arrays:
+            # ``is_associate_temp`` marks the synthetic local an expression
+            # selector was materialized into (see ``_convert_associate``):
+            # it is not in ``_known_arrays`` (its rank lives in the
+            # expression's type, resolved later), but a name that is
+            # SUBSCRIPTED in the source is an array by that very use.
+            if (name.lower() not in self._known_arrays
+                    and not selector.get("is_associate_temp")):
                 return None
             return {"__type__": "ArrayRef", "name": name,
                     "indices": indices, **loc}
@@ -1039,6 +1311,189 @@ class FortranASTToHIRPass(Pass):
                 "indices": indices,
                 **loc,
             }
+        if base == "SubstringRef":
+            # The name denotes the SELECTOR (F2018 11.1.3).  Two selector
+            # shapes reach here and they index DIFFERENT things:
+            #
+            #  * the selector is an ARRAY OF CHARACTERS
+            #    (``associate (t => x(1:)(:))``): the name is an array, so a
+            #    subscript selects ELEMENTS and the selector's own character
+            #    window applies to each — ``t(3)`` is ``x(3)(:)``.  The
+            #    target is subscripted by the same helper every array
+            #    reference uses (so a section offset still shifts), and the
+            #    selector's start/end ride along unchanged.
+            #  * the selector is a scalar CHARACTER window
+            #    (``associate (x => s(1)(1:4))``): a range selects
+            #    characters inside that window, which the branch below shifts.
+            #
+            # Telling them apart by the TYPE of what is being subscripted is
+            # the only sound test: an array target takes element/section
+            # subscripts, a scalar one cannot (and must keep the character
+            # rule).  Without the array case the name fell through to the
+            # ordinary path, which reported an undeclared variable (H007) for
+            # ``t(3)(3:4)`` (measured: gap_dg_associate_70's tmp3/tmp4).
+            _sel_target = selector.get("target")
+            if isinstance(_sel_target, dict) and _sel_target.get("__type__") in (
+                    "ArrayRef", "MemberArrayRef"):
+                _elem = self._subscript_selector(_sel_target, indices, node)
+                if _elem is not None:
+                    return {
+                        "__type__": "SubstringRef",
+                        "target": _elem,
+                        "name": _sel_target.get("name", ""),
+                        "start": selector.get("start"),
+                        "end": selector.get("end"),
+                        **loc,
+                    }
+                return None
+            if len(indices) != 1 or not isinstance(indices[0], list):
+                return None
+            _lo = selector.get("start")
+            _rng = indices[0]
+            _new = [self._shift_char_range(_v, _lo) for _v in
+                    (_rng[0], _rng[1] if len(_rng) > 1 else None)]
+            if _new[0] is None or _new[1] is None:
+                return None
+            return {
+                "__type__": "SubstringRef",
+                "target": selector.get("target"),
+                "name": selector.get("name", ""),
+                "start": _new[0],
+                "end": _new[1],
+                **loc,
+            }
+        if base == "ArrayRef":
+            # The selector is itself an ARRAY SECTION
+            # (``associate (tmp => x(1:))``), which ``_convert_associate``
+            # binds as an alias (a section is a variable).  Subscripting the
+            # name indexes INTO THE SECTION (F2018 11.1.3: the name denotes
+            # the selector), so each subscript is shifted from the section's
+            # lower bound.  The shift is written back as the BASE array's own
+            # subscript list: every fixed subscript of the selector rides
+            # along unchanged, and the n-th RANGE dimension takes the n-th
+            # subscript of the name.  A rank-1 section (``x(1:)``) is the
+            # one-range case of that rule; a rank-2 designator with a whole
+            # dimension (``x(:, 1)``, one range of two dimensions) shifts
+            # only that dimension and keeps ``1`` fixed, so ``i1(1)`` is
+            # ``x(1, 1)``.  Anything the shift cannot express (a subscript
+            # count that does not match the section's rank, a stepped shape
+            # with a symbolic index) keeps the ordinary path and is reported
+            # rather than mis-indexed.
+            sel_idx = selector.get("indices") or []
+            _n_ranges = sum(1 for d in sel_idx if isinstance(d, list))
+            if _n_ranges == 0 or len(indices) != _n_ranges:
+                return None
+            if _n_ranges != 1 and any(isinstance(i, list) for i in indices):
+                # A sliced name (``i1(1:2)``) over a rank-N section is a
+                # shape this AST cannot state; the scalar shifts below are
+                # exact at every rank.
+                return None
+            _out: List[Any] = []
+            _r = 0
+            for _d in sel_idx:
+                if not isinstance(_d, list):
+                    _out.append(_d)      # a fixed subscript is not indexed
+                    continue
+                if len(_d) < 2:
+                    return None
+                _dlo = _d[0]
+                _dstep = _d[2] if len(_d) > 2 and _d[2] is not None else None
+                _idx = indices[_r]
+                _r += 1
+                if isinstance(_idx, list):
+                    # ``name(i:j)`` on the section's ONE range: an OPEN end
+                    # keeps the section's own end (``t(:)`` IS the whole
+                    # section), a finite one is shifted from its lower bound.
+                    _lo_i = _idx[0]
+                    _hi_i = _idx[1] if len(_idx) > 1 else None
+                    _new_lo = (_d[0] if _lo_i is None
+                               else self._shift_section_subscript(
+                                   _lo_i, _dlo, _dstep))
+                    _new_hi = (_d[1] if _hi_i is None
+                               else self._shift_section_subscript(
+                                   _hi_i, _dlo, _dstep))
+                    if _new_lo is None or _new_hi is None:
+                        return None
+                    _out.append([_new_lo, _new_hi])
+                    continue
+                _shifted = self._shift_section_subscript(_idx, _dlo, _dstep)
+                if _shifted is None:
+                    return None
+                _out.append(_shifted)
+            return {"__type__": "ArrayRef",
+                    "name": selector.get("name", ""),
+                    "indices": _out, **loc}
+        return None
+
+    def _shift_char_range(self, idx: Any, lo: Any) -> Any:
+        """A character position inside an associate name's SUBSTRING selector.
+
+        ``x => s(1)(1:4)`` then ``x(2:3)`` selects characters 2..3 of that
+        four-character window, i.e. 2..3 of the base when the window starts
+        at 1.  The shift is the section rule (``_shift_section_subscript``):
+        the n-th character of the window is ``lo + n - 1`` of the base.  An
+        ELIDED end means "to the end of the window", which is the selector's
+        own end and needs no shift.
+        """
+        if idx is None:
+            return None
+        _lo = lo
+        if isinstance(_lo, dict) and _lo.get("__type__") == "Literal":
+            _lo = _lo.get("value")
+        if isinstance(_lo, int) and _lo == 1:
+            return idx          # a 1-based window: the positions coincide
+        return self._shift_section_subscript(idx, lo, None)
+
+    def _shift_section_subscript(self, idx: Any, lo: Any, step: Any) -> Any:
+        """Map a subscript of a section onto the base array's subscript.
+
+        The section's first element is ``lo`` in the base (a section keeps
+        the base's lower bound — F2018 9.5.3), so the *n*-th element of the
+        section is ``lo + (n-1)*step``.  A literal index folds here; a
+        symbolic one keeps the arithmetic as an expression the emitted C++
+        computes.  None means the shape is not expressible this way.
+        """
+        def _lit(v: Any) -> Optional[int]:
+            if isinstance(v, int):
+                return v
+            if isinstance(v, dict) and v.get("__type__") == "Literal" \
+                    and str(v.get("lit_type", "")).upper() == "INTEGER":
+                try:
+                    return int(v.get("value") or 0)
+                except (TypeError, ValueError):
+                    return None
+            return None
+
+        def _node(v: Any) -> dict:
+            if isinstance(v, dict):
+                return v
+            return {"__type__": "Literal", "node_type": 43, "line": 0,
+                    "col": 0, "source_file": "", "label": 0, "value": v,
+                    "lit_type": "INTEGER", "kind": 0, "kind_name": ""}
+
+        lo_lit, i_lit = _lit(lo), _lit(idx)
+        step_lit = 1 if step is None else _lit(step)
+        if lo is None and step is None:
+            # An ELIDED lower bound (``x(:)``) keeps the base's own — the
+            # section is the whole array, so the n-th element of the name IS
+            # the n-th element of the base, exactly as a direct ``x(n)``
+            # reference is spelled.  Answering None here left ``associate
+            # (t => x(:)) ... t(3)(i:j)`` with no expressible subscript, and
+            # the name reached the gate as an undeclared variable (H007;
+            # measured: gap_dg_associate_70's tmp4).
+            return idx
+        if i_lit is None:
+            if lo_lit == 1 and step is None:
+                return idx
+            return None
+        if lo_lit is not None and step_lit is not None:
+            return _node(lo_lit + (i_lit - 1) * step_lit)
+        if lo_lit == 1 and step is None:
+            return idx
+        if lo is not None and step is None and i_lit >= 1:
+            return {"__type__": "BinaryOp", "node_type": 40, "line": 0,
+                    "col": 0, "source_file": "", "label": 0, "op": "+",
+                    "left": _node(lo), "right": _node(i_lit - 1)}
         return None
 
     def _convert_io_stmt(self, node: dict, label: int) -> Optional[HirIoStmt]:
@@ -1052,6 +1507,15 @@ class FortranASTToHIRPass(Pass):
             # keep the existing internal-file detection path.
             internal_file = self._resolve_io_internal_file(
                 node, raw_unit, node.get("internal_file", None))
+            # An expression unit — ``write(2_8*int(huge(0_4),kind=8)+9_8,
+            # ...)`` — is NOT an internal file.  The parser records no
+            # internal_file slot for it, so the conversion above produced the
+            # unit expression itself; keep it in the unit slot instead of
+            # leaving the raw AST dict there (which lowering rendered
+            # verbatim as the call's first argument).
+            if node.get("internal_file", None) is None \
+                    and isinstance(raw_unit, dict) and internal_file is not None:
+                raw_unit = internal_file
         else:
             # OPEN/CLOSE/REWIND/BACKSPACE/ENDFILE/INQUIRE: the unit slot may
             # hold a full expression (array element, function call — parsed
@@ -1081,7 +1545,7 @@ class FortranASTToHIRPass(Pass):
             return ("" if expr is not None else raw), expr
 
         def _as_input_ref(key: str) -> Any:
-            """Convert a scalar-int-expr INPUT specifier (POS=/REC=).
+            """Convert a scalar-int-expr INPUT specifier (POS=/REC=/RECL=).
 
             An expression-dict value (array element ``rec(i)`` or derived-type
             component ``r%ipos``) becomes typed HIR so lowering renders the
@@ -1101,14 +1565,39 @@ class FortranASTToHIRPass(Pass):
         action, action_expr = _split_char_spec("action")
         position, position_expr = _split_char_spec("position")
         delim, delim_expr = _split_char_spec("delim")
+        sign, sign_expr = _split_char_spec("sign")
+        decimal, decimal_expr = _split_char_spec("decimal")
         pad, pad_expr = _split_char_spec("pad")
         blank, blank_expr = _split_char_spec("blank")
 
         fmt_expr_raw = node.get("fmt_expr")
         fmt_expr = self._convert_expr(fmt_expr_raw) if isinstance(fmt_expr_raw, dict) else None
+        # ``FMT =`` may be an EXPRESSION — a character array element holding a
+        # Hollerith format, an assumed-length dummy (F2018 R1209: fmt is a
+        # character expression).  The parser records that expression in the
+        # ``fmt`` slot itself (leaving ``fmt_expr`` unset), so a dict there is
+        # converted here; otherwise it reached lowering as text and was
+        # rendered into the generated call (measured: gap_dg_hollerith6's
+        # "empty character constant" from the dict's own quotes).
+        _fmt_raw = node.get("fmt", "")
+        if fmt_expr is None and isinstance(_fmt_raw, dict):
+            fmt_expr = self._convert_expr(_fmt_raw)
         raw_iostat_var = node.get("iostat_var", "")
         iostat_var = self._convert_expr(raw_iostat_var) \
             if isinstance(raw_iostat_var, dict) else raw_iostat_var
+        # IOMSG= is the CHARACTER counterpart of IOSTAT=: a message the
+        # runtime states through the variable, so it is a designator the same
+        # way — a bare name stays a string, an expression-dict value (array
+        # element, substring, component) becomes HIR.
+
+        raw_iomsg_var = node.get("iomsg_var", "")
+        iomsg_var = self._convert_expr(raw_iomsg_var) \
+            if isinstance(raw_iomsg_var, dict) else raw_iomsg_var
+        # SIZE= (non-advancing input) is a scalar-int-variable output — the
+        # same two shapes IOSTAT= carries.
+        raw_size_out = node.get("size_out_var", "")
+        size_out_var = self._convert_expr(raw_size_out) \
+            if isinstance(raw_size_out, dict) else raw_size_out
         # INQUIRE value specifiers are assigned after construction (not
         # splatted, so the kwargs stay type-checkable): an expression-dict
         # value becomes HIR so lowering renders the full designator
@@ -1116,7 +1605,7 @@ class FortranASTToHIRPass(Pass):
         stmt = HirIoStmt(
             io_type=node.get("io_type", ""),
             unit=raw_unit,
-            fmt=str(node.get("fmt", "")),
+            fmt="" if isinstance(_fmt_raw, dict) else str(_fmt_raw),
             fmt_label=node.get("fmt_label", 0),
             fmt_expr=fmt_expr,
             rec=_as_input_ref("rec"),
@@ -1131,13 +1620,21 @@ class FortranASTToHIRPass(Pass):
             access_expr=access_expr,
             form=form,
             form_expr=form_expr,
-            recl=node.get("recl"),
+            # RECL= and POS= are scalar-int-expressions (F2018 R1209), the
+            # same shape REC=/POS= carry on READ/WRITE, so they read the
+            # specifier value the same way: an expression-dict value becomes
+            # typed HIR.  A literal integer stays as it is.
+            recl=_as_input_ref("recl"),
             action=action,
             action_expr=action_expr,
             position=position,
             position_expr=position_expr,
             delim=delim,
             delim_expr=delim_expr,
+            sign=sign,
+            sign_expr=sign_expr,
+            decimal=decimal,
+            decimal_expr=decimal_expr,
             pad=pad,
             pad_expr=pad_expr,
             blank=blank,
@@ -1146,8 +1643,11 @@ class FortranASTToHIRPass(Pass):
             err_label=node.get("err_label", 0),
             end_label=node.get("end_label", 0),
             iostat_var=iostat_var,
-            newunit=node.get("newunit", "") or "",
+            iomsg_var=iomsg_var,
+            eor_label=node.get("eor_label", 0) or 0,
+            size_out_var=size_out_var,
             advance=node.get("advance", "") or "",
+            newunit=node.get("newunit", "") or "",
             nml_group=node.get("nml_group", "") or "",
             namelist_vars=node.get("namelist_vars", []) or [],
             label=label,
@@ -1161,8 +1661,14 @@ class FortranASTToHIRPass(Pass):
     def _resolve_io_internal_file(self, node: Dict[str, Any], raw_unit: Any,
                                   internal_file: Any) -> Optional[HirExpr]:
         """Convert an internal-file unit to typed HIR (never raw AST dict)."""
-        if not internal_file and isinstance(raw_unit, dict) \
-                and raw_unit.get("__type__") in ("Identifier", "FunctionCall"):
+        # A UNIT= that is an expression — not only a bare name or a call, but
+        # also a SECTION of a CHARACTER variable (``read(unit=str(1:4))``,
+        # F2018 R1203: any character scalar expression is an internal file).
+        # Leaving such a unit in the raw dict slot sent it down the external
+        # unit path, which rendered the DICT itself into the generated call
+        # (measured: gap_dg_read_3's "empty character constant", from the
+        # repr's own quotes).
+        if not internal_file and isinstance(raw_unit, dict):
             internal_file = raw_unit
         if not isinstance(internal_file, dict):
             return internal_file
@@ -1259,7 +1765,20 @@ class FortranASTToHIRPass(Pass):
                 t = targets[target_idx]
                 tname = self._data_target_name(t)
                 t_lo, t_hi = self._data_get_substring_bounds(t)
+                t_win = self._data_bounds_are_window(t)
                 if not tname:
+                    # A component designator consumes the group's values the
+                    # way a name target does; the nameless implied-DO is the
+                    # other shapeless target.
+                    _n = nv - group_values_consumed \
+                        if ti_in_group == nt - 1 \
+                        else min(self._data_target_value_count(t),
+                                 nv - group_values_consumed)
+                    _new_vi = self._pair_data_member(t, values, vi, _n, pairs)
+                    if _new_vi is not None:
+                        group_values_consumed += _new_vi - vi
+                        vi = _new_vi
+                        continue
                     r = self._pair_data_nameless_implied(
                         t, ti_in_group, nt, nv, group_values_consumed,
                         values, vi, pairs)
@@ -1271,6 +1790,24 @@ class FortranASTToHIRPass(Pass):
                     continue
                 # Determine how many values this target needs
                 vcount = self._data_target_value_count(t)
+                # A SECTION target (``b(:)(1:4)``) denotes several elements,
+                # each taking one value in array-element order.
+                _section = self._expand_data_section_target(t)
+                if _section:
+                    _n = nv - group_values_consumed \
+                        if ti_in_group == nt - 1 \
+                        else min(len(_section), nv - group_values_consumed)
+                    for _j in range(max(0, _n)):
+                        if vi + _j >= len(values):
+                            break
+                        _ve = self._convert_expr(values[vi + _j]) \
+                            if isinstance(values[vi + _j], dict) else None
+                        if _ve is not None:
+                            pairs.append(HirDataPair(target=_section[_j],
+                                                     value=_ve))
+                    vi += max(0, _n)
+                    group_values_consumed += max(0, _n)
+                    continue
                 r = self._pair_data_named_implied(
                     t, ti_in_group, nt, nv, vcount, group_values_consumed,
                     values, vi, pairs)
@@ -1286,10 +1823,12 @@ class FortranASTToHIRPass(Pass):
                     if len(consumed) > 1:
                         pairs.append(HirDataPair(target=tname, value=consumed[0],
                                                  target_substr_lo=t_lo, target_substr_hi=t_hi,
+                                                 target_substr_is_window=t_win,
                                                  array_values=consumed))
                     elif len(consumed) == 1:
                         pairs.append(HirDataPair(target=tname, value=consumed[0],
-                                                 target_substr_lo=t_lo, target_substr_hi=t_hi))
+                                                 target_substr_lo=t_lo, target_substr_hi=t_hi,
+                                                 target_substr_is_window=t_win))
                 vi += n_consume
                 group_values_consumed += n_consume
             group_target_start += nt
@@ -1363,8 +1902,13 @@ class FortranASTToHIRPass(Pass):
         for ti, t in enumerate(targets):
             tname = self._data_target_name(t)
             t_lo, t_hi = self._data_get_substring_bounds(t)
+            t_win = self._data_bounds_are_window(t)
             vcount = self._data_target_value_count(t)
             if not tname:
+                _member = self._pair_data_member(t, values, vi, 1, pairs)
+                if _member is not None:
+                    vi = _member
+                    continue
                 new_vi = self._pair_implied_do_no_name(t, values, pairs, vi)
                 if new_vi is not None:
                     vi = new_vi
@@ -1376,6 +1920,17 @@ class FortranASTToHIRPass(Pass):
                 if new_vi is not None:
                     vi = new_vi
                     continue
+            _section = self._expand_data_section_target(t)
+            if _section:
+                for _j, _designator in enumerate(_section):
+                    if vi + _j >= len(values):
+                        break
+                    _ve = self._convert_expr(values[vi + _j]) \
+                        if isinstance(values[vi + _j], dict) else None
+                    if _ve is not None:
+                        pairs.append(HirDataPair(target=_designator, value=_ve))
+                vi += len(_section)
+                continue
             # Single target — consume 1 value, or all remaining for last bare identifier
             if ti == len(targets) - 1 and vi < len(values):
                 remaining = []
@@ -1390,17 +1945,20 @@ class FortranASTToHIRPass(Pass):
                     ve: Optional[HirExpr] = remaining[0]
                     pairs.append(HirDataPair(target=tname, value=ve,
                                              target_substr_lo=t_lo, target_substr_hi=t_hi,
+                                             target_substr_is_window=t_win,
                                              array_values=remaining))
                 else:
                     ve = self._convert_expr(values[vi]) if isinstance(values[vi], dict) else None
                     if ve is not None:
                         pairs.append(HirDataPair(target=tname, value=ve,
-                                                 target_substr_lo=t_lo, target_substr_hi=t_hi))
+                                                 target_substr_lo=t_lo, target_substr_hi=t_hi,
+                                                 target_substr_is_window=t_win))
             elif vi < len(values):
                 ve = self._convert_expr(values[vi]) if isinstance(values[vi], dict) else None
                 if ve is not None:
                     pairs.append(HirDataPair(target=tname, value=ve,
-                                             target_substr_lo=t_lo, target_substr_hi=t_hi))
+                                             target_substr_lo=t_lo, target_substr_hi=t_hi,
+                                             target_substr_is_window=t_win))
             vi += 1
         return vi
 
@@ -1446,6 +2004,93 @@ class FortranASTToHIRPass(Pass):
             if ve is not None and j < len(expanded):
                 pairs.append(HirDataPair(target=expanded[j], value=ve))
         return vi + vcount
+
+    def _expand_data_section_target(self, t: Any) -> Optional[List[str]]:
+        """The ordered element targets of a DATA SECTION target, or ``None``.
+
+        ``data b(:)(1:4) / ... /`` names a SECTION: its elements take the
+        group's values in array-element order (F2018 9.5.3.2/R765), so the
+        target is the list of its element designators — each carrying the
+        substring window the section was written with.  ``None`` means the
+        target denotes a single object (no triplet in its subscript list), so
+        the ordinary one-value paths handle it.
+
+        An OPEN bound (``:``) means the whole dimension, and its extent is the
+        DECLARATION's — the same table ``_compute_array_size`` reads.
+        """
+        base = t
+        lo = hi = None
+        if isinstance(t, dict) and t.get("__type__") == "SubstringRef":
+            base = t.get("target")
+            lo, hi = t.get("start"), t.get("end")
+        if not (isinstance(base, dict) and base.get("__type__") == "ArrayRef"):
+            return None
+        indices = base.get("indices", [])
+        if not any(isinstance(idx, list) for idx in indices):
+            return None
+        name = (base.get("name", "") or "").lower()
+        # A range on a SCALAR is not a section: on a CHARACTER scalar it is a
+        # SUBSTRING (``s4(1:2)`` is its first two characters, one value), and
+        # expanding it into ``s4(1)``/``s4(2)`` replaced the window with an
+        # array element.  Only an ARRAY's range selects elements.
+        if name not in self._known_arrays:
+            return None
+        extents = self._known_array_dims.get(name) or []
+        per_dim: List[List[str]] = []
+        for d, idx in enumerate(indices):
+            if not isinstance(idx, list):
+                per_dim.append([self._implied_do_call_arg_str(idx, {})])
+                continue
+            lo_v = self._ast_int_value(idx[0], self._param_values) \
+                if len(idx) > 0 and idx[0] is not None else 1
+            hi_v = self._ast_int_value(idx[1], self._param_values) \
+                if len(idx) > 1 and idx[1] is not None else None
+            if hi_v is None:
+                hi_v = extents[d] if d < len(extents) else None
+            if lo_v is None or hi_v is None:
+                return None
+            per_dim.append([str(v) for v in range(lo_v, hi_v + 1)])
+        out: List[str] = []
+        for combo in itertools.product(*per_dim):
+            designator = f"{name}({', '.join(combo)})"
+            if lo is not None and hi is not None:
+                lo_s = self._implied_do_call_arg_str(lo, {})
+                hi_s = self._implied_do_call_arg_str(hi, {})
+                designator += f"({lo_s}:{hi_s})"
+            out.append(designator)
+        return out or None
+
+    def _pair_data_member(self, t: Any, values: List[Any], vi: int,
+                          n_consume: int, pairs: List[HirDataPair]
+                          ) -> Optional[int]:
+        """Pair a DATA target that is a structure COMPONENT designator.
+
+        ``data a%p / i /`` names a component, not a variable: the target is a
+        data-ref (F2018 R765), and only the expression layer can say what its
+        type is — a POINTER component associates with the value (which names a
+        target), any other component is assigned it.  So the designator is
+        converted as an expression and carried on the pair; the string target
+        stays empty (no symbol table entry is called ``a%p``).
+
+        Returns the new ``vi``, or ``None`` when *t* is not such a designator.
+        """
+        node = t.get("target") if isinstance(t, dict) \
+            and t.get("__type__") == "SubstringRef" else t
+        if not (isinstance(node, dict)
+                and node.get("__type__") == "MemberAccess"):
+            return None
+        designator = self._convert_expr(t) if isinstance(t, dict) else None
+        if designator is None:
+            return None
+        n_consume = max(0, min(n_consume, len(values) - vi))
+        if n_consume <= 0:
+            return vi
+        ve = self._convert_expr(values[vi]) \
+            if isinstance(values[vi], dict) else None
+        if ve is not None:
+            pairs.append(HirDataPair(target="", target_designator=designator,
+                                     value=ve))
+        return vi + n_consume
 
     def _data_target_name(self, t: dict) -> str:
         tname = t.get("name", "").lower() if isinstance(t, dict) else str(t).lower()
@@ -1495,6 +2140,19 @@ class FortranASTToHIRPass(Pass):
             return lo, hi
         return None, None
 
+    @staticmethod
+    def _data_bounds_are_window(t: Any) -> bool:
+        """Whether a DATA target's bounds are a CHARACTER SUBSTRING window.
+
+        ``_data_get_substring_bounds`` reads both spellings of a parenthesised
+        range: a ``SubstringRef`` node is a byte window of ONE CHARACTER
+        object, while a triplet in an ``ArrayRef``'s subscript list is an
+        ARRAY SECTION (one value per element, F2018 9.5.3.3).  The consumers
+        lower different statements for the two, so the distinction travels
+        with the pair.
+        """
+        return isinstance(t, dict) and t.get("__type__") == "SubstringRef"
+
     def _data_target_value_count(self, t: dict) -> int:
         """Number of values this target consumes."""
         if isinstance(t, dict) and t.get("__type__") == "ImpliedDo":
@@ -1519,6 +2177,7 @@ class FortranASTToHIRPass(Pass):
         sc = HirSelectCase(
             expression=self._convert_expr(node.get("expression")),
             label=label,
+            end_label=node.get("end_label", 0),
         )
         for case_pair in node.get("cases", []):
             if isinstance(case_pair, (list, tuple)) and len(case_pair) == 2:
@@ -1529,6 +2188,69 @@ class FortranASTToHIRPass(Pass):
                 ))
         sc.default_body = self._convert_body(node.get("default_body", []))
         return sc
+
+    def _convert_select_type(self, node: dict, label: int) -> HirSelectType:
+        """Convert SELECT TYPE / SELECT RANK (F2018 11.1.3).
+
+        The associate name is a VARIABLE distinct from the selector: the
+        selector is evaluated once on entry, and inside a branch the name
+        has the GUARD's declared type — which differs from the selector's
+        own type whenever the guard is `TYPE IS` of an extension.  It is
+        therefore bound to a synthetic designator that denotes the
+        selector's VALUE (the same "expression selector" shape ASSOCIATE
+        uses), never to the selector's syntax: binding the syntax made every
+        reference in the body re-spell the selector, so a branch's typed
+        view had no name to shadow and the body compared/assigned through
+        the polymorphic descriptor (measured: gap_dg_unlimited_polymorphic_26
+        emitted `t.key != "foo"`).  The SELECTOR is converted BEFORE the
+        binding exists: a name is not in scope in its own selector.
+        """
+        selector_ast = node.get("selector")
+        name = (node.get("name") or "").lower()
+        if not name and isinstance(selector_ast, dict) \
+                and selector_ast.get("__type__") == "Identifier":
+            name = (selector_ast.get("name") or "").lower()
+        selector = self._convert_expr(selector_ast)
+        scope: Dict[str, Any] = {}
+        bind_name = ""
+        if name and isinstance(selector_ast, dict):
+            if self._is_alias_designator(selector_ast):
+                self._assoc_temp_counter += 1
+                bind_name = f"_f2c_selsel_{name}_{self._assoc_temp_counter}"
+                scope[name] = {
+                    "__type__": "Identifier",
+                    "name": bind_name,
+                    "is_associate_temp": True,
+                    "line": selector_ast.get("line", 0),
+                    "col": selector_ast.get("col", 0),
+                    "source_file": selector_ast.get("source_file", ""),
+                    "label": 0,
+                }
+            else:
+                # Not a designator this build can alias: keep the selector's
+                # own syntax so the reference reports its usual diagnostic
+                # instead of silently reading a name that is never declared.
+                scope[name] = selector_ast
+        self._assoc_scopes.append(scope)
+        try:
+            st = HirSelectType(selector=selector, name=name,
+                               bind_name=bind_name,
+                               is_rank=bool(node.get("is_rank", False)),
+                               label=label)
+            for br in node.get("branches", []):
+                if not isinstance(br, dict):
+                    continue
+                guard = br.get("guard") or {}
+                st.branches.append(HirTypeBranch(
+                    kind=(guard.get("kind") or "").lower(),
+                    spec=(guard.get("spec") or "").lower(),
+                    rank=guard.get("rank"),
+                    body=self._convert_body(br.get("body", [])),
+                ))
+            st.default_body = self._convert_body(node.get("default_body", []))
+            return st
+        finally:
+            self._assoc_scopes.pop()
 
     def _convert_allocate(self, node: dict, label: int) -> HirAllocate:
         allocs = []
@@ -1546,6 +2268,7 @@ class FortranASTToHIRPass(Pass):
                 if a.get("target") else None,
                 char_len=self._convert_expr(a.get("char_len"))
                 if a.get("char_len") else None,
+                alloc_type=(a.get("alloc_type") or "").lower(),
             ))
         return HirAllocate(
             allocations=allocs,
@@ -1558,6 +2281,8 @@ class FortranASTToHIRPass(Pass):
             if node.get("source") else None,
             mold=self._convert_expr(node.get("mold"))
             if node.get("mold") else None,
+            errmsg=self._convert_expr(node.get("errmsg"))
+            if node.get("errmsg") else None,
             label=label)
 
     def _convert_deallocate(self, node: dict, label: int) -> HirDeallocate:
@@ -1572,7 +2297,10 @@ class FortranASTToHIRPass(Pass):
                 targets.append(None)
         return HirDeallocate(
             names=names, targets=targets,
-            stat_var=str(node.get("stat_var", "")), label=label)
+            stat_var=str(node.get("stat_var", "")),
+            errmsg=self._convert_expr(node.get("errmsg"))
+            if node.get("errmsg") else None,
+            label=label)
 
     def _convert_where(self, node: dict, label: int) -> HirWhere:
         elsewhere_list = []
@@ -1602,7 +2330,7 @@ class FortranASTToHIRPass(Pass):
         )
 
     def _convert_forall(self, node: dict, label: int) -> HirForall:
-        indices = []
+        indices: List[Any] = []
         for idx_spec in node.get("indices", []):
             if isinstance(idx_spec, (list, tuple)) and len(idx_spec) >= 3:
                 indices.append(HirForallIndex(
@@ -1650,6 +2378,8 @@ class FortranASTToHIRPass(Pass):
             # (round-25 audit, F5).
             _ast_args = node.get("args", [])
             _kw_names = {i: n for n, i in (node.get("keyword_args") or [])}
+            _paren_ast = set(node.get("paren_args") or [])
+            _by_val = set(node.get("by_val_args") or ())
             _hir_args: List[HirCallArg] = []
             _reorder: List[Any] = []
             for _i, _a in enumerate(_ast_args):
@@ -1658,7 +2388,10 @@ class FortranASTToHIRPass(Pass):
                 _name = _kw_names.get(_i)
                 if _name is not None:
                     _reorder.append((_name.lower(), len(_hir_args)))
-                _hir_args.append(HirCallArg(expr=self._convert_expr(_a)))
+                _hir_args.append(HirCallArg(
+                    expr=self._convert_expr(_a),
+                    parenthesized=_i in _paren_ast,
+                    by_val=_i in _by_val))
             return HirCall(
                 name=node.get("name", "").lower(),
                 args=_hir_args,
@@ -1836,20 +2569,51 @@ class FortranASTToHIRPass(Pass):
                     and raw_target.get("__type__") in ("MemberAccess",
                                                        "MemberArrayRef"):
                 pointer_target = self._convert_expr(raw_target)
+            # ``u(0:) => target`` — the pointer's OWN lower bound
+            # (F2018 9.7.1.1).  A ranged LHS subscript states it; the upper
+            # bound of that range is not part of the statement's meaning.
+            pointer_lb = None
+            if isinstance(raw_target, dict) \
+                    and raw_target.get("__type__") == "ArrayRef":
+                _lt = raw_target.get("indices") or []
+                if _lt and isinstance(_lt[0], list) and _lt[0] \
+                        and isinstance(_lt[0][0], dict):
+                    pointer_lb = self._convert_expr(_lt[0][0])
             value = node.get("value", {})
             # Detect array section target: p => a(lo:hi)
             if isinstance(value, dict) and value.get("__type__", "") == "ArrayRef":
                 raw_indices = value.get("indices", [])
-                if raw_indices and isinstance(raw_indices[0], list) and len(raw_indices) == 1:
+                if raw_indices and isinstance(raw_indices[0], list) and len(raw_indices) == 1 \
+                        and value.get("name", "").lower() in self._known_arrays:
+                    # Only an ARRAY's range subscript is a section.  The same
+                    # syntax on a scalar CHARACTER object is a SUBSTRING
+                    # (F2018 9.4.2), and folding it to the bare name made
+                    # ``textp2 => textt(1:5)`` associate the pointer with the
+                    # WHOLE seven-character object (measured:
+                    # gap_dg_char_pointer_assign_3).  The converted
+                    # expression already states which it is
+                    # (``_convert_array_ref_expr`` answers HirSubstringRef
+                    # for the one-dimensional range), so anything else goes
+                    # there unchanged.
                     range_pair = raw_indices[0]
                     tgt_name = value.get("name", "").lower()
                     lo_expr = self._convert_expr(range_pair[0]) if len(range_pair) > 0 and isinstance(range_pair[0], dict) else None
                     hi_expr = self._convert_expr(range_pair[1]) if len(range_pair) > 1 and isinstance(range_pair[1], dict) else None
+                    # A TRIPLET's stride is part of the section (F2018
+                    # 9.5.3.2): ``p => a(1:9:2)`` designates every SECOND
+                    # element.  Dropping it bound the pointer to the dense
+                    # run, so every later subscript through the pointer read
+                    # the wrong element (measured: gap_dg_internal_pack_8's
+                    # ``d%data => scratch(1:9:2)``).
+                    step_expr = self._convert_expr(range_pair[2]) \
+                        if len(range_pair) > 2 \
+                        and isinstance(range_pair[2], dict) else None
                     return HirPointerAssignment(
                         pointer_name=pointer_name,
                         target=HirVariable(name=tgt_name),
                         is_array=True,
-                        array_bounds=[lo_expr, hi_expr],
+                        array_bounds=[lo_expr, hi_expr, step_expr],
+                        pointer_lower_bound=pointer_lb,
                         pointer_target=pointer_target,
                         label=label,
                     )
@@ -1857,6 +2621,7 @@ class FortranASTToHIRPass(Pass):
                 pointer_name=pointer_name,
                 target=self._convert_expr(value),
                 is_array=False,
+                pointer_lower_bound=pointer_lb,
                 pointer_target=pointer_target,
                 label=label,
             )
@@ -1941,6 +2706,7 @@ class FortranASTToHIRPass(Pass):
                             m.get("initial_value")),
                         is_pointer=m.get("is_pointer", False),
                         is_allocatable=m.get("is_allocatable", False),
+                        is_polymorphic=bool(m.get("is_polymorphic", False)),
                         nopass=bool(m.get("nopass", False)),
                     ))
             bindings = [
@@ -1949,18 +2715,33 @@ class FortranASTToHIRPass(Pass):
                     target=(b.get("target", "") or "").lower(),
                     nopass=bool(b.get("nopass", False)),
                     pass_arg=(b.get("pass_arg", "") or "").lower(),
+                    iface=(b.get("iface", "") or "").lower(),
+                    deferred=bool(b.get("deferred", False)),
                     generics=[str(g).lower()
                               for g in (b.get("generics", []) or [])],
                 )
                 for b in node.get("bindings", []) if isinstance(b, dict)
             ]
             return HirStructureDef(name=name, members=members,
-                                   bindings=bindings, label=label)
+                                   bindings=bindings, label=label,
+                                   finals=[str(f).lower()
+                                           for f in
+                                           (node.get("finals", []) or [])],
+                                   extends=derived_type_name(
+                                       (node.get("extends") or "").lower()),
+                                   # The scoping unit that declares the type
+                                   # — a binding's target is resolved in it
+                                   # (F2018 C774).  A local type has none.
+                                   module=(self._current_unit_name
+                                           if self._current_unit_is_module
+                                           else ""))
 
         if tt == "InterfaceBlock":
             from src.hir.nodes import HirInterfaceBlock
             name = node.get("name", "").lower()
             procs = [p.lower() for p in node.get("procedures", [])]
+            mod_procs = [p.lower()
+                         for p in node.get("module_procedures", [])]
             bind_c = {k.lower(): v
                       for k, v in (node.get("bind_c_names", {}) or {}).items()}
             bind_c_params = {
@@ -1972,6 +2753,22 @@ class FortranASTToHIRPass(Pass):
             bind_c_result = {
                 k.lower(): v
                 for k, v in (node.get("bind_c_result", {}) or {}).items()}
+            proc_ptypes = {
+                k.lower(): {str(n).lower(): str(t)
+                            for n, t in (v or {}).items()}
+                for k, v in (node.get("proc_param_types", {}) or {}).items()}
+            proc_pranks = {
+                k.lower(): {str(n).lower(): int(r)
+                            for n, r in (v or {}).items()}
+                for k, v in (node.get("proc_param_ranks", {}) or {}).items()}
+            proc_plens = {
+                k.lower(): {str(n).lower(): int(r)
+                            for n, r in (v or {}).items()}
+                for k, v in (node.get("proc_param_lengths", {}) or {}).items()}
+            proc_pdims = {
+                k.lower(): {str(n).lower(): list(d or [])
+                            for n, d in (v or {}).items()}
+                for k, v in (node.get("proc_param_dims", {}) or {}).items()}
             # The interface procedure's dummy list, in dummy-argument order:
             # each entry is ``[name, [attrs...]]`` (the AST serializes the
             # parser's tuples as lists), kept as ``(name, tuple(attrs))``.
@@ -1981,10 +2778,15 @@ class FortranASTToHIRPass(Pass):
                             for e in (v or [])]
                 for k, v in (node.get("proc_params", {}) or {}).items()}
             return HirInterfaceBlock(name=name, procedures=procs,
+                                     module_procedures=mod_procs,
                                      bind_c_names=bind_c,
                                      bind_c_params=bind_c_params,
                                      bind_c_result=bind_c_result,
                                      proc_return_types=proc_ret,
+                                     proc_param_types=proc_ptypes,
+                                     proc_param_ranks=proc_pranks,
+                                     proc_param_lengths=proc_plens,
+                                     proc_param_dims=proc_pdims,
                                      proc_params=proc_params, label=label)
         return None
 
@@ -2010,6 +2812,8 @@ class FortranASTToHIRPass(Pass):
             return self._convert_io_format_data(node, label)
         if tt == "SelectCase":
             return self._convert_select_case(node, label)
+        if tt == "SelectType":
+            return self._convert_select_type(node, label)
         if tt in ("Allocate", "Deallocate", "PointerAssignment",
                   "NullifyStmt", "PointerStmt"):
             return self._convert_alloc_dealloc(node, label)
@@ -2042,7 +2846,7 @@ class FortranASTToHIRPass(Pass):
         vt_upper = var_type.upper()
         is_meta = vt_upper in (
             "DIMENSION", "SAVE", "EXTERNAL", "NAMELIST", "PARAMETER",
-            "COMMON", "IMPLICIT", "PROCEDURE", "",
+            "COMMON", "IMPLICIT", "PROCEDURE", "INTRINSIC", "",
         )
 
         raw_len_expr = node.get("length_expr")
@@ -2077,14 +2881,31 @@ class FortranASTToHIRPass(Pass):
             cpp_type = self._convert_decl_cpp_type(
                 var_type, is_meta, node, vi, dims)
             decl.variables.append(self._make_decl_symbol(
-                vname, vi, dims, init_val, cpp_type, is_meta, var_type))
+                vname, vi, dims, init_val, cpp_type, is_meta, var_type,
+                is_polymorphic=bool(node.get("is_polymorphic", False)),
+                attributes=node.get("attributes", [])))
 
         return decl
 
     def _make_decl_symbol(self, vname: str, vi: Dict[str, Any], dims: List[HirDim],
                           init_val: Optional[HirExpr], cpp_type: Optional[CppType],
-                          is_meta: bool, var_type: str) -> HirSymbol:
-        """Build one HirSymbol from a declaration variable."""
+                          is_meta: bool, var_type: str,
+                          is_polymorphic: bool = False,
+                          attributes: Optional[Sequence[Any]] = None) -> HirSymbol:
+        """Build one HirSymbol from a declaration variable.
+
+        The statement's own ATTRIBUTES are recorded on the snapshot.  A
+        declaration variable is an ENTITY declaration — ``character(len=n),
+        allocatable :: a(:)`` says what ``a`` is — and a reader asking the
+        declaration (rather than the merged symbol table) must get the same
+        answer: ``_is_deferred_char_object`` keys the "this length is set at
+        ALLOCATE" rule on ``is_allocatable``/``is_f90_pointer``, and with the
+        snapshot bare it classified an ALLOCATABLE array as an
+        automatic-length one and applied the length to elements that do not
+        exist yet (measured: gap_dg_allocate_with_source_31's SIGSEGV inside
+        ``resize_each`` on an unallocated descriptor).
+        """
+        attrs = {str(a).upper() for a in (attributes or [])}
         return HirSymbol(
             name=vname,
             cpp_name=vname,
@@ -2094,6 +2915,9 @@ class FortranASTToHIRPass(Pass):
             dimensions=dims,
             init_value=init_val,
             is_common=var_type.upper() == "COMMON",
+            is_polymorphic=is_polymorphic,
+            is_allocatable="ALLOCATABLE" in attrs,
+            is_f90_pointer="POINTER" in attrs,
         )
 
     def _normalize_decl_header(self, node: dict) -> tuple:
@@ -2110,8 +2934,19 @@ class FortranASTToHIRPass(Pass):
                 vi.get("dimension", []) if isinstance(vi, dict) else False
                 for vi in node.get("variables", []))
             if not has_dims:
-                return None, None
-            var_type = "DIMENSION"
+                # An ATTRIBUTE statement (``pointer :: sp``, ``target :: t``)
+                # is typeless but still DECLARES its entities' attributes —
+                # it is not an empty declaration to drop.  F2018 8.5.16 makes
+                # ``pointer :: sp`` the declaration that gives ``sp`` a code
+                # address (when an interface body states its interface), and
+                # dropping it here left that fact nowhere: the collector
+                # reads HIR, so the attribute never reached the symbol and
+                # ``sp => e2`` was lowered as a data-pointer assignment
+                # (measured: gap_dg_proc_ptr_3).
+                if not node.get("attributes"):
+                    return None, None
+            else:
+                var_type = "DIMENSION"
         raw_length = node.get("length", 0)
         if var_type.upper() == "CHARACTER" and raw_length == "*":
             raw_length = -1
@@ -2129,6 +2964,12 @@ class FortranASTToHIRPass(Pass):
         dims = []
         for d in vi.get("dimension", []):
             if isinstance(d, list):
+                if len(d) == 1 and d[0] == "..":
+                    # ``a(..)`` — ASSUMED RANK (F2018 R825).  The parser
+                    # spells it as the rank-erased marker; HIR records that
+                    # the rank is the ACTUAL's, not this declaration's.
+                    dims.append(HirDim(dim_expr=":", assumed_rank=True))
+                    continue
                 dims.append(self._convert_dim_pair(d))
             elif isinstance(d, int):
                 dims.append(HirDim(lower=None, upper=d))
@@ -2143,6 +2984,9 @@ class FortranASTToHIRPass(Pass):
 
     def _convert_dim_pair(self, d: list) -> HirDim:
         """Convert one raw dimension pair to HirDim (resolving PARAMETERs)."""
+        if len(d) == 1 and d[0] == "..":
+            # Assumed-rank marker (R825) — see HirDim.assumed_rank.
+            return HirDim(assumed_rank=True)
         lo = None
         hi = None
         raw = ""
@@ -2167,6 +3011,17 @@ class FortranASTToHIRPass(Pass):
                 lo_expr = self._convert_expr(d[0])
             if isinstance(d[-1], dict):
                 hi_expr = self._convert_expr(d[-1])
+            # A SYMBOLIC upper bound goes to ``dim_expr`` (the field
+            # ``dim_expr.array_layout`` reads as "this dimension's upper is
+            # this name").  A symbolic LOWER bound had no home at all, so it
+            # was dropped: ``integer :: soda(b:c)`` declared its extent as
+            # ``c`` instead of ``c-b+1`` — a negative extent at run time and
+            # a huge allocation (measured: gap_dg_bound_7's jackal).  It
+            # belongs in ``lower_expr``, the lower bound's expression field,
+            # as the reference the source wrote.
+            if lo is None and isinstance(d[0], str) \
+                    and d[0].lower() not in self._param_values:
+                lo_expr = HirVariable(name=d[0].lower())
             raw = d[-1] if isinstance(d[-1], str) and hi is None else ""
             if lo is None and isinstance(d[0], str) \
                     and d[0].lower() in self._param_values:
@@ -2175,7 +3030,12 @@ class FortranASTToHIRPass(Pass):
                 hi = int(self._param_values[raw])
                 raw = ""
         if lo is None and hi is None and raw:
-            return HirDim(dim_expr=raw.lower())
+            # Symbolic upper bound.  A symbolic LOWER bound beside it is
+            # part of the same declaration (``A(b:c)``) and is carried in
+            # ``lower_expr`` — dropping it here declared the extent as the
+            # upper bound alone (measured: gap_dg_bound_7).
+            return HirDim(dim_expr=raw.lower(), lower_expr=lo_expr,
+                          upper_expr=hi_expr)
         return HirDim(lower=lo, upper=hi,
                       dim_expr=raw.lower() if raw else "",
                       lower_expr=lo_expr, upper_expr=hi_expr)
@@ -2220,12 +3080,23 @@ class FortranASTToHIRPass(Pass):
             # reference matches the definition — Fortran type names are
             # case-insensitive.
             _tname = var_type[5:-1].strip().lower()
-            if _tname == "c_ptr":
-                # ISO_C_BINDING C_PTR → void* (the runtime ABI passes dummy
-                # args as void*); same mapping as type_mapping.
+            from src.type_mapping import ISO_C_POINTER_TYPE_NAMES as _ISO_C_PTRS
+            if _tname.upper() in _ISO_C_PTRS:
+                # ISO_C_BINDING C_PTR / C_FUNPTR → void* (the runtime ABI
+                # passes dummy args as void*); same mapping as type_mapping,
+                # and the SAME recognition list — C_FUNPTR was missed here
+                # while type_mapping mapped it, so a declaration kept the
+                # named type and nothing defined it (gap_dg_c_ptr_tests_16,
+                # gap_dg_c_ptr_tests_17).
                 from src.cpp_ir.cpp_types import CppPointerType
                 return CppPointerType(
                     pointee_type=CppFundamentalType("void", 0))
+            if _tname == "*":
+                # TYPE(*) — the ASSUMED-TYPE spec.  The element is the
+                # type-mapping authority's placeholder byte (see
+                # ``type_mapping._map_type``); the descriptor's runtime span,
+                # not this type, is the element stride.
+                return self._scalar_cpp_type("TYPE(*)", 0, 0)
             from src.abi.mangle import derived_type_name
             return CppNamedType(name=derived_type_name(_tname))
         if vt_upper == "PROCEDURE":
@@ -2296,7 +3167,8 @@ class FortranASTToHIRPass(Pass):
                         var_type, kind, _payload, raw_dims)
                     return fortran_to_cpp_type(_ft_obj, flags)
                 return None
-            raw_length = cl if cl > 0 else 1  # bare CHARACTER → character*1
+            raw_length = (cl if cl >= 0 else 1) if node.get(
+                "length_specified", False) else (cl if cl > 0 else 1)
         # Array dimensions: use the RESOLVED dims (PARAMETER names inlined,
         # e.g. ``REAL :: arr(n)`` with ``n=3`` PARAMETER → extent ``3``),
         # never the raw symbolic dimension list — a non-constexpr extent
@@ -2339,7 +3211,9 @@ class FortranASTToHIRPass(Pass):
                 else:
                     resolved_dims.append(_upper)
             raw_dims = resolved_dims
-        ft_obj = FortranType.from_decl(var_type, kind, raw_length, raw_dims)
+        ft_obj = FortranType.from_decl(
+            var_type, kind, raw_length, raw_dims,
+            length_specified=bool(node.get("length_specified", False)))
         return fortran_to_cpp_type(ft_obj, flags)
 
     def _convert_selectors(self, selectors: list) -> List[HirCaseSelector]:
@@ -2367,6 +3241,14 @@ class FortranASTToHIRPass(Pass):
                 line=node.get("line", 0) or 0,
                 col=node.get("col", 0) or 0,
             )
+            # A parenthesized primary denotes an EXPRESSION, not the
+            # designator it encloses (the parser records this; see
+            # ``_parse_expression_primary``).  It rides on the HIR node so a
+            # consumer that must tell a whole array from an expression —
+            # the shape inquiries, whose answer is 1 for anything that is not
+            # one (F2018 16.9.109) — can ask instead of re-reading the AST.
+            if node.get("parenthesized"):
+                result.parenthesized = True
         return result
 
     def _convert_expr_inner(self, node: Any) -> Optional[HirExpr]:
@@ -2435,20 +3317,42 @@ class FortranASTToHIRPass(Pass):
         value = node.get("value")
         kind = node.get("kind", 0) or 0
         kind_name = node.get("kind_name", "") or ""
+        # ``raw`` is set ONLY for a radix (BOZ) literal — its source form
         if lit_type in ("COMPLEX", "DOUBLE_COMPLEX") and isinstance(value, list):
             # The result lands in ``HirLiteral.value`` (declared ``Any``: the
             # complex form is a two-element component list, every other form
             # is a scalar).  An element is a HirVariable when the parser gave
-            # a bare component name and an Optional[HirExpr] otherwise.
+            # a bare component name and a literal otherwise.
+            #
+            # WHICH one is a SYNTACTIC question, and the parser's channel
+            # states it as text: a component it could not fold is the token
+            # as written, so an IDENTIFIER is a named constant and anything
+            # else is a numeric literal — ``(0.0_4, 1.0_4)`` carries literal
+            # text whose kind suffix no identifier may contain.  Testing
+            # ``isinstance(v, str)`` alone made every such literal a variable
+            # reference to a name like ``0.0_4``, which resolves to no symbol
+            # and reached the gate untyped (measured: gap_dg_equiv_7's
+            # ``data a /(0.0_4,1.0_4),.../``).
+            from src.type_mapping import split_literal_kind_suffix as _slks
             converted: List[Any] = []
             for v in value:
                 if isinstance(v, str):
-                    converted.append(HirVariable(name=v.lower()))
+                    if v.isidentifier():
+                        converted.append(HirVariable(name=v.lower()))
+                        continue
+                    _text, _kind = _slks(v)
+                    _lt = ("REAL" if ("." in _text or "e" in _text.lower())
+                           else "INTEGER")
+                    converted.append(HirLiteral(
+                        value=_text, lit_type=_lt, kind=_kind or 0))
                 else:
                     converted.append(self._convert_expr(v))
             value = converted
         return HirLiteral(value=value, lit_type=lit_type, kind=kind,
-                          kind_name=kind_name)
+                          kind_name=kind_name,
+                          boz=bool(node.get("raw", ""))
+                          and str(node.get("raw", ""))[:2] in ("0x", "0o", "0b")
+                          and lit_type == "INTEGER")
 
     def _convert_array_ref_expr(self, node: Dict[str, Any]) -> HirExpr:
         raw_indices = node.get("indices", [])
@@ -2474,6 +3378,11 @@ class FortranASTToHIRPass(Pass):
             if len(raw_indices) == 1:
                 range_pair = raw_indices[0]
                 name = node.get("name", "").lower()
+                # An associate name sliced as ``s(lo:hi)`` is a substring of
+                # its selector's variable, exactly like a bare reference —
+                # the parser cannot know that (it has no declarations in an
+                # ASSOCIATE block), so translate the name here.
+                name = self._assoc_alias_name(name) or name
                 # Fortran section shorthand: a(1,:) → parser emits [[Literal(1), None]]
                 # (single range with start=scalar, end=None).  For known arrays, expand
                 # to proper multi-dim HirArrayRef: [scalar, [None, None]].
@@ -2572,9 +3481,10 @@ class FortranASTToHIRPass(Pass):
         # remapped onto the HIR list — the same reason the CALL statement
         # branch above carries the binding by NAME (round-25 audit, F5).
         raw_args = node.get("args", [])
+        _paren_ast = set(node.get("paren_args") or [])
         hir_args: List[HirCallArg] = [
-            HirCallArg(expr=self._convert_expr(a)) for a in raw_args
-            if isinstance(a, dict)]
+            HirCallArg(expr=self._convert_expr(a), parenthesized=i in _paren_ast)
+            for i, a in enumerate(raw_args) if isinstance(a, dict)]
         return HirFunctionCall(
             name=raw_name.lower(),
             args=hir_args,
@@ -2593,7 +3503,15 @@ class FortranASTToHIRPass(Pass):
         # indices=[j])).
         conv_target = self._convert_expr(target_node) \
             if isinstance(target_node, dict) else None
-        if raw_indices and isinstance(raw_indices[0], list):
+        # The RANGE test is "does ANY subscript carry a triplet", not "is the
+        # first one a list": a member section's dimension order is arbitrary
+        # (``a(1,:)``, ``a(:,2:n)``, ``a(k,1:m)``), and reading only the
+        # first spelled a trailing triplet through ``_convert_expr``, which
+        # answers nothing for a bound list — the subscript then vanished and
+        # the member came out as the WHOLE array (measured: ``sum(bag%a(1,:))``
+        # emitted ``f2c::sum(bag.a)``).
+        _any_range = any(isinstance(i, (list, tuple)) for i in raw_indices)
+        if raw_indices and _any_range:
             # A single 1-D range is a slice of the member array (kept as
             # HirSubstringRef so reads/writes lower through the slice paths,
             # including the f2c::ido member projection); multi-dimensional
@@ -2606,9 +3524,17 @@ class FortranASTToHIRPass(Pass):
                     if len(range_pair) > 0 and isinstance(range_pair[0], dict) else None
                 end = self._convert_expr(range_pair[1]) \
                     if len(range_pair) > 1 and isinstance(range_pair[1], dict) else None
+                # The STRIDE is part of the section (F2018 R918
+                # ``subscript-triplet``: ``a(lo:hi:stride)``).  Dropping it
+                # made the emitted section contiguous, so a DESCENDING
+                # member section (``u(1)%ia(9:1:-1)``) became an empty one
+                # and every element of the statement was wrong
+                # (measured: gap_dg_dependency_22).
+                step = self._convert_expr(range_pair[2]) \
+                    if len(range_pair) > 2 and isinstance(range_pair[2], dict) else None
                 return HirSubstringRef(
                     name=member,
-                    start=start, end=end,
+                    start=start, end=end, step=step,
                     indices=list(getattr(conv_target, 'indices', [])),
                     target=conv_target,
                 )
@@ -2618,11 +3544,13 @@ class FortranASTToHIRPass(Pass):
                 indices=[self._convert_expr(i) if not isinstance(i, list)
                          else [self._convert_expr(x) for x in i]
                          for i in raw_indices],
+                has_subscript=True,
             )
         return HirMemberAccess(
             target=conv_target,
             member=member,
             indices=[self._convert_expr(i) for i in raw_indices],
+            has_subscript=True,
             # ``o%binding(dummy=value)`` — the expression spelling of a
             # type-bound reference — carries the same association a call
             # does; remapped onto the HIR index list (see
@@ -2663,6 +3591,7 @@ class FortranASTToHIRPass(Pass):
     def _convert_array_constructor(self, node: Dict[str, Any]) -> HirArrayConstructor:
         raw_spec = node.get("type_spec")
         type_spec: Optional[CppType] = None
+        type_spec_len: Optional[Any] = None
         if isinstance(raw_spec, dict):
             # F2018 R770: the stated element type.  Mapped by the SAME
             # authority every declaration uses (``_scalar_cpp_type``, which
@@ -2677,35 +3606,212 @@ class FortranASTToHIRPass(Pass):
             elif ft:
                 type_spec = self._scalar_cpp_type(
                     ft, raw_spec.get("kind", 0) or 0,
-                    raw_spec.get("length", 0) or 0)
+                    raw_spec.get("length", 0) or 0,
+                    length_specified=bool(
+                        raw_spec.get("length_specified", False)))
+                # A CHARACTER type-spec whose length is a NAME (or an
+                # expression) rather than a literal states a RUN-TIME length:
+                # ``[character(len=ii) :: cten, ctwenty]`` has the length of
+                # ``ii`` at that moment (F2018 7.4.4.2 reads the spec's type
+                # parameters, evaluated at execution).  The scalar mapping
+                # above can only answer a constant, and it answered the
+                # DEFAULT width — every ac-value then had to fit a width the
+                # source never stated.  The marker for "length fixed at run
+                # time" is the assumed-length CppStringType, exactly as a
+                # declaration of the same specifier is typed.
+                if (ft.strip().upper().startswith("CHARACTER")
+                        and not raw_spec.get("length_deferred", False)
+                        and (raw_spec.get("length_name")
+                             or raw_spec.get("length_expr")
+                             or raw_spec.get("length_inquiry"))):
+                    type_spec = CppStringType(length=0, deferred=True,
+                                              char_kind=getattr(
+                                                  type_spec, 'char_kind', 0))
+                    _len_node = None
+                    if raw_spec.get("length_expr"):
+                        _len_node = self._convert_expr(raw_spec.get("length_expr"))
+                    elif isinstance(raw_spec.get("length_name"), str) \
+                            and raw_spec.get("length_name"):
+                        from src.hir.nodes import HirVariable as _HirVar
+                        _len_node = _HirVar(
+                            name=str(raw_spec["length_name"]).lower())
+                    if _len_node is not None:
+                        type_spec_len = _len_node
         return HirArrayConstructor(
             elements=[self._convert_expr(e) for e in node.get("values", [])],
             type_spec=type_spec,
+            type_spec_len=type_spec_len,
         )
 
     def _convert_substring_ref_expr(self, node: Dict[str, Any]) -> HirSubstringRef:
         name = node.get("name", "").lower()
-        indices = []
+        indices: List[Any] = []
+        value_parent = None
         target = node.get("target")
         if isinstance(target, dict):
             t_tt = target.get("__type__", "")
-            if t_tt == "ArrayRef":
-                name = target.get("name", name).lower()
-                for idx in target.get("indices", []):
+            if t_tt in ("ArrayRef", "FunctionCall"):
+                # The sliced name may be an ASSOCIATE name.  A bare one is
+                # rewritten to the selector (see _assoc_alias_name); a
+                # SUBSCRIPTED one is a subscript of the SELECTOR, so the
+                # designator is rebuilt through the same helper a plain
+                # ``name(i)`` reference uses — including the section-offset
+                # rule (``associate (t => x(1:)); t(2)(1:2)``).
+                bname = target.get("name", name).lower()
+                raw_idx = (target.get("indices", []) if t_tt == "ArrayRef"
+                           else target.get("args", []))
+                found = self._resolve_assoc_name(bname)
+                # Whether the selector expansion already produced this
+                # node's designator: the fallback below re-spells the name
+                # and its subscripts, and running it after a successful
+                # expansion appended the raw subscript a SECOND time and
+                # overwrote the resolved name (``tmp2`` stayed unresolved
+                # with indices [2, 2] — gap_dg_associate_70).
+                _expanded = False
+                if found is not None:
+                    scope, selector = found
+                    del scope[bname]
+                    try:
+                        sub = self._subscript_selector(selector, raw_idx, target)
+                        if sub is not None and sub.get("__type__") == "ArrayRef":
+                            # An ELEMENT of the selector's array is a
+                            # DESIGNATOR, and this node's own shape for one is
+                            # ``name`` + element ``indices`` (the
+                            # ``arr(i)(start:end)`` form its lowering already
+                            # handles).  Keeping it as a VALUE (``target``)
+                            # made the write path lose the assignment's
+                            # left-hand side entirely — measured:
+                            # gap_dg_associate_70 emitted ``({3, 4}) = "12"``.
+                            # A RANGE subscript stays a range entry, exactly as
+                            # the plain path below records it.
+                            _sub_name = (sub.get("name") or "").lower()
+                            _sub_idx: List[Any] = []
+                            for _i in sub.get("indices", []) or []:
+                                if isinstance(_i, list):
+                                    _sub_idx.append([
+                                        self._convert_expr(x)
+                                        if isinstance(x, dict) else None
+                                        for x in _i])
+                                else:
+                                    _c = self._convert_expr(_i)
+                                    if _c is not None:
+                                        _sub_idx.append(_c)
+                            name = _sub_name
+                            indices = _sub_idx
+                            _expanded = True
+                        elif (sub is not None
+                              and sub.get("__type__") == "SubstringRef"
+                              and isinstance(sub.get("target"), dict)
+                              and sub["target"].get("__type__") == "ArrayRef"):
+                            # The selector applies a character WINDOW to an
+                            # array (``associate (t => x(1:)(:))``): the name
+                            # denotes that window of the ELEMENT the subscript
+                            # selects, so this node's designator is a substring
+                            # of the base array's element — name + indices +
+                            # window, exactly the ``arr(i)(lo:hi)`` shape the
+                            # write path needs.  Keeping it a VALUE lost the
+                            # assignment's left-hand side (measured:
+                            # gap_dg_associate_70's tmp3/tmp4 writes emitted
+                            # ``({3, 4}) = "56"``).
+                            _tgt = sub["target"]
+                            _sub_name = (_tgt.get("name") or "").lower()
+                            _sub_idx = []
+                            for _i in _tgt.get("indices", []) or []:
+                                if isinstance(_i, list):
+                                    _sub_idx.append([
+                                        self._convert_expr(x)
+                                        if isinstance(x, dict) else None
+                                        for x in _i])
+                                else:
+                                    _c = self._convert_expr(_i)
+                                    if _c is not None:
+                                        _sub_idx.append(_c)
+                            name = _sub_name
+                            indices = _sub_idx
+                            _expanded = True
+                            # The selector's window shifts this node's own
+                            # range, exactly as a substring of a substring
+                            # does: position n of the window is window_lo+n-1
+                            # of the element.  An elided node end keeps the
+                            # window's end, which is the whole element when
+                            # the selector elided it too.
+                            _w_lo = sub.get("start")
+                            _w_hi = sub.get("end")
+                            if _w_lo is not None or _w_hi is not None:
+                                _s = node.get("start")
+                                _e = node.get("end")
+                                _node_start = (_s if _s is not None
+                                               else _w_lo)
+                                _node_end = (_e if _e is not None
+                                             else _w_hi)
+                                _new_start = self._shift_char_range(
+                                    _node_start, _w_lo)
+                                _new_end = self._shift_char_range(
+                                    _node_end, _w_lo)
+                                if _new_start is not None:
+                                    node = dict(node, start=_new_start,
+                                                end=_new_end)
+                        elif sub is not None:
+                            conv = self._convert_expr(sub)
+                            if isinstance(conv, HirExpr):
+                                value_parent = conv
+                                name = ""
+                    finally:
+                        scope[bname] = selector
+                if value_parent is None and not _expanded:
+                    name = self._assoc_alias_name(bname) or bname
+                    for idx in raw_idx:
+                        # A RANGE subscript (`r(:)(i:i)`, `r(1:3)(i:i)`) is
+                        # the ELEMENT designator the substring applies to,
+                        # and it stays a range: dropping it (a list lowers
+                        # to nothing here) left the node looking like a
+                        # plain substring of the whole array, which the
+                        # write path then took for an array SECTION write.
+                        if isinstance(idx, list):
+                            indices.append([
+                                self._convert_expr(x)
+                                if isinstance(x, dict) else None
+                                for x in idx])
+                            continue
+                        conv = self._convert_expr(idx)
+                        if conv is not None:
+                            indices.append(conv)
+            elif t_tt == "MemberArrayRef":
+                # ``o%s(:)(i:j)`` — the member is itself a DESIGNATOR (a
+                # component array), so the range subscripts select its
+                # elements and this node's own range applies to each of
+                # them (F2018 R918: ``data-ref ( substring-range )``).  The
+                # member chain stays the target, and the element range is
+                # the ``indices`` entry — dropping it into ``target`` (as if
+                # the member were a VALUE) turned the whole reference into a
+                # scalar substring of one string.
+                name = target.get("member", name).lower()
+                value_parent = self._convert_expr(target.get("target"))
+                for idx in target.get("indices", []) or []:
+                    if isinstance(idx, list):
+                        indices.append([
+                            self._convert_expr(x)
+                            if isinstance(x, dict) else None
+                            for x in idx])
+                        continue
                     conv = self._convert_expr(idx)
                     if conv is not None:
                         indices.append(conv)
-            elif t_tt == "FunctionCall":
-                name = target.get("name", name).lower()
-                for idx in target.get("args", []):
-                    conv = self._convert_expr(idx)
-                    if conv is not None:
-                        indices.append(conv)
+            else:
+                # A substring whose parent is NOT a designator — a literal
+                # (``'abcdef'(i:i)``), a concatenation, another substring.
+                # F2018 9.4.2 makes the result a CHARACTER VALUE; there is
+                # no name to slice, so the parent expression itself is what
+                # ``target`` must carry (otherwise the suffix used to be
+                # dropped silently, and now the parse would leave it
+                # untyped — H008).
+                value_parent = self._convert_expr(target)
         return HirSubstringRef(
             name=name,
             start=self._convert_expr(node.get("start")),
             end=self._convert_expr(node.get("end")),
             indices=indices,
+            target=value_parent,
         )
 
 
@@ -2751,4 +3857,7 @@ def _io_inquire_specs(node: dict) -> dict:
         "position_var": node.get("position_var"),
         "delim_var": node.get("delim_var"),
         "pad_var": node.get("pad_var"),
+        # IOLENGTH= (R1216): its variable is an ordinary INQUIRE result slot;
+        # the list whose length it receives is the statement's io_list.
+        "iolength_var": node.get("iolength_expr"),
     }

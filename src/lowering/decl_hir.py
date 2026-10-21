@@ -16,7 +16,7 @@ from src.lowering.expr_hir import LowerContext
 from src.hir.nodes import HirSymbol
 from src.cpp_ir.cpp_types import CppType
 from src.hir.dim_expr import (
-    dim_bound_to_str, cpp_name_of, is_param_array,
+    dim_bound_to_str, cpp_name_of, is_param_array, constant_extent,
 )
 from src.abi.mangle import safe_ident as _safe_ident
 from src.cpp_ir.cpp_types import is_void_cpp_type
@@ -97,8 +97,9 @@ def _implicit_decl_for(vname: str, gs_sym: Optional[HirSymbol],
             extents = []
             for d in gs_sym.dimensions:
                 lb = d.lower if d.lower is not None else 1
-                if d.upper is not None and d.upper > 0:
-                    extents.append(str(d.upper - lb + 1))
+                _const = constant_extent(d)
+                if _const is not None:
+                    extents.append(str(_const))
                 elif d.upper_expr is not None:
                     up = dim_bound_to_str(
                         d.upper_expr,

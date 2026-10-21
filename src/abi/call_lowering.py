@@ -15,15 +15,18 @@ from typing import Any, List, Optional, Tuple
 from src.abi.arg_classes import require_arg_abi
 from src.abi.calling import char_array_elem_len, char_array_runtime_elem_len
 from src.cpp_ir.expressions import (
-    CppExpression, CppDataRef, CppAddrOf, CppF2CArg,
+    CppExpression, CppDataRef, CppAddrOf, CppF2CArg, CppBinaryOp,
     CppReinterpretCast, CppVariableRef, CppLiteral,
     CppFunctionCall, CppMethodCall, CppStringLiteral,
-    CppSliceRef, CppSubstringRef,
+    CppSliceRef, CppSubstringRef, is_one_literal,
 )
-from src.cpp_ir.nodes import CppStatement, CppVarDecl
+from src.cpp_ir.nodes import CppStatement, CppVarDecl, CppExprStmt
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppPointerType, CppType,
-                                  is_numeric_fundamental_cpp_type)
+                                  is_numeric_fundamental_cpp_type,
+                                  is_scalar_descriptor_type)
 from src.type_mapping import fstring_type_name
+from src.pipeline_utils import PipelineError
+from src.abi.types import type_to_string
 
 
 def pack_descriptor_slice(arg_expr: CppExpression) -> CppExpression:
@@ -49,11 +52,21 @@ def pack_descriptor_slice(arg_expr: CppExpression) -> CppExpression:
     """
     if isinstance(arg_expr, CppSliceRef) and arg_expr.descriptor_slice:
         return CppMethodCall(target=arg_expr, method="to_arr", args=[])
+    if isinstance(arg_expr, CppSliceRef) \
+            and any(r.step for r in arg_expr.slices):
+        # A STRIDED section of an owning ``f2c::arr``.  Fortran passes the
+        # section's own elements in array-element order (F2018 15.5.5.2
+        # copy-in), while ``.data()`` is the PARENT's storage at the
+        # section's first element — the callee then reads the parent's run.
+        # ``to_arr()`` is the one materialization hook here too.
+        return CppMethodCall(target=arg_expr, method="to_arr", args=[])
     return arg_expr
 
 
 def class_descriptor_arg(arg_expr: CppExpression, int_width: int,
-                         real_width: int) -> CppExpression:
+                         real_width: int, tagged: bool = False,
+                         actual_cpp_type: Optional[CppType] = None
+                         ) -> CppExpression:
     """Wrap an actual bound to a POLYMORPHIC (``class(t)``) dummy.
 
     Every supported compiler passes such a dummy to a NATIVE module procedure
@@ -65,13 +78,154 @@ def class_descriptor_arg(arg_expr: CppExpression, int_width: int,
     lifetime is the full call expression, exactly as a native caller's own
     stack descriptor.
 
+    ``tagged`` selects the builder for a CONVERTED callee: its dummy is
+    ``f2c::class_desc<T>`` and its SELECT TYPE reads the actual's DYNAMIC type
+    from the tag word.  The untagged form leaves that word null, because for a
+    native callee it is the compiler's own vtype slot.
+
+    An actual that ALREADY IS that descriptor (a ``class(t)`` variable being
+    forwarded) crosses as ITSELF: the callee denotes the caller's object
+    (F2018 15.5.2.4), so a freshly built descriptor would be a copy, and a
+    statement the callee executes on it (MOVE_ALLOC, an assignment) would be
+    lost.
+
     One function so the two call forms (a CALL statement's wrapper and an
     expression-form call's) cannot spell the runtime helper differently.
     """
-    from src.abi.names import class_descriptor_make_fn_name
+    from src.abi.names import (class_descriptor_make_fn_name,
+                               class_descriptor_make_tagged_fn_name)
+    if _is_finite_polymorphic_descriptor(actual_cpp_type):
+        return CppF2CArg(inner=arg_expr, int_width=int_width,
+                         real_width=real_width)
+    _fn = (class_descriptor_make_tagged_fn_name() if tagged
+           else class_descriptor_make_fn_name())
     return CppF2CArg(
-        inner=CppFunctionCall(name=class_descriptor_make_fn_name(),
-                              args=[arg_expr]),
+        inner=CppFunctionCall(name=_fn, args=[arg_expr]),
+        int_width=int_width, real_width=real_width)
+
+
+def poly_descriptor_arg(arg_expr: CppExpression,
+                        actual_cpp_type: Optional[CppType],
+                        int_width: int, real_width: int,
+                        poly_rank: int = 0) -> CppExpression:
+    """Wrap an actual bound to a ``CLASS(*)`` dummy of a CONVERTED callee.
+
+    Unlimited polymorphic has no declared type, so the callee can only read
+    the value through the DYNAMIC type its descriptor carries.  This builds
+    that descriptor from the actual's own declared type — the tag's spelling
+    is ``type_mapping.poly_tag_for_cpp_type``'s, the same table a SELECT TYPE
+    guard reads, so the producer and the consumer cannot disagree.
+
+    The descriptor is an rvalue temporary; ``f2c_arg`` hands over its ADDRESS
+    (the ``is_abi_descriptor`` overload), and it lives until the end of the
+    full call expression — exactly like a native caller's stack descriptor.
+    """
+    from src.abi.names import (poly_pack_fn_name, poly_array_view_fn_name)
+    from src.cpp_ir.cpp_types import CppArrayType
+    from src.type_mapping import poly_tag_for_cpp_type
+    from src.cpp_ir.cpp_types import is_poly_cpp_type
+    if _is_poly_descriptor(actual_cpp_type) and not poly_rank:
+        # The actual IS the descriptor already (a ``class(*)`` entity being
+        # forwarded): its own address is what the callee binds, and the tag
+        # it carries is the value's.
+        return CppF2CArg(inner=arg_expr, int_width=int_width,
+                         real_width=real_width)
+    if _is_poly_descriptor(actual_cpp_type):
+        # An ARRAY descriptor actual forwarded to an ARRAY dummy: it crosses
+        # as itself (its own tag and shape travel with it).
+        return CppF2CArg(inner=arg_expr, int_width=int_width,
+                         real_width=real_width)
+    parsed = poly_tag_for_cpp_type(actual_cpp_type)
+    if parsed is None:
+        # A scalar POINTER/ALLOCATABLE actual: the VALUE it denotes is its
+        # pointee (F2018 15.5.2.4 — the dummy associates with the target),
+        # and the descriptor carries that value's dynamic type.  The runtime
+        # already stores a ``scalar_ptr`` source as its pointee's value
+        # (``poly_elem``), so only the TAG needs the element type here.
+        # Without it a defined assignment whose value is an ALLOCATABLE
+        # function result refused the reference outright (measured:
+        # gap_dg_pr114012's ``i = neg(i)``, "no dynamic-type tag for
+        # f2c::scalar_ptr<custom_int>").
+        from src.cpp_ir.cpp_types import is_scalar_descriptor_type
+        if is_scalar_descriptor_type(actual_cpp_type):
+            _elem = getattr(actual_cpp_type, 'element_type', None)
+            if _elem is not None:
+                parsed = poly_tag_for_cpp_type(_elem)
+    if parsed is None:
+        raise PipelineError(
+            "cannot build a CLASS(*) descriptor for an actual whose type has "
+            f"no dynamic-type tag ({type_to_string(actual_cpp_type) if actual_cpp_type else 'unknown'})")
+    tag_expr, _kind = parsed
+    rank = poly_rank or (len(actual_cpp_type.extents)
+                         if isinstance(actual_cpp_type, CppArrayType) else 0)
+    if rank:
+        if isinstance(actual_cpp_type, CppArrayType):
+            # A WHOLE array: a NON-OWNING descriptor over the actual's own
+            # storage — an assumed-shape dummy denotes the actual's elements,
+            # so a write through the branch must land on them (F2018 15.5.2.4).
+            call = CppFunctionCall(
+                name=f"{poly_array_view_fn_name()}<{rank}>",
+                args=[arg_expr, CppLiteral(value=tag_expr)])
+        else:
+            # A SECTION (or other array-valued expression): Fortran associates
+            # it through a copy-in temporary (F2018 15.5.5.2), which is what
+            # the materializing builder produces.
+            from src.abi.names import poly_array_pack_fn_name
+            call = CppFunctionCall(
+                name=f"{poly_array_pack_fn_name()}<{rank}>",
+                args=[arg_expr, CppLiteral(value=tag_expr)])
+    else:
+        call = CppFunctionCall(name=poly_pack_fn_name(),
+                               args=[arg_expr, CppLiteral(value=tag_expr)])
+    return CppF2CArg(inner=call, int_width=int_width, real_width=real_width)
+
+
+def _is_finite_polymorphic_descriptor(t: Optional[CppType]) -> bool:
+    """Whether *t* IS the ``class(t)`` tag-carrying descriptor."""
+    from src.cpp_ir.cpp_types import CppTemplateType, KIND_CLASS_DESC
+    return isinstance(t, CppTemplateType) and t.kind == KIND_CLASS_DESC
+
+
+def _is_poly_descriptor(t: Optional[CppType]) -> bool:
+    """Whether *t* IS the tag-carrying polymorphic descriptor (scalar/array)."""
+    from src.cpp_ir.cpp_types import CppArrayType, is_poly_cpp_type
+    if isinstance(t, CppArrayType):
+        t = t.element_type
+    return is_poly_cpp_type(t)
+
+
+def poly_array_view_arg(arg_expr: CppExpression, rank: int,
+                        actual_cpp_type: Optional[CppType],
+                        int_width: int,
+                        real_width: int,
+                        dummy_bounds: Optional[List[str]] = None
+                        ) -> CppExpression:
+    """The slot value for an array actual bound to a ``CLASS(*)`` dummy.
+
+    A descriptor actual crosses as itself; a concrete array crosses as a
+    NON-OWNING descriptor over its storage, tagged with its declared type.
+    """
+    from src.abi.names import poly_array_view_fn_name
+    from src.type_mapping import poly_tag_for_cpp_type
+    if _is_poly_descriptor(actual_cpp_type):
+        return CppF2CArg(inner=arg_expr, int_width=int_width,
+                         real_width=real_width)
+    parsed = poly_tag_for_cpp_type(actual_cpp_type)
+    if parsed is None:
+        raise PipelineError(
+            "cannot build a CLASS(*) array descriptor for an actual whose "
+            "type has no dynamic-type tag")
+    tag_expr, _kind = parsed
+    _args: List[CppExpression] = [arg_expr, CppLiteral(value=tag_expr)]
+    if dummy_bounds:
+        # The DUMMY's declared lower bounds: an assumed-shape dummy
+        # addresses its elements through them (F2018 15.5.2.4), so LBOUND()
+        # inside the callee reports these, not the actual's.
+        _args.append(CppLiteral(value="{" + ", ".join(
+            f"static_cast<ptrdiff_t>({b})" for b in dummy_bounds) + "}"))
+    return CppF2CArg(
+        inner=CppFunctionCall(
+            name=f"{poly_array_view_fn_name()}<{rank}>", args=_args),
         int_width=int_width, real_width=real_width)
 
 
@@ -116,6 +270,21 @@ def descriptor_arg_object(arg_expr: CppExpression,
         return CppFunctionCall(name=descriptor_object_fn_name(),
                                args=[arg_expr])
     return CppFunctionCall(name=target_object_fn_name(), args=[arg_expr])
+
+
+def descriptor_value_expr(arg_expr: CppExpression) -> CppExpression:
+    """The VALUE a scalar descriptor actual designates (the pointee, by value).
+
+    The third answer of ``descriptor_arg_object``'s pair, for the one shape
+    where neither the descriptor nor the target's ADDRESS is wanted: a
+    PARENTHESIZED actual ``(p)`` is an expression (F2018 R1520), so its value
+    is copied into a temporary across the call and the callee's writes must
+    not reach ``p``'s target.  The copy is what makes the difference — handing
+    over the target's address, as the unparenthesized spelling does, aliased
+    the two actuals (gap_dg_parens_3: ``tryme((k), k)``).
+    """
+    from src.abi.names import target_value_fn_name
+    return CppFunctionCall(name=target_value_fn_name(), args=[arg_expr])
 
 
 def char_array_hidden_len(char_len: int, arg_expr: CppExpression,
@@ -194,7 +363,8 @@ def descriptor_char_elem_len(dummy_type: CppType, actual: Any,
         char_array_elem_len(actual_t))
 
 
-def descriptor_arg_parts(dummy_type: CppType, arg_expr: CppExpression
+def descriptor_arg_parts(dummy_type: CppType, arg_expr: CppExpression,
+                         actual_is_descriptor: bool = False
                          ) -> Tuple[str, CppExpression]:
     """The ``(element type name, data expression)`` of an assumed-shape
     descriptor argument.
@@ -225,13 +395,73 @@ def descriptor_arg_parts(dummy_type: CppType, arg_expr: CppExpression
         return (fstring_type_name(0),
                 CppFunctionCall(name=char_array_elems_fn_name(),
                                 args=[arg_expr]))
-    # Every other element type's ``.data()`` is already the element pointer the
-    # descriptor wants.  The type is an array by construction (the caller
-    # reached here through the assumed-shape CppArrayType), so ``element_type``
-    # is present; ``CppType`` does not declare it, hence the narrowed read.
+    # An actual that IS ALREADY a native-Fortran descriptor — the caller's
+    # own ``f2c::array<T,N,f2c::abi>`` (an allocatable array result's buffer,
+    # a whole allocatable object) — names its element pointer ``base()``:
+    # ``data`` is that descriptor's own FIELD, not an accessor, so
+    # ``.data()`` does not exist on it (measured: gap_dg_class_to_type_2's
+    # ``_f2c_retbuf_g_2.data()``, "'f2c::array<foo, 1, f2c::abi>' has no
+    # member named 'data'").  *actual_is_descriptor* is the caller's read of
+    # the actual's DECLARATION, which is where that fact lives.
     from src.cpp_ir.cpp_types import CppArrayType
     assert isinstance(dummy_type, CppArrayType)
+    if actual_is_descriptor:
+        return (_tts(dummy_type.element_type),
+                CppMethodCall(target=arg_expr, method="base", args=[]))
     return _tts(dummy_type.element_type), CppDataRef(inner=arg_expr)
+
+
+def _declared_char_len(*types: Optional[CppType]) -> int:
+    """The CHARACTER length the DECLARATION fixed, or 0 when it is deferred.
+
+    A descriptor actual reaches the hidden-length slot, and LEN() is then a
+    property of the declared type rather than of a member: ``scalar_ptr<
+    fstring<N>>`` holds ONE character value of width N, and the descriptor
+    itself has no length member to ask.  The type is consulted for the
+    length only when it STATES one — ``CppStringType.length`` with
+    ``deferred`` clear.  ``fstring<0>`` is the zero-length marker an
+    assumed-length CHARACTER carries, so a zero (or a deferred length) means
+    "the declaration does not answer" and the caller must ask at run time.
+    """
+    from src.cpp_ir.cpp_types import CppStringType as _CST
+    for t in types:
+        if isinstance(t, _CST):
+            if not t.deferred and t.length and t.length > 0:
+                return int(t.length)
+            return 0
+        elem = getattr(t, 'element_type', None)
+        if isinstance(elem, _CST) and not elem.deferred \
+                and elem.length and elem.length > 0:
+            return int(elem.length)
+    return 0
+
+
+def _is_strided_section_actual(arg_expr: CppExpression) -> bool:
+    """True when *arg_expr* is an array section with a non-unit stride.
+
+    A strided section is the ONE section shape that is not a contiguous run
+    of the parent's storage, so it is the one that needs a copy-in temporary
+    and a copy-back (F2018 15.5.2.4).  Both CppIR spellings of a section are
+    read here — the 1-D ``CppSubstringRef`` numeric-section form and the
+    general ``CppSliceRef`` form — because which one a given source slice
+    lowers to is a detail of that path, not a fact about the Fortran.
+
+    A raw-array or native-descriptor section is excluded: those already have
+    their own materialization (``raw_array_slice`` returns an owning ``arr``,
+    ``descriptor_slice`` goes through ``pack_descriptor_slice``), and copying
+    one twice would discard the callee's write-back.
+    """
+    if isinstance(arg_expr, CppSubstringRef):
+        return (arg_expr.numeric_slice and not arg_expr.whole_array
+                and arg_expr.step is not None
+                and not is_one_literal(arg_expr.step))
+    if isinstance(arg_expr, CppSliceRef):
+        if arg_expr.raw_array or arg_expr.descriptor_slice:
+            return False
+        return any(r.kind == "range" and r.step is not None
+                   and r.step.strip() != "1"
+                   for r in arg_expr.slices)
+    return False
 
 
 def wrap_call_arg(abi: str, arg_expr: CppExpression,
@@ -245,11 +475,15 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
                   is_const_lvalue: bool = False,
                   is_substr_lvalue: bool = False,
                   callee_dummy_is_descriptor: bool = False,
+                  is_dummy_actual: bool = True,
                   declared_cpp_type: Optional[CppType] = None,
                   actual_cpp_type: Optional[CppType] = None,
                   proc_mod_name: str = "",
                   int_width: int = 4,
                   real_width: int = 4,
+                  poly_rank: int = 0,
+                  post_stmts: Optional[List[CppStatement]] = None,
+                  is_intrinsic_actual: bool = False,
                   ) -> Tuple[CppExpression, List[CppStatement], int, Optional[CppExpression]]:
     """Wrap a lowered call argument with ABI-appropriate CppIR wrappers.
 
@@ -296,6 +530,37 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
     tc = temp_counter
 
     if abi == "char_star":
+        # A CHARACTER actual SHORTER than the dummy's declared length.
+        # F2018 15.5.2.4: the dummy is associated with a temporary of its
+        # OWN length (the actual's characters followed by blanks), and on
+        # return the actual receives the leading characters of that
+        # temporary — so a longer dummy WRITES BEYOND a shorter actual if
+        # the storage is shared.  Passing the actual's buffer directly made
+        # ``character(len=20) :: y`` write 20 bytes into a 10-byte
+        # ``character(len=10) :: x``: glibc's fortify check aborted the
+        # program ("*** buffer overflow detected ***", gap_dg_whole_file_4).
+        # The pair of temporaries is the association the standard defines —
+        # copy-in before the call, copy-back (truncating) after it.
+        _actual_len = _declared_char_len(actual_cpp_type, declared_cpp_type)
+        if char_len > 0 and _actual_len and _actual_len < char_len \
+                and isinstance(arg_expr, CppVariableRef) \
+                and not is_const_lvalue:
+            from src.type_mapping import fstring_type_name as _fstn
+            tc += 1
+            _tname = f"_f2c_chararg_{tc}"
+            extra_stmts.append(CppVarDecl(
+                name=_tname,
+                type=CppFundamentalType("auto", 0),
+                init_expr=CppFunctionCall(name=_fstn(char_len),
+                                          args=[arg_expr])))
+            if post_stmts is not None:
+                # The assignment rule pads/truncates to the ACTUAL's length
+                # (F2018 10.2.1.3), which is the copy-back the standard
+                # specifies.
+                post_stmts.append(CppExprStmt(expr_obj=CppBinaryOp(
+                    left=arg_expr, op=" = ", right=CppVariableRef(name=_tname))))
+            return (CppDataRef(inner=CppVariableRef(name=_tname)),
+                    extra_stmts, tc, CppLiteral(value=str(char_len)))
         return _wrap_char_star(arg_expr, ea, temp_counter, char_len,
                                callee_is_assumed_char, is_const_lvalue,
                                is_bare_c_array, is_raw_ptr,
@@ -311,10 +576,33 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
         # CHARACTER length, when the dummy reserves one, is filled as 0 by the
         # ordinary trailing-length padding (second_arg None).
         return CppLiteral(value="nullptr"), extra_stmts, tc, None
+    if abi == "poly_descriptor":
+        # The actual is bound to an UNLIMITED POLYMORPHIC (``class(*)``)
+        # dummy of a CONVERTED callee: the callee's SELECT TYPE reads the
+        # value's dynamic type from the descriptor, so the call site builds
+        # one whose token names the actual's DECLARED type (the type of the
+        # value it holds — ``runtime/f2c_class_desc.h``).
+        return (poly_descriptor_arg(arg_expr,
+                                    actual_cpp_type or declared_cpp_type,
+                                    int_width, real_width,
+                                    poly_rank=poly_rank),
+                extra_stmts, tc, None)
     if abi == "class_descriptor":
         # The actual is bound to a POLYMORPHIC (``class(t)``) dummy of a
-        # NATIVE module procedure — see ``class_descriptor_arg``.
-        return (class_descriptor_arg(arg_expr, int_width, real_width),
+        # NATIVE module procedure — see ``class_descriptor_arg``.  The tag
+        # word is null: a native callee would read its own vtype there.
+        return (class_descriptor_arg(arg_expr, int_width, real_width,
+                                     actual_cpp_type=(actual_cpp_type
+                                                      or declared_cpp_type)),
+                extra_stmts, tc, None)
+    if abi == "class_descriptor_tagged":
+        # The same descriptor for a CONVERTED callee, whose
+        # ``f2c::class_desc<T>`` dummy reads the actual's DYNAMIC type from
+        # the tag word (``runtime/f2c_class_desc.h``).
+        return (class_descriptor_arg(arg_expr, int_width, real_width,
+                                     tagged=True,
+                                     actual_cpp_type=(actual_cpp_type
+                                                      or declared_cpp_type)),
                 extra_stmts, tc, None)
     if abi == "descriptor":
         # A scalar POINTER/ALLOCATABLE actual: which object crosses its
@@ -334,7 +622,48 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
         if char_len > 0:
             _len = CppLiteral(value=str(char_len))
         elif callee_is_assumed_char:
-            _len = CppMethodCall(target=arg_expr, method="len", args=[])
+            # LEN of the actual.  When the DECLARATION fixed the length, that
+            # length IS the answer and it is a compile-time fact — a
+            # ``character, allocatable :: ca`` is ``scalar_ptr<fstring<1>>``,
+            # whose value is one CHARACTER, not a string object: ``.len()``
+            # names a member on the POINTEE, through the descriptor, and
+            # ``scalar_ptr`` has no such member at all (measured:
+            # gap_dg_value_optional_1).  Only a deferred length — the fact
+            # the declaration does NOT state — is asked at run time.
+            _fixed = _declared_char_len(actual_cpp_type, declared_cpp_type)
+            if _fixed:
+                _len = CppLiteral(value=str(_fixed))
+            else:
+                _len = CppMethodCall(target=arg_expr, method="len", args=[])
+        if callee_dummy_is_descriptor and actual_cpp_type is not None \
+                and not is_scalar_descriptor_type(actual_cpp_type) \
+                and not is_scalar_descriptor_type(declared_cpp_type):
+            # The DUMMY is a descriptor but the ACTUAL is not — a plain
+            # TARGET object passed to a POINTER dummy (``integer, target ::
+            # a; call foo(a)`` with ``integer, pointer, intent(in) :: p``).
+            # The callee reads the slot as a descriptor, so handing it the
+            # actual's ADDRESS made it read the value's own bytes as a
+            # pointer (measured: ASan stack-buffer-overflow in
+            # ``scalar_ptr<int>::operator int&``, gap_dg_pointer_target_1).
+            # gfortran materializes a descriptor over the actual for the call
+            # (``-fdump-tree-original``: ``foo (&&a, &r)``), which is exactly
+            # a ``f2c::scalar_ptr<T>`` holding ``&actual``: the callee's
+            # association then designates the actual, and writes through it
+            # land in it.
+            from src.type_mapping import scalar_ptr_type_name as _sptn
+            from src.abi.types import type_to_string as _tts
+            from src.abi.names import descriptor_object_fn_name as _don
+            tc += 1
+            _dname = f"_f2c_desc_{tc}"
+            extra_stmts.append(CppVarDecl(
+                name=_dname,
+                type=CppFundamentalType("auto", 0),
+                init_expr=CppFunctionCall(
+                    name=_sptn(_tts(actual_cpp_type)),
+                    args=[CppAddrOf(inner=arg_expr)])))
+            return (CppFunctionCall(
+                        name=_don(), args=[CppVariableRef(name=_dname)]),
+                    extra_stmts, tc, _len)
         return (descriptor_arg_object(arg_expr, callee_dummy_is_descriptor),
                 extra_stmts, tc, _len)
     if abi == "scalar":
@@ -355,6 +684,43 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
         # directly is copied to a temporary across the call (flang docs).
         if isinstance(arg_expr, CppLiteral):
             return CppF2CArg(inner=arg_expr, int_width=int_width, real_width=real_width), extra_stmts, tc, None
+        if callee_dummy_is_descriptor \
+                and not is_scalar_descriptor_type(actual_cpp_type) \
+                and not is_scalar_descriptor_type(declared_cpp_type):
+            # The DUMMY is a scalar POINTER/ALLOCATABLE but the ACTUAL is a
+            # plain TARGET object: the callee reads its slot as a descriptor,
+            # so the actual's ADDRESS crosses as a descriptor over it
+            # (``f2c::scalar_ptr<T>{&a}``) — exactly the descriptor gfortran
+            # materializes for the call (``-fdump-tree-original``:
+            # ``foo (&&a, &r)``).  Handing over ``&a`` made the callee read
+            # the value's own bytes as a pointer (measured:
+            # gap_dg_pointer_target_1).
+            #
+            # An actual that is ITSELF a scalar descriptor takes the plain
+            # branch below instead: its address IS the descriptor the callee
+            # reads (F2018 15.5.2.4 — the descriptor object crosses), and
+            # materializing a second one over it asked for
+            # ``scalar_ptr<T>(scalar_ptr<T>*)``, which no constructor
+            # provides (measured: gap_dg_pr55330's ``call r(stdin, ...)``
+            # with ``type(point), pointer :: stdin``).  The predicate is the
+            # one the ``descriptor`` ABI branch reads — the actual's TYPE
+            # answers whether it already IS the descriptor.
+            from src.type_mapping import scalar_ptr_type_name as _sptn
+            from src.abi.names import descriptor_object_fn_name as _don
+            from src.abi.types import type_to_string as _tts
+            _at = actual_cpp_type or declared_cpp_type
+            if _at is not None:
+                tc += 1
+                _dname = f"_f2c_desc_{tc}"
+                extra_stmts.append(CppVarDecl(
+                    name=_dname,
+                    type=CppFundamentalType("auto", 0),
+                    init_expr=CppFunctionCall(
+                        name=_sptn(_tts(_at)),
+                        args=[CppAddrOf(inner=arg_expr)])))
+                return (CppFunctionCall(
+                            name=_don(), args=[CppVariableRef(name=_dname)]),
+                        extra_stmts, tc, None)
         return CppAddrOf(inner=arg_expr), extra_stmts, tc, None
     if abi == "array":
         # The actual's OWN declaration wins the shape decision: when this unit
@@ -404,8 +770,7 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
         else:
             # ``f2c_arg``, not a bare ``.data()``: the actual may be a
             # CONST view, and ``arr::data()`` has a const overload returning
-            # ``const T*``, which the callee's ``void*`` slot cannot bind.
-            # A const view is not an edge case — it is what an implied-DO
+            # ``const T*``, which the callee's ``void*`` slot cannot bind.            # A const view is not an edge case — it is what an implied-DO
             # lambda produces, because ``[=]`` captures BY VALUE and the
             # copy inside the closure is const:
             #
@@ -423,8 +788,54 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
             # in BANDIT_MODULE.f's IGNOR they went as raw ``f2c_i4*``
             # (6 call sites before that change, 17 after), and a raw pointer
             # carries no const for the copy to add.
-            wrapped = CppF2CArg(inner=arg_expr,
-                                int_width=int_width, real_width=real_width)
+            # Streak A — a SECTION actual: F2018 15.5.5.2 requires copy-IN
+            # when the actual is not contiguous.  ``f2c_arg`` unwraps such a
+            # value to its ``data()``, which for a STRIDED section is the
+            # parent's storage at the section's first element — the callee
+            # then reads the parent's run, not the section's elements
+            # (measured: gap_dg_internal_pack_19/20's ``CALL bar(a(n:1:-1),
+            # n)`` printed the parent's leading zeros).  ``to_arr()`` is the
+            # runtime's one materialization hook (the same one
+            # ``pack_descriptor_slice`` uses for a native descriptor's
+            # section), and the temporary it returns is contiguous and in
+            # column-major order, which is exactly what the callee's
+            # explicit-shape dummy describes.
+            #
+            # Only a VIEW is materialized.  A whole array (``f2c::arr`` /
+            # descriptor) is already the storage the callee should write
+            # through, so copying it would lose INTENT(OUT) write-back.
+            # A STRIDED section needs copy-in AND copy-back: Fortran binds
+            # such an actual to an explicit-shape / assumed-size dummy
+            # element by element, and the callee's writes must reach the
+            # parent (F2018 15.5.2.4).  ``f2c::arg_section`` is that
+            # temporary — its data() is the contiguous copy the callee
+            # reads AND writes, and its destructor is the copy-back — so it
+            # replaces the copy-in-only ``to_arr()`` for exactly the shapes
+            # that are not a contiguous run of the parent's storage.
+            # Measured: with copy-in alone the callee read (1, −3) instead
+            # of (−1, −3) and its writes never returned
+            # (gap_dg_internal_pack_1).
+            if _is_strided_section_actual(arg_expr):
+                wrapped = CppF2CArg(
+                    inner=CppFunctionCall(name="f2c::arg_section",
+                                          args=[arg_expr]),
+                    int_width=int_width, real_width=real_width)
+            else:
+                if isinstance(arg_expr, CppSubstringRef) \
+                        and getattr(arg_expr, 'step', None) is not None:
+                    arg_expr = CppMethodCall(target=arg_expr, method="to_arr",
+                                             args=[])
+                else:
+                    # A descriptor section is a ``slice_view`` with NO
+                    # ``data()`` at all, so ``f2c_arg`` below falls to its
+                    # SCALAR overload and hands the callee the address of the
+                    # view OBJECT — the callee reads its bytes as elements
+                    # (measured: gap_assumed_shape_2d_section_actual's ``call
+                    # take(val(:,i), ...)`` accumulated 6.9e34).  The packing
+                    # rule is the shared one, so both call forms agree.
+                    arg_expr = pack_descriptor_slice(arg_expr)
+                wrapped = CppF2CArg(inner=arg_expr,
+                                    int_width=int_width, real_width=real_width)
         # A whole CHARACTER array actual carries a hidden ELEMENT length
         # slot (the Fortran ABI passes a string length after every
         # CHARACTER argument, array actuals included — see
@@ -442,14 +853,17 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
             char_array_elem_len(actual_cpp_type))
         return wrapped, extra_stmts, tc, second_arg
     if abi == "external_func":
-        return _wrap_external_func(ea, proc_mod_name), extra_stmts, tc, None
+        return (_wrap_external_func(ea, proc_mod_name, int_width, real_width,
+                                    is_intrinsic_actual),
+                extra_stmts, tc, None)
     if abi == "contained_proc":
         # An INTERNAL procedure actual: the closure object's address, which
         # has no linker symbol (see ``_wrap_contained_proc``).
         return _wrap_contained_proc(ea), extra_stmts, tc, None
     if abi == "external_dummy":
         # A procedure-pointer ACTUAL — pass the value, never its address.
-        return _wrap_external_dummy(ea, arg_expr), extra_stmts, tc, None
+        return (_wrap_external_dummy(ea, arg_expr, is_dummy_actual),
+                extra_stmts, tc, None)
     if abi == "literal":
         # A non-contiguous section of a native-Fortran descriptor array
         # (USE-imported module ALLOCATABLE/POINTER) must be packed into a
@@ -494,13 +908,148 @@ def named_procedure_address(name: str, mod_name: str = "") -> CppExpression:
         inner=CppAddrOf(inner=CppVariableRef(name=sym)))
 
 
-def _wrap_external_func(ea: object, mod_name: str = "") -> CppExpression:
+def _wrap_external_func(ea: object, mod_name: str = "",
+                        int_width: int = 4,
+                        real_width: int = 4,
+                        is_intrinsic_actual: bool = False) -> CppExpression:
     """Wrap a named procedure argument as a ``void*`` function pointer.
 
     See ``named_procedure_address`` — this is that spelling applied to the
-    argument's own name.
+    argument's own name.  An INTRINSIC name is answered by
+    ``intrinsic_procedure_address`` instead: it denotes an intrinsic
+    PROCEDURE (F2018 16.9), whose address is a thunk with that procedure's
+    interface — no symbol of the spelling ``dacos_`` exists anywhere.
+    *is_intrinsic_actual* is the CALLER's answer to "this name denotes an
+    intrinsic here" (the symbol table's own rule: no data entity of that
+    spelling, so the intrinsic applies) — a unit's own procedure that merely
+    shares an intrinsic's name is a linker symbol and keeps the ordinary
+    address.
     """
-    return named_procedure_address(getattr(ea, 'name', '') or "", mod_name)
+    name = getattr(ea, 'name', '') or ""
+    if is_intrinsic_actual and not mod_name:
+        addr = intrinsic_procedure_address(name, int_width, real_width)
+        if addr is not None:
+            return addr
+    return named_procedure_address(name, mod_name)
+
+
+def intrinsic_procedure_address(name: str, int_width: int = 4,
+                                real_width: int = 4) -> Optional[CppExpression]:
+    """The ``void*`` code address of the INTRINSIC procedure *name*, or None.
+
+    A Fortran intrinsic written where a procedure is expected denotes the
+    intrinsic PROCEDURE, whose interface the standard fixes
+    (``intrinsics.INTRINSIC_PROCEDURE_SIGNATURES``).  This ABI passes a
+    procedure actual as an address the callee calls with one ``void*`` per
+    dummy (the actual's address) plus one per hidden CHARACTER length, so
+    the address must have that shape — the runtime helpers take values.
+    The thunk is a CAPTURELESS lambda (``+[]...``, whose address is stable
+    for the whole program) cast to ``void*``, the same representation
+    ``external_func`` has always had; the body applies the intrinsic's own
+    runtime helper (``FORTRAN_INTRINSIC_TO_C``) to the dereferenced
+    arguments, so the two spellings of one intrinsic cannot diverge.
+
+    CHARACTER arguments arrive as (data, length) pairs, the ABI's hidden
+    length being an integer carried through a ``void*`` slot — the same
+    convention the callee-side call is emitted with.  ``LEN`` answers that
+    length; ``INDEX`` builds the two ``fstring_view``s the runtime helper
+    takes.
+
+    None when the name is not in the signature table: a name this module
+    knows nothing about keeps the caller's historical address rather than a
+    guessed signature.
+    """
+    from src.intrinsics import (INTRINSIC_PROCEDURE_SIGNATURES as _SIG,
+                                runtime_name as _rn)
+    from src.abi.names import (complex_ctor_name, default_int_type_name,
+                               default_real_type_name)
+    from src.type_mapping import fstring_view_type_name
+    sig = _SIG.get((name or "").upper())
+    if sig is None:
+        return None
+    from src.cpp_ir.expressions import (CppLambdaExpr, CppStaticCast,
+                                        CppUnaryOp)
+
+    _INT = default_int_type_name(int_width)
+    _types = {
+        "real": default_real_type_name(real_width),
+        "dbl": "double",
+        "int": _INT,
+        "cplx": complex_ctor_name(False),
+        "dcplx": complex_ctor_name(True),
+    }
+
+    # The slot ORDER is the ABI's, not the Fortran interface's: every
+    # explicit argument first, then the hidden CHARACTER lengths (see the
+    # call site this thunk is handed to — ``fn(val1.data(), val2.data(),
+    # len1, len2)``).
+    data_params: List[str] = []
+    len_params: List[str] = []
+    args: List[CppExpression] = []
+    #: The DATA expression of each CHARACTER argument, in written order;
+    #: the hidden length slots are appended below, after every explicit one.
+    char_data: List[CppExpression] = []
+    for kind in sig[1]:
+        if kind == "char":
+            data_p = f"void* _a{len(data_params) + len(len_params)}"
+            data_params.append(data_p)
+            # The CHARACTER's characters are a ``char*`` once dereferenced
+            # through the ABI's void* slot.
+            data = CppStaticCast(target_type="char*",
+                                 inner=CppVariableRef(
+                                     name=data_p.split()[-1]))
+            char_data.append(data)
+            continue
+        p = f"void* _a{len(data_params) + len(len_params)}"
+        data_params.append(p)
+        args.append(CppUnaryOp(
+            op="*",
+            operand=CppStaticCast(
+                target_type=_types[kind] + "*",
+                inner=CppVariableRef(name=p.split()[-1]))))
+    char_slots: List[Tuple[CppExpression, CppExpression]] = []
+    if char_data:
+        # A hidden length crosses as an integer in a ``void*`` slot.
+        char_len_params = [
+            f"void* _a{len(data_params) + i}"
+            for i in range(len(char_data))]
+        len_params.extend(char_len_params)
+        char_slots = [
+            (d, CppStaticCast(
+                target_type="size_t",
+                inner=CppFunctionCall(
+                    name="reinterpret_cast<uintptr_t>",
+                    args=[CppVariableRef(name=p.split()[-1])])))
+            for d, p in zip(char_data, char_len_params)]
+    params = data_params + len_params
+
+    upper = (name or "").upper()
+    if char_slots:
+        # LEN is the hidden length itself; INDEX searches its first
+        # CHARACTER operand, so both operands become the views the runtime
+        # helper is written against.
+        if upper == "LEN":
+            body: CppExpression = CppStaticCast(target_type=_INT,
+                                                inner=char_slots[0][1])
+        elif upper == "INDEX":
+            views = [CppFunctionCall(name=fstring_view_type_name(),
+                                     args=[d, ln]) for (d, ln) in char_slots]
+            body = CppFunctionCall(
+                name=_rn(upper, int_width, real_width),
+                args=[views[0],
+                      CppFunctionCall(name="std::string",
+                                      args=[views[1].args[0],
+                                            views[1].args[1]])])
+        else:  # pragma: no cover - the table has no other CHARACTER entry
+            return None
+    else:
+        body = CppFunctionCall(name=_rn(upper, int_width, real_width),
+                               args=args)
+
+    thunk = CppLambdaExpr(capture="", params=params, body=body,
+                          return_type=_types[sig[0]])
+    return CppReinterpretCast(target_type="void*",
+                              inner=CppUnaryOp(op="+", operand=thunk))
 
 
 def contained_proc_address(name: str) -> CppExpression:
@@ -543,25 +1092,33 @@ def _wrap_contained_proc(ea: object) -> CppExpression:
 
 
 def _wrap_external_dummy(ea: object,
-                         arg_expr: Optional[CppExpression]) -> CppExpression:
+                         arg_expr: Optional[CppExpression],
+                         is_dummy_actual: bool = True) -> CppExpression:
     """Wrap a procedure-pointer actual as the ``void*`` its dummy expects.
 
-    The class has two producers.  The caller's own procedure dummy is a
-    bare NAME whose ``_p_*`` parameter slot IS the value.  A
-    procedure-pointer COMPONENT (``suites(it)%collect``) has no such slot:
-    its lowered member expression already holds the code address, so it is
-    passed through — ``f2c_arg(member)`` would take the address of the field
-    and the callee would call the struct.
+    Three producers, and the difference is WHERE the address is already
+    stored.  A DUMMY procedure of the caller has no variable of its own —
+    its ``_p_*`` parameter slot IS the value.  A procedure-pointer VARIABLE
+    (``procedure(iface), pointer :: p``) owns storage, so the reference to
+    it is the value and naming a ``_p_p`` slot emits an identifier no
+    declaration creates (measured: gap_dg_proc_ptr_10's
+    ``F2C_ABI_MODULE(mymod, proc4)(_p_p)``).  A procedure-pointer COMPONENT
+    has no such slot either: its lowered member expression already holds the
+    code address, so it is passed through — ``f2c_arg(member)`` would take
+    the address of the field and the callee would call the struct.
     """
     ea_name = ea.name.lower() if hasattr(ea, 'name') else ""
     if not ea_name:
+        return arg_expr if arg_expr is not None else CppLiteral(value="nullptr")
+    if not is_dummy_actual:
         return arg_expr if arg_expr is not None else CppLiteral(value="nullptr")
     return CppVariableRef(name=f"_p_{ea_name}")
 
 
 def wrap_proc_pointer_target(name: str, is_param: bool,
                              mod_name: str = "",
-                             is_internal: bool = False) -> CppExpression:
+                             is_internal: bool = False,
+                             bind_c_name: str = "") -> CppExpression:
     """C++ value for the right-hand side of a procedure-pointer assignment.
 
     A procedure pointer's value is a code address, and the whole ABI models
@@ -601,7 +1158,8 @@ def wrap_proc_pointer_target(name: str, is_param: bool,
     return CppReinterpretCast(
         target_type="void*",
         inner=CppAddrOf(inner=CppVariableRef(
-            name=DEFAULT_TARGET.declared_symbol(name, mod_name))))
+            name=bind_c_name or DEFAULT_TARGET.declared_symbol(
+                name, mod_name))))
 
 
 def _wrap_char_star(arg_expr: CppExpression, ea: object, temp_counter: int,

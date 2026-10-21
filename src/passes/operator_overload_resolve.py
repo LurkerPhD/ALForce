@@ -7,20 +7,24 @@ them to the specific matched procedure based on argument types.
 
 from __future__ import annotations
 import dataclasses
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
-from src.lexer.lexer import is_defined_operator, operator_name as operator_interface_name
+from src.lexer.lexer import operator_name as operator_interface_name
 from src.hir.bindings import (build_struct_bindings, select_type_bound_generic,
-                              select_type_bound_operator)
-from src.hir.type_identity import cpp_type_identity, literal_cpp_type
+                              select_type_bound_operator, build_struct_extends)
+from src.hir.call_args import dummy_is_unlimited_polymorphic
+from src.hir.type_identity import (literal_cpp_type,
+                                   elemental_actual_identity,
+                                   association_identity)
 from src.passes.expr_type_resolution import ExprTypeResolutionPass
 from src.passes.hir_utils import CONSTRUCT_BODY_ATTRS
 from src.symbol_table import unit_scope_key
+from src.cpp_ir.cpp_types import CppNamedType
 from src.hir.nodes import (
-    HirUnit, HirCall, HirCallArg,
+    HirUnit, HirUnitKind, HirCall, HirCallArg,
     HirFunctionCall, HirLiteral, HirBinaryOp, HirUnaryOp, HirAssignment,
-    HirExpr, HirStmt,
+    HirExpr, HirStmt, HirVariable, HirMemberAccess, HirDeclaration, HirIf,
     HIR_EXPR_ATTRS_BY_CLASS,
 )
 
@@ -123,6 +127,19 @@ class OperatorOverloadResolvePass(Pass):
         # type view, just its result for one question.
         self._assignment_bound = any(
             ASSIGNMENT_GENERIC in table for table in struct_bindings.values())
+        # Per-run counter for the temporaries a component-wise expansion
+        # mints (``_mint_value_temp``); a per-statement counter would collide
+        # across two such assignments in one unit.
+        self._comp_temp_counter = 0
+        # The OPERATOR spellings some converted type binds (R450), for the
+        # same reason and from the same authority.  An INTRINSIC spelling is
+        # overloadable too (``generic :: operator(+) => sum``): the old rule
+        # consulted the type-bound table for defined spellings only, so
+        # ``h1 + m2`` on a derived type never asked its binding and stayed
+        # untyped (gap_dg_typebound_operator_20).
+        self._bound_operator_names = frozenset(
+            name for table in struct_bindings.values() for name in table
+            if name.startswith("operator("))
         if not interface_map and not struct_bindings:
             return PassResult.success(input_data)
 
@@ -134,6 +151,17 @@ class OperatorOverloadResolvePass(Pass):
                 cname = child.name.lower()
                 if cname:
                     contained_index[cname] = child
+        # ENTRY points are procedures in their own right and may be the
+        # specific a defined operator names (F2018 15.6.2.5):
+        # ``INTERFACE OPERATOR(+) / MODULE PROCEDURE cx_cadr, cx_radc`` where
+        # ``cx_radc`` is an ENTRY of function ``cx_cadr``.  The candidate must
+        # be matched against that entry's OWN dummies (gap_dg_entry_16).
+        for hu in h_units:
+            for child in getattr(hu, 'contains', []):
+                for entry in (getattr(child, 'entries', None) or []):
+                    ename = (getattr(entry, 'name', '') or '').lower()
+                    if ename:
+                        contained_index.setdefault(ename, entry)
 
         # WHAT TYPE is an actual argument?  That question has ONE authority in
         # this compiler — ``ExprTypeResolutionPass``, the pass that fills every
@@ -155,8 +183,40 @@ class OperatorOverloadResolvePass(Pass):
         # for (55e76b90: a call site that silently dropped them).
         int_width = ctx.int_width
         real_width = ctx.real_width
+        # The EXTENDS chain a polymorphic dummy's compatibility test walks:
+        # ``h1 + m2`` with ``h1`` of a type EXTENDING the type that declares
+        # ``operator(+)`` is compatible with the parent's dummy (F2018
+        # 15.5.2.4), so the specific is selected through the type
+        # definitions' own chain.
+        self._struct_extends = build_struct_extends(ctx)
         typer = ExprTypeResolutionPass()
         typer.prepare(ctx)
+
+        # The interface a defined operator is resolved against is the one
+        # THIS unit can SEE, not the flat ``interface_map``: that map is keyed
+        # by the declaring spelling and is last-writer-wins, so a USE rename
+        # (``use a, only: operator(.my.)=>operator(.op.)``) never bound the
+        # local spelling to the specific — ``.my.`` stayed an untyped
+        # HirUnaryOp and tripped the H008 gate (gap_dg_use_10).  The scope
+        # question is asked of the SAME shared authority the ordinary generic
+        # resolution asks it of (GenericInterfaceResolvePass), so the two
+        # cannot disagree about which names a unit sees.
+        modules_by_name: Dict[str, HirUnit] = {}
+        for mod in h_units:
+            if mod.kind != HirUnitKind.MODULE:
+                continue
+            mname = (getattr(mod, 'name', '') or '').lower()
+            if mname and mname not in modules_by_name:
+                modules_by_name[mname] = mod
+        self._modules_by_name = modules_by_name
+        self._iface_memo: Dict[str, Tuple[Dict[str, Set[str]],
+                                          Dict[str, Dict[str, str]]]] = {}
+        # Generic name → {specific → owning module}: ONE generic may be
+        # declared by several interface blocks whose specifics live in
+        # different modules (see GenericInterfaceResolvePass).
+        self._iface_owners: Dict[str, Dict[str, str]] = {}
+        self._closure_memo: Dict[str, Set[str]] = {}
+        self._contained_index = contained_index
 
         for hu in h_units:
             self._resolve_unit(hu, interface_map, contained_index, typer,
@@ -177,6 +237,14 @@ class OperatorOverloadResolvePass(Pass):
         """
         typer.enter_unit(hu, host_key=host_key)
         try:
+            from src.passes.generic_interface_resolve import (
+                GenericInterfaceResolvePass as _GIRP)
+            scoped_ifaces, _procs, _owners = _GIRP._interface_scope_for(
+                hu, self._contained_index, self._modules_by_name,
+                self._iface_memo, self._closure_memo)
+            self._iface_owners = _owners
+            if scoped_ifaces:
+                interface_map = scoped_ifaces
             self._walk_body(hu.body, interface_map, contained_index, typer,
                             int_width, real_width)
         finally:
@@ -195,6 +263,13 @@ class OperatorOverloadResolvePass(Pass):
             stmt = body[i]
             replaced = self._walk_stmt(stmt, interface_map, contained_index,
                                        typer, int_width, real_width)
+            if isinstance(replaced, list):
+                # A rewrite may expand ONE Fortran statement into several C++
+                # ones (the component-wise form of an intrinsic derived-type
+                # assignment, see ``_component_defined_assignment``).
+                body[i:i + 1] = replaced
+                i += len(replaced)
+                continue
             if replaced is not None:
                 body[i] = replaced
             i += 1
@@ -202,13 +277,52 @@ class OperatorOverloadResolvePass(Pass):
     def _walk_stmt(self, stmt: HirStmt, interface_map: Dict[str, List[str]],
                    contained_index: Dict[str, HirUnit],
                    typer: ExprTypeResolutionPass,
-                   int_width: int, real_width: int) -> Optional[HirCall]:
+                   int_width: int, real_width: int) -> Any:
         if isinstance(stmt, HirAssignment):
+            # The operands are expression positions like any other, and they
+            # are resolved BEFORE the statement is rewritten: a DEFINED
+            # ASSIGNMENT replaces the statement with a call WHOSE ARGUMENTS
+            # ARE THOSE SAME EXPRESSIONS, so returning that call early left a
+            # defined operator inside the right-hand side undispatched and
+            # emitted as an intrinsic one on a derived type (``t2 = -t1`` with
+            # an ``INTERFACE OPERATOR(-)`` in scope, gap_dg_alloc_comp_assign_8:
+            # "no match for 'operator-' (operand type is 'alltype')").
+            stmt.target = self._resolve_expr_ops(stmt.target, interface_map,
+                                                 contained_index, typer,
+                                                 int_width, real_width)
+            stmt.value = self._resolve_expr_ops(stmt.value, interface_map,
+                                                contained_index, typer,
+                                                int_width, real_width)
             result = self._resolve_assignment(stmt, interface_map,
                                               contained_index, typer,
                                               int_width, real_width)
             if result is not None:
+                # The rewrite produced a CALL whose arguments are the
+                # statement's own operands — expression positions like any
+                # other, and the descent below would never reach them because
+                # the statement itself is gone.  A defined operator inside the
+                # value (``i = -i`` under a defined assignment) stayed
+                # unresolved and reached the emitter as a raw ``-(i)``
+                # (measured: gap_dg_pr114012).
+                self._resolve_expr_ops(result, interface_map,
+                                       contained_index, typer,
+                                       int_width, real_width)
                 return result
+
+        # A DECLARATION's initializers are expression positions too.  They
+        # are held one level down, on each HirSymbol's ``init_value``, which
+        # the expression-authority descent cannot reach (a symbol is not an
+        # expression node).  The ASSOCIATE expression selector is exactly
+        # this shape — the bridge mints an ASSOCIATE_TEMP declaration whose
+        # initializer IS the selector — so ``associate (x => .op. obj)`` left
+        # the defined operator standing and the temp untyped (H008;
+        # measured: gap_dg_associate_75).
+        if isinstance(stmt, HirDeclaration):
+            for sym in getattr(stmt, 'variables', None) or []:
+                if getattr(sym, 'init_value', None) is not None:
+                    sym.init_value = self._resolve_expr_ops(
+                        sym.init_value, interface_map, contained_index, typer,
+                        int_width, real_width)
 
         # Through the shared authority: a private list left SELECT CASE
         # branches and ELSEWHERE unresolvable (round-21 audit, H-3).
@@ -307,7 +421,7 @@ class OperatorOverloadResolvePass(Pass):
                             contained_index: Dict[str, HirUnit],
                             typer: ExprTypeResolutionPass,
                             int_width: int, real_width: int
-                            ) -> Optional[HirCall]:
+                            ) -> Union[HirStmt, List[HirStmt], None]:
         """Rewrite a DEFINED ASSIGNMENT to a call of its specific.
 
         A defined assignment is declared under the generic-spec
@@ -352,8 +466,8 @@ class OperatorOverloadResolvePass(Pass):
             # A module-level ``INTERFACE ASSIGNMENT(=)`` in scope.  Its
             # candidates are compared on type IDENTITY (``_match_procedure``
             # identifies the dummy itself).
-            tgt_type = cpp_type_identity(tgt_cpp)
-            val_type = cpp_type_identity(val_cpp)
+            tgt_type = association_identity(tgt_cpp)
+            val_type = association_identity(val_cpp)
             if tgt_type and val_type:
                 # An operand whose identity is unknown cannot select a
                 # specific — the same rule the type-bound path below
@@ -371,18 +485,293 @@ class OperatorOverloadResolvePass(Pass):
             matched = select_type_bound_generic(
                 key, [tgt_cpp, val_cpp],
                 self._struct_bindings,
-                self._ctx.callee_signatures)
+                self._ctx.callee_signatures,
+                extends=self._struct_extends)
 
         if matched is None:
-            return None
+            # Neither producer binds the TARGET's own type.  It may still be a
+            # derived-type object one of whose COMPONENTS has a defined
+            # assignment — see ``_component_defined_assignment``.
+            return self._component_defined_assignment(stmt, tgt_cpp, val_cpp,
+                                                      int_width, real_width)
 
+        # The RIGHT-HAND SIDE is resolved before the call is built.  The
+        # statement is rewritten into a CALL here, and this walk dispatches on
+        # NODE KIND — a freshly built ``HirCall`` is not re-visited, so without
+        # this the RHS kept its operator spelling and the emitted C++ asked
+        # the C++ compiler for ``res + char_a(6:6)`` instead of calling the
+        # defined specific (measured: gap_dg_alloc_comp_assign_6's
+        # ``res = res//char_a(6:6)``).  Bottom-up is the same order
+        # ``_resolve_expr_ops`` states: the operand's own operators are
+        # resolved before the caller that consumes its value.
+        _value = self._resolve_expr_ops(stmt.value, interface_map,
+                                        contained_index, typer,
+                                        int_width, real_width)
         return HirCall(
             name=matched,
             args=[
                 HirCallArg(expr=stmt.target),
-                HirCallArg(expr=stmt.value),
+                HirCallArg(expr=_value),
             ],
+            # This CALL *is* an assignment statement: the left-hand variable
+            # is args[0] and the right-hand expression args[1].  The lowering
+            # needs that fact to apply the statement-level finalization rule
+            # (a function-result temporary is finalized after the assignment,
+            # F2018 7.5.6.3(3)) — a plain CALL has no such temporary.
+            is_defined_assignment=True,
         )
+
+    def _component_defined_assignment(self, stmt: HirAssignment,
+                                      tgt_cpp: Optional[Any],
+                                      val_cpp: Optional[Any],
+                                      int_width: int, real_width: int
+                                      ) -> Optional[List[HirStmt]]:
+        """Expand an intrinsic derived-type assignment COMPONENT-WISE, or None.
+
+        F2018 10.2.1.3: intrinsic assignment of a derived-type object assigns
+        each component, and a component whose TYPE has a defined assignment is
+        assigned BY that defined assignment.  A plain C++ struct copy instead
+        copies the component — which for a pointer component copies the
+        POINTEE (``scalar_ptr``'s intrinsic-assignment overload) where the
+        defined ``self%i => x%i`` shares the target.  Measured: an
+        ``assignment(=)``-carrying component makes
+        ``associated(b%x%i, a%x%i)`` TRUE in gfortran and FALSE in the
+        converted code (minimal reproduction, and gap_dg_finalize_46).
+
+        Returns the expansion — the whole-object intrinsic assignment first,
+        then one call per component that declares a binding, in declaration
+        order — or ``None`` to leave the statement as it is.
+
+        The only refusal is a component whose C++ form is an array: the
+        binding takes a scalar element, so a defined assignment over an array
+        component would need a loop, and emitting the rest would be a HALF
+        expansion that silently changes the program.
+        """
+        # An expression right-hand side (a structure constructor, a function
+        # result) must be evaluated ONCE into a temporary (F2018 10.2.1.3
+        # speaks of ``expr``, and gfortran builds exactly that temporary):
+        # calling it once per component would evaluate it repeatedly and, for
+        # a function reference, call it more than once.  The temporary is the
+        # same synthetic local the AST→HIR bridge mints for an ASSOCIATE
+        # expression selector (``var_type="ASSOCIATE_TEMP"``): declared here,
+        # typed from its initializer by ExprTypeResolutionPass, and emitted
+        # as a plain declaration by the lowering.
+        prelude: List[Any] = []
+        if not isinstance(stmt.target, HirVariable):
+            return None
+        # A scalar POINTER/ALLOCATABLE operand denotes its POINTEE here: the
+        # assignment stores into the target object (F2018 10.2.1.3), so the
+        # type the expansion is about is the pointee's on both sides.  The
+        # type pass already answers that for a reference; a function result
+        # is a DESCRIPTOR value (``p = f()`` where ``f`` returns a pointer),
+        # so its element type is what the components belong to.
+        from src.hir.owning import descriptor_element_type as _elem_of
+        from src.cpp_ir.cpp_types import is_scalar_descriptor_type as _is_desc
+        val_type = _elem_of(val_cpp) if _is_desc(val_cpp) else val_cpp
+        if not (isinstance(tgt_cpp, CppNamedType)
+                and isinstance(val_type, CppNamedType)
+                and tgt_cpp.name == val_type.name):
+            return None
+        value = stmt.value
+        val_name = value.name if isinstance(value, HirVariable) else '_f2c_da_'
+        is_expr = not isinstance(value, HirVariable)
+        # The plan is built (and may refuse — see the array-component rule
+        # below) BEFORE anything is committed, so a refused expansion leaves
+        # the statement exactly as it was.
+        plan = self._defined_component_calls(
+            HirVariable(name=stmt.target.name),
+            HirVariable(name=val_name),
+            tgt_cpp.name)
+        if plan is None or not any(isinstance(n, HirCall) for n in plan):
+            # No component declares a binding: the statement IS the intrinsic
+            # assignment and is left exactly as written.
+            return None
+        if is_expr:
+            decl, temp = self._mint_value_temp(value)
+            prelude.append(decl)
+            replan = self._defined_component_calls(
+                HirVariable(name=stmt.target.name),
+                HirVariable(name=temp), tgt_cpp.name)
+            if replan is None:
+                return None
+            plan = replan
+        # An UNALLOCATED allocatable target is allocated first (F2018
+        # 10.2.1.3 p1: the variable is allocated by the intrinsic assignment)
+        # — and ONLY then, so an already-allocated one keeps its storage: a
+        # state-dependent defined assignment reads the components' values
+        # before assigning them (gap_dg_defined_assignment_2's second call).
+        alloc = self._target_allocation(stmt.target.name)
+        if alloc is not None:
+            plan.insert(0, alloc)
+        for node in plan:
+            node.source_loc = stmt.source_loc
+            node.compiled = stmt.compiled
+        return prelude + plan
+
+    def _target_allocation(self, name: str) -> Optional[Any]:
+        """``IF (.NOT. ALLOCATED(name)) ALLOCATE(name)``, or None.
+
+        Only an ALLOCATABLE scalar descriptor needs it: a non-allocatable
+        target is storage the caller already owns, and a POINTER's intrinsic
+        assignment is illegal without association, so neither is allocated
+        here.  Emitted at the HIR level (``HirAllocate``) so the statement
+        crosses exactly like a source ALLOCATE — the lowering owns how a
+        descriptor is allocated.
+        """
+        from src.hir.nodes import (HirAllocate, HirAllocation,
+                                   HirFunctionCall, HirUnaryOp, HirVariable)
+        gs = self._ctx.global_symbols
+        sym = gs.lookup_current(name.lower()) if gs else None
+        if sym is None or not getattr(sym, 'is_allocatable', False) \
+                or getattr(sym, 'is_array', False):
+            return None
+        return HirIf(
+            condition=HirUnaryOp(op=".NOT.", operand=HirFunctionCall(
+                name='allocated',
+                args=[HirCallArg(expr=HirVariable(name=name.lower()))],
+                is_intrinsic=True)),
+            then_body=[HirAllocate(
+                allocations=[HirAllocation(name=name.lower())])])
+
+    def _mint_value_temp(self, value: Any) -> Tuple[Any, str]:
+        """Declare a synthetic local holding an assignment's evaluated RHS.
+
+        The declaration is the shape the AST→HIR bridge mints for an
+        ASSOCIATE expression selector (``ASSOCIATE_TEMP``): a meta
+        declaration whose type ExprTypeResolutionPass takes from the
+        initializer, so the lowering emits an ordinary typed local for it.
+        Registered in the CURRENT unit's scope — this pass runs after the
+        symbol collector, and a name no scope holds would not resolve.
+        """
+        from src.hir.nodes import HirDeclaration, HirSymbol
+        self._comp_temp_counter += 1
+        name = f"_f2c_da_{self._comp_temp_counter}"
+        sym = HirSymbol(name=name, cpp_name=name, init_value=value)
+        self._ctx.global_symbols.declare_current(name, sym)
+        return HirDeclaration(var_type="ASSOCIATE_TEMP",
+                              variables=[sym], is_meta=True), name
+
+    def _defined_component_calls(self, tgt: Any, val: Any,
+                                 type_name: str, depth: int = 0
+                                 ) -> Optional[List[Any]]:
+        """The defined-assignment calls an intrinsic assignment of *type_name*
+        performs, recursively — or ``None`` when one cannot be planned.
+
+        F2018 10.2.1.3 makes the expansion RECURSIVE: a component is assigned
+        "using ... intrinsic assignment", which for a derived type is this
+        same component-wise rule.  A nested type whose own component declares
+        an ``assignment(=)`` binding therefore needs its call too, at any
+        depth (measured: gap_dg_defined_assignment_11's ``type(p2)`` holds a
+        ``type(parent)`` whose ``component`` component has the binding — a
+        one-level fold saw no binding and copied the whole thing).
+
+        An EXTENDS parent is walked as a component: the emitter spells it as
+        a member named after the parent type (F2018 7.5.1 — a child object
+        CONTAINS the parent component), so the parent's own components are
+        reached through it by this same recursion.
+
+        Intrinsic components produce NO statement: the whole-object intrinsic
+        assignment the caller emits first already performs them, and the
+        standard's component-by-component description is about the EFFECT,
+        not about the statements a processor must emit.
+        """
+        members = self._struct_components().get(type_name)
+        if not members or depth > 16:
+            return None
+        plan: List[Any] = []
+        for mname, mtype, is_array, is_parent in members:
+            # A component that is an ARRAY of a defined-assignment type has
+            # no element-wise call this fold can spell (the binding takes a
+            # scalar element and the expansion would need a loop over
+            # elements); leaving the statement untouched is honest, whereas a
+            # HALF expansion silently changes the program.
+            if is_array:
+                return None
+            ltgt = HirMemberAccess(target=tgt, member=mname)
+            lval = HirMemberAccess(target=val, member=mname)
+            nested_key = (getattr(mtype, 'name', '') or '').lower() \
+                if mtype is not None else ''
+            # The binding must be declared by the COMPONENT's own type, not
+            # inherited: F2018 10.2.1.3 names "a type that has a type-bound
+            # defined assignment consistent with the component", and gfortran
+            # states the same reading where it implements this rule
+            # (resolve.cc: "it must be this derived type that has the defined
+            # assignment and not a parent type").  Handing the selector the
+            # whole table let an EXTENDS parent's binding apply to a child
+            # component that does not declare one (measured:
+            # gap_dg_defined_assignment_8, where gfortran leaves the
+            # component's default value and the converted code overwrote it).
+            own = {nested_key: self._struct_bindings[nested_key]} \
+                if nested_key in self._struct_bindings else {}
+            # An EXTENDS parent contributes its COMPONENTS, not a component
+            # of its own: F2018 7.5.1 makes the parent's components components
+            # of the child, and the parent itself is not one.  gfortran's
+            # implementation reads the rule the same way — it flattens the
+            # parent's members into the child's list, so a binding declared by
+            # the PARENT type itself never applies to the child object's
+            # intrinsic assignment (measured: gap_dg_defined_assignment_8,
+            # where ``type, extends(component) :: comp2`` must leave ``i`` at
+            # its default 42; the earlier fold called the parent's
+            # ``assignment(=)`` and got 20).
+            spec = None if is_parent else (select_type_bound_generic(
+                        ASSIGNMENT_GENERIC, [mtype, mtype],
+                        own, self._ctx.callee_signatures)
+                    if self._assignment_bound else None)
+            if spec is not None:
+                plan.append(HirCall(
+                    name=spec,
+                    args=[HirCallArg(expr=ltgt), HirCallArg(expr=lval)]))
+                continue
+            if nested_key and self._struct_components().get(nested_key):
+                inner = self._defined_component_calls(ltgt, lval, nested_key,
+                                                      depth + 1)
+                if inner is None:
+                    return None
+                if inner:
+                    plan.extend(inner)
+                    continue
+            # No binding anywhere below this component: it takes the ordinary
+            # intrinsic assignment every component of a derived type takes
+            # (F2018 10.2.1.3).  It is emitted HERE rather than left to a
+            # whole-object copy because the whole-object copy would also
+            # assign the BOUND components intrinsically first, and a defined
+            # assignment that reads its left-hand object's previous value
+            # then sees the copied one instead of the object's own
+            # (measured: gap_dg_defined_assignment_2's second assignment,
+            # where ``lhs%i`` must still hold 20 for the doubling branch).
+            plan.append(HirAssignment(target=ltgt, value=lval))
+        return plan
+
+    def _struct_components(self) -> Dict[str, List[Any]]:
+        """``{struct: [(member, CppType, is_array), ...]}``, declaration order.
+
+        Read from ``ctx.struct_defs`` / ``ctx.external_struct_defs`` — the
+        same authority ``build_struct_bindings`` reads the bindings from, so a
+        component and its binding can never come from different declarations.
+        An EXTENDS parent (F2018 7.5.1) is listed FIRST, as the component it
+        is: the emitter spells it as a member named after the parent type, so
+        the parent's own components are reached through it by the same
+        recursion that reaches any nested derived-type component.
+        """
+        cache = getattr(self, '_components_memo', None)
+        if cache is not None:
+            return cache
+        result: Dict[str, List[Any]] = {}
+        for source in (getattr(self._ctx, 'struct_defs', None) or {},
+                       getattr(self._ctx, 'external_struct_defs', None) or {}):
+            for file_defs in source.values():
+                for sd in file_defs:
+                    members: List[Any] = []
+                    if getattr(sd, 'extends', ''):
+                        members.append((sd.extends.lower(),
+                                        CppNamedType(name=sd.extends.lower()),
+                                        False, True))
+                    members.extend(
+                        (m.name, m.type, bool(m.array_extents), False)
+                        for m in sd.members)
+                    result[sd.name] = members
+        self._components_memo = result
+        return result
 
     def _resolve_binary_op(self, expr: HirBinaryOp,
                            interface_map: Dict[str, List[str]],
@@ -396,10 +785,14 @@ class OperatorOverloadResolvePass(Pass):
 
         specific_procs = interface_map.get(op_iface)
         # A defined operator may also be a DERIVED TYPE's binding (R450),
-        # which no module-level interface declares.  An INTRINSIC operator
-        # (``+``, ``//``, ``.EQ.``) is never one — its meaning is the
-        # language's — so only a defined spelling consults the binding table.
-        type_bound = not specific_procs and is_defined_operator(expr.op)
+        # which no module-level interface declares.  The binding table is
+        # consulted for an INTRINSIC spelling too: Fortran lets a type bind
+        # ``operator(+)`` (R450's generic-spec is any intrinsic-operator),
+        # so the question is whether some type BINDS this spelling — read
+        # once per run from the same table the lookup reads — not whether the
+        # spelling is "defined".
+        type_bound = (not specific_procs
+                      and op_iface in self._bound_operator_names)
         if not specific_procs and not type_bound:
             return None
 
@@ -414,8 +807,8 @@ class OperatorOverloadResolvePass(Pass):
             # A module-level ``INTERFACE OPERATOR(.myop.)`` in scope.  Its
             # candidates are compared on type IDENTITY (``_match_procedure``
             # identifies the dummy itself).
-            left_ident = cpp_type_identity(left_type)
-            right_ident = cpp_type_identity(right_type)
+            left_ident = association_identity(left_type)
+            right_ident = association_identity(right_type)
             if left_ident is None or right_ident is None:
                 # An operand whose identity is unknown cannot select a
                 # specific — the same rule the type-bound path below
@@ -435,7 +828,7 @@ class OperatorOverloadResolvePass(Pass):
             matched = select_type_bound_operator(
                 expr.op, [left_type, right_type],
                 self._struct_bindings,
-                self._ctx.callee_signatures)
+                self._ctx.callee_signatures, extends=self._struct_extends)
         if matched is None:
             return None
 
@@ -446,6 +839,8 @@ class OperatorOverloadResolvePass(Pass):
                 HirCallArg(expr=expr.right),
             ],
             is_intrinsic=False,
+            module_owner=((self._iface_owners or {}).get(op_iface)
+                          or {}).get(matched, ""),
         )
 
     def _resolve_unary_op(self, expr: HirUnaryOp,
@@ -462,6 +857,11 @@ class OperatorOverloadResolvePass(Pass):
         unary operators (``-``, ``+``, ``.NOT.``) are not overloadable this
         way and their names are not defined-operator spellings, so
         ``operator_name`` answers empty for them and the node is left alone.
+
+        A type may bind the spelling instead of a module-level interface
+        (``generic :: operator(.tr.) => trace``, R450) — the same two
+        producers the infix form has, and the operand is the single actual
+        (gap_dg_typebound_operator_15's ``.tr. this%base``).
         """
         op_iface = operator_name(expr.op)
         if not op_iface:
@@ -469,7 +869,22 @@ class OperatorOverloadResolvePass(Pass):
 
         specific_procs = interface_map.get(op_iface)
         if not specific_procs:
-            return None
+            if op_iface not in self._bound_operator_names:
+                return None
+            operand_cpp = self._get_expr_cpp_type(expr.operand, typer,
+                                                  int_width, real_width)
+            if operand_cpp is None:
+                return None
+            matched = select_type_bound_operator(
+                expr.op, [operand_cpp], self._struct_bindings,
+                self._ctx.callee_signatures, extends=self._struct_extends)
+            if matched is None:
+                return None
+            return HirFunctionCall(
+                name=matched,
+                args=[HirCallArg(expr=expr.operand)],
+                is_intrinsic=False,
+            )
 
         operand_type = self._get_expr_type(expr.operand, typer,
                                            int_width, real_width)
@@ -485,6 +900,8 @@ class OperatorOverloadResolvePass(Pass):
             name=matched,
             args=[HirCallArg(expr=expr.operand)],
             is_intrinsic=False,
+            module_owner=((self._iface_owners or {}).get(op_iface)
+                          or {}).get(matched, ""),
         )
 
     def _resolve_func_call(self, call: HirFunctionCall,
@@ -536,6 +953,15 @@ class OperatorOverloadResolvePass(Pass):
             return None
         if isinstance(expr, HirLiteral):
             return literal_cpp_type(expr, int_width, real_width)
+        # A SECTION denotes an ARRAY (F2018 9.5.3.2), while ``resolve``
+        # answers a reference's element type — the right answer for ``a(i)``
+        # and the wrong one for ``a(lo:hi)``, whose RANK is part of the type a
+        # specific is matched on.  An operand that is a section therefore
+        # matched no array dummy and the defined operator stayed unresolved
+        # (gap_dg_userdef_operator_1: ``t(:,2) .cross. t(:,3)``).
+        _arr = typer.array_expr_type(expr)
+        if _arr is not None:
+            return _arr
         return typer.resolve(expr)
 
     @staticmethod
@@ -543,7 +969,16 @@ class OperatorOverloadResolvePass(Pass):
                        typer: ExprTypeResolutionPass,
                        int_width: int, real_width: int) -> Optional[str]:
         """Comparable TYPE IDENTITY of an actual argument."""
-        return cpp_type_identity(
+        # ``association_identity``, not ``cpp_type_identity``: a scalar
+        # ALLOCATABLE/POINTER operand is REPRESENTED by a descriptor while
+        # its declared type is the pointee's, and the attributes are not part
+        # of the type a specific is selected by (F2018 15.5.2.4 p2).  Reading
+        # the descriptor's own template name compared it against the dummy's
+        # plain type, so a defined operator applied to such an actual stayed
+        # unresolved and the intrinsic one was emitted on it (measured:
+        # gap_dg_pr114012's ``i = -(neg(i))``, ``neg`` returning
+        # ``class(custom_int), allocatable``).
+        return association_identity(
             OperatorOverloadResolvePass._get_expr_cpp_type(
                 expr, typer, int_width, real_width))
 
@@ -578,15 +1013,36 @@ class OperatorOverloadResolvePass(Pass):
             params = child.params
             if len(params) != len(arg_types):
                 continue
+            # An ELEMENTAL specific's scalar dummies accept an actual of any
+            # rank (F2018 12.5.2.2), so the comparison is made on the actual's
+            # ELEMENT identity — see ``elemental_actual_identity``.
+            elemental = bool(getattr(child, 'is_elemental', False))
             match = True
             for hp, atype in zip(params, arg_types):
-                # ``cpp_type_identity`` answers "is this the same Fortran
-                # type as that?" for a dummy as well as an actual.
-                # ``cpp_type.name`` — the flat view this used to read —
-                # answers None for every type whose class carries no name
-                # (a CHARACTER dummy), so such a specific could never be
-                # matched by anything.
-                if atype is None or cpp_type_identity(hp.cpp_type) != atype:
+                # A POLYMORPHIC dummy admits an actual of its declared type
+                # OR of any EXTENSION of it (F2018 15.5.2.4: the declared
+                # types must be type compatible, and CLASS(t) is compatible
+                # with type(t) and with every type extending it).  Identity
+                # equality is the NONPOLYMORPHIC rule and rejects exactly the
+                # case a defined assignment exists for: ``i = 1`` against
+                # ``class(*), intent(in) :: val`` matched nothing, so the
+                # statement stayed an intrinsic assignment of an INTEGER to a
+                # derived type and did not compile (gap_dg_pr114012).
+                if elemental:
+                    atype = elemental_actual_identity(atype) or atype
+                if dummy_is_unlimited_polymorphic(hp):
+                    # ``CLASS(*)`` declares NO type, so it is compatible with
+                    # an actual of any type (F2018 15.5.2.4 p1) — asking it
+                    # for an identity compares the descriptor's own name
+                    # against the actual's and can only ever answer "no".  A
+                    # defined assignment whose second dummy is ``class(*)``
+                    # (the shape an assignment that dispatches on its source's
+                    # dynamic type has) therefore selected no specific at all
+                    # and the statement stayed an intrinsic one
+                    # (gap_dg_pr114012's ``i = 1`` on ``type(custom_int)``).
+                    continue
+                if atype is None \
+                        or association_identity(hp.cpp_type) != atype:
                     match = False
                     break
             if match:

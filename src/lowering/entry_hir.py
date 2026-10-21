@@ -26,14 +26,16 @@ from src.cpp_ir.cpp_types import (
 from src.hir.implicit import default_implicit_cpp_type
 from src.hir.nodes import HirEntry, HirDeclaration, HirUnit, HirUnitKind
 from src.hir.entries import entry_names_of
+from src.hir.struct_ctor import struct_type_map as _struct_type_map
 from src.lowering.stmt_hir import _lower_hir_decl
-from src.lowering.unit_hir import finalize_params
+from src.lowering.unit_hir import finalize_params, intent_out_reset
 
 if TYPE_CHECKING:
     from src.passes.infrastructure import PassContext
 from src.abi.mangle import safe_ident as _safe_ident
 from src.abi.calling import (
-    needs_hidden_char_len, is_hidden_len_param, hidden_len_param_name,
+    needs_hidden_char_len, is_hidden_len_param,
+    hidden_len_param_name, ownership_attrs, value_copy_flag,
 )
 from src.abi.names import F2C_INTEGER_CTOR
 from src.type_mapping import f2c_len_type_name, bind_c_interop_element_type
@@ -209,7 +211,8 @@ def _fix_entry_array_extents(atype: CppArrayType,
         element_type=atype.element_type, extents=new_extents,
         lower_bounds=atype.lower_bounds,
         is_assumed_size=atype.is_assumed_size,
-        is_assumed_shape=atype.is_assumed_shape)
+        is_assumed_shape=atype.is_assumed_shape,
+        is_assumed_rank=atype.is_assumed_rank)
 
 
 def _copy_entry_label_segments(pass_inst: Any, hu: HirUnit, ctx: PassContext,
@@ -218,7 +221,8 @@ def _copy_entry_label_segments(pass_inst: Any, hu: HirUnit, ctx: PassContext,
                                  entry_hir_targets: Set[int],
                                  _assigned_targets: Dict[str, Set[int]],
                                  ename: str, has_alt_return: bool,
-                                 saved_unit_name: str) -> List[CppStatement]:
+                                 saved_unit_name: str,
+                                 entry_result_name: str = "") -> List[CppStatement]:
     """Copy GOTO-reachable pre-body/tail label segments into the entry body.
 
     The entry function only contains [body_index, end_idx).  Every GOTO
@@ -238,7 +242,7 @@ def _copy_entry_label_segments(pass_inst: Any, hu: HirUnit, ctx: PassContext,
         if _lbl:
             _label_positions[_lbl] = _i
     _saved = _entry_label_context(pass_inst, ename, saved_unit_name,
-                                  has_alt_return)
+                                  has_alt_return, entry_result_name)
     reachable = _reachable_label_closure(
         hu, body_index, end_idx, entry_hir_targets,
         _label_positions, _assigned_targets)
@@ -264,29 +268,38 @@ def _copy_entry_label_segments(pass_inst: Any, hu: HirUnit, ctx: PassContext,
 
 
 def _entry_label_context(pass_inst: Any, ename: str, saved_unit_name: str,
-                         has_alt_return: bool) -> Tuple[bool, str, str]:
+                         has_alt_return: bool,
+                         entry_result_name: str = ""
+                         ) -> Tuple[bool, str, str, str]:
     """Switch to the ENTRY lowering context for copied label segments.
 
     The copied label/tail segments live INSIDE the ENTRY function, so they
     must lower with the same context as the entry body: RETURN resolves to
-    ``_ret_<entry>_`` (the entry actually called), while parent references
-    resolve via parent_unit_name.  Returns the saved context for restore.
+    the shared ``_ret_<function>_`` result slot (a function and its entries
+    have one result variable), while parent references resolve via
+    parent_unit_name.  ``entry_result_name`` is the entry's own RESULT
+    variable, which the entry body assigns like a function result.
+    Returns the saved context for restore.
     """
     saved = (getattr(pass_inst, '_current_has_alt_return', False),
              getattr(pass_inst, '_current_unit_name', ''),
-             getattr(pass_inst, '_current_parent_unit_name', ''))
+             getattr(pass_inst, '_current_parent_unit_name', ''),
+             getattr(pass_inst, '_current_result_name', ''))
     pass_inst._current_has_alt_return = has_alt_return
     pass_inst._current_unit_name = ename
     pass_inst._current_parent_unit_name = saved_unit_name
+    pass_inst._current_result_name = (entry_result_name or '').lower()
     pass_inst._invalidate_lctx()
     return saved
 
 
-def _restore_entry_context(pass_inst: Any, saved: Tuple[bool, str, str]) -> None:
+def _restore_entry_context(pass_inst: Any,
+                           saved: Tuple[bool, str, str, str]) -> None:
     """Restore the parent-unit lowering context after label copying."""
     pass_inst._current_has_alt_return = saved[0]
     pass_inst._current_unit_name = saved[1]
     pass_inst._current_parent_unit_name = saved[2]
+    pass_inst._current_result_name = saved[3]
     pass_inst._invalidate_lctx()
 
 
@@ -395,8 +408,13 @@ def _build_entry_params(entry: HirEntry, hu: HirUnit, ctx: PassContext,
         entry_params.append(CppParam(name=safe_pname, cpp_name=_cpp_name, type=ptype,
                                      is_void_ptr=not _is_value, is_assumed_char=is_ac,
                                      is_const=_is_const, is_value=_is_value,
+                                     is_value_copy=value_copy_flag(hp, hu.is_bind_c),
                                      is_bind_c_byaddr=_is_byaddr,
-                                     is_allocatable=bool(getattr(gs_sym, 'is_allocatable', False)),
+                                     **ownership_attrs(gs_sym),
+                                     **intent_out_reset(
+                                         gs_sym, ptype, _struct_type_map(
+                                             getattr(ctx, 'struct_defs',
+                                                     None))),
                                      bind_c_abi_type=_c_abi))
         if _needs_len:
             # The hidden CHARACTER-length slot name derives from the SAME
@@ -548,7 +566,7 @@ def _build_entry_body(b: _EntryBuild) -> None:
     b.end_idx, b.found_alt_return = _entry_body_range(b.hu, b.body_index)
     b.entry_body = _lower_entry_body(
         b.pass_inst, b.hu, b.ctx, b.entry_declared, b.body_index, b.end_idx,
-        b.ename, b.has_alt_return, b.saved_unit_name)
+        b.ename, b.has_alt_return, b.saved_unit_name, b.entry.result_name)
 
 
 def _build_entry_locals(b: _EntryBuild) -> None:
@@ -577,13 +595,42 @@ def _build_entry_locals(b: _EntryBuild) -> None:
         b.entry_param_names, b.static_names, unit_implicit, b.skip_names)
 
 
+def _add_entry_contains_lambdas(b: _EntryBuild) -> None:
+    """Give the ENTRY its own copies of the host unit's internal procedures.
+
+    A CONTAINS child belongs to the HOST procedure, so every ENTRY of that
+    host may call it (F2018 19.5.4 host association).  The child is lowered
+    to a lambda declared inside the host's C++ body, which an ENTRY — a
+    separate C function — cannot see; the sibling call then named nothing
+    (measured: gap_dg_parent_result_ref_3's ``sub2``).  The entry re-lowers
+    the same children into its own body, so each entry's copy captures THAT
+    entry's locals, which is what the Fortran scoping says it sees.
+    """
+    if not (b.hu.contains and b.entry_body):
+        return
+    pass_inst = b.pass_inst
+    _lower = getattr(pass_inst, '_lower_contains_lambdas', None)
+    if _lower is None:
+        return
+    _lambdas, _ = _lower(b.hu, b.ctx, [], b.ret_type)
+    if not _lambdas:
+        return
+    # After the leading declarations — a child captures host locals by
+    # reference, so its captures must already be declared.
+    _at = 0
+    while _at < len(b.entry_body) and isinstance(b.entry_body[_at], CppVarDecl):
+        _at += 1
+    b.entry_body[_at:_at] = list(_lambdas)
+
+
 def _build_entry_labels(b: _EntryBuild) -> None:
     """Copy GOTO-reachable pre-body/tail label segments into the body."""
     assigned_targets = _entry_assigned_targets(b.pass_inst)
     b.label_stmts = _copy_entry_label_segments(
         b.pass_inst, b.hu, b.ctx, b.entry_declared, b.body_index, b.end_idx,
         _entry_goto_targets(b.hu, b.body_index, b.end_idx, assigned_targets),
-        assigned_targets, b.ename, b.has_alt_return, b.saved_unit_name)
+        assigned_targets, b.ename, b.has_alt_return, b.saved_unit_name,
+        b.entry.result_name)
 
 
 def _assemble_entry_body(b: _EntryBuild) -> None:
@@ -597,7 +644,7 @@ def _assemble_entry_body(b: _EntryBuild) -> None:
     if b.label_stmts and b.entry_body \
             and not isinstance(b.entry_body[-1], (CppReturn, CppGoto)):
         if b.is_func:
-            b.entry_body.append(CppReturn(value=f"_ret_{b.ename}_"))
+            b.entry_body.append(CppReturn(value=_entry_result_slot(b)))
         elif b.has_alt_return and not b.found_alt_return:
             b.entry_body.append(CppReturn(value="0"))
         else:
@@ -683,20 +730,36 @@ def _fix_entry_body_extents(b: _EntryBuild) -> None:
     b.entry_body = _fixed
 
 
+def _entry_result_slot(b: _EntryBuild) -> str:
+    """The C++ name of the result storage the entry writes and returns.
+
+    A function and every one of its ENTRY points share ONE result variable
+    (F2018 15.6.2.4), so the slot is the PARENT's — the same identifier a
+    write to the parent's name lowers to.  ``hir.entries.result_slot_owner``
+    is that rule; naming the slot after the ENTRY made ``entry c / d = 2.0``
+    write ``_ret_d_`` while ``return`` read ``_ret_c_`` (gap_dg_entry_10).
+    """
+    from src.hir.entries import result_slot_owner
+    return f"_ret_{result_slot_owner(b.hu, b.ename) or b.ename}_"
+
+
 def _add_entry_return_var(b: _EntryBuild) -> None:
     """Declare the entry function's return variable when it is a function."""
     if not b.is_func:
         return
-    ret_var_name = f"_ret_{b.ename}_"
+    ret_var_name = _entry_result_slot(b)
     has_ret_decl = any(isinstance(s, CppVarDecl) and s.name == ret_var_name
                        for s in b.entry_body)
     if not has_ret_decl:
         # b.ret_type is always resolved by _build_entry_signature (first
         # phase); the fallback only keeps the declaration well-typed.
+        # ``{0}`` matches the declaration ``_entry_implicit_locals`` writes
+        # for the same slot when it survives pruning.
         b.entry_body.insert(0, CppVarDecl(
             name=ret_var_name,
             type=b.ret_type if b.ret_type is not None
-            else CppFundamentalType("void", 0)))
+            else CppFundamentalType("void", 0),
+            init="{0}"))
 
 
 def _seed_entry_equiv_bases(b: _EntryBuild) -> None:
@@ -755,7 +818,13 @@ def _emit_entry_equiv_aliases(b: _EntryBuild) -> None:
         b.entry_declared,
         symtab=b.ctx.global_symbols,
         int_width=b.ctx.int_width,
-        equiv_data_inits=b.ctx._equiv_data_inits)
+        equiv_data_inits=b.ctx._equiv_data_inits,
+        # The buffer is owned by the PARENT unit, which hoists it to file
+        # scope — so the entry must name the same buffer the parent declared.
+        # Without the scope the entry built a second, unscoped name that no
+        # file-scope definition provides (`_f2c_equiv_freal` vs the emitted
+        # `_f2c_equiv_gapsub_freal`), and the entry body failed to compile.
+        buffer_scope=b.hu.name or "")
     # Remove the raw pre-declared CppVarDecls for buffer-redirected names —
     # emit_equiv_aliases already re-declared them as buffer views, and both
     # would collide.
@@ -862,7 +931,7 @@ def _add_entry_assign_tracking(b: _EntryBuild) -> None:
 def _add_entry_trailing_return(b: _EntryBuild) -> None:
     """Append the entry function's trailing RETURN statement."""
     if b.is_func:
-        b.entry_body.append(CppReturn(value=f"_ret_{b.ename}_"))
+        b.entry_body.append(CppReturn(value=_entry_result_slot(b)))
     elif b.has_alt_return and not b.found_alt_return:
         # Subroutine with alt returns: return 0 (normal, no alternate
         # selected).  Skip if an alternate return with a value was already
@@ -892,6 +961,8 @@ def _make_entry_cpp_function(b: _EntryBuild) -> CppFunction:
         early_decls=b.early_decls,
         body=b.entry_body,
         is_bind_c=bool(b.hu.is_bind_c),
+        source_file=b.file_id,
+        source_unit=(b.hu.name or "").lower(),
     )
 
 
@@ -923,6 +994,7 @@ def lower_entry(pass_inst: Any, hu: HirUnit, entry: HirEntry,
     _build_entry_signature(b)
     _build_entry_body(b)
     _build_entry_locals(b)
+    _add_entry_contains_lambdas(b)
     _build_entry_labels(b)
     _assemble_entry_body(b)
     _dedup_init_entry_body(b)
@@ -1011,7 +1083,8 @@ def _entry_body_range(hu: HirUnit, body_index: int) -> Tuple[int, bool]:
 def _lower_entry_body(pass_inst: Any, hu: HirUnit, ctx: PassContext,
                       entry_declared: Dict[str, CppType], body_index: int,
                       end_idx: int, ename: str, has_alt_return: bool,
-                      saved_unit_name: str) -> List[CppStatement]:
+                      saved_unit_name: str,
+                      entry_result_name: str = "") -> List[CppStatement]:
     """Lower HIR statements [body_index, end_idx) as the ENTRY body.
 
     Sets the ENTRY lowering context (unit name, parent unit, alt-return
@@ -1020,8 +1093,23 @@ def _lower_entry_body(pass_inst: Any, hu: HirUnit, ctx: PassContext,
     """
     entry_body: List[CppStatement] = []
     saved_parent_unit_name = getattr(pass_inst, '_current_parent_unit_name', '')
+    saved_result_name = getattr(pass_inst, '_current_result_name', '')
+    # The body being lowered is the HOST unit's: the result-slot question
+    # (``result_slot_owner``) and the declared-type authority both read this,
+    # and a function and its entries share ONE result variable — leaving it
+    # at whatever the last CONTAINS child set made the entry's own name
+    # resolve to no slot at all (measured: gap_dg_parent_result_ref_3 wrote
+    # a local ``g`` and returned the untouched parent slot).
+    saved_current_hu = getattr(pass_inst, '_current_hu', None)
+    pass_inst._current_hu = hu
     pass_inst._current_parent_unit_name = saved_unit_name
     pass_inst._current_unit_name = ename
+    # ``ENTRY name(...) RESULT(x)``: x is THIS entry's result variable, so an
+    # assignment to it in the entry body must reach the C++ return slot
+    # ``_ret_<entry>_`` (``_ret_var_name`` reads ctx.result_name).  Without
+    # it the assignment stayed on a local x and the return slot was
+    # uninitialized (gap_dg_entry_14).
+    pass_inst._current_result_name = (entry_result_name or '').lower()
     # An ENTRY shares the parent unit's symbol scope: keep the scoped table on
     # the parent so the entry's own params (registered is_dummy there) and the
     # shared parent locals both resolve via lookup.
@@ -1042,6 +1130,8 @@ def _lower_entry_body(pass_inst: Any, hu: HirUnit, ctx: PassContext,
     pass_inst._current_has_alt_return = saved_has_alt_return
     pass_inst._current_unit_name = saved_unit_name
     pass_inst._current_parent_unit_name = saved_parent_unit_name
+    pass_inst._current_hu = saved_current_hu
+    pass_inst._current_result_name = saved_result_name
     ctx.global_symbols.set_current_unit(
         saved_unit_name, file_id=getattr(pass_inst, '_current_file_id', '') or "")
     pass_inst._invalidate_lctx()  # parent context restored

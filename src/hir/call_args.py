@@ -100,17 +100,53 @@ def dummy_uses_class_descriptor(dummy: Any, callee_sig: Any) -> bool:
     address — the rule ``abi/arg_classes.py``'s ``class_descriptor`` names and
     ``runtime/f2c_class_desc.h`` implements.
 
-    The NATIVE half is what makes this an *ABI* question rather than a
-    language one and it is not an optimisation: a dummy of a unit IN this
-    conversion is lowered to the same flat ``void*`` shape every other dummy
-    is, so both sides of that call agree on the plain data pointer, and
-    passing a descriptor to it would be as wrong as the reverse.  Both halves
-    are read from the declarations — ``is_polymorphic`` from the dummy (the
-    parser records CLASS before normalizing the type-spec), ``external_module``
-    from the callee signature — never inferred from a name or a shape.
+    BOTH halves are the descriptor, and only its type-tag word differs: a
+    converted callee's dummy is typed ``f2c::class_desc<T>`` by
+    ``DeclResolutionPass`` (the tag IS what its SELECT TYPE guard reads), while
+    a NATIVE callee is handed a null tag (see ``make_class_desc`` — the word
+    is the compiler's own vtype slot there, and an alforce token in it would
+    be read as one).  Both are still the same two-word descriptor by ADDRESS,
+    which is what a native CALLER builds too, so the shape is right in either
+    direction.
+
+    A rank is what decides WHICH descriptor: this one is the SCALAR entity
+    (word 0 is the object), while a ``class(t)`` ARRAY dummy associates with
+    an array descriptor whose element type the container states — the same
+    shape every other array dummy crosses as (F2018 15.5.2.4).  So the answer
+    is read from the declarations — ``is_polymorphic`` from the dummy (the
+    parser records CLASS before normalizing the type-spec), rank from the
+    dummy's own resolved type — never inferred from a name or a shape.
     """
-    return bool(callee_sig and callee_sig.get("external_module")
-                and getattr(dummy, 'is_polymorphic', False))
+    if dummy is None or not getattr(dummy, 'is_polymorphic', False):
+        return False
+    t = getattr(dummy, 'cpp_type', None)
+    if t is None:
+        return True
+    from src.cpp_ir.cpp_types import (CppArrayType, CppTemplateType,
+                                      KIND_PTR_ARRAY)
+    if isinstance(t, CppArrayType):
+        return False
+    if isinstance(t, CppTemplateType) and t.kind == KIND_PTR_ARRAY:
+        return False
+    return True
+
+
+def dummy_is_unlimited_polymorphic(dummy: Any) -> bool:
+    """Whether *dummy* is declared ``CLASS(*)`` (F2018 R703).
+
+    Unlimited polymorphic has no declared type at all, so a call bound to it
+    must hand over the value's DYNAMIC type: the runtime descriptor that
+    carries it (``runtime/f2c_class_desc.h``).  The answer is a property of
+    the DUMMY's resolved type (``type_mapping.unlimited_polymorphic_cpp_type``),
+    never of a name or of the actual.
+    """
+    if dummy is None:
+        return False
+    from src.cpp_ir.cpp_types import CppArrayType, is_poly_cpp_type
+    t = getattr(dummy, 'cpp_type', None)
+    if isinstance(t, CppArrayType):
+        t = t.element_type
+    return is_poly_cpp_type(t)
 
 
 def passed_object_dummy(binding: Any,

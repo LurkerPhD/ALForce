@@ -4,6 +4,9 @@ CharLenPass — Detect CHARACTER*(*) parameters for hidden length arguments.
 Populates:
   - ``ctx.assumed_char_params`` — {func_name_lower: [param_index, ...]}
   - ``ctx.assumed_char_returns`` — set of function names with CHARACTER*(*) return
+  - ``ctx.char_dummy_len_specs`` — {unit: {dummy: spec expr}} — the LEN a
+    CHARACTER dummy's DECLARATION fixes (F2018 8.5.8: a dummy's length is
+    its declaration's, not the actual's)
   - ``ctx.global_symbols[name].is_assumed_char = True``
   - ``HirParam.is_assumed_char = True`` on hir_units params
 
@@ -17,7 +20,7 @@ from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.symbol_table import ScopedSymbolTable, unit_scope_key
 from src.hir.nodes import (
     HirUnit, HirUnitKind, HirDeclaration, HirExpr, HirParam, HirStmt,
-    HirVariable, HirFunctionCall, HirCallArg,
+    HirVariable, HirFunctionCall, HirCallArg, HirLiteral,
 )
 
 
@@ -30,13 +33,14 @@ class CharLenPass(Pass):
     output_type = dict
     requires: Set[str] = {"global_symbols", "hir_units"}
     produces: Set[str] = {"assumed_char_params", "assumed_char_returns",
-                          "char_return_len_specs", "global_symbols",
-                          "hir_units"}
+                          "char_return_len_specs", "char_dummy_len_specs",
+                          "global_symbols", "hir_units"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         result: Dict[str, List[int]] = {}
         char_returns: Set[str] = set()
         len_specs: Dict[str, HirExpr] = {}
+        dummy_len_specs: Dict[str, Dict[str, HirExpr]] = {}
         # Names withdrawn from ``len_specs`` because two same-named units
         # disagree about the result length (see ``_scan_return``).  ``len_specs``
         # alone cannot express it: a deleted key is indistinguishable from one
@@ -48,12 +52,14 @@ class CharLenPass(Pass):
         for hu in ctx.hir_units:
             gs.set_current_unit(hu.name.lower() if hu.name else None,
                                 file_id=hu.file_id or "")
-            self._scan_units(hu, result, char_returns, len_specs, gs)
+            self._scan_units(hu, result, char_returns, len_specs, gs,
+                             dummy_len_specs=dummy_len_specs)
         gs.set_current_unit(None)
 
         ctx.assumed_char_params = result
         ctx.assumed_char_returns = char_returns
         ctx.char_return_len_specs = len_specs
+        ctx.char_dummy_len_specs = dummy_len_specs
 
         # Mark assumed-char return functions on global symbol
         for func_name in char_returns:
@@ -93,7 +99,9 @@ class CharLenPass(Pass):
     def _scan_units(self, hu: HirUnit, result: Dict[str, List[int]],
                     char_returns: Set[str], len_specs: Dict[str, HirExpr],
                     gs: ScopedSymbolTable,
-                    host_key: Optional[Tuple[str, str]] = None) -> None:
+                    host_key: Optional[Tuple[str, str]] = None,
+                    dummy_len_specs: Optional[
+                        Dict[str, Dict[str, HirExpr]]] = None) -> None:
         """Scan a HirUnit (and its contains) for CHARACTER*(*) params and returns.
 
         Each unit is scanned in its OWN scope — a CONTAINS child's symbols
@@ -107,9 +115,12 @@ class CharLenPass(Pass):
             self._scan_unit(hu, result, gs)
             self._scan_entries(hu, result, gs)
             self._scan_return(hu, char_returns, len_specs, gs)
+            if dummy_len_specs is not None:
+                self._scan_dummy_len_specs(hu, dummy_len_specs, gs)
         for child in hu.contains:
             self._scan_units(child, result, char_returns, len_specs, gs,
-                             host_key=unit_scope_key(hu))
+                             host_key=unit_scope_key(hu),
+                             dummy_len_specs=dummy_len_specs)
 
     def _scan_return(self, hu: HirUnit, char_returns: Set[str],
                      len_specs: Dict[str, HirExpr],
@@ -157,10 +168,18 @@ class CharLenPass(Pass):
             return
         result_name = (getattr(hu, 'result_name', '') or hu.name or '').lower()
         result_sym = gs.get(result_name)
-        if result_sym is not None and result_sym.is_array:
-            return
-        char_returns.add(hu.name.lower())
-        spec = self._result_len_spec(hu, result_name, gs)
+        # An ARRAY-valued result is NOT an assumed-char return (its ABI is the
+        # array result slot — see above), but the LENGTH SPECIFIER of its
+        # CHARACTER ELEMENTS is still a call-site question: a caller that
+        # asks ``LEN`` of the returned array asks for that element width, and
+        # the specifier names the callee's dummies exactly as the scalar case
+        # does (``function same(xx) result(yy);
+        # character(len=len(xx)) :: yy(size(xx))``).  So the spec is
+        # published for both ranks and only the ABI set is rank-filtered.
+        _is_array_result = (result_sym is not None and result_sym.is_array)
+        if not _is_array_result:
+            char_returns.add(hu.name.lower())
+        spec = self._decl_len_spec(hu, result_name, gs)
         if spec is None:
             return
         key = hu.name.lower()
@@ -186,9 +205,9 @@ class CharLenPass(Pass):
             self._conflicting.add(key)
 
     @staticmethod
-    def _result_len_spec(hu: HirUnit, result_name: str,
-                         gs: ScopedSymbolTable) -> Optional[HirExpr]:
-        """The RESULT declaration's CHARACTER length specifier, as an HIR expr.
+    def _decl_len_spec(hu: HirUnit, var_name: str,
+                       gs: ScopedSymbolTable) -> Optional[HirExpr]:
+        """A CHARACTER declaration's LENGTH specifier, as an HIR expr.
 
         The three spellings ``CharLenResolutionPass`` retains on a
         declaration it degraded to assumed length (``length_expr`` tree,
@@ -198,16 +217,21 @@ class CharLenPass(Pass):
         kind to walk.  ``None`` when the declaration states no specifier —
         the caller then keeps its historical fallback rather than guessing.
         """
-        if not result_name:
+        if not var_name:
             return None
         for stmt in hu.body:
             if not isinstance(stmt, HirDeclaration):
                 continue
             if not (stmt.var_type or "").upper().startswith("CHARACTER"):
                 continue
-            if not any(sym.name.lower() == result_name
+            if not any(sym.name.lower() == var_name
                        for sym in stmt.variables):
                 continue
+            if stmt.length > 0 and stmt.length_expr is None \
+                    and not stmt.length_name:
+                # A COMPILE-TIME length: the declaration states it directly,
+                # and that value — not the actual's — is the dummy's LEN.
+                return HirLiteral(value=stmt.length, lit_type="INTEGER")
             if stmt.length_expr is not None:
                 return stmt.length_expr
             if stmt.length_name:
@@ -234,6 +258,40 @@ class CharLenPass(Pass):
             return None
         return None
 
+    def _scan_dummy_len_specs(self, hu: HirUnit,
+                              out: Dict[str, Dict[str, HirExpr]],
+                              gs: ScopedSymbolTable) -> None:
+        """Publish each CHARACTER dummy's DECLARED length specifier.
+
+        F2018 8.5.8 states a dummy's length as a property of its DECLARATION
+        (only ``CHARACTER(LEN=*)`` takes the actual's).  The HIR declaration
+        is where that specifier lives, so it is normalized here once and
+        every consumer reads the same record: the caller renders it against
+        the actuals (``char_return_len_specs``'s mechanism, for dummies) and
+        the callee binds its view from it.  A specifier that names the
+        callee's own dummies (``LEN(a)-20``) is already retained by
+        CharLenResolutionPass on the degraded declaration, which is why this
+        asks the declaration rather than the degraded symbol type.
+        """
+        params = {p.name.lower() for p in hu.params if p.name}
+        if not params:
+            return
+        specs: Dict[str, HirExpr] = {}
+        for stmt in hu.body:
+            if not isinstance(stmt, HirDeclaration):
+                continue
+            if not (stmt.var_type or "").upper().startswith("CHARACTER"):
+                continue
+            for sym in stmt.variables:
+                name = (sym.name or "").lower()
+                if name not in params:
+                    continue
+                spec = self._decl_len_spec(hu, name, gs)
+                if spec is not None:
+                    specs[name] = spec
+        if specs:
+            out.setdefault(hu.name.lower(), {}).update(specs)
+
     def _scan_unit(self, hu: HirUnit, result: Dict[str, List[int]],
                    gs: ScopedSymbolTable) -> None:
         """Scan a single Subroutine/Function unit for CHARACTER*(*) params."""
@@ -242,9 +300,36 @@ class CharLenPass(Pass):
         if not param_index:
             return
         assumed = self._find_assumed_char_params(hu.body, param_index)
+        assumed += self._implicit_assumed_char_params(hu.params, gs)
         if assumed:
             result[uname] = sorted(set(assumed))
             self._mark_params(hu.params, assumed, gs)
+
+    @staticmethod
+    def _implicit_assumed_char_params(params: List[HirParam],
+                                      gs: ScopedSymbolTable) -> List[int]:
+        """Indexes of dummies typed CHARACTER(LEN=*) by an IMPLICIT rule.
+
+        ``IMPLICIT CHARACTER(LEN=*)(Q)`` (F2018 R865) is legal, and a dummy
+        it types has no CHARACTER declaration — so the body walk above, which
+        reads declarations, cannot see it.  The semantic authority is the
+        symbol table: ``ImplicitResolverPass`` recorded the rule's ``-1``
+        assumed-length marker on the dummy's cpp_type (host association
+        included, for a CONTAINS child), the same marker a declaration
+        carries.  A dummy whose symbol has it gets the same assumed-length
+        ABI as the declared spelling.
+        """
+        from src.cpp_ir.cpp_types import CppStringType
+        out: List[int] = []
+        for idx, hp in enumerate(params):
+            pname = (hp.name or "").lower()
+            if not pname:
+                continue
+            sym = gs.get(pname)
+            sym_type = getattr(sym, 'cpp_type', None) if sym is not None else None
+            if isinstance(sym_type, CppStringType) and sym_type.length < 0:
+                out.append(idx)
+        return out
 
     def _scan_entries(self, hu: HirUnit, result: Dict[str, List[int]],
                       gs: ScopedSymbolTable) -> None:

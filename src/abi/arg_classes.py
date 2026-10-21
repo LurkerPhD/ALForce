@@ -40,9 +40,13 @@ ARG_ABI_CLASSES: FrozenSet[str] = frozenset({
     "array",           # whole array / array element passed as a pointer
     "char_star",       # CHARACTER actual: data pointer + hidden length
     "char_star_null",  # non-CHARACTER actual to a CHARACTER*(*) dummy: null + 0
-    "class_descriptor",  # actual bound to a POLYMORPHIC (``class(t)``) dummy:
-                       # address of a {data, type_info} descriptor, not of the
-                       # object (mixed build: a native compiler's class dummy)
+    "class_descriptor",  # actual bound to a POLYMORPHIC (``class(t)``) dummy
+                       # of a NATIVE module procedure: address of a
+                       # {data, type_info} descriptor with a NULL tag (that
+                       # word is the compiler's own vtype slot there)
+    "class_descriptor_tagged",  # the same descriptor for a CONVERTED callee,
+                       # whose ``f2c::class_desc<T>`` dummy reads the actual's
+                       # DYNAMIC type from the tag word
     "contained_proc",  # actual bound to a procedure dummy that names a
                        # CONTAINS (internal) procedure: the closure's code
                        # address, which a closure with no capture-default
@@ -53,6 +57,10 @@ ARG_ABI_CLASSES: FrozenSet[str] = frozenset({
     "external_func",   # external FUNCTION: reinterpret_cast<void*>(&fn)
     "literal",         # materialised temporary (no addressable storage)
     "omitted",         # OPTIONAL dummy omitted: a bare nullptr IN ITS SLOT
+    "poly_descriptor", # actual bound to an UNLIMITED POLYMORPHIC (``class(*)``)
+                       # dummy of a CONVERTED callee: the tag-carrying
+                       # descriptor (``runtime/f2c_class_desc.h``), built
+                       # from the actual's declared type
     "scalar",          # ordinary scalar: address-of
 })
 
@@ -62,7 +70,7 @@ ARG_ABI_CLASSES: FrozenSet[str] = frozenset({
 #
 # The floor is the count above, written out rather than derived from the set:
 # a truncated set must fail loudly instead of agreeing with itself.
-MIN_ARG_ABI_CLASSES = 11
+MIN_ARG_ABI_CLASSES = 13
 
 
 def is_known_arg_abi(name: str) -> bool:

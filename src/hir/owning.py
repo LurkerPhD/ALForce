@@ -58,6 +58,52 @@ def owning_descriptor_type(sym: Any) -> Optional[Any]:
     return getattr(sym, "cpp_type", None)
 
 
+def is_polymorphic_descriptor(t: Any) -> bool:
+    """Whether *t* is a POLYMORPHIC descriptor — ``class(*)`` or ``class(t)``.
+
+    Both carry the entity's run-time DYNAMIC type: ``f2c::poly`` for the
+    unlimited form (no declared type at all) and ``f2c::class_desc<T>`` for
+    the finite one (a declared type plus the dynamic type that refines it).
+    They are the two shapes a SELECT TYPE guard can dispatch on
+    (``runtime/f2c_class_desc.h``), so every layer that asks "can this
+    selector's dynamic type decide a guard?" answers this question once.
+    """
+    from src.cpp_ir.cpp_types import CppArrayType, CppTemplateType, \
+        KIND_CLASS_DESC, is_poly_cpp_type
+    if isinstance(t, CppArrayType):
+        return is_polymorphic_descriptor(t.element_type)
+    return is_poly_cpp_type(t) or (
+        isinstance(t, CppTemplateType) and t.kind == KIND_CLASS_DESC)
+
+
+def selector_entity_type(selector: Any,
+                         lookup: Any) -> Any:
+    """The SELECTOR's DECLARED type, descriptor included, for a guard.
+
+    A SELECT TYPE guard is a question about the selector's ENTITY type and
+    its run-time dynamic type (F2018 11.1.3.3), so it must read the
+    declaration, not the VALUE a reference denotes.  For a scalar
+    POINTER/ALLOCATABLE the two differ on purpose: a reference to it denotes
+    the pointee, while the descriptor is what carries the declared and the
+    dynamic type.  ``lookup(name)`` reaches the symbol table, which is the
+    declaration's own record — supplied by the caller because the two layers
+    that ask (``passes.expr_type_resolution`` and ``lowering.stmt_hir``)
+    resolve names through their own accessors.
+    """
+    t = getattr(selector, 'cpp_type', None)
+    if is_polymorphic_descriptor(t):
+        return t
+    name = (getattr(selector, 'name', '') or '').lower()
+    if not name:
+        return t
+    sym = lookup(name)
+    st = getattr(sym, 'cpp_type', None)
+    if st is not None and is_polymorphic_descriptor(st):
+        return st
+    return t
+
+
+
 def descriptor_element_type(t: Any) -> Any:
     """The element a wrapper CppType holds, or *t* itself.
 
@@ -78,3 +124,34 @@ def descriptor_element_type(t: Any) -> Any:
     if isinstance(t, CppTemplateType) and t.element_type is not None:
         return t.element_type
     return t
+
+
+def is_assumed_shape_decl(sym: Any) -> bool:
+    """Whether a ``:`` dimension on *sym* is an ASSUMED shape, not a deferred one.
+
+    F2018 8.5.8.3 makes a colon-shaped DUMMY take its bounds from the actual
+    argument; 8.5.8.5 makes the same colon on an ALLOCATABLE/POINTER object a
+    DEFERRED shape that the object's own ALLOCATE sets.  The two select
+    different C++ objects — an assumed shape crosses the ABI as the
+    compiler's array descriptor, while a local deferred shape is the local
+    container (``f2c::arr``, or the owning descriptor when
+    ``owning_descriptor`` already says so) — and ``abi.types.type_to_string``
+    reads ``CppArrayType.is_assumed_shape`` to choose between them.
+
+    ``array_layout`` reports the colon as "assumed shape" because that is
+    what it means on the declarations it was written for; every pass that
+    records the flag therefore asks this predicate, so a local ALLOCATABLE
+    is never spelled as a descriptor it is not (measured:
+    ``character(len=10), allocatable :: xx(:)`` was declared
+    ``f2c::array<f2c::fstring<10>, 1, f2c::abi> xx(0)`` — the descriptor
+    ctor takes no extent, gap_dg_char_expr_3).
+
+    Lives here, beside the other declaration-attribute facts, because three
+    passes record the flag and may not import each other (rule #8).
+    """
+    if sym is None:
+        return True  # an expression type, not a declaration — no attribute
+    if getattr(sym, 'is_dummy', False):
+        return True
+    return not (getattr(sym, 'is_allocatable', False)
+                or getattr(sym, 'is_f90_pointer', False))

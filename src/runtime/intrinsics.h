@@ -18,6 +18,7 @@
 #include <complex>
 #include <type_traits>
 #include <utility>
+#include <initializer_list>
 #include <sys/times.h>
 #include <unistd.h>
 
@@ -25,9 +26,20 @@ namespace f2c {
 
 // ── SIGN(a, b) — magnitude of a with sign of b ─────────────────
 // Fortran: SIGN(-3.0, 2.0) = 3.0
-
-inline f2c_r8 sign_double(f2c_r8 a, f2c_r8 b) { return b >= 0 ? std::fabs(a) : -std::fabs(a); }
-inline f2c_i4 sign_int  (f2c_i4 a, f2c_i4 b) { return b >= 0 ? std::abs(a) : -std::abs(a); }
+//
+// DSIGN/ISIGN are the same operation as the generic SIGN's REAL/INTEGER
+// forms, so they state the same sign rule — a REAL zero's sign is its IEEE
+// sign BIT (see the generic template below, which carries the per-compiler
+// measurement).  Kept as one expression per width here because the table
+// names these functions directly.
+inline f2c_r8 sign_double(f2c_r8 a, f2c_r8 b) {
+#if defined(F2C_FC_GFORTRAN)
+    return std::signbit(b) ? -std::fabs(a) : std::fabs(a);
+#else
+    return b < 0 ? -std::fabs(a) : std::fabs(a);
+#endif
+}
+inline f2c_i4 sign_int  (f2c_i4 a, f2c_i4 b) { return b < 0 ? -std::abs(a) : std::abs(a); }
 
 // ── SIGN(a, b) — generic overload for Fortran's generic SIGN ───
 // Fortran SIGN is a GENERIC intrinsic: its result type follows the
@@ -55,23 +67,36 @@ inline typename std::decay<A>::type sign(A a, B b) {
     using T = typename std::decay<A>::type;
     T av = static_cast<T>(a);
     T bv = static_cast<T>(b);
-    return bv >= 0 ? static_cast<T>(std::abs(av)) : -static_cast<T>(std::abs(av));
+    // F2018 16.9.180: SIGN(A,B) is |A| when B >= 0, else -|A|, and a REAL
+    // ZERO's sign is its IEEE sign BIT: -0.0 compares EQUAL to 0 but is
+    // NEGATIVE for this purpose (gfortran: SIGN(1.0,-0.0) = -1.0).  Testing
+    // ``bv >= 0`` reads -0.0 as positive, so SIGN(1.0, FRACTION(-0.0)) — the
+    // zero whose mantissa really is negative (measured: gap_dg_fraction) —
+    // answered +1.0.  INTEGER has no signed zero, and signbit of a negative
+    // integer is the ordinary comparison.
+    bool b_neg;
+    if constexpr (std::is_floating_point_v<T>) {
+        // ...and WHICH compiler is the reference decides what a negative zero
+        // is for it.  gfortran preserves the sign bit here; ifort's SIGN
+        // answers +|A| for B = -0.0 (measured: both compilers, SIGN(1.0,
+        // -0.0) and SIGN(1.0, FRACTION(-0.0))).  The runtime already states
+        // this per-compiler rule once for its zero SIGNS in editing
+        // (write.h ``target_zero_sign``); reading the same macro here keeps
+        // SIGN and the numeric editing of the same value from disagreeing —
+        // a signal the conformance suite checks by construction
+        // (gap_dg_fmt_fw_d's ``verify_fmt_w_d`` asks SIGN and then demands
+        // the '-' that F editing would have written).
+#if defined(F2C_FC_GFORTRAN)
+        b_neg = std::signbit(bv);
+#else
+        b_neg = bv < 0;
+#endif
+    } else {
+        b_neg = bv < 0;
+    }
+    return b_neg ? -static_cast<T>(std::abs(av)) : static_cast<T>(std::abs(av));
 }
 
-// ── MERGE(tsource, fsource, mask) — pick one of two values ────
-//
-// F2018 16.9.113: the result is TSOURCE when MASK is true, FSOURCE
-// otherwise, and its type/kind is that of TSOURCE and FSOURCE (which
-// must agree).  Both source arguments therefore share ONE template
-// parameter, so a call whose two sources disagree fails to deduce
-// rather than silently converting — which is what the standard says.
-// The template covers every element type the transpiler emits,
-// including the string types: MERGE is used on CHARACTER sources as
-// well as numeric ones, and both are plain values here.
-template<typename T>
-inline T merge(const T& tsource, const T& fsource, f2c_l4 mask) {
-    return mask ? tsource : fsource;
-}
 
 // ── DIM(a, b) — positive difference max(a-b, 0) ───────────────
 
@@ -122,6 +147,45 @@ inline f2c_i8 modulo_int(f2c_i8 a, f2c_i8 b) {
     if (r != 0 && ((a < 0) != (b < 0))) r += b;
     return r;
 }
+// Mixed-width MODULO: the same pair ``mod_int`` above already serves — a
+// default-kind divisor literal (int) with an 8-byte dividend, which is what
+// a -i8 file writes for ``MODULO(len(r) - 1, 3)``.  Without these the call
+// is AMBIGUOUS between the two exact-width overloads (measured:
+// gap_dg_interface_12 at i8).
+inline f2c_i8 modulo_int(f2c_i8 a, int b) {
+    return modulo_int(a, static_cast<f2c_i8>(b));
+}
+inline f2c_i8 modulo_int(int a, f2c_i8 b) {
+    return modulo_int(static_cast<f2c_i8>(a), b);
+}
+// REAL MODULO — the same definition as the integer one above, over
+// ``fmod``: the remainder is adjusted toward the DIVISOR's sign, which is
+// what distinguishes MODULO from MOD (F2018 16.9.117 vs 16.9.130).  A REAL
+// MOD/MODULO had no helper at all, so the call was emitted against the
+// integer ones and was AMBIGUOUS (measured: ``mod_int(4.f, 2.f)`` on
+// gap_dg_mod_sign0_1).
+inline f2c_r4 modulo_real(f2c_r4 a, f2c_r4 b) {
+    if (b == 0.0f) return a;
+    f2c_r4 r = std::fmod(a, b);
+    if (r == 0.0f) {
+        // An EXACT result is zero WITH THE DIVISOR'S SIGN (F2018 16.9.130:
+        // the result has P's sign).  ``fmod`` answers the DIVIDEND's, so
+        // ``modulo(-4., 2.)`` came out ``-0.0`` and the reference's own
+        // ``SIGN(1., result)`` read it as negative (measured:
+        // gap_dg_mod_sign0_1 STOP 4).  ``r == 0`` is true for both zeros, so
+        // this is the branch that must state the sign.
+        return std::copysign(f2c_r4(0.0f), b);
+    }
+    if ((r < 0.0f) != (b < 0.0f)) r += b;
+    return r;
+}
+inline f2c_r8 modulo_double(f2c_r8 a, f2c_r8 b) {
+    if (b == 0.0) return a;
+    f2c_r8 r = std::fmod(a, b);
+    if (r == 0.0) return std::copysign(f2c_r8(0.0), b);
+    if ((r < 0.0) != (b < 0.0)) r += b;
+    return r;
+}
 
 // ── NINT(x [, KIND]) — nearest integer (ties away from zero) ──
 
@@ -168,6 +232,17 @@ inline R exponent(X a) {
 // Generic anint overloads (called by generated code via "f2c::anint")
 inline f2c_r4   anint(f2c_r4 a)         { return anint_real(a); }
 inline f2c_r8 anint(f2c_r8 a)       { return anint_double(a); }
+
+// ── DPROD(x, y) — F2018 16.9.57 ──────────────────────────────────
+// The DOUBLE PRECISION product of two DEFAULT REAL values.  Its whole point
+// is that the multiplication happens in the WIDER type: each operand is
+// converted to double PRECISION and the product is taken there, so the
+// result carries the exact product of the two single-precision values
+// rather than that product rounded back to single.  C++ has no helper for
+// it, and the operands' own type is what the conversion reads.
+inline f2c_r8 dprod(f2c_r4 x, f2c_r4 y) {
+    return static_cast<f2c_r8>(x) * static_cast<f2c_r8>(y);
+}
 
 // ── NEAREST(x, s) — the representable number adjacent to x, toward s ──
 //
@@ -353,6 +428,38 @@ template<typename... Args> inline f2c_r8  max_double(f2c_r8 a, f2c_r8 b, Args...
 template<typename... Args> inline f2c_i4 min_int(f2c_i4 a, f2c_i4 b, Args... rest) { return _min_variadic(a, b, rest...); }
 template<typename... Args> inline f2c_r4    min_real(f2c_r4 a, f2c_r4 b, Args... rest)      { return _min_variadic(a, b, rest...); }
 template<typename... Args> inline f2c_r8  min_double(f2c_r8 a, f2c_r8 b, Args... rest){ return _min_variadic(a, b, rest...); }
+
+// ── MAX / MIN over a list that may contain ABSENT OPTIONAL arguments ──
+// F2018 16.9.135 / 16.9.168: an optional dummy argument that is not present
+// is IGNORED by the reduction — "the function result is as if that argument
+// were not present".  There is no neutral element to substitute (MAX(-5,
+// absent) is -5, not max(-5, 0)), so each operand crosses as a (present,
+// value) pair and the absent ones are skipped, exactly as gfortran lowers it
+// (``-fdump-tree-original``: ``if (a3 != 0B) M.0 = MAX_EXPR <*a3, M.0>``).
+// The first PRESENT operand initializes the result, so a trailing absent
+// argument cannot leak a default value in.
+template<typename T>
+inline T max_optional(std::initializer_list<std::pair<bool, T>> terms) {
+    bool first = true;
+    T result{};
+    for (const auto& t : terms) {
+        if (!t.first) continue;
+        if (first) { result = t.second; first = false; }
+        else if (t.second > result) { result = t.second; }
+    }
+    return result;
+}
+template<typename T>
+inline T min_optional(std::initializer_list<std::pair<bool, T>> terms) {
+    bool first = true;
+    T result{};
+    for (const auto& t : terms) {
+        if (!t.first) continue;
+        if (first) { result = t.second; first = false; }
+        else if (t.second < result) { result = t.second; }
+    }
+    return result;
+}
 
 // ── MAX0, MIN0, MAX1, MIN1 etc. (F77 type-specific variants) ──
 // MAX0(i,j,...) = MAX of integers, returns integer
@@ -664,6 +771,26 @@ inline f2c_c16 csin(f2c_c16 z) {
     auto r = std::sin(cz);
     return {r.real(), r.imag()};
 }
+inline f2c_c8 ctan(f2c_c8 z) {
+    std::complex<f2c_r4> cz(z.r, z.i);
+    auto r = std::tan(cz);
+    return {static_cast<f2c_r4>(r.real()), static_cast<f2c_r4>(r.imag())};
+}
+inline f2c_c16 ctan(f2c_c16 z) {
+    std::complex<f2c_r8> cz(z.r, z.i);
+    auto r = std::tan(cz);
+    return {r.real(), r.imag()};
+}
+inline f2c_c8 clog10(f2c_c8 z) {
+    std::complex<f2c_r4> cz(z.r, z.i);
+    auto r = std::log10(cz);
+    return {static_cast<f2c_r4>(r.real()), static_cast<f2c_r4>(r.imag())};
+}
+inline f2c_c16 clog10(f2c_c16 z) {
+    std::complex<f2c_r8> cz(z.r, z.i);
+    auto r = std::log10(cz);
+    return {r.real(), r.imag()};
+}
 inline f2c_c8 clog(f2c_c8 z) {
     std::complex<f2c_r4> cz(z.r, z.i);
     auto r = std::log(cz);
@@ -766,10 +893,98 @@ inline f2c_l4 associated(const std::vector<T>& v) {
     return f2c_l4(!v.empty() ? F2C_LOGICAL_TRUE_4 : 0);
 }
 
-// Associated for ptr_array (F90 POINTER array)
+// Associated for ptr_array (F90 POINTER array).
+//
+// The pointer's own ASSOCIATION STATUS answers it, not its element pointer:
+// a pointer bound to a zero-SIZED target is associated (F2018 16.9.160 p1)
+// and has no element address at all (gap_dg_associated_5's
+// ``ptr => ILA1`` with ILA1(2,4:3), gap_dg_associated_2's ``a(2,0,2)``).
 template<typename T>
 inline f2c_l4 associated(const f2c::ptr_array<T>& p) {
-    return f2c_l4(p.data() != nullptr ? F2C_LOGICAL_TRUE_4 : 0);
+    return f2c_l4(p.assoc_ ? F2C_LOGICAL_TRUE_4 : 0);
+}
+
+// Does a pointer's association denote a ZERO-SIZED object?
+//
+// F2018 16.9.160 case (ii): with TARGET present the answer is FALSE when the
+// pointer's target is zero-sized, and the size of a CHARACTER object counts
+// its element LENGTH — ``character(len=0), pointer :: a(:)`` designates two
+// elements of no bytes each and is zero-sized just as ``integer a(0)`` is.
+// Measured on gfortran 15.2: ``associated(b)`` is .TRUE. and
+// ``associated(b,a)`` is .FALSE. for both shapes (gap_dg_associated_2).
+//
+// An element type with no runtime length answers 1, so only the containers
+// whose length is a run-time property (the CHARACTER ones) can report zero.
+template<typename T, typename = void>
+struct _ptr_elem_len {
+    static std::size_t get(const T&) { return 1; }
+};
+template<typename T>
+struct _ptr_elem_len<T, std::void_t<decltype(std::declval<const T&>().len())>> {
+    static std::size_t get(const T& e) {
+        return static_cast<std::size_t>(e.len());
+    }
+};
+
+template<typename T>
+inline bool _ptr_zero_sized(const f2c::ptr_array<T>& p) {
+    if (p.size() == 0) return true;
+    return _ptr_elem_len<T>::get(p.flat_elem(0)) == 0;
+}
+
+// ASSOCIATED(P, TARGET) with both operands a POINTER ARRAY — the same rule the
+// scalar descriptor's two-argument form states (16.9.160 allows a pointer
+// object as TARGET).  A pointer array's target is the buffer it designates, so
+// the answer compares those, not the wrappers' own addresses.  Measured:
+// ``associated(a, a)`` on a ``ptr_array`` had no candidate at all
+// (gap_dg_associated_2) — the one-argument overload cannot take two operands
+// and the scalar-descriptor pair does not accept a ptr_array.
+template<typename T>
+inline f2c_l4 associated(const f2c::ptr_array<T>& p,
+                         const f2c::ptr_array<T>& target) {
+    // TARGET present: a zero-sized target answers FALSE (16.9.160 case ii)
+    // even when both pointers designate the same — empty — object.
+    if (_ptr_zero_sized(p)) return f2c_l4(0);
+    return f2c_l4(p.assoc_ && p.assoc_ == target.assoc_
+                      && p.data() == target.data()
+                      ? F2C_LOGICAL_TRUE_4 : 0);
+}
+
+// The element pointer of an array-shaped object: ``data()`` for the
+// containers and views, ``base()`` for the native descriptor (whose ``data``
+// member is the compiler's FIELD, not an accessor — the one place this
+// runtime spells the element pointer differently).
+template<typename A, typename = void>
+struct _array_elems {
+    static const void* get(const A& a) { return a.data(); }
+};
+template<typename A>
+struct _array_elems<A, std::void_t<decltype(std::declval<const A&>().base())>> {
+    static const void* get(const A& a) { return a.base(); }
+};
+
+// ASSOCIATED(P, TARGET) where the TARGET is an ordinary ARRAY rather than a
+// pointer object — ``associated(p, arr)`` / ``associated(p, arr(1:n))``.
+// F2018 16.9.160 admits any object a pointer assignment could designate, and
+// the answer compares the DESIGNEES: the pointer's target buffer against the
+// array's first element.  Constrained on the array-shape contract (one of the
+// two element-pointer spellings), so a container, a native descriptor view
+// and a section all answer through one rule; the pointer-array,pointer-array
+// overload above keeps its own (more specialized) candidate.
+template<typename T, typename A,
+         typename = decltype(_array_elems<A>::get(std::declval<const A&>()))>
+inline f2c_l4 associated(const f2c::ptr_array<T>& p, const A& target) {
+    // Compared as const void*: the TARGET may be a temporary (a section's
+    // materialization), whose pointer spelling is the const one — and the
+    // question here is identity of the designated object, not writability.
+    // TARGET present: a ZERO-SIZED pointer target answers FALSE even when
+    // the addresses agree — 16.9.160 case (ii), the same rule the
+    // pointer-array pair above applies (measured:
+    // gap_dg_associated_5's ``ptr => ILA1`` with ILA1(2, 4:3)).
+    if (_ptr_zero_sized(p)) return f2c_l4(0);
+    const void* pt = p.data();
+    const void* tt = _array_elems<A>::get(target);
+    return f2c_l4(p.assoc_ && pt == tt ? F2C_LOGICAL_TRUE_4 : 0);
 }
 
 // Associated for scalar pointers (f2c_r4*, f2c_i4*, etc.)
@@ -781,6 +996,20 @@ inline f2c_l4 associated(T* ptr) {
 template<typename T>
 inline f2c_l4 associated(T* ptr, T& target) {
     return f2c_l4(ptr == &target ? F2C_LOGICAL_TRUE_4 : 0);
+}
+
+// ASSOCIATED(P, T) where BOTH operands are CODE ADDRESSES — a procedure
+// pointer and a procedure as the TARGET (F2018 16.9.160: the target may be
+// "a procedure ... allowable as the target in a pointer assignment
+// statement").  The ABI models a code address as the opaque ``void*``
+// (``procedure_designator_cpp_type``), and two such values have no object to
+// compare addresses OF, so the question is whether they name the same
+// procedure.  Without this overload the pair matched the scalar-pointer
+// template above — which wants an lvalue target to take the address of —
+// and the reference's rvalue code address had no candidate at all
+// (measured: gap_dg_proc_ptr_36's ``associated(pp, sub2)``).
+inline f2c_l4 associated(void* p, void* target) {
+    return f2c_l4(p != nullptr && p == target ? F2C_LOGICAL_TRUE_4 : 0);
 }
 
 // Associated for F90 scalar_ptr (scalar POINTER)
@@ -821,6 +1050,64 @@ inline f2c_l4 associated(const f2c::scalar_ptr<T>& p,
 template<typename T>
 inline f2c_l4 allocated(const f2c::scalar_ptr<T>& p) {
     return f2c_l4(p.data() != nullptr ? F2C_LOGICAL_TRUE_4 : 0);
+}
+
+// ── SAME_TYPE_AS / EXTENDS_TYPE_OF (F2018 16.9.166 / 16.9.72) ──
+// Two objects have the same dynamic type when both are allocated/associated
+// AND their dynamic types coincide; the declared type decides it when neither
+// is polymorphic.  This conversion erases the dynamic-type tag at the
+// declaration (a ``class(t), allocatable`` is the ``scalar_ptr<t>``
+// descriptor of its DECLARED type), so what remains knowable at run time is
+// exactly what the standard asks for in the non-polymorphic case — the
+// declared types — plus the association state the descriptor records.  The
+// two overloads below are that rule, one per spelling the arguments can have:
+//
+//   * two objects of the SAME static type: the same type, unless a descriptor
+//     says it holds nothing (an unallocated/unassociated operand is never the
+//     same type as anything, F2018 16.9.166 p1);
+//   * any other pair: different declared types, so different dynamic types.
+//
+// Kept here beside ``allocated`` because they read the same descriptor state,
+// and spelled as templates over the ARGUMENT so no call site names a runtime
+// type.
+template<typename T>
+inline f2c_l4 same_type_as(const f2c::scalar_ptr<T>& /*a*/,
+                           const f2c::scalar_ptr<T>& /*b*/) {
+    // The answer is about DYNAMIC types, and a declared type the program
+    // never re-declared is that dynamic type whether or not the object is
+    // currently allocated: measured on gfortran 15.2, two UNALLOCATED
+    // ``class(t), allocatable`` dummies of one declared type answer .TRUE.
+    // (gap_dg_class_array_14's ``same_type_as(x, y)`` right after an
+    // INTENT(OUT) deallocation).  The association state is therefore not
+    // part of this answer — ``ALLOCATED``/``ASSOCIATED`` is the inquiry
+    // that states it.
+    return f2c_l4(F2C_LOGICAL_TRUE_4);
+}
+template<typename A, typename B,
+         typename = std::enable_if_t<!std::is_same_v<
+             std::decay_t<A>, std::decay_t<B>>>>
+inline f2c_l4 same_type_as(const A&, const B&) {
+    return f2c_l4(0);
+}
+template<typename T>
+inline f2c_l4 same_type_as(const T&, const T&) {
+    return f2c_l4(F2C_LOGICAL_TRUE_4);
+}
+// EXTENDS_TYPE_OF(A, B) is true when B's dynamic type is A's or an extension
+// of it.  With the tag erased at the declaration, an EXTENDS chain is not
+// reachable from the value alone, so only the reflexive case — identical
+// declared types — is answerable, and it is answered TRUE; every other pair
+// is FALSE.  That is the standard's answer for non-polymorphic operands and
+// the only one this representation can state.
+template<typename T>
+inline f2c_l4 extends_type_of(const T&, const T&) {
+    return f2c_l4(F2C_LOGICAL_TRUE_4);
+}
+template<typename A, typename B,
+         typename = std::enable_if_t<!std::is_same_v<
+             std::decay_t<A>, std::decay_t<B>>>>
+inline f2c_l4 extends_type_of(const A&, const B&) {
+    return f2c_l4(0);
 }
 
 // ── Degree-based trig functions ──────────────────────────────
@@ -1007,41 +1294,43 @@ inline f2c_c16 pow(f2c_c16 x, f2c_r8 y) {
     return {r_y * std::cos(theta_y), r_y * std::sin(theta_y)};
 }
 
-// Double-complex base with integer exponent — use binary exponentiation
-// to match Fortran COMPLEX**INTEGER semantics.
-inline f2c_c16 pow(f2c_c16 x, f2c_i4 m) {
-    return pow_int(x, m);
-}
-
-// ── COMPLEX exponent: x**y with a COMPLEX y ─────────────────────
-// F2018 16.9.179: the result is COMPLEX when either operand is COMPLEX.
-// Computed as exp(y * log x) in polar form, the same construction the
-// real-exponent complex overloads above use, with y's imaginary part
-// contributing the angle: log x = ln|x| + i·arg(x), and the product
-// y·log x is a complex multiplication.
+// ── COMPLEX ** COMPLEX (F2018 10.1.4: both operands complex) ──
+// Neither same-kind overload above covers this pair: ``f2c_c8`` converts to
+// its real part (``operator f2c_r4``), so ``pow(z, w)`` had TWO viable
+// candidates — ``pow(f2c_c8, f2c_r4)`` and ``pow(f2c_c8, f2c_r8)`` — and was
+// AMBIGUOUS.  Measured as the array case it was hiding in:
+// ``pow(const arr<f2c_c8,N>&, f2c_r8)`` instantiated ``f2c_c8(double)``
+// (gap_dg_pr107680).  Written as the polar form the real-exponent overloads
+// already use, generalised to a complex exponent:
+//   x**y = exp(y·log x),  log x = ln r + i·theta
+//   → modulus exp(yr·ln r − yi·theta), argument yr·theta + yi·ln r.
 inline f2c_c8 pow(f2c_c8 x, f2c_c8 y) {
     f2c_r8 r = std::hypot(static_cast<f2c_r8>(x.r),
                           static_cast<f2c_r8>(x.i));
     f2c_r8 theta = std::atan2(static_cast<f2c_r8>(x.i),
                               static_cast<f2c_r8>(x.r));
     f2c_r8 lr = std::log(r);
-    // (y.r + i·y.i) * (lr + i·theta)
-    f2c_r8 a = static_cast<f2c_r8>(y.r) * lr
-             - static_cast<f2c_r8>(y.i) * theta;
-    f2c_r8 b = static_cast<f2c_r8>(y.r) * theta
+    f2c_r8 m = std::exp(static_cast<f2c_r8>(y.r) * lr
+                        - static_cast<f2c_r8>(y.i) * theta);
+    f2c_r8 t = static_cast<f2c_r8>(y.r) * theta
              + static_cast<f2c_r8>(y.i) * lr;
-    f2c_r8 m = std::exp(a);
-    return f2c_c8(static_cast<f2c_r4>(m * std::cos(b)),
-                  static_cast<f2c_r4>(m * std::sin(b)));
+    return {static_cast<f2c_r4>(m * std::cos(t)),
+            static_cast<f2c_r4>(m * std::sin(t))};
 }
 
 inline f2c_c16 pow(f2c_c16 x, f2c_c16 y) {
-    f2c_r8 lr = std::log(std::hypot(x.r, x.i));
+    f2c_r8 r = std::hypot(x.r, x.i);
     f2c_r8 theta = std::atan2(x.i, x.r);
-    f2c_r8 a = y.r * lr - y.i * theta;
-    f2c_r8 b = y.r * theta + y.i * lr;
-    f2c_r8 m = std::exp(a);
-    return f2c_c16(m * std::cos(b), m * std::sin(b));
+    f2c_r8 lr = std::log(r);
+    f2c_r8 m = std::exp(y.r * lr - y.i * theta);
+    f2c_r8 t = y.r * theta + y.i * lr;
+    return {m * std::cos(t), m * std::sin(t)};
+}
+
+// Double-complex base with integer exponent — use binary exponentiation
+// to match Fortran COMPLEX**INTEGER semantics.
+inline f2c_c16 pow(f2c_c16 x, f2c_i4 m) {
+    return pow_int(x, m);
 }
 
 // A REAL or INTEGER base with a COMPLEX exponent is a COMPLEX power: the
@@ -1112,9 +1401,22 @@ inline void free(int64_t ptr) {
 // ── HUGE(x) — largest representable number for the type of x ────
 // Fortran inquiry function: returns the maximum value of the argument's type.
 // The argument value itself is NOT used — only its type matters for dispatch.
-template<typename T>
+template<typename T,
+         std::enable_if_t<!is_array_like<std::decay_t<T>>::value, int> = 0>
 inline T huge(T) {
     return std::numeric_limits<T>::max();
+}
+
+// The same inquiry over an ARRAY argument.  F2018 16.9.97 requires a scalar
+// REAL/COMPLEX argument, but gfortran accepts an array and answers the
+// ELEMENT TYPE's huge value (measured: ``[-huge(a)-1, -3, -7]`` over an
+// ``integer :: a(3)`` prints three values, the first being -HUGE-1).  That is
+// exactly what the scalar overload above computes from a single element, so
+// this overload asks it — the element type is the array's own.
+template<typename A, typename = array_like_rank1<A>>
+inline auto huge(const A& a) {
+    using T = std::remove_cv_t<std::remove_pointer_t<decltype(a.data())>>;
+    return huge(T{});
 }
 
 // ── TINY(x) — smallest positive normalized number for the type of x ──
@@ -1155,19 +1457,19 @@ inline T epsilon(T) {
 // runtime fail to compile ("'range' is not a type").  The prefix keeps the
 // Fortran spelling in the table and the C++ name collision-free.
 template<typename R = f2c_i4, typename T>
-inline R model_radix(T) {
+constexpr R model_radix(T) {
     return static_cast<R>(std::numeric_limits<T>::radix);
 }
 
 // DIGITS(x): significant digits of the model (F2018 16.9.72).
 template<typename R = f2c_i4, typename T>
-inline R model_digits(T) {
+constexpr R model_digits(T) {
     return static_cast<R>(std::numeric_limits<T>::digits);
 }
 
 // PRECISION(x): decimal precision (F2018 16.9.159).
 template<typename R = f2c_i4, typename T>
-inline R model_precision(T) {
+constexpr R model_precision(T) {
     return static_cast<R>(std::numeric_limits<T>::digits10);
 }
 
@@ -1189,7 +1491,7 @@ inline R model_precision(T) {
 // ``numeric_limits<__int128>`` IS specialised — so the trait would send the
 // widest integer down the real branch and answer -1.
 template<typename R = f2c_i4, typename T>
-inline R model_range(T) {
+constexpr R model_range(T) {
     if constexpr (std::numeric_limits<T>::is_integer) {
         return static_cast<R>(std::numeric_limits<T>::digits10);
     } else {
@@ -1281,6 +1583,16 @@ inline T ibits(T i, int pos, int len) {
 template<typename T, typename std::enable_if_t<!f2c::is_array_like<T>::value, int> = 0>
 inline size_t size_of(const T&) {
     return sizeof(T);
+}
+
+// ── STORAGE_SIZE(x) — bits of storage of ONE element ────────────
+// F2018 16.9.191: "the size in bits of the storage used by one element of
+// A".  The array-like overload beside ``size_of`` in array_intrinsics_v2.h
+// serves a container (one ELEMENT, not the whole array); this half serves
+// every single object, whose storage is its own type's.
+template<typename T, typename std::enable_if_t<!f2c::is_array_like<T>::value, int> = 0>
+inline f2c_i8 storage_size(const T&) {
+    return static_cast<f2c_i8>(sizeof(T)) * 8;
 }
 
 // C_SIZEOF(X) — F2018 16.9.49, the standard's own spelling of the same
@@ -1560,6 +1872,32 @@ inline void random_seed() {
     _rng_state().seed(std::random_device{}());
 }
 
+// RANDOM_INIT(REPEATABLE, IMAGE_DISTINCT) — F2018 16.9.156, an intrinsic
+// SUBROUTINE that RESEEDS the processor's generator.
+//
+// * REPEATABLE true → the sequence must be reproducible from one run to the
+//   next, so the seed is the FIXED one below rather than the entropy source.
+//   false → the processor picks it, i.e. the entropy source again, which is
+//   what makes two RE-INITIALIZATIONS differ (gap_dg_random_init_2's
+//   ``call random_init(.true., .false.)`` twice, expecting different draws
+//   the second time).
+// * IMAGE_DISTINCT is meaningful only for coarray images, which this runtime
+//   does not model: every execution is image one, so the flag cannot change
+//   the seed without contradicting the sequence REPEATABLE promises.
+//
+// The seed is drawn from the SAME generator object RANDOM_NUMBER reads and
+// RANDOM_SEED resets (``_rng_state``), because the standard defines all three
+// as acting on one processor state.
+inline void random_init(f2c_l4 repeatable, f2c_l4 /*image_distinct*/) {
+    if (repeatable) {
+        // A literal seed, not a hash of anything environment-dependent: the
+        // requirement is the same sequence in every run of the program.
+        _rng_state().seed(0x5eed1234ULL);
+    } else {
+        _rng_state().seed(std::random_device{}());
+    }
+}
+
 // ETIME — gfortran extension, returns user+system CPU time
 // CALL ETIME(ARRAY, TOTIM) — ARRAY(1) = user, ARRAY(2) = system, TOTIM = total
 //
@@ -1662,23 +2000,118 @@ inline void system_clock(C* count = nullptr, R* rate = nullptr,
 inline void system_clock() {}
 
 // RAND — Sun/HP Fortran extension, returns uniform random in [0, 1)
-// Takes an integer seed argument; returns REAL.
-inline f2c_r4 rand(f2c_i4 seed) {
-    return static_cast<f2c_r4>((seed = seed * 1103515245 + 12345) & 0x7fffffff) / 2147483648.0f;
+//
+// The FLAG argument is OPTIONAL, and it is a RESET flag rather than a
+// seed: a non-zero value restarts the generator's sequence, a missing one
+// continues it.  So the state lives here, shared by the two spellings —
+// the source reference writes either ``rand(flag)`` or, as in
+// gap_dg_transfer_array_intrinsic_2's ``(/(rand(), i = 1, 16)/)``, a bare
+// ``rand()``, and the second one needs a zero-argument form to call at all.
+inline f2c_i4& _rand_state() {
+    static f2c_i4 state = 0;
+    return state;
 }
+
+inline f2c_r4 _rand_next() {
+    f2c_i4& state = _rand_state();
+    state = state * 1103515245 + 12345;
+    return static_cast<f2c_r4>(state & 0x7fffffff) / 2147483648.0f;
+}
+
+inline f2c_r4 rand(f2c_i4 flag) {
+    if (flag) _rand_state() = 0;
+    return _rand_next();
+}
+
+inline f2c_r4 rand() { return _rand_next(); }
 
 // (f2c_i4 IS int32_t, so a separate rand(int32_t) would be a redefinition
 // of the rand(f2c_i4) overload above.)
 
-inline f2c_i4 kind(float) { return 4; }
-inline f2c_i4 kind(double) { return 8; }
-inline f2c_i4 kind(int) { return 4; }
-inline f2c_i4 kind(long) { return 8; }
-inline f2c_i4 kind(long long) { return 8; }
-inline f2c_i4 kind(const char *) { return 1; }
+// CONSTEXPR: KIND and the model inquiries read only the argument's TYPE, so
+// their value is a compile-time fact the reference compiler folds.  That
+// folding is observable — a branch guarded by ``SELECTED_REAL_KIND(...) /=
+// KIND(...)`` over constants is dead, and gfortran drops the call inside it
+// (a test whose arm names an undefined procedure still links).  Leaving them
+// runtime-inline kept the branch alive in the generated C++ and the link
+// failed on that never-taken call (gap_dg_selected_real_kind_2).
+constexpr f2c_i4 kind(float) { return 4; }
+constexpr f2c_i4 kind(double) { return 8; }
+constexpr f2c_i4 kind(int) { return 4; }
+constexpr f2c_i4 kind(long) { return 8; }
+constexpr f2c_i4 kind(long long) { return 8; }
+// The two narrow INTEGER widths.  KIND(x) is the kind of x's TYPE
+// (F2018 16.9.100), and ``INTEGER*1``/``INTEGER*2`` are the kinds 1 and 2 —
+// without these overloads ``KIND(count(mask, kind=1))`` fell through to the
+// ``int`` overload through integral promotion and answered 4 (measured:
+// gap_dg_zero_sized_8).
+constexpr f2c_i4 kind(signed char) { return 1; }
+constexpr f2c_i4 kind(unsigned char) { return 1; }
+constexpr f2c_i4 kind(short) { return 2; }
+constexpr f2c_i4 kind(unsigned short) { return 2; }
+constexpr f2c_i4 kind(unsigned int) { return 4; }
+constexpr f2c_i4 kind(unsigned long) { return 8; }
+constexpr f2c_i4 kind(unsigned long long) { return 8; }
+constexpr f2c_i4 kind(const char *) { return 1; }
 
 inline f2c_i4 selected_int_kind(f2c_i4 n) {
     return (n <= 4) ? 4 : (n <= 9) ? 4 : 8;
+}
+
+// SELECTED_CHAR_KIND(NAME) — F2018 16.9.166.  One of the two character SETS
+// this runtime models: ASCII (kind 1 on every supported target) and DEFAULT
+// (the processor's default character kind, also 1 here).  The argument is a
+// CHARACTER scalar, and its comparison follows Fortran's space-padded rule —
+// trailing blanks of the actual do not take part — so the view's length, not
+// a NUL terminator, bounds it.  Any other NAME, or a kind the processor does
+// not support, answers -1 (the standard's "no such kind" value).
+//
+// Both spellings the generated code produces bind here: the CHARACTER
+// variable (``fstring_view`` when the dummy is assumed-length) and the
+// literal (``const char*``).  NAME is a Fortran name, so the comparison is
+// case-INSENSITIVE (F2018 6.3.1: names are case insensitive) — the corpus
+// writes ``selected_char_kind("defauLt")`` and expects 1.
+inline f2c_i4 _selected_char_kind_name(const char* s, std::size_t len) {
+    std::string n(s ? s : "", s ? len : 0);
+    while (!n.empty() && n.back() == ' ') n.pop_back();
+    for (char& c : n) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (n == "ascii" || n == "default") return 1;
+    return -1;
+}
+template<typename S, typename = std::enable_if_t<
+    std::is_convertible_v<decltype(std::declval<const S&>().data()),
+                          const char*>>>
+inline f2c_i4 selected_char_kind(const S& name) {
+    return _selected_char_kind_name(name.data(), name.size());
+}
+inline f2c_i4 selected_char_kind(const char* name) {
+    return _selected_char_kind_name(name, name ? std::strlen(name) : 0);
+}
+
+// SELECTED_REAL_KIND([P, R, RADIX]) — F2018 16.9.170.  Answers the kind of a
+// REAL type with at least P decimal digits of precision, decimal exponent
+// range R, and RADIX; -1 when the precision is unavailable, -2 when the
+// range is, -3 when the radix is, and -5 when NONE of the requested kinds
+// exists — the standard's own encodings, which is why the negative answers
+// are summed rather than short-circuited.
+//
+// The two real kinds this runtime has are SINGLE (f2c_r4: 6 digits, range
+// 37) and DOUBLE (f2c_r8: 15 digits, range 307); a request beyond double
+// therefore has no kind, and answers -1/-2 exactly as gfortran does for
+// ``selected_real_kind(p=40)``.
+constexpr f2c_i4 selected_real_kind(f2c_i4 p = 0, f2c_i4 r = 0,
+                                    f2c_i4 radix = 2) {
+    if (radix != 2) return -5;   // no supported real type has another radix
+    const bool ok4 = (p == 0 || p <= 6) && (r == 0 || r <= 37);
+    if (ok4) return 4;
+    const bool p_ok8 = (p == 0 || p <= 15);
+    const bool r_ok8 = (r == 0 || r <= 307);
+    if (p_ok8 && r_ok8) return 8;
+    // Report WHICH request is unsatisfiable, the standard's three codes.
+    f2c_i4 res = 0;
+    if (p != 0 && p > 15) res += -1;
+    if (r != 0 && r > 307) res += -2;
+    return res == 0 ? -5 : res;
 }
 
 // ── IEEE_ARITHMETIC (USE, INTRINSIC :: IEEE_ARITHMETIC) ─────────

@@ -14,7 +14,8 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 import re
 
-from src.ast_nodes import FortranType, ArrayType
+from src.ast_nodes import (FortranType, ArrayType, CharacterType,
+                          split_literal_kind_suffix)
 from src.cpp_ir.nodes import CppStructMember
 from src.pipeline_utils import PipelineError
 from src.cpp_ir.cpp_types import (
@@ -24,6 +25,7 @@ from src.cpp_ir.cpp_types import (
     CppStringType,
     CppNamedType,
     CppPointerType,
+    char_kind_of,
 )
 
 
@@ -261,6 +263,24 @@ def fortran_scalar_size(ftype: str,
     return _fundamental_size(base, _resolve_width(base, flags), flags)
 
 
+def is_intrinsic_type_name(name: str) -> bool:
+    """Whether *name* is a Fortran intrinsic TYPE spelling this table maps.
+
+    F2018 R1512 writes a procedure interface as EITHER an
+    ``interface-name`` OR a ``declaration-type-spec`` — ``procedure(integer),
+    pointer :: p`` declares a function returning INTEGER, with no interface
+    name anywhere.  The two share one slot in the source, so a consumer that
+    needs to tell them apart asks whether the slot is a type; ``_BASE_MAP``
+    (this module's statement of every Fortran type spelling it maps) is that
+    answer, never a second keyword list.
+    """
+    base = str(name or "").strip().upper()
+    if base in _BASE_MAP:
+        return True
+    m = re.match(r"CHARACTER\*(\d+)$", base)
+    return bool(m)
+
+
 def fortran_scalar_cpp_name(ftype: str,
                             flags: Optional[TypeMappingFlags] = None) -> str:
     """C++ scalar type name for a Fortran type string — single authority.
@@ -384,6 +404,14 @@ def fortran_rule_to_cpp_type(rule: Union[str, Tuple[str, int], List[Any], None],
         # CppStringType)`` to decide zero-initialization and other
         # string-only handling, so a name that merely LOOKS right silently
         # loses every structural decision.  A bare rule (kind 0) is length 1.
+        #
+        # A NEGATIVE kind is the ``LEN=*`` marker of
+        # ``IMPLICIT CHARACTER(LEN=*)(Q)`` (F2018 R865), carried as the same
+        # ``-1`` a declaration uses.  It must stay ``-1`` — the sanitized
+        # length-1 default would type a contained procedure's dummy as a
+        # length-1 object where the declaration says assumed length, and the
+        # entity's own length (its value's, for a named constant, F2018
+        # 7.4.4.2) is resolved per entity by CharLenResolutionPass.
         return CppStringType(length=kind if kind else 1)
     if base in ("INTEGER", "REAL") and (not kind or kind == _resolve_width(
             base, flags)):
@@ -469,37 +497,6 @@ def cpp_name_to_fortran_base(cpp_name: str) -> Optional[str]:
     return _CPP_TO_FORTRAN_BASE.get(cpp_name)
 
 
-# A literal KIND suffix: ``_8`` (digit form, F2018 7.1.5.1 — the suffix is
-# a digit string naming the byte width) or ``_r8`` / ``_dp`` (named form).
-_LITERAL_KIND_SUFFIX_RE = re.compile(r'_(?P<suffix>\d+|[A-Za-z]\w*)$')
-
-
-def split_literal_kind_suffix(text: str) -> "tuple[str, int]":
-    """Split a Fortran literal KIND suffix off a literal's source text.
-
-    Returns ``(text_without_suffix, kind)``; *kind* is the byte width named
-    by a DIGIT suffix, or 0 when there is no suffix or the suffix is a named
-    KIND (``_r8`` / ``_dp`` — the parser folds those into the literal's
-    ``lit_type`` before lowering sees it).
-
-    Both spellings must be stripped before the value is emitted as a C++
-    literal: a leaked digit suffix turns the literal into an invalid
-    user-defined literal (``1.5E0_8f``, ``2.5_8``), which the C++ compiler
-    rejects while the pipeline still reports success.
-
-    Single authority for the strip — lowering (``expr_hir._lower_literal``)
-    and the PARAMETER renderer (``type_mapping.literal_to_cpp``) both call it,
-    so the two can never disagree about what a Fortran literal's text is.
-
-    ``'1.5'`` → ``('1.5', 0)``; ``'1.5_8'`` → ``('1.5', 8)``;
-    ``'1.5E0_8'`` → ``('1.5E0', 8)``; ``'1.5_r8'`` → ``('1.5', 0)``.
-    """
-    m = _LITERAL_KIND_SUFFIX_RE.search(text)
-    if m is None:
-        return text, 0
-    suffix = m.group('suffix')
-    kind = int(suffix) if suffix.isdigit() else 0
-    return text[:m.start()], kind
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -908,12 +905,98 @@ def _array_shape_is_compile_time(cpp_type: Any) -> bool:
         return False
     if not cpp_type.extents or getattr(cpp_type, 'is_assumed_shape', False):
         return False
+    # A CRAY POINTEE aliases an address held in a pointer variable; it has no
+    # storage of its own, so an inline buffer would be memory nobody reads.
+    # Its shape is still a compile-time fact — that is what makes the view's
+    # extents fold — but the DECLARATION must stay the non-owning container
+    # the ``set_ptr`` fixup assigns into.
+    if getattr(cpp_type, 'is_cray_pointee', False):
+        return False
     if not all(str(e).strip().isdigit() and int(str(e).strip()) > 0
                for e in cpp_type.extents):
         return False
     lbs = [str(b).strip() for b in (getattr(cpp_type, 'lower_bounds', []) or [])]
     return not lbs or all(
         b.lstrip("-").isdigit() and b.lstrip("-") != "" for b in lbs)
+
+
+def param_array_is_c_storage(cpp_type: Any) -> bool:
+    """Is this PARAMETER ARRAY declared as a raw C array (``T name[N]``)?
+
+    THE authority for that storage decision, read by BOTH the symbol
+    (``DeclResolutionPass`` records it on the type every reader sees, so the
+    subscript FORM and the declaration cannot disagree) and the two
+    emission sites (``param_array_storage_type`` applies it).
+
+    Two conditions, and each excludes a different failure:
+
+    * the shape is not a compile-time fact — ``farrs`` has only an inline
+      buffer, so a symbolic extent has nothing to declare;
+    * no extent is ZERO.  Fortran allows a zero-sized array, C++ does not:
+      ``T name[0]`` is a GNU extension whose object has no ``data()``, so
+      passing it to an assumed-shape dummy emitted ``m.data()`` on a raw
+      array (measured: gap_dg_zero_sized_14).  A zero-sized constant has no
+      elements to spell either, so the empty container is the same value.
+    """
+    from src.cpp_ir.cpp_types import CppArrayType
+    if not (isinstance(cpp_type, CppArrayType) and cpp_type.extents):
+        return False
+    if any(str(e).strip() == "0" for e in cpp_type.extents):
+        return False
+    return not _array_shape_is_compile_time(cpp_type)
+
+
+def param_array_storage_type(cpp_type: Any) -> Any:
+    """The type a PARAMETER ARRAY is DECLARED with.
+
+    Both PARAMETER emission sites (a module constant at file scope and a
+    program-unit constant inside its body) state the same rule, so it lives
+    here once.
+
+    The raw C-array spelling (``T name[N]``) is used when the declaration
+    needs its initializer to attach as an element list and the shape is not
+    a compile-time one.  A ZERO extent is the exception: Fortran allows a
+    zero-sized array (``real, parameter :: m(0)``), and C++ has no
+    zero-length array — ``T m[0]`` is a GNU extension whose object has no
+    ``data()`` (measured: gap_dg_zero_sized_14, where passing it to an
+    assumed-shape dummy emitted ``m.data()`` on a raw array).  A zero-sized
+    constant has no elements to spell either, so the empty container form
+    is both well-formed and the same value.
+    """
+    from src.cpp_ir.cpp_types import CppArrayType
+    if not (isinstance(cpp_type, CppArrayType) and cpp_type.extents):
+        return cpp_type
+    return CppArrayType(
+        element_type=cpp_type.element_type,
+        extents=list(cpp_type.extents),
+        lower_bounds=list(cpp_type.lower_bounds),
+        is_c_array=param_array_is_c_storage(cpp_type),
+        is_assumed_size=cpp_type.is_assumed_size,
+        is_assumed_shape=cpp_type.is_assumed_shape,
+        view_base=cpp_type.view_base)
+
+
+def is_bare_c_array(cpp_type: Any) -> bool:
+    """True when a declaration is EMITTED as a bare C array (``T name[N]``).
+
+    ``CppArrayType.is_c_array`` alone is not that answer.  The flag is also
+    what an implied-shape PARAMETER array (``integer, parameter :: p(*)``)
+    carries before its extent is taken from the initializer (F2018 5.4.7):
+    ``DeclResolutionPass`` records it while the shape is still the ``0``
+    placeholder, and ``ParamCollectPass`` replaces the whole type with the
+    inline container once the extent is known — which is the declaration
+    every compile-time-shaped PARAMETER array gets.  A bare C array has no
+    such placeholder: its extent IS its array bound, so requiring a
+    compile-time shape is what separates "emitted as ``T name[N]``" from
+    "this type is not final yet".
+
+    Readers that must tell an ``f2c::arr``/``farrs`` object (which has
+    ``flat_elem``/``size``) from a raw array (which has neither) ask this —
+    e.g. whether a whole-array part reference can be a view over it.
+    """
+    from src.cpp_ir.cpp_types import CppArrayType
+    return bool(getattr(cpp_type, 'is_c_array', False)) \
+        and _array_shape_is_compile_time(cpp_type)
 
 
 def common_ref_type_name(inner_name: str) -> str:
@@ -929,6 +1012,15 @@ def ptr_array_type_name(elem_name: str) -> str:
 def scalar_ptr_type_name(elem_name: str) -> str:
     """C++ runtime type name for a Fortran POINTER scalar."""
     return f"f2c::scalar_ptr<{elem_name}>"
+
+
+def class_desc_type_name(elem_name: str) -> str:
+    """C++ runtime type name for a FINITE POLYMORPHIC (``class(t)``) entity.
+
+    The declared type names the element; the descriptor adds the DYNAMIC type
+    a SELECT TYPE guard reads (``runtime/f2c_class_desc.h``).
+    """
+    return f"f2c::class_desc<{elem_name}>"
 
 
 def hollerith_type_name(inner_name: str) -> str:
@@ -947,6 +1039,14 @@ def hollerith_chars(text: str) -> Optional[str]:
         return None
     count = int(m.group(1))
     return m.group(2)[:count]
+
+
+# ISO_C_BINDING's two pointer kinds.  They are TYPE(...) in the source but
+# NOT derived types: each maps to the opaque C pointer below.  The set is
+# named once here so every producer that must recognise them (this mapping,
+# the struct-member mapping below, the AST→HIR declaration path) reads one
+# answer instead of repeating the spelling.
+ISO_C_POINTER_TYPE_NAMES = ("C_PTR", "C_FUNPTR")
 
 
 def fortran_to_cpp_type(ft: FortranType,
@@ -991,6 +1091,13 @@ def bind_c_interop_element_type(t: CppType) -> Optional[CppType]:
     """
     if isinstance(t, CppArrayType):
         if getattr(t, 'is_assumed_shape', False):
+            # An assumed-SHAPE or assumed-RANK array's interoperable C form
+            # is the CFI descriptor (``CFI_cdesc_t``), not a pointer to the
+            # element — and the view type the caller keeps for an
+            # assumed-rank dummy IS that descriptor, byte for byte
+            # (``f2c::fortran_array<T, 0>``: the compiler's dope vector with
+            # a runtime rank).  So ``None`` here means "keep the descriptor",
+            # which is also exactly what a native Fortran caller passes.
             return None
         return bind_c_interop_element_type(t.element_type)
     if isinstance(t, CppStringType):
@@ -1004,10 +1111,36 @@ def bind_c_interop_element_type(t: CppType) -> Optional[CppType]:
 # Internal dispatch
 # ═══════════════════════════════════════════════════════════════════
 
+def assumed_type_element_type() -> CppType:
+    """The C++ element type of an ASSUMED-TYPE declaration (``TYPE(*)``).
+
+    F2018 R703: the declaration says nothing about the actual's type, so the
+    element is a PLACEHOLDER byte.  It is not a guess about the data — every
+    address the generated body forms for such a dummy goes through the
+    array descriptor's runtime element span (never ``sizeof(T)``) — but it
+    keeps the type total, which the typed-HIR gate requires.  Stated once,
+    here, because three producers build a ``TYPE(`` declaration's element
+    type (the type mapping itself and the two passes that mangle a derived
+    type's name).
+    """
+    return CppFundamentalType("char", 1)
+
+
 def _map_type(ft: FortranType, flags: TypeMappingFlags) -> CppType:
     """Dispatch to the right handler based on FortranType subclass/content."""
     import re
     base = ft.base.upper()
+
+    # CLASS(*) — the UNLIMITED POLYMORPHIC type-spec (F2018 R703).  It has
+    # no declared type: the object's type is whatever it was bound to, and
+    # reading a value out of it needs a guard (SELECT TYPE) decided from the
+    # DYNAMIC type.  Mapping it to an intrinsic type would be the implicit
+    # first-letter rule answering a type question the source never asked
+    # (``class(*) :: x`` became ``f2c_r4`` because X starts with X), so it is
+    # the opaque address instead — a value no layer can mistake for a real
+    # declared type.
+    if base == "CLASS(*)":
+        return unlimited_polymorphic_cpp_type()
 
     # TYPE(name) → CppNamedType
     # This is a pure syntactic mapping: the derived-type name is preserved
@@ -1016,15 +1149,39 @@ def _map_type(ft: FortranType, flags: TypeMappingFlags) -> CppType:
     # name-resolution concern, performed by the declaration/HIR layers
     # (ast_to_hir / symbol_collector / type_decl_pass via
     # ``abi.mangle.derived_type_name``), never here.
+    # CLASS(name) → CppNamedType
+    # F2018 7.3.2: a ``CLASS(t)`` entity's DECLARED type is ``t`` (the
+    # polymorphism is an attribute, not a different type), so the syntactic
+    # mapping is the same one ``TYPE(t)`` takes.  CLASS(*) is answered above:
+    # it declares no type at all.  Without this the text reached
+    # ``_map_scalar_type`` as an unknown base and the whole conversion was
+    # refused — the result type of a ``function f(...) result(class(t))``
+    # interface, read through a deferred binding, has no other spelling to
+    # map from (measured: gap_dg_class_77's ``to_call%get()``).
+    if base.startswith("CLASS("):
+        m = re.match(r'CLASS\((\w+)\)', ft.base, re.IGNORECASE)
+        name = m.group(1) if m else ft.base
+        return CppNamedType(name=name)
+
     if base.startswith("TYPE("):
-        m = re.match(r'TYPE\((\w+)\)', ft.base, re.IGNORECASE)
+        m = re.match(r'TYPE\(\s*(\w+|\*)\s*\)', ft.base, re.IGNORECASE)
         name = m.group(1) if m else ft.base
         # ISO_C_BINDING C_PTR is the C pointer type — map to void* (the
         # runtime ABI already passes Fortran dummy args as void*).
-        if name.upper() == "C_PTR":
+        # C_FUNPTR is the C FUNCTION pointer: a different Fortran type
+        # (F2018 18.2.3.4 — the two are distinct, so a generic comparing them
+        # tells them apart by identity, see ``procedure_designator_cpp_type``)
+        # but the same opaque pointer-sized STORAGE, and the ABI models both
+        # as ``void*``.  Leaving it a named type declared a function
+        # returning a type that exists nowhere (``c_funptr kill_c_funptr();``).
+        if name.upper() in ISO_C_POINTER_TYPE_NAMES:
             from src.cpp_ir.cpp_types import CppPointerType
             return CppPointerType(
                 pointee_type=CppFundamentalType("void", 0))
+        if name.strip() == "*":
+            # TYPE(*) — the ASSUMED-TYPE spec (F2018 R703).  See
+            # ``assumed_type_element_type``.
+            return assumed_type_element_type()
         return CppNamedType(name=name)
 
     # CHARACTER / CHARACTER*N → CppStringType (or CppArrayType if is_array)
@@ -1070,6 +1227,17 @@ def _map_character_type(ft: FortranType) -> CppStringType:
     if ft.length < 0:
         # CHARACTER*(*) — assumed-length (dynamic); use length=0 so call_site
         # generates std::string temp + .size() hidden param.
+        return CppStringType(length=0, char_kind=kind)
+    # An EXPLICIT zero length is a zero-length CHARACTER, not the bare
+    # default: ``CHARACTER(LEN=0)`` declares an object that stores nothing
+    # and repeats to nothing, while a bare ``CHARACTER`` is LEN=1 (F2018
+    # 7.4.4.2).  Both arrive here with ``length == 0``; only the declaration
+    # records which one the source wrote (``length_specified``), so the
+    # distinction is read from that rather than guessed from the number.
+    # Collapsing them compiled ``character(len=0) :: t0`` as one blank, so
+    # ``REPEAT(t0,1)`` answered ' ' (measured:
+    # gfortran.dg/repeat_2.f90, STOP 6).
+    if ft.length == 0 and getattr(ft, 'length_specified', False):
         return CppStringType(length=0, char_kind=kind)
     return CppStringType(length=ft.length if ft.length > 0 else 1,
                          char_kind=kind)
@@ -1117,9 +1285,11 @@ def _map_array_type(ft: FortranType, flags: TypeMappingFlags) -> CppArrayType:
             m_kind = re.match(r'(\w+)\*(\d+)', base)
             if m_kind:
                 elem_kind = int(m_kind.group(2))
-        elem_ft = FortranType(base=clean_base, kind=elem_kind,
-                              length=ft.length,
-                              deferred=ft.deferred)
+        elem_ft = CharacterType(base=clean_base, kind=elem_kind,
+                                length=ft.length,
+                                length_specified=getattr(
+                                    ft, 'length_specified', False),
+                                deferred=ft.deferred)
     elem_cpp = _map_type(elem_ft, flags)
     # Convert dimensions to string extents (+ per-dimension lower bounds).
     # ``lower_bounds`` is part of the Fortran array type (F2018 8.5.8.3:
@@ -1158,18 +1328,35 @@ def _map_array_type(ft: FortranType, flags: TypeMappingFlags) -> CppArrayType:
                 if lo_str == "1":
                     extents.append(last_str.lower())
                 else:
-                    extents.append(f"({last_str.lower()})-({lo_str.lower()})+1")
+                    # The bound difference is a CONSTANT whenever both bounds
+                    # are literals, and the shape's compile-time-ness decides
+                    # how the array is DECLARED (inline container vs bare C
+                    # storage) and whether a scalar initializer may be
+                    # expanded over its elements.  Left as text, ``map(0:50)
+                    # = 3`` was a non-compile-time shape whose initializer
+                    # could not be expanded (measured: gap_dg_pr19926).  The
+                    # fold is the same authority ``src/hir/dim_expr`` uses for
+                    # its own extents, not a second rule.
+                    from src.const_extent import nonneg_extent as _nonneg
+                    extents.append(_nonneg(
+                        f"({last_str.lower()})-({lo_str.lower()})+1"))
             else:
-                # Lowercase so Fortran identifiers like N become n.
-                extents.append(last_str.lower() if len(d) <= 2
-                               else str(d).lower())
+                # Lowercase so Fortran identifiers like N become n.  A
+                # single explicit-shape-spec ``a(N)`` omits the lower bound
+                # (1, F2018 8.5.8.2), so the extent is N — and a NEGATIVE N
+                # (``INTEGER, PARAMETER :: a(-1)``) leaves an empty range,
+                # whose extent is 0 (5.3.8.3), never a negative count.
+                from src.const_extent import nonneg_extent as _nonneg0
+                extents.append(_nonneg0(last_str.lower() if len(d) <= 2
+                                        else str(d).lower()))
                 lower_bounds.append("1")
         else:
+            from src.const_extent import nonneg_extent as _nonneg1
             d_str = str(d).strip()
             if d_str in (":", "*"):
                 extents.append("0")
             else:
-                extents.append(d_str.lower())
+                extents.append(_nonneg1(d_str.lower()))
             lower_bounds.append("1")
     return CppArrayType(element_type=elem_cpp, extents=extents,
                         lower_bounds=lower_bounds)
@@ -1184,6 +1371,22 @@ def _fold_bound(bound: Any, resolve_bound: Optional[Callable[[str], Optional[int
     so the caller keeps its previous (symbolic) behaviour.
     """
     if isinstance(bound, dict):
+        if bound.get('__type__') == 'FunctionCall':
+            # ``tgc(1)`` — an ELEMENT of a named-constant array is itself a
+            # constant expression (F2018 19.3: the value of a named constant
+            # that is an array is its array value).  The bound arrives as the
+            # HIR call shape, so it is handed to the resolver as the
+            # designator text that shape spells.
+            def _arg_text(a: Any) -> str:
+                if isinstance(a, dict):
+                    if a.get('__type__') == 'Literal':
+                        return str(a.get('value'))
+                    return str(a.get('name', ''))
+                return str(a)
+            text = (f"{bound.get('name', '')}"
+                    f"({','.join(_arg_text(a) for a in (bound.get('args') or []))})")
+            value = resolve_bound(text) if resolve_bound is not None else None
+            return value if value is not None else bound
         bound = bound.get('value', bound)
     if isinstance(bound, (int, float)):
         return int(bound)
@@ -1192,6 +1395,200 @@ def _fold_bound(bound: Any, resolve_bound: Optional[Callable[[str], Optional[int
     name = str(bound).strip()
     value = resolve_bound(name)
     return value if value is not None else bound
+
+
+def unlimited_polymorphic_cpp_type() -> CppType:
+    """The C++ type of a ``CLASS(*)`` entity (F2018 R703).
+
+    Unlimited polymorphic has NO declared type: the object's type is its
+    dynamic type, and every observation of it (a SELECT TYPE guard, a value
+    read inside a branch) is decided from the run-time type tag.  The
+    representation is the runtime's tag-carrying descriptor
+    (``runtime/f2c_class_desc.h``): it holds the value's address, the tag
+    that names the dynamic type, and the CHARACTER length.  It must never be
+    an intrinsic type: the IMPLICIT first-letter rule used to answer
+    ``class(*) :: x`` with REAL (X → real), which made a SELECT TYPE guard on
+    it silently pick a branch.
+
+    A ``KIND_POLY`` template type rather than a named type, so no layer can
+    mistake it for a derived type: a ``CppNamedType`` would be looked up in
+    the derived-type tables and be answered as one.
+    """
+    from src.cpp_ir.cpp_types import CppTemplateType, KIND_POLY
+    return CppTemplateType(kind=KIND_POLY, name="f2c::poly")
+
+
+def poly_tag_for_cpp_type(cpp_type: Optional[CppType]) -> Optional[Tuple[str, int]]:
+    """The dynamic-type TAG spelling for a DECLARED C++ type, and its KIND.
+
+    The tag is what names a value's dynamic type in the ``class(*)``
+    descriptor (``runtime/f2c_class_desc.h``).  Two sites must agree on it or
+    no guard can match: the site that PUTS a value into the descriptor (its
+    declared type is the value's dynamic type there — a value can only be
+    stored as the type it has) and the SELECT TYPE guard that COMPARES
+    (``poly_tag_for_guard_spec`` below).  Both therefore spell the token
+    through ONE table, keyed by the Fortran type's CATEGORY and KIND rather
+    than by the C++ type: ``integer(1)`` and ``logical(1)`` are the same C++
+    type (``int8_t``), so a token derived from the C++ spelling alone would
+    conflate them.
+
+    KIND is Fortran's kind number, which is also the storage width in bytes
+    for every category but COMPLEX (whose kind is its REAL components'
+    width, not its own size).  The returned KIND is what a guard compares.
+    ``None`` for a type this build cannot tag (unlimited polymorphic itself,
+    a procedure designator, ...).
+    """
+    from src.cpp_ir.cpp_types import (
+        CppFundamentalType, CppNamedType, CppArrayType, CppStringType,
+        is_integer_cpp_type, is_float_cpp_type, is_complex_cpp_type,
+        is_logical_cpp_type,
+    )
+    if isinstance(cpp_type, CppArrayType):
+        # An array's dynamic type is its ELEMENT's (F2018 7.3.2.2: one type
+        # for the whole array).
+        return poly_tag_for_cpp_type(cpp_type.element_type)
+    if isinstance(cpp_type, CppStringType):
+        return _poly_intrinsic_tag("character", 1)
+    if isinstance(cpp_type, CppNamedType):
+        # The token names the DECLARATION, so it is spelled through the one
+        # mangling authority — the same call the struct definition and every
+        # other ``TYPE(x)`` reference use (compiler invariant 4).
+        from src.abi.mangle import derived_type_name as _dtn
+        return (f"f2c::poly_tag_derived<{_dtn(cpp_type.name.lower())}>()", 0)
+    if isinstance(cpp_type, CppFundamentalType):
+        size = int(cpp_type.size or 0)
+        if is_integer_cpp_type(cpp_type):
+            return _poly_intrinsic_tag("integer", size)
+        if is_logical_cpp_type(cpp_type):
+            return _poly_intrinsic_tag("logical", size)
+        if is_complex_cpp_type(cpp_type):
+            return _poly_intrinsic_tag("complex", size // 2)
+        if is_float_cpp_type(cpp_type):
+            return _poly_intrinsic_tag("real", size)
+    return None
+
+
+def poly_tag_for_guard_spec(spec: str, int_width: int = 4,
+                            real_width: int = 4) -> Optional[Tuple[str, int]]:
+    """The dynamic-type TAG spelling for a SELECT TYPE guard's type-spec.
+
+    The guard side of ``poly_tag_for_cpp_type``; see that function for why
+    the two must be one table.  ``spec`` is the guard's type-spec text
+    (lowercase, e.g. ``integer``, ``real(8)``, ``character(*)``, ``mytype``).
+
+    A kind the spec does not state is the DEFAULT kind (F2018 11.1.3.3: the
+    type-spec is the guard's type, and an omitted kind means the default
+    one) — measured: gfortran selects ``type is (integer(8))``, not
+    ``type is (integer)``, for a ``class(*)`` holding an INTEGER(8).  A
+    CHARACTER guard compares no kind: the LEN is not part of the type.
+    """
+    import re as _re
+    text = _normalise_type_spec(spec)
+    if not text:
+        return None
+    base, _, rest = text.partition("(")
+    rest = rest.rstrip(")")
+    categories = {
+        "integer": "integer", "byte": "integer", "real": "real",
+        "doubleprecision": "real", "double": "real", "complex": "complex",
+        "logical": "logical", "character": "character",
+    }
+    category = categories.get(base)
+    if category is None:
+        if base in ("class", "type") or not base:
+            return None
+        # A derived-type guard.  ``poly_tag_derived`` is declared by the
+        # generated header for every type it defines, so the tag is the type
+        # name itself — the same spelling the STRUCT is declared with.
+        return (f"f2c::poly_tag_derived<{base}>()", 0)
+    if category == "character":
+        return _poly_intrinsic_tag("character", 1)
+    if category == "real" and base in ("doubleprecision", "double"):
+        kind = 8
+    elif rest:
+        m = _re.match(r"\s*(?:kind\s*=\s*)?(\d+)", rest)
+        if not m:
+            return None
+        kind = int(m.group(1))
+        if category == "complex":
+            # ``complex(8)`` names the kind, which is its components' width.
+            pass
+    else:
+        kind = real_width if category in ("real", "complex") else int_width
+    return _poly_intrinsic_tag(category, kind)
+
+
+def poly_guard_cpp_type(spec: str, int_width: int = 4,
+                        real_width: int = 4) -> Optional[CppType]:
+    """The C++ type a SELECT TYPE guard's associate name takes.
+
+    The ELEMENT type of the guard (a CHARACTER guard answers
+    ``CppStringType`` with length 0: its length is the value's own, so the
+    lowering binds an ``fstring_view`` rather than a fixed-length string).
+    ONE table with ``poly_tag_for_guard_spec``: the type the branch binds and
+    the token the guard compares must describe the same type, so they are
+    derived from the same (category, kind).
+    """
+    from src.cpp_ir.cpp_types import CppFundamentalType, CppStringType
+    parsed = poly_tag_for_guard_spec(spec, int_width, real_width)
+    if parsed is None:
+        return None
+    _expr, kind = parsed
+    text = _normalise_type_spec(spec)
+    if text.startswith("character"):
+        return CppStringType(length=0)
+    if text.startswith("class(") or text.startswith("type("):
+        return None
+    categories = {
+        "integer": "integer", "byte": "integer", "real": "real",
+        "doubleprecision": "real", "double": "real", "complex": "complex",
+        "logical": "logical",
+    }
+    base = text.split("(", 1)[0]
+    category = categories.get(base)
+    if category is None:
+        return CppNamedType(name=base)
+    if category == "integer":
+        return CppFundamentalType(f"f2c_i{kind}", kind)
+    if category == "real":
+        return CppFundamentalType(f"f2c_r{kind}", kind)
+    if category == "logical":
+        return CppFundamentalType(f"f2c_l{kind}", kind)
+    return CppFundamentalType(f"f2c_c{kind * 2}", kind * 2)
+
+
+def _normalise_type_spec(spec: str) -> str:
+    """A type-spec text with all whitespace removed and lower-cased."""
+    import re as _re
+    return _re.sub(r"\s+", "", (spec or "").lower())
+
+
+#: The C++ storage type of each (category, kind) a tag can name.  COMPLEX is
+#: keyed on its KIND (its REAL component width), so its storage name carries
+#: twice that number — ``complex(4)`` is ``f2c_c8``.
+_POLY_CATEGORY_STORAGE = {
+    "integer": ("poly_integer", "f2c_i{w}"),
+    "real": ("poly_real", "f2c_r{w}"),
+    "complex": ("poly_complex", "f2c_c{w}"),
+    "logical": ("poly_logical", "f2c_l{w}"),
+    "character": ("poly_character", "f2c::fstring_dyn"),
+}
+
+
+def _poly_intrinsic_tag(category: str, kind: int) -> Optional[Tuple[str, int]]:
+    """Spell ``poly_tag_scalar<storage, category, kind>()`` for one type."""
+    entry = _POLY_CATEGORY_STORAGE.get(category)
+    if entry is None:
+        return None
+    enumerator, storage = entry
+    if category == "character":
+        return (f"f2c::poly_tag_scalar<{storage}, f2c::{enumerator}, "
+                f"{kind}>()", kind)
+    if kind not in (1, 2, 4, 8, 16):
+        return None
+    width = kind * 2 if category == "complex" else kind
+    return (f"f2c::poly_tag_scalar<{storage.format(w=width)}, "
+            f"f2c::{enumerator}, {kind}>()", kind)
 
 
 def procedure_designator_cpp_type() -> CppPointerType:
@@ -1227,13 +1624,51 @@ def procedure_designator_cpp_type() -> CppPointerType:
                           is_proc_designator=True)
 
 
+def _init_value_is_array(init_value: Any) -> bool:
+    """True when a component's declared default denotes an ARRAY, not a scalar.
+
+    Two authorities, in order:
+
+    * the HIR node's resolved type, when this pass runs after expression
+      typing (a whole-array name, an operator over arrays);
+    * otherwise the CALL's own CLASS — ``src/intrinsics`` states which
+      intrinsics return an array from the call alone
+      (``ARRAY_TRANSFORM_INTRINSICS``; ``MOLD_TYPED_TRANSFORM_INTRINSICS`` is
+      a rank-one array exactly when its SIZE argument is written, F2018
+      16.9.209).  Needed because ``TypeDeclPass`` runs BEFORE
+      ``ExprTypeResolutionPass``, so a transform's node carries no type yet
+      (measured: ``character :: c(3) = transfer('abc','z',3)``,
+      gfortran.dg/pr83864.f90).
+    """
+    t = getattr(init_value, 'cpp_type', None)
+    if isinstance(t, CppArrayType):
+        return True
+    # The two shapes are recognized by the attributes that DEFINE them, not
+    # by their HIR types: this module sits below the HIR layer and must not
+    # import it (the layer contract).  An array constructor carries its
+    # ac-value list; a transform call carries ``is_intrinsic``.
+    if getattr(init_value, 'elements', None) is not None:
+        return True
+    if getattr(init_value, 'is_intrinsic', False):
+        from src.intrinsics import (ARRAY_TRANSFORM_INTRINSICS as _AT,
+                                    MOLD_TYPED_TRANSFORM_INTRINSICS as _MT)
+        name = (getattr(init_value, 'name', '') or "").upper()
+        if name in _MT:
+            return len(getattr(init_value, 'args', ()) or ()) > 2
+        if name in _AT:
+            return True
+    return False
+
+
 def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFlags] = None,
                                       resolve_bound: Optional[Callable[[str], Optional[int]]] = None,
                                       diagnose: Optional[Callable[[str, Any, Any], None]] = None,
                                       resolve_proc_init: Optional[Callable[[str], Optional[str]]] = None,
                                       render_init: Optional[Callable[[Any, Any], Optional[str]]] = None,
                                       proc_null_init: bool = False,
-                                      proc_default_name: str = "") -> Optional[CppStructMember]:
+                                      proc_default_name: str = "",
+                                      resolve_type_name: Optional[Callable[[str], str]] = None
+                                      ) -> Optional[CppStructMember]:
     """Map one derived-type member to a ``CppStructMember``.
 
     ``member`` exposes the fields shared by ``TypeMember`` (AST, from the
@@ -1291,8 +1726,14 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
     The member name is lower-cased on output so a native-Fortran ``TYPE``
     block and a converted ``TYPE`` block emit byte-identical ``struct`` field
     names (Fortran names are case-insensitive).
+
+    ``resolve_type_name(name)`` answers which DECLARED type a ``TYPE(alias)``
+    member denotes when the alias came from a USE-rename (F2018 11.2.2).  It
+    is the caller's for the same reason ``resolve_bound`` is: which alias a
+    unit bound is a property of that unit's USE statements, which this module
+    cannot see.  Without a resolver the written spelling is used as-is.
     """
-    from src.cpp_ir.cpp_types import CppTemplateType, KIND_PTR_ARRAY, KIND_DESC_ARRAY, KIND_SCALAR_PTR
+    from src.cpp_ir.cpp_types import CppTemplateType, KIND_PTR_ARRAY, KIND_DESC_ARRAY, KIND_SCALAR_PTR, KIND_CLASS_DESC
     from src.cpp_ir.nodes import CppStructMember
 
     var_type = (member.var_type or "").upper()
@@ -1351,15 +1792,65 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
             nopass=bool(getattr(member, 'nopass', False)),
             proc_iface=var_type[len("PROCEDURE("):-1].strip().lower()
                        if var_type.endswith(")") else "")
-    if var_type.startswith("TYPE(") and var_type.endswith(")"):
+    # ISO_C_BINDING's C_PTR / C_FUNPTR are TYPE(...) in the source but they
+    # are not derived types: ``fortran_to_cpp_type`` maps them to the opaque
+    # C pointer (see there).  Reading the written shape alone sent them to
+    # ``derived_type_name`` and the header declared a struct member of type
+    # ``c_ptr`` — a type no layer defines (gap_dg_c_ptr_tests_18,
+    # gap_dg_init_flag_17).  The exclusion asks the SAME mapping this module
+    # already holds rather than adding a second name table.
+    _type_arg = (var_type[5:-1].strip().upper()
+                 if var_type.startswith("TYPE(") and var_type.endswith(")")
+                 else "")
+    if _type_arg and _type_arg not in ISO_C_POINTER_TYPE_NAMES:
         # Nested derived-type member: the element struct name comes from the
         # ABI authority so it matches the referenced struct definition.
         from src.abi.mangle import derived_type_name
+        _declared = member.var_type[5:-1].strip().lower()
+        # A USE-rename alias denotes the DECLARED type (F2018 11.2.2: the
+        # alias is the same entity) and the struct is emitted under the
+        # declared name, so the alias must be resolved before the ABI
+        # spelling — the same rule the DECLARATION path applies
+        # (``TypeDeclPass._map``).  Without it a member declared through an
+        # alias named a struct no header defines (measured:
+        # gap_dg_allocate_with_source_24's
+        # ``type(string_t), dimension(:)`` with
+        # ``use iso_varying_string, string_t => varying_string`` emitted
+        # ``f2c::array<string_t, 1>``).
+        if resolve_type_name is not None:
+            _declared = resolve_type_name(_declared) or _declared
         cpp_elem = CppNamedType(
-            name=derived_type_name(member.var_type[5:-1].strip().lower()))
+            name=derived_type_name(_declared))
     else:
-        ft = FortranType.from_decl(member.var_type, member.kind, member.char_len)
-        cpp_elem = fortran_to_cpp_type(ft, flags)
+        # A DEFERRED-LENGTH CHARACTER member (``character(len=:), allocatable
+        # :: c(:)``) states its length at ALLOCATE time, so its element type is
+        # the owning dynamic-width string.  The declaration carries no length
+        # (``char_len`` 0), and mapping that literally gave ``fstring<1>`` — a
+        # one-character value with no ``resize(n)``, which the ALLOCATE form
+        # ``allocate(character(len=255) :: c(0))`` lowers to.  The same test
+        # the scalar ALLOCATABLE branch below applies to the same declaration
+        # (``var_type == "CHARACTER" and char_len <= 0``), applied at the
+        # ELEMENT so the array path and the scalar path agree.
+        _deferred_char = (var_type == "CHARACTER" and member.is_allocatable
+                          and (member.char_len or 0) <= 0)
+        ft = FortranType.from_decl(member.var_type, member.kind,
+                                   member.char_len, deferred=_deferred_char)
+        try:
+            cpp_elem = fortran_to_cpp_type(ft, flags)
+        except PipelineError as exc:
+            # A member whose declared type this layer cannot map (a
+            # type-spec that is not a valid component declaration and still
+            # reached the HIR) is a DIAGNOSTIC, not a Python traceback
+            # escaping the pipeline: the struct cannot be emitted with that
+            # member, so report it through the same channel the
+            # bound/initializer diagnoses below use and drop the member.
+            # Without a diagnose callback the caller has no reporting
+            # contract, so the error still propagates.
+            if diagnose is None:
+                raise
+            diagnose(member.name, str(exc),
+                     getattr(member, 'source_loc', None))
+            return None
 
     # Extents, built the same way as the non-member array path above: the
     # shape is the bound *difference plus one* (F2018 8.5.8.3), and a bound
@@ -1380,7 +1871,8 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
             if isinstance(hi, dict):
                 hi = hi.get('value', hi)
             if isinstance(lo, (int, float)) and isinstance(hi, (int, float)):
-                extents.append(str(int(hi) - int(lo) + 1))
+                from src.const_extent import nonneg_extent as _nonneg
+                extents.append(_nonneg(str(int(hi) - int(lo) + 1)))
             elif str(hi).strip() in (":", "*") or str(lo).strip() in (":", "*"):
                 # Deferred shape (``a(:)`` / ``a(0:*)``): the extent is carried
                 # by the runtime (f2c::arr / the ABI descriptor), so record the
@@ -1390,7 +1882,8 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
                 lo_sym = _fold_bound(lo, resolve_bound)
                 hi_sym = _fold_bound(hi, resolve_bound)
                 if isinstance(lo_sym, int) and isinstance(hi_sym, int):
-                    extents.append(str(hi_sym - lo_sym + 1))
+                    from src.const_extent import nonneg_extent as _nonneg
+                    extents.append(_nonneg(str(hi_sym - lo_sym + 1)))
                 else:
                     # A bound that did not fold.  Emitting it as raw symbolic
                     # text (the sibling non-member array path does exactly
@@ -1426,12 +1919,47 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
 
     if member.is_pointer:
         from src.abi.types import type_to_string
+        from src.cpp_ir.cpp_types import is_poly_cpp_type as _is_poly
         elem_name = type_to_string(cpp_elem)
+        if _is_poly(cpp_elem) and extents:
+            # ``class(*), pointer :: p(:)`` — the unlimited-polymorphic ARRAY
+            # is already its own descriptor (value, dynamic type, shape:
+            # ``runtime/f2c_class_desc.h``); ``ptr_array<poly>`` would be a
+            # container of descriptor OBJECTS, one per element, which is not
+            # what the Fortran declaration means.
+            return CppStructMember(
+                name=member.name.lower(),
+                type=CppArrayType(element_type=cpp_elem,
+                                  extents=list(extents) or ["0"],
+                                  lower_bounds=["1"] * (len(extents) or 1)),
+                array_extents=[], init=None)
+        if _is_poly(cpp_elem):
+            # ``class(*), pointer :: p`` — ``f2c::poly`` is already the
+            # association descriptor.
+            return CppStructMember(name=member.name.lower(), type=cpp_elem,
+                                   array_extents=[], init=None)
+        ptr_type: CppType
         if extents:
             # Array POINTER component — the runtime owning array pointer.
             ptr_type = CppTemplateType(kind=KIND_PTR_ARRAY,
                                        name=ptr_array_type_name(elem_name),
                                        element_type=cpp_elem)
+        elif isinstance(cpp_elem, CppStringType) \
+                and not (isinstance(member.char_len, int)
+                         and member.char_len > 0):
+            # CHARACTER POINTER component whose LEN is not a compile-time
+            # constant (``character(:), pointer :: a`` and
+            # ``character(len=n), pointer :: a``).  The association carries
+            # the target's address AND length (F2018 7.4.4.2/9.7.2), so the
+            # member is the (address, length) view — the same choice
+            # ``DeclResolutionPass`` makes for the identical declaration as a
+            # variable.  ``scalar_ptr<fstring<1>>`` both OWNS its element
+            # (a copy, not an association) and is the wrong width.
+            ptr_type = CppStringType(
+                length=0,
+                deferred=bool(member.is_pointer and member.char_len <= 0),
+                pointer_view=True,
+                char_kind=char_kind_of(cpp_elem))
         else:
             # SCALAR POINTER component (``integer, pointer :: q``) — the same
             # ``f2c::scalar_ptr<T>`` a scalar POINTER *variable* becomes in
@@ -1439,9 +1967,20 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
             # the identical representation at both sites.  Without this the
             # member fell through to its bare element type (``f2c_i4 q``),
             # which is not disassociable and cannot accept a null assignment.
-            ptr_type = CppTemplateType(kind=KIND_SCALAR_PTR,
-                                       name=scalar_ptr_type_name(elem_name),
-                                       element_type=cpp_elem)
+            #
+            # A POLYMORPHIC one (``class(t), pointer``) takes the descriptor
+            # that carries its DYNAMIC type, because that is what a SELECT
+            # TYPE guard asks of it — see the ALLOCATABLE branch below, which
+            # states the same rule.
+            if getattr(member, 'is_polymorphic', False):
+                ptr_type = CppTemplateType(
+                    kind=KIND_CLASS_DESC,
+                    name=class_desc_type_name(elem_name),
+                    element_type=cpp_elem)
+            else:
+                ptr_type = CppTemplateType(kind=KIND_SCALAR_PTR,
+                                           name=scalar_ptr_type_name(elem_name),
+                                           element_type=cpp_elem)
         return CppStructMember(name=member.name.lower(), type=ptr_type,
                                array_extents=[], init=None)
 
@@ -1486,9 +2025,29 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
         # the gate because there the native descriptor (64B gfortran rank-1)
         # is genuinely LARGER than ``f2c::arr``; the scalar ones are not.
         from src.abi.types import type_to_string
+        from src.cpp_ir.cpp_types import is_poly_cpp_type as _is_poly
+        if _is_poly(cpp_elem):
+            # ``class(*), allocatable`` — its own descriptor (see the
+            # pointer branch above).
+            return CppStructMember(name=member.name.lower(), type=cpp_elem,
+                                   array_extents=[], init=None)
         if var_type == "CHARACTER" and (member.char_len or 0) <= 0:
             alloc_type: CppType = CppStringType(
                 length=0, deferred=True, allocatable=True)
+        elif getattr(member, 'is_polymorphic', False):
+            # ``class(t), allocatable`` — a POLYMORPHIC entity's declared type
+            # is ``t``, but its DYNAMIC type may be any extension, and that is
+            # what a SELECT TYPE guard asks.  The scalar descriptor carrying
+            # the tag beside the object is therefore the component's type
+            # (``runtime/f2c_class_desc.h``); the ALLOCATE / intrinsic
+            # assignment / pointer-association operations are the same ones
+            # ``scalar_ptr`` implements, so nothing else about the component
+            # changes.  Its two words are also the native layout for this
+            # declaration (DWARF: 16 bytes, ``{data, vptr}``).
+            alloc_type = CppTemplateType(
+                kind=KIND_CLASS_DESC,
+                name=class_desc_type_name(type_to_string(cpp_elem)),
+                element_type=cpp_elem)
         else:
             alloc_type = CppTemplateType(
                 kind=KIND_SCALAR_PTR,
@@ -1506,6 +2065,17 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
         # and the struct member is emitted WITHOUT a C-array suffix
         # (``array_extents=[]``) — the arr type itself carries the shape.
         from src.abi.types import type_to_string
+        from src.cpp_ir.cpp_types import is_poly_cpp_type as _is_poly
+        if _is_poly(cpp_elem):
+            # ``class(*), allocatable :: a(:)`` — the tag-carrying ARRAY
+            # descriptor (see the pointer branch above).  The ELEMENT type
+            # renders the array descriptor (``abi.types.type_to_string``).
+            return CppStructMember(
+                name=member.name.lower(),
+                type=CppArrayType(element_type=cpp_elem,
+                                  extents=list(extents) or ["0"],
+                                  lower_bounds=["1"] * (len(extents) or 1)),
+                array_extents=[], init="{}")
         elem_name = type_to_string(cpp_elem)
         if flags is not None and flags.mixed_build:
             # Mixed build — the derived type's memory layout is the Fortran
@@ -1578,9 +2148,45 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
         return CppStructMember(name=member.name.lower(), type=arr_type,
                                array_extents=[], init="{}")
 
-    init_str = (render_init(member.initial_value, cpp_elem)
+    # The declaration a default initializer initializes is the member's
+    # DECLARED type.  For an array component that is the array (element type
+    # plus extents), not just the element: a scalar broadcast and an
+    # element-wise expression both need the shape to render their element
+    # list, and a transformational intrinsic whose result shape IS its mold
+    # (``transfer('abcde', s)``, F2018 16.9.109) can only be folded with it.
+    # The constant-expression fold reads the ELEMENT type for every kind
+    # question, so passing the array keeps those answers unchanged.
+    _init_target: CppType = cpp_elem
+    if extents and not member.is_pointer and not member.is_allocatable:
+        _init_target = CppArrayType(element_type=cpp_elem,
+                                    extents=list(extents))
+    init_str = (render_init(member.initial_value, _init_target)
                 if render_init is not None and member.initial_value is not None
                 else None)
+    if init_str is not None and extents and init_str.lstrip()[:1] != "{" \
+            and not _init_value_is_array(member.initial_value):
+        # A component-init that is a SCALAR gives every element of an ARRAY
+        # component that value (F2018 5.4.7 / 7.5.4.2 — the declared default
+        # is the same rule an array constructor applies to a scalar value),
+        # so it is stated as the element list the container's initializer
+        # takes.  The folded scalar alone does not compile as a container
+        # initializer: measured ``integer, dimension(2) :: c1 = 0`` emitted
+        # ``c1 = 0;`` in the struct (gap_dg_bounds_check_24).
+        #
+        # An ARRAY-valued initializer is NOT broadcast: it already denotes
+        # the whole component, and repeating it once per element turned
+        # ``character :: c(3) = transfer('abc','z',3)`` into three copies of
+        # the same call, each producing an ``arr<fstring<1>>`` where one
+        # ``fstring<1>`` belongs (measured: gfortran.dg/pr83864.f90).  The
+        # value's own resolved type is the authority for which case this is.
+        try:
+            _total = 1
+            for _e in extents:
+                _total *= int(_e)
+        except (TypeError, ValueError):
+            _total = 0
+        if _total > 0:
+            init_str = "{" + ", ".join([init_str] * _total) + "}"
     if (init_str is None and member.initial_value is not None
             and not member.is_pointer and not member.is_allocatable
             and diagnose is not None):

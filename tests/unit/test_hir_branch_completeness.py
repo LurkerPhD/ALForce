@@ -220,6 +220,8 @@ def test_a_constructs_branches_are_scanned_alike():
 _MULTI_BODY = {
     "HirIf": ("then_body", "else_if_blocks", "else_body"),
     "HirSelectCase": ("cases", "default_body"),
+    # SELECT TYPE / SELECT RANK: the guarded branches and CLASS DEFAULT.
+    "HirSelectType": ("branches", "default_body"),
     "HirWhere": ("body", "elsewhere"),
 }
 

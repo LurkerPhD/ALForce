@@ -6,7 +6,8 @@ Reads from ``ctx.hir_units`` (HIR) instead of the raw AST dict.
 """
 
 from __future__ import annotations
-from typing import Any, Callable, Dict, List, Optional, Set
+import re
+from typing import Any, Callable, Dict, Iterator, List, Optional, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult, flags_for_file
 from src.cpp_ir.cpp_types import (
@@ -42,6 +43,22 @@ def _is_array_symbol(sym: Any) -> bool:
         getattr(sym, 'cpp_type', None), CppArrayType)
 
 
+def _procedure_storage_type() -> CppType:
+    """The C++ type of a PROCEDURE entity's STORAGE — a code address.
+
+    ``procedure(iface) :: p`` declares an entity whose value is a procedure
+    (F2018 8.5.2), and the ABI models a code address as the opaque pointer
+    ``type_mapping.procedure_designator_cpp_type``.  This is the fallback for
+    a declaration whose interface states no RESULT type (a SUBROUTINE
+    interface, or a ``FUNCTION`` whose type is declared in the interface's
+    body): the entity still has a well-defined value type, so leaving the
+    symbol untyped was not "refusing to guess" — it made the name
+    undeclarable and every reference to it fail the H008 gate.
+    """
+    from src.type_mapping import procedure_designator_cpp_type
+    return procedure_designator_cpp_type()
+
+
 class TypeDeclPass(Pass):
     """Collect explicit type declarations from all units."""
 
@@ -52,7 +69,7 @@ class TypeDeclPass(Pass):
     requires: Set[str] = {"hir_units", "mixed_build", "module_vars",
                           "global_symbols", "module_proc_map",
                           "module_proc_members", "module_rename_map",
-                          "module_rename_owner"}
+                          "module_rename_owner", "module_proc_imports"}
     produces: Set[str] = {"type_decls", "struct_defs", "interface_map",
                           "bind_c_interface_names", "bind_c_interface_params",
                           "bind_c_results"}
@@ -64,6 +81,17 @@ class TypeDeclPass(Pass):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._dc = DiagnosticCollector()
+        # The USE-rename aliases of the unit being scanned, ``{local:
+        # declared}`` — the same authority ``hir.proc_owner.resolve_rename``
+        # reads, sliced per unit.  A ``TYPE(name)`` declaration may name an
+        # alias (``use m, Alias => Original``); the struct the object holds
+        # is declared under the ORIGINAL name, and every consumer of
+        # ``ctx.type_decls`` keys the type by that name.  Held on the
+        # instance because ``_decl_type_for`` answers at the deepest level,
+        # where the enclosing unit is not a parameter (the same reason
+        # ``_iface_return_types`` is).  Empty outside ``run``.
+        self._unit_renames: Dict[str, str] = {}
+        self._rename_map: Dict[Any, Dict[str, str]] = {}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         self._dc = DiagnosticCollector()
@@ -93,6 +121,7 @@ class TypeDeclPass(Pass):
         # ``_scan_hir_unit_decls`` below.  Keyed by interface PROCEDURE name
         # (the name in the ``LOGICAL FUNCTION <name>(...)`` head).
         self._iface_return_types: Dict[str, str] = {}
+        self._rename_map = ctx.module_rename_map or {}
         for hu in ctx.hir_units:
             self._iface_return_types = {}
             self._collect_iface_return_types(hu)
@@ -106,6 +135,18 @@ class TypeDeclPass(Pass):
 
             if declared:
                 type_decls[key] = declared
+            # …and each CONTAINS child under ITS OWN key.  A child is a unit
+            # with a scope of its own, and DeclResolutionPass writes a
+            # declaration into the scope of the unit that DECLARES the name
+            # — the parent's scope does not contain a child's local, so the
+            # parent's entry above cannot type it.  Most child locals are
+            # typed by the HIR declaration itself and never notice; a
+            # ``PROCEDURE(iface) :: x`` is a META statement with no Fortran
+            # type, so this entry is the ONLY source of its code-address
+            # type and the name was left undeclared in the generated C++
+            # (measured: gap_dg_proc_ptr_5's ``x => hello``).
+            for child in getattr(hu, 'contains', []):
+                self._record_child_decls(child, type_decls, flags)
 
             # Collect STRUCTURE/TYPE definitions per file.  The collector
             # registers each struct in ``all_struct_defs`` as it builds it
@@ -116,7 +157,20 @@ class TypeDeclPass(Pass):
 
             # Collect INTERFACE blocks
             self._collect_hir_interfaces(hu, interface_map, bind_c_names,
-                                         bind_c_params, bind_c_results)
+                                         bind_c_params, bind_c_results,
+                                         flags)
+
+            # A BIND(C) procedure DEFINED in this file (not merely declared in
+            # an INTERFACE block) is called through the same bare C symbol its
+            # definition emits (``declared_symbol`` keeps the C name for it).
+            # Registered here, at the one place that answers "which
+            # procedures cross by the C ABI", so the call site and the
+            # definition cannot disagree — the mismatch emitted
+            # ``__foo_MOD_dummyc`` for a procedure defined as ``dummyc``.
+            for _hu in [hu] + list(self._iter_contains_units(hu)):
+                if _hu.is_bind_c and _hu.name:
+                    bind_c_names.setdefault(_hu.name.lower(),
+                                            _hu.bind_c_name or _hu.name.lower())
 
         ctx.type_decls = type_decls
         # Published already resolved: the scan above appends every unit's
@@ -145,13 +199,36 @@ class TypeDeclPass(Pass):
         symbol's existing type; ``collect_named_type_names`` ignores it).
         """
         declared: Dict[str, Optional[CppType]] = {}
-        self._scan_hir_body(hu.body, declared, flags)
+        _saved_renames = self._unit_renames
+        self._unit_renames = self._rename_map.get(
+            (hu.file_id, (hu.name or "").lower()), {})
+        try:
+            self._scan_hir_body(hu.body, declared, flags)
+        finally:
+            self._unit_renames = _saved_renames
         for child in getattr(hu, 'contains', []):
             child_decls = self._scan_hir_unit_decls(child, flags)
             for k, v in child_decls.items():
                 if k not in declared:
                     declared[k] = v
         return declared
+
+    def _record_child_decls(self, hu: HirUnit,
+                            type_decls: Dict[tuple, Dict[str, Optional[CppType]]],
+                            flags: TypeMappingFlags) -> None:
+        """Record a CONTAINS child's declarations under the child's own key.
+
+        ``_scan_hir_unit_decls`` already merges a child's names into its
+        PARENT's entry (so the parent's own declarations still outrank a
+        child's same-named one).  That entry is looked up in the PARENT's
+        scope, which does not hold the child's locals, so it types nothing
+        for them; the child's own key is what reaches the child's scope.
+        """
+        declared = self._scan_hir_unit_decls(hu, flags)
+        if declared:
+            type_decls[(hu.file_id, hu.name)] = declared
+        for child in getattr(hu, 'contains', []):
+            self._record_child_decls(child, type_decls, flags)
 
     def _scan_hir_body(self, body: List[Any],
                        declared: Dict[str, Optional[CppType]],
@@ -175,16 +252,19 @@ class TypeDeclPass(Pass):
             # through it falls back to implicit REAL — a LOGICAL result lives
             # in EAX, an implicit-REAL call reads XMM0 (sgees.f:412).
             if var_type.upper() == "PROCEDURE":
-                iface_name = ""
-                for attr in (stmt.attributes or []):
-                    if isinstance(attr, str) and attr.upper().startswith("PROCEDURE("):
-                        iface_name = attr[len("PROCEDURE("):-1].strip().lower()
-                        break
                 for sym in stmt.variables:
                     vname = sym.name.lower()
                     if not vname:
                         continue
-                    declared[vname] = self._procedure_decl_type(iface_name, flags)
+                    # The ENTITY's value is a code address (F2018 8.5.2) —
+                    # always.  The interface's RESULT type is a different
+                    # fact (what a call THROUGH the entity returns), and it
+                    # is published separately (``ctx.iface_return_types``)
+                    # so that ``dummy_is_procedure`` — which asks this
+                    # symbol's type — still sees a procedure.  Typing the
+                    # dummy with the result made every actual bound to it a
+                    # plain scalar.
+                    declared[vname] = _procedure_storage_type()
                 continue
 
             if stmt.is_meta and var_type != "DIMENSION":
@@ -235,7 +315,19 @@ class TypeDeclPass(Pass):
     def _decl_type_for(self, sym: Any, ft: str, kind: Any, length: Any,
                        flags: TypeMappingFlags) -> Optional[CppType]:
         """Resolve one declaration variable's CppType from its Fortran type."""
-        cl = sym.is_assumed_char if hasattr(sym, 'is_assumed_char') else False
+        # ``is_assumed_char`` is set by CharLenPass (pass 20), i.e. AFTER this
+        # pass (14), so it cannot answer for the declaration being typed here.
+        # The DECLARATION states the same fact itself: ``ast_to_hir`` carries
+        # ``CHARACTER*(*)`` as length ``-1`` (the ``LEN=*`` marker), which is
+        # the HIR's own statement of an assumed length.  Reading only the
+        # later flag typed every assumed-length dummy as a length-1 object;
+        # that answer used to be inert because this entry was never looked up
+        # in a child's scope, and recording children under their own keys
+        # (``_record_child_decls``) made it live — a contained
+        # ``character(len=*), intent(in) :: s`` then sized a concatenation
+        # buffer ``1 + 1`` instead of ``len(s) + len(s)``
+        # (measured: gap_char_func_result_name_in_body, ifort configs).
+        cl = bool(getattr(sym, 'is_assumed_char', False)) or length == -1
         if not ft:
             return None
         if ft.startswith("CHARACTER"):
@@ -249,9 +341,35 @@ class TypeDeclPass(Pass):
         if ft.upper().startswith("TYPE(") and ft.upper().endswith(")"):
             # Derived-type reference: the C++ struct name comes from the ABI
             # authority, matching the HirStructureDef name emitted for the type.
+            #
+            # A name reached through a USE-rename alias denotes the DECLARED
+            # type (F2018 11.2.2: the alias is the same entity), and the
+            # struct definition is emitted under the declared name — so the
+            # alias must be resolved before the ABI spelling is taken
+            # (measured: gap_dg_allocate_with_mold_1's
+            # ``UnstructuredGridImageForm => UnstructuredGridImageSiloForm``
+            # left the variable typed by a struct no header defines).
             from src.abi.mangle import derived_type_name
-            return CppNamedType(name=derived_type_name(
-                ft[5:-1].strip().lower()))
+            _tname = ft[5:-1].strip().lower()
+            _tname = (self._unit_renames or {}).get(_tname, _tname)
+            # An alias may denote one of ISO_C_BINDING's pointer types
+            # (``C_string_ptr => C_ptr``), which are TYPE(...) in the source
+            # but the opaque C pointer in C++ — the same mapping this pass
+            # and the symbol collector already apply to the unaliased
+            # spelling (``ISO_C_POINTER_TYPE_NAMES`` is that mapping's own
+            # list, never a second one).
+            from src.type_mapping import ISO_C_POINTER_TYPE_NAMES as _ISO_C
+            if _tname.upper() in _ISO_C:
+                from src.cpp_ir.cpp_types import (CppPointerType,
+                                                  CppFundamentalType)
+                return CppPointerType(
+                    pointee_type=CppFundamentalType("void", 0))
+            if _tname == "*":
+                # TYPE(*) — the ASSUMED-TYPE spec (F2018 R703): a placeholder
+                # element (see ``assumed_type_element_type``).
+                from src.type_mapping import assumed_type_element_type
+                return assumed_type_element_type()
+            return CppNamedType(name=derived_type_name(_tname))
         ft_obj = FortranType.from_decl(ft, kind, length if not cl else -1)
         return fortran_to_cpp_type(ft_obj, flags)
 
@@ -268,11 +386,38 @@ class TypeDeclPass(Pass):
         ext_strs = []
         lb_strs = []
         is_assumed = False
+        from src.hir.dim_expr import constant_extent as _const_extent
         for d in dims:
+            # A dimension whose bounds are both compile-time constants has
+            # ONE extent (F2018 5.3.8.3): ``max(ub - lb + 1, 0)`` — an upper
+            # bound below the lower one leaves an EMPTY range, never a
+            # negative count.  ``INTEGER, PARAMETER :: a(-1)`` is the
+            # dimension ``1:-1``, a zero-sized constant array; the raw
+            # difference emitted ``static f2c_i4 a[-1] = 1`` and the C++
+            # compiler rejected the file (gap_dg_shape_11).
+            _const = _const_extent(d)
+            if _const is not None:
+                ext_strs.append(str(_const))
+                lb_strs.append(str(d.lower) if d.lower is not None else "1")
+                continue
             ub = str(d.upper) if d.upper is not None \
                 else (d.dim_expr if d.dim_expr else "0")
             lb = str(d.lower) if d.lower is not None else "1"
-            if d.upper is None and d.dim_expr and lb != "1":
+            # A SYMBOLIC lower bound (``A(b:c)``) is ``lower_expr``, and the
+            # extent is the bound difference plus one — dropping it declared
+            # the extent as the upper bound alone, so a run-time ``b > c``
+            # produced a negative size (measured: gap_dg_bound_7).
+            _lb_expr_s: Optional[str] = None
+            _lo_e = getattr(d, 'lower_expr', None)
+            if d.lower is None and _lo_e is not None:
+                from src.hir.dim_expr import dim_bound_to_str as _dbs
+                _lb_expr_s = _dbs(_lo_e, lambda n: n.lower())
+                if _lb_expr_s is not None:
+                    lb = _lb_expr_s
+            if d.upper is None and _lb_expr_s is not None:
+                dim_name = (d.dim_expr or "0")
+                ext_strs.append(f"({dim_name.lower()})-({lb})+1")
+            elif d.upper is None and d.dim_expr and lb != "1":
                 # Symbolic upper expression with non-1 lower bound:
                 # extent = (upper_expr) - (lb) + 1.
                 ext_strs.append(f"({ub.lower()})-({lb})+1")
@@ -344,6 +489,13 @@ class TypeDeclPass(Pass):
         "which structs are visible here?" without a second index.
         """
         result = []
+        # This unit's USE-rename aliases: a member's ``TYPE(alias)`` denotes
+        # the DECLARED type (F2018 11.2.2), and the rename map is per unit.
+        # The declaration half of this pass switches it the same way in
+        # ``_scan_hir_unit_decls``.
+        _saved_renames = self._unit_renames
+        self._unit_renames = self._rename_map.get(
+            (hu.file_id, (hu.name or "").lower()), {})
         # The constant table a member's default initializer folds against —
         # built from the in-scope named constants ``_bound_resolver`` reads,
         # once per unit (it depends on the unit's scope, not on a type).
@@ -454,6 +606,12 @@ class TypeDeclPass(Pass):
                                               struct_types=_st, flags=_fl)
 
             from src.hir.nodes import is_null_init, proc_init_name
+
+            def _resolve_type_name(tname: str,
+                                   _r: Dict[str, str] = self._unit_renames
+                                   or {}) -> str:
+                return _r.get(tname, tname)
+
             members = [
                 cpp_member
                 for cpp_member in (
@@ -466,15 +624,27 @@ class TypeDeclPass(Pass):
                         # and handed over as plain data, so the C++ side needs
                         # no Fortran knowledge to build the member.
                         proc_null_init=is_null_init(m.initial_value),
-                        proc_default_name=proc_init_name(m.initial_value))
+                        proc_default_name=proc_init_name(m.initial_value),
+                        # A member's ``TYPE(alias)`` denotes the DECLARED type
+                        # (F2018 11.2.2), the same answer the declaration path
+                        # takes a few hundred lines above; without it the
+                        # header declared a member of a struct no header
+                        # defines.
+                        resolve_type_name=_resolve_type_name)
                     for m in stmt.members)
                 if cpp_member is not None
             ]
             cpp_struct = CppStructDef(
                 name=stmt.name, members=members,
+                extends=getattr(stmt, 'extends', '') or '',
+                module=getattr(stmt, 'module', '') or '',
+                finals=[str(f).lower()
+                        for f in (getattr(stmt, 'finals', None) or [])],
                 bindings=[CppStructBinding(
                     name=b.name, target=b.target, nopass=b.nopass,
                     pass_arg=getattr(b, 'pass_arg', ''),
+                    iface=getattr(b, 'iface', ''),
+                    deferred=bool(getattr(b, 'deferred', False)),
                     generics=list(getattr(b, 'generics', []) or []))
                     for b in getattr(stmt, 'bindings', [])])
             result.append(cpp_struct)
@@ -487,6 +657,7 @@ class TypeDeclPass(Pass):
         for child in getattr(hu, 'contains', []):
             result.extend(self._collect_hir_structs(child, flags,
                                                     abi_struct_names, ctx, into))
+        self._unit_renames = _saved_renames
         return result
 
     @staticmethod
@@ -682,13 +853,18 @@ class TypeDeclPass(Pass):
         that selects a COMPONENT of one (``integer :: m = p%c``) is reduced
         through these declarations by ``param_expr.inline_named_constants``.
 
-        ARRAY constants are excluded for the same reason the rendered table
-        excludes them: a whole-array value is not a scalar, and a member
-        selection on one is not the construct this map answers.
+        A named constant's value is its declaration whether that value is a
+        scalar or an ARRAY.  ``inline_named_constants`` substitutes either,
+        and the fold that consumes the result refuses a value it cannot
+        state, so a component whose default IS a whole-array constant
+        (``integer :: a(3) = z0``) is reduced to the constant's own
+        initializer and folded as the element list the component needs,
+        instead of being reported as unfoldable.  A member SELECTION on an
+        aggregate constant stays the same node — it is not what this map
+        answers, and it keeps its loud refusal.
         """
         return {name: sym.init_value
-                for name, sym in self._in_scope_named_constants(ctx, hu)
-                if not _is_array_symbol(sym)}
+                for name, sym in self._in_scope_named_constants(ctx, hu)}
 
     @staticmethod
     def _fold_int(value: Any, gs: Any = None) -> Optional[int]:
@@ -736,13 +912,36 @@ class TypeDeclPass(Pass):
             by_name.setdefault(name, []).append(getattr(sym, 'init_value', None))
 
         def resolve(name: str) -> Optional[int]:
-            for init in by_name.get(str(name).strip().lower(), ()):
+            text = str(name).strip().lower()
+            # ``tgc(1)`` — an element of a named-constant ARRAY is a constant
+            # expression (F2018 19.3: the value of a named constant that is
+            # an array is its array value), so the same table answers it.
+            m = re.match(r'^([a-z_]\w*)\(\s*(\d+)\s*\)$', text)
+            if m:
+                index = int(m.group(2))
+                for init in by_name.get(m.group(1), ()):
+                    got = TypeDeclPass._fold_array_element(init, index, gs)
+                    if got is not None:
+                        return got
+                return None
+            for init in by_name.get(text, ()):
                 got = TypeDeclPass._fold_int(init, gs)
                 if got is not None:
                     return got
             return None
 
         return resolve
+
+    @staticmethod
+    def _fold_array_element(value: Any, index: int, gs: Any) -> Optional[int]:
+        """Fold the 1-based *index*-th element of a named constant array."""
+        from src.hir.nodes import HirArrayConstructor
+        if not isinstance(value, HirArrayConstructor) or index < 1:
+            return None
+        elements = value.elements or []
+        if index > len(elements):
+            return None
+        return TypeDeclPass._fold_int(elements[index - 1], gs)
 
     @staticmethod
     def _proc_init_resolver(ctx: Optional[PassContext],
@@ -783,6 +982,7 @@ class TypeDeclPass(Pass):
             module_proc_members=ctx.module_proc_members or {},
             module_rename_map=ctx.module_rename_map or {},
             module_rename_owner=ctx.module_rename_owner or {},
+            module_proc_imports=ctx.module_proc_imports or {},
             file_id=hu.file_id,
             unit_name=(hu.name or "").lower(),
             parent_unit_name="",
@@ -878,11 +1078,19 @@ class TypeDeclPass(Pass):
         for child in getattr(hu, 'contains', []):
             self._collect_iface_return_types(child)
 
+    @staticmethod
+    def _iter_contains_units(hu: HirUnit) -> Iterator[HirUnit]:
+        """Every CONTAINS descendant of *hu*, depth first."""
+        for child in getattr(hu, 'contains', []) or []:
+            yield child
+            yield from TypeDeclPass._iter_contains_units(child)
+
     def _collect_hir_interfaces(self, hu: HirUnit,
                                 result: Dict[str, List[str]],
                                 bind_c_names: Dict[str, str],
                                 bind_c_params: Dict[str, list],
-                                bind_c_results: Dict[str, str]) -> None:
+                                bind_c_results: Dict[str, str],
+                                flags: Optional[TypeMappingFlags] = None) -> None:
         """Scan a HIR unit for InterfaceBlock statements.
 
         A block whose source line this file's build does not compile declares
@@ -915,6 +1123,26 @@ class TypeDeclPass(Pass):
                 bind_c_params[proc] = params
             for proc, rtype in (stmt.bind_c_result or {}).items():
                 bind_c_results[proc] = rtype
+            # A BIND(C) interface function whose body declares NO result
+            # variable states its C result type only in the HEAD's type
+            # prefix (``integer function foo() bind(C, name="bar")``).
+            # ``bind_c_result`` is filled from the body's declaration, so it
+            # is empty here and the call site read the return type as
+            # ``void`` — the call then became a void expression, and using it
+            # in a comparison did not compile (measured:
+            # gap_dg_binding_label_tests_23).  The head IS a declaration of
+            # the result (F2018 R1528 prefix-spec), so it maps through the
+            # same Fortran→C++ authority every other declared type does.
+            if flags is not None:
+                for proc, ftype in (getattr(stmt, 'proc_return_types', {})
+                                    or {}).items():
+                    if proc not in (stmt.bind_c_names or {}) \
+                            or proc in bind_c_results or not ftype:
+                        continue
+                    _rty = self._decl_type_for_alias(ftype, flags)
+                    if _rty is not None:
+                        from src.abi.types import type_to_string as _tts
+                        bind_c_results[proc] = _tts(_rty)
             if stmt.name and stmt.procedures:
                 result[stmt.name] = stmt.procedures
             elif stmt.procedures:
@@ -933,4 +1161,5 @@ class TypeDeclPass(Pass):
                         result.setdefault(p, []).append(p)
         for child in getattr(hu, 'contains', []):
             self._collect_hir_interfaces(child, result, bind_c_names,
-                                         bind_c_params, bind_c_results)
+                                         bind_c_params, bind_c_results,
+                                         flags)

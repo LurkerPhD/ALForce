@@ -8,6 +8,44 @@ intermediate representations used throughout the pipeline.
 from dataclasses import dataclass, field
 from typing import Any, Optional
 from enum import Enum, auto
+import re
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Fortran literal text — a LEXICAL fact, so it lives below both the parser
+# and the type mapper.
+# ═══════════════════════════════════════════════════════════════════
+# A literal KIND suffix: ``_8`` (digit form, F2018 7.1.5.1 — the suffix is
+# a digit string naming the byte width) or ``_r8`` / ``_dp`` (named form).
+_LITERAL_KIND_SUFFIX_RE = re.compile(r'_(?P<suffix>\d+|[A-Za-z]\w*)$')
+
+
+def split_literal_kind_suffix(text: str) -> "tuple[str, int]":
+    """Split a Fortran literal KIND suffix off a literal's source text.
+
+    Returns ``(text_without_suffix, kind)``; *kind* is the byte width named
+    by a DIGIT suffix, or 0 when there is no suffix or the suffix is a named
+    KIND (``_r8`` / ``_dp`` — the parser folds those into the literal's
+    ``lit_type`` before lowering sees it).
+
+    Both spellings must be stripped before the value is emitted as a C++
+    literal: a leaked digit suffix turns the literal into an invalid
+    user-defined literal (``1.5E0_8f``, ``2.5_8``), which the C++ compiler
+    rejects while the pipeline still reports success.
+
+    Single authority for the strip — lowering (``expr_hir._lower_literal``)
+    and the PARAMETER renderer (``type_mapping.literal_to_cpp``) both call it,
+    so the two can never disagree about what a Fortran literal's text is.
+
+    ``'1.5'`` → ``('1.5', 0)``; ``'1.5_8'`` → ``('1.5', 8)``;
+    ``'1.5E0_8'`` → ``('1.5E0', 8)``; ``'1.5_r8'`` → ``('1.5', 0)``.
+    """
+    m = _LITERAL_KIND_SUFFIX_RE.search(text)
+    if m is None:
+        return text, 0
+    suffix = m.group('suffix')
+    kind = int(suffix) if suffix.isdigit() else 0
+    return text[:m.start()], kind
 
 
 class NodeType(Enum):
@@ -73,6 +111,10 @@ class NodeType(Enum):
     ASSOCIATE_CONSTRUCT = auto()
     # Likewise appended last: an OpenMP sentinelled directive (F2018 6.2).
     OMP_DIRECTIVE = auto()
+    # Likewise appended last: SELECT TYPE / SELECT RANK (F2018 11.1.3).
+    # Reusing SELECT_CASE would be a lie — the construct is a different
+    # statement with different branch guards.
+    SELECT_TYPE = auto()
 
 
 # ── AST Node base ──────────────────────────────────────────────────
@@ -108,6 +150,7 @@ class Subroutine(ASTNode):
     entries: list = field(default_factory=list)
     alternate_returns: int = 0  # number of * alternate return labels
     is_entry: bool = False       # True when parsed from an ENTRY statement
+    result_name: str = ""        # ENTRY's RESULT(name) clause (empty if none)
     is_elemental: bool = False
     is_pure: bool = False
     is_bind_c: bool = False           # BIND(C): C calling convention
@@ -172,6 +215,17 @@ class FortranType:
     base: str = ""             # INTEGER, REAL, DOUBLE PRECISION, COMPLEX, LOGICAL, CHARACTER, TYPE(name)
     kind: int = 0              # KIND value (0 = default)
     length: int = 0            # CHARACTER length
+    length_specified: bool = False  # True when the declaration WROTE a LEN
+                               # (``CHARACTER(LEN=0)`` / ``CHARACTER*0``).
+                               # ``length == 0`` alone cannot say it: a bare
+                               # ``CHARACTER`` also carries 0 there, and the
+                               # standard gives that the default LEN of 1
+                               # (F2018 7.4.4.2).  Without this flag an
+                               # explicit zero length was silently compiled
+                               # as a 1-character object (measured:
+                               # ``character(len=0) :: t0``,
+                               # gfortran.dg/repeat_2.f90, where
+                               # ``REPEAT(t0,1)`` became one blank).
     deferred: bool = False     # True for CHARACTER(LEN=:) — the length type
                                # parameter is deferred (allocatable/pointer)
     is_array: bool = False
@@ -183,6 +237,7 @@ class FortranType:
             "base": self.base,
             "kind": self.kind,
             "length": self.length,
+            "length_specified": self.length_specified,
             "deferred": self.deferred,
             "is_array": self.is_array,
             "dimensions": list(self.dimensions),
@@ -218,7 +273,8 @@ class FortranType:
     @staticmethod
     def from_decl(var_type: str, kind: int, length: int,
                   dimension: Optional[list] = None,
-                  deferred: bool = False) -> 'FortranType':
+                  deferred: bool = False,
+                  length_specified: bool = False) -> 'FortranType':
         """Create from legacy Declaration fields, returning the best subtype.
 
         ``dimension`` is a list of dimension specs, so its absence is spelled
@@ -235,6 +291,7 @@ class FortranType:
         dims = list(dimension) if dimension else []
         if upper == "CHARACTER":
             return CharacterType(base="CHARACTER", kind=kind, length=length,
+                                 length_specified=length_specified,
                                  deferred=deferred, is_array=is_arr,
                                  dimensions=dims)
         if upper.startswith("TYPE("):
@@ -316,6 +373,13 @@ class Declaration(ASTNode):
     length_deferred: bool = False  # True for CHARACTER(LEN=:) — the length type
                              # parameter is deferred (allocatable/pointer); the
                              # length is set at ALLOCATE(CHARACTER(LEN=expr)).
+    length_specified: bool = False  # True when the declaration wrote a LEN
+                             # suffix at all (``(LEN=n)`` / ``(n)`` / ``*n``).
+                             # It is what makes ``length == 0`` unambiguous:
+                             # a bare ``CHARACTER`` also records 0 there and
+                             # means the default LEN of 1 (F2018 7.4.4.2),
+                             # while ``CHARACTER(LEN=0)`` means zero.  See
+                             # FortranType.length_specified.
     is_polymorphic: bool = False  # Declared CLASS(t) rather than TYPE(t): the
                              # entity is polymorphic (F2018 R702).  The
                              # declared type is normalized to TYPE(t), but a
@@ -412,6 +476,20 @@ class Call(ASTNode):
     # holds the trailing component name; without it the statement parsed as
     # ``CALL test`` — no arguments at all.
     called_via: Any = None
+    # Indices into ``args`` of actual arguments that were written as a
+    # PARENTHESIZED group (``CALL foo((x), x)``).  Parentheses around a
+    # designator make it an expression, not a variable (F2018 R1520), so the
+    # actual has no definable storage: its value is copied to a temporary
+    # across the call and the callee's writes never reach the source object.
+    # The fact cannot be recovered downstream — the expression parser drops
+    # the parentheses — so it is recorded where they are still visible.
+    paren_args: list = field(default_factory=list)
+    # Indices into ``args`` written as ``%VAL(expr)`` — the legacy DEC/Intel
+    # vendor extension that passes the VALUE by value instead of by
+    # reference, whatever the callee declares.  Recorded as an INDEX because
+    # it is a property of the ARGUMENT SLOT, not of the expression: the
+    # expression is the ordinary one inside the parentheses.
+    by_val_args: list = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.CALL
@@ -472,6 +550,9 @@ class AssociateConstruct(ASTNode):
     name: str = ""            # optional construct name ([name:] ASSOCIATE)
     associations: list = field(default_factory=list)  # List[Association]
     body: list = field(default_factory=list)
+    # Label on END ASSOCIATE.  The construct's terminating statement may be a
+    # GOTO target (F2018 11.1.6.6), which means "just after the construct".
+    end_label: int = 0
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.ASSOCIATE_CONSTRUCT
@@ -555,6 +636,13 @@ class IoStatement(ASTNode):
     end_label: int = 0
     err_label: int = 0
     iostat_var: Any = ""
+    iomsg_var: Any = ""  # IOMSG= CHARACTER target (F2018 R1213)
+    # Non-advancing input: EOR= is a statement label and SIZE= an INTEGER
+    # output variable (F2018 R1213).  size_out_var is NOT the INQUIRE query
+    # ``size_var`` — one name must not mean an output in one statement and a
+    # query in another.
+    eor_label: int = 0
+    size_out_var: Any = ""
     rec: Any = None
     pos: Any = None  # stream I/O position (POS=)
     file: str = ""
@@ -566,6 +654,8 @@ class IoStatement(ASTNode):
     position: str = ""
     action: str = ""
     delim: str = ""
+    sign: str = ""
+    decimal: str = ""
     pad: str = ""
     advance: str = ""
     nml_group: str = ""
@@ -636,9 +726,34 @@ class SelectCase(ASTNode):
     expression: Any = None
     cases: list = field(default_factory=list)  # list of (case_expr, body)
     default_body: list = field(default_factory=list)
+    # Label on END SELECT.  The construct's terminating statement may be a
+    # GOTO target (F2018 11.1.6.2), which means "just after the construct" —
+    # the same fact ``IfBlock.endif_label`` records for END IF.
+    end_label: int = 0
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.SELECT_CASE
+
+
+@dataclass
+class SelectType(ASTNode):
+    """SELECT TYPE / SELECT RANK construct (F2018 11.1.3).
+
+    ``selector`` is the selector expression; ``name`` is its associate name
+    (the name written before ``=>``, or the selector's own name when none is
+    written).  ``branches`` holds ``{"guard": {...}, "body": [...]}`` entries:
+    the guard is ``{"kind": "type_is"|"class_is"|"rank", "spec": <text>,
+    "rank": <int or -1>, "is_default": bool}``.  ``default_body`` is the
+    ``CLASS DEFAULT`` / ``RANK DEFAULT`` branch.
+    """
+    selector: Any = None
+    name: str = ""
+    branches: list = field(default_factory=list)
+    default_body: list = field(default_factory=list)
+    is_rank: bool = False
+
+    def __post_init__(self) -> None:
+        self.node_type = NodeType.SELECT_TYPE
 
 
 @dataclass
@@ -670,12 +785,15 @@ class Allocate(ASTNode):
     are statement-level for the same reason ``stat_var`` always was.
     ``source`` is the ``SOURCE=`` expression (the allocation object's shape AND
     its initial values); ``mold`` is the ``MOLD=`` expression (shape and type
-    parameters only — no values are copied).
+    parameters only — no values are copied); ``errmsg`` is the ``ERRMSG=``
+    character variable (R928), which receives the error-condition message
+    when the statement fails (F2018 9.7.1.1).
     """
     allocations: list = field(default_factory=list)  # list of {"name": var_name, "shape": [exprs]}
     stat_var: str = ""  # STAT= variable name
     source: Any = None  # SOURCE= expression (R928), or None
     mold: Any = None    # MOLD= expression (R928), or None
+    errmsg: Any = None  # ERRMSG= character variable (R928), or None
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.ALLOCATE
@@ -690,6 +808,7 @@ class Deallocate(ASTNode):
     # flattened to the bare name.
     allocations: list = field(default_factory=list)
     stat_var: str = ""
+    errmsg: Any = None  # ERRMSG= character variable (R928), or None
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.DEALLOCATE
@@ -838,6 +957,9 @@ class FunctionCall(ASTNode):
     # generic reference the actuals must resolve stayed untyped
     # (``gap_generic_function_keyword_actual``).
     keyword_args: list = field(default_factory=list)
+    # See ``Call.paren_args``: the actuals written as a parenthesized group,
+    # which are expressions (temporary copy) rather than designators.
+    paren_args: list = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.FUNCTION_CALL
@@ -874,6 +996,11 @@ class TypeMember:
     initial_value: Any = None
     is_pointer: bool = False
     is_allocatable: bool = False
+    # Declared ``CLASS(t)`` (F2018 R702): the component is polymorphic.  The
+    # type NAME is normalized to the equivalent ``TYPE(t)`` (the declared type
+    # is the same either way), so this flag is the only place the polymorphism
+    # survives — see ``HirStructureMember.is_polymorphic``.
+    is_polymorphic: bool = False
     # Procedure-pointer component (F2018 R741) declared NOPASS.  Only
     # meaningful when *var_type* is ``PROCEDURE(iface)``: absent the spec, the
     # interface's FIRST dummy is the passed-object dummy (F2018 7.5.1.1), so a
@@ -912,6 +1039,18 @@ class TypeBoundProcedure:
     nopass: bool = False
     pass_arg: str = ""
     generics: list = field(default_factory=list)
+    #: ``DEFERRED`` (R446): the binding names an INTERFACE, not a procedure
+    #: of this code.  A defined-I/O generic whose specific is deferred has
+    #: no procedure this build could call (F2018 12.6.4.8.3).
+    deferred: bool = False
+    #: ``procedure (iface-name) :: binding`` (R446): the interface-name names
+    #: the binding's procedure when there is no ``=> target`` — in particular
+    #: for a DEFERRED binding, whose implementing procedure is chosen at run
+    #: time and therefore does not exist in this code's call table.  The
+    #: interface statement is then the ONLY declaration of that procedure's
+    #: result type and dummies (F2018 15.4.3.2), so it is recorded here rather
+    #: than discarded.
+    iface: str = ""
 
 
 @dataclass
@@ -924,6 +1063,19 @@ class TypeDeclaration(ASTNode):
     # (list of TypeBoundProcedure).  Without them a call ``obj%binding(...)``
     # has no declaration to resolve against at all.
     bindings: list = field(default_factory=list)
+    # FINAL procedure names declared in the type's CONTAINS block
+    # (``final :: s1, s2``, F2018 R454), lowercased, in declaration order.
+    # The subroutines are INVOKED — not called by name — when an object of
+    # this type is finalized (F2018 7.5.3.2 / 9.7.3.2), so they are not
+    # bindings: they have no ``%name`` a reference could write.
+    finals: list = field(default_factory=list)
+    # EXTENDS(parent) — the parent type's name (lower case, empty when the
+    # type has none).  A derived type EXTENDS another in F2018 7.5.1: the
+    # child object CONTAINS the parent component, and every component of the
+    # parent is a component of the child (the part reference ``child%pcomp``
+    # resolves up the chain).  Recorded from the type statement's
+    # type-attr-spec-list, which is where the standard puts it.
+    extends: str = ""
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.TYPE_DECLARATION
@@ -944,6 +1096,10 @@ class InterfaceBlock(ASTNode):
     """Fortran INTERFACE block: INTERFACE [name] ... END INTERFACE"""
     name: str = ""
     procedures: list = field(default_factory=list)  # list of specific procedure names
+    # The subset named by a ``module procedure`` statement: module procedures
+    # of the module declaring the block (F2018 R1507).  A specific named by
+    # an interface BODY instead is an EXTERNAL procedure the block declares.
+    module_procedures: list = field(default_factory=list)
     bind_c_names: dict = field(default_factory=dict)  # proc_name → C symbol (BIND(C, NAME=...))
     # proc_name → Fortran result type of a TYPE-PREFIXED interface function
     # (``LOGICAL FUNCTION SELECT_PROC_TYPE(...)`` → "LOGICAL").  That prefix
@@ -952,6 +1108,33 @@ class InterfaceBlock(ASTNode):
     # it.  A bare ``FUNCTION F(...)`` declares its type inside the body and
     # is absent here.
     proc_return_types: dict = field(default_factory=dict)
+    # proc_name → the FUNCTION's RESULT variable name (``RESULT(bar)``, lower-
+    # cased; absent when the head writes no RESULT clause).  The interface
+    # body is the procedure's declaration (F2018 15.4.3.2), so this is the
+    # only statement of the name a separate module procedure's body assigns
+    # to reach the function result.
+    proc_result_names: dict = field(default_factory=dict)
+    # proc_name → {dummy name → declared type text} (``CLASS(*)``,
+    # ``INTEGER``, ``TYPE(t)``).  An interface body IS the declared procedure
+    # (F2018 15.4.3.2), so a call THROUGH a ``PROCEDURE(iface)`` dummy takes
+    # each actual's ABI from here — the same rule a declared callee's dummy
+    # list states for a direct call.
+    proc_param_types: dict = field(default_factory=dict)
+    # proc_name → {dummy name → rank} from the same entity declarations (a
+    # ``class(*)`` dummy's rank decides whether the call site builds a scalar
+    # or an array descriptor).
+    proc_param_ranks: dict = field(default_factory=dict)
+    # proc_name → {dummy name → CHARACTER length}: -1 assumed (``len=*``),
+    # -2 deferred (``len=:``), N a fixed length, 0 not a CHARACTER.  The
+    # length is a type parameter of the DUMMY's declaration (F2018 15.4.3.2),
+    # so a body reconstructed from this interface — a separate module
+    # procedure writes no declaration of its own — must take it from here or
+    # every CHARACTER dummy becomes one byte wide.
+    proc_param_lengths: dict = field(default_factory=dict)
+    # proc_name → {dummy name → dimension spec list}: the SHAPE as the
+    # interface body wrote it (``":"`` assumed, an int, or a symbolic bound).
+    # The rank alone loses ``a(3:)``'s lower bound.
+    proc_param_dims: dict = field(default_factory=dict)
     bind_c_params: dict = field(default_factory=dict)  # proc_name → [(param, cpp_type_str, is_value)]
     # proc_name → the C++ type its RESULT crosses as (``f2c_r8`` for a
     # ``real(c_double)`` result).  The result declaration lives in the

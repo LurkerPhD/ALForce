@@ -8,28 +8,39 @@ Covers: WRITE, PRINT, READ, OPEN, CLOSE, INQUIRE, REWIND, BACKSPACE, ENDFILE.
 """
 
 from __future__ import annotations
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import (Any, Callable, Dict, Iterator, List, Optional,
+                    Tuple, Union)
 import re
 
 from src.cpp_ir.nodes import (
     CppStatement, CppExprStmt, CppWriteStmt, CppReadStmt,
+    CppDefinedIoWriteStmt, CppIolengthStmt,
     CppOpenStmt, CppCloseStmt, CppInquireStmt,
     CppRewindStmt, CppBackspaceStmt, CppEndfileStmt,
 )
 from src.cpp_ir.cpp_types import (
-    CppNamedType, CppArrayType, CppType, is_aliased_logical_cpp_type,
-    is_logical_cpp_type,
+    CppNamedType, CppArrayType, CppStringType, CppType,
+    is_aliased_logical_cpp_type, is_logical_cpp_type,
+    is_scalar_descriptor_type,
 )
 from src.cpp_ir.expressions import (
     CppAsLogical, CppFunctionCall, CppLiteral, CppExpression, CppVariableRef,
+    CppLambdaExpr, CppMemberAccess,
 )
 from src.hir.nodes import (
     HirMemberAccess, HirVariable, HirArrayRef, HirFunctionCall, HirExpr,
-    HirIoStmt, HirStmt, HirSubstringRef,
+    HirIoStmt, HirStmt, HirSubstringRef, HirLiteral,
 )
+from src.hir.bindings import (DEFINED_IO_WRITE_FORMATTED,
+                              defined_io_specific)
+from src.hir.owning import descriptor_element_type as _descriptor_element_type
+from src.hir.proc_owner import module_proc_owner as _module_proc_owner
+from src.pipeline_utils import try_int as _try_int
+from src.abi.mangle import safe_ident as _safe_ident
 from src.lowering.expr_hir import lower_expr, LowerContext, external_module_var_ref
 from src.intrinsics import (FORTRAN_INTRINSIC_TO_C, intrinsic_module_constant_ref,
                            intrinsic_module_constant_value)
+from src.intrinsics import runtime_name as _rn
 
 
 # ── Fortran format string → C++ string literal conversion ─────────
@@ -264,6 +275,23 @@ def _lower_iostat_spec(value: Any, ctx: LowerContext
     return lower_expr(value, ctx) or ""
 
 
+def _lower_iomsg_spec(value: Any, ctx: LowerContext) -> str:
+    """Render an IOMSG= target to the C++ object that names it.
+
+    IOMSG= is a default-CHARACTER variable (F2018 R1213), not an integer
+    code, so the emitted chain receives the OBJECT (the runtime sink binds
+    its data()/capacity()).  The name is resolved through the same reference
+    authority every other I/O object uses; an expression-dict designator
+    (array element / component) goes through ``lower_expr``.
+    """
+    if value is None or value == "":
+        return ""
+    if isinstance(value, str):
+        return _io_object_name(value, ctx)
+    expr = lower_expr(value, ctx)
+    return expr.render() if expr is not None else ""
+
+
 def _intrinsic_module_constant(name: str) -> Optional[str]:
     """C++ text for a USE, INTRINSIC-module named constant, else ``None``.
 
@@ -348,14 +376,22 @@ def _unit_str(unit: Any, ctx: Optional[LowerContext] = None,
             return ext_ref.render()
         return _cpp_var_name(unit.name, ctx)
     if isinstance(unit, str):
-        # Variable name as unit — resolve via symbol table cpp_name
+        # Variable name as unit — resolve through the ONE reference authority,
+        # not the symbol table's cpp_name column: a unit named by a bare
+        # identifier is that object, and the rules that rename it (the
+        # result-variable ``_ret_<unit>_`` mapping, own-module mangling,
+        # host association, keyword escapes) live in ``lower_expr``.  Asking
+        # cpp_name agreed on ordinary locals and disagreed on every renamed
+        # one — measured: gap_dg_make_unit's contained ``result(unit_number)``
+        # function counted ``_ret_get_unit_number_`` while INQUIRE/OPEN on
+        # the same name still read an undeclared ``unit_number``.
         c_ref = _intrinsic_module_constant(unit)
         if c_ref is not None:
             return c_ref
         ext_ref = external_module_var_ref(unit, ctx)
         if ext_ref is not None:
             return ext_ref.render()
-        return _cpp_var_name(unit, ctx)
+        return _io_object_name(unit, ctx)
     return str(unit)
 
 
@@ -393,6 +429,54 @@ def _resolve_fmt(fmt: str, fmt_label: int,
     return raw
 
 
+def _char_kind_of_expr(expr: Any) -> str:
+    """CHARACTER kind from the EXPRESSION's own resolved type.
+
+    The symbol table answers every declared entity, but a FUNCTION RESULT
+    variable is not among them: its slot is declared by the unit prologue
+    from the unit's return type.  ``ExprTypeResolutionPass`` still records
+    the type on every expression (invariant 7), so the internal-file
+    question is asked of that when the name lookup is inconclusive — the
+    same typed-expression authority every other consumer reads.
+    """
+    from src.cpp_ir.cpp_types import CppArrayType, CppStringType
+    t = getattr(expr, 'cpp_type', None)
+    if isinstance(t, CppStringType):
+        return "scalar"
+    if isinstance(t, CppArrayType) and isinstance(t.element_type,
+                                                  CppStringType):
+        return "array"
+    return ""
+
+
+def _char_internal_file_is_array(internal_file: Any, iname: str,
+                                 ctx: LowerContext) -> bool:
+    """True when the internal-file reference denotes MORE THAN ONE element.
+
+    F2018 12.6.2.2: a character-array internal file's records are its
+    elements.  Whether the reference is the whole array, a SECTION, or ONE
+    element is a property of the reference, not of the name: ``bufs(i)`` is a
+    single record even though ``bufs`` is declared an array, and
+    ``r(3:9,1)`` is a section even though the expression-type pass types an
+    ``HirArrayRef`` by its ELEMENT (so its resolved cpp_type is the scalar
+    element type, not the section's array type).  The two facts the lowering
+    itself uses to tell them apart are consulted here: the declared type of
+    the name (the symbol table) and the reference's own subscripts — a
+    triplet (``[lo, hi]`` pair) makes it a section, all-scalar subscripts
+    make it an element.
+    """
+    kind = _char_kind_of(iname, ctx)
+    if kind != "array":
+        # Not an array name (or unknown): the expression's resolved type is
+        # the only remaining authority — a FUNCTION RESULT variable has no
+        # symbol-table entry of its own.
+        return _char_kind_of_expr(internal_file) == "array"
+    indices = getattr(internal_file, 'indices', None)
+    if not indices:
+        return True   # whole array
+    return any(isinstance(i, (list, tuple)) for i in indices)
+
+
 def _char_kind_of(name: str, ctx: LowerContext) -> str:
     """Classify a name's CHARACTER kind (for internal-I/O disambiguation).
 
@@ -421,6 +505,44 @@ def _char_kind_of(name: str, ctx: LowerContext) -> str:
 # ═══════════════════════════════════════════════════════════════════
 # Main entry point
 # ═══════════════════════════════════════════════════════════════════
+
+def _fmt_operand_is_char(stmt: HirIoStmt) -> bool:
+    """Whether the FMT= expression operand is CHARACTER.
+
+    F2018 R1209 makes FMT= a character expression, but the legacy ``nH``
+    Hollerith form stores the format's characters in a NUMERIC object
+    (``integer :: a(1,3); write(t, fmt=a(1,2))``), so the operand's declared
+    type is what says how its text is read: a CHARACTER object states a
+    length, every other type carries its characters in its own storage bytes.
+    """
+    from src.cpp_ir.cpp_types import (
+        CppArrayType as _CATf, CppStringType as _CSTf)
+    t = getattr(getattr(stmt, 'fmt_expr', None), 'cpp_type', None)
+    if isinstance(t, _CATf):
+        t = t.element_type
+    return isinstance(t, _CSTf)
+
+
+def _fmt_operand_type(stmt: HirIoStmt) -> Any:
+    """The FMT= expression operand's declared C++ type (``None`` if unset)."""
+    return getattr(getattr(stmt, 'fmt_expr', None), 'cpp_type', None)
+
+
+def _fmt_operand_is_array(stmt: HirIoStmt) -> bool:
+    """Whether the FMT= expression operand is an ARRAY of CHARACTER.
+
+    Such an operand states its format by CONCATENATING its elements in array
+    element order (F2018 R1304 — an array of characters is a character
+    expression), so it is not read through a length the way a scalar
+    CHARACTER object is.  The element type decides it is a format at all
+    (a NUMERIC array is the Hollerith form), and the ARRAY-ness decides which
+    of the two character readings applies.
+    """
+    from src.cpp_ir.cpp_types import (
+        CppArrayType as _CATa, CppStringType as _CSTa)
+    t = _fmt_operand_type(stmt)
+    return isinstance(t, _CATa) and isinstance(t.element_type, _CSTa)
+
 
 def _resolve_io_fmt(stmt: HirIoStmt, fmt_raw_orig: str,
                     format_labels: Dict[int, str], ctx: LowerContext
@@ -496,6 +618,38 @@ def _is_logical_item(item: HirExpr) -> bool:
     return is_logical_cpp_type(_io_item_element_type(item))
 
 
+def _narrow_integer_item(item: HirExpr, lowered: CppExpression
+                         ) -> CppExpression:
+    """Restate a NARROW INTEGER item at its declared width.
+
+    A Fortran INTEGER(1)/(2) expression is a C++ narrow type, but C++'s
+    integral PROMOTION widens it in any arithmetic (``-i1`` is an ``int``,
+    ``i1 + i2`` is an ``int``), so the value handed to the I/O runtime is a
+    4-byte int.  The Z/O/B edit descriptors output the value's STORED bit
+    pattern, whose width is the declared one (F2018 13.7.5; gfortran prints
+    ``-1_1`` under ``Z4`` as ``  FF``, ``-1_2`` under ``Z5`` as `` FFFF``),
+    and the runtime selects that width from the C++ type it receives
+    (``sizeof(T)`` in write.h's Z marker path).  Restating the declared width
+    is therefore the lowering's job — the same widening rule the unformatted
+    path applies in the opposite direction — and it reads the width from the
+    item's resolved TYPE, never from the expression's spelling.
+    """
+    from src.cpp_ir.cpp_types import (CppFundamentalType as _CFT,
+                                      is_integer_cpp_type as _is_int)
+    from src.abi.names import int_cast_type_name as _icn
+    t = getattr(item, 'cpp_type', None)
+    if not _is_int(t):
+        return lowered
+    # The width is the type's own SIZE (bytes), the structured fact the type
+    # carries — never a comparison against a rendered type name.  Only the
+    # kinds NARROWER than C++'s promoted int need the restatement; a 4-byte
+    # (or wider) value already arrives at its declared width.
+    width = getattr(t, 'size', 0) or 0
+    if width not in (1, 2):
+        return lowered
+    return CppFunctionCall(name=_icn(width), args=[lowered], is_intrinsic=True)
+
+
 def _lower_io_items(io_type: str, io_items: List[Optional[HirExpr]],
                     ctx: LowerContext,
                     is_formatted: bool = True,
@@ -532,13 +686,38 @@ def _lower_io_items(io_type: str, io_items: List[Optional[HirExpr]],
     ctx.in_io_list = True
     if io_type == "READ":
         ctx.is_read_context = True
-    item_exprs = []
+    item_exprs: List[CppExpression] = []
     for item in io_items:
         if item is None:
             continue
         for sub in _expand_derived_type_item(item, ctx, is_formatted):
+            # An ARRAY of a derived type is expanded component-wise too
+            # (F2018 12.6.4.8: each element contributes its components, in
+            # element order).  ``_expand_derived_type_item`` cannot state
+            # that for a CARRIER it cannot subscript — an array-valued
+            # function result, a section — so the component walk is spelled
+            # here as the runtime's ``part_ref_rows`` group over the whole
+            # array, which is the same view family a whole-array part
+            # reference emits.  The runtime has no Fortran knowledge of a
+            # struct's fields, which is why this must happen here.
+            #
+            # ONE group, not one view per component: the elements are the
+            # OUTER walk (F2018 12.6.4.8 — "in element order"), so emitting
+            # a separate view per component made the write path visit the
+            # array once per component, i.e. component-major (measured:
+            # gap_dg_array_memcpy_5's ``print *, a`` gave ``0 0 uvwxyz``
+            # where gfortran gives ``0 uvw 0 xyz``).
+            _paths = _derived_array_component_paths(sub, ctx) \
+                if is_formatted else None
+            if _paths:
+                _arr = lower_expr(sub, ctx)
+                if _arr is not None:
+                    item_exprs.append(_part_ref_row_group(_arr, _paths))
+                    continue
             e = lower_expr(sub, ctx)
             if e is not None:
+                if io_type in ("WRITE", "PRINT"):
+                    e = _narrow_integer_item(sub, e)
                 if logical_tag is not None and logical_tag(sub):
                     e = CppAsLogical(inner=e)
                 item_exprs.append(e)
@@ -561,33 +740,181 @@ _OBJECT_EXPR_TYPES = (HirVariable, HirArrayRef, HirMemberAccess,
 
 
 def _derived_type_components(expr: HirExpr, ctx: LowerContext
-                             ) -> Optional[List[Tuple[str, CppType, list]]]:
-    """Return ``(member_name, CppType, extents)`` in declaration order if
+                             ) -> Optional[List[Tuple[Tuple[str, ...],
+                                                     CppType, list]]]:
+    """Return ``(member_path, CppType, extents)`` in declaration order if
     *expr* is a derived-type expression; ``None`` otherwise.
 
     The component layout authority is the lowering context's struct tables
     (built by ``LowerToCppIRPass`` from ``ctx.struct_defs``):
     ``struct_types`` gives declaration order (each entry a
-    ``(component_name, declared_default)`` pair), ``struct_members`` gives each
-    member's CppType and C-array extents.  Never re-derive the layout from
-    the HIR.
+    ``(component_name, declared_default)`` pair) and, in its ``layout``, how
+    those components are grouped in the generated C++ struct;
+    ``struct_members`` gives each member's CppType and C-array extents.
+    Never re-derive the layout from the HIR.
+
+    The path is a TUPLE because an EXTENDS parent's components are not
+    members of the child type: F2018 7.5.1 makes a child object CONTAIN a
+    parent component, which the emitter spells as a member named after the
+    parent type, so ``comp2``'s inherited ``i`` is reached as
+    ``comp2.parent.i`` — reading it as a direct member of the child found
+    nothing and the component silently vanished from a derived-type I/O list
+    (measured: gap_dg_defined_assignment_8 printed only the child's own
+    ``aa`` where gfortran printed ``i`` and ``aa``).
     """
     t = getattr(expr, 'cpp_type', None)
     if not isinstance(t, CppNamedType) or not t.name:
         return None
-    sm = (ctx.struct_members or {}).get(t.name.lower())
+    return _components_of_type(t.name, ctx)
+
+
+def _components_of_type(type_name: str, ctx: LowerContext
+                        ) -> Optional[List[Tuple[Tuple[str, ...],
+                                                 CppType, list]]]:
+    """``_derived_type_components``' answer for a named type.
+
+    Split out because an I/O list item can be an ARRAY of a derived type
+    whose own ``cpp_type`` is the container, not the element — the
+    component layout it needs is the ELEMENT type's.
+    """
+    sm = (ctx.struct_members or {}).get(type_name.lower())
     if not sm:
         return None
-    order = (ctx.struct_types or {}).get(t.name.lower())
+    order = (ctx.struct_types or {}).get(type_name.lower())
     if not order:
         return None
-    comps = []
-    for mname, _declared_default in order:
-        info = sm.get(mname)
-        if info is None:
-            continue
-        comps.append((mname, info[0], list(info[1]) if info[1] else []))
+    comps: List[Tuple[Tuple[str, ...], CppType, list]] = []
+
+    def collect(nodes: Any, table: Dict[str, Any],
+                prefix: Tuple[str, ...]) -> None:
+        for node in nodes:
+            if node[0] == "group":
+                _pname = str(node[1]).lower()
+                collect(node[2],
+                        (ctx.struct_members or {}).get(_pname) or {},
+                        prefix + (_pname,))
+                continue
+            info = table.get(node[1])
+            if info is None:
+                continue
+            comps.append((prefix + (node[1],), info[0],
+                          list(info[1]) if info[1] else []))
+
+    layout = getattr(order, 'layout', None)
+    if layout:
+        collect(layout, sm, ())
+    else:
+        for mname, _declared_default in order:
+            info = sm.get(mname)
+            if info is None:
+                continue
+            comps.append(((mname,), info[0], list(info[1]) if info[1] else []))
     return comps or None
+
+
+def _derived_array_component_paths(item: HirExpr, ctx: LowerContext
+                                   ) -> Optional[List[Tuple[str, ...]]]:
+    """Component paths of an ARRAY of a derived type, or ``None``.
+
+    The rule is ``_expand_derived_type_item``'s, applied to the array's
+    ELEMENT type: an array of a derived type contributes every element's
+    components, in element order (F2018 12.6.4.8).  Answering the paths
+    (rather than spelled member accesses) lets the caller emit the runtime's
+    ``part_ref`` view over the whole array, which is the one form that works
+    when the array is not a nameable designator — an array-valued function
+    result or a section.
+
+    An intrinsic-element array answers ``None``: it is one item already.
+    """
+    t = getattr(item, 'cpp_type', None)
+    t = _descriptor_element_type(t) if t is not None else None
+    if not isinstance(t, CppArrayType):
+        return None
+    elem = t.element_type
+    if not _is_struct_cpp_type(elem, ctx):
+        return None
+    if not isinstance(elem, CppNamedType):
+        return None
+    comps = _components_of_type(elem.name, ctx)
+    if comps is None:
+        return None
+    return [path for path, _mtype, _ext in comps]
+
+
+def _part_ref_component(arr: CppExpression,
+                        path: Tuple[str, ...]) -> CppExpression:
+    """``f2c::part_ref(arr, [](auto& _e) { return _e.<path>; })``."""
+    return CppFunctionCall(
+        name=_rn("PART_REF"),
+        args=[arr, _part_accessor(path)],
+        is_intrinsic=True)
+
+
+def _part_ref_row_group(arr: CppExpression,
+                        paths: List[Tuple[str, ...]]) -> CppExpression:
+    """``f2c::part_ref_rows_of(arr, <accessor>, <accessor>, ...)``.
+
+    ONE item whose walk is PER ELEMENT over every accessor — what a
+    derived-type array's I/O list contribution requires (F2018 12.6.4.8:
+    each element's components, in element order).  See ``part_ref_rows`` in
+    part_ref.h for why per-component views cannot state that.
+    """
+    return CppFunctionCall(
+        name=_rn("PART_REF_ROWS"),
+        args=[arr] + [_part_accessor(path) for path in paths],
+        is_intrinsic=True)
+
+
+def _part_accessor(path: Tuple[str, ...]) -> CppExpression:
+    """``[](auto& _e) -> auto& { return _e.<path>; }`` — one component.
+
+    The accessor is a CHAIN of member accesses rooted at the lambda
+    parameter; each link takes the previous NODE as its target.  Wrapping it
+    in a ``CppLiteral`` again rendered the node's own repr, so a path of two
+    or more links emitted ``CppMemberAccess(target=CppLiteral(...),
+    member='a').b`` — an expression the C++ compiler cannot parse (measured:
+    gap_dg_dtio_7's inherited component of an array of an extension type).
+    """
+    body: CppExpression = CppLiteral(value="_e")
+    for mname in path:
+        body = CppMemberAccess(target=body, member=_safe_ident(mname))
+    return CppLambdaExpr(capture="&", params=["auto& _e"], body=body,
+                         return_type="auto&")
+
+
+def _component_access(item: HirExpr, path: Tuple[str, ...],
+                      cpp_type: CppType) -> HirMemberAccess:
+    """The member access *path* names, rooted at *item*."""
+    node: HirExpr = item
+    last = len(path) - 1
+    for i, mname in enumerate(path):
+        node = HirMemberAccess(target=node, member=mname,
+                               cpp_type=cpp_type if i == last else None)
+    assert isinstance(node, HirMemberAccess)
+    return node
+
+
+def _const_extent_ints(extents: list) -> Optional[List[int]]:
+    """The extents as integers, or ``None`` when any is not a constant.
+
+    Only a constant extent lets the caller ENUMERATE an array's elements,
+    which is what expanding an array of a derived type requires.  A
+    run-time extent has no such enumeration, and its caller keeps the
+    object whole rather than guessing a count (invariant 8).
+    """
+    out: List[int] = []
+    for e in extents or []:
+        s = str(e).strip()
+        if not re.fullmatch(r"\d+", s):
+            return None
+        out.append(int(s))
+    return out or None
+
+
+def _is_struct_cpp_type(t: Any, ctx: LowerContext) -> bool:
+    """Whether *t* names a derived type this build has a component layout for."""
+    return (isinstance(t, CppNamedType) and bool(t.name)
+            and bool((ctx.struct_members or {}).get(t.name.lower())))
 
 
 def _expand_derived_type_item(item: HirExpr, ctx: LowerContext,
@@ -598,9 +925,13 @@ def _expand_derived_type_item(item: HirExpr, ctx: LowerContext,
     formatted / list-directed I/O a derived-type item without defined I/O
     is transferred component by component, each component consuming one
     data edit descriptor; nested derived-type components expand
-    recursively.  Array components stay a single item — the runtime's
-    array path already consumes one descriptor per element.  Unformatted
-    I/O never expands (the whole value is one binary record).
+    recursively.  An array of an INTRINSIC type stays a single item — the
+    runtime's array path already consumes one descriptor per element.  An
+    array whose ELEMENT is a DERIVED type is expanded per element, which is
+    the same rule one level down: its elements are derived-type objects, so
+    each of them contributes its own components (and its own designator,
+    ``d(1)%k%j`` — F2018 12.6.4.8).  Enumeration needs constant extents;
+    a run-time extent keeps the object whole.
     """
     if not is_formatted:
         return [item]
@@ -612,14 +943,36 @@ def _expand_derived_type_item(item: HirExpr, ctx: LowerContext,
     if comps is None:
         return [item]
     expanded: List[HirExpr] = []
-    for mname, mtype, extents in comps:
-        child = HirMemberAccess(target=item, member=mname)
-        child.cpp_type = mtype
-        if extents or isinstance(mtype, CppArrayType):
-            # Array component (fixed-size C array / ALLOCATABLE): one item —
-            # the runtime iterates its elements, one descriptor per element.
-            expanded.append(child)
+    for path, mtype, extents in comps:
+        _elem_type = (mtype.element_type
+                      if isinstance(mtype, CppArrayType) else mtype)
+        _is_array = bool(extents) or isinstance(mtype, CppArrayType)
+        if _is_array and not _is_struct_cpp_type(_elem_type, ctx):
+            # Intrinsic-element array component: one item — the runtime
+            # iterates its elements, one descriptor per element.
+            expanded.append(_component_access(item, path, mtype))
             continue
+        if _is_array:
+            # Array of a DERIVED type: one item per ELEMENT, each expanded
+            # like any other derived-type object.  The element type's own
+            # rank is 0, so the recursion terminates.
+            _dims = _const_extent_ints(extents or getattr(mtype, 'extents', []))
+            if _dims is None:
+                expanded.append(_component_access(item, path, mtype))
+                continue
+            for _idx in sorted(
+                    _iter_extent_indices(_dims),
+                    key=lambda ix: tuple(ix)):
+                child = _component_access(item, path, _elem_type)
+                child.indices = [HirLiteral(value=i, lit_type="INTEGER")
+                                 for i in _idx]
+                child.has_subscript = True
+                sub = _expand_derived_type_item(child, ctx, is_formatted)
+                if sub == [child] and _derived_type_components(child, ctx):
+                    continue
+                expanded.extend(sub)
+            continue
+        child = _component_access(item, path, mtype)
         if _derived_type_components(child, ctx) is None:
             expanded.append(child)
         else:
@@ -627,6 +980,16 @@ def _expand_derived_type_item(item: HirExpr, ctx: LowerContext,
             expanded.extend(_expand_derived_type_item(child, ctx,
                                                       is_formatted))
     return expanded
+
+
+def _iter_extent_indices(dims: List[int]) -> Iterator[Tuple[int, ...]]:
+    """Every 1-based subscript tuple of a constant-shape array."""
+    if not dims:
+        yield ()
+        return
+    for _sub in _iter_extent_indices(dims[1:]):
+        for _i in range(1, dims[0] + 1):
+            yield (_i,) + _sub
 
 
 def _namelist_designator(item: HirExpr) -> str:
@@ -647,7 +1010,22 @@ def _namelist_designator(item: HirExpr) -> str:
         # unresolved member access must fail loudly, never lower to a name-less
         # designator that the runtime would silently key on "".
         assert item.target is not None, "a member access without a target"
-        return _namelist_designator(item.target) + "%" + item.member
+        _subs = ""
+        if item.indices:
+            _parts = [str(i.value) if isinstance(i, HirLiteral) else None
+                      for i in item.indices]
+            if all(p is not None for p in _parts):
+                _subs = "(" + ",".join(str(p) for p in _parts) + ")"
+        return _namelist_designator(item.target) + "%" + item.member + _subs
+    if isinstance(item, HirArrayRef):
+        # An ELEMENT of an array of a derived type is a designator in its own
+        # right: the group's data lines name `tracer(1)%sname`, so the
+        # subscript is part of the key the runtime matches on.
+        _parts = [str(i.value) if isinstance(i, HirLiteral) else None
+                  for i in item.indices]
+        if item.indices and all(p is not None for p in _parts):
+            return (f"{getattr(item, 'name', '') or ''}"
+                    f"({','.join(str(p) for p in _parts)})")
     return getattr(item, 'name', '') or ''
 
 
@@ -679,6 +1057,29 @@ def _lower_namelist_items(names: List[str], ctx: LowerContext
         ref = HirVariable(name=name)
         sym = ctx.global_symbols.get(name.lower()) if ctx.global_symbols else None
         ref.cpp_type = getattr(sym, 'cpp_type', None)
+        # A group member that is an ARRAY of a derived type is the same rule
+        # one element down: each element is a derived-type object and
+        # contributes its components under its own designator
+        # (``tracer(1)%sname`` — F2018 12.6.4.8).  ``_expand_derived_type_item``
+        # itself only sees the object it is handed, and an array's own type is
+        # a container, so the enumeration happens here.
+        _ct = ref.cpp_type
+        _elem = _ct.element_type if isinstance(_ct, CppArrayType) else None
+        if _is_struct_cpp_type(_elem, ctx):
+            _dims = _const_extent_ints(getattr(_ct, 'extents', []))
+            if _dims is not None:
+                for _idx in sorted(_iter_extent_indices(_dims),
+                                   key=lambda ix: tuple(ix)):
+                    elem = HirArrayRef(
+                        name=name,
+                        indices=[HirLiteral(value=i, lit_type="INTEGER")
+                                 for i in _idx])
+                    elem.cpp_type = _elem
+                    for sub in _expand_derived_type_item(elem, ctx, True):
+                        expr = lower_expr(sub, ctx)
+                        if expr is not None:
+                            out.append((_namelist_designator(sub), expr))
+                continue
         for sub in _expand_derived_type_item(ref, ctx, True):
             expr = lower_expr(sub, ctx)
             if expr is not None:
@@ -778,8 +1179,14 @@ def _resolve_internal_file_indexed(iname: str, internal_file: HirExpr,
     return internal_file_str, internal_file_lo, internal_file_hi
 
 def _resolve_internal_file(stmt: HirIoStmt, ctx: LowerContext
-                           ) -> Tuple[str, Optional[Union[int, CppExpression]], Optional[Union[int, CppExpression]], str]:
-    """Resolve an internal-file unit into ``(file_str, lo, hi, unit)`` bounds.
+                           ) -> Tuple[str, Optional[Union[int, CppExpression]], Optional[Union[int, CppExpression]], str, bool]:
+    """Resolve an internal-file unit into ``(file_str, lo, hi, unit, array)``.
+
+    ``array`` is True when the internal file is a CHARACTER ARRAY (or a
+    section of one).  Such a file's RECORDS are its elements, in array
+    element order (F2018 12.6.2.2) — a different transfer than one record
+    written into a scalar, so the emitter must stream records across the
+    elements rather than treat the object as one record.
 
     Returns ``(internal_file_str, internal_file_lo, internal_file_hi,
     unit_override)``.  ``unit_override`` is the C++ expression to use as the
@@ -815,16 +1222,131 @@ def _resolve_internal_file(stmt: HirIoStmt, ctx: LowerContext
     internal_file_lo = None
     internal_file_hi = None
     unit_override = ""
+    unit_is_array = False
     if internal_file is not None:
+        # A MEMBER-CHAIN designator (``d%date(1:4)``, F2018 R1203 through a
+        # component) names an object the bare name does not: ``d%date`` is a
+        # component of EVERY element when ``d`` is an array (a part reference,
+        # 9.7.2), and the substring range applies to each.  The expression
+        # authority already spells every such shape (member access, part
+        # reference, substring window), so it decides — reading ``name``
+        # alone emitted the component name as a free identifier
+        # (measured: gap_dg_arrayio_11's ``d%date(1:4)`` became ``date_``).
+        if isinstance(internal_file, HirSubstringRef) \
+                and internal_file.target is not None:
+            # A PART REFERENCE (F2018 9.7.2 — ``d%date`` with ``type(t) ::
+            # d(3)``, optionally substring-designated) denotes an ARRAY, so
+            # its records are its elements and the array builder takes it.
+            # The test is the one every part-reference decision uses.
+            from src.lowering.expr_hir import (
+                _is_array_designator as _iad, _elem_substr_section_expr,
+                _part_ref_view)
+            from src.intrinsics import runtime_name as _rn2
+            _is_arr = _iad(internal_file.target, ctx)
+            _mref: Optional[CppExpression] = None
+            if _is_arr and (internal_file.start is not None
+                            or internal_file.end is not None):
+                # A WRITE must land in the elements, so the target is the
+                # WRITE-THROUGH view of the same designator — the read-side
+                # helper materializes a copy (``elem_substr`` returns an
+                # owning array), which would swallow every character.
+                _sec = _part_ref_view(internal_file, ctx)
+                _lo = (lower_expr(internal_file.start, ctx)
+                       if internal_file.start is not None
+                       else CppLiteral(value="1"))
+                _hi = (lower_expr(internal_file.end, ctx)
+                       if internal_file.end is not None
+                       else CppLiteral(value="-1"))
+                if _sec is not None and _lo is not None and _hi is not None:
+                    _mref = CppFunctionCall(
+                        name=_rn2("ELEM_SUBSTR_VIEW"),
+                        args=[_sec, _lo, _hi], is_intrinsic=True)
+            elif _is_arr:
+                _mref = _part_ref_view(internal_file, ctx)
+            else:
+                _mref = lower_expr(internal_file, ctx)
+            if _mref is None:
+                from src.pipeline_utils import PipelineError
+                raise PipelineError(
+                    "cannot lower internal-file member designator")
+            return (_mref.render(), None, None, "", _is_arr)
+        if isinstance(internal_file, HirMemberAccess):
+            # A COMPONENT as the internal file (``write(tp%mess, *) x``,
+            # F2018 R1203 through a component).  Like the part-reference
+            # branch above, the designator is lowered by the expression
+            # authority and its RECORDS are its elements exactly when the
+            # component is an array — read from the DECLARED member type,
+            # never from the spelling.
+            from src.lowering.expr_hir import _member_declared_type
+            _mtype = _member_declared_type(ctx, internal_file)
+            _elem = _mtype.element_type \
+                if isinstance(_mtype, CppArrayType) else _mtype
+            if isinstance(_elem, CppStringType):
+                _mref = lower_expr(internal_file, ctx)
+                if _mref is None:
+                    from src.pipeline_utils import PipelineError
+                    raise PipelineError(
+                        "cannot lower internal-file component designator")
+                return (_mref.render(), None, None, "",
+                        isinstance(_mtype, CppArrayType))
         if hasattr(internal_file, 'name'):
             iname = internal_file.name.lower()
             substring_lo, substring_hi, has_substring = \
                 _resolve_internal_substring_bounds(internal_file, ctx)
-            if _char_kind_of(iname, ctx):
-                internal_file_str, internal_file_lo, internal_file_hi = \
-                    _resolve_internal_file_indexed(
-                        iname, internal_file, ctx, substring_lo,
-                        substring_hi, has_substring)
+            # CHARACTER at all?  Then whether its records are ONE element or
+            # several (see _char_internal_file_is_array — the reference, not
+            # the name, decides).
+            _ikind = _char_kind_of(iname, ctx) or \
+                _char_kind_of_expr(internal_file)
+            if _ikind:
+                if _char_internal_file_is_array(internal_file, iname, ctx):
+                    # More than one element (whole array or SECTION): the
+                    # reference IS the target — its records are its elements
+                    # — so it lowers through the ordinary expression
+                    # authority, which renders a whole name and every section
+                    # spelling (`.col`, `.slice`, strides) with one rule.  The
+                    # per-index path below reads each index as a scalar
+                    # expression, which a triplet is not.
+                    _arr_expr = lower_expr(internal_file, ctx)
+                    if _arr_expr is None:
+                        from src.pipeline_utils import PipelineError
+                        raise PipelineError(
+                            f"cannot lower internal-file array reference "
+                            f"{iname!r}")
+                    if getattr(internal_file, 'elem_substr_section', False):
+                        # A substring-designated SECTION (``cdate(:)(1:4)``,
+                        # F2018 R918): its records are the selected windows
+                        # of the elements, and a WRITE must land in them.
+                        # Materializing the range would write into a copy,
+                        # so the target is the write-through view of the
+                        # same designator.
+                        from src.lowering.expr_hir import (
+                            _elem_substr_section_expr)
+                        from src.intrinsics import runtime_name as _rn
+                        _sec = _elem_substr_section_expr(internal_file, ctx)
+                        _lo = (lower_expr(internal_file.start, ctx)
+                               if internal_file.start is not None
+                               else CppLiteral(value="1"))
+                        _hi = (lower_expr(internal_file.end, ctx)
+                               if internal_file.end is not None
+                               else CppLiteral(value="-1"))
+                        if _sec is None or _lo is None or _hi is None:
+                            from src.pipeline_utils import PipelineError
+                            raise PipelineError(
+                                f"cannot lower internal-file substring "
+                                f"section {iname!r}")
+                        internal_file_str = CppFunctionCall(
+                            name=_rn("ELEM_SUBSTR_VIEW"),
+                            args=[_sec, _lo, _hi],
+                            is_intrinsic=True).render()
+                    else:
+                        internal_file_str = _arr_expr.render()
+                    unit_is_array = True
+                else:
+                    internal_file_str, internal_file_lo, internal_file_hi = \
+                        _resolve_internal_file_indexed(
+                            iname, internal_file, ctx, substring_lo,
+                            substring_hi, has_substring)
             else:
                 # Non-CHARACTER expression used as the external unit — lower
                 # it through the same expression authority as every other
@@ -837,10 +1359,14 @@ def _resolve_internal_file(stmt: HirIoStmt, ctx: LowerContext
         elif isinstance(internal_file, str):
             kind = _char_kind_of(internal_file, ctx)
             if kind == "array":
-                internal_file_str = f"{_io_object_name(internal_file, ctx)}(1)"
+                # A `UNIT=`-spelled CHARACTER array is the same array internal
+                # file: its records are its elements.
+                internal_file_str = _io_object_name(internal_file, ctx)
+                unit_is_array = True
             elif kind == "scalar":
                 internal_file_str = _io_object_name(internal_file, ctx)
-    return internal_file_str, internal_file_lo, internal_file_hi, unit_override
+    return (internal_file_str, internal_file_lo, internal_file_hi,
+            unit_override, unit_is_array)
 
 def _extract_io_specifiers(stmt: HirIoStmt, ctx: LowerContext
                            ) -> Tuple[str, Union[str, CppExpression], int, int, str]:
@@ -862,7 +1388,8 @@ def _dispatch_io_statement(io_type: str, stmt: HirIoStmt, ctx: LowerContext,
                             rec_str: str, internal_file_str: str,
                             internal_file_lo: Optional[Union[int, CppExpression]],
                             internal_file_hi: Optional[Union[int, CppExpression]],
-                            fmt_expr: Optional[CppExpression]
+                            fmt_expr: Optional[CppExpression],
+                            internal_file_is_array: bool = False
                             ) -> Optional[List[CppStatement]]:
     """Dispatch an I/O statement to its lowering handler."""
     # ── Dispatch ──
@@ -871,17 +1398,25 @@ def _dispatch_io_statement(io_type: str, stmt: HirIoStmt, ctx: LowerContext,
                            iostat_var, err_label, end_label, advance,
                            rec_str, internal_file_str,
                            internal_file_lo, internal_file_hi,
-                           fmt_expr=fmt_expr)
+                           fmt_expr=fmt_expr,
+                           internal_file_is_array=internal_file_is_array)
     elif io_type == "READ":
         return _lower_read(stmt, ctx, unit, fmt, item_exprs,
                           iostat_var, err_label, end_label,
                           rec_str, internal_file_str,
-                          fmt_expr=fmt_expr)
+                          fmt_expr=fmt_expr,
+                          internal_file_is_array=internal_file_is_array)
     elif io_type == "OPEN":
         return _lower_open(stmt, unit, ctx)
     elif io_type == "CLOSE":
         return _lower_close(stmt, unit, ctx)
     elif io_type == "INQUIRE":
+        # IOLENGTH= (F2018 R1216) transfers nothing: it reports the item
+        # list's storage length, so it is a different statement from the
+        # unit-based INQUIRE and has its own node.
+        iolength = _iolength(stmt, ctx)
+        if iolength is not None:
+            return iolength
         return _lower_inquire(stmt, unit, ctx)
     elif io_type == "REWIND":
         return _lower_rewind(stmt, unit, ctx)
@@ -914,6 +1449,7 @@ def lower_io(stmt: HirIoStmt, ctx: LowerContext,
     io_type = stmt.io_type.upper()
     unit = _unit_str(stmt.unit, ctx, io_type)
     fmt_raw_orig = stmt.fmt or "*"
+    nml_group = getattr(stmt, 'nml_group', '') or ''
 
     fmt_raw, fmt_expr, fmt = _resolve_io_fmt(
         stmt, fmt_raw_orig, format_labels, ctx)
@@ -923,8 +1459,8 @@ def lower_io(stmt: HirIoStmt, ctx: LowerContext,
     no_format = not (getattr(stmt, 'fmt', '') or '') and not stmt.fmt_label
     is_formatted = (not no_format) or fmt_expr is not None
 
-    internal_file_str, internal_file_lo, internal_file_hi, unit_override = \
-        _resolve_internal_file(stmt, ctx)
+    internal_file_str, internal_file_lo, internal_file_hi, unit_override, \
+        internal_file_is_array = _resolve_internal_file(stmt, ctx)
     # List-directed output — an explicit "*" with no format expression —
     # formats LOGICAL items as " T"/" F" only when the emitter tags them
     # with f2c::as_logical; which items need the tag follows the value path
@@ -941,6 +1477,17 @@ def lower_io(stmt: HirIoStmt, ctx: LowerContext,
             and fmt_raw_orig.strip() == "*"):
         logical_tag = _is_logical_item if internal_file_str \
             else _is_aliased_logical_item
+    # DEFINED DERIVED-TYPE I/O (F2018 12.6.4.8): a formatted or
+    # list-directed WRITE of an object whose type declares
+    # ``generic :: write(formatted)`` transfers it by CALLING that procedure
+    # (with unit / iotype / v_list / iostat / iomsg), not by handing the
+    # object to the ordinary writer.  Checked before the item expansion: a
+    # defined-I/O type's components are not its transfer representation.
+    if io_type in ("WRITE", "PRINT") and not nml_group:
+        dtio = _defined_io_write(stmt, ctx, fmt, fmt_expr, unit,
+                                 internal_file_str)
+        if dtio is not None:
+            return dtio
     item_exprs = _lower_io_items(io_type, io_items, ctx,
                                  is_formatted=is_formatted,
                                  logical_tag=logical_tag)
@@ -955,7 +1502,7 @@ def lower_io(stmt: HirIoStmt, ctx: LowerContext,
         io_type, stmt, ctx, unit, fmt, item_exprs,
         iostat_var, err_label, end_label, advance,
         rec_str, internal_file_str, internal_file_lo, internal_file_hi,
-        fmt_expr)
+        fmt_expr, internal_file_is_array)
     if result is not None:
         return result
 
@@ -966,6 +1513,129 @@ def lower_io(stmt: HirIoStmt, ctx: LowerContext,
 # WRITE / PRINT lowering
 # ═══════════════════════════════════════════════════════════════════
 
+# ── DEFINED DERIVED-TYPE I/O (F2018 12.6.4.8) ──────────────────────
+
+# A DT edit descriptor inside a format: ``DT``, ``DT'iotype'`` or
+# ``DT"iotype"``.  The mode word and the quoted iotype are the descriptor's
+# own syntax (R1306), and the iotype string handed to the defined-I/O
+# procedure is ``"DT"`` followed by that literal's characters (measured on
+# gfortran: ``(DT'abc')`` passes ``DTabc``).
+_DT_DESCRIPTOR_RE = re.compile(
+    r"(?i)(?<![A-Z0-9_])DT(?:'([^']*)'|\"([^\"]*)\")?(?=\s*[,)/])")
+
+
+def _dt_iotype(fmt_literal: str) -> Optional[str]:
+    """The iotype string of a literal format's DT edit descriptor, or ``None``.
+
+    ``None`` means the format carries no DT descriptor — the write is then an
+    ordinary formatted transfer, even for a type that declares defined I/O
+    (F2018 12.6.4.8 applies to the DT edit descriptor and to list-directed
+    formatting only).
+    """
+    if not fmt_literal or len(fmt_literal) < 2:
+        return None
+    if not (fmt_literal.startswith('"') and fmt_literal.endswith('"')):
+        return None
+    m = _DT_DESCRIPTOR_RE.search(fmt_literal[1:-1])
+    if m is None:
+        return None
+    if m.group(1) is not None:
+        return "DT" + m.group(1)
+    if m.group(2) is not None:
+        return "DT" + m.group(2)
+    return "DT"
+
+
+def _defined_io_write(stmt: HirIoStmt, ctx: LowerContext, fmt: str,
+                      fmt_expr: Optional[CppExpression], unit: str,
+                      internal_file: Optional[str]) -> Optional[List[CppStatement]]:
+    """Lower a WRITE of a defined-I/O object to a call of its procedure.
+
+    F2018 12.6.4.8.2: a formatted or list-directed WRITE of an object whose
+    type declares ``generic :: write(formatted) => p`` transfers it by calling
+    ``p(dtv, unit, iotype, v_list, iostat, iomsg)`` — never by transferring
+    the object's components, and never by handing the C++ struct to the
+    ordinary writer (which has no arm for it).
+
+    ``None`` means this statement is not that case: the item list is not the
+    single scalar object the call form handles, the type declares no such
+    generic, or its specific is DEFERRED (the implementing procedure is then
+    chosen by the dynamic type, which this build does not carry for a
+    ``class(t)`` dummy).  Every one of those is read from the declaration —
+    the binding table and the format's own DT descriptor — never inferred
+    from a name.
+    """
+    live = [i for i in (stmt.io_list or []) if i is not None]
+    if len(live) != 1 or fmt_expr is not None:
+        return None
+    # Every control specifier this node does not carry would be silently
+    # dropped, which is worse than leaving the statement to the path that
+    # fails loudly.  (None of them changes what the procedure is called
+    # with; they change what the statement does around it.)
+    if (getattr(stmt, 'err_label', 0) or getattr(stmt, 'end_label', 0)
+            or getattr(stmt, 'rec', None) or getattr(stmt, 'pos', None)
+            or (getattr(stmt, 'advance', '') or '')):
+        return None
+    # A list-directed transfer is the other defined-I/O case (F2018
+    # 12.6.4.8.2); iotype is LISTDIRECTED.  Anything else must carry a DT
+    # edit descriptor in a LITERAL format — a run-time format could hold one
+    # this translation cannot see, and guessing it would be wrong.
+    iotype: Optional[str] = None
+    if (getattr(stmt, 'fmt', '') or '') == "*" and not stmt.fmt_label:
+        iotype = "LISTDIRECTED"
+    else:
+        iotype = _dt_iotype(fmt)
+        if iotype is None:
+            return None
+    item = live[0]
+    t = getattr(item, 'cpp_type', None)
+    if not isinstance(t, CppNamedType) or not t.name:
+        return None
+    type_name = t.name.lower()
+    specific = defined_io_specific(ctx.struct_bindings, type_name,
+                                   DEFINED_IO_WRITE_FORMATTED)
+    if not specific:
+        return None
+    module = _module_proc_owner(
+        specific, ctx,
+        declaring_module=(ctx.struct_modules or {}).get(type_name, ''))
+    obj = lower_expr(item, ctx)
+    if obj is None:
+        return None
+    return [CppDefinedIoWriteStmt(
+        proc_symbol=_module_symbol(module, specific),
+        object_expr=obj,
+        object_is_descriptor=_is_pointer_object(item, ctx),
+        unit=unit,
+        internal_file=internal_file or None,
+        iotype=iotype,
+        iostat_var=_lower_iostat_spec(stmt.iostat_var or "", ctx) or None,
+        int_width=ctx.int_width,
+    )]
+
+
+def _is_pointer_object(item: HirExpr, ctx: LowerContext) -> bool:
+    """Whether an I/O item's DECLARED object is a pointer descriptor.
+
+    The item's own ``cpp_type`` is the object's declared TYPE (the derived
+    type), so it cannot answer this — a pointer and a plain object of the
+    same type have the same one.  The DECLARATION does, and it is the same
+    authority every other argument-association decision reads: the symbol
+    table for a name, the owning type's member table for a component.
+    """
+    if isinstance(item, HirVariable):
+        sym = ctx.global_symbols.get(item.name.lower())
+        return is_scalar_descriptor_type(getattr(sym, 'cpp_type', None))
+    from src.lowering.expr_hir import _member_declared_type
+    return is_scalar_descriptor_type(_member_declared_type(ctx, item))
+
+
+def _module_symbol(module: str, name: str) -> str:
+    """The ABI symbol a module procedure is called through."""
+    from src.abi.target import DEFAULT_TARGET
+    return DEFAULT_TARGET.call_symbol(name, module)
+
+
 def _lower_write(stmt: HirIoStmt, ctx: LowerContext,
                  unit: str, fmt: str,
                  item_exprs: List[CppExpression],
@@ -974,7 +1644,8 @@ def _lower_write(stmt: HirIoStmt, ctx: LowerContext,
                  rec_str: str, internal_file_str: str,
                  internal_file_lo: Optional[Union[int, CppExpression]] = None,
                  internal_file_hi: Optional[Union[int, CppExpression]] = None,
-                 fmt_expr: Optional[CppExpression] = None) -> List[CppStatement]:
+                 fmt_expr: Optional[CppExpression] = None,
+                 internal_file_is_array: bool = False) -> List[CppStatement]:
     """Lower WRITE/PRINT to CppWriteStmt."""
     is_print = stmt.io_type.upper() == "PRINT"
     actual_unit = "6" if is_print else unit
@@ -994,17 +1665,28 @@ def _lower_write(stmt: HirIoStmt, ctx: LowerContext,
     else:
         unformatted = no_format
 
+    # POS= is a scalar-int-expr (F2018 R1209) — the same three shapes the
+    # READ path renders.  A WRITE carries it as a positioning request even
+    # when its data list is empty (``WRITE(u, POS=n)``).
+    pos_str = _render_io_input_ref(getattr(stmt, 'pos', None), ctx)
+
     return [CppWriteStmt(
         unit=actual_unit,
         fmt=fmt,
         fmt_expr=fmt_expr,
+        fmt_expr_is_char=_fmt_operand_is_char(stmt),
+        fmt_expr_is_array=_fmt_operand_is_array(stmt),
         items=item_exprs,
         iostat_var=iostat_var if iostat_var else None,
+        iomsg_var=_lower_iomsg_spec(getattr(stmt, 'iomsg_var', ''), ctx),
+
         err_label=err_label if err_label else None,
         end_label=end_label if end_label else None,
         advance=advance,
         rec=rec_str if rec_str else None,
+        pos=pos_str if pos_str else None,
         internal_file=internal_file_str if internal_file_str else None,
+        internal_file_array=bool(internal_file_is_array),
         internal_file_lo=internal_file_lo,
         internal_file_hi=internal_file_hi,
         nml_group=nml_group,
@@ -1025,7 +1707,8 @@ def _lower_read(stmt: HirIoStmt, ctx: LowerContext,
                 iostat_var: Union[str, CppExpression], err_label: int,
                 end_label: int, rec_str: str,
                 internal_file_str: str,
-                fmt_expr: Optional[CppExpression] = None) -> List[CppStatement]:
+                fmt_expr: Optional[CppExpression] = None,
+                internal_file_is_array: bool = False) -> List[CppStatement]:
     """Lower READ to CppReadStmt."""
     # Detect NAMELIST
     nml_group = getattr(stmt, 'nml_group', '') or ''
@@ -1047,13 +1730,30 @@ def _lower_read(stmt: HirIoStmt, ctx: LowerContext,
         # expression lowering decides — ``fmt`` carries only the literal text
         # or the plain name.  Mirrors the WRITE path.
         fmt_expr=fmt_expr,
+        fmt_expr_is_char=_fmt_operand_is_char(stmt),
+        fmt_expr_is_array=_fmt_operand_is_array(stmt),
         items=item_exprs,
         iostat_var=iostat_var if iostat_var else None,
+        iomsg_var=_lower_iomsg_spec(getattr(stmt, 'iomsg_var', ''), ctx),
         err_label=err_label if err_label else None,
         end_label=end_label if end_label else None,
+        # Non-advancing input (F2018 R1213): EOR= transfers control at an
+        # end-of-record condition, SIZE= receives the character count.
+        eor_label=getattr(stmt, 'eor_label', 0) or None,
+        size_var=(_lower_iostat_spec(stmt.size_out_var, ctx)
+                  if getattr(stmt, 'size_out_var', '') else ""),
+        advance=getattr(stmt, 'advance', '') or "",
+        # DECIMAL= (F2018 R1215) is a scalar-default-char-expr like the OPEN
+        # specifier of the same name: a literal stays text, an expression is
+        # rendered by the expression lowering.
+        decimal=getattr(stmt, 'decimal', '') or '',
+        decimal_expr=(lower_expr(stmt.decimal_expr, ctx)
+                      if getattr(stmt, 'decimal_expr', None) is not None
+                      else None),
         rec=rec_str if rec_str else None,
         pos=pos_str if pos_str else None,
         internal_file=internal_file_str if internal_file_str else None,
+        internal_file_array=bool(internal_file_is_array),
         nml_group=nml_group,
         namelist_items=namelist_items,
         unformatted=unformatted,
@@ -1096,13 +1796,18 @@ def _lower_open(stmt: HirIoStmt, unit: str,
         access_expr=_spec_expr('access_expr'),
         form=getattr(stmt, 'form', '') or '',
         form_expr=_spec_expr('form_expr'),
-        recl=str(getattr(stmt, 'recl', '') or ''),
+        # RECL= is a scalar-int-expr (F2018 R1209) like REC=/POS=, so it is
+        # rendered by the same authority — a constant folds to its text, a
+        # designator keeps its whole reference.
+        recl=_render_io_input_ref(getattr(stmt, 'recl', None), ctx),
         action=getattr(stmt, 'action', '') or '',
         action_expr=_spec_expr('action_expr'),
         position=getattr(stmt, 'position', '') or '',
         position_expr=_spec_expr('position_expr'),
         delim=getattr(stmt, 'delim', '') or '',
         delim_expr=_spec_expr('delim_expr'),
+        sign=getattr(stmt, 'sign', '') or '',
+        sign_expr=_spec_expr('sign_expr'),
         pad=getattr(stmt, 'pad', '') or '',
         pad_expr=_spec_expr('pad_expr'),
         blank=getattr(stmt, 'blank', '') or '',
@@ -1135,6 +1840,61 @@ def _lower_close(stmt: HirIoStmt, unit: str,
 # ═══════════════════════════════════════════════════════════════════
 # INQUIRE lowering
 # ═══════════════════════════════════════════════════════════════════
+
+def _iolength(stmt: HirIoStmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
+    """``INQUIRE (IOLENGTH=var) io-list`` (F2018 R1216), or ``None``.
+
+    The result is the number of file storage units the item list occupies,
+    which is the sum of the items' FORTRAN storage sizes — the declared
+    shapes, with no inter-component padding (a derived type is the sum of its
+    components, not the C++ struct's ``sizeof``).  A size that is static is
+    folded here; anything else (an item whose extent is a run-time value)
+    becomes the runtime's own walk over the item.
+
+    ``None`` means this is not an IOLENGTH statement — every other INQUIRE
+    keeps its unit-based lowering.
+    """
+    target = getattr(stmt, 'iolength_var', None)
+    if target is None:
+        return None
+    if isinstance(target, str):
+        name = _cpp_var_name(target, ctx)
+    else:
+        # An expression designator (``iolength = n%len``) is lowered through
+        # the one expression authority, like every other INQUIRE result slot.
+        _t = lower_expr(target, ctx)
+        name = _t.render() if _t is not None else ""
+    if not name:
+        return None
+    items = [i for i in (stmt.io_list or []) if i is not None]
+    terms: List[str] = []
+    for item in items:
+        size = _static_storage_size(getattr(item, 'cpp_type', None), ctx)
+        if size is not None and size > 0:
+            terms.append(str(size))
+            continue
+        expr = lower_expr(item, ctx)
+        if expr is None:
+            return None
+        terms.append(CppFunctionCall(
+            name=_rn("_IO_ITEM_LENGTH"), args=[expr]).render())
+    length = CppLiteral(value=" + ".join(terms) if terms else "0")
+    return [CppIolengthStmt(target=name, length=length,
+                            int_width=ctx.int_width)]
+
+
+def _static_storage_size(t: Any, ctx: LowerContext,
+                         seen: Tuple[str, ...] = ()) -> Optional[int]:
+    """The ForTRAN storage size of declared type *t*, via the shared authority.
+
+    ``hir.storage_size`` is the ONE rule for "how many bytes does the
+    reference implementation give this declared type" — this module reads it
+    to size an unformatted I/O item, and ``lower_to_cppir`` reads the same
+    rule to fold a named constant's STORAGE_SIZE (F2018 12.5.6.4).
+    """
+    from src.hir.storage_size import static_storage_size
+    return static_storage_size(t, ctx.struct_members, seen)
+
 
 def _lower_inquire(stmt: HirIoStmt, unit: str,
                    ctx: LowerContext) -> List[CppStatement]:
@@ -1204,6 +1964,7 @@ def _lower_rewind(stmt: HirIoStmt, unit: str,
         unit=unit,
         err_label=getattr(stmt, 'err_label', 0) or None,
         iostat_var=_lower_iostat_spec(getattr(stmt, 'iostat_var', '') or '', ctx),
+        iomsg_var=_lower_iomsg_spec(getattr(stmt, 'iomsg_var', ''), ctx),
     )]
 
 
@@ -1213,6 +1974,7 @@ def _lower_backspace(stmt: HirIoStmt, unit: str,
         unit=unit,
         err_label=getattr(stmt, 'err_label', 0) or None,
         iostat_var=_lower_iostat_spec(getattr(stmt, 'iostat_var', '') or '', ctx),
+        iomsg_var=_lower_iomsg_spec(getattr(stmt, 'iomsg_var', ''), ctx),
     )]
 
 
@@ -1222,4 +1984,5 @@ def _lower_endfile(stmt: HirIoStmt, unit: str,
         unit=unit,
         err_label=getattr(stmt, 'err_label', 0) or None,
         iostat_var=_lower_iostat_spec(getattr(stmt, 'iostat_var', '') or '', ctx),
+        iomsg_var=_lower_iomsg_spec(getattr(stmt, 'iomsg_var', ''), ctx),
     )]

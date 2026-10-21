@@ -84,7 +84,8 @@ class SymbolCollectorPass(Pass):
     output_type = dict
     requires: Set[str] = {"hir_units"}
     produces: Set[str] = {"global_symbols", "_cray_pointer_map",
-                          "iface_descriptor_dummies"}
+                          "iface_descriptor_dummies", "iface_return_types",
+                          "iface_param_types"}
 
     def __init__(self) -> None:
         # The table every helper below reads.  Declared, not initialised: it
@@ -179,7 +180,6 @@ class SymbolCollectorPass(Pass):
                 _annotate(child, imported, unit_scope_key(hu))
         for hu in ctx.hir_units:
             _annotate(hu)
-
         # Collection done — clear the current-unit pointer so cross-unit
         # passes read from the global scope (scope 0) until a per-unit
         # pass sets the current unit again.
@@ -192,7 +192,13 @@ class SymbolCollectorPass(Pass):
         # association.  Collected here, beside the symbols those dummies are
         # declared with — the traversal itself lives in ``hir.iface_dummies``
         # so every consumer reads one walk (AGENTS.md §8).
-        from src.hir.iface_dummies import interface_descriptor_dummies
+        from src.hir.iface_dummies import (interface_descriptor_dummies,
+                                           interface_return_types,
+                                           interface_param_types)
+        ctx.iface_return_types = interface_return_types(
+            getattr(ctx, 'hir_units', None) or [])
+        ctx.iface_param_types = interface_param_types(
+            getattr(ctx, 'hir_units', None) or [])
         ctx.iface_descriptor_dummies = interface_descriptor_dummies(
             ctx.hir_units)
 
@@ -332,13 +338,93 @@ class SymbolCollectorPass(Pass):
             self._register_subroutine_symbols(hu, uname)
         elif hu.kind == HirUnitKind.FUNCTION:
             self._register_function_symbols(hu, uname)
+        if uname:
+            # The unit's BIND(C) attribute belongs to its SYMBOL: it is what
+            # decides the linker symbol the definition is emitted under, so
+            # every reference must be able to ask for it without re-scanning
+            # the unit (AGENTS.md §8 — name→attribute is the symbol table's
+            # question).  Set on the GLOBAL entry the two registration
+            # branches above created; a BIND(C) unit is never a dummy.
+            _bsym = self._symbols.lookup_global(uname)
+            if _bsym is not None and getattr(hu, 'is_bind_c', False):
+                _bsym.is_bind_c = True
+                _bsym.bind_c_name = getattr(hu, 'bind_c_name', '') or ''
+            self._shadow_host_procedure_name(hu, uname)
 
-    def _collect_implicit_rules(self, hu: HirUnit) -> None:
+    def _shadow_host_procedure_name(self, hu: HirUnit, uname: str) -> None:
+        """Declare a CONTAINS child's OWN name in its own scope.
+
+        A contained procedure's name is a local entity of that procedure
+        (F2018 15.6.2.2), so it SHADOWS a same-named entity of the host: the
+        module below declares an array ``S_REAL_SUM_2(10)`` and a contained
+        function of the same name, and inside the function the name must
+        denote the function.  Registered only in the GLOBAL scope (what the
+        cross-unit call needs), host association found the host's array first
+        — the reference was lowered as an array subscript on the host's
+        storage (measured: ``rda += s_real_sum_2(f2c_arg(ido(...)))``, a
+        float added to an array, gap_dg_host_assoc_function_7).
+
+        A top-level unit needs no local entry: its name IS the global entity
+        and nothing can shadow it.  An existing local symbol is left alone
+        (a same-named CONTAINS child shares one scope).
+        """
+        if not self._symbols.host_chain(uname):
+            return
+        if self._symbols.lookup_current(uname) is not None:
+            return
+        glob = self._symbols.lookup_global(uname)
+        local = HirSymbol(
+            name=uname,
+            cpp_name=(glob.cpp_name if glob is not None and glob.cpp_name
+                      else emit_abi_func_name(uname)),
+            fortran_type=(glob.fortran_type if glob is not None else ""),
+            cpp_type=(glob.cpp_type if glob is not None else None),
+            is_procedure=True,
+            is_elemental=bool(getattr(glob, 'is_elemental', False)),
+        )
+        self._symbols.declare_current(uname, local)
+
+    def _register_contained_procedure_names(self, hu: HirUnit) -> None:
+        """Declare each CONTAINS child's name in the HOST's own scope.
+
+        A contained procedure's name is an entity of the host's scoping unit
+        (F2018 15.6.2.2) — the host's body calls it by name — and it
+        SHADOWS a same-named entity the host can otherwise see.  The module
+        below declares an array ``S_REAL_SUM_2(10)`` beside the contained
+        function of that name, and the host's ``S_REAL_SUM_2(INT(RDA))``
+        resolved to the array because only the GLOBAL symbol was visible
+        (gap_dg_host_assoc_function_7).
+
+        Runs AFTER ``_collect_declarations`` so it REPLACES a symbol the
+        host's own declarations put there: the two spellings cannot denote
+        different entities in one scoping unit, and the reference processor
+        resolves the name to the internal procedure (measured against
+        gfortran: that fixture's result is ``6*i``, the function's value).
+        A same-named entry belonging to another host or another file lives in
+        ITS scope and is untouched.
+        """
+        for child in getattr(hu, 'contains', []):
+            cname = (child.name or "").lower()
+            if not cname:
+                continue
+            self._symbols.declare_current(cname, HirSymbol(
+                name=cname,
+                cpp_name=emit_abi_func_name(cname),
+                fortran_type=(_cpp_type_name(child.return_type)
+                              if getattr(child, 'return_type', None) else ""),
+                cpp_type=getattr(child, 'return_type', None),
+                is_procedure=True,
+                is_elemental=bool(getattr(child, 'is_elemental', False))))
+
+    def _collect_implicit_rules(self, hu: HirUnit,
+                                host_rules: Optional[Dict[str, Tuple[str, int]]] = None,
+                                host_none: bool = False
+                                ) -> None:
         """Collect this unit's IMPLICIT declaration rules (shared walk)."""
         # Shared single traversal in src/hir/implicit.py.  This consumer
         # keeps the DEFAULT rules even under IMPLICIT NONE: the rules here
         # are only a last-resort fallback for declared-but-untyped names.
-        rules, _is_none = collect_implicit_rules(hu)
+        rules, _is_none = collect_implicit_rules(hu, host_rules, host_none)
         self._implicit_rules = rules or default_implicit_rules()
 
     def _pre_register_external_symbols(self, hu: HirUnit) -> None:
@@ -448,8 +534,17 @@ class SymbolCollectorPass(Pass):
             self._scope_keys[id(hu)] = key
         return key
 
-    def _collect_from_hir_unit(self, hu: HirUnit, flags: TypeMappingFlags) -> None:
-        """Collect symbols from a single HIR unit."""
+    def _collect_from_hir_unit(self, hu: HirUnit, flags: TypeMappingFlags,
+                               host_rules: Optional[Dict[str, Tuple[str, int]]] = None,
+                               host_implicit_none: bool = False) -> None:
+        """Collect symbols from a single HIR unit.
+
+        ``host_rules`` / ``host_implicit_none`` are the enclosing unit's
+        IMPLICIT answer, for a CONTAINS child — implicit typing is HOST
+        ASSOCIATED (F2018 19.3.1), so a module's
+        ``IMPLICIT CHARACTER(LEN=*)(Q)`` types its contained procedures'
+        undeclared dummies too.
+        """
         uname = hu.name.lower() if hu.name else ""
 
         # ── Program-unit scope ──
@@ -479,8 +574,8 @@ class SymbolCollectorPass(Pass):
         # ── Register unit symbols ──
         self._register_unit_symbols(hu, uname)
 
-        # ── Collect IMPLICIT rules ──
-        self._collect_implicit_rules(hu)
+        # ── Collect IMPLICIT rules (host associated for a CONTAINS child) ──
+        self._collect_implicit_rules(hu, host_rules, host_implicit_none)
 
         # ── Pre-register EXTERNAL symbols (global scope — cross-unit) ──
         self._pre_register_external_symbols(hu)
@@ -497,7 +592,8 @@ class SymbolCollectorPass(Pass):
         # declaration walk below and by _collect_external_decl.
         dummy_names: Set[str] = {hp.name.lower() for hp in hu.params
                                  if hp.name and not hp.is_alternate_return}
-        self._collect_declarations(hu.body, flags, dummy_names)
+        self._collect_declarations(hu.body, flags, dummy_names,
+                                   self._interface_body_names(hu.body))
 
         # ── EXTERNAL is a per-unit declaration ──
         self._collect_external_flags(hu)
@@ -519,12 +615,19 @@ class SymbolCollectorPass(Pass):
         # json_add_*_by_path each contain a ``create``), and a name-keyed
         # record would give them all one host
         # (gap_same_named_contains_host_member_type).
+        self._register_contained_procedure_names(hu)
         for child in getattr(hu, 'contains', []):
             _cname = child.name.lower() if child.name else ""
             if uname and _cname:
                 self._symbols.set_host(unit_scope_key(child),
                                        unit_scope_key(hu), host_kind=hu.kind)
-            self._collect_from_hir_unit(child, flags)
+            # ``host_implicit_none=False`` on purpose: this consumer keeps
+            # the DEFAULT rules as its fallback even under IMPLICIT NONE
+            # (see ``_collect_implicit_rules``), so only the host's rule
+            # TABLE is inherited here.
+            self._collect_from_hir_unit(child, flags,
+                                        host_rules=self._implicit_rules,
+                                        host_implicit_none=False)
     def _annotate_unit_usage(self, hu: HirUnit,
                              use_imported: Optional[Set[str]] = None) -> None:
         """Mark scope symbols with how this unit uses each name.
@@ -701,7 +804,9 @@ class SymbolCollectorPass(Pass):
     # ── Recursive declaration collection ────────────────────────
 
     def _collect_declarations(self, body: List[HirStmt], flags: TypeMappingFlags,
-                              dummy_names: Set[str]) -> None:
+                              dummy_names: Set[str],
+                              iface_names: AbstractSet[str] = frozenset()
+                              ) -> None:
         """Collect HirDeclarations from *body* and every nested construct body.
 
         BLOCK constructs (F2008 8.1.4) are the only Fortran construct that
@@ -711,14 +816,36 @@ class SymbolCollectorPass(Pass):
         """
         from src.passes.hir_utils import CONSTRUCT_BODY_ATTRS
         for stmt in body:
-            self._collect_hir_declaration(stmt, flags, dummy_names=dummy_names)
+            self._collect_hir_declaration(stmt, flags, dummy_names=dummy_names,
+                                          iface_names=iface_names)
             for attr in CONSTRUCT_BODY_ATTRS:
                 block = getattr(stmt, attr, None)
                 if isinstance(block, list):
-                    self._collect_declarations(block, flags, dummy_names)
+                    self._collect_declarations(block, flags, dummy_names,
+                                               iface_names)
+
+    @staticmethod
+    def _interface_body_names(body: List[HirStmt]) -> Set[str]:
+        """Procedures this unit's INTERFACE blocks declare by an interface BODY.
+
+        ``INTERFACE / SUBROUTINE sp(a,b) ... / END INTERFACE`` names an
+        external procedure and states its interface; nothing else in the unit
+        declares it.  Combined with a ``POINTER`` attribute on the same name
+        it is what makes that name a PROCEDURE POINTER (F2018 8.5.16: the
+        POINTER statement's interface is the one the interface body states),
+        which is the fact the ABI needs — a code address, not a value.
+        """
+        from src.hir.nodes import HirInterfaceBlock
+        names: Set[str] = set()
+        for stmt in body:
+            if isinstance(stmt, HirInterfaceBlock):
+                names.update((p or "").lower() for p in stmt.procedures)
+        return names
 
     def _collect_hir_declaration(self, stmt: HirStmt, flags: TypeMappingFlags,
-                                 dummy_names: AbstractSet[str] = frozenset()) -> None:
+                                 dummy_names: AbstractSet[str] = frozenset(),
+                                 iface_names: AbstractSet[str] = frozenset()
+                                 ) -> None:
         """Extract symbols from a HIR Declaration statement.
 
         *dummy_names* is read-only here — it is only ever tested for
@@ -743,7 +870,22 @@ class SymbolCollectorPass(Pass):
         var_type = stmt.var_type
 
         if var_type == "PARAMETER":
-            return  # handled by separate pass
+            # A PARAMETER statement DECLARES its entities (F2018 R833/R834):
+            # it names them a named constant, and an entity with no other
+            # type declaration takes the unit's IMPLICIT rule (7.4.4.2).  A
+            # separate pass renders the VALUE, but the SYMBOL is this pass's
+            # job — leaving it unregistered meant a module constant declared
+            # only this way never entered the module's export set (and a
+            # using unit silently minted an implicit local of the same name,
+            # or failed H007 under IMPLICIT NONE).  ``_collect_regular_decl``
+            # keeps an already-declared entity's type and records the value,
+            # so the two spellings (typed declaration + PARAMETER statement,
+            # and PARAMETER statement alone) land in one place.
+            for sym in stmt.variables:
+                self._collect_regular_decl(
+                    sym, flags, stmt.kind, stmt.length,
+                    list(stmt.attributes or []) + ["PARAMETER"])
+            return
 
         if var_type == "COMMON":
             self._collect_common_members(
@@ -752,6 +894,18 @@ class SymbolCollectorPass(Pass):
 
         if var_type == "EXTERNAL":
             self._collect_external_decl(stmt, dummy_names)
+            return
+
+        if var_type == "INTRINSIC":
+            # F2018 10.1.6.3: the named procedures are INTRINSIC in THIS
+            # scoping unit, so a generic interface of the same spelling does
+            # not apply to a reference here (10.1.6.2 p3).  Registered in the
+            # declaring unit's scope — never globally: another unit may
+            # declare the same spelling as an external procedure.
+            for sym in stmt.variables:
+                vname = sym.name.lower()
+                if vname:
+                    self._add_or_update_symbol(vname, is_intrinsic_name=True)
             return
 
         if var_type == "PROCEDURE":
@@ -774,33 +928,154 @@ class SymbolCollectorPass(Pass):
                 if _a.upper().startswith("PROCEDURE(") and _a.endswith(")"):
                     iface_name = _a[len("PROCEDURE("):-1].strip().lower()
                     break
+            # F2018 R1512 gives the declaration two forms, and only ONE
+            # declares a procedure POINTER: with the ``POINTER`` attribute
+            # the entities hold a code address of their own; without it they
+            # are external procedures whose interface is being stated.  The
+            # attribute is the declaration's own word for which one it is —
+            # reading every PROCEDURE declaration as a pointer made
+            # ``procedure(ai) :: f`` (an external function's interface)
+            # lower its call as a call THROUGH a variable no declaration
+            # creates (measured: gap_dg_proc_decl_15's bare ``f``).
+            is_ptr = any(str(a).strip().upper() == "POINTER"
+                         for a in (stmt.attributes or []))
             for sym in stmt.variables:
                 vname = sym.name.lower()
                 if vname:
                     self._add_or_update_symbol(
                         vname, is_dummy=vname in dummy_names,
-                        used_as_function=True)
+                        used_as_function=True, is_proc_pointer=is_ptr)
                     if iface_name:
                         _sym = self._symbols.get(vname)
                         if _sym is not None:
                             _sym.proc_interface = iface_name
+                    if not is_ptr and vname not in dummy_names:
+                        # Without POINTER the declaration names an EXTERNAL
+                        # procedure and states its interface (F2018 R1512) —
+                        # the same entity ``EXTERNAL :: name`` declares, so
+                        # it is registered the same way: a GLOBAL procedure
+                        # name.  ``is_procedure`` reads that global flag, and
+                        # the ABI classifier reads ``is_external`` to know a
+                        # reference to the name is a code address.
+                        _g = self._symbols.lookup_global(vname)
+                        if _g is None:
+                            self._symbols.declare_global(
+                                vname, HirSymbol(name=vname, cpp_name=vname,
+                                                 is_external=True))
+                        else:
+                            _g.is_external = True
             return
 
         if var_type == "SAVE":
             self._collect_save_decl(stmt)
             return
 
-        if var_type in ("IMPLICIT", "NAMELIST"):
+        if var_type == "ASSOCIATE_TEMP":
+            # A local the AST→HIR bridge minted for an ASSOCIATE expression
+            # selector (F2018 11.1.3).  Its type is the selector expression's
+            # type, not a declaration — ExprTypeResolutionPass fills it in —
+            # so it must be registered WITHOUT the IMPLICIT fallback that the
+            # regular path would apply to a typeless declaration.
             for sym in stmt.variables:
                 vname = sym.name.lower()
                 if vname:
-                    self._add_or_update_symbol(vname)
+                    self._add_or_update_symbol(vname,
+                                               init_value=sym.init_value)
+            return
+
+        if var_type in ("IMPLICIT", "NAMELIST"):
+            for sym in stmt.variables:
+                vname = sym.name.lower()
+                if not vname:
+                    continue
+                if var_type == "NAMELIST":
+                    # A NAMELIST statement NAMES its objects; it does not
+                    # declare them (F2018 R1202 — every name in the list is
+                    # an existing entity, which may be reached by HOST
+                    # association: ``namelist /INPUT/ nxc`` in a CONTAINS
+                    # child naming its host's ``nxc``).  So this is a
+                    # REFERENCE, and the entity it denotes is the one the
+                    # host chain already holds — creating a current-scope
+                    # symbol instead left the child naming an untyped
+                    # variable of its own (measured: gap_dg_namelist_51's
+                    # H008).  A name the chain does not answer is still
+                    # registered, so the group is never silently short.
+                    if self._symbols.get(vname) is not None:
+                        continue
+                self._add_or_update_symbol(vname)
+            return
+
+        if not var_type:
+            # A TYPELESS ATTRIBUTE statement (``pointer :: sp``, ``target ::
+            # t``): it declares its entities' ATTRIBUTES and nothing about
+            # their type, so no implicit rule applies to the type here — an
+            # entity with no other declaration takes its type from wherever
+            # else it is declared (or from the implicit rule at its first
+            # executable use, which is a different question).  Registering
+            # the attributes is what makes ``sp`` a POINTER, and — combined
+            # with an interface body of the same name — a PROCEDURE pointer
+            # (F2018 8.5.16); dropping the statement left the symbol table
+            # with no answer at all.
+            for sym in stmt.variables:
+                vname = sym.name.lower()
+                if not vname:
+                    continue
+                self._add_or_update_symbol(vname)
+                _s = self._symbols.get(vname)
+                if _s is not None:
+                    self._apply_decl_attributes(
+                        _s, list(stmt.attributes or []))
+                    _is_ptr_attr = any(
+                        str(_a).strip().upper() == "POINTER"
+                        for _a in (stmt.attributes or []))
+                    # POINTER + a PROCEDURE declaration of the same name is
+                    # a PROCEDURE POINTER whatever the order of the two
+                    # statements (F2018 8.5.16): ``procedure(sub) :: pp``
+                    # states the interface, ``pointer :: pp`` makes the
+                    # entity a pointer.  ``proc_interface`` is where the
+                    # PROCEDURE branch records the interface, and an
+                    # interface BODY of this name states it just as well.
+                    if _is_ptr_attr and (_s.proc_interface
+                                         or vname in iface_names):
+                        _s.is_proc_pointer = True
+                        _s.is_external = True
+                        _s.is_f90_pointer = False
             return
 
         # Regular type declaration (INTEGER, REAL, CHARACTER, TYPE, ...)
         for sym in stmt.variables:
             self._collect_regular_decl(
                 sym, flags, stmt.kind, stmt.length, stmt.attributes)
+            # A name this unit's INTERFACE block declares by an interface
+            # BODY, or that carries the EXTERNAL attribute (a type-prefixed
+            # ``REAL, EXTERNAL :: f`` states a function's result type), and
+            # that ALSO carries the POINTER attribute is a PROCEDURE
+            # POINTER: F2018 8.5.16 gives such a name a code address, and
+            # the declaration is where its signature is written.  Both facts
+            # are on this declaration's unit, so they are combined here
+            # rather than re-derived by each consumer.  Without it the
+            # regular path typed the name from the scalar type declaration
+            # that preceded it (``REAL, EXTERNAL, POINTER :: fp``), which is
+            # the RESULT type of the function it may point at — not the
+            # object's storage (measured: gap_dg_proc_ptr_3's bare ``fp``).
+            _vn = sym.name.lower()
+            _attrs = {str(_a).strip().upper()
+                      for _a in (stmt.attributes or [])}
+            if _vn and "POINTER" in _attrs \
+                    and ("EXTERNAL" in _attrs or _vn in iface_names):
+                _s = self._symbols.get(_vn)
+                if _s is not None:
+                    # The ROLE only.  The symbol's TYPE stays what the
+                    # declaration states — the RESULT type of the function
+                    # the pointer may designate — because that is the type a
+                    # call THROUGH it produces; the object's own STORAGE is
+                    # the opaque code address, and the declaration site
+                    # derives that from this very role
+                    # (``stmt_hir._decl_resolve_cpp_type``).  Overwriting the
+                    # type here made ``fp(2.5)`` an untyped expression.
+                    _s.is_proc_pointer = True
+                    _s.is_external = True
+                    _s.is_f90_pointer = False
 
     def _collect_external_decl(self, stmt: HirDeclaration,
                                dummy_names: AbstractSet[str]) -> None:
@@ -891,9 +1166,26 @@ class SymbolCollectorPass(Pass):
         # fallback — which always ends in a concrete CppType.
         cpp_type: Optional[CppType]
         if ft.startswith("TYPE(") and ft.endswith(")"):
-            from src.abi.mangle import derived_type_name
-            cpp_type = CppNamedType(name=derived_type_name(
-                ft[5:-1].strip().lower()))
+            # ISO_C_BINDING's C_PTR / C_FUNPTR are TYPE(...) in the source but
+            # not derived types — ``fortran_to_cpp_type`` maps them to the
+            # opaque C pointer, and asking it here is what keeps this
+            # producer from disagreeing with that one (a ``type(c_ptr) :: a(2)``
+            # became ``f2c::array<c_ptr>``, a type nothing defines:
+            # gap_dg_c_ptr_tests_16).  The recognition list is the mapping's
+            # own, never a second spelling.
+            from src.type_mapping import ISO_C_POINTER_TYPE_NAMES as _ISO_C_PTRS
+            if ft[5:-1].strip().upper() in _ISO_C_PTRS:
+                cpp_type = fortran_to_cpp_type(
+                    FortranType.from_decl(ft, kind, length), flags)
+            elif ft[5:-1].strip() == "*":
+                # TYPE(*) — the ASSUMED-TYPE spec (F2018 R703): a placeholder
+                # element (see ``assumed_type_element_type``).
+                from src.type_mapping import assumed_type_element_type
+                cpp_type = assumed_type_element_type()
+            else:
+                from src.abi.mangle import derived_type_name
+                cpp_type = CppNamedType(name=derived_type_name(
+                    ft[5:-1].strip().lower()))
         else:
             cpp_type = sym.cpp_type
             if cpp_type is None and ft:
@@ -944,6 +1236,14 @@ class SymbolCollectorPass(Pass):
         # imported constant worked and a local one did not.
         if sym.init_value is not None and existing.init_value is None:
             existing.init_value = sym.init_value
+        if sym.is_polymorphic:
+            # ``CLASS(t)`` (F2018 R702): the declaration's own fact, synced
+            # onto the name→attribute authority like every other one.  The
+            # parser normalizes the type NAME to the equivalent ``TYPE(t)``
+            # (the declared type is the same), so this flag is the only place
+            # the polymorphism survives — and it is what makes the entity take
+            # the tag-carrying descriptor (``runtime/f2c_class_desc.h``).
+            existing.is_polymorphic = True
         self._apply_decl_attributes(existing, attributes)
         for _a in attributes:
             _au = _a.upper()
@@ -984,8 +1284,22 @@ class SymbolCollectorPass(Pass):
             _gsym.fortran_type = existing.fortran_type
 
     def _add_or_update_symbol(self, name: str, **kwargs: Any) -> None:
-        if name in self._symbols:
+        """Register a name DECLARED in the current unit's scope.
+
+        Resolved with ``lookup_current``, not the host-association-aware
+        ``get``: a DECLARATION is an entity of the scope that declares it, so
+        a CONTAINS child declaring a name its host also declares creates the
+        CHILD's own symbol (F2018 19.5.4 — the child's declaration is what a
+        reference inside it resolves to).  Testing ``name in self._symbols``
+        walked the host chain instead, found the HOST's entity and annotated
+        THAT, leaving the child with no symbol of its own — so its
+        ``PROCEDURE(sub), POINTER :: f`` dummy was invisible inside the
+        child's own body (measured: gap_dg_proc_ptr_comp_24's
+        ``o%f => f`` taking the address of a procedure that does not exist).
+        """
+        existing = self._symbols.lookup_current(name)
+        if existing is not None:
             for k, v in kwargs.items():
-                setattr(self._symbols[name], k, v)
+                setattr(existing, k, v)
         else:
             self._symbols[name] = HirSymbol(name=name, cpp_name=name, **kwargs)

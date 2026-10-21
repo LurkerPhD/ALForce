@@ -37,24 +37,69 @@ from src.hir.nodes import (
     HirExpr, HirLiteral, HirVariable, HirArrayRef, HirSubstringRef,
     HirBinaryOp, HirUnaryOp, HirFunctionCall, HirMemberAccess,
     HirImpliedDo, HirArrayConstructor, HirUnit, HirSymbol, HirCall,
-    HirStmt, CONSTRUCT_BODY_ATTRS,
+    HirStmt, HirDeclaration, HirSelectType, CONSTRUCT_BODY_ATTRS,
 )
 from src.hir.params import collect_unit_param_decls
-from src.hir.bindings import build_struct_bindings, select_generic_target
+from src.hir.bindings import (build_struct_bindings, select_generic_target,
+                              build_struct_extends)
 from src.hir.call_args import call_actual_dummies, dummy_is_procedure
 from src.hir.type_identity import literal_cpp_type, array_value_cpp_type
 from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType, CppStringType,
     CppNamedType, CppTemplateType, is_void_cpp_type,
+    KIND_PTR_ARRAY, KIND_DESC_ARRAY,
 )
 from src.abi.names import (F2C_INTEGER_CTOR, F2C_REAL_CTOR,
                            F2C_DOUBLE_CTOR, F2C_REAL_NAME, F2C_LOGICAL_CTOR,
                            default_real_type_name)
-from src.type_mapping import TypeMappingFlags
+from src.type_mapping import (TypeMappingFlags, poly_tag_for_guard_spec,
+                              poly_guard_cpp_type)
+from src.cpp_ir.cpp_types import is_poly_cpp_type as _is_poly_cpp_type
 from src.hir.owning import (descriptor_element_type as _descriptor_element_type,
-                            is_scalar_owning_descriptor)
+                            is_scalar_owning_descriptor,
+                            selector_entity_type as _selector_entity_type)
 from src.cpp_ir.cpp_types import is_integer_cpp_type, is_float_cpp_type, \
-    is_complex_cpp_type, is_scalar_descriptor_type
+    is_complex_cpp_type, is_scalar_descriptor_type, is_logical_cpp_type
+
+
+def _is_unlimited_polymorphic(t: Optional[CppType]) -> bool:
+    """Whether *t* is a ``CLASS(*)`` entity — scalar or array.
+
+    The descriptor that carries the value's DYNAMIC type
+    (``type_mapping.unlimited_polymorphic_cpp_type``); an array of one is
+    the same descriptor with a shape.  Asked of the TYPE, never of a name or
+    a declaration's spelling.
+    """
+    if isinstance(t, CppArrayType):
+        return _is_unlimited_polymorphic(t.element_type)
+    return _is_poly_cpp_type(t)
+
+
+def _is_finite_polymorphic(t: Optional[CppType]) -> bool:
+    """Whether *t* is a ``CLASS(t)`` entity — the tag-carrying descriptor.
+
+    Asked of the TYPE for the same reason as ``_is_unlimited_polymorphic``:
+    the declaration's polymorphic-ness is what selects this descriptor
+    (``type_mapping.class_desc_type_name``), so the type answers the
+    question wherever the entity is reached from — a dummy, a variable, a
+    component, a SELECT TYPE associate name.
+    """
+    from src.cpp_ir.cpp_types import CppTemplateType, KIND_CLASS_DESC
+    if isinstance(t, CppArrayType):
+        return _is_finite_polymorphic(t.element_type)
+    return isinstance(t, CppTemplateType) and t.kind == KIND_CLASS_DESC
+
+
+def _literal_int_from_text(text: str) -> Optional[int]:
+    """Integer value of a ``KIND=``/width selector text, else None.
+
+    Accepts ``8``, ``kind=8`` and ``kind = 8`` — the spellings a guard's
+    type-spec can carry.  A named kind constant (``wp``) has no value here;
+    None makes the guard compare on the category alone.
+    """
+    import re as _re
+    m = _re.search(r'(?:^|[^0-9])(\d+)$', text.strip().replace(' ', ''))
+    return int(m.group(1)) if m else None
 
 
 def _is_numeric_literal(name: str) -> bool:
@@ -63,6 +108,21 @@ def _is_numeric_literal(name: str) -> bool:
     import re as _re
     return bool(_re.match(r'^[+-]?(\d+(\.\d*)?|\.\d+)([eEdD][+-]?\d+)?$',
                           name))
+
+
+def _literal_int(expr: Optional[HirExpr]) -> Optional[int]:
+    """Fold an INTEGER literal (possibly negated) to its value, else None."""
+    if isinstance(expr, HirUnaryOp) and expr.op in ("-", "+"):
+        v = _literal_int(expr.operand)
+        if v is None:
+            return None
+        return -v if expr.op == "-" else v
+    if isinstance(expr, HirLiteral) and (expr.lit_type or "").upper() == "INTEGER":
+        try:
+            return int(expr.value)
+        except (TypeError, ValueError):
+            return None
+    return None
 
 
 # Field names per class, for the ``_walk`` descent.  ``dataclasses.fields``
@@ -83,6 +143,26 @@ def _cached_fields(t: type) -> tuple:
             tuple(f.name for f in dataclasses.fields(t))
             if dataclasses.is_dataclass(t) else ())
     return names
+
+
+def _array_container_element(t: Optional[CppType]) -> Optional[CppType]:
+    """Element of a RANK-ERASED array container, or None when *t* is not one.
+
+    ``f2c::ptr_array<T>`` (a POINTER/ALLOCATABLE array) and the native-
+    descriptor mirror (``KIND_DESC_ARRAY``) state their ELEMENT, because the
+    shape exists only at run time.  For the purpose of "is this operand an
+    array?" they are exactly as much arrays as a ``CppArrayType`` — F2018
+    10.1.5 makes an operation elemental when ANY operand is an array — so the
+    typing of a whole-array expression asks this before promoting, which
+    otherwise compared the CONTAINER against a numeric kind and answered
+    nothing (H008; measured on gap_dg_pointer_array_component_1).
+    """
+    from src.cpp_ir.cpp_types import CppTemplateType
+    if not isinstance(t, CppTemplateType):
+        return None
+    if t.kind not in (KIND_PTR_ARRAY, KIND_DESC_ARRAY):
+        return None
+    return t.element_type
 
 
 def _promote(lt: Optional[CppType], rt: Optional[CppType]) -> Optional[CppType]:
@@ -174,16 +254,34 @@ class ExprTypeResolutionPass(Pass):
     requires: Set[str] = {"hir_units", "global_symbols", "callee_signatures",
                           "struct_defs", "external_module_use",
                           "external_struct_defs", "interface_map",
+                          "iface_return_types",
+                          # ``_member_proc_type`` asks it to tell a KNOWN
+                          # interface that records no result type (a
+                          # subroutine) from an unknown one — the record
+                          # SymbolCollectorPass publishes.
+                          "iface_param_types",
                           "module_rename_map",
+                          # ``_call_type`` resolves a USE-renamed alias's
+                          # result to the DEFINING module's record, and
+                          # ``module_rename_owner`` is the alias→module key
+                          # that lookup needs.  Read only.
+                          "module_rename_owner",
                           # ``_call_type`` answers an array-valued function's
                           # reference with the DEFINING side's result layout,
-                          # which is ArrayResultPass's record (pass 21, before
+                          # which ArrayResultPass's record (pass 21, before
                           # this one at 28).  A READ — this pass does not write
                           # the field — so it belongs in ``requires``; listing it
                           # in ``produces`` would claim a write that never
                           # happens (AGENTS.md pass metadata: produces means
                           # written).
-                          "array_result_shapes"}
+                          "array_result_shapes",
+                          # The SET half of the same record: which functions
+                          # return an array.  ``_note_part_ref_of_array`` asks
+                          # it whether a call's result is an ARRAY base, so
+                          # ``f(...)%c`` is typed as a part reference over an
+                          # array (F2018 9.7.2) rather than a member lookup on
+                          # a value.
+                          "array_result_functions"}
     # ``implicit_types`` is also WRITTEN: a name this pass proves to be a
     # procedure designator is retracted from the bucket ImplicitResolverPass
     # minted it in (in-place mutation IS writing — AGENTS.md pass metadata).
@@ -224,13 +322,57 @@ class ExprTypeResolutionPass(Pass):
     def prepare(self, ctx: PassContext) -> None:
         """Bind this typer to *ctx*, without walking any unit yet."""
         self._ctx = ctx
-        self._flags = TypeMappingFlags(int_width=ctx.int_width,
-                                       real_width=ctx.real_width,
-                                       compiler=ctx.fortran_compiler)
+        self._flags = TypeMappingFlags(
+            int_width=ctx.int_width,
+            real_width=ctx.real_width,
+            # A consumer that asks this pass for ONE type answer (the generic
+            # dispatch matcher, the operator-overload matcher) may carry only
+            # the fields the rule reads; an absent compiler is the mapping
+            # layer's own default, never a second opinion.
+            compiler=getattr(ctx, 'fortran_compiler', 'gfortran'))
         self._struct_member_types = self._build_struct_member_types(ctx)
         self._struct_bindings = self._build_struct_bindings(ctx)
+        # The EXTENDS(x) record, read from the same declarations the member
+        # table is read from: a child object contains the parent component
+        # (F2018 7.5.1), so an inherited member is found by following this.
+        self._struct_extends = self._build_struct_extends(ctx)
         self._unit_params = collect_unit_param_decls(ctx.hir_units)
         self._unresolved = 0
+        # Active ac-implied-do bindings (name, type), innermost last — the
+        # construct scope ``_walk`` maintains while it descends.
+        self._ido_bindings: List[Tuple[str, CppType]] = []
+        #: ``SELECT TYPE`` branch bindings: the associate name denotes
+        #: the GUARD's type inside its branch (F2018 11.1.3).  Pushed
+        #: only for a DYNAMIC branch (one whose guard only the run-time
+        #: tag answers) — a statically-decided branch already types its
+        #: references from the selector's declared type.
+        self._select_bindings: List[Tuple[str, CppType]] = []
+        #: Associate names whose STATIC branch lowering binds to the
+        #: SELECTOR'S OWN OBJECT rather than to a guard-typed view: the C++
+        #: alias is ``auto& name = <selector expression>``, so when that
+        #: object is a scalar descriptor every member reference is a
+        #: ``->`` reach (``_note_descriptor_reach`` reads this).  A DYNAMIC
+        #: select type does not use this list: its branch lowering declares
+        #: the guard-typed view instead (``stmt_hir._dynamic_branch_bind``),
+        #: which is why the entry is only pushed when no branch is dynamic.
+        self._select_static_objects: List[Tuple[str, bool]] = []
+        #: The associate names whose C++ object is a POLYMORPHIC DESCRIPTOR.
+        #: A SELECT TYPE over a polymorphic selector declares its designator
+        #: as an alias of the descriptor itself, so a member reference through
+        #: it reaches the OBJECT through the descriptor's first word — the
+        #: fact ``_note_descriptor_reach`` records for a variable that has a
+        #: symbol (this designator has none).
+        self._select_descriptor_binds: List[str] = []
+        #: How many enclosing branches have RE-BOUND an associate name to the
+        #: GUARD's type (a dynamic branch declares a typed view over the
+        #: value, so the name is then a value, not the descriptor).
+        self._dynamic_bind_depth: Dict[str, int] = {}
+        #: The same names' DECLARED objects (the storage the construction
+        #: declared): a ``scalar_ptr``/``ptr_array`` selector's associate
+        #: name holds the container, while ``_select_bindings`` states what
+        #: it denotes.  Both are needed by the member-reference questions
+        #: (``_note_descriptor_reach``, ``_note_part_ref_of_array``).
+        self._select_declared: List[Tuple[str, CppType]] = []
 
     def enter_unit(self, hu: HirUnit,
                    host_key: Optional[Tuple[str, str]] = None) -> None:
@@ -246,12 +388,23 @@ class ExprTypeResolutionPass(Pass):
         """
         self._current_unit = hu.name.lower()
         self._current_key = (hu.file_id, hu.name.lower())
-        self._ctx.global_symbols.set_current_unit(
-            hu.name.lower(), host_key=host_key, file_id=hu.file_id or "")
+        # A consumer that asks this pass for ONE type answer may carry a
+        # partial context whose ``global_symbols`` is a plain name→symbol
+        # mapping rather than the pipeline's scoped table (the generic /
+        # defined-operator matchers' unit fixtures are exactly that).  The
+        # per-unit scoping call is meaningful only for the real table; a
+        # flat mapping already answers a name without it — so the absence
+        # of the scoping protocol is not an error here.
+        syms = self._ctx.global_symbols
+        if hasattr(syms, 'set_current_unit'):
+            syms.set_current_unit(
+                hu.name.lower(), host_key=host_key, file_id=hu.file_id or "")
 
     def leave_unit(self) -> None:
         """Undo ``enter_unit`` — no unit is current again."""
-        self._ctx.global_symbols.set_current_unit(None)
+        syms = self._ctx.global_symbols
+        if hasattr(syms, 'set_current_unit'):
+            syms.set_current_unit(None)
 
     def resolve(self, expr: Optional[HirExpr]) -> Optional[CppType]:
         """The semantic type of *expr* — THE rule, memoized on the node.
@@ -262,22 +415,86 @@ class ExprTypeResolutionPass(Pass):
         """
         return self._resolve(expr)
 
+    def array_expr_type(self, expr: Optional[HirExpr]) -> Optional[CppType]:
+        """*expr*'s type AS AN ARRAY, when it denotes one — else None.
+
+        ``resolve`` answers a reference's ELEMENT type when the reference may
+        select one element, which is the right answer for ``a(i)`` but not for
+        a SECTION: F2018 9.5.3.2 makes ``a(lo:hi)`` an ARRAY of its own, and a
+        generic / defined-operator match compares the RANK as well as the
+        element (``cpp_type_identity``).  Answered from the same two facts
+        ``_array_expr_rank`` and the base symbol supply — never re-derived —
+        so a section's identity here cannot disagree with the rank the
+        ARRAY_TRANSFORM rules compute from the same helper.
+        """
+        rank = self._array_expr_rank(expr)
+        if not rank:
+            return None
+        if isinstance(expr, HirArrayRef):
+            # A SECTION (rank > 0 with a ranged subscript): its element is the
+            # BASE array's element, the symbol table's answer.
+            base = self._symbol_type(expr.name) if expr.name else None
+            elem = base.element_type if isinstance(base, CppArrayType) else None
+            if elem is None:
+                return None
+            return CppArrayType(element_type=elem,
+                                extents=["1"] * rank, lower_bounds=["1"] * rank)
+        t = self._resolve(expr)
+        return t if isinstance(t, CppArrayType) else None
+
     # ── Struct member type index ─────────────────────────────────
 
     @staticmethod
     def _build_struct_member_types(ctx: PassContext) -> Dict[str, Dict[str, CppType]]:
         """``{struct_name: {member_name: CppType}}`` from ctx.struct_defs
-        (converted modules) and ctx.external_struct_defs (native modules)."""
+        (converted modules) and ctx.external_struct_defs (native modules).
+
+        Both are ANALYSIS PRODUCTS, so this typer's ``prepare`` treats them as
+        absent-able: a consumer that carries only the fields the type rule
+        reads (the generic / defined-operator matchers — see ``prepare``)
+        simply has no derived-type table, and an empty table is the honest
+        answer there rather than an AttributeError that aborts the pass.
+        """
         result: Dict[str, Dict[str, CppType]] = {}
-        for file_defs in (ctx.struct_defs or {}).values():
-            for sd in file_defs:
-                result.setdefault(sd.name.lower(), {}) \
-                    .update({m.name.lower(): m.type for m in sd.members})
-        for file_defs in (ctx.external_struct_defs or {}).values():
-            for sd in file_defs:
-                result.setdefault(sd.name.lower(), {}) \
-                    .update({m.name.lower(): m.type for m in sd.members})
+        for source in (getattr(ctx, 'struct_defs', None) or {},
+                       getattr(ctx, 'external_struct_defs', None) or {}):
+            for file_defs in source.values():
+                for sd in file_defs:
+                    declared = result.setdefault(sd.name.lower(), {})
+                    declared.update({m.name.lower(): m.type for m in sd.members})
+        # EXTENDS(parent) contributes the parent COMPONENT (F2018 7.5.1): its
+        # Fortran name IS the parent type's name, and that is the field the
+        # emitter declares.  Registering it here is what makes
+        # ``child%parent%...`` a component reference like any other — the
+        # object really does hold it.
+        from src.cpp_ir.cpp_types import CppNamedType as _CNT
+        for name, parent in (ExprTypeResolutionPass
+                             ._build_struct_extends(ctx)).items():
+            result.setdefault(name, {}).setdefault(
+                parent.lower(), _CNT(name=parent))
         return result
+
+    @staticmethod
+    def _build_struct_extends(ctx: PassContext) -> Dict[str, str]:
+        """``{struct_name: parent_struct_name}`` for every EXTENDS type.
+
+        Delegated to ``hir.bindings.build_struct_extends``: the generic
+        matchers that decide whether an actual's type extends a polymorphic
+        dummy read the same chain, and a second fold here would be a second
+        answer waiting to drift.
+        """
+        return build_struct_extends(ctx)
+
+    def _extends_chain(self, sname: str) -> List[str]:
+        """Parent struct names of *sname*, nearest first (empty when none)."""
+        chain: List[str] = []
+        seen = {sname.lower()}
+        cur = (self._struct_extends or {}).get(sname.lower(), '')
+        while cur and cur not in seen:
+            chain.append(cur)
+            seen.add(cur)
+            cur = (self._struct_extends or {}).get(cur, '')
+        return chain
 
     @staticmethod
     def _build_struct_bindings(ctx: PassContext) -> Dict[str, Dict[str, Any]]:
@@ -345,21 +562,30 @@ class ExprTypeResolutionPass(Pass):
         found = self._procedure_actual_names(hu)
         declared = self._declared_names(hu)
         gs = self._ctx.global_symbols
-        for file_id, unit_name in self._units_in(hu):
-            bucket = (self._ctx.implicit_types or {}).get(
-                (file_id, unit_name)) or {}
-            gs.set_current_unit(unit_name, file_id=file_id or "")
-            for vname in found:
-                # ``bucket`` membership is the authority for "the implicit
-                # rule MINTED this one", and ``declared`` for "the unit
-                # declares it after all" — a ``procedure(iface)`` DUMMY is a
-                # declared parameter, and so is an EXTERNAL one the minting
-                # walk's own ``declared`` set misses.  Retracting a real
-                # declaration would leave the reference resolving to nothing
-                # and the H007 gate would report it.
-                if vname in bucket and vname not in declared:
-                    gs.retract_current(vname)
-                    bucket.pop(vname, None)
+        # ONE unit, its own facts.  The names *hu* passes at a procedure
+        # dummy are *hu*'s, and the set of names *hu* declares is *hu*'s —
+        # so both products of the correction are retracted from *hu*'s
+        # scope alone.  Applying them to the CONTAINS children too dropped
+        # a child's own ``PROCEDURE(iface), POINTER :: f`` dummy out of the
+        # child's scope whenever the parent also passed a procedure named
+        # ``f`` (measured: gap_dg_proc_ptr_comp_24, where the child's body
+        # then took the address of a procedure that does not exist).
+        # ``_resolve_unit`` recurses into each child, and the child's own
+        # call gets its own answer there.
+        bucket = (self._ctx.implicit_types or {}).get(
+            (hu.file_id or "", (hu.name or "").lower())) or {}
+        gs.set_current_unit(hu.name.lower(), file_id=hu.file_id or "")
+        for vname in found:
+            # ``bucket`` membership is the authority for "the implicit
+            # rule MINTED this one", and ``declared`` for "the unit
+            # declares it after all" — a ``procedure(iface)`` DUMMY is a
+            # declared parameter, and so is an EXTERNAL one the minting
+            # walk's own ``declared`` set misses.  Retracting a real
+            # declaration would leave the reference resolving to nothing
+            # and the H007 gate would report it.
+            if vname in bucket and vname not in declared:
+                gs.retract_current(vname)
+                bucket.pop(vname, None)
         gs.set_current_unit_context(self._ctx_before_drop)
 
     @staticmethod
@@ -431,34 +657,624 @@ class ExprTypeResolutionPass(Pass):
             _walk(_stmt)
         return out
 
-    @staticmethod
-    def _units_in(hu: HirUnit) -> List["tuple[str, str]"]:
-        """``(file_id, unit_name)`` keys of *hu* and its CONTAINS children."""
-        keys = [(hu.file_id or "", (hu.name or "").lower())]
-        for child in getattr(hu, 'contains', []):
-            keys.extend(ExprTypeResolutionPass._units_in(child))
-        return keys
-
     def _walk(self, node: object) -> None:
         """Recursively resolve every HirExpr in a statement tree."""
-        if isinstance(node, HirCall):
-            self._resolve_designator(node)
-        if isinstance(node, HirExpr):
-            if node.cpp_type is None:
-                node.cpp_type = self._resolve_expr(node)
+        if isinstance(node, HirSelectType):
+            self._walk_select_type(node)
+            return
+        # An ac-implied-do BINDS its do-variable (F2018 19.4(6): the variable
+        # has the scope of the construct), and that binding is pushed BEFORE
+        # the node itself is typed — the constructor's element type is the
+        # body's type, which is asked while this binding is in effect.
+        #
+        # The binding's type is the do-variable's DECLARED type (F2018
+        # 19.4(6) makes the name denote the construct's variable; R770's
+        # constructor takes its element type from the ac-value, i.e. from
+        # this variable's own type).  It is NOT the start bound's type: the
+        # bounds of an implied-do are ordinary integer expressions of any
+        # kind, so ``(/ (i, i = l4, u8, step4) /)`` with ``integer(8) :: i``
+        # is an integer(8) constructor even though ``l4`` is default kind
+        # (measured: gap_dg_array_constructor_12, whose container was typed
+        # f2c_i4 while the lambda parameter -- lowered from the symbol
+        # table -- was f2c_i8).  An undeclared do-variable falls back to the
+        # implicit-integer default kind, which is what its implicit type is.
+        _ido_var = None
+        if isinstance(node, HirImpliedDo):
+            _ido_var = (node.var or "").lower() or None
+            if _ido_var:
+                _t: CppType = self._symbol_type(_ido_var) \
+                    or CppFundamentalType(F2C_INTEGER_CTOR, self._ctx.int_width)
+                if not is_integer_cpp_type(_t):
+                    _t = CppFundamentalType(F2C_INTEGER_CTOR, self._ctx.int_width)
+                self._ido_bindings.append((_ido_var, _t))
+        try:
+            if isinstance(node, HirCall):
+                self._resolve_designator(node)
+            if isinstance(node, HirDeclaration):
+                self._resolve_associate_temp(node)
+            if isinstance(node, HirExpr):
+                # The part-reference flag is decided BEFORE the node is
+                # typed: it changes what the node DENOTES (an array of the
+                # component, not one component), so typing first gave the
+                # expression the scalar component type and every consumer the
+                # wrong answer — a vector subscript is recognised by its
+                # INDEX being array-valued (gap_dg_derived_comp_array_ref_1's
+                # ``used(outputs%signal_number)``).
+                self._note_part_ref_of_array(node)
                 if node.cpp_type is None:
-                    self._unresolved += 1
-            self._note_descriptor_reach(node)
-            self._note_part_ref_of_array(node)
-            # Nested expression children are walked below regardless.
-        for fname in _cached_fields(type(node)):
-            val = getattr(node, fname)
-            if isinstance(val, list):
-                for v in val:
-                    if _cached_fields(type(v)):
-                        self._walk(v)
-            elif _cached_fields(type(val)):
-                self._walk(val)
+                    node.cpp_type = self._resolve_expr(node)
+                    if node.cpp_type is None:
+                        self._unresolved += 1
+                self._note_descriptor_reach(node)
+                # The member's DECLARED type (the object the struct holds)
+                # beside its VALUE type (`cpp_type`, which unwraps a scalar
+                # POINTER/ALLOCATABLE to its pointee).  A consumer that must
+                # classify the OBJECT crossing an ABI slot reads this one:
+                # `u%model` denotes the pointee as a value, but what the
+                # callee is associated with is the descriptor.
+                if isinstance(node, HirMemberAccess):
+                    _decl_t = self._member_type(node)
+                    if _decl_t is not None:
+                        node.declared_cpp_type = _decl_t
+                # Nested expression children are walked below regardless.
+            for fname in _cached_fields(type(node)):
+                val = getattr(node, fname)
+                if isinstance(val, list):
+                    for v in val:
+                        if _cached_fields(type(v)):
+                            self._walk(v)
+                elif _cached_fields(type(val)):
+                    self._walk(val)
+        finally:
+            if _ido_var:
+                self._ido_bindings.pop()
+
+    def _walk_select_type(self, node: HirSelectType) -> None:
+        """Resolve a SELECT TYPE construct, branch by branch.
+
+        The guards are decided FIRST (they need only the selector's type),
+        and a DYNAMIC branch's body is walked under a binding that gives the
+        associate name the GUARD's type — F2018 11.1.3: "within the selected
+        block the associate name has the declared type of the guard".  That
+        is what lets ``x + 1`` inside ``type is (integer)`` be typed at all;
+        the lowering states the same fact as a C++ shadowing declaration
+        (``stmt_hir._dynamic_branch_bind``), and the two read one authority
+        (the branch's ``guard_cpp_type``).
+
+        A nested SELECT TYPE re-binds the name for its own branches; pushing
+        and popping around each body is what keeps the scopes apart.
+        """
+        sel = node.selector
+        if sel is not None:
+            self._walk(sel)
+        self._resolve_select_type_guards(node)
+        # The name the branch bodies' references lower to: the synthetic
+        # designator the associate name is bound to when the bridge minted
+        # one, else the selector's own name.
+        sel_name = (node.bind_name or
+                    (sel.name.lower()
+                     if isinstance(sel, HirVariable) and sel.name else ""))
+        sel_type = getattr(sel, 'cpp_type', None) if sel is not None else None
+        sel_type = self._selector_value_type(sel, sel_type)
+        _desc_bind = bool(node.bind_name) and _is_finite_polymorphic(
+            self._selector_declared_type(node))
+        # The selector's DECLARED object, beside its VALUE type.  The
+        # designator the bridge mints holds the selector's object — a
+        # ``f2c::scalar_ptr<T>`` for a POINTER/ALLOCATABLE, an
+        # ``f2c::ptr_array<T>`` for a pointer array — while ``sel_type`` is
+        # what the name DENOTES.  A member reference through the associate
+        # name needs the first answer as well: reaching a component of the
+        # pointee is ``name->comp``, and a component of a pointer array's
+        # elements is a whole-array part reference.  Both questions are
+        # already stated for a parsed node on the node itself; this stack is
+        # what lets them be answered for the minted name, which has no
+        # symbol of its own.
+        sel_decl = (getattr(self._symbol_for(sel), 'cpp_type', None)
+                    if isinstance(sel, HirVariable) else None)
+        if node.bind_name:
+            # The designator holds the SELECTOR's value, so outside a guarded
+            # block a reference to the associate name has the selector's
+            # type.  Inside a branch the guard's binding below is pushed
+            # later and therefore wins (the stack is searched innermost
+            # first).
+            if sel_type is not None:
+                self._select_bindings.append((node.bind_name, sel_type))
+        # The OBJECT the static-path alias stands for.  ``sel_type`` above is
+        # the selector's VALUE type (a scalar descriptor contributes its
+        # pointee), but the C++ alias binds the selector EXPRESSION itself,
+        # so a member reference must be told which object it is looking at.
+        _static_object = bool(
+            node.bind_name
+            and not any(br.dynamic for br in node.branches)
+            and is_scalar_descriptor_type(self._declared_object_type(sel)))
+        if node.bind_name:
+            self._select_static_objects.append((node.bind_name, _static_object))
+            if _desc_bind:
+                self._select_descriptor_binds.append(node.bind_name)
+            if sel_decl is not None:
+                self._select_declared.append((node.bind_name, sel_decl))
+        try:
+            self._walk_select_branches(node, sel_name, sel_type)
+        finally:
+            if node.bind_name:
+                if _desc_bind:
+                    self._select_descriptor_binds.pop()
+                self._select_bindings.pop()
+                self._select_static_objects.pop()
+                if sel_decl is not None:
+                    self._select_declared.pop()
+
+    def _selector_value_type(self, sel: Any,
+                             value_type: Optional[CppType]
+                             ) -> Optional[CppType]:
+        """The type a SELECT TYPE associate name takes from its selector.
+
+        An ARRAY selector keeps its rank: ``_note_part_ref_of_array`` decides
+        whether ``x%c`` denotes an array of the component (F2018 9.7.2) from
+        the base's type, so answering the ELEMENT made a pointer array's
+        associate name look scalar and ``arg%i`` was lowered as a member of
+        the container (measured: gap_dg_pointer_array_8, "'f2c::ptr_array
+        <mytype>' has no member named 'i'").
+
+        A POINTER/ALLOCATABLE array's rank lives in its rank-erasing
+        container (``f2c::ptr_array<T>`` / ``f2c::fortran_array<T, N>``) and
+        its VALUE type is the element, so the array-ness is read from the
+        DECLARED object and restated as the open array every rank-erased
+        value is stated as.
+        """
+        declared = self._declared_object_type(sel)
+        if isinstance(declared, CppTemplateType) \
+                and declared.kind in (KIND_PTR_ARRAY, KIND_DESC_ARRAY) \
+                and declared.element_type is not None:
+            return CppArrayType(element_type=declared.element_type,
+                                extents=[':'])
+        return value_type
+
+    def _declared_object_type(self, expr: Any) -> Optional[CppType]:
+        """The DECLARED type of the object *expr* denotes (not its value).
+
+        A scalar POINTER/ALLOCATABLE name denotes its pointee as a VALUE
+        (``_symbol_type`` says so) while the object the program holds is the
+        descriptor.  A SELECT TYPE alias binds the OBJECT, so this is the
+        answer its member references need.  Sources: the symbol table for a
+        name, the struct member table for a component — the same authorities
+        ``_symbol`` and ``_member_type`` read.
+        """
+        if isinstance(expr, HirVariable) and expr.name:
+            sym = self._symbol(expr.name.lower())
+            return getattr(sym, 'cpp_type', None) if sym is not None else None
+        if isinstance(expr, HirMemberAccess):
+            return self._member_type(expr)
+        if isinstance(expr, HirArrayRef) and expr.name:
+            sym = self._symbol(expr.name.lower())
+            return getattr(sym, 'cpp_type', None) if sym is not None else None
+        return None
+
+    def _walk_select_branches(self, node: HirSelectType, sel_name: str,
+                              sel_type: Optional[CppType]) -> None:
+        """Walk every branch body under its own guard binding."""
+
+        def _walk_body(body: Any) -> None:
+            for stmt in body or []:
+                if _cached_fields(type(stmt)):
+                    self._walk(stmt)
+
+        for br in node.branches:
+            gt = br.guard_cpp_type if br.dynamic else None
+            if (gt is None and br.decided is None
+                    and br.kind in ("type_is", "class_is") and br.spec):
+                # F2018 11.1.3: within a selected block the associate name
+                # has the DECLARED type of the guard.  That is a fact about
+                # the BODY and does not depend on whether this build can
+                # decide which branch runs: the guard wrote the type, so the
+                # body is typed from it even when the choice needs the
+                # dynamic type (a guard naming a DESCENDANT of a selector
+                # that is not unlimited polymorphic).  Leaving the body
+                # unbound made every member reference through the associate
+                # name resolve against the SELECTOR's declared type, which
+                # has no such component -> H008 (measured:
+                # gap_dg_select_type_4, gap_dg_dtio_7,
+                # gap_dg_allocate_alloc_opt_10, gap_dg_move_alloc_6).
+                # Only an UNDECIDED guard is affected: a decided one already
+                # agrees with the declared type, and a decided-FALSE branch
+                # is unreachable, so its body keeps the older typing.
+                gt = poly_guard_cpp_type(br.spec, self._flags.int_width,
+                                         self._flags.real_width)
+            if gt is None or not sel_name:
+                _walk_body(br.body)
+                continue
+            if isinstance(sel_type, CppArrayType):
+                # An array selector: the associate name keeps the SELECTOR's
+                # shape and takes the guard's ELEMENT type.
+                gt = CppArrayType(
+                    element_type=gt,
+                    extents=list(sel_type.extents),
+                    lower_bounds=list(sel_type.lower_bounds),
+                    is_assumed_shape=sel_type.is_assumed_shape,
+                    is_assumed_size=sel_type.is_assumed_size,
+                    owning_descriptor=sel_type.owning_descriptor)
+            self._select_bindings.append((sel_name, gt))
+            self._dynamic_bind_depth[sel_name] = \
+                self._dynamic_bind_depth.get(sel_name, 0) + 1
+            try:
+                _walk_body(br.body)
+            finally:
+                self._dynamic_bind_depth[sel_name] -= 1
+                self._select_bindings.pop()
+        _walk_body(node.default_body)
+
+    def _implied_do_binding(self, name: str) -> Optional[CppType]:
+        """The construct-bound type of *name*, innermost implied-do first.
+
+        F2018 19.4(6): an ac-implied-do's do-variable has the scope of the
+        construct, so a reference to it inside the body denotes that binding
+        — never a program-unit symbol of the same spelling.  The stack is the
+        construct nesting, so an inner implied-do reusing the name shadows
+        the outer one.
+        """
+        for bound, cpp_type in reversed(self._ido_bindings):
+            if bound == name:
+                return cpp_type
+        return None
+
+    # ── SELECT TYPE / SELECT RANK guards ─────────────────────────────
+    #
+    # A guard on the DYNAMIC type (``type is (real_node_type)`` where the
+    # declared type is ``class(node_type)``) needs the run-time type tag,
+    # which this build does not carry; a guard the DECLARED type already
+    # answers (F2018 11.1.3: the associate name's declared type is the
+    # guard's inside the branch) is decided here, once, so the lowering
+    # emits a constant branch and never re-derives the type question.
+
+    _INTRINSIC_SPECS = {
+        "integer": "integer", "real": "real", "doubleprecision": "real",
+        "double": "real", "complex": "complex", "logical": "logical",
+        "character": "character", "byte": "integer",
+    }
+
+    def _selector_declared_type(self, st: HirSelectType) -> Optional[CppType]:
+        """The SELECTOR's DECLARED type, descriptor included.
+
+        A guard is a question about the selector's declared type and its
+        run-time dynamic type (F2018 11.1.3.3), so it must read the ENTITY'S
+        type, not the VALUE the reference denotes.  For a scalar
+        POINTER/ALLOCATABLE those differ on purpose: ``_symbol_type``
+        answers the pointee (a reference to it denotes the object), while
+        the descriptor is what carries the entity's own declared and
+        dynamic type.  A polymorphic selector is therefore typed from the
+        DECLARATION here — the one place a descriptor's element is the wrong
+        answer.
+        """
+        return _selector_entity_type(
+            st.selector, lambda n: self._symbol(n))
+
+    def _resolve_select_type_guards(self, st: HirSelectType) -> None:
+        sel_type = self._selector_declared_type(st)
+        declared = self._guard_declared_class(sel_type)
+        rank = self._selector_declared_rank(st)
+        # A selector whose entity is POLYMORPHIC carries its dynamic type in
+        # its descriptor (``runtime/f2c_class_desc.h``): ``class(*)`` has no
+        # declared type at all, so every guard is a run-time question, and a
+        # ``class(t)`` entity's declared type ``t`` is only the ANCESTOR
+        # bound — a ``type is (child)`` guard on it is answered from the same
+        # tag (F2018 11.1.3.3).  Both are asked of the TYPE, so a
+        # ``class(t)`` dummy, variable, component and associate name answer
+        # alike.
+        dynamic_ok = (_is_unlimited_polymorphic(sel_type)
+                      or _is_finite_polymorphic(sel_type))
+        for br in st.branches:
+            br.decided = None
+            br.undecidable = ""
+            br.dynamic = False
+            br.tag_expr = ""
+            br.tag_kind = 0
+            br.guard_cpp_type = None
+            if br.kind == "rank":
+                if br.rank is None:
+                    br.decided = True
+                elif rank is None:
+                    br.undecidable = (
+                        "the selector's declared rank is not known, so "
+                        f"RANK({br.rank}) needs the dynamic rank")
+                else:
+                    br.decided = (rank == br.rank)
+                continue
+            spec = self._guard_spec_class(br.spec)
+            if spec is None:
+                br.undecidable = (
+                    f"unrecognised type-spec '{br.spec}' in a "
+                    f"{br.kind.replace('_', ' ').upper()} guard")
+                continue
+            if declared is None:
+                if dynamic_ok:
+                    br.dynamic = True
+                    _rspec = self._resolved_guard_spec(br.spec)
+                    parsed = poly_tag_for_guard_spec(
+                        _rspec, self._flags.int_width, self._flags.real_width)
+                    br.guard_cpp_type = poly_guard_cpp_type(
+                        _rspec, self._flags.int_width, self._flags.real_width)
+                    if parsed is not None and br.guard_cpp_type is not None:
+                        br.tag_expr, br.tag_kind = parsed
+                        continue
+                    br.dynamic = False
+                br.undecidable = (
+                    "the selector's declared type does not determine its "
+                    "dynamic type (CLASS(*) or an untyped selector)")
+                continue
+            if spec[0] == "intrinsic":
+                br.decided = self._intrinsic_guard_matches(declared, spec)
+                continue
+            if declared[0] != "derived":
+                # A derived-type guard on an intrinsic selector can never
+                # match (the dynamic type is an extension of the declared
+                # one, and an intrinsic type extends nothing).
+                br.decided = False
+                continue
+            same = (declared[1] == spec[1])
+            spec_is_ancestor = spec[1] in self._extends_chain(declared[1])
+            declared_is_ancestor = declared[1] in self._extends_chain(spec[1])
+            if same:
+                # The declared type IS the guard's.  ``CLASS IS`` matches it
+                # and every extension (F2018 11.1.3.3), so it is statically
+                # true — but ``TYPE IS`` requires the EXACT type, and a
+                # polymorphic entity's dynamic type may be an extension, so
+                # only the tag can answer that one.
+                if dynamic_ok and br.kind == "type_is":
+                    br.dynamic = True
+                    _rspec = self._resolved_guard_spec(br.spec)
+                    parsed = poly_tag_for_guard_spec(
+                        _rspec, self._flags.int_width, self._flags.real_width)
+                    br.guard_cpp_type = poly_guard_cpp_type(
+                        _rspec, self._flags.int_width, self._flags.real_width)
+                    if parsed is not None and br.guard_cpp_type is not None:
+                        br.tag_expr, br.tag_kind = parsed
+                        continue
+                    br.dynamic = False
+                br.decided = True
+            elif declared_is_ancestor:
+                # The declared type is an ANCESTOR of the guard: the dynamic
+                # type could be the guard's type or any type below it.  Only
+                # the run-time tag can answer this — and a polymorphic
+                # selector's descriptor carries it.
+                if dynamic_ok:
+                    br.dynamic = True
+                    _rspec = self._resolved_guard_spec(br.spec)
+                    parsed = poly_tag_for_guard_spec(
+                        _rspec, self._flags.int_width, self._flags.real_width)
+                    br.guard_cpp_type = poly_guard_cpp_type(
+                        _rspec, self._flags.int_width, self._flags.real_width)
+                    if parsed is not None and br.guard_cpp_type is not None:
+                        br.tag_expr, br.tag_kind = parsed
+                        continue
+                    br.dynamic = False
+                br.undecidable = (
+                    f"the selector's declared type '{declared[1]}' does not "
+                    f"determine whether its dynamic type is "
+                    f"'{spec[1]}' (a descendant); this build carries no "
+                    f"run-time type tag")
+            elif spec_is_ancestor:
+                # ``type is`` requires the EXACT type, and the dynamic type
+                # is the declared one or a descendant — never the ancestor.
+                # ``class is`` DOES match an ancestor (F2018 11.1.3.3).
+                br.decided = (br.kind == "class_is")
+            else:
+                # Unrelated types: the dynamic type extends the declared
+                # type, so it can never become an unrelated one.
+                br.decided = False
+
+    def _resolved_guard_spec(self, spec: str) -> str:
+        """A guard's type-spec with its USE-rename alias resolved.
+
+        ``type is (Alias)`` names the same entity as ``type is (Original)``
+        (F2018 11.2.2), so the TOKEN and the C++ type the branch binds must
+        spell the DECLARED name — the one the type table and the emitted
+        struct use.  ``_guard_spec_class`` already resolves it for the static
+        comparison; the dynamic path reads the same table through this, so a
+        renamed guard cannot dispatch against a token nobody spells.
+        """
+        text = (spec or "").strip()
+        base = text.split("(", 1)[0].strip()
+        if not base or base in self._INTRINSIC_SPECS or base in ("class",
+                                                                 "type"):
+            return text
+        rkey = (getattr(self, '_current_key', ("", ""))[0], self._current_unit)
+        resolved = (self._ctx.module_rename_map or {}).get(rkey, {}).get(base)
+        if not resolved or resolved == base:
+            return text
+        return text.replace(base, resolved, 1)
+
+    def _guard_spec_class(self, spec: str) -> Optional[tuple]:
+        """Classify a guard's type-spec text.
+
+        ``("intrinsic", category, width_or_None)`` for an intrinsic type
+        (width is the KIND when the spec states one, else None so any kind
+        matches — ``character(*)`` ignores length) and ``("derived", name)``
+        otherwise.  None for text that is not a type-spec.
+        """
+        spec = (spec or "").strip().lower()
+        if not spec:
+            return None
+        base = spec.split("(", 1)[0]
+        if base in self._INTRINSIC_SPECS:
+            category = self._INTRINSIC_SPECS[base]
+            if category == "character":
+                return ("intrinsic", "character", None)
+            width = None
+            if "(" in spec:
+                width = _literal_int_from_text(
+                    spec[spec.index("(") + 1:spec.rindex(")")]) \
+                    if ")" in spec else None
+            if width is None:
+                width = self._default_kind_width(base, category)
+            return ("intrinsic", category, width)
+        if base in ("class", "type"):
+            return None
+        # A guard may name its type through a USE-rename alias
+        # (``use m, Alias => Original``; ``type is (Alias)``) — the alias is
+        # the same entity (F2018 11.2.2), and the type table this guard is
+        # compared against is keyed by the DECLARED name.  Resolved through
+        # the same per-unit alias table ``_symbol`` reads.
+        rkey = (getattr(self, '_current_key', ("", ""))[0], self._current_unit)
+        base = (self._ctx.module_rename_map or {}).get(rkey, {}).get(
+            base, base).lower()
+        return ("derived", base)
+
+    def _default_kind_width(self, base: str, category: str) -> int:
+        if category == "complex":
+            return self._flags.real_width
+        if base in ("doubleprecision", "double"):
+            return 8
+        if category == "real":
+            return self._flags.real_width
+        return self._flags.int_width
+
+    def _intrinsic_guard_matches(self, declared: tuple,
+                                 spec: tuple) -> bool:
+        if declared[0] != "intrinsic" or declared[1] != spec[1]:
+            return False
+        if spec[2] is None:
+            return True
+        return declared[2] == spec[2]
+
+    def _guard_declared_class(self, t: Optional[CppType]) -> Optional[tuple]:
+        """The declared type as ``(kind, name[, width])``, or None."""
+        t = _descriptor_element_type(t)
+        if isinstance(t, CppArrayType):
+            return self._guard_declared_class(t.element_type)
+        if isinstance(t, CppNamedType):
+            return ("derived", t.name.lower())
+        if isinstance(t, CppStringType):
+            return ("intrinsic", "character", None)
+        if isinstance(t, CppFundamentalType):
+            if is_integer_cpp_type(t):
+                return ("intrinsic", "integer", t.size)
+            if is_logical_cpp_type(t):
+                return ("intrinsic", "logical", t.size)
+            if is_complex_cpp_type(t):
+                return ("intrinsic", "complex", t.size)
+            if is_float_cpp_type(t):
+                return ("intrinsic", "real", t.size)
+        return None
+
+    @staticmethod
+    def _declared_array_rank(t: Optional[CppType]) -> Optional[int]:
+        t = _descriptor_element_type(t)
+        if isinstance(t, CppArrayType):
+            if getattr(t, 'is_assumed_rank', False):
+                # ``x(..)`` states no rank (F2018 R825): answering "1" for
+                # the empty extent list would decide every RANK(n) guard of
+                # an assumed-rank selector at translation time.
+                return None
+            return len(t.extents) if t.extents else 1
+        return None
+
+    def _selector_declared_rank(self, st: HirSelectType) -> Optional[int]:
+        """The DECLARED rank of a SELECT RANK selector, or ``None``.
+
+        The resolved type answers it for a plain array, but NOT for a
+        POINTER/ALLOCATABLE array: its rank lives in the CONTAINER the
+        declaration wraps it in (``f2c::ptr_array<T>``, which states no
+        rank), and the declaration pass CLEARS ``is_array`` precisely so the
+        lowering does not re-wrap it.  The rank it was declared with is
+        still on the symbol — ``dimensions`` is the declaration's own answer
+        to "how many", the same authority ``_note_part_ref_of_array`` falls
+        back to for the identical reason.
+
+        Without this fallback an assumed-rank dummy (``integer :: a(..)``,
+        which the parser states as one assumed-shape dimension) answered
+        ``None`` here, so every ``RANK(n)`` guard was refused as
+        undecidable and the unit produced no C++ at all (measured:
+        gap_dg_PR100094's ``select rank(that)`` over
+        ``integer, pointer, intent(out) :: that(..)``).
+        """
+        rank = self._declared_array_rank(
+            getattr(st.selector, 'cpp_type', None)
+            if st.selector is not None else None)
+        if rank is not None:
+            return rank
+        # A rank-erased CONTAINER records the rank it was DECLARED with
+        # (``CppTemplateType.rank``, set by DeclResolutionPass before the
+        # declaration's ``dimensions`` are cleared) — the structured answer
+        # for exactly this question, since the container itself spells no
+        # rank.
+        sel_t = getattr(st.selector, 'cpp_type', None) \
+            if st.selector is not None else None
+        _rank = getattr(sel_t, 'rank', 0)
+        if isinstance(_rank, int) and _rank > 0:
+            return _rank
+        sel = st.selector
+        if not isinstance(sel, HirVariable) or not sel.name:
+            return None
+        sym = self._symbol(sel.name.lower())
+        if sym is None:
+            return None
+        # The SYMBOL's type is the declaration's own answer.  The reference's
+        # resolved type states the ELEMENT for a rank-erased container (the
+        # container IS the object, and a Fortran reference to it denotes the
+        # array as a value), so the rank lives only here.
+        _rank = getattr(getattr(sym, 'cpp_type', None), 'rank', 0)
+        if isinstance(_rank, int) and _rank > 0:
+            return _rank
+        dims = getattr(sym, 'dimensions', None) or []
+        if any(getattr(d, 'assumed_rank', False) for d in dims):
+            # ``a(..)`` states no rank at all (F2018 R825) — see
+            # _selector_declared_rank.  Answering the dimension COUNT would
+            # say "rank 1" for a dummy whose rank is whatever the caller
+            # passed.
+            return None
+        return len(dims) if dims else None
+
+    def _resolve_associate_temp(self, decl: HirDeclaration) -> None:
+        """Type the synthetic local an ASSOCIATE expression selector minted.
+
+        F2018 11.1.3 makes the associate name a VARIABLE whose type and
+        type parameters are those of the selector expression.  The AST→HIR
+        bridge declares it with ``var_type="ASSOCIATE_TEMP"`` and the
+        selector as its initializer; here — the layer that owns expression
+        typing — the initializer is resolved and its type is recorded on
+        both the declaration's symbol and the unit-scope entry, so a
+        reference to the associate name resolves to it.
+        """
+        if getattr(decl, 'var_type', '') != "ASSOCIATE_TEMP":
+            return
+        gs = self._ctx.global_symbols
+        for sym in getattr(decl, 'variables', []) or []:
+            init = sym.init_value
+            if init is None:
+                continue
+            if getattr(init, 'cpp_type', None) is None:
+                # A SECTION selector (``associate (d => b(:,2:))``) denotes an
+                # ARRAY of its own rank (F2018 9.5.3.2), but ``_resolve_expr``
+                # answers an array reference with its ELEMENT type — the right
+                # answer for ``a(i)`` and the wrong one for the associate
+                # name, which was declared as a scalar and then assigned the
+                # whole section (measured: gap_dg_is_contiguous_2's
+                # ``associate (d => b(:,2:), e => b(::k,:))``).  The section's
+                # rank is the authority ``_array_expr_rank`` already applies;
+                # its extents are the run-time ones every ALLOCATABLE-backed
+                # container is declared with.
+                _rank = self._array_expr_rank(init) or 0
+                _as_arr = self.array_expr_type(init) if _rank else None
+                if isinstance(_as_arr, CppArrayType) and _rank > 0:
+                    # The associate name is a LOCAL OBJECT (the lowering
+                    # copies the selector into it), so it is declared as the
+                    # OWNING container ``f2c::arr<T, N>`` — the same object
+                    # every array-value temporary is — not as the ABI
+                    # descriptor an assumed-shape dummy binds.  Only the RANK
+                    # is read from this type; the extents are the run-time
+                    # ones the container records for itself.
+                    init.cpp_type = CppArrayType(
+                        element_type=_as_arr.element_type,
+                        extents=["0"] * _rank,
+                        lower_bounds=["1"] * _rank)
+                else:
+                    init.cpp_type = self._resolve_expr(init)
+            if init.cpp_type is None:
+                continue
+            sym.cpp_type = init.cpp_type
+            cur = gs.lookup_current(sym.name.lower()) if gs else None
+            if cur is not None:
+                cur.cpp_type = init.cpp_type
 
     def _resolve_designator(self, call: HirCall) -> None:
         """Type the procedure designator of a type-bound CALL.
@@ -545,19 +1361,40 @@ class ExprTypeResolutionPass(Pass):
         if not isinstance(node, (HirMemberAccess, HirSubstringRef)):
             return
         target = node.target
+        if isinstance(target, HirVariable) and target.name:
+            # A STATIC SELECT TYPE alias has no symbol of its own — it names
+            # the selector's OBJECT, and the entry pushed by
+            # ``_walk_select_type`` is the authority for what that object is.
+            _low = target.name.lower()
+            for _name, _is_object_desc in reversed(self._select_static_objects):
+                if _name == _low:
+                    if _is_object_desc:
+                        node.via_pointer = True
+                    return
         if isinstance(target, (HirVariable, HirArrayRef, HirFunctionCall)):
-            t = getattr(self._symbol_for(target), 'cpp_type', None)
+            t = self._declared_type_of(target)
         elif isinstance(target, HirMemberAccess):
             # A NESTED chain: ``a%b%stat`` where ``a%b`` is itself the
-            # descriptor.  Its type is resolved THROUGH ``_resolve`` rather
-            # than read off the field: the parent is walked before its
-            # children, so the inner node's ``cpp_type`` is not written yet
-            # at this point, and ``_resolve`` is the accessor that fills it
-            # on demand (same answer, order-independent).
-            t = self._resolve(target)
+            # descriptor.  This asks for the member's DECLARED type — the
+            # descriptor — not the VALUE type a reference denotes (which
+            # unwraps it, see ``_member_value_type``).  Read through
+            # ``_member_type`` rather than ``_resolve``: the parent is walked
+            # before its children, so the inner node's ``cpp_type`` is not
+            # written yet at this point.
+            t = self._member_type(target)
         else:
             return
-        if is_scalar_descriptor_type(t):
+        _tname = (node.target.name.lower()
+                  if isinstance(node.target, HirVariable)
+                  and node.target.name else "")
+        if is_scalar_descriptor_type(t) \
+                or (_tname in self._select_descriptor_binds
+                    and not self._dynamic_bind_depth.get(_tname, 0)):
+            # The second half: a SELECT TYPE designator over a POLYMORPHIC
+            # selector aliases the descriptor itself (it has no symbol of its
+            # own), and the member is reached through its first word — UNLESS
+            # an enclosing branch re-bound the name to the guard's type
+            # (F2018 11.1.3), where the name is a value again.
             node.via_pointer = True
 
     def _symbol_for(self, target: HirExpr) -> Optional[HirSymbol]:
@@ -566,6 +1403,24 @@ class ExprTypeResolutionPass(Pass):
         if not name:
             return None
         return self._symbol(name.lower())
+
+    def _declared_type_of(self, target: HirExpr) -> Optional[CppType]:
+        """The DECLARED object a name denotes (not the value the reference is).
+
+        The symbol table answers it for an ordinary name.  A SELECT TYPE
+        associate name is the construction's own minted designator and has no
+        symbol, so its declaration is read from the binding stack the
+        construction pushed (``_select_declared``) — the same authority that
+        says which storage the name holds.
+        """
+        sym = self._symbol_for(target)
+        t = getattr(sym, 'cpp_type', None) if sym is not None else None
+        if t is None and isinstance(target, HirVariable):
+            name = (target.name or '').lower()
+            for bound, btype in reversed(self._select_declared):
+                if bound == name:
+                    return btype
+        return t
 
     def _note_part_ref_of_array(self, node: object) -> None:
         """Record that *node* is a WHOLE-ARRAY part reference.
@@ -599,11 +1454,14 @@ class ExprTypeResolutionPass(Pass):
             # ``a(:)%c`` — a whole-array SECTION denotes the array itself
             # (F2018 9.7.2 applies to the base object, whatever its spelling),
             # so the member of its element is a whole-array part reference
-            # exactly like ``a%c``.  A section off a member chain
-            # (``o%items(1:3)%c``) or a base carrying subscripts selects
-            # elements first and is not one.
-            if target.target is not None or target.indices:
-                return
+            # exactly like ``a%c``.  A section never selects a single
+            # element, so nothing is excluded here: the node's ``indices``
+            # are the subscripts of the object the section is taken FROM
+            # (``x(1)%p(:)`` — the ``1`` indexes ``x``), not a selection
+            # inside the section (measured: gap_dg_derived_init_1's
+            # ``x(1)%p(:)%a`` did not become a part reference and lowered to
+            # ``x(1).p.a``, "'ptr_array<t>' has no member named 'a'").
+            pass
         elif isinstance(target, (HirVariable, HirMemberAccess)):
             # The base must denote the whole ARRAY.  A target carrying its own
             # subscripts denotes an ELEMENT (``o.items(1)``), and while its
@@ -614,16 +1472,171 @@ class ExprTypeResolutionPass(Pass):
             # broke a previously-green derived-type test).
             if isinstance(target, HirMemberAccess) and target.indices:
                 return
+        elif isinstance(target, HirArrayRef):
+            # A VECTOR SUBSCRIPT selects several elements, so the base is an
+            # ARRAY and the component reference denotes an array of it
+            # (F2018 9.7.2) — ``L(nfv1)%c`` is [L(nfv1(1))%c, ...].  A SCALAR
+            # subscript selects one element and stays an ordinary member
+            # access, which is the case the paragraph above rules out.
+            #
+            # A RANGE subscript (``OutPart(1,:)%ID``) is the same case: the
+            # section denotes a run of elements, i.e. an ARRAY, and the
+            # component of each is what the statement writes
+            # (measured: gap_dg_internal_pack_14 emitted
+            # ``outpart(1, {1,2}).id`` — a member lookup on the section).
+            _is_sec = any(isinstance(_i, (list, tuple))
+                          or self._is_array_designator_expr(_i)
+                          or (isinstance(_i, HirVariable)
+                              and self._symbol_is_array(_i.name))
+                          for _i in (target.indices or []))
+            if not _is_sec:
+                return
+        elif isinstance(target, HirFunctionCall):
+            # ``f(...)%c`` where f's RESULT is an ARRAY (or where ``f(i,j)``
+            # is the Fortran call-vs-array ambiguity over an array).  The base
+            # object is an array in both spellings, so the component denotes
+            # an array of it (F2018 9.7.2) — emitting ``f(...).c`` is a member
+            # lookup on the result value, which for a SECTION the call
+            # returned has no such member (measured: gap_dg_dependency_23's
+            # ``tla2l({1,3},{1,2})%l``).  The array-result set is the type
+            # layer's own record of which functions return arrays, so nothing
+            # is re-derived here.
+            _rtype = getattr(target, 'cpp_type', None)
+            if not (isinstance(_rtype, CppArrayType)
+                    or (target.name or "").lower()
+                    in (self._ctx.array_result_functions or set())):
+                return
         else:
             return
         struct_name = self._resolve_struct_name(target)
         if struct_name is None:
             return
-        t = (self._member_type(target)
-             if isinstance(target, HirMemberAccess)
-             else self._symbol_type(target.name))
+        # A target that is ITSELF a whole-array part reference denotes an
+        # array (``temp%p`` of ``type(t_temp) :: temp(2)`` is an array of
+        # ``t_datum``), so the component selected from it is a whole-array
+        # part reference by the same rule — no second derivation of "is the
+        # base an array" from the component's declared type, which is a
+        # scalar and would stop the chain one link early (measured:
+        # gap_dg_intent_out_2's ``temp % p % mn``).
+        # The answer may not be recorded yet: a node is typed OUTERMOST first,
+        # so ``temp%p%mn`` reaches this test before ``temp%p`` has been
+        # visited.  Asking the SAME rule about the target (it is a part
+        # reference in its own right, over the same base chain) settles it —
+        # one predicate, applied recursively, rather than a second notion of
+        # "is this base an array" that could disagree with it.
+        if isinstance(target, HirMemberAccess):
+            self._note_part_ref_of_array(target)
+        _target_is_array_ref = getattr(target, 'part_ref_of_array', False)
+        #: The base is a POINTER/descriptor ARRAY COMPONENT: its rank lives
+        #: in the container, so the resolved type alone reads scalar (the
+        #: same fact the variable branch below reads off the symbol).
+        _base_is_container_member = False
+        if isinstance(target, HirMemberAccess):
+            t = self._member_type(target)
+        elif isinstance(target, HirSubstringRef):
+            if target.target is None and not target.indices:
+                # A plain SECTION ``a(:)`` of a variable — its elements are
+                # the variable's own type.
+                t = self._symbol_type(target.name)
+            else:
+                # ``r%a(:)%c``: the section's base is a MEMBER, so its
+                # declared type comes from the same struct table the member
+                # chain reads — not from a variable named ``a``.
+                t = self._member_slice_type(target)
+                # A POINTER/descriptor ARRAY component (``type(t), pointer
+                # :: p(:)``) states its rank in its CONTAINER, not in the
+                # CppArrayType an ordinary member array has — the same fact
+                # the variable branch below already reads off the symbol.
+                # Without this the section's base looked scalar, the
+                # part-reference verdict was never recorded, and lowering
+                # emitted a member lookup on the container (measured:
+                # gap_dg_derived_init_1's ``x(1)%p(:)%a`` →
+                # ``x(1).p.a``, "'ptr_array<t>' has no member named 'a'").
+                from src.cpp_ir.cpp_types import CppTemplateType as _CTplM, \
+                    KIND_PTR_ARRAY as _KPtrM, KIND_DESC_ARRAY as _KDescM
+                _base_is_container_member = bool(
+                    isinstance(t, _CTplM) and t.kind in (_KPtrM, _KDescM))
+        else:
+            t = self._symbol_type(target.name)
+        # A POINTER array's rank lives in its CONTAINER type (the rank is
+        # cleared from the symbol so lowering does not re-wrap it), so the
+        # unwrapped answer alone would report a scalar element and stop the
+        # part-reference verdict one link early.
+        from src.cpp_ir.cpp_types import CppTemplateType as _CTplBase, \
+            KIND_PTR_ARRAY as _KPtrBase, KIND_DESC_ARRAY as _KDescBase
+        _base_is_ptr_array = (isinstance(t, _CTplBase)
+                              and t.kind == _KPtrBase) or _base_is_container_member
+        # The same holds for the OTHER array container: a native-descriptor
+        # ALLOCATABLE array (``f2c::array<T, N, f2c::abi>``,
+        # ``KIND_DESC_ARRAY``) states the ELEMENT once unwrapped, exactly as
+        # ``ptr_array`` does.  Read off the type BEFORE the unwrap, because
+        # that is where the container is still visible (measured:
+        # gap_dg_alloc_comp_assign_10's
+        # ``u%design%bunch_params%n_live_particle``).
+        _base_is_array_container = bool(
+            isinstance(t, _CTplBase)
+            and t.kind in (_KPtrBase, _KDescBase))
         t = _descriptor_element_type(t)
-        if not isinstance(t, CppArrayType) or t.is_c_array:
+        # A target emitted as a bare C array has no ``flat_elem`` for a view
+        # to walk.  ``is_bare_c_array`` is that fact, not the raw flag: an
+        # implied-shape PARAMETER array carries ``is_c_array`` while its
+        # extent is still the ``(*)`` placeholder and is emitted as the
+        # ordinary inline container once the initializer supplies it, so a
+        # ``type(t), parameter :: a(*) = [...]`` base IS a part-reference
+        # base.
+        from src.type_mapping import is_bare_c_array
+        # A POINTER array's rank lives in its CONTAINER type: the declaration
+        # pass wraps it in ``f2c::ptr_array<T>`` and clears ``is_array``, so
+        # the base is an array even though its resolved type is not a
+        # ``CppArrayType`` (measured: gap_dg_intent_out_2's
+        # ``type(t_temp), pointer :: temp(:)``).
+        from src.cpp_ir.cpp_types import CppTemplateType, KIND_PTR_ARRAY
+        _base_is_ptr_array = (
+            _base_is_container_member
+            or (isinstance(t, CppTemplateType)
+                and t.kind == KIND_PTR_ARRAY))
+        # A base whose resolved type does not state the rank yet (the
+        # declaration layer wraps a POINTER array in its container later in
+        # the same pass order) is still an ARRAY by its own declaration —
+        # asked of the symbol table, the same authority every other
+        # array-shape question reads.
+        # A plain ``a(:)`` SECTION of a variable is the variable's own array,
+        # so the same symbol answers for it: the section does not change what
+        # the base object IS, only which elements the reference denotes
+        # (measured: ``outputs_({ndim,1,-1})%used`` on a local POINTER array).
+        _variable_base = target if isinstance(target, HirVariable) else (
+            target if isinstance(target, HirSubstringRef)
+            and target.target is None and not target.indices else None)
+        if not _base_is_ptr_array and _variable_base is not None:
+            _bsym = self._ctx.global_symbols.get(
+                (_variable_base.name or "").lower())
+            # The SYMBOL's own C++ type — not the expression-level answer,
+            # which for a pointer array states the ELEMENT (``CppNamedType``)
+            # because the container's rank lives in its wrapper.  Non-empty
+            # ``dimensions`` covers the same declaration before the wrapper is
+            # chosen (a POINTER array's ``is_array`` is cleared at that point).
+            #
+            # A SELECT TYPE associate name over a pointer-array selector is
+            # the construction's minted designator and has no symbol; its
+            # DECLARED object is the container the construction declared, so
+            # the same question is asked of that binding.  Without it
+            # ``select type (p); type is (t); any (p%i ...)`` emitted a
+            # member lookup on ``f2c::ptr_array<t>`` (gap_dg_pointer_array_8:
+            # "'ptr_array<mytype>' has no member named 'i'").
+            if _bsym is None:
+                _bct = self._declared_type_of(_variable_base)
+                _base_is_ptr_array = bool(
+                    isinstance(_bct, CppTemplateType)
+                    and _bct.kind == KIND_PTR_ARRAY)
+            else:
+                _bct = getattr(_bsym, 'cpp_type', None)
+                _base_is_ptr_array = bool(
+                    (isinstance(_bct, CppTemplateType)
+                     and _bct.kind == KIND_PTR_ARRAY)
+                    or getattr(_bsym, 'dimensions', None))
+        if not _target_is_array_ref and not _base_is_ptr_array \
+                and not _base_is_array_container and (
+                not isinstance(t, CppArrayType) or is_bare_c_array(t)):
             return
         # The member must BE a component of the element type.  A type-bound
         # procedure name is not one (it is a CALL, lowered elsewhere), and a
@@ -639,6 +1652,12 @@ class ExprTypeResolutionPass(Pass):
         if isinstance(expr, HirLiteral):
             return self._literal_type(expr)
         if isinstance(expr, HirVariable):
+            _construct_type = self._implied_do_binding(
+                (expr.name or "").lower())
+            if _construct_type is not None:
+                # The construct's own do-variable (see ``_implied_do_binding``)
+                # shadows any unit symbol of the same spelling.
+                return _construct_type
             # A BARE-NAME reference to one of this unit's procedure dummies
             # (``procedure(iface) :: cb``) denotes the procedure ITSELF, i.e.
             # a code address — the shape that reaches this branch as a whole
@@ -654,13 +1673,84 @@ class ExprTypeResolutionPass(Pass):
             if self._ctx.global_symbols.is_dummy_procedure_symbol(expr.name.lower()):
                 from src.type_mapping import procedure_designator_cpp_type
                 return procedure_designator_cpp_type()
+            # The same statement about ANY procedure pointer: F2018 8.5.2 —
+            # the value of a procedure pointer is a procedure, i.e. a code
+            # address, and a bare reference is how it is written where a
+            # procedure is expected (``associated(p)``, ``p => tgt``,
+            # ``call consume(p)``).  The declaration recorded the role
+            # (``is_proc_pointer``), so the symbol table answers it.
+            _psym = self._symbol(expr.name.lower())
+            if _psym is not None and getattr(_psym, 'is_proc_pointer', False):
+                from src.type_mapping import procedure_designator_cpp_type
+                return procedure_designator_cpp_type()
+            if _psym is None or getattr(_psym, 'is_intrinsic_name', False):
+                # An INTRINSIC name used as a bare VALUE is a procedure
+                # designator (``call sub(sin)``, F2018 15.5.2.4): it denotes
+                # the intrinsic procedure itself.  That is the answer both
+                # for a name with no symbol (an implicit intrinsic) and for
+                # one an INTRINSIC statement declared (F2018 10.1.6.3) — the
+                # declaration registers the name, so it must be read here or
+                # the designator stays untyped (H008 on
+                # gap_dg_intrinsic_actual_4).  A unit that declares a
+                # VARIABLE of that name shadows the intrinsic and is
+                # answered by ``_symbol_type`` below.
+                from src.intrinsics import INTRINSIC_NAMES
+                if (expr.name or "").upper() in INTRINSIC_NAMES:
+                    from src.type_mapping import procedure_designator_cpp_type
+                    return procedure_designator_cpp_type()
             return self._symbol_type(expr.name)
         if isinstance(expr, HirArrayRef):
+            # A VECTOR SUBSCRIPT makes the reference a SECTION, not an
+            # element (F2018 9.5.3.3): ``b(idx)`` with ``idx`` an array is a
+            # rank-1 array of the base's elements, and ``a(i, idx)`` is
+            # rank 1 as well.  The rank is the number of ARRAY-VALUED
+            # subscripts — a subscript triplet is a section too, which
+            # ``array_expr_type`` answers for the ranged spelling.  Typing it
+            # as the element (the ``_array_element_type`` answer) is what made
+            # a strided section write of such a value emit
+            # ``a(_lv_st) = <whole array>`` (gap_dg_vector_subscript_1).
+            _vec_rank = self._vector_subscript_rank(expr)
+            if _vec_rank:
+                _elem = self._array_element_type(expr.name)
+                if _elem is None:
+                    return None
+                return CppArrayType(element_type=_elem,
+                                    extents=["0"] * _vec_rank,
+                                    is_assumed_shape=True)
             return self._array_element_type(expr.name)
         if isinstance(expr, HirSubstringRef):
-            if expr.target is not None:
-                # Member-chain slice ``o%items(1:3)`` — the sliced name is a
-                # member of the target's struct, not a variable.
+            if expr.target is not None and not expr.name:
+                # A substring of a VALUE, not of a designator: the parent is
+                # a literal (``'abcdef'(i:i)``), a concatenation, or another
+                # expression (F2018 9.4.2).  The result is a scalar
+                # CHARACTER whose length is the constant range when both
+                # bounds are literals, and a run-time length otherwise
+                # (length 0 = "not a compile-time width" — the same
+                # convention ``_binary_type``'s ``//`` result uses).
+                lo_lit = _literal_int(expr.start)
+                hi_lit = _literal_int(expr.end)
+                length = 0
+                if lo_lit is not None and hi_lit is not None:
+                    length = max(0, hi_lit - lo_lit + 1)
+                return CppStringType(length=length)
+            # Member-chain slice ``o%items(1:3)`` — the sliced name is a
+            # member of the target's struct, not a variable.  A target that
+            # is itself a DESIGNATOR (``a(:)(1:1)`` — an ArrayRef, and the
+            # same for a call's result) is not a member chain: the subscripts
+            # sit in ``indices`` and the name names the base object, so the
+            # answer below is the one the reference asks for.  Treating it as
+            # a member chain made the answer unstateable (``_struct_of`` on a
+            # plain array), which left the node untyped.
+            if expr.target is not None \
+                    and not isinstance(expr.target, (HirArrayRef,
+                                                     HirFunctionCall)) \
+                    and not any(isinstance(_i, (list, tuple))
+                                for _i in (expr.indices or [])):
+                # A member chain whose ELEMENT subscripts carry a RANGE is
+                # the same array-section shape as a plain one
+                # (``string1%s(:)(2:3)``): the range selects the elements
+                # and this node's own range applies to each.  Only a
+                # bounded/integer member slice is a member slice.
                 return self._member_slice_type(expr)
             if expr.indices:
                 # ``v(i)(1:n)`` — the base name carries SUBSCRIPTS, so the
@@ -687,8 +1777,96 @@ class ExprTypeResolutionPass(Pass):
                 # 15.5.2.4 p2: rank is part of the type).  Re-typing every
                 # substring reference as the element would answer the section
                 # wrongly.
+                #
+                # A RANGE subscript makes the reference an ARRAY SECTION
+                # whose elements are then substring-designated (F2018 R918:
+                # ``exprs(:)(1:1)``, ``w(:,:)(2:3)``) — the result is an
+                # ARRAY of CHARACTER, one per selected element, not one
+                # element's substring.  Answering with the ELEMENT type
+                # (a scalar) is what made the consumers elementize it and
+                # the lowering hand a range list to a scalar path.
+                if any(isinstance(_i, (list, tuple))
+                       for _i in (expr.indices or [])) \
+                        or (any(isinstance(_i, HirArrayConstructor)
+                                for _i in (expr.indices or []))
+                            and self._symbol_is_array(expr.name)) \
+                        or (expr.target is not None and expr.name
+                            and self._is_array_designator_expr(expr.target)):
+                    # The ELEMENT type: a plain array's symbol answers it,
+                    # while a member chain's answers through the struct
+                    # (``string1%s(:)(2:3)``, ``T(:)%A(2:2)`` — F2018 9.7.2
+                    # makes the latter a part reference over the base).
+                    _elem_t = (self._part_ref_member_type(expr)
+                               if expr.target is not None and expr.name
+                               else self._array_element_type(expr.name))
+                    # A component ARRAY's section selects its ELEMENTS
+                    # (``string1%s(:)`` is the array ``s``; its elements are
+                    # the scalar strings), so an array-typed member answers
+                    # with its element here — the same answer
+                    # ``_array_element_type`` gives a plain name.
+                    if isinstance(_elem_t, CppArrayType):
+                        _elem_t = _elem_t.element_type
+                    if _elem_t is None:
+                        return None
+                    # Every element of the result may have a DIFFERENT width
+                    # once a run-time bound is involved, so the materialized
+                    # elements are the owning runtime-length string — the
+                    # same marker an assumed-length CHARACTER value carries,
+                    # and the shape ``_value_container_element`` maps to
+                    # ``f2c::fstring_dyn``.  A fixed-width marker here would
+                    # describe an element the runtime helper never produces.
+                    if isinstance(_elem_t, CppStringType):
+                        _elem_t = CppStringType(
+                            length=0, deferred=True,
+                            char_kind=_elem_t.char_kind)
+                    expr.elem_substr_section = True
+                    # The SECTION's rank is the number of element
+                    # subscripts (F2018 9.5.3.2), and the substring range
+                    # does not change it: ``w(:,:)(1:2)`` stays rank 2, which
+                    # is what a TRANSPOSE / a rank-2 MASK requires.
+                    _rk = max(1, len([_i for _i in expr.indices
+                                      if isinstance(_i, (list, tuple))]))
+                    return CppArrayType(element_type=_elem_t,
+                                        extents=["1"] * _rk,
+                                        lower_bounds=["1"] * _rk)
+                # The base of THIS substring is what the subscripts select.
+                # A DESIGNATOR target makes it the component, not a variable
+                # of that spelling: ``x(1)%c(1:8)`` slices the member of one
+                # element, and asking the symbol table for a variable named
+                # ``c`` answered None — the reference stayed untyped and the
+                # H008 gate rejected the unit (measured:
+                # gap_derived_char_substr_assign's
+                # ``BAR_SHAPE(1)%COL_1(1:8)``).  A plain array element
+                # (``v(i)(1:n)``) has no member to find, so the name's
+                # element type stays the answer for it.
+                _mem_t = (self._part_ref_member_type(expr)
+                          if expr.target is not None and expr.name else None)
+                if _mem_t is not None:
+                    if isinstance(_mem_t, CppStringType) \
+                            and (_literal_int(expr.start) is None
+                                 or _literal_int(expr.end) is None):
+                        return CppStringType(length=0)
+                    return _mem_t
                 return self._array_element_type(expr.name)
-            return self._symbol_type(expr.name)
+            # ``s(lo:hi)`` on a scalar CHARACTER is a substring whose LENGTH
+            # is ``hi-lo+1`` (F2018 9.4.2) — a run-time value whenever a
+            # bound is not a literal.  Answering with the base's declared
+            # width claimed a compile-time width the reference does not have,
+            # and an array constructor built from that ac-value then stored
+            # every element at the BASE's width (measured:
+            # gap_dg_array_constructor_36's ``(/ q(1:i), 'ae' /)`` came out
+            # width 4 where gfortran's is width i).  Only a non-literal bound
+            # needs the marker: a constant range keeps the declared type,
+            # which every existing consumer already reads.  A NUMERIC base is
+            # not this construct at all — the rank-1 section spelling shares
+            # this node (``a(:)`` / ``a(1:2)``), and it keeps its own
+            # section/value type (gap_dg_array_constructor_54).
+            _base_t = self._symbol_type(expr.name)
+            if isinstance(_base_t, CppStringType) \
+                    and (_literal_int(expr.start) is None
+                         or _literal_int(expr.end) is None):
+                return CppStringType(length=0)
+            return _base_t
         if isinstance(expr, HirBinaryOp):
             return self._binary_type(expr)
         if isinstance(expr, HirUnaryOp):
@@ -696,12 +1874,53 @@ class ExprTypeResolutionPass(Pass):
         if isinstance(expr, HirFunctionCall):
             return self._call_type(expr)
         if isinstance(expr, HirMemberAccess):
-            return self._member_type(expr)
-        if isinstance(expr, HirImpliedDo):
-            return array_value_cpp_type(expr, self._resolve)
-        if isinstance(expr, HirArrayConstructor):
-            return array_value_cpp_type(expr, self._resolve)
+            return self._member_value_type(expr)
+        if isinstance(expr, (HirImpliedDo, HirArrayConstructor)):
+            # The construct's do-variable is bound for the body's type
+            # question here too: ``array_value_cpp_type`` resolves an
+            # ac-value's body DIRECTLY (``_ac_value_type_and_rank`` walks
+            # ``HirImpliedDo.body``), so the binding cannot come from
+            # ``_walk`` — the constructor is typed before its children are.
+            # Every construct in the value's own tree is bound, innermost
+            # last (nesting order = shadowing order).
+            _pushed: List[str] = []
+            self._push_implied_do_bindings(expr, _pushed)
+            try:
+                return array_value_cpp_type(expr, self._resolve)
+            finally:
+                if _pushed:
+                    del self._ido_bindings[-len(_pushed):]
         return None
+
+    def _push_implied_do_bindings(self, node: object,
+                                  pushed: List[str]) -> None:
+        """Bind every ac-implied-do do-variable in *node*'s value tree.
+
+        F2018 19.4(6): the do-variable has the scope of the construct.  Its
+        type is the do-variable's DECLARED type (the construct's name denotes
+        a scalar integer VARIABLE, whose type its declaration or the implicit
+        rule fixes) — never the type of the initial parameter ``m1``, whose
+        kind is independent of the variable's (measured:
+        gap_dg_array_constructor_12, ``integer(8) :: i`` with an
+        ``integer(4)`` start bound).  ``pushed`` records the names for the
+        caller's matching pop, so the stack is restored even when the fold
+        below fails.
+        """
+        if isinstance(node, HirImpliedDo):
+            _var = (node.var or "").lower()
+            if _var:
+                _t: CppType = self._symbol_type(_var) or \
+                    CppFundamentalType(F2C_INTEGER_CTOR, self._ctx.int_width)
+                if not is_integer_cpp_type(_t):
+                    _t = CppFundamentalType(F2C_INTEGER_CTOR,
+                                            self._ctx.int_width)
+                self._ido_bindings.append((_var, _t))
+                pushed.append(_var)
+            for item in node.body or []:
+                self._push_implied_do_bindings(item, pushed)
+        elif isinstance(node, HirArrayConstructor):
+            for item in node.elements or []:
+                self._push_implied_do_bindings(item, pushed)
 
     def _symbol(self, name: str) -> Optional[HirSymbol]:
         """Resolve *name* to its HirSymbol via the scoped symbol table.
@@ -751,6 +1970,12 @@ class ExprTypeResolutionPass(Pass):
 
     def _symbol_type(self, name: str) -> Optional[CppType]:
         gs = self._ctx.global_symbols
+        # A SELECT TYPE branch binding outranks the symbol table: inside the
+        # branch the associate name has the GUARD's type (F2018 11.1.3), the
+        # same binding the implied-do stack states for its own construct.
+        for _bound, _btype in reversed(self._select_bindings):
+            if _bound == (name or "").lower():
+                return _btype
         low = (name or "").lower()
         # USE-rename alias (``use m, only: n => long_name``): resolve to the
         # original module name before lookup — the alias itself is never a
@@ -759,6 +1984,21 @@ class ExprTypeResolutionPass(Pass):
                 self._current_unit)
         alias = (self._ctx.module_rename_map or {}).get(rkey, {}).get(low)
         if alias:
+            # ``use m, only: local => orig`` makes ``local`` another spelling
+            # of ``m``'s entity (F2018 11.2.2), so the entity is found in the
+            # DEFINING module's scope — not in the using unit's, and not in
+            # the host chain unless the host itself is that module.
+            # ``module_rename_owner`` records exactly which module the alias
+            # came from; without this lookup a contained procedure's
+            # ``chk_(i)`` resolved to nothing and an implicitly-typed symbol
+            # (REAL, from the first letter) answered instead, leaving
+            # ``chk_(i)%str`` untyped (measured:
+            # gap_dg_derived_comp_array_ref_4).
+            _owner = (self._ctx.module_rename_owner or {}).get((low, alias))
+            if _owner:
+                _owned = gs.lookup_in_unit(_owner, alias, rkey[0])
+                if _owned is not None and _owned.cpp_type is not None:
+                    return _owned.cpp_type
             low = alias.lower()
         sym = self._symbol(low)
         if sym is None:
@@ -956,6 +2196,87 @@ class ExprTypeResolutionPass(Pass):
     def _string_type(self, name: str) -> Optional[CppType]:
         return self._symbol_type(name)
 
+    def _is_array_designator_expr(self, e: Any) -> bool:
+        """True when *e* denotes an ARRAY object (a section or an array call).
+
+        The distinction a substring designator needs (F2018 R918): a range
+        applied to an ARRAY base selects elements and is applied to each,
+        while the same range on a SCALAR base is one substring.  Mirror of
+        ``lowering.expr_hir._is_array_designator``, which the lowering reads.
+        """
+        if isinstance(e, HirFunctionCall):
+            return isinstance(getattr(e, 'cpp_type', None), CppArrayType)
+        if isinstance(e, HirArrayRef):
+            return any(isinstance(_i, (list, tuple))
+                       for _i in (e.indices or []))
+        if isinstance(e, HirSubstringRef):
+            if not e.name:
+                return False
+            return (e.start is not None or e.end is not None
+                    or any(isinstance(_i, (list, tuple))
+                           for _i in (e.indices or []))
+                    or self._symbol_is_array(e.name))
+        from src.hir.nodes import HirVariable
+        if isinstance(e, HirVariable):
+            # A bare ARRAY NAME is an array designator (F2018 9.7.2): with
+            # ``type(t) :: d(3)``, ``d%date`` denotes [d(1)%date, ...], so the
+            # range on ``d%date(1:4)`` applies to EVERY element's component.
+            # Answering False here typed the reference as one scalar
+            # component, and the lowering then spelled a member of the
+            # container instead of the array of components.
+            return self._symbol_is_array(e.name)
+        return False
+
+    def _symbol_is_array(self, name: str) -> bool:
+        """True when *name* declares an ARRAY in this unit's scope.
+
+        The symbol table's own ``is_array`` attribute — the one statement of
+        "this name denotes an array", read beside its type so a name that
+        resolves to nothing answers False rather than raising.
+        """
+        if not name:
+            return False
+        sym = self._symbol(name)
+        return bool(sym is not None and getattr(sym, 'is_array', False))
+
+    def _part_ref_member_type(self, expr: Any) -> Optional[CppType]:
+        """Component type of a whole-array PART REFERENCE (``T(:)%A``).
+
+        F2018 9.7.2: when the base of a part reference is an array, the
+        reference denotes an ARRAY of the component.  The struct the base's
+        ELEMENT is comes from the same table ``_resolve_struct_name`` reads;
+        the component's own type is that struct's member.
+        """
+        sname = self._resolve_struct_name(expr.target)
+        if sname is None:
+            return None
+        return (self._struct_member_types.get(sname, {})
+                .get((expr.name or "").lower()))
+
+    def _vector_subscript_rank(self, expr: HirArrayRef) -> int:
+        """How many VECTOR subscripts *expr* has (F2018 9.5.3.3).
+
+        A subscript that is an ARRAY selects a SET of elements in that
+        dimension, so the reference denotes a section whose rank is the number
+        of such subscripts — exactly the rule ``array_expr_type`` already
+        applies to subscript triplets, for the other spelling Fortran gives a
+        section.  An index is "an array" when its own resolved type is one,
+        which covers a variable, a section (``idx(1:7:3)``), a constructor
+        (``a([3,2])``) and a function result alike — the same typed-HIR
+        authority the lowering reads.
+
+        0 for an element reference, and never a guess: an index whose type
+        cannot be resolved contributes nothing here, leaving the caller's
+        scalar answer in place.
+        """
+        n = 0
+        for idx in (expr.indices or []):
+            if isinstance(idx, (list, tuple)):
+                continue          # a triplet — the ranged spelling, not this one
+            if isinstance(self._resolve(idx), CppArrayType):
+                n += 1
+        return n
+
     def _array_element_type(self, name: str) -> Optional[CppType]:
         """Element type of an array reference ``a(i)`` (semantically scalar)."""
         t = self._symbol_type(name)
@@ -980,13 +2301,35 @@ class ExprTypeResolutionPass(Pass):
         if expr.op in ("+", "-", "*", "/", "**"):
             lt = self._resolve(expr.left)
             rt = self._resolve(expr.right)
+            # An operand may be an ARRAY without being spelled CppArrayType:
+            # a rank-erased container (``f2c::ptr_array<T>`` for a POINTER/
+            # ALLOCATABLE array, the native-descriptor mirror for an
+            # ALLOCATABLE one) records its shape only at run time, so its
+            # C++ type states the ELEMENT.  ``a%rvar - [1.0, 2.0]`` is
+            # still whole-array arithmetic (F2018 10.1.5 — an array operand
+            # makes the operation elemental), and promoting the CONTAINER
+            # against a numeric kind promoted to nothing, leaving the whole
+            # expression untyped (H008; measured on
+            # gap_dg_pointer_array_component_1's ``vtab_r%rvar - [...]``).
+            _erased_l = _array_container_element(lt)
+            _erased_r = _array_container_element(rt)
             arr_t = lt if isinstance(lt, CppArrayType) else \
                 (rt if isinstance(rt, CppArrayType) else None)
+            if arr_t is None and (_erased_l is not None or _erased_r is not None):
+                elem = _promote(_erased_l if _erased_l is not None else lt,
+                                _erased_r if _erased_r is not None else rt)
+                if elem is None:
+                    return None
+                # The shape is the association's, i.e. a run-time fact.
+                return CppArrayType(element_type=elem, extents=[],
+                                    is_assumed_shape=True)
             if arr_t is not None:
                 # Fortran whole-array arithmetic: element-wise, result keeps
                 # the array shape; element kind follows scalar promotion.
-                elem_l = lt.element_type if isinstance(lt, CppArrayType) else lt
-                elem_r = rt.element_type if isinstance(rt, CppArrayType) else rt
+                elem_l = lt.element_type if isinstance(lt, CppArrayType) \
+                    else (_erased_l if _erased_l is not None else lt)
+                elem_r = rt.element_type if isinstance(rt, CppArrayType) \
+                    else (_erased_r if _erased_r is not None else rt)
                 elem = _promote(elem_l, elem_r)
                 if elem is None:
                     return None
@@ -997,8 +2340,19 @@ class ExprTypeResolutionPass(Pass):
                     is_c_array=arr_t.is_c_array,
                     is_assumed_size=arr_t.is_assumed_size,
                     is_assumed_shape=arr_t.is_assumed_shape,
+                    is_assumed_rank=arr_t.is_assumed_rank,
                     view_base=arr_t.view_base,
                 )
+            # A scalar POINTER/ALLOCATABLE operand is a DESCRIPTOR; arithmetic
+            # on it reads the pointee (the runtime's implicit conversion), so
+            # the result kind is the pointee's.  Without this the descriptor
+            # type promoted to nothing and the whole expression stayed untyped
+            # (H008 on ``func(.true.) + 1`` where the function result is an
+            # ALLOCATABLE integer — gap_dg_allocatable_scalar_5).
+            if lt is not None and is_scalar_descriptor_type(lt):
+                lt = _descriptor_element_type(lt)
+            if rt is not None and is_scalar_descriptor_type(rt):
+                rt = _descriptor_element_type(rt)
             return _promote(lt, rt)
         # A DEFINED operator (F2018 R1023, ``.myop.``) has no intrinsic
         # meaning, so this pass cannot type it: its result type is whatever
@@ -1022,8 +2376,29 @@ class ExprTypeResolutionPass(Pass):
         if is_defined_operator(expr.op):
             return None
         # Comparison (.EQ./.LT./.../==/!=) and logical (.AND./.OR./...) and
-        # equivalence operators yield LOGICAL.
-        return CppFundamentalType(F2C_LOGICAL_CTOR, self._ctx.int_width)
+        # equivalence operators yield LOGICAL — and, like every intrinsic
+        # operator, ELEMENT by element (F2018 10.1.5): an operand that is an
+        # ARRAY makes the result an array of that shape.  Answering a scalar
+        # here typed ``c < "iii"`` (``c`` a rank-1 array) as one LOGICAL, so
+        # every consumer that asks "is this expression an array?" said no and
+        # the whole mask went into a one-element container (measured:
+        # gap_dg_maxloc_4's mask ``[c < "iii"]``).
+        _logical = CppFundamentalType(F2C_LOGICAL_CTOR, self._ctx.int_width)
+        lt = self._resolve(expr.left)
+        rt = self._resolve(expr.right)
+        _arr = lt if isinstance(lt, CppArrayType) else \
+            (rt if isinstance(rt, CppArrayType) else None)
+        if _arr is not None:
+            return CppArrayType(
+                element_type=_logical,
+                extents=list(_arr.extents),
+                lower_bounds=list(_arr.lower_bounds),
+                is_c_array=_arr.is_c_array,
+                is_assumed_size=_arr.is_assumed_size,
+                is_assumed_shape=_arr.is_assumed_shape,
+                view_base=_arr.view_base,
+            )
+        return _logical
 
     def _unary_type(self, expr: HirUnaryOp) -> Optional[CppType]:
         if expr.op in ("-", "+"):
@@ -1048,6 +2423,17 @@ class ExprTypeResolutionPass(Pass):
         # ``src/intrinsics.py``; what is NOT modelled there stays untyped,
         # which is what H008's exemption for intrinsic calls is for.
         if expr.is_intrinsic:
+            # ``NULL([mold])`` is the disassociated POINTER of the MOLD's
+            # type and type parameters (F2018 16.9.124), so it is typed from
+            # the mold's DECLARED type — the descriptor a POINTER object is
+            # recorded with, not the value a bare reference to it unfolds to.
+            # A reference whose result is DISCARDED is still an ACTUAL, and a
+            # generic resolved by its actuals' types cannot place an untyped
+            # one: ``tt(null(l))`` against the pointer specifics left the
+            # whole reference unresolved -> H008 (gap_dg_pr21177).
+            _t = self._null_intrinsic_type(expr)
+            if _t is not None:
+                return _t
             # The generic REDUCTIONS whose result type is a pure
             # function of the arguments' types: MAX/MIN.  Their runtime
             # helper is chosen by the operand type class
@@ -1066,6 +2452,14 @@ class ExprTypeResolutionPass(Pass):
             # arithmetic combination of these operands", so reuse it rather
             # than re-derive a kind order here.
             _t = self._reduction_intrinsic_type(expr)
+            if _t is not None:
+                return _t
+            # The element-wise generics whose result is their VALUE
+            # operand's type/kind (HYPOT, the Bessels, SCALE, ...) — same
+            # reason once more: such a call is routinely written as another
+            # call's ACTUAL, and a generic interface selects its specific by
+            # the actuals' types.
+            _t = self._operand_type_intrinsic_type(expr)
             if _t is not None:
                 return _t
             # The type CONVERSIONS, whose result type the standard fixes from
@@ -1112,6 +2506,40 @@ class ExprTypeResolutionPass(Pass):
             ret = sig.get("return_type")
             if ret is not None:
                 return None if is_void_cpp_type(ret) else ret
+        # A call THROUGH a procedure dummy/pointer: the callee is the DUMMY's
+        # interface, and that declaration states the result type (F2018
+        # 15.4.3.2).  Answered from the published interface authority — the
+        # same one the lowering reads — so a ``class(*), pointer`` result is
+        # not typed REAL off the dummy's letter.
+        _psym = self._symbol(expr.name.lower())
+        _iface = getattr(_psym, 'proc_interface', '') if _psym is not None else ''
+        # ``PROCEDURE(iface), POINTER :: f`` and a procedure DUMMY both call
+        # THROUGH an interface, and ``iface`` may name a procedure of this
+        # program (F2018 R1512: the interface is the named procedure's own).
+        # Its result is then the interface's result, read from the SAME two
+        # authorities a direct call to ``iface`` reads — the array-result
+        # shape first (the ABI returns it through the hidden slot, so the
+        # signature's return_type is only the ELEMENT type), then the
+        # signature.  Reading only the symbol's own name left ``sum(f(2.,4.)
+        # - triple(2.,4.))`` untyped (H008, gap_dg_proc_ptr_18): ``f`` is no
+        # function of the program, so neither table had an entry under it.
+        if _iface:
+            _iface_shape = (self._ctx.array_result_shapes or {}).get(_iface)
+            if isinstance(_iface_shape, CppArrayType):
+                return _iface_shape
+            _iface_sig = (self._ctx.callee_signatures or {}).get(_iface)
+            if _iface_sig is not None:
+                _iface_ret = _iface_sig.get("return_type")
+                if _iface_ret is not None:
+                    return None if is_void_cpp_type(_iface_ret) else _iface_ret
+        _iface_ft = (self._ctx.iface_return_types or {}).get(_iface) \
+            if _iface else None
+        if _iface_ft:
+            from src.type_mapping import FortranType, fortran_to_cpp_type
+            _mapped = fortran_to_cpp_type(
+                FortranType.from_decl(_iface_ft, 0, 0), self._flags)
+            if _mapped is not None:
+                return _mapped
         # An INTERFACE-declared procedure (abstract interface, e.g.
         # ``INTERFACE FUNCTION C_TIME ... END INTERFACE`` in UNIX_TIME.f03)
         # is a known callable; its semantic return type lives in the
@@ -1244,6 +2672,31 @@ class ExprTypeResolutionPass(Pass):
         return default_implicit_cpp_type(
             expr.name.lower(), self._ctx.int_width, self._ctx.real_width)
 
+    def _null_intrinsic_type(self, expr: HirFunctionCall) -> Optional[CppType]:
+        """Result type of the ``NULL([mold])`` intrinsic, or ``None``.
+
+        F2018 16.9.124: the result is a disassociated POINTER whose type and
+        type parameters are the MOLD's.  This pass therefore answers with the
+        mold's DECLARED type — for a POINTER/ALLOCATABLE object that is the
+        descriptor the symbol table records (``f2c::scalar_ptr<T>``), which is
+        exactly the type a ``procedure(iface)``-style pointer dummy is
+        compared against.
+
+        Only a bare NAME is modelled: with no mold the standard leaves the
+        type to be determined by the context, which this pass cannot see, and
+        a mold that is itself an expression would need the pointer constructor
+        built around its value type.  Those stay untyped — never guessed.
+        """
+        if (expr.name or "").upper() != "NULL" or not expr.args:
+            return None
+        mold = getattr(expr.args[0], 'expr', None)
+        if not isinstance(mold, HirVariable) or not mold.name:
+            return None
+        sym = self._symbol(mold.name.lower())
+        if sym is None:
+            return None
+        return getattr(sym, 'cpp_type', None)
+
     def _conversion_intrinsic_type(self, expr: HirFunctionCall
                                    ) -> Optional[CppType]:
         """Result type of a type-CONVERSION intrinsic, or ``None``.
@@ -1292,7 +2745,11 @@ class ExprTypeResolutionPass(Pass):
                 selector = e
                 break
             positional.append(e)
-        if selector is None and len(positional) > 1:
+        if selector is None and len(positional) > 1 \
+                and (expr.name or "").upper() != "CMPLX":
+            # CMPLX's second positional is the IMAGINARY PART, not a KIND
+            # selector (F2018 16.9.45); every other conversion's second
+            # positional is its KIND.
             selector = positional[1]
         width: Optional[int]
         if (selector is None and (expr.name or "").upper() == "DBLE"):
@@ -1306,9 +2763,25 @@ class ExprTypeResolutionPass(Pass):
                                        renames=renames)
             if width is None:
                 return None
+        elif family == "COMPLEX":
+            # ``CMPLX(x[, y])`` with no KIND: the result is COMPLEX with the
+            # kind of the arguments (F2018 16.9.45).  Read the first
+            # argument's own type — the same channel every other
+            # operand-typed question uses — and default only when it is not
+            # answerable.
+            _a0 = positional[0] if positional else None
+            _t0 = getattr(_a0, 'cpp_type', None)
+            _sz = getattr(_t0, 'size', None)
+            width = _sz if isinstance(_sz, int) and _sz > 0 \
+                else self._ctx.real_width
         else:
             width = (self._ctx.int_width if family == "INTEGER"
                      else self._ctx.real_width)
+        if family == "COMPLEX":
+            from src.type_mapping import fortran_to_cpp_type
+            from src.ast_nodes import FortranType
+            return fortran_to_cpp_type(
+                FortranType.from_decl("COMPLEX", width, 0), self._flags)
         ctor = (F2C_INTEGER_CTOR if family == "INTEGER" else F2C_REAL_CTOR)
         return CppFundamentalType(ctor, width)
 
@@ -1384,6 +2857,74 @@ class ExprTypeResolutionPass(Pass):
         from src.intrinsics import REDUCTION_TYPE_INTRINSICS
         if expr.name.upper() not in REDUCTION_TYPE_INTRINSICS:
             return None
+        t = self._promoted_arg_type(expr)
+        if isinstance(t, CppStringType):
+            return t
+        # A CHARACTER reduction is typed by its own rule: every argument is
+        # CHARACTER (F2018 16.9.135 requires it) and the result's LENGTH is
+        # the longest argument's, since the operands compare after blank
+        # padding to their common length (10.1.5.2.1).  ``_promote`` cannot
+        # state that — it folds the numeric kind rules and answers None for
+        # CHARACTER — so ``MIN("", " ")`` stayed untyped, its hidden length
+        # slot carried 0, and the padded comparison reported the empty string
+        # (measured: gap_dg_minmax_char_1 STOP 19).
+        #
+        # An argument whose length is not a compile-time fact leaves the
+        # run-time marker (length 0), which is what the ABI's hidden length
+        # slot then obtains at run time.  A CHARACTER LITERAL is the one
+        # operand whose zero length IS a fact (``""``), so it is read from
+        # its type instead of being taken as unknown.
+        from src.hir.nodes import HirLiteral as _HirLit
+        arg_types = []
+        for a in expr.args:
+            e = getattr(a, 'expr', None)
+            at = getattr(e, 'cpp_type', None)
+            if at is None and e is not None:
+                at = self._resolve_expr(e)
+            if not isinstance(at, CppStringType):
+                return t
+            arg_types.append((at, isinstance(e, _HirLit)
+                              and (getattr(e, 'lit_type', '') or '').upper()
+                              == "CHARACTER"))
+        if not arg_types:
+            return t
+        length = 0
+        for at, is_literal in arg_types:
+            if not isinstance(at.length, int) \
+                    or (at.length <= 0 and not is_literal):
+                length = 0
+                break
+            length = max(length, at.length)
+        return CppStringType(length=length,
+                             char_kind=getattr(arg_types[0][0], 'char_kind', 1))
+
+    def _operand_type_intrinsic_type(self, expr: HirFunctionCall
+                                     ) -> Optional[CppType]:
+        """Result type of an intrinsic whose result is its VALUE operand's.
+
+        The element-wise numeric generics (``intrinsics.
+        OPERAND_TYPE_INTRINSICS`` — HYPOT, the inverse hyperbolics, the
+        Bessels, SCALE/FRACTION/SET_EXPONENT, ...) take the type and kind of
+        the value operand (F2018 16.9), which is ``_promote`` folded over
+        the arguments for the same reason as the reductions: an ORDER or a
+        count is of default integer kind and never dominates.  Answering it
+        is what lets a reference written INSIDE another call be matched
+        against a generic interface's specific dummies
+        (``check(hypot(x8,y8))``, gap_dg_hypot_1).
+        """
+        from src.intrinsics import OPERAND_TYPE_INTRINSICS
+        if expr.name.upper() not in OPERAND_TYPE_INTRINSICS:
+            return None
+        return self._promoted_arg_type(expr)
+
+    def _promoted_arg_type(self, expr: HirFunctionCall) -> Optional[CppType]:
+        """``_promote`` folded over the call's typed arguments, or None.
+
+        An argument that cannot be typed makes the whole answer untypable
+        rather than guessed, so a case the model does not cover keeps the
+        pre-existing flat-table behaviour instead of silently changing
+        helper.
+        """
         result: Optional[CppType] = None
         for a in expr.args:
             e = getattr(a, 'expr', None)
@@ -1431,9 +2972,26 @@ class ExprTypeResolutionPass(Pass):
         the table.
         """
         from src.intrinsics import (ARRAY_SCALAR_INQUIRY_INTRINSICS,
-                                    ARRAY_TRANSFORM_INTRINSICS)
+                                    ARRAY_TRANSFORM_INTRINSICS,
+                                    ARRAY_TRANSFORM_SCALAR_SOURCE,
+                                    ARRAY_INQUIRY_ARRAY_INTRINSICS,
+                                    MOLD_TYPED_TRANSFORM_INTRINSICS,
+                                    RANK_INQUIRY_INTRINSICS)
         name = (expr.name or "").upper()
         keyword_pairs = getattr(expr, 'keyword_args', None) or ()
+        if name in RANK_INQUIRY_INTRINSICS:
+            # ``RANK(ARRAY)`` — the operand's own rank as a default-kind
+            # INTEGER (F2018 16.9.157).  It has one dummy and no KIND
+            # selector, and its result type is a property of the OPERAND, so
+            # the scalar answer here is exact.
+            return (CppFundamentalType(F2C_INTEGER_CTOR, self._ctx.int_width)
+                    if len(expr.args) == 1 else None)
+        if name in MOLD_TYPED_TRANSFORM_INTRINSICS:
+            return self._mold_typed_transform_type(
+                expr, MOLD_TYPED_TRANSFORM_INTRINSICS[name])
+        if name in ARRAY_INQUIRY_ARRAY_INTRINSICS:
+            return self._array_inquiry_array_type(
+                expr, ARRAY_INQUIRY_ARRAY_INTRINSICS[name])
         if name in ARRAY_SCALAR_INQUIRY_INTRINSICS:
             # ``SIZE(A[,DIM][,KIND])`` / ``COUNT(M[,DIM][,KIND])``: DIM is a
             # scalar argument that does not change the result type, while a
@@ -1446,18 +3004,193 @@ class ExprTypeResolutionPass(Pass):
                 return None
             return CppFundamentalType(F2C_INTEGER_CTOR, self._ctx.int_width)
         rule = ARRAY_TRANSFORM_INTRINSICS.get(name)
-        if rule is None or keyword_pairs:
+        if rule is None:
             return None
-        element = self._array_source_element_type(expr)
+        # A call whose actuals are written by KEYWORD binds them by NAME
+        # (F2018 15.5.2.4), while the rule tables identify an argument by
+        # POSITION.  The association comes from the intrinsic's own dummy
+        # names (``intrinsics.ARRAY_TRANSFORM_DUMMY_NAMES``), so the rules
+        # below read the same slots they read for a positional call —
+        # without it a keyword call stayed untyped, and an untyped array
+        # actual made a section assignment fall back to a per-ELEMENT loop
+        # that then applied the transform to one element (measured:
+        # gap_dg_eoshift_3).
+        _ordered = self._intrinsic_dummy_order(expr, name)
+        if _ordered is None:
+            return None
+        element = self._array_source_element_type(
+            _ordered, allow_scalar=name in ARRAY_TRANSFORM_SCALAR_SOURCE)
         if element is None:
             return None
-        rank = self._array_result_rank(expr, rule)
+        rank = self._array_result_rank(_ordered, rule)
         if rank is None:
             return None
+        if rank == 0:
+            # A SCALAR result (`matmul(vector, vector)`): the element type
+            # IS the result type.
+            return element
         return CppArrayType(element_type=element, extents=["0"] * rank,
                             is_assumed_shape=True)
 
-    def _array_source_element_type(self, expr: HirFunctionCall
+    def _intrinsic_dummy_order(self, expr: HirFunctionCall,
+                               name: str) -> Optional[HirFunctionCall]:
+        """*expr* with its actuals permuted into the intrinsic's DUMMY order.
+
+        A keyword actual binds by NAME, a positional one by slot (F2018
+        15.5.2.4), and the rule tables read positions — so the two spellings
+        are unified HERE, once, by the association the call itself carries
+        (``keyword_args``: ``(dummy_name, arg_index)`` pairs).  An intrinsic
+        with no dummy-name entry, a keyword that is not one of its dummies, or
+        an actual the association cannot place answers ``None``: the caller
+        then leaves its result untyped rather than reading the wrong slot.
+
+        The node is returned unchanged when the call has no keywords at all,
+        which is the common case.
+        """
+        from src.intrinsics import ARRAY_TRANSFORM_DUMMY_NAMES
+        dummies = ARRAY_TRANSFORM_DUMMY_NAMES.get(name)
+        pairs = list(getattr(expr, 'keyword_args', None) or ())
+        if not pairs:
+            return expr
+        if not dummies:
+            return None
+        slots: List[Any] = [None] * len(dummies)
+        taken = set()
+        for kw, idx in pairs:
+            k = str(kw).upper()
+            if k not in dummies or idx >= len(expr.args) or idx < 0:
+                return None
+            pos = dummies.index(k)
+            slots[pos] = expr.args[idx]
+            taken.add(idx)
+        # Positional actuals fill the remaining slots in written order.
+        rest = [a for i, a in enumerate(expr.args) if i not in taken]
+        for i, a in enumerate(rest):
+            while i < len(slots) and slots[i] is not None:
+                i += 1
+            if i >= len(slots):
+                return None
+            slots[i] = a
+        ordered = [s for s in slots if s is not None]
+        return HirFunctionCall(name=expr.name, args=ordered,
+                               is_intrinsic=expr.is_intrinsic,
+                               cpp_intrinsic_name=expr.cpp_intrinsic_name,
+                               cpp_type=expr.cpp_type)
+
+    def _array_inquiry_array_type(self, expr: HirFunctionCall,
+                                  rule: Any) -> Optional[CppType]:
+        """Result type of an inquiry that returns an INTEGER array.
+
+        *rule* is the ``ARRAY_INQUIRY_ARRAY_INTRINSICS`` value — the RANK rule
+        the standard states for that inquiry, described on the table.  The
+        OPERAND's rank is the one fact the rule needs and it is the typed
+        HIR's (``self._resolve``), never a re-derivation from the source
+        spelling.
+
+        A KIND selector fixes a result width that is part of the identity a
+        generic matcher compares, so a call carrying one stays untyped rather
+        than being answered with the default width — the same choice
+        ``_array_intrinsic_type`` makes for SIZE/COUNT.  Its POSITION differs
+        per inquiry (SHAPE's is the second argument, the others' the third or
+        fourth), so it is read as "an argument beyond the ones this table
+        states", not by a single fixed index.
+        """
+        kind, fixed = rule
+        keyword_pairs = getattr(expr, 'keyword_args', None) or ()
+        if any(str(n).lower() == "kind" for (n, _i) in keyword_pairs):
+            return None
+        # (positional KIND slot, one past the last argument this rule reads)
+        _first_beyond = {"always": 1, "dim": 2, "dim_reduce": 3}[kind]
+        if len(expr.args) > _first_beyond:
+            return None
+        src = expr.args[0] if expr.args else None
+        src = getattr(src, 'expr', None)
+        t = self._resolve(src) if src is not None else None
+        if not isinstance(t, CppArrayType):
+            return None
+        rank = len(t.extents or [])
+        dim_present = any(str(n).lower() == "dim"
+                          for (n, _i) in keyword_pairs) \
+            or (kind != "always" and len(expr.args) >= 2
+                and kind == "dim_reduce"
+                and self._actual_is_dim(expr.args[1])) \
+            or (kind == "dim" and len(expr.args) >= 2)
+        if kind == "dim" and dim_present:
+            return CppFundamentalType(F2C_INTEGER_CTOR, self._ctx.int_width)
+        if kind == "dim_reduce" and dim_present and rank <= 1:
+            return CppFundamentalType(F2C_INTEGER_CTOR, self._ctx.int_width)
+        out_rank = fixed
+        if kind == "dim_reduce" and dim_present:
+            # The DIM reduction of a rank-N ARRAY keeps N-1 dimensions
+            # (16.9.123's result is "of rank RANK(ARRAY)-1"), so the fixed
+            # rank one is the DIM-ABSENT answer only.  Spelling it for both
+            # declared a rank-1 container for a rank-2 result (measured:
+            # gap_dg_maxloc_7's ``set(a(1,:,:), maxloc(a, dim=1))`` could not
+            # convert arr<int,2> to arr<int,1>).
+            out_rank = rank - 1
+        return CppArrayType(element_type=CppFundamentalType(
+                                F2C_INTEGER_CTOR, self._ctx.int_width),
+                            extents=["0"] * out_rank,
+                            is_assumed_shape=True)
+
+    def _actual_is_dim(self, arg: Any) -> bool:
+        """True when a POSITIONAL actual in MAXLOC/MINLOC's second slot is DIM.
+
+        That slot is polymorphic — ``(ARRAY [, DIM [, MASK]])`` — so the
+        position alone does not say which optional it is: ``maxloc(a, a > 1)``
+        passes a MASK there.  The actual's TYPE is what the standard keys the
+        question on (DIM is a scalar INTEGER; MASK is LOGICAL, scalar or
+        conformable array), and it is already resolved by this pass, so it is
+        the authority here too.  An argument with no usable type is answered
+        ``False``: the MASK reading keeps the result's rank one (the shape
+        the source's own assignment target expects in every modelled case)
+        rather than a guessed DIM reduction.
+        """
+        from src.cpp_ir.cpp_types import CppFundamentalType as _CFT
+        inner = getattr(arg, 'expr', None)
+        t = self._resolve(inner) if inner is not None else None
+        if isinstance(t, CppArrayType):
+            t = t.element_type
+        return isinstance(t, _CFT) and "INTEGER" in (t.name or "").upper()
+
+    def _mold_typed_transform_type(self, expr: HirFunctionCall,
+                                   mold_index: int) -> Optional[CppType]:
+        """Result type of a transform whose type comes from its MOLD.
+
+        ``TRANSFER(SOURCE, MOLD[, SIZE])`` has MOLD's type and type
+        parameters (F2018 16.9.209) — that is the whole point of the MOLD
+        argument.  With SIZE written the result is a rank-one array of SIZE
+        elements, i.e. an ARRAY VALUE of that element type; without it the
+        result is an ordinary value of MOLD's type.
+
+        Typing this is what lets an element-wise intrinsic applied to the
+        three-argument form be recognised as an ARRAY expression at all: an
+        untyped call reads as a scalar, and the elemental expansion then
+        hands its whole result to a scalar helper (measured:
+        gap_dg_achar_4's ``iachar(transfer(s, "x", len(s)))``).
+        """
+        if mold_index >= len(expr.args):
+            return None
+        mold = getattr(expr.args[mold_index], 'expr', None)
+        if mold is None:
+            return None
+        t = self._resolve(mold)
+        if t is None:
+            return None
+        element = t.element_type if isinstance(t, CppArrayType) else t
+        if element is None:
+            return None
+        _kw = {str(n).lower() for (n, _i) in (getattr(expr, 'keyword_args', None) or ())}
+        has_size = len(expr.args) > mold_index + 1 or "size" in _kw
+        if not has_size:
+            # Without SIZE the result has MOLD's own shape (a SCALAR for a
+            # scalar MOLD, which is how the two-argument form is written).
+            return t
+        return CppArrayType(element_type=element, extents=["0"],
+                            is_assumed_shape=True)
+
+    def _array_source_element_type(self, expr: HirFunctionCall,
+                                   allow_scalar: bool = False
                                    ) -> Optional[CppType]:
         """Element type an array transform takes from its FIRST argument.
 
@@ -1469,14 +3202,118 @@ class ExprTypeResolutionPass(Pass):
         argument answers ``None``: an array transform whose operand is not an
         array is a call this rule does not model, not one it should type with
         a guessed element.
+
+        *allow_scalar* is for the transforms whose SOURCE may have RANK 0
+        (``intrinsics.ARRAY_TRANSFORM_SCALAR_SOURCE``): there the result's
+        element type IS the SOURCE's own type, so an array argument still
+        unwraps and a scalar argument is answered as itself.
         """
         if not expr.args:
             return None
         arg = getattr(expr.args[0], 'expr', None)
         if arg is None:
             return None
+        if isinstance(arg, HirArrayRef) and any(
+                isinstance(i, (list, tuple)) for i in (arg.indices or [])):
+            # A SECTION is an array expression, and ``_resolve`` answers an
+            # ELEMENT reference's type for an array reference (the node may
+            # select one element).  The element of the section is the element
+            # of the BASE array, and the base's declared type is the symbol
+            # table's answer — the same authority (F2018 9.5.3.2).
+            base = self._symbol_type(arg.name) if arg.name else None
+            return base.element_type if isinstance(base, CppArrayType) else None
         t = self._resolve(arg)
-        return t.element_type if isinstance(t, CppArrayType) else None
+        if isinstance(t, CppArrayType):
+            return t.element_type
+        return t if allow_scalar else None
+
+    def _array_expr_rank(self, expr: Any) -> Optional[int]:
+        """RANK of an array EXPRESSION, as F2018 9.5.3.2 defines it.
+
+        A whole array variable's rank is its declared rank, which the typed
+        HIR states.  A SECTION (``b(:,1:7:2)``) is an array of its own whose
+        rank is the number of its RANGED subscripts — a scalar subscript
+        REMOVES that dimension (9.5.3.2.2) — so reading the declared rank of
+        the name would answer the base's rank, not the section's, and reading
+        its element type (which is what ``_resolve`` answers for an array
+        reference, since the reference as a whole may select one element)
+        answers none at all.
+
+        ``None`` when the operand is not an array: the caller then leaves its
+        result untyped rather than guessing.
+        """
+        if isinstance(expr, HirArrayRef):
+            ranged = [i for i in (expr.indices or [])
+                      if isinstance(i, (list, tuple))]
+            if ranged:
+                return len(ranged)
+            # No ranged subscript: an ELEMENT reference, a scalar.
+            return 0 if expr.indices else None
+        if isinstance(expr, HirVariable) and expr.name:
+            # A POINTER/ALLOCATABLE array's symbol carries the OWNING
+            # DESCRIPTOR type (``f2c::ptr_array<T>``), whose C++ spelling has
+            # no rank in it, so ``_resolve`` answers a template type and the
+            # declared rank was lost.  The rank IS recorded — the symbol's own
+            # ``dimensions`` (the declaration's spec) — and that is the same
+            # authority every array-shape question in this pass reads, so
+            # answering it here keeps ``RANK(ARRAY)`` and the rank of a
+            # SECTION over it on one rule.  Measured: ``RESHAPE(S, SHAPE(p))``
+            # on an ``integer, pointer :: p(:)`` stayed untyped, so lowering
+            # emitted the historical 2-D overload and truncated the result to
+            # 1x1 (gap_dg_pointer_assign_15).
+            _sym = self._symbol(expr.name.lower())
+            if _sym is not None and getattr(_sym, 'is_array', False) \
+                    and _sym.dimensions:
+                return len(_sym.dimensions)
+            _ct = getattr(_sym, 'cpp_type', None) if _sym is not None else None
+            if isinstance(_ct, CppTemplateType) and getattr(_ct, 'rank', 0) > 0:
+                # The DECLARATION's rank, recorded on the rank-erased
+                # descriptor type (``CppTemplateType.rank``) — the value
+                # here is the ELEMENT type, so the container is not what
+                # ``_resolve`` answers.
+                return _ct.rank
+        t = self._resolve(expr)
+        if isinstance(t, CppTemplateType) and getattr(t, 'rank', 0) > 0:
+            # A rank-erased container (``f2c::ptr_array<T>``) whose
+            # declaration STATED its rank — the only structured answer, see
+            # ``CppTemplateType.rank``.
+            return t.rank
+        if not isinstance(t, CppArrayType):
+            return None
+        return len(t.extents or [])
+
+    def _array_value_element_count(self, expr: Any) -> Optional[int]:
+        """How many ELEMENTS an array-constructor ac-value contributes.
+
+        F2018 7.4.4.2: an ac-value that is an ARRAY contributes all of its
+        elements, in array element order — a SCALAR contributes one.  This is
+        the size half of what ``_array_expr_rank`` answers as a rank, and it
+        is what a constructor's LENGTH sums (``(/dmmy, 2/)`` with ``dmmy(3)``
+        is four long).
+
+        ``None`` when the value is an array whose total size is not a
+        compile-time fact (an assumed-shape or allocatable operand): the
+        caller then refuses to name a length rather than guess one.
+        """
+        rank = self._array_expr_rank(expr)
+        if rank == 0:
+            return 1
+        t = self._resolve(expr)
+        if rank is None:
+            # ``_array_expr_rank`` answers None both for "a scalar whose
+            # declared type this pass cannot see" and for "not an array".
+            # The typed HIR separates them: a non-array type IS a scalar.
+            return 1 if t is not None and not isinstance(t, CppArrayType) \
+                else None
+        if isinstance(t, CppArrayType) and t.extents:
+            total = 1
+            for e in t.extents:
+                try:
+                    total *= int(str(e))
+                except (TypeError, ValueError):
+                    return None
+            return total
+        return None
 
     def _array_result_rank(self, expr: HirFunctionCall, rule: Any
                            ) -> Optional[int]:
@@ -1494,17 +3331,54 @@ class ExprTypeResolutionPass(Pass):
         if isinstance(rule, int):
             return rule
         _kind, index = rule
+        if _kind == "matmul":
+            # F2018 16.9.127: MATRIX x MATRIX → rank two, one VECTOR operand
+            # → rank one, VECTOR x VECTOR → scalar (rank zero).  Both ranks
+            # are the typed HIR's, the authority every other rule here reads.
+            if len(expr.args) < 2:
+                return None
+            ranks = []
+            for a in expr.args[:2]:
+                r = self._array_expr_rank(getattr(a, 'expr', None))
+                if r is None or r == 0:
+                    # An ELEMENT reference is not a MATMUL operand at all;
+                    # leave the call untyped rather than name a rank for it.
+                    return None
+                ranks.append(r)
+            if ranks == [2, 2]:
+                return 2
+            if ranks == [1, 1]:
+                return 0
+            return 1
         if index >= len(expr.args):
             return None
         arg = getattr(expr.args[index], 'expr', None)
         if arg is None:
             return None
         if _kind == "arg":
+            return self._array_expr_rank(arg)
+        if _kind == "rank+1":
+            # SPREAD inserts one result dimension (F2018 16.9.180), so
+            # RANK(RESULT) = RANK(SOURCE)+1 — a compile-time fact, and a
+            # SCALAR SOURCE (rank 0) still spreads to rank one.  Measured:
+            # gfortran.dg/spread_scalar_source.f90's ``jj(2:10:2) =
+            # spread(1, 1, 5)`` needs the result's ARRAYNESS — a strided
+            # section assignment chooses between the scalar loop and the
+            # positional array walk from this type, and an untyped SPREAD
+            # made it emit ``jj(_lv_st) = <arr>``.
+            r = self._array_expr_rank(arg)
+            if r is not None:
+                return r + 1
             t = self._resolve(arg)
-            return len(t.extents) if isinstance(t, CppArrayType) else None
+            return 1 if t is not None else None
         if isinstance(arg, HirArrayConstructor):
-            # The LENGTH of a compile-time SHAPE selector: its AC-VALUE list
-            # of scalar values, one element each, so the count IS the length.
+            # The LENGTH of a compile-time SHAPE selector — F2018 7.4.4.2:
+            # a constructor's length is the SUM of its ac-values' sizes, so
+            # an ac-value that is itself an ARRAY contributes ITS ELEMENTS,
+            # not one value.  ``(/dmmy, 2/)`` with ``dmmy(3)`` is therefore
+            # length FOUR, and answering two emitted ``reshape<2>`` over a
+            # four-element shape (measured: gap_dg_reshape_6's
+            # ``f = reshape(fluxes, (/dmmy, 2/))``, a rank-4 result).
             # An implied-DO ac-value stands for the SEQUENCE its body
             # produces, so the length is whatever that loop yields — a
             # runtime count this rule cannot read, and counting the ac-value
@@ -1524,7 +3398,33 @@ class ExprTypeResolutionPass(Pass):
             if not elements or any(e is None or isinstance(e, HirImpliedDo)
                                    for e in elements):
                 return None
-            return len(elements)
+            total = 0
+            for e in elements:
+                n = self._array_value_element_count(e)
+                if n is None:
+                    return None
+                total += n
+            return total
+        if isinstance(arg, HirFunctionCall):
+            # A COMPUTED shape: the LENGTH of an inquiry whose result is an
+            # array is still a standard rule when the inquiry states it
+            # (``SHAPE(ARRAY)`` has extent RANK(ARRAY)).  The rule lives in
+            # ``intrinsics.ARRAY_INQUIRY_RESULT_LENGTH`` — this pass reads it
+            # rather than naming the inquiry, so the next inquiry with a
+            # stated length is answered without touching this code.
+            from src.intrinsics import ARRAY_INQUIRY_RESULT_LENGTH
+            _rule = ARRAY_INQUIRY_RESULT_LENGTH.get((arg.name or "").upper())
+            if _rule is None or _rule[0] != "arg_rank" \
+                    or _rule[1] >= len(arg.args):
+                return None
+            src = getattr(arg.args[_rule[1]], 'expr', None)
+            # The RANK of the inquiry's operand — ``_array_expr_rank`` is the
+            # authority that answers it for every spelling (a bare name, a
+            # section, an element), including the ones whose C++ type is a
+            # DESCRIPTOR template rather than ``CppArrayType``.
+
+            _r = self._array_expr_rank(src) if src is not None else None
+            return _r
         return None
 
     def _is_struct_name(self, name: str) -> bool:
@@ -1542,6 +3442,71 @@ class ExprTypeResolutionPass(Pass):
                 if sd.name == cpp_name:
                     return True
         return False
+
+    def _complex_part_type(self, expr: HirMemberAccess) -> Optional[CppType]:
+        """Type of a COMPLEX-PART designator (``z%re`` / ``z%im``), or None.
+
+        F2018 R917: on a COMPLEX object ``%RE`` / ``%IM`` select the real or
+        imaginary COMPONENT, whose type is a REAL of the COMPLEX's kind.  The
+        runtime COMPLEX types have no member spelled ``re``/``im``
+        (``runtime/common.h`` stores ``r``/``i``), which is why the derived-
+        type member table cannot answer this and the reference used to stay
+        untyped (H008).
+
+        The member NAMES and the component width are read from
+        ``src.intrinsics`` — the authority the lowering reads for the same
+        mapping — so the type and the emitted field cannot disagree.
+        """
+        from src.intrinsics import COMPLEX_PART_FIELDS, complex_part_type
+        if (expr.member or "").lower() not in COMPLEX_PART_FIELDS:
+            return None
+        target = expr.target
+        if isinstance(target, HirArrayRef) and any(
+                isinstance(i, (list, tuple)) for i in target.indices):
+            # A SECTION base ``c(2:n,:)%re``: the reference carries the
+            # base's rank and shape (F2018 9.7.2 / R917), so the base type is
+            # the ARRAY the symbol declares, not the element this pass
+            # answers for a subscripted reference.  The rangeness test is the
+            # one ``HirArrayRef.indices`` documents and every lowering site
+            # uses.
+            base = self._symbol_type(target.name)
+        else:
+            base = self._resolve(target)
+        if base is None:
+            return None
+        if base is None:
+            return None
+        _inner = _descriptor_element_type(base)
+        _bt: Any = _inner if _inner is not None else base
+        base = _bt
+        # A WHOLE-ARRAY part reference (``c%re`` on ``complex :: c(n)``) is an
+        # ARRAY of the component type with the base's rank and shape (F2018
+        # 9.7.2), not a scalar: the reference denotes a section of the base
+        # object.  A section base (``c(2:n,:)%re``) is the same statement
+        # about the section's own type.
+        #
+        # ``is_c_array`` does NOT make the base a scalar: it is the
+        # declaration's STORAGE spelling (a raw C array), and the element
+        # type is the same either way.  Excluding it left a PARAMETER array
+        # whose shape is still the compile-time placeholder at this pass
+        # (``complex, parameter :: z0(*)`` — ParamCollectPass fixes the
+        # extent later) typed as the ARRAY, so ``z0%re`` found no complex
+        # element and the H008 gate rejected the unit.
+        is_array = isinstance(base, CppArrayType)
+        elem = base.element_type if is_array else base
+        if not is_complex_cpp_type(elem):
+            return None
+        _part = complex_part_type(getattr(elem, 'name', '') or '')
+        if _part is None:
+            return None
+        real = CppFundamentalType(_part[0], _part[1])
+        if not is_array:
+            return real
+        return CppArrayType(
+            element_type=real, extents=list(base.extents),
+            lower_bounds=list(base.lower_bounds),
+            is_assumed_size=base.is_assumed_size,
+            is_assumed_shape=base.is_assumed_shape)
 
     def _type_param_inquiry(self, expr: HirMemberAccess) -> Optional[CppType]:
         """Type of an INTRINSIC object's ``%KIND`` / ``%LEN`` inquiry.
@@ -1581,6 +3546,76 @@ class ExprTypeResolutionPass(Pass):
             return CppFundamentalType(F2C_INTEGER_CTOR, self._ctx.int_width)
         return None
 
+    def _member_value_type(self, expr: HirMemberAccess,
+                           actuals: Optional[List[Any]] = None,
+                           keyword_pairs: Any = ()
+                           ) -> Optional[CppType]:
+        """The type a member reference has AS A VALUE.
+
+        A scalar POINTER/ALLOCATABLE component is a DESCRIPTOR in the object
+        (``f2c::scalar_ptr<T>``) but the Fortran reference denotes its
+        pointee: ``self%i = self%i + 1`` on an INTEGER pointer component is
+        integer arithmetic on the target.  This is the same distinction
+        ``_symbol_type`` already draws for a scalar POINTER/ALLOCATABLE
+        NAME, applied to the member path — without it ``_promote`` has no
+        rule for the descriptor and the expression stayed untyped -> H008
+        (gap_dg_finalize_46).
+
+        The DECLARED (descriptor) type stays available through
+        ``_member_type``, which is what a consumer asking "is this member
+        itself a descriptor" reads (``_note_descriptor_reach``).
+        """
+        t = self._member_type(expr, actuals, keyword_pairs)
+        if is_scalar_descriptor_type(t):
+            return _descriptor_element_type(t) or t
+        # A SUBSCRIPTED member (``o%arr(i)``) denotes the part the subscripts
+        # select, not the whole member: one scalar subscript reduces one
+        # dimension (F2018 9.5.3.1), exactly as it does for a plain array
+        # reference.  Answering the DECLARED member type kept the rank, so an
+        # element read compared as an ARRAY — no operator specific could match
+        # it (``prt_src.name(1) != "foo"``: ``varying_string[1]`` against a
+        # ``type(varying_string)`` dummy, measured on
+        # gap_dg_allocate_with_source_24).
+        if isinstance(t, CppArrayType) and expr.indices:
+            dims = len(t.extents or [])
+            for _i in expr.indices:
+                if isinstance(_i, (list, tuple)):
+                    continue                       # a triplet keeps its rank
+                if isinstance(self._resolve(_i), CppArrayType):
+                    continue                       # a vector subscript keeps it
+                dims -= 1
+            elem: Any = t
+            while isinstance(elem, CppArrayType):
+                elem = elem.element_type
+            if dims <= 0:
+                return elem
+            return CppArrayType(element_type=elem,
+                                extents=["1"] * dims,
+                                lower_bounds=["1"] * dims)
+        return t
+
+    def _part_ref_type(self, expr: HirMemberAccess,
+                       member_type: CppType) -> CppType:
+        """The type a member access DENOTES, given what it denotes.
+
+        A WHOLE-ARRAY part reference (``a%c`` on an array ``a``, F2018 9.7.2)
+        denotes an ARRAY of the component type with the base's rank and
+        shape; an ordinary member access denotes the component itself.  The
+        answer has to be the array here, not the component: the expression's
+        type is what every consumer reads, and one of them recognises a
+        vector subscript by its INDEX being array-valued
+        (``used(outputs%signal_number)``) — answering the scalar component
+        type made that index read as a scalar and the gather lower as
+        element access (gap_dg_derived_comp_array_ref_1).
+
+        The shape is stated as one open dimension: the runtime view that
+        implements the reference (``part_ref_view``) walks the base FLAT, in
+        column-major order, whatever its rank.
+        """
+        if not getattr(expr, 'part_ref_of_array', False):
+            return member_type
+        return CppArrayType(element_type=member_type, extents=[':'])
+
     def _member_type(self, expr: HirMemberAccess,
                      actuals: Optional[List[Any]] = None,
                      keyword_pairs: Any = ()
@@ -1596,17 +3631,51 @@ class ExprTypeResolutionPass(Pass):
             # above could not answer.  A derived type reaches the struct
             # branch instead (and a component literally named ``kind`` wins
             # there), so an intrinsic inquiry can never shadow a component.
+            # A COMPLEX-part designator (``z%re``) is the same kind of
+            # question about the TARGET's type, and equally outside the
+            # derived-type table: a Fortran complex has no ``re`` member.
+            _part = self._complex_part_type(expr)
+            if _part is not None:
+                return _part
             return self._type_param_inquiry(expr)
         member = (expr.member or "").lower()
         declared = self._struct_member_types.get(sname, {})
         if member in declared:
-            return declared[member]
+            return self._part_ref_type(expr, declared[member])
+        # EXTENDS (F2018 7.5.1): a child object CONTAINS the parent
+        # component, so every component of the parent is a component of the
+        # child, reachable through the chain the emitter spells
+        # (``child.parent.<member>``).  The declared type's own table is the
+        # authority for WHICH type that is; the walk follows it as far as the
+        # extensions go.
+        chain = self._extends_chain(sname)
+        for depth, parent in enumerate(chain):
+            declared = self._struct_member_types.get(parent, {})
+            if member in declared:
+                # The emitter nests the containment as
+                # ``child.parent.<member>``, so the chain recorded is the one
+                # the lowering spells: parents from the nearest to *parent*.
+                expr.inherited_chain = list(chain[:depth + 1])
+                return self._part_ref_type(expr, declared[member])
+            # A type-bound procedure is INHERITED the same way a component is
+            # (F2018 7.5.1: the parent's bindings are bindings of the child,
+            # and a child may override one — which its own table above already
+            # answered).  ``o%add(...)`` on a CHILD object therefore calls the
+            # parent's binding, reached through the parent component.
+            # inherited binding recorded above, so the call spells the same
+            # parent chain the type says.
+            if member in self._struct_bindings.get(parent, {}):
+                expr.inherited_chain = list(chain[:depth + 1])
         # The name is not a data member: it may be a TYPE-BOUND PROCEDURE of
         # the declared type (``o%failed()``), whose declared type is the
         # bound procedure's result type.  Fortran resolves a member access
         # against the type's own declaration, so members and bindings are
         # looked up in the same place — never in a name-keyed side table.
+        _binding_type = sname
         binding = self._struct_bindings.get(sname, {}).get(member)
+        if binding is None and getattr(expr, 'inherited_chain', None):
+            _binding_type = expr.inherited_chain[-1]
+            binding = self._struct_bindings.get(_binding_type, {}).get(member)
         if binding is None:
             return None
         target = (getattr(binding, 'target', '') or '')
@@ -1623,12 +3692,14 @@ class ExprTypeResolutionPass(Pass):
             # call to it and must not re-decide.
             if not keyword_pairs:
                 keyword_pairs = getattr(expr, 'keyword_args', None) or ()
+            _ats = ([self._resolve(a) for a in actuals] if actuals is not None
+                    else [self._resolve(i) for i in (expr.indices or [])
+                          if isinstance(i, HirExpr)])
             target = select_generic_target(
-                binding, self._struct_bindings.get(sname, {}),
-                [self._resolve(a) for a in actuals] if actuals is not None
-                else [self._resolve(i) for i in (expr.indices or [])
-                      if isinstance(i, HirExpr)],
-                self._ctx.callee_signatures, keyword_pairs) or ''
+                binding, self._struct_bindings.get(_binding_type, {}),
+                _ats,
+                self._ctx.callee_signatures, keyword_pairs,
+                extends=self._struct_extends) or ''
         # The procedure the reference calls is recorded on the node in BOTH
         # cases, not only for a generic: ``bound_target`` is the answer to
         # "which procedure does ``o%b`` reach", and the binding's own target
@@ -1637,16 +3708,28 @@ class ExprTypeResolutionPass(Pass):
         # fallback declarations — has no other authority: the member name is
         # all the node carries otherwise, and for a renamed or NOPASS binding
         # it is not the procedure's name at all.
-        expr.bound_target = target
+        #
+        # A CALL-statement designator is typed TWICE: ``_resolve_designator``
+        # resolves it from the call's own actuals (the authority for a
+        # GENERIC binding — F2018 15.5.2.4), and the ordinary descent below
+        # visits the same node again with NO actuals, where the selection can
+        # only answer ``None``.  Answering "cannot resolve" is not a
+        # correction of the earlier answer, so an empty result never erases
+        # one: the visit that HAD the actuals is the one that decided
+        # (measured: ``call h%put(a)`` with the array specific selected, then
+        # cleared, so the lowering emitted ``h.put`` as a member).
+        if target or not getattr(expr, 'bound_target', ''):
+            expr.bound_target = target
         # Whether the reference injects a passed-object argument is the same
         # binding's other half (F2018 R447), and the count of this
         # reference's ABI slots needs it: the lowering reads ``nopass`` from
         # the binding, so a consumer that only has the node must be given the
         # answer rather than assuming the object is always there.
         expr.bound_nopass = bool(getattr(binding, 'nopass', False))
-        return self._binding_result_type(target)
+        return self._binding_result_type(target, binding)
 
-    def _binding_result_type(self, target: str) -> Optional[CppType]:
+    def _binding_result_type(self, target: str,
+                             binding: Any = None) -> Optional[CppType]:
         """Type of a reference to the type-bound procedure named *target*.
 
         A binding designates the procedure it is bound to, so the type of a
@@ -1661,8 +3744,42 @@ class ExprTypeResolutionPass(Pass):
         """
         if not target:
             return None
+        # An ARRAY-VALUED bound procedure: its result is an ARRAY, and the
+        # signature's ``return_type`` is only the result's ELEMENT type (the
+        # ABI returns arrays through the hidden slot).  Answering the element
+        # alone typed ``a%arr_function()`` as a SCALAR, so an index written
+        # with it — ``identity(a%arr_function())``, a vector subscript — was
+        # read as an element access (measured: gfortran.dg/associate_74.f90).
+        # Same authority and same order as ``_call_type``'s array-result
+        # check.
+        _arr_shape = (self._ctx.array_result_shapes or {}).get(target)
+        if isinstance(_arr_shape, CppArrayType):
+            return _arr_shape
         sig = (self._ctx.callee_signatures or {}).get(target)
         if sig is None:
+            # A DEFERRED binding (``procedure (iface) :: name``) binds to NO
+            # procedure of this code: the implementor is chosen at run time.
+            # Its interface statement is then the only declaration of the
+            # result type (F2018 15.4.3.2, the same authority a call through a
+            # ``procedure(iface)`` dummy reads), so the reference is typed
+            # from it.  Consulting the call table first keeps a bound target
+            # authoritative when one exists.
+            iface = (getattr(binding, 'iface', '') or '') if binding else ''
+            ft = (self._ctx.iface_return_types or {}).get(iface) if iface else None
+            if ft:
+                from src.type_mapping import FortranType, fortran_to_cpp_type
+                mapped = fortran_to_cpp_type(
+                    FortranType.from_decl(ft, 0, 0), self._flags)
+                if mapped is not None:
+                    return mapped
+            # An interface that is KNOWN but records no result type is a
+            # SUBROUTINE — the result type is only written for a function
+            # (``proc_return_types``).  Answering void keeps the reference
+            # resolved: a deferred binding of a subroutine is a real call
+            # whose value is nothing, and None would tell the gate the
+            # opposite (gap_dg_typebound_proc_25).
+            if iface and iface in (self._ctx.iface_param_types or {}):
+                return CppFundamentalType("void", 0)
             return None
         ret = sig.get('return_type')
         if ret is None or is_void_cpp_type(ret):
@@ -1700,7 +3817,18 @@ class ExprTypeResolutionPass(Pass):
             return None
 
         if isinstance(target, (HirVariable, HirArrayRef)):
-            return _struct_of(self._symbol_type(target.name))
+            # A whole ARRAY of a derived type is still a derived-type object
+            # for member resolution: this asks WHICH struct, and ``_struct_of``
+            # already unwraps an array to its element.  The symbol's resolved
+            # type may be a CONTAINER (``f2c::arr<t,N>``) or a plain
+            # ``CppArrayType``; both answer the element struct.
+            t = self._symbol_type(target.name)
+            if isinstance(t, CppArrayType):
+                return _struct_of(t)
+            _el = _descriptor_element_type(t)
+            if isinstance(_el, CppArrayType):
+                return _struct_of(_el)
+            return _struct_of(t)
         if isinstance(target, HirMemberAccess):
             return _struct_of(self._member_type(target))
         if isinstance(target, HirSubstringRef):

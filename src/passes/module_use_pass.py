@@ -33,7 +33,7 @@ from src.hir.nodes import (
 )
 from src.hir import branch_scope
 from src.hir.use_visibility import (
-    use_imports_name, use_local_name, var_visibility,
+    use_imports_name, use_local_name, use_local_names, var_visibility,
 )
 from src.hir.bindings import binding_target_names
 from src.ast_nodes import FortranType, NodeType
@@ -77,7 +77,7 @@ class ModuleUsePass(Pass):
     output_type = dict
     requires: Set[str] = {"hir_units", "global_symbols"}
     produces: Set[str] = {"module_vars", "module_use_map", "module_proc_map",
-                          "module_proc_members",
+                          "module_proc_members", "module_proc_imports",
                           "module_rename_map", "module_rename_owner",
                           "module_visibility", "global_symbols",
                           "external_module_use", "external_struct_defs",
@@ -128,6 +128,12 @@ class ModuleUsePass(Pass):
         # ``module_rename_map`` records the alias -> original half; this
         # records the half that says WHICH module the alias came from.
         rename_owner: Dict[Tuple[str, str], str] = {}
+        # (file_id, unit) → {local proc spelling → set of modules that export
+        # it}, accumulated from the unit's OWN USE statements.  Filtered to a
+        # single owner after the scan (a name two used modules both export is
+        # ambiguous and stays with the flat map), then extended down every
+        # host chain like ``module_rename_map``.
+        proc_import_sets: Dict[Tuple[str, str], Dict[str, Set[str]]] = {}
         # Names of modules converted in this run — anything a USE references
         # outside this set is an external (native-Fortran) module.
         converted_modules = {hu.name.lower() for hu in h_units
@@ -167,9 +173,15 @@ class ModuleUsePass(Pass):
                                module_vars, module_visibility,
                                external_module_vars, external_module_use,
                                converted_modules, module_file_map,
-                               converted_exports, rename_owner, flags)
+                               converted_exports, rename_owner, flags,
+                               proc_import_sets=proc_import_sets,
+                               external_module_procs=external_module_procs,
+                               proc_import_members=self._build_module_proc_members(h_units))
         self._propagate_host_renames(h_units, module_rename_map,
                                      module_use_map, ctx.global_symbols)
+        ctx.module_proc_imports = self._finalize_proc_imports(
+            h_units, proc_import_sets, module_rename_map, module_use_map,
+            ctx.global_symbols)
 
         ctx.module_vars = module_vars
         ctx.module_use_map = module_use_map
@@ -368,11 +380,24 @@ class ModuleUsePass(Pass):
                         # nothing (H007) and, worse, a bare ``USE`` missed it in
                         # ``module_use_map`` and the implicit resolver minted a
                         # same-named local that shadowed the constant.
-                        if sym.cpp_type is None:
-                            _tbl = ctx.global_symbols.lookup_in_unit(
-                                mname, vname, hu.file_id or "")
-                            if _tbl is not None and _tbl.cpp_type is not None:
-                                sym = _tbl
+                        #
+                        # The table wins whenever it has a TYPE, not only when
+                        # the node has none: the node's symbol is the AST
+                        # bridge's own and the ATTRIBUTES are stamped onto the
+                        # table's by SymbolCollectorPass (``_apply_decl_
+                        # attributes``), so a fact like ALLOCATABLE lives only
+                        # there.  Reading the node whenever it happened to be
+                        # typed made ``class(t), allocatable :: object`` a
+                        # module variable with ``is_allocatable`` FALSE in the
+                        # global scope — so its scalar-descriptor wrap was
+                        # skipped and every member reference through it was
+                        # spelled as a value lookup ("'struct decay_t' has no
+                        # member named 'obs1_int'", measured:
+                        # gap_dg_proc_ptr_comp_45).
+                        _tbl = ctx.global_symbols.lookup_in_unit(
+                            mname, vname, hu.file_id or "")
+                        if _tbl is not None and _tbl.cpp_type is not None:
+                            sym = _tbl
                         self._record_module_var(
                             sym, stmt, visibility, info_list, ctx,
                             default_private, explicit_public, explicit_private)
@@ -424,7 +449,40 @@ class ModuleUsePass(Pass):
         elif sym.cpp_type:
             cpp_type = sym.cpp_type
         if cpp_type is None:
-            return
+            # A module-level PROCEDURE pointer (``procedure(intf), pointer ::
+            # p => null()``) has no Fortran VALUE type, but it IS a module
+            # entity: it owns storage (a code pointer) and USE association
+            # must import it, exactly like any other module variable.  Its
+            # storage type is the one the ABI gives a code address
+            # (``procedure_designator_cpp_type``), the same authority the
+            # procedure-pointer COMPONENT mapping and the semantic typing
+            # read.  Dropped here, the name existed only in the module's own
+            # scope: every using unit's reference resolved to nothing (H007).
+            if not (getattr(sym, 'is_proc_pointer', False)
+                    or stmt.var_type.upper() == "PROCEDURE"):
+                return
+            from src.type_mapping import procedure_designator_cpp_type
+            cpp_type = procedure_designator_cpp_type()
+            # The declaration's own symbol is what is registered (and copied
+            # into every using unit's scope), so the role and the storage type
+            # are recorded on it — the same two facts the semantic typing and
+            # the ABI read for a code address.
+            sym.cpp_type = cpp_type
+            sym.is_proc_pointer = True
+            # The INTERFACE the declaration names is the only statement of
+            # what the stored address's procedure looks like — its dummies
+            # and, for a function, its result type/rank.  A call through a
+            # module-level procedure pointer reads it from here exactly as a
+            # local one does (SymbolCollectorPass records the same field for
+            # a local declaration); without it the call had no result type
+            # at all and an array-valued interface was called as a scalar
+            # (measured: gap_dg_proc_ptr_22's module-level ``pp2``).
+            if not getattr(sym, 'proc_interface', ''):
+                for _attr in (getattr(stmt, 'attributes', None) or []):
+                    _a = str(_attr).strip()
+                    if _a.upper().startswith("PROCEDURE(") and _a.endswith(")"):
+                        sym.proc_interface = _a[len("PROCEDURE("):-1].strip().lower()
+                        break
         # Deferred-shape (``:`` bounds) module variables are ALLOCATABLE/POINTER
         # arrays: the native-Fortran linker symbol is a descriptor, not flat
         # storage.  Mark that shape on the recorded cpp_type — decl_resolution
@@ -523,6 +581,64 @@ class ModuleUsePass(Pass):
                 members[hu.name.lower()] = names
         return members
 
+    @staticmethod
+    def _finalize_proc_imports(
+            h_units: List[HirUnit],
+            proc_import_sets: Dict[Tuple[str, str], Dict[str, Set[str]]],
+            module_rename_map: Dict[Tuple[str, str], Dict[str, str]],
+            module_use_map: Dict[Tuple[str, str], List[str]],
+            symbols: Any) -> Dict[Tuple[str, str], Dict[str, str]]:
+        """Resolve each unit's USE-associated procedure names to one module.
+
+        A spelling that exactly one used module exports is recorded with that
+        module as its owner; a spelling two used modules both export is an
+        AMBIGUOUS reference (F2018 11.2.2, illegal without a rename), so it is
+        left out and the historical flat map keeps answering for it.
+
+        The result is then extended down every host chain, exactly as
+        ``_propagate_host_renames`` extends the alias half: host association
+        makes the host's use-associated names visible throughout its CONTAINS
+        tree, and a child that binds the spelling itself (its own USE, its own
+        rename, or a local declaration) hides the host's binding.
+        """
+        resolved: Dict[Tuple[str, str], Dict[str, str]] = {}
+        for key, names in proc_import_sets.items():
+            own: Dict[str, str] = {}
+            for spelling, modules in names.items():
+                if len(modules) == 1:
+                    own[spelling] = next(iter(modules))
+            if own:
+                resolved[key] = own
+
+        def _binds_itself(key: Tuple[str, str], spelling: str,
+                          own_names: Dict[str, Set[str]]) -> bool:
+            if spelling in own_names:
+                return True                     # the child's own USE
+            if spelling in (module_rename_map.get(key) or {}):
+                return True                     # the child's own rename
+            if spelling in (module_use_map.get(key) or ()):
+                return True                     # the child's own plain import
+            return symbols.lookup_in_unit(key[1], spelling, key[0]) is not None
+
+        def _inherit(hu: HirUnit, inherited: Dict[str, str]) -> None:
+            key = (hu.file_id, (hu.name or "").lower())
+            own_names = proc_import_sets.get(key) or {}
+            own = resolved.get(key) or {}
+            visible = {k: v for k, v in inherited.items()
+                       if not _binds_itself(key, k, own_names)}
+            if visible:
+                merged = dict(visible)
+                merged.update(own)
+                resolved[key] = merged
+            else:
+                merged = own
+            for child in getattr(hu, 'contains', []):
+                _inherit(child, merged)
+
+        for hu in h_units:
+            _inherit(hu, {})
+        return resolved
+
     def _scan_hir_use(self, hu: HirUnit,
                        module_use_map: Dict[Tuple[str, str], List[str]],
                        module_rename_map: Dict[Tuple[str, str], Dict[str, str]],
@@ -534,7 +650,12 @@ class ModuleUsePass(Pass):
                        module_file_map: Optional[Dict[str, str]] = None,
                        converted_exports: Optional[Dict[str, Dict[str, Dict]]] = None,
                        rename_owner: Optional[Dict[Tuple[str, str], str]] = None,
-                       flags: Optional[TypeMappingFlags] = None) -> None:
+                       flags: Optional[TypeMappingFlags] = None,
+                       proc_import_sets: Optional[Dict[Tuple[str, str],
+                                                         Dict[str, Set[str]]]] = None,
+                       external_module_procs: Optional[Dict[str, str]] = None,
+                       proc_import_members: Optional[Dict[str, Set[str]]] = None
+                       ) -> None:
         """Recursively scan a HIR unit (and its CONTAINS) for USE statements.
 
         PRIVATE module variables are never imported (Fortran visibility rules).
@@ -554,6 +675,12 @@ class ModuleUsePass(Pass):
             converted_modules = set()
         if module_file_map is None:
             module_file_map = {}
+        if proc_import_sets is None:
+            proc_import_sets = {}
+        if external_module_procs is None:
+            external_module_procs = {}
+        if proc_import_members is None:
+            proc_import_members = {}
 
         for stmt in hu.body:
             if not isinstance(stmt, HirUseStmt):
@@ -567,6 +694,22 @@ class ModuleUsePass(Pass):
             # fall into the external-module warning path (module source is
             # intentionally absent, not missing).
             if module_name.upper() in INTRINSIC_MODULE_NAMES:
+                # ...but its RENAMES are still aliases of this unit's names
+                # (F2018 11.2.2 applies to every module, intrinsic or not).
+                # ``use iso_c_binding, only: C_string_ptr => C_ptr`` makes
+                # ``TYPE(C_string_ptr)`` the same entity as ``TYPE(C_PTR)``,
+                # which the type mapping spells ``void*``; without the alias
+                # the declaration named a struct nothing defines.  Only the
+                # alias half is recorded — the module declares nothing this
+                # pass imports.
+                _intr_renames = {
+                    (loc or "").lower(): (orig or "").lower()
+                    for loc, orig in stmt.rename_pairs
+                    if (loc or "").lower() != (orig or "").lower()}
+                if _intr_renames:
+                    key = (fid, uname)
+                    module_rename_map.setdefault(key, {}).update(
+                        _intr_renames)
                 continue
             mod_vars = module_vars.get(module_name, [])
             visibility = module_visibility.get(module_name, {})
@@ -583,6 +726,23 @@ class ModuleUsePass(Pass):
                             or external_module_vars.get(module_name) or None)
             imported, rename_updates = self._use_imported_names(
                 stmt, mod_vars, visibility, rename_owner, exports=_mod_exports)
+            # The module's PROCEDURES this USE binds, under the spelling the
+            # using unit writes.  Fortran resolves a use-associated name to
+            # the module it came from; ``module_proc_map`` is flat, so with
+            # several modules declaring one name it answered with whichever
+            # won (gap_dg_entry_14: every call reached m4).
+            if module_name in converted_modules:
+                _member_names = (proc_import_members or {}).get(module_name, set())
+            else:
+                _member_names = {p for p, m in external_module_procs.items()
+                                 if m == module_name}
+            if _member_names:
+                _unit = proc_import_sets.setdefault(key, {})
+                for _orig in _member_names:
+                    if not use_imports_name(stmt, _orig):
+                        continue
+                    _local = use_local_name(stmt, _orig).lower()
+                    _unit.setdefault(_local, set()).add(module_name)
             if rename_updates:
                 if key not in module_rename_map:
                     module_rename_map[key] = {}
@@ -782,7 +942,10 @@ class ModuleUsePass(Pass):
                                module_vars, module_visibility,
                                external_module_vars, external_module_use,
                                converted_modules, module_file_map,
-                               converted_exports, flags=flags)
+                               converted_exports, flags=flags,
+                               proc_import_sets=proc_import_sets,
+                               external_module_procs=external_module_procs,
+                               proc_import_members=proc_import_members)
 
     @staticmethod
     def _propagate_host_renames(h_units: List[HirUnit],
@@ -884,15 +1047,18 @@ class ModuleUsePass(Pass):
         # would drop every re-exported variable.  The rename mapping only
         # rewrites the local spelling where the USE renames; otherwise the
         # local name equals the original name.
+        # ``use a, only: u => z, v => z`` binds TWO local spellings to ONE
+        # module entity, so the rename mapping is one-to-MANY.  Reading only
+        # the first pair (the loop used to ``break``) recorded ``u`` and
+        # dropped ``v``, whose every use then emitted the bare Fortran name
+        # with no declaration (measured: gap_dg_module_double_reuse's
+        # ``if (v.ne.u)`` → ``if (z != u)``).  The rule lives in
+        # ``use_local_names`` so this pass and the generic-interface walk
+        # cannot answer it differently.
         for orig, entry in ext_vars.items():
             if entry is None or not use_imports_name(stmt, orig):
                 continue
-            local = orig
-            for _local, _orig in stmt.rename_pairs:
-                if (_orig or "").lower() == orig:
-                    local = (_local or orig)
-                    break
-            local = local.lower()
+            locals_ = [loc.lower() for loc in use_local_names(stmt, orig)]
             if isinstance(entry, dict):
                 cpp_type = entry.get("cpp_type")
                 is_param = entry.get("is_parameter", False)
@@ -920,14 +1086,15 @@ class ModuleUsePass(Pass):
                 name = orig
             if cpp_type is None or is_void_cpp_type(cpp_type):
                 continue
-            external_module_use.setdefault(key, {})[local] = {
-                "module": owner,
-                "name": name,
-                "cpp_type": cpp_type,
-                "is_parameter": is_param,
-                "init_value": init_value,
-                "lit_type": lit_type,
-            }
+            for local in locals_:
+                external_module_use.setdefault(key, {})[local] = {
+                    "module": owner,
+                    "name": name,
+                    "cpp_type": cpp_type,
+                    "is_parameter": is_param,
+                    "init_value": init_value,
+                    "lit_type": lit_type,
+                }
 
     def _collect_external_module_vars(
             self, ctx: PassContext, converted_modules: Set[str]
@@ -1379,6 +1546,7 @@ class ModuleUsePass(Pass):
                 is_c_array=cpp_type.is_c_array,
                 is_assumed_size=cpp_type.is_assumed_size,
                 is_assumed_shape=cpp_type.is_assumed_shape,
+                is_assumed_rank=cpp_type.is_assumed_rank,
                 view_base=cpp_type.view_base,
             )
         return new_scalar
@@ -2447,9 +2615,19 @@ class ModuleUsePass(Pass):
             for acc in public_accessible:
                 _flatten_alias(acc, exports.get(acc) if exports else None)
             for lname, oname in rename_pairs:
+                # Both spellings are SYMBOL-TABLE keys, which are lowercased
+                # everywhere they are written and every consumer lowercases
+                # the name it looks up.  Keeping the source's case here made
+                # the alias invisible to those lookups (measured:
+                # gap_dg_allocate_with_mold_1's
+                # ``use M, UnstructuredGridImageForm => UnstructuredGridImageSiloForm``
+                # left ``type(UnstructuredGridImageForm)`` naming a struct no
+                # header defines).
+                lname = (lname or "").lower()
+                oname = (oname or "").lower()
                 if lname not in imported:
                     imported.append(lname)
-                _entry = (exports or {}).get(oname.lower())
+                _entry = (exports or {}).get(oname)
                 rename_updates[lname] = (_entry or {}).get("declared") or oname
         else:
             imported = list(public_accessible)

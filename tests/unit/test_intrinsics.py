@@ -112,7 +112,9 @@ class TestSpotChecks:
         assert runtime_name("IAND", int_width=8) == "f2c::bit_iand<f2c_i8>"
         assert runtime_name("IOR") == "f2c::bit_ior<f2c_i4>"
         assert runtime_name("IEOR") == "f2c::bit_ieor<f2c_i4>"
-        assert runtime_name("ISHFT") == "f2c::ishft<f2c_i4>"
+        # ISHFT/ISHFTC take I's OWN kind (F2018 16.9.96 / 16.9.94), so the
+        # width is deduced from the VALUE operand and the name is emitted bare.
+        assert runtime_name("ISHFT") == "f2c::ishft"
 
     def test_array_reduction(self):
         assert FORTRAN_INTRINSIC_TO_C["SUM"] == "f2c::sum"

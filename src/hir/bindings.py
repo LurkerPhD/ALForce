@@ -23,10 +23,11 @@ from __future__ import annotations
 from typing import Any, Callable, Dict, List, Optional
 
 from src.hir.keyword_args import associate_actuals
-from src.hir.call_args import passed_object_dummy, without_passed_object
+from src.hir.call_args import (passed_object_dummy, without_passed_object,
+                               dummy_is_unlimited_polymorphic)
 from src.hir.owning import descriptor_element_type
 from src.hir.type_identity import cpp_type_identity
-from src.cpp_ir.cpp_types import is_scalar_descriptor_type
+from src.cpp_ir.cpp_types import is_scalar_descriptor_type, CppArrayType
 from src.lexer.lexer import operator_name
 
 
@@ -41,7 +42,13 @@ def build_struct_bindings(ctx: Any) -> Dict[str, Dict[str, Any]]:
     own way (``register_binding`` documents the fold).
     """
     result: Dict[str, Dict[str, Any]] = {}
-    for source in (ctx.struct_defs or {}, ctx.external_struct_defs or {}):
+    # Both tables are ANALYSIS PRODUCTS: a caller that carries only the
+    # fields the type rule reads (the generic / defined-operator matchers
+    # run before the passes that produce them) has no derived-type table,
+    # and "no bindings" is the honest answer there rather than an
+    # AttributeError that aborts the caller.
+    for source in (getattr(ctx, 'struct_defs', None) or {},
+                   getattr(ctx, 'external_struct_defs', None) or {}):
         for file_defs in source.values():
             for sd in file_defs:
                 for b in getattr(sd, 'bindings', None) or []:
@@ -81,7 +88,20 @@ def bound_target(binding: Any, node: Any) -> str:
     the node by ``ExprTypeResolutionPass`` (``select_generic_target`` below)
     — the same answer the pass typed the reference with.  Empty when the
     reference is not a type-bound call at all.
+
+    A DEFERRED binding (``PROCEDURE(iface), DEFERRED``) reaches NO procedure
+    of this code — the implementor is chosen at run time from the object's
+    dynamic type (F2018 15.5.2.4), so there is no name to call.  The parser
+    records the binding's own name in ``target`` for such a declaration
+    (there is nothing else to record: the interface-name is a separate
+    field), and a reader that took it for a callee emitted that name as an
+    EXTERNAL procedure — ``F2C_ABI_PROC(description)``, a symbol nothing
+    defines (gap_dg_typebound_proc_25/35).  The declaration is the authority
+    that it names an INTERFACE, so the answer here is empty and each form's
+    lowering refuses it with a diagnosis instead.
     """
+    if getattr(binding, 'deferred', False):
+        return ''
     return (getattr(binding, 'target', '') or
             getattr(node, 'bound_target', '') or '')
 
@@ -122,10 +142,92 @@ def register_binding(table: Dict[str, Any], binding: Any) -> None:
         prev.target = binding.target
 
 
+def build_struct_extends(ctx: Any) -> Dict[str, str]:
+    """``{struct_name: parent_struct_name}`` for every EXTENDS type.
+
+    The parent COMPONENT of a child object (F2018 7.5.1) is declared by the
+    type definition, so it is read from the same two authorities
+    ``build_struct_bindings`` reads — ``ctx.struct_defs`` and
+    ``ctx.external_struct_defs``.  A generic's specific is selected by the
+    actuals' types, and an actual of a type that EXTENDS a dummy's type IS
+    type compatible with that dummy (F2018 15.5.2.4), so the matchers need
+    this chain; building it here keeps it one fold rather than one per
+    consumer.
+    """
+    result: Dict[str, str] = {}
+    for source in (getattr(ctx, 'struct_defs', None) or {},
+                   getattr(ctx, 'external_struct_defs', None) or {}):
+        for file_defs in source.values():
+            for sd in file_defs:
+                parent = getattr(sd, 'extends', '') or ''
+                if parent:
+                    result[sd.name.lower()] = parent.lower()
+    return result
+
+
+def _extends_ancestor(actual_ident: str, dummy_ident: str,
+                      extends: Optional[Dict[str, str]]) -> bool:
+    """Whether *actual_ident* names a type that EXTENDS *dummy_ident*.
+
+    The chain is the type definitions' own (``build_struct_extends``), walked
+    from the actual upwards.  Read only for a POLYMORPHIC dummy: a
+    nonpolymorphic dummy is that exact type (F2018 15.5.2.4), so an
+    extending actual is not compatible with it.
+    """
+    if not extends:
+        return False
+    cur = extends.get((actual_ident or "").lower(), '')
+    seen = set()
+    while cur and cur not in seen:
+        if cur == (dummy_ident or "").lower():
+            return True
+        seen.add(cur)
+        cur = extends.get(cur, '')
+    return False
+
+#: The DEFINED-I/O generic-spec spellings (F2018 R501).  The mode word is part
+#: of the generic-spec, not a specific binding name — the parser records the
+#: full spelling as the binding's name (``"write(formatted)"``), exactly as it
+#: records ``"assignment(=)"`` for a defined assignment.
+DEFINED_IO_WRITE_FORMATTED = "write(formatted)"
+DEFINED_IO_READ_FORMATTED = "read(formatted)"
+
+
+def defined_io_specific(struct_bindings: Dict[str, Dict[str, Any]],
+                        type_name: str,
+                        generic_spec: str) -> Optional[str]:
+    """The procedure a derived type's DEFINED-I/O generic calls, or ``None``.
+
+    F2018 12.6.4.8: a type that declares ``generic :: write(formatted) => s``
+    has its I/O performed by ``s`` — the specific binding named in the
+    generic-spec (R501), resolved in the SAME type's binding table (R450).
+
+    ``None`` means the type declares no such generic, or its specific is
+    DEFERRED (it names an interface, not a procedure of this code), which is
+    exactly the case where no static call exists and the dynamic type would
+    have to choose the procedure.  The DECLARATION is the authority: no
+    consumer may guess from a name or from the presence of a procedure.
+    """
+    table = (struct_bindings or {}).get((type_name or '').lower()) or {}
+    generic = table.get((generic_spec or '').lower())
+    if generic is None:
+        return None
+    for name in (getattr(generic, 'generics', None) or []):
+        specific = table.get((name or '').lower())
+        if specific is None or getattr(specific, 'deferred', False):
+            continue
+        target = getattr(specific, 'target', '') or ''
+        if target:
+            return target
+    return None
+
+
 def select_generic_target(binding: Any, struct_bindings: Dict[str, Any],
                           actual_types: List[Optional[Any]],
                           callee_signatures: Dict[str, Any],
-                          keyword_pairs: Any = ()) -> Optional[str]:
+                          keyword_pairs: Any = (),
+                          extends: Optional[Dict[str, str]] = None
+                          ) -> Optional[str]:
     """The procedure a GENERIC binding *binding* dispatches to, or ``None``.
 
     ``binding`` is the generic ``CppStructBinding`` (empty ``target``,
@@ -160,7 +262,7 @@ def select_generic_target(binding: Any, struct_bindings: Dict[str, Any],
     guess.
     """
     def _accepts(spec_binding: Any, sig: Dict[str, Any],
-                 kw: Any) -> bool:
+                 kw: Any, allow_extends: bool = False) -> bool:
         params = list(sig.get('params') or [])
         # The passed-object dummy is the one the binding's own pass-arg-spec
         # NAMES (F2018 R447 — the callee's first when the spec is omitted),
@@ -174,16 +276,20 @@ def select_generic_target(binding: Any, struct_bindings: Dict[str, Any],
         if pos is None and not getattr(spec_binding, 'nopass', False):
             return False  # no passed object to strip — not a valid binding
         params = without_passed_object(params, pos)
-        return _params_match(params, actual_types, kw)
+        return _params_match(params, actual_types, kw,
+                             elemental=bool(sig.get('is_elemental')),
+                             extends=extends,
+                             allow_extends=allow_extends)
 
     return _select_specific(binding, struct_bindings, callee_signatures,
-                            _accepts, keyword_pairs)
+                            _accepts, keyword_pairs, extends=extends)
 
 
 def select_type_bound_operator(op: str,
                                operand_types: List[Optional[Any]],
                                struct_bindings: Dict[str, Dict[str, Any]],
-                               callee_signatures: Dict[str, Any]
+                               callee_signatures: Dict[str, Any],
+                               extends: Optional[Dict[str, str]] = None
                                ) -> Optional[str]:
     """The procedure a DEFINED OPERATOR whose operands have these types calls.
 
@@ -222,13 +328,14 @@ def select_type_bound_operator(op: str,
     if not spelling:
         return None
     return select_type_bound_generic(spelling, operand_types, struct_bindings,
-                                     callee_signatures)
+                                     callee_signatures, extends=extends)
 
 
 def select_type_bound_generic(generic_name: str,
                               operand_types: List[Optional[Any]],
                               struct_bindings: Dict[str, Dict[str, Any]],
-                              callee_signatures: Dict[str, Any]
+                              callee_signatures: Dict[str, Any],
+                              extends: Optional[Dict[str, str]] = None
                               ) -> Optional[str]:
     """The procedure a type-bound generic *generic_name* calls for these operands.
 
@@ -258,8 +365,9 @@ def select_type_bound_generic(generic_name: str,
         return None
 
     def _accepts(_spec_binding: Any, sig: Dict[str, Any],
-                 _kw: Any) -> bool:
-        return _params_match(list(sig.get('params') or []), operand_types)
+                 _kw: Any, allow_extends: bool = False) -> bool:
+        return _params_match(list(sig.get('params') or []), operand_types,
+                             extends=extends, allow_extends=allow_extends)
 
     # The DECLARING type is the type of one of the operands (C456), so a
     # table an operand's type NAMES is consulted first — the same key
@@ -271,13 +379,47 @@ def select_type_bound_generic(generic_name: str,
     # type this reference does NOT have be picked.  Every remaining table is
     # still tried, so an object a wrapper hides (a descriptor's pointee,
     # whose identity is the wrapper's) is not lost.
-    named = {cpp_type_identity(t) for t in operand_types}
+    #
+    # Within that, the OPERAND order decides: ``h1 + m2`` with ``h1`` of a
+    # type that EXTENDS the type declaring ``operator(+)`` belongs to
+    # ``h1``'s type — the specific is the one that type's own (overriding)
+    # binding names, exactly as ``h1%sum(m2)`` is.  Scanning the parent's
+    # table first answered ``sum_parent`` for a case whose whole point is the
+    # override (gap_dg_typebound_operator_20).
+    named = [cpp_type_identity(t) for t in operand_types]
+
+    def _rank(kv: Any) -> int:
+        try:
+            return named.index(kv[0])
+        except ValueError:
+            return len(named)
+
     tables = list((struct_bindings or {}).items())
-    for sname, table in sorted(tables, key=lambda kv: kv[0] not in named):
+    for sname, table in sorted(tables, key=_rank):
         binding = table.get(generic_name)
+        lookup = table
+        if binding is None:
+            # EXTENDS (F2018 7.5.1): the parent's bindings ARE the child's,
+            # so a generic the child does not redeclare is the nearest
+            # ancestor's — with the child's own table resolving the
+            # specifics, because a child MAY override one and its override
+            # is the specific this reference selects.
+            anc = (extends or {}).get(sname, '')
+            seen = {sname}
+            while anc and anc not in seen:
+                seen.add(anc)
+                anc_table = (struct_bindings or {}).get(anc, {})
+                binding = anc_table.get(generic_name)
+                if binding is not None:
+                    merged = dict(anc_table)
+                    merged.update(table)
+                    lookup = merged
+                    break
+                anc = (extends or {}).get(anc, '')
         if binding is None:
             continue
-        target = _select_specific(binding, table, callee_signatures, _accepts)
+        target = _select_specific(binding, lookup, callee_signatures, _accepts,
+                                  extends=extends)
         if target:
             return target
     return None
@@ -285,8 +427,9 @@ def select_type_bound_generic(generic_name: str,
 
 def _select_specific(binding: Any, struct_bindings: Dict[str, Any],
                      callee_signatures: Dict[str, Any],
-                     accepts: Callable[[Any, Dict[str, Any], Any], bool],
-                     keyword_pairs: Any = ()
+                     accepts: Callable[..., bool],
+                     keyword_pairs: Any = (),
+                     extends: Optional[Dict[str, str]] = None
                      ) -> Optional[str]:
     """First specific of GENERIC *binding* that *accepts* (its binding, sig).
 
@@ -300,28 +443,34 @@ def _select_specific(binding: Any, struct_bindings: Dict[str, Any],
     NAMED — the member-access form positionally plus keywords, the
     defined-operator form by operand position (which is why it ignores them).
     """
-    for specific in (getattr(binding, 'generics', None) or []):
-        spec_binding = (struct_bindings or {}).get(specific)
-        if spec_binding is None:
-            continue
-        # The generic's list holds BINDING names (F2018 R751); the procedure
-        # is the one that binding is bound to (its own name when no ``=>``
-        # was written).  A binding with no target is itself generic — which
-        # the standard forbids as a specific — so it is not a candidate.
-        target = getattr(spec_binding, 'target', '') or ''
-        if not target:
-            continue
-        sig = (callee_signatures or {}).get(target)
-        if sig is None:
-            continue
-        if accepts(spec_binding, sig, keyword_pairs):
-            return target
+    for _allow_extends in (False, True):
+        for specific in (getattr(binding, 'generics', None) or []):
+            spec_binding = (struct_bindings or {}).get(specific)
+            if spec_binding is None:
+                continue
+            # The generic's list holds BINDING names (F2018 R751); the
+            # procedure is the one that binding is bound to (its own name
+            # when no ``=>`` was written).  A binding with no target is
+            # itself generic — which the standard forbids as a specific —
+            # so it is not a candidate.
+            target = getattr(spec_binding, 'target', '') or ''
+            if not target:
+                continue
+            sig = (callee_signatures or {}).get(target)
+            if sig is None:
+                continue
+            if accepts(spec_binding, sig, keyword_pairs,
+                       _allow_extends):
+                return target
     return None
 
 
 def _params_match(params: List[Any],
                   actual_types: List[Optional[Any]],
-                  keyword_pairs: Any = ()) -> bool:
+                  keyword_pairs: Any = (),
+                  elemental: bool = False,
+                  extends: Optional[Dict[str, str]] = None,
+                  allow_extends: bool = False) -> bool:
     """Whether *params* accept the actuals they are ASSOCIATED with.
 
     Fortran's association rule (F2018 15.5.2.4): each actual binds to the
@@ -355,10 +504,39 @@ def _params_match(params: List[Any],
                 return False
             continue
         dummy_ident = _ident(getattr(hp, 'cpp_type', None))
+        if dummy_is_unlimited_polymorphic(hp):
+            # ``CLASS(*)`` declares NO type, so it is compatible with an
+            # actual of any type (F2018 15.5.2.4 p1) and there is nothing to
+            # compare.  Its identity is the descriptor's own name, which no
+            # actual ever equals — so without this a defined assignment (or
+            # generic) whose dummy is unlimited polymorphic selected no
+            # specific at all and the reference stayed intrinsic
+            # (gap_dg_pr114012's ``i = 1`` on ``type(custom_int)``).
+            continue
         if dummy_ident is None:
             return False
-        if dummy_ident != _ident(actual_types[slot]):
-            return False
+        actual_ident = _ident(actual_types[slot])
+        if elemental and actual_ident is not None:
+            # ELEMENTAL (F2018 15.5.2.4): an array actual IS associated with
+            # the procedure's scalar dummy — the element type is what the
+            # association compares, so the rank is stripped from the ACTUAL
+            # before the identity test (never from the dummy: a genuine rank
+            # mismatch there is still a different specific).
+            _at = actual_types[slot]
+            if isinstance(_at, CppArrayType):
+                actual_ident = _ident(_at.element_type)
+        if dummy_ident != actual_ident:
+            # A POLYMORPHIC dummy is type compatible with an actual whose
+            # type EXTENDS it (F2018 15.5.2.4: the declared types must be
+            # the same, or the dummy's must be an extension of the actual's
+            # — here the reverse holds, the ACTUAL is the extension).  Read
+            # from the type definitions' own EXTENDS chain; a nonpolymorphic
+            # dummy stands for exactly one type and accepts no extension.
+            if not (allow_extends
+                    and getattr(hp, 'is_polymorphic', False)
+                    and actual_ident is not None
+                    and _extends_ancestor(actual_ident, dummy_ident, extends)):
+                return False
     return True
 
 

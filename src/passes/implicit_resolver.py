@@ -8,6 +8,7 @@ C++ types.  Reads from ``ctx.hir_units`` — no raw AST access.
 """
 
 from __future__ import annotations
+import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from src.passes.infrastructure import Pass, PassContext, PassResult, flags_for_file
@@ -24,7 +25,7 @@ from src.hir.nodes import (
     HirDeclaration, HirStmt,
     HirAssignment, HirCall, HirFunctionCall, HirDoLoop,
     HirDataStmt, HirIoStmt, HirIf, HirArithmeticIf,
-    HirSelectCase, HirWhere, HirForall, HirAllocate,
+    HirSelectCase, HirWhere, HirForall, HirAllocate, HirDeallocate,
     HirPointerAssignment, HirEquivStmt, HirVariable, HirBinaryOp,
     HirUnaryOp, HirArrayRef, HirSubstringRef, HirMemberAccess,
     HirImpliedDo, HirSymbol, HirCase, HirElseIf, HirElsewhere,
@@ -35,6 +36,12 @@ from src.hir.implicit import (
 )
 from src.hir.nodes import HirUnit
 from src.intrinsics import intrinsic_module_entity
+
+
+# Identifier token inside a symbolic dimension bound (``n``, ``7*ndofl``).
+# The bound is raw expression TEXT, so the names in it are read token by
+# token rather than requiring the whole bound to be one identifier.
+_EXTENT_IDENT_RE = re.compile(r"[A-Za-z_]\w*")
 
 
 class ImplicitResolverPass(Pass):
@@ -158,6 +165,15 @@ class ImplicitResolverPass(Pass):
         # declaration is the semantic authority.
         if vname in unit_external:
             return
+        # A name the table already records as a PROCEDURE denotes that
+        # procedure, never a datum (F2018 7.8: implicit typing applies to
+        # data entities).  Minting one here made a module procedure written
+        # as an ACTUAL argument ("call recsum(a, b, test1, sumInts)") a
+        # unit-local REAL, so the call passed the address of that variable
+        # to a procedure dummy instead of the entry point, and the callee
+        # jumped through it (measured: gap_dg_interface_25 SIGSEGV).
+        if gs.is_procedure(vname):
+            return
         sym = HirSymbol(name=vname, cpp_name=safe_ident(vname),
                         cpp_type=cpp_type, used_as_variable=True)
         gs[vname] = sym
@@ -197,7 +213,16 @@ class ImplicitResolverPass(Pass):
         as the variable path and delegates to ``_fort_str_to_cpp`` so a
         kind-typed rule is never silently demoted.
         """
-        for hu in h_units:
+        # A CONTAINS child is a procedure in its own right (F2018 15.6.2.2):
+        # its result type follows the CHILD's own implicit rules exactly as a
+        # top-level function's does.  The child path in the lowering
+        # (_lower_one_contained) declares ``_ret_<name>_`` only when this
+        # answer exists, while its body already writes that name through
+        # ``_ret_var_name`` — skipping children left one side of that pair
+        # naming an undeclared variable.
+        pending = list(h_units)
+        for hu in pending:
+            pending.extend(getattr(hu, 'contains', []) or [])
             if hu.kind.name != 'FUNCTION' or hu.return_type is not None \
                     or not hu.name:
                 continue
@@ -227,7 +252,10 @@ class ImplicitResolverPass(Pass):
                            cray_ptr_names: Optional[Set[str]] = None,
                            external_result: Optional[Dict[Tuple[str, str], Set[str]]] = None,
                            use_imported: Optional[Dict[Tuple[str, str], Set[str]]] = None,
-                           host_declared: Optional[Set[str]] = None) -> None:
+                           host_declared: Optional[Set[str]] = None,
+                           host_rules: Optional[Dict[str, Tuple[str, int]]] = None,
+                           host_implicit_none: bool = False,
+                           host_procs: Optional[Set[str]] = None) -> None:
         """Resolve implicit types for a single HIR unit."""
         key = (hu.file_id, hu.name.lower())
         if cray_ptr_names is None:
@@ -236,13 +264,31 @@ class ImplicitResolverPass(Pass):
             external_result = {}
         if host_declared is None:
             host_declared = set()
+        if host_procs is None:
+            host_procs = set()
 
-        rules, is_implicit_none = self._collect_implicit_rules(hu)
+        # IMPLICIT typing is HOST ASSOCIATED (F2018 19.3.1): a CONTAINS
+        # child is typed by its host's rules for letters it does not itself
+        # redeclare, and a host's IMPLICIT NONE applies inside it.
+        rules, is_implicit_none = collect_implicit_rules(
+            hu, host_rules, host_implicit_none)
+        # A CHARACTER rule may state its length as a specification
+        # expression (``IMPLICIT CHARACTER(LEN(ouch)) (X)``, F2018 R865).
+        # The parser cannot fold it (it has no symbol table) and marks it,
+        # so it is folded HERE, where the names it mentions have their
+        # lengths — before any entity is typed.
+        rules = self._resolve_rule_lengths(hu, rules)
 
         if is_implicit_none:
-            result[key] = {}
-            func_result[key] = {}
-            external_result[key] = set()
+            # Same-named units of one file share ONE symbol-table scope by
+            # design (``ScopedSymbolTable.enter_scope``: "its declarations
+            # must not replace the outer unit's"), so this entry must not
+            # CLEAR what an enclosing same-named unit published — that
+            # erased the host's implicit variables and the H007 gate then
+            # reported them unresolved.
+            result.setdefault(key, {})
+            func_result.setdefault(key, {})
+            external_result.setdefault(key, set())
             # IMPLICIT NONE units mint nothing, but their CONTAINS children
             # still see the host's declared names via host association —
             # pass them down so a child never re-mints a host dummy as an
@@ -257,11 +303,16 @@ class ImplicitResolverPass(Pass):
             # (round-25 audit, F1).
             declared, _ = self._collect_declared_names(hu)
             declared |= (use_imported or {}).get(key, set())
+            # The host's PROCEDURES cross the same way as its variables: a
+            # child naming one at a procedure dummy is host associated, not
+            # an implicitly typed variable (see the sibling note below).
+            _none_procs = self._collect_defined_procs(hu) | host_procs
             for child in getattr(hu, 'contains', []):
                 self._resolve_hir_unit(child, result, func_result, flags,
                                        cray_ptr_names, external_result,
                                        use_imported,
-                                       host_declared=host_declared | declared)
+                                       host_declared=host_declared | declared,
+                                       host_procs=_none_procs)
             return
 
         declared, unit_external = self._collect_declared_names(hu)
@@ -277,6 +328,13 @@ class ImplicitResolverPass(Pass):
         # host param minted as implicit REAL, making ``s(i:i)`` lower to
         # ``f2c_real.slice``).  Pass the accumulated host declarations down.
         declared |= host_declared
+        # …and a child sees the host's PROCEDURES the same way: a host
+        # CONTAINS child named at a procedure dummy is not an implicitly
+        # typed VARIABLE (F2018 14.6.1 makes it host associated).  Without
+        # this a ``procedure(integer) :: x`` set to the host's ``hello``
+        # minted ``f2c_r4 hello = {0};`` inside the child, shadowing the
+        # lambda (measured: gap_dg_proc_ptr_5).
+        _own_procs = self._collect_defined_procs(hu) | host_procs
 
         all_refs: Set[str] = set()
         first_locs: Dict[str, SourceLocation] = {}
@@ -287,23 +345,158 @@ class ImplicitResolverPass(Pass):
         unit_types = self._type_undeclared_vars(
             all_refs, declared, func_call_names, unit_external,
             rules, flags, cray_ptr_names, hu, first_locs,
-            unit_defined_procs=self._collect_defined_procs(hu))
+            unit_defined_procs=_own_procs)
         self._type_implicit_params(hu, unit_types, rules, flags)
-        func_types = self._type_func_call_names(func_call_names, rules, flags)
+        # A name that is already DECLARED — in this unit, or in a host or
+        # module it is associated with — has a binding of its own, and
+        # implicit typing does not apply to it (F2018 7.8.1 applies to names
+        # with no declaration).  Minting a return type for it wrote a symbol
+        # into the USING unit's scope that shadowed the imported entity: a
+        # contained procedure's ``chk_(i)`` (``chk_ => chk`` from a module)
+        # became an implicitly typed REAL and the member access through it
+        # left the unit untyped (measured:
+        # gap_dg_derived_comp_array_ref_4).
+        func_types = self._type_func_call_names(
+            func_call_names - declared, rules, flags)
 
-        result[key] = unit_types
-        func_result[key] = func_types
-        external_result[key] = unit_external
+        # MERGE, not replace: two same-named units in one file (a CONTAINS
+        # child shadowing its host's procedure of the same name) share one
+        # symbol-table scope keyed by ``(file_id, unit_name)``, so each must
+        # contribute its implicit variables to that one scope.  Replacing
+        # kept only the child's and dropped the host's — ``X = 1.0`` in the
+        # outer function then resolved to no symbol (H007).
+        result.setdefault(key, {}).update(unit_types)
+        func_result.setdefault(key, {}).update(func_types)
+        external_result.setdefault(key, set()).update(unit_external)
 
         for child in getattr(hu, 'contains', []):
             self._resolve_hir_unit(child, result, func_result, flags,
                                     cray_ptr_names, external_result,
-                                    use_imported, host_declared=declared)
+                                    use_imported, host_declared=declared,
+                                    host_rules=rules,
+                                    host_implicit_none=is_implicit_none,
+                                    host_procs=host_procs | _own_procs)
 
     @staticmethod
     def _collect_implicit_rules(hu: HirUnit) -> Tuple[Dict[str, Tuple[str, int]], bool]:
         """Collect IMPLICIT rules from HIR declarations (single shared walk)."""
         return collect_implicit_rules(hu)
+
+    def _resolve_rule_lengths(self, hu: HirUnit,
+                              rules: Dict[str, Tuple]) -> Dict[str, Tuple]:
+        """Fold each CHARACTER rule's non-constant LENGTH into an integer.
+
+        ``IMPLICIT CHARACTER(<length-spec>) (letter-spec-list)`` allows the
+        length to be any specification expression of the scoping unit
+        (F2018 R865 / C868): ``IMPLICIT CHARACTER(LEN(ouch)) (X)`` makes
+        every X-name exactly as long as ``ouch``'s result, and
+        ``IMPLICIT CHARACTER(LEN(x)+1) (Y)`` one character more than ``x``.
+        The parser folds only literals; anything else arrives as the rule's
+        third element (``len_spec`` — the same two spellings a DECLARATION
+        carries: a ``LEN(name)`` inquiry, or an unresolved expression tree).
+
+        The answer is this unit's own: a declared entity's CHARACTER length,
+        or — for a name with no declaration — the implicit rule its first
+        letter takes (which is what types it), so ``LEN(x)+1`` resolves once
+        x's own rule does.  The rules are folded to a fixed point for that
+        reason.  A specifier still unresolvable after that keeps the
+        assumed-length marker the parse left: the entity then takes its
+        length from wherever it is used, exactly as ``CHARACTER(LEN=*)``
+        does — never a silently wrong constant width.
+        """
+        def _length_of_name(name: str, lens: Dict[str, int]) -> Optional[int]:
+            if not name:
+                return None
+            known = lens.get(name.lower())
+            if known is not None:
+                return known
+            # No declaration: the name is typed by its first letter's rule,
+            # so that rule's resolved length (if any) IS its length.
+            rule = rules.get(name[:1].lower())
+            if rule is not None and len(rule) >= 2 \
+                    and isinstance(rule[1], int) and rule[1] > 0:
+                return rule[1]
+            return None
+
+        def _fold(expr: Any, lens: Dict[str, int]) -> Optional[int]:
+            from src.hir.nodes import HirLiteral as _Lit
+            if expr is None:
+                return None
+            if isinstance(expr, _Lit):
+                return expr.value if isinstance(expr.value, int) else None
+            if isinstance(expr, HirVariable):
+                return _length_of_name(expr.name, lens)
+            if isinstance(expr, HirFunctionCall) \
+                    and (expr.name or "").upper() == "LEN" \
+                    and len(expr.args) == 1:
+                arg = expr.args[0]
+                inner = arg.expr if hasattr(arg, 'expr') else arg
+                if isinstance(inner, _Lit) and isinstance(inner.value, str):
+                    return len(inner.value)
+                if isinstance(inner, HirVariable):
+                    return _length_of_name(inner.name, lens)
+                return None
+            if isinstance(expr, HirBinaryOp):
+                left = _fold(expr.left, lens)
+                right = _fold(expr.right, lens)
+                if left is None or right is None:
+                    return None
+                op = (expr.op or "").strip()
+                if op == "+":
+                    return left + right
+                if op == "-":
+                    return left - right
+                if op == "*":
+                    return left * right
+                if op == "/" and right:
+                    return left // right
+                return None
+            if isinstance(expr, HirUnaryOp) and (expr.op or "").strip() == "-":
+                negated = _fold(expr.operand, lens)
+                return None if negated is None else -negated
+            return None
+
+        pending = [k for k, r in rules.items()
+                   if len(r) >= 3 and isinstance(r[2], dict)]
+        if not pending:
+            return rules
+        # CHARACTER lengths this unit STATES, by name: a declaration's own
+        # length, and the unit's own name when it is a CHARACTER function
+        # (``LEN(ouch)`` inside ``ouch`` asks that function's result length).
+        lens: Dict[str, int] = {}
+        for stmt in hu.body:
+            if not isinstance(stmt, HirDeclaration):
+                continue
+            if not (stmt.var_type or "").upper().startswith("CHARACTER"):
+                continue
+            if not stmt.length or stmt.length < 1 \
+                    or stmt.length_name or stmt.length_expr is not None:
+                continue
+            for sym in stmt.variables:
+                if sym.name:
+                    lens[sym.name.lower()] = stmt.length
+        from src.cpp_ir.cpp_types import CppStringType as _StrT
+        _ret_t = getattr(hu, 'return_type', None)
+        if hu.name and isinstance(_ret_t, _StrT) and _ret_t.length > 0:
+            lens[hu.name.lower()] = _ret_t.length
+        out = dict(rules)
+        changed = True
+        while changed and pending:
+            changed = False
+            for letter in list(pending):
+                spec = out[letter][2]
+                value: Optional[int] = None
+                if spec.get("name"):
+                    if spec.get("inquiry"):
+                        value = _length_of_name(spec["name"], lens)
+                else:
+                    value = _fold(spec.get("expr"), lens)
+                if value is None or value < 0:
+                    continue
+                out[letter] = (out[letter][0], value)
+                pending.remove(letter)
+                changed = True
+        return out
 
     @staticmethod
     def _collect_declared_names(hu: HirUnit) -> Tuple[Set[str], Set[str]]:
@@ -329,6 +522,17 @@ class ImplicitResolverPass(Pass):
             # applies); every other meta keyword (PARAMETER/IMPLICIT/SAVE/
             # DIMENSION/EXTERNAL/NAMELIST) is skipped via is_meta.
             if stmt.var_type == "COMMON":
+                for sym in stmt.variables:
+                    if sym.name:
+                        declared.add(sym.name.lower())
+            elif stmt.var_type == "PROCEDURE":
+                # ``PROCEDURE(iface) :: p`` declares a procedure pointer (or
+                # a procedure dummy): an entity that is never implicitly
+                # typed.  It is a meta statement (its keyword is not a
+                # Fortran type), so the generic branch below would skip it —
+                # leaving ``p`` to be minted as an implicit local, which the
+                # later procedure-actual drop then retracts and the H007
+                # gate reports as resolving to nothing.
                 for sym in stmt.variables:
                     if sym.name:
                         declared.add(sym.name.lower())
@@ -543,6 +747,42 @@ class ImplicitResolverPass(Pass):
             if _init is not None:
                 ImplicitResolverPass._collect_from_expr(
                     _init, result, func_names, first_locs, stmt)
+            for _d in (getattr(_sym, 'dimensions', None) or []):
+                for _e in (getattr(_d, 'lower_expr', None),
+                           getattr(_d, 'upper_expr', None)):
+                    if _e is not None:
+                        ImplicitResolverPass._collect_from_expr(
+                            _e, result, func_names, first_locs, stmt)
+                ImplicitResolverPass._collect_extent_names(
+                    getattr(_d, 'dim_expr', '') or '', result)
+
+    @staticmethod
+    def _collect_extent_names(raw: str, result: Set[str]) -> None:
+        """Collect the variable names a SYMBOLIC dimension bound references.
+
+        An explicit-shape bound that is not a literal is carried as the raw
+        expression text (``HirDim.dim_expr``: ``n``, ``n*m``, ``size(a)``),
+        and every name in it is a reference position — a variable of the
+        scoping unit, implicitly typed when the unit declares none (F2018
+        7.4.4.1.6 applies to names in specification expressions).  Not
+        collecting them left the bound naming a variable no unit declares:
+        ``REAL A(N)`` in one ENTRY of a subroutine whose ``N`` is the other
+        ENTRY's dummy emitted ``f2c::array<f2c_r4> a({n})`` with no ``n``
+        anywhere (measured: gap_dg_entry_array_specs_2).
+
+        A token followed by ``(`` is a CALL designator, not a variable, and
+        an intrinsic name is not an entity of this scope at all — neither is
+        collected.
+        """
+        from src.intrinsics import INTRINSIC_NAMES
+        for _m in _EXTENT_IDENT_RE.finditer(raw or ""):
+            _after = (raw or "")[_m.end():].lstrip()
+            if _after.startswith("("):
+                continue
+            _name = _m.group(0).lower()
+            if _name.upper() in INTRINSIC_NAMES:
+                continue
+            result.add(_name)
 
     @staticmethod
     def _collect_stmt_leaf_refs(stmt: HirStmt, result: Set[str],
@@ -595,6 +835,9 @@ class ImplicitResolverPass(Pass):
             for _opt in (stmt.source, stmt.mold):
                 ImplicitResolverPass._collect_from_expr(
                     _opt, result, func_names, first_locs, stmt)
+            ImplicitResolverPass._collect_stat_var(stmt, result, first_locs)
+        elif isinstance(stmt, HirDeallocate):
+            ImplicitResolverPass._collect_stat_var(stmt, result, first_locs)
         elif isinstance(stmt, HirPointerAssignment):
             if stmt.pointer_name:
                 result.add(stmt.pointer_name.lower())
@@ -734,6 +977,33 @@ class ImplicitResolverPass(Pass):
             elif _sv is not None:
                 ImplicitResolverPass._collect_from_expr(
                     _sv, result, func_names, first_locs, stmt)
+
+    @staticmethod
+    def _collect_stat_var(stmt: Any, result: Set[str],
+                          first_locs: Dict[str, SourceLocation]) -> None:
+        """Collect the ``STAT=`` variable of ALLOCATE / DEALLOCATE (R928).
+
+        ``stat-variable`` is an ASSIGNMENT TARGET of the statement (F2018
+        9.7.1.1: the processor assigns the status to it), so it is a
+        variable reference like any other and must be minted here.  The HIR
+        carries it as a plain ``str`` name, which is exactly the shape both
+        walks above skip: the expression arms read ``HirExpr`` nodes, and
+        ``hir_expr_positions`` deliberately ignores ``str`` values (a bare
+        record number, an I/O format).  Nothing else in the resolver names
+        this field, so an implicitly-typed status variable got no symbol and
+        its lowering emitted the bare identifier against no declaration
+        (measured: gap_dg_char_array_structure_constructor, whose contained
+        ``ALLOCATE (c(n), STAT=IALLOC_FLAG)`` emitted
+        ``ialloc_flag = (f2c::alloc_stat_scope(true), c.resize(n));`` and
+        the unit failed to compile).
+
+        A DECLARED status variable is untouched: ``_type_undeclared_vars``
+        drops every name in ``declared``, and ``_write_unit_implicit_var``
+        never shadows a host/module binding.
+        """
+        if stmt.stat_var:
+            result.add(stmt.stat_var.lower())
+            ImplicitResolverPass._record_loc(first_locs, stmt.stat_var, stmt)
 
     @staticmethod
     def _collect_from_expr(expr: Any, result: Set[str],

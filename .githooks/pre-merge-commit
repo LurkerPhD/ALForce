@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Refuse a merge commit whose incoming branch is not based on the CURRENT
+# master.  Enabled via core.hooksPath=.githooks (already set in this repo).
+#
+# Why: a stale branch merges cleanly only by luck.  It was developed and
+# measured against an older tree, so a clean textual merge says nothing about
+# whether its tests still pass against today's `src/`; a conflict says even
+# less (it is resolved by hand, on neither side's evidence).  The rule is
+# therefore structural: rebase the branch onto master FIRST, re-run its
+# verification there, and only then merge.
+#
+# This hook is a BACKSTOP — it fires after the merge has already been
+# computed, so a branch that needs it has cost you the conflict resolution.
+# Rebase before merging:
+#
+#     git -C <worktree-or-checkout> rebase master      # branch checked out there
+#     git merge --no-ff <branch>                       # now a real merge commit
+#
+# Bypass deliberately (e.g. absorbing an old release branch on purpose):
+#     git commit --no-verify   (after `git merge --no-ff --no-commit`)
+set -u
+
+merge_head=$(git rev-parse -q --verify MERGE_HEAD 2>/dev/null) || exit 0
+[ -n "$merge_head" ] || exit 0
+
+head=$(git rev-parse HEAD)
+if git merge-base --is-ancestor "$head" "$merge_head"; then
+    exit 0
+fi
+
+base=$(git merge-base "$head" "$merge_head" 2>/dev/null || echo "none")
+echo "pre-merge-commit: refusing a merge of a branch that does not contain HEAD." >&2
+echo "  HEAD             $(git rev-parse --short "$head")" >&2
+echo "  incoming tip     $(git rev-parse --short "$merge_head")" >&2
+echo "  common ancestor  $(echo "$base" | cut -c1-12)" >&2
+echo "" >&2
+echo "  Rebase it onto master first, verify it THERE, then merge:" >&2
+echo "    git rebase $(git rev-parse --short "$head") <branch>" >&2
+echo "    git merge --no-ff <branch>" >&2
+echo "  (or: git merge --abort; then rebase in the branch's worktree)" >&2
+exit 1

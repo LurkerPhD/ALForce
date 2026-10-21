@@ -44,6 +44,7 @@
 #include <cstdlib>
 #include <limits>
 #include <new>
+#include <string>
 #include <type_traits>
 #include <vector>
 // slice() returns f2c::arr<T,1> views for arithmetic expressions — the
@@ -53,6 +54,38 @@
 #include "f2c_implied_do.h"
 
 namespace f2c {
+
+// ── Forward declarations of the CHARACTER-length helper used below ──
+// ``_slen`` is defined in fortran_string.h, which is included AFTER this
+// header (common.h) because it needs ``arr``; a template here that assigns a
+// CHARACTER value to a deferred-length element therefore called it with no
+// declaration in scope, and argument-dependent lookup cannot find it for a
+// string LITERAL (``char[N]`` — no associated namespace).  Only the two
+// overloads that need no f2c type are stated here; the definitions are the
+// ones in fortran_string.h, so there is still one implementation.
+inline size_t _slen(const char* s);
+inline size_t _slen(const std::string& s);
+// The address half of the same pair, for the same reason: a scalar broadcast
+// to deferred-length CHARACTER elements copies the value's CHARACTERS at the
+// elements' own width, which needs the bytes as well as the length.
+inline const char* _sptr(const char* s);
+inline const char* _sptr(const std::string& s);
+
+// The RESULT of MAXLOC/MINLOC when DIM is ABSENT (F2018 16.9.123 / 16.9.135):
+// a rank-one INTEGER array holding the SUBSCRIPTS of the extreme, one per
+// dimension of ARRAY — so it is ALWAYS rank one, and its LENGTH is
+// RANK(ARRAY).  For a rank-one ARRAY that is a one-element vector, which is
+// NOT the same object as the scalar position the DIM forms return:
+// ``integer, allocatable :: m(:)`` / ``m = maxloc(a)`` is legal Fortran and
+// assigning a scalar to a rank-one array is not.  Every DIM-less overload
+// (here and in array_intrinsics_v2.h) builds its result through this one
+// helper, and the DIM forms keep returning the scalar ``R``.
+template <typename R>
+inline arr<R, 1> _index_vector(R pos) {
+    arr<R, 1> r(std::array<int, 1>{1});
+    r.data()[0] = pos;
+    return r;
+}
 
 // Array-shaped operand for slice_view arithmetic: any type exposing data()
 // (element pointer) and capacity() (element count) — f2c::arr<T,N> (incl.
@@ -77,6 +110,67 @@ struct _is_arr_operand<A,
 template <size_t N> class fstring;
 class fstring_dyn;
 
+// The CHARACTER scalar shapes.  Needed by the ac-value trait below: the
+// array-shape accept (``is_array_like``: data() + capacity()) is documented to
+// include them — a character of length N IS N bytes — which is right for a
+// size-in-bytes question and wrong for "is this ac-value an ARRAY".  Declared
+// here (the definitions come later in fortran_string.h); a trait
+// specialisation only needs the declaration.
+class fstring_view;
+class fstring_dyn;
+class fortran_char;
+template <typename S> class substr_proxy;
+
+// ── An ac-value that is an ARRAY contributes its ELEMENTS ──────────
+// F2018 R769/R771: an ac-value may be an array, and then it contributes all
+// of that array's elements in array element order, not one value.  The
+// distinction is the CONTAINER shape (data()/capacity()) minus the CHARACTER
+// scalars, which share that shape for an unrelated reason.
+template <typename T> struct is_ac_char_scalar : std::false_type {};
+template <size_t N> struct is_ac_char_scalar<fstring<N>> : std::true_type {};
+// ``std::string`` is the type several CHARACTER intrinsics return
+// (``trim``, ``repeat``), so it reaches an array constructor as an ac-value.
+// It has ``data()``/``capacity()`` like a container — the shape test below
+// cannot tell it apart — so it must be named here or its BYTES are walked as
+// array elements (measured: gap_dg_array_constructor_36's
+// ``(/ trim(q), 'ae' /)`` produced sixteen two-character elements).
+template <> struct is_ac_char_scalar<std::string> : std::true_type {};
+template <> struct is_ac_char_scalar<fstring_view> : std::true_type {};
+template <> struct is_ac_char_scalar<fstring_dyn> : std::true_type {};
+template <> struct is_ac_char_scalar<fortran_char> : std::true_type {};
+template <typename S> struct is_ac_char_scalar<substr_proxy<S>> : std::true_type {};
+
+// A native-Fortran DESCRIPTOR is an array too, and it does NOT expose
+// data()/capacity() (its ``data`` is the gfortran layout FIELD).  Leaving it
+// out of the array half sent a descriptor ac-value down the SCALAR path, which
+// asked ``ac_char_len`` for a length the descriptor has no answer for
+// (measured: gap_dg_string_array_constructor_4's
+// ``ac_char_len(const fortran_array<fstring_dyn, 1>&)``).  The two accessors
+// below are how a descriptor contributes its elements, beside the container
+// ones, so the constructor walk has ONE body for every representation.
+// The DESCRIPTOR half of that shape answer is stated as its own trait, not
+// as ``is_abi_descriptor``: that trait also marks the SCALAR descriptors
+// (``scalar_ptr<T>``, the class descriptors, ``fortran_char``), which are
+// values, not element sequences — counting them made the accessors below
+// ask a scalar for its ``capacity()`` (measured:
+// gap_dg_realloc_on_assign_23's ``f2c::allocated`` on a ``scalar_ptr<int>``).
+// Only the ARRAY descriptors specialize it.
+template <typename T>
+struct is_array_descriptor : std::false_type {};
+
+template <typename V>
+inline constexpr bool is_ac_array_value_v =
+    (is_array_like<std::decay_t<V>>::value
+     || is_array_descriptor<std::decay_t<V>>::value) &&
+    !is_ac_char_scalar<std::decay_t<V>>::value;
+
+template <typename V>
+inline auto ac_value_data(const V& v) { return v.data(); }
+template <typename V>
+inline auto ac_value_count(const V& v) { return v.capacity(); }
+// ``fortran_array`` is declared below, so its two accessors are stated where
+// it is complete (beside ``ac_values``).
+
 // Forward declaration of the arr ABS overload — the fortran_array mirror
 // below calls it with the dependent ``to_arr()`` result; the definition in
 // array_intrinsics_v2.h is always visible at instantiation (common.h
@@ -86,6 +180,9 @@ template <typename T, int N> arr<T, N> abs(const arr<T, N>&);
 // Same forward, for the MASKL/MASKR mirrors below (identical reason).
 template <typename T, int N> arr<T, N> maskl(const arr<T, N>&);
 template <typename T, int N> arr<T, N> maskr(const arr<T, N>&);
+// ...and for the LOGICAL element trait, which says whether a reduction is
+// the ARITHMETIC one or the LOGICAL one (DOT_PRODUCT below).
+template <typename T> struct is_logical_elem;
 
 // Forward declaration of the NaN-aware extreme comparators.  The MAXVAL /
 // MINVAL / MAXLOC / MINLOC mirrors below are the descriptor half of the pair
@@ -96,6 +193,11 @@ template <typename T, int N> arr<T, N> maskr(const arr<T, N>&);
 // the arr ABS forward above).
 template <typename T> bool reduce_gt(T cand, T cur);
 template <typename T> bool reduce_lt(T cand, T cur);
+// The reduction IDENTITIES (what an empty array's MAXVAL/MINVAL answers) —
+// the same one-statement rule, so the descriptor mirror cannot answer
+// ``-HUGE`` where the v2 form answers two's complement's lowest value.
+template <typename T> T reduce_ident_maxval();
+template <typename T> T reduce_ident_minval();
 
 // The subscript-vector decode of the DIM-less index reductions is stated once,
 // in array_intrinsics_v2.h, for every array representation (it reads only the
@@ -103,10 +205,20 @@ template <typename T> bool reduce_lt(T cand, T cur);
 // above, so it is forward-declared here for the same reason the comparators
 // above are.
 template <typename R, typename A, typename GT, typename Sel>
-arr<R, 1> reduce_extreme_subscripts(const A& a, GT wins, Sel selected);
+arr<R, 1> reduce_extreme_subscripts(const A& a, GT wins, Sel selected,
+                                   bool back = false);
 
 template <typename T, int Rank>
 struct fortran_array {
+    // The descriptor's RANK, mirroring ``f2c::arr``'s constant so a helper
+    // that must answer "what rank is this array-shaped operand" has one
+    // spelling for every representation.
+    static constexpr int _f2c_rank = Rank;
+    // The element type, as a standard container typedef — the same member
+    // ``f2c::arr`` states, so a generic helper that only needs "the element
+    // of this array-shaped operand" reads one spelling for every
+    // representation (``f2c::huge`` does exactly that).
+    using value_type = T;
 #ifdef F2C_ABI_IFORT
     // ── Intel ifort/ifx descriptor ──────────────────────────────
     void*      base_addr;
@@ -115,7 +227,7 @@ struct fortran_array {
     ptrdiff_t  _flags;
     ptrdiff_t  _rank;
     ptrdiff_t  _type;
-    struct dim_t { ptrdiff_t extent, stride_bytes, lower_bound; } dim[Rank];
+    struct dim_t { ptrdiff_t extent, stride_bytes, lower_bound; } dim[Rank > 0 ? Rank : 1];
 #else
     // ── gfortran descriptor ─────────────────────────────────────
     void*      data;
@@ -128,8 +240,19 @@ struct fortran_array {
         signed short attribute;
     } dtype;
     ptrdiff_t  span;
-    struct dim_t { ptrdiff_t stride, lbound, ubound; } dim[Rank];
+    struct dim_t { ptrdiff_t stride, lbound, ubound; } dim[Rank > 0 ? Rank : 1];
 #endif
+
+    // ── The dim entries as a base pointer ────────────────────────
+    // ``Rank == 0`` is the RANK-ERASED form an assumed-rank dummy binds
+    // (``x(..)``): its rank is a runtime property of the descriptor header,
+    // and the entries it addresses are the caller's — a native Fortran
+    // descriptor's trailing ``dim[]``, or the fixed-rank temporary the call
+    // site built.  Every accessor therefore goes through this pointer
+    // instead of naming ``dim[k]`` on a compile-time-sized array; for
+    // ``Rank > 0`` it is exactly ``&dim[0]`` (identical code).
+    const dim_t* _dims() const { return &dim[0]; }
+    dim_t* _dims() { return &dim[0]; }
 
     // ── Compiler-specific field access (single unified formula below) ──
     void* _data_ptr() const {
@@ -141,28 +264,72 @@ struct fortran_array {
     }
     ptrdiff_t _lbound(int k) const {
 #ifdef F2C_ABI_IFORT
-        return dim[k].lower_bound;
+        return _dims()[k].lower_bound;
 #else
-        return dim[k].lbound;
+        return _dims()[k].lbound;
 #endif
     }
     ptrdiff_t _extent(int k) const {
 #ifdef F2C_ABI_IFORT
-        return dim[k].extent;
+        return _dims()[k].extent;
 #else
-        return dim[k].ubound - dim[k].lbound + 1;
+        return _dims()[k].ubound - _dims()[k].lbound + 1;
 #endif
     }
     ptrdiff_t _stride_elems(int k) const {
 #ifdef F2C_ABI_IFORT
-        return dim[k].stride_bytes / (ptrdiff_t)elem_len;
+        // The recorded stride is in BYTES and the unit here is ELEMENTS, so
+        // the conversion is this one division.  ifx records ``elem_len`` 0
+        // for a zero-length element — ``character(0) :: a(3)`` is legal
+        // Fortran (F2018 7.4.4.2 permits LEN 0) — and dividing by it is
+        // undefined, which a section over such an array executed as SIGFPE
+        // (measured: gap_dg_zero_sized_15's ``cc(1:0)``).  A zero-size
+        // element has no bytes to step over, so every element sits at the
+        // same address and the offset contributed by an index is 0.
+        if (elem_len == 0) return 0;
+        return _dims()[k].stride_bytes / (ptrdiff_t)elem_len;
 #else
-        return dim[k].stride;
+        return _dims()[k].stride;
 #endif
     }
 
     // ── Typed accessors ─────────────────────────────────────────
     T* base() const { return static_cast<T*>(_data_ptr()); }
+
+    // ── Rank ────────────────────────────────────────────────────
+    // For a fixed-rank form the template parameter IS the answer (and it
+    // stays authoritative even for a zero-initialized descriptor, whose
+    // header rank field has not been written yet).  The rank-erased form
+    // (``Rank == 0``, an assumed-rank dummy) has no template rank, so it
+    // reads the header field the native compiler writes — ``dtype.rank``
+    // for gfortran, ``_rank`` for ifx.
+    int rank() const {
+        if constexpr (Rank > 0) {
+            return Rank;
+        } else {
+#ifdef F2C_ABI_IFORT
+            return static_cast<int>(_rank);
+#else
+            return static_cast<int>(dtype.rank);
+#endif
+        }
+    }
+
+    // IS_CONTIGUOUS's answer for THIS object (F2018 16.9.96): each
+    // dimension's element stride must be the running product of the extents
+    // before it.  Answered from the descriptor's OWN recorded strides —
+    // never assumed — because a native module's array may be a view whose
+    // storage is not one dense run, and because an ASSUMED-SHAPE dummy's
+    // descriptor is the caller's.
+    bool contiguous() const {
+        long long run = 1;
+        for (int k = 0; k < Rank; ++k) {
+            const long long st = static_cast<long long>(_stride_elems(k));
+            if (st != run) return false;
+            run *= static_cast<long long>(_extent(k));
+        }
+        return true;
+    }
 
     // ── Element addressing ──────────────────────────────────────
     // A native-Fortran descriptor records its element byte size in the
@@ -237,7 +404,11 @@ public:
 
     ptrdiff_t size() const {
         ptrdiff_t n = 1;
-        for (int k = 0; k < Rank; ++k) n *= _extent(k);
+        // Rank-erased: walk the descriptor's own rank.  For ``Rank > 0`` the
+        // loop bound is the template parameter, so this is the same code it
+        // always was.
+        const int r = rank();
+        for (int k = 0; k < r; ++k) n *= _extent(k);
         return n;
     }
 
@@ -452,29 +623,47 @@ public:
     // invokes it once) and ``_realloc_like`` is the single place the shape rule
     // is applied, so neither is re-derived here.
     //
-    // A generator is a flat sequence whose length the lowering takes from the
-    // FIRST array operand's first dimension (``expr_hir._elemental_loop_size_expr``),
-    // which denotes the operand only at rank one.  A higher rank therefore
-    // stays a loud compile error rather than a silently short fill: the shape
-    // an elemental expansion denotes is the operand's shape, so making it
-    // correct at rank > 1 means fixing that loop size, not guessing here.  A
-    // compile error is the better failure — the silent alternative is what the
-    // ``implied_do::data()`` note in f2c_implied_do.h records as unacceptable.
-    template<typename Func>
-    void fill(const implied_do<Func>& ido) {
-        static_assert(Rank == 1,
-                      "whole-array assignment from an elemental expansion "
-                      "(a = REAL(b) / a = SQRT(b)) is defined at rank 1 only");
-        arr<typename implied_do<Func>::value_type, 1> val = to_array(ido);
-        const ptrdiff_t n = static_cast<ptrdiff_t>(val.capacity());
-        _realloc_like(val);
-        const ptrdiff_t m = size() < n ? size() : n;
-        for (ptrdiff_t k = 0; k < m; ++k)
-            *_elem_ptr(k) = static_cast<T>(val.data()[k]);
+    // A generator is a FLAT column-major sequence, and the descriptor's own
+    // element addressing (``_elem_ptr``) is the same flat order — so the
+    // assignment fills the target's existing storage position by position,
+    // exactly as ``f2c::arr``'s ``operator=(const implied_do&)`` does.  It
+    // must NOT reallocate: ``_realloc_like`` would take the source's SHAPE,
+    // and a flat generator has none (``extent(k)`` is 0 above k == 0), so a
+    // rank-2 target would be resized to (n, 0).  Conformance is the caller's
+    // obligation as it is for ``arr`` (F2018 10.2.2 requires the shapes to
+    // conform), and the fill stops at the target's own element count.
+    //
+    // Measured: ``a = int(2*n*r-n)`` over a rank-2 INTENT(OUT) dummy — the
+    // one shape whose target is a descriptor and whose RHS is an elemental
+    // expansion (gap_dg_cshift_2's ``fill``).
+    template<typename Func, typename R>
+    void fill(const implied_do<Func, R>& ido) {
+        if constexpr (Rank == 1) {
+            // Intrinsic assignment to an UNALLOCATED allocatable ALLOCATES it
+            // with the value's shape (F2018 10.2.1.3).  A flat generator
+            // states no shape of its own, but a rank-one target's shape IS
+            // its element count, which ``to_arr()`` — the runtime's single
+            // one-walk materializer — already knows.  The values are then
+            // copied from that one materialization, never re-walked.
+            if (_data_ptr() == nullptr) {
+                const auto vals = ido.to_arr();
+                resize(static_cast<ptrdiff_t>(vals.capacity()));
+                const ptrdiff_t n = size();
+                for (ptrdiff_t i = 0; i < n; ++i)
+                    *_elem_ptr(i) = static_cast<T>(vals(i + 1));
+                return;
+            }
+        }
+        ptrdiff_t k = 0;
+        const ptrdiff_t n = size();
+        ido.for_each([&](auto val) {
+            if (k >= n) return;
+            *_elem_ptr(k++) = static_cast<T>(val);
+        });
     }
 
-    template<typename Func>
-    fortran_array& operator=(const implied_do<Func>& ido) {
+    template<typename Func, typename R>
+    fortran_array& operator=(const implied_do<Func, R>& ido) {
         fill(ido);
         return *this;
     }
@@ -503,9 +692,39 @@ public:
               typename std::enable_if_t<!_has_to_arr<std::decay_t<U>>::value, int> = 0>
     fortran_array& operator=(const U& val) {
         ptrdiff_t n = size();
-        for (ptrdiff_t i = 0; i < n; ++i) *_elem_ptr(i) = static_cast<T>(val);
+        // A SCALAR source does not touch the elements' length type
+        // parameter: the array's length was fixed by its ALLOCATE (or by the
+        // last array-valued assignment) and every element is padded or
+        // truncated to it (F2018 10.2.1.3).  Re-deriving the width from the
+        // value here SHRANK an array allocated CHARACTER(LEN=20) to the
+        // length of the literal assigned to it (measured:
+        // gap_dg_elemental_function_3's ``c = "  ab  "``, after which LEN(c)
+        // answered 6 against gfortran's 20).  The array-valued assignment
+        // below does take the source's length, because there the length
+        // type parameter comes from expr; a broadcast has only a scalar.
+        // The elements therefore take the value's CHARACTERS at their own
+        // width — ``assign`` pads/truncates — rather than being replaced by
+        // a string object of the value's width, which would re-length them.
+        for (ptrdiff_t i = 0; i < n; ++i) {
+            if constexpr (std::is_same_v<T, fstring_dyn>) {
+                _elem_ptr(i)->assign(_sptr(val), _slen(val));
+            } else {
+                *_elem_ptr(i) = static_cast<T>(val);
+            }
+        }
         return *this;
     }
+
+    // A STRUCTURE CONSTRUCTOR's NULL() for an ALLOCATABLE component
+    // (``vehicle_t1(NULL())``): the component it initializes holds NO
+    // storage, which is this descriptor's deallocated state — not a VALUE
+    // broadcast to every element.  NULL() denotes a disassociated pointer
+    // (F2018 16.9.141), and its one meaning as a component initializer is
+    // "unallocated".  Taken by its own type so it outranks the scalar
+    // broadcast template above, which would otherwise convert the sentinel
+    // to the ELEMENT type (measured: gap_dg_transfer_null_1, whose
+    // ``static_cast<f2c_i4>(null_ptr_t)`` was the whole failure).
+    fortran_array& operator=(null_ptr_t) { deallocate(); return *this; }
 
     // Whole-array assignment from an ARRAY CONSTRUCTOR — the mirror of
     // ``fill(std::initializer_list)`` above, for the ``=`` spelling.  A
@@ -541,7 +760,18 @@ public:
               typename std::enable_if_t<_has_to_arr<std::decay_t<A>>::value
                   && !std::is_same_v<std::decay_t<A>, fortran_array>, int> = 0>
     fortran_array& operator=(const A& other) {
-        _assign_arr(other.to_arr());
+        // The SHAPE comes from the OPERAND — an allocatable takes its
+        // source's bounds (F2018 10.2.1.3) — while ``to_arr()`` supplies the
+        // VALUES.  ``to_arr()`` is deliberately 1-based (it is the flat
+        // materialization every value context wants), so taking the shape
+        // from it discarded an operand whose bounds are not 1.  That matters
+        // here specifically because a descriptor source of a DIFFERENT
+        // element type reaches this template rather than the copy assignment
+        // below: ``x = st(ia)`` with an INTEGER(8) ``ia`` gave the INTEGER(4)
+        // member 1-based bounds where gfortran keeps ``-1:2`` (measured:
+        // gap_dg_alloc_comp_bounds_1's STOP 10).
+        auto av = other.to_arr();
+        _assign_arr_like(other, av);
         return *this;
     }
 
@@ -629,6 +859,13 @@ public:
         std::array<int, Rank> dims;
         for (int k = 0; k < Rank; ++k) dims[k] = static_cast<int>(_extent(k));
         arr<T, Rank> r(dims);
+        // A ZERO-SIZE array has no elements to copy: the walk below is a
+        // do-while (it reads one element before it can decide to stop), so it
+        // would read element 0 of a buffer that holds none — measured as the
+        // SIGSEGV in gap_dg_zero_sized_3's ``mm = 0`` on an ``ALLOCATE(mm(-2))``.
+        ptrdiff_t ntot = 1;
+        for (int k = 0; k < Rank; ++k) ntot *= dims[k];
+        if (ntot <= 0) return r;
         T* dst = r.data();
         ptrdiff_t n = 0;
         ptrdiff_t idx[Rank];
@@ -664,6 +901,18 @@ public:
     template <int R>
     struct slice_view {
         using value_type = T;
+        // This view is an ARRAY OPERAND — a section of a native descriptor is
+        // a value of its own shape (F2018 9.5.3.2).  It carries no
+        // ``data()``/``capacity()`` (its elements are strided, so a flat data
+        // pointer would be a fiction) and it is not an ABI descriptor (it is a
+        // lowering-side value, never the object a native callee receives), so
+        // neither existing "is this an array" test reaches it.  Without this
+        // marker ``is_array_operand_v`` said NO and every intrinsic applied to
+        // such a section fell through to the SCALAR overload — measured:
+        // ``SIZE(a(1,1,:))`` answered 1 on a 3-element section, so an
+        // elementized call over it wrote one element per array
+        // (gap_dg_maxloc_with_mask_1's ``CALL set(a(1,1,:), maxloc(...))``).
+        static constexpr bool _f2c_is_array_section = true;
         fortran_array* _arr;
         int _dim[R];              // descriptor dim index of each range dim
         ptrdiff_t _base_off;      // flat offset from fixed (scalar) subscripts
@@ -680,8 +929,8 @@ public:
                 _dim[k] = k;
                 ptrdiff_t lb = arr->_lbound(k);
                 ptrdiff_t ub = lb + arr->_extent(k) - 1;
-                _start[k] = rs[k].start == 0 ? (int)lb : rs[k].start;
-                _end[k]   = rs[k].end   == 0 ? (int)ub : rs[k].end;
+                _start[k] = rs[k].start == sec_elided ? (int)lb : rs[k].start;
+                _end[k]   = rs[k].end   == sec_elided ? (int)ub : rs[k].end;
                 _step[k]  = rs[k].step;
             }
         }
@@ -705,11 +954,56 @@ public:
             }
         }
 
-        ptrdiff_t size() const {
-            ptrdiff_t n = 1;
+        // The per-dimension element count of this SECTION.  A dimension with
+        // extent zero resolves to ``ub = lb - 1``, so its count is 0 — and a
+        // section with a zero extent HAS no elements, whatever the other
+        // dimensions say (F2018 9.5.3.2: the shape is the triplet counts).
+        // This is the one statement of that count; ``size``, ``_each`` and
+        // ``flat_elem`` all read it rather than re-deriving the formula.
+        ptrdiff_t _count(int k) const {
+            return (_end[k] - _start[k]) / _step[k] + 1;
+        }
+        bool _empty() const {
             for (int k = 0; k < R; ++k)
-                n *= (_end[k] - _start[k]) / _step[k] + 1;
+                if (_count(k) <= 0) return true;
+            return false;
+        }
+
+        ptrdiff_t size() const {
+            if (_empty()) return 0;
+            ptrdiff_t n = 1;
+            for (int k = 0; k < R; ++k) n *= _count(k);
             return n;
+        }
+
+        // The section's own RANK, so the array-shaped interface
+        // (``lbound``/``ubound``/``extent``) serves a descriptor section
+        // exactly as it serves the container.  A SECTION is a value of its
+        // own shape (F2018 9.5.3.2): its bounds are the simple (1 : count)
+        // pair, NOT the parent's subscripts — ``LBOUND(s(i:j))`` is 1 and
+        // ``UBOUND`` is the element count, which is what the reference
+        // compiler answers (measured on gap_dg_bound_7).
+        static constexpr int _f2c_rank = R;
+        int extent(int k) const { return static_cast<int>(_count(k)); }
+        int lbound(int) const { return 1; }
+
+        // IS_CONTIGUOUS's answer for THIS section (F2018 16.9.96): walking
+        // the section in array element order, each dimension's step — its
+        // subscript step times the descriptor's element stride for that
+        // dimension — must be the running product of the counts before it.
+        // Stated here because it is the only place the fact survives: a
+        // materialized section (``to_arr``) is a dense temporary whose own
+        // contiguity says nothing about the section's.
+        bool contiguous() const {
+            long long run = 1;
+            for (int k = 0; k < R; ++k) {
+                if (_step[k] == 0) continue;   // a scalar subscript
+                if (static_cast<long long>(_step[k])
+                        * _arr->_stride_elems(_dim[k]) != run)
+                    return false;
+                run *= _count(k);
+            }
+            return true;
         }
 
         // Flat (0-based, column-major) element access — the same member
@@ -736,6 +1030,36 @@ public:
             return *_arr->_elem_ptr(off);
         }
 
+        // The 1-based Fortran element accessor, mirroring ``flat_elem``.
+        // A SECTION is an array VALUE of its own rank (F2018 9.5.3.2), and
+        // every other array type in this runtime answers ``v(i, ...)`` —
+        // ``arr``, ``arrs_section``, the descriptor itself and the
+        // whole-array part reference.  Without it an element of a section
+        // could not be named at all, which is what an associate name bound
+        // to a section selector needs (F2018 11.1.3: inside the construct
+        // the name denotes that array; measured: gap_dg_select_type_42's
+        // ``associate_name(2)`` over ``bag%component_array(1,:)``).
+        template<typename... I,
+                 std::enable_if_t<(sizeof...(I) >= 1)
+                     && ((sizeof...(I) == R) || sizeof...(I) == 1)
+                     && (std::is_convertible_v<std::decay_t<I>, int> && ...),
+                     int> = 0>
+        T& operator()(I... idx) const {
+            int is[] = {static_cast<int>(idx)...};
+            int n = static_cast<int>(sizeof...(I));
+            if (n == 1) return flat_elem(is[0] - 1);
+            // Multi-subscript: one subscript per SECTION dimension, in
+            // Fortran order (column-major within the section's own shape —
+            // the same order ``flat_elem`` walks).
+            ptrdiff_t off = _base_off;
+            for (int k = 0; k < R; ++k) {
+                int d = _dim[k];
+                off += (_start[k] + (is[k] - 1) * _step[k]
+                        - _arr->_lbound(d)) * _arr->_stride_elems(d);
+            }
+            return *_arr->_elem_ptr(off);
+        }
+
         // Column-major element-wise traversal (innermost dim varies fastest),
         // addressing through the descriptor's own strides so non-contiguous
         // views are covered too.  Each range dim traverses its own
@@ -743,8 +1067,30 @@ public:
         // ``_base_off``.
         template <typename Fn>
         void _each(Fn&& fn) const {
-            ptrdiff_t idx[Rank] = {0};
-            for (int k = 0; k < R; ++k) idx[_dim[k]] = _start[k];
+            // A section with a ZERO-EXTENT dimension has no elements: the
+            // odometer below must not execute its body once before noticing.
+            // Without this the store ran product-of-the-other-extents times
+            // and wrote past a zero-element buffer (measured: gap_dg_maxloc_8
+            // check_int_alloc_empty_4, ``a(9,3,0,7) = RESHAPE(...)``).
+            if (_empty()) return;
+            // The carry is driven by each dim's element COUNT, not by
+            // ``idx <= _end``: a triplet may run DOWNWARD (``a(5:4:-1)``),
+            // where the index starts above ``_end`` and the sign-blind test
+            // was true on every iteration — the walk never terminated and
+            // wrote past the destination (measured: gap_dg_bound_6,
+            // ``dda(2:3,1:3:2,5:4:-1,nf2,nf5:nf2:mf2)`` overflowed a
+            // 16-element result).
+            // ``idx`` is indexed by a DESCRIPTOR dim, so it is sized by the
+            // descriptor's rank.  The rank-erased form (``Rank == 0``, an
+            // assumed-rank dummy) states no bound; Fortran caps the rank at
+            // 15 (F2018 5.4.6), which is the bound the descriptor itself
+            // uses for its own maximum-rank arrays.
+            ptrdiff_t idx[Rank > 0 ? Rank : 15] = {0};
+            int cnt[R], seen[R] = {0};
+            for (int k = 0; k < R; ++k) {
+                idx[_dim[k]] = _start[k];
+                cnt[k] = static_cast<int>(_count(k));
+            }
             while (true) {
                 ptrdiff_t off = _base_off;
                 for (int k = 0; k < R; ++k) {
@@ -754,10 +1100,10 @@ public:
                 fn(_arr->_elem_ptr(off));
                 int k = 0;
                 while (k < R) {
-                    int d = _dim[k];
-                    idx[d] += _step[k];
-                    if (idx[d] <= _end[k]) break;
-                    idx[d] = _start[k];
+                    idx[_dim[k]] += _step[k];
+                    if (++seen[k] < cnt[k]) break;
+                    idx[_dim[k]] = _start[k];
+                    seen[k] = 0;
                     ++k;
                 }
                 if (k >= R) break;
@@ -845,6 +1191,23 @@ public:
         // INTENT(OUT), mirror of f2c::arr's contiguous slice view) reach
         // the caller's storage; a discontiguous section copies (compiler
         // pack of a discontiguous section).
+        // The RANK-PRESERVING materialization hook (F2018 9.5.3.2: a section
+        // is an array of its own rank).  ``to_arr()`` above already keeps the
+        // section's rank — unlike ``arrs_section``, whose ``to_arr()`` is the
+        // flat rank-1 form the value-reading intrinsics want — so the two
+        // names state the same walk here.  It exists because the lowering
+        // spells the hook by NAME (``_section_value_expr``, and the pointer
+        // assignment's explicit ``to_arr_ranked<N>``), and one spelling must
+        // work on every representation a section can take.  ``SR`` is the
+        // requested rank; the copy above states the section's own, so any
+        // other value is a rank the emitter would have had to invent.
+        template<int SR = R>
+        arr<T, SR> to_arr_ranked() const {
+            static_assert(SR == R,
+                          "a section materializes at its own rank");
+            return to_arr();
+        }
+
         arr<T, R> to_arr() const {
             std::array<int, R> dims;
             for (int k = 0; k < R; ++k)
@@ -1002,7 +1365,7 @@ public:
     // prefers this non-template overload with identical behavior.  This
     // keeps the descriptor's slice call convention identical to arr's, so
     // one mixed expression (``ke(1:n) + v1(1:n)``) compiles on both sides.
-    template <int M = Rank, std::enable_if_t<M == 1, int> = 0>
+    template <int M = Rank, std::enable_if_t<M == 1 || M == 0, int> = 0>
     slice_view<1> slice(range r) {
         range rs[1] = {r};
         return slice_view<1>(this, rs);
@@ -1010,7 +1373,7 @@ public:
 
     // ── All-range slice: one variadic template (any rank up to Rank) ──
     template<typename... R,
-             std::enable_if_t<(sizeof...(R) >= 1) && (sizeof...(R) <= Rank)
+             std::enable_if_t<(sizeof...(R) >= 1) && (Rank == 0 || sizeof...(R) <= Rank)
                  && (std::is_same_v<std::decay_t<R>, range> && ...), int> = 0>
     slice_view<sizeof...(R)> slice(R... rs) {
         range rs_arr[sizeof...(R)] = {rs...};
@@ -1032,12 +1395,24 @@ public:
     // returned as a value copy lost every LHS write).  Read paths consume
     // it through to_arr() (contiguous sections → non-owning view, otherwise
     // a copy in column-major order).
+    // A SECTION-TAG subscript: the brace notations and the elided bounds.
+    // One predicate, read by the count of remaining dimensions and by the
+    // accessor's "this is a section, not an element" clause — the two halves
+    // of the same rule, so they cannot disagree about what a tag is.
+    template<typename A>
+    static constexpr bool is_section_tag_v =
+        std::is_same_v<std::decay_t<A>, range>
+        || std::is_same_v<std::decay_t<A>, std::initializer_list<int>>
+        || std::is_same_v<std::decay_t<A>, upto_bound>
+        || std::is_same_v<std::decay_t<A>, from_bound>
+        || std::is_same_v<std::decay_t<A>, all_bound>;
+
     template<typename... Args>
     static constexpr int _slice_range_count =
-        (0 + ... + (std::is_same_v<std::decay_t<Args>, range> ? 1 : 0));
+        (0 + ... + (is_section_tag_v<Args> ? 1 : 0));
 
     template<typename... Args,
-             std::enable_if_t<(sizeof...(Args) >= 2) && (sizeof...(Args) == Rank)
+             std::enable_if_t<(sizeof...(Args) >= 2) && (Rank == 0 || sizeof...(Args) == Rank)
                  && ((std::is_same_v<std::decay_t<Args>, range>
                       || std::is_convertible_v<std::decay_t<Args>, int>) && ...)
                  && (std::is_same_v<std::decay_t<Args>, range> || ...)
@@ -1075,34 +1450,86 @@ public:
             default: return range(it[0], it[1], it[2]);   // {lo, hi, step}
         }
     }
+    // An OPEN-BOUND tag (``A(:hi)`` / ``A(lo:)`` / ``A(:)``) is a bound the
+    // ARRAY resolves against its own lower/upper bound — the tag carries only
+    // the written half (``abi.names.open_section_arg`` is the spelling).  The
+    // descriptor's ``_bound_of`` already owns that resolution for the row/
+    // column section API, so the section operator asks it here rather than
+    // restating the rule; the DIMENSION is which subscript position the tag
+    // sits at.
+    range _sec_arg(int dim, upto_bound t) const {
+        int lo, hi; _bound_of(t, dim, lo, hi); return range(lo, hi);
+    }
+    range _sec_arg(int dim, from_bound t) const {
+        int lo, hi; _bound_of(t, dim, lo, hi); return range(lo, hi);
+    }
+    range _sec_arg(int dim, all_bound t) const {
+        int lo, hi; _bound_of(t, dim, lo, hi); return range(lo, hi);
+    }
+    int _sec_arg(int, int v) const { return v; }
+    range _sec_arg(int _d, F2C_DESC_SEC_R il) const {
+        // A brace's ELIDED end is the DIMENSION's own bound (F2018
+        // 9.5.3.2/9.5.3.3 R918): ``a(1, 1, :)`` and ``a(1, 1, :3)`` spell the
+        // missing half with the sentinel, and only the dimension knows it.
+        // The DIMENSION-aware overload therefore took the shape at face
+        // value, and ``a(1,1,{elided,elided})`` became a section from
+        // INT_MIN to INT_MIN — one element of garbage (measured:
+        // gap_dg_maxloc_with_mask_1's ``check_dependencies``, a write through
+        // that section blamed on the maxloc assignment).
+        range r = _sec_arg(il);
+        int lo, hi;
+        if (r.start == sec_elided) {
+            _bound_of(all_bound{}, _d, lo, hi);
+            r.start = lo;
+        }
+        if (r.end == sec_elided) {
+            _bound_of(all_bound{}, _d, lo, hi);
+            r.end = hi;
+        }
+        return r;
+    }
+    range _sec_arg(int, range r) const { return r; }
 #define F2C_DESC_SEC_OP1(T1)                                                \
-    template<int _R = Rank, std::enable_if_t<_R == 1, int> = 0>   \
+    template<int _R = Rank, std::enable_if_t<_R == 1 || _R == 0, int> = 0>   \
     auto operator()(T1 x1) {\
-        return this->slice(_sec_arg(x1));                                 \
+        return this->slice(_sec_arg(0, x1));                              \
     }
 #define F2C_DESC_SEC_OP2(T1, T2)                                            \
-    template<int _R = Rank, std::enable_if_t<_R == 2, int> = 0>   \
+    template<int _R = Rank, std::enable_if_t<_R == 2 || _R == 0, int> = 0>   \
     auto operator()(T1 x1, T2 x2) {\
-        return this->slice(_sec_arg(x1), _sec_arg(x2));                   \
+        return this->slice(_sec_arg(0, x1), _sec_arg(1, x2));             \
     }
 #define F2C_DESC_SEC_OP3(T1, T2, T3)                                        \
-    template<int _R = Rank, std::enable_if_t<_R == 3, int> = 0>   \
+    template<int _R = Rank, std::enable_if_t<_R == 3 || _R == 0, int> = 0>   \
     auto operator()(T1 x1, T2 x2, T3 x3) {\
-        return this->slice(_sec_arg(x1), _sec_arg(x2), _sec_arg(x3));     \
+        return this->slice(_sec_arg(0, x1), _sec_arg(1, x2),              \
+                           _sec_arg(2, x3));                              \
     }
 #define F2C_DESC_SEC_OP4(T1, T2, T3, T4)                                    \
-    template<int _R = Rank, std::enable_if_t<_R == 4, int> = 0>   \
+    template<int _R = Rank, std::enable_if_t<_R == 4 || _R == 0, int> = 0>   \
     auto operator()(T1 x1, T2 x2, T3 x3, T4 x4) {\
-        return this->slice(_sec_arg(x1), _sec_arg(x2), _sec_arg(x3), _sec_arg(x4));\
+        return this->slice(_sec_arg(0, x1), _sec_arg(1, x2),              \
+                           _sec_arg(2, x3), _sec_arg(3, x4));             \
     }
 #define F2C_DESC_SEC_OP5(T1, T2, T3, T4, T5)                                \
-    template<int _R = Rank, std::enable_if_t<_R == 5, int> = 0>   \
+    template<int _R = Rank, std::enable_if_t<_R == 5 || _R == 0, int> = 0>   \
     auto operator()(T1 x1, T2 x2, T3 x3, T4 x4, T5 x5) {\
-        return this->slice(_sec_arg(x1), _sec_arg(x2), _sec_arg(x3), _sec_arg(x4), _sec_arg(x5));\
+        return this->slice(_sec_arg(0, x1), _sec_arg(1, x2),              \
+                           _sec_arg(2, x3), _sec_arg(3, x4),              \
+                           _sec_arg(4, x5));                              \
     }
 
     // One overload per (brace, fixed) combination in use.
     F2C_DESC_SEC_OP1(F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP1(upto_bound)
+    F2C_DESC_SEC_OP1(from_bound)
+    F2C_DESC_SEC_OP1(all_bound)
+    F2C_DESC_SEC_OP2(upto_bound, F2C_DESC_SEC_I)
+    F2C_DESC_SEC_OP2(from_bound, F2C_DESC_SEC_I)
+    F2C_DESC_SEC_OP2(F2C_DESC_SEC_I, upto_bound)
+    F2C_DESC_SEC_OP2(F2C_DESC_SEC_I, from_bound)
+    F2C_DESC_SEC_OP2(upto_bound, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP2(F2C_DESC_SEC_R, upto_bound)
     F2C_DESC_SEC_OP2(F2C_DESC_SEC_R, F2C_DESC_SEC_R)
     F2C_DESC_SEC_OP2(F2C_DESC_SEC_R, F2C_DESC_SEC_I)
     F2C_DESC_SEC_OP2(F2C_DESC_SEC_I, F2C_DESC_SEC_R)
@@ -1160,6 +1587,30 @@ public:
     F2C_DESC_SEC_OP5(F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_I)
     F2C_DESC_SEC_OP5(F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_R)
 
+    // ... and one form for every subscript that DEDUCES: the typed section
+    // tags (``:``, ``lo:``, ``:hi``) and fixed indices, in any mixture.
+    //
+    // The brace spellings above are enumerated only because C++ cannot
+    // deduce a parameter from a braced-init-list — that is a property of the
+    // language, not of the Fortran rule.  The rule itself is stated ONCE:
+    // each subscript is either a section tag or a fixed index, its position
+    // is its dimension, and the count is the base's rank.  Enumerating
+    // (tag, fixed) COMBINATIONS instead stated a second, narrower rule, and
+    // the two disagreed wherever a combination had not been written down:
+    // ``bag%component_array(1, :)`` — a fixed first subscript beside an
+    // elided second — had no candidate at all, so a whole section of a
+    // native descriptor failed to compile (gap_dg_select_type_42).
+    template<typename... Ts>
+    auto operator()(Ts... args)
+        -> std::enable_if_t<(Rank == 0 || static_cast<int>(sizeof...(Ts)) == Rank)
+                                && ((std::is_convertible_v<std::decay_t<Ts>, int>
+                                     || is_section_tag_v<std::decay_t<Ts>>)
+                                    && ...)
+                                && (is_section_tag_v<std::decay_t<Ts>> || ...),
+                            slice_view<_slice_range_count<Ts...>>> {
+        return _slice_desc_impl(std::index_sequence_for<Ts...>{}, args...);
+    }
+
     template<typename... Args, size_t... Is>
     slice_view<_slice_range_count<Args...>> _slice_desc_impl(
         std::index_sequence<Is...>, Args... args) {
@@ -1170,12 +1621,16 @@ public:
         int r_idx = 0;
         auto norm = [&](auto arg, int dim) {
             using AT = std::decay_t<decltype(arg)>;
-            if constexpr (std::is_same_v<AT, range>) {
-                ptrdiff_t lb = _lbound(dim);
-                ptrdiff_t ub = lb + _extent(dim) - 1;
-                starts[r_idx] = (int)(arg.start == 0 ? lb : arg.start);
-                ends[r_idx]   = (int)(arg.end   == 0 ? ub : arg.end);
-                steps[r_idx]  = arg.step;
+            if constexpr (is_section_tag_v<AT>) {
+                // Every tag resolves through the ONE bound authority, which
+                // is also what the row/column section API above reads: a
+                // brace states its own two ends, an elided one takes the
+                // dimension's own bounds, and ``all_bound`` is the whole
+                // dimension (F2018 9.5.3.3 R918).
+                range r = _sec_arg(dim, arg);
+                starts[r_idx] = r.start;
+                ends[r_idx]   = r.end;
+                steps[r_idx]  = r.step;
                 dims[r_idx]   = dim;
                 ++r_idx;
             } else {
@@ -1215,6 +1670,19 @@ public:
         return _resize_impl(dims, static_cast<int>(sizeof...(D)));
     }
 
+    // ALLOCATE of a SCALAR object with no shape.  A scalar ALLOCATABLE of a
+    // derived type is represented by this descriptor at rank one (one
+    // element), so its ``allocate(obj)`` statement — which states no extent
+    // — is the sizing call with the one element the object IS (F2018
+    // 9.7.1.2: a scalar has extent one).  Without it the statement had no
+    // candidate at all (measured: gap_dg_class_48's ``class(t),
+    // allocatable :: a``).
+    template<int R = Rank, std::enable_if_t<R == 1, int> = 0>
+    int resize() {
+        const ptrdiff_t one[1] = {1};
+        return _resize_impl(one, 1);
+    }
+
     // ALLOCATE with the element size stated by the caller — the shape comes
     // as a rank-erased list (the ALLOCATABLE assumed-length CHARACTER array
     // dummy's own rank is a template parameter, but its binder holds the
@@ -1245,6 +1713,13 @@ public:
     template<typename A,
              typename std::enable_if_t<_has_to_arr<std::decay_t<A>>::value, int> = 0>
     int resize_like(const A& a) {
+        // Only the EXTENTS are read, so the materialization is left in the
+        // operand's own element type (``auto``): forcing it into ``arr<T,Rank>``
+        // asked for an element conversion this operation never uses, and the
+        // one legal pair of a different element type — an
+        // ``ALLOCATE(character(:) :: z, source=[''])`` whose SOURCE elements
+        // are fixed-length — had no such conversion (measured:
+        // gap_dg_allocate_with_source_32).
         const auto av = a.to_arr();
         static_assert(std::tuple_size<std::decay_t<decltype(av.dims())>>::value
                           == Rank,
@@ -1285,6 +1760,16 @@ public:
     // repeated or multi-dimensional calls accumulate correctly.
     void set_lbound(int dim_idx, int val) {
         if (dim_idx < 0 || dim_idx >= Rank) return;
+        // An EMPTY dimension reports the reference compiler's bounds, LBOUND
+        // 1 and UBOUND 0, and stores the declared bound nowhere: the shape
+        // has no elements for a bound to describe (F2018 8.5.8.3's MAX rule
+        // gives the extent; the bound PAIR of an empty dimension is 1:0).
+        // This is the same rule ``arr::set_lbound`` states for the container
+        // form — one rule, both representations.  Shifting the pair here
+        // made ``ALLOCATE(a(3:0))`` report LBOUND 3 / UBOUND 2, so SHAPE's
+        // zero-extent inquiry answered a non-empty range (measured:
+        // gap_dg_shape_12's ``lbound(a) /= [1]``).
+        if (_extent(dim_idx) <= 0) return;
 #ifdef F2C_ABI_IFORT
         // ifx carries the bound in the dim record alone — there is no
         // separate offset field to keep in step.
@@ -1308,7 +1793,15 @@ public:
     // that _resize_impl value-constructed are destroyed first (see
     // _destroy_elems) so their component storage is released, mirroring the
     // native DEALLOCATE's per-element finalization.
-    void deallocate() {
+    //
+    // Returns the Fortran status the DEALLOCATE statement reports through
+    // ``STAT=`` (F2018 9.7.3.3): nonzero when the object held no storage to
+    // release, which the reference compilers report as 1 — the same answer
+    // the pointer containers give (``ptr_array::deallocate`` /
+    // ``scalar_ptr::deallocate``).  A void entry point does not compile once
+    // the statement assigns its result.
+    int deallocate() {
+        const bool was = (_data_ptr() != nullptr);
 #ifdef F2C_ABI_IFORT
         if (base_addr) {
             _destroy_elems();
@@ -1328,6 +1821,7 @@ public:
         span = 0;
         for (int k = 0; k < Rank; ++k) { dim[k].stride = 0; dim[k].lbound = 0; dim[k].ubound = 0; }
 #endif
+        return was ? 0 : 1;
     }
 
     // Single-index access on any rank: 1-based flat access through the
@@ -1361,7 +1855,7 @@ public:
     // the per-rank overloads (Fortran allows up to 7 dimensions); the flat
     // offset sums (index - lbound) * stride over the argument dimensions.
     template<typename... I,
-             std::enable_if_t<(sizeof...(I) >= 2) && (sizeof...(I) == Rank)
+             std::enable_if_t<(sizeof...(I) >= 2) && (Rank == 0 || sizeof...(I) == Rank)
                  && (std::is_convertible_v<std::decay_t<I>, int> && ...), int> = 0>
     T& operator()(I... idx) {
         int is[] = {static_cast<int>(idx)...};
@@ -1371,7 +1865,7 @@ public:
         return *_elem_ptr(off);
     }
     template<typename... I,
-             std::enable_if_t<(sizeof...(I) >= 2) && (sizeof...(I) == Rank)
+             std::enable_if_t<(sizeof...(I) >= 2) && (Rank == 0 || sizeof...(I) == Rank)
                  && (std::is_convertible_v<std::decay_t<I>, int> && ...), int> = 0>
     const T& operator()(I... idx) const {
         int is[] = {static_cast<int>(idx)...};
@@ -1530,24 +2024,124 @@ private:
     template <typename U>
     void _assign_arr(const arr<U, Rank>& av) {
         _realloc_like(av);
+        _store_arr_values(av);
+    }
+
+    // The VALUE half of the assignment: the target is already shaped, so this
+    // writes each element in column-major order, converting to ``T``.
+    template <typename U>
+    void _store_arr_values(const arr<U, Rank>& av) {
         ptrdiff_t n = size();
         T* dst = base();
         const U* src = av.data();
-        for (ptrdiff_t i = 0; i < n; ++i) dst[i] = src[i];
+        // A DEFERRED-length CHARACTER element (``fstring_dyn``) has a
+        // RUNTIME width, and intrinsic assignment gives an unallocated
+        // allocatable the SOURCE's length type parameter (F2018 10.2.1.3:
+        // "the length type parameter ... is taken from the source").  The
+        // fresh storage arrives zero wide, whose assignment stores nothing —
+        // so each element takes the width of the value it receives first.
+        constexpr bool kDynChar = std::is_same_v<T, fstring_dyn>;
+        for (ptrdiff_t i = 0; i < n; ++i) {
+            if constexpr (kDynChar) dst[i].resize(_slen(src[i]));
+            dst[i] = src[i];
+        }
     }
 
+    // ``_assign_arr`` where the SHAPE comes from a DIFFERENT operand than the
+    // values: an intrinsic assignment takes the source's bounds (10.2.1.3),
+    // and the materialized value ``to_arr()`` hands back is 1-based, so a
+    // source whose own bounds are not 1 needs its shape read from ITSELF.
+    template <typename SrcShape, typename U>
+    void _assign_arr_like(const SrcShape& shape, const arr<U, Rank>& av) {
+        _realloc_like(shape);
+        _store_arr_values(av);
+    }
+
+public:
+    // INTRINSIC ASSIGNMENT TO AN ALLOCATABLE **COMPONENT** (F2018 10.2.1.3
+    // p2), which is a different rule from the one a whole allocatable
+    // VARIABLE takes above: the component is DEALLOCATED unconditionally and
+    // re-allocated "with the same bounds" as the corresponding component of
+    // expr — a conformable assignment does NOT keep the old bounds.
+    // ``_realloc_like`` applies the variable's rule (reallocate only when the
+    // extents differ), so the structure constructor — whose body IS this
+    // rule, one statement per component (F2018 7.4.4.1 + C.10.3) — calls this
+    // entry point instead of ``operator=``.
+    //
+    // Measured: gap_dg_alloc_comp_bounds_1 rebuilds ``x`` from
+    // ``struct(ia(:))`` with ``x%ib`` allocated ``-1:2``; gfortran answers
+    // ``1:4`` (the value's bounds) and the extents alone could not tell the
+    // two assignments apart.
+    template <typename A,
+              typename std::enable_if_t<_has_to_arr<std::decay_t<A>>::value,
+                                        int> = 0>
+    fortran_array& assign_component(const A& other) {
+        // An IDENTITY assignment (``y = y``) must not deallocate anything
+        // (F2018 10.2.1.3 p2 is stated for a distinct expr; gfortran's own
+        // test asserts it) — the unconditional re-allocation below would
+        // free the very storage being copied.  An UNALLOCATED source leaves
+        // the component unallocated (same paragraph: step 2 happens only "if
+        // the component of the value of expr is allocated"), and there is no
+        // value to materialize.
+        if constexpr (std::is_same_v<std::decay_t<A>, fortran_array>) {
+            if (static_cast<const void*>(&other)
+                    == static_cast<const void*>(this)) return *this;
+            if (!other._data_ptr()) { deallocate(); return *this; }
+        }
+        _realloc_from(other);
+        _assign_arr(other.to_arr());
+        return *this;
+    }
+    template <typename U>
+    fortran_array& assign_component(const arr<U, Rank>& other) {
+        _realloc_from(other);
+        _assign_arr(other);
+        return *this;
+    }
+private:
+    // Re-allocate this descriptor with the operand's extents AND bounds,
+    // unconditionally — the component rule's shape half.  Extents and bounds
+    // are read from the operand's own metadata (`extent`/`lbound`), so a
+    // section or descriptor operand is asked the same question a
+    // container is.
+    template <typename Src>
+    void _realloc_from(const Src& other) {
+        ptrdiff_t dims[Rank];
+        ptrdiff_t lbs[Rank];
+        for (int k = 0; k < Rank; ++k) {
+            dims[k] = other.extent(k);
+            lbs[k] = other.lbound(k);
+        }
+        _resize_impl(dims, static_cast<int>(Rank));
+        for (int k = 0; k < Rank; ++k) set_lbound(k, static_cast<int>(lbs[k]));
+    }
+
+public:
+
     // Make this descriptor's shape match *other* (same rank, so the extents
-    // and lower bounds map dimension-for-dimension), reusing the storage when
-    // it already has exactly that shape.  Shape compatibility is compared the
-    // way Fortran states it — same extents, same lower bounds — so a
-    // conforming assignment writes in place and only a genuinely different
-    // shape reallocates.
+    // map dimension-for-dimension), reusing the storage when it already has
+    // exactly that shape.
+    //
+    // F2018 10.2.1.3 p3: an ALLOCATED allocatable variable is DEALLOCATED
+    // only "if it has a shape that differs from the shape of expr", and only
+    // a variable that is then unallocated takes the expression's bounds.  A
+    // variable's SHAPE is its extents (F2018 7.4.2.2 — lower bounds are not
+    // part of it), so a conformable assignment writes in place and KEEPS the
+    // target's own bounds even when the expression's differ:
+    // ``allocate(a(7:9))`` then ``a = reshape(b, [size(b)])`` leaves
+    // ``lbound(a) == 7`` (measured: gap_dg_realloc_on_assign_11's STOP 1).
+    // Comparing the bounds here re-based a conformable target on every
+    // assignment — the reallocation the standard forbids.
+    //
+    // An ALLOCATABLE COMPONENT follows a different rule (§10.2.1.3 p2: it is
+    // ALWAYS deallocated and re-allocated "with the same bounds" as the
+    // component of expr), which is ``assign_component`` below — the two
+    // cannot share this test.
     template <typename Src>
     void _realloc_like(const Src& other) {
         bool same = _data_ptr() != nullptr;
         for (int k = 0; same && k < Rank; ++k)
-            same = _extent(k) == other.extent(k)
-                && _lbound(k) == other.lbound(k);
+            same = _extent(k) == other.extent(k);
         if (same) return;
         ptrdiff_t dims[Rank];
         ptrdiff_t lbs[Rank];
@@ -1611,9 +2205,22 @@ private:
         // STAT= reaches here.
         if (alloc_stat_has_stat && _data_ptr() != nullptr)
             return alloc_stat_already_allocated;
+        // A NEGATIVE extent is a constraint violation (F2018 9.7.1.2), which
+        // the reference compiler accepts as a ZERO-SIZE allocation: measured
+        // on gfortran 15.2 with this project's flags, ``allocate(mm(-2),
+        // stat=st)`` answers st=0, ALLOCATED() true and SIZE() 0 — the same
+        // object a zero extent produces.  Returning an error here instead
+        // left the descriptor in its PREVIOUS state, so the caller's next
+        // whole-array assignment wrote through a stale shape and the fixture
+        // crashed (gap_dg_zero_sized_3).  The extent is therefore clamped,
+        // not rejected: the shape recorded in the dim records is the one the
+        // native compiler records too.
+        ptrdiff_t cdims[Rank > 0 ? Rank : 1];
+        const int ncd = rank < (Rank > 0 ? Rank : 1) ? rank : (Rank > 0 ? Rank : 1);
+        for (int k = 0; k < ncd; ++k) cdims[k] = dims[k] > 0 ? dims[k] : 0;
+        dims = cdims;
         ptrdiff_t total = 1;
         for (int k = 0; k < rank; ++k) total *= dims[k];
-        if (total < 0) return 1;
         // A zero-size ALLOCATE (e.g. ALLOCATE(a(0))) is legal Fortran: it
         // succeeds (STAT=0) and leaves the array ALLOCATED with SIZE()==0
         // (native gfortran writes data!=null, offset=-1, dim[0]={1,1,0} for
@@ -1708,6 +2315,64 @@ private:
     }
 };
 
+// ── A POINTER ARRAY associated with a DESCRIPTOR section ──
+// ``p => a(lo:hi)`` where ``a`` is an assumed-shape / ALLOCATABLE dummy
+// lowers its target to that array's own ``slice_view`` (the descriptor
+// section), not to an ``f2c::arr`` section — so the container's
+// ``arr``-overload of ``ptr_array_bind_section`` is not a candidate at all
+// ("no matching function", measured: gap_dg_pointer_remapping_9).
+//
+// The association's own bounds are 1 in every dimension (F2018 9.7.1.1: a
+// section's bounds are its own, not the parent's), and its storage is the
+// parent array's — which is exactly what makes the association legal.  A
+// pointer stores a BASE POINTER and a LENGTH, so the section must be a
+// CONTIGUOUS run of the parent; one whose elements are not adjacent (a
+// stride, or a range that skips parent elements) is refused loudly, the same
+// choice the stepped-section overload in array_v2.h makes.
+// The second parameter is spelled through the view's OWN ``value_type`` and
+// ``_f2c_rank`` rather than a nested-name form: ``slice_view`` is a member
+// template of ``fortran_array``, so a nested-name parameter is a NON-DEDUCED
+// context and the call could not resolve at all.  Those two names alone are
+// NOT enough to identify a descriptor section, though: ``arr<T,1>``'s
+// ``slice_proxy`` states both as well, and with them this overload became an
+// exact match beside array_v2.h's dedicated ``slice_proxy`` overload — an
+// ambiguity for every ``p => a(lo:hi)`` (measured: gap_dg_is_contiguous_4).
+// The constraint that actually distinguishes the two is the descriptor the
+// view walks (``_arr``), which only a ``fortran_array`` section has.
+template <typename SV, typename = decltype(std::declval<SV&>()._arr)>
+inline void ptr_array_bind_section(ptr_array<typename SV::value_type>& p,
+                                   SV s) {
+    using T = typename SV::value_type;
+    constexpr int R = SV::_f2c_rank;
+    static_assert(R > 0, "a section view states its rank");
+    (void)sizeof(T);
+    for (int k = 0; k < R; ++k)
+        if (s._step[k] != 1)
+            throw std::invalid_argument(
+                "pointer assignment to a stepped section: a pointer holds a "
+                "contiguous run, and this section's elements are not adjacent");
+    ptrdiff_t expect = 1;
+    for (int k = 0; k < R; ++k) {
+        if (s._arr->_stride_elems(s._dim[k]) != expect)
+            throw std::invalid_argument(
+                "pointer assignment to a non-contiguous descriptor section: "
+                "a pointer holds a contiguous run");
+        expect *= s._count(k);
+    }
+    const ptrdiff_t n = s.size();
+    p.data_ = n > 0 ? &s.flat_elem(0) : nullptr;
+    p.size_ = static_cast<std::size_t>(n);
+    p.owns_ = false;
+    p.lb_ = 1;
+    p.lbs_[0] = 1;
+    int _e[7] = {0, 0, 0, 0, 0, 0, 0};
+    for (int k = 0; k < R && k < 7; ++k) {
+        _e[k] = static_cast<int>(s._count(k));
+        p.lbs_[k] = 1;
+    }
+    p.set_shape(R, _e);
+}
+
 // ── DOT_PRODUCT over a native-Fortran descriptor slice view ──
 // A slice of a deferred-shape array (a(i,:) → slice_view) is a writeable
 // view, not an f2c::arr, so the generic f2c::dot_product(const arr<T,N>&, ...)
@@ -1718,12 +2383,25 @@ private:
 // stays unambiguous.
 template <typename SV>
 inline typename SV::value_type dot_product(const SV& a, const SV& b) {
+    using T = typename SV::value_type;
     auto av = a.to_arr();
     auto bv = b.to_arr();
-    typename SV::value_type s = 0;
     int n = av.capacity() < bv.capacity() ? av.capacity() : bv.capacity();
-    for (int i = 0; i < n; ++i) s += av.data()[i] * bv.data()[i];
-    return s;
+    if constexpr (is_logical_elem<T>::value) {
+        // F2018 16.9.68: with LOGICAL operands the result is the OR of
+        // ``a(i) .AND. b(i)`` over all i — a LOGICAL reduction, so the
+        // arithmetic ``sum of products`` below does not apply (and does not
+        // compile: LOGICAL has no multiply).
+        for (int i = 0; i < n; ++i)
+            if (static_cast<bool>(av.data()[i])
+                    && static_cast<bool>(bv.data()[i]))
+                return T(F2C_LOGICAL_TRUE_4);
+        return T(0);
+    } else {
+        T s = 0;
+        for (int i = 0; i < n; ++i) s += av.data()[i] * bv.data()[i];
+        return s;
+    }
 }
 
 // ── ALLOCATED intrinsic for a native-Fortran array descriptor ──
@@ -1775,6 +2453,17 @@ inline R size(const fortran_array<T, Rank>& a, int dim = 0) {
 // column-major linear order (so the two cannot disagree on the semantics they
 // share), and reads the element count from ``size()`` exactly as the v2
 // counterparts read ``capacity()``.
+// HUGE over a descriptor operand: the ELEMENT TYPE's largest value, which is
+// what the inquiry asks (F2018 16.9.97 — the argument's value is not used,
+// only its type).  Without this overload ``huge(a)`` bound the SCALAR form
+// with ``T`` deduced as the descriptor itself and returned a copy of the
+// array, so ``-huge(a) - 1`` became a whole-array expression (measured:
+// gap_dg_maxlocval_1's ``maxval(a,dim=1) /= -huge(a)-1``).
+template <typename T, int Rank>
+inline T huge(const fortran_array<T, Rank>&) {
+    return std::numeric_limits<T>::max();
+}
+
 template <typename T, int Rank>
 inline T sum(const fortran_array<T, Rank>& a) {
     T s = T(0);
@@ -1793,15 +2482,15 @@ inline T product(const fortran_array<T, Rank>& a) {
 
 template <typename T, int Rank>
 inline T maxval(const fortran_array<T, Rank>& a) {
-    // Empty array: the negative number of largest magnitude, spelled the way
-    // the v2 counterpart spells it (``-numeric_limits<T>::max()``) rather
-    // than ``lowest()`` — the two differ by one for the signed integers, and
-    // two mirrors of one operation must not disagree on the edge case.
-    // The comparison is the shared NaN-aware ``reduce_gt`` for the same
-    // reason: MAXVAL over an all-NaN ARRAY answers NaN, and MAXVAL and MAXLOC
-    // must name the same extreme.
+    // Empty array: the reduction's IDENTITY, read from the one authority the
+    // v2 counterparts read (``reduce_ident_maxval``).  Spelling it here as
+    // ``-numeric_limits<T>::max()`` made the mirror differ from the v2 form
+    // by exactly one for the signed integers — ``-HUGE`` where two's
+    // complement's lowest value is ``-HUGE-1``, which the standard states
+    // and gfortran answers (measured: gap_dg_maxlocval_1's ``maxval`` over a
+    // zero-extent array).
     const T* d = a.base();
-    if (a.size() <= 0) return static_cast<T>(-std::numeric_limits<T>::max());
+    if (a.size() <= 0) return reduce_ident_maxval<T>();
     T m = d[0];
     for (ptrdiff_t i = 1; i < a.size(); ++i) if (reduce_gt(d[i], m)) m = d[i];
     return m;
@@ -1810,7 +2499,7 @@ inline T maxval(const fortran_array<T, Rank>& a) {
 template <typename T, int Rank>
 inline T minval(const fortran_array<T, Rank>& a) {
     const T* d = a.base();
-    if (a.size() <= 0) return static_cast<T>(std::numeric_limits<T>::max());
+    if (a.size() <= 0) return reduce_ident_minval<T>();
     T m = d[0];
     for (ptrdiff_t i = 1; i < a.size(); ++i) if (reduce_lt(d[i], m)) m = d[i];
     return m;
@@ -1833,14 +2522,24 @@ inline T minval(const fortran_array<T, Rank>& a) {
 // rank.  Measured on gfortran 15.2 (and ifort 2021.4): the maximum of a 3x3
 // sitting at (1,3) is (/1, 3/), where the flat position is 7.
 template <typename R = f2c_i4, typename T, int Rank>
-inline std::conditional_t<(Rank == 1), R, arr<R, 1>>
+inline arr<R, 1>
 maxloc(const fortran_array<T, Rank>& a) {
+    // DIM absent: the result is ALWAYS the rank-one subscript vector
+    // (16.9.123), size RANK(ARRAY) — one element for a rank-one operand.
+    // Answering a bare R there made `ALLOCATABLE :: r(:) ; r = MAXLOC(a)`
+    // assign a scalar to an unallocated descriptor (a null-base write).
     if constexpr (Rank == 1) {
         const T* d = a.base();
-        if (a.size() <= 0) return R(0);   // no element is maximal (16.9.123)
+        // A rank-one ARRAY's DIM-less result is a ONE-ELEMENT VECTOR, not a
+        // scalar (16.9.123 makes the result the subscript vector, whose length
+        // is RANK(ARRAY)).  ``integer, allocatable :: m(:)`` / ``m = maxloc(a)``
+        // is legal Fortran and a scalar cannot be assigned to it — measured on
+        // gap_dg_maxloc_7, whose allocatable rank-one result target SEGV'd the
+        // descriptor's scalar-assign path.
+        if (a.size() <= 0) return _index_vector<R>(R(0));  // nothing maximal
         int idx = 0;
         for (ptrdiff_t i = 1; i < a.size(); ++i) if (reduce_gt(d[i], d[idx])) idx = (int)i;
-        return static_cast<R>(idx + 1);
+        return _index_vector<R>(static_cast<R>(idx + 1));
     } else {
         return reduce_extreme_subscripts<R>(
             a, [](T x, T y) { return reduce_gt(x, y); },
@@ -1849,14 +2548,14 @@ maxloc(const fortran_array<T, Rank>& a) {
 }
 
 template <typename R = f2c_i4, typename T, int Rank>
-inline std::conditional_t<(Rank == 1), R, arr<R, 1>>
+inline arr<R, 1>
 minloc(const fortran_array<T, Rank>& a) {
     if constexpr (Rank == 1) {
         const T* d = a.base();
-        if (a.size() <= 0) return R(0);
+        if (a.size() <= 0) return _index_vector<R>(R(0));
         int idx = 0;
         for (ptrdiff_t i = 1; i < a.size(); ++i) if (reduce_lt(d[i], d[idx])) idx = (int)i;
-        return static_cast<R>(idx + 1);
+        return _index_vector<R>(static_cast<R>(idx + 1));
     } else {
         return reduce_extreme_subscripts<R>(
             a, [](T x, T y) { return reduce_lt(x, y); },
@@ -1887,14 +2586,45 @@ inline T dot_product(const fortran_array<T, Rank>& a,
 //
 // Walking once is not an optimization: an ac-value may call a function, and a
 // second pass to count would invoke it twice where Fortran invokes it once.
-template <typename Func>
-inline arr<typename implied_do<Func>::value_type, 1>
-to_array(const implied_do<Func>& ido) {
-    using T = typename implied_do<Func>::value_type;
+template <typename Func, typename R>
+inline arr<implied_leaf_t<typename implied_do<Func, R>::value_type>, 1>
+to_array(const implied_do<Func, R>& ido) {
+    using T = implied_leaf_t<typename implied_do<Func, R>::value_type>;
     std::vector<T> buf;
     ido.for_each([&](auto&& v) { buf.push_back(static_cast<T>(v)); });
     arr<T, 1> r(static_cast<int>(buf.size()));
     std::copy(buf.begin(), buf.end(), r.data());
+    return r;
+}
+
+// ── The same walk, shaped like an OPERAND of higher rank ────────
+// A generator yields one value per ELEMENT, in the order the expression
+// would visit them — column-major, the order ``arr`` stores.  At rank one
+// that order IS the container's shape, which is why ``to_array`` above is
+// enough.  At rank two and above the values are still right but their SHAPE
+// is not, and a container of the wrong rank matches no whole-array operator.
+//
+// The shape therefore comes from the OPERAND the expansion was written over
+// (its extents exist only at run time, so it cannot come from the source's
+// declaration), and the fill is by assignment into the flat storage — the
+// same store ``arr::operator=(implied_do)`` uses, on the same order.
+template <typename Func, typename R, typename A>
+inline auto to_array_like(const implied_do<Func, R>& ido, const A& like) {
+    // The operand states its rank when it is an array representation
+    // (``_f2c_rank``); a generator operand without it is the rank-1 shape
+    // this expansion has by construction (``_arr_rank_of``, the same
+    // default the element-wise operators read).
+    constexpr int Rank = _arr_rank_of<std::decay_t<A>>::value;
+    using T = typename implied_do<Func, R>::leaf_type;
+    std::array<int, Rank> dims;
+    for (int k = 0; k < Rank; ++k) dims[k] = static_cast<int>(like.extent(k));
+    arr<T, Rank> r(dims);
+    int idx = 0;
+    const int cap = r.capacity();
+    T* dest = r.data();
+    ido.for_each([&](auto&& v) {
+        if (idx < cap) dest[idx++] = static_cast<T>(v);
+    });
     return r;
 }
 
@@ -1912,14 +2642,152 @@ to_array(const implied_do<Func>& ido) {
 // (``fstring_dyn`` has ``operator=(const char*)`` and no converting
 // constructor), so constructing from the piece would refuse a list the
 // standard allows.
+//
+// A piece may itself be an ARRAY (``(/ real :: a /)``, ``[a, b]``), and then
+// it contributes ALL its elements, in array element order (F2018 R769; the
+// values of an array ac-value are those of the array) — not one value.  That
+// is what ``is_ac_array_value_v`` separates from the CHARACTER scalars, which
+// share the container shape for an unrelated reason.
+// ── The LENGTH of one ac-value, for a CHARACTER constructor ─────────
+// F2018 7.8: a CHARACTER array constructor's LEN type parameter is that of
+// its FIRST ac-value — the constructor's type and type parameters are those
+// of the first element, and every other value is converted to it (padded or
+// truncated, as CHARACTER assignment does).  Measured against gfortran:
+// ``(/ ('abc'(j:j), j=1,3) /)`` is three length-1 values, while
+// ``(/ ('abc'(j:1), j=3,1,-1) /)`` states length 0 from its first element
+// and every value — including the last, which is 'a' on its own — converts
+// to zero characters.  Each shape answers with what carries the fact — a
+// fixed ``fstring<N>`` states N in its type, a view/dynamic string reports
+// its own length, and a literal/``std::string`` is measured.
+template <size_t N>
+inline size_t ac_char_len(const fstring<N>&) { return N; }
+// The view/dynamic shapes are only FORWARD-declared in this header, so these
+// are templates on the argument: a template body is instantiated at the call
+// site, where the type is complete.
+template <typename S, std::enable_if_t<std::is_same_v<S, fstring_view>, int> = 0>
+inline size_t ac_char_len(const S& s) { return s.len(); }
+template <typename S, std::enable_if_t<std::is_same_v<S, fstring_dyn>, int> = 0>
+inline size_t ac_char_len(const S& s) { return s.len(); }
+inline size_t ac_char_len(const std::string& s) { return s.size(); }
+inline size_t ac_char_len(const char* s) { return s ? std::strlen(s) : 0; }
+inline size_t ac_char_len(char) { return 1; }
+
+template <typename T, int N>
+struct is_array_descriptor<fortran_array<T, N>> : std::true_type {};
+
+template <typename T, int N>
+inline const T* ac_value_data(const fortran_array<T, N>& v) { return v.base(); }
+template <typename T, int N>
+inline ptrdiff_t ac_value_count(const fortran_array<T, N>& v) { return v.size(); }
+
 template <typename T, typename... Pieces>
 inline arr<T, 1> ac_values(const std::tuple<Pieces...>& pieces) {
     std::vector<T> buf;
+    // A CHARACTER element whose LENGTH is a run-time value (``fstring_dyn``)
+    // starts out ZERO wide, and its assignment copies while PADDING/TRUNCATING
+    // to the length it already has — so assigning into a fresh element stored
+    // nothing at all.  Each value is therefore first given its own width.
+    // F2018 7.8 then fixes the constructor's length parameter as that of the
+    // FIRST ac-value, so the whole list is converted to that width afterwards
+    // (padding or truncating — see ``char_width``).  A numeric (or
+    // fixed-length) element is unaffected: its width is its type.
+    constexpr bool kDynamicChar = std::is_same_v<T, fstring_dyn>;
+    size_t first_len = 0;
+    bool have_first = false;
+    auto note_first = [&](size_t n) {
+        if constexpr (kDynamicChar) {
+            if (!have_first) { first_len = n; have_first = true; }
+        }
+    };
+    // ONE element walk for every array-shaped ac-value: a container reports
+    // its own ``data()``/``capacity()``, and anything else that is an array
+    // OPERAND — a part reference (``x%z``, ``x%z%re``), a section proxy —
+    // materializes through the runtime's ``to_arr()`` hook first.  Without
+    // the second family such an operand fell to the SCALAR path and the
+    // whole array was assigned to one element (measured:
+    // gap_dg_actual_array_subref's ``[(x%z%re)]``).
+    auto push_elems = [&](const auto* d, std::ptrdiff_t n) {
+        for (std::ptrdiff_t i = 0; i < n; ++i) {
+            T elem{};
+            if constexpr (kDynamicChar) {
+                elem.resize(ac_char_len(d[i]));
+                note_first(ac_char_len(d[i]));
+            }
+            elem = static_cast<T>(d[i]);
+            buf.push_back(elem);
+        }
+    };
     std::apply([&](const Pieces&... p) {
         (visit_implied_value(p, [&](auto&& v) {
+            if constexpr (is_ac_array_value_v<decltype(v)>) {
+                push_elems(ac_value_data(v),
+                           static_cast<std::ptrdiff_t>(ac_value_count(v)));
+            } else if constexpr (_has_to_arr<std::decay_t<decltype(v)>>::value) {
+                auto av = v.to_arr();
+                push_elems(av.data(), static_cast<std::ptrdiff_t>(av.capacity()));
+            } else {
+                T elem{};
+                if constexpr (kDynamicChar) {
+                    elem.resize(ac_char_len(v));
+                    note_first(ac_char_len(v));
+                }
+                elem = v;
+                buf.push_back(elem);
+            }
+        }), ...);
+    }, pieces);
+    if constexpr (kDynamicChar) {
+        // Convert every value to the constructor's own length (F2018 7.8):
+        // ``resize`` alone would BLANK the element, so the content is
+        // re-assigned into a correctly sized element (``assign`` is the
+        // conforming copy — pad or truncate).
+        for (auto& e : buf) {
+            if (have_first && e.len() != first_len) {
+                T t{};
+                t.resize(first_len);
+                t.assign(e.data(), e.len());
+                e = std::move(t);
+            }
+        }
+    }
+    arr<T, 1> r(static_cast<int>(buf.size()));
+    std::copy(buf.begin(), buf.end(), r.data());
+    return r;
+}
+
+// The same walk with the constructor's STATED width (F2018 R770 type-spec).
+// A stated type-spec's parameters govern every ac-value — the values are
+// converted to the declared type and length, padding/truncating exactly as a
+// CHARACTER assignment does (7.4.4.2) — so the width is not the maximum of
+// the pieces; it is what the constructor asked for, evaluated once.
+template <typename T, typename... Pieces>
+inline arr<T, 1> ac_values_len(std::ptrdiff_t len,
+                               const std::tuple<Pieces...>& pieces) {
+    std::vector<T> buf;
+    constexpr bool kDynamicChar = std::is_same_v<T, fstring_dyn>;
+    const std::ptrdiff_t w = len > 0 ? len : 0;
+    auto push_elems = [&](const auto* d, std::ptrdiff_t n) {
+        for (std::ptrdiff_t i = 0; i < n; ++i) {
             T elem{};
-            elem = v;
+            if constexpr (kDynamicChar) elem.resize(static_cast<size_t>(w));
+            elem = static_cast<T>(d[i]);
             buf.push_back(elem);
+        }
+    };
+    std::apply([&](const Pieces&... p) {
+        (visit_implied_value(p, [&](auto&& v) {
+            if constexpr (is_ac_array_value_v<decltype(v)>) {
+                push_elems(ac_value_data(v),
+                           static_cast<std::ptrdiff_t>(ac_value_count(v)));
+            } else if constexpr (_has_to_arr<std::decay_t<decltype(v)>>::value) {
+                auto av = v.to_arr();
+                push_elems(av.data(), static_cast<std::ptrdiff_t>(av.capacity()));
+            } else {
+                T elem{};
+                if constexpr (kDynamicChar) elem.resize(static_cast<size_t>(w));
+                elem = v;
+                buf.push_back(elem);
+            }
         }), ...);
     }, pieces);
     arr<T, 1> r(static_cast<int>(buf.size()));
@@ -1944,11 +2812,12 @@ inline R len(const fortran_array<fstring<N>, Rank>&) {
 // element is a runtime-length string, and the ALLOCATE recorded its width in
 // that element.  So the answer is element 1's own LEN — the same fact the
 // generic ``char_array_elem_len`` (fortran_string.h) reads off element 0 for
-// every other CHARACTER array shape.  The descriptor's ``span`` is NOT that
-// answer for this element type: it is ``sizeof(fstring_dyn)`` (32), the size
-// of the C++ object, not the declared character count.  A zero-size array has
-// no element to ask, so its span (the only width the descriptor records) is
-// the remaining answer.
+// every other CHARACTER array shape.  Every element of a Fortran CHARACTER
+// array shares one length, so the first one answers for the type.  The
+// descriptor's ``span`` is NOT that answer for this element type: it is
+// ``sizeof(fstring_dyn)`` (32), the size of the C++ object, not the declared
+// character count.  A zero-size array has no element to ask, so its span (the
+// only width the descriptor records) is the remaining answer.
 template <typename R = f2c_i4, int Rank>
 inline R len(const fortran_array<fstring_dyn, Rank>& d) {
     if (d.size() <= 0) return static_cast<R>(d.elem_len_bytes());
@@ -2144,18 +3013,54 @@ inline array_result<T, Rank> result_slot(T* buf,
 // must carry the DEFINING side's bound.  Omitting the argument means "the
 // array's own bounds"; the lowering passes the defining side's bounds when
 // the two differ.
+// The ELEMENT storage of an array that carries its own shape, whichever hook
+// its representation spells it with: ``data()`` for the containers and views,
+// ``base()`` for a native-Fortran descriptor mirror (whose ``data`` member is
+// a descriptor FIELD, not an accessor).  One reader, so the result-slot
+// overload below can be written once for both families.
+template<typename Arr, typename = void>
+struct _slot_has_base : std::false_type {};
+template<typename Arr>
+struct _slot_has_base<Arr, std::void_t<decltype(std::declval<Arr&>().base())>>
+    : std::true_type {};
+
+// ``data`` as an ACCESSOR — the field on the descriptor mirror is not one, so
+// asking for the result of calling it is what tells the two spellings apart.
+template<typename Arr, typename = void>
+struct _slot_has_data_fn : std::false_type {};
+template<typename Arr>
+struct _slot_has_data_fn<
+    Arr, std::void_t<decltype((std::declval<Arr&>().data)())>>
+    : std::true_type {};
+
+template<typename Arr>
+inline auto _slot_elements(Arr& a) {
+    if constexpr (_slot_has_base<Arr>::value) return a.base();
+    else return a.data();
+}
+
+// The array-shaped accept: an element-storage hook (either spelling) plus a
+// shape.  A scalar has neither, so it cannot bind — the hidden result slot is
+// only ever built from an array object.
 template<typename T, int Rank, typename Arr,
-         typename = decltype(std::declval<Arr&>().data()),
-         typename = decltype(std::declval<Arr&>().shape())>
+         typename = std::enable_if_t<_slot_has_base<Arr>::value
+                                     || _slot_has_data_fn<Arr>::value>,
+         typename = decltype(std::declval<Arr&>().extent(0))>
 inline array_result<T, Rank> result_slot(Arr& a,
                                          std::initializer_list<int> lbs = {}) {
+    // The SHAPE is read through ``extent(d)`` — the accessor EVERY array
+    // representation in this runtime carries (``arr``, ``farrs`` and
+    // ``farrs_view``'s compile-time extents, a section, a native
+    // descriptor).  ``shape()`` is ``arr``'s own spelling only, so keying
+    // the overload on it left a static-extent module array with no
+    // candidate at all (measured: gap_dg_aliasing_array_result_1's
+    // ``foo_a = foo_f()`` over a module ``integer :: foo_a(1)``).
     std::array<int, Rank> dim_arr{};
-    for (int k = 0; k < Rank; ++k) dim_arr[k] = a.shape()[k];
+    for (int k = 0; k < Rank; ++k) dim_arr[k] = a.extent(k);
     std::array<int, Rank> lb_arr{};
     auto li = lbs.begin();
     for (int k = 0; k < Rank; ++k) lb_arr[k] = (li != lbs.end()) ? *li++ : 1;
-    return array_result<T, Rank>(
-        const_cast<T*>(static_cast<const T*>(a.data())), dim_arr, lb_arr);
+    return array_result<T, Rank>(_slot_elements(a), dim_arr, lb_arr);
 }
 
 template <typename T, int Rank>
@@ -2213,6 +3118,24 @@ inline void move_alloc(F& from, T& to) {
     }
     to = from;
     from.deallocate();
+}
+
+// MOVE_ALLOC between two SCALAR descriptors — the transfer the generic form
+// above can only approximate.
+//
+// Its ``to = from`` is an intrinsic ASSIGNMENT: it copies the pointee and
+// leaves FROM allocated until the ``deallocate`` that follows.  For two
+// descriptors of the SAME element type that is merely a wasted copy, which
+// is why the generic form is written that way.  For DIFFERENT ones it is
+// not merely wasteful but impossible: ``class(bar), allocatable :: to``
+// taking ``type(bar2), allocatable :: from`` has no assignment at all (a
+// copy would also slice the extension), while MOVE_ALLOC's whole meaning is
+// that the SAME allocation now belongs to TO (F2018 16.9.137, and the
+// target's dynamic type becomes the source's).  The storage therefore
+// changes hands — the container's own operation (gap_dg_move_alloc_5).
+template<typename F, typename T>
+inline void move_alloc(scalar_ptr<F>& from, scalar_ptr<T>& to) {
+    to.take_alloc_from(from);
 }
 
 // MOVE_ALLOC into an owning ``f2c::arr`` — the ONE target whose assignment

@@ -19,8 +19,11 @@
 // it was redefined.  370 LAPACK units died on it:
 //   error: redefinition of 'void f2c_strcpy(...)' etc., in TESTING/EIG/dget54.cpp
 #include "unit_manager.h"
+#include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <deque>
 #include <string>
 #include <cctype>
 #include <type_traits>
@@ -55,16 +58,25 @@ namespace f2c {
 // is neither integral nor floating in C++ (f2c_l4/f2c_l8 are wrapper structs
 // with a conversion operator), so the standard type traits cannot see it and
 // the value `T`/`F` is not a numeric token either.
-enum class _nml_kind { character, logical, numeric, other };
+//
+// COMPLEX is a spelling of its own, not a numeric token: a value is the
+// parenthesised pair `(re,im)`, read by `_nml_complex_token` and written by
+// the `f2c_c8` / `f2c_c16` overloads.  Classified as `numeric`, an ARRAY of
+// COMPLEX took a SECOND, incomplete decision at each site (the writer tested
+// only `is_floating_point_v`, so the element fell into the integer arm; the
+// reader's `_nml_value_of` has no complex conversion at all, so the value
+// list ended at the first element).  This enum is the one place that answers
+// "how is a value spelled", so it names the spelling itself.
+enum class _nml_kind { character, logical, numeric, complex, other };
 
 template<typename T>
 constexpr _nml_kind _nml_kind_of() {
     using D = std::decay_t<T>;
     if constexpr (is_fstring_like<D>::value) return _nml_kind::character;
     else if constexpr (is_f2c_logical<D>::value) return _nml_kind::logical;
-    else if constexpr (std::is_arithmetic_v<D>
-                       || std::is_same_v<D, f2c_c8>
-                       || std::is_same_v<D, f2c_c16>) return _nml_kind::numeric;
+    else if constexpr (std::is_same_v<D, f2c_c8>
+                       || std::is_same_v<D, f2c_c16>) return _nml_kind::complex;
+    else if constexpr (std::is_arithmetic_v<D>) return _nml_kind::numeric;
     else return _nml_kind::other;
 }
 
@@ -143,32 +155,233 @@ inline int _nml_slot_of(const A& a, const int* idx, int n) {
 //       .add("n_iter", n_iter)
 //       .add("tolerance", tolerance);
 //
+// ── How gfortran spells a namelist VALUE ──
+//
+// Namelist output is a fixed layout, not the list-directed one: every value
+// is written into a field whose width comes from the TYPE, and an INTEGER is
+// LEFT-justified in it.  Measured on gfortran 15.2 (one object per group, so
+// nothing else can be responsible for the text):
+//
+//   I4 = 123        → ` I4=123        ,`   field 11 = digits(INTEGER(4))+1
+//   I1 = 7          → ` I1=7   ,`          field  4 = digits(INTEGER(1))+1
+//   I8 = 123…       → ` I8=123…       ,`   field 20 = digits(INTEGER(8))+1
+//
+// where digits(kind) is the standard's decimal digit count for that kind
+// (F2018 16.4: 3, 5, 10, 19).  The trailing comma is the value separator and
+// the record always begins with one blank before the object name.
+static inline std::string _nml_int_text(long long v, int width) {
+    std::string s = std::to_string(v);
+    if ((int)s.size() < width)
+        s.append((std::size_t)(width - (int)s.size()), ' ');
+    return s;
+}
+
+// The INTEGER field width gfortran uses for a namelist value of this C++
+// width: the largest decimal value of the Fortran kind, plus its sign.
+template<typename T>
+inline int _nml_int_width() {
+    switch (sizeof(T)) {
+        case 1:  return 4;    // INTEGER(1): -128..127        → 3 digits + sign
+        case 2:  return 6;    // INTEGER(2): -32768..32767    → 5 digits + sign
+        case 8:  return 20;   // INTEGER(8): 19 digits + sign
+        default: return 11;   // INTEGER(4): 10 digits + sign
+    }
+}
+
+// The REAL field gfortran writes in a namelist value.  Unlike the INTEGER
+// field it is RIGHT-justified in a field of 16 and always followed by the
+// value separator, so a record reads ` A=  1.00000000    ,` — one blank
+// before the name, then 16 columns, then the comma.
+//
+// The value spelling is G editing at 9 significant digits (F2018 13.7.2.3.3):
+// an effective width of 16 leaves no room for the E form's exponent, so
+// gfortran switches to it exactly when the plain form cannot fit, which is
+// |x| >= 1e9 or 0 < |x| < 0.1.  The decimal count follows from the same 9
+// digits: one is spent on the digit before the point.  The field itself is
+// G editing's: a 12-column mantissa area (right-justified) and a 4-column
+// exponent area that is blank in the fixed form.  Measured against gfortran
+// 15.2 over the whole range, including the boundary values (9.99999972E-10,
+// 1.00000000E+09, 123456792.) — this is the ONE spelling of a namelist REAL,
+// for both the scalar and the array elements.
+static inline std::string _nml_real_text(double value) {
+    char text[64];
+    const float x = (float)value;
+    if (x == 0.0f) {
+        std::snprintf(text, sizeof(text), "%.8f", 0.0);
+    } else {
+        const double ax = std::fabs((double)x);
+        if (ax < 0.1 || ax >= 1e9) {
+            std::snprintf(text, sizeof(text), "%.8E", (double)x);
+        } else {
+            const int int_digits = ax >= 1.0
+                ? (int)std::floor(std::log10(ax)) + 1 : 0;
+            int decimals = 9 - int_digits;
+            if (decimals < 0) decimals = 0;
+            std::snprintf(text, sizeof(text), "%.*f", decimals, (double)x);
+            // G editing keeps a decimal point even when no fractional digit
+            // is left (`123456792.`), which the fixed form drops.
+            if (decimals == 0) std::strcat(text, ".");
+        }
+    }
+    // G editing's own FIELD layout: the mantissa is right-justified in
+    // w-e-1 = 11 columns... no: 16 - 4 (exponent area) = 12 columns, and the
+    // exponent occupies a fixed 4-column area after it — blank in the fixed
+    // form, `E-10`/`E+09` in the exponent form.  A value written straight
+    // into 16 columns put the digits one place too far right.
+    std::string mantissa(text);
+    std::string exponent;
+    const std::size_t epos = mantissa.find('E');
+    if (epos != std::string::npos) {
+        exponent = mantissa.substr(epos);
+        mantissa.erase(epos);
+    }
+    std::string field;
+    if (mantissa.size() < 12)
+        field.assign(12 - mantissa.size(), ' ');
+    field += mantissa;
+    if (exponent.size() < 4) field.append(4 - exponent.size(), ' ');
+    field += exponent;
+    return field;
+}
+
+// The `(re,im)` spelling of one COMPLEX value, at the component kind's own
+// precision (a COMPLEX*8 component holds 4 bytes, so printing it at a REAL*8
+// precision would state digits the value never had).
+static inline std::string _nml_complex_text(double re, double im, int prec) {
+    char buf[128];
+    std::snprintf(buf, sizeof(buf), "(%.*g,%.*g)", prec, re, prec, im);
+    return std::string(buf);
+}
+
 struct namelist_write_builder {
     FILE* fp;
-    namelist_write_builder(FILE* f, const char* gname)
-        : fp(f) {
+    //: The DELIM= in force for CHARACTER values — see ``_delimiter``.  A
+    //: member rather than a lookup because the builder is handed a FILE*,
+    //: and the CALLER (``write_namelist``) is the one that knows the unit.
+    char delim = '"';
+    //: How many items this object has put on the CURRENT record, the object
+    //: NAME counting as one.  The layout wraps a value list after it passes
+    //: five (see ``_end_item``); the count restarts with every object.
+    int num = 1;
+    //: The connection is FORM='UNFORMATTED', which a namelist group cannot be
+    //: written to (F2018 12.6.4.8: namelist formatting is defined for a
+    //: formatted connection only).  Nothing is written and the condition is
+    //: reported through IOSTAT=/IOMSG=, the same way gfortran reports it.
+    bool bad_form = false;
+    iostat_var iostat_ptr;
+    iomsg_var iomsg_ptr;
+
+    namelist_write_builder(FILE* f, const char* gname, char d = '"',
+                           bool internal = false, bool unformatted = false)
+        : fp(f), delim(d), bad_form(unformatted) {
+        if (bad_form) return;
         std::string gn = gname;
         for (auto& c : gn) c = toupper((unsigned char)c);
-        fprintf(fp, " &%s\n", gn.c_str());
+        // The group's OWN record begins with `&NAME`; only an Internal file
+        // states the leading blank that a formatted record otherwise carries
+        // (gfortran writes `&FOO` to a unit and ` &FOO` into a CHARACTER
+        // object).  The leading blank used to be unconditional, which made
+        // the first record of every external group ` &FOO` — a byte the
+        // caller can see with `read(unit,'(a)')` (measured:
+        // gap_dg_namelist_38).
+        if (internal) std::fputc(' ', fp);
+        std::fprintf(fp, "&%s", gn.c_str());
     }
 
     ~namelist_write_builder() {
-        fprintf(fp, " /\n");
-        fflush(fp);
+        if (bad_form) {
+            // gfortran's own IOSTAT and IOMSG for this condition (measured on
+            // gfortran 15.2: 5001 and exactly this text).
+            iostat_ptr.assign(5001);
+            iomsg_ptr.assign(
+                "Namelist formatting for unit connected with FORM='UNFORMATTED'");
+            return;
+        }
+        // Each object opened its record with a newline, so this one ends the
+        // last object's record and writes the group terminator.
+        std::fprintf(fp, "\n /\n");
+        std::fflush(fp);
+        iostat_ptr.assign(0);
     }
 
     namelist_write_builder(const namelist_write_builder&) = delete;
     namelist_write_builder& operator=(const namelist_write_builder&) = delete;
 
-    // Integer write
+    template<typename T>
+    namelist_write_builder& iostat(T& v) {
+        iostat_ptr.bind(v);
+        return *this;
+    }
+    template<typename T>
+    namelist_write_builder& iomsg(T& v) {
+        iomsg_ptr.bind(v);
+        return *this;
+    }
+
+    // Start one object's output: its own record, one leading blank, the name
+    // up to date, and the separator after it.
+    void _begin_object(const char* varname) {
+        std::string vn = varname;
+        for (auto& c : vn) c = toupper((unsigned char)c);
+        std::fprintf(fp, "\n %s=", vn.c_str());
+        num = 1;
+    }
+
+    // The separator that follows ONE value, and the line wrap.
+    //
+    // A value is followed by the value separator — except an UNDELIMITED
+    // CHARACTER value, whose fixed-width padding is the separator already
+    // (F2018 12.5.6.8: with DELIM='NONE' the value states its own width).
+    // Once the record carries more than five items the list continues on the
+    // next record, which begins with one blank; there the undelimited
+    // CHARACTER form does get its comma, because a blank record boundary has
+    // to be distinguishable from the value's own padding.  Both halves are
+    // gfortran's `nml_write_obj` verbatim, down to the second comma it writes
+    // when DELIM='NONE' (measured: `i=1,...,5          ,,` under DELIM='NONE').
+    void _end_item(bool character) {
+        if (!character || _delimiter() != '\0') std::fputc(',', fp);
+        if (num > 5) {
+            num = 0;
+            if (_delimiter() == '\0') std::fputc(',', fp);
+            std::fputc('\n', fp);
+            std::fputc(' ', fp);
+        }
+    }
+
+    // One value, preceded by its repeat count when the list stated one.
+    //
+    // The count is written as ` r*` and it REPLACES the value's leading
+    // blanks, which move to the end of the field: gfortran suppresses the
+    // value's leading blank and pads after it instead, so
+    // `z= 10*42.0000000      ,` keeps the same 16-column field the single
+    // value `z=  42.0000000    ,` uses (measured: gap_dg_namelist_31).
+    void _put_value(const std::string& text, int rep, bool character) {
+        if (rep > 1) {
+            std::fprintf(fp, " %d*", rep);
+            if (!character) {
+                std::size_t b = 0;
+                while (b < text.size() && text[b] == ' ') ++b;
+                std::string moved = text.substr(b);
+                moved.append(b, ' ');
+                std::fputs(moved.c_str(), fp);
+                return;
+            }
+        }
+        std::fputs(text.c_str(), fp);
+    }
+
+    // Integer write — left-justified in the kind's field (see above).  The
+    // value is written at ITS OWN width: the old form went through
+    // ``(int)``, which truncated an INTEGER(8) object.
     template<typename T,
         typename std::enable_if<std::is_integral<T>::value, int>::type = 0>
     namelist_write_builder& add(const char* varname, T value) {
-        std::string vn = varname;
-        for (auto& c : vn) c = toupper((unsigned char)c);
-        fprintf(fp, " %s= ", vn.c_str());
-        fprintf(fp, F2C_FMT_I4, (int)value);
-        fprintf(fp, ",\n");
+        if (bad_form) return *this;
+        _begin_object(varname);
+        _put_value(_nml_int_text((long long)value, _nml_int_width<T>()), 1,
+                   false);
+        ++num;
+        _end_item(false);
         return *this;
     }
 
@@ -176,35 +389,84 @@ struct namelist_write_builder {
     template<typename T,
         typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
     namelist_write_builder& add(const char* varname, T value) {
-        std::string vn = varname;
-        for (auto& c : vn) c = toupper((unsigned char)c);
-        fprintf(fp, " %s= ", vn.c_str());
-        fprintf(fp, F2C_FMT_REAL, (f2c_r4)value);
-        fprintf(fp, ",\n");
+        if (bad_form) return *this;
+        _begin_object(varname);
+        _put_value(_nml_real_text((double)value), 1, false);
+        ++num;
+        _end_item(false);
         return *this;
+    }
+
+    //: The DELIMITER a CHARACTER value is written in, or '\0' for none.
+    //
+    // NAMELIST output states a CHARACTER object at its FULL declared width
+    // (F2018 12.6.4.8), so the blanks that pad a short value are part of the
+    // value — and without a delimiter they are indistinguishable from the
+    // record's own spacing.  A value that is entirely blanks then reads back
+    // as no value at all (measured: gap_dg_namelist_56 writes
+    // ``character(5) :: str(4)`` whose last element is blank, and its own
+    // read left that element untouched).
+    //
+    // WHICH delimiter is the open connection's DELIM= (F2018 12.5.6.8),
+    // exactly as list-directed output reads it — ``write.h`` already answers
+    // that question for ``fstring`` this way, and reading the same setting
+    // here is what keeps the two output paths agreeing.  The default is the
+    // standard's (QUOTE when DELIM= was not stated), ``DELIM='NONE'`` states
+    // it explicitly and is honoured, and a delimiter occurring INSIDE the
+    // value is doubled (12.5.6.8: "the delimiter character is doubled").
+    char _delimiter() const { return delim; }
+
+    // The one spelling of a CHARACTER namelist value: its own characters, at
+    // their own width, inside the connection's delimiter with any occurrence
+    // of that delimiter doubled.
+    std::string _delimited(const char* data, std::size_t len) const {
+        const char q = _delimiter();
+        if (q == '\0') return std::string(data, len);
+        std::string out(1, q);
+        for (std::size_t i = 0; i < len; ++i) {
+            if (data[i] == q) out.push_back(q);
+            out.push_back(data[i]);
+        }
+        out.push_back(q);
+        return out;
     }
 
     // fstring write (character variable)
     template<size_t N>
     namelist_write_builder& add(const char* varname, const f2c::fstring<N>& value) {
-        std::string vn = varname;
-        for (auto& c : vn) c = toupper((unsigned char)c);
-        fprintf(fp, " %s=", vn.c_str());
-        // Write as space-padded string
-        char buf[N + 1] = {};
-        std::memcpy(buf, value.data(), N);
-        buf[N] = '\0';
-        fprintf(fp, "%s", buf);
-        fprintf(fp, ",\n");
+        if (bad_form) return *this;
+        _begin_object(varname);
+        _put_value(_delimited(value.data(), N), 1, true);
+        ++num;
+        _end_item(true);
         return *this;
     }
 
     // const char* write
     namelist_write_builder& add(const char* varname, const char* value) {
-        std::string vn = varname;
-        for (auto& c : vn) c = toupper((unsigned char)c);
-        fprintf(fp, " %s=%s,\n", vn.c_str(), value);
+        if (bad_form) return *this;
+        _begin_object(varname);
+        _put_value(value, 1, true);
+        ++num;
+        _end_item(true);
         return *this;
+    }
+
+    // ── SCALAR POINTER / ALLOCATABLE (``f2c::scalar_ptr<T>``) ────────
+    //
+    // A POINTER or ALLOCATABLE object in a namelist group transfers its
+    // TARGET (F2018 12.6.4.4: the group names the object; a pointer's value
+    // is the object it designates).  The generated code passes the object it
+    // declared, which for these two attributes IS the descriptor — the same
+    // thing list-directed WRITE does, and ``write.h`` answers it with
+    // explicit ``scalar_ptr`` overloads for exactly that reason.  Without
+    // one here the descriptor reached the scalar overloads (integrating
+    // neither) and the group did not compile (measured:
+    // gap_dg_namelist_69's ``namelist /nml/ a, b, ..., bp``).
+    template<typename T>
+    namelist_write_builder& add(const char* varname,
+                                const scalar_ptr<T>& value) {
+        return add(varname, static_cast<const T&>(value));
     }
 
     // Logical (f2c_l4 / f2c_l8) — written as Fortran writes it: `T` or `F`.
@@ -217,22 +479,29 @@ struct namelist_write_builder {
     template<typename T,
         typename std::enable_if<is_f2c_logical<T>::value, int>::type = 0>
     namelist_write_builder& add(const char* varname, T value) {
-        std::string vn = varname;
-        for (auto& c : vn) c = toupper((unsigned char)c);
-        fprintf(fp, " %s= %s,\n", vn.c_str(),
-                static_cast<bool>(value) ? "T" : "F");
+        if (bad_form) return *this;
+        _begin_object(varname);
+        std::fputc(' ', fp);          // the first value of a logical list
+        _put_value(static_cast<bool>(value) ? "T" : "F", 1, false);
+        ++num;
+        _end_item(false);
         return *this;
     }
 
     // Complex write (f2c_c8 / f2c_c16) — `(re,im)`, the form a Fortran list
     // reads back.  COMPLEX is an intrinsic type a namelist group may name
     // (F2018 10.11.2), and like LOGICAL it is neither integral nor floating
-    // in C++, so neither scalar overload above can serve it.
+    // in C++, so neither scalar overload above can serve it.  A COMPLEX value
+    // counts as TWO items on the record (the pair is two numbers), which is
+    // how gfortran's own counter treats it.
     namelist_write_builder& add(const char* varname, f2c_c8 value) {
-        std::string vn = varname;
-        for (auto& c : vn) c = toupper((unsigned char)c);
-        fprintf(fp, " %s= (%.7g,%.7g),\n", vn.c_str(),
-                (double)value.r, (double)value.i);
+        if (bad_form) return *this;
+        _begin_object(varname);
+        std::fputc(' ', fp);
+        _put_value(_nml_complex_text((double)value.r, (double)value.i, 7), 1,
+                   false);
+        num += 2;
+        _end_item(false);
         return *this;
     }
 
@@ -254,45 +523,81 @@ struct namelist_write_builder {
         std::enable_if_t<_nml_is_array_v<A>
                          && _nml_kind_of<T>() != _nml_kind::other, int> = 0>
     namelist_write_builder& add(const char* varname, const A& value) {
-        std::string vn = varname;
-        for (auto& c : vn) c = toupper((unsigned char)c);
-        fprintf(fp, " %s=", vn.c_str());
+        if (bad_form) return *this;
+        _begin_object(varname);
         const int n = (int)value.size();
-        for (int i = 0; i < n; ++i) {
-            if constexpr (_nml_kind_of<T>() == _nml_kind::character) {
-                // A CHARACTER element is written padded to its OWN length and
-                // nothing more: for a fixed-length element the padding IS the
-                // delimiter, so a blank between them would add a character
-                // the element does not have (gfortran's own `delim='none'`
-                // output for `character(5) :: s(5)` is
-                // `s=mon  tue  wed  thu  fri  ,` — five 5-character fields
-                // and one closing comma, not six characters per field).
-                // Every CHARACTER form this runtime has answers
-                // `size()`/`data()` (fstring, fstring_dyn, substr_proxy), so
-                // the width is the element's own.
-                const std::size_t L = value.flat_elem(i).size();
-                std::string sv(value.flat_elem(i).data(), L);
-                fprintf(fp, "%s", sv.c_str());
-            } else if constexpr (_nml_kind_of<T>() == _nml_kind::logical) {
-                fprintf(fp, "%s,", static_cast<bool>(value.flat_elem(i)) ? "T" : "F");
-            } else if constexpr (std::is_floating_point_v<T>) {
-                fprintf(fp, F2C_FMT_REAL, (f2c_r4)value.flat_elem(i));
-                fprintf(fp, ",");
-            } else {
-                fprintf(fp, F2C_FMT_I4, (int)value.flat_elem(i));
-                fprintf(fp, ",");
-            }
+        constexpr bool is_char =
+            _nml_kind_of<T>() == _nml_kind::character;
+        for (int i = 0; i < n; ) {
+            // A run of IDENTICAL consecutive elements is written once with a
+            // repeat count (F2018 12.6.4.8: `r*c`), and it counts as ONE item
+            // for the wrap.  gfortran compares the elements byte for byte;
+            // here the comparison is on the value the element spells, which
+            // is what the repeat has to reproduce.
+            int run = 1;
+            while (i + run < n && _same_element(value, i + run - 1, i + run))
+                ++run;
+            const int last = i + run - 1;
+            _put_value(_element_text(value, last), run, is_char);
+            ++num;
+            _end_item(is_char);
+            i += run;
         }
-        // The record closes with the value separator.  The numeric and
-        // logical arms already wrote one after every value (a comma is what
-        // separates them), so only the CHARACTER arm — whose values the
-        // padding separates — needs it here, and it is what makes the
-        // record read back as a list the group may continue.
-        if constexpr (_nml_kind_of<T>() == _nml_kind::character) {
-            fprintf(fp, ",");
-        }
-        fprintf(fp, "\n");
         return *this;
+    }
+
+private:
+    // The one spelling of ONE array element, whichever kind it is.
+    template<typename A,
+        typename T = std::decay_t<decltype(std::declval<A&>().flat_elem(0))>>
+    std::string _element_text(const A& value, int i) const {
+        if constexpr (_nml_kind_of<T>() == _nml_kind::character) {
+            // A CHARACTER element is written padded to its OWN length and
+            // nothing more: for a fixed-length element the padding IS the
+            // delimiter, so a blank between them would add a character the
+            // element does not have (gfortran's own `delim='none'` output for
+            // `character(5) :: s(5)` is `s=mon  tue  wed  thu  fri  ,` —
+            // five 5-character fields and one closing comma, not six
+            // characters per field).  Every CHARACTER form this runtime has
+            // answers `size()`/`data()` (fstring, fstring_dyn, substr_proxy),
+            // so the width is the element's own.
+            const std::size_t L = value.flat_elem(i).size();
+            return _delimited(value.flat_elem(i).data(), L);
+        } else if constexpr (_nml_kind_of<T>() == _nml_kind::logical) {
+            return static_cast<bool>(value.flat_elem(i)) ? "T" : "F";
+        } else if constexpr (_nml_kind_of<T>() == _nml_kind::complex) {
+            // The `(re,im)` spelling the scalar overload writes and
+            // `_nml_complex_token` reads back, at the ELEMENT's own component
+            // width: a COMPLEX*8 component holds 4 bytes, so printing it at a
+            // REAL*8 precision would state digits the value never had.
+            const auto& e = value.flat_elem(i);
+            if constexpr (std::is_same_v<T, f2c_c8>)
+                return _nml_complex_text((double)e.r, (double)e.i, 7);
+            else
+                return _nml_complex_text((double)e.r, (double)e.i, 16);
+        } else if constexpr (std::is_floating_point_v<T>) {
+            return _nml_real_text((double)value.flat_elem(i));
+        } else {
+            return _nml_int_text((long long)value.flat_elem(i),
+                                 _nml_int_width<T>());
+        }
+    }
+
+    // Do two array elements spell the same value?  The repeat count states
+    // that the values are equal, so the comparison is on the value, not on
+    // the bytes (a CHARACTER element's padding is part of its value, so the
+    // string comparison is the byte comparison for it).
+    template<typename A,
+        typename T = std::decay_t<decltype(std::declval<A&>().flat_elem(0))>>
+    bool _same_element(const A& value, int a, int b) const {
+        if constexpr (_nml_kind_of<T>() == _nml_kind::character)
+            return _element_text(value, a) == _element_text(value, b);
+        else if constexpr (_nml_kind_of<T>() == _nml_kind::complex) {
+            const auto& x = value.flat_elem(a);
+            const auto& y = value.flat_elem(b);
+            return x.r == y.r && x.i == y.i;
+        } else
+            return value.flat_elem(a) == value.flat_elem(b);
     }
 };
 
@@ -308,15 +613,15 @@ struct namelist_read_builder {
     FILE* fp;
     f2c_i4 error_code = 0;
     iostat_var iostat_ptr;
-    //: A record that was read but not consumed, served by ``_next_record``
-    //: before the stream.  Two things put one here, and both are necessary
-    //: for a deck to be read at all: the group HEADER's record, whose tail
-    //: may carry the first assignment (``&a x(-4:-2)= -4,-3,-2 /`` — the
-    //: whole assignment, not just its first element), and the record in
-    //: front of which a value list stopped, because a list ends when the
-    //: next record begins a new object designator (F2018 10.11.3.3) and
-    //: that record belongs to the next ``add``.
-    std::string _pending;
+    //: Records read but not consumed, served by ``_next_record`` before the
+    //: stream, in stream order.  Two things put one here, and both are
+    //: necessary for a deck to be read at all: the group HEADER's record,
+    //: whose tail may carry the first assignment (``&a x(-4:-2)= -4,-3,-2
+    //: /`` — the whole assignment, not just its first element), and the
+    //: record in front of which a value list stopped, because a list ends
+    //: when the next record begins a new object designator (F2018 10.11.3.3)
+    //: and that record belongs to the next ``add``.
+    std::deque<std::string> _pending;
     //: Whether this stream contained the group's header.  It is the ONE fact
     //: that separates the two ways an ``add`` can come up empty, and they are
     //: not the same event: a NAMELIST group whose data does not mention an
@@ -327,6 +632,40 @@ struct namelist_read_builder {
     //: first as the second also poisoned every later ``add`` on the same
     //: builder, since the error is sticky.
     bool _group_found = false;
+    //: The stream ran out of records.  Set by the record sources, the one
+    //: place every byte this reader consumes passes through.
+    bool _eof_seen = false;
+    //: The group's terminator `/` was read (outside a quoted value).  F2018
+    //: 10.11.3.3 ends the group there, so a stream that stops AFTER it is a
+    //: complete group however abruptly the file ends; a stream that stops
+    //: BEFORE it is the end-of-file condition of 12.11.5 — the fact
+    //: ``was_eof`` reports and ``add`` cannot otherwise tell, because an
+    //: object whose data is simply absent from a complete group is NOT an
+    //: error (see ``_group_found``).
+    bool _group_ended = false;
+    //: A record that names a WHOLE derived-type ELEMENT — ``tracer(1) = 'DIC
+    //: ', .true.`` — and how many of its values have been consumed.  F2018
+    //: 12.6.4.8 lets a group's data state such an element as one assignment
+    //: whose value list gives the components IN ORDER, and the builders are
+    //: keyed by the components (``tracer(1)%sname``, ``tracer(1)%lini``), so
+    //: that record is what those two ``add`` calls read from: the k-th one
+    //: takes the k-th value.  Reset whenever a different record is seen.
+    std::string _derived_record;
+    int _derived_pos = 0;
+    //: The value list of a whole derived-type ARRAY stated WITHOUT subscripts
+    //: (``x = 3, 4, 'dd', …``), which gives every element's components in
+    //: array element order (F2018 12.6.4.8) — the compact form gfortran both
+    //: writes for an array and accepts on input.  It differs from
+    //: ``_derived_record`` in two ways that need their own state: it spans the
+    //: WHOLE array (each ``add`` takes only its own component's values), and,
+    //: like any namelist value list, it may continue on the records that
+    //: follow (F2018 10.11.3.3).  ``_element_off`` is the byte offset of the
+    //: next unconsumed value, so the position survives between ``add`` calls
+    //: without re-parsing what was already taken.
+    std::string _element_base_name;
+    std::string _element_record;
+    std::size_t _element_off = 0;
+    bool _element_open = false;
 
     namelist_read_builder(FILE* f, const char* gname)
         : fp(f) {
@@ -349,6 +688,21 @@ struct namelist_read_builder {
             if (*g == '\0'
                 && !((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z')
                      || (*p >= '0' && *p <= '9') || *p == '_')) {
+                // What FOLLOWS the name decides whether this is the group:
+                // a separator ends it, a ';' is an input error, and anything
+                // else means the name merely STARTS with ours (`&stuffx`),
+                // so the search continues.  libgfortran states exactly these
+                // three cases ("Non blank after namelist name not allowed"
+                // for ';', and a comma for the same reason unless -std=gnu,
+                // which is the default here).
+                if (*p == ';') {
+                    _group_found = true;
+                    error_code = 5010;
+                    return;
+                }
+                if (!(*p == '\0' || *p == '\n' || *p == '\r' || *p == ' '
+                      || *p == '\t' || *p == '/' || *p == ','))
+                    continue;
                 // The rest of the header record is VALUE-LIST text, not part
                 // of the header: `&a x(-4:-2)= -4,-3,-2 /` is one record
                 // carrying the group name AND an assignment, and dropping the
@@ -357,18 +711,43 @@ struct namelist_read_builder {
                 // read reported the "no such object" error).  Whatever is on
                 // this record after the name is therefore kept, not skipped.
                 _group_found = true;
-                _pending = std::string(p);
+                _note_record(p);
+                _pending.push_back(std::string(p));
                 break;
             }
         }
+        // A stream that ends before the header is the same end condition as
+        // one that ends before the group's `/`: nothing of this group is
+        // there to read.
+        if (!_group_found) _eof_seen = true;
     }
 
     ~namelist_read_builder() {
-        iostat_ptr.assign(error_code);
+        // An END condition is NEGATIVE (F2018 12.11.5), and it is what the
+        // read reports when the stream stopped before the group's `/`: a
+        // caller testing `iostat /= 0` and a caller taking END= are both
+        // asking this same question.
+        iostat_ptr.assign(was_eof() ? -1 : error_code);
     }
 
     namelist_read_builder(const namelist_read_builder&) = delete;
     namelist_read_builder& operator=(const namelist_read_builder&) = delete;
+
+    //: Did the read run out of stream before the group's terminator?  The
+    //: END= branch and the negative IOSTAT are this one fact.
+    //:
+    //: The answer is only knowable after the group's data has been consumed:
+    //: an ``add`` stops at its own last value, so nothing looked at what
+    //: follows it.  The rest of the group is therefore read here — once, and
+    //: only while neither the terminator nor the end of the stream has been
+    //: seen — because a group is read THROUGH its `/` (F2018 10.11.3.3) and
+    //: the next READ starts after it.
+    bool was_eof() {
+        _drain_to_group_end();
+        return _eof_seen && !_group_ended;
+    }
+    //: Did the read fail for a reason other than the end condition?
+    bool ok() { return error_code == 0 && !was_eof(); }
 
     template<typename T>
     namelist_read_builder& iostat(T& v) {
@@ -415,16 +794,128 @@ struct namelist_read_builder {
         return *p == '!';
     }
 
+    // A record that states no values at all — empty, or only blanks and
+    // other non-printing bytes.  F2018 10.11.3.3 lets a group's records be
+    // separated freely, and a record carrying no value is not the end of a
+    // value list; skipping it is what keeps a group readable when its
+    // records state their own terminators (measured: gap_dg_namelist_90
+    // writes every record ending in CRLF, the formatted WRITE appends the
+    // connection's own terminator, and the blank line left behind ended the
+    // list after the first record).
+    static bool _is_blank_record(const char* buf) {
+        for (const char* p = buf; *p; ++p)
+            if ((unsigned char)*p >= 0x21) return false;
+        return true;
+    }
+
     // The ONE record source for every ``add``.  A stashed record is served
     // first (see ``_pending``); nothing else reads the stream, so a record a
     // previous ``add`` declined to consume is still there for the next one.
     bool _next_record(char* buf, std::size_t n) {
         if (!_pending.empty()) {
-            std::snprintf(buf, n, "%s", _pending.c_str());
-            _pending.clear();
+            std::snprintf(buf, n, "%s", _pending.front().c_str());
+            _pending.pop_front();
+            _note_record(buf);
             return true;
         }
-        return fgets(buf, (int)n, fp) != nullptr;
+        if (fgets(buf, (int)n, fp) == nullptr) {
+            _eof_seen = true;
+            return false;
+        }
+        _note_record(buf);
+        return true;
+    }
+
+    // Does this record state the group's terminating `/`?  A `/` inside a
+    // quoted CHARACTER value is the value's own character (``'/path'``),
+    // never the terminator, so the scan skips quoted runs.
+    static bool _record_has_group_end(const char* buf) {
+        for (const char* p = buf; *p && *p != '\n'; ++p) {
+            if (*p == '\'' || *p == '"') {
+                const char q = *p++;
+                while (*p && *p != q && *p != '\n') ++p;
+                if (!*p || *p == '\n') break;
+                continue;
+            }
+            if (*p == '/') return true;
+        }
+        return false;
+    }
+
+    void _note_record(const char* buf) {
+        if (_record_has_group_end(buf)) _group_ended = true;
+    }
+
+    // Read the records that follow the group's last object, up to and
+    // including its terminator, so ``was_eof`` can tell "the group ended"
+    // from "the stream ended".  See ``was_eof``.
+    //
+    // The drain stops at the record BEFORE a new group's header and puts the
+    // stream back where it started: that record belongs to whatever is read
+    // next, and a group's data is never terminated by the next group's `&`.
+    // The seek is skipped on a stream that cannot be repositioned (a pipe);
+    // the record has already been read there, which is the same behaviour a
+    // reader without a drain shows for an unterminated group.
+    void _drain_to_group_end() {
+        if (_group_ended || _eof_seen) return;
+        for (;;) {
+            // Only a record the FILE is about to supply can be put back; one
+            // served from the queue is already out of the stream.
+            const long pos = _pending.empty() ? std::ftell(fp) : -1;
+            char buf[4096];
+            if (!_next_record(buf, sizeof(buf))) return;   // EOF: _eof_seen
+            if (_group_ended) return;                      // `/` on this record
+            if (_is_blank_record(buf) || _is_comment_line(buf)) continue;
+            const char* q = buf;
+            while (*q == ' ' || *q == '\t') ++q;
+            if (*q == '&' || *q == '$') {
+                if (pos >= 0) std::fseek(fp, pos, SEEK_SET);
+                return;
+            }
+            // Any other record is this group's data (every add has already
+            // run), so it is consumed.
+        }
+    }
+
+    // One record of the tail scan: the records the builder already holds are
+    // examined FIRST (a group's statements need not be adjacent, so records
+    // an earlier run handed on may still carry this object's data), and the
+    // stream is read only once they are spent.  *queued* is how many remain.
+    bool _scan_record(char* buf, std::size_t n, std::size_t& queued) {
+        if (queued) {
+            --queued;
+            return _next_record(buf, n);
+        }
+        if (fgets(buf, (int)n, fp) == nullptr) {
+            _eof_seen = true;
+            return false;
+        }
+        _note_record(buf);
+        return true;
+    }
+
+    // Does the text at *p* begin THIS object's designator — the same name,
+    // with or without subscripts, followed by ``=``?  One record may state
+    // one object more than once (F2018 10.11.3.3), so the reader needs to
+    // tell "this object again" from "the next object" after a value run
+    // stops at a designator.
+    static bool _begin_same_designator(const char* p, const char* name) {
+        if (!p) return false;
+        const char* q = p;
+        while (*q == ' ' || *q == '\t' || *q == ',') ++q;
+        if (!_names_here(q, name)) return false;
+        q += std::strlen(name);
+        while (*q == ' ' || *q == '\t') ++q;
+        if (*q == '(') {
+            int depth = 0;
+            while (*q) {
+                if (*q == '(') ++depth;
+                else if (*q == ')') { --depth; if (depth == 0) { ++q; break; } }
+                ++q;
+            }
+            while (*q == ' ' || *q == '\t') ++q;
+        }
+        return *q == '=';
     }
 
     // Does this record BEGIN a new object designator — `name=`, `name =`,
@@ -435,6 +926,18 @@ struct namelist_read_builder {
     // a quoted string with a quote, and a bare `T`/`F` is not followed by
     // `=`.  A leading `&`/`$` (a new group header) is not an object of this
     // group either and ends the list too.
+    // Does *p* begin THIS object's designator — the name *name*, delimited on
+    // the right as `_find_assign` requires?  Only the NAME is compared here;
+    // the subscripts and the `=` are `_find_assign`'s to read, so the two
+    // scans cannot disagree about where a designator starts.
+    static bool _names_here(const char* p, const char* name) {
+        while (*p == ' ' || *p == '\t') ++p;
+        for (; *name; ++p, ++name)
+            if (toupper((unsigned char)*p) != toupper((unsigned char)*name))
+                return false;
+        return !(_is_alpha(*p) || _is_digit(*p));
+    }
+
     static bool _begins_designator(const char* buf) {
         const char* p = buf;
         while (*p == ' ' || *p == '\t') p++;
@@ -445,16 +948,35 @@ struct namelist_read_builder {
         while ((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z')
                || (*p >= '0' && *p <= '9') || *p == '_')
             ++p;
-        while (*p == ' ' || *p == '\t') ++p;
-        if (*p == '(') {                       // subscripts before the `=`
-            int depth = 0;
-            while (*p && (*p != '\n')) {
-                if (*p == '(') ++depth;
-                else if (*p == ')') { --depth; if (depth == 0) { ++p; break; } }
-                ++p;
-            }
+        // A COMPONENT designator continues past `%`: F2018 R915 makes a
+        // data-ref a sequence of part-refs, and the object a namelist add is
+        // KEYED by is the whole `%` path (`beam_init%grid(1)%n_x`).  Reading
+        // only one part made such a record unrecognizable as ANY object's
+        // designator, so an add that had filled its own object consumed it
+        // and the add keyed by that path never saw it (measured:
+        // gap_dg_namelist_77's ``n_x`` stayed unset).
+        for (;;) {
             while (*p == ' ' || *p == '\t') ++p;
+            if (*p == '(') {                   // subscripts before the `=`
+                int depth = 0;
+                while (*p && (*p != '\n')) {
+                    if (*p == '(') ++depth;
+                    else if (*p == ')') { --depth; if (depth == 0) { ++p; break; } }
+                    ++p;
+                }
+                continue;
+            }
+            if (*p != '%') break;
+            ++p;
+            while (*p == ' ' || *p == '\t') ++p;
+            if (!((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z')
+                  || *p == '_'))
+                return false;
+            while ((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z')
+                   || (*p >= '0' && *p <= '9') || *p == '_')
+                ++p;
         }
+        while (*p == ' ' || *p == '\t') ++p;
         return *p == '=';
     }
 
@@ -482,34 +1004,30 @@ struct namelist_read_builder {
     }
 
     // Integer read
+    //
+    // The value must BE an integer: an INTEGER object takes an integer
+    // literal (sign, digits, optional kind suffix — F2018 10.11.6 makes
+    // blanks in an input field insignificant), and anything else is the
+    // conversion error 12.11.5 reports through IOSTAT.  ``atoll`` instead
+    // stops at the first character it cannot use and returns what it has —
+    // it read the deck's ``42.36`` into an INTEGER component as 42 and
+    // reported success (measured: gap_dg_namelist_96's second group).
     template<typename T,
         typename std::enable_if<std::is_integral<T>::value, int>::type = 0>
     namelist_read_builder& add(const char* varname, T& value) {
         if (error_code) return *this;
         _subs subs;
-        char buf[4096];
-        while (_next_record(buf, sizeof(buf))) {
-            if (_is_group_end(buf)) break;
-            if (_is_comment_line(buf)) continue;
-            char* v = _find_assign(buf, varname, subs);
-            if (v) {
-                value = (T)std::atoll(_clean_real(_token(v).c_str()).c_str());
+        char v[4096];
+        if (_scan_group(varname, subs, v, sizeof(v))) {
+            long long iv = 0;
+            if (!_nml_int_value(_token(v).c_str(), iv)) {
+                error_code = 4;
                 return *this;
             }
-            // This record is not this object's — it carries another object's
-            // assignment — so it is KEPT for whatever the next `add` asks
-            // for, not consumed and thrown away.  Consuming it lost the
-            // record outright, so an object the data mentions after an
-            // absent one was never read at all (measured:
-            // gfortran.dg/namelist_58 omits the derived type's first two
-            // leaves and states only the third).
-            if (_could_be_designator(buf)) {
-                _pending = std::string(buf);
-                break;
-            }
-            // No object can claim this record: consume it, do not keep it.
+            value = (T)iv;
+        } else if (!_group_found) {
+            error_code = 1;   // no such group in the stream
         }
-        if (!_group_found) error_code = 1;   // no such group in the stream
         return *this;
     }
 
@@ -524,25 +1042,15 @@ struct namelist_read_builder {
     namelist_read_builder& add(const char* varname, T& value) {
         if (error_code) return *this;
         _subs subs;
-        char buf[4096];
-        while (_next_record(buf, sizeof(buf))) {
-            if (_is_group_end(buf)) break;
-            if (_is_comment_line(buf)) continue;
-            char* v = _find_assign(buf, varname, subs);
-            if (v) {
-                bool ok = false;
-                const bool tv = _nml_logical_token(_token(v).c_str(), ok);
-                if (!ok) { error_code = 4; return *this; }
-                value = tv;
-                return *this;
-            }
-            if (_could_be_designator(buf)) {
-                _pending = std::string(buf);   // another object's record
-                break;
-            }
-            // No object can claim this record: consume it (see above).
+        char v[4096];
+        if (_scan_group(varname, subs, v, sizeof(v))) {
+            bool ok = false;
+            const bool tv = _nml_logical_token(_token(v).c_str(), ok);
+            if (!ok) { error_code = 4; return *this; }
+            value = tv;
+        } else if (!_group_found) {
+            error_code = 1;   // no such group in the stream
         }
-        if (!_group_found) error_code = 1;   // no such group in the stream
         return *this;
     }
 
@@ -552,22 +1060,30 @@ struct namelist_read_builder {
     namelist_read_builder& add(const char* varname, T& value) {
         if (error_code) return *this;
         _subs subs;
-        char buf[4096];
-        while (_next_record(buf, sizeof(buf))) {
-            if (_is_group_end(buf)) break;
-            if (_is_comment_line(buf)) continue;
-            char* v = _find_assign(buf, varname, subs);
-            if (v) {
-                value = (T)std::atof(_clean_real(_token(v).c_str()).c_str());
-                return *this;
-            }
-            if (_could_be_designator(buf)) {
-                _pending = std::string(buf);   // another object's record
-                break;
-            }
-            // No object can claim this record: consume it (see above).
-        }
-        if (!_group_found) error_code = 2;   // no such group in the stream
+        char v[4096];
+        if (_scan_group(varname, subs, v, sizeof(v)))
+            value = (T)std::atof(_clean_real(_token(v).c_str()).c_str());
+        else if (!_group_found) error_code = 2;   // no such group in the stream
+        return *this;
+    }
+
+    // ── SCALAR POINTER / ALLOCATABLE (``f2c::scalar_ptr<T>``) ────────
+    //
+    // The counterpart of the WRITE overload of the same shape: a group that
+    // names a POINTER or ALLOCATABLE object transfers its TARGET (F2018
+    // 12.6.4.4), and the object the generated code declares IS the
+    // descriptor.  ``value = <read>`` is exactly the intrinsic assignment
+    // the descriptor exists to forward — it writes through the pointer when
+    // one is associated and allocates otherwise, which is what a namelist
+    // read into an unallocated ALLOCATABLE must do (F2018 10.11.3.5 gives
+    // the object the value the input states; it does not require the input
+    // to have been allocated first).
+    template<typename T>
+    namelist_read_builder& add(const char* varname, scalar_ptr<T>& value) {
+        if (error_code) return *this;
+        T tmp{};
+        add(varname, tmp);
+        if (!error_code) value = tmp;
         return *this;
     }
 
@@ -577,54 +1093,38 @@ struct namelist_read_builder {
     namelist_read_builder& add(const char* varname, f2c_c8& value) {
         if (error_code) return *this;
         _subs subs;
-        char buf[4096];
-        while (_next_record(buf, sizeof(buf))) {
-            if (_is_group_end(buf)) break;
-            if (_is_comment_line(buf)) continue;
-            char* v = _find_assign(buf, varname, subs);
-            if (v) {
-                f2c_r8 re = 0, im = 0;
-                if (!_nml_complex_token(v, re, im)) {
-                    error_code = 4;
-                    return *this;
-                }
-                value.r = (f2c_r4)re;
-                value.i = (f2c_r4)im;
+        char v[4096];
+        if (_scan_group(varname, subs, v, sizeof(v))) {
+            f2c_r8 re = 0, im = 0;
+            char* _cv = v;   // this overload ends at _value_end_c
+            if (!_nml_complex_token(_cv, re, im)) {
+                error_code = 4;
                 return *this;
             }
-            if (_could_be_designator(buf)) {
-                _pending = std::string(buf);
-                break;
-            }
+            value.r = (f2c_r4)re;
+            value.i = (f2c_r4)im;
+        } else if (!_group_found) {
+            error_code = 1;
         }
-        if (!_group_found) error_code = 1;
         return *this;
     }
 
     namelist_read_builder& add(const char* varname, f2c_c16& value) {
         if (error_code) return *this;
         _subs subs;
-        char buf[4096];
-        while (_next_record(buf, sizeof(buf))) {
-            if (_is_group_end(buf)) break;
-            if (_is_comment_line(buf)) continue;
-            char* v = _find_assign(buf, varname, subs);
-            if (v) {
-                f2c_r8 re = 0, im = 0;
-                if (!_nml_complex_token(v, re, im)) {
-                    error_code = 4;
-                    return *this;
-                }
-                value.r = re;
-                value.i = im;
+        char v[4096];
+        if (_scan_group(varname, subs, v, sizeof(v))) {
+            f2c_r8 re = 0, im = 0;
+            char* _cv = v;   // this overload ends at _value_end_c
+            if (!_nml_complex_token(_cv, re, im)) {
+                error_code = 4;
                 return *this;
             }
-            if (_could_be_designator(buf)) {
-                _pending = std::string(buf);
-                break;
-            }
+            value.r = re;
+            value.i = im;
+        } else if (!_group_found) {
+            error_code = 1;
         }
-        if (!_group_found) error_code = 1;
         return *this;
     }
 
@@ -633,22 +1133,10 @@ struct namelist_read_builder {
     namelist_read_builder& add(const char* varname, f2c::fstring<N>& value) {
         if (error_code) return *this;
         _subs subs;
-        char buf[4096];
-        while (_next_record(buf, sizeof(buf))) {
-            if (_is_group_end(buf)) break;
-            if (_is_comment_line(buf)) continue;
-            char* v = _find_assign(buf, varname, subs);
-            if (v) {
-                value = _unquote(_token(v)).c_str();
-                return *this;
-            }
-            if (_could_be_designator(buf)) {
-                _pending = std::string(buf);   // another object's record
-                break;
-            }
-            // No object can claim this record: consume it (see above).
-        }
-        if (!_group_found) error_code = 3;   // no such group in the stream
+        char v[4096];
+        if (_scan_group(varname, subs, v, sizeof(v)))
+            value = _unquote(_token(v)).c_str();
+        else if (!_group_found) error_code = 3;   // no such group in the stream
         return *this;
     }
 
@@ -694,28 +1182,66 @@ struct namelist_read_builder {
         if (error_code) return *this;
         bool any = false;
         int cursor = -1;                    // -1: this object's assignment not seen
+        //: Records this add walked past AFTER its object was full, kept in
+        //: stream order for the `add`s that follow (see the filled branch).
+        std::deque<std::string> later;
+        //: Flat step of the running value list (a strided section).
+        int run_step = 1;
+        //: The designator the running list belongs to, and how many of its
+        //: positions are still unwritten.  A continued list stays inside the
+        //: range it started in (``-1`` = the object's own extent).
+        _subs subs;
+        int remaining = -1;
         char buf[4096];
+        // A whole-array element stream this add is a component of hands it
+        // its own values before any record is read (see
+        // ``_element_stream_fill``).  The main loop is then not entered: the
+        // object was stated by that stream, not by a record of its own, and
+        // any further records are other objects' (the tail scan below still
+        // hunts for LATER statements of this same object).
+        bool from_stream = false;
+        if (_element_matches(varname)) {
+            if (_element_stream_fill(value) > 0) {
+                any = true;
+                from_stream = true;
+            }
+        }
         for (;;) {
+            if (from_stream) break;
             if (!_next_record(buf, sizeof(buf))) break;
             if (_is_group_end(buf)) {
                 // The `/` closes the group: it is NOT part of the value list,
-                // and a later `add` must still see it.
-                _pending = std::string(buf);
+                // and a later `add` must still see it.  Restored to the
+                // FRONT: the queue is in stream order, and a record this add
+                // read and could not use must stay ahead of whatever is
+                // already waiting (see ``_pending``).
+                _pending.push_front(std::string(buf));
                 break;
             }
             if (_is_comment_line(buf)) continue;   // skipped, not an object
+            if (_is_blank_record(buf)) continue;   // no value, not the end
             char* p = nullptr;
             if (cursor < 0) {
-                _subs subs;
-                p = _find_assign(buf, varname, subs);
+                p = _value_of(buf, sizeof(buf), varname, subs);
                 if (!p) {
+                    // Before giving up on the record: does it state the WHOLE
+                    // array this key is a component of — ``x = 3, 4, 'dd', …``
+                    // with no subscripts?  Then it is not an object of its
+                    // own; its values belong to the elements' components in
+                    // order, this add takes the first of them, and the rest
+                    // stay on the stream for the `add`s that follow.
+                    if (!_element_open && _start_element_stream(buf, varname)) {
+                        if (_element_stream_fill(value) > 0) any = true;
+                        from_stream = true;
+                        break;
+                    }
                     // Another object's record: kept for the next `add`, so it
                     // can still find it.  A record no object can claim is
                     // consumed instead — keeping it would have every `add`
                     // read it again and the reader never advance (see
                     // ``_could_be_designator``).
                     if (_could_be_designator(buf)) {
-                        _pending = std::string(buf);
+                        _pending.push_front(std::string(buf));
                         break;
                     }
                     continue;
@@ -725,22 +1251,130 @@ struct namelist_read_builder {
                 if (start == -2) continue;  // designator form not modelled
                 if (start < 0) { error_code = 3; return *this; }
                 cursor = start;
+                run_step = _slot_step(value, subs);
+                remaining = _range_count(value, subs);
             } else {
                 // The list is running: it ends at the record that begins the
                 // NEXT object's assignment, and that record belongs to the
                 // next `add`.
                 if (_begins_designator(buf)) {
-                    _pending = std::string(buf);
+                    _pending.push_front(std::string(buf));
                     break;
                 }
                 p = buf;
             }
-            cursor = _fill_run(value, p, cursor);
+            {
+                const int _before = cursor;
+                cursor = _fill_run(value, p, cursor, run_step, remaining,
+                                   subs.has_sub ? subs.sub_lo : -1,
+                                   subs.has_sub ? subs.sub_hi : -1);
+                if (remaining > 0)
+                    remaining -= (cursor - _before + run_step - 1) / run_step;
+            }
+            // ONE RECORD may state THIS object several times
+            // (``a(1,:)=1 2 3, a(2,:)=4,5,6, a(3,:)=7 8 9 /``) and the later
+            // statements win (F2018 10.11.3.3), so a remaining statement of
+            // this object is applied before the loop moves on.  The run
+            // itself stops at the next designator — which may be this
+            // object's own — and leaving it there ended the object after its
+            // first statement (measured: gap_dg_namelist_61's STOP 7).
+            for (;;) {
+                if (!_begin_same_designator(p, varname)) break;
+                _subs more;
+                char* q = _find_assign(p, varname, more);
+                const int st = q ? _start_slot(value, more) : -2;
+                if (q == nullptr || st < 0) break;
+                cursor = _fill_run(value, q, st, _slot_step(value, more),
+                                   _range_count(value, more),
+                                   more.has_sub ? more.sub_lo : -1,
+                                   more.has_sub ? more.sub_hi : -1);
+                p = q;
+                subs = more;
+                run_step = _slot_step(value, more);
+                remaining = _range_count(value, more);
+            }
             if (cursor >= (int)value.size()) break;     // object filled
+            // The run stopped where a value it cannot take starts.  When that
+            // is the NEXT OBJECT's designator, the rest of the RECORD belongs
+            // to that object: one record routinely carries several objects'
+            // assignments (``&nml str = "a","b","cde", j = 5 /``), and
+            // dropping the tail left the later object unread — it kept its
+            // previous value (measured: gap_dg_namelist_56's ``j`` stayed
+            // -42).  Kept for the next `add`, exactly like a record that
+            // begins with another object's assignment.
+            if (_begins_designator(p)) {
+                _pending.push_front(std::string(p));
+                break;
+            }
             if (!_record_continues(buf)) break;         // list ended here
         }
+        // F2018 10.11.3.3: a group may state an object MORE THAN ONCE, and
+        // the later values win.  The statements need not be adjacent — the
+        // corpus's own decks and gfortran's tests write `NAMES = 25*'0'`,
+        // then other objects, then `NAMES(2,2) = 'frogger'`.  The main loop
+        // above stops at the first point this object's data ends (it filled,
+        // the list ended, or another object's designator appeared), so the
+        // rest of the group is walked here: a record that names THIS object
+        // is applied at the slot its own subscripts name, and every other
+        // record is handed back IN ORDER for the `add`s that follow.  The
+        // pass reads forward only and stops at the group's `/`, so it
+        // terminates; re-queueing a record as it is read would hand it back
+        // to this same loop forever.
+        if (any) {
+            // The walk starts at the records this add already walked past
+            // (the queue), then at its own read position.  Reading the
+            // stream directly skipped them: an object stated after another
+            // object's record — `NAMES(2,2)=...` following `NAMES3 = ...` —
+            // had already been handed on to the queue, and the tails scan
+            // never saw it (measured: gap_dg_namelist_24's `names(2,2)`).
+            std::size_t scan_queued = _pending.size();
+            for (;;) {
+                if (!_scan_record(buf, sizeof(buf), scan_queued)) break;
+                if (_is_group_end(buf)) {
+                    _pending.push_front(std::string(buf));
+                    break;
+                }
+                _subs again;
+                char* q = _find_assign(buf, varname, again);
+                const int start = q ? _start_slot(value, again) : -2;
+                if (q == nullptr || start < 0) {
+                    later.push_back(std::string(buf));
+                    continue;
+                }
+                // One record may state THIS object several times
+                // (``a(1,:)=1 2 3, a(2,:)=4,5,6 /``) — the same rule the main
+                // loop applies, for the records this pass reaches first.
+                int cur = start;
+                for (;;) {
+                    cur = _fill_run(value, q, cur,
+                                    _slot_step(value, again),
+                                    _range_count(value, again),
+                                    again.has_sub ? again.sub_lo : -1,
+                                    again.has_sub ? again.sub_hi : -1);
+                    if (!_begin_same_designator(q, varname)) break;
+                    _subs more;
+                    char* q2 = _find_assign(q, varname, more);
+                    const int st2 = q2 ? _start_slot(value, more) : -2;
+                    if (q2 == nullptr || st2 < 0) break;
+                    q = q2;
+                    again = more;
+                    cur = st2;
+                }
+                cursor = cur;
+            }
+        }
+        // An object the data does not mention keeps its value, and so does
+        // a TRAILING element the value list never reaches: F2018 10.11.3.4
+        // gives a NULL value only to a value POSITION that is empty
+        // (``x = 1, , 3``), not to the elements past the end of the list.
+        // gfortran confirms it — a 3-value list into a 4-element array
+        // leaves the fourth untouched — so no fill happens here.
         // Not mentioned by the data: unchanged, and not an error while the
         // GROUP itself was there (see ``_group_found``).
+        while (!later.empty()) {
+            _pending.push_front(std::move(later.back()));
+            later.pop_back();
+        }
         if (!any && !_group_found) error_code = 3;
         return *this;
     }
@@ -754,7 +1388,100 @@ private:
     struct _subs {
         int n = 0;
         int idx[7] = {0};
+        //: Per dimension, the STEP the designator's range states
+        //: (`NAMES2(1:5:2,2)` → step 2 on dimension 1).  A single index has
+        //: no range at all and keeps the default 1.
+        int step[7] = {1, 1, 1, 1, 1, 1, 1};
+        //: Per dimension, whether the designator stated a RANGE.  A range on
+        //: a dimension other than the first denotes elements that are not
+        //: contiguous in the container's flat order, which this reader does
+        //: not model (`_start_slot` returns -2).
+        bool ranged[7] = {false, false, false, false, false, false, false};
+        //: Per dimension, whether the range's LOWER bound was ELIDED
+        //: (``a(1,:)``, ``a(:,2)``, ``a(:5)``).  F2018 9.5.3.3 makes an
+        //: omitted bound the ARRAY'S OWN, so the value can only come from the
+        //: object — `_start_slot` fills it in from the container.
+        bool elided[7] = {false, false, false, false, false, false, false};
+        //: Per dimension, the UPPER bound the range states, when it states
+        //: one.  A range names a FINITE set of positions (``a(1,:)`` is one
+        //: row, not "every third slot until the object ends"), so the run it
+        //: starts must stop there — otherwise a longer value list spilled
+        //: into the next row, silently.
+        int hi[7] = {0, 0, 0, 0, 0, 0, 0};
+        bool has_hi[7] = {false, false, false, false, false, false, false};
+        //: A SUBSTRING range after the subscripts — ``ch(2)(1:1)`` names the
+        //: first character of element 2.  Fortran states the subscripts and
+        //: the substring in two paren groups, so a second group is never a
+        //: second dimension; it is the character range the value goes into,
+        //: and the rest of the element keeps its characters (F2018
+        //: 10.2.1.3).  1-based and inclusive.
+        bool has_sub = false;
+        int sub_lo = 1;
+        int sub_hi = 0;
     };
+
+    // Read the group's remaining records looking for ONE object, and hand
+    // every other record on to the objects that follow.
+    //
+    // A namelist's assignments are UNORDERED (F2018 10.11.3.3): the data may
+    // state any object in any order, while the builder's ``add`` calls come
+    // in declaration order.  A reader that stops at the first record
+    // belonging to ANOTHER object therefore reaches that object's line only
+    // when the two orders happen to agree — measured: gap_dg_namelist_52
+    // writes ``adjoint%solver_type`` before
+    // ``adjoint%screen_io_fs_ntime%begin``, the declarations are in the other
+    // order, and the second object was never assigned.
+    //
+    // So a miss KEEPS SCANNING instead of stopping, and the records that are
+    // not this object's are restored to ``_pending`` in stream order for the
+    // next ``add``.  A HIT stops at once: ``_element_hit`` keeps the record
+    // itself while it still holds values of a later component
+    // (``tracer(1) = 'DIC', .true.`` supplies both), so reading on after a
+    // hit would take that record a second time and hand its NEXT value to
+    // the same key (measured: gap_dg_namelist_79's sname became .true.).
+    //
+    // The drained records are collected LOCALLY before being put back: a
+    // record pushed onto the queue it is being read from would be served
+    // again immediately and the scan would never advance.
+    bool _scan_group(const char* varname, _subs& subs, char* value,
+                     std::size_t n) {
+        std::deque<std::string> others;
+        bool hit = false;
+        char buf[4096];
+        while (_next_record(buf, sizeof(buf))) {
+            if (_is_group_end(buf)) { others.push_back(buf); break; }
+            if (_is_comment_line(buf)) continue;
+            if (_is_blank_record(buf)) continue;
+            char* v = _value_of(buf, sizeof(buf), varname, subs);
+            if (v) {
+                std::snprintf(value, n, "%s", v);
+                hit = true;
+                // The rest of THIS record may name further objects: a group
+                // may put several assignments on one record, and an INTERNAL
+                // file's single record IS the whole group.  Offer what follows
+                // this object's own value to the `add`s that come next —
+                // `_value_end_c` is the "one value" authority (a quoted
+                // CHARACTER run, a `(re,im)` COMPLEX pair, or a bare token).
+                // A HIT leaves the record out of `others` (the loop breaks),
+                // so without this its tail reached no `add` at all (measured:
+                // gap_dg_namelist_internal recovered only `i` of its three
+                // objects).
+                _stash_from(_value_end_c(v));
+                break;
+            }
+            char* ev = nullptr;
+            if (_element_hit(buf, varname, ev)) {
+                std::snprintf(value, n, "%s", ev);
+                hit = true;
+                break;
+            }
+            if (_derived_record == buf) continue;   // used-up element record
+            others.push_back(buf);
+        }
+        for (auto it = others.rbegin(); it != others.rend(); ++it)
+            _pending.push_front(*it);
+        return hit;
+    }
 
     // The STARTING slot a designator names, or -1 when the designator lies
     // outside the object, or -2 for a designator form this reader does not
@@ -769,12 +1496,79 @@ private:
     // what makes `number(1:10) = 10*42` fill ten elements and `x(1:2) = 0`
     // (an out-of-bounds section of `x(-4:-2)`) the error the standard makes
     // it.  No designator means the object's first element.
+    // Which dimension the designator states a RANGE on: -1 for none, and -2
+    // for MORE THAN ONE — a section ranged in two dimensions is a block, not
+    // one arithmetic progression, so the flat running list cannot express it
+    // (``_start_slot`` refuses it).
+    static int _ranged_dim(const _subs& subs) {
+        int d = -1;
+        for (int k = 0; k < subs.n; ++k)
+            if (subs.ranged[k]) {
+                if (d >= 0) return -2;
+                d = k;
+            }
+        return d;
+    }
+
     template<typename A>
     static int _start_slot(const A& value, const _subs& subs) {
         if (subs.n == 0) return 0;
-        if (subs.n == _nml_rank_v<A>)
-            return _nml_slot_of(value, subs.idx, subs.n);
-        return -2;
+        if (subs.n != _nml_rank_v<A>) return -2;
+        if (_ranged_dim(subs) == -2) return -2;
+        // An ELIDED lower bound is the dimension's own (F2018 9.5.3.3), so it
+        // is resolved here, where the container finally has a say.  A
+        // designator with no elided bound keeps the array it was recorded in
+        // — no copy on the common path.
+        if (subs.elided[0] || subs.elided[1] || subs.elided[2]) {
+            int idx[7];
+            for (int d = 0; d < subs.n; ++d)
+                idx[d] = subs.elided[d] ? _nml_lbound(value, d) : subs.idx[d];
+            return _nml_slot_of(value, idx, subs.n);
+        }
+        return _nml_slot_of(value, subs.idx, subs.n);
+    }
+
+    // The FLAT step between the elements a designator's range names,
+    // defaulting to 1 (no range, or a range whose step was not stated).
+    //
+    // The step a range denotes is its OWN step times the flat stride of the
+    // dimension it sits on — the product of the extents below it.  Only the
+    // first dimension's stride is 1, which is why reading ``subs.step[0]``
+    // served the ``x(1:10)`` spelling and nothing else: ``a(1,:)`` on a 3x3
+    // walks slots 0, 3, 6 and had no way to say so (measured:
+    // gap_dg_namelist_61's ``a(1,:) = 1 2 3``, which stored nothing at all
+    // because the designator was refused).
+    template<typename A>
+    static int _slot_step(const A& value, const _subs& subs) {
+        const int d = _ranged_dim(subs);
+        if (d < 0) return 1;
+        if (d == 0) return subs.step[0];
+        int stride = 1;
+        for (int k = 0; k < d; ++k) stride *= _nml_extent(value, k);
+        return stride * subs.step[d];
+    }
+
+    // How many VALUES the designator's range can take: the number of
+    // positions from its lower bound to its upper, in the range's own step.
+    // -1 when no dimension is ranged (an unsubscripted or element
+    // designator, whose extent is the object's own).
+    //
+    // This is what keeps a ranged statement to its own elements.  The run it
+    // starts moves by ``_slot_step`` and would otherwise continue into the
+    // next row — or the next plane — once the range's own positions were
+    // exhausted, which is a silent wrong answer rather than an error
+    // (``a(1,:) = 1 2 3 4`` on a 3x4 object wrote into ``a(1,4)``).
+    template<typename A>
+    static int _range_count(const A& value, const _subs& subs) {
+        const int d = _ranged_dim(subs);
+        if (d < 0) return -1;
+        const int lo = subs.elided[d] ? _nml_lbound(value, d) : subs.idx[d];
+        const int hi = subs.has_hi[d]
+                           ? subs.hi[d]
+                           : _nml_lbound(value, d) + _nml_extent(value, d) - 1;
+        const int st = subs.step[d] > 0 ? subs.step[d] : 1;
+        if (hi < lo) return 0;
+        return (hi - lo) / st + 1;
     }
 
     // Write the values on ONE record into *value* from slot *cursor*, and
@@ -783,11 +1577,43 @@ private:
     // token; a `k*value` repeat writes k of them.  A token that is not a
     // value of the element type ENDS the list: the rest of the record is not
     // this object's (a stray word is not a zero the source never wrote).
+    //
+    // *p* is advanced to where the run stopped, so the caller can tell the
+    // record's remaining text from its own already-consumed assignment (the
+    // record may carry the NEXT object's ``name = values`` after this one's
+    // list — see the caller's ``_pending`` handoff).  *limit* is the number
+    // of VALUES the designator can take (``_range_count``), or -1 for the
+    // object's own extent.
+    // Assign *s* into the SUBSTRING [lo, hi] of one CHARACTER element,
+    // leaving the characters outside the range alone: F2018 10.2.1.3 replaces
+    // exactly that many positions, truncating a longer value and blank-filling
+    // a shorter one.  ``ch(2)(1:1) = 'q'`` is ``"qi"`` for a ``"ii"`` element,
+    // not ``"q"``.
+    template<typename E>
+    static void _assign_substring(E& el, const std::string& s, int lo, int hi) {
+        const int n = (int)el.size();
+        if (lo < 1) lo = 1;
+        if (hi > n) hi = n;
+        if (hi < lo) return;
+        std::string buf(el.data(), (std::size_t)n);
+        for (int k = lo; k <= hi; ++k) {
+            const std::size_t vi = (std::size_t)(k - lo);
+            buf[(std::size_t)(k - 1)] = vi < s.size() ? s[vi] : ' ';
+        }
+        el = buf.c_str();
+    }
+
     template<typename A>
-    static int _fill_run(A& value, char* p, int cursor) {
+    static int _fill_run(A& value, char*& p, int cursor, int step = 1,
+                         int limit = -1, int sub_lo = -1, int sub_hi = -1) {
         using T = std::decay_t<decltype(value.flat_elem(0))>;
         const int n = (int)value.size();
-        while (cursor < n) {
+        if (step < 1) step = 1;
+        // The LAST slot this run may write: a ranged designator names a
+        // FINITE set of positions, so the run stops inside it even when the
+        // object (and the value list) continue past it.
+        const int stop_at = limit >= 0 ? cursor + limit * step : n;
+        while (cursor < n && cursor < stop_at) {
             while (*p == ' ' || *p == '\t' || *p == ',') ++p;
             if (*p == '\0' || *p == '\n' || *p == '\r' || *p == '!'
                 || *p == '/')
@@ -821,13 +1647,33 @@ private:
                         ++p;
                     s.assign(start, p - start);
                 }
-                for (int r = 0; r < repeat && cursor < n; ++r, ++cursor)
-                    value.flat_elem(cursor) = s.c_str();
+                for (int r = 0; r < repeat && cursor < n && cursor < stop_at;
+                     ++r, cursor += step) {
+                    if (sub_lo >= 1)
+                        _assign_substring(value.flat_elem(cursor), s, sub_lo,
+                                          sub_hi);
+                    else
+                        value.flat_elem(cursor) = s.c_str();
+                }
+            } else if constexpr (_nml_kind_of<T>() == _nml_kind::complex) {
+                // `(re,im)` — or a bare real for a pair the deck omitted —
+                // through the same token parser the scalar overloads use, so
+                // a scalar and an array element accept one set of spellings.
+                f2c_r8 re = 0, im = 0;
+                if (!_nml_complex_token(p, re, im)) break;
+                for (int r = 0; r < repeat && cursor < n && cursor < stop_at;
+                     ++r, cursor += step) {
+                    auto& e = value.flat_elem(cursor);
+                    using CT = std::decay_t<decltype(e.r)>;
+                    e.r = static_cast<CT>(re);
+                    e.i = static_cast<CT>(im);
+                }
             } else {
                 const std::string tok = _value_token(p);
                 T v{};
                 if (!_nml_value_of(tok, v)) break;
-                for (int r = 0; r < repeat && cursor < n; ++r, ++cursor)
+                for (int r = 0; r < repeat && cursor < n && cursor < stop_at;
+                     ++r, cursor += step)
                     value.flat_elem(cursor) = v;
             }
         }
@@ -851,7 +1697,14 @@ private:
     // *p*.  A Fortran complex literal is a parenthesised pair; the real and
     // imaginary parts are ordinary REAL tokens, so they are read through the
     // same D-exponent normalisation a REAL read uses.
-    static bool _nml_complex_token(char* p, f2c_r8& re, f2c_r8& im) {
+    //
+    // *p* is advanced past the value, like every other token scanner here:
+    // the ARRAY reader walks a value list through this call, and a scanner
+    // that consumed nothing re-read the first element for every slot
+    // (measured: gap_dg_namelist_16's `z(2)` became a copy of `z(1)`).  The
+    // scalar overloads pass a copy — they take the value's end from
+    // `_value_end_c` instead.
+    static bool _nml_complex_token(char*& p, f2c_r8& re, f2c_r8& im) {
         while (*p == ' ' || *p == '\t') ++p;
         bool paren = (*p == '(');
         if (paren) ++p;
@@ -937,8 +1790,76 @@ private:
     //
     // Returns the value start (past `=` and following blanks), or nullptr.
     // *subs* records any `(i)`, `(i,j)` subscripts that followed the name.
+    // F2018 10.11.2: the end of a record has the same effect as a blank
+    // character, so one name-value subsequence may be split across records —
+    // a designator on one record and its ``=`` and value on a later one is a
+    // SINGLE assignment (measured: gap_dg_namelist_43's ``infinity`` followed
+    // by blank records and then ``=1/``).  The scanners below work on one
+    // record at a time, so a record that states only THIS object's designator
+    // is joined with the records that follow before it is scanned.  Only the
+    // object being asked for can trigger the join, so no other object's
+    // records are consumed.
+    char* _value_of(char* buf, std::size_t n, const char* varname,
+                    _subs& subs) {
+        char* v = _find_assign(buf, varname, subs);
+        if (v) return v;
+        if (!_names_only(buf, varname)) return nullptr;
+        std::size_t len = std::strlen(buf);
+        // The records are joined with a BLANK in each other's place: F2018
+        // 10.11.2 makes the end of a record a blank character, so the
+        // scanner below (which skips blanks) can then read the designator and
+        // its ``=`` as one assignment.  Keeping the newlines made the scanner
+        // see a line break where the standard says a blank is.
+        for (std::size_t i = 0; i < len; ++i)
+            if (buf[i] == '\n' || buf[i] == '\r') buf[i] = ' ';
+        char more[4096];
+        while (len + 1 < n && _next_record(more, sizeof(more))) {
+            if (_is_group_end(more)) {
+                _pending.push_front(std::string(more));
+                break;
+            }
+            if (_is_comment_line(more)) continue;
+            buf[len++] = ' ';
+            for (std::size_t m = 0; more[m] && len + 1 < n; ++m)
+                buf[len++] = (more[m] == '\n' || more[m] == '\r')
+                                 ? ' ' : more[m];
+            buf[len] = '\0';
+            v = _find_assign(buf, varname, subs);
+            if (v) return v;
+        }
+        return nullptr;
+    }
+
+    // Whether *buf* states THIS object's designator and nothing else — the
+    // shape that means "the ``=`` and the values are on the following
+    // records".  Subscripts are skipped as a balanced parenthesized group;
+    // anything else after the name means the record carries a value list,
+    // not a split assignment.
+    static bool _names_only(const char* buf, const char* name) {
+        const char* p = buf;
+        while (*p == ' ' || *p == '\t') ++p;
+        std::size_t i = 0;
+        while (name[i] && toupper((unsigned char)p[i])
+                          == toupper((unsigned char)name[i])) ++i;
+        if (name[i] != '\0') return false;
+        p += i;
+        if (_is_alpha(*p) || _is_digit(*p)) return false;
+        while (*p == ' ' || *p == '\t') ++p;
+        if (*p == '(') {
+            int depth = 0;
+            do {
+                if (*p == '(') ++depth;
+                else if (*p == ')') --depth;
+                ++p;
+            } while (*p && depth > 0);
+        }
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+        return *p == '\0';
+    }
+
     static char* _find_assign(char* buf, const char* name, _subs& subs) {
         subs.n = 0;
+        subs.has_sub = false;
         for (char* p = buf; *p; ++p) {
             if (p > buf && (_is_alpha(p[-1]) || _is_digit(p[-1]))) continue;
             size_t i = 0;
@@ -969,6 +1890,73 @@ private:
                         int v = 0;
                         while (_is_digit(*q)) v = v * 10 + (*q++ - '0');
                         subs.idx[subs.n++] = neg ? -v : v;
+                        while (*q == ' ' || *q == '\t') ++q;
+                        if (*q == ':') {
+                            // `lo:hi` / `lo:hi:st` — the range's STEP is part
+                            // of the designator (F2018 R921), and `1:5:2`
+                            // names every SECOND element.  Reading only the
+                            // first index put the values on consecutive
+                            // elements instead (measured: gap_dg_namelist_24's
+                            // ``NAMES2(1:5:2,2)`` filled 1,2,3 where gfortran
+                            // fills 1,3,5).
+                            const int d = subs.n - 1;
+                            subs.ranged[d] = true;
+                            ++q;
+                            while (*q == ' ' || *q == '\t') ++q;
+                            if (_is_digit(*q) || ((*q == '-' || *q == '+')
+                                                  && _is_digit(q[1]))) {
+                                const bool hneg = (*q == '-');
+                                if (*q == '-' || *q == '+') ++q;
+                                int hv = 0;
+                                while (_is_digit(*q)) hv = hv * 10 + (*q++ - '0');
+                                subs.hi[d] = hneg ? -hv : hv;
+                                subs.has_hi[d] = true;
+                            }
+                            while (*q == ' ' || *q == '\t') ++q;
+                            if (*q == ':') {
+                                ++q;
+                                while (*q == ' ' || *q == '\t') ++q;
+                                if (_is_digit(*q)) {
+                                    int st = 0;
+                                    while (_is_digit(*q)) st = st * 10 + (*q++ - '0');
+                                    if (st > 0) subs.step[d] = st;
+                                }
+                            }
+                        }
+                    } else if (*q == ':') {
+                        // A triplet whose LOWER bound is ELIDED — ``:``,
+                        // ``:5``, ``:5:2`` (F2018 9.5.3.3).  The bound is the
+                        // ARRAY'S own, so it is recorded as elided and
+                        // resolved by `_start_slot` against the container.
+                        // Not recording the subscript at all made
+                        // ``a(1,:)`` look like the rank-1 designator
+                        // ``a(1)``, which the rank check then REFUSED — the
+                        // object's values were never stored (measured:
+                        // gap_dg_namelist_61's ``a(1,:) = 1 2 3``).
+                        const int d = subs.n++;
+                        subs.ranged[d] = true;
+                        subs.elided[d] = true;
+                        ++q;
+                        while (*q == ' ' || *q == '\t') ++q;
+                        if (_is_digit(*q) || ((*q == '-' || *q == '+')
+                                              && _is_digit(q[1]))) {
+                            const bool hneg = (*q == '-');
+                            if (*q == '-' || *q == '+') ++q;
+                            int hv = 0;
+                            while (_is_digit(*q)) hv = hv * 10 + (*q++ - '0');
+                            subs.hi[d] = hneg ? -hv : hv;
+                            subs.has_hi[d] = true;
+                        }
+                        while (*q == ' ' || *q == '\t') ++q;
+                        if (*q == ':') {
+                            ++q;
+                            while (*q == ' ' || *q == '\t') ++q;
+                            if (_is_digit(*q)) {
+                                int st = 0;
+                                while (_is_digit(*q)) st = st * 10 + (*q++ - '0');
+                                if (st > 0) subs.step[d] = st;
+                            }
+                        }
                     } else {
                         while (*q && *q != ',' && *q != ')') ++q;
                     }
@@ -976,6 +1964,45 @@ private:
                     if (*q == ',') ++q;
                 }
                 while (*q && *q != ')') ++q;
+                if (*q == ')') ++q;
+                while (*q == ' ' || *q == '\t') ++q;
+            }
+            // A SECOND paren group right after the subscripts is the
+            // SUBSTRING the value is assigned into — Fortran writes every
+            // subscript of a designator in ONE group, so two consecutive
+            // groups are ``name(i)(lo:hi)`` and never a second dimension.
+            if (*q == '(') {
+                ++q;
+                int lo = 0, hi = 0;
+                bool has_lo = false, has_hi = false, has_colon = false;
+                while (*q == ' ' || *q == '\t') ++q;
+                if (_is_digit(*q)) {
+                    has_lo = true;
+                    while (_is_digit(*q)) lo = lo * 10 + (*q++ - '0');
+                    while (*q == ' ' || *q == '\t') ++q;
+                }
+                if (*q == ':') {
+                    has_colon = true;
+                    ++q;
+                    while (*q == ' ' || *q == '\t') ++q;
+                    if (_is_digit(*q)) {
+                        has_hi = true;
+                        while (_is_digit(*q)) hi = hi * 10 + (*q++ - '0');
+                    }
+                } else if (has_lo) {
+                    hi = lo;          // a single position, ``ch(1)(2)``
+                    has_hi = true;
+                }
+                while (*q == ' ' || *q == '\t') ++q;
+                if (*q != ')' || !has_lo || (has_colon && !has_hi)) {
+                    // Not a range this reader models (an elided bound needs
+                    // the object's own length, which `_subs` cannot know).
+                    subs.has_sub = false;
+                } else {
+                    subs.has_sub = true;
+                    subs.sub_lo = lo;
+                    subs.sub_hi = hi;
+                }
                 if (*q == ')') ++q;
                 while (*q == ' ' || *q == '\t') ++q;
             }
@@ -987,29 +2014,333 @@ private:
         return nullptr;
     }
 
+    // Is this record the assignment of the WHOLE derived-type element that
+    // *varname* names a component of — ``tracer(1) = 'DIC ', .true.`` for the
+    // key ``tracer(1)%sname``?  The key's first part is the element's own
+    // designator; a record that assigns THAT element states its components'
+    // values in order (F2018 12.6.4.8), one per component, and the caller
+    // takes the one at its own position.
+    //
+    // This is what makes a group whose data uses the ELEMENT form work when
+    // the builder is keyed by components: gfortran writes an array of a
+    // derived type element-by-element (`TRACER(1)%SNAME=…`,
+    // `TRACER(1)%LINI=T,`) and also ACCEPTS the compact element form, so a
+    // reader that only matched the component keys would never see the
+    // values.
+    // The value THIS add takes from a record that assigns the whole derived
+    // element its key names a component of.  On a match the record is kept
+    // for the next component's ``add`` (the element's values are given in
+    // component order), and the returned pointer is the one value belonging
+    // to this call.
+    bool _element_hit(char* buf, const char* varname, char*& vpos) {
+        const std::string el = _element_of(varname);
+        if (el.empty()) return false;
+        _subs subs;
+        if (!_find_assign(buf, el.c_str(), subs)) {
+            // The compact SECTION form — ``tracer(:) = 'aa', .true.`` — names
+            // every element of the array at once (F2018 12.6.4.8 lets the
+            // data state a whole derived-type ARRAY this way), so the values
+            // are given in array element order, component by component.  The
+            // element keys are visited in exactly that order (the emitter
+            // expands the group's members in declaration order), so ONE
+            // running position across the record is the right answer — the
+            // same one an element-by-element writing of the same data would
+            // take.  Only an ALL-ELIDED range qualifies: an explicit bound
+            // (`tracer(2:3)`) starts the list somewhere else, which this
+            // position counter does not model, and treating it as ``:``
+            // would silently put the values on the wrong elements.
+            const std::string base = _element_base(el);
+            _subs sec;
+            if (base.empty() || !_find_assign(buf, base.c_str(), sec))
+                return false;
+            if (!_elided_range_after(buf, base.c_str())) return false;
+        }
+        if (_derived_record != buf) {
+            _derived_record = buf;
+            _derived_pos = 0;
+        }
+        if (!_element_value(buf, _derived_pos, vpos)) return false;
+        ++_derived_pos;
+        // Keep the record only while it still carries values of THIS element:
+        // once they are used up it is finished, and re-stashing it would stop
+        // the stream (every later add would read, re-stash and return without
+        // ever advancing).
+        char* _more = nullptr;
+        if (_element_value(buf, _derived_pos, _more))
+            _pending.push_front(std::string(buf));
+        return true;
+    }
+
+    static std::string _element_of(const char* varname) {
+        const char* p = std::strchr(varname, '%');
+        return p ? std::string(varname, (size_t)(p - varname))
+                 : std::string();
+    }
+
+    // Is *varname* a component of the object whose whole-array element stream
+    // is open?  ``x(1)%i`` and ``x(2)%m(1)%ch`` are both components of ``x``.
+    bool _element_matches(const char* varname) const {
+        if (!_element_open) return false;
+        const std::string el = _element_of(varname);
+        if (el.empty()) return false;
+        return _element_base(el) == _element_base_name;
+    }
+
+    // The value offset of a record that states `name =` with NO subscript and
+    // no component part — the spelling that names a whole ARRAY (F2018
+    // 12.6.4.8), as opposed to a designator of one of its elements.
+    // ``std::string::npos`` when the record is not that assignment.
+    static std::size_t _bare_assign_offset(const char* buf,
+                                           const std::string& name) {
+        if (name.empty()) return std::string::npos;
+        for (const char* p = buf; *p; ++p) {
+            if (p > buf && (_is_alpha(p[-1]) || _is_digit(p[-1]))) continue;
+            std::size_t i = 0;
+            while (name[i] && toupper((unsigned char)p[i])
+                              == toupper((unsigned char)name[i])) ++i;
+            if (name[i] != '\0') continue;
+            const char* q = p + i;
+            // `x(1)%i` is a component's designator, not the whole array's.
+            if (_is_alpha(*q) || _is_digit(*q) || *q == '(' || *q == '%')
+                continue;
+            while (*q == ' ' || *q == '\t') ++q;
+            if (*q != '=') continue;
+            ++q;
+            while (*q == ' ' || *q == '\t') ++q;
+            return (std::size_t)(q - buf);
+        }
+        return std::string::npos;
+    }
+
+    // Open the whole-array element stream if *buf* states one for this add's
+    // object.  The values of such a record belong to the ELEMENTS' components
+    // in array element order, so the record is not an object of its own: it is
+    // consumed one component at a time by the ``add`` calls that follow.
+    bool _start_element_stream(const char* buf, const char* varname) {
+        const std::string el = _element_of(varname);
+        if (el.empty()) return false;
+        const std::string base = _element_base(el);
+        const std::size_t off = _bare_assign_offset(buf, base);
+        if (off == std::string::npos) return false;
+        _element_base_name = base;
+        _element_record = buf;
+        _element_off = off;
+        _element_open = true;
+        return true;
+    }
+
+    // Fill *value* from the open element stream, pulling the records the
+    // value list continues on.  Returns how many elements were filled; the
+    // stream is closed when the list ends (the record does not continue, or
+    // what follows begins a new object's assignment) or the group ends.
+    template<typename A>
+    int _element_stream_fill(A& value) {
+        const int n = (int)value.size();
+        int cursor = 0;
+        while (cursor < n) {
+            char* p = &_element_record[_element_off];
+            cursor = _fill_run(value, p, cursor);
+            _element_off = (std::size_t)(p - &_element_record[0]);
+            if (cursor >= n) break;
+            if (!_record_continues(_element_record.c_str())) {
+                _element_open = false;
+                break;
+            }
+            char buf[4096];
+            if (!_next_record(buf, sizeof(buf)) || _is_group_end(buf)
+                || _is_comment_line(buf) || _is_blank_record(buf)
+                || _begins_designator(buf)) {
+                if (buf[0] && (_is_group_end(buf) || _begins_designator(buf)))
+                    _pending.push_front(std::string(buf));
+                _element_open = false;
+                break;
+            }
+            _element_record = buf;
+            _element_off = 0;
+        }
+        return cursor;
+    }
+
+    // The OBJECT NAME of an element key: ``tracer(1)`` -> ``tracer``.
+    static std::string _element_base(const std::string& el) {
+        const std::size_t p = el.find('(');
+        return p == std::string::npos ? std::string() : el.substr(0, p);
+    }
+
+    // Does *name* in this record carry an ALL-ELIDED subscript group —
+    // ``name(:)`` or ``name(:,:)``?  Exactly the spelling whose value list
+    // runs over every element in array element order.
+    static bool _elided_range_after(const char* rec, const char* name) {
+        const std::string n = name;
+        for (const char* p = rec; *p; ++p) {
+            if (std::strncmp(p, n.c_str(), n.size()) != 0) continue;
+            if (p > rec && (_is_alpha(p[-1]) || _is_digit(p[-1]))) continue;
+            const char* q = p + n.size();
+            while (*q == ' ' || *q == '\t') ++q;
+            if (*q != '(') continue;
+            for (++q; *q && *q != ')' && *q != '\n'; ++q)
+                if (*q != ':' && *q != ',' && *q != ' ' && *q != '\t')
+                    return false;
+            return *q == ')';
+        }
+        return false;
+    }
+
+    // The *pos*-th value on a derived element's record: a pointer to its
+    // first character, or false when the record carries fewer values than
+    // that (the element's remaining components keep their previous contents
+    // — the standard's partial assignment).  The caller parses the value with
+    // its own type's reader, exactly as it does for a component-keyed value.
+    static bool _element_value(char* rec, int pos, char*& out) {
+        char* p = std::strchr(rec, '=');
+        if (!p) return false;
+        ++p;
+        for (int k = 0;; ++k) {
+            while (*p == ' ' || *p == '\t' || *p == ',') ++p;
+            if (!*p || *p == '/' || *p == '!' || *p == '\n'
+                || *p == '\r')
+                return false;
+            char* e = _value_end(p);
+            if (k == pos) {
+                // Terminate the value in place so the ordinary readers
+                // (``_token``) see exactly one value, then restore.
+                const char saved = *e;
+                *e = '\0';
+                out = p;
+                *e = saved;
+                return true;
+            }
+            p = e;
+            if (*p == ',') ++p;
+        }
+    }
+
     // The one value at the start of *p*: a quoted string (quotes stripped) or
     // a blank-terminated token.  The token ends at a comma, the end of the
     // record, or a `/` that closes the namelist group.
-    static std::string _token(char* p) {
+    // After an object's values have been taken from a record, the REST of
+    // that record may still name further objects: a group may write several
+    // assignments on one record (``&n i=1, j=2 /``), and an INTERNAL file's
+    // single record IS the whole group.  Keeping the remainder is what lets
+    // the next ``add`` find its object; dropping it lost every assignment
+    // after the first on the record (measured: gap_dg_namelist_internal,
+    // whose whole 250-character internal file is one record and whose read
+    // recovered only ``i``).
+    void _stash_from(char* p) {
+        while (*p == ' ' || *p == '\t' || *p == ',' || *p == '\r') ++p;
+        if (*p && _begins_designator_ptr(p)) {
+            char* e = p + std::strlen(p);
+            while (e > p && (unsigned char)e[-1] < 0x21) --e;
+            _pending.push_front(std::string(p, e - p));
+        }
+    }
+
+    // Is a designator beginning at *p*?  ``_begins_designator`` takes the
+    // record, whose leading blanks it skips; this is the same predicate for
+    // a position INSIDE a record, so the one rule serves both.
+    static bool _begins_designator_ptr(const char* p) {
+        char tmp[4096];
+        std::snprintf(tmp, sizeof(tmp), "%s", p);
+        return _begins_designator(tmp);
+    }
+
+    // The position just past the ONE value that starts at *p* — a quoted
+    // character string (whose doubled quote is an escaped quote, not the
+    // end) or a bare token.  Used to find where an object's own values end,
+    // so what follows them can be offered to the next ``add``.
+    static char* _value_end(char* p) {
         while (*p == ' ' || *p == '\t') ++p;
         if (*p == '\'' || *p == '"') {
-            char quote = *p++;
-            char* end = strchr(p, quote);
-            return end ? std::string(p, end - p) : std::string(p);
+            const char q = *p++;
+            while (*p) {
+                if (*p == q) {
+                    if (p[1] == q) { p += 2; continue; }   // doubled quote
+                    ++p;
+                    break;
+                }
+                ++p;
+            }
+            return p;
         }
-        char* end = p;
-        while (*end && *end != ',' && *end != '\n' && *end != '/') ++end;
-        char* e = end;
-        while (e > p && (e[-1] == ' ' || e[-1] == '\t')) --e;
-        return std::string(p, e - p);
+        while (*p && *p != ',' && *p != ' ' && *p != '\t' && *p != '\n'
+               && *p != '\r' && *p != '/' && *p != '!')
+            ++p;
+        return p;
+    }
+
+    // The position past a COMPLEX value at *p*: its parenthesised pair is one
+    // value, not two, so the `(re,im)` is skipped as a unit before the rest of
+    // the record is offered to the next object.
+    static char* _value_end_c(char* p) {
+        while (*p == ' ' || *p == '\t') ++p;
+        if (*p != '(') return _value_end(p);
+        int depth = 0;
+        while (*p) {
+            if (*p == '(') ++depth;
+            else if (*p == ')' && --depth == 0) { ++p; break; }
+            ++p;
+        }
+        return p;
+    }
+
+    // ONE INTEGER value from *s*: an optional sign, digits, an optional kind
+    // suffix (``1_8``), blanks between any of them (F2018 10.11.6 makes
+    // blanks in an input field insignificant).  False when the text states
+    // anything else — it is the caller's whole value that must be an
+    // integer, not the prefix ``atoll`` happens to accept.
+    static bool _nml_int_value(const char* s, long long& out) {
+        const char* p = s;
+        bool neg = false, any = false;
+        while (*p == ' ' || *p == '\t') ++p;
+        if (*p == '+' || *p == '-') { neg = (*p == '-'); ++p; }
+        long long v = 0;
+        for (; *p && *p != '_'; ++p) {
+            if (*p == ' ' || *p == '\t') continue;
+            if (!_is_digit(*p)) return false;
+            any = true;
+            v = v * 10 + (*p - '0');
+        }
+        if (*p == '_') {
+            ++p;
+            if (!_is_digit(*p)) return false;
+            while (_is_digit(*p) || *p == ' ' || *p == '\t') ++p;
+            if (*p) return false;
+        }
+        if (!any) return false;
+        out = neg ? -v : v;
+        return true;
+    }
+
+    // The ONE value at the start of *p*, read by the same end-of-value rule
+    // every other scanner here uses (``_value_end``): a blank separates
+    // namelist values exactly as a comma does (F2018 10.11.3.3), so a token
+    // runs on past a blank only inside quotes.  Scanning to the next comma
+    // instead made ``chan = 1   '#1 '    10`` one "token" of ``1   '#1 '
+    // 10`` for the INTEGER component, and ``atoll`` read 1 out of that and
+    // never saw the rest (measured: gap_dg_namelist_96).
+    static std::string _token(char* p) {
+        while (*p == ' ' || *p == '\t') ++p;
+        char* const start = p;
+        char* const end = _value_end(p);
+        return _unquote(std::string(start, end - start));
     }
 
     // Strip one layer of surrounding quotes, if present (the array run's
-    // values, whose quotes the whole-line scanner does not remove).
+    // values, whose quotes the whole-line scanner does not remove), and fold
+    // a DOUBLED delimiter back into one character: that is how a value which
+    // contains the delimiter is written (F2018 12.5.6.8, and the same rule
+    // reads it back), so `"a""a"` is the value `a"a`.
     static std::string _unquote(const std::string& s) {
         if (s.size() >= 2 && (s.front() == '\'' || s.front() == '"')
-            && s.back() == s.front())
-            return s.substr(1, s.size() - 2);
+            && s.back() == s.front()) {
+            const char q = s.front();
+            std::string out;
+            for (std::size_t i = 1; i + 1 < s.size(); ++i) {
+                if (s[i] == q && i + 2 < s.size() && s[i + 1] == q) ++i;
+                out.push_back(s[i]);
+            }
+            return out;
+        }
         return s;
     }
 
@@ -1025,14 +2356,231 @@ private:
 };
 
 // Convenience entry points
+// The DELIM= a connection states for CHARACTER output (F2018 12.5.6.8),
+// or the standard's default (QUOTE) when it states none.  ONE reading of the
+// setting for namelist output — the same ``unit_info.delim`` list-directed
+// output already consults in ``write.h``.
+inline char namelist_delimiter(int unit) {
+    std::string d;
+    if (unit > 0) {
+        try { d = f2c::units().get_info(unit).delim; } catch (...) {}
+    }
+    for (auto& c : d) c = (char)toupper((unsigned char)c);
+    if (d == "NONE") return '\0';
+    if (d == "APOSTROPHE") return '\'';
+    return '"';
+}
+
 inline namelist_write_builder write_namelist(int unit, const char* group_name) {
-    FILE* fp = f2c::units().get_fp(unit);
-    return namelist_write_builder(fp, group_name);
+    // A namelist group is defined only for a FORMATTED connection (F2018
+    // 12.6.4.8), so an unformatted one is the "bad form" error the builder
+    // reports — checked here because this is the one place that knows the
+    // unit.
+    bool unformatted = false;
+    if (unit > 0) {
+        try {
+            std::string f = f2c::units().get_info(unit).form;
+            for (auto& c : f) c = (char)toupper((unsigned char)c);
+            unformatted = (f == "UNFORMATTED");
+        } catch (...) {}
+    }
+    FILE* fp = unformatted ? nullptr : f2c::units().get_transfer_fp(unit);
+    return namelist_write_builder(fp, group_name, namelist_delimiter(unit),
+                                  false, unformatted);
 }
 
 inline namelist_read_builder read_namelist(int unit, const char* group_name) {
-    FILE* fp = f2c::units().get_fp(unit);
+    FILE* fp = f2c::units().get_transfer_fp(unit);
     return namelist_read_builder(fp, group_name);
+}
+
+// ═══════════════════════════════════════════════════════════════
+// NAMELIST through an INTERNAL FILE (F2018 12.6.2.2)
+//
+// An internal file's "unit" is a CHARACTER object: the records it holds are
+// its own characters, and for a CHARACTER ARRAY each ELEMENT is one record
+// (in array element order).  A NAMELIST group transfers to/from that file
+// exactly as it does to/from an external unit — the group text is the same —
+// so both directions are built on the SAME builders, over an in-memory
+// stream instead of a unit's FILE*:
+//
+//   * WRITE formats the group into a reusable memory stream, then places the
+//     records: one per element for an array, or — for a scalar, whose single
+//     record is the whole object — the records joined by one blank, which is
+//     the text gfortran produces (`character(30) :: line` with `n=123` holds
+//     `` " &STUFF  N=123        ,  /" ``).
+//   * READ assembles the object's characters into a stream (elements joined
+//     by the record separator) and hands it to ``fmemopen``, so the reader
+//     sees the same line-oriented stream it sees on a unit.
+//
+// Neither direction re-states a formatting or parsing rule: the group's
+// spelling lives in the builders above, in one place.
+// ═══════════════════════════════════════════════════════════════
+
+namespace _nml_internal {
+
+// Is this internal-file OBJECT an ARRAY of records, or one record?
+//
+// ``_nml_is_array_v`` asks for the container contract (``flat_elem`` +
+// ``size``), and a CHARACTER value has BOTH: ``fstring``'s ``flat_elem`` is
+// its character accessor, not an element of an array of strings.  So the
+// scalar CHARACTER spellings must be excluded here by name — the shape
+// predicate alone answers "array" for every one of them, and a scalar
+// internal file placed as an array of characters would lose its records.
+// (The builders' own ``add`` overloads are unaffected: a scalar CHARACTER
+// object binds the ``fstring<N>`` overload, which is more specialized than
+// the array template.)
+template<typename Target>
+inline constexpr bool object_is_array_v =
+    _nml_is_array_v<Target>
+    && !is_fstring_like<std::decay_t<Target>>::value;
+
+// Place a newline-separated record stream into an internal-file OBJECT.
+// An ARRAY takes one record per element (truncated to the element's length,
+// blank-filled, records past the last element discarded — the same rule
+// ``_sprintf_array_distribute`` applies, and it IS that function: a record
+// stream is a record stream whatever produced it).  A SCALAR is a single
+// record, so the records are joined by one blank and the result is blank-
+// padded/truncated to the object's own length.
+template<typename Target,
+         std::enable_if_t<object_is_array_v<Target>, int> = 0>
+inline void place(Target& target, const char* p, size_t n) {
+    _sprintf_array_distribute(target, p, n);
+}
+
+template<typename Target,
+         std::enable_if_t<!object_is_array_v<Target>, int> = 0>
+inline void place(Target& target, const char* p, size_t n) {
+    std::string rec;
+    size_t start = 0;
+    for (size_t i = 0; i <= n; ++i) {
+        if (i < n && p[i] != '\n') continue;
+        if (i == n && start == n) break;      // the stream's final newline
+        if (!rec.empty()) rec.push_back(' ');
+        rec.append(p + start, i - start);
+        start = i + 1;
+    }
+    const size_t cap = target.capacity();
+    std::memset(target.data(), ' ', cap);
+    if (rec.size() < cap) rec.append(cap - rec.size(), ' ');
+    std::memcpy(target.data(), rec.data(), cap);
+}
+
+// The character content an internal-file READ starts from: an array's
+// elements are its records (joined by the record separator), a scalar's
+// characters are one record.
+template<typename Target,
+         std::enable_if_t<object_is_array_v<Target>, int> = 0>
+inline std::string text_of(const Target& target) {
+    std::string s;
+    const int n = (int)target.size();
+    for (int i = 0; i < n; ++i) {
+        if (i) s.push_back('\n');
+        auto&& el = target.flat_elem(i);
+        s.append(el.data(), el.capacity());
+    }
+    return s;
+}
+
+template<typename Target,
+         std::enable_if_t<!object_is_array_v<Target>, int> = 0>
+inline std::string text_of(const Target& target) {
+    return std::string(target.data(), target.capacity());
+}
+
+} // namespace _nml_internal
+
+// A WRITE of a NAMELIST group into an internal file.  The builder is the
+// external one, held over a memory stream; the destructor places the records.
+template<typename Target>
+struct namelist_internal_write_builder {
+    char* _buf = nullptr;
+    size_t _size = 0;
+    FILE* _fp = nullptr;
+    Target& _target;
+    // Declared after ``_fp`` because its constructor needs it; the group is
+    // written by its own destructor, which runs BEFORE this object closes
+    // the stream (members are destroyed in reverse order, and ``flush`` is
+    // what ends the group).
+    std::unique_ptr<namelist_write_builder> _b;
+
+    namelist_internal_write_builder(Target& t, const char* group_name)
+        : _target(t) {
+        _fp = open_memstream(&_buf, &_size);
+        if (_fp) _b.reset(new namelist_write_builder(_fp, group_name, '"', true));
+    }
+    ~namelist_internal_write_builder() {
+        _b.reset();                    // flushes the stream and the ` /` record
+        if (!_fp) return;
+        fclose(_fp);                   // finalizes _buf/_size
+        _nml_internal::place(_target, _buf, _size);
+        std::free(_buf);
+    }
+    namelist_internal_write_builder(const namelist_internal_write_builder&) = delete;
+    namelist_internal_write_builder& operator=(const namelist_internal_write_builder&) = delete;
+
+    // Every object the group names takes the external builder's own overload
+    // (scalar, CHARACTER, array, derived-type-expanded leaf): forwarding to it
+    // is what keeps ONE spelling of a namelist value.
+    template<typename V>
+    namelist_internal_write_builder& add(const char* varname, const V& value) {
+        if (_b) _b->add(varname, value);
+        return *this;
+    }
+};
+
+// A READ of a NAMELIST group from an internal file: the object's characters
+// become the stream the external reader already knows how to consume.
+template<typename Target>
+struct namelist_internal_read_builder {
+    std::string _text;
+    FILE* _fp = nullptr;
+    Target& _target;
+    std::unique_ptr<namelist_read_builder> _b;
+
+    namelist_internal_read_builder(Target& t, const char* group_name)
+        : _text(_nml_internal::text_of(t)), _target(t) {
+        // ``fmemopen`` in "r" mode: the reader below only ever reads, and the
+        // buffer belongs to this object for its whole lifetime.
+        _fp = fmemopen(&_text[0], _text.size(), "r");
+        if (_fp) _b.reset(new namelist_read_builder(_fp, group_name));
+    }
+    // The reader's destructor assigns IOSTAT; the stream is closed after it,
+    // for the same member-order reason as the write builder's.
+    ~namelist_internal_read_builder() {
+        _b.reset();
+        if (_fp) fclose(_fp);
+    }
+    namelist_internal_read_builder(const namelist_internal_read_builder&) = delete;
+    namelist_internal_read_builder& operator=(const namelist_internal_read_builder&) = delete;
+
+    template<typename V>
+    namelist_internal_read_builder& add(const char* varname, V& value) {
+        if (_b) _b->add(varname, value);
+        return *this;
+    }
+    template<typename V>
+    namelist_internal_read_builder& iostat(V& v) {
+        if (_b) _b->iostat(v);
+        return *this;
+    }
+    // The external reader's two conditions, forwarded: an internal file has
+    // records and an end just like a unit (F2018 12.6.2.2), so its END= and
+    // IOSTAT= answer the same question the external form does.
+    bool was_eof() const { return _b ? _b->was_eof() : true; }
+    bool ok() const { return _b ? _b->ok() : false; }
+};
+
+template<typename Target>
+inline namelist_internal_write_builder<Target>
+write_namelist_internal(Target& target, const char* group_name) {
+    return namelist_internal_write_builder<Target>(target, group_name);
+}
+
+template<typename Target>
+inline namelist_internal_read_builder<Target>
+read_namelist_internal(Target& target, const char* group_name) {
+    return namelist_internal_read_builder<Target>(target, group_name);
 }
 
 } // namespace f2c

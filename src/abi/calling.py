@@ -12,6 +12,43 @@ from src.abi.mangle import DEFAULT_TARGET
 from src.cpp_ir.nodes import CppParam
 
 
+def value_copy_flag(param: Any, is_bind_c: bool) -> bool:
+    """Whether a dummy is a Fortran VALUE *copy* at the ``void*`` ABI.
+
+    F2018 8.5.9: VALUE makes the dummy a copy of the actual, so a definition
+    in the body must not reach the caller.  Under BIND(C) the whole argument
+    is passed by value instead (``CppParam.is_value``), which is a different
+    crossing; outside BIND(C) the slot still holds the actual's address and
+    the copy is made in the prologue (``CppParam.is_value_copy``).
+
+    The attribute is the DUMMY's, so every builder of a ``CppParam`` must ask
+    it — a top-level unit, an ENTRY point, and a CONTAINS child lowered to a
+    lambda.  Only the first did, so a VALUE dummy of an internal procedure
+    stayed by-reference and the body's assignment wrote through to the
+    caller (measured: gap_dg_value_1's ``integer(8), value :: i`` in the
+    internal ``bar``, which left the caller's ``i`` at 99).
+    """
+    return bool(getattr(param, 'is_value', False)) and not bool(is_bind_c)
+
+
+def ownership_attrs(sym: Any) -> dict:
+    """The ALLOCATABLE / INTENT(OUT) ABI attributes a dummy's SYMBOL declares.
+
+    One reader for the three places a ``CppParam`` is built (a top-level
+    unit, an ENTRY, and a CONTAINS child lowered to a lambda), so the three
+    spellings of one dummy cannot disagree about what the callee may do with
+    it — the lambda is a procedure in its own right and its INTENT(OUT)
+    allocatable dummy deallocates the caller's actual exactly like a
+    top-level one.
+
+    Both facts come from the symbol table, which is where the declaration
+    layer records them; nothing here re-reads the HIR.
+    """
+    intent = str(getattr(sym, 'intent', '')).upper()
+    return {"is_allocatable": bool(getattr(sym, 'is_allocatable', False)),
+            "is_intent_out": intent == "OUT"}
+
+
 def needs_hidden_char_len(is_assumed_char: bool, cpp_type: Any) -> bool:
     """True when a dummy parameter reserves a hidden CHARACTER length slot.
 
@@ -47,7 +84,13 @@ def needs_hidden_char_len(is_assumed_char: bool, cpp_type: Any) -> bool:
         # from LEN().  Reserving it here is what keeps the call site's
         # appended length aligned with the signature; the callee reads its
         # LEN() from the descriptor, not from this slot.
-        return cpp_type.length > 0 or cpp_type.allocatable
+        #
+        # A CHARACTER POINTER is the same shape, measured the same way:
+        # gfortran emits ``addprefix (character(kind=1)[1:*_str] * & str,
+        # integer(kind=8) * _str)`` with the call ``addprefix (&s, &.s)`` —
+        # the association object AND its length.
+        return (cpp_type.length > 0 or cpp_type.allocatable
+                or getattr(cpp_type, 'pointer_view', False))
     return False
 
 
@@ -272,8 +315,84 @@ def expand_void_params(params: Iterable[CppParam]) -> Tuple[List[str], List[str]
     _emit_scalar_derefs(void_params, used_void_names, deref_lines)
     _emit_array_derefs(void_params, used_void_names, deref_lines)
     _emit_assumed_char_derefs(assumed_char_params, used_void_names, deref_lines)
+    _emit_intent_out_deallocs(params, deref_lines)
+    _emit_intent_out_default_inits(params, deref_lines)
 
     return deref_lines, decl_lines
+
+
+def _emit_intent_out_default_inits(params: Iterable[CppParam],
+                                   deref_lines: List[str]) -> None:
+    """Re-apply a derived type's default initialization to INTENT(OUT) dummies.
+
+    F2018 8.5.10: an ``INTENT(OUT)`` dummy "becomes undefined on entry to the
+    procedure, except that any component that has default initialization
+    becomes defined with its default initialization".  The dummy denotes the
+    CALLER's object (15.5.2.4), so this is a write the caller observes.
+
+    Without it an ``INTENT(OUT)`` dummy kept whatever the caller's object last
+    held — measured on gap_dg_class_array_14, whose ``class(typ1),
+    intent(out), optional :: y1`` must reset ``i`` to its default 6 and left
+    it at the caller's 77 (STOP 1).
+
+    The DECISION is the declaration layer's (``resets_default_init``, carried
+    on the parameter); this only spells it.
+    """
+    from src.cpp_ir.cpp_types import CppNamedType
+    for p in params:
+        if not (p.is_void_ptr and p.resets_default_init):
+            continue
+        if not p.name:
+            continue
+        t = p.type
+        if not isinstance(t, CppNamedType) or not t.name:
+            continue
+        if p.is_optional:
+            # An OPTIONAL dummy has no unconditional binding (its slot may
+            # be null), so the entry action is guarded on the slot — the
+            # same reason the deref block leaves optional dummies inline.
+            vname = param_void_ptr_name(p)
+            deref_lines.append(
+                f"if ({vname}) *static_cast<{t.name}*>({vname}) = "
+                f"{t.name}{{}};")
+            continue
+        name = _safe_param_name(p)
+        deref_lines.append(f"{name} = {t.name}{{}};")
+
+
+def _emit_intent_out_deallocs(params: Iterable[CppParam],
+                              deref_lines: List[str]) -> None:
+    """Deallocate every ALLOCATABLE INTENT(OUT) dummy on entry.
+
+    F2018 8.5.10.2: on entry to a procedure, an INTENT(OUT) allocatable
+    dummy that is allocated is deallocated.  The dummy denotes the caller's
+    own object (F2018 15.5.2.4), so this is a write to the ACTUAL — the
+    caller observes it (``if (allocated(a)) stop`` after ``call assign(a)``).
+
+    Runs AFTER every deref so the binding it names exists, and only for
+    ALLOCATABLE — a non-allocatable INTENT(OUT) dummy is simply undefined on
+    entry and needs no statement.  A CHARACTER dummy is asked the same
+    question of its TYPE: an ALLOCATABLE CHARACTER dummy must be
+    deferred-length (F2018 C: ``character(len=n), allocatable`` is not a
+    legal dummy), so only the owning descriptor (``f2c::fortran_char``,
+    ``CppStringType`` with the deferred+allocatable pair) has the state this
+    statement writes.  A non-conforming declaration reaches here as a plain
+    assumed-length ``fstring_view``, which has no allocation state to clear.
+    """
+    from src.cpp_ir.cpp_types import (CppArrayType, CppStringType,
+                                      is_poly_cpp_type)
+    for p in params:
+        if not (p.is_void_ptr and p.is_allocatable and p.is_intent_out):
+            continue
+        if not p.name:
+            continue
+        t = p.type
+        if isinstance(t, CppArrayType):
+            t = t.element_type
+        if isinstance(t, CppStringType) \
+                and not (t.deferred and t.allocatable):
+            continue
+        deref_lines.append(f"{_safe_param_name(p)}.deallocate();")
 
 
 def _emit_scalar_derefs(void_params: Iterable[CppParam],
@@ -281,7 +400,8 @@ def _emit_scalar_derefs(void_params: Iterable[CppParam],
                         deref_lines: List[str]) -> None:
     """Phase 1: scalar derefs first (other params may depend on them)."""
     from src.cpp_ir.cpp_types import (
-        CppArrayType, is_scalar_descriptor_type, is_void_cpp_type,
+        CppArrayType, is_poly_cpp_type, is_ptr_array_descriptor_type,
+        is_scalar_descriptor_type, is_void_cpp_type,
     )
     from src.abi.types import type_to_string as _emit_type_str
     for p in void_params:
@@ -292,6 +412,15 @@ def _emit_scalar_derefs(void_params: Iterable[CppParam],
         if isinstance(p.type, CppArrayType):
             continue  # ALL arrays deferred to phase 2
         cpp_type_name = _emit_type_str(p.type)
+        # A ``class(*)`` dummy's slot holds the descriptor OBJECT, so its
+        # value IS the ABI object — the same reason a scalar descriptor is
+        # bound by REFERENCE below.  A by-value copy would make INTENT(OUT)
+        # deallocation (and every ALLOCATE/pointer association the body
+        # writes) act on a local nobody reads back, and would share the
+        # dynamic value's storage between two ``poly`` objects.
+        _is_descriptor = (is_scalar_descriptor_type(p.type)
+                          or is_ptr_array_descriptor_type(p.type)
+                          or is_poly_cpp_type(p.type))
         # Skip unconditional deref for OPTIONAL scalar params — they may be
         # nullptr.  The deref happens inline where needed.
         #
@@ -317,7 +446,7 @@ def _emit_scalar_derefs(void_params: Iterable[CppParam],
         # descriptor, and every use stays guarded by ``present_(_p_x)`` —
         # the same unconditional binding the OPTIONAL ARRAY and CHARACTER
         # branches below already emit for a descriptor-shaped dummy.
-        if p.is_optional and not is_scalar_descriptor_type(p.type):
+        if p.is_optional and not _is_descriptor:
             continue
         if p.is_bind_c_byaddr:
             # BIND(C) by-address: `T* _p_x` → typed ref under the Fortran
@@ -365,10 +494,50 @@ def _emit_scalar_derefs(void_params: Iterable[CppParam],
         # predicate — ``is_scalar_descriptor_type`` — decides both this and
         # the OPTIONAL skip above, so the two cannot disagree about which
         # dummies are descriptors.
-        if p.is_const and not is_scalar_descriptor_type(p.type):
+        if p.is_value_copy and not _is_descriptor:
+            # Fortran VALUE on a non-BIND(C) dummy (F2018 8.5.9): the dummy
+            # is a COPY, so a definition in the body is not visible to the
+            # caller.  The ABI slot is still ``void*`` (a native caller passes
+            # the address either way), so the copy is made here, where every
+            # other dummy is bound.  Without it the reference below aliased
+            # the caller's object and the body's assignment wrote through —
+            # measured on gap_dg_eoshift_3, whose ``integer, value :: shift``
+            # was clamped by the fixture's own statements and left the
+            # caller's loop variable permanently at its upper bound.
+            # ``const`` is the same read-only contract INTENT(IN) states, and
+            # it is what the standard makes true: an INTENT-implied dummy
+            # that is VALUE and not a pointer may not be defined.
+            deref_lines.append(
+                f"{cpp_type_name} {safe_pname} "
+                f"= *static_cast<{cpp_type_name}*>({vname});")
+        elif p.is_const and not _is_descriptor:
             deref_lines.append(
                 f"const {cpp_type_name} {safe_pname} "
                 f"= *static_cast<{cpp_type_name}*>({vname});")
+        elif _is_descriptor:
+            # A DESCRIPTOR-shaped dummy whose slot is null is not "absent":
+            # ``CALL SUB(NULL())`` passes a NULL pointer actual, and Fortran
+            # defines the dummy to be DISASSOCIATED — a state the body asks
+            # about (``ASSOCIATED(I)``) rather than a memory access.  Binding
+            # ``*static_cast<T*>(nullptr)`` is undefined and SEGV'd as soon as
+            # the body read it (measured: gap_dg_null_4).  A default-
+            # constructed descriptor IS the disassociated value, so a null
+            # slot binds that instead; a present slot still binds the
+            # caller's object.
+            _abs = f"_f2c_absent_{safe_pname}"
+            const_q = "const " if p.is_const else ""
+            # VALUE-initialized: "a default-constructed descriptor" is only
+            # the disassociated value when the type actually initializes its
+            # fields, and the array descriptors are plain structs whose
+            # members are indeterminate under default-initialization.  The
+            # declaration is emitted for EVERY optional descriptor, present
+            # or absent, so ``base()``/``data()`` of the branch not taken was
+            # a coin toss (measured: gap_dg_internal_pack_4 stopped only on
+            # some runs).
+            deref_lines.append(f"{cpp_type_name} {_abs}{{}};")
+            deref_lines.append(
+                f"{const_q}{cpp_type_name}& {safe_pname} = "
+                f"{vname} ? *static_cast<{cpp_type_name}*>({vname}) : {_abs};")
         else:
             const_q = "const " if p.is_const else ""
             deref_lines.append(
@@ -547,6 +716,31 @@ def _emit_array_derefs(void_params: Iterable[CppParam],
             continue
 
         n = len(p.type.extents)
+        # An UNLIMITED POLYMORPHIC array dummy ALWAYS binds the tag-carrying
+        # descriptor (``f2c::poly_array<N>``), whatever its shape: the CALL
+        # SITE builds exactly that object for any ``class(*)`` array actual
+        # (``abi.call_lowering.poly_array_arg``), and the descriptor carries
+        # both the dynamic type and the run-time shape.  Binding an
+        # EXPLICIT-shape one as ``f2c::array<f2c::poly, N>`` — what the
+        # generic arm below would produce — made the callee read the
+        # descriptor's own bytes as elements (measured:
+        # gap_dg_unlimited_polymorphic_18's ``class(*), intent(in) :: vec(n)``
+        # read element 3's ``poly`` from the descriptor header, so SELECT TYPE
+        # took the CLASS DEFAULT branch).
+        from src.cpp_ir.cpp_types import is_poly_cpp_type
+        if is_poly_cpp_type(p.type.element_type):
+            desc_type = f"f2c::poly_array<{n}>"
+            if p.is_optional:
+                _abs = f"_f2c_absent_{safe_pname}"
+                deref_lines.append(f"{desc_type} {_abs}{{}};")
+                deref_lines.append(
+                    f"{desc_type}& {safe_pname} = {vname} "
+                    f"? *{_boundary_cast(p, desc_type, vname)} : {_abs};")
+                continue
+            deref_lines.append(
+                f"{desc_type}& {safe_pname} "
+                f"= *{_boundary_cast(p, desc_type, vname)};")
+            continue
         # Assumed-shape arrays → bind the native-Fortran descriptor view.
         # The unified assumed-shape ABI: the slot is a pointer to a
         # ``f2c::fortran_array<T, N>`` (byte-exact mirror of the gfortran/
@@ -558,7 +752,38 @@ def _emit_array_derefs(void_params: Iterable[CppParam],
         # shape.
         if getattr(p.type, 'is_assumed_shape', False):
             from src.type_mapping import fortran_descriptor_type_name
-            desc_type = fortran_descriptor_type_name(elem_type, n)
+            from src.cpp_ir.cpp_types import is_poly_cpp_type
+            # An ASSUMED-RANK dummy (``x(..)``) has NO compile-time rank: it
+            # binds the RANK-ERASED descriptor form (``Rank == 0``), whose
+            # accessors read rank/extent/lbound from the header the caller
+            # wrote.  The rank of this dummy's own declaration is not a rank
+            # at all — spelling it would make the callee believe a runtime
+            # fact it cannot know (``rank(x)`` = a constant, ``size(x)`` the
+            # wrong product).
+            desc_rank = 0 if getattr(p.type, 'is_assumed_rank', False) else n
+            if is_poly_cpp_type(p.type.element_type):
+                # UNLIMITED POLYMORPHIC array dummy: its slot is the
+                # tag-carrying array descriptor, which also carries the shape
+                # (``runtime/f2c_class_desc.h``).
+                desc_type = f"f2c::poly_array<{n}>"
+            else:
+                desc_type = fortran_descriptor_type_name(elem_type, desc_rank)
+            if p.is_optional:
+                # An OPTIONAL assumed-shape dummy may arrive ABSENT (a null
+                # slot, or a forwarded absent dummy).  Binding
+                # ``*static_cast<...>(nullptr)`` is undefined and read as a
+                # descriptor as soon as the body touches it; the empty
+                # descriptor is the disassociated shape every use then sees,
+                # and ``present_(_p_x)`` remains the presence answer.
+                _abs = f"_f2c_absent_{safe_pname}"
+                # VALUE-initialized — see the scalar-descriptor arm above:
+                # an absent descriptor must be the disassociated value, and
+                # only a value-initialized one is.
+                deref_lines.append(f"{desc_type} {_abs}{{}};")
+                deref_lines.append(
+                    f"{desc_type}& {safe_pname} = {vname} "
+                    f"? *{_boundary_cast(p, desc_type, vname)} : {_abs};")
+                continue
             deref_lines.append(
                 f"{desc_type}& {safe_pname} "
                 f"= *{_boundary_cast(p, desc_type, vname)};")
@@ -575,6 +800,7 @@ def _emit_assumed_char_derefs(assumed_char_params: Iterable[CppParam],
     """Deref assumed-CHARACTER params with a hidden-length fixup."""
     from src.cpp_ir.cpp_types import CppArrayType
     from src.cpp_ir.cpp_types import CppStringType as _CppStrT
+    from src.cpp_ir.cpp_types import is_ptr_array_descriptor_type
     from src.type_mapping import (
         fstring_view_type_name, fstrs_view_type_name, f2c_len_type_name,
         fortran_descriptor_type_name,
@@ -583,6 +809,26 @@ def _emit_assumed_char_derefs(assumed_char_params: Iterable[CppParam],
         vname = param_void_ptr_name(p, used_void_names)
         used_void_names.add(vname)
         safe_pname = _safe_param_name(p)
+
+        def _src(obj_type: str) -> str:
+            """The OBJECT expression this dummy's slot denotes.
+
+            An OPTIONAL dummy may arrive ABSENT — a null slot, or an absent
+            dummy forwarded (F2018 15.5.2.12) — and dereferencing null is
+            undefined, so the absent case binds a value-initialized object of
+            the same type: the disassociated/no-storage value every use then
+            reads, with ``present_(_p_x)`` still the presence answer.  This is
+            the same rule the numeric assumed-shape arm states
+            (``_f2c_absent_<name>``), applied here because a CHARACTER dummy
+            has its own binding table and had no OPTIONAL arm at all
+            (measured: gap_dg_zero_sized_14's ``call all_missing()`` SEGV'd
+            at the first CHARACTER deref under ifort).
+            """
+            if not p.is_optional:
+                return f"*static_cast<{obj_type}*>({vname})"
+            _abs = f"_f2c_absent_{safe_pname}"
+            deref_lines.append(f"{obj_type} {_abs}{{}};")
+            return f"({vname} ? *static_cast<{obj_type}*>({vname}) : {_abs})"
         # The slot name is the single-authority derivation
         # (hidden_len_param_name); the resolved-length local is its
         # ``_safe`` sibling.  Both must key on the SAME C++-safe dummy name
@@ -599,6 +845,11 @@ def _emit_assumed_char_derefs(assumed_char_params: Iterable[CppParam],
         deref_lines.append(
             f"{f2c_len_type_name()} {hidden_len_safe_name(safe_pname)}"
             f" = {len_var};")
+        # A dummy whose DECLARATION states its length uses THAT, not the
+        # ABI slot's (the actual's) value — F2018 8.5.8.  The expression is
+        # already rendered in this scope (``unit_hir.build_unit_params``).
+        _bound_len = (getattr(p, 'assumed_char_len_expr', '') or
+                      hidden_len_safe_name(safe_pname))
         # An ARRAY whose elements carry an assumed length is bound as the
         # element-typed view, NOT as one flat fstring_view.  The hidden
         # length argument carries the ELEMENT length (verified against
@@ -646,12 +897,22 @@ def _emit_assumed_char_derefs(assumed_char_params: Iterable[CppParam],
                 # named 'resize').  Read-only dummies keep the plain view.
                 _binder = (as_alloc_char_array_fn_name() if p.is_allocatable
                            else as_char_array_fn_name())
+                # The declaration's own lower bounds, when it wrote any: an
+                # assumed-shape dummy is 1-based, but ``a(3:)`` declares 3 and
+                # LBOUND of the dummy answers the declared bound whatever the
+                # actual's is (F2018 8.5.3.3).
+                _lbs = [str(b) for b in
+                        (getattr(p.type, 'lower_bounds', None) or [])]
+                _lbs_s = ""
+                if _lbs and any(_b not in ("1", "") for _b in _lbs):
+                    _lbs_s = (", {" + ", ".join(
+                        f"static_cast<ptrdiff_t>({b})" for b in _lbs) + "}")
                 deref_lines.append(
                     f"{fstrs_view_type_name()} {safe_pname}"
                     f" = {_binder}("
-                    f"*static_cast<{fortran_descriptor_type_name(fstring_type_name(0), _rank)}*>"
-                    f"({vname}), "
-                    f"static_cast<size_t>({hidden_len_safe_name(safe_pname)}));")
+                    f"{_src(fortran_descriptor_type_name(fstring_type_name(0), _rank))}, "
+                    f"static_cast<size_t>({_bound_len})"
+                    f"{_lbs_s});")
                 continue
             _ty = fstrs_view_type_name()
             # The SHAPE is the dummy's own declared extents, one per
@@ -678,11 +939,21 @@ def _emit_assumed_char_derefs(assumed_char_params: Iterable[CppParam],
             # initialization narrowing conversion.
             _dims = ("{" + ", ".join(
                 f"static_cast<ptrdiff_t>({e})" for e in _extents) + "}")
+            # The DECLARATION's lower bounds, when it wrote any: an
+            # assumed-shape dummy is 1-based by default, but ``a(3:)``
+            # declares 3 and LBOUND of that dummy answers 3 whatever the
+            # actual's own bounds are (F2018 8.5.3.3).
+            _lbs = [str(b) for b in
+                    (getattr(p.type, 'lower_bounds', None) or [])]
+            _lbs_s = ""
+            if _lbs and any(_b not in ("1", "1_re", "") for _b in _lbs):
+                _lbs_s = (", {" + ", ".join(
+                    f"static_cast<ptrdiff_t>({b})" for b in _lbs) + "}")
             deref_lines.append(
                 f"{_ty} {safe_pname}"
                 f"(static_cast<char*>({vname}), "
-                f"{hidden_len_safe_name(safe_pname)}, "
-                f"{_dims});")
+                f"{_bound_len}, "
+                f"{_dims}{_lbs_s});")
             continue
         # A deferred-length ALLOCATABLE/POINTER CHARACTER scalar dummy is the
         # DESCRIPTOR object itself, not a view over a caller buffer: the
@@ -699,9 +970,34 @@ def _emit_assumed_char_derefs(assumed_char_params: Iterable[CppParam],
             from src.type_mapping import fortran_char_type_name
             deref_lines.append(
                 f"{fortran_char_type_name()}& {safe_pname} "
-                f"= *static_cast<{fortran_char_type_name()}*>({vname});")
+                f"= {_src(fortran_char_type_name())};")
+            continue
+        if isinstance(p.type, _CppStrT) and getattr(p.type, 'pointer_view',
+                                                   False):
+            # A CHARACTER POINTER dummy: the slot carries the (address,
+            # length) association OBJECT itself, so the body binds that
+            # object — not a fresh view over the first characters of
+            # whatever the slot happens to point at.
+            deref_lines.append(
+                f"{fstring_view_type_name()}& {safe_pname} "
+                f"= {_src(fstring_view_type_name())};")
+            continue
+        # A CHARACTER ARRAY POINTER/ALLOCATABLE dummy
+        # (``character(len=*), pointer :: o(:)``): the slot is the array
+        # DESCRIPTOR (``f2c::ptr_array``), so the body binds that object.
+        # The hidden ELEMENT length still travels in the ABI slot and is
+        # what the descriptor's elements were built with, but the pointer
+        # itself is the descriptor — binding it as a flat view over the
+        # first characters made LBOUND/UBOUND and the section write act on
+        # a one-dimensional character, not on the array
+        # (measured: gap_dg_pr55086_1's ``lbound<f2c_i4>(fstring_view&)``).
+        if is_ptr_array_descriptor_type(p.type):
+            from src.abi.types import type_to_string as _pa_tts
+            _pa_ty = _pa_tts(p.type)
+            deref_lines.append(
+                f"{_pa_ty}& {safe_pname} = {_src(_pa_ty)};")
             continue
         _ty = fstring_view_type_name()
         deref_lines.append(
             f"{_ty} {safe_pname}"
-            f"(static_cast<char*>({vname}), {hidden_len_safe_name(safe_pname)});")
+            f"(static_cast<char*>({vname}), {_bound_len});")

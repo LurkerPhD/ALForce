@@ -82,7 +82,7 @@ def _is_fixed_format(filepath: str) -> bool:
         _FORT_C_CONSTRUCTS = {'DO', 'IF', 'SELECT', 'WHERE', 'FORALL',
                               'INTERFACE', 'BLOCK', 'ASSOCIATE', 'TYPE'}
         try:
-            with open(filepath, 'r', encoding='utf-8', errors='replace') as f:
+            with open(filepath, 'r', encoding='utf-8', errors='surrogateescape') as f:
                 for line in f:
                     stripped = line.rstrip('\n\r')
                     if stripped and stripped[0] in 'Cc*':
@@ -106,6 +106,21 @@ def _is_fixed_format(filepath: str) -> bool:
                             next_tok = tokens[1].split('(', 1)[0].upper()
                             if next_tok in _FORT_C_CONSTRUCTS:
                                 continue
+                        # The marker is only a COMMENT when what follows it is
+                        # comment TEXT.  A free-form STATEMENT may open with a
+                        # variable named ``c`` in column 1, and then what
+                        # follows the name is the statement's own operator:
+                        # ``c = "BLUBB"`` is an assignment, not a fixed-format
+                        # comment.  Reading it as one dropped the line AND
+                        # switched the whole file to fixed format, which then
+                        # ate six columns off every following line — the
+                        # module's body came out as ``te(c(-1:n-2))cate(c)``
+                        # (measured: gap_dg_pr15324, whose conversion produced
+                        # no HIR units at all).
+                        _after_marker = stripped[1:]
+                        if re.match(r"\s*(=|\(|%|,|::|=>)",
+                                    _after_marker):
+                            continue
                         if keyword not in _FORT_C_KEYWORDS:
                             return True
         except OSError as e:
@@ -938,7 +953,7 @@ def _inline_includes(text: str, filepath: str,
                 out.append(line)
                 continue
             try:
-                with open(inc_path, "r", encoding="utf-8", errors="replace") as f:
+                with open(inc_path, "r", encoding="utf-8", errors="surrogateescape") as f:
                     inc_text = f.read()
                 # Normalize line endings
                 inc_text = inc_text.replace("\r\n", "\n").replace("\r", "\n")
@@ -994,7 +1009,7 @@ def preprocess_file(filepath: str, include_dirs: Optional[List[str]] = None,
     if source_dir not in include_dirs:
         include_dirs = [source_dir] + include_dirs
 
-    with open(filepath, "r", encoding="utf-8", errors="replace") as f:
+    with open(filepath, "r", encoding="utf-8", errors="surrogateescape") as f:
         raw_text = f.read()
 
     fpp = _detect_fpp(raw_text)

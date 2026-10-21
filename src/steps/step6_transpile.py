@@ -106,10 +106,12 @@ def _write_output_files(emitted: dict, inplace: bool, src_dir_map: dict,
             p_cpp = os.path.join(src_dir_map.get(base, ""), f"{base}.cpp")
             p_h = os.path.join(src_dir_map.get(base, ""), f"{base}.h")
 
-        with open(p_cpp, "w") as f:
+        with open(p_cpp, "w", encoding="utf-8",
+                  errors="surrogateescape") as f:
             f.write(cpp_src)
             outputs.append(p_cpp)
-        with open(p_h, "w") as f:
+        with open(p_h, "w", encoding="utf-8",
+                  errors="surrogateescape") as f:
             f.write(hdr_src)
             outputs.append(p_h)
         line_map = src.get("map")
@@ -138,7 +140,8 @@ def _write_fallback_headers(errors: list, output_dir: str,
         hdr_path = os.path.join(output_dir, f"{rel_base}.h")
         os.makedirs(os.path.dirname(hdr_path), exist_ok=True)
         func_names = _scan_source(sp)
-        with open(hdr_path, "w") as f:
+        with open(hdr_path, "w", encoding="utf-8",
+                  errors="surrogateescape") as f:
             f.write(_fallback_header(os.path.basename(sp), func_names))
         outputs.append(hdr_path)
         print(f"  [FAIL] {rel_base}.cpp — generator error, no .cpp produced",
@@ -151,7 +154,8 @@ def _write_shared_headers(shared: dict, output_dir: str,
     for fname, content in shared.items():
         p = os.path.join(output_dir, fname)
         os.makedirs(os.path.dirname(p), exist_ok=True)
-        with open(p, "w") as f:
+        with open(p, "w", encoding="utf-8",
+                  errors="surrogateescape") as f:
             f.write(content)
             outputs.append(p)
 

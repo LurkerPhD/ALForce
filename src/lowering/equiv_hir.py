@@ -13,14 +13,15 @@ from src.hir.nodes import HirSymbol
 from src.symbol_table import ScopedSymbolTable
 
 from src.pipeline_utils import try_int as _try_int
-from src.cpp_ir.nodes import CppStatement, CppVarDecl
+from src.cpp_ir.nodes import (CppStatement, CppVarDecl, CppIf, CppExprStmt,
+                              CppGlobalVar)
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppStringType, CppArrayType,
-                                  CppType, CppReferenceType,
+                                  CppType, CppReferenceType, CppNamedType,
                                   CppTemplateType, CppPointerType, KIND_COMMON_REF)
 from src.cpp_ir.expressions import (
     CppTemplateInstantiation, CppDeref, CppReinterpretCast,
     CppPtrAdd, CppVariableRef, CppDataRef, CppAddrOf, CppLiteral,
-    CppFortranArrayRef,
+    CppFortranArrayRef, CppUnaryOp, CppBinaryOp, CppMemberAccess,
 )
 from src.abi.mangle import safe_ident
 from src.cpp_ir.cpp_types import is_void_cpp_type
@@ -1213,6 +1214,15 @@ class _EquivEmit:
     symtab: Any
     int_width: int
     common_member_dims: dict
+    #: Name prefix that makes the shared-storage buffers unique WITHIN ONE
+    #: FILE.  Two procedures of one file may each declare an EQUIVALENCE
+    #: group over the same name (``equivalence (b, a(3))`` in two different
+    #: subroutines); the buffers of both are hoisted to file scope, so a name
+    #: derived from the root ALONE named one object twice — a redefinition
+    #: of the storage, where Fortran has two (measured: gap_dg_equiv_7).
+    #: The unit name is the owner, exactly as it is for every other
+    #: file-scope local (``_disambiguate_file_scope_names``).
+    buffer_scope: str = ""
 
     # ── Computed by the setup phase ──
     aliased_names: set = field(default_factory=set)
@@ -1233,6 +1243,15 @@ class _EquivEmit:
     # DATA-init values for group members (lowercased Fortran name → rendered
     # C++ value) — applied to the char buffer as a compile-time initializer.
     equiv_data_inits: dict = field(default_factory=dict)
+    #: ``{struct_name_lower: [(component, rendered_default), ...]}`` — the
+    #: COMPONENT DEFAULTS of every derived type the unit can equivalence, in
+    #: declaration order.  A derived-type member is bound as a reference into
+    #: the primary's storage, so its object is never constructed and F2018
+    #: 7.5.9's component default-initialization would never run; these are
+    #: replayed through the alias once (see ``_emit_member_type_defaults``).
+    #: The table is built from ``ctx.struct_defs`` — the same authority the
+    #: struct emitter declares the defaults from.
+    struct_defaults: dict = field(default_factory=dict)
     # Lowercased C++ declaration names whose DATA init was applied as a
     # compile-time static initializer of the shared storage carrier (array
     # primary) — the runtime write-through assignment for these aliases must
@@ -1693,6 +1712,55 @@ def _emit_other_primary_views(em: _EquivEmit, comp: List[str], root: str,
         _emit_other_array_view(em, rp, buf_name, rp_off, rp_sym)
 
 
+def _elem_size_expr(t: Optional[CppType]) -> Optional[str]:
+    """C++ expression for an element's byte size, when this layer must not
+    compute it.
+
+    A DERIVED type's byte size is its C++ layout — member order, padding and
+    alignment — and only the C++ compiler knows it.  The numeric
+    ``_elem_byte_size`` fallback (4) stands in for "unknown", which is right
+    for a scalar probe and WRONG for storage sizing: an EQUIVALENCE buffer
+    sized from it is smaller than the member it must hold, and every write
+    through the larger alias runs off the end (measured:
+    gap_dg_char_length_15's ``type t; integer i; character(9) c`` — 16 bytes
+    per element — sized its 4-element buffer at 16 bytes).
+
+    ``sizeof`` is the authority the C++ side already uses for byte-identical
+    layout (AGENTS.md invariant 3), so the buffer states it instead of
+    guessing.  ``None`` for every type this layer sizes numerically.
+    """
+    if t is None:
+        return None
+    if isinstance(t, CppArrayType):
+        inner = _elem_size_expr(t.element_type)
+        if inner is None:
+            return None
+        dims = []
+        for e in t.extents or []:
+            ev = _try_int(e)
+            if ev is None:
+                return None            # symbolic extent: caller's own path
+            dims.append(str(ev))
+        if not dims:
+            return None
+        return "(" + " * ".join([inner] + dims) + ")"
+    if isinstance(t, CppNamedType):
+        name = _cpp_type_name(t)
+        return f"sizeof({name})" if name else None
+    return None
+
+
+def _equiv_buf_name(em: _EquivEmit, key: str) -> str:
+    """The file-scope name of the shared-storage buffer for *key*.
+
+    Scoped by the OWNING unit when one is known, so two procedures of a file
+    that each redirect an EQUIVALENCE chain over the same name get two
+    buffers instead of one redefinition (see ``_EquivEmit.buffer_scope``).
+    """
+    scope = (em.buffer_scope or "").strip().lower()
+    return f"_f2c_equiv_{scope}_{key}" if scope else f"_f2c_equiv_{key}"
+
+
 def _build_component_buffers(em: _EquivEmit) -> None:
     """Pre-create shared buffers for equivalence chains needing redirect.
 
@@ -1715,8 +1783,24 @@ def _build_component_buffers(em: _EquivEmit) -> None:
         if has_symbolic and sym_str:
             extent_str = sym_str
         else:
-            extent_str = str(layout_extent)
-        buf_name = f"_f2c_equiv_{root}"
+            # A DERIVED-type member's byte size is its C++ layout, which only
+            # the compiler knows (see ``_elem_size_expr``): the buffer states
+            # ``sizeof`` for it instead of a numeric guess, so a shared
+            # storage area can never be declared smaller than a member.
+            _sizes = [_elem_size_expr(em.declared.get(v)) for v in pos]
+            if any(sz is not None for sz in _sizes):
+                # The largest member needs the space, and "largest" is a
+                # RUNTIME comparison of the sizes — ``std::max`` over them,
+                # never a ``>`` join (which is a comparison, i.e. an array of
+                # size 1 — measured here as a one-byte buffer for a 64-byte
+                # alias).
+                extent_str = "std::max({" + ", ".join(
+                    sz if sz is not None
+                    else str(_elem_byte_size(em.declared.get(v)))
+                    for v, sz in zip(pos, _sizes)) + "})"
+            else:
+                extent_str = str(layout_extent)
+        buf_name = _equiv_buf_name(em, root)
         _register_component_buffers(
             em, comp, root, buf_name, extent_str, layout_low, pos,
             has_symbolic)
@@ -1837,7 +1921,7 @@ def _emit_char_group_buffer(em: _EquivEmit, group: List[Any], primary_low: str,
     buf_size = max((max_off - off) + byte_len for _, byte_len, off in entries)
     if has_substr:
         buf_size += 1
-    buf_name = f"_f2c_equiv_{primary_low}"
+    buf_name = _equiv_buf_name(em, primary_low)
     for vl, _, off in entries:
         em.char_buf_info[vl] = (buf_name, max_off, off)
     buf_decl = CppVarDecl(
@@ -2392,7 +2476,7 @@ def _array_view_pair_buffer(em: _EquivEmit, primary_low: str, mlow: str,
                             prim_sym2: Optional[HirSymbol], alias_off: Any
                             ) -> Tuple[str, Any]:
     """(addr_prim, alias_off) into a dedicated per-pair buffer."""
-    buf_name = f"_f2c_equiv_{primary_low}_{mlow}"
+    buf_name = _equiv_buf_name(em, f"{primary_low}_{mlow}")
     if not dedup_stmt_by_text(em.alias_stmts, buf_name):
         em.alias_stmts.insert(0, CppVarDecl(
             name=buf_name,
@@ -2636,7 +2720,7 @@ def _char_aliased_new_buffer(em: _EquivEmit, primary_low: str, mlow: str,
                              elem_sz: int) -> str:
     """Create a dedicated per-pair buffer and re-declare the primary."""
     buf_size = max(p_len, alias_total * elem_sz)
-    buf_name = f"_f2c_equiv_{primary_low}_{mlow}"
+    buf_name = _equiv_buf_name(em, f"{primary_low}_{mlow}")
     if not dedup_stmt_by_text(em.alias_stmts, buf_name):
         em.alias_stmts.insert(0, CppVarDecl(
             name=buf_name,
@@ -2816,7 +2900,7 @@ def _emit_char_group_all_starts_refs(em: _EquivEmit, group: List[Any],
     p_len = _char_length(prim_type)
     m_len = _char_length(mtype)
     buf_size = max(p_off + p_len, m_off + m_len) + 1
-    buf_name = f"_f2c_equiv_{primary_low}_{mlow}"
+    buf_name = _equiv_buf_name(em, f"{primary_low}_{mlow}")
     if not dedup_stmt_by_text(em.alias_stmts, buf_name):
         em.alias_stmts.insert(0, CppVarDecl(
             name=buf_name,
@@ -2896,7 +2980,7 @@ def _char_group_common_or_buffer(em: _EquivEmit, primary_low: str, mlow: str,
                     name=_cpp_decl_name(primary_low, em.symtab)))))
     else:
         max_len = max(_char_length(prim_type), _char_length(mtype))
-        buf_name = f"_f2c_equiv_{primary_low}_{mlow}"
+        buf_name = _equiv_buf_name(em, f"{primary_low}_{mlow}")
         if not dedup_stmt_by_text(em.alias_stmts, buf_name):
             em.alias_stmts.insert(0, CppVarDecl(
                 name=buf_name,
@@ -2938,6 +3022,45 @@ def _emit_unindexed_fallback(em: _EquivEmit, safe_mlow: str, cpp_name: str,
         em.alias_stmts.append(_make_ref_decl(
             cpp_name, safe_mlow,
             CppAddrOf(inner=CppVariableRef(name=safe_primary_name))))
+    _emit_member_type_defaults(em, safe_mlow, cpp_name, primary_low)
+
+
+def _emit_member_type_defaults(em: _EquivEmit, safe_mlow: str,
+                               struct_name: str, primary_low: str) -> None:
+    """Apply a DERIVED member's component defaults to the shared storage.
+
+    A derived-type object in an EQUIVALENCE group is bound as a reference
+    into the primary's storage, so its own construction never runs — and a
+    component's declared default (``character(3) :: chr = "wxy"``) is
+    therefore never written, leaving the primary's bytes where gfortran
+    puts the default.  The defaults are component properties of the MEMBER's
+    TYPE (``ctx.struct_defs``, the same authority the struct emitter reads),
+    so they are replayed through the alias once, guarded so a value the
+    program stores between calls is not reset on re-entry (F2018: default
+    initialization happens when the object is constructed, not per call).
+    """
+    entries = em.struct_defaults.get(struct_name.lower()) if em.struct_defaults else None
+    if not entries:
+        return
+    from src.abi.mangle import safe_ident as _si
+    guard = f"_f2c_equiv_init_{em.buffer_scope.lower()}_{primary_low}" \
+        if em.buffer_scope else f"_f2c_equiv_init_{primary_low}"
+    body: List[CppStatement] = []
+    for member_name, init_text in entries:
+        body.append(CppExprStmt(expr_obj=CppBinaryOp(
+            left=CppMemberAccess(target=CppVariableRef(name=safe_mlow),
+                                 member=_si(member_name)),
+            op=" = ",
+            right=CppLiteral(value=init_text))))
+    body.append(CppExprStmt(expr_obj=CppBinaryOp(
+        left=CppVariableRef(name=guard), op=" = ",
+        right=CppLiteral(value="true"))))
+    em.alias_stmts.append(CppVarDecl(
+        name=guard, type=CppFundamentalType("bool", 1), init="false",
+        is_static=True))
+    em.alias_stmts.append(CppIf(
+        cond_obj=CppUnaryOp(op="!", operand=CppVariableRef(name=guard)),
+        then_body=body))
 
 
 def _emit_member_unindexed(em: _EquivEmit, group: List[Any], member: Any,
@@ -3224,7 +3347,9 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                        symtab: Optional[ScopedSymbolTable] = None,
                        int_width: int = 4,
                        common_member_dims: Optional[dict] = None,
-                       equiv_data_inits: Optional[dict] = None
+                       equiv_data_inits: Optional[dict] = None,
+                       buffer_scope: str = "",
+                       struct_defaults: Optional[dict] = None
                        ) -> Tuple[Set[str], Set[str]]:
     """Emit EQUIVALENCE reference aliases as CppExprStmts.
 
@@ -3251,7 +3376,9 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
         body_stmts=body_stmts, equiv_groups=equiv_groups, declared=declared,
         symtab=symtab, int_width=int_width,
         common_member_dims=common_member_dims,
-        equiv_data_inits=equiv_data_inits or {})
+        equiv_data_inits=equiv_data_inits or {},
+        buffer_scope=buffer_scope,
+        struct_defaults=struct_defaults or {})
     _setup_equiv_emit(em)
     _build_component_buffers(em)
     _build_char_buffers(em)
@@ -3268,3 +3395,297 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
     # NOT re-declare them; and the member names whose DATA init was applied
     # as a static initializer (the caller suppresses the runtime write).
     return em.buffer_redirect_primaries, em.static_data_inited
+
+
+# ═══════════════════════════════════════════════════════════════════
+# MODULE-scope storage association (COMMON / EQUIVALENCE in a MODULE)
+# ═══════════════════════════════════════════════════════════════════
+#
+# A COMMON or EQUIVALENCE declared in a MODULE declares the module's NAMES
+# over storage the module does not own as independent objects: the bytes
+# belong to the COMMON block, or to the equivalence component's shared
+# sequence.  Emitting each name as its own ``F2C_ABI_MODULE(mod, name)``
+# object (the module-global path) therefore breaks the aliasing — the names
+# become independent storage and every read/write through one is invisible
+# to the others (gap_dg_module_equivalence_2, gap_dg_module_blank_common,
+# gap_dg_module_commons_3).
+#
+# The representation below keeps the cross-TU ABI intact: the NAME stays the
+# exported symbol, but it is exported as a C++ REFERENCE bound to the shared
+# storage, and every translation unit declares it as a reference too (the
+# type is part of the export).  The storage itself is
+#   * the COMMON block object the block header already defines
+#     (``F2C_ATTR_COMMON char blk_[N]``, the same ELF common symbol a
+#     native Fortran object contributes), or
+#   * one component object: an existing member that already spans the whole
+#     component, or a synthetic ``_f2c_equiv_*`` buffer owned by this TU.
+# A reference cannot cross a TU as storage, which is exactly why the storage
+# is a real object and only the VIEWS are references.
+
+def _module_elem_byte_size(t: Optional[CppType]) -> int:
+    """Statically known element width, or 0 when the type does not state one.
+
+    ``_elem_byte_size`` falls back to the build's INTEGER width for a type it
+    cannot size (it is written for aliases whose stride must always be some
+    number).  A MODULE component's layout must not take that fallback: a
+    wrong stride here silently misplaces every later member, so a type
+    without a stated width (a named/derived type, a runtime template) has no
+    static layout at all and the component is left alone.
+    """
+    if isinstance(t, CppStringType):
+        return t.length if t.length > 0 else 0
+    if isinstance(t, CppFundamentalType):
+        return t.size if t.size > 0 else 0
+    if isinstance(t, CppArrayType):
+        return _module_elem_byte_size(t.element_type)
+    return 0
+
+
+def _module_member_byte_len(em: _EquivEmit, name_low: str) -> int:
+    """Byte length of one module variable's whole storage (0 = not static)."""
+    mt = em.declared.get(name_low)
+    if mt is None:
+        return 0
+    sz = _module_elem_byte_size(mt)
+    if sz <= 0:
+        return 0
+    if isinstance(mt, CppArrayType):
+        total = 1
+        for ds in (getattr(mt, 'extents', None) or []):
+            dv = _try_int(ds)
+            if dv is None or dv <= 0:
+                return 0  # symbolic / empty extent: no static layout
+            total *= dv
+        return total * sz
+    return sz
+
+
+def _module_equiv_components(equiv_groups: List[list],
+                             declared: Dict[str, CppType]
+                             ) -> List[Tuple[List[list], List[str], str]]:
+    """(groups, members, root) per EQUIVALENCE component of one module.
+
+    A component is the transitive closure of the groups tied together by a
+    shared member (``(a(1),b(2))`` and ``(b(4),c(1))`` are ONE storage
+    sequence).  Components whose layout is not statically knowable (a
+    symbolic extent, or a member the module does not declare) are skipped:
+    the caller then keeps the previous emission for those names rather than
+    inventing a byte layout.
+    """
+    if not equiv_groups:
+        return []
+    declared = {k.lower(): v for k, v in declared.items()}
+    components = _build_equiv_no_anchor_components(equiv_groups)
+    out: List[Tuple[List[list], List[str], str]] = []
+    for root in sorted(components):
+        comp = sorted(components[root])
+        if any(m not in declared for m in comp):
+            continue
+        comp_set = set(comp)
+        groups = [g for g in equiv_groups
+                  if any(isinstance(m, dict)
+                         and (m.get("name") or "").lower() in comp_set
+                         for m in g)]
+        out.append((groups, comp, root))
+    return out
+
+
+def _module_component_positions(groups: List[list], comp: List[str],
+                                declared: Dict[str, CppType], root: str,
+                                symtab: Optional[ScopedSymbolTable],
+                                int_width: int) -> Optional[Dict[str, int]]:
+    """Byte offsets relative to *root* for every member of the component."""
+    em = _EquivEmit(body_stmts=[], equiv_groups=groups,
+                    declared={k.lower(): v for k, v in declared.items()},
+                    symtab=symtab, int_width=int_width,
+                    common_member_dims={})
+    pos = _component_positions(em, groups, root)
+    if any(m not in pos for m in comp):
+        return None  # component not connected through the groups as written
+    return pos
+
+
+def _module_storage_view(module_name: str, name: str, cpp_type: CppType,
+                         private: bool, addr: CppExpression) -> CppGlobalVar:
+    """One module name exported as a reference bound at *addr*."""
+    from src.abi.types import module_var_type_to_string as _type_str
+    return CppGlobalVar(
+        name=name,
+        type=CppReferenceType(pointee_type=cpp_type),
+        is_static=private,
+        module_name="" if private else module_name,
+        ref_init=CppDeref(inner=CppReinterpretCast(
+            target_type=f"{_type_str(cpp_type)}*", inner=addr)))
+
+
+def _module_block_addr(block_symbol: str, offset: int) -> CppExpression:
+    """``block + offset`` over the block's ``char[]`` storage object."""
+    base: CppExpression = CppVariableRef(name=block_symbol)
+    if offset:
+        return CppPtrAdd(base=base, offset=str(offset))
+    return base
+
+
+def _module_buffer_addr(buf_name: str, offset: int) -> CppExpression:
+    """``buf + offset`` where *buf* may be a TYPED array, so offset is BYTES.
+
+    The component buffer is a raw C array whose element type is the type of
+    the member that carries the initializer (so the initializer can be
+    written in C++).  Pointer arithmetic on such a base advances by ELEMENT,
+    so every byte offset has to go through ``char*`` exactly as the
+    procedure-local component views do.
+    """
+    base: CppExpression = CppVariableRef(name=buf_name)
+    if offset:
+        return CppPtrAdd(
+            base=CppReinterpretCast(target_type="char*", inner=base),
+            offset=str(offset))
+    return base
+
+
+def _emit_module_component(
+    module_name: str,
+    groups: List[list],
+    comp: List[str],
+    root: str,
+    declared: Dict[str, CppType],
+    inits: Dict[str, Optional[str]],
+    private: Set[str],
+    common_info: Dict[str, Tuple[str, int]],
+    symtab: Optional[ScopedSymbolTable],
+    int_width: int,
+) -> Optional[Tuple[List[CppGlobalVar], Set[str]]]:
+    """Storage object + reference views for one module EQUIVALENCE component."""
+    declared = {k.lower(): v for k, v in declared.items()}
+    pos = _module_component_positions(
+        groups, comp, declared, root, symtab, int_width)
+    if pos is None:
+        return None
+    em = _EquivEmit(body_stmts=[], equiv_groups=groups, declared=declared,
+                    symtab=symtab, int_width=int_width,
+                    common_member_dims={})
+    sizes = {m: _module_member_byte_len(em, m) for m in comp}
+    if any(sz <= 0 for sz in sizes.values()):
+        return None  # a symbolic extent has no static byte layout
+    low = min(pos[m] for m in comp)
+    high = max(pos[m] + sizes[m] for m in comp)
+
+    globals_out: List[CppGlobalVar] = []
+    handled: Set[str] = set()
+    anchor_common = [m for m in comp if m in common_info]
+
+    if anchor_common:
+        # Storage association over a COMMON block: the block object is the
+        # storage; every member is a view at its block-relative byte.
+        if len(anchor_common) > 1 and len(
+                {common_info[m][0] for m in anchor_common}) > 1:
+            return None  # two blocks in one component — not representable
+        block_symbol, block_off = common_info[anchor_common[0]]
+        origin = block_off - pos[anchor_common[0]]
+        for m in comp:
+            off = origin + pos[m]
+            if off < 0:
+                return None
+            globals_out.append(_module_storage_view(
+                module_name, m, declared[m], m in private,
+                _module_block_addr(block_symbol, off)))
+            handled.add(m)
+        return globals_out, handled
+
+    # The component's storage is ONE object; every member name is a reference
+    # into it (never an object of its own).  That uniformity is what the
+    # cross-TU ABI rests on: exporting a member as an object while another
+    # member is a reference would make the two translation units disagree
+    # about the SAME name's representation, and a consumer cannot tell which
+    # role a name got (it sees only "this name is storage-associated").
+    #
+    # The buffer takes its element type and initializer from an INITIALIZED
+    # member (so the bytes Fortran initializes are the bytes the program
+    # starts with, placed at that member's byte offset by zero-padding ahead
+    # of it).  Every other shape is a zeroed char buffer.
+    buf_name = f"_f2c_equiv_{module_name.lower()}_{root}"
+    buf_type: CppType = CppArrayType(
+        element_type=CppFundamentalType("char", 1),
+        extents=[str(high - low)], is_c_array=True)
+    buf_init = "{0}"
+    for init_m in sorted(m for m in comp if inits.get(m) is not None):
+        mt = declared[init_m]
+        elem = mt.element_type if isinstance(mt, CppArrayType) else mt
+        esz = _module_elem_byte_size(elem)
+        if isinstance(elem, CppStringType) or esz <= 0:
+            continue
+        off = pos[init_m] - low
+        if off < 0 or off % esz != 0 or (high - low) % esz != 0:
+            continue
+        buf_type = CppArrayType(
+            element_type=elem,
+            extents=[str((high - low) // esz)], is_c_array=True)
+        _pad = ", ".join(["{}"] * (off // esz))
+        _val = inits[init_m] or "{}"
+        if not _val.lstrip().startswith(("{", '"')):
+            _val = "{" + _val + "}"  # a scalar initializer, in array form
+        buf_init = ("{" + _pad + ", " + _val + "}") if _pad else _val
+        break
+    globals_out.append(CppGlobalVar(
+        name=buf_name, type=buf_type, is_static=True, alignas="16",
+        module_name="", init=buf_init))
+    for m in comp:
+        globals_out.append(_module_storage_view(
+            module_name, m, declared[m], m in private,
+            _module_buffer_addr(buf_name, pos[m] - low)))
+        handled.add(m)
+    return globals_out, handled
+
+
+def emit_module_storage_aliases(
+    module_name: str,
+    declared: Dict[str, CppType],
+    inits: Dict[str, Optional[str]],
+    private: Set[str],
+    equiv_groups: List[list],
+    common_info: Dict[str, Tuple[str, int]],
+    symtab: Optional[ScopedSymbolTable] = None,
+    int_width: int = 4,
+) -> Tuple[List[CppGlobalVar], Set[str]]:
+    """File-scope storage for a MODULE's COMMON/EQUIVALENCE names.
+
+    Returns ``(globals, handled)``: the storage objects / reference views to
+    append to the module's file-scope storage, and the module variable names
+    they replace (the caller must not also emit those as plain globals).
+
+    ``declared`` maps module variable name → its declared ``CppType`` (the
+    type every translation unit uses for the symbol, which is why the views
+    keep it and the shared byte storage is what gets cast).  ``inits`` maps
+    name → the module-global initializer text it would have been emitted
+    with.  ``common_info`` maps a COMMON member name → (block C++ symbol,
+    byte offset in the block) — read from the symbol table's COMMON facts and
+    the COMMON layout, never re-derived here.
+    """
+    out: List[CppGlobalVar] = []
+    handled: Set[str] = set()
+
+    for groups, comp, root in _module_equiv_components(
+            equiv_groups, declared):
+        emitted = _emit_module_component(
+            module_name, groups, comp, root, declared, inits, private,
+            common_info, symtab, int_width)
+        if emitted is None:
+            continue
+        members_globs, members_handled = emitted
+        out.extend(members_globs)
+        handled.update(members_handled)
+
+    # COMMON members with no EQUIVALENCE group of their own: the name is a
+    # view at its member offset in the block object.
+    for name_low in sorted(common_info):
+        if name_low in handled:
+            continue
+        cpp_type = declared.get(name_low)
+        if cpp_type is None:
+            continue
+        block_symbol, block_off = common_info[name_low]
+        out.append(_module_storage_view(
+            module_name, name_low, cpp_type, name_low in private,
+            _module_block_addr(block_symbol, block_off)))
+        handled.add(name_low)
+    return out, handled

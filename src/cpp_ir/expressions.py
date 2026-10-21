@@ -423,10 +423,19 @@ class CppF2CAbiCall(CppExpression):
     name: str = ""
     args: List[CppExpression] = field(default_factory=list)
     mod_name: str = ""                   # parent module name (non-empty → F2C_ABI_MODULE)
+    # An EXPLICIT linker symbol, when the call's own name→attribute authority
+    # names one the mangling rules do not derive.  The one producer is a
+    # procedure DEFINED with the BIND(C) attribute: its definition is emitted
+    # under the bare C name (``unit_hir._resolve_return_and_name``), so every
+    # reference must spell THAT name rather than a mangled one no translation
+    # unit defines.  Empty for every other call, which keeps the mangling
+    # authority (``AbiTarget.call_symbol``) the single rule there.
+    symbol: str = ""
 
     def render(self, emit_type: Optional[EmitTypeFn] = None) -> str:
         rendered_args = [a.render(emit_type) for a in self.args]
-        sym = DEFAULT_TARGET.call_symbol(self.name, self.mod_name)
+        sym = self.symbol or DEFAULT_TARGET.call_symbol(self.name,
+                                                        self.mod_name)
         return f"{sym}({', '.join(rendered_args)})"
 
 
@@ -540,11 +549,21 @@ class CppMethodCall(CppExpression):
     target: Optional[CppExpression] = None
     method: str = ""
     args: List[CppExpression] = field(default_factory=list)
+    template_args: List[str] = field(default_factory=list)  # obj.method<T>(args)
 
     def render(self, emit_type: Optional[EmitTypeFn] = None) -> str:
         t = self.target.render(emit_type) if self.target else "/* ? */"
+        # A member-access target is a POSTFIX-expression in C++: a binary or
+        # unary operand must be parenthesized or the operator binds inside the
+        # member name's own primary expression — ``a > 0.to_arr()`` parses as
+        # ``a > (0.to_arr())``, not ``(a > 0).to_arr()``.  The rule is C++
+        # syntax and holds for every method call, so it is stated here once
+        # rather than at each lowering site that materializes a value.
+        if isinstance(self.target, (CppBinaryOp, CppUnaryOp)):
+            t = f"({t})"
+        tpl = f"<{', '.join(self.template_args)}>" if self.template_args else ""
         rendered = [a.render(emit_type) for a in self.args]
-        return f"{t}.{self.method}({', '.join(rendered)})"
+        return f"{t}.{self.method}{tpl}({', '.join(rendered)})"
 
 
 @dataclass
@@ -1137,6 +1156,29 @@ class CppInitializerList(CppExpression):
     def render(self, emit_type: Optional[EmitTypeFn] = None) -> str:
         vals = [e.render(emit_type) for e in self.elements]
         return "{" + ", ".join(vals) + "}"
+
+
+@dataclass
+class CppAggregateInit(CppExpression):
+    """A VALUE of *type_name* built from a braced list: ``T{a, b}``.
+
+    Unlike ``CppInitializerList`` this IS an expression: a bare ``{a, b}``
+    may appear only where the surrounding construct supplies the type (a
+    declaration's initializer), so emitting one as a call actual produced
+    ``f2c_arg({4, 2})``, which does not compile.  Naming the type makes the
+    aggregate a prvalue usable anywhere — an argument, a comparison operand,
+    an assignment value — and it stays valid in an initializer position.
+
+    C++17 has no parenthesized form for aggregates, so the braces are not
+    interchangeable with ``T(a, b)``: the spelling is fixed by the language,
+    which is why it is a node here and not an emitter decision.
+    """
+    type_name: str = ""
+    elements: List[CppExpression] = field(default_factory=list)
+
+    def render(self, emit_type: Optional[EmitTypeFn] = None) -> str:
+        vals = [e.render(emit_type) for e in self.elements]
+        return f"{self.type_name}" + "{" + ", ".join(vals) + "}"
 
 
 def is_zero_init(expr: Optional[CppExpression]) -> bool:

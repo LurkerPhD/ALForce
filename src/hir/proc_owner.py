@@ -17,9 +17,9 @@ owning-descriptor predicate in ``src/hir/owning.py``.
 
 ``ctx`` is duck-typed on the fields the lookup reads (``global_symbols``,
 ``module_rename_owner``, ``module_rename_map``, ``module_proc_members``,
-``module_proc_map``, ``file_id``, ``unit_name``, ``parent_unit_name``):
-``lowering.expr_hir.LowerContext`` satisfies it, and so does a view built
-from a pass context (``TypeDeclPass._proc_init_resolver``).
+``module_proc_map``, ``module_proc_imports``, ``file_id``, ``unit_name``,
+``parent_unit_name``): ``lowering.expr_hir.LowerContext`` satisfies it, and so
+does a view built from a pass context (``TypeDeclPass._proc_init_resolver``).
 """
 
 from __future__ import annotations
@@ -27,12 +27,21 @@ from __future__ import annotations
 from typing import Any
 
 
-def module_proc_owner(name: str, ctx: Any) -> str:
+def module_proc_owner(name: str, ctx: Any, declaring_module: str = "") -> str:
     """The module whose mangled symbol a call to *name* must reach.
 
     ``name`` is the LOCAL spelling as it appears in the source.  Its owning
     module is:
 
+    0. the module that DECLARES the type a type-bound binding was found on,
+       when *name* is a procedure of that module.  ``procedure-name`` in a
+       type-bound-proc-decl is the name of an accessible module procedure
+       (F2018 C774), and the module meant is the one containing the type —
+       so it outranks every name-keyed answer below (``use_24``: ``mod1``
+       and ``mod2`` both define ``my_get`` and the flat map holds only one).
+       A target that is NOT a member of that module is an external procedure
+       with an explicit interface (the other half of C774), which the caller
+       owns no symbol for — so the rule then falls through.
     1. the module the name was IMPORTED FROM, when ``name`` is a USE-rename
        alias.  This is the only answer that is correct when two modules export
        the same original name: ``module_proc_map`` keys on the ORIGINAL name
@@ -63,6 +72,53 @@ def module_proc_owner(name: str, ctx: Any) -> str:
     _caller = ctx.global_symbols.lookup_current(name.lower())
     if _caller is not None and getattr(_caller, 'is_external', False):
         return ""
+    # A LOCAL DATA declaration of the name outranks the map for the same
+    # reason an EXTERNAL one does, and by the same rule (F2018 15.4.3: a
+    # declaration in the unit's own scoping unit shadows every use- and
+    # host-associated entity of that name).  ``integer :: setbd`` inside a
+    # module's subroutine declares ``setbd`` there as an INTEGER — the
+    # declaration doubles as the (implicitly external) function's type — so
+    # the call reaches the top-level ``setbd``, not the module's ENTRY point
+    # of the same spelling.  A name the unit merely IMPORTED is not a local
+    # declaration: ModuleUsePass installs the module's OWN symbol, which for a
+    # module procedure carries ``is_procedure``, and an array actual never
+    # reaches here (the array-as-call arm claims it first).  So "a unit-scope
+    # symbol that is none of those" is exactly a local data declaration.
+    # Measured: gap_dg_contained_3 — nxtstg2's ``i = setbd()`` answered the
+    # module's 99 instead of the external 42.
+    if _caller is not None and not (
+            getattr(_caller, 'is_procedure', False)
+            or getattr(_caller, 'is_array', False)
+            or getattr(_caller, 'is_dummy', False)
+            or getattr(_caller, 'is_stmt_func', False)
+            or getattr(_caller, 'is_proc_pointer', False)
+            or getattr(_caller, 'is_parameter', False)
+            or getattr(_caller, 'is_bind_c', False)):
+        return ""
+    if declaring_module:
+        _decl = declaring_module.lower()
+        _decl_members = ctx.module_proc_members.get(_decl)
+        if _decl_members and name.lower() in _decl_members:
+            return _decl
+    # A unit-local TYPE declaration of the name HIDES any host-associated
+    # module procedure of that name (F2018 19.3.1: a name declared in a
+    # scoping unit is local to it), and a name so declared that is then
+    # called denotes an EXTERNAL procedure of the declared type — the rule
+    # gfortran implements for PR33897 (gap_dg_contained_3: ``integer ::
+    # setbd`` inside a module procedure made the call external instead of
+    # re-entering the module's own ENTRY).  The caller's own scope is the
+    # authority.  Excluded: a dummy (a procedure argument), a program unit
+    # (its own declaration), a statement function (its own definition), and
+    # the unit's OWN name / ENTRY name / RESULT variable (a recursive call
+    # names a procedure, not this local).
+    if (_caller is not None
+            and getattr(_caller, 'used_as_function', False)
+            and not (_caller.is_dummy or _caller.is_procedure
+                     or _caller.is_stmt_func)
+            and name.lower() != (ctx.unit_name or "").lower()
+            and name.lower() not in (getattr(ctx, 'entry_names', None) or ())
+            and name.lower() != (getattr(ctx, 'result_name', '') or '')):
+        return ""
     if ctx.module_rename_owner:
         orig = resolve_rename(name, ctx)
         owner = ctx.module_rename_owner.get((name, orig))
@@ -84,6 +140,19 @@ def module_proc_owner(name: str, ctx: Any) -> str:
         _members = ctx.module_proc_members.get(_own_mod)
         if _members and name.lower() in _members:
             return _own_mod
+    # 2b. The module this unit's own USE association imported the name FROM.
+    # That is what Fortran name resolution binds (F2018 11.2.2), and it is
+    # the only answer that survives two modules exporting one name: the flat
+    # map below keeps ONE owner per bare name, so every caller of ``func``
+    # reached the same module even though each unit had ``use``d its own
+    # (gap_dg_entry_14).  ``module_proc_imports`` holds one owner per
+    # spelling by construction; an ambiguous import is absent from it.
+    _imports = (getattr(ctx, 'module_proc_imports', None) or {}).get(
+        (ctx.file_id, (ctx.unit_name or "").lower()))
+    if _imports:
+        _owner = _imports.get(name.lower())
+        if _owner:
+            return _owner
     return ctx.module_proc_map.get(resolve_rename(name, ctx), "")
 
 

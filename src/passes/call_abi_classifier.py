@@ -18,26 +18,49 @@ from src.symbol_table import ScopedSymbolTable
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.passes.hir_utils import collect_hir_var_names, reached_call_name
 from src.cpp_ir.cpp_types import (CppStringType as _CppStringType, CppArrayType,
-                                  CppPointerType, is_scalar_descriptor_type,
+                                  CppPointerType, CppTemplateType,
+                                  KIND_SCALAR_PTR,
+                                  is_scalar_descriptor_type,
                                   is_void_cpp_type)
+from src.hir.owning import descriptor_element_type
 from src.abi.calling import needs_hidden_char_len
 from src.hir.call_args import (bound_expr_actuals, call_actual_dummies,
                                dummy_is_procedure,
                                dummy_uses_class_descriptor,
+                               dummy_is_unlimited_polymorphic,
                                passed_object_index, without_passed_object)
 from src.hir.bindings import build_struct_bindings
+from src.hir.iface_dummies import dummy_decl_is_unlimited_polymorphic
 from src.hir.keyword_args import associate_actuals
 from src.hir.entries import entry_names_of
 from src.hir.nodes import (
     HirUnit, HirCall, HirCallArg,
     HirFunctionCall, HirExpr, HirVariable, HirLiteral,
     HirArrayRef, HirStmt, hir_expr_positions,
-    HirMemberAccess,
+    HirMemberAccess, HirSubstringRef,
     # The shared authority for "which attributes hold a statement body" —
     # the expression side now goes through ``hir_expr_positions`` instead of
     # a flat attribute tuple (see ``_classify_stmt``).
     CONSTRUCT_BODY_ATTRS,
 )
+
+
+def _poly_dummy_rank(dummy: Any) -> int:
+    """The rank of an unlimited-polymorphic dummy (0 for a SCALAR one)."""
+    from src.cpp_ir.cpp_types import CppArrayType
+    t = getattr(dummy, 'cpp_type', None)
+    if isinstance(t, CppArrayType):
+        return len(t.extents) or 1
+    return 0
+
+
+def _is_poly_actual(expr: Any) -> bool:
+    """Whether an actual IS the dynamic-type descriptor already (CLASS(*))."""
+    from src.cpp_ir.cpp_types import CppArrayType, is_poly_cpp_type
+    t = getattr(expr, 'cpp_type', None)
+    if isinstance(t, CppArrayType):
+        t = t.element_type
+    return is_poly_cpp_type(t)
 
 
 def _is_code_address(t: Any) -> bool:
@@ -64,7 +87,8 @@ class CallABIClassifierPass(Pass):
     output_type = dict
     requires: Set[str] = {"hir_units", "global_symbols", "callee_signatures",
                           "struct_defs", "external_struct_defs",
-                          "assumed_char_returns", "module_rename_map"}
+                          "assumed_char_returns", "module_rename_map",
+                          "iface_param_types"}
     produces: Set[str] = {"hir_units"}
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -97,6 +121,9 @@ class CallABIClassifierPass(Pass):
         # state.  Empty off ``run``.
         self._callee_signatures: Dict[str, Any] = {}
         self._struct_bindings: Dict[str, Any] = {}
+        # The interface-declared dummy types of a ``PROCEDURE(iface)``
+        # callee.  Empty off ``run``, like the tables above.
+        self._iface_param_types: Dict[str, Any] = {}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         h_units = ctx.hir_units or []
@@ -116,6 +143,7 @@ class CallABIClassifierPass(Pass):
         self._assumed_char_returns = ctx.assumed_char_returns or set()
         self._module_rename_map = ctx.module_rename_map or {}
         self._struct_bindings = build_struct_bindings(ctx)
+        self._iface_param_types = getattr(ctx, 'iface_param_types', None) or {}
         self._char_desc_index = {}
         unit_names = {name for name, sig in callee_signatures.items()
                       if not sig.get("is_contained")}
@@ -143,7 +171,15 @@ class CallABIClassifierPass(Pass):
             desc_set: Set[int] = {
                 i for i, hp in enumerate(params)
                 if isinstance(hp.cpp_type, _CppStringType)
-                and hp.cpp_type.deferred and hp.cpp_type.allocatable}
+                and (hp.cpp_type.deferred and hp.cpp_type.allocatable
+                     # A CHARACTER POINTER (``character(:), pointer`` /
+                     # ``character(n), pointer``) is the (address, length)
+                     # association OBJECT, so its slot carries that object —
+                     # the same thing a deferred-length ALLOCATABLE carries.
+                     # Read off the one predicate that owns "is this a
+                     # scalar descriptor", so the class and the callee's
+                     # deref block cannot disagree.
+                     or is_scalar_descriptor_type(hp.cpp_type))}
             if desc_set:
                 self._char_desc_index[name] = desc_set
             if sig.get("is_contained"):
@@ -332,6 +368,40 @@ class CallABIClassifierPass(Pass):
         # it is in the shared attribute authority now, and a second visit
         # would be a duplicated walk rather than a second opinion.)
 
+    def _iface_dummy_at(self, callee_name: str, call: Any, index: int,
+                        gs: ScopedSymbolTable) -> Optional[Any]:
+        """The INTERFACE's declaration of the dummy this actual binds to.
+
+        Returns ``(dummy_name, declared_type_text, rank)`` or ``None``.
+
+        A call written at a ``PROCEDURE(iface) :: name`` dummy has no
+        ``callee_signatures`` entry (no unit defines *name*), so its actuals
+        would otherwise be classified against no dummy at all.  The interface
+        body IS the callee's declaration (F2018 15.4.3.2), and the interface
+        NAME is read from the dummy's own symbol (``proc_interface``, the
+        HIR attribute ``PROCEDURE(iface)``) — the same name → fact resolution
+        the descriptor-dummy reader uses, never a re-scan of the HIR.  An
+        actual written ``dummy=value`` binds to the dummy it NAMES (F2018
+        15.5.2.4), so the keyword channel is consulted before position.
+        """
+        sym = gs.lookup(callee_name) if callee_name else None
+        iface = getattr(sym, 'proc_interface', '') if sym is not None else ''
+        if not iface:
+            return None
+        params = self._iface_param_types.get(iface)
+        if not params:
+            return None
+        for (_n, _i) in (getattr(call, 'keyword_args', None) or []):
+            if _i == index:
+                entry = next((e for e in params if e[0] == str(_n).lower()),
+                             None)
+                if entry is not None:
+                    return entry
+                break
+        if 0 <= index < len(params):
+            return params[index]
+        return None
+
     def _classify_call_args(self, node: Any, gs: ScopedSymbolTable,
                             unit_names: Set[str], current_params: Set[str],
                             current_name: str, all_params: Dict[str, Set[str]],
@@ -431,16 +501,56 @@ class CallABIClassifierPass(Pass):
             # passed-object slot is one to the right of it.
             _written = _slot_of.get(i, i)
             di = _written if (_k is None or _written < _k) else _written + 1
-            # A written actual bound to a POLYMORPHIC (``class(t)``) dummy of
-            # a NATIVE module procedure crosses as the compiler's descriptor,
-            # not as the object's address (see ``abi/arg_classes.py``
-            # ``class_descriptor`` and the runtime's ``f2c::class_desc``).
+            # A written actual bound to a POLYMORPHIC (``class(t)``) dummy
+            # crosses as the two-word descriptor, not as the object's address
+            # (see ``abi/arg_classes.py`` ``class_descriptor`` and the
+            # runtime's ``f2c::class_desc``).  Whether the callee is NATIVE
+            # or converted decides only the TAG WORD: a converted callee's
+            # dummy IS the descriptor and reads the actual's dynamic type from
+            # it, while a native callee is handed a null tag (that word is
+            # the compiler's own vtype slot there).
             # The passed-object argument of a TYPE-BOUND call has no written
             # actual to mark here — it is synthesized at lowering, which
             # applies the same rule through the same predicate.
             if any(dummy_uses_class_descriptor(d, callee_sig)
                    for d in (dummies[i] if i < len(dummies) else [])):
-                a.arg_abi = "class_descriptor"
+                if (callee_sig or {}).get("external_module"):
+                    a.arg_abi = "class_descriptor"
+                else:
+                    a.arg_abi = "class_descriptor_tagged"
+                continue
+            # An actual bound to a ``CLASS(*)`` dummy (on a CONVERTED callee —
+            # both sides f2c-generated) crosses as the tag-carrying
+            # descriptor, because the callee's SELECT TYPE reads the value's
+            # DYNAMIC type from it (``runtime/f2c_class_desc.h``).  An actual
+            # that IS that descriptor already (a ``class(*)`` variable being
+            # forwarded) crosses as itself and needs no repacking.
+            _poly_dummy = next(
+                (d for d in (dummies[i] if i < len(dummies) else [])
+                 if dummy_is_unlimited_polymorphic(d)), None)
+            if _poly_dummy is not None:
+                a.arg_abi = "poly_descriptor"
+                # The DUMMY's rank decides which descriptor the call site
+                # builds: a ``class(*)`` ARRAY dummy takes the array
+                # descriptor whatever the actual's own shape reads as (a
+                # SECTION's expression type is its element).  Stamped on the
+                # same node as ``arg_abi`` (duck-typed by every consumer).
+                a.poly_rank = _poly_dummy_rank(_poly_dummy)
+                continue
+            # The callee is a PROCEDURE dummy (``PROCEDURE(iface) :: f``):
+            # it has no signature of its own, so ``dummies`` is empty and
+            # the actuals are bound by the INTERFACE's declarations (F2018
+            # 15.4.3.2) — the same rule a declared callee's dummy list
+            # states.  Without this the actual was classified against no
+            # dummy at all and crossed as a plain scalar into a ``class(*)``
+            # dummy, which then read the integer as a descriptor (SIGABRT in
+            # ``poly_tag_matches``).
+            _iface_entry = self._iface_dummy_at(callee_name, node, i, gs)
+            if _iface_entry is not None \
+                    and dummy_decl_is_unlimited_polymorphic(_iface_entry[1]):
+                a.arg_abi = "poly_descriptor"
+                # The interface's declared RANK, for the same reason as above.
+                a.poly_rank = _iface_entry[2]
                 continue
             declared_char_len = callee_char_dict.get(di, 0)
             a.arg_abi = self._classify_arg(
@@ -450,7 +560,8 @@ class CallABIClassifierPass(Pass):
                 current_name=current_name,
                 entry_names=entry_names,
                 local_var_refs=local_var_refs,
-                dummies=dummies[i] if i < len(dummies) else [])
+                dummies=dummies[i] if i < len(dummies) else [],
+                callee_name=callee_name)
             if a.arg_abi == "char_star" \
                     or (a.arg_abi == "array" and self._is_char_array_arg(ea, gs)) \
                     or (a.arg_abi == "descriptor"
@@ -481,6 +592,29 @@ class CallABIClassifierPass(Pass):
                 # semantic length otherwise.
                 a.char_len = self._get_char_len(ea, declared_char_len)
 
+    @staticmethod
+    def _dummy_declared_external(gs: ScopedSymbolTable, callee_name: str,
+                                 dummy: Any) -> bool:
+        """Whether the CALLEE's own declaration makes *dummy* a procedure.
+
+        ``INTEGER, EXTERNAL :: f`` (F2018 R802) declares a procedure dummy
+        whose INTEGER is its RESULT type, so the parameter carries no
+        code-address marker and ``dummy_is_procedure`` (the
+        ``procedure(iface)`` spelling) cannot see it.  The role lives in the
+        DECLARING unit's own scope — the name is one of its dummies and it is
+        marked EXTERNAL — so the question is asked there, by the scoped
+        table's own accessor, rather than inferred from the parameter shape.
+
+        Measured: gap_dg_interface_25's ``call recsum(a, b, test1, sumInts)``
+        passed ``sumInts`` as a data pointer, so the callee called through the
+        address of a variable.
+        """
+        name = (getattr(dummy, 'name', '') or '').lower()
+        if gs is None or not callee_name or not name:
+            return False
+        sym = gs.lookup_in_unit(callee_name, name)
+        return sym is not None and bool(getattr(sym, 'is_external', False))
+
     def _classify_arg(self, expr: Any, idx: int, ac_set: Set[int],
                        gs: ScopedSymbolTable, unit_names: Set[str],
                        current_params: Set[str], all_params: Dict[str, Set[str]],
@@ -489,7 +623,8 @@ class CallABIClassifierPass(Pass):
                        entry_names: Optional[Set[str]] = None,
                        local_var_refs: AbstractSet[str] = frozenset(),
                        callee_dummy_is_char_descriptor: bool = False,
-                       dummies: Optional[List[Any]] = None) -> str:
+                       dummies: Optional[List[Any]] = None,
+                       callee_name: str = "") -> str:
         """Classify a single call argument's ABI."""
         if expr is None:
             return "scalar"
@@ -517,11 +652,21 @@ class CallABIClassifierPass(Pass):
             _dsym = gs.get(expr.name.lower())
             _dt = getattr(_dsym, 'cpp_type', None) if _dsym is not None else None
         else:
-            # A derived-type COMPONENT (``x%name``) has no name to look up;
-            # its type is the one ExprTypeResolutionPass put on the
-            # expression, which is also the descriptor for a scalar
-            # POINTER/ALLOCATABLE component.
-            _dt = getattr(expr, 'cpp_type', None)
+            # A derived-type COMPONENT (``x%name``) has no name to look up.
+            # Its DECLARED type — the object the struct holds — is what
+            # ExprTypeResolutionPass records beside the expression's VALUE
+            # type, and for a scalar POINTER/ALLOCATABLE component those two
+            # differ: the value is the POINTEE, while the object crossing the
+            # ABI slot is the descriptor.  Reading ``cpp_type`` here therefore
+            # answered "not a descriptor" for exactly the components this arm
+            # is about, and the actual crossed as the pointee's address — the
+            # callee then bound its descriptor-typed dummy to that object
+            # (measured: SIGSEGV in gap_dg_alloc_comp_assign_10's
+            # ``u%model = u%design``, where the defined-assignment specific
+            # binds ``type(t), intent(in) :: lat2`` and the caller handed it
+            # the bytes of a ``tao_lattice_struct`` instead of its address).
+            _dt = getattr(expr, 'declared_cpp_type', None) \
+                or getattr(expr, 'cpp_type', None)
         if _dt is not None and is_scalar_descriptor_type(_dt):
             if not (isinstance(_dt, _CppStringType) and _dt.deferred):
                 return "descriptor"
@@ -540,8 +685,56 @@ class CallABIClassifierPass(Pass):
         # ``literal`` class and was wrapped in ``f2c_arg`` — whose
         # address-of overload handed the callee a ``void**``, i.e. the
         # address of the field instead of the entry point.
-        if isinstance(expr, HirMemberAccess) and _is_code_address(expr.cpp_type):
+        #
+        # A member that carries SUBSCRIPTS is a CALL through the component
+        # (``o%f(1.,2.)``), not the component itself: its value is the
+        # callee's result and crosses like any other value.  Claiming it
+        # handed the enclosing call the raw member expression — unwrapped,
+        # so the dummy's ``void*`` slot received a REAL (measured:
+        # gap_dg_proc_ptr_comp_18/_19).
+        if isinstance(expr, HirMemberAccess) \
+                and not getattr(expr, 'has_subscript', False) \
+                and _is_code_address(expr.cpp_type):
             return "external_dummy"
+
+        # An ARRAY VALUE that is not a plain name — a section
+        # (``a(n:1:-1)``), a component section, an array-valued function
+        # reference — crosses the ABI as an array, exactly like the named
+        # form below.  The trailing "not a HirVariable → literal" rule used
+        # to answer for these, which is the class of a scalar temporary with
+        # no addressable storage: the callee's ``void*`` then received the
+        # VIEW OBJECT's address (or, for a native descriptor section, its
+        # data pointer).  For a strided section the data pointer is not the
+        # contiguous buffer the dummy's explicit-shape declaration describes,
+        # so the callee read parent storage instead of the section (measured:
+        # gap_dg_internal_pack_19/20's ``CALL bar(a(n:1:-1), n)`` printed
+        # 10 33 0 <garbage> instead of 10 9 8 ...).  Fortran's answer is
+        # copy-IN of a non-contiguous section (F2018 15.5.5.2), which the
+        # array arm's wrapping already performs.
+        #
+        # The type comes from the expression's own resolved ``cpp_type``
+        # when the typer has already stated it, and otherwise from the
+        # expression's SHAPE and the name's declaration — the same two
+        # authorities the named arm below uses.  A section reaches this
+        # classifier before ExprTypeResolutionPass has always stamped it
+        # (measured: the generated call was unchanged by the type-only
+        # test), so the shape half is required, not decorative.
+        _et = getattr(expr, 'cpp_type', None)
+        if isinstance(_et, CppArrayType):
+            return "array"
+        if isinstance(expr, HirArrayRef):
+            _asym = gs.get(expr.name.lower()) if gs is not None else None
+            if _asym is not None and _asym.is_array:
+                return "array"
+        if isinstance(expr, HirSubstringRef):
+            # ``a(n:1:-1)`` over an ARRAY name is a SECTION (the stride is
+            # on the array, not on a CHARACTER element) — the shape whose
+            # copy-in the array arm performs.  A CHARACTER substring is a
+            # scalar of the element type and keeps the CHARACTER rules
+            # (``_classify_char_arg`` above has already claimed those).
+            _ssym = gs.get(expr.name.lower()) if gs is not None else None
+            if _ssym is not None and _ssym.is_array:
+                return "array"
 
         # Literal or expression → literal
         if isinstance(expr, HirLiteral) or not isinstance(expr, HirVariable):
@@ -551,11 +744,31 @@ class CallABIClassifierPass(Pass):
         sym = gs.get(name)
         cur_sym = gs.lookup_current(name)
 
-        # EXTERNAL function → external_func
+        # A PROCEDURE POINTER VARIABLE (``procedure(iface), pointer :: f``)
+        # holds a code address; passing it on hands over that VALUE, never
+        # the address of the variable.  Checked before the EXTERNAL arm: the
+        # declaration records BOTH roles (``is_external`` is what makes the
+        # name a procedure at all), and only this one says the name has
+        # storage of its own whose contents are the address.
+        if sym is not None and getattr(sym, 'is_proc_pointer', False):
+            return "external_dummy"
+        # EXTERNAL function → external_func.  A name THIS scope declares as
+        # data is not that function: ``is_external`` is a project-wide answer
+        # (some unit's EXTERNAL declaration, or the symbol table's note that
+        # the spelling is a procedure somewhere), and Fortran's scoping rule
+        # (F2018 19.5.4) makes the local declaration the entity the reference
+        # denotes — a PROGRAM's own ``integer :: get_value`` sharing a module
+        # procedure's name is an INTEGER, and passing its code address made
+        # ``&<module>::get_value`` a function reference where an object was
+        # meant (gap_contained_ancestor_var_actual_unwrapped_variant).
         if sym and sym.is_external:
             if name in current_params:
                 # Dummy argument that is a function pointer — pass void* directly
                 return "external_dummy"
+            if cur_sym is not None and not getattr(cur_sym, 'is_external',
+                                                   False) \
+                    and not getattr(cur_sym, 'proc_interface', ''):
+                return "scalar"
             return "external_func"
         # A PROCEDURE dummy (``procedure(iface) :: cb``) forwarded as an
         # ACTUAL argument — ``call consume(cb)``, ``call e%run(cb)`` — is the
@@ -580,8 +793,10 @@ class CallABIClassifierPass(Pass):
         # The DUMMY decides, never the name: the same name is a variable
         # actual for an INTEGER dummy and a code address for a procedure
         # one (F2018 15.5.2.4).
-        _code_address_dummy = any(dummy_is_procedure(d)
-                                  for d in (dummies or []))
+        _code_address_dummy = any(
+            dummy_is_procedure(d)
+            or self._dummy_declared_external(gs, callee_name, d)
+            for d in (dummies or []))
         if gs.is_dummy_procedure_symbol(name):
             return "external_dummy"
         # A CONTAINS (internal) procedure named where the callee's dummy is a
@@ -614,6 +829,21 @@ class CallABIClassifierPass(Pass):
         # below it took ``scalar`` and was emitted ``&my_cb_``: a symbol no
         # module defines (``gap_generic_dispatch_nonvalue_actual``).
         if _code_address_dummy:
+            return "external_func"
+        # An INTRINSIC name written as an actual denotes the intrinsic
+        # PROCEDURE (F2018 16.9 + 15.5.2.4), so its value is a code address.
+        # The resolved TYPE states that role: ``ExprTypeResolutionPass``
+        # types a bare intrinsic name with
+        # ``type_mapping.procedure_designator_cpp_type``, whose marker
+        # (``is_proc_designator``) is what this reads — one authority for
+        # "this name's value is an entry point", so the typing and the ABI
+        # cannot disagree.  Without this arm the name fell through to
+        # ``scalar`` on the strength of the unit-scope symbol the INTRINSIC
+        # statement registered, and the call took the address of a variable
+        # (measured: gap_dg_specifics_1's
+        # ``F2C_ABI_PROC(test_d)(&dacosh_, ...)``).
+        _rt = getattr(expr, 'cpp_type', None)
+        if isinstance(_rt, CppPointerType) and _rt.is_proc_designator:
             return "external_func"
         if name in unit_names:
             if name == current_name or (entry_names and name in entry_names):
@@ -838,6 +1068,18 @@ class CallABIClassifierPass(Pass):
             # procedure) are both left to the branches that already handle them.
             return 0
         t = getattr(expr, 'cpp_type', None)
+        # A CHARACTER scalar POINTER/ALLOCATABLE actual (``character(5),
+        # pointer :: p``) is the DESCRIPTOR type (``scalar_ptr<fstring<5>>``);
+        # its CHARACTER length is the ELEMENT's, exactly as for a plain
+        # variable — the wrapper is the representation, not a different
+        # type.  Without looking through it the classification answered 0 and
+        # the call site filled the hidden length slot with a runtime
+        # ``.len()`` the wrapper does not have (measured:
+        # gap_dg_allocate_char_star_scalar_1, gap_dg_value_optional_1).
+        # The element is read through the shared owning-descriptor authority,
+        # never by probing the type's slots here.
+        if isinstance(t, CppTemplateType) and t.kind == KIND_SCALAR_PTR:
+            t = descriptor_element_type(t)
         if isinstance(t, _CppStringType):
             ln = getattr(t, 'length', 0)
             if isinstance(ln, int) and ln > 0:

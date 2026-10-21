@@ -53,4 +53,4 @@ def test_parameter_renderer_resolves_the_placeholder_once():
     outer = HirFunctionCall(name="ISHFT", args=[
         inner, HirLiteral(lit_type="INTEGER", value="-1")])
     assert _resolve_call(outer, {}, _T()) == (
-        "f2c::ishft<f2c_i8>(f2c::ishft<f2c_i8>(0, 1), -1)")
+        "f2c::ishft(f2c::ishft(0, 1), -1)")

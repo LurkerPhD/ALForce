@@ -59,8 +59,21 @@ class CrayPointerResolverPass(Pass):
                 self._check_pointer(ptr_sym, ptr_name, uname)
         gs.set_current_unit(None)
 
+        # Every read below walks EACH SCOPE, never the merged view.
+        #
+        # The annotation above is per scope on purpose (``(unit, pointee)``
+        # is the key), so the merged view answers with whichever scope was
+        # merged LAST — usually a USE-imported copy in a consuming unit,
+        # which carries no annotation at all.  Reading it therefore saw NO
+        # Cray pointee whenever the declaration lived in a module, and the
+        # pointee was emitted as an owning array instead of a view over the
+        # pointer (measured: gap_dg_cray_pointers_5, whose
+        # ``pointer (ipt, var)`` sits in a module and whose
+        # ``ipt = loc(arr)`` then never produced a ``set_ptr``).
+        _each_scope = list(gs.items_each_scope())
+
         # Also set storage_class for cray pointees
-        for sym in gs.values():
+        for _unit, _name, sym in _each_scope:
             if sym.is_cray_pointee:
                 sym.storage_class = "CRAY_POINTEE"
             elif sym.is_common:
@@ -74,7 +87,7 @@ class CrayPointerResolverPass(Pass):
         # Lowering checks membership instead of scanning all symbols per
         # variable (O(n²) → O(1) lookups).
         ctx.cray_pointer_names = {
-            sym.cray_pointer_name for sym in gs.values()
+            sym.cray_pointer_name for _unit, _name, sym in _each_scope
             if sym.is_cray_pointee and sym.cray_pointer_name
         }
         # Pre-compute the project-wide pointee structures lowering needs.
@@ -84,11 +97,11 @@ class CrayPointerResolverPass(Pass):
         # The resolver runs once, so computing them here is the LLVM-style
         # authoritative structure lowering reads.
         ctx.cray_pointee_names = {
-            name for name, sym in gs.items()
+            name for _unit, name, sym in _each_scope
             if sym.is_cray_pointee and sym.cray_pointer_name
         }
         ptr_to_pointees: Dict[str, Set[str]] = {}
-        for name, sym in gs.items():
+        for _unit, name, sym in _each_scope:
             if sym.is_cray_pointee and sym.cray_pointer_name:
                 ptr_to_pointees.setdefault(
                     sym.cray_pointer_name.lower(), set()).add(name.lower())

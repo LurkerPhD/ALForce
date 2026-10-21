@@ -12,7 +12,7 @@ input never trips them.
 """
 
 from __future__ import annotations
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, FrozenSet, Iterator, List, Optional, Tuple
 
 from src.diagnostics import Diagnostic, SourceLocation
 from src.symbol_table import ScopedSymbolTable, unit_scope_key
@@ -33,6 +33,7 @@ def validate_hir_units(units: List[HirUnit],
                        unit_params: Optional[Dict[str, Dict[str, Any]]] = None,
                        module_rename_map: Optional[Dict[Tuple[str, str],
                                                           Dict[str, str]]] = None,
+                       struct_names: Optional[set] = None,
                        hosts: Optional[List[Tuple[str, str]]] = None
                        ) -> List[Diagnostic]:
     """Validate all invariants of a list of HIR units.
@@ -76,7 +77,8 @@ def validate_hir_units(units: List[HirUnit],
             diags.extend(_validate_names(
                 hu, symbols, external_module_use or {}, hosts=hosts,
                 unit_params=unit_params or {},
-                module_rename_map=module_rename_map or {}))
+                module_rename_map=module_rename_map or {},
+                struct_names=struct_names))
         if check_expr_types:
             diags.extend(_validate_expr_types(hu))
         for child in getattr(hu, 'contains', []):
@@ -86,6 +88,7 @@ def validate_hir_units(units: List[HirUnit],
                 check_expr_types=check_expr_types,
                 unit_params=unit_params,
                 module_rename_map=module_rename_map,
+                struct_names=struct_names,
                 hosts=hosts + [unit_scope_key(hu)]))
     return diags
 
@@ -194,7 +197,8 @@ def _validate_names(hu: HirUnit, symbols: ScopedSymbolTable,
                     hosts: List[Tuple[str, str]],
                     unit_params: Dict[str, Dict[str, Any]],
                     module_rename_map: Optional[Dict[Tuple[str, str],
-                                                       Dict[str, str]]] = None
+                                                       Dict[str, str]]] = None,
+                    struct_names: Optional[set] = None
                     ) -> List[Diagnostic]:
     """H007: every variable reference in *hu* resolves in the symbol table.
 
@@ -251,6 +255,16 @@ def _validate_names(hu: HirUnit, symbols: ScopedSymbolTable,
                     continue  # USE-rename alias (resolves to the module name)
                 if _is_intrinsic_module_constant(n):
                     continue
+                if _is_intrinsic_procedure(n):
+                    continue
+                if struct_names and low in struct_names:
+                    # A DERIVED-TYPE name used as a STRUCTURE CONSTRUCTOR
+                    # (``bar(...)`` in ``data x / bar(...)/``, F2018
+                    # 7.5.2): the name denotes the type, not a variable of
+                    # the unit.  ``ctx.struct_defs`` is the definition
+                    # authority, so the question is answered from it rather
+                    # than from the reference's shape.
+                    continue
                 if symbols.lookup(low) is None \
                         and not _lookup_in_hosts(symbols, low, hosts):
                     diags.append(_diag(
@@ -289,21 +303,64 @@ def _is_intrinsic_module_constant(name: str) -> bool:
     return intrinsic_module_entity(name)
 
 
-def _iter_var_refs(node: Any) -> Iterator[HirExpr]:
+def _is_intrinsic_procedure(name: str) -> bool:
+    """True when *name* denotes an INTRINSIC procedure.
+
+    A bare intrinsic name is a PROCEDURE DESIGNATOR, not a variable: F2018
+    15.5.2.4 lets ``call sub(sin)`` pass the intrinsic itself, and no
+    declaration of it exists in the unit (an intrinsic is not declared in
+    source).  The question has ONE answer and it lives in the intrinsic
+    table (``src.intrinsics.INTRINSIC_NAMES``), the same authority lowering
+    reads for ``is_intrinsic``; re-deriving a subset here would drift from
+    it the first time the table gained an entry.
+
+    Only reached once the symbol table has already failed to resolve the
+    name, so a unit that DECLARES a variable of that name — legal Fortran,
+    where the declaration shadows the intrinsic — is unaffected: its symbol
+    exists and the gate never asks this.
+    """
+    from src.intrinsics import INTRINSIC_NAMES
+    return name.upper() in INTRINSIC_NAMES
+
+
+def _iter_var_refs(node: Any, bound: FrozenSet[str] = frozenset()
+                   ) -> Iterator[HirExpr]:
     """Yield variable-reference nodes (and their nested references) in *node*.
 
     A subtree this file's build does not compile is not walked — see
     :func:`_outside_this_build`.
+
+    *bound* is the set of names bound by an ENCLOSING construct.  An
+    ac-implied-do's do-variable has the scope of the construct (F2018
+    19.4(6)), so references to it in the body name that construct-bound
+    entity — not a program-unit symbol — and must not be reported unresolved.
+    Its BOUNDS are walked outside the new binding (they are expressions of
+    the enclosing scope, and an inner construct may name an outer
+    do-variable).
     """
     from dataclasses import fields, is_dataclass
 
     if _outside_this_build(node):
         return
+    if isinstance(node, HirImpliedDo):
+        for _slot in (node.start, node.end, node.step):
+            yield from _iter_var_refs(_slot, bound)
+        _inner = bound | ({(node.var or "").lower()} if node.var else set())
+        for _item in node.body or []:
+            yield from _iter_var_refs(_item, _inner)
+        return
     if isinstance(node, HirBinaryOp) and node.op == "=":
         # ``keyword = value`` (struct constructor / intrinsic keyword) and
         # assignment targets: the left is a name/target, not a variable
         # reference — only the right side's references are checked.
-        yield from _iter_var_refs(node.right)
+        yield from _iter_var_refs(node.right, bound)
+        return
+    if isinstance(node, (HirVariable, HirArrayRef)) \
+            and (getattr(node, 'name', '') or "").lower() in bound:
+        # A construct-bound reference.  Its own subscript expressions are
+        # still references of the enclosing scope, so they are walked.
+        for _slot in getattr(node, 'indices', None) or []:
+            yield from _iter_var_refs(_slot, bound)
         return
     if isinstance(node, (HirVariable, HirArrayRef, HirSubstringRef,
                          HirMemberAccess)):
@@ -314,9 +371,9 @@ def _iter_var_refs(node: Any) -> Iterator[HirExpr]:
             if isinstance(val, list):
                 for v in val:
                     if is_dataclass(v):
-                        yield from _iter_var_refs(v)
+                        yield from _iter_var_refs(v, bound)
             elif is_dataclass(val):
-                yield from _iter_var_refs(val)
+                yield from _iter_var_refs(val, bound)
 
 
 def _diag(code: str, message: str, source_file: str = "") -> Diagnostic:

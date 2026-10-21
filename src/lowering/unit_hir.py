@@ -19,11 +19,42 @@ from src.cpp_ir.cpp_types import (
 from src.abi.mangle import safe_ident
 from src.hir.nodes import HirUnit
 from src.abi.calling import (
-    needs_hidden_char_len, is_hidden_len_param, hidden_len_param_name,
+    needs_hidden_char_len, is_hidden_len_param,
+    hidden_len_param_name, ownership_attrs, value_copy_flag,
 )
+from src.hir.struct_ctor import struct_type_map as _struct_type_map
 from src.lowering.expr_hir import LowerContext, mangle_external_module_extents
 from src.abi.names import F2C_INTEGER_CTOR
 from src.type_mapping import f2c_len_type_name, bind_c_interop_element_type
+
+
+def intent_out_reset(sym: Any, cpp_type: Any, cpp_type_table: Any) -> dict:
+    """The ``CppParam`` attributes an INTENT(OUT) dummy's entry action needs.
+
+    F2018 8.5.10: an ``INTENT(OUT)`` derived-type dummy "becomes undefined on
+    entry to the procedure, except that any component that has default
+    initialization becomes defined with its default initialization".  The
+    dummy denotes the CALLER's object (F2018 15.5.2.4), so the callee
+    re-applies that default.
+
+    A type that declares NO default initializer has no entry action at all,
+    and an ARRAY dummy's defaults are per ELEMENT (which the container does
+    not carry) — neither is invented here.
+
+    The rule is decided in the DECLARATION layer because that is where the
+    type table lives; the flag travels on the parameter, so ``abi`` (which
+    the architecture forbids from importing ``hir``) only spells the
+    statement.  ``cpp_type_table`` is ``hir.struct_ctor.struct_type_map``'s
+    answer, the same table the structure constructor binds components from.
+    """
+    from src.cpp_ir.cpp_types import CppArrayType, CppNamedType
+    from src.hir.struct_ctor import has_default_initialization
+    _reset = False
+    if str(getattr(sym, 'intent', '')).upper() == 'OUT' \
+            and isinstance(cpp_type, CppNamedType) \
+            and not isinstance(cpp_type, CppArrayType):
+        _reset = has_default_initialization(cpp_type_table, cpp_type.name)
+    return {"resets_default_init": _reset}
 
 
 def is_deferred_char_return(hu: HirUnit, is_func: bool) -> bool:
@@ -94,6 +125,9 @@ def build_unit_params(hu: HirUnit, ctx: LowerContext, has_alt_return: bool,
         # BIND(C) VALUE: parameter is passed by value, not via void*.
         _is_value = bool(hu.is_bind_c) and bool(hp.is_value)
         _is_byaddr = bool(hu.is_bind_c) and not bool(hp.is_value)
+        # Fortran VALUE outside BIND(C): same copy semantics, same void* ABI
+        # (see CppParam.is_value_copy).
+        _is_value_copy = value_copy_flag(hp, hu.is_bind_c)
         # BIND(C) non-VALUE: the boundary is the C declaration, so an array
         # dummy is a pointer to its ELEMENT and a `character(kind=c_char)` is
         # `char` — never the Fortran view type the body binds over it.  The
@@ -119,6 +153,22 @@ def build_unit_params(hu: HirUnit, ctx: LowerContext, has_alt_return: bool,
         # integer(kind=4) n)`` for ``character(kind=c_char)`` + VALUE n).
         _needs_len = (needs_hidden_char_len(is_ac, cpp_type)
                       and _c_abi is None)
+        # A CHARACTER dummy whose DECLARATION states its length
+        # (``CHARACTER(LEN=LEN(s)-20) :: t``) takes that length, not the
+        # actual's (F2018 8.5.8) — the hidden ABI slot still carries the
+        # actual's value, so the binding must be told which to use.  The
+        # specifier is rendered here, in THIS unit's scope, which is the
+        # scope the bound view lives in (a host variable of a CONTAINS
+        # child is captured by the lambda exactly as written).
+        _declared_len = ""
+        if is_ac:
+            _spec = ((ctx.char_dummy_len_specs or {})
+                     .get(ctx.unit_name, {}) or {}).get(hp.name.lower())
+            if _spec is not None:
+                from src.lowering.expr_hir import lower_expr as _le
+                _rendered = _le(_spec, ctx)
+                if _rendered is not None:
+                    _declared_len = _rendered.render()
         _pname = safe_ident(hp.name.lower())
         # Symbol table keys are the Fortran names (lowercased), not the
         # safe_ident form.  Look up with the Fortran name so renames
@@ -143,11 +193,16 @@ def build_unit_params(hu: HirUnit, ctx: LowerContext, has_alt_return: bool,
                                type=cpp_type,
                                is_void_ptr=not _is_value,
                                is_assumed_char=is_ac,
+                               assumed_char_len_expr=_declared_len,
                                is_optional=hp.is_optional,
                                is_const=_is_const,
                                is_value=_is_value,
+                               is_value_copy=_is_value_copy,
                                is_bind_c_byaddr=_is_byaddr,
-                               is_allocatable=bool(getattr(_sym, 'is_allocatable', False)),
+                               **ownership_attrs(_sym),
+                               **intent_out_reset(
+                                   _sym, cpp_type, _struct_type_map(
+                                       getattr(ctx, 'struct_defs', None))),
                                bind_c_abi_type=_c_abi))
         if _needs_len:
             # The hidden CHARACTER-length slot name derives from the SAME

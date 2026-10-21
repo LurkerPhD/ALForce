@@ -14,7 +14,7 @@ The C++ runtime type names produced here are delegated to
 """
 
 from __future__ import annotations
-from typing import Dict, Tuple, Union
+from typing import Dict, Optional, Tuple, Union
 
 from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
 from src.pipeline_utils import PipelineError
@@ -23,16 +23,23 @@ from src.cpp_ir.cpp_types import CppFundamentalType
 from src.hir.nodes import HirUnit
 
 
-def _rule(base: Union[str, Tuple[str, int]], kind: int = 0) -> Tuple[str, int]:
-    """Normalize an implicit-rule value to ``(type, kind)``.
+def _rule(base: Union[str, Tuple[str, int]], kind: int = 0) -> Tuple:
+    """Normalize an implicit-rule value to ``(type, kind[, len_spec])``.
 
     Rule values are ``(type, kind)`` tuples — kind 0 = the default width
     (audit round 9 F2 threads an explicit ``IMPLICIT REAL*8`` kind into the
     rule).  Accepts a bare type string (historical form) and the JSON
     round-trip ``[type, kind]`` list form for robustness.
+
+    A CHARACTER rule whose length is not a constant at parse time carries a
+    THIRD element — the parser's ``len_spec`` dict, which spells the length
+    that ``kind`` can only mark as not stated (see
+    ``parser._parse_implicit_type_spec_selector``).  It is preserved here so
+    the entity-level reader sees it; the consumers that only ask for
+    ``(type, kind)`` read the first two elements and keep working.
     """
-    if isinstance(base, (tuple, list)) and len(base) == 2:
-        return (base[0], base[1])
+    if isinstance(base, (tuple, list)) and len(base) >= 2:
+        return tuple(base)
     return (base, kind)
 
 
@@ -51,7 +58,10 @@ def default_implicit_rules() -> Dict[str, tuple]:
     return dict(_DEFAULT_IMPLICIT)
 
 
-def collect_implicit_rules(hu: HirUnit) -> Tuple[Dict[str, Tuple[str, int]], bool]:
+def collect_implicit_rules(hu: HirUnit,
+                           inherited: Optional[Dict[str, Tuple[str, int]]] = None,
+                           inherited_none: bool = False
+                           ) -> Tuple[Dict[str, Tuple[str, int]], bool]:
     """Walk a unit's IMPLICIT declarations once — shared authority.
 
     Returns ``(rules, is_implicit_none)``.  ``rules`` starts from the F77
@@ -63,10 +73,19 @@ def collect_implicit_rules(hu: HirUnit) -> Tuple[Dict[str, Tuple[str, int]], boo
         call site).
     The single traversal lives here (the src/hir/params.py precedent) so
     no pass re-implements the walk.
+
+    ``inherited`` / ``inherited_none`` are the ENCLOSING unit's answer, for
+    a CONTAINS child: implicit typing is HOST ASSOCIATED (F2018 19.3.1), so
+    a module's ``IMPLICIT CHARACTER(LEN=*)(Q)`` types its contained
+    procedures' undeclared dummies too, and a host's ``IMPLICIT NONE``
+    applies inside them.  The child's OWN statements are applied over that
+    base, so a child's IMPLICIT statement augments / overrides the host's.
+    A top-level unit passes neither and starts from the F77 defaults.
     """
     from src.hir.nodes import HirDeclaration
-    rules = default_implicit_rules()
-    is_implicit_none = False
+    rules = dict(inherited) if inherited is not None \
+        else default_implicit_rules()
+    is_implicit_none = bool(inherited_none)
     for stmt in hu.body:
         if not isinstance(stmt, HirDeclaration):
             continue

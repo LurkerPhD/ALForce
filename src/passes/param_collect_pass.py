@@ -77,6 +77,14 @@ class ParamCollectPass(Pass):
         # is published to (ctx.param_values_by_unit), not a unit name alone.
         self._unit_param_values: Dict[Tuple[Optional[str], str],
                                       Dict[str, str]] = {}
+        # The same scoping for DECLARATIONS rather than rendered text: a
+        # constant expression may reference a sibling named constant's VALUE
+        # (``expect(*) = s0(:)(2:3)`` slices every element of ``s0``), and a
+        # named constant's declaration IS that value (F2018 19.3.1).  Only
+        # the declaring unit's own PARAMETER declarations are visible here —
+        # the same scope ``_unit_param_values`` records.
+        self._unit_const_decls: Dict[Tuple[Optional[str], str],
+                                     Dict[str, HirExpr]] = {}
         # USE-rename aliases are dereferenced against the DECLARING unit's own
         # map (keyed like ``module_rename_map``); ``_scan_hir_unit`` picks the
         # current unit's half, so a CONTAINS child folds against the scope it
@@ -200,9 +208,23 @@ class ParamCollectPass(Pass):
         exists to fix.
         """
         from src.hir.nodes import HirUnitKind
+        # Record the DECLARATION before folding this initializer, so a
+        # constant expression that slices a sibling constant of the SAME unit
+        # (``expect(*) = s0(:)(2:3)``) can read that sibling's value — the
+        # two declarations are the same declaration list, and Fortran lets
+        # either order name the other's VALUE only when it is a constant
+        # (F2018 19.3.1), which is what this table holds.
+        _unit_low_now = (hu.name or "").lower()
+        _unit_key_now: Tuple[Optional[str], str] = (
+            getattr(hu, 'file_id', None), _unit_low_now)
+        _const_exprs = self._unit_const_decls.setdefault(_unit_key_now, {})
+        _const_exprs.setdefault(vname, init_expr)
         cpp_type = self._param_target_type(sym, stmt, vname, ctx, flags, hu)
-        cpp_type = self._implied_shape_type(cpp_type, sym, flags, ctx)
-        init_str = self._resolve_hir_expr(init_expr, flags, cpp_type)
+        cpp_type = self._implied_shape_type(cpp_type, sym, flags, ctx,
+                                            const_exprs=_const_exprs)
+        init_str = self._resolve_hir_expr(
+            init_expr, flags, cpp_type, ctx, const_exprs=_const_exprs,
+            unit_key=_unit_key_now)
         unit_low = (hu.name or "").lower()
         is_module = getattr(hu, 'kind', None) == HirUnitKind.MODULE
         # Declaring-unit table (see run()): a consumer that must resolve a
@@ -303,9 +325,39 @@ class ParamCollectPass(Pass):
         ft_obj = FortranType.from_decl(ft, kind, 0)
         return fortran_to_cpp_type(ft_obj, flags)
 
+    def _array_value_shape(self, expr: HirExpr,
+                           ctx: Optional[PassContext]) -> Optional[list]:
+        """The EXTENTS of the array value *expr* denotes, or ``None``.
+
+        An implied-shape declaration's extents are its VALUE's, so the shape
+        must be read from the value's own resolved array type — the symbol
+        table's for a named entity, the typed HIR node's for an expression.
+        A count is not a shape: a rank-two value cannot be reconstructed from
+        its element count without inventing an order, so anything whose
+        type does not state per-dimension extents answers ``None``.
+        """
+        from src.cpp_ir.cpp_types import CppArrayType
+        from src.hir.nodes import HirVariable
+        t = getattr(expr, 'cpp_type', None)
+        if not isinstance(t, CppArrayType) and isinstance(expr, HirVariable) \
+                and ctx is not None:
+            gs_sym = ctx.global_symbols.get((expr.name or "").lower())
+            t = getattr(gs_sym, 'cpp_type', None) if gs_sym is not None else None
+        if not isinstance(t, CppArrayType):
+            return None
+        out: list = []
+        for e in t.extents or []:
+            s = str(e).strip()
+            if not s.isdigit() or s == "0":
+                return None
+            out.append(int(s))
+        return out or None
+
     def _implied_shape_type(self, cpp_type: CppType, sym: HirSymbol,
                             flags: TypeMappingFlags,
-                            ctx: Optional[PassContext]) -> CppType:
+                            ctx: Optional[PassContext],
+                            const_exprs: Optional[Dict[str, HirExpr]] = None
+                            ) -> CppType:
         """State the shape of an IMPLIED-SHAPE named constant.
 
         ``INTEGER, PARAMETER :: p(*) = [7, 11]`` declares an implied-shape
@@ -335,12 +387,43 @@ class ParamCollectPass(Pass):
         if not isinstance(cpp_type, CppArrayType) or not cpp_type.extents:
             return cpp_type
         dims = getattr(sym, 'dimensions', None) or []
-        if len(dims) != 1 or getattr(dims[0], 'dim_expr', None) != '*':
+        # Every dimension is spelled ``*``: an implied-shape array may have
+        # several (``x(*, *)`` / ``x(11:*, 12:*)``), and the standard takes
+        # ALL the extents from the initializer's value (F2018 5.4.7), not
+        # just the first.  Requiring exactly one dimension left a rank-two
+        # one declared as ``f2c_i4 x[0 * 0] = 0`` — an empty array carrying
+        # an initializer (measured: gap_dg_implied_shape_4).
+        if not dims or any(getattr(d, 'dim_expr', None) != '*' for d in dims):
             return cpp_type
         if sym.init_value is None:
             return cpp_type
+        if len(dims) > 1:
+            # The SHAPE (not merely the count) comes from the value, so it
+            # is read from that value's own array type — the resolved
+            # initializer expression's, which is the one authority that
+            # states both the extents and their lower bounds.
+            value_shape = self._array_value_shape(sym.init_value, ctx)
+            if value_shape is None or len(value_shape) != len(dims):
+                return cpp_type
+            fixed = CppArrayType(
+                element_type=cpp_type.element_type,
+                extents=[str(n) for n in value_shape],
+                lower_bounds=[str(d.lower if getattr(d, 'lower', None) is not None else 1)
+                              for d in dims],
+                is_c_array=False,
+                is_assumed_size=False,
+                is_assumed_shape=False,
+                view_base=cpp_type.view_base,
+                owning_descriptor=cpp_type.owning_descriptor)
+            sym.cpp_type = fixed
+            if ctx is not None:
+                gs_sym = ctx.global_symbols.get(sym.name.lower())
+                if gs_sym is not None:
+                    gs_sym.cpp_type = fixed
+            return fixed
         count = implied_shape_extent(sym.init_value, self._param_values,
-                                     self._renames, flags)
+                                     self._renames, flags,
+                                     const_exprs=const_exprs)
         if count is None or count < 1:
             return cpp_type
         # The count IS a compile-time fact, so the raw-C-array flag must be
@@ -370,7 +453,10 @@ class ParamCollectPass(Pass):
 
     def _resolve_hir_expr(self, expr: Optional[HirExpr],
                           flags: TypeMappingFlags,
-                          target_cpp_type: Optional[Any] = None) -> str:
+                          target_cpp_type: Optional[Any] = None,
+                          ctx: Optional[PassContext] = None,
+                          const_exprs: Optional[Dict[str, HirExpr]] = None,
+                          unit_key: Optional[Tuple[Any, str]] = None) -> str:
         """Resolve a PARAMETER initializer expression to a C++ literal string.
 
         Operates on HIR expression nodes, not raw AST dicts.  Rendering
@@ -379,11 +465,94 @@ class ParamCollectPass(Pass):
         ModuleUsePass for USE-imported module PARAMETER inlining), so the
         file-scope and cross-file paths can never diverge on what a constant
         expression renders to.
+
+        ``ctx`` supplies the DECLARED SHAPE of an array entity by name —
+        the symbol table's own ``dimensions`` — so a constant expression
+        written as ``RESHAPE([...], SHAPE(a))`` folds even when ``a`` is the
+        constant being declared (``SIZE``/``SHAPE`` of a declaration are
+        properties of that declaration, not of a value).
         """
         if expr is None:
             return ""
+        shape_of = None
+        if ctx is not None:
+            gs = ctx.global_symbols
+
+            def _bound(d: Any, which: str) -> Optional[int]:
+                """One dimension's bound, folded from the DECLARATION.
+
+                A bound is a specification expression (F2018 8.5.8.2), so
+                ``integer, dimension(1-min(n,2)/2:n) :: arr`` states a
+                bound that is neither a literal nor a bare name.  It is still
+                a constant when the names in it are PARAMETERs, and the HIR
+                keeps the parsed expression for exactly this question
+                (``HirDim.lower_expr`` / ``upper_expr``).  Reading only the
+                ``int`` fields answered the DEFAULT lower bound of 1 where the
+                declaration says 0 — ``parameter :: i = lbound(arr,1)`` folded
+                to 1 and the program's own assertion failed (measured:
+                gap_dg_bound_simplification_3).
+
+                ``None`` means "not a compile-time bound", which the callers
+                answer as they always have — an omitted lower bound is 1
+                (8.5.8.2), and an extent nothing can state stays unresolved.
+                """
+                from src.hir.const_expr import eval_kind_constant
+                if which == "lower":
+                    if isinstance(d.lower, int):
+                        return d.lower
+                    if d.lower_expr is not None:
+                        return eval_kind_constant(d.lower_expr, gs)
+                    return 1          # an omitted lower bound is 1
+                if isinstance(d.upper, int):
+                    return d.upper
+                if d.upper_expr is not None:
+                    return eval_kind_constant(d.upper_expr, gs)
+                return None
+
+            def shape_of(name: str) -> Optional[list]:
+                sym = gs.get(name) if gs is not None else None
+                if sym is None or not sym.is_array or not sym.dimensions:
+                    return None
+                dims = []
+                for d in sym.dimensions:
+                    _hi = _bound(d, "upper")
+                    if _hi is None:
+                        return None
+                    lo = _bound(d, "lower")
+                    if lo is None:
+                        return None
+                    # An upper bound BELOW the lower one leaves an empty
+                    # range whose extent is 0 (F2018 5.3.8.3), never a
+                    # negative count.
+                    dims.append(max(_hi - lo + 1, 0))
+                return dims
+
+            def lbound_of(name: str) -> Optional[list]:
+                # The other half of a section's subscript arithmetic: a
+                # constant declared with explicit lower bounds is indexed
+                # from them, exactly as the declaration says.
+                sym = gs.get(name) if gs is not None else None
+                if sym is None or not sym.is_array or not sym.dimensions:
+                    return None
+                out = []
+                for d in sym.dimensions:
+                    lo = _bound(d, "lower")
+                    if lo is None:
+                        return None
+                    out.append(lo)
+                return out
+        _const = dict(const_exprs or {})
+        # A named constant's declaration IS its value: the SAME unit's
+        # PARAMETER declarations are the base a section/substring fold reads
+        # (``expect(*) = s0(:)(2:3)``), so the table handed down holds this
+        # unit's declarations merged with the ones already collected.
+        if unit_key is not None:
+            _const.update(self._unit_const_decls.get(unit_key, {}))
         return resolve_hir_param_expr(
             expr, param_values=self._param_values,
             target_cpp_type=target_cpp_type,
             struct_types=self._struct_types,
-            renames=self._renames, flags=flags) or ""
+            renames=self._renames, flags=flags,
+            array_shape=shape_of,
+            array_lbound=lbound_of,
+            const_exprs=_const or None) or ""

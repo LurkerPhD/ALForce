@@ -242,6 +242,11 @@ class PassContext:
     # render this specifier against the actuals the same call binds to the
     # callee's dummies — the scalar analogue of ``array_result_dims``.
     char_return_len_specs: Dict[str, Any] = field(default_factory=dict)
+    # {unit: {dummy: length-spec HIR expr}} — the LEN each CHARACTER dummy's
+    # DECLARATION fixes (F2018 8.5.8).  The single authority for both sides
+    # of a call: the caller renders it against the actuals, the callee binds
+    # its view from it (CharLenPass).
+    char_dummy_len_specs: Dict[str, Any] = field(default_factory=dict)
     array_result_functions: Set[str] = field(default_factory=set)
     array_result_shapes: Dict[str, "CppArrayType"] = field(default_factory=dict)  # fn → defining-side result CppArrayType
     array_result_dims: Dict[str, list] = field(default_factory=dict)  # fn → HIR dims of the result (re-renderable in another scope)
@@ -290,7 +295,21 @@ class PassContext:
     # ``module_proc_map`` keys on the ORIGINAL name, which two modules may both
     # export; an alias identifies one of them exactly.
     module_rename_owner: Dict[Tuple[str, str], str] = field(default_factory=dict)
+    # (file_id, unit) → {local procedure spelling → the module whose
+    # ``F2C_ABI_MODULE(mod, name)`` symbol it reaches}.  This is the CALLING
+    # unit's USE association, which is what Fortran name resolution actually
+    # binds: ``module_proc_map`` is flat (one owner per bare name), so with
+    # four modules each declaring ``func`` every call reached whichever module
+    # won the map (gap_dg_entry_14).  A name two used modules both export is
+    # ambiguous (illegal without a rename) and is left out, so the flat map
+    # keeps answering for it.
+    module_proc_imports: Dict[Tuple[str, str], Dict[str, str]] = field(default_factory=dict)
     module_visibility: Dict[str, Dict[str, str]] = field(default_factory=dict)  # module → {name: "public"|"private"}
+    # module_name_lower → {group_name_lower → [member names]}.  A NAMELIST
+    # group declared in a module is part of its export set (F2018 8.6.1), so
+    # a unit that USE-associates the module resolves the group through this
+    # table — the per-unit declaration table cannot answer it.
+    namelist_group_modules: Dict[str, Dict[str, List[str]]] = field(default_factory=dict)
     # USE-imported variables whose defining module stays native Fortran:
     # (file_id, unit) → {local_name → {"module": mod, "name": original, "cpp_type": CppType}}
     external_module_use: Dict[Tuple[str, str], Dict[str, Dict]] = field(default_factory=dict)
@@ -312,6 +331,14 @@ class PassContext:
     # declared; a call through that dummy reads the descriptor decision from
     # here (``hir.iface_dummies`` owns the walk and the predicate).
     iface_descriptor_dummies: Dict[str, list] = field(default_factory=dict)
+    # interface procedure name → its RESULT type text.  Same authority and
+    # same walk (``hir.iface_dummies.interface_return_types``): a call through
+    # a ``PROCEDURE(iface)`` dummy reads its result type here.
+    iface_return_types: Dict[str, str] = field(default_factory=dict)
+    # interface procedure name → [(dummy, declared type text, rank)].  What a
+    # call through a ``procedure(iface)`` dummy binds each actual by.
+    iface_param_types: Dict[str, List[Tuple[str, str, int, bool, list]]] = field(
+        default_factory=dict)
 
     # ── Derived analysis results (pre-computed by passes) ──
     cray_pointer_names: Set[str] = field(default_factory=set)  # pointee-carrying pointer var names

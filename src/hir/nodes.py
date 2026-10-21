@@ -99,6 +99,16 @@ class HirSymbol:
     # ── F90 POINTER / TARGET ──
     is_f90_pointer: bool = False       # POINTER attribute (F90 pointer)
     is_f90_target: bool = False        # TARGET attribute (can be pointed to)
+    # ── Polymorphism ──
+    # Declared ``CLASS(t)`` (F2018 R702): a POLYMORPHIC entity, whose dynamic
+    # type may be the declared one or any extension of it.  The parser
+    # records it where it reads the type-spec and then normalizes the name to
+    # the equivalent ``TYPE(t)`` — the declared type is the same either way,
+    # and only the polymorphism differs, so this flag is the sole authority
+    # for it.  A ``class(t)`` VARIABLE and COMPONENT take the tag-carrying
+    # descriptor (``runtime/f2c_class_desc.h``); a DUMMY's ABI shape is
+    # ``HirParam.is_polymorphic``, decided from the same declaration.
+    is_polymorphic: bool = False
     # ── F90 ALLOCATABLE ──
     is_allocatable: bool = False       # ALLOCATABLE attribute
     # ── F90 INTENT ──
@@ -148,6 +158,30 @@ class HirSymbol:
     # than re-scanned from HIR at the call site: name → attribute is the
     # symbol table's question (AGENTS.md §8).
     proc_interface: str = ""
+    # A ``PROCEDURE(iface) [, attrs] :: name`` declaration declares a
+    # PROCEDURE POINTER (or a procedure dummy): its value is the entry point
+    # itself, not data.  Recorded here because "is this name data or code?"
+    # is a symbol-table question, and the shape of the declaration is not in
+    # scope at the reference site.  Distinct from ``is_procedure`` (a program
+    # unit / ENTRY point in the GLOBAL scope).
+    is_proc_pointer: bool = False
+    # ── INTRINSIC statement (F2018 10.1.6.3) ──
+    # The name is declared INTRINSIC in its scoping unit, which is what a
+    # generic interface of the same spelling may not override (10.1.6.2 p3).
+    # Recorded on the symbol — the name→attribute authority — because the
+    # answer is unit-scoped and a reference site cannot see the statement.
+    is_intrinsic_name: bool = False
+    # ── BIND(C) ──
+    # A procedure DEFINED in the conversion set with the BIND(C) attribute
+    # has that attribute in its linker symbol: the definition is emitted
+    # under the bare C name (``unit_hir._resolve_return_and_name`` reads the
+    # UNIT's own ``is_bind_c``), so every reference to it must spell the same
+    # name.  Recorded on the symbol — the name→attribute authority — rather
+    # than rebuilt from a table of interfaces, because a DEFINITION is not an
+    # INTERFACE and the two answer different questions (the interface's
+    # parameters are C types; the definition's are the converted ABI's).
+    is_bind_c: bool = False
+    bind_c_name: str = ""                 # BIND(C, NAME='x'): C linker symbol
     # ── Elemental ──
     is_elemental: bool = False           # ELEMENTAL function
     # ── Initial value ──
@@ -175,6 +209,11 @@ class HirEntry:
     name: str = ""
     params: List[HirParam] = field(default_factory=list)
     body_index: int = 0  # position in parent body where ENTRY appears
+    # ``ENTRY name(...) RESULT(x)``: the entry's own result variable.  The
+    # entry body assigns THIS name, so the lowering renames it to the C++
+    # return slot (``_ret_<entry>_``) exactly as it renames a FUNCTION's
+    # result.  Empty when the entry name itself is the result variable.
+    result_name: str = ""
 
 
 @dataclass
@@ -195,6 +234,14 @@ class HirDim:
     dim_expr: str = ""           # raw symbolic dimension expression (e.g. "size")
     lower_expr: Optional["HirExpr"] = None  # parsed non-trivial lower bound
     upper_expr: Optional["HirExpr"] = None  # parsed non-trivial upper bound
+    # ``a(..)`` — ASSUMED RANK (F2018 R825).  The dimension list states no
+    # bound at all: the rank is whatever the ACTUAL has, so it is not a
+    # compile-time fact about this declaration.  Recorded beside the
+    # assumed-shape marker it shares a spelling with (``dim_expr == ":"``),
+    # because the two answer every rank question differently — a consumer
+    # that cannot tell them apart answers "rank 1" for a dummy whose rank is
+    # whatever the caller passed.
+    assumed_rank: bool = False
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -248,6 +295,17 @@ class HirCallArg:
     expr: Optional[HirExpr] = None
     arg_abi: str = ""   # ABI classification (set by CallABIClassifierPass)
     char_len: int = 0   # hidden CHARACTER length (for CHARACTER*(*) args)
+    # The actual was written as a PARENTHESIZED GROUP (``foo((x), x)``).  The
+    # parentheses make it an expression rather than a designator (F2018
+    # R1520), so it has no definable storage: its value is copied to a
+    # temporary across the call and writes by the callee never reach the
+    # source object.  Recorded by the parser, which is the only layer that
+    # still sees the parentheses — the expression parser drops them.
+    parenthesized: bool = False
+    # ``%VAL(expr)``: the actual crosses BY VALUE, whatever the callee
+    # declares (legacy DEC/Intel extension).  A property of the ARGUMENT
+    # SLOT, so it survives the keyword reordering that rebuilds the list.
+    by_val: bool = False
 
 
 @dataclass
@@ -266,6 +324,31 @@ class HirCall(HirStmt):
     # that owns it (``test%test(error)`` → HirVariable('test')); ``name`` is
     # then the component name.  None for an ordinary named procedure.
     called_via: Optional[HirExpr] = None
+    # The module DEFINING the procedure this reference was resolved to, when
+    # that came from a GENERIC interface (GenericInterfaceResolvePass /
+    # OperatorOverloadResolvePass).  An INTERFACE block's ``module procedure``
+    # names must be module procedures of the module that declares the block
+    # (F2018 R1507), so that module owns them — and the flat
+    # ``module_proc_map`` (keyed by bare name, one owner per name) cannot say
+    # which one when two modules define the same procedure name
+    # (gap_dg_use_5: ``x`` and ``y`` both define ``sub``).  Empty when the
+    # reference was not resolved through a generic.
+    module_owner: str = ""
+    # The module declaring the TYPE whose binding this CALL goes through,
+    # when the reference is type-bound.  A binding's ``procedure-name`` is a
+    # module procedure of the module containing the type (F2018 C774), so the
+    # mangled symbol is chosen from here before the flat name-keyed map —
+    # which holds one owner per bare name and picks the wrong module when two
+    # declare the same procedure (``use_24``).  Empty for a direct call.
+    binding_module: str = ""
+    # True when this CALL is the lowering of an ASSIGNMENT statement through
+    # a DEFINED assignment (``assignment(=) => s``, F2018 7.5.6.3(2)), set by
+    # ``OperatorOverloadResolvePass``.  ``args[0]`` is the left-hand variable
+    # and ``args[1]`` the right-hand expression, so the call site can apply
+    # the rules that are about the STATEMENT rather than the call — in
+    # particular the finalization of a function-result temporary after the
+    # assignment completes (7.5.6.3(3)), which a plain CALL does not have.
+    is_defined_assignment: bool = False
 
 
 @dataclass
@@ -432,6 +515,12 @@ class HirStructureMember:
     initial_value: Any = None
     is_pointer: bool = False
     is_allocatable: bool = False
+    # Declared ``CLASS(t)`` (F2018 R702): the component is POLYMORPHIC, so it
+    # takes the tag-carrying descriptor beside its declared type — see
+    # ``HirSymbol.is_polymorphic``.  The declared type name is normalized to
+    # the equivalent ``TYPE(t)``, so this flag is the only place the
+    # polymorphism survives.
+    is_polymorphic: bool = False
     # Procedure-pointer component (F2018 R741) declared NOPASS.  Only
     # meaningful when *var_type* is ``PROCEDURE(iface)`` — see
     # ``ast_nodes.TypeMember.nopass``.
@@ -459,6 +548,15 @@ class HirStructureBinding:
     nopass: bool = False
     pass_arg: str = ""
     generics: List[str] = field(default_factory=list)
+    #: The interface-name from ``procedure (iface-name) :: binding`` (R446),
+    #: empty when absent.  A DEFERRED binding has no ``=> target``, so this is
+    #: the only identification of its procedure — and the interface statement
+    #: is that procedure's declaration (F2018 15.4.3.2).
+    iface: str = ""
+    #: ``DEFERRED`` (R446): the binding binds no procedure of this code — the
+    #: implementing procedure is chosen by the dynamic type.  A DEFINED-I/O
+    #: generic that dispatches to such a specific cannot be called statically.
+    deferred: bool = False
 
 
 @dataclass
@@ -469,6 +567,27 @@ class HirStructureDef(HirStmt):
     # Type-bound procedure bindings (HirStructureBinding), from the type's
     # CONTAINS block.
     bindings: List[HirStructureBinding] = field(default_factory=list)
+    # FINAL procedure names declared in the type's CONTAINS block
+    # (``final :: s1, s2``, F2018 R454), lowercased, in declaration order.
+    # They are not bindings: finalization INVOKES these subroutines when an
+    # object of the type is finalized (F2018 7.5.3.2 / 9.7.3.2), so no
+    # reference can name them as ``%binding``.  This is the one place the
+    # list lives — the call sites (scope exit, DEALLOCATE, assignment,
+    # dummy entry) ask ``src/hir/finalize.py`` about the declared type.
+    finals: List[str] = field(default_factory=list)
+    # EXTENDS(parent) (F2018 7.5.1): the parent type's name, empty when the
+    # type is not an extension.  A child object CONTAINS the parent component,
+    # so every parent component is a component of the child — the fact the
+    # member lookup walks up the chain for.
+    extends: str = ""
+    #: The MODULE whose scoping unit declares this type, lowercased; empty
+    #: when the type is declared outside a module (a subroutine's local
+    #: type).  A type-bound procedure's ``procedure-name`` is the name of an
+    #: accessible module procedure (F2018 C774), so the module containing the
+    #: type — not whichever module happens to own that bare name first — is
+    #: what a binding's target resolves in (``use_24``: ``mod1`` and ``mod2``
+    #: both define ``my_get``).
+    module: str = ""
 
 
 @dataclass
@@ -476,6 +595,13 @@ class HirInterfaceBlock(HirStmt):
     """An INTERFACE block mapping a generic name to specific procedures."""
     name: str = ""                       # generic interface name
     procedures: List[str] = field(default_factory=list)  # specific procedure names
+    #: The subset of ``procedures`` named by a ``module procedure`` statement.
+    #: Those are module procedures of the module DECLARING the block
+    #: (F2018 R1507), so that module owns their symbol.  Every OTHER specific
+    #: is named by an interface BODY (``subroutine s(...) ... end``), which
+    #: describes an EXTERNAL procedure the module merely declares — the
+    #: block's module owns no symbol for it.
+    module_procedures: List[str] = field(default_factory=list)
     bind_c_names: Dict[str, str] = field(default_factory=dict)  # proc → C symbol
     bind_c_params: Dict[str, list] = field(default_factory=dict)  # proc → [(param, cpp_type_str, is_value)]
     # proc → the C++ type its result crosses as (``f2c_r8`` for a
@@ -488,6 +614,19 @@ class HirInterfaceBlock(HirStmt):
     # dummy's result type through this — the prefix is the only place it is
     # written down.
     proc_return_types: Dict[str, str] = field(default_factory=dict)
+    #: interface procedure → {dummy name → declared type text}.  What a call
+    #: through a ``procedure(iface)`` dummy binds its actuals by.
+    proc_param_types: Dict[str, Dict[str, str]] = field(default_factory=dict)
+    #: interface procedure → {dummy name → rank}.  A ``class(*)`` dummy's
+    #: rank selects the descriptor the call site builds (scalar or array).
+    proc_param_ranks: Dict[str, Dict[str, int]] = field(default_factory=dict)
+    #: proc_name → {dummy name → CHARACTER length} (-1 assumed, -2 deferred,
+    #: N fixed, 0 not a CHARACTER), from the same entity declarations.  Part
+    #: of the dummy's type, not an attribute.
+    proc_param_lengths: Dict[str, Dict[str, int]] = field(default_factory=dict)
+    #: proc_name → {dummy name → dimension spec list}, the SHAPE the interface
+    #: body wrote (not only its rank).
+    proc_param_dims: Dict[str, Dict[str, list]] = field(default_factory=dict)
     # proc → the interface procedure's DUMMY declarations in dummy-argument
     # order: ``[(dummy_name_lower, (attr, ...)), ...]`` with *attr* the
     # attribute words the body declared (``("POINTER", "INTENT")``).  An
@@ -521,10 +660,16 @@ class HirExit(HirStmt):
 
 @dataclass
 class HirSelectCase(HirStmt):
-    """SELECT CASE construct."""
+    """SELECT CASE construct.
+
+    ``end_label`` is the label written on ``END SELECT``: a GOTO target that
+    denotes the point just after the construct (F2018 11.1.6.2), the same
+    fact ``HirIf.endif_label`` states for ``END IF``.
+    """
     expression: Optional[HirExpr] = None
     cases: List[HirCase] = field(default_factory=list)
     default_body: List[HirStmt] = field(default_factory=list)
+    end_label: int = 0
 
 
 @dataclass
@@ -532,6 +677,67 @@ class HirCase(HirStmt):
     """A CASE branch within SELECT CASE."""
     selectors: List[HirCaseSelector] = field(default_factory=list)
     body: List[HirStmt] = field(default_factory=list)
+
+
+@dataclass
+class HirSelectType(HirStmt):
+    """SELECT TYPE / SELECT RANK construct (F2018 11.1.3).
+
+    ``selector`` is the selector expression; ``name`` is the associate name
+    that denotes it inside the branches (the written one, or the selector's
+    own name).  ``branches`` replaces SELECT CASE's selector values with type
+    guards; ``default_body`` is ``CLASS DEFAULT`` / ``RANK DEFAULT``.
+
+    ``bind_name`` is the C++ identifier the associate name RESOLVES to: a
+    synthetic designator holding the selector's value, which the branches
+    then shadow with a view of the guard's type (F2018 11.1.3).  It is empty
+    when the selector is not a designator this build can alias.
+    """
+    selector: Optional[HirExpr] = None
+    name: str = ""
+    bind_name: str = ""
+    is_rank: bool = False
+    branches: List["HirTypeBranch"] = field(default_factory=list)
+    default_body: List[HirStmt] = field(default_factory=list)
+
+
+@dataclass
+class HirTypeBranch(HirStmt):
+    """One guarded branch of SELECT TYPE / SELECT RANK.
+
+    ``kind`` is ``"type_is"``, ``"class_is"`` or ``"rank"``.  ``spec`` is the
+    guard's type-spec text (lowercase, whitespace-free: ``integer``,
+    ``character(*)``, ``mytype``); ``rank`` is the requested rank for a
+    ``RANK(n)`` guard (``None`` for ``RANK(*)``).
+
+    ``decided`` is the answer when the guard is decidable from the
+    selector's DECLARED type (``True``/``False``), and ``None`` when the
+    answer needs the DYNAMIC type.  ``undecidable`` carries the reason for
+    the None case so the consumer reports it rather than picking a branch.
+    It is filled by ``SelectTypeGuardPass`` — the type layer, which owns both
+    the declared type and the EXTENDS chain.
+
+    ``dynamic`` distinguishes the two reasons ``decided`` is ``None``: True
+    means the guard IS answerable — at run time, by the type tag the
+    selector's descriptor carries (``runtime/f2c_class_desc.h``) — and the
+    lowering emits the test plus the guard-typed binding of the associate
+    name.  False is the refusal ``undecidable`` explains.
+
+    ``tag_expr`` / ``tag_kind`` are the guard's dynamic-type token, and
+    ``guard_cpp_type`` the C++ type the associate name takes inside the
+    branch (F2018 11.1.3).  All three are the TYPE layer's answers
+    (``type_mapping.poly_tag_for_guard_spec``); the lowering only emits them.
+    """
+    kind: str = ""
+    spec: str = ""
+    rank: Optional[int] = None
+    body: List[HirStmt] = field(default_factory=list)
+    decided: Optional[bool] = None
+    undecidable: str = ""
+    dynamic: bool = False
+    tag_expr: str = ""
+    tag_kind: int = 0
+    guard_cpp_type: Any = None
 
 
 @dataclass
@@ -544,11 +750,12 @@ class HirCaseSelector:
 
 # HirIoStmt attributes holding character expressions for char-expr I/O
 # specifiers (F2018 R1209 scalar-default-char-expr: STATUS=, ACCESS=, FORM=,
-# ACTION=, POSITION=, DELIM=, PAD=, BLANK=).  Visitors that walk specifier
+# ACTION=, POSITION=, DELIM=, SIGN=, DECIMAL=, PAD=, BLANK=).  Visitors that walk specifier
 # expressions must cover every attribute in this tuple.
 HIR_IO_CHAR_EXPR_ATTRS = ("status_expr", "access_expr", "form_expr",
                           "action_expr", "position_expr", "delim_expr",
-                          "pad_expr", "blank_expr")
+                          "sign_expr", "decimal_expr", "pad_expr",
+                          "blank_expr")
 
 # ── Sub-expression attributes: the authority for "which HIR attributes hold
 # a child expression" ────────────────────────────────────────────────────
@@ -593,11 +800,15 @@ HIR_EXPR_CHILD_ATTRS = (
     'start', 'end', 'step', 'low', 'high',               # ranges and bounds
     'lower_expr', 'upper_expr', 'target_substr_lo', 'target_substr_hi',
     'condition', 'while_condition', 'computed_expr',     # construct heads
-    'expression', 'mask', 'length_expr', 'char_len', 'init_value',
+    'expression', 'selector', 'mask', 'length_expr', 'char_len', 'init_value',
     # ALLOCATE's R928 alloc-opt expressions.  They live on the STATEMENT, like
     # ``stat_var`` — the alloc-opt-list is a sibling of the allocation list —
     # so a walker that descends only through ``allocations`` never sees them.
     'source', 'mold',
+    # ERRMSG= is the same kind of statement-level alloc-opt (R928 for
+    # ALLOCATE, R933 for DEALLOCATE): a CHARACTER variable reference whose
+    # name must be seen by every walker, exactly as the two above are.
+    'errmsg',
     # I/O: the format expression, the record number and the internal-file
     # expression — plus the F2018 R1209 character-expr specifiers.  These are
     # the ones whose absence caused the defect: a call in an I/O statement
@@ -609,6 +820,10 @@ HIR_EXPR_CHILD_ATTRS = (
     # an expression tree, so a call or a name inside them must reach every
     # walker through the authority like any other child.
     'called_via', 'pointer_target',
+    # A DATA statement's target when it is a DESIGNATOR rather than a plain
+    # name (``data a%p / i /``, F2018 R765): an expression tree whose names
+    # and calls must reach every walker exactly like the two above.
+    'target_designator',
     *HIR_IO_CHAR_EXPR_ATTRS,
 )
 
@@ -822,7 +1037,7 @@ def _collect_expr_value(val: Any, out: List[Any]) -> None:
 # completeness check pass for the wrong reason (three such names had
 # accumulated here: 'elseif_bodies', 'elsewhere_body', 'where_body').
 CONSTRUCT_BODY_ATTRS = ('body', 'then_body', 'else_body', 'else_if_blocks',
-                        'cases', 'default_body', 'elsewhere')
+                        'cases', 'branches', 'default_body', 'elsewhere')
 
 
 @dataclass
@@ -859,6 +1074,15 @@ class HirIoStmt(HirStmt):
     position_expr: Optional[HirExpr] = None  # character expression for POSITION=
     delim: str = ""
     delim_expr: Optional[HirExpr] = None  # character expression for DELIM=
+    # OPEN(SIGN=) — 'PLUS', 'SUPPRESS' or the processor default (F2018
+    # 12.5.6.8).  Like the other char-expr specifiers it is a literal/expr
+    # split; the value reaches the runtime on the OPEN call.
+    sign: str = ""
+    sign_expr: Optional[HirExpr] = None  # character expression for SIGN=
+    # DECIMAL= (F2018 R1215): 'POINT' or 'COMMA', the decimal separator and
+    # hence the value separator a list-directed READ accepts.
+    decimal: str = ""
+    decimal_expr: Optional[HirExpr] = None  # character expression for DECIMAL=
     pad: str = ""
     pad_expr: Optional[HirExpr] = None  # character expression for PAD=
     blank: str = ""
@@ -867,6 +1091,10 @@ class HirIoStmt(HirStmt):
     err_label: int = 0
     end_label: int = 0
     iostat_var: Any = ""
+    # IOMSG= (F2018 12.11.6): the default-CHARACTER variable the statement
+    # defines to the message of the error condition it met.  One field, two
+    # shapes (bare name or designator), the same contract as ``iostat_var``.
+    iomsg_var: Any = ""
     # ── INQUIRE-specific specifiers (propagated from IoStatement) ──
     exist_var: Any = None
     opened_var: Any = None
@@ -897,10 +1125,16 @@ class HirIoStmt(HirStmt):
     pad_var: Any = None
     unformatted_var: Any = None
     stream_var: Any = None
+    #: IOLENGTH= — the INTEGER variable the statement's own output-item-list
+    #: length is stored in (F2018 R1216).  ``io_list`` carries that list.
+    iolength_var: Any = None
     # ── OPEN specifiers ──
     newunit: str = ""
     # ── ADVANCE (non-advancing I/O) ──
     advance: str = ""
+    # Non-advancing input: EOR= label and SIZE= output (F2018 R1213).
+    eor_label: int = 0
+    size_out_var: Any = ""
     # ── NAMELIST ──
     nml_group: str = ""
     namelist_vars: List[str] = field(default_factory=list)
@@ -926,8 +1160,21 @@ class HirDataPair:
     """A single variable-initializer pair from DATA."""
     target: str = ""       # variable name
     target_offset: int = 0 # byte offset (for array elements)
+    #: The target as a DESIGNATOR, when it is not a plain variable name — a
+    #: structure component (``data a%p / i /``, F2018 R765).  The string
+    #: ``target`` cannot carry one: the designator needs its own resolved
+    #: type (a pointer component associates, a plain one is assigned), which
+    #: only the expression node has.
+    target_designator: Optional[HirExpr] = None
     target_substr_lo: Optional[HirExpr] = None  # substring low bound (for s4(lo:hi))
     target_substr_hi: Optional[HirExpr] = None  # substring high bound
+    #: The bounds above are a CHARACTER SUBSTRING WINDOW (``s(lo:hi)`` /
+    #: ``a(i)(lo:hi)``) rather than an ARRAY SECTION's index range
+    #: (``a(lo:hi)``).  The two spell identically and mean different
+    #: statements — a window is one value written into bytes, a section is one
+    #: value per selected ELEMENT (F2018 9.5.3.3) — so the distinction is
+    #: carried from the designator that produced them.
+    target_substr_is_window: bool = False
     value: Optional[HirExpr] = None
     array_values: List[HirExpr] = field(default_factory=list)  # for array init
 
@@ -977,6 +1224,7 @@ class HirAllocate(HirStmt):
     stat_var: str = ""
     source: Optional[HirExpr] = None
     mold: Optional[HirExpr] = None
+    errmsg: Optional[HirExpr] = None
 
 
 @dataclass
@@ -997,6 +1245,11 @@ class HirAllocation:
     shape: List[Optional[HirExpr]] = field(default_factory=list)
     target: Optional[HirExpr] = None
     char_len: Optional[HirExpr] = None
+    #: The ALLOCATE's type-spec name (``allocate(t3 :: x)``), which is the
+    #: DYNAMIC type the object is allocated with (F2018 9.7.1.2).  Empty for
+    #: no spec and for ``class(...)``, whose dynamic type is the target's own
+    #: run-time fact.
+    alloc_type: str = ""
 
 
 @dataclass
@@ -1013,6 +1266,7 @@ class HirDeallocate(HirStmt):
     names: List[str] = field(default_factory=list)
     targets: List[Optional[HirExpr]] = field(default_factory=list)
     stat_var: str = ""
+    errmsg: Optional[HirExpr] = None
 
 
 @dataclass
@@ -1062,6 +1316,10 @@ class HirPointerAssignment(HirStmt):
     target: Optional[HirExpr] = None
     is_array: bool = False          # True if pointer is an array pointer
     array_bounds: List[Optional[HirExpr]] = field(default_factory=list)  # lo,hi for array sections; None = open end
+    # ``u(0:) => target`` — F2018 9.7.1.1: a pointer-assignment-stmt MAY
+    # state the pointer's own lower bound.  ``None`` means none was written,
+    # so the bound is the target's (or 1 for a section).
+    pointer_lower_bound: Optional[Any] = None
     # ``obj%comp => target`` — F2018 R1033 pointer-assignment-stmt's
     # data-ref form.  ``pointer_name`` (a bare name) cannot spell it, and
     # leaving it empty made the statement vanish: test-drive's
@@ -1102,6 +1360,13 @@ class HirExpr:
     """
     cpp_type: Optional[CppType] = None
     source_loc: Any = None  # SourceLocation for diagnostics / source mapping
+    # The source wrote this primary inside parentheses: ``(x)`` denotes an
+    # EXPRESSION, not the designator it encloses (F2018 9.4.2), so it has a
+    # value but no variable identity — it is not a whole array and is not
+    # definable.  Recorded by the parser (the only layer that sees the
+    # parentheses) and consumed by the shape inquiries, whose answer for a
+    # non-whole-array is 1..extent (16.9.109).
+    parenthesized: bool = False
 
 
 @dataclass
@@ -1115,6 +1380,12 @@ class HirLiteral(HirExpr):
     # type-resolution pass, which has the symbol table, resolves this and
     # sets ``cpp_type`` from it.
     kind_name: str = ""
+    # True for a BOZ literal constant (``z'FF'`` / ``o'77'`` / ``b'101'``),
+    # which F2018 7.4.6 gives no type: its meaning is the BIT STRING it
+    # spells, decided by the context that consumes it (an actual of a
+    # conversion intrinsic transfers the bits, F2018 16.9.72/16.9.163;
+    # anywhere else it is the integer value).
+    boz: bool = False
 
 
 @dataclass
@@ -1154,6 +1425,14 @@ class HirSubstringRef(HirExpr):
     # separate lowering function, so it needs the fact stated on its own
     # node rather than re-derived there.
     via_pointer: bool = False
+    # True when a subscript in ``indices`` is a RANGE, i.e. the reference is
+    # an ARRAY SECTION whose elements are then substring-designated
+    # (``s(:)(1:1)`` — F2018 R918: ``array-section IS data-ref
+    # [ ( substring-range ) ]``).  Its result is an ARRAY of CHARACTER, not
+    # one element's substring.  Recorded by ExprTypeResolutionPass from the
+    # form it typed, so the lowering reads one flag instead of re-deciding
+    # what the same subscripts mean.
+    elem_substr_section: bool = False
 
 
 @dataclass
@@ -1199,6 +1478,10 @@ class HirFunctionCall(HirExpr):
     # wrong answer the gate cannot see (the reference denotes the generic,
     # whose target this build cannot determine).
     generic_undetermined: bool = False
+    # The module DEFINING the specific this reference was resolved to through
+    # a generic interface — set by the same pass that rewrote ``name``, for
+    # the reason ``HirCall.module_owner`` states (F2018 R1507).
+    module_owner: str = ""
 
 
 @dataclass
@@ -1230,6 +1513,13 @@ class HirMemberAccess(HirExpr):
     # (invariant 7: the flag rides with the node that carries the span), so
     # the lowering reads one answer instead of re-deriving the shape.
     part_ref_of_array: bool = False
+    # The EXTENDS chain the member was found through, outermost first, when
+    # it is an INHERITED component (F2018 7.5.1: a child object contains the
+    # parent component).  Empty for a component of the declared type itself.
+    # Recorded by ExprTypeResolutionPass — the layer holding the struct table
+    # — so the lowering spells the same chain the type says
+    # (``child.parent.<member>``) instead of re-deriving it.
+    inherited_chain: List[str] = field(default_factory=list)
     # The procedure this reference calls when the member is a GENERIC
     # type-bound binding (``o%gen(x)`` with ``GENERIC :: gen => s1, s2``):
     # the specific whose dummies match the ACTUALS, selected once by
@@ -1249,6 +1539,24 @@ class HirMemberAccess(HirExpr):
     # ``(dummy_name_lower, actual_index)`` pairs indexing ``indices``.  Empty
     # for a data-member subscript, which has no association to carry.
     keyword_args: List[Any] = field(default_factory=list)
+    # True when the source wrote a SUBSCRIPT LIST after the member — the
+    # parser's ``MemberArrayRef`` shape, which is produced for both
+    # ``o%arr(i)`` and ``o%p(a)``.  It is the ONE fact that tells a REFERENCE
+    # to a procedure-pointer component (``o%p(a)`` — a call, F2018 R1521)
+    # from a bare DESIGNATOR of it (``p => o%p`` — the pointer VALUE).  The
+    # two lower differently and neither spelling survives in ``indices``
+    # alone: a zero-argument call writes an EMPTY list, exactly like a bare
+    # reference.
+    has_subscript: bool = False
+    # The member's DECLARED CppType — the object the struct actually holds —
+    # as opposed to ``HirExpr.cpp_type``, which for a scalar POINTER/
+    # ALLOCATABLE member is the POINTEE (``_member_value_type``), because
+    # Fortran spells the reference for the value.  Recorded by
+    # ExprTypeResolutionPass beside ``via_pointer`` (same authority, same
+    # reason: the CONSUMER of an actual argument must know whether the object
+    # crossing the ABI is a descriptor, and the lowered expression's text
+    # cannot be judged).  None until the type pass has run.
+    declared_cpp_type: Optional[CppType] = None
 
 
 @dataclass
@@ -1270,6 +1578,14 @@ class HirArrayConstructor(HirExpr):
     # declaration uses.  None when the constructor states no type-spec, in
     # which case the element type is the values' own (F2018 7.4.4.2).
     type_spec: Optional[Any] = None
+    # The stated spec's CHARACTER LENGTH, as the expression the source wrote
+    # (``character(len=ii)``).  The declared type parameters are evaluated at
+    # execution (F2018 7.4.4.2 reads the spec's own parameters), so a length
+    # that is not a literal is a runtime value the element TYPE alone cannot
+    # carry — ``fstring_dyn`` says "some runtime width", this says WHICH.
+    # None when the spec states no length, or states a literal (the type has
+    # it) — never a guessed value.
+    type_spec_len: Optional[Any] = None
 
 
 # ── The two ``proc-component-init`` forms (F2018 R742) ──────────────

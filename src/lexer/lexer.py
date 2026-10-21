@@ -154,10 +154,17 @@ def _is_delimited_operator_name(text: str, i: int, j: int) -> bool:
     ``gfc_match_member_sep`` resolves it against the symbol table), which is
     why that spelling stays a member chain here; a program that wants the
     operator writes it delimited, exactly as the standard and the corpus do.
+
+    A DIGIT after the closing dot settles it lexically: a component name is
+    an identifier and can never start with one, so ``.my.2`` is the unary
+    defined operator applied to the literal ``2``, never a member chain
+    (gap_dg_use_10 writes ``if (.my.2 /= -2 ...)``).
     """
     pre = text[i - 1] if i else " "
     post = text[j + 1] if j + 1 < len(text) else " "
     if _is_blank(pre) or _is_blank(post):
+        return True
+    if post.isdigit():
         return True
     return pre == "(" and post == ")"
 
@@ -282,6 +289,11 @@ SOFT_KEYWORDS = {
     # dummy declarations fell into the enclosing scope (see the parser's
     # ABSTRACT INTERFACE arm).
     "ABSTRACT",
+    # RANK prefixes the KEYWORD ``DEFAULT`` in a SELECT RANK branch
+    # (``RANK DEFAULT``, F2018 R1150).  Without it the keyword-join rule
+    # below swallowed the following keyword and the branch lexed as ONE
+    # identifier (``rankdefault``), so the branch was parsed as a statement.
+    "RANK",
 }
 
 
@@ -711,6 +723,20 @@ class FortranLexer:
             hex_val = str_val + text[j2]
             self.tokens.append(Token(TokenKind.HEX_LIT, hex_val, line, col, self.source_file))
             return j2 + 1
+        # The same nonstandard SUFFIX spelling for the other two radices
+        # (``'234'o`` / ``'111'b``, gap_dg_boz_6).  Emitted in the PREFIX
+        # spelling those token kinds are read in, so the one reader
+        # (``parse_literal``) needs no second form.  The letter must be
+        # ADJACENT: unlike the hex case above, a following identifier is
+        # ordinary source here (``... 'a') b = 1``).
+        if j + 1 < len(text) and text[j + 1].upper() in ("O", "B", "Z"):
+            _suffix = text[j + 1].upper()
+            _kind = {"O": TokenKind.OCTAL_LIT, "B": TokenKind.BINARY_LIT,
+                     "Z": TokenKind.HEX_LIT}[_suffix]
+            self.tokens.append(Token(
+                _kind, _suffix + str_val, line, col,
+                self.source_file))
+            return j + 2
         self.tokens.append(Token(TokenKind.STRING_LIT, str_val, line, col, self.source_file))
         return j + 1
 
@@ -776,6 +802,26 @@ class FortranLexer:
         if split_i >= 0:
             return split_i
 
+        # ``END MODULE`` written without the blank: Fortran's end statement
+        # is ``END`` followed by an optional unit/block keyword, and the
+        # no-space spelling (``ENDMODULE name``) is the same statement
+        # (F2018 11.1.6 / R602).  The two words are emitted separately so
+        # every END consumer reads the ONE spelling it already handles —
+        # matching ENDMODULE as a keyword of its own would leave each of them
+        # (module, program, subroutine, function, type, interface, block
+        # data) to spell the compound form again.  Measured: a module closed
+        # with ``endmodule m1`` left the unit unterminated, so the program
+        # that followed was never parsed and the emitted .cpp had no ``main``
+        # at all (gap_dg_allocate_with_source_16).
+        if upper.startswith("END") and len(upper) > 3 \
+                and upper not in FORTRAN_KEYWORDS \
+                and upper[3:] in FORTRAN_KEYWORDS:
+            self.tokens.append(Token(TokenKind.KEYWORD, "END", line, col,
+                                     self.source_file))
+            self.tokens.append(Token(TokenKind.KEYWORD, upper[3:],
+                                     line, col + 3, self.source_file))
+            return j
+
         self.tokens.append(Token(TokenKind.IDENTIFIER, word, line, col, self.source_file))
         return j
 
@@ -814,8 +860,21 @@ class FortranLexer:
                     j2 += 1
                 next_word = text[k:j2]
                 merged_so_far = text[i:j].replace(' ', '').replace('\t', '').upper()
-                if next_word.upper() in FORTRAN_KEYWORDS:
+                if (merged_so_far + next_word.upper()) in FORTRAN_KEYWORDS:
+                    # The blanks sit INSIDE one keyword ("END IF" ≡ ENDIF,
+                    # "DOUBLE PRECISION" ≡ DOUBLEPRECISION, "GOT O" ≡ GOTO).
                     j = j2
+                elif next_word.upper() in FORTRAN_KEYWORDS:
+                    # A keyword that follows a name is a SEPARATE token, not a
+                    # suffix of it: the two are distinct tokens in the source
+                    # and the statement needs them apart.  Merging on "the
+                    # next word is a keyword" alone joined
+                    # ``rank default`` into the single identifier
+                    # ``rankdefault``, so the SELECT RANK default branch was
+                    # never opened and its body was parsed as part of the
+                    # preceding branch (measured: gap_dg_PR100094, whose
+                    # ``rank default / stop 4`` executed on the rank(1) path).
+                    break
                 elif next_word.isdigit():
                     # A digit suffix joins an identifier ("CNT 1" → CNT1),
                     # but never a keyword ("GOT O 340" → GOTO + 340).
@@ -1028,15 +1087,33 @@ class FortranLexer:
         # of a ``//`` concatenation: ``(//)`` is ``(`` ``//`` ``)``, the
         # spelling of a defined-operator generic spec
         # (``INTERFACE OPERATOR(//)``, ``PUBLIC :: OPERATOR(//)``) and of a
-        # concatenation parenthesised as ``(//)``.  An array constructor can
-        # never begin with ``/`` — there is no unary divide — so a ``/``
-        # immediately after ``(/`` proves this is not one.
+        # concatenation parenthesised as ``(//)``.  The same holds for
+        # ``(/=)``, the generic spec of the defined operator ``/=``
+        # (``INTERFACE OPERATOR(/=)``): swallowing the ``/`` there emitted
+        # ``(/`` ``=`` and named the generic ``operator``, so the operator
+        # was never resolved.  An array constructor can never begin with
+        # ``/`` — there is no unary divide — so a ``/`` immediately after
+        # ``(/`` proves this is not one.
+        # ``(/)`` is the same parenthesised spelling of the defined operator
+        # ``/`` (``INTERFACE OPERATOR(/)``, ``PUBLIC :: OPERATOR(/)``): an
+        # ac-value-list cannot be EMPTY, so a ``)`` right after the ``/``
+        # proves this is not a constructor either.  Both conveniences must
+        # stand aside for it — the OPEN one here and the CLOSE one below —
+        # or the spec lexed as ``(/`` ``)`` (or ``(`` ``/)``), the generic
+        # was named ``operator`` and every ``/`` reference stayed unresolved
+        # (measured: gap_dg_elemental_scalar_args_1).
         if c == "(" and i + 1 < len(text) and text[i + 1] == "/" \
-                and not (i + 2 < len(text) and text[i + 2] == "/"):
+                and not (i + 2 < len(text)
+                         and text[i + 2] in "//=)"):
             self.tokens.append(Token(TokenKind.DELIMITER, "(/", line, col, self.source_file))
             return i + 2
         # Array constructor end: /)
-        if c == "/" and i + 1 < len(text) and text[i + 1] == ")":
+        #
+        # A ``/)`` immediately preceded by the ``(`` is the operator spec
+        # ``(/)``, never the close of a constructor (an empty ac-value-list
+        # is not Fortran), so the convenience stands aside there too.
+        if c == "/" and i + 1 < len(text) and text[i + 1] == ")" \
+                and not (i > 0 and text[i - 1] == "("):
             self.tokens.append(Token(TokenKind.DELIMITER, "/)", line, col, self.source_file))
             return i + 2
         if c not in "+-*/=<>":

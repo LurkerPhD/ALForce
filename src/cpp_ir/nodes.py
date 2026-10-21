@@ -31,6 +31,25 @@ class CppStructDef:
     # authority as ``members``: a call ``obj%name(...)`` resolves ``name``
     # through the declared type, so the table travels with the struct.
     bindings: List['CppStructBinding'] = field(default_factory=list)
+    # FINAL procedure names declared by the Fortran type (``final :: s1, s2``,
+    # F2018 R454), lowercased, in declaration order.  Like the bindings they
+    # are not C++ fields but they belong to the same declaration authority:
+    # finalization invokes them for an object of this type, so the call sites
+    # resolve them through the declared type — never through a name-keyed
+    # side table (``src/hir/finalize.py`` is the one fold).
+    finals: List[str] = field(default_factory=list)
+    # EXTENDS(parent): the C++ struct name of the parent type, empty when the
+    # Fortran type is not an extension.  The emitter spells the containment
+    # the standard defines (F2018 7.5.1): a child object CONTAINS the parent
+    # component, so the emitted struct holds it under ``parent`` — the name a
+    # part reference to an inherited component resolves through.
+    extends: str = ""
+    #: The module whose scoping unit declares the type, lowercased; empty for
+    #: a type declared outside a module.  A type-bound binding's target is a
+    #: module procedure of THAT module (F2018 C774), so the spelling a
+    #: ``o%name(...)`` call reaches is decided from here — not from the flat
+    #: name-keyed owner map, which holds one owner per bare name.
+    module: str = ""
 
 
 @dataclass
@@ -61,6 +80,16 @@ class CppStructBinding:
     nopass: bool = False
     pass_arg: str = ""
     generics: List[str] = field(default_factory=list)
+    #: The interface-name from ``procedure (iface-name) :: binding`` (R446),
+    #: carried as plain data from the HIR declaration.  A DEFERRED binding
+    #: binds to no procedure of this code, so this name is the only route to
+    #: its result type (the interface statement is that procedure's
+    #: declaration, F2018 15.4.3.2).
+    iface: str = ""
+    #: ``DEFERRED`` (R446): the binding names an INTERFACE, not a procedure
+    #: of this code, so it has no callable target (see
+    #: ``hir.bindings.defined_io_specific``).
+    deferred: bool = False
 
 
 @dataclass
@@ -155,6 +184,14 @@ class CppFunction:
     is_constructor: bool = False         # True for BlockData __attribute__((constructor))
     module_name: str = ""                # parent module name for ABI mangling (F2C_ABI_MODULE)
     is_bind_c: bool = False              # BIND(C): emit bare C name (no module prefix / underscore)
+    #: The Fortran unit this function was lowered from, as its scope identity
+    #: ``(file_id, unit_name)``.  A CppIR post-pass that needs the unit's OWN
+    #: declaration scope (Cray pointee extents, for one) must not re-derive it
+    #: from the function name: a name denotes every unit that carries it, and
+    #: two subroutines of one file may both declare ``dpte1``.  Empty when a
+    #: producer did not record it.
+    source_file: str = ""
+    source_unit: str = ""
 
 
 @dataclass
@@ -174,7 +211,38 @@ class CppParam:
     # than a read-only view.  The single reader is
     # ``abi.calling._emit_assumed_char_derefs``.
     is_allocatable: bool = False
+    # A CHARACTER dummy whose DECLARED length is a specification expression
+    # over other dummies (``CHARACTER(LEN=LEN(S)-20) :: t``) carries that
+    # length here, already rendered in the CALLEE's scope.  Fortran fixes a
+    # dummy's length to its DECLARATION (F2018 8.5.8.1), so the prologue
+    # binds the view from this value rather than from the ABI's hidden
+    # length slot — the slot carries the ACTUAL's length, which the
+    # declaration may deliberately differ from (measured:
+    # gap_dg_char_result_1's ``f2``, whose result length is 110 for arguments
+    # of length 80 and 60, not 120).
+    assumed_char_len_expr: str = ""
+    # INTENT(OUT) on an ALLOCATABLE dummy: F2018 8.5.10.2 makes the dummy
+    # (and hence the caller's actual, F2018 15.5.2.4) DEALLOCATED on entry.
+    # The prologue states it once, where the dummy is bound.
+    is_intent_out: bool = False
+    # INTENT(OUT) on a derived-type dummy whose type DECLARES a default
+    # initializer: F2018 8.5.10 makes the dummy's components undefined on
+    # entry "except that any component that has default initialization
+    # becomes defined with its default initialization", and the prologue
+    # applies that default to the CALLER's object (15.5.2.4).  Decided by
+    # ``abi.calling.resets_default_init`` — the declaration layer that holds
+    # the type table — so the emitter spells a statement, never a rule.
+    resets_default_init: bool = False
     is_value: bool = False               # BIND(C) VALUE: passed by value (not void*)
+    # Fortran VALUE attribute on a NON-BIND(C) dummy.  Such a dummy is a copy
+    # of the actual (F2018 8.5.9: no association with it, so a definition in
+    # the body is not visible to the caller) and it is a widely used
+    # extension outside BIND(C).  The ABI stays ``void*`` — a mixed build's
+    # native callers pass the address either way — so the copy is made in the
+    # prologue, where every other dummy is bound.  Kept separate from
+    # ``is_value`` because that flag also selects the BY-VALUE SIGNATURE,
+    # which is a BIND(C)-only boundary.
+    is_value_copy: bool = False
     is_bind_c_byaddr: bool = False       # BIND(C) non-VALUE: deref uses the raw pointer name
     # BIND(C) non-VALUE: the C type at the boundary — the POINTEE the emitter
     # appends `*` to.  Filled by the ABI layer (lowering.unit_hir /
@@ -241,6 +309,20 @@ class CppVarDecl(CppStatement):
     alignas: str = ""                    # alignment specifier, e.g. "16" → `alignas(16)`
     comment: str = ""                    # Fortran variable name for annotation
     lead_comment: str = ""               # standalone comment line emitted before the decl
+    #: This declaration DELIBERATELY redeclares an outer name in an inner
+    #: scope, and C++ block scope is what makes it correct: a SELECT TYPE
+    #: branch binds its associate name to a guard-typed view of the
+    #: polymorphic selector (F2018 11.1.3), shadowing the descriptor.  The
+    #: duplicate-declaration fold (``transform.dedup_cpp_var_decls``, which
+    #: exists because Fortran has no block scoping) must therefore KEEP it.
+    is_shadow: bool = False
+    #: The INITIALIZER is a SCALAR value being broadcast over the array's
+    #: elements (``real :: G(1,nState) = ZERO``), not an array value being
+    #: stored into it (``= RESHAPE(...)``).  The initializer's own Fortran
+    #: type decides this, at the lowering site that has it; the emitter
+    #: cannot, because a bare name (``zero``) and a whole-array variable
+    #: (``b``) are spelled identically.
+    init_is_scalar_fill: bool = False
 
     def __post_init__(self) -> None:
         # Auto-convert legacy string init to CppLiteral init_expr
@@ -435,6 +517,12 @@ class CppGlobalVar:
     alignas: str = ""                    # alignment specifier, e.g. "16" → `alignas(16)`
     module_name: str = ""                # parent module (non-empty → F2C_ABI_MODULE)
     init: Optional[str] = None
+    #: Typed initializer.  Only a REFERENCE global (``type`` is a
+    #: ``CppReferenceType``) uses it: the global is then an alias bound to
+    #: storage another object owns, so its initializer is a C++ expression
+    #: (an address cast into the shared storage), not a value literal.  Every
+    #: other global keeps the ``init`` text form the existing call sites use.
+    ref_init: Optional['CppExpression'] = None
 
 
 @dataclass
@@ -548,6 +636,9 @@ class CppWriteStmt(CppStatement):
         err_label: Optional ERR label for error handling.
         advance: ADVANCE specifier ("YES"/"NO").
         rec: Direct-access record number (REC=).
+        pos: Stream position (POS=, stream I/O) — the same input specifier
+            CppReadStmt carries; a WRITE with POS= positions the connection
+            even when it transfers no data items.
         internal_file: CHARACTER variable for internal WRITE.
         nml_group: NAMELIST group name.
         namelist_items: ``(name, value)`` per NAMELIST group member, where
@@ -560,6 +651,18 @@ class CppWriteStmt(CppStatement):
     unit: str = "6"
     fmt: str = "*"
     fmt_expr: Optional['CppExpression'] = None
+    # Whether the fmt_expr operand is CHARACTER (so its DATA is the format
+    # text) or a numeric object holding a HOLLERITH format (so its own
+    # storage bytes are).  Set by the lowering from the typed HIR, never
+    # inferred from the rendered C++.
+    fmt_expr_is_char: bool = True
+    # Whether the fmt_expr operand is an ARRAY of CHARACTER, whose format
+    # text is the CONCATENATION of its elements in array element order
+    # (F2018 R1304: an array of characters is a character expression).  Set
+    # by the lowering from the operand's type — never inferred from the
+    # rendered C++ — because the binding that materializes the text differs
+    # from the scalar one.
+    fmt_expr_is_array: bool = False
     items: List['CppExpression'] = field(default_factory=list)
     # The file's INTEGER/REAL widths.  An unformatted WRITE widens a bare C++
     # integer literal to the Fortran default INTEGER type, whose name is now
@@ -568,16 +671,70 @@ class CppWriteStmt(CppStatement):
     int_width: int = 4
     real_width: int = 4
     iostat_var: Optional[Union[str, 'CppExpression']] = None
+    # IOMSG= (F2018 12.11.6): the CHARACTER variable the runtime states an
+    # error message through.  Same name-or-expression shape as IOSTAT=.
+    iomsg_var: Optional[Union[str, 'CppExpression']] = None
     err_label: Optional[int] = None
     end_label: Optional[int] = None
     advance: str = ""
     rec: Optional[str] = None
+    pos: Optional[str] = None
     internal_file: Optional[str] = None
+    # True when ``internal_file`` names a CHARACTER ARRAY (or a section of
+    # one): its RECORDS are its elements in array element order (F2018
+    # 12.6.2.2), so the emitter streams the formatted records across them
+    # instead of writing one record into the whole object.
+    internal_file_array: bool = False
     internal_file_lo: Union[int, 'CppExpression', None] = None  # substring range start (1-based)
     internal_file_hi: Union[int, 'CppExpression', None] = None  # substring range end (1-based, inclusive)
     nml_group: str = ""
     namelist_items: List[Tuple[str, 'CppExpression']] = field(default_factory=list)
     unformatted: bool = False
+
+
+@dataclass
+class CppDefinedIoWriteStmt(CppStatement):
+    """A WRITE of a derived-type item through its DEFINED-I/O procedure.
+
+    F2018 12.6.4.8: when a type declares ``generic :: write(formatted) => p``,
+    a formatted or list-directed WRITE of an object of that type calls ``p``
+    with the fixed dummy list ``(dtv, unit, iotype, v_list, iostat, iomsg)``
+    instead of transferring the object's components.  ``iotype`` is the DT
+    edit descriptor's own iotype string (``"DT"``, ``"DTabc"``) or
+    ``"LISTDIRECTED"``; ``v_list`` is always empty (measured on both
+    reference processors, which pass a zero-size array).
+
+    ``internal_file`` names a CHARACTER internal-file target: the emitter
+    then installs the runtime's internal unit around the call, so the
+    procedure's own transfers land in that object (see the runtime's
+    ``internal_io_begin`` / ``internal_io_end``).  ``unit`` is the external
+    unit expression otherwise.
+    """
+    proc_symbol: str = ""
+    object_expr: Optional['CppExpression'] = None
+    #: The object expression is a POINTER/ALLOCATABLE descriptor
+    #: (``f2c::scalar_ptr``): the passed-object dummy is the plain type, so
+    #: the TARGET crosses (``f2c::target_object``), never the descriptor.
+    object_is_descriptor: bool = False
+    unit: str = ""
+    internal_file: Optional[str] = None
+    iotype: str = "DT"
+    iostat_var: Union[str, 'CppExpression', None] = None
+    int_width: int = 4
+
+
+@dataclass
+class CppIolengthStmt(CppStatement):
+    """``INQUIRE (IOLENGTH = var) io-list`` — the list's storage length.
+
+    F2018 R1216: the statement reports the number of file storage units the
+    item list would occupy, so it transfers nothing.  ``length`` is the
+    lowered length expression (a constant when every item's size is static —
+    the common case — and a runtime sum of array capacities otherwise).
+    """
+    target: str = ""
+    length: Optional['CppExpression'] = None
+    int_width: int = 4
 
 
 @dataclass
@@ -611,6 +768,10 @@ class CppReadStmt(CppStatement):
     unit: str = ""
     fmt: str = "*"
     fmt_expr: Optional['CppExpression'] = None
+    # See CppWriteStmt.fmt_expr_is_char.
+    fmt_expr_is_char: bool = True
+    # See CppWriteStmt.fmt_expr_is_array.
+    fmt_expr_is_array: bool = False
     items: List['CppExpression'] = field(default_factory=list)
     # The file's INTEGER/REAL widths.  An unformatted WRITE widens a bare C++
     # integer literal to the Fortran default INTEGER type, whose name is now
@@ -619,11 +780,31 @@ class CppReadStmt(CppStatement):
     int_width: int = 4
     real_width: int = 4
     iostat_var: Optional[Union[str, 'CppExpression']] = None
+    # IOMSG= (see CppWriteStmt.iomsg_var).
+    iomsg_var: str = ""
     err_label: Optional[int] = None
     end_label: Optional[int] = None
+    # Non-advancing input (F2018 R1213): EOR= is the label an end-of-record
+    # condition transfers to, SIZE= the variable receiving the number of
+    # characters transferred.
+    eor_label: Optional[int] = None
+    # SIZE= takes the same two shapes IOSTAT= does: a bare name or a full
+    # designator (``size=a(i)``) that the lowering renders.
+    size_var: Union[str, 'CppExpression'] = ""
+    # ADVANCE= (F2018 R1213).  ADVANCE='NO' leaves the connection inside the
+    # record, so the next such statement continues it.
+    advance: str = ""
+    # DECIMAL= (F2018 R1215): 'POINT' / 'COMMA'.  It decides which character
+    # is the decimal separator and therefore which one separates values in a
+    # list-directed read ("3,5" is one value with DECIMAL='COMMA', two with
+    # the default).
+    decimal: str = ""
+    decimal_expr: Optional['CppExpression'] = None
     rec: Optional[str] = None
     pos: Optional[str] = None
     internal_file: Optional[str] = None
+    # See ``CppWriteStmt.internal_file_array``.
+    internal_file_array: bool = False
     nml_group: str = ""
     namelist_items: List[Tuple[str, 'CppExpression']] = field(default_factory=list)
     unformatted: bool = False
@@ -640,7 +821,7 @@ class CppOpenStmt(CppStatement):
     Only one should be set at a time; ``file_expr`` takes precedence.
 
     Every scalar-default-char-expr specifier (STATUS=, ACCESS=, FORM=,
-    ACTION=, POSITION=, DELIM=, PAD=, BLANK= — F2018 R1209) follows the
+    ACTION=, POSITION=, DELIM=, SIGN=, PAD=, BLANK= — F2018 R1209) follows the
     same literal/expression split: the plain ``<spec>`` field holds the
     quoted string literal, the ``<spec>_expr`` field holds a character
     expression (emitted unquoted) and takes precedence.
@@ -661,6 +842,8 @@ class CppOpenStmt(CppStatement):
     position_expr: Optional['CppExpression'] = None
     delim: str = ""
     delim_expr: Optional['CppExpression'] = None
+    sign: str = ""
+    sign_expr: Optional['CppExpression'] = None
     pad: str = ""
     pad_expr: Optional['CppExpression'] = None
     blank: str = ""
@@ -740,6 +923,7 @@ class CppRewindStmt(CppStatement):
     unit: str = ""
     err_label: Optional[int] = None
     iostat_var: Union[str, 'CppExpression'] = ""
+    iomsg_var: str = ""  # IOMSG= (see CppWriteStmt.iomsg_var)
 
 
 @dataclass
@@ -748,6 +932,7 @@ class CppBackspaceStmt(CppStatement):
     unit: str = ""
     err_label: Optional[int] = None
     iostat_var: Union[str, 'CppExpression'] = ""
+    iomsg_var: str = ""  # IOMSG= (see CppWriteStmt.iomsg_var)
 
 
 @dataclass
@@ -756,6 +941,7 @@ class CppEndfileStmt(CppStatement):
     unit: str = ""
     err_label: Optional[int] = None
     iostat_var: Union[str, 'CppExpression'] = ""
+    iomsg_var: str = ""  # IOMSG= (see CppWriteStmt.iomsg_var)
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -775,6 +961,23 @@ class CppWhereStmt(CppStatement):
     loop_bound: str = ""              # _f2c_where_n = <this expression> (empty = nested WHERE)
     mask_var: str = ""                # element-wise mask expression (inside the loop)
     loop_var: str = "_f2c_wi"         # loop index variable name
+    # Statements the construct needs BEFORE its loops.  A mask is an ARRAY
+    # VALUE (F2018 10.2.3), and when it is not a plain whole-array name — a
+    # vector-subscripted section, a section, an array expression — its
+    # element count is a runtime value the loop bound has to read from the
+    # value itself.  `mask_init` is that value, materialized once (the same
+    # temporary Fortran associates a mask expression through), and
+    # `mask_count` its element count.
+    mask_init: Optional[str] = None
+    mask_count: str = ""
+    # Statements that must run ONCE before the sweep — the temporaries an
+    # array VALUE used by a branch is materialized into.  Fortran evaluates
+    # such a value once for the whole statement (F2018 10.2.1.3), and
+    # re-evaluating it per position aliased the target the branch writes
+    # (``where (m) z = z(4:1:-1)`` reversed in place).  They are statements
+    # in their own right rather than text because their initializer is a
+    # CppIR expression.
+    prelude: List[CppStatement] = field(default_factory=list)
     # The file's INTEGER width: the loop index and trip count are default-kind
     # INTEGERs, named explicitly (f2c_i4 / f2c_i8) since the emitter builds
     # that declaration as text.
@@ -814,7 +1017,7 @@ _BODY_ATTRS_BY_CLASS = {
     "CppForallStmt": ('body',),
     "CppLambda": ('body',),
     "CppIf": ('then_body', 'else_body'),
-    "CppWhereStmt": ('body', 'elsewhere'),
+    "CppWhereStmt": ('prelude', 'body', 'elsewhere'),
     "CppElsewhere": ('body',),
     "CppSwitch": ('cases',),          # a list of CppCase, each with .body
     "CppCase": ('body',),

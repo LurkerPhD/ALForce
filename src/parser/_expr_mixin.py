@@ -21,6 +21,27 @@ if TYPE_CHECKING:
     from src.lexer.lexer import Token
 
 
+def _literal_is_double(part: Any) -> bool:
+    """True when *part* is a DOUBLE PRECISION literal constant."""
+    return isinstance(part, Literal) and (
+        getattr(part, 'lit_type', '') == "DOUBLE"
+        or int(getattr(part, 'kind', 0) or 0) > 4)
+
+
+def _complex_literal_type(left: Any, right: Any) -> str:
+    """The type a ``(re, im)`` primary denotes: COMPLEX or DOUBLE_COMPLEX.
+
+    F2018 7.6: a complex literal's kind is that of its parts — ``(1.2d0,
+    -4.d0)`` is DOUBLE COMPLEX, ``(1.2, -4.)`` is default COMPLEX.  Reading
+    it off the components is what keeps ``lit_type`` (the one field the
+    literal's lowering and typing consult) from overriding the source's own
+    kind and emitting a single-precision constructor for a double literal.
+    """
+    return ("DOUBLE_COMPLEX"
+            if _literal_is_double(left) or _literal_is_double(right)
+            else "COMPLEX")
+
+
 class _ExprHost:
     """The host contract this mixin requires — declared, not just documented.
 
@@ -223,8 +244,18 @@ class _ExprMixin(_ExprHost):
                 self.advance()
                 right = self.parse_expression(stop_at_logical=stop_at_logical)
                 self.expect(TokenKind.DELIMITER, ")")
-                return Literal(value=(left, right), lit_type="COMPLEX")
+                return Literal(value=(left, right),
+                               lit_type=_complex_literal_type(left, right))
             self.expect(TokenKind.DELIMITER, ")")
+            # A parenthesized primary is an EXPRESSION, not the designator it
+            # encloses (F2018 R1001/R1002, 9.4.2): ``(x)`` has a value but no
+            # variable identity, so it is not a whole array and cannot be
+            # defined.  Recording that here is what lets a consumer that must
+            # tell the two apart ask, instead of reading the same node either
+            # way.  The attribute survives AST serialization (step3 walks
+            # ``__dict__``), so it reaches the HIR bridge as a plain key.
+            if hasattr(left, "__dict__"):
+                left.__dict__["parenthesized"] = True
             return left
         if tok.kind == TokenKind.OPERATOR and tok.value in ("-", "+"):
             self.advance()
@@ -253,6 +284,25 @@ class _ExprMixin(_ExprHost):
                                                     min_prec)
             if operand is None:
                 return None
+            # The OPERAND is a primary, and a part-ref / substring suffix
+            # belongs to it — ``.TR. this%base`` is ``.TR.(this%base)``, not
+            # ``(.TR. this)%base`` (measured: gfortran rejects
+            # ``.tw. a%v`` when ``.tw.`` takes the whole object, i.e. it
+            # reads the component as the operand).  Leaving the suffix to the
+            # enclosing expression loop attached it to the UnaryOp instead,
+            # and the member's base then had no type (H008 on
+            # gap_dg_typebound_operator_15).  Everything looser than the
+            # operator (``**`` and up) is still left to the caller, which is
+            # what makes ``.TWICE. a ** 2`` mean ``(.TWICE. a) ** 2``.
+            while True:
+                if self.match(TokenKind.DELIMITER, "%") \
+                        or self.match(TokenKind.DELIMITER, "."):
+                    operand = self._parse_member_suffix(operand)
+                    continue
+                sub = self._maybe_substring_suffix(operand)
+                if sub is operand:
+                    break
+                operand = sub
             return UnaryOp(op=tok.value.upper(), operand=operand)
         return self.parse_primary()
 
@@ -513,7 +563,8 @@ class _ExprMixin(_ExprHost):
             return self._maybe_substring_suffix(
                 ArrayRef(name=name, indices=indices))
         keyword_args: list = []
-        first = self._parse_actual_arg(keyword_args)
+        paren_args: list = []
+        first = self._parse_actual_arg(keyword_args, paren_args)
         if first is None:
             self.expect(TokenKind.DELIMITER, ")")
             return FunctionCall(name=name, args=[])
@@ -525,20 +576,25 @@ class _ExprMixin(_ExprHost):
             # association is counted among THIS list's actuals — hence the
             # out-list is threaded through rather than returned.
             rest = self._parse_expression_list(keywords=keyword_args,
-                                               keyword_offset=1)
+                                               keyword_offset=1,
+                                               parens=paren_args)
             args = [first] + rest
             self.expect(TokenKind.DELIMITER, ")")
             if any(isinstance(a, list) for a in args):
                 return ArrayRef(name=name, indices=args)
             return self._maybe_substring_suffix(
                 FunctionCall(name=name, args=args,
-                             keyword_args=keyword_args))
+                             keyword_args=keyword_args,
+                             paren_args=paren_args))
         self.expect(TokenKind.DELIMITER, ")")
         return self._maybe_substring_suffix(
             FunctionCall(name=name, args=[first],
-                         keyword_args=keyword_args))
+                         keyword_args=keyword_args,
+                         paren_args=paren_args))
 
-    def _parse_actual_arg(self, keywords: List[Any]) -> Optional[ASTNode]:
+    def _parse_actual_arg(self, keywords: List[Any],
+                          parens: Optional[List[int]] = None
+                          ) -> Optional[ASTNode]:
         """One actual at the HEAD of an argument list, appending its keyword.
 
         The head is parsed by ``parse_expression`` directly (it is what tells
@@ -546,11 +602,19 @@ class _ExprMixin(_ExprHost):
         the rest of the list gets from ``_parse_expression_list`` has to be
         applied here too — otherwise ``kv(r = 2.0, i = 7)`` records a keyword
         for the second actual only, and the first one is lost as a comparison.
+
+        *parens* records that the head was written as a parenthesized group
+        — see ``_parse_expression_list``.
         """
         kw_name = self._try_consume_keyword_arg()
+        _paren = (parens is not None
+                  and self.peek().kind == TokenKind.DELIMITER
+                  and self.peek().value == "(")
         expr = self.parse_expression()
         if kw_name is not None and expr is not None:
             keywords.append((kw_name, 0))   # the head IS actual 0
+        if parens is not None and expr is not None and _paren:
+            parens.append(0)
         return expr
 
     def _parse_slash_array_constructor(self) -> ArrayConstructor:
@@ -829,6 +893,17 @@ class _ExprMixin(_ExprHost):
 
         self.pos = after
         if base == "CHARACTER":
+            # Whether a LEN was WRITTEN, asked BEFORE the suffix is consumed —
+            # ``length == 0`` afterwards cannot tell ``character(0)`` from a
+            # bare ``CHARACTER`` (whose default LEN is 1, F2018 7.4.4.2), and
+            # the type-spec is what types every ac-value in the constructor
+            # (measured: ``[character(0) :: 'a','b','c']`` in
+            # gap_dg_allocate_with_source_32 came out fstring<1>).
+            _len_specified = (
+                (self.peek().kind == TokenKind.OPERATOR
+                 and self.peek().value == "*")
+                or (self.peek().kind == TokenKind.DELIMITER
+                    and self.peek().value == "("))
             (length, length_name, length_inquiry,
              length_expr, kind, kind_name) = \
                 self._parse_character_length("CHARACTER")
@@ -837,6 +912,7 @@ class _ExprMixin(_ExprHost):
                                length_inquiry=length_inquiry,
                                length_expr=length_expr, kind=kind,
                                kind_name=kind_name,
+                               length_specified=_len_specified,
                                source_file=self.source_file)
         else:
             kind, kind_name = self._parse_type_kind(base)
@@ -847,7 +923,8 @@ class _ExprMixin(_ExprHost):
 
     def _parse_expression_list(self, implied_do: bool = False,
                                keywords: Optional[List[Any]] = None,
-                               keyword_offset: int = 0) -> list:
+                               keyword_offset: int = 0,
+                               parens: Optional[List[int]] = None) -> list:
         """Parse a list of expressions separated by commas, stopping at ) or EOL.
 
         *implied_do* admits an implied-DO element (F2018 R771
@@ -865,6 +942,14 @@ class _ExprMixin(_ExprHost):
         argument list while this function numbers only its own.  A list that
         passes no *keywords* (a subscript, an array constructor, an I/O list)
         keeps reading ``=`` as the expression parser does.
+
+        *parens*, also an argument-list capability, collects the indices of
+        actuals written as a parenthesized group (``foo((x), x)``): the
+        parentheses make the actual an EXPRESSION rather than a designator
+        (F2018 R1520), and the expression parser drops them, so the fact
+        must be captured here.  An actual that merely STARTS with a group
+        (``(a+b)*c``) is collected too — it is a value either way, so the
+        temporary the consumer materializes is correct for it as well.
         """
         exprs: list = []
         depth = 0
@@ -951,11 +1036,18 @@ class _ExprMixin(_ExprHost):
                 kw_name = None
                 if keywords is not None:
                     kw_name = self._try_consume_keyword_arg()
+                # Peeked AFTER the keyword: ``k = (i)`` puts the group behind
+                # the association, not at the argument's first token.
+                _paren = (parens is not None
+                          and self.peek().kind == TokenKind.DELIMITER
+                          and self.peek().value == "(")
                 expr = self.parse_expression()
                 if expr is not None:
                     if kw_name is not None and keywords is not None:
                         keywords.append((kw_name,
                                          keyword_offset + len(exprs)))
+                    if parens is not None and _paren:
+                        parens.append(keyword_offset + len(exprs))
                     exprs.append(expr)
                     just_comma = False
                 else:

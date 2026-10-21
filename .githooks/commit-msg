@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Enforce, for every MERGE commit: the incoming branch must contain HEAD.
+#
+# Why: a stale branch merges cleanly only by luck.  It was developed and
+# measured against an older tree, so a clean textual merge says nothing about
+# whether its behaviour still holds against today's `src/` — and a conflict
+# says even less, because the conflict is resolved by hand on neither side's
+# evidence.  A branch that already contains HEAD has been rebased onto the
+# current tip, so its own verification ran against the tree it is joining.
+#
+# Rebase first (in the branch's own worktree), then merge:
+#     git -C <worktree> rebase master     # re-run its verification there
+#     git merge --no-ff <branch>
+#
+# Deliberate bypass (absorbing an old release branch on purpose):
+#     git commit --no-verify
+set -u
+
+merge_head=$(git rev-parse -q --verify MERGE_HEAD 2>/dev/null) || exit 0
+[ -n "$merge_head" ] || exit 0
+
+head=$(git rev-parse HEAD)
+git merge-base --is-ancestor "$head" "$merge_head" && exit 0
+
+echo "commit-msg: refusing a merge of a branch that does not contain HEAD." >&2
+echo "  HEAD             $(git rev-parse --short "$head")" >&2
+echo "  incoming tip     $(git rev-parse --short "$merge_head")" >&2
+echo "  common ancestor  $(git merge-base "$head" "$merge_head" | cut -c1-8)" >&2
+echo "" >&2
+echo "  Rebase it onto HEAD first, verify it THERE, then merge:" >&2
+echo "    git -C <branch-worktree> rebase $(git rev-parse --short "$head")" >&2
+echo "    git merge --no-ff <branch>" >&2
+echo "" >&2
+echo "  To abandon this merge:  git merge --abort" >&2
+exit 1

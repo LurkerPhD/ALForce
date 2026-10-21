@@ -27,24 +27,52 @@
 //     element through the accessor.  Materialsing here would silently write
 //     into a copy, which is why an expression form alone is not enough.
 //
-// The shape is rank-1 on purpose: this is the FLAT, column-major element
+// ``to_arr()`` is rank-1 on purpose: this is the FLAT, column-major element
 // order, which is the order every element-wise operator, comparison and
 // intrinsic already walks (``arr::flat_elem``).  A rank-N base is walked
 // through the same flat index, so ``a%c`` of a rank-2 ``a`` behaves
-// element-by-element exactly as the rank-2 section does.
+// element-by-element exactly as the rank-2 section does.  A context that
+// needs the SHAPE as well (the copy-in temporary a descriptor is built
+// over) asks ``to_arr_ranked()``, which is the same walk at the base's rank.
 // ═══════════════════════════════════════════════════════════════
 #pragma once
+#include <array>
 #include <cstddef>
 #include <initializer_list>
 #include <memory>       // std::addressof — see the constructor
+#include <optional>
+#include <tuple>        // std::tuple/std::apply — see part_ref_rows
 #include <type_traits>
 #include <utility>
 
 namespace f2c {
 
+// The BASE's own shape, when it states one: ``arr`` / ``farrs_view`` /
+// ``fortran_array`` do, a flat view does not.  Read through a trait so the
+// part reference's rank and extents follow the base it was built over
+// rather than answering the element count for every dimension.
+template<typename B, typename = void>
+struct _part_has_extent : std::false_type {};
+template<typename B>
+struct _part_has_extent<B, std::void_t<
+    decltype(std::declval<const B&>().extent(0))>> : std::true_type {};
+template<typename B, typename = void>
+struct _part_rank : std::integral_constant<int, 1> {};
+template<typename B>
+struct _part_rank<B, std::void_t<decltype(B::_f2c_rank)>>
+    : std::integral_constant<int, B::_f2c_rank> {};
+
 template<typename Base, typename Acc>
 struct part_ref_view {
     Base* _base;
+    // Set only when the base was handed over as an RVALUE (a SECTION
+    // expression such as ``a(2:n,:)``, which is a temporary descriptor over
+    // the base array's storage).  The view then OWNS that descriptor: it is
+    // a pointer plus offsets, so copies alias the same storage and writes
+    // through the view still land in the original array.  A plain container
+    // stays referenced — copying an ``arr`` would duplicate its data and the
+    // assignment would be lost.
+    std::optional<Base> _owned;
     Acc   _acc;
 
     // The element the accessor receives, and the value it projects.  Both
@@ -61,7 +89,12 @@ struct part_ref_view {
     // would be an element pointer and the view would walk the wrong
     // object.
     part_ref_view(Base& base, Acc acc)
-        : _base(std::addressof(base)), _acc(acc) {}
+        : _base(std::addressof(base)), _owned(), _acc(acc) {}
+
+    part_ref_view(Base&& base, Acc acc)
+        : _base(nullptr), _owned(std::move(base)), _acc(acc) {
+        _base = std::addressof(*_owned);
+    }
 
     // ── Shape ────────────────────────────────────────────────────
     // ``size()``, not ``capacity()``: the four container families of this
@@ -74,7 +107,30 @@ struct part_ref_view {
     // count is the same answer through the interface they share.
     int capacity() const { return static_cast<int>(_base->size()); }
     int size() const { return capacity(); }
-    int extent(int) const { return capacity(); }
+    // The PART's shape is the BASE's: ``a%i`` over ``type(x) :: a(0:5,2:8)``
+    // is a rank-2 array of the same shape (F2018 9.4.2 / 10.1.6), so its
+    // extent in dimension d is the base's.  Reporting the flat element count
+    // for every d answered 42 for both dimensions of a 6x7 array, and
+    // ``UBOUND(a%i)`` then had no (6,7) to report (measured: bound_5's
+    // STOP 4).  A base that states no per-dimension extent (a flat view)
+    // keeps the element count in its first dimension, which is what the
+    // rank-one reading below always meant.
+    int extent(int d) const {
+        if constexpr (_part_has_extent<Base>::value) return _base->extent(d);
+        else return d == 0 ? capacity() : 0;
+    }
+    // A part reference IS an array (F2018 9.4.2: ``a%c`` denotes the
+    // component's whole array), and — being an EXPRESSION rather than a
+    // whole array — its lower bound is 1 and its bounds are 1..extent
+    // (F2018 16.9.109: LBOUND of anything that is not a whole array answers
+    // 1).  Answering the BASE's lower bound instead made ``LBOUND(a%i)``
+    // report the parent's declared bound and ``UBOUND(a%i)`` the parent's
+    // bound plus this view's element count (measured: gfortran's bound_5
+    // expects ``LBOUND(a%i) == (1,1)`` and ``UBOUND(a%i) == (6,7)`` over
+    // ``type(x) :: a(0:5, 2:8)``; the runtime answered (0,0) and (41,…)).
+    // The conclusion is the same one the section types state.
+    int lbound(int) const { return 1; }
+    static constexpr int _f2c_rank = _part_rank<Base>::value;
 
     // ── Element access ───────────────────────────────────────────
     // ``flat_elem`` is 0-based and is the interface every container in this
@@ -97,6 +153,55 @@ struct part_ref_view {
         for (int i = 0; i < n; ++i) rp[i] = _acc((*_base).flat_elem(i));
         return r;
     }
+
+    // The same walk keeping the BASE's rank, for contexts that need the
+    // SHAPE and not only the elements — the copy-in temporary an
+    // assumed-shape dummy is associated through is the one of them
+    // (F2018 15.5.5.2): its descriptor states an extent per dimension, so a
+    // flat rank-1 temporary cannot describe ``a%c`` of a rank-2 ``a``.
+    // ``extent(d)`` is this class's own statement of the shape (the base's),
+    // and the flat order is column-major either way, so this is the same
+    // element sequence in the array the reference DENOTES.
+    template<int R = _part_rank<Base>::value>
+    arr<value_type, R> to_arr_ranked() const {
+        std::array<int, R> dims{};
+        for (int d = 0; d < R; ++d) dims[d] = extent(d);
+        arr<value_type, R> r(dims);
+        const int n = capacity();
+        value_type* __restrict rp = r.data();
+        for (int i = 0; i < n; ++i) rp[i] = _acc((*_base).flat_elem(i));
+        return r;
+    }
+
+    // A SECTION of the reference — ``T%c(lo:hi)``, where the range selects
+    // elements of the part reference itself rather than characters.  The
+    // result is the materialized rank-1 array, the same value form
+    // ``to_arr()`` produces for the whole reference: a part reference is a
+    // VIEW over the base's elements, so there is no storage of its own to
+    // hand out as a slice.  The bounds are this view's own (1..extent, see
+    // ``lbound``), so ``lbound``/``flat_elem`` remain the two accessors the
+    // view states — there is no second mapping.
+    arr<value_type, 1> slice(range r) const {
+        // Fortran indices: the caller's bounds are against this view's OWN
+        // lower bound, and ``lbound``/``flat_elem`` are the two accessors
+        // the view already states.
+        const int lb = lbound(0);
+        const int lo = r.start == 0 ? lb : r.start;
+        const int hi = r.end == 0 ? lb + capacity() - 1 : r.end;
+        const int st = r.step == 0 ? 1 : r.step;
+        int n = 0;
+        for (int i = lo; (st > 0 ? i <= hi : i >= hi); i += st) ++n;
+        arr<value_type, 1> out(n);
+        // ``flat_elem`` is 0-based; ``out(k)`` would be the 1-based Fortran
+        // accessor and would land one element high.
+        for (int i = lo, k = 0; (st > 0 ? i <= hi : i >= hi); i += st, ++k)
+            out.flat_elem(k) = _acc((*_base).flat_elem(i - lb));
+        return out;
+    }
+    // The section spelled the way EVERY container in this runtime spells it
+    // (``a({lo, hi})``, a braced range), so the lowering emits one form for
+    // an element section whatever the base is.
+    arr<value_type, 1> operator()(range r) const { return slice(r); }
 
     // ── Assignment (the reference is a SECTION of the base) ──────
     // Broadcast: ``a%c = 0`` fills every element's component.
@@ -182,19 +287,126 @@ inline part_ref_view<Base, Acc> part_ref(Base& base, Acc acc) {
     return part_ref_view<Base, Acc>(base, acc);
 }
 
+// The same factory for a SECTION base (``a(2:n,:)%c``): the section is a
+// temporary descriptor over the base array's storage, so ownership is moved
+// into the view.  Restricted to rvalues so an lvalue still binds the
+// reference overload above — a plain container must NOT be copied.
+template<typename Base, typename Acc,
+         std::enable_if_t<!std::is_lvalue_reference_v<Base>, int> = 0>
+inline part_ref_view<Base, Acc> part_ref(Base&& base, Acc acc) {
+    return part_ref_view<Base, Acc>(std::move(base), acc);
+}
+
+// ── A GROUP of part references over ONE base, walked ELEMENT-MAJOR ──
+// ``a%i`` and ``a%c`` name two SECTIONS of the same array.  A construct that
+// must visit them per ELEMENT — an I/O list, where F2018 12.6.4.8 makes an
+// array of a derived type contribute each element's components in element
+// order — cannot be built from one ``part_ref_view`` per component: writing
+// them one after another walks the array once per component, which emits
+// "every element's i, then every element's c".  Measured on
+// gap_dg_array_memcpy_5: ``print *, a`` gave ``0 0 uvwxyz`` where gfortran
+// gives ``0 uvw 0 xyz``.
+//
+// The group is the same lazy view, one rank up: the base is held once and
+// every accessor is applied to the SAME element before the walk advances.
+// It knows nothing about Fortran — the accessors are lambdas the lowering
+// supplies — so the rule it implements is the container's ``flat_elem``
+// order, which is the array element order every other path already uses.
+template<typename Base, typename... Accs>
+struct part_ref_rows {
+    Base* _base;
+    std::tuple<Accs...> _accs;
+
+    part_ref_rows(Base& base, Accs... accs)
+        : _base(std::addressof(base)), _accs(accs...) {}
+
+    int size() const { return static_cast<int>(_base->size()); }
+
+    // ``f(component)`` for every component of element 0, then element 1, ...
+    template<typename F>
+    void for_each(F&& f) const {
+        const int n = size();
+        for (int i = 0; i < n; ++i) {
+            auto&& e = _base->flat_elem(i);
+            std::apply([&](auto&... acc) { (f(acc(e)), ...); }, _accs);
+        }
+    }
+};
+
+// ``part_ref_rows(a, acc_i, acc_c)`` — see the class comment.
+template<typename Base, typename... Accs>
+inline part_ref_rows<Base, Accs...> part_ref_rows_of(Base& base,
+                                                     Accs... accs) {
+    return part_ref_rows<Base, Accs...>(base, accs...);
+}
+
 // ── Comparison against a SCALAR ──────────────────────────────────
 // ``a%c .ne. 0`` is an array-vs-scalar comparison, so the result is a
 // LOGICAL array (F2018 10.1.5.2.2) — the same answer ``arr OP scalar``
 // gives.  Only the arr-vs-scalar block exists in array_v2.h (keyed on the
 // concrete ``arr`` type), so the view states its own.
+// Both sides are materialized at the FLAT rank — this view's own — because
+// an ARRAY operand (``a%c /= reshape(x, [2,2,3])``) states its own rank, and
+// an ``arr<T,1> OP arr<T,3>`` pair has no candidate at all.  The flat
+// (column-major element) order is the ONE order every operand here shares,
+// which is exactly the rule ``_cmp_common_rank`` applies to the to_arr()
+// family; restating it here keeps this header's comparisons consistent with
+// them instead of adding a second, rank-blind overload set.
+// An operand of a part-reference comparison, at the FLAT rank: an ARRAY is
+// materialized through the runtime's own hook (so a rank-N operand becomes
+// the same rank-1 container this view is), and a SCALAR is returned as it
+// stands.
+template<typename S, std::enable_if_t<_has_to_arr<std::decay_t<S>>::value,
+                                      int> = 0>
+inline auto _pr_flat(const S& s) {
+    auto a = s.to_arr();
+    using _T = typename decltype(a)::value_type;
+    // OWNING, deliberately: ``to_arr()`` on an ``arr`` returns a REFERENCE
+    // to that very object, so a view built over it would point into a
+    // temporary whose lifetime ends with this function (measured: every
+    // element compared unequal — garbage bytes read from freed storage).
+    // A rank-1 container of the same elements is what the comparison needs
+    // anyway: the other side is this view's own flat ``to_arr()``.
+    const int n = static_cast<int>(a.capacity());
+    arr<_T, 1> r;
+    r._dims[0] = n;
+    r._lb.fill(1);
+    r._data.resize(static_cast<std::size_t>(n));
+    r._p = r._data.data();
+    const _T* __restrict sp = a.data();
+    _T* __restrict rp = r._data.data();
+    for (int i = 0; i < n; ++i) rp[i] = sp[i];
+    return r;
+}
+template<typename S, std::enable_if_t<!_has_to_arr<std::decay_t<S>>::value,
+                                      int> = 0>
+inline const S& _pr_flat(const S& s) { return s; }
+
+// Is this operand itself a part reference?  A comparison between two of them
+// (``a%c /= b%c``) has BOTH sides array-shaped, so each of the two overloads
+// below would match it — one taking the left operand as the view and the
+// other the right — and the call is ambiguous.  It is the same element-wise
+// comparison of two flat arrays either way, so it takes its own overload.
+template<typename S>
+struct _is_part_ref : std::false_type {};
+template<typename Base, typename Acc>
+struct _is_part_ref<part_ref_view<Base, Acc>> : std::true_type {};
+
 #define F2C_PART_REF_CMP_SCALAR(OP)                                           \
-    template<typename Base, typename Acc, typename S>                          \
+    template<typename Base, typename Acc, typename S,                          \
+             std::enable_if_t<!_is_part_ref<std::decay_t<S>>::value, int> = 0> \
     inline auto operator OP(const part_ref_view<Base, Acc>& a, const S& s) {   \
-        return a.to_arr() OP s;                                                \
+        return a.to_arr() OP _pr_flat(s);                                      \
     }                                                                          \
-    template<typename Base, typename Acc, typename S>                          \
+    template<typename Base, typename Acc, typename S,                          \
+             std::enable_if_t<!_is_part_ref<std::decay_t<S>>::value, int> = 0> \
     inline auto operator OP(const S& s, const part_ref_view<Base, Acc>& a) {   \
-        return s OP a.to_arr();                                                \
+        return _pr_flat(s) OP a.to_arr();                                      \
+    }                                                                          \
+    template<typename B1, typename A1, typename B2, typename A2>               \
+    inline auto operator OP(const part_ref_view<B1, A1>& a,                    \
+                            const part_ref_view<B2, A2>& b) {                  \
+        return a.to_arr() OP b.to_arr();                                       \
     }
 F2C_PART_REF_CMP_SCALAR(==)
 F2C_PART_REF_CMP_SCALAR(!=)
@@ -203,5 +415,62 @@ F2C_PART_REF_CMP_SCALAR(>)
 F2C_PART_REF_CMP_SCALAR(<=)
 F2C_PART_REF_CMP_SCALAR(>=)
 #undef F2C_PART_REF_CMP_SCALAR
+
+// ── Logical NOT of a part reference, elementally ────────────────────
+// ``.NOT. x%c`` over an array of derived type is a LOGICAL array operation
+// (F2018 10.1.5), and the view's flat materialization is exactly the operand
+// ``arr``'s own ``operator!`` takes — the same one-rule answer the
+// comparison set above gives.  Without it ``any(.not. results%outcome)`` had
+// no candidate (measured: gap_dg_finalize_50, "no match for 'operator!'").
+template<typename Base, typename Acc>
+inline auto operator!(const part_ref_view<Base, Acc>& a) {
+    return !a.to_arr();
+}
+
+// ── ALLOCATED of a part reference ───────────────────────────────────
+// ``ALLOCATED(x%a)`` asks the COMPONENT's allocation status, and the
+// component is what the accessor projects — one per base element.  A
+// component that is itself an array is one entry per element, so the
+// question is asked of the first element: the form the standard allows is a
+// SCALAR allocatable component, and the scalar is modelled here as a
+// one-element array.  Asking the view (no such overload) failed to compile
+// (measured: gap_dg_class_48's ``allocated(one%a%x)``).
+template<typename Base, typename Acc>
+inline f2c_l4 allocated(const part_ref_view<Base, Acc>& a) {
+    return allocated(a.flat_elem(0));
+}
+
+// ── A POINTER bound to a whole-array part reference ─────────────────
+// ``vtab%rvar => x%r`` associates a pointer array with an array of the
+// COMPONENT (F2018 9.7.2 makes the reference an array).  The components sit
+// at a constant offset inside consecutive base elements, so the association
+// is the base's storage walked at that stride — which is exactly what
+// ``ptr_array`` records.  Declared in f2c_ptr_array.h, beside the other
+// bindings, and defined here where the view's element access is complete.
+template<typename T>
+template<typename Base, typename Acc, typename>
+inline void ptr_array<T>::bind_to(
+        const part_ref_view<Base, Acc>& target) {
+    const int n = target.capacity();
+    T* first = n > 0 ? std::addressof(target.flat_elem(0)) : nullptr;
+    data_ = first;
+    size_ = static_cast<std::size_t>(n > 0 ? n : 0);
+    owns_ = false;
+    // The step from one projected element to the next, in elements of T: the
+    // component's offset is the same in every base element, so two
+    // consecutive addresses state it exactly (an EMPTY or one-element view
+    // has no step to state and answers 1, which addresses nothing).
+    stride_ = 1;
+    if (n > 1) {
+        T* second = std::addressof(target.flat_elem(1));
+        stride_ = static_cast<int>(second - first);
+    }
+    lb_ = 1;
+    for (int k = 0; k < 7; ++k) lbs_[k] = 1;
+    constexpr int _r = part_ref_view<Base, Acc>::_f2c_rank;
+    int _e[7] = {0, 0, 0, 0, 0, 0, 0};
+    for (int k = 0; k < _r && k < 7; ++k) _e[k] = target.extent(k);
+    set_shape(_r > 0 ? _r : 1, _e);
+}
 
 }  // namespace f2c

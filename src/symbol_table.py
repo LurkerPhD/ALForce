@@ -773,6 +773,19 @@ class ScopedSymbolTable:
             return False
         if sym.is_procedure or sym.is_external or sym.is_stmt_func:
             return False
+        # An INTRINSIC statement declares a PROCEDURE (F2018 10.1.6.3), so a
+        # reference to the name written at a procedure dummy passes the entry
+        # point — never a value.  Reading the declaration's symbol as data
+        # left ``call sub(len, ...)`` hand a "variable" that has no type
+        # (H008 on gap_dg_intrinsic_actual_4).
+        if getattr(sym, 'is_intrinsic_name', False):
+            return False
+        # A ``PROCEDURE(iface) :: name`` declaration is NOT a data entity in
+        # this sense: its value is the entry point (a code address), so a
+        # reference written at a procedure dummy passes the procedure itself,
+        # exactly as an undeclared name does.
+        if getattr(sym, 'is_proc_pointer', False):
+            return False
         return not (sym.is_dummy and getattr(sym, 'used_as_function', False))
 
     def is_dummy_procedure_symbol(self, name: str) -> bool:

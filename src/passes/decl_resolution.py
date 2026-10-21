@@ -9,7 +9,7 @@ After this pass, _lower_hir_decl becomes a trivial CppVarDecl emitter.
 """
 
 from __future__ import annotations
-from typing import Any, Iterator, Optional, Set, Tuple
+from typing import Any, Dict, Iterator, Optional, Set, Tuple
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.symbol_table import ScopedSymbolTable
@@ -17,15 +17,18 @@ from src.cpp_ir.cpp_types import (
     is_void_cpp_type,
     CppFundamentalType, CppArrayType, CppStringType,
     CppTemplateType, CppNamedType, KIND_PTR_ARRAY, KIND_SCALAR_PTR,
-    char_kind_of,
+    KIND_POLY, KIND_CLASS_DESC, char_kind_of,
 )
 from src.abi.mangle import safe_ident
 from src.abi.names import F2C_INTEGER_CTOR
 from src.hir.dim_expr import (
-    dim_bound_to_str, array_layout, is_param_array,
+    dim_bound_to_str, array_layout, is_param_array, constant_extent,
+    has_assumed_rank,
 )
+from src.hir.owning import is_assumed_shape_decl
 from src.type_mapping import (
     ptr_array_type_name, scalar_ptr_type_name, fortran_char_type_name,
+    fstring_view_type_name, class_desc_type_name,
 )
 
 def _resolve_dim_expr(dim_expr: str, gs: ScopedSymbolTable) -> str:
@@ -41,7 +44,6 @@ def _resolve_dim_expr(dim_expr: str, gs: ScopedSymbolTable) -> str:
     return sym.cpp_name if (sym and sym.cpp_name) else dim_expr
 
 
-
 class DeclResolutionPass(Pass):
     """Resolve all declarations: write final cpp_type, cpp_name, init_value_str
     onto HirSymbols in ctx.global_symbols.
@@ -55,19 +57,47 @@ class DeclResolutionPass(Pass):
     input_type = dict
     output_type = dict
     requires: Set[str] = {"global_symbols", "type_decls", "implicit_types",
-                          "module_vars", "external_module_use"}
+                          "module_vars", "external_module_use", "hir_units",
+                          "module_rename_map"}
     produces: Set[str] = {"global_symbols", "module_vars",
                           "external_module_use"}
 
-    def _merge_type_decls(self, gs: ScopedSymbolTable, type_decls: dict) -> None:
-        """Merge TypeDeclPass outputs into each scope's HirSymbol."""
+    def _merge_type_decls(self, gs: ScopedSymbolTable, type_decls: dict,
+                          implicit_types: Optional[dict] = None) -> None:
+        """Merge TypeDeclPass outputs into each scope's HirSymbol.
+
+        A DECLARED type outranks an IMPLICIT one.  ``implicit_types`` is the
+        pass that GUESSED from the first letter (``src/passes/
+        implicit_resolver.py``), and a name it typed may still be declared
+        explicitly — a ``PROCEDURE(iface) :: f`` dummy is declared as a meta
+        statement, so implicit typing saw a bare name and answered REAL off
+        its letter, and the interface's result type then never reached the
+        symbol (measured: a ``class(*), pointer`` function result called
+        through the dummy with a REAL function-pointer signature).
+        """
         # ── Merge type_decls into HirSymbol ──
         for (file_id, uname), decls in type_decls.items():
             gs.set_current_unit(uname, file_id=file_id or "")
+            _implicit = (implicit_types or {}).get((file_id, uname), {})
             for vname, cpp_type in decls.items():
                 sym = gs.get(vname)
                 if sym:
-                    if cpp_type is not None and sym.cpp_type is None:
+                    # ``PROCEDURE(iface) :: p`` is a META statement, so the
+                    # name has no explicit Fortran type for the implicit
+                    # resolver to defer to — a bare name was typed by the
+                    # first-letter rule (``f`` → REAL) and this declaration's
+                    # own answer (a code address) was then dropped, leaving a
+                    # REAL variable holding a ``void*`` (gap_dg_proc_ptr_comp_8:
+                    # ``f = f_array(1)%f``).  A declaration that names a
+                    # PROCEDURE entity states the STORAGE type, and it
+                    # outranks any implicit guess about the name.
+                    from src.hir.type_identity import is_procedure_cpp_type as _ipc
+                    _explicit_proc = (
+                        getattr(sym, 'is_proc_pointer', False)
+                        and _ipc(cpp_type))
+                    if cpp_type is not None and (
+                            sym.cpp_type is None or vname in _implicit
+                            or _explicit_proc):
                         sym.cpp_type = cpp_type
                     # else: cpp_type is None but sym has a type already
                     # (from SymbolCollectorPass) — keep existing type
@@ -88,6 +118,67 @@ class DeclResolutionPass(Pass):
                     if not sym.cpp_name:
                         sym.cpp_name = safe_ident(vname)
         gs.set_current_unit(None)
+
+    def _resolve_type_aliases(self, gs: ScopedSymbolTable,
+                              ctx: PassContext) -> None:
+        """Rewrite a DECLARED type reached through a USE-rename alias.
+
+        ``USE m, Alias => Original`` makes ``Alias`` another spelling of the
+        same entity (F2018 11.2.2), and a derived type's C++ struct is
+        emitted under the DECLARED name — so a declaration written
+        ``TYPE(Alias)`` holds a ``CppNamedType`` naming a struct no header
+        defines.  The alias table is ``ctx.module_rename_map`` (produced by
+        ModuleUsePass, the authority ``hir.proc_owner.resolve_rename`` reads
+        for every other kind of reference), sliced by the symbol's own scope
+        key.
+
+        Only the DECLARED-type spelling is rewritten — a CppNamedType, at the
+        symbol's top level or as an array's element — because that is the one
+        place a type name reaches the emitted code without passing through
+        ``resolve_rename``.
+        """
+        renames = getattr(ctx, 'module_rename_map', None) or {}
+        if not renames:
+            return
+        from src.abi.mangle import derived_type_name
+        from src.type_mapping import ISO_C_POINTER_TYPE_NAMES as _ISO_C
+
+        def _fix(t: Any, table: Dict[str, str]) -> Any:
+            if isinstance(t, CppArrayType) and t.element_type is not None:
+                new_elem = _fix(t.element_type, table)
+                if new_elem is not t.element_type:
+                    t.element_type = new_elem
+                return t
+            if isinstance(t, CppNamedType):
+                orig = table.get((t.name or "").lower())
+                if not orig:
+                    return t
+                if orig.upper() in _ISO_C:
+                    # An ISO_C_BINDING pointer reached through an alias
+                    # (``C_string_ptr => C_ptr``) denotes the same opaque C
+                    # pointer ``TYPE(C_PTR)`` maps to — the mapping's own
+                    # recognition list, so the two spellings cannot answer
+                    # differently.
+                    from src.cpp_ir.cpp_types import (CppPointerType,
+                                                      CppFundamentalType)
+                    return CppPointerType(
+                        pointee_type=CppFundamentalType("void", 0))
+                t.name = derived_type_name(orig)
+            return t
+
+        for key, _name, sym in gs.items_each_scope_keyed():
+            table = renames.get(key)
+            if table:
+                sym.cpp_type = _fix(getattr(sym, 'cpp_type', None), table)
+        # The HIR declaration carries its OWN HirSymbol snapshot, and the
+        # declaration lowering reads THAT one (``_decl_resolve_cpp_type``
+        # starts from ``sym.cpp_type``), so the two must be rewritten
+        # together — one declaration, two snapshots (see the sibling note in
+        # the array normalisation above).
+        for hu, sym in self._iter_decl_symbols(ctx):
+            table = renames.get((hu.file_id, (hu.name or "").lower()))
+            if table:
+                sym.cpp_type = _fix(getattr(sym, 'cpp_type', None), table)
 
     def _set_cpp_names(self, gs: ScopedSymbolTable) -> None:
         """Assign cpp_name to every symbol (intrinsic collisions get _)."""
@@ -167,14 +258,57 @@ class DeclResolutionPass(Pass):
                     sym.cpp_type = CppArrayType(element_type=sym.cpp_type, extents=extents,
                                                 lower_bounds=lower_bounds,
                                                 is_assumed_size=is_assumed,
-                                                is_assumed_shape=is_assumed_shape_flag)
+                                                is_assumed_shape=(
+                                                    is_assumed_shape_flag
+                                                    and is_assumed_shape_decl(sym)),
+                                                is_assumed_rank=has_assumed_rank(sym.dimensions))
                 elif isinstance(sym.cpp_type, CppArrayType):
-                    is_assumed_shape = any(d.dim_expr == ":" for d in sym.dimensions)
+                    if has_assumed_rank(sym.dimensions) \
+                            and not sym.cpp_type.is_assumed_rank:
+                        # An ASSUMED-RANK declaration (``x(..)``, F2018 R825)
+                        # states no extents at all: the rank is the ACTUAL's,
+                        # read at run time from the descriptor header.  The
+                        # declaration-derived type carried the parser's
+                        # single ``..`` dimension as one placeholder extent,
+                        # which every reader then answered as "rank 1"
+                        # (measured: gap_dg_assumed_rank_18's ``rank(x)`` and
+                        # the descriptor an assumed-rank actual crosses as).
+                        # Marked on the SHARED object the declaration's own
+                        # symbol holds, exactly as the branch below does for
+                        # the extents.
+                        sym.cpp_type.extents = []
+                        sym.cpp_type.lower_bounds = []
+                        sym.cpp_type.is_assumed_shape = True
+                        sym.cpp_type.is_assumed_rank = True
+                    # A `:` on a LOCAL ALLOCATABLE/POINTER is a DEFERRED shape
+                    # (F2018 8.5.8.5), not an assumed one (8.5.8.3) — see
+                    # ``is_assumed_shape_decl``.  Corrected IN PLACE: this
+                    # object is shared with the HirDeclaration's own symbol,
+                    # which is the side the declaration lowerer reads, so a
+                    # copy would leave the declaration spelling the ABI
+                    # descriptor.
+                    if sym.cpp_type.is_assumed_shape:
+                        sym.cpp_type.is_assumed_shape = is_assumed_shape_decl(sym)
+                    is_assumed_shape = any(
+                        d.dim_expr == ":" or getattr(d, 'assumed_rank', False)
+                        for d in sym.dimensions) and is_assumed_shape_decl(sym)
                     is_assumed_size = any(d.dim_expr == "*" for d in sym.dimensions)
                     lbs = []
                     for d in sym.dimensions:
-                        lb = d.lower if d.lower is not None else 1
-                        lbs.append(str(lb))
+                        # A SYMBOLIC lower bound (``A(b:c)``) is an EXPRESSION,
+                        # not the default 1: the bounds this branch compares
+                        # against (and may write back) must state it, or the
+                        # array_layout answer is overwritten with "1" and the
+                        # declaration's lower bound is lost (measured:
+                        # gap_dg_bound_7's ``integer :: soda(b:c, 3:4)``).
+                        if d.lower is not None:
+                            lbs.append(str(d.lower))
+                        elif getattr(d, 'lower_expr', None) is not None:
+                            from src.hir.dim_expr import dim_bound_to_str as _dbs
+                            lbs.append(_dbs(d.lower_expr,
+                                            lambda n: n.lower()) or "1")
+                        else:
+                            lbs.append("1")
                     # Parsed expression bounds (upper_expr/lower_expr) are not
                     # representable in an earlier CppArrayType — recompute the
                     # authoritative extents from the HIR expressions
@@ -197,7 +331,8 @@ class DeclResolutionPass(Pass):
                         sym.cpp_type.extents = extents
                         sym.cpp_type.lower_bounds = lower_bounds
                         sym.cpp_type.is_assumed_size = is_assumed
-                        sym.cpp_type.is_assumed_shape = is_assumed_shape_flag
+                        sym.cpp_type.is_assumed_shape = (
+                            is_assumed_shape_flag and is_assumed_shape_decl(sym))
                     elif is_assumed_shape != sym.cpp_type.is_assumed_shape \
                             or is_assumed_size != sym.cpp_type.is_assumed_size \
                             or (lbs and lbs != sym.cpp_type.lower_bounds):
@@ -207,6 +342,7 @@ class DeclResolutionPass(Pass):
                             lower_bounds=lbs,
                             is_assumed_shape=is_assumed_shape,
                             is_assumed_size=is_assumed_size,
+                            is_assumed_rank=sym.cpp_type.is_assumed_rank,
                         )
                     elif lbs:
                         sym.cpp_type.lower_bounds = lbs
@@ -316,13 +452,16 @@ class DeclResolutionPass(Pass):
                 ct.extents = extents
                 ct.lower_bounds = lower_bounds
                 ct.is_assumed_size = is_assumed
-                ct.is_assumed_shape = is_assumed_shape_flag
+                ct.is_assumed_shape = (is_assumed_shape_flag
+                                      and is_assumed_shape_decl(sym))
             elif ct is not None:
                 sym.cpp_type = CppArrayType(
                     element_type=ct, extents=extents,
                     lower_bounds=lower_bounds,
                     is_assumed_size=is_assumed,
-                    is_assumed_shape=is_assumed_shape_flag)
+                    is_assumed_shape=(is_assumed_shape_flag
+                                      and is_assumed_shape_decl(sym)),
+                    is_assumed_rank=has_assumed_rank(dims))
         ctx.global_symbols.set_current_unit(None)
 
     @staticmethod
@@ -370,7 +509,9 @@ class DeclResolutionPass(Pass):
                     sym.cpp_type = CppArrayType(
                         element_type=elem_type, extents=extents,
                         lower_bounds=lower_bounds, is_assumed_size=is_assumed,
-                        is_assumed_shape=is_assumed_shape_flag)
+                        is_assumed_shape=(is_assumed_shape_flag
+                                          and is_assumed_shape_decl(sym)),
+                        is_assumed_rank=has_assumed_rank(sym.dimensions))
         gs.set_current_unit(None)
 
     def _wrap_cray_pointee_types(self, gs: ScopedSymbolTable,
@@ -379,7 +520,15 @@ class DeclResolutionPass(Pass):
         # ── Cray pointee view type ──
         # Only wrap pointees with actual array dimensions as CppArrayType.
         # Scalar pointees (pointer(p,a) without dimensions) keep their original type.
-        for vname, sym in gs.items():
+        #
+        # EVERY scope, not the merged ``gs.items()`` view: the pointee is
+        # annotated per scope (``CrayPointerResolverPass`` keys its walk that
+        # way), and the merged view answers with whichever scope merged last —
+        # often a USE-imported or implicitly-typed copy that carries no
+        # annotation, so the DECLARATION kept its inline-storage form while
+        # the fixup bound it with ``set_ptr`` (measured: gap_dg_cray_pointers_5).
+        # Same per-scope convention as ``_wrap_f90_pointer_types`` below.
+        for _unit, vname, sym in gs.items_each_scope():
             if sym.is_cray_pointee and sym.cray_pointer_name:
                 # Check if pointee has real array dimensions (not placeholder "0")
                 has_real_dims = False
@@ -402,8 +551,9 @@ class DeclResolutionPass(Pass):
                 if sym.dimensions:
                     for d in sym.dimensions:
                         lo = d.lower if d.lower is not None else 1
-                        if d.upper is not None and d.upper > 0:
-                            extents.append(str(d.upper - lo + 1))
+                        _const = constant_extent(d)
+                        if _const is not None:
+                            extents.append(str(_const))
                         elif d.upper_expr is not None:
                             upper_str = dim_bound_to_str(
                                 d.upper_expr,
@@ -425,7 +575,8 @@ class DeclResolutionPass(Pass):
                             extents.append("0")
                 else:
                     extents.append("0")
-                sym.cpp_type = CppArrayType(element_type=elem, extents=extents)
+                sym.cpp_type = CppArrayType(element_type=elem, extents=extents,
+                                            is_cray_pointee=True)
 
     def _wrap_f90_pointer_types(self, gs: ScopedSymbolTable,
                                 ctx: PassContext) -> None:
@@ -470,18 +621,82 @@ class DeclResolutionPass(Pass):
                 if sym.is_array:
                     if vname in _module_var_names.get(_unit or "", set()):
                         continue
+                    # An ASSUMED-RANK POINTER dummy (``integer, pointer ::
+                    # p(..)``) keeps the descriptor form: ``ptr_array<T>`` is
+                    # flat and rank-1, so it answers neither ``rank(p)`` nor
+                    # ``lbound(p)``, while the assumed-rank ABI is the
+                    # descriptor (see ParamTypeResolutionPass).  Its
+                    # dimensions stay recorded — the parameter pass reads the
+                    # ``..`` marker from there.
+                    if has_assumed_rank(sym.dimensions):
+                        continue
                     # Array pointer — use ptr_array<T>
                     # Strip any array wrapper if present (keep element type)
                     elem = sym.cpp_type
                     if isinstance(sym.cpp_type, CppArrayType):
                         elem = sym.cpp_type.element_type
                         elem_str = type_to_string(elem)
+                    if isinstance(elem, CppTemplateType) \
+                            and elem.kind == KIND_POLY:
+                        # ``class(*), pointer :: p(:)`` — the array
+                        # descriptor carries the tag and the shape already
+                        # (``runtime/f2c_class_desc.h``); ``ptr_array<poly>``
+                        # would be a container of descriptor OBJECTS.
+                        continue
                     sym.cpp_type = CppTemplateType(
                         kind=KIND_PTR_ARRAY, name=ptr_array_type_name(elem_str),
-                        element_type=elem)
+                        element_type=elem,
+                        # The DECLARED rank, recorded before it is cleared
+                        # below: the C++ container spells no rank, and a
+                        # Fortran-level question about the declared rank
+                        # (SHAPE's length, RESHAPE's result rank) has no
+                        # other structured answer.
+                        rank=len(sym.dimensions or []))
                     # ptr_array is self-contained — prevent re-wrapping by lowering
                     sym.is_array = False
                     sym.dimensions = []
+                elif isinstance(sym.cpp_type, CppTemplateType) \
+                        and sym.cpp_type.kind == KIND_POLY:
+                    # ``class(*), pointer`` — ``f2c::poly`` is its own
+                    # descriptor (see ``_wrap_scalar_allocatable_types``).
+                    # ``class(*)`` is polymorphic too, so this test comes
+                    # FIRST: its dynamic type is already in that descriptor.
+                    continue
+                elif getattr(sym, 'is_polymorphic', False):
+                    # ``class(t), pointer`` — the entity's DYNAMIC type may be
+                    # any extension of ``t``, and that is what a SELECT TYPE
+                    # guard asks of it, so the descriptor carries the tag
+                    # beside the object (``runtime/f2c_class_desc.h``).  The
+                    # association / ALLOCATE / nullify operations are the ones
+                    # ``scalar_ptr`` already states.
+                    sym.cpp_type = CppTemplateType(
+                        kind=KIND_CLASS_DESC,
+                        name=class_desc_type_name(elem_str),
+                        element_type=sym.cpp_type)
+                elif isinstance(sym.cpp_type, CppStringType):
+                    # A CHARACTER POINTER (F2018 7.4.4.2/9.7.2).  The
+                    # association carries the TARGET's address and a length —
+                    # the target's for a deferred type parameter, the
+                    # declaration's own otherwise (which the declaration
+                    # fixes, see the lowering's ``set_len``).  ONE
+                    # representation for both length kinds: a
+                    # ``scalar_ptr<fstring<N>>`` OWNS its element, so
+                    # ``p => a`` would have needed the target's address as an
+                    # ``fstring<N>*`` (no conversion from a view, and a
+                    # materialized copy is the opposite of an association).
+                    # The (address, length) view is also the layout gfortran
+                    # gives this descriptor across the ABI.
+                    sym.cpp_type = CppStringType(
+                        # A DECLARED length is kept on the type: it is the
+                        # pointer's own LEN (the declaration fixes it), which
+                        # the declaration lowering records with ``set_len``.
+                        length=(sym.cpp_type.length
+                                if isinstance(sym.cpp_type.length, int)
+                                and not sym.cpp_type.deferred
+                                and sym.cpp_type.length > 0 else 0),
+                        deferred=sym.cpp_type.deferred,
+                        pointer_view=True,
+                        char_kind=char_kind_of(sym.cpp_type))
                 else:
                     # Scalar pointer — use scalar_ptr<T>
                     sym.cpp_type = CppTemplateType(
@@ -539,6 +754,38 @@ class DeclResolutionPass(Pass):
                 continue
             if sym.cpp_type is None:
                 continue
+            if isinstance(sym.cpp_type, CppTemplateType) \
+                    and sym.cpp_type.kind in (KIND_SCALAR_PTR,
+                                              KIND_CLASS_DESC):
+                # Already the descriptor — the wrap is IDEMPOTENT.  One
+                # HirSymbol can be reachable from two scopes (the global
+                # scope holds the module variable, and the using unit's scope
+                # holds that same object after the USE binding), so this walk
+                # sees it twice; wrapping again built
+                # ``scalar_ptr<scalar_ptr<t>>`` and every member reference
+                # through the object was then untyped (measured:
+                # gap_dg_proc_ptr_comp_45's ``object%obs1_int``).
+                continue
+            if isinstance(sym.cpp_type, CppTemplateType) \
+                    and sym.cpp_type.kind == KIND_POLY:
+                # ``class(*)`` is ALREADY the descriptor that carries the
+                # allocation state (``f2c::poly``: value, dynamic type and
+                # CHARACTER length) — ``runtime/f2c_class_desc.h``.  Wrapping
+                # it in ``scalar_ptr<f2c::poly>`` would put a second
+                # descriptor around the one that knows its own dynamic type,
+                # and the tag would be left behind on ALLOCATE/assignment.
+                continue
+            if getattr(sym, 'is_polymorphic', False):
+                # ``class(t), allocatable`` — the same rule as the POINTER
+                # branch above: the entity's DYNAMIC type is what a SELECT
+                # TYPE guard reads, so the descriptor carries it
+                # (``runtime/f2c_class_desc.h``).  Its two words are also the
+                # native layout for this declaration (DWARF: 16 bytes).
+                sym.cpp_type = CppTemplateType(
+                    kind=KIND_CLASS_DESC,
+                    name=class_desc_type_name(type_to_string(sym.cpp_type)),
+                    element_type=sym.cpp_type)
+                continue
             if isinstance(sym.cpp_type, CppStringType):
                 # Deferred-length CHARACTER: the deferred marker IS the
                 # allocatable-ness (CHARACTER(LEN=:) is legal only with
@@ -546,15 +793,79 @@ class DeclResolutionPass(Pass):
                 # keeping a second list of names here — type_to_string then
                 # renders the descriptor, and CharLenResolutionPass can ask
                 # the type which objects own their storage.
-                if sym.cpp_type.deferred and not sym.cpp_type.allocatable:
-                    sym.cpp_type = CppStringType(
-                        length=sym.cpp_type.length, deferred=True,
-                        allocatable=True,
-                        char_kind=char_kind_of(sym.cpp_type))
-                continue
+                if sym.cpp_type.deferred:
+                    if not sym.cpp_type.allocatable:
+                        sym.cpp_type = CppStringType(
+                            length=sym.cpp_type.length, deferred=True,
+                            allocatable=True,
+                            char_kind=char_kind_of(sym.cpp_type))
+                    continue
+                # A FIXED-length CHARACTER ALLOCATABLE (``character(len=3),
+                # allocatable :: str``) is still a descriptor: it starts
+                # UNALLOCATED (``allocated(str)`` is false, F2018 7.5.2), the
+                # length is the declaration's, and ALLOCATE/DEALLOCATE/
+                # ALLOCATED are its own state.  Left as a bare ``fstring<3>``
+                # it was a value that always HAS storage, so ``allocated`` had
+                # no overload for it at all (gap_dg_allocatable_scalar_8).
+                # The element type keeps its declared length, which is what
+                # the owning descriptor allocates on first assignment; this is
+                # the same choice ``derived_type_member_to_cpp_member`` makes
+                # for the same declaration as a component.
             sym.cpp_type = CppTemplateType(
                 kind=KIND_SCALAR_PTR,
                 name=scalar_ptr_type_name(type_to_string(sym.cpp_type)),
+                element_type=sym.cpp_type)
+
+    def _wrap_polymorphic_types(self, gs: ScopedSymbolTable) -> None:
+        """Give a FINITE POLYMORPHIC (``class(t)``) entity its tag-carrying type.
+
+        A ``class(t)`` entity's DECLARED type is ``t``, but its DYNAMIC type
+        may be ``t`` or any extension of it (F2018 7.3.2), and that is
+        precisely what a SELECT TYPE guard asks (F2018 11.1.3.3).  The type
+        that answers it is the descriptor: the object plus its dynamic-type
+        token (``runtime/f2c_class_desc.h``).
+
+        What is wrapped here is the entity whose declaration is polymorphic
+        but whose attributes do not already select a descriptor: a DUMMY
+        (``class(t) :: x`` — it crosses the ABI as the descriptor, so the
+        callee observes the actual's dynamic type) and a plain polymorphic
+        variable.  The POINTER and ALLOCATABLE forms are wrapped by the two
+        passes above, which know the polymorphism from the same flag.
+
+        One pass over the symbols, not one per consumer: the declaration
+        (which emits the slot) and every use read this record.
+        """
+        from src.abi.types import type_to_string
+        from src.cpp_ir.cpp_types import is_poly_cpp_type
+        for _unit, vname, sym in gs.items_each_scope():
+            if not getattr(sym, 'is_polymorphic', False):
+                continue
+            if not getattr(sym, 'is_dummy', False):
+                # A plain ``class(t)`` VARIABLE, COMPONENT or function result
+                # is polymorphic by declaration but its dynamic type is
+                # ALWAYS the declared one — an extension can only get into a
+                # POINTER, an ALLOCATABLE or a dummy (F2018 7.3.2.3), and the
+                # three attributes are wrapped by the passes above.  Wrapping
+                # a value as well would change its representation for a
+                # distinction it cannot make.
+                continue
+            if sym.cpp_type is None or sym.is_array or sym.is_cray_pointee:
+                # An ARRAY's dynamic type is a descriptor-level fact the
+                # array path states (``poly_array``/``arr``); a Cray pointee
+                # aliases storage its own fixup pass owns.
+                continue
+            if isinstance(sym.cpp_type, CppTemplateType) \
+                    and sym.cpp_type.kind == KIND_CLASS_DESC:
+                continue      # already wrapped (one symbol, two scopes)
+            if isinstance(sym.cpp_type, CppStringType) \
+                    or is_poly_cpp_type(sym.cpp_type):
+                # ``class(*)`` has its own descriptor; a polymorphic
+                # CHARACTER is not a derived type and carries no EXTENDS
+                # chain to dispatch on.
+                continue
+            sym.cpp_type = CppTemplateType(
+                kind=KIND_CLASS_DESC,
+                name=class_desc_type_name(type_to_string(sym.cpp_type)),
                 element_type=sym.cpp_type)
 
     def _sync_module_var_types(self, gs: ScopedSymbolTable,
@@ -731,10 +1042,11 @@ class DeclResolutionPass(Pass):
         implicit_types = ctx.implicit_types or {}
 
         # ── Merge type_decls / implicit_types into HirSymbol ──
-        self._merge_type_decls(gs, type_decls)
+        self._merge_type_decls(gs, type_decls, implicit_types)
         self._merge_implicit_types(gs, implicit_types)
 
         # ── cpp_name + array type normalization ──
+        self._resolve_type_aliases(gs, ctx)
         self._set_cpp_names(gs)
         self._fix_array_extent_names(gs)
         self._wrap_array_types(gs, ctx)
@@ -743,6 +1055,15 @@ class DeclResolutionPass(Pass):
         self._wrap_cray_pointee_types(gs, ctx)
         self._wrap_f90_pointer_types(gs, ctx)
         self._wrap_scalar_allocatable_types(gs)
+        self._wrap_polymorphic_types(gs)
+        # A FUNCTION's result IS the entity its own declaration names, so a
+        # POINTER/ALLOCATABLE result takes the descriptor just wrapped — the
+        # return type, the ``_ret_`` slot and the call sites all read
+        # ``hu.return_type``, and leaving it at the AST-time element type
+        # made them describe a value where the declaration describes a
+        # descriptor (``RightOf => theNode%right`` ran ``bind_ptr`` on a
+        # plain struct).
+        self._sync_function_result_types(gs, ctx)
         # ModuleUsePass snapshotted module-variable types before this pass
         # resolved the authoritative array layout — refresh the snapshots so
         # lowering (which reads ``module_vars`` to emit module globals) sees
@@ -753,6 +1074,61 @@ class DeclResolutionPass(Pass):
         self._mark_param_array_globals(gs)
 
         return PassResult.success(input_data)
+
+    def _sync_function_result_types(self, gs: ScopedSymbolTable,
+                                    ctx: PassContext) -> None:
+        """Carry a FUNCTION result's descriptor onto ``hu.return_type``.
+
+        The result variable's declaration is the authority for the result's
+        C++ representation — the same declaration the body writes through.
+        ``ast_to_hir`` resolved ``hu.return_type`` before any symbol existed,
+        from the type-spec alone, so the POINTER/ALLOCATABLE attribute was
+        not part of it.  Every consumer of the return type (``unit_signature``
+        for both the definition and the header, ``_add_unit_return_var``, and
+        the call site's expression type) reads that one field, so recording
+        the wrapped descriptor here keeps them one answer.
+
+        Both owning descriptors: a scalar POINTER/ALLOCATABLE result is
+        ``scalar_ptr`` and an ARRAY pointer result is ``ptr_array`` — each is
+        the object the result declaration names, and each is what the callee's
+        ``_ret_`` slot and the caller's use of the reference must agree on.
+        An array-VALUED result keeps the hidden-slot ABI (ArrayResultPass /
+        ``is_array_ret``, whose body-local view IS named after the result), and
+        a deferred-CHARACTER result keeps its caller-buffer descriptor
+        (CharLenPass); neither is a by-value descriptor return.
+        """
+        from src.hir.nodes import HirUnitKind
+        from src.cpp_ir.cpp_types import (CppTemplateType,
+                                          KIND_PTR_ARRAY, is_scalar_ptr_like)
+
+        def visit(hu: Any) -> None:
+            for child in getattr(hu, 'contains', []) or []:
+                visit(child)
+            if getattr(hu, 'kind', None) != HirUnitKind.FUNCTION:
+                return
+            rname = (getattr(hu, 'result_name', '') or hu.name or '').lower()
+            if not rname:
+                return
+            sym = gs.lookup_in_unit(hu.name.lower(), rname,
+                                    file_id=hu.file_id or "")
+            if sym is None:
+                return
+            ct = getattr(sym, 'cpp_type', None)
+            if isinstance(ct, CppTemplateType) and (
+                    is_scalar_ptr_like(ct) or ct.kind == KIND_PTR_ARRAY):
+                hu.return_type = ct
+            elif isinstance(ct, CppStringType) \
+                    and getattr(ct, 'pointer_view', False):
+                # A CHARACTER POINTER whose length is not a compile-time
+                # constant: the (address, length) view chosen above, so the
+                # result declaration and every call site agree.  Without this
+                # the return type stayed the AST-time
+                # ``CppStringType(length=-1)`` marker, which renders
+                # ``f2c::fstring<-1>`` — not an instantiable type.
+                hu.return_type = ct
+
+        for hu in ctx.hir_units or []:
+            visit(hu)
 
     def _mark_param_array_globals(self, gs: ScopedSymbolTable) -> None:
         """Record on the symbol that a PARAMETER array is a bare C array.
@@ -790,9 +1166,30 @@ class DeclResolutionPass(Pass):
                 # attaches to it exactly the same way.  Only a shape that is
                 # NOT compile-time keeps the raw form (it has no inline
                 # buffer to declare).
-                from src.type_mapping import _array_shape_is_compile_time
-                if not _array_shape_is_compile_time(ct):
-                    ct.is_c_array = True
+                from src.type_mapping import param_array_is_c_storage
+                ct.is_c_array = param_array_is_c_storage(ct)
+
+    @staticmethod
+    def _unit_result_vars(hir_units: list) -> dict:
+        """``{unit_name_lower: {result_variable_lower}}`` for every FUNCTION.
+
+        The result variable is the RESULT clause's name, or the function's own
+        name when the clause is absent (F2018 15.6.2.2).  A SUBROUTINE has
+        none.  Walks CONTAINS as well — an internal function's result is as
+        much a whole value as a top-level one's."""
+        from src.hir.nodes import HirUnitKind
+        out: dict = {}
+
+        def _scan(hu: Any) -> None:
+            if getattr(hu, 'kind', None) == HirUnitKind.FUNCTION and hu.name:
+                rname = (getattr(hu, 'result_name', '') or hu.name).lower()
+                out.setdefault(hu.name.lower(), set()).add(rname)
+            for child in getattr(hu, 'contains', None) or []:
+                _scan(child)
+
+        for hu in hir_units or []:
+            _scan(hu)
+        return out
 
     def _mark_local_inline_arrays(self, gs: ScopedSymbolTable,
                                   ctx: PassContext) -> None:
@@ -839,6 +1236,17 @@ class DeclResolutionPass(Pass):
             return 0
 
         whole = names_used_whole(getattr(ctx, 'hir_units', None) or [], _rank_of)
+        # A function's ARRAY RESULT is read by its caller as a whole value
+        # (F2018 15.5.2: the function result IS the value the reference
+        # denotes), whether or not the body ever spells it — a body that only
+        # writes elements and falls off the end still returns the array.  The
+        # declaration is therefore never eligible for the inline-storage form,
+        # and leaving it eligible gave the lambda one C++ type for the object
+        # it declared and another for the value it returned
+        # (measured: gap_dg_array_alloc_1's contained ``f``).
+        for _uname, _rnames in self._unit_result_vars(
+                getattr(ctx, 'hir_units', None) or []).items():
+            whole.setdefault(_uname, set()).update(_rnames)
         if not whole:
             return
         for unit, _vname, sym in gs.items_each_scope():

@@ -12,7 +12,7 @@ This is pure analysis + simple string-name rewrite — no lowering.
 """
 
 from __future__ import annotations
-from typing import Any, Dict, List, Optional, Set, Union
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 # ``_visible_params`` is CalleeSignaturePass's authority for "which of a
@@ -23,7 +23,9 @@ from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.passes.callee_signature_pass import CalleeSignaturePass
 from src.hir.implicit import default_implicit_type_name
 from src.hir.keyword_args import associate_actuals
-from src.hir.type_identity import cpp_type_identity, literal_cpp_type
+from src.hir.type_identity import (cpp_type_identity, literal_cpp_type,
+                                   association_identity,
+                                   elemental_actual_identity)
 from src.symbol_table import ScopedSymbolTable
 from src.hir import branch_scope
 from src.hir.nodes import (
@@ -78,7 +80,7 @@ class GenericInterfaceResolvePass(Pass):
     input_type = dict
     output_type = dict
     requires: Set[str] = {"interface_map", "hir_units", "global_symbols",
-                          "module_proc_map"}
+                          "module_proc_map", "callee_signatures"}
     produces: Set[str] = {"hir_units"}
 
     # The symbol table the walk resolves variable types against.  Assigned
@@ -95,12 +97,29 @@ class GenericInterfaceResolvePass(Pass):
         gs = ctx.global_symbols
 
         # ── Index contained subprograms for type lookup ──
-        contained_index: Dict[str, HirUnit] = {}
+        #
+        # ENTRY points are procedures too (F2018 15.6.2.5): a generic
+        # interface may name one as its specific (``module procedure c, d``
+        # where ``c`` is an ENTRY of function ``d``), and the candidate must
+        # be matched against that entry's OWN dummy list — function ``d``'s
+        # dummies are a different procedure's.  ``CalleeSignaturePass``
+        # already registers each entry with its own params; this index is the
+        # view the matcher reads, so entries are added here (a real contained
+        # subprogram of the same name wins).  A value is a ``HirUnit`` or a
+        # ``HirEntry`` — both carry ``params``, which is what the matcher and
+        # ``_visible_params`` read, plus ``is_elemental`` on a unit.
+        contained_index: Dict[str, Any] = {}
         for hu in h_units:
             for child in getattr(hu, 'contains', []):
                 cname = child.name.lower()
                 if cname:
                     contained_index[cname] = child
+        for hu in h_units:
+            for child in getattr(hu, 'contains', []):
+                for entry in (getattr(child, 'entries', None) or []):
+                    ename = (getattr(entry, 'name', '') or '').lower()
+                    if ename:
+                        contained_index.setdefault(ename, entry)
 
         # ── Build variable → CppType name cache ──
         #
@@ -118,6 +137,14 @@ class GenericInterfaceResolvePass(Pass):
         # generic call was left unresolved — the bare ``la_isnan`` reached the
         # emitter ('la_isnan' was not declared in this scope).
         self._gs = gs
+        # Every converted procedure's dummy list, keyed by name — the
+        # CalleeSignaturePass authority.  ``contained_index`` above only holds
+        # CONTAINS children, so a specific that is an ordinary FILE-LEVEL
+        # procedure (``SUBROUTINE hello_x`` beside ``INTERFACE hello``) had no
+        # signature here at all, the candidate was not "typable", and the
+        # generic name reached the emitter unresolved ('hello_' was not
+        # declared — gap_dg_generic_12).
+        self._sigs: Dict[str, Any] = getattr(ctx, 'callee_signatures', None) or {}
         # Variable → comparable type identity, through the SAME view the
         # dummy side is matched through (``cpp_type_identity``): a flat
         # ``.name`` view dropped every type whose class carries no name, so a
@@ -126,7 +153,7 @@ class GenericInterfaceResolvePass(Pass):
         # dummy.
         type_cache: Dict[str, str] = {}
         for name, sym in gs.items():
-            ident = cpp_type_identity(sym.cpp_type)
+            ident = association_identity(sym.cpp_type)
             if ident:
                 type_cache[name] = ident
 
@@ -151,22 +178,46 @@ class GenericInterfaceResolvePass(Pass):
         # graph does not change during the pass: it makes the transitive walk
         # linear in the graph instead of re-walking each module's closure for
         # every unit.
-        iface_memo: Dict[str, Dict[str, Set[str]]] = {}
+        iface_memo: Dict[str, Tuple[Dict[str, Set[str]],
+                                    Dict[str, Dict[str, str]]]] = {}
         closure_memo: Dict[str, Set[str]] = {}
 
         for hu in h_units:
-            unit_interface_map, unit_contained = self._interface_scope_for(
-                hu, contained_index, modules_by_name,
-                iface_memo, closure_memo)
-            self._walk_body(hu.body, unit_interface_map, unit_contained,
-                            type_cache, ctx.int_width, ctx.real_width,
-                            module_proc_map, (hu.name or "").lower())
+            unit_interface_map, unit_contained, _owners = \
+                self._interface_scope_for(
+                    hu, contained_index, modules_by_name,
+                    iface_memo, closure_memo)
+            # An actual whose type is not a bare name or a literal is
+            # answered by the ONE type authority, exactly as
+            # OperatorOverloadResolvePass asks it (same prepare/enter_unit
+            # protocol).  Re-deriving a subset here is what left a
+            # call-valued actual (``check(hypot(x8,y8))``) untyped, so no
+            # specific could be matched and the generic name reached the
+            # emitter undeclared.
+            from src.passes.expr_type_resolution import ExprTypeResolutionPass
+            typer = ExprTypeResolutionPass()
+            typer.prepare(ctx)
+            typer.enter_unit(hu)
+            try:
+                self._walk_body(hu.body, unit_interface_map, unit_contained,
+                                type_cache, ctx.int_width, ctx.real_width,
+                                module_proc_map, (hu.name or "").lower(),
+                                typer, _owners)
+            finally:
+                typer.leave_unit()
             for child in getattr(hu, 'contains', []):
                 # A CONTAINS child has its OWN scope; its dummies must be
                 # answered by it, not by the host.
-                self._walk_body(child.body, unit_interface_map, unit_contained,
-                                type_cache, ctx.int_width, ctx.real_width,
-                                module_proc_map, (child.name or "").lower())
+                from src.symbol_table import unit_scope_key
+                typer.enter_unit(child, host_key=unit_scope_key(hu))
+                try:
+                    self._walk_body(child.body, unit_interface_map,
+                                    unit_contained, type_cache, ctx.int_width,
+                                    ctx.real_width, module_proc_map,
+                                    (child.name or "").lower(), typer,
+                                    _owners)
+                finally:
+                    typer.leave_unit()
 
         return PassResult.success(input_data)
 
@@ -174,9 +225,12 @@ class GenericInterfaceResolvePass(Pass):
     def _interface_scope_for(hu: HirUnit,
                              contained_index: Dict[str, HirUnit],
                              modules_by_name: Dict[str, HirUnit],
-                             memo: Dict[str, Dict[str, Set[str]]],
+                             memo: Dict[str, Tuple[Dict[str, Set[str]],
+                                                   Dict[str, Dict[str, str]]]],
                              closure_memo: Dict[str, Set[str]],
-                             ) -> "tuple[Dict[str, List[str]], Dict[str, HirUnit]]":
+                             ) -> Tuple[Dict[str, List[str]],
+                                        Dict[str, HirUnit],
+                                        Dict[str, Dict[str, str]]]:
         """The generic interfaces + procedure table *hu* may resolve against.
 
         A unit sees only:
@@ -226,7 +280,7 @@ class GenericInterfaceResolvePass(Pass):
         from src.hir.nodes import HirInterfaceBlock, HirUseStmt
         from src.hir.use_visibility import (
             module_use_closure, module_visible_generics,
-            use_imports_name, use_local_name,
+            use_imports_name, use_local_names,
         )
 
         family = [hu] + list(getattr(hu, 'contains', []) or [])
@@ -240,14 +294,66 @@ class GenericInterfaceResolvePass(Pass):
         # last-writer-wins, so reading the list back out of it lets a module
         # the unit never USEd decide the answer.
         scoped_ifaces: Dict[str, List[str]] = {}
+        # The module each visible generic's SPECIFICS are defined by (see
+        # ``module_visible_generics``).  A resolved reference must mangle the
+        # specific at THAT module's symbol: two modules may each declare a
+        # procedure of the same name (``use_5``'s ``x``/``y`` both define
+        # ``sub``), so the flat ``module_proc_map`` cannot answer it.
+        #
+        # Keyed by the GENERIC and then by the SPECIFIC, not by the generic
+        # alone: one generic name may be declared by several interface blocks
+        # in different scopes — a local block plus a USE-renamed one — and
+        # then its specifics come from different modules
+        # (gap_dg_interface_63's ``MyGet``: ``other_get`` is ``B_mod``'s,
+        # ``get_1``/``get_2`` are ``A_mod``'s).
+        scoped_owners: Dict[str, Dict[str, str]] = {}
+
+        def _merge(acc: str, specifics: Any, owner: str,
+                   own_only: Any = None) -> None:
+            """Add *specifics* to generic *acc*, each with its OWN owner.
+
+            F2018 15.4.3.4.7: interface blocks declaring the same generic name
+            in one scoping unit denote ONE generic, so its specific set is the
+            UNION of every declaration — a local block does not hide a
+            USE-associated one of the same name, it extends it.  Keeping only
+            the first declaration dropped every specific of the others, and a
+            reference that selected one of those stayed spelled as the generic
+            (gap_dg_interface_63 emitted ``get_``/``myget_`` undefined).
+
+            *own_only* is the subset of *specifics* the owner is responsible
+            for (a block's ``module procedure`` names).  Every other specific
+            is named by an interface BODY — an EXTERNAL procedure the block
+            declares, which the declaring module has no symbol for
+            (gap_dg_interface_4's ``f77_blas_generic`` declares ``RECOPY``).
+            """
+            _have = scoped_ifaces.setdefault(acc, [])
+            _own = scoped_owners.setdefault(acc, {})
+            for sp in specifics:
+                if sp not in _have:
+                    _have.append(sp)
+                if owner and (own_only is None or sp in own_only) \
+                        and sp not in _own:
+                    _own[sp] = owner
 
         # ── (a) Interfaces declared in the family itself (host association) ──
+        # Their ``module procedure`` specifics are module procedures of the
+        # module declaring the block (F2018 R1507) — the unit itself when it
+        # is a MODULE.  A specific named by an interface BODY is an EXTERNAL
+        # procedure, and a block in any non-module unit names procedures the
+        # module graph does not own, so no owner is recorded there and
+        # ``module_proc_owner`` answers.
+        _family_owner = (hu.name or "").lower() \
+            if hu.kind == HirUnitKind.MODULE else ""
         for u in family:
             for stmt in getattr(u, 'body', []) or []:
                 if branch_scope.is_compiled(stmt) \
                         and isinstance(stmt, HirInterfaceBlock) and stmt.name \
                         and stmt.procedures:
-                    scoped_ifaces[stmt.name.lower()] = list(stmt.procedures)
+                    _merge(stmt.name.lower(), list(stmt.procedures),
+                           _family_owner,
+                           {p.lower() for p in
+                            (getattr(stmt, 'module_procedures', None)
+                             or stmt.procedures)})
 
         # ── (b) Interfaces reachable through USE, through this unit's own USE ──
         # ``reached`` is the union of the direct targets' USE closures, so the
@@ -263,15 +369,23 @@ class GenericInterfaceResolvePass(Pass):
                 if not (isinstance(stmt, HirUseStmt) and stmt.module_name):
                     continue
                 target = stmt.module_name.lower()
-                exports, _cyclic = module_visible_generics(
+                exports, owners, _cyclic = module_visible_generics(
                     target, modules_by_name, memo)
                 for acc, specifics in exports.items():
-                    if use_imports_name(stmt, acc):
-                        # setdefault: the unit's OWN declaration (step a) and
-                        # any earlier USE win, matching the precedence the
-                        # shared walk applies within a module.
-                        scoped_ifaces.setdefault(use_local_name(stmt, acc),
-                                                 sorted(specifics))
+                    if not use_imports_name(stmt, acc):
+                        continue
+                    _sp_owners = owners.get(acc) or {}
+                    # EVERY local spelling this USE binds the entity under
+                    # (``only: a=>g, b=>g`` binds both).
+                    for local in use_local_names(stmt, acc):
+                        # The owners already name the module per SPECIFIC, so
+                        # each is applied to its own name; a specific with no
+                        # recorded owner keeps none (it is an EXTERNAL
+                        # procedure the declaring block only describes).
+                        _merge(local, sorted(specifics), "")
+                        scoped_owners[local].update(
+                            {sp: m for sp, m in _sp_owners.items()
+                             if sp in specifics})
                 reached |= module_use_closure(target, modules_by_name,
                                               closure_memo)
 
@@ -291,13 +405,23 @@ class GenericInterfaceResolvePass(Pass):
                 cname = (getattr(child, 'name', '') or '').lower()
                 if cname in contained_index:
                     scoped_procs[cname] = contained_index[cname]
-        return scoped_ifaces, scoped_procs
+                # An ENTRY point of a visible child is a visible specific too
+                # (F2018 15.6.2.5): a generic may name ``c`` where ``c`` is
+                # the ENTRY of function ``d``.  A real contained subprogram of
+                # the same spelling wins (it was registered just above).
+                for entry in (getattr(child, 'entries', None) or []):
+                    ename = (getattr(entry, 'name', '') or '').lower()
+                    if ename and ename in contained_index:
+                        scoped_procs.setdefault(ename,
+                                                contained_index[ename])
+        return scoped_ifaces, scoped_procs, scoped_owners
 
     def _walk_body(self, body: List[HirStmt], interface_map: Dict[str, List[str]],
                    contained_index: Dict[str, HirUnit], type_cache: Dict[str, str],
                    int_width: int = 4, real_width: int = 4,
                    module_proc_map: Optional[Dict[str, str]] = None,
-                   unit_name: str = "") -> None:
+                   unit_name: str = "", typer: Any = None,
+                   owners: Optional[Dict[str, Dict[str, str]]] = None) -> None:
         """Walk body statements, resolving generic calls in-place.
 
         *unit_name* is the unit whose scope answers for the walk's variables —
@@ -306,13 +430,15 @@ class GenericInterfaceResolvePass(Pass):
         """
         for stmt in body:
             self._walk_stmt(stmt, interface_map, contained_index, type_cache,
-                        int_width, real_width, module_proc_map, unit_name)
+                        int_width, real_width, module_proc_map, unit_name,
+                        typer, owners)
 
     def _walk_stmt(self, stmt: HirStmt, interface_map: Dict[str, List[str]],
                    contained_index: Dict[str, HirUnit], type_cache: Dict[str, str],
                    int_width: int = 4, real_width: int = 4,
                    module_proc_map: Optional[Dict[str, str]] = None,
-                   unit_name: str = "") -> None:
+                   unit_name: str = "", typer: Any = None,
+                   owners: Optional[Dict[str, Dict[str, str]]] = None) -> None:
         """Rewrite every generic call reachable from *stmt*.
 
         Every expression-bearing attribute is walked through the SHARED
@@ -324,11 +450,13 @@ class GenericInterfaceResolvePass(Pass):
         """
         if isinstance(stmt, (HirCall, HirFunctionCall)):
             self._resolve_call(stmt, interface_map, contained_index, type_cache,
-                               int_width, real_width, module_proc_map, unit_name)
+                               int_width, real_width, module_proc_map, unit_name,
+                               typer, owners)
 
         def _visit(call: Union[HirCall, HirFunctionCall]) -> None:
             self._resolve_call(call, interface_map, contained_index, type_cache,
-                               int_width, real_width, module_proc_map, unit_name)
+                               int_width, real_width, module_proc_map, unit_name,
+                               typer, owners)
 
         # Expressions: every position this STATEMENT's class holds, through
         # the class-keyed authority.  There used to be two more loops here —
@@ -346,7 +474,7 @@ class GenericInterfaceResolvePass(Pass):
             if isinstance(children, list):
                 self._walk_body(children, interface_map, contained_index,
                                 type_cache, int_width, real_width,
-                                module_proc_map, unit_name)
+                                module_proc_map, unit_name, typer, owners)
 
     def _resolve_call(self, call: Union[HirCall, HirFunctionCall],
                       interface_map: Dict[str, List[str]],
@@ -354,15 +482,29 @@ class GenericInterfaceResolvePass(Pass):
                       type_cache: Dict[str, str],
                       int_width: int = 4, real_width: int = 4,
                       module_proc_map: Optional[Dict[str, str]] = None,
-                      unit_name: str = "") -> None:
+                      unit_name: str = "", typer: Any = None,
+                      owners: Optional[Dict[str, Dict[str, str]]] = None) -> None:
         """If the call targets a generic interface, resolve to specific procedure."""
         cname = call.name.lower()
         specific_procs = interface_map.get(cname)
         if not specific_procs:
             return
+        # F2018 10.1.6.2 p3 / 10.1.6.3: a name the scoping unit declares
+        # INTRINSIC denotes the intrinsic there, whatever a generic interface
+        # of the same spelling is visible as.  Answering from the unit's own
+        # scope is what keeps that declaration authoritative: `intrinsic
+        # ichar` inside a module that also declares `interface ichar` makes
+        # `ichar(c)` the intrinsic (gap_dg_whole_file_35), and rewriting it
+        # to the specific produced a derived-type result inside an integer
+        # expression.
+        _gs = self._gs
+        if isinstance(_gs, ScopedSymbolTable) and unit_name:
+            _own = _gs.lookup_in_unit(unit_name, cname)
+            if _own is not None and getattr(_own, 'is_intrinsic_name', False):
+                return
 
         arg_types = self._get_arg_types(call, type_cache, int_width, real_width,
-                                        unit_name)
+                                        unit_name, typer)
         if arg_types is None:
             # At least one actual's type is not determinable here, so this
             # pass can neither match a specific nor prove none is applicable.
@@ -375,19 +517,44 @@ class GenericInterfaceResolvePass(Pass):
             if isinstance(call, HirFunctionCall):
                 call.generic_undetermined = True
             return
-        if not arg_types:
-            return
+        # An EMPTY list is a call with NO actuals, not an unresolvable one:
+        # ``cross_product()`` / ``impl_pure_a()`` name a generic whose specific
+        # takes no dummy either, and ``_match_procedure`` decides that
+        # correctly from the candidate's own (empty) dummy list.  Treating it
+        # as "nothing to match" left every zero-argument generic reference
+        # spelled as the generic -> H008
+        # (gap_dg_pr17615, gap_dg_short_circuiting, gap_dg_proc_ptr_41).
 
         matched = self._match_procedure(specific_procs, arg_types,
                                         contained_index, module_proc_map,
                                         getattr(call, 'keyword_args', None) or [])
         if matched:
             call.name = matched
+            # Fortran reserves no name (F2018 6.3.2), so a generic interface
+            # may carry an INTRINSIC's own spelling — the standard's example
+            # is ``INTERFACE LEN`` — and the reference then denotes the
+            # specific, not the intrinsic.  ``ast_to_hir`` marks a call whose
+            # name is in ``INTRINSIC_NAMES`` intrinsic, and that mark must
+            # fall with the name: leaving it made the lowering take the
+            # intrinsic path for a rewritten name and emit the specific as a
+            # bare call (``len_(string)``, measured on
+            # gap_dg_allocate_with_source_24).
+            if isinstance(call, HirFunctionCall):
+                call.is_intrinsic = False
+            # The module the specific belongs to travels with the rewritten
+            # name: an INTERFACE block's ``module procedure`` names are
+            # module procedures of the module DECLARING the block (F2018
+            # R1507), and the flat ``module_proc_map`` answers with only one
+            # owner per bare name — wrong when two modules define the same
+            # procedure name (gap_dg_use_5).
+            _owner = ((owners or {}).get(cname) or {}).get(matched, "")
+            if _owner:
+                call.module_owner = _owner
 
     def _get_arg_types(self, call: Union[HirCall, HirFunctionCall],
                        type_cache: Dict[str, str],
                        int_width: int = 4, real_width: int = 4,
-                       unit_name: str = "") -> Optional[List[str]]:
+                       unit_name: str = "", typer: Any = None) -> Optional[List[str]]:
         """Get C++ type names for each argument in the call.
 
         A variable's type is its OWNING UNIT's declaration.  ``type_cache`` is
@@ -417,7 +584,7 @@ class GenericInterfaceResolvePass(Pass):
                 if isinstance(_gs, ScopedSymbolTable) and unit_name:
                     _own = _gs.lookup_in_unit(unit_name, vname)
                     if _own is not None:
-                        atype = cpp_type_identity(_own.cpp_type)
+                        atype = association_identity(_own.cpp_type)
                 if atype is None:
                     atype = type_cache.get(vname)
                 if atype:
@@ -441,11 +608,18 @@ class GenericInterfaceResolvePass(Pass):
                     return None
                 arg_types.append(ident)
             else:
+                # A complex expression: ask the ONE type authority rather
+                # than declining (see run()).  A call-valued actual is the
+                # commonest shape (``check(hypot(x8,y8))``).
+                if typer is not None:
+                    ident = association_identity(typer.resolve(expr))
+                    if ident is not None:
+                        arg_types.append(ident)
+                        continue
                 return None  # Complex expression — can't resolve
         return arg_types
 
-    @staticmethod
-    def _match_procedure(specific_procs: List[str], arg_types: List[str],
+    def _match_procedure(self, specific_procs: List[str], arg_types: List[str],
                          contained_index: Dict[str, HirUnit],
                          module_proc_map: Optional[Dict[str, str]] = None,
                          keyword_pairs: Any = (),
@@ -494,40 +668,110 @@ class GenericInterfaceResolvePass(Pass):
         (``src/hir/bindings.py``), where the binding's spelling may differ
         from the specific's.
         """
-        typable = [sp for sp in specific_procs if sp in contained_index]
-        for sp in typable:
-            child = contained_index[sp]
-            params = CalleeSignaturePass._visible_params(child.params)
-            slots = associate_actuals(len(arg_types), keyword_pairs,
-                                      [getattr(p, 'name', '') for p in params])
-            if slots is None:
-                continue
-            match = True
-            for hp, slot in zip(params, slots):
-                if slot is None:
-                    # The dummies no actual binds are the ones the call omits
-                    # — every one of them must be OPTIONAL.
-                    if not hp.is_optional:
-                        match = False
-                        break
+        # An ARRAY actual makes the choice between an elemental and a
+        # non-elemental specific a rule, not an ordering: F2018 12.4.4.1
+        # admits the elemental candidate by applying its scalar dummy
+        # element-wise, but the non-elemental one whose dummy already has the
+        # actual's shape is the specific the second part of 12.4.4.1
+        # requires.  Scanning the candidates in interface order bound the
+        # generic to whichever the source listed first, so ``interface
+        # SpecElem / module procedure SpecProc / module procedure ElemProc /
+        # end interface`` called the elemental and produced ``E`` where the
+        # reference produces ``S`` (measured: gap_dg_generic_18 — the sibling
+        # generic there holds the same candidate SET in the other order and
+        # answers differently).
+        #
+        # Two passes over the SAME interface order: the first refuses the
+        # element-wise widening, so only a candidate whose dummies already
+        # have the actuals' shape can win; the second allows it, which is
+        # what still resolves a generic whose only specifics are elemental.
+        #
+        # A specific that is an ordinary FILE-LEVEL procedure has no
+        # ``contains`` parent, so its declaration is not in
+        # ``contained_index``; CalleeSignaturePass registered it all the same
+        # (it walks every unit of the conversion).  Its own dummy list is the
+        # same authority — an INTERFACE body and a procedure definition state
+        # the same dummies (F2018 15.4.3.2) — so a candidate is matched
+        # against it exactly as the contained case is (gap_dg_generic_12).
+        #
+        # Both kinds are candidates of ONE set: whether a specific's
+        # declaration is a CONTAINS child or a file-level procedure is a
+        # property of where it is DEFINED, not of how selectable it is.
+        # Returning as soon as the contained candidates failed left every
+        # file-level candidate unexamined, and a call that only the latter
+        # can serve was left spelled as the generic (gap_dg_interface_4's
+        # ``f77_blas_generic`` declares the EXTERNAL ``RECOPY`` beside
+        # ``f77_blas_extra``'s contained ``SDCOPY``).
+        def _candidates() -> List[Any]:
+            """Each specific's ``(name, params, is_elemental)``, interface order."""
+            out: List[Any] = []
+            for sp in specific_procs:
+                if sp in contained_index:
+                    out.append((sp, contained_index[sp].params,
+                                bool(getattr(contained_index[sp],
+                                             'is_elemental', False))))
                     continue
-                # ``cpp_type_identity`` answers "is this the same Fortran
-                # type as that?" for a dummy as well as an actual.
-                # ``cpp_type.name`` — the flat view this used to read —
-                # answers None for every type whose class carries no name
-                # (a CHARACTER dummy), so such a specific could never be
-                # matched by anything.
-                if cpp_type_identity(hp.cpp_type) != arg_types[slot]:
-                    match = False
-                    break
-            if match:
-                return sp
+                rec = (self._sigs or {}).get(sp.lower())
+                if rec is None:
+                    continue
+                out.append((sp, rec.get('params') or [],
+                            bool(rec.get('is_elemental', False))))
+            return out
 
-        if typable:
-            # Signatures were available for at least one candidate and none
+        _cands = _candidates()
+        # A signature WAS available for at least one candidate -> a miss must
+        # stay a miss (H008) rather than become an untyped guess.
+        _had_sig = bool(_cands)
+        for _allow_elemental in (False, True):
+            for sp, params, elemental in _cands:
+                if self._matches(sp, params, arg_types, keyword_pairs,
+                                 elemental, _allow_elemental):
+                    return sp
+        if _had_sig:
+            # A signature WAS available for at least one candidate and none
             # matched — adding an untyped guess could only mask that.
             return None
         procs = module_proc_map or {}
         if len(specific_procs) == 1 and specific_procs[0] in procs:
             return specific_procs[0]
         return None
+
+    def _matches(self, _specific: str, params: Any,
+                 arg_types: List[str], keyword_pairs: Any,
+                 elemental: bool, allow_elemental: bool = True) -> bool:
+        """Whether the candidate whose declared dummies are *params* applies.
+
+        The one matching rule, shared by a CONTAINS child's ``HirParam``
+        list and the ``callee_signatures`` record of a file-level procedure —
+        both are a procedure's declared dummy list, which is what F2018
+        15.5.2.4 associates actuals with.
+
+        ``allow_elemental`` False refuses the element-wise widening even for
+        an elemental candidate, so that an array actual can be offered to a
+        candidate whose dummies already have its shape first.
+        """
+        params = CalleeSignaturePass._visible_params(params)
+        slots = associate_actuals(len(arg_types), keyword_pairs,
+                                  [getattr(p, 'name', '') for p in params])
+        if slots is None:
+            return False
+        for hp, slot in zip(params, slots):
+            if slot is None:
+                # The dummies no actual binds are the ones the call omits
+                # — every one of them must be OPTIONAL.
+                if not hp.is_optional:
+                    return False
+                continue
+            # ``cpp_type_identity`` answers "is this the same Fortran
+            # type as that?" for a dummy as well as an actual.
+            # ``cpp_type.name`` — the flat view this used to read —
+            # answers None for every type whose class carries no name
+            # (a CHARACTER dummy), so such a specific could never be
+            # matched by anything.
+            actual_ident = arg_types[slot]
+            if elemental and allow_elemental:
+                actual_ident = (elemental_actual_identity(actual_ident)
+                                or actual_ident)
+            if association_identity(hp.cpp_type) != actual_ident:
+                return False
+        return True

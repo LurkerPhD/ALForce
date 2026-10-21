@@ -34,21 +34,31 @@ template<typename T> struct is_implied_do : std::false_type {};
 template<typename T> struct is_tuple : std::false_type {};
 template<typename... Ts> struct is_tuple<std::tuple<Ts...>> : std::true_type {};
 
-// An ARRAY-VALUED piece: a container answering the runtime's array-operand
-// spelling (``size()`` elements, ``flat_elem(i)`` in column-major element
-// order) — the same pair RANDOM_NUMBER's harvest walk and write.h's operand
-// classifier read.  Used by ``visit_implied_value`` because an ac-value may
-// be an ARRAY expression (F2018 R769: the ac-value is an ``expr``), and an
-// array ac-value contributes ALL of its elements to the constructor, in
-// array element order — ``[real :: ([1])]`` is one element, not one nested
-// array.
-template<typename V, typename = void>
-struct _is_ac_array : std::false_type {};
-template<typename V>
-struct _is_ac_array<V, std::void_t<
-        decltype(std::declval<const V&>().size()),
-        decltype(std::declval<const V&>().flat_elem(0))>>
-    : std::true_type {};
+// Trait: an ARRAY-VALUED ac-value — it carries its own element count and
+// storage (``f2c::arr``, a section proxy, a descriptor view, an array-valued
+// call's result).
+//
+// The discriminator is ``_f2c_rank``, the constant every ARRAY representation
+// carries: ``data()`` + ``capacity()`` alone also describe a CHARACTER scalar
+// (``fstring_view`` answers both, with capacity() its ELEMENT LENGTH), and
+// flattening one of those would turn a character ac-value into an array of
+// its characters.
+template<typename T, typename = void>
+struct is_ac_array_value : std::false_type {};
+template<typename T>
+struct is_ac_array_value<T, std::void_t<
+    decltype(std::integral_constant<int, std::decay_t<T>::_f2c_rank>{}),
+    decltype(std::declval<const T&>().data()),
+    decltype(std::declval<const T&>().capacity())>> : std::true_type {};
+
+// The LEAF type of a (possibly nested) generator — declared here and defined
+// after ``implied_do`` (its specializations name the generator's own
+// ``value_type``).  ``implied_do`` materializes at this type, not at
+// ``value_type``: for an array-valued ac-value the walk visits ELEMENTS, so
+// a buffer of ``value_type`` would hold one array per element.
+template<typename T, typename = void>
+struct implied_leaf { using type = std::decay_t<T>; };
+template<typename T> using implied_leaf_t = typename implied_leaf<T>::type;
 
 template<typename T, typename Visitor>
 inline void visit_implied_value(T&& val, Visitor&& visit) {
@@ -59,9 +69,15 @@ inline void visit_implied_value(T&& val, Visitor&& visit) {
         std::apply([&](auto&&... elems) {
             (visit_implied_value(std::forward<decltype(elems)>(elems), visit), ...);
         }, std::forward<T>(val));
-    } else if constexpr (_is_ac_array<value_t>::value) {
-        const int n = static_cast<int>(val.size());
-        for (int i = 0; i < n; ++i) visit(val.flat_elem(i));
+    } else if constexpr (is_ac_array_value<value_t>::value) {
+        // An ac-value that is an ARRAY contributes ALL its elements, in array
+        // element order (F2018 7.4.4.2: the constructor's values are the
+        // ac-values concatenated).  Visiting it as ONE value made the
+        // constructor an array of arrays — ``(/ abs((/ ((/ i, i, -i*2 /),
+        // i = 1, n /)) /)`` produced ``arr<arr<int,1>>`` against a plain
+        // integer array (measured: gap_dg_array_constructor_10).
+        const int _n = static_cast<int>(val.capacity());
+        for (int _i = 0; _i < _n; ++_i) visit(val.data()[_i]);
     } else {
         visit(std::forward<T>(val));
     }
@@ -70,12 +86,17 @@ inline void visit_implied_value(T&& val, Visitor&& visit) {
 // ── Implied-DO range ───────────────────────────────────────────
 // Wraps a callable that produces values for each iteration
 
-template<typename Func>
+template<typename Func, typename T = int>
 struct implied_do {
-    int start, end, step;
+    // The control-variable TYPE, not a fixed ``int``: Fortran's implied-DO
+    // bounds carry whatever integer kind the loop variable has, and
+    // ``(i, i = 10000000000_8, ...)`` truncated to ``int`` yields a
+    // nonsensical (often empty) range — measured as a null data() buffer
+    // reaching a callee.  ``ido`` deduces T from the bound arguments.
+    T start, end, step;
     Func func;
 
-    implied_do(int s, int e, int st, Func f)
+    implied_do(T s, T e, T st, Func f)
         : start(s), end(e), step(st), func(f) {}
 
     // ── Materializing accessor ────────────────────────────────────
@@ -106,14 +127,18 @@ struct implied_do {
     // the previous `&val` behaviour rather than silently inventing a layout
     // (the SFINAE below makes `f2c_has_data_ptr` false for it).
     using value_type = std::decay_t<decltype(std::declval<const Func&>()(0))>;
+    // What the walk actually visits: an array-valued ac-value contributes its
+    // ELEMENTS (``visit_implied_value``), so the materialized array has the
+    // leaf type — the same type ``to_array`` below builds.
+    using leaf_type = implied_leaf_t<value_type>;
 
     template<typename V = value_type,
              std::enable_if_t<!is_implied_do<std::decay_t<V>>::value, int> = 0>
-    value_type* data() const {
+    leaf_type* data() const {
         if (!_materialized) {
             _buf.clear();
             for_each([&](auto&& v) {
-                _buf.push_back(static_cast<value_type>(v));
+                _buf.push_back(static_cast<leaf_type>(v));
             });
             _materialized = true;
         }
@@ -145,6 +170,21 @@ struct implied_do {
         return static_cast<int>(_buf.size());
     }
 
+    // ``extent`` — the third accessor the shared rank-1 array surface reads
+    // (``f2c::size(a, dim)`` asks ``extent(0)``, while ``size`` (a)`` asks
+    // ``capacity()``).  A generator IS a rank-1 array value
+    // (F2018 R769/R771), so both spellings of its length must answer the
+    // same number; without this one of them had no candidate at all
+    // (measured: ``size((/ ((/ ... /), i = 1, n) /))``).
+    template<typename V = value_type,
+             std::enable_if_t<!is_implied_do<std::decay_t<V>>::value, int> = 0>
+    int extent(int d) const {
+        return d == 0 ? capacity() : 0;
+    }
+    template<typename V = value_type,
+             std::enable_if_t<!is_implied_do<std::decay_t<V>>::value, int> = 0>
+    int lbound(int = 0) const { return 1; }
+
     // ── The materialized ARRAY value ──────────────────────────────
     //
     // ``to_arr()`` is the runtime's single array-operand hook (``_has_to_arr``
@@ -157,10 +197,10 @@ struct implied_do {
     // ``to_array`` are complete.
     template<typename V = value_type,
              std::enable_if_t<!is_implied_do<std::decay_t<V>>::value, int> = 0>
-    arr<value_type, 1> to_arr() const;
+    arr<leaf_type, 1> to_arr() const;
 
 private:
-    mutable std::vector<value_type> _buf;
+    mutable std::vector<leaf_type> _buf;
     mutable bool _materialized = false;
 
 public:
@@ -173,12 +213,12 @@ public:
     void for_each(Visitor&& visit) const {
         if (step == 0) return;
         if (step > 0) {
-            for (int _i = start; _i <= end; _i += step) {
+            for (T _i = start; _i <= end; _i += step) {
                 decltype(auto) val = func(_i);
                 visit_implied_value(val, visit);
             }
         } else {
-            for (int _i = start; _i >= end; _i += step) {
+            for (T _i = start; _i >= end; _i += step) {
                 decltype(auto) val = func(_i);
                 visit_implied_value(val, visit);
             }
@@ -186,21 +226,64 @@ public:
     }
 };
 
+// ── The LEAF type of a (possibly nested) generator ────────────
+//
+// A nested implied-DO is one CONCATENATED sequence, not an array of arrays
+// (F2018 R771: an ac-value-list is flattened in the order written), and
+// ``for_each`` already walks it that way.  Its ``value_type``, however, is
+// the type the OUTER lambda returns — for a nested expansion that is the
+// INNER generator itself, so materializing on ``value_type`` produced an
+// array OF GENERATORS and every comparison against a plain array had no
+// candidate:
+//
+//   error: no match for 'operator!=' (operand types are
+//     'f2c::arr<f2c::implied_do<lambda, int>, 1>' and 'f2c::arr<int, 1>')
+//
+// The element type every consumer needs is what the walk actually visits,
+// which is what this trait answers: recurse through a generator's value type
+// and a tuple's first element, stop at anything else.  It is the type-side
+// twin of ``visit_implied_value``, so the shape of the traversal and the
+// type it produces cannot disagree.
+template<typename T>
+struct implied_leaf<T, std::enable_if_t<is_implied_do<std::decay_t<T>>::value>> {
+    using type = typename implied_leaf<
+        typename std::decay_t<T>::value_type>::type;
+};
+
+// An ARRAY-VALUED ac-value flattens the same way (``visit_implied_value``
+// walks its elements), so its leaf is its ELEMENT type.
+template<typename T>
+struct implied_leaf<T, std::enable_if_t<
+    !is_implied_do<std::decay_t<T>>::value
+    && is_ac_array_value<std::decay_t<T>>::value>> {
+    using type = typename implied_leaf<
+        typename std::decay_t<T>::value_type>::type;
+};
+
+template<typename... Ts>
+struct implied_leaf<std::tuple<Ts...>> {
+    using type = typename implied_leaf<
+        std::tuple_element_t<0, std::tuple<Ts...>>>::type;
+};
+
 // ── Helper to deduce template args ─────────────────────────────
 
-template<typename Func>
-inline implied_do<Func> ido(int start, int end, Func func) {
-    return implied_do<Func>(start, end, 1, func);
+template<typename S, typename E, typename Func>
+inline implied_do<Func, std::common_type_t<S, E>> ido(S start, E end, Func func) {
+    using T = std::common_type_t<S, E>;
+    return implied_do<Func, T>(T(start), T(end), T(1), func);
 }
 
-template<typename Func>
-inline implied_do<Func> ido(int start, int end, int step, Func func) {
-    return implied_do<Func>(start, end, step, func);
+template<typename S, typename E, typename St, typename Func>
+inline implied_do<Func, std::common_type_t<S, E, St>>
+ido(S start, E end, St step, Func func) {
+    using T = std::common_type_t<S, E, St>;
+    return implied_do<Func, T>(T(start), T(end), T(step), func);
 }
 
-// ── Specialize is_implied_do for implied_do<F> ──────────────────
+// ── Specialize is_implied_do for implied_do<F, T> ──────────────
 
-template<typename F> struct is_implied_do<implied_do<F>> : std::true_type {};
+template<typename F, typename T> struct is_implied_do<implied_do<F, T>> : std::true_type {};
 
 // ── Implied-DO that modifies external variable ──
 // For (i,i=2,3): for(i=2;i<=3;i++) emit the value of i via write chain
@@ -255,9 +338,13 @@ template<typename T> inline constexpr bool is_implied_do_v = is_implied_do<T>::v
 // so the two agree — in particular on the direction a descending
 // ``I=5,1,-1`` walks.  Declared here because this header owns the implied-DO
 // vocabulary and is visible before ``arr`` exists.
-template<typename Func>
-inline arr<typename implied_do<Func>::value_type, 1>
-to_array(const implied_do<Func>& ido);
+//
+// The element type is the generator's LEAF type, not its ``value_type``:
+// a nested expansion's value type is the inner generator, while the walk
+// flattens to that generator's own elements (see ``implied_leaf``).
+template<typename Func, typename T>
+inline arr<implied_leaf_t<typename implied_do<Func, T>::value_type>, 1>
+to_array(const implied_do<Func, T>& ido);
 
 // ── An ac-value-LIST as an ARRAY VALUE ────────────────────────
 //
@@ -280,16 +367,26 @@ to_array(const implied_do<Func>& ido);
 template <typename T, typename... Pieces>
 inline arr<T, 1> ac_values(const std::tuple<Pieces...>& pieces);
 
+// The same materialization for a constructor that STATES its CHARACTER
+// length (F2018 R770 ``[character(len=n) :: ...]``).  The stated type
+// parameters govern every ac-value — each is converted to the declared type
+// and length ([7.4.4.2]: the values are converted, padding or truncating as
+// CHARACTER assignment does) — so the width is an INPUT here, never the
+// maximum the ac-values happen to have.
+template <typename T, typename... Pieces>
+inline arr<T, 1> ac_values_len(std::ptrdiff_t len,
+                               const std::tuple<Pieces...>& pieces);
+
 // The member form of the same materialization, so a generator satisfies the
 // ``_has_to_arr`` array-operand hook every runtime assignment/comparison is
 // written against.  Out of line because ``arr`` is incomplete in the class
 // body; the body only needs the DECLARATION above, and is instantiated on
 // first use, by which time fortran_descriptor.h has defined ``to_array``.
-template<typename Func>
+template<typename Func, typename T>
 template<typename V, std::enable_if_t<!is_implied_do<std::decay_t<V>>::value,
                                       int>>
-arr<typename implied_do<Func>::value_type, 1>
-implied_do<Func>::to_arr() const {
+arr<typename implied_do<Func, T>::leaf_type, 1>
+implied_do<Func, T>::to_arr() const {
     return f2c::to_array(*this);
 }
 

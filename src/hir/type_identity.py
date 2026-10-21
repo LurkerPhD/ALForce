@@ -47,7 +47,8 @@ from __future__ import annotations
 from typing import Callable, List, Optional, Tuple
 
 from src.cpp_ir.cpp_types import (CppType, CppArrayType, CppFundamentalType,
-                                  CppPointerType, CppStringType)
+                                  CppPointerType, CppStringType,
+                                  CppTemplateType, KIND_SCALAR_PTR)
 from src.abi.names import (F2C_INTEGER_CTOR, F2C_REAL_CTOR,
                            F2C_DOUBLE_CTOR, F2C_LOGICAL_CTOR,
                            complex_ctor_name)
@@ -376,6 +377,17 @@ def cpp_type_identity(cpp_type: Optional[CppType]) -> Optional[str]:
         # a void result rather than the placeholder, so a bare ``void`` on
         # either side of a comparison means exactly one thing — a procedure.
         return _PROCEDURE_IDENTITY
+    # A scalar POINTER/ALLOCATABLE object's identity is its POINTEE's: the
+    # descriptor is this build's model of the ATTRIBUTE (``f2c::scalar_ptr``),
+    # and the paragraph above excludes POINTER/ALLOCATABLE from type
+    # compatibility (F2018 15.5.2.4 p2) — ``type(t), allocatable`` and
+    # ``type(t)`` ARE the same type for this question.  Comparing the
+    # container's rendered name instead made an ALLOCATABLE function result
+    # match no specific of a defined operator/unary whose dummy is
+    # ``type(t)`` (measured: gap_dg_pr114012's ``i = - neg(i)``, where
+    # ``neg`` returns ``class(custom_int), allocatable``).
+    if isinstance(cpp_type, CppTemplateType) and cpp_type.kind == KIND_SCALAR_PTR:
+        return cpp_type_identity(cpp_type.element_type)
     if isinstance(cpp_type, CppArrayType):
         # An ARRAY is a different type from its element (F2018 15.5.2.4 p2
         # excludes only the POINTER/ALLOCATABLE attributes, not the RANK), so
@@ -414,3 +426,52 @@ def is_procedure_cpp_type(cpp_type: Optional[CppType]) -> bool:
     documented on ``cpp_type_identity`` above.
     """
     return cpp_type_identity(cpp_type) == _PROCEDURE_IDENTITY
+
+
+def association_identity(cpp_type: Optional[CppType]) -> Optional[str]:
+    """Identity of a type as an ARGUMENT ASSOCIATION compares it.
+
+    A scalar ALLOCATABLE/POINTER object is represented by a descriptor
+    (``f2c::scalar_ptr<T>``) while its declared TYPE is ``T``: the attributes
+    are not part of the type (F2018 15.5.2.4 p2; ``cpp_type_identity``
+    documents the same exclusion), so the descriptor is unwrapped on BOTH
+    sides before the comparison.  An ARRAY container is deliberately NOT
+    unwrapped — its element type does not carry the rank the identity needs.
+
+    Measured: ``sub_t_val(z)`` with ``z`` a scalar ALLOCATABLE ``type(sub_t)``
+    against a plain ``type(sub_t)`` dummy matched no specific, and the
+    generic reference stayed untyped -> H008 (gap_dg_pr102190).
+    """
+    from src.cpp_ir.cpp_types import is_scalar_descriptor_type
+    if is_scalar_descriptor_type(cpp_type):
+        return cpp_type_identity(descriptor_element_type(cpp_type))
+    return cpp_type_identity(cpp_type)
+
+
+def elemental_actual_identity(ident: Optional[str]) -> Optional[str]:
+    """The actual's identity an ELEMENTAL dummy is compared against.
+
+    An ELEMENTAL procedure's dummy is SCALAR, but F2018 12.5.2.2 lets an
+    actual of ANY rank associate with it (the procedure is applied
+    element-wise).  ``cpp_type_identity`` spells an ARRAY as
+    ``<element>[<rank>]``, so for an elemental candidate the actual's ELEMENT
+    identity is the comparable one; a scalar identity is returned unchanged.
+
+    This reads the identity VOCABULARY defined by ``cpp_type_identity`` in
+    this module — callers hold the identity, not the CppType — so the rank
+    suffix has exactly one producer and one reader.
+
+    Measured: ``elemental function first(i, j)`` called as
+    ``foo(j, [3, 7])`` — dummy ``j`` is scalar INTEGER, the actual is a rank-1
+    INTEGER constructor — matched no specific, and the generic reference
+    stayed untyped -> H008 (gap_dg_generic_31).  The same rule is what lets
+    an element-wise defined operator take an array operand
+    (gap_dg_dependency_25's ``realData(1,:) * centimeter``).
+    """
+    if not ident:
+        return ident
+    open_at = ident.rfind('[')
+    if open_at > 0 and ident.endswith(']') \
+            and ident[open_at + 1:-1].isdigit():
+        return ident[:open_at]
+    return ident

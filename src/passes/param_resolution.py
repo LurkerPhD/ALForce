@@ -16,10 +16,10 @@ from src.cpp_ir.cpp_types import is_void_cpp_type
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppType,
     CppArrayType)
 from src.hir.implicit import default_implicit_cpp_type
-from src.hir.owning import owning_descriptor_type
+from src.hir.owning import is_assumed_shape_decl, owning_descriptor_type
 from src.hir.nodes import HirDeclaration, HirParam, HirUnit, HirSymbol
 from src.symbol_table import ScopedSymbolTable, unit_scope_key
-from src.hir.dim_expr import array_layout
+from src.hir.dim_expr import array_layout, has_assumed_rank
 
 
 class ParamTypeResolutionPass(Pass):
@@ -101,7 +101,9 @@ class ParamTypeResolutionPass(Pass):
                 extents=extents,
                 lower_bounds=lower_bounds,
                 is_assumed_size=is_assumed,
-                is_assumed_shape=is_assumed_shape_flag)
+                is_assumed_shape=(is_assumed_shape_flag
+                                  and is_assumed_shape_decl(sym)),
+                is_assumed_rank=has_assumed_rank(dims))
         return resolved
 
     def _collect_declared_param_types(self, hu: HirUnit, gs: ScopedSymbolTable,
@@ -166,17 +168,31 @@ class ParamTypeResolutionPass(Pass):
                 extents=extents,
                 lower_bounds=lower_bounds,
                 is_assumed_size=is_assumed,
-                is_assumed_shape=is_assumed_shape_flag)
+                is_assumed_shape=(is_assumed_shape_flag
+                                  and is_assumed_shape_decl(sym)),
+                is_assumed_rank=has_assumed_rank(dims))
         elif (isinstance(dt, CppArrayType) and dims
               and is_arr):
-            if any(d.dim_expr == ":" for d in dims):
+            if any(d.dim_expr == ":" or getattr(d, 'assumed_rank', False)
+                   for d in dims) and is_assumed_shape_decl(sym):
                 dt.is_assumed_shape = True
+            if has_assumed_rank(dims):
+                dt.is_assumed_rank = True
             if any(d.dim_expr == "*" for d in dims):
                 dt.is_assumed_size = True
             lbs = []
             for d in dims:
-                lb = d.lower if d.lower is not None else 1
-                lbs.append(str(lb))
+                # A SYMBOLIC lower bound (``A(b:c)``) is an expression, not
+                # the default 1.  Answering "1" here overwrote the bound
+                # ``array_layout`` had already stated (measured:
+                # gap_dg_bound_7).
+                if d.lower is not None:
+                    lbs.append(str(d.lower))
+                elif getattr(d, 'lower_expr', None) is not None:
+                    from src.hir.dim_expr import dim_bound_to_str as _dbs
+                    lbs.append(_dbs(d.lower_expr, lambda n: n.lower()) or "1")
+                else:
+                    lbs.append("1")
             if lbs:
                 dt.lower_bounds = lbs
             _new_extents = list(dt.extents)
@@ -192,6 +208,7 @@ class ParamTypeResolutionPass(Pass):
                     lower_bounds=list(dt.lower_bounds),
                     is_assumed_size=dt.is_assumed_size,
                     is_assumed_shape=dt.is_assumed_shape,
+                    is_assumed_rank=dt.is_assumed_rank,
                 )
         declared_types[vname] = dt
 
@@ -228,7 +245,8 @@ class ParamTypeResolutionPass(Pass):
         return CppArrayType(element_type=elem_type, extents=extents,
                             lower_bounds=lower_bounds,
                             is_assumed_size=is_assumed,
-                            is_assumed_shape=is_assumed_shape_flag)
+                            is_assumed_shape=is_assumed_shape_flag,
+                            is_assumed_rank=has_assumed_rank(local_dims))
 
     def _resolve_one_param(self, hp: HirParam, gs: ScopedSymbolTable,
                            declared_types: Dict[str, CppType],
@@ -237,6 +255,35 @@ class ParamTypeResolutionPass(Pass):
         """Resolve one param via the declaration-priority chain."""
         pname = hp.name.lower()
         gs_sym = gs.get(pname)
+
+        # 0) ASSUMED RANK (``x(..)``, F2018 R825) decides the ABI by itself.
+        # Such a dummy crosses as the RANK-ERASED descriptor whatever its
+        # other attributes say: the rank/extents are the ACTUAL's, read at run
+        # time from the header.  That overrides the owning-descriptor / pointer
+        # wrapper below, whose object carries no shape (a POINTER array is
+        # ``f2c::ptr_array<T>`` — flat, rank-1) and so cannot answer
+        # ``rank(x)``/``lbound(x)`` at all.
+        _dims = getattr(gs_sym, 'dimensions', None) if gs_sym else None
+        if _dims and has_assumed_rank(_dims):
+            _elem = getattr(gs_sym, 'cpp_type', None)
+            if isinstance(_elem, CppArrayType):
+                _elem = _elem.element_type
+            if _elem is None or is_void_cpp_type(_elem):
+                _elem = default_implicit_cpp_type(
+                    pname, ctx.int_width, ctx.real_width)
+            hp.cpp_type = CppArrayType(
+                element_type=_elem, extents=[], lower_bounds=[],
+                is_assumed_shape=True, is_assumed_rank=True,
+                # A POINTER/ALLOCATABLE assumed-rank dummy is associated with
+                # the caller's OBJECT itself and keeps its bounds (F2018
+                # 15.5.5.2); every other assumed-rank dummy has its index
+                # space fixed at 1.  Recorded here — the declaration is where
+                # the attribute lives — so the call site states the descriptor
+                # bounds from one authority.
+                keeps_actual_bounds=bool(
+                    getattr(gs_sym, 'is_f90_pointer', False)
+                    or getattr(gs_sym, 'is_allocatable', False)))
+            return
 
         # 1) Check explicit declaration in unit body (from HirDeclarations)
         dt = declared_types.get(pname)
@@ -253,6 +300,15 @@ class ParamTypeResolutionPass(Pass):
             _owning = owning_descriptor_type(gs_sym)
             if _owning is not None and not is_void_cpp_type(_owning):
                 hp.cpp_type = _owning
+            elif getattr(hp, 'is_polymorphic', False) \
+                    and gs_sym is not None \
+                    and not is_void_cpp_type(gs_sym.cpp_type):
+                # A ``class(t)`` dummy: the declaration's type is the
+                # declared one, but the DUMMY crosses the ABI as the
+                # descriptor that also carries its dynamic type
+                # (``DeclResolutionPass._wrap_polymorphic_types``, which is
+                # the one place that type is decided).
+                hp.cpp_type = gs_sym.cpp_type
             return
 
         # 2) Check global_symbols for array info (param declared with DIMENSION)

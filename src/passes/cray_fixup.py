@@ -42,9 +42,20 @@ class CrayPointerFixupPass(Pass):
             return PassResult.success(input_data)
 
         gs = ctx.global_symbols
-        # Find all Cray pointee→pointer pairs
-        cray_entries = [(name, sym.cray_pointer_name)
-                        for name, sym in gs.items()
+        # Find all Cray pointee→pointer pairs, KEYED BY SCOPE.  EACH SCOPE,
+        # not the merged view: the annotation is per scope (a module's
+        # ``pointer (p, x)`` marks the module scope's ``x``), while the merged
+        # view answers with whichever scope merged last — typically a
+        # USE-imported copy that carries no annotation, so the pair vanished
+        # and no fixup ran (measured: gap_dg_cray_pointers_5).
+        #
+        # The scope key is part of the entry, not just the pair's name: two
+        # subroutines of one file may each declare ``dpte1`` with DIFFERENT
+        # extents (``gap_dg_cray_pointers_2``'s ptr1 ``dpte1(n)`` vs ptr9
+        # ``dpte1(nnn)``).  A name-keyed list applied every unit's pair to
+        # every body, so ptr1 got ptr9's extents and 12 duplicate set_ptrs.
+        cray_entries = [(key, name, sym.cray_pointer_name)
+                        for key, name, sym in gs.items_each_scope_keyed()
                         if sym.is_cray_pointee and sym.cray_pointer_name]
         if not cray_entries:
             return PassResult.success(input_data)

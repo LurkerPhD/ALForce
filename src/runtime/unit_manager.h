@@ -460,6 +460,60 @@ inline int f2c_unformatted_recl_unit() {
 #endif
 }
 
+// ═══════════════════════════════════════════════════════════════
+// The DEFINED-I/O internal unit (F2018 12.6.4.8)
+//
+// A defined-I/O procedure receives an INTEGER unit and transfers through it
+// (``write(unit, ...)`` / ``read(unit, ...)``).  For an INTERNAL file the
+// processor has no unit number: it hands the procedure a private one and
+// routes the procedure's transfers into the parent's internal file.
+// gfortran uses -10 for it (measured; ``runtime/f2c_dtio.h`` documents the
+// observation), so this runtime registers the same number.
+//
+// The frame is a thread-local STACK because defined I/O nests — a
+// procedure may write another object of a defined-I/O type, which calls
+// that type's procedure against the SAME unit (gap_dg_pr107872:
+// ``write(unit,'(dt)') this%next`` inside ``write_t``).
+//
+// Each WRITE statement inside the procedure formats its record into a
+// private memstream (``fp``), and the builder appends the statement's text
+// to ``text`` when the statement ends.  The record-break characters the
+// FORMAT carries ('/' → '\n') stay in that text because they are record
+// boundaries; a statement's own terminating newline does not, because
+// transfers to the internal unit of a defined-I/O procedure accumulate in
+// ONE record (measured on gfortran: two consecutive ``write(lun,'(a)')``
+// statements leave "A: 7X" in record 1, not one record each).  The
+// destination is filled by ``internal_io_end`` when the call returns.
+// ═══════════════════════════════════════════════════════════════
+// gfortran hands a defined-I/O procedure -10 for an internal file and ifort
+// hands it -6 (both measured by printing the UNIT= dummy).  The number only
+// has to match the processor a MIXED build's other side uses; a fully
+// converted program is self-consistent either way.
+#ifdef F2C_COMPILER_IFORT
+inline constexpr int internal_unit_number = -6;
+#else
+inline constexpr int internal_unit_number = -10;
+#endif
+
+struct internal_io_frame {
+    FILE* fp = nullptr;      // per-statement memstream (see the block above)
+    char* buf = nullptr;     // its buffer, updated by fflush
+    size_t size = 0;         // its current length, updated by fflush
+    std::string text;        // the accumulated formatted stream
+    internal_io_frame* prev = nullptr;
+};
+
+inline thread_local internal_io_frame* internal_io_top = nullptr;
+
+// The transfer stream for a defined-I/O procedure's internal unit, or
+// nullptr when no frame is active (a program that writes to a unit the
+// processor never handed out).
+inline FILE* internal_io_transfer_fp(int unit) {
+    if (unit != internal_unit_number || internal_io_top == nullptr)
+        return nullptr;
+    return internal_io_top->fp;
+}
+
 struct UnitInfo {
     FILE* fp = nullptr;
     std::string filename;
@@ -479,7 +533,7 @@ struct UnitInfo {
     bool is_sequential = false;    // access == SEQUENTIAL
     std::string blank;       // NULL / ZERO
     std::string position;    // ASIS / REWIND / APPEND
-    int recl = 0;            // record length for DIRECT access
+    int64_t recl = 0;        // record length for DIRECT access
     int nextrec = 0;         // next record number for DIRECT access
     bool is_open = false;
     bool is_internal = false;
@@ -501,7 +555,48 @@ struct UnitInfo {
     // answers 1 after REWIND where a raw byte offset answers 0 (round-26
     // audit O3).
     bool bof_after_rewind = false;
+    // The unit's last data transfer was a READ that reported END-OF-FILE.
+    //
+    // BACKSPACE in that state does NOT move: the next READ still reports
+    // end-of-file, and only the BACKSPACE AFTER it walks to the preceding
+    // record.  Measured on gfortran 15.2 (formatted sequential, formatted
+    // and list-directed reads alike; the unformatted case behaves the same):
+    //
+    //   read / read / read → EOF / BACKSPACE / read        → still EOF
+    //   … then two more BACKSPACEs (no read between) / read → a record
+    //   BACKSPACE / read (repeated)                        → always EOF
+    //
+    // So the position is NOT what decides it: the EOF read leaves the
+    // record pointer after the last record, and one decrement lands on the
+    // end of a record that was already consumed.  Both gfortran.dg tests
+    // this models (backspace_5, backspace_11) carry exactly that extra
+    // BACKSPACE, which is why three of them recover the third-from-last
+    // record.
+    //
+    // Cleared by the BACKSPACE that consumes it and by every reposition
+    // (REWIND, OPEN); a read that transfers data cannot follow without one.
+    bool eof_read_pending = false;
+    // ── Pending non-advancing record (F2018 12.6.4.5) ──
+    // A READ with ADVANCE='NO' leaves the connection positioned INSIDE the
+    // record it read.  The next non-advancing READ on this unit resumes
+    // that record instead of loading a new one, so the record's bytes and
+    // the offset reached so far must outlive the statement's builder.
+    // ``nonadv_pending`` means "the next non-advancing statement resumes";
+    // a formatted, list-directed, REWIND, BACKSPACE or unit-position change
+    // ends it (an advancing statement consumes the rest of the record).
+    bool nonadv_pending = false;
+    char nonadv_buf[1024] = {0};
+    int nonadv_len = 0;
+    int nonadv_off = 0;
     std::string pad;     // YES / NO
+    // SIGN= (F2018 12.5.6.8): "PLUS" / "SUPPRESS" / "PROCESSOR_DEFINED".
+    // A connection-wide property of the OUTPUT field: SIGN='PLUS' makes a
+    // non-negative numeric field carry an explicit '+' (see write.h's
+    // list-directed integer arm).
+    std::string sign = "PROCESSOR_DEFINED";
+    // DECIMAL= (F2018 12.5.6.7): "POINT" / "COMMA" — which character is the
+    // decimal separator, and hence which one cannot separate list values.
+    std::string decimal;
     long unformatted_rec_end = -1;  // ftell() after last unformatted write/read; -1 = unknown
     // ── Sequential-WRITE truncate guard ──
     // Known file end (exclusive) after this unit's last sequential write.
@@ -526,6 +621,23 @@ struct UnitInfo {
     // as before.  Reset wherever seq_trunc_end is reset (the two must stay
     // in sync: both go to -1 on any reposition).
     long fmt_append_pos = -1;
+    // ── An UNTERMINATED formatted record ──
+    // Set by a write whose ADVANCE='NO' left the record open, cleared by the
+    // next record-terminating write.  CLOSE of a sequential formatted unit
+    // terminates it (F2018 12.6.2.3); without that the next connection to
+    // the same file sees the two writes as ONE record
+    // (gap_dg_advance_5's ``write(10,'(a,t1,a)',advance='no')`` followed by
+    // an append).
+    bool record_open = false;
+    // ── Where an open record's terminator belongs ──
+    // The bytes from an open record's TRANSFER CURSOR to its current END, as
+    // left by an ADVANCE='NO' write whose Tn positioning put the cursor
+    // inside the record.  A later WRITE that advances the record continues
+    // the SAME record (F2018 12.6.2.3), so the record's length is the larger
+    // of its existing tail and what that statement writes — gfortran:
+    // "abcxxxxxx" plus "def" at the cursor makes "abcdefxxx"
+    // (gap_dg_fmt_t_4).  -1 = no tail to pad.
+    long record_pad = -1;
     // ── Sequential-UNFORMATTED write buffer ──
     // Records accumulate in this user-space buffer (mirroring libgfortran's
     // GFORTRAN_UNFORMATTED_BUFFER_SIZE buffering) and are flushed to the
@@ -710,7 +822,7 @@ public:
     // ABI entry points (see the struct definitions above).
     static void register_with_fortran_runtime(
         int unit, const char* filename, const char* access,
-        const char* form, const char* status, int recl) {
+        const char* form, const char* status, int64_t recl) {
         // The C++ side has already created the file when STATUS='NEW',
         // so the runtime's NEW check ("file must not exist") would fail.
         // Register with UNKNOWN semantics instead — the connection is
@@ -1091,12 +1203,29 @@ public:
                    const char* action = nullptr,
                    const char* blank = nullptr,
                    const char* position = nullptr,
-                   int recl = 0,
+                   int64_t recl = 0,
                    const char* delim = nullptr,
-                   const char* pad = nullptr) {
+                   const char* pad = nullptr,
+                   const char* sign = nullptr,
+                   const char* decimal = nullptr) {
+        // F2018 12.5.6: a unit number must be non-negative unless it was
+        // assigned by NEWUNIT=.  A negative unit therefore can never name a
+        // unit here — NEWUNIT has already replaced it with a free positive
+        // one (``open_builder::newunit``) — so it is an error condition, not
+        // a connection: refuse it instead of creating ``fort.-1``.  gfortran
+        // reports IOSTAT 5002 for it, which ``open_builder::exec`` derives
+        // from this false (gap_dg_pr119502).
+        if (unit < 0) return false;
         if (units_.count(unit) && units_[unit].is_open) {
             close_unit(unit);
         }
+
+        // A user-specified UNIT= is never negative (F2018 12.5.6: only a
+        // NEWUNIT=-assigned unit may be).  Rejecting it here — before the
+        // default file name and the fopen — keeps OPEN from creating a file
+        // for a unit the program could not then address (measured:
+        // ``open(-10, FILE=...)`` succeeded and created the file).
+        if (unit < 0) return false;
 
         UnitInfo info;
         // Fortran default filename when none specified: fort.<unit>
@@ -1121,6 +1250,8 @@ public:
         if (action) info.action = action;
         if (delim) info.delim = delim;
         if (pad) info.pad = pad;
+        if (sign) info.sign = sign;
+        if (decimal) info.decimal = decimal;
 
         // Determine fopen mode based on action first, then fallback to status
         const char* mode = "w";
@@ -1297,6 +1428,26 @@ public:
         // fclose alone cannot see data still sitting in the user-space
         // record buffer.
         flush_unf_buf(unit);
+        // A formatted SEQUENTIAL record left open by ADVANCE='NO' is
+        // terminated by the CLOSE (F2018 12.6.2.3) — the next connection to
+        // this file must see it as a complete record.
+        if (it->second.record_open && it->second.fp
+                && !it->second.is_unformatted) {
+            // The terminator belongs at the record's END.  A non-advancing
+            // write that left the cursor INSIDE the record (a Tn overwrite)
+            // recorded the tail after it in ``record_pad``; the bytes there
+            // are the record's own and must precede the newline
+            // (gap_dg_advance_4: "XABCDX", not "XABCD").
+            if (it->second.record_pad > 0) {
+                long _cur = std::ftell(it->second.fp);
+                if (_cur >= 0)
+                    std::fseek(it->second.fp, _cur + it->second.record_pad,
+                               SEEK_SET);
+            }
+            std::fputc('\n', it->second.fp);
+            it->second.record_open = false;
+            it->second.record_pad = -1;
+        }
         if (it->second.fp && it->second.fp != stdin
             && it->second.fp != stdout && it->second.fp != stderr) {
             fclose(it->second.fp);
@@ -1442,6 +1593,47 @@ public:
         if (_inf && _inf->is_open)
             return _inf->fp;
         return nullptr;
+    }
+
+    // ── The stream a DATA TRANSFER on *unit* writes to ──
+    //
+    // F2018 12.5.6.10: a unit that is not connected to a file and is
+    // referenced by a data transfer is implicitly connected to a
+    // processor-determined external file.  gfortran's determination is
+    // ``fort.<unit>`` (measured: a bare ``write(10,'(A)') 'hello'`` with no
+    // OPEN creates fort.10 holding ``hello\n``; after
+    // ``close(10,status='keep')`` a later READ(10) reconnects to fort.11/10
+    // the same way).  The READ/WRITE factories ask THIS entry, so a
+    // converted program that never OPENs a unit still reaches the file the
+    // native compiler would — without an implicit connection every such
+    // transfer was silently dropped (``gap_dg_advance_1``'s
+    // ``write(10,'(A)',advance='no')``).
+    //
+    // Deliberately NOT part of ``get_fp``: that accessor is also what REWIND,
+    // BACKSPACE and FLUSH read, and connecting a unit on those would turn an
+    // error into a no-op on a freshly created empty file.  Only a transfer
+    // makes the connection, which is exactly what the standard says.
+    FILE* get_transfer_fp(int unit) {
+        // The DEFINED-I/O internal unit has no connection in this registry:
+        // its stream belongs to the active thread-local frame (see the
+        // internal_io_frame block above), and a transfer to it must reach
+        // that stream — never implicitly OPEN unit -10 as a file.
+        if (unit == internal_unit_number) return internal_io_transfer_fp(unit);
+        FILE* fp = get_fp(unit);
+        if (fp) return fp;
+        // Unit 0 is the preconnected error unit and is not implicitly
+        // renamable; every other preconnected unit already answered above.
+        if (unit <= 0) return nullptr;
+        // The connection's SHAPE is what a Fortran compiler makes for an
+        // external unit: formatted, sequential, and — for STATUS='UNKNOWN'
+        // + ACTION='READWRITE' — an existing file is kept (never truncated)
+        // and a missing one is created.  open_unit also registers the
+        // connection with the native runtime in a mixed build, so a
+        // subsequent native access reaches the same stream.
+        open_unit(unit, nullptr, "SEQUENTIAL", "FORMATTED", "UNKNOWN",
+                  "READWRITE");
+        UnitInfo* _inf = _find_info_ptr(unit);
+        return (_inf && _inf->is_open) ? _inf->fp : nullptr;
     }
 
     // ── Sync unit 5 with the Fortran runtime ──
@@ -2066,6 +2258,7 @@ public:
         info.seq_trunc_end = -1;
         info.fmt_append_pos = -1;   // pure-append tracking likewise invalid
         info.bof_after_rewind = true;  // INQUIRE(POS=) answers 1 next
+        info.eof_read_pending = false;  // a reposition clears the EOF state
         // Mixed build: a unit opened by C++ carries a SECOND connection
         // registered with the Fortran runtime (open_unit →
         // register_with_fortran_runtime).  Publish the reposition so a
@@ -2099,6 +2292,14 @@ public:
         if (!fp) return false;
         clearerr(fp);
         UnitInfo& info = get_info(unit);
+        // BACKSPACE right after an END-OF-FILE read does not move (see
+        // UnitInfo::eof_read_pending): the record it would land on was
+        // already consumed, so the next READ must still report end-of-file.
+        // The flag is consumed here, so the NEXT BACKSPACE walks normally.
+        if (info.eof_read_pending) {
+            info.eof_read_pending = false;
+            return true;
+        }
         // Mixed build — a unit adopted from the Fortran runtime: the
         // runtime owns the LOGICAL record position and the read-ahead
         // buffer (a gfortran formatted READ prefetches whole blocks, so
@@ -2177,6 +2378,7 @@ public:
         // subsequent REWIND + READ will detect EOF correctly.
         clearerr(fp);
         fseek(fp, 0, SEEK_SET);
+        get_info(unit).eof_read_pending = false;
     }
 
     // ── Get UnitInfo reference ──
@@ -2600,6 +2802,10 @@ inline UnitManager& units() { return UnitManager::instance(); }
 // pure-C++ programs are no-ops (registered_with_fortran is false /
 // weak symbols stay NULL).
 inline void f2c_sync_position_from_fortran(int unit) {
+    // The defined-I/O internal unit is this runtime's own frame, not a
+    // connection either compiler's runtime knows: flushing it there would
+    // flush an unrelated native unit -10.
+    if (unit == internal_unit_number) return;
     f2c_flush_fortran_unit(unit);
     UnitManager::instance().sync_position_from_fortran(unit);
 }

@@ -289,6 +289,11 @@ SOFT_KEYWORDS = {
     # dummy declarations fell into the enclosing scope (see the parser's
     # ABSTRACT INTERFACE arm).
     "ABSTRACT",
+    # RANK prefixes the KEYWORD ``DEFAULT`` in a SELECT RANK branch
+    # (``RANK DEFAULT``, F2018 R1150).  Without it the keyword-join rule
+    # below swallowed the following keyword and the branch lexed as ONE
+    # identifier (``rankdefault``), so the branch was parsed as a statement.
+    "RANK",
 }
 
 

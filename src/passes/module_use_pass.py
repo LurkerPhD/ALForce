@@ -1542,6 +1542,7 @@ class ModuleUsePass(Pass):
                 is_c_array=cpp_type.is_c_array,
                 is_assumed_size=cpp_type.is_assumed_size,
                 is_assumed_shape=cpp_type.is_assumed_shape,
+                is_assumed_rank=cpp_type.is_assumed_rank,
                 view_base=cpp_type.view_base,
             )
         return new_scalar

@@ -753,13 +753,21 @@ def _emit_array_derefs(void_params: Iterable[CppParam],
         if getattr(p.type, 'is_assumed_shape', False):
             from src.type_mapping import fortran_descriptor_type_name
             from src.cpp_ir.cpp_types import is_poly_cpp_type
+            # An ASSUMED-RANK dummy (``x(..)``) has NO compile-time rank: it
+            # binds the RANK-ERASED descriptor form (``Rank == 0``), whose
+            # accessors read rank/extent/lbound from the header the caller
+            # wrote.  The rank of this dummy's own declaration is not a rank
+            # at all — spelling it would make the callee believe a runtime
+            # fact it cannot know (``rank(x)`` = a constant, ``size(x)`` the
+            # wrong product).
+            desc_rank = 0 if getattr(p.type, 'is_assumed_rank', False) else n
             if is_poly_cpp_type(p.type.element_type):
                 # UNLIMITED POLYMORPHIC array dummy: its slot is the
                 # tag-carrying array descriptor, which also carries the shape
                 # (``runtime/f2c_class_desc.h``).
                 desc_type = f"f2c::poly_array<{n}>"
             else:
-                desc_type = fortran_descriptor_type_name(elem_type, n)
+                desc_type = fortran_descriptor_type_name(elem_type, desc_rank)
             if p.is_optional:
                 # An OPTIONAL assumed-shape dummy may arrive ABSENT (a null
                 # slot, or a forwarded absent dummy).  Binding

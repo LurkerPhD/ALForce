@@ -221,6 +221,14 @@ class CppArrayType(CppType):
     # declaration is a non-owning container the fixup binds with ``set_ptr``,
     # never inline storage.  A DECLARATION property, not a shape one.
     is_cray_pointee: bool = False
+    # True → the dummy is ASSUMED RANK (``x(..)``, F2018 R825).  ``extents`` is
+    # then EMPTY — there is no compile-time rank — and the ABI is the sibling
+    # of assumed-shape's: a pointer to the compiler's array descriptor, typed
+    # ``f2c::array<T, 0, f2c::abi>`` whose accessors read rank/extents from
+    # the descriptor header at run time.  An assumed-rank dummy is also
+    # ``is_assumed_shape`` (same slot, same object); this flag is what says
+    # the rank itself is a runtime fact.
+    is_assumed_rank: bool = False
     # Non-empty → declare as a NON-OWNING view over externally-owned storage:
     # `arr<T> name((T*)::BASE, {extents})`.  BASE is the ABI symbol name
     # (e.g. "bigblk_" — the COMMON block base; the emitter adds the `::`

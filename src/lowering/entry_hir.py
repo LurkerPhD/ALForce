@@ -211,7 +211,8 @@ def _fix_entry_array_extents(atype: CppArrayType,
         element_type=atype.element_type, extents=new_extents,
         lower_bounds=atype.lower_bounds,
         is_assumed_size=atype.is_assumed_size,
-        is_assumed_shape=atype.is_assumed_shape)
+        is_assumed_shape=atype.is_assumed_shape,
+        is_assumed_rank=atype.is_assumed_rank)
 
 
 def _copy_entry_label_segments(pass_inst: Any, hu: HirUnit, ctx: PassContext,

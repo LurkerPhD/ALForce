@@ -4803,6 +4803,18 @@ class FortranParser(_ExprMixin):
                     if self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":":
                         self.advance()
                         dims.append([":"])
+                    elif self._at_assumed_rank_marker():
+                        # ASSUMED-RANK dummy written as an ATTRIBUTE —
+                        # ``integer, dimension(..) :: w``.  This is the
+                        # same R825 dimension list ``_parse_var_dims``
+                        # reads for ``integer :: w(..)``, so it must
+                        # accept the same ".." marker; without it the
+                        # first '.' became a bound expression, the
+                        # declaration carried no rank, and the parse
+                        # died on ``Expected ')'`` (gap_dg_select_rank_1).
+                        self.advance()   # first '.'
+                        self.advance()   # second '.'
+                        dims.append([".."])
                     else:
                         bound = self._read_dim_expr()
                         if bound is not None:
@@ -4961,6 +4973,14 @@ class FortranParser(_ExprMixin):
                 # name path produces, and downstream must be able to tell
                 # "unlimited polymorphic" (a real, if opaque, type) from it.
                 var_type = "CLASS(*)"
+            elif self.match(TokenKind.OPERATOR, "*"):
+                # TYPE(*) — the ASSUMED-TYPE spec (F2018 R703).  The
+                # declaration states that nothing is known about the actual's
+                # type; it is kept as that spelling so the type mapping can
+                # answer "placeholder element, the descriptor's span is the
+                # authority" instead of inventing a derived-type name.
+                self.advance()
+                type_name = "*"
             if self.match(TokenKind.DELIMITER, ")"):
                 self.advance()
             if var_type != "CLASS(*)":
@@ -5122,11 +5142,24 @@ class FortranParser(_ExprMixin):
             return expr.name
         return expr
 
+    def _at_assumed_rank_marker(self) -> bool:
+        """True when the cursor is on the ``..`` of an assumed-rank dimension.
+
+        R825: a dimension may be ``..`` (assumed rank) in the declaration of
+        an assumed-rank dummy.  The lexer emits the two dots as two
+        DELIMITER tokens, so the marker is a two-token lookahead.
+        """
+        return (self.peek().kind == TokenKind.DELIMITER
+                and self.peek().value == "."
+                and self.pos + 1 < len(self.tokens)
+                and self.tokens[self.pos + 1].kind == TokenKind.DELIMITER
+                and self.tokens[self.pos + 1].value == ".")
+
     def _parse_var_dims(self) -> list:
         """Parse ``(dim1, dim2, ...)`` after a variable or ``*len`` suffix."""
-        # Each entry is one bound: an int literal, the assumed-size "*", a
-        # symbolic name str, or a parsed expression node/dict (the shape
-        # _parse_dim_bound returns and lowering consumes).
+        # Each entry is one bound: an int literal, the assumed-size "*", the
+        # assumed-rank "..", a symbolic name str, or a parsed expression
+        # node/dict (the shape _parse_dim_bound returns and lowering consumes).
         dims: List[Any] = []
         if not self.match(TokenKind.DELIMITER, "("):
             return dims
@@ -5135,7 +5168,12 @@ class FortranParser(_ExprMixin):
             if self.match(TokenKind.DELIMITER, ","):
                 self.advance()
                 continue
-            if self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":":
+            if self._at_assumed_rank_marker():
+                # assumed-rank dimension: ``integer :: w(..)``
+                self.advance()   # first '.'
+                self.advance()   # second '.'
+                dims.append([".."])
+            elif self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":":
                 # assumed-shape dimension (no explicit lower bound)
                 self.advance()
                 dims.append([":"])

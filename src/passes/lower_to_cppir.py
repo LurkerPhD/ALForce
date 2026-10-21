@@ -253,6 +253,7 @@ def _fold_param_type_extents(cpp_type: CppType,
         is_c_array=cpp_type.is_c_array,
         is_assumed_size=cpp_type.is_assumed_size,
         is_assumed_shape=cpp_type.is_assumed_shape,
+        is_assumed_rank=cpp_type.is_assumed_rank,
         view_base=cpp_type.view_base)
 
 
@@ -1738,6 +1739,8 @@ class LowerToCppIRPass(Pass):
                 if blocks:
                     extern_blocks.extend(blocks)
             except Exception as e:
+                import traceback as _tb
+                _tb.print_exc()
                 errors.append((source_path, f"HIR lowering: {e}"))
                 continue
         return extern_blocks
@@ -2332,6 +2335,7 @@ class LowerToCppIRPass(Pass):
                             is_c_array=not _shape_ct3(cpp_type),
                             is_assumed_size=cpp_type.is_assumed_size,
                             is_assumed_shape=cpp_type.is_assumed_shape,
+                            is_assumed_rank=cpp_type.is_assumed_rank,
                             view_base=cpp_type.view_base)
                         if ("__param_arr__", name) in seen:
                             continue
@@ -4249,7 +4253,10 @@ class LowerToCppIRPass(Pass):
                     if (isinstance(eo, CppBinaryOp)
                             and eo.op == _assign_op
                             and isinstance(getattr(eo, 'left', None),
-                                           CppVariableRef)):
+                                           CppVariableRef)
+                            and (getattr(s, 'is_decl_init', False)
+                                 or str(getattr(eo.left, 'name', '')).lower()
+                                 not in body_decl_names)):
                         # A declaration's initializer, wherever its storage
                         # lives: a SAVE'd local hoisted to file scope (removed
                         # declaration, `name = "HELLO"` left in place), a

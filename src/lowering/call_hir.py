@@ -26,7 +26,7 @@ from src.cpp_ir.cpp_types import (CppFundamentalType, CppArrayType as _CppArrTyp
                                   CppTemplateType, KIND_PTR_ARRAY as _KPA,
                                   CppType)
 from src.hir.nodes import (
-    HirCall, HirCallArg, HirExpr, HirParam, HirSubstringRef,
+    HirCall, HirCallArg, HirExpr, HirParam, HirSubstringRef, HirArrayRef,
     HirVariable, HirVariable as _HirVar,
 )
 from src.hir.bindings import bound_target
@@ -64,6 +64,178 @@ def _lower_arg_expr(ea: Optional[HirExpr], ctx: LowerContext) -> CppExpression:
         return _NULLPTR
     e = lower_expr(ea, ctx)
     return e if e is not None else _NULLPTR
+
+
+def _hir_section_rank(ea: Optional[HirExpr]) -> int:
+    """The rank a SECTION actual has, from the subscripts the source wrote.
+
+    A section's rank is the number of RANGE subscripts — a scalar subscript
+    drops its dimension (F2018 9.5.3.2) — which is a compile-time fact of
+    the source, not of the base array.  ``0`` means "not a section" (an
+    element, a scalar, or a shape this helper cannot read), and the caller
+    then refuses rather than guessing a rank.
+    """
+    if isinstance(ea, HirSubstringRef):
+        # ``a(l:u)`` — ONE range (the substring form of a range reference);
+        # ``a(i,j)(l:u)`` keeps the indices and is still one range.
+        return 1 if (ea.start is not None or ea.end is not None) else 0
+    if not isinstance(ea, HirArrayRef):
+        return 0
+    _n = 0
+    for _i in ea.indices:
+        if isinstance(_i, (list, tuple)) or _i is None:
+            _n += 1
+    return _n
+
+
+def _elem_name_for(ctx: LowerContext, name: str, cat: Any) -> str:
+    """The C++ element type name of an array actual (for a descriptor)."""
+    from src.abi.types import type_to_string as _tts
+    from src.type_mapping import fstring_type_name
+    from src.cpp_ir.cpp_types import CppStringType as _StrT
+    _sym = ctx.global_symbols.get(name) if name else None
+    _t = getattr(_sym, 'cpp_type', None) if _sym is not None else None
+    if not isinstance(_t, _CppArrType):
+        _t = cat
+    if not isinstance(_t, _CppArrType):
+        # The caller reached here because the actual's SHAPE is known, so its
+        # element must be too; refusing names the gap rather than inventing an
+        # element type the descriptor would then carry.
+        raise ValueError(
+            f"cannot describe the element type of the array actual '{name}'")
+    _elem = _t.element_type
+    # A CHARACTER actual's descriptor element is the runtime-length marker,
+    # exactly as ``descriptor_arg_parts`` spells it.
+    if isinstance(_elem, _StrT):
+        return fstring_type_name(0)
+    return _tts(_elem)
+
+
+def _assumed_rank_actual_descriptor(ea: Optional[HirExpr],
+                                    arg_expr: CppExpression,
+                                    ctx: LowerContext,
+                                    extra_stmts: List[CppStatement]
+                                    ) -> CppExpression:
+    """The descriptor slot for an ASSUMED-RANK dummy (``x(..)``).
+
+    An assumed-rank dummy has no compile-time rank: the descriptor it binds
+    carries the ACTUAL's rank and extents, and the callee reads them at run
+    time (``fortran_array<T,0>``).  Three shapes reach here:
+
+    * the actual is ITSELF rank-erased (another assumed-rank dummy) — its
+      descriptor is exactly what the callee wants, so forward it by address;
+    * a whole named array — build the descriptor over its data with the
+      ACTUAL's extents (its symbol's type is the rank authority);
+    * a SECTION or array VALUE — Fortran associates it through a contiguous
+      temporary of its own shape (F2018 15.5.5.2), materialized through the
+      runtime's one hook, whose rank is the number of RANGE subscripts the
+      source wrote (a scalar subscript drops its dimension, F2018 9.5.3.2).
+
+    The lower bounds are 1 in every dimension: an assumed-rank dummy declares
+    no bound, and Fortran fixes the dummy's index space at 1 (unlike an
+    ALLOCATABLE/POINTER dummy, which is the caller's own object).  An
+    assumed-size actual's last extent is the ``-1`` sentinel gfortran's
+    descriptor carries, so SHAPE/UBOUND report it as such.
+
+    The descriptor's ELEMENT type is the ACTUAL's, never the dummy's: for an
+    ASSUMED-TYPE dummy (``type(*)``) the dummy's element is a placeholder
+    byte while the actual may be DOUBLE PRECISION, and the callee's declared
+    element type is a pure re-interpretation of these bytes (the descriptor's
+    span is the element stride every access uses).
+    """
+    from src.type_mapping import fortran_descriptor_type_name
+    from src.abi.call_lowering import descriptor_arg_parts
+    from src.lowering.expr_hir import (
+        is_descriptor_view, _section_value_expr, _is_array_value_expr,
+        _is_array_section_actual, _array_value_materializer)
+    from src.abi.types import type_to_string as _tts
+    from src.cpp_ir.cpp_types import CppStringType as _StrT
+
+    _an = ea.name.lower() if isinstance(ea, _HirVar) else ""
+    _sym = ctx.global_symbols.get(_an) if _an else None
+    _cat = getattr(_sym, 'cpp_type', None) if _sym is not None else None
+    if _an and isinstance(_cat, _CppArrType) \
+            and getattr(_cat, 'is_assumed_rank', False):
+        return CppAddrOf(inner=arg_expr)
+
+    _is_value = (_is_array_value_expr(ea, ctx)
+                 or _is_array_section_actual(ea, ctx))
+    if _an and not _is_value:
+        if not isinstance(_cat, _CppArrType) or not _cat.extents:
+            raise ValueError(
+                "cannot pass this actual to the assumed-rank dummy "
+                f"'{_an}': its rank is not known to this lowering")
+        _rank = len(_cat.extents)
+        _dims_holder = cpp_name_of(ctx.global_symbols, _an)
+        _elem_name, _char_data = descriptor_arg_parts(_cat, arg_expr)
+        _data = (CppMethodCall(target=CppVariableRef(name=_dims_holder),
+                               method="base", args=[])
+                 if is_descriptor_view(_cat) else _char_data)
+    else:
+        # An array VALUE or SECTION: rank from the source's own subscripts,
+        # then one materialization through the runtime's shared hook.
+        _rank = _section_rank_of(ea)
+        if not _rank:
+            raise ValueError(
+                "cannot pass this array-valued actual to the assumed-rank "
+                "dummy: its rank is not known to this lowering")
+        _elem = (getattr(ea, 'cpp_type', None)
+                 or (getattr(_sym, 'cpp_type', None)))
+        if isinstance(_elem, _CppArrType):
+            _elem = _elem.element_type
+        _elem_name = (_tts(_elem) if _elem is not None
+                      and not isinstance(_elem, _StrT) else None)
+        _val = _section_value_expr(arg_expr) if (
+            _is_array_section_actual(ea, ctx)) else arg_expr
+        if _elem_name is None:
+            raise ValueError(
+                "cannot describe the element type of this array-valued "
+                "actual for an assumed-rank dummy")
+        _tmp = _array_value_materializer(ea, _elem_name, _rank, _val, ctx,
+                                         extra_stmts, elem_type=_elem)
+        if _tmp is None:
+            raise ValueError(
+                "cannot materialize this array-valued actual for the "
+                "assumed-rank dummy")
+        _dims_holder = _tmp.name
+        _data = CppMethodCall(target=_tmp, method="data", args=[])
+
+    _exts = []
+    for _di in range(_rank):
+        if getattr(_cat, 'is_assumed_size', False) and _di == _rank - 1:
+            _exts.append("-1")
+        else:
+            _exts.append(
+                f"static_cast<ptrdiff_t>({_dims_holder}.extent({_di}))")
+    ctx.char_ret_temp_counter += 1
+    _dname = f"_f2c_desc_{ctx.char_ret_temp_counter}"
+    extra_stmts.append(CppVarDecl(
+        name=_dname, type=CppFundamentalType("auto", 0),
+        init_expr=CppFunctionCall(
+            name=fortran_descriptor_type_name(_elem_name, _rank)
+                 + "::from_contiguous",
+            args=[_data,
+                  CppLiteral(value="{" + ", ".join(_exts) + "}"),
+                  CppLiteral(value="{" + ", ".join(["1"] * _rank) + "}")])))
+    return CppAddrOf(inner=CppVariableRef(name=_dname))
+
+
+def _section_rank_of(ea: Optional[HirExpr]) -> int:
+    """The rank a SECTION actual denotes, from the subscripts written.
+
+    A section's rank is the number of RANGE subscripts — a scalar subscript
+    drops its dimension (F2018 9.5.3.2) — which is a compile-time fact of the
+    source, not of the base array.  ``0`` means "not a section".
+    """
+    if isinstance(ea, HirSubstringRef):
+        return 1 if (ea.start is not None or ea.end is not None) else 0
+    if not isinstance(ea, HirArrayRef):
+        return 0
+    _n = 0
+    for _i in ea.indices:
+        if isinstance(_i, (list, tuple)) or _i is None:
+            _n += 1
+    return _n
 
 
 # ── Main entry point ──────────────────────────────────────────────
@@ -792,6 +964,17 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
                 "cannot pass a CHARACTER section / element to the "
                 f"assumed-shape dummy '{callee_params[i].name}' — this "
                 "lowering builds that descriptor only from a whole array")
+        if callee_dummy_assumed_shape and _hp_dims is not None \
+                and getattr(_hp_dims, 'is_assumed_rank', False):
+            # ASSUMED-RANK dummy (``x(..)``): the descriptor it binds carries
+            # the ACTUAL's rank and extents — the rank is a runtime property
+            # of the actual, not of this declaration.  Handled BEFORE the
+            # array-value arm, whose descriptor is shaped by the DUMMY's rank
+            # and so cannot serve it.
+            call_args.append(_assumed_rank_actual_descriptor(
+                ea, arg_expr, ctx, extra_stmts))
+            n_present_visible += 1
+            continue
         if callee_dummy_assumed_shape and _array_value:
             _mat = _array_value_descriptor(ea, _section_value_expr(arg_expr),
                                            _hp_dims, ctx, extra_stmts)
@@ -1487,6 +1670,15 @@ def _build_call_expr(name: str, call_args: List[CppExpression],
     # symbol (MYSTRAN SET_BLAS_THREADS OPENBLAS_SET_NUM_THREADS_C).
     c_name = bind_c_symbol(name, ctx)
     if c_name is not None:
+        # An INTERFACE-declared BIND(C) procedure has no converted
+        # definition in this build, so its C prototype comes from the
+        # interface and the cast form is required (the caller of
+        # ``_build_call_expr`` dispatches that case before this helper).  A
+        # BIND(C) procedure DEFINED and CONVERTED here already has the C
+        # signature emitted, so the ordinary arguments bind directly to the
+        # bare C name — casting them through an invented ``void(*)(void**)``
+        # prototype failed to compile (``cannot convert
+        # fortran_array<char,0>* to void**``).
         return CppFunctionCall(name=c_name, args=call_args)
     if not gs.is_procedure(name) and (
             gs.is_dummy_param(name)
@@ -1656,9 +1848,15 @@ def lower_call(stmt: HirCall, ctx: LowerContext) -> Optional[List[CppStatement]]
     # Same authority as the expression path above — ``bind_c_symbol``.
     c_name = bind_c_symbol(name, ctx)
     if c_name is not None:
-        from src.lowering.expr_hir import _lower_bind_c_call
-        return [CppExprStmt(expr_obj=_lower_bind_c_call(
-            c_name, name, getattr(stmt, 'args', []), ctx))]
+        # A BIND(C) procedure DEFINED in this build is converted like any
+        # OTHER unit: its emitted signature already is the C one, so the
+        # ordinary arguments bind directly to the bare C name.  Only an
+        # INTERFACE-declared one (no definition to read the prototype from)
+        # needs the cast form.
+        if name in (ctx.bind_c_interface_params or {}):
+            from src.lowering.expr_hir import _lower_bind_c_call
+            return [CppExprStmt(expr_obj=_lower_bind_c_call(
+                c_name, name, getattr(stmt, 'args', []), ctx))]
 
     # ── Special runtime functions ──
     builtin = _lower_builtin_runtime(name, stmt, ctx)

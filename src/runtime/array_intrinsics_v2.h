@@ -1423,8 +1423,12 @@ inline typename reduce_shape<R, N>::type findloc(const arr<T, N>& a,
 // its result, and rank is the descriptor's own template parameter.
 template<typename T, int Rank>
 inline arr<int, 1> shape(const fortran_array<T, Rank>& a) {
-    arr<int, 1> r(std::array<int, 1>{Rank});
-    for (int d = 0; d < Rank; ++d) r.data()[d] = a.extent(d);
+    // ``a.rank()`` is the descriptor's own answer: the template parameter for
+    // every fixed-rank form, the header's runtime rank for the rank-erased
+    // form an assumed-rank dummy binds (``Rank == 0``).
+    const int n = a.rank();
+    arr<int, 1> r(std::array<int, 1>{n});
+    for (int d = 0; d < n; ++d) r.data()[d] = a.extent(d);
     return r;
 }
 
@@ -1476,15 +1480,17 @@ inline typename reduce_shape<R, N>::type findloc(const fortran_array<T, N>& a,
 
 template<typename R = f2c_i4, typename T, int Rank>
 inline arr<R, 1> lbound(const fortran_array<T, Rank>& a) {
-    arr<R, 1> r(std::array<int, 1>{Rank});
-    for (int d = 0; d < Rank; ++d) r.data()[d] = static_cast<R>(a.lbound(d));
+    const int n = a.rank();
+    arr<R, 1> r(std::array<int, 1>{n});
+    for (int d = 0; d < n; ++d) r.data()[d] = static_cast<R>(a.lbound(d));
     return r;
 }
 
 template<typename R = f2c_i4, typename T, int Rank>
 inline arr<R, 1> ubound(const fortran_array<T, Rank>& a) {
-    arr<R, 1> r(std::array<int, 1>{Rank});
-    for (int d = 0; d < Rank; ++d)
+    const int n = a.rank();
+    arr<R, 1> r(std::array<int, 1>{n});
+    for (int d = 0; d < n; ++d)
         r.data()[d] = static_cast<R>(a.lbound(d) + a.extent(d) - 1);
     return r;
 }
@@ -1631,6 +1637,19 @@ template<typename R = f2c_i4, typename T,
 inline arr<R, 1> shape(T) {
     return arr<R, 1>(0);
 }
+
+// ── RANK(a) — the number of dimensions (F2018 16.9.163) ─────────
+// A compile-time fact for every array representation whose rank is part of
+// its C++ type, and the descriptor header's own field for the rank-erased
+// form an assumed-rank dummy binds (``fortran_array<T, 0>``; see its
+// ``rank()``).  The descriptor overload therefore reads ``a.rank()`` rather
+// than the template parameter, so one body answers both.
+template<typename T, int Rank>
+inline int rank(const fortran_array<T, Rank>& a) { return a.rank(); }
+template<typename T, int N>
+inline int rank(const arr<T, N>&) { return N; }
+template<typename T, int N>
+inline int rank(const arrs_section<T, N>& a) { return a.section_rank(); }
 
 // ── PRODUCT ─────────────────────────────────────────────────────
 template<typename A, typename = array_like_rank1<A>>

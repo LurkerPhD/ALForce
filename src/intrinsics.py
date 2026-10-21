@@ -878,6 +878,13 @@ FORTRAN_INTRINSIC_TO_C = {
     # exactly what a non-1 lower bound (``arr(-10:10)``) makes observable.
     "LBOUND": "f2c::lbound<f2c_i{w}>",
     "UBOUND": "f2c::ubound<f2c_i{w}>",
+    # RANK(ARRAY) — F2018 16.9.163: the number of dimensions.  A compile-time
+    # constant for every representation whose rank is part of its C++ type,
+    # and a descriptor-header read for an assumed-rank dummy (``x(..)``),
+    # whose rank is a property of the ACTUAL.  Unmapped, the call took the
+    # external path and emitted ``rank_``, a symbol nothing defines
+    # (gap_dg_assumed_rank_16/17).
+    "RANK": "f2c::rank",
     # IBITS(I, POS, LEN) — F2018 16.9.90: the sequence of LEN bits of I
     # starting at position POS.  Result kind is I's (the standard's own
     # rule for a bit intrinsic), so — like ISHFTC/SHIFTL above — the runtime

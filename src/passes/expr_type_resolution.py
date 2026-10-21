@@ -2045,6 +2045,7 @@ class ExprTypeResolutionPass(Pass):
                     is_c_array=arr_t.is_c_array,
                     is_assumed_size=arr_t.is_assumed_size,
                     is_assumed_shape=arr_t.is_assumed_shape,
+                    is_assumed_rank=arr_t.is_assumed_rank,
                     view_base=arr_t.view_base,
                 )
             # A scalar POINTER/ALLOCATABLE operand is a DESCRIPTOR; arithmetic

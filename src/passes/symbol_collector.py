@@ -1177,6 +1177,11 @@ class SymbolCollectorPass(Pass):
             if ft[5:-1].strip().upper() in _ISO_C_PTRS:
                 cpp_type = fortran_to_cpp_type(
                     FortranType.from_decl(ft, kind, length), flags)
+            elif ft[5:-1].strip() == "*":
+                # TYPE(*) — the ASSUMED-TYPE spec (F2018 R703): a placeholder
+                # element (see ``assumed_type_element_type``).
+                from src.type_mapping import assumed_type_element_type
+                cpp_type = assumed_type_element_type()
             else:
                 from src.abi.mangle import derived_type_name
                 cpp_type = CppNamedType(name=derived_type_name(

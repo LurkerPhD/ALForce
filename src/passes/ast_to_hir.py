@@ -2916,6 +2916,9 @@ class FortranASTToHIRPass(Pass):
 
     def _convert_dim_pair(self, d: list) -> HirDim:
         """Convert one raw dimension pair to HirDim (resolving PARAMETERs)."""
+        if len(d) == 1 and d[0] == "..":
+            # Assumed-rank marker (R825) — see HirDim.assumed_rank.
+            return HirDim(assumed_rank=True)
         lo = None
         hi = None
         raw = ""
@@ -3020,6 +3023,12 @@ class FortranASTToHIRPass(Pass):
                 from src.cpp_ir.cpp_types import CppPointerType
                 return CppPointerType(
                     pointee_type=CppFundamentalType("void", 0))
+            if _tname == "*":
+                # TYPE(*) — the ASSUMED-TYPE spec.  The element is the
+                # type-mapping authority's placeholder byte (see
+                # ``type_mapping._map_type``); the descriptor's runtime span,
+                # not this type, is the element stride.
+                return self._scalar_cpp_type("TYPE(*)", 0, 0)
             from src.abi.mangle import derived_type_name
             return CppNamedType(name=derived_type_name(_tname))
         if vt_upper == "PROCEDURE":

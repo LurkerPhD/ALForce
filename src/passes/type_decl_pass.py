@@ -7,7 +7,7 @@ Reads from ``ctx.hir_units`` (HIR) instead of the raw AST dict.
 
 from __future__ import annotations
 import re
-from typing import Any, Callable, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, Iterator, List, Optional, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult, flags_for_file
 from src.cpp_ir.cpp_types import (
@@ -159,6 +159,18 @@ class TypeDeclPass(Pass):
             self._collect_hir_interfaces(hu, interface_map, bind_c_names,
                                          bind_c_params, bind_c_results,
                                          flags)
+
+            # A BIND(C) procedure DEFINED in this file (not merely declared in
+            # an INTERFACE block) is called through the same bare C symbol its
+            # definition emits (``declared_symbol`` keeps the C name for it).
+            # Registered here, at the one place that answers "which
+            # procedures cross by the C ABI", so the call site and the
+            # definition cannot disagree — the mismatch emitted
+            # ``__foo_MOD_dummyc`` for a procedure defined as ``dummyc``.
+            for _hu in [hu] + list(self._iter_contains_units(hu)):
+                if _hu.is_bind_c and _hu.name:
+                    bind_c_names.setdefault(_hu.name.lower(),
+                                            _hu.bind_c_name or _hu.name.lower())
 
         ctx.type_decls = type_decls
         # Published already resolved: the scan above appends every unit's
@@ -352,6 +364,11 @@ class TypeDeclPass(Pass):
                                                   CppFundamentalType)
                 return CppPointerType(
                     pointee_type=CppFundamentalType("void", 0))
+            if _tname == "*":
+                # TYPE(*) — the ASSUMED-TYPE spec (F2018 R703): a placeholder
+                # element (see ``assumed_type_element_type``).
+                from src.type_mapping import assumed_type_element_type
+                return assumed_type_element_type()
             return CppNamedType(name=derived_type_name(_tname))
         ft_obj = FortranType.from_decl(ft, kind, length if not cl else -1)
         return fortran_to_cpp_type(ft_obj, flags)
@@ -1060,6 +1077,13 @@ class TypeDeclPass(Pass):
                     self._iface_return_types[proc.lower()] = ft
         for child in getattr(hu, 'contains', []):
             self._collect_iface_return_types(child)
+
+    @staticmethod
+    def _iter_contains_units(hu: HirUnit) -> Iterator[HirUnit]:
+        """Every CONTAINS descendant of *hu*, depth first."""
+        for child in getattr(hu, 'contains', []) or []:
+            yield child
+            yield from TypeDeclPass._iter_contains_units(child)
 
     def _collect_hir_interfaces(self, hu: HirUnit,
                                 result: Dict[str, List[str]],

@@ -340,6 +340,18 @@ def _lit_to_str(expr: HirLiteral) -> Optional[str]:
     return None
 
 
+def has_assumed_rank(dimensions: List[HirDim]) -> bool:
+    """True when a declaration's dimension list is the ``..`` marker (R825).
+
+    An assumed-rank dummy's rank is a property of the ACTUAL, carried by the
+    descriptor at run time; there is no compile-time extent list.  Every
+    producer of a ``CppArrayType`` reads this flag from the HIR dimension
+    list rather than re-deriving "is the extent list empty" from its own
+    freshly built type.
+    """
+    return any(getattr(d, 'assumed_rank', False) for d in dimensions)
+
+
 def array_layout(dimensions: List[HirDim], gs: Optional[ScopedSymbolTable],
                  name_resolver: Optional[Callable[[str], Optional[str]]] = None,
                  call_resolver: Optional[Callable[[Any], Optional[str]]] = None
@@ -377,6 +389,14 @@ def array_layout(dimensions: List[HirDim], gs: Optional[ScopedSymbolTable],
     lower_bounds = []
     is_assumed = False
     is_assumed_shape = False
+
+    if has_assumed_rank(dimensions):
+        # No compile-time rank exists: the descriptor the dummy binds carries
+        # it.  An empty extent list is the single way this function says so
+        # (``CppArrayType.is_assumed_rank`` marks the type), and every
+        # reader that would size something from ``len(extents)`` must branch
+        # on that flag.
+        return ([], [], False, True)
 
     def _resolve_name(n: str) -> Optional[str]:
         if name_resolver is not None:

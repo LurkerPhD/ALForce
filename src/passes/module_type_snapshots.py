@@ -34,6 +34,7 @@ def apply_array_shape(existing: Optional[CppType], elem: CppType) -> Optional[Cp
         is_c_array=existing.is_c_array,
         is_assumed_size=existing.is_assumed_size,
         is_assumed_shape=existing.is_assumed_shape,
+        is_assumed_rank=existing.is_assumed_rank,
         view_base=existing.view_base,
     )
 

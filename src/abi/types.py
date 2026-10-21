@@ -74,6 +74,19 @@ def type_to_string(t: CppType) -> str:
         if t.owning_descriptor:
             from src.type_mapping import fortran_descriptor_type_name
             return fortran_descriptor_type_name(elem, len(t.extents))
+        if getattr(t, 'is_assumed_shape', False):
+            # An assumed-SHAPE (or assumed-RANK) array's C++ object IS the
+            # compiler's descriptor — that is what the ABI binds a dummy to
+            # and what a native Fortran caller passes -- so naming it as
+            # ``f2c::arr<T, N>`` is a different object.  Only a BIND(C)
+            # by-address parameter reaches here (every other dummy is a
+            # ``void*`` slot), where the interoperable C form is the CFI
+            # descriptor too.  The rank is 0 for an assumed-rank form, whose
+            # rank lives in the descriptor header.
+            from src.type_mapping import fortran_descriptor_type_name
+            return fortran_descriptor_type_name(
+                elem, 0 if getattr(t, 'is_assumed_rank', False)
+                else len(t.extents))
         return arr_type_name(elem, len(t.extents),
                              omit_rank=(len(t.extents) == 1))
     if isinstance(t, CppPointerType):

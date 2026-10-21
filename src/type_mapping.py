@@ -1082,6 +1082,13 @@ def bind_c_interop_element_type(t: CppType) -> Optional[CppType]:
     """
     if isinstance(t, CppArrayType):
         if getattr(t, 'is_assumed_shape', False):
+            # An assumed-SHAPE or assumed-RANK array's interoperable C form
+            # is the CFI descriptor (``CFI_cdesc_t``), not a pointer to the
+            # element — and the view type the caller keeps for an
+            # assumed-rank dummy IS that descriptor, byte for byte
+            # (``f2c::fortran_array<T, 0>``: the compiler's dope vector with
+            # a runtime rank).  So ``None`` here means "keep the descriptor",
+            # which is also exactly what a native Fortran caller passes.
             return None
         return bind_c_interop_element_type(t.element_type)
     if isinstance(t, CppStringType):
@@ -1094,6 +1101,21 @@ def bind_c_interop_element_type(t: CppType) -> Optional[CppType]:
 # ═══════════════════════════════════════════════════════════════════
 # Internal dispatch
 # ═══════════════════════════════════════════════════════════════════
+
+def assumed_type_element_type() -> CppType:
+    """The C++ element type of an ASSUMED-TYPE declaration (``TYPE(*)``).
+
+    F2018 R703: the declaration says nothing about the actual's type, so the
+    element is a PLACEHOLDER byte.  It is not a guess about the data — every
+    address the generated body forms for such a dummy goes through the
+    array descriptor's runtime element span (never ``sizeof(T)``) — but it
+    keeps the type total, which the typed-HIR gate requires.  Stated once,
+    here, because three producers build a ``TYPE(`` declaration's element
+    type (the type mapping itself and the two passes that mangle a derived
+    type's name).
+    """
+    return CppFundamentalType("char", 1)
+
 
 def _map_type(ft: FortranType, flags: TypeMappingFlags) -> CppType:
     """Dispatch to the right handler based on FortranType subclass/content."""
@@ -1133,7 +1155,7 @@ def _map_type(ft: FortranType, flags: TypeMappingFlags) -> CppType:
         return CppNamedType(name=name)
 
     if base.startswith("TYPE("):
-        m = re.match(r'TYPE\((\w+)\)', ft.base, re.IGNORECASE)
+        m = re.match(r'TYPE\(\s*(\w+|\*)\s*\)', ft.base, re.IGNORECASE)
         name = m.group(1) if m else ft.base
         # ISO_C_BINDING C_PTR is the C pointer type — map to void* (the
         # runtime ABI already passes Fortran dummy args as void*).
@@ -1147,6 +1169,10 @@ def _map_type(ft: FortranType, flags: TypeMappingFlags) -> CppType:
             from src.cpp_ir.cpp_types import CppPointerType
             return CppPointerType(
                 pointee_type=CppFundamentalType("void", 0))
+        if name.strip() == "*":
+            # TYPE(*) — the ASSUMED-TYPE spec (F2018 R703).  See
+            # ``assumed_type_element_type``.
+            return assumed_type_element_type()
         return CppNamedType(name=name)
 
     # CHARACTER / CHARACTER*N → CppStringType (or CppArrayType if is_array)

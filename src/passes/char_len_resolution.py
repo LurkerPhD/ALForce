@@ -709,6 +709,7 @@ class CharLenResolutionPass(Pass):
                         is_c_array=arr_type.is_c_array,
                         is_assumed_size=arr_type.is_assumed_size,
                         is_assumed_shape=arr_type.is_assumed_shape,
+                        is_assumed_rank=arr_type.is_assumed_rank,
                         view_base=arr_type.view_base,
                     )
                 else:
@@ -813,6 +814,7 @@ class CharLenResolutionPass(Pass):
                 is_c_array=existing.is_c_array,
                 is_assumed_size=existing.is_assumed_size,
                 is_assumed_shape=existing.is_assumed_shape,
+                is_assumed_rank=existing.is_assumed_rank,
                 view_base=existing.view_base,
             )
         else:

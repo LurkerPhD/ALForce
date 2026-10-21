@@ -1849,6 +1849,7 @@ def mangle_external_module_extents(cpp_type: CppType,
         is_c_array=cpp_type.is_c_array,
         is_assumed_size=cpp_type.is_assumed_size,
         is_assumed_shape=cpp_type.is_assumed_shape,
+        is_assumed_rank=cpp_type.is_assumed_rank,
         view_base=cpp_type.view_base)
 
 
@@ -11598,7 +11599,12 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
     # interposed INTERFACE-declared procedure, not a generic — see there).
     c_name = bind_c_symbol(name, ctx)
     if c_name is not None:
-        return _lower_bind_c_call(c_name, name, raw_args, ctx)
+        # A BIND(C) procedure DEFINED and converted in this build emits the
+        # C signature itself, so an ordinary call binds to the bare C name.
+        # The cast form below exists for an INTERFACE-declared procedure,
+        # whose C prototype is the only thing known about it.
+        if name in (ctx.bind_c_interface_params or {}):
+            return _lower_bind_c_call(c_name, name, raw_args, ctx)
 
     # Look up callee signature from pre-computed data (CalleeSignaturePass)
     callee_info = ctx.callee_signatures.get(name, {})

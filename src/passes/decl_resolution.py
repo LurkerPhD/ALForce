@@ -23,6 +23,7 @@ from src.abi.mangle import safe_ident
 from src.abi.names import F2C_INTEGER_CTOR
 from src.hir.dim_expr import (
     dim_bound_to_str, array_layout, is_param_array, constant_extent,
+    has_assumed_rank,
 )
 from src.type_mapping import (
     ptr_array_type_name, scalar_ptr_type_name, fortran_char_type_name,
@@ -257,9 +258,12 @@ class DeclResolutionPass(Pass):
                     sym.cpp_type = CppArrayType(element_type=sym.cpp_type, extents=extents,
                                                 lower_bounds=lower_bounds,
                                                 is_assumed_size=is_assumed,
-                                                is_assumed_shape=is_assumed_shape_flag)
+                                                is_assumed_shape=is_assumed_shape_flag,
+                                                is_assumed_rank=has_assumed_rank(sym.dimensions))
                 elif isinstance(sym.cpp_type, CppArrayType):
-                    is_assumed_shape = any(d.dim_expr == ":" for d in sym.dimensions)
+                    is_assumed_shape = any(
+                        d.dim_expr == ":" or getattr(d, 'assumed_rank', False)
+                        for d in sym.dimensions)
                     is_assumed_size = any(d.dim_expr == "*" for d in sym.dimensions)
                     lbs = []
                     for d in sym.dimensions:
@@ -309,6 +313,7 @@ class DeclResolutionPass(Pass):
                             lower_bounds=lbs,
                             is_assumed_shape=is_assumed_shape,
                             is_assumed_size=is_assumed_size,
+                            is_assumed_rank=sym.cpp_type.is_assumed_rank,
                         )
                     elif lbs:
                         sym.cpp_type.lower_bounds = lbs
@@ -424,7 +429,8 @@ class DeclResolutionPass(Pass):
                     element_type=ct, extents=extents,
                     lower_bounds=lower_bounds,
                     is_assumed_size=is_assumed,
-                    is_assumed_shape=is_assumed_shape_flag)
+                    is_assumed_shape=is_assumed_shape_flag,
+                    is_assumed_rank=has_assumed_rank(dims))
         ctx.global_symbols.set_current_unit(None)
 
     @staticmethod
@@ -472,7 +478,8 @@ class DeclResolutionPass(Pass):
                     sym.cpp_type = CppArrayType(
                         element_type=elem_type, extents=extents,
                         lower_bounds=lower_bounds, is_assumed_size=is_assumed,
-                        is_assumed_shape=is_assumed_shape_flag)
+                        is_assumed_shape=is_assumed_shape_flag,
+                        is_assumed_rank=has_assumed_rank(sym.dimensions))
         gs.set_current_unit(None)
 
     def _wrap_cray_pointee_types(self, gs: ScopedSymbolTable,
@@ -581,6 +588,15 @@ class DeclResolutionPass(Pass):
                 elem_str = type_to_string(sym.cpp_type)
                 if sym.is_array:
                     if vname in _module_var_names.get(_unit or "", set()):
+                        continue
+                    # An ASSUMED-RANK POINTER dummy (``integer, pointer ::
+                    # p(..)``) keeps the descriptor form: ``ptr_array<T>`` is
+                    # flat and rank-1, so it answers neither ``rank(p)`` nor
+                    # ``lbound(p)``, while the assumed-rank ABI is the
+                    # descriptor (see ParamTypeResolutionPass).  Its
+                    # dimensions stay recorded — the parameter pass reads the
+                    # ``..`` marker from there.
+                    if has_assumed_rank(sym.dimensions):
                         continue
                     # Array pointer — use ptr_array<T>
                     # Strip any array wrapper if present (keep element type)

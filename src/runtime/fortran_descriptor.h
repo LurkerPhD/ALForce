@@ -227,7 +227,7 @@ struct fortran_array {
     ptrdiff_t  _flags;
     ptrdiff_t  _rank;
     ptrdiff_t  _type;
-    struct dim_t { ptrdiff_t extent, stride_bytes, lower_bound; } dim[Rank];
+    struct dim_t { ptrdiff_t extent, stride_bytes, lower_bound; } dim[Rank > 0 ? Rank : 1];
 #else
     // ── gfortran descriptor ─────────────────────────────────────
     void*      data;
@@ -240,8 +240,19 @@ struct fortran_array {
         signed short attribute;
     } dtype;
     ptrdiff_t  span;
-    struct dim_t { ptrdiff_t stride, lbound, ubound; } dim[Rank];
+    struct dim_t { ptrdiff_t stride, lbound, ubound; } dim[Rank > 0 ? Rank : 1];
 #endif
+
+    // ── The dim entries as a base pointer ────────────────────────
+    // ``Rank == 0`` is the RANK-ERASED form an assumed-rank dummy binds
+    // (``x(..)``): its rank is a runtime property of the descriptor header,
+    // and the entries it addresses are the caller's — a native Fortran
+    // descriptor's trailing ``dim[]``, or the fixed-rank temporary the call
+    // site built.  Every accessor therefore goes through this pointer
+    // instead of naming ``dim[k]`` on a compile-time-sized array; for
+    // ``Rank > 0`` it is exactly ``&dim[0]`` (identical code).
+    const dim_t* _dims() const { return &dim[0]; }
+    dim_t* _dims() { return &dim[0]; }
 
     // ── Compiler-specific field access (single unified formula below) ──
     void* _data_ptr() const {
@@ -253,16 +264,16 @@ struct fortran_array {
     }
     ptrdiff_t _lbound(int k) const {
 #ifdef F2C_ABI_IFORT
-        return dim[k].lower_bound;
+        return _dims()[k].lower_bound;
 #else
-        return dim[k].lbound;
+        return _dims()[k].lbound;
 #endif
     }
     ptrdiff_t _extent(int k) const {
 #ifdef F2C_ABI_IFORT
-        return dim[k].extent;
+        return _dims()[k].extent;
 #else
-        return dim[k].ubound - dim[k].lbound + 1;
+        return _dims()[k].ubound - _dims()[k].lbound + 1;
 #endif
     }
     ptrdiff_t _stride_elems(int k) const {
@@ -276,14 +287,33 @@ struct fortran_array {
         // element has no bytes to step over, so every element sits at the
         // same address and the offset contributed by an index is 0.
         if (elem_len == 0) return 0;
-        return dim[k].stride_bytes / (ptrdiff_t)elem_len;
+        return _dims()[k].stride_bytes / (ptrdiff_t)elem_len;
 #else
-        return dim[k].stride;
+        return _dims()[k].stride;
 #endif
     }
 
     // ── Typed accessors ─────────────────────────────────────────
     T* base() const { return static_cast<T*>(_data_ptr()); }
+
+    // ── Rank ────────────────────────────────────────────────────
+    // For a fixed-rank form the template parameter IS the answer (and it
+    // stays authoritative even for a zero-initialized descriptor, whose
+    // header rank field has not been written yet).  The rank-erased form
+    // (``Rank == 0``, an assumed-rank dummy) has no template rank, so it
+    // reads the header field the native compiler writes — ``dtype.rank``
+    // for gfortran, ``_rank`` for ifx.
+    int rank() const {
+        if constexpr (Rank > 0) {
+            return Rank;
+        } else {
+#ifdef F2C_ABI_IFORT
+            return static_cast<int>(_rank);
+#else
+            return static_cast<int>(dtype.rank);
+#endif
+        }
+    }
 
     // ── Element addressing ──────────────────────────────────────
     // A native-Fortran descriptor records its element byte size in the
@@ -358,7 +388,11 @@ public:
 
     ptrdiff_t size() const {
         ptrdiff_t n = 1;
-        for (int k = 0; k < Rank; ++k) n *= _extent(k);
+        // Rank-erased: walk the descriptor's own rank.  For ``Rank > 0`` the
+        // loop bound is the template parameter, so this is the same code it
+        // always was.
+        const int r = rank();
+        for (int k = 0; k < r; ++k) n *= _extent(k);
         return n;
     }
 

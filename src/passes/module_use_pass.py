@@ -77,7 +77,7 @@ class ModuleUsePass(Pass):
     output_type = dict
     requires: Set[str] = {"hir_units", "global_symbols"}
     produces: Set[str] = {"module_vars", "module_use_map", "module_proc_map",
-                          "module_proc_members",
+                          "module_proc_members", "module_proc_imports",
                           "module_rename_map", "module_rename_owner",
                           "module_visibility", "global_symbols",
                           "external_module_use", "external_struct_defs",
@@ -128,6 +128,12 @@ class ModuleUsePass(Pass):
         # ``module_rename_map`` records the alias -> original half; this
         # records the half that says WHICH module the alias came from.
         rename_owner: Dict[Tuple[str, str], str] = {}
+        # (file_id, unit) → {local proc spelling → set of modules that export
+        # it}, accumulated from the unit's OWN USE statements.  Filtered to a
+        # single owner after the scan (a name two used modules both export is
+        # ambiguous and stays with the flat map), then extended down every
+        # host chain like ``module_rename_map``.
+        proc_import_sets: Dict[Tuple[str, str], Dict[str, Set[str]]] = {}
         # Names of modules converted in this run — anything a USE references
         # outside this set is an external (native-Fortran) module.
         converted_modules = {hu.name.lower() for hu in h_units
@@ -167,9 +173,15 @@ class ModuleUsePass(Pass):
                                module_vars, module_visibility,
                                external_module_vars, external_module_use,
                                converted_modules, module_file_map,
-                               converted_exports, rename_owner, flags)
+                               converted_exports, rename_owner, flags,
+                               proc_import_sets=proc_import_sets,
+                               external_module_procs=external_module_procs,
+                               proc_import_members=self._build_module_proc_members(h_units))
         self._propagate_host_renames(h_units, module_rename_map,
                                      module_use_map, ctx.global_symbols)
+        ctx.module_proc_imports = self._finalize_proc_imports(
+            h_units, proc_import_sets, module_rename_map, module_use_map,
+            ctx.global_symbols)
 
         ctx.module_vars = module_vars
         ctx.module_use_map = module_use_map
@@ -569,6 +581,64 @@ class ModuleUsePass(Pass):
                 members[hu.name.lower()] = names
         return members
 
+    @staticmethod
+    def _finalize_proc_imports(
+            h_units: List[HirUnit],
+            proc_import_sets: Dict[Tuple[str, str], Dict[str, Set[str]]],
+            module_rename_map: Dict[Tuple[str, str], Dict[str, str]],
+            module_use_map: Dict[Tuple[str, str], List[str]],
+            symbols: Any) -> Dict[Tuple[str, str], Dict[str, str]]:
+        """Resolve each unit's USE-associated procedure names to one module.
+
+        A spelling that exactly one used module exports is recorded with that
+        module as its owner; a spelling two used modules both export is an
+        AMBIGUOUS reference (F2018 11.2.2, illegal without a rename), so it is
+        left out and the historical flat map keeps answering for it.
+
+        The result is then extended down every host chain, exactly as
+        ``_propagate_host_renames`` extends the alias half: host association
+        makes the host's use-associated names visible throughout its CONTAINS
+        tree, and a child that binds the spelling itself (its own USE, its own
+        rename, or a local declaration) hides the host's binding.
+        """
+        resolved: Dict[Tuple[str, str], Dict[str, str]] = {}
+        for key, names in proc_import_sets.items():
+            own: Dict[str, str] = {}
+            for spelling, modules in names.items():
+                if len(modules) == 1:
+                    own[spelling] = next(iter(modules))
+            if own:
+                resolved[key] = own
+
+        def _binds_itself(key: Tuple[str, str], spelling: str,
+                          own_names: Dict[str, Set[str]]) -> bool:
+            if spelling in own_names:
+                return True                     # the child's own USE
+            if spelling in (module_rename_map.get(key) or {}):
+                return True                     # the child's own rename
+            if spelling in (module_use_map.get(key) or ()):
+                return True                     # the child's own plain import
+            return symbols.lookup_in_unit(key[1], spelling, key[0]) is not None
+
+        def _inherit(hu: HirUnit, inherited: Dict[str, str]) -> None:
+            key = (hu.file_id, (hu.name or "").lower())
+            own_names = proc_import_sets.get(key) or {}
+            own = resolved.get(key) or {}
+            visible = {k: v for k, v in inherited.items()
+                       if not _binds_itself(key, k, own_names)}
+            if visible:
+                merged = dict(visible)
+                merged.update(own)
+                resolved[key] = merged
+            else:
+                merged = own
+            for child in getattr(hu, 'contains', []):
+                _inherit(child, merged)
+
+        for hu in h_units:
+            _inherit(hu, {})
+        return resolved
+
     def _scan_hir_use(self, hu: HirUnit,
                        module_use_map: Dict[Tuple[str, str], List[str]],
                        module_rename_map: Dict[Tuple[str, str], Dict[str, str]],
@@ -580,7 +650,12 @@ class ModuleUsePass(Pass):
                        module_file_map: Optional[Dict[str, str]] = None,
                        converted_exports: Optional[Dict[str, Dict[str, Dict]]] = None,
                        rename_owner: Optional[Dict[Tuple[str, str], str]] = None,
-                       flags: Optional[TypeMappingFlags] = None) -> None:
+                       flags: Optional[TypeMappingFlags] = None,
+                       proc_import_sets: Optional[Dict[Tuple[str, str],
+                                                         Dict[str, Set[str]]]] = None,
+                       external_module_procs: Optional[Dict[str, str]] = None,
+                       proc_import_members: Optional[Dict[str, Set[str]]] = None
+                       ) -> None:
         """Recursively scan a HIR unit (and its CONTAINS) for USE statements.
 
         PRIVATE module variables are never imported (Fortran visibility rules).
@@ -600,6 +675,12 @@ class ModuleUsePass(Pass):
             converted_modules = set()
         if module_file_map is None:
             module_file_map = {}
+        if proc_import_sets is None:
+            proc_import_sets = {}
+        if external_module_procs is None:
+            external_module_procs = {}
+        if proc_import_members is None:
+            proc_import_members = {}
 
         for stmt in hu.body:
             if not isinstance(stmt, HirUseStmt):
@@ -645,6 +726,23 @@ class ModuleUsePass(Pass):
                             or external_module_vars.get(module_name) or None)
             imported, rename_updates = self._use_imported_names(
                 stmt, mod_vars, visibility, rename_owner, exports=_mod_exports)
+            # The module's PROCEDURES this USE binds, under the spelling the
+            # using unit writes.  Fortran resolves a use-associated name to
+            # the module it came from; ``module_proc_map`` is flat, so with
+            # several modules declaring one name it answered with whichever
+            # won (gap_dg_entry_14: every call reached m4).
+            if module_name in converted_modules:
+                _member_names = (proc_import_members or {}).get(module_name, set())
+            else:
+                _member_names = {p for p, m in external_module_procs.items()
+                                 if m == module_name}
+            if _member_names:
+                _unit = proc_import_sets.setdefault(key, {})
+                for _orig in _member_names:
+                    if not use_imports_name(stmt, _orig):
+                        continue
+                    _local = use_local_name(stmt, _orig).lower()
+                    _unit.setdefault(_local, set()).add(module_name)
             if rename_updates:
                 if key not in module_rename_map:
                     module_rename_map[key] = {}
@@ -844,7 +942,10 @@ class ModuleUsePass(Pass):
                                module_vars, module_visibility,
                                external_module_vars, external_module_use,
                                converted_modules, module_file_map,
-                               converted_exports, flags=flags)
+                               converted_exports, flags=flags,
+                               proc_import_sets=proc_import_sets,
+                               external_module_procs=external_module_procs,
+                               proc_import_members=proc_import_members)
 
     @staticmethod
     def _propagate_host_renames(h_units: List[HirUnit],

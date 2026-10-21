@@ -1068,6 +1068,24 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
             n_present_visible += 1
             continue
 
+        # ``%VAL(expr)`` — the legacy DEC/Intel extension: the actual crosses
+        # BY VALUE, so the callee may modify its own copy and never the
+        # caller's object.  The ABI slot is still ``void*`` (the callee is an
+        # ordinary Fortran procedure), so the value is materialized into a
+        # temporary whose lifetime spans the call and its ADDRESS is passed —
+        # exactly the copy Fortran's argument association makes for an actual
+        # that cannot be referenced directly.  Passing ``&name`` instead (the
+        # ordinary path) would hand the callee the CALLER's storage.
+        if getattr(a, 'by_val', False) and not _array_value:
+            ctx.char_ret_temp_counter += 1
+            _val_name = f"_f2c_val_{ctx.char_ret_temp_counter}"
+            extra_stmts.append(CppVarDecl(
+                name=_val_name, type=CppFundamentalType("auto", 0),
+                init_expr=arg_expr))
+            call_args.append(CppAddrOf(
+                inner=CppVariableRef(name=_val_name)))
+            n_present_visible += 1
+            continue
         wrapped, xtra, temp_counter, second = wrap_call_arg(
             abi, arg_expr, ea, temp_counter,
             char_len=chl, is_raw_ptr=is_raw_ptr,

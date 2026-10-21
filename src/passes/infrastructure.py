@@ -295,6 +295,15 @@ class PassContext:
     # ``module_proc_map`` keys on the ORIGINAL name, which two modules may both
     # export; an alias identifies one of them exactly.
     module_rename_owner: Dict[Tuple[str, str], str] = field(default_factory=dict)
+    # (file_id, unit) → {local procedure spelling → the module whose
+    # ``F2C_ABI_MODULE(mod, name)`` symbol it reaches}.  This is the CALLING
+    # unit's USE association, which is what Fortran name resolution actually
+    # binds: ``module_proc_map`` is flat (one owner per bare name), so with
+    # four modules each declaring ``func`` every call reached whichever module
+    # won the map (gap_dg_entry_14).  A name two used modules both export is
+    # ambiguous (illegal without a rename) and is left out, so the flat map
+    # keeps answering for it.
+    module_proc_imports: Dict[Tuple[str, str], Dict[str, str]] = field(default_factory=dict)
     module_visibility: Dict[str, Dict[str, str]] = field(default_factory=dict)  # module → {name: "public"|"private"}
     # module_name_lower → {group_name_lower → [member names]}.  A NAMELIST
     # group declared in a module is part of its export set (F2018 8.6.1), so

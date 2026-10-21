@@ -199,6 +199,11 @@ class HirEntry:
     name: str = ""
     params: List[HirParam] = field(default_factory=list)
     body_index: int = 0  # position in parent body where ENTRY appears
+    # ``ENTRY name(...) RESULT(x)``: the entry's own result variable.  The
+    # entry body assigns THIS name, so the lowering renames it to the C++
+    # return slot (``_ret_<entry>_``) exactly as it renames a FUNCTION's
+    # result.  Empty when the entry name itself is the result variable.
+    result_name: str = ""
 
 
 @dataclass
@@ -287,6 +292,10 @@ class HirCallArg:
     # source object.  Recorded by the parser, which is the only layer that
     # still sees the parentheses — the expression parser drops them.
     parenthesized: bool = False
+    # ``%VAL(expr)``: the actual crosses BY VALUE, whatever the callee
+    # declares (legacy DEC/Intel extension).  A property of the ARGUMENT
+    # SLOT, so it survives the keyword reordering that rebuilds the list.
+    by_val: bool = False
 
 
 @dataclass

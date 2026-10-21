@@ -4875,12 +4875,23 @@ public:
     const int* _off_ptr() const { return _off; }
 
     // Whole-section write, from a scalar or from any array operand.
+    //
+    // The discriminator is ASSIGNABILITY to the element, not
+    // convertibility: the statement below is an assignment, and the two
+    // disagree for exactly the shape Fortran broadcasts most often — a
+    // CHARACTER literal (``w(:,:) = "abc"``).  ``is_convertible_v<char[4],
+    // fstring<3>>`` is FALSE (its conversion takes a ``const char(&)[M]``,
+    // which an ARRAY rvalue cannot bind in the type-only test), so a
+    // literal RHS fell into the array branch and asked a ``const char[4]``
+    // for ``.to_arr()`` (gap_dg_char_length_8).  Assignability asks the
+    // question the emitted code actually performs (F2018 10.2.1.3: a
+    // scalar RHS is assigned to every element).
     template<typename V,
              std::enable_if_t<!std::is_same_v<std::decay_t<V>, arrs_section>, int> = 0>
     arrs_section& operator=(const V& v) {
-        if constexpr (std::is_convertible_v<V, T>) {
+        if constexpr (std::is_assignable_v<T&, const V&>) {
             int n = _count();
-            for (int i = 0; i < n; ++i) _p[_flat(i)] = static_cast<T>(v);
+            for (int i = 0; i < n; ++i) _p[_flat(i)] = v;
         } else {
             auto av = v.to_arr();
             int n = _count();

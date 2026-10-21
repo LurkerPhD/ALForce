@@ -69,7 +69,7 @@ class TypeDeclPass(Pass):
     requires: Set[str] = {"hir_units", "mixed_build", "module_vars",
                           "global_symbols", "module_proc_map",
                           "module_proc_members", "module_rename_map",
-                          "module_rename_owner"}
+                          "module_rename_owner", "module_proc_imports"}
     produces: Set[str] = {"type_decls", "struct_defs", "interface_map",
                           "bind_c_interface_names", "bind_c_interface_params",
                           "bind_c_results"}
@@ -965,6 +965,7 @@ class TypeDeclPass(Pass):
             module_proc_members=ctx.module_proc_members or {},
             module_rename_map=ctx.module_rename_map or {},
             module_rename_owner=ctx.module_rename_owner or {},
+            module_proc_imports=ctx.module_proc_imports or {},
             file_id=hu.file_id,
             unit_name=(hu.name or "").lower(),
             parent_unit_name="",

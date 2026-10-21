@@ -355,6 +355,12 @@ class LowerContext:
     # export; an alias identifies one of them exactly.  See
     # ModuleUsePass.run's ``rename_owner``.
     module_rename_owner: Dict[Tuple[str, str], str] = field(default_factory=dict)
+    # (file_id, unit) → {local procedure spelling → the module its USE
+    # association imported it from}.  The CALLING unit's own binding, which is
+    # what Fortran name resolution answers; ``module_proc_map`` is flat and
+    # holds one owner per bare name.
+    module_proc_imports: Dict[Tuple[str, str], Dict[str, str]] = field(
+        default_factory=dict)
 
     # ── Pre-computed callee metadata (from CalleeSignaturePass) ──
     callee_signatures: Dict[str, Any] = field(default_factory=dict)
@@ -12284,10 +12290,21 @@ def _resolve_struct_name(ctx: LowerContext, expr: Any) -> Optional[str]:
     ``flags`` is the one ``o%items(2)`` yields, i.e. ``inner`` for
     ``type(inner) :: items(4)`` inside ``outer``."""
     from src.hir.nodes import (HirVariable, HirArrayRef,
-                               HirMemberAccess)
+                               HirMemberAccess, HirSubstringRef)
     if isinstance(expr, HirVariable):
         return _symbol_struct_name(ctx, expr.name)
     if isinstance(expr, HirArrayRef):
+        return _symbol_struct_name(ctx, expr.name)
+    if isinstance(expr, HirSubstringRef):
+        # A SECTION designator (``T(:)``, ``T(2:)``) denotes elements of the
+        # same object, so the struct asked about is its BASE's — the section
+        # does not change the element's type.  Without this the member chain
+        # of ``T(:)%A(2:2)`` stopped here, ``_member_is_char_member``
+        # answered False, and the substring range was taken as an ELEMENT
+        # selection (measured: gap_dg_char_length_8's PR31197 case returned
+        # the whole component instead of its second character).
+        if expr.target is not None:
+            return _resolve_struct_name(ctx, expr.target)
         return _symbol_struct_name(ctx, expr.name)
     if isinstance(expr, HirMemberAccess):
         sname = _resolve_struct_name(ctx, expr.target)

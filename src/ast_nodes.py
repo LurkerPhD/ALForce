@@ -150,6 +150,7 @@ class Subroutine(ASTNode):
     entries: list = field(default_factory=list)
     alternate_returns: int = 0  # number of * alternate return labels
     is_entry: bool = False       # True when parsed from an ENTRY statement
+    result_name: str = ""        # ENTRY's RESULT(name) clause (empty if none)
     is_elemental: bool = False
     is_pure: bool = False
     is_bind_c: bool = False           # BIND(C): C calling convention
@@ -483,6 +484,12 @@ class Call(ASTNode):
     # The fact cannot be recovered downstream — the expression parser drops
     # the parentheses — so it is recorded where they are still visible.
     paren_args: list = field(default_factory=list)
+    # Indices into ``args`` written as ``%VAL(expr)`` — the legacy DEC/Intel
+    # vendor extension that passes the VALUE by value instead of by
+    # reference, whatever the callee declares.  Recorded as an INDEX because
+    # it is a property of the ARGUMENT SLOT, not of the expression: the
+    # expression is the ordinary one inside the parentheses.
+    by_val_args: list = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.CALL

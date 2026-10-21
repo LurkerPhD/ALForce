@@ -4517,6 +4517,7 @@ class FortranParser(_ExprMixin):
                 else:
                     char_kind, char_kind_name = self._parse_kind_selector()
             elif tok.value.upper() == "LEN":
+                saved = self.pos
                 self.advance()  # consume LEN
                 if self.match(TokenKind.OPERATOR, "="):
                     self.advance()
@@ -4524,13 +4525,22 @@ class FortranParser(_ExprMixin):
                     char_len, length_name, length_inquiry = val, ln, li
                     if lx is not None:
                         length_expr = lx
-                elif self.match(TokenKind.DELIMITER, "("):
-                    # Bare ``(LEN(sym))`` — the LEN inquiry IS the length.
-                    self.advance()  # consume (
-                    ln, li = self._parse_len_call_arg()
-                    char_len, length_name, length_inquiry = 0, ln, li
                 else:
-                    self.advance()
+                    # Bare ``LEN(sym)``.  It may be the WHOLE length or the
+                    # FIRST TERM of a specification expression
+                    # (``CHARACTER(LEN(sym)+3)``).  Consuming the ``(sym)``
+                    # group here and resuming at the ``+`` lost the inquiry
+                    # and left ``+3`` as the length (gap_dg_dependent_decls_1:
+                    # ``CHARACTER(LEN(y)+3) :: z`` declared width 3 instead
+                    # of len(y)+3).  ``_parse_len_value`` owns that decision
+                    # — it restores and re-parses the full expression when a
+                    # binary operator follows — so rewind and hand it the
+                    # LEN.
+                    self.pos = saved
+                    val, ln, li, lx = self._parse_len_value()
+                    char_len, length_name, length_inquiry = val, ln, li
+                    if lx is not None:
+                        length_expr = lx
             elif tok.kind in (TokenKind.INTEGER_LIT, TokenKind.IDENTIFIER,
                               TokenKind.KEYWORD, TokenKind.OPERATOR) \
                     or (tok.kind == TokenKind.DELIMITER
@@ -6156,12 +6166,27 @@ class FortranParser(_ExprMixin):
             params, alt_returns = self._parse_entry_params(")")
             if self.peek().kind == TokenKind.DELIMITER and self.peek().value == ")":
                 self.advance()
+        # ``ENTRY name(...) RESULT(result_name)`` — the entry's result
+        # variable, exactly as a FUNCTION's RESULT clause (F2018 R1535).
+        # Dropping it left the entry assigning to that variable while its
+        # C++ return slot stayed uninitialized (gap_dg_entry_14's m2/m3:
+        # ``entry ent(a) result(func2)`` returned garbage).
+        result_name = ""
+        if self.match(TokenKind.KEYWORD, "RESULT"):
+            self.advance()
+            if self.match(TokenKind.DELIMITER, "("):
+                self.advance()
+                if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                    result_name = self.advance().value
+                if self.match(TokenKind.DELIMITER, ")"):
+                    self.advance()
         self.skip_to_eol()
         entry = Subroutine(
             name=name,
             params=params,
             alternate_returns=alt_returns,
             is_entry=True,
+            result_name=result_name,
         )
         return entry
 
@@ -6745,6 +6770,7 @@ class FortranParser(_ExprMixin):
         alt_labels: list = []
         keyword_args: list = []
         paren_args: list = []
+        by_val_args: list = []
 
         # F2018 R1521: ``procedure-designator`` may be a data-ref's last
         # component (``CALL test%test(error)``).  Without this the ``%`` ended
@@ -6806,6 +6832,31 @@ class FortranParser(_ExprMixin):
                     _kw = str(self.peek().value).lower()
                     self.advance()  # the name
                     self.advance()  # '='
+                # ``%VAL(expr)`` — the legacy DEC/Intel extension: the actual
+                # crosses BY VALUE regardless of the callee's declaration.
+                # Without this branch ``%`` was read as a member chain, the
+                # whole actual was consumed as a data-ref and dropped, so the
+                # emitted call passed nullptr where the callee reads the value
+                # (gap_dg_c_by_val_5 SIGSEGV'd on the dereference).  The flag
+                # is recorded per ARGUMENT SLOT — the expression inside is an
+                # ordinary actual.
+                _by_val = False
+                _save_val = self.pos
+                _t = self.peek()
+                if (str(_t.value).upper() == "%VAL"
+                        or (str(_t.value) == "%"
+                            and self.pos + 1 < len(self.tokens)
+                            and str(self.tokens[self.pos + 1].value).upper()
+                            == "VAL")):
+                    _by_val = True
+                    if str(_t.value) == "%":
+                        self.advance()  # '%'
+                    self.advance()  # 'VAL'
+                    if self.match(TokenKind.DELIMITER, "("):
+                        self.advance()  # '('
+                    else:
+                        _by_val = False
+                        self.pos = _save_val
                 # Regular argument: use parse_expression to handle
                 # identifiers, literals, binary ops (2*5-4), etc.
                 # A parenthesized actual is an EXPRESSION, not a designator
@@ -6813,11 +6864,16 @@ class FortranParser(_ExprMixin):
                 _paren = (self.peek().kind == TokenKind.DELIMITER
                           and self.peek().value == "(")
                 expr = self.parse_expression()
+                if _by_val:
+                    if self.match(TokenKind.DELIMITER, ")"):
+                        self.advance()  # close the %VAL( group
                 if expr is not None:
                     if _kw is not None:
                         keyword_args.append((_kw, len(args)))
                     if _paren:
                         paren_args.append(len(args))
+                    if _by_val:
+                        by_val_args.append(len(args))
                     args.append(expr)
                 else:
                     break
@@ -6828,7 +6884,7 @@ class FortranParser(_ExprMixin):
 
         return Call(name=name, args=args, alternate_return_labels=alt_labels,
                     keyword_args=keyword_args, called_via=called_via,
-                    paren_args=paren_args)
+                    paren_args=paren_args, by_val_args=by_val_args)
 
     def _call_designator_is_component(self) -> bool:
         """True when a CALL's designator continues with a ``%`` component.

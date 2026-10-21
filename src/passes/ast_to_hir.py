@@ -733,7 +733,9 @@ class FortranASTToHIRPass(Pass):
                                                      polymorphic_names)
                 body_pos = len(body_stmts)  # position in the body where entry starts
                 entry_list.append(HirEntry(name=ename, params=entry_params,
-                                          body_index=body_pos))
+                                          body_index=body_pos,
+                                          result_name=(node.get("result_name")
+                                                       or "").lower()))
                 # Don't add the Subroutine node itself — _convert_body will filter it out
                 # (Subroutine/Function returns None from _convert_stmt).
                 # The body after this point belongs to the entry.
@@ -766,6 +768,7 @@ class FortranASTToHIRPass(Pass):
                 params=self._convert_params(entry.get("params", []),
                                             optional_names),
                 body_index=corrected_pos,
+                result_name=(entry.get("result_name") or "").lower(),
             ))
 
     def _build_hir_unit(self, unit: Dict[str, Any], kind: HirUnitKind, source_file: str,
@@ -2329,6 +2332,7 @@ class FortranASTToHIRPass(Pass):
             _ast_args = node.get("args", [])
             _kw_names = {i: n for n, i in (node.get("keyword_args") or [])}
             _paren_ast = set(node.get("paren_args") or [])
+            _by_val = set(node.get("by_val_args") or ())
             _hir_args: List[HirCallArg] = []
             _reorder: List[Any] = []
             for _i, _a in enumerate(_ast_args):
@@ -2339,7 +2343,8 @@ class FortranASTToHIRPass(Pass):
                     _reorder.append((_name.lower(), len(_hir_args)))
                 _hir_args.append(HirCallArg(
                     expr=self._convert_expr(_a),
-                    parenthesized=_i in _paren_ast))
+                    parenthesized=_i in _paren_ast,
+                    by_val=_i in _by_val))
             return HirCall(
                 name=node.get("name", "").lower(),
                 args=_hir_args,

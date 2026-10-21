@@ -266,6 +266,19 @@ def retbuf_name() -> str:
     return "f2c::retbuf"
 
 
+def char_length_fn_name() -> str:
+    """C++ name of the runtime helper that normalises a CHARACTER length.
+
+    A CHARACTER length type parameter shall be nonnegative (F2018 7.4.4.2),
+    but a specification EXPRESSION is ordinary integer arithmetic: gfortran
+    answers LEN == 0 for ``character(-huge(1)) :: c`` (gap_dg_pr85520), while
+    the computed value is negative and would reach the runtime's resize as a
+    huge size_t.  The lowering states the normalisation for every run-time
+    length it materializes, through this one name (铁律 2).
+    """
+    return "f2c::char_length"
+
+
 def resize_like_fn_name() -> str:
     """C++ name of the runtime helper that sizes an ALLOCATE object from an
     operand.

@@ -56,4 +56,13 @@ def result_slot_owner(hu: HirUnit, name: str) -> str:
     if low == unit or low in entry_names_of(hu) \
             or low == (getattr(hu, "result_name", "") or "").lower():
         return unit
+    # ``ENTRY name(...) RESULT(x)``: x is an entry's OWN result variable
+    # (F2018 R1541 — an entry has its own result clause, and it still denotes
+    # the function's one result variable).  Read from the entries themselves,
+    # the authority for what an ENTRY declares; without it an assignment to x
+    # stayed on a local and the returned slot was uninitialized
+    # (gap_dg_entry_14).
+    for _e in getattr(hu, "entries", []):
+        if low == (getattr(_e, "result_name", "") or "").lower():
+            return unit
     return ""

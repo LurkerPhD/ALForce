@@ -3683,15 +3683,23 @@ def _lower_counted_do(stmt: HirDoLoop, ctx: LowerContext, body: List[CppStatemen
     # that type — with default-INTEGER ones the step was truncated to
     # ``f2c_i4 _do_step = (0.1f)`` (zero) and the loop divided by it
     # (gap_dg_real_do_1).
+    #
+    # The control parameters take the DO VARIABLE's type (F2018 11.1.7.4.1
+    # converts them to its type and kind), so the trip-count arithmetic must
+    # be evaluated in that type, not in the default integer.  An
+    # INTEGER(KIND=8) variable ranged over 1e10..2e11 truncated both the step
+    # and the trip count to 32 bits before.
     _var_t = getattr(var_sym, 'cpp_type', None)
     if not (is_integer_cpp_type(_var_t) or is_float_cpp_type(_var_t)):
         _var_t = None
-    if _do_step_is_runtime(step_s) or is_float_cpp_type(_var_t):
-        # The control parameters take the DO VARIABLE's type (F2018
-        # 11.1.7.4.1 converts them to its type and kind), so the trip-count
-        # arithmetic must be evaluated in that type, not in the default
-        # integer.  An INTEGER(KIND=8) variable ranged over 1e10..2e11
-        # truncated both the step and the trip count to 32 bits before.
+    # The bound's DISTANCE from the end of the integer model decides whether
+    # the comparison form can increment past it (see
+    # ``_do_end_can_reach_model``); that distance is a property of the
+    # variable's own width, so the same type answers here.
+    if (_do_step_is_runtime(step_s) or is_float_cpp_type(_var_t)
+            or _do_end_can_reach_model(
+                stmt.end, end_s, step_s,
+                getattr(_var_t, 'size', None) or ctx.int_width)):
         return _lower_counted_do_tripcount(
             stmt, ctx, body, var, start_s, end_s, step_s,
             is_common_loop_var, _var_t)
@@ -3900,6 +3908,76 @@ def _do_step_is_runtime(step_s: Optional[str]) -> bool:
     special-cased ``-k`` as statically negative).
     """
     return _step_sign_class(step_s) == "runtime"
+
+
+def _int_model_limits(int_width: int) -> Tuple[int, int]:
+    """The (MIN, MAX) values of the build's default INTEGER kind."""
+    tmax = 2 ** (8 * int_width - 1) - 1
+    return -tmax - 1, tmax
+
+
+def _literal_int_value(rendered: Optional[str]) -> Optional[int]:
+    """The integer a rendered PURE numeric literal denotes, else None."""
+    if rendered is None:
+        return None
+    s = str(rendered).strip()
+    while len(s) >= 2 and s.startswith("(") and s.endswith(")"):
+        s = s[1:-1].strip()
+    compact = re.sub(r"\s+", "", s)
+    return int(compact) if re.match(r"^[+-]?\d+$", compact) else None
+
+
+def _mentions_intrinsic(node: Any, name: str) -> bool:
+    """True when *node* contains a call of the intrinsic *name*."""
+    from dataclasses import fields, is_dataclass
+    from src.hir.nodes import HirFunctionCall
+    if isinstance(node, HirFunctionCall):
+        if (node.name or "").lower() == name:
+            return True
+    if isinstance(node, (list, tuple)):
+        return any(_mentions_intrinsic(x, name) for x in node)
+    if is_dataclass(node):
+        return any(_mentions_intrinsic(getattr(node, f.name), name)
+                   for f in fields(node))
+    return False
+
+
+def _do_end_can_reach_model(end_hir: Any, end_s: Optional[str],
+                            step_s: Optional[str], int_width: int) -> bool:
+    """True when the fast comparison form can increment PAST the model.
+
+    Fortran fixes the trip count at entry (F2018 11.1.7.4.3), so the loop
+    control variable never leaves its integer model: the last executed
+    iteration's index IS the bound, and the value after termination is
+    whatever the standard's arithmetic gives — it is never computed by
+    incrementing a variable that already holds the model maximum.
+
+    The comparison/increment form ``for (i = start; i <= end; i += step)``
+    does increment it: after the final iteration ``i`` becomes ``end + step``,
+    which for ``DO I = HUGE(I)-10, HUGE(I), 2`` overflows signed INT_MAX (the
+    loop then never terminates — gap_dg_do_1 hung and died).  The form is
+    therefore sound only while ``end + step`` stays representable: with a
+    positive step the bound must be at least ``|step|`` below MAX, with a
+    negative step at least ``|step|`` above MIN.
+
+    ``HUGE(t)`` is the model maximum by definition (F2018 16.9.96), so a
+    bound expression mentioning it may reach the limit whatever the sign of
+    the surrounding arithmetic; a literal bound is answered by its own value.
+    A runtime step already routes to the trip-count loop, so this predicate
+    only needs the literal-step case.
+    """
+    cls = _step_sign_class(step_s)
+    if cls == "runtime":
+        return False                     # trip-count form already chosen
+    mag = _literal_int_value(step_s)
+    if mag is None:
+        mag = 1                          # absent step defaults to one
+    mag = abs(mag) or 1
+    tmin, tmax = _int_model_limits(int_width)
+    value = _literal_int_value(end_s)
+    if value is not None:
+        return (value > tmax - mag) if cls == "pos" else (value < tmin + mag)
+    return _mentions_intrinsic(end_hir, "huge")
 
 
 def _lower_counted_do_tripcount(stmt: HirDoLoop, ctx: LowerContext, body: List[CppStatement], var: str, start_s: str, end_s: str, step_s: Optional[str],
@@ -8371,7 +8449,7 @@ def _auto_len_expr(stmt: HirDeclaration, ctx: LowerContext) -> CppExpression:
     if stmt.length_expr is not None:
         expr = lower_expr(stmt.length_expr, ctx)
         if expr is not None:
-            return expr
+            return _char_length_of(expr)
     if stmt.length_name:
         if stmt.length_inquiry:
             # HirFunctionCall args are HirCallArg wrappers (the ABI-annotated
@@ -8384,10 +8462,23 @@ def _auto_len_expr(stmt: HirDeclaration, ctx: LowerContext) -> CppExpression:
         else:
             expr = lower_expr(HirVariable(name=stmt.length_name), ctx)
         if expr is not None:
-            return expr
+            return _char_length_of(expr)
     # Degenerate fallback (marker present but unusable): zero length keeps
     # the object valid; it cannot be a silently wrong nonzero constant.
     return CppLiteral(value="0")
+
+
+def _char_length_of(expr: CppExpression) -> CppExpression:
+    """Normalise a run-time CHARACTER length to its nonnegative value.
+
+    F2018 7.4.4.2 makes a length type parameter nonnegative, but the
+    specification expression is ordinary integer arithmetic and may compute a
+    negative value (``character(-huge(1)) :: c``); gfortran carries 0 for it.
+    The normalisation is the runtime's (``f2c::char_length``), named through
+    ``abi.names`` so lowering never spells a runtime name by hand.
+    """
+    from src.abi.names import char_length_fn_name
+    return CppFunctionCall(name=char_length_fn_name(), args=[expr])
 
 
 def _decl_emit_var(vname: str, sym: Any, cpp_type: Any, safe_name: str, gs_fallback: Any, ctx: LowerContext,

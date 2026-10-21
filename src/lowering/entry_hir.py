@@ -219,7 +219,8 @@ def _copy_entry_label_segments(pass_inst: Any, hu: HirUnit, ctx: PassContext,
                                  entry_hir_targets: Set[int],
                                  _assigned_targets: Dict[str, Set[int]],
                                  ename: str, has_alt_return: bool,
-                                 saved_unit_name: str) -> List[CppStatement]:
+                                 saved_unit_name: str,
+                                 entry_result_name: str = "") -> List[CppStatement]:
     """Copy GOTO-reachable pre-body/tail label segments into the entry body.
 
     The entry function only contains [body_index, end_idx).  Every GOTO
@@ -239,7 +240,7 @@ def _copy_entry_label_segments(pass_inst: Any, hu: HirUnit, ctx: PassContext,
         if _lbl:
             _label_positions[_lbl] = _i
     _saved = _entry_label_context(pass_inst, ename, saved_unit_name,
-                                  has_alt_return)
+                                  has_alt_return, entry_result_name)
     reachable = _reachable_label_closure(
         hu, body_index, end_idx, entry_hir_targets,
         _label_positions, _assigned_targets)
@@ -265,30 +266,38 @@ def _copy_entry_label_segments(pass_inst: Any, hu: HirUnit, ctx: PassContext,
 
 
 def _entry_label_context(pass_inst: Any, ename: str, saved_unit_name: str,
-                         has_alt_return: bool) -> Tuple[bool, str, str]:
+                         has_alt_return: bool,
+                         entry_result_name: str = ""
+                         ) -> Tuple[bool, str, str, str]:
     """Switch to the ENTRY lowering context for copied label segments.
 
     The copied label/tail segments live INSIDE the ENTRY function, so they
     must lower with the same context as the entry body: RETURN resolves to
     the shared ``_ret_<function>_`` result slot (a function and its entries
     have one result variable), while parent references resolve via
-    parent_unit_name.  Returns the saved context for restore.
+    parent_unit_name.  ``entry_result_name`` is the entry's own RESULT
+    variable, which the entry body assigns like a function result.
+    Returns the saved context for restore.
     """
     saved = (getattr(pass_inst, '_current_has_alt_return', False),
              getattr(pass_inst, '_current_unit_name', ''),
-             getattr(pass_inst, '_current_parent_unit_name', ''))
+             getattr(pass_inst, '_current_parent_unit_name', ''),
+             getattr(pass_inst, '_current_result_name', ''))
     pass_inst._current_has_alt_return = has_alt_return
     pass_inst._current_unit_name = ename
     pass_inst._current_parent_unit_name = saved_unit_name
+    pass_inst._current_result_name = (entry_result_name or '').lower()
     pass_inst._invalidate_lctx()
     return saved
 
 
-def _restore_entry_context(pass_inst: Any, saved: Tuple[bool, str, str]) -> None:
+def _restore_entry_context(pass_inst: Any,
+                           saved: Tuple[bool, str, str, str]) -> None:
     """Restore the parent-unit lowering context after label copying."""
     pass_inst._current_has_alt_return = saved[0]
     pass_inst._current_unit_name = saved[1]
     pass_inst._current_parent_unit_name = saved[2]
+    pass_inst._current_result_name = saved[3]
     pass_inst._invalidate_lctx()
 
 
@@ -551,7 +560,7 @@ def _build_entry_body(b: _EntryBuild) -> None:
     b.end_idx, b.found_alt_return = _entry_body_range(b.hu, b.body_index)
     b.entry_body = _lower_entry_body(
         b.pass_inst, b.hu, b.ctx, b.entry_declared, b.body_index, b.end_idx,
-        b.ename, b.has_alt_return, b.saved_unit_name)
+        b.ename, b.has_alt_return, b.saved_unit_name, b.entry.result_name)
 
 
 def _build_entry_locals(b: _EntryBuild) -> None:
@@ -614,7 +623,8 @@ def _build_entry_labels(b: _EntryBuild) -> None:
     b.label_stmts = _copy_entry_label_segments(
         b.pass_inst, b.hu, b.ctx, b.entry_declared, b.body_index, b.end_idx,
         _entry_goto_targets(b.hu, b.body_index, b.end_idx, assigned_targets),
-        assigned_targets, b.ename, b.has_alt_return, b.saved_unit_name)
+        assigned_targets, b.ename, b.has_alt_return, b.saved_unit_name,
+        b.entry.result_name)
 
 
 def _assemble_entry_body(b: _EntryBuild) -> None:
@@ -1065,7 +1075,8 @@ def _entry_body_range(hu: HirUnit, body_index: int) -> Tuple[int, bool]:
 def _lower_entry_body(pass_inst: Any, hu: HirUnit, ctx: PassContext,
                       entry_declared: Dict[str, CppType], body_index: int,
                       end_idx: int, ename: str, has_alt_return: bool,
-                      saved_unit_name: str) -> List[CppStatement]:
+                      saved_unit_name: str,
+                      entry_result_name: str = "") -> List[CppStatement]:
     """Lower HIR statements [body_index, end_idx) as the ENTRY body.
 
     Sets the ENTRY lowering context (unit name, parent unit, alt-return
@@ -1074,6 +1085,7 @@ def _lower_entry_body(pass_inst: Any, hu: HirUnit, ctx: PassContext,
     """
     entry_body: List[CppStatement] = []
     saved_parent_unit_name = getattr(pass_inst, '_current_parent_unit_name', '')
+    saved_result_name = getattr(pass_inst, '_current_result_name', '')
     # The body being lowered is the HOST unit's: the result-slot question
     # (``result_slot_owner``) and the declared-type authority both read this,
     # and a function and its entries share ONE result variable — leaving it
@@ -1084,6 +1096,12 @@ def _lower_entry_body(pass_inst: Any, hu: HirUnit, ctx: PassContext,
     pass_inst._current_hu = hu
     pass_inst._current_parent_unit_name = saved_unit_name
     pass_inst._current_unit_name = ename
+    # ``ENTRY name(...) RESULT(x)``: x is THIS entry's result variable, so an
+    # assignment to it in the entry body must reach the C++ return slot
+    # ``_ret_<entry>_`` (``_ret_var_name`` reads ctx.result_name).  Without
+    # it the assignment stayed on a local x and the return slot was
+    # uninitialized (gap_dg_entry_14).
+    pass_inst._current_result_name = (entry_result_name or '').lower()
     # An ENTRY shares the parent unit's symbol scope: keep the scoped table on
     # the parent so the entry's own params (registered is_dummy there) and the
     # shared parent locals both resolve via lookup.
@@ -1105,6 +1123,7 @@ def _lower_entry_body(pass_inst: Any, hu: HirUnit, ctx: PassContext,
     pass_inst._current_unit_name = saved_unit_name
     pass_inst._current_parent_unit_name = saved_parent_unit_name
     pass_inst._current_hu = saved_current_hu
+    pass_inst._current_result_name = saved_result_name
     ctx.global_symbols.set_current_unit(
         saved_unit_name, file_id=getattr(pass_inst, '_current_file_id', '') or "")
     pass_inst._invalidate_lctx()  # parent context restored

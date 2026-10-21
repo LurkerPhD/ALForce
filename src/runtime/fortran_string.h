@@ -1913,6 +1913,18 @@ inline fstring<0>* char_array_elems(const Src& src) {
     }
 }
 
+// ── A CHARACTER length is NONNEGATIVE (F2018 7.4.4.2) ─────────
+// A length type parameter "shall be nonnegative", and a specification
+// expression evaluates to whatever integer arithmetic gives: gfortran answers
+// LEN == 0 for ``character(-huge(1)) :: c`` (gap_dg_pr85520).  Every run-time
+// length the lowering materializes for an automatic / deferred CHARACTER
+// object passes through here, so a computed negative value can never reach a
+// resize and throw std::length_error.
+template<typename I>
+inline size_t char_length(I v) {
+    return v > I(0) ? static_cast<size_t>(v) : size_t(0);
+}
+
 // ── Deferred-length (dynamic) Fortran string ──────────────────
 // CHARACTER(LEN=:), ALLOCATABLE — the length type parameter is deferred
 // until the variable is allocated via

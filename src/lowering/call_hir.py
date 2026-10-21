@@ -1487,6 +1487,7 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
                         left=_sec_lhs, op=" = ",
                         right=CppVariableRef(name=_sec_tmp))))
 
+        from src.intrinsics import INTRINSIC_NAMES as _INTRINSIC_NAMES
         wrapped, xtra, temp_counter, second = wrap_call_arg(
             abi, arg_expr, ea, temp_counter,
             char_len=chl, is_raw_ptr=is_raw_ptr,
@@ -1509,7 +1510,19 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
                              or ctx.global_symbols.is_dummy_param(
                                  ea.name.lower())),
             poly_rank=getattr(a, 'poly_rank', 0),
-            int_width=ctx.int_width, real_width=ctx.real_width)
+            int_width=ctx.int_width, real_width=ctx.real_width,
+            post_stmts=post_stmts,
+            # "This name denotes an INTRINSIC here" — the rule
+            # ExprTypeResolutionPass types a bare intrinsic name by: the
+            # scope holds no entity of the spelling but the INTRINSIC
+            # statement's.  A unit's own procedure sharing an intrinsic's
+            # name is a linker symbol and keeps the ordinary address.
+            is_intrinsic_actual=(
+                isinstance(ea, _HirVar) and bool(ea.name)
+                and ((ctx.global_symbols.get(ea.name.lower()) is None)
+                     or getattr(ctx.global_symbols.get(ea.name.lower()),
+                                'is_intrinsic_name', False))
+                and ea.name.upper() in _INTRINSIC_NAMES))
         if absent_slot is not None and abi == "scalar" \
                 and not callee_dummy_is_descriptor and _absent_is_scalar:
             # A scalar dummy's ABI slot IS the address of its value, so the

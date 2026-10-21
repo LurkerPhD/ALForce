@@ -15,12 +15,12 @@ from typing import Any, List, Optional, Tuple
 from src.abi.arg_classes import require_arg_abi
 from src.abi.calling import char_array_elem_len, char_array_runtime_elem_len
 from src.cpp_ir.expressions import (
-    CppExpression, CppDataRef, CppAddrOf, CppF2CArg,
+    CppExpression, CppDataRef, CppAddrOf, CppF2CArg, CppBinaryOp,
     CppReinterpretCast, CppVariableRef, CppLiteral,
     CppFunctionCall, CppMethodCall, CppStringLiteral,
     CppSliceRef, CppSubstringRef, is_one_literal,
 )
-from src.cpp_ir.nodes import CppStatement, CppVarDecl
+from src.cpp_ir.nodes import CppStatement, CppVarDecl, CppExprStmt
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppPointerType, CppType,
                                   is_numeric_fundamental_cpp_type,
                                   is_scalar_descriptor_type)
@@ -482,6 +482,8 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
                   int_width: int = 4,
                   real_width: int = 4,
                   poly_rank: int = 0,
+                  post_stmts: Optional[List[CppStatement]] = None,
+                  is_intrinsic_actual: bool = False,
                   ) -> Tuple[CppExpression, List[CppStatement], int, Optional[CppExpression]]:
     """Wrap a lowered call argument with ABI-appropriate CppIR wrappers.
 
@@ -528,6 +530,37 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
     tc = temp_counter
 
     if abi == "char_star":
+        # A CHARACTER actual SHORTER than the dummy's declared length.
+        # F2018 15.5.2.4: the dummy is associated with a temporary of its
+        # OWN length (the actual's characters followed by blanks), and on
+        # return the actual receives the leading characters of that
+        # temporary — so a longer dummy WRITES BEYOND a shorter actual if
+        # the storage is shared.  Passing the actual's buffer directly made
+        # ``character(len=20) :: y`` write 20 bytes into a 10-byte
+        # ``character(len=10) :: x``: glibc's fortify check aborted the
+        # program ("*** buffer overflow detected ***", gap_dg_whole_file_4).
+        # The pair of temporaries is the association the standard defines —
+        # copy-in before the call, copy-back (truncating) after it.
+        _actual_len = _declared_char_len(actual_cpp_type, declared_cpp_type)
+        if char_len > 0 and _actual_len and _actual_len < char_len \
+                and isinstance(arg_expr, CppVariableRef) \
+                and not is_const_lvalue:
+            from src.type_mapping import fstring_type_name as _fstn
+            tc += 1
+            _tname = f"_f2c_chararg_{tc}"
+            extra_stmts.append(CppVarDecl(
+                name=_tname,
+                type=CppFundamentalType("auto", 0),
+                init_expr=CppFunctionCall(name=_fstn(char_len),
+                                          args=[arg_expr])))
+            if post_stmts is not None:
+                # The assignment rule pads/truncates to the ACTUAL's length
+                # (F2018 10.2.1.3), which is the copy-back the standard
+                # specifies.
+                post_stmts.append(CppExprStmt(expr_obj=CppBinaryOp(
+                    left=arg_expr, op=" = ", right=CppVariableRef(name=_tname))))
+            return (CppDataRef(inner=CppVariableRef(name=_tname)),
+                    extra_stmts, tc, CppLiteral(value=str(char_len)))
         return _wrap_char_star(arg_expr, ea, temp_counter, char_len,
                                callee_is_assumed_char, is_const_lvalue,
                                is_bare_c_array, is_raw_ptr,
@@ -820,7 +853,9 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
             char_array_elem_len(actual_cpp_type))
         return wrapped, extra_stmts, tc, second_arg
     if abi == "external_func":
-        return _wrap_external_func(ea, proc_mod_name), extra_stmts, tc, None
+        return (_wrap_external_func(ea, proc_mod_name, int_width, real_width,
+                                    is_intrinsic_actual),
+                extra_stmts, tc, None)
     if abi == "contained_proc":
         # An INTERNAL procedure actual: the closure object's address, which
         # has no linker symbol (see ``_wrap_contained_proc``).
@@ -873,13 +908,148 @@ def named_procedure_address(name: str, mod_name: str = "") -> CppExpression:
         inner=CppAddrOf(inner=CppVariableRef(name=sym)))
 
 
-def _wrap_external_func(ea: object, mod_name: str = "") -> CppExpression:
+def _wrap_external_func(ea: object, mod_name: str = "",
+                        int_width: int = 4,
+                        real_width: int = 4,
+                        is_intrinsic_actual: bool = False) -> CppExpression:
     """Wrap a named procedure argument as a ``void*`` function pointer.
 
     See ``named_procedure_address`` — this is that spelling applied to the
-    argument's own name.
+    argument's own name.  An INTRINSIC name is answered by
+    ``intrinsic_procedure_address`` instead: it denotes an intrinsic
+    PROCEDURE (F2018 16.9), whose address is a thunk with that procedure's
+    interface — no symbol of the spelling ``dacos_`` exists anywhere.
+    *is_intrinsic_actual* is the CALLER's answer to "this name denotes an
+    intrinsic here" (the symbol table's own rule: no data entity of that
+    spelling, so the intrinsic applies) — a unit's own procedure that merely
+    shares an intrinsic's name is a linker symbol and keeps the ordinary
+    address.
     """
-    return named_procedure_address(getattr(ea, 'name', '') or "", mod_name)
+    name = getattr(ea, 'name', '') or ""
+    if is_intrinsic_actual and not mod_name:
+        addr = intrinsic_procedure_address(name, int_width, real_width)
+        if addr is not None:
+            return addr
+    return named_procedure_address(name, mod_name)
+
+
+def intrinsic_procedure_address(name: str, int_width: int = 4,
+                                real_width: int = 4) -> Optional[CppExpression]:
+    """The ``void*`` code address of the INTRINSIC procedure *name*, or None.
+
+    A Fortran intrinsic written where a procedure is expected denotes the
+    intrinsic PROCEDURE, whose interface the standard fixes
+    (``intrinsics.INTRINSIC_PROCEDURE_SIGNATURES``).  This ABI passes a
+    procedure actual as an address the callee calls with one ``void*`` per
+    dummy (the actual's address) plus one per hidden CHARACTER length, so
+    the address must have that shape — the runtime helpers take values.
+    The thunk is a CAPTURELESS lambda (``+[]...``, whose address is stable
+    for the whole program) cast to ``void*``, the same representation
+    ``external_func`` has always had; the body applies the intrinsic's own
+    runtime helper (``FORTRAN_INTRINSIC_TO_C``) to the dereferenced
+    arguments, so the two spellings of one intrinsic cannot diverge.
+
+    CHARACTER arguments arrive as (data, length) pairs, the ABI's hidden
+    length being an integer carried through a ``void*`` slot — the same
+    convention the callee-side call is emitted with.  ``LEN`` answers that
+    length; ``INDEX`` builds the two ``fstring_view``s the runtime helper
+    takes.
+
+    None when the name is not in the signature table: a name this module
+    knows nothing about keeps the caller's historical address rather than a
+    guessed signature.
+    """
+    from src.intrinsics import (INTRINSIC_PROCEDURE_SIGNATURES as _SIG,
+                                runtime_name as _rn)
+    from src.abi.names import (complex_ctor_name, default_int_type_name,
+                               default_real_type_name)
+    from src.type_mapping import fstring_view_type_name
+    sig = _SIG.get((name or "").upper())
+    if sig is None:
+        return None
+    from src.cpp_ir.expressions import (CppLambdaExpr, CppStaticCast,
+                                        CppUnaryOp)
+
+    _INT = default_int_type_name(int_width)
+    _types = {
+        "real": default_real_type_name(real_width),
+        "dbl": "double",
+        "int": _INT,
+        "cplx": complex_ctor_name(False),
+        "dcplx": complex_ctor_name(True),
+    }
+
+    # The slot ORDER is the ABI's, not the Fortran interface's: every
+    # explicit argument first, then the hidden CHARACTER lengths (see the
+    # call site this thunk is handed to — ``fn(val1.data(), val2.data(),
+    # len1, len2)``).
+    data_params: List[str] = []
+    len_params: List[str] = []
+    args: List[CppExpression] = []
+    #: The DATA expression of each CHARACTER argument, in written order;
+    #: the hidden length slots are appended below, after every explicit one.
+    char_data: List[CppExpression] = []
+    for kind in sig[1]:
+        if kind == "char":
+            data_p = f"void* _a{len(data_params) + len(len_params)}"
+            data_params.append(data_p)
+            # The CHARACTER's characters are a ``char*`` once dereferenced
+            # through the ABI's void* slot.
+            data = CppStaticCast(target_type="char*",
+                                 inner=CppVariableRef(
+                                     name=data_p.split()[-1]))
+            char_data.append(data)
+            continue
+        p = f"void* _a{len(data_params) + len(len_params)}"
+        data_params.append(p)
+        args.append(CppUnaryOp(
+            op="*",
+            operand=CppStaticCast(
+                target_type=_types[kind] + "*",
+                inner=CppVariableRef(name=p.split()[-1]))))
+    char_slots: List[Tuple[CppExpression, CppExpression]] = []
+    if char_data:
+        # A hidden length crosses as an integer in a ``void*`` slot.
+        char_len_params = [
+            f"void* _a{len(data_params) + i}"
+            for i in range(len(char_data))]
+        len_params.extend(char_len_params)
+        char_slots = [
+            (d, CppStaticCast(
+                target_type="size_t",
+                inner=CppFunctionCall(
+                    name="reinterpret_cast<uintptr_t>",
+                    args=[CppVariableRef(name=p.split()[-1])])))
+            for d, p in zip(char_data, char_len_params)]
+    params = data_params + len_params
+
+    upper = (name or "").upper()
+    if char_slots:
+        # LEN is the hidden length itself; INDEX searches its first
+        # CHARACTER operand, so both operands become the views the runtime
+        # helper is written against.
+        if upper == "LEN":
+            body: CppExpression = CppStaticCast(target_type=_INT,
+                                                inner=char_slots[0][1])
+        elif upper == "INDEX":
+            views = [CppFunctionCall(name=fstring_view_type_name(),
+                                     args=[d, ln]) for (d, ln) in char_slots]
+            body = CppFunctionCall(
+                name=_rn(upper, int_width, real_width),
+                args=[views[0],
+                      CppFunctionCall(name="std::string",
+                                      args=[views[1].args[0],
+                                            views[1].args[1]])])
+        else:  # pragma: no cover - the table has no other CHARACTER entry
+            return None
+    else:
+        body = CppFunctionCall(name=_rn(upper, int_width, real_width),
+                               args=args)
+
+    thunk = CppLambdaExpr(capture="", params=params, body=body,
+                          return_type=_types[sig[0]])
+    return CppReinterpretCast(target_type="void*",
+                              inner=CppUnaryOp(op="+", operand=thunk))
 
 
 def contained_proc_address(name: str) -> CppExpression:

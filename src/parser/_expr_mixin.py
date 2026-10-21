@@ -21,6 +21,27 @@ if TYPE_CHECKING:
     from src.lexer.lexer import Token
 
 
+def _literal_is_double(part: Any) -> bool:
+    """True when *part* is a DOUBLE PRECISION literal constant."""
+    return isinstance(part, Literal) and (
+        getattr(part, 'lit_type', '') == "DOUBLE"
+        or int(getattr(part, 'kind', 0) or 0) > 4)
+
+
+def _complex_literal_type(left: Any, right: Any) -> str:
+    """The type a ``(re, im)`` primary denotes: COMPLEX or DOUBLE_COMPLEX.
+
+    F2018 7.6: a complex literal's kind is that of its parts — ``(1.2d0,
+    -4.d0)`` is DOUBLE COMPLEX, ``(1.2, -4.)`` is default COMPLEX.  Reading
+    it off the components is what keeps ``lit_type`` (the one field the
+    literal's lowering and typing consult) from overriding the source's own
+    kind and emitting a single-precision constructor for a double literal.
+    """
+    return ("DOUBLE_COMPLEX"
+            if _literal_is_double(left) or _literal_is_double(right)
+            else "COMPLEX")
+
+
 class _ExprHost:
     """The host contract this mixin requires — declared, not just documented.
 
@@ -223,7 +244,8 @@ class _ExprMixin(_ExprHost):
                 self.advance()
                 right = self.parse_expression(stop_at_logical=stop_at_logical)
                 self.expect(TokenKind.DELIMITER, ")")
-                return Literal(value=(left, right), lit_type="COMPLEX")
+                return Literal(value=(left, right),
+                               lit_type=_complex_literal_type(left, right))
             self.expect(TokenKind.DELIMITER, ")")
             # A parenthesized primary is an EXPRESSION, not the designator it
             # encloses (F2018 R1001/R1002, 9.4.2): ``(x)`` has a value but no

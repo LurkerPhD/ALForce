@@ -2140,6 +2140,86 @@ INTRINSIC_INIT_LIST_ARGS = {
     "RESHAPE": frozenset({1, 2, 3}),
 }
 
+#: Intrinsics whose ACTUAL arguments must all be evaluated IN SOURCE ORDER
+#: before the call, with the runtime entry point and the operand aggregate
+#: they are routed through.
+#:
+#: F2018 16.9.129 (MERGE) evaluates every argument — the mask selects which
+#: VALUE is returned, not which source is evaluated — so a source with an
+#: observable side effect runs either way, and its position in the output is
+#: observable.  C++ leaves a call's argument evaluation order unspecified
+#: (gcc runs them right-to-left); aggregate initialization is sequenced in
+#: declaration order, so the actuals cross through ``merge_operands`` and the
+#: entry point receives values.  Fortran makes argument order
+#: processor-dependent (F2018 15.5.2.4); the order implemented is the
+#: reference compiler's, TSOURCE then FSOURCE then MASK.
+#:
+#: Read by ``expr_hir._lower_intrinsic_call`` — the table lives here for the
+#: same reason every other Fortran→C++ name does (AGENTS.md rule 2).
+ORDERED_ARGUMENT_INTRINSICS = {
+    "MERGE": ("f2c::merge_ordered", "f2c::merge_operands"),
+}
+
+# ── An INTRINSIC used as a PROCEDURE ───────────────────────────────
+#: The Fortran interface of an intrinsic written where a PROCEDURE is
+#: expected (``call test_d(dacos, ...)``, ``procedure(f), pointer :: p =>
+#: abs``).  A name that denotes an intrinsic procedure has an interface the
+#: standard fixes (F2018 16.9, the specific name's own argument list), and
+#: this ABI passes a procedure ACTUAL as a code address that the callee calls
+#: with one ``void*`` per dummy (the actual's address) plus one per hidden
+#: CHARACTER length.  The runtime helpers (``std::acos``, ``f2c::abs``, ...)
+#: take VALUES, so the address handed over must be a thunk with the Fortran
+#: signature — otherwise the emitted ``&dacos_`` named an identifier no
+#: declaration creates (measured: gap_dg_specifics_1, gap_dg_whole_file_8,
+#: gap_dg_intrinsic_actual_4).
+#:
+#: Values are ``(result kind, argument kinds)``.  Kinds name a FORTRAN type,
+#: resolved against the file's flags by the consumer:
+#:
+#:   ``real``  default REAL (follows -r8)      ``dbl``   DOUBLE PRECISION
+#:   ``int``   default INTEGER (follows -i8)   ``cplx``  default COMPLEX
+#:   ``dcplx`` DOUBLE COMPLEX                  ``char``  CHARACTER(LEN=*)
+#:
+#: The SPECIFIC names are listed beside their generic twin because a
+#: program may name either (F2018 16.9's index pairs DCOS with COS), and the
+#: kind each fixes is the pair's whole point.  An intrinsic missing here has
+#: no thunk; the caller keeps the historical (broken) address rather than a
+#: guessed signature.
+INTRINSIC_PROCEDURE_SIGNATURES: Dict[str, Tuple[str, Tuple[str, ...]]] = {
+    # REAL(4) → REAL(4): the elementary functions and the rounding ones.
+    **{n: ("real", ("real",)) for n in (
+        "ABS", "AINT", "ANINT", "ACOS", "ACOSH", "ASIN", "ASINH", "ATAN",
+        "ATANH", "COS", "SIN", "TAN", "COSH", "SINH", "TANH", "ALOG",
+        "ALOG10", "EXP")},
+    # DOUBLE PRECISION → DOUBLE PRECISION: the D-prefixed specifics.
+    **{n: ("dbl", ("dbl",)) for n in (
+        "DABS", "DINT", "DNINT", "DACOS", "DACOSH", "DASIN", "DASINH",
+        "DATAN", "DATANH", "DCOS", "DSIN", "DTAN", "DCOSH", "DSINH",
+        "DTANH", "DLOG", "DLOG10", "DEXP")},
+    # Two REAL operands.
+    **{n: ("real", ("real", "real")) for n in ("SIGN", "AMOD", "DIM")},
+    **{n: ("dbl", ("dbl", "dbl")) for n in ("DSIGN", "DMOD", "DDIM")},
+    # DPROD is the odd one: its RESULT is DOUBLE PRECISION but both operands
+    # are default REAL (F2018 16.9.70), so the two kinds are not the same.
+    "DPROD": ("dbl", ("real", "real")),
+    # INTEGER results.
+    "NINT": ("int", ("real",)),
+    "IDNINT": ("int", ("dbl",)),
+    "IABS": ("int", ("int",)),
+    **{n: ("int", ("int", "int")) for n in ("ISIGN", "IDIM", "MOD")},
+    "LEN": ("int", ("char",)),
+    "INDEX": ("int", ("char", "char")),
+    # COMPLEX → COMPLEX.
+    **{n: ("cplx", ("cplx",))
+       for n in ("CONJG", "CCOS", "CEXP", "CLOG", "CSIN", "CSQRT")},
+    **{n: ("dcplx", ("dcplx",))
+       for n in ("DCONJG", "CDCOS", "CDEXP", "CDLOG", "CDSIN", "CDSQRT",
+                 "ZCOS", "ZEXP", "ZLOG", "ZSIN", "ZSQRT")},
+    # COMPLEX → REAL (the modulus and the imaginary part).
+    **{n: ("real", ("cplx",)) for n in ("CABS", "AIMAG")},
+    **{n: ("dbl", ("dcplx",)) for n in ("CDABS", "ZABS", "DIMAG")},
+}
+
 #: C++ names for the SUBROUTINE-form builtins whose Fortran name is not an
 #: intrinsic in the EXPRESSION table (``FORTRAN_INTRINSIC_TO_C``).
 #:

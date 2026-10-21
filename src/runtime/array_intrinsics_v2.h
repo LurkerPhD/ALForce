@@ -5158,4 +5158,46 @@ inline auto merge(const A& tsource, const B& fsource, const L& mask) {
     return merge(tsource.to_arr(), fsource.to_arr(), mask);
 }
 
+// ── MERGE's arguments, evaluated in SOURCE ORDER ─────────────────────
+// F2018 16.9.129 makes every argument of MERGE evaluated — the mask does
+// not choose WHICH source is evaluated, it only chooses which value is
+// returned — so a source with an observable side effect runs whether or
+// not it is selected.  C++ leaves the evaluation order of a call's
+// arguments unspecified, and gcc evaluates them right-to-left, so
+// ``f2c::merge(tstuff(), fstuff(), mask)`` ran the FSOURCE first and the
+// printed order was the reverse of the reference's (its TSOURCE-then-
+// FSOURCE).  Argument order within a Fortran call is processor-dependent,
+// so the order implemented here is the reference compiler's: TSOURCE,
+// FSOURCE, MASK.
+//
+// Aggregate initialization IS sequenced in declaration order, so the
+// operands cross through this one step; the call then sees only values.
+// The deduction guide is what lets C++17 deduce the three types from the
+// braced list (an aggregate gets no implicit guides before C++20), and
+// the members are REFERENCES so an array operand is not copied twice.
+template<typename A, typename B, typename M>
+struct merge_operands {
+    const A& tsource;
+    const B& fsource;
+    const M& mask;
+};
+template<typename A, typename B, typename M>
+merge_operands(const A&, const B&, const M&) -> merge_operands<A, B, M>;
+
+// The operands are handed on exactly as a direct call would hand them: an
+// ARRAY-typed argument decays to a pointer (a CHARACTER literal is the
+// common case, and ``merge(const char*, const char*, L)`` in fortran_string.h
+// is the overload it selects), everything else is passed by reference so an
+// array VALUE is not copied.
+template<typename A>
+inline const A& _merge_operand(const A& v) { return v; }
+template<size_t N>
+inline const char* _merge_operand(const char (&v)[N]) { return v; }
+
+template<typename A, typename B, typename M>
+inline decltype(auto) merge_ordered(const merge_operands<A, B, M>& o) {
+    return merge(_merge_operand(o.tsource), _merge_operand(o.fsource),
+                 o.mask);
+}
+
 } // namespace f2c

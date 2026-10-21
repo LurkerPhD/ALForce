@@ -1984,7 +1984,11 @@ def _resolve_literal(expr: HirLiteral, target_cpp_type: Optional[Any], param_val
         # One spelling for the constant text, shared with the ``//`` /
         # ``CHAR``-family folds below (see ``_char_literal_to_cpp``).
         return _const_char_literal(expr, param_values, renames)
-    if lit_type == "COMPLEX":
+    if lit_type in ("COMPLEX", "DOUBLE_COMPLEX"):
+        # Both spellings are a complex literal: the parser states the KIND
+        # from the components (F2018 7.6), so ``(0.0_dp, 0.0_dp)`` arrives
+        # as DOUBLE_COMPLEX — and reading only the default-kind spelling
+        # rendered the component NODES as text, which is not C++.
         if isinstance(value, (list, tuple)) and len(value) >= 2:
             re_str = resolve_hir_param_expr(value[0], param_values,
                                             renames=renames)

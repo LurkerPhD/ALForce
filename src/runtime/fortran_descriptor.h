@@ -2565,10 +2565,16 @@ inline auto to_array_like(const implied_do<Func, R>& ido, const A& like) {
 // is what ``is_ac_array_value_v`` separates from the CHARACTER scalars, which
 // share the container shape for an unrelated reason.
 // ── The LENGTH of one ac-value, for a CHARACTER constructor ─────────
-// F2018 7.4.4.2: a CHARACTER array constructor's LEN type parameter is the
-// maximum of its ac-values' lengths.  Each shape answers with what carries
-// the fact — a fixed ``fstring<N>`` states N in its type, a view/dynamic
-// string reports its own length, and a literal/``std::string`` is measured.
+// F2018 7.8: a CHARACTER array constructor's LEN type parameter is that of
+// its FIRST ac-value — the constructor's type and type parameters are those
+// of the first element, and every other value is converted to it (padded or
+// truncated, as CHARACTER assignment does).  Measured against gfortran:
+// ``(/ ('abc'(j:j), j=1,3) /)`` is three length-1 values, while
+// ``(/ ('abc'(j:1), j=3,1,-1) /)`` states length 0 from its first element
+// and every value — including the last, which is 'a' on its own — converts
+// to zero characters.  Each shape answers with what carries the fact — a
+// fixed ``fstring<N>`` states N in its type, a view/dynamic string reports
+// its own length, and a literal/``std::string`` is measured.
 template <size_t N>
 inline size_t ac_char_len(const fstring<N>&) { return N; }
 // The view/dynamic shapes are only FORWARD-declared in this header, so these
@@ -2596,13 +2602,19 @@ inline arr<T, 1> ac_values(const std::tuple<Pieces...>& pieces) {
     // A CHARACTER element whose LENGTH is a run-time value (``fstring_dyn``)
     // starts out ZERO wide, and its assignment copies while PADDING/TRUNCATING
     // to the length it already has — so assigning into a fresh element stored
-    // nothing at all.  F2018 7.4.4.2 fixes the constructor's length type
-    // parameter as the MAXIMUM of its ac-values' lengths, so each value is
-    // first given its own width and the whole list is padded to the widest
-    // afterwards.  A numeric (or fixed-length) element is unaffected: its
-    // width is its type.
+    // nothing at all.  Each value is therefore first given its own width.
+    // F2018 7.8 then fixes the constructor's length parameter as that of the
+    // FIRST ac-value, so the whole list is converted to that width afterwards
+    // (padding or truncating — see ``char_width``).  A numeric (or
+    // fixed-length) element is unaffected: its width is its type.
     constexpr bool kDynamicChar = std::is_same_v<T, fstring_dyn>;
-    size_t widest = 0;
+    size_t first_len = 0;
+    bool have_first = false;
+    auto note_first = [&](size_t n) {
+        if constexpr (kDynamicChar) {
+            if (!have_first) { first_len = n; have_first = true; }
+        }
+    };
     // ONE element walk for every array-shaped ac-value: a container reports
     // its own ``data()``/``capacity()``, and anything else that is an array
     // OPERAND — a part reference (``x%z``, ``x%z%re``), a section proxy —
@@ -2615,7 +2627,7 @@ inline arr<T, 1> ac_values(const std::tuple<Pieces...>& pieces) {
             T elem{};
             if constexpr (kDynamicChar) {
                 elem.resize(ac_char_len(d[i]));
-                if (ac_char_len(d[i]) > widest) widest = ac_char_len(d[i]);
+                note_first(ac_char_len(d[i]));
             }
             elem = static_cast<T>(d[i]);
             buf.push_back(elem);
@@ -2633,7 +2645,7 @@ inline arr<T, 1> ac_values(const std::tuple<Pieces...>& pieces) {
                 T elem{};
                 if constexpr (kDynamicChar) {
                     elem.resize(ac_char_len(v));
-                    if (ac_char_len(v) > widest) widest = ac_char_len(v);
+                    note_first(ac_char_len(v));
                 }
                 elem = v;
                 buf.push_back(elem);
@@ -2641,8 +2653,18 @@ inline arr<T, 1> ac_values(const std::tuple<Pieces...>& pieces) {
         }), ...);
     }, pieces);
     if constexpr (kDynamicChar) {
-        for (auto& e : buf)
-            if (e.len() < widest) e.resize(widest);
+        // Convert every value to the constructor's own length (F2018 7.8):
+        // ``resize`` alone would BLANK the element, so the content is
+        // re-assigned into a correctly sized element (``assign`` is the
+        // conforming copy — pad or truncate).
+        for (auto& e : buf) {
+            if (have_first && e.len() != first_len) {
+                T t{};
+                t.resize(first_len);
+                t.assign(e.data(), e.len());
+                e = std::move(t);
+            }
+        }
     }
     arr<T, 1> r(static_cast<int>(buf.size()));
     std::copy(buf.begin(), buf.end(), r.data());

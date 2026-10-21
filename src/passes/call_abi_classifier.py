@@ -830,6 +830,21 @@ class CallABIClassifierPass(Pass):
         # module defines (``gap_generic_dispatch_nonvalue_actual``).
         if _code_address_dummy:
             return "external_func"
+        # An INTRINSIC name written as an actual denotes the intrinsic
+        # PROCEDURE (F2018 16.9 + 15.5.2.4), so its value is a code address.
+        # The resolved TYPE states that role: ``ExprTypeResolutionPass``
+        # types a bare intrinsic name with
+        # ``type_mapping.procedure_designator_cpp_type``, whose marker
+        # (``is_proc_designator``) is what this reads — one authority for
+        # "this name's value is an entry point", so the typing and the ABI
+        # cannot disagree.  Without this arm the name fell through to
+        # ``scalar`` on the strength of the unit-scope symbol the INTRINSIC
+        # statement registered, and the call took the address of a variable
+        # (measured: gap_dg_specifics_1's
+        # ``F2C_ABI_PROC(test_d)(&dacosh_, ...)``).
+        _rt = getattr(expr, 'cpp_type', None)
+        if isinstance(_rt, CppPointerType) and _rt.is_proc_designator:
+            return "external_func"
         if name in unit_names:
             if name == current_name or (entry_names and name in entry_names):
                 return "scalar"  # function name in own body → return variable

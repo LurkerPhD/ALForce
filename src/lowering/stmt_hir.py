@@ -1083,7 +1083,8 @@ def _lower_strided_ctor_write_1d(stmt: HirAssignment, ctx: LowerContext, sym: An
             CppLiteral(value=v) for v in val_strs])))]
 
 
-def _resolve_numeric_slice_bounds(tgt: HirSubstringRef, sym: Any, ctx: LowerContext, lo_s: str, hi_s: str) -> tuple:
+def _resolve_numeric_slice_bounds(tgt: HirSubstringRef, sym: Any, ctx: LowerContext, lo_s: str, hi_s: str,
+                                  sname: str = "", mod: str = "") -> tuple:
     """Resolve the final lo/hi/step strings for a 1-D numeric array-section
     slice write from the HIR target, fixing two lowering gaps (audit round
     12 F3/F4):
@@ -1123,6 +1124,13 @@ def _resolve_numeric_slice_bounds(tgt: HirSubstringRef, sym: Any, ctx: LowerCont
                 _le = lower_expr(d0.lower_expr, ctx)
                 if _le is not None:
                     lo_s = _le.render() if hasattr(_le, 'render') else str(_le)
+            elif getattr(d0, "dim_expr", None) in (":", "*"):
+                # DEFERRED lower bound: a run-time property of the object,
+                # never the fabricated 1.  A strided write needs a concrete
+                # value (a stride cannot ride an open-form tag); a contiguous
+                # one leaves the bound ELIDED and the runtime resolves it.
+                lo_s = _deferred_section_bound(sname, mod, "LBOUND", ctx,
+                                               step_s)
     # Open-ended numeric section (A(lo:)): resolve hi from the declared dim.
     if getattr(tgt, "end", None) is None and sym is not None:
         dims = getattr(sym, "dimensions", None) or []
@@ -1136,13 +1144,37 @@ def _resolve_numeric_slice_bounds(tgt: HirSubstringRef, sym: Any, ctx: LowerCont
                 hi_s = dim_bound_to_str(
                     d0.upper_expr,
                     lambda n: cpp_name_of(ctx.global_symbols, n)) or hi_s
-            elif getattr(d0, "dim_expr", None) in (":", "*"):
-                hi_s = f"{hi_s}"  # runtime marker handled below
-        # Runtime-bound / deferred: emit the runtime full-range marker 0 so
-        # arr::slice resolves lo: → ubound (same convention as the read path).
+        # A DEFERRED upper bound is likewise the OBJECT's, not lowering's.
+        # The old spelling wrote the literal 0 as a "full-range marker", but
+        # the runtime stopped reading 0 as elided (it is a legal subscript):
+        # ``p(l:)`` emitted ``p({l, 0})`` — the empty range — so the write
+        # landed nowhere and the following call read the uninitialized
+        # storage (measured: gap_dg_PR95331's ``p(l:) = x(l:u:s,m)``,
+        # STOP 2001 at the 8th ``sub_s``).
         if hi_s == lo_s:
-            hi_s = "0"
+            hi_s = _deferred_section_bound(sname, mod, "UBOUND", ctx,
+                                           step_s)
     return lo_s, hi_s, step_s
+
+
+def _deferred_section_bound(sname: str, mod: str, which: str,
+                            ctx: LowerContext,
+                            step_s: Optional[str]) -> str:
+    """One ELIDED bound of a section whose dimension has no declared value.
+
+    A strided section cannot ride the open-form tag (``slice_stride`` takes a
+    concrete ``f2c::range``), so its bound is asked of the OBJECT —
+    ``f2c::ubound``/``f2c::lbound``, the same authority the read path uses
+    (``expr_hir._runtime_section_bound``).  A contiguous section keeps the
+    bound ELIDED (empty string), which the renderer spells as
+    ``f2c::sec::from``/``f2c::sec::upto`` and the runtime resolves against
+    the object's own bounds.
+    """
+    if step_s is None:
+        return ""
+    from src.lowering.expr_hir import _runtime_section_bound
+    _b = _runtime_section_bound(sname, mod, which, ctx)
+    return _b.render() if hasattr(_b, 'render') else str(_b)
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -1296,8 +1328,14 @@ def _lower_nonstring_substring_assign(stmt: HirAssignment, tgt: HirSubstringRef,
         return [CppExprStmt(expr_obj=CppBinaryOp(
             left=_char_slice, op=" = ", right=val_expr))]
     # Numeric array slice: resolve step (F3) + open-end upper bound (F4).
+    # The module spelling is needed here too: a deferred bound is asked of
+    # the OBJECT, so the reference must name the symbol the object lives at.
+    from src.lowering.expr_hir import _own_module_var_ref
+    own_ref = _own_module_var_ref(sname, ctx)
+    _bound_mod = own_ref.module_name if own_ref is not None else ""
     lo_s, hi_s, step_s = _resolve_numeric_slice_bounds(tgt, sym, ctx,
-                                                       lo_s, hi_s)
+                                                       lo_s, hi_s,
+                                                       sname, _bound_mod)
     # A STRIDED numeric section write with a scalar RHS (A(1:9:2) = 1) must
     # NOT use the contiguous slice_proxy (it has no step and would broadcast
     # to every element — audit round 12 F3).  Emit an element loop over the
@@ -1370,10 +1408,9 @@ def _lower_nonstring_substring_assign(stmt: HirAssignment, tgt: HirSubstringRef,
     # PUBLIC module array section through the Fortran-mangled symbol — the
     # same _own_module_var_ref authority the read paths consult, so a section
     # write can never diverge from a section read on the reference base
-    # (a child-local shadow keeps own_ref None → bare identifier).
-    from src.lowering.expr_hir import _own_module_var_ref
-    own_ref = _own_module_var_ref(sname, ctx)
-    mod = own_ref.module_name if own_ref is not None else ""
+    # (a child-local shadow keeps own_ref None → bare identifier).  Resolved
+    # above, beside the deferred-bound query that needs the same spelling.
+    mod = _bound_mod
     # Check if RHS is an array constructor → use slice() + initializer list.
     # A STRIDED ctor write (A(1:9:2) = (/1,2,3,4,5/)) cannot use the runtime
     # 1-D slice(range): it IGNORES step and writes contiguously (audit round

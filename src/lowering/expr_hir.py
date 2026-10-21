@@ -7764,6 +7764,21 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
                         target_type=_tts(_op_t) + "&",  # type: ignore[arg-type]
                         inner=_tgt)
                 args_exprs = [CppMemberAccess(target=_tgt, member=_CPF["re"])]
+        # An intrinsic whose arguments must be EVALUATED in source order
+        # (``intrinsics.ORDERED_ARGUMENT_INTRINSICS``).  MERGE evaluates all
+        # three actuals (F2018 16.9.129), and C++ leaves argument order
+        # unspecified, so the call is written through an operand aggregate
+        # whose initialization is sequenced in declaration order.  The entry
+        # point and the aggregate's spelling both come from the table.
+        from src.intrinsics import (
+            ORDERED_ARGUMENT_INTRINSICS as _ORDERED)
+        _ordered = _ORDERED.get((_iname or expr.name).upper())
+        if _ordered is not None:
+            return CppFunctionCall(
+                name=_ordered[0],
+                args=[CppAggregateInit(type_name=_ordered[1],
+                                       elements=args_exprs)],
+                is_intrinsic=True)
         return CppFunctionCall(name=c_name, args=args_exprs, is_intrinsic=True)
     return CppFunctionCall(name=name, args=args_exprs, is_intrinsic=True)
 

@@ -1357,6 +1357,27 @@ struct arr {
                   && _is_arr_type<std::decay_t<AV>>::value, int> = 0>
     arr& operator=(const V& other) {
         auto av = other.to_arr();
+        // An UNALLOCATED (deferred-shape) target takes the source's shape:
+        // intrinsic assignment allocates an allocatable variable with the
+        // shape of the expression (F2018 10.2.1.3), and its resultant bounds
+        // are the expression's.  Copying min(capacity, capacity) elements
+        // left such a target at size 0 — the element loop below then had
+        // nothing to write and the value vanished (measured:
+        // gap_dg_allocate_with_source_32's ``associate (x => f())``, where
+        // the associate temporary starts empty and SIZE(x) answered 0 for a
+        // one-element selector).  A VIEW is never reshaped — its shape is
+        // the designator's — and an already-shaped target keeps its own
+        // bounds, exactly as ``operator=(const arr&)`` states.
+        if (!_is_view() && capacity() == 0 && av.capacity() > 0) {
+            _dims = av._dims;
+            _lb = av._lb;
+            // The adopted SHAPE needs storage to match: ``capacity()`` falls
+            // back to the recorded extents for an empty backing store, so
+            // sizing the shape alone would leave ``_data`` empty while the
+            // element loop below writes through it.
+            _data.resize(static_cast<std::size_t>(_extent_count(_dims)));
+            _p = _data.data();
+        }
         int cap = capacity();
         int n = cap < av.capacity() ? cap : av.capacity();
         T* dest = _is_view() ? _view_ptr : _data.data();

@@ -2876,15 +2876,30 @@ class FortranASTToHIRPass(Pass):
                 var_type, is_meta, node, vi, dims)
             decl.variables.append(self._make_decl_symbol(
                 vname, vi, dims, init_val, cpp_type, is_meta, var_type,
-                is_polymorphic=bool(node.get("is_polymorphic", False))))
+                is_polymorphic=bool(node.get("is_polymorphic", False)),
+                attributes=node.get("attributes", [])))
 
         return decl
 
     def _make_decl_symbol(self, vname: str, vi: Dict[str, Any], dims: List[HirDim],
                           init_val: Optional[HirExpr], cpp_type: Optional[CppType],
                           is_meta: bool, var_type: str,
-                          is_polymorphic: bool = False) -> HirSymbol:
-        """Build one HirSymbol from a declaration variable."""
+                          is_polymorphic: bool = False,
+                          attributes: Optional[Sequence[Any]] = None) -> HirSymbol:
+        """Build one HirSymbol from a declaration variable.
+
+        The statement's own ATTRIBUTES are recorded on the snapshot.  A
+        declaration variable is an ENTITY declaration — ``character(len=n),
+        allocatable :: a(:)`` says what ``a`` is — and a reader asking the
+        declaration (rather than the merged symbol table) must get the same
+        answer: ``_is_deferred_char_object`` keys the "this length is set at
+        ALLOCATE" rule on ``is_allocatable``/``is_f90_pointer``, and with the
+        snapshot bare it classified an ALLOCATABLE array as an
+        automatic-length one and applied the length to elements that do not
+        exist yet (measured: gap_dg_allocate_with_source_31's SIGSEGV inside
+        ``resize_each`` on an unallocated descriptor).
+        """
+        attrs = {str(a).upper() for a in (attributes or [])}
         return HirSymbol(
             name=vname,
             cpp_name=vname,
@@ -2895,6 +2910,8 @@ class FortranASTToHIRPass(Pass):
             init_value=init_val,
             is_common=var_type.upper() == "COMMON",
             is_polymorphic=is_polymorphic,
+            is_allocatable="ALLOCATABLE" in attrs,
+            is_f90_pointer="POINTER" in attrs,
         )
 
     def _normalize_decl_header(self, node: dict) -> tuple:

@@ -40,6 +40,7 @@ from src.cpp_ir.cpp_types import (
     CppTemplateType, CppNamedType, KIND_PTR_ARRAY, is_void_cpp_type,
     is_integer_cpp_type, is_numeric_fundamental_cpp_type,
     is_scalar_descriptor_type, is_ptr_array_descriptor_type,
+    is_fortran_character_cpp_type,
     is_complex_cpp_type, is_float_cpp_type, is_logical_cpp_type,
     is_fortran_character_cpp_type,
 )
@@ -5360,7 +5361,8 @@ def _elemental_call_args(raw_args: List[Optional[HirExpr]], ctx: LowerContext,
             from src.lowering.call_hir import _callee_param_is_descriptor
             call_args.append(descriptor_arg_object(
                 lowered,
-                _callee_param_is_descriptor(_params, _idx, ctx, callee_name)))
+                _callee_param_is_descriptor(_params or [], _idx, ctx,
+                                            callee_name)))
             continue
         call_args.append(CppF2CArg(inner=lowered, int_width=ctx.int_width, real_width=ctx.real_width))
     return call_args
@@ -8344,7 +8346,8 @@ def _collect_call_arg_exprs(name: str, raw_args: list,
                             inner=_pack_descriptor_slice(_sec_in), int_width=ctx.int_width, real_width=ctx.real_width))
             elif a_gs and a_gs.is_assumed_char:
                 args_with_len.append(CppDataRef(inner=arg_expr))
-            elif a_gs and is_scalar_descriptor_type(a_gs.cpp_type):
+            elif a_gs and is_scalar_descriptor_type(a_gs.cpp_type) \
+                    and is_fortran_character_cpp_type(a_gs.cpp_type):
                 # A deferred-length CHARACTER object (``character(len=:),
                 # allocatable``): the ABI class is ``char_star`` — the callee's
                 # dummy is an ordinary CHARACTER, not itself a descriptor

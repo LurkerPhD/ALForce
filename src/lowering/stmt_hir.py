@@ -5904,6 +5904,21 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
             tgt_ref, _obj_type, dim_exprs,
             _operand if _operand is not None else opt_cpp,
             alloc.char_len is not None))
+        # A CHARACTER array whose DECLARATION states a run-time element length
+        # (``character(len=n), allocatable :: a(:)``) takes that length at
+        # ALLOCATE, and it outranks SOURCE=: F2018 9.7.1.2 gives the object
+        # the type parameters of its DECLARATION when the type parameter is
+        # not deferred, so a source of a different length is truncated or
+        # padded into each element.  Only the DEFERRED case draws its length
+        # from the alloc-opt, and only a stated type-spec states one
+        # outright — both handled above.  Measured: gap_dg_allocate_with_source_31
+        # sized ``a(100)`` from a 5-character source where the declaration
+        # says LEN=8 (and the truncating case wants LEN=6).
+        _decl_len = (None if alloc.char_len is not None
+                     else _declared_char_len_expr(alloc.name, ctx))
+        if _decl_len is not None:
+            stmts.append(_resize_void_stmt(CppMethodCall(
+                target=tgt_ref, method="resize_each", args=[_decl_len])))
         if source_copy:
             # A polymorphic target takes the value AND its dynamic type
             # (F2018 9.7.1.2: SOURCE= stores the operand's value, so the
@@ -9139,6 +9154,42 @@ def _char_length_of(expr: CppExpression) -> CppExpression:
     """
     from src.abi.names import char_length_fn_name
     return CppFunctionCall(name=char_length_fn_name(), args=[expr])
+
+
+def _declared_char_len_expr(name: str,
+                            ctx: LowerContext) -> Optional[CppExpression]:
+    """The ELEMENT length a CHARACTER array's own declaration states.
+
+    ``character(len=n), allocatable :: a(:)`` fixes each element's length at
+    its declaration; only a DEFERRED length type parameter (``len=:``) is
+    left to ALLOCATE (F2018 7.4.4.2 / 9.7.1.2).  The declaration is the
+    authority for that expression, and it lives on the unit's HIR — the
+    symbol table records the element TYPE, not the specification expression
+    that fixes it — so this reads the unit's own ``HirDeclaration`` for the
+    name (the same source ``_unit_declared_cpp_type`` reads a declared type
+    from) and lower it through the one CHARACTER-length path.
+
+    ``None`` when the name's declaration states no run-time length: a fixed
+    length is already the element type's, and a deferred one belongs to the
+    alloc-opt.
+    """
+    hu = getattr(ctx, 'current_hu', None)
+    low = (name or "").lower()
+    if hu is None or not low:
+        return None
+    for stmt in (getattr(hu, 'body', []) or []):
+        if not isinstance(stmt, HirDeclaration):
+            continue
+        if (stmt.var_type or "").upper() != "CHARACTER":
+            continue
+        if stmt.length_deferred:
+            continue
+        if not (stmt.length_name or stmt.length_expr is not None):
+            continue
+        for v in (getattr(stmt, 'variables', []) or []):
+            if v.name.lower() == low:
+                return _auto_len_expr(stmt, ctx)
+    return None
 
 
 def _decl_emit_var(vname: str, sym: Any, cpp_type: Any, safe_name: str, gs_fallback: Any, ctx: LowerContext,

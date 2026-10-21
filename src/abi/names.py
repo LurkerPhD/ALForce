@@ -337,6 +337,18 @@ def descriptor_object_fn_name() -> str:
     return "f2c::descriptor_object"
 
 
+def target_value_fn_name() -> str:
+    """C++ name of the runtime adapter that yields a descriptor actual's
+    designated VALUE (the pointee, copied out).
+
+    A parenthesized actual ``(p)`` is an EXPRESSION (F2018 R1520), so what
+    binds the dummy is the pointee's value in a temporary — not the target's
+    address (that is ``target_object_fn_name``) and not the descriptor.  The
+    third answer to "which object does a descriptor actual hand over".
+    """
+    return "f2c::target_value"
+
+
 def logical_literal_name(int_width: int, value: bool) -> str:
     """Global constant for a bare Fortran ``.TRUE.``/``.FALSE.`` literal.
 

@@ -6205,6 +6205,31 @@ def _fold_const_size(expr_name: str, raw_args: List[Optional[HirExpr]],
     return CppLiteral(value=ext_strs[d - 1], lit_type="INTEGER")
 
 
+def _intrinsic_identity(name: str, ctx: Optional[LowerContext]) -> str:
+    """The intrinsic a reference DENOTES, after any USE-rename.
+
+    ``use mod, min => max`` rebinds the local name ``min`` to the used
+    module's entity ``max`` (F2018 11.2.2), and when that entity is an
+    INTRINSIC the reference is the intrinsic of the ORIGINAL spelling — a
+    module may declare ``INTRINSIC MIN, MAX`` and hand them out swapped
+    (gap_dg_use_rename_2: ``max(1,5)`` there is the minimum).
+
+    The alias authority is ``ctx.module_rename_map`` through
+    ``hir.proc_owner.resolve_rename``, which every other renamed reference
+    already goes through, so this introduces no second alias table.  A name
+    that was not renamed, or whose target is not an intrinsic, is returned
+    unchanged.
+    """
+    if not name or ctx is None:
+        return name
+    from src.hir.proc_owner import resolve_rename
+    from src.intrinsics import INTRINSIC_NAMES
+    _orig = resolve_rename(name.lower(), ctx)
+    if _orig != name.lower() and _orig.upper() in INTRINSIC_NAMES:
+        return _orig
+    return name
+
+
 def _type_directed_name(name: str, raw_args: List[Optional[HirExpr]]) -> Optional[str]:
     """Runtime helper for a GENERIC intrinsic, chosen by the operands' type.
 
@@ -6732,6 +6757,13 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
                               CppFunctionCall(name=_boz_elem, args=[],
                                               is_intrinsic=True)],
                         is_intrinsic=True)
+    # The intrinsic this reference DENOTES, which a USE-rename can redirect
+    # (``module reduction5`` declares ``intrinsic min, max`` and the caller
+    # writes ``use reduction5, min => max, max => min``, so its ``max(1,5)``
+    # is the MINIMUM — F2018 11.2.2 rebinds the local name to the used
+    # module's entity).  Read from the alias authority, exactly as every
+    # other renamed reference is.
+    _iname = _intrinsic_identity(expr.name, ctx)
     # A kind-less conversion intrinsic (INT(x), FLOAT(x)) stores through the
     # file's DEFAULT kind, so its target width comes from the file's flags —
     # resolved by the table's own authority, never re-spelled here.
@@ -6743,13 +6775,13 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
     # a bare literal carries the file's default as its type, so the fallback
     # below is the same answer for it.
     _int_width = ctx.int_width
-    if expr.name.upper() in OPERAND_KIND_INTRINSICS:
+    if _iname.upper() in OPERAND_KIND_INTRINSICS:
         _ow = widest_integer_operand_width(
             getattr(_a, 'cpp_type', None) for _a in raw_args
             if _a is not None)
         if _ow is not None:
             _int_width = _ow
-    c_name = _rn(expr.name, _int_width, ctx.real_width)
+    c_name = _rn(_iname, _int_width, ctx.real_width)
     # MAXLOC / MINLOC's KIND selector chooses the RESULT's integer width
     # (F2018 16.9.123: "the result is of type integer ... of the kind
     # KIND"), overriding the file's default width the table's ``{w}``
@@ -6781,7 +6813,7 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
     # authority ExprTypeResolutionPass already set — never from rendered
     # type-name text.  A type class the table does not cover keeps the flat
     # entry, so an unmodelled case does not silently change.
-    _td = _type_directed_name(expr.name, raw_args)
+    _td = _type_directed_name(_iname, raw_args)
     if _td is not None:
         c_name = _td
     # CMPLX / COMPLEX: the RESULT kind is a semantic fact the type pass
@@ -7489,6 +7521,44 @@ def _collect_call_arg_exprs(name: str, raw_args: list,
                      or (isinstance(_cp_char.cpp_type, _CppArrT)
                          and isinstance(_cp_char.cpp_type.element_type,
                                         _CppStrT))))
+
+        if getattr(a, 'parenthesized', False) and ctx is not None:
+            # A PARENTHESIZED actual is an EXPRESSION, not a designator (F2018
+            # R1520): it has no definable storage, so its VALUE is copied into
+            # a temporary across the call and the callee's writes never reach
+            # the source object.  The temporary is a named local registered
+            # with the pending-prelude mechanism (the statement form declares
+            # one directly — ``call_hir._build_call_args``), which means every
+            # branch below must read the TEMPORARY, never ``ea``: the
+            # name-keyed arms of this loop would otherwise forward the source
+            # object's descriptor or data pointer.
+            ctx.char_ret_temp_counter += 1
+            _tname = f"_f2c_paren_{ctx.char_ret_temp_counter}"
+            # The temporary holds the EXPRESSION's VALUE.  A
+            # POINTER/ALLOCATABLE designator's value is the object it
+            # designates, not the descriptor — the one rule for that is
+            # ``descriptor_arg_object`` (same as the statement form).
+            if abi == "descriptor":
+                from src.abi.call_lowering import descriptor_value_expr
+                arg_expr = descriptor_value_expr(arg_expr)
+                abi = "scalar"
+            ctx.pending_char_ret.append(
+                (_tname, CppFundamentalType("auto", 0), None, arg_expr))
+            _texpr = CppVariableRef(name=_tname)
+            _cp_paren = _get_callee_param(i)
+            if (_cp_paren is not None
+                    and isinstance(_cp_paren.cpp_type, _CAT)
+                    and _cp_paren.cpp_type.is_assumed_shape):
+                _emit_assumed_shape_descriptor(
+                    _cp_paren.cpp_type, _tname, args_with_len, ctx)
+            else:
+                args_with_len.append(CppF2CArg(
+                    inner=_texpr, int_width=ctx.int_width,
+                    real_width=ctx.real_width))
+            _collect_hidden_char_len(ea, abi, char_len, is_char_callee,
+                                     callee_info, gs, ctx, hidden_len_args,
+                                     _texpr)
+            continue
 
         if abi == "class_descriptor":
             # A polymorphic (``class(t)``) dummy of a NATIVE module procedure
@@ -8787,8 +8857,6 @@ def _collect_assumed_shape_dims(a: Any, i: int,
             and isinstance(_cp_dims.cpp_type, _CAT)
             and _cp_dims.cpp_type.is_assumed_shape
             and hasattr(a, 'name')):
-        from src.type_mapping import fortran_descriptor_type_name
-        from src.abi.call_lowering import descriptor_arg_parts
         _an = a.name.lower()
         # The body-side identifier of the actual — the symbol table's
         # ``cpp_name`` column, which is what the ABI deref block binds it
@@ -8798,7 +8866,6 @@ def _collect_assumed_shape_dims(a: Any, i: int,
         # boundary, and the buffer AND the extents below must both spell the
         # renamed one — one source for the name, so they cannot disagree.
         _an_ref = cpp_name_of(ctx.global_symbols, _an) if ctx is not None else _an
-        _rank = len(_cp_dims.cpp_type.extents)
         # An actual that is ALREADY the native descriptor (a module
         # deferred-shape array, or this unit's own assumed-shape non-CHARACTER
         # dummy) is forwarded by address — zero copy; see
@@ -8808,77 +8875,92 @@ def _collect_assumed_shape_dims(a: Any, i: int,
         if _desc_ref is not None:
             args_with_len.append(CppAddrOf(inner=_desc_ref))
             return
-        # Expression context: the descriptor temporary cannot be an inline
-        # prvalue (&prvalue is illegal C++), so register a named temporary
-        # with the pending-prelude mechanism — the enclosing body lowerer
-        # flushes it as a declaration just before the calling statement.
-        # The call argument is then &temp.
-        _dims = ", ".join(
-            f"static_cast<ptrdiff_t>({_an_ref}.extent({di}))"
-            for di in range(_rank))
-        # Dummy's declared lower bounds (arr(0:) → lbound 0): the callee's
-        # index math is data[offset + Σ(idx−lb)·stride], so the descriptor
-        # carries the DUMMY's bounds — same rule as the statement path.
-        _lbs = _cp_dims.cpp_type.lower_bounds or ["1"] * _rank
-        _lb_str = ", ".join(
-            f"static_cast<ptrdiff_t>({lb})" for lb in _lbs)
-        # The descriptor's element type and the buffer it is built over come
-        # from ONE rule (descriptor_arg_parts) — a CHARACTER array's runtime
-        # element length lives in the hidden ABI slot, so its descriptor's
-        # element type is the zero-length marker and its flat buffer is the
-        # element array.
-        #
-        # A DEFERRED-length CHARACTER element is an owning std::string
-        # apiece, so the array's bytes are the strings' pointers: the
-        # descriptor must be built over a FLAT copy-in temporary (F2018
-        # 15.5.5.2), declared through the pending-prelude mechanism exactly
-        # as the descriptor itself is.  The copy-out reads the same buffer
-        # when the dummy is definable — see ``char_array_unflat``.
-        from src.abi.calling import is_deferred_char_array as _is_dc2
-        from src.abi.names import (
-            char_array_flat_fn_name as _cafn2,
-            char_array_unflat_fn_name as _caun2)
-        from src.type_mapping import fstring_dyn_type_name as _fdtn2
-        _carg: CppExpression = CppVariableRef(name=_an_ref)
-        _flat2: Optional[CppVariableRef] = None
-        _actual_sym = ctx.global_symbols.get(_an) if ctx is not None else None
-        if ctx is not None and _is_dc2(getattr(_actual_sym, 'cpp_type', None)):
-            ctx.char_ret_temp_counter += 1
-            _flat2 = CppVariableRef(
-                name=f"_f2c_charflat_{ctx.char_ret_temp_counter}")
-            ctx.pending_char_ret.append((
-                _flat2.name, CppFundamentalType(_fdtn2(), 0), None,
-                CppFunctionCall(name=_cafn2(), args=[_carg])))
-            _carg = _flat2
-        _elem_name, _data = descriptor_arg_parts(
-            _cp_dims.cpp_type, _carg,
-            # The actual's DECLARATION says whether its C++ object already
-            # IS the native descriptor (an allocatable array local, a
-            # cross-file module array) — the same fact
-            # ``abi_descriptor_actual_ref`` reads.  Its element pointer is
-            # ``base()``; ``data`` is that descriptor's own field, so
-            # ``.data()`` does not exist on it.
+        _emit_assumed_shape_descriptor(
+            _cp_dims.cpp_type, _an_ref, args_with_len, ctx,
+            actual_sym=(ctx.global_symbols.get(_an) if ctx is not None else None),
             actual_is_descriptor=_is_descriptor_actual(_an, a, ctx))
-        _desc_type = CppFundamentalType(
-            fortran_descriptor_type_name(_elem_name, _rank), 0)
-        # The descriptor temporary is registered on the lowering context's
-        # pending-prelude list, so a context must be present here — the branch
-        # above took the (ctx-less) zero-copy path only when one was supplied
-        # and the actual already is a descriptor.
-        assert ctx is not None
+
+
+def _emit_assumed_shape_descriptor(dims: Any, name_ref: str,
+                                   args_with_len: list,
+                                   ctx: Optional[LowerContext],
+                                   actual_sym: Any = None,
+                                   actual_is_descriptor: bool = False) -> None:
+    """Append ``&temp`` for a descriptor built over *name_ref*'s data + shape.
+
+    *name_ref* is the C++ identifier the buffer AND the extents are read from
+    — the actual's body-side name, or the temporary a parenthesized actual
+    was materialized into.  *actual_sym* is the symbol of the object the
+    identifiers name (``None`` for such a temporary, which is a plain copy and
+    never a deferred-length CHARACTER array), and *actual_is_descriptor* says
+    whether that object already IS the native descriptor.
+
+    The temporary cannot be an inline prvalue (&prvalue is illegal C++), so
+    it is registered with the pending-prelude mechanism — the enclosing body
+    lowerer flushes its declaration just before the calling statement.
+    """
+    from src.type_mapping import fortran_descriptor_type_name
+    from src.abi.call_lowering import descriptor_arg_parts
+    _rank = len(dims.extents)
+    _dims = ", ".join(
+        f"static_cast<ptrdiff_t>({name_ref}.extent({di}))"
+        for di in range(_rank))
+    # Dummy's declared lower bounds (arr(0:) → lbound 0): the callee's
+    # index math is data[offset + Σ(idx−lb)·stride], so the descriptor
+    # carries the DUMMY's bounds — same rule as the statement path.
+    _lbs = dims.lower_bounds or ["1"] * _rank
+    _lb_str = ", ".join(
+        f"static_cast<ptrdiff_t>({lb})" for lb in _lbs)
+    # The descriptor's element type and the buffer it is built over come
+    # from ONE rule (descriptor_arg_parts) — a CHARACTER array's runtime
+    # element length lives in the hidden ABI slot, so its descriptor's
+    # element type is the zero-length marker and its flat buffer is the
+    # element array.
+    #
+    # A DEFERRED-length CHARACTER element is an owning std::string apiece,
+    # so the array's bytes are the strings' pointers: the descriptor must be
+    # built over a FLAT copy-in temporary (F2018 15.5.5.2), declared through
+    # the pending-prelude mechanism exactly as the descriptor itself is.
+    # The copy-out reads the same buffer when the dummy is definable — see
+    # ``char_array_unflat``.
+    from src.abi.calling import is_deferred_char_array as _is_dc2
+    from src.abi.names import char_array_flat_fn_name as _cafn2
+    from src.type_mapping import fstring_dyn_type_name as _fdtn2
+    _carg: CppExpression = CppVariableRef(name=name_ref)
+    if (ctx is not None
+            and _is_dc2(getattr(actual_sym, 'cpp_type', None))):
         ctx.char_ret_temp_counter += 1
-        _tname = f"_f2c_desc_{ctx.char_ret_temp_counter}"
+        _flat2 = CppVariableRef(
+            name=f"_f2c_charflat_{ctx.char_ret_temp_counter}")
         ctx.pending_char_ret.append((
-            _tname, _desc_type, None,
-            CppFunctionCall(
-                name=fortran_descriptor_type_name(_elem_name, _rank)
-                + "::from_contiguous",
-                args=[_data,
-                      CppLiteral(value="{" + _dims + "}"),
-                      CppLiteral(value="{" + _lb_str + "}")])))
-        args_with_len.append(CppAddrOf(
-            inner=CppVariableRef(name=_tname)))
-        _ = _caun2
+            _flat2.name, CppFundamentalType(_fdtn2(), 0), None,
+            CppFunctionCall(name=_cafn2(), args=[_carg])))
+        _carg = _flat2
+    _elem_name, _data = descriptor_arg_parts(
+        dims, _carg,
+        # The actual's DECLARATION says whether its C++ object already IS
+        # the native descriptor (an allocatable array local, a cross-file
+        # module array) — the same fact ``abi_descriptor_actual_ref`` reads.
+        # Its element pointer is ``base()``; ``data`` is that descriptor's
+        # own field, so ``.data()`` does not exist on it.
+        actual_is_descriptor=actual_is_descriptor)
+    _desc_type = CppFundamentalType(
+        fortran_descriptor_type_name(_elem_name, _rank), 0)
+    # A context must be present: the ctx-less zero-copy path (forward the
+    # actual's own descriptor) was taken by the caller before reaching here.
+    assert ctx is not None
+    ctx.char_ret_temp_counter += 1
+    _tname = f"_f2c_desc_{ctx.char_ret_temp_counter}"
+    ctx.pending_char_ret.append((
+        _tname, _desc_type, None,
+        CppFunctionCall(
+            name=fortran_descriptor_type_name(_elem_name, _rank)
+            + "::from_contiguous",
+            args=[_data,
+                  CppLiteral(value="{" + _dims + "}"),
+                  CppLiteral(value="{" + _lb_str + "}")])))
+    args_with_len.append(CppAddrOf(
+        inner=CppVariableRef(name=_tname)))
 
 
 def _collect_hidden_char_len(ea: Any, abi: Any, char_len: int,

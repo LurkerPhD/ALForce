@@ -1177,6 +1177,14 @@ public:
                    int64_t recl = 0,
                    const char* delim = nullptr,
                    const char* pad = nullptr) {
+        // F2018 12.5.6: a unit number must be non-negative unless it was
+        // assigned by NEWUNIT=.  A negative unit therefore can never name a
+        // unit here — NEWUNIT has already replaced it with a free positive
+        // one (``open_builder::newunit``) — so it is an error condition, not
+        // a connection: refuse it instead of creating ``fort.-1``.  gfortran
+        // reports IOSTAT 5002 for it, which ``open_builder::exec`` derives
+        // from this false (gap_dg_pr119502).
+        if (unit < 0) return false;
         if (units_.count(unit) && units_[unit].is_open) {
             close_unit(unit);
         }

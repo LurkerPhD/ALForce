@@ -18,7 +18,8 @@ from src.ast_nodes import (
     Stop, IoStatement, Format, DataStmt, SelectCase, SelectType,
     WhereConstruct, ForallConstruct,
     BinaryOp, UnaryOp, Literal, Identifier, ArrayRef, FunctionCall,
-    SubstringRef, ImpliedDo, Allocate, Deallocate, NullifyStmt, UseStmt,
+    SubstringRef, ImpliedDo, ArrayConstructor, Allocate, Deallocate,
+    NullifyStmt, UseStmt,
     MemberAccess, TypeDeclaration, TypeMember,
     StructureDeclaration, InterfaceBlock,
     FortranType,
@@ -5209,18 +5210,24 @@ class FortranParser(_ExprMixin):
         """Parse ``/ value /`` or ``= expr`` inline initializers into *vi*."""
         if (self.match(TokenKind.DELIMITER, "/") or
                 self.match(TokenKind.OPERATOR, "/")):
-            self.advance()
-            if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
-                                     TokenKind.DOUBLE_LIT, TokenKind.STRING_LIT):
-                vi.initial_value = self.parse_literal()
-            elif self.peek().kind == TokenKind.HOLLERITH:
-                vi.initial_value = Literal(value=self.advance().value,
-                                           lit_type="HOLLERITH")
-            elif self.peek().kind == TokenKind.IDENTIFIER:
-                vi.initial_value = self.advance().value
-            if (self.match(TokenKind.DELIMITER, "/") or
-                    self.match(TokenKind.OPERATOR, "/")):
-                self.advance()
+            # ``/ ... /`` holds a DATA-style value LIST (F2018 R532
+            # data-stmt-value / data-stmt-repeat), not one value: the repeat
+            # form ``r*c`` stands for r copies of c and commas separate
+            # entries, so ``INTEGER L(3) /2*2,1/`` initializes L to {2,2,1}.
+            # Read with the DATA statement's own value-list scanner — the ONE
+            # authority for that grammar, which also consumes the opening and
+            # closing ``/`` — instead of a single-token read, which took the
+            # first value and left the rest of the list unparsed
+            # (gap_dg_oldstyle_1: L came out as extent 3 filled 2).  A
+            # one-value list keeps the plain scalar node it always had; a
+            # multi-value list is exactly the array constructor ``(/ v... /)``.
+            _ds = DataStmt()
+            if self._parse_data_value_list(_ds, []):
+                _vals = list(_ds.values)
+                if len(_vals) == 1:
+                    vi.initial_value = _vals[0]
+                elif _vals:
+                    vi.initial_value = ArrayConstructor(values=_vals)
         elif self.match(TokenKind.OPERATOR, "="):
             # F90 inline initializer: name = value (TYPE(config) :: cfg = ...)
             self.advance()
@@ -6649,7 +6656,8 @@ class FortranParser(_ExprMixin):
         rest of parse.json carries, so neither side can be narrowed.
         """
         self.advance()  # consume (
-        indices = self._parse_expression_list()
+        _paren_args: list = []
+        indices = self._parse_expression_list(parens=_paren_args)
         self.expect(TokenKind.DELIMITER, ")")
 
         # Array reference (also applies to member access like s%flags(1)).
@@ -6716,7 +6724,8 @@ class FortranParser(_ExprMixin):
                     target=target, value=self.parse_expression())
             return Assignment(target=target, value=self.parse_expression())
         if isinstance(target, dict) and target.get("__type__") == "ArrayRef":
-            return FunctionCall(name=name, args=indices)
+            return FunctionCall(name=name, args=indices,
+                                paren_args=_paren_args)
         return target
 
     # ── CALL ───────────────────────────────────────────────────
@@ -6735,6 +6744,7 @@ class FortranParser(_ExprMixin):
         args: list = []
         alt_labels: list = []
         keyword_args: list = []
+        paren_args: list = []
 
         # F2018 R1521: ``procedure-designator`` may be a data-ref's last
         # component (``CALL test%test(error)``).  Without this the ``%`` ended
@@ -6798,10 +6808,16 @@ class FortranParser(_ExprMixin):
                     self.advance()  # '='
                 # Regular argument: use parse_expression to handle
                 # identifiers, literals, binary ops (2*5-4), etc.
+                # A parenthesized actual is an EXPRESSION, not a designator
+                # (``CALL foo((x), x)``) — see ``Call.paren_args``.
+                _paren = (self.peek().kind == TokenKind.DELIMITER
+                          and self.peek().value == "(")
                 expr = self.parse_expression()
                 if expr is not None:
                     if _kw is not None:
                         keyword_args.append((_kw, len(args)))
+                    if _paren:
+                        paren_args.append(len(args))
                     args.append(expr)
                 else:
                     break
@@ -6811,7 +6827,8 @@ class FortranParser(_ExprMixin):
                 self.advance()
 
         return Call(name=name, args=args, alternate_return_labels=alt_labels,
-                    keyword_args=keyword_args, called_via=called_via)
+                    keyword_args=keyword_args, called_via=called_via,
+                    paren_args=paren_args)
 
     def _call_designator_is_component(self) -> bool:
         """True when a CALL's designator continues with a ``%`` component.

@@ -27,7 +27,12 @@ namespace f2c {
 // ── SIGN(a, b) — magnitude of a with sign of b ─────────────────
 // Fortran: SIGN(-3.0, 2.0) = 3.0
 
-inline f2c_r8 sign_double(f2c_r8 a, f2c_r8 b) { return b >= 0 ? std::fabs(a) : -std::fabs(a); }
+inline f2c_r8 sign_double(f2c_r8 a, f2c_r8 b) {
+    // F2018 16.9.165 case (iv): when B is a REAL zero its SIGN decides, and a
+    // negative zero compares equal to +0.0 — so the test must read the sign
+    // bit, not `b >= 0`.
+    return (b < 0 || (b == 0 && std::signbit(b))) ? -std::fabs(a) : std::fabs(a);
+}
 inline f2c_i4 sign_int  (f2c_i4 a, f2c_i4 b) { return b >= 0 ? std::abs(a) : -std::abs(a); }
 
 // ── SIGN(a, b) — generic overload for Fortran's generic SIGN ───
@@ -758,6 +763,16 @@ inline f2c_c8 csin(f2c_c8 z) {
 inline f2c_c16 csin(f2c_c16 z) {
     std::complex<f2c_r8> cz(z.r, z.i);
     auto r = std::sin(cz);
+    return {r.real(), r.imag()};
+}
+inline f2c_c8 ctan(f2c_c8 z) {
+    std::complex<f2c_r4> cz(z.r, z.i);
+    auto r = std::tan(cz);
+    return {static_cast<f2c_r4>(r.real()), static_cast<f2c_r4>(r.imag())};
+}
+inline f2c_c16 ctan(f2c_c16 z) {
+    std::complex<f2c_r8> cz(z.r, z.i);
+    auto r = std::tan(cz);
     return {r.real(), r.imag()};
 }
 inline f2c_c8 clog(f2c_c8 z) {

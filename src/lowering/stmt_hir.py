@@ -29,7 +29,7 @@ from src.cpp_ir.cpp_types import (
     CppFundamentalType, CppArrayType, CppTemplateType, CppNamedType, CppType,
     CppReferenceType, CppStringType,
     KIND_PTR_ARRAY, KIND_SCALAR_PTR, is_char_cpp_type,
-    is_integer_cpp_type,
+    is_integer_cpp_type, is_float_cpp_type,
     is_zero_fillable_local_element_type, is_fortran_character_cpp_type,
 )
 from src.type_mapping import ARR_TEMPLATE, TypeMappingFlags
@@ -1340,10 +1340,20 @@ def _lower_nonstring_substring_assign(stmt: HirAssignment, tgt: HirSubstringRef,
     # rhs the walker can express: an array constructor, or a whole array
     # VARIABLE (``A(1:9:2) = B``).  Both are positionally aligned with the
     # section, so the walker's own column-major order is the section's.
+    #
+    # ``None`` from the walker means it cannot express THIS write (a rank != 1
+    # or aliased base, or a constructor that is a single ac-implied-do — a
+    # GENERATOR, which has no element list to walk).  That is a "try the next
+    # form", not "drop the statement": returning it dropped the whole
+    # assignment, so ``i(5:1:-1) = (/ (m, m = n, k, -1) /)`` emitted nothing at
+    # all (gap_dg_array_constructor_4).  The arms below carry the same step in
+    # the slice range, which the runtime's slice_proxy honours.
     if step_s is not None and isinstance(
             stmt.value, (HirArrayConstructor, _HirVarStrided)):
-        return _lower_strided_ctor_write_1d(
+        _walk = _lower_strided_ctor_write_1d(
             stmt, ctx, sym, sname, mod, lo_s, hi_s, step_s)
+        if _walk is not None:
+            return _walk
     if isinstance(stmt.value, HirArrayConstructor):
         ctor_val = lower_expr(stmt.value, ctx)
         if ctor_val is not None:
@@ -3666,15 +3676,22 @@ def _lower_counted_do(stmt: HirDoLoop, ctx: LowerContext, body: List[CppStatemen
     # (``MAX(0, (end-start+step)/step)``, audit round 4 C1).  A negative
     # runtime step would make ``for (i=1; i<=n; i+=k)`` an infinite loop
     # where Fortran executes zero trips.  Lower these as a trip-count loop.
-    if _do_step_is_runtime(step_s):
+    # A REAL control variable takes the same form for a different reason, and
+    # with no runtime-sign question at all: F2018 11.1.7.4 fixes the trip
+    # count at entry and computes it in the VARIABLE's type, so the C
+    # ``var <= end`` accumulation is only a proxy.  The temps must then hold
+    # that type — with default-INTEGER ones the step was truncated to
+    # ``f2c_i4 _do_step = (0.1f)`` (zero) and the loop divided by it
+    # (gap_dg_real_do_1).
+    _var_t = getattr(var_sym, 'cpp_type', None)
+    if not (is_integer_cpp_type(_var_t) or is_float_cpp_type(_var_t)):
+        _var_t = None
+    if _do_step_is_runtime(step_s) or is_float_cpp_type(_var_t):
         # The control parameters take the DO VARIABLE's type (F2018
         # 11.1.7.4.1 converts them to its type and kind), so the trip-count
         # arithmetic must be evaluated in that type, not in the default
         # integer.  An INTEGER(KIND=8) variable ranged over 1e10..2e11
         # truncated both the step and the trip count to 32 bits before.
-        _var_t = getattr(var_sym, 'cpp_type', None)
-        if not is_integer_cpp_type(_var_t):
-            _var_t = None
         return _lower_counted_do_tripcount(
             stmt, ctx, body, var, start_s, end_s, step_s,
             is_common_loop_var, _var_t)
@@ -3928,19 +3945,30 @@ def _lower_counted_do_tripcount(stmt: HirDoLoop, ctx: LowerContext, body: List[C
     _ctrl_t = (loop_var_type if loop_var_type is not None
                else CppFundamentalType(int_t, int_w))
 
-    def _vdecl(nm: str) -> CppVarDecl:
-        return CppVarDecl(name=nm, type=_ctrl_t)
+    # A REAL control variable (Fortran's REAL DO) evaluates the trip count in
+    # its OWN type (F2018 11.1.7.4) and only then converts it to an integer
+    # COUNT.  With the integer temporaries the step was truncated before the
+    # division (``f2c_i4 _do_step = (0.1f)``, i.e. zero).  So the step and the
+    # division take the control type, while the count, the counter and the
+    # ``< 0`` clamp stay integer.
+    _ctrl_is_real = is_float_cpp_type(_ctrl_t)
+    _count_t = CppFundamentalType(int_t, int_w)
+    _trip_src = f"(({end_s}) - ({start_s}) + {step_n}) / {step_n}"
+    if _ctrl_is_real:
+        _trip_src = f"static_cast<{int_t}>(({_trip_src}))"
+
+    def _vdecl(nm: str, t: Optional[CppType] = None) -> CppVarDecl:
+        return CppVarDecl(name=nm, type=t if t is not None else _ctrl_t)
 
     pre = [
         _vdecl(step_n),
         CppExprStmt(expr_obj=CppBinaryOp(
             left=CppVariableRef(name=step_n), op=" = ",
             right=CppLiteral(value=f"({step_s})"))),
-        _vdecl(trip_n),
+        _vdecl(trip_n, _count_t),
         CppExprStmt(expr_obj=CppBinaryOp(
             left=CppVariableRef(name=trip_n), op=" = ",
-            right=CppLiteral(
-                value=f"(({end_s}) - ({start_s}) + {step_n}) / {step_n}"))),
+            right=CppLiteral(value=_trip_src))),
         CppIf(cond_obj=CppBinaryOp(
             left=CppVariableRef(name=trip_n), op=" < ",
             right=CppLiteral(value="0")),
@@ -3962,9 +3990,10 @@ def _lower_counted_do_tripcount(stmt: HirDoLoop, ctx: LowerContext, body: List[C
     # fast-path comment above).
     if is_common_loop_var:
         return _wrap_construct_name_for(
-            [_vdecl(it_n)] + pre + [loop], stmt.construct_name)
+            [_vdecl(it_n, _count_t)] + pre + [loop], stmt.construct_name)
     return _wrap_construct_name_for(
-        [_vdecl(it_n), _vdecl(var)] + pre + [loop], stmt.construct_name)
+        [_vdecl(it_n, _count_t), _vdecl(var)] + pre + [loop],
+        stmt.construct_name)
 
 
 def _selects_on_character(stmt: HirSelectCase) -> bool:

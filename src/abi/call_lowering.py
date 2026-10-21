@@ -225,6 +225,21 @@ def descriptor_arg_object(arg_expr: CppExpression,
     return CppFunctionCall(name=target_object_fn_name(), args=[arg_expr])
 
 
+def descriptor_value_expr(arg_expr: CppExpression) -> CppExpression:
+    """The VALUE a scalar descriptor actual designates (the pointee, by value).
+
+    The third answer of ``descriptor_arg_object``'s pair, for the one shape
+    where neither the descriptor nor the target's ADDRESS is wanted: a
+    PARENTHESIZED actual ``(p)`` is an expression (F2018 R1520), so its value
+    is copied into a temporary across the call and the callee's writes must
+    not reach ``p``'s target.  The copy is what makes the difference — handing
+    over the target's address, as the unparenthesized spelling does, aliased
+    the two actuals (gap_dg_parens_3: ``tryme((k), k)``).
+    """
+    from src.abi.names import target_value_fn_name
+    return CppFunctionCall(name=target_value_fn_name(), args=[arg_expr])
+
+
 def char_array_hidden_len(char_len: int, arg_expr: CppExpression,
                           actual: Optional[CppType] = None,
                           exact_len: int = -1) -> Optional[CppExpression]:

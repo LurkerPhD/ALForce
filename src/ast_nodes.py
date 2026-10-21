@@ -475,6 +475,14 @@ class Call(ASTNode):
     # holds the trailing component name; without it the statement parsed as
     # ``CALL test`` — no arguments at all.
     called_via: Any = None
+    # Indices into ``args`` of actual arguments that were written as a
+    # PARENTHESIZED group (``CALL foo((x), x)``).  Parentheses around a
+    # designator make it an expression, not a variable (F2018 R1520), so the
+    # actual has no definable storage: its value is copied to a temporary
+    # across the call and the callee's writes never reach the source object.
+    # The fact cannot be recovered downstream — the expression parser drops
+    # the parentheses — so it is recorded where they are still visible.
+    paren_args: list = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.CALL
@@ -936,6 +944,9 @@ class FunctionCall(ASTNode):
     # generic reference the actuals must resolve stayed untyped
     # (``gap_generic_function_keyword_actual``).
     keyword_args: list = field(default_factory=list)
+    # See ``Call.paren_args``: the actuals written as a parenthesized group,
+    # which are expressions (temporary copy) rather than designators.
+    paren_args: list = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.FUNCTION_CALL

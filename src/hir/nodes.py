@@ -280,6 +280,13 @@ class HirCallArg:
     expr: Optional[HirExpr] = None
     arg_abi: str = ""   # ABI classification (set by CallABIClassifierPass)
     char_len: int = 0   # hidden CHARACTER length (for CHARACTER*(*) args)
+    # The actual was written as a PARENTHESIZED GROUP (``foo((x), x)``).  The
+    # parentheses make it an expression rather than a designator (F2018
+    # R1520), so it has no definable storage: its value is copied to a
+    # temporary across the call and writes by the callee never reach the
+    # source object.  Recorded by the parser, which is the only layer that
+    # still sees the parentheses — the expression parser drops them.
+    parenthesized: bool = False
 
 
 @dataclass

@@ -705,6 +705,43 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
             call_args.append(CppAddrOf(inner=CppVariableRef(name=_pvn)))
             n_present_visible += 1
             continue
+        # A PARENTHESIZED actual is an EXPRESSION, not a designator (F2018
+        # R1520): it has no definable storage, so its VALUE is copied into a
+        # temporary that lives across the call and the callee's writes never
+        # reach the source object.  Lowering ``foo((x), x)`` as the bare
+        # designator aliased the two actuals — the callee's write through the
+        # second was visible through the first (gap_dg_parens_3, and
+        # gap_dg_char_expr_3 where the aliased array was then reallocated
+        # under the reader).  The temporary is declared with ``auto`` so its
+        # type is the expression's own — scalar, array, or CHARACTER array —
+        # and every ABI decision below then reads the temporary.
+        paren_temp: Optional[str] = None
+        if getattr(a, 'parenthesized', False):
+            # The temporary holds the EXPRESSION's value.  For a
+            # POINTER/ALLOCATABLE designator that value is the object it
+            # designates, not the descriptor (``(k)`` in ``tryme((k), k)`` is
+            # the target's value, which is why the callee's write must not
+            # reach it) — ``descriptor_arg_object`` is the one rule for that,
+            # and the class it replaces (``descriptor``) would otherwise hand
+            # the callee the descriptor object itself.
+            _paren_init = arg_expr
+            if abi == "descriptor":
+                from src.abi.call_lowering import descriptor_value_expr
+                _paren_init = descriptor_value_expr(arg_expr)
+                abi = "scalar"
+            ctx.char_ret_temp_counter += 1
+            paren_temp = f"_f2c_paren_{ctx.char_ret_temp_counter}"
+            extra_stmts.append(CppVarDecl(
+                name=paren_temp,
+                type=CppFundamentalType("auto", 0),
+                init_expr=_paren_init))
+            arg_expr = CppVariableRef(name=paren_temp)
+            # The temporary is neither a raw section view, a descriptor, nor
+            # a const-alias of a dummy: it is a plain local object.
+            is_raw_ptr = False
+            is_descriptor_view = False
+            is_bare_c_array = False
+            is_const_lvalue = False
         # A CHARACTER assumed-shape dummy takes a DESCRIPTOR (its callee binds
         # one — ``abi.calling._emit_assumed_char_derefs``), and this lowering
         # can build that descriptor only from a whole named array or an
@@ -842,7 +879,12 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
             # copy-out reads).  Initialized here so the shared tail can test
             # it whichever arm built the slot.
             _flat_ref: Optional[CppVariableRef] = None
-            _desc_actual = abi_descriptor_actual_ref(_an, ctx)
+            # A parenthesized actual is the TEMPORARY declared above, never
+            # the source object's descriptor: forwarding the original would
+            # alias the callee's writes back into the designator (and, for an
+            # ALLOCATABLE, let a re-ALLOCATE move the caller's storage).
+            _desc_actual = (None if paren_temp
+                            else abi_descriptor_actual_ref(_an, ctx))
             if _desc_actual is not None and absent_slot is not None:
                 # The actual is this unit's own ASSUMED-SHAPE dummy: its slot
                 # IS the caller's descriptor pointer, so forwarding it keeps
@@ -900,7 +942,10 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
                 # and not the Fortran name: a dummy colliding with a C++
                 # keyword (``default`` -> ``default_``) or a Fortran intrinsic
                 # (``size`` -> ``size_``) is renamed at the ABI boundary.
-                _ext_render = cpp_name_of(ctx.global_symbols, _an)
+                # A parenthesized actual is the TEMPORARY declared above, and its
+                # extents come from there for the same reason.
+                _ext_render = (paren_temp if paren_temp
+                               else cpp_name_of(ctx.global_symbols, _an))
                 # A DEFERRED-length CHARACTER element (``fstring_dyn``) is a
                 # std::string apiece, so the actual's bytes are the strings'
                 # pointers, not characters — the callee's ``as_char_array``
@@ -1034,7 +1079,8 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
                            if isinstance(ea, _HirVar) else ""),
             callee_is_assumed_char=callee_is_assumed_char,
             is_const_lvalue=is_const_lvalue,
-            is_substr_lvalue=_is_variable_substring(ea, ctx),
+            is_substr_lvalue=(not paren_temp
+                              and _is_variable_substring(ea, ctx)),
             callee_dummy_is_descriptor=callee_dummy_is_descriptor,
             # A procedure-pointer ACTUAL that is this unit's own DUMMY has no
             # variable, only its ``_p_*`` slot; a VARIABLE or COMPONENT holds

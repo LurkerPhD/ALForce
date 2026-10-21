@@ -1720,6 +1720,16 @@ inline void* target_object(const scalar_ptr<T>& p) {
 template<typename T, std::enable_if_t<
              std::is_same_v<std::decay_t<T>, fstring_view>, int> = 0>
 inline void* target_object(const T& v);
+// The VALUE a scalar descriptor designates, copied out.
+//
+// A parenthesized actual is an EXPRESSION (F2018 R1520), so ``(p)`` binds the
+// dummy to the POINTEE'S VALUE in a temporary — neither ``target_object``
+// (the pointee's address, which aliases the caller's object) nor
+// ``descriptor_object`` (the descriptor).  The caller's own write test is
+// ``tryme((k), k)``: the callee's store through the second actual must not be
+// visible through the first (gap_dg_parens_3).
+template<typename T>
+inline T target_value(const scalar_ptr<T>& p) { return *p.ptr_; }
 
 // The descriptor OBJECT itself, as the ``void*`` the ABI slot carries.
 //

@@ -2328,6 +2328,7 @@ class FortranASTToHIRPass(Pass):
             # (round-25 audit, F5).
             _ast_args = node.get("args", [])
             _kw_names = {i: n for n, i in (node.get("keyword_args") or [])}
+            _paren_ast = set(node.get("paren_args") or [])
             _hir_args: List[HirCallArg] = []
             _reorder: List[Any] = []
             for _i, _a in enumerate(_ast_args):
@@ -2336,7 +2337,9 @@ class FortranASTToHIRPass(Pass):
                 _name = _kw_names.get(_i)
                 if _name is not None:
                     _reorder.append((_name.lower(), len(_hir_args)))
-                _hir_args.append(HirCallArg(expr=self._convert_expr(_a)))
+                _hir_args.append(HirCallArg(
+                    expr=self._convert_expr(_a),
+                    parenthesized=_i in _paren_ast))
             return HirCall(
                 name=node.get("name", "").lower(),
                 args=_hir_args,
@@ -3396,9 +3399,10 @@ class FortranASTToHIRPass(Pass):
         # remapped onto the HIR list — the same reason the CALL statement
         # branch above carries the binding by NAME (round-25 audit, F5).
         raw_args = node.get("args", [])
+        _paren_ast = set(node.get("paren_args") or [])
         hir_args: List[HirCallArg] = [
-            HirCallArg(expr=self._convert_expr(a)) for a in raw_args
-            if isinstance(a, dict)]
+            HirCallArg(expr=self._convert_expr(a), parenthesized=i in _paren_ast)
+            for i, a in enumerate(raw_args) if isinstance(a, dict)]
         return HirFunctionCall(
             name=raw_name.lower(),
             args=hir_args,

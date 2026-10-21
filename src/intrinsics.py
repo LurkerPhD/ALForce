@@ -1534,6 +1534,19 @@ TYPE_DIRECTED_INTRINSICS = {
               "f2c_c32": "f2c::cacosh"},
     "ATANH": {"f2c_c8": "f2c::catanh", "f2c_c16": "f2c::catanh",
               "f2c_c32": "f2c::catanh"},
+    # SIN / COS / TAN are generic in the same way and carry the same trap:
+    # the flat entry is a ``std::`` scalar function, and ``f2c_c8`` converts
+    # implicitly to ``f2c_r4``, so a COMPLEX argument silently answers the
+    # REAL-part result — ``tan((1,1))`` came out as ``tan(1) = 1.557`` where
+    # the standard's complex tangent is ``(0.2718,1.0839)``
+    # (gap_dg_complex_intrinsic_3).  The complex helpers are the same
+    # ``std::complex`` wrappers ccos/cexp/csqrt use.
+    "SIN":  {"f2c_c8": "f2c::csin", "f2c_c16": "f2c::csin",
+             "f2c_c32": "f2c::csin"},
+    "COS":  {"f2c_c8": "f2c::ccos", "f2c_c16": "f2c::ccos",
+             "f2c_c32": "f2c::ccos"},
+    "TAN":  {"f2c_c8": "f2c::ctan", "f2c_c16": "f2c::ctan",
+             "f2c_c32": "f2c::ctan"},
 }
 
 # The subset above whose result type is a pure function of its ARGUMENTS'

@@ -25,12 +25,13 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 
 from src.abi.mangle import safe_ident as _safe_ident
+from src.intrinsics import runtime_name as _rn
 from src.cpp_ir.cpp_types import (
     KIND_CLASS_DESC, CppArrayType, CppNamedType, CppTemplateType, CppType,
     is_scalar_descriptor_type)
 from src.cpp_ir.expressions import (
-    CppBinaryOp, CppExpression, CppLiteral, CppMemberAccess, CppMethodCall,
-    CppVariableRef)
+    CppBinaryOp, CppExpression, CppFunctionCall, CppLiteral, CppMemberAccess,
+    CppMethodCall, CppVariableRef)
 from src.cpp_ir.nodes import CppExprStmt, CppIf, CppStatement
 
 
@@ -87,6 +88,12 @@ def entry_initialization(hu: Any, ctx: Any) -> List[CppStatement]:
         # own ``element_type``, which is the same declared type the member
         # tables are keyed by.  Unwrapping it here keeps one code path for
         # both, instead of a second table of "types a descriptor stands for".
+        # The SAME designator as HIR, which is what a finalization sequence
+        # is stated over (``final_hir.finalize_expression`` lowers an HIR
+        # designator through the ordinary expression path).
+        from src.hir.nodes import HirVariable as _HirVar
+        _hir_base: Any = _HirVar(name=cname or _safe_ident(pname),
+                                 cpp_type=getattr(sym, 'cpp_type', None))
         base: Optional[CppExpression] = None
         if isinstance(ctype, CppTemplateType) and ctype.kind == KIND_CLASS_DESC:
             ctype = ctype.element_type
@@ -107,8 +114,9 @@ def entry_initialization(hu: Any, ctx: Any) -> List[CppStatement]:
             from src.lowering.expr_hir import optional_dummy_void_slot
             slot = optional_dummy_void_slot(pname, ctx)
             actions = _component_actions(
-                pname, ctype.name, struct_types, struct_members,
-                base=base, cname=cname, via_pointer=_via)
+                pname, ctype.name, struct_types, struct_members, ctx,
+                base=base, cname=cname, via_pointer=_via,
+                hir_base=_hir_base)
             if not actions:
                 continue
             if slot is None:
@@ -118,19 +126,54 @@ def entry_initialization(hu: Any, ctx: Any) -> List[CppStatement]:
                                  then_body=actions))
             continue
         out.extend(_component_actions(pname, ctype.name,
-                                      struct_types, struct_members,
+                                      struct_types, struct_members, ctx,
                                       base=base, cname=cname,
-                                      via_pointer=_via))
+                                      via_pointer=_via, hir_base=_hir_base))
     return out
+
+
+def _component_finalization(access: CppMemberAccess, mtype: CppType,
+                            ctx: Any, hir_base: Any = None,
+                            member: str = "") -> List[CppStatement]:
+    """The finalization an ALLOCATABLE component owes before deallocation.
+
+    F2018 9.7.3.2 + 7.5.6.3(2): deallocating an entity finalizes it first,
+    and the sequence is the component's ELEMENT type's.  It is read through
+    the one fold (``final_hir``) from the component's DECLARED type — the
+    same declaration these actions are emitted from.
+
+    ``[]`` when the element is not a derived type, when its type declares no
+    final subroutine and holds no finalizable component, or when the caller
+    supplied no HIR designator to state the sequence over.
+    """
+    from src.hir.owning import descriptor_element_type
+    from src.hir.nodes import HirMemberAccess
+    from src.lowering.final_hir import (
+        finalize_expression, is_finalizable_type)
+    from src.lowering.call_hir import lower_call
+
+    if ctx is None or mtype is None or hir_base is None or not member:
+        return []
+    elem = mtype.element_type if isinstance(mtype, CppArrayType) \
+        else descriptor_element_type(mtype)
+    if not isinstance(elem, CppNamedType) or not is_finalizable_type(
+            ctx, elem.name):
+        return []
+    rank = (len(mtype.extents) or 1) if isinstance(mtype, CppArrayType) else 0
+    return finalize_expression(
+        HirMemberAccess(target=hir_base, member=member, cpp_type=mtype),
+        elem.name, rank, ctx, lower_call)
 
 
 def _component_actions(name: str,
                        type_name: str,
                        struct_types: Dict[str, Any],
                        struct_members: Dict[str, Dict[str, Any]],
+                       ctx: Any = None,
                        base: Optional[CppExpression] = None,
                        cname: str = "",
                        via_pointer: bool = False,
+                       hir_base: Any = None,
                        ) -> List[CppStatement]:
     """The per-component entry actions of one derived-type object."""
     components = list(struct_types.get(type_name) or [])
@@ -146,6 +189,19 @@ def _component_actions(name: str,
             # F2018 8.5.10: an allocatable component of an INTENT(OUT) dummy
             # is deallocated.  ``deallocate()`` on an unallocated descriptor
             # is a no-op, which is the state the standard leaves.
+            #
+            # 9.7.3.2 makes that a FINALIZATION first: the component's target
+            # is finalized before its storage is released (F2018 7.5.6.3(2)).
+            # The sequence runs only when the component IS allocated — an
+            # unallocated one holds no object (measured: gap_dg_finalize_50's
+            # "finalizes an allocatable component object").
+            fin = _component_finalization(access, mtype, ctx, hir_base,
+                                          member)
+            if fin:
+                out.append(CppIf(
+                    cond_obj=CppFunctionCall(name=_rn("allocated"),
+                                             args=[access], is_intrinsic=True),
+                    then_body=fin))
             out.append(CppExprStmt(expr_obj=CppMethodCall(
                 target=access, method="deallocate", args=[])))
             continue

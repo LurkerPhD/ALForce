@@ -263,6 +263,17 @@ class HirStmt:
     # group, or the question could not be answered — which is also the state
     # of every statement a later pass synthesizes.
     compiled: Optional[bool] = None
+    # The WHOLE-OBJECT intrinsic assignment a COMPONENT-WISE EXPANSION
+    # belongs to (F2018 10.2.1.3), as its left-hand designator and the
+    # ``(name, CppType)`` of the temporary the expansion materialized for the
+    # source's right-hand expression (``None`` when the RHS was a plain
+    # variable).  The expansion replaces the source statement, so the rules
+    # the standard states about that assignment travel with it: 7.5.6.3(1)
+    # finalizes the variable before it is defined, and 7.5.6.3(3)/(5)
+    # finalizes the materialized result once the statement completes.
+    # ``None`` for every statement that is not such an expansion.
+    expansion_of: Optional[Any] = None
+    expansion_temp: Optional[Any] = None
 
 
 @dataclass

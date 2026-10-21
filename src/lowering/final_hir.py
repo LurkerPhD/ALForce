@@ -16,9 +16,13 @@ from __future__ import annotations
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from src.cpp_ir.cpp_types import (
-    CppArrayType, CppNamedType, CppType, is_scalar_descriptor_type)
-from src.cpp_ir.nodes import CppStatement
-from src.hir.finalize import finalization_actions, is_finalizable
+    CppArrayType, CppFundamentalType, CppNamedType, CppType,
+    is_scalar_descriptor_type, is_void_cpp_type)
+from src.cpp_ir.expressions import CppFunctionCall
+from src.cpp_ir.nodes import CppIf, CppStatement, CppVarDecl
+from src.hir.finalize import (
+    ANY_RANK, finalization_actions, is_finalizable)
+from src.hir.owning import descriptor_element_type
 from src.hir.nodes import (
     HirAssignment, HirCall, HirCallArg, HirDeclaration, HirExpr,
     HirFunctionCall, HirMemberAccess, HirStmt, HirUnit, HirUnitKind,
@@ -36,33 +40,101 @@ def _members_of(ctx: Any) -> Callable[[str], Dict[str, CppType]]:
     return members
 
 
-def _proc_rank(ctx: Any, proc: str) -> int:
-    """Rank of a final subroutine's sole dummy (0 when not declared)."""
-    params = ((getattr(ctx, 'callee_signatures', None) or {})
-              .get(proc, {}) or {}).get('params', [])
-    if not params:
-        return 0
-    dummy = getattr(params[0], 'cpp_type', None)
-    return 1 if isinstance(dummy, CppArrayType) else 0
+def _struct_module(ctx: Any, type_name: str) -> str:
+    """The module that DECLARES *type_name*, or ``""``.
+
+    ``ctx.struct_modules`` — the module a derived type is declared in
+    (``CppStructDef.module``).  It is the module a type's final subroutines
+    are module procedures of (F2018 R454 declares them in the type's own
+    CONTAINS block), so it is the module their mangled symbol belongs to.
+    """
+    return ((getattr(ctx, 'struct_modules', None) or {})
+            .get((type_name or '').lower(), '') or '')
 
 
-def _proc_is_elemental(ctx: Any, proc: str) -> bool:
-    """Whether the final subroutine is ELEMENTAL (F2018 7.5.3.2(3))."""
+def _proc_symbol(ctx: Any, proc: str, module: str) -> Any:
+    """The symbol a final subroutine's NAME denotes, read in *module*'s scope.
+
+    A final subroutine is a module procedure of the module declaring the type,
+    and the symbol table is name-keyed above unit scope: two modules may
+    declare the same final-subroutine name (finalize_44's ``foo_destroy``
+    exists in three), so the flat lookup answers with whichever was collected
+    last — and the ELEMENTAL/RANK answer it gives is then the other module's
+    subroutine's.  Read the declaring module's OWN scope first (F2018 11.2.2:
+    the name resolves inside the module that declares it) and fall back to the
+    flat lookup only when the module is unknown.
+    """
     symtab = getattr(ctx, 'global_symbols', None)
-    sym = symtab.get(proc) if symtab is not None else None
+    if symtab is None:
+        return None
+    if module:
+        sym = symtab.lookup_in_unit(module, proc)
+        if sym is not None:
+            return sym
+    return symtab.get(proc)
+
+
+def _proc_rank(ctx: Any, proc: str, module: str = "") -> int:
+    """Rank of a final subroutine's sole dummy (0 when not declared).
+
+    Read from the subROUTINE's declaration in its own module — the same
+    authority a call's actual is classified against.
+
+
+    An ASSUMED-RANK dummy (``x(..)``) is answered with ``ANY_RANK``: F2018
+    7.5.6.2 p1 makes such a subroutine applicable to an entity of ANY rank,
+    so reading it as rank 1 selected it for array entities only (measured:
+    gap_dg_finalize_51's ``dimension(..)`` finalize, whose rank-0
+    ``a = finalizable_type(42)`` never called it).
+    """
+    sym = _proc_symbol(ctx, proc, module)
+    sig = (getattr(ctx, 'callee_signatures', None) or {}).get(proc, {})
+    if module:
+        sig = ((getattr(ctx, 'callee_signatures_by_module', None) or {})
+               .get((module, proc), sig))
+    params = (sig or {}).get('params', [])
+    dummy = getattr(params[0], 'cpp_type', None) if params else None
+    if dummy is None and sym is not None:
+        dummy = getattr(sym, 'cpp_type', None)
+    if isinstance(dummy, CppArrayType):
+        if getattr(dummy, 'is_assumed_rank', False):
+            return ANY_RANK
+        return len(getattr(dummy, 'extents', None) or []) or 1
+    return 0
+
+
+def _proc_is_elemental(ctx: Any, proc: str, module: str = "") -> bool:
+    """Whether the final subroutine is ELEMENTAL (F2018 7.5.3.2(3))."""
+    sym = _proc_symbol(ctx, proc, module)
     return bool(getattr(sym, 'is_elemental', False))
 
 
 def finalization_sequence(ctx: Any, type_name: str, rank: int = 0
                           ) -> List[Tuple[str, Tuple[str, ...]]]:
-    """The ``(procedure, component path)`` sequence for an object of a type."""
+    """The ``(procedure, component path)`` sequence for an object of a type.
+
+    Each final procedure is read in the scope that DECLARES it — the module
+    holding the entity's type — rather than in the flat name-keyed table, so
+    two modules' same-named final subroutines keep their own rank/elemental
+    answers (``_proc_symbol``).  One module is used for the WHOLE chain: a
+    final subroutine declared by a type reachable from this entity must be
+    accessible in the module that defines the entity's type, and the nested
+    component's own struct name may be a name several modules declare
+    (gap_dg_finalize_44's three ``foo`` types, whose name-keyed module table
+    keeps only one of them — picking by the component's name alone read
+    mod3's non-elemental ``foo_destroy`` for a ``bar1`` declared in mod1,
+    whose ``foo_destroy`` IS elemental).  ``_proc_symbol`` falls back to the
+    flat lookup when this module declares no such procedure.
+    """
     finals = getattr(ctx, 'struct_finals', None) or {}
+    module = _struct_module(ctx, type_name)
     return finalization_actions(
         type_name, rank,
         finals_of=lambda name: list(finals.get(name) or []),
         members_of=_members_of(ctx),
-        proc_rank=lambda proc: _proc_rank(ctx, proc),
-        proc_is_elemental=lambda proc: _proc_is_elemental(ctx, proc))
+        proc_rank=lambda proc, _owner: _proc_rank(ctx, proc, module),
+        proc_is_elemental=lambda proc, _owner: _proc_is_elemental(
+            ctx, proc, module))
 
 
 def is_finalizable_type(ctx: Any, type_name: str) -> bool:
@@ -77,21 +149,23 @@ def is_finalizable_type(ctx: Any, type_name: str) -> bool:
 # Local objects at procedure exit
 # ═══════════════════════════════════════════════════════════════════
 
-def finalizable_locals(hu: HirUnit) -> List[Tuple[str, CppNamedType]]:
+def finalizable_locals(hu: HirUnit) -> List[Tuple[str, CppType, bool]]:
     """The unit's local objects that are finalized when its scope ends.
 
-    A LOCAL non-dummy variable of a finalizable type (F2018 9.7.3.2 — the
-    entity's scope ends).  Excluded, each for its own reason:
+    A LOCAL non-dummy, non-pointer variable of a finalizable type (F2018
+    9.7.3.2 — the entity's scope ends).  Excluded, each for its own reason:
 
     * dummy arguments — a non-allocatable dummy is not finalized when the
       procedure returns (its storage belongs to the caller);
     * the function RESULT — the caller owns the result object; it is
       finalized by the statement that consumes it, not on return;
     * SAVE / COMMON / EQUIVALENCE storage — it outlives the scope;
-    * POINTER — a pointer is not finalizable (its target is);
-    * ALLOCATABLE and arrays — they need an allocated-check / rank
-      selection the first landing does not implement, so no call is
-      invented for them.
+    * POINTER — a pointer is not finalizable (its target is).
+
+    ALLOCATABLE and ARRAY locals are included; the caller states them with
+    the rank-selected final subroutine and, for an ALLOCATABLE one, under an
+    ``allocated`` guard (an unallocated ALLOCATABLE holds no object to
+    finalize).  The third element of each entry says which of the two it is.
     """
     params = {p.name.lower() for p in (hu.params or []) if p.name}
     if hu.kind == HirUnitKind.FUNCTION:
@@ -103,17 +177,20 @@ def finalizable_locals(hu: HirUnit) -> List[Tuple[str, CppNamedType]]:
         for sym in stmt.variables or []:
             name = (sym.name or '').lower()
             ctype = getattr(sym, 'cpp_type', None)
-            if not name or name in params or not isinstance(ctype, CppNamedType):
+            if not name or name in params or ctype is None \
+                    or is_void_cpp_type(ctype):
                 continue
             if (getattr(sym, 'is_save', False)
                     or getattr(sym, 'is_common', False)
                     or getattr(sym, 'is_equivalence', False)
                     or getattr(sym, 'is_parameter', False)
-                    or getattr(sym, 'is_f90_pointer', False)
-                    or getattr(sym, 'is_allocatable', False)
-                    or getattr(sym, 'is_array', False)):
+                    or getattr(sym, 'is_f90_pointer', False)):
                 continue
-            entries.append((name, ctype))
+            if not isinstance(descriptor_element_type(ctype), CppNamedType):
+                continue
+            entries.append((name, ctype,
+                            bool(getattr(sym, 'is_allocatable', False)),
+                            len(getattr(sym, 'dimensions', None) or [])))
     return entries
 
 
@@ -126,7 +203,8 @@ def scope_exit_finalization(
     Emitted in reverse declaration order (a stack unwinding: the standard
     leaves the order among distinct entities processor-dependent, while the
     components of one entity are ordinal and come from
-    ``finalization_sequence``).
+    ``finalization_sequence``).  An ALLOCATABLE local's calls sit inside an
+    ``allocated`` guard — an unallocated one holds no object.
 
     A PROGRAM unit's locals are NOT finalized: F2018 7.5.3.2/9.7.3.2 list the
     procedure return and the block-construct exit, not the termination of the
@@ -139,11 +217,45 @@ def scope_exit_finalization(
     if hu.kind == HirUnitKind.PROGRAM:
         return []
     out: List[CppStatement] = []
-    for name, ctype in reversed(finalizable_locals(hu)):
-        if not is_finalizable_type(ctx, ctype.name):
+    for name, ctype, is_alloc, rank in reversed(finalizable_locals(hu)):
+        rank, elem = (rank, _rank_and_element(ctype)[1]) if rank else \
+            _rank_and_element(ctype)
+        if not isinstance(elem, CppNamedType) \
+                or not is_finalizable_type(ctx, elem.name):
             continue
-        out.extend(finalize_object(name, ctype, 0, ctx, call_lowerer))
+        calls = finalize_object(name, ctype, rank, ctx, call_lowerer,
+                                sequence_type=elem)
+        if calls and is_alloc:
+            calls = _guarded_allocated(name, ctype, calls, ctx)
+        out.extend(calls)
     return out
+
+
+def _rank_and_element(ctype: Any) -> Tuple[int, Any]:
+    """``(rank, element type)`` an entity of *ctype* finalizes with.
+
+    An ARRAY entity selects the final subroutine applicable to its RANK
+    (F2018 7.5.3.2(3)); a scalar one is the rank-0 case, and a scalar
+    descriptor's element is its pointee (the object whose type declares the
+    final subroutines).
+    """
+    if isinstance(ctype, CppArrayType):
+        return (len(ctype.extents) or 1), ctype.element_type
+    return 0, descriptor_element_type(ctype)
+
+
+def _guarded_allocated(name: str, ctype: Any,
+                       calls: List[CppStatement], ctx: Any) -> List[CppStatement]:
+    """*calls* under ``IF (ALLOCATED(name))`` — see ``scope_exit_finalization``."""
+    cond = _expr_lowerer()(
+        HirFunctionCall(
+            name='allocated',
+            args=[HirCallArg(expr=HirVariable(name=name, cpp_type=ctype))],
+            is_intrinsic=True),
+        ctx)
+    if cond is None:
+        return calls
+    return [CppIf(cond_obj=cond, then_body=calls)]
 
 
 def entry_finalization(
@@ -157,8 +269,18 @@ def entry_finalization(
     that way — which is why a defined assignment's left-hand object is
     finalized by the callee, not by the statement that calls it.
 
+    A POLYMORPHIC (``CLASS(t)``) dummy is included: the final subroutines
+    that apply are the declared type's (F2018 7.5.3.2 — a nonpolymorphic
+    final subroutine applies to an entity whose declared type is t or an
+    extension of t), and a final subroutine's own dummy is never polymorphic
+    (C786: it is ``TYPE(t)``), so the call passes the descriptor's TARGET
+    object rather than the descriptor — which is the ordinary lowering's
+    answer for a class actual bound to a non-polymorphic dummy.
+    Measured: gap_dg_finalize_46's defined assignment ``set(self, x)`` with
+    ``class(t), intent(out) :: self`` never finalized ``self`` at all.
+
     Restrictions of this landing (a case not yet demanding them): the dummy
-    must be a non-allocatable scalar of a finalizable type.  An ALLOCATABLE
+    must be a non-allocatable SCALAR of a finalizable type.  An ALLOCATABLE
     dummy is finalized only when it is allocated, and an array dummy needs
     the rank-selected final subroutine; neither call is invented here.
     """
@@ -174,16 +296,25 @@ def entry_finalization(
                                     getattr(hu, 'file_id', '') or '')
         if getattr(sym, 'intent', '') != 'OUT':
             continue
-        ctype = getattr(sym, 'cpp_type', None) or getattr(param, 'cpp_type',
-                                                         None)
-        if not isinstance(ctype, CppNamedType):
+        # The DECLARED type, not the ABI slot: the symbol records a dummy's
+        # slot (``void``), so the unit's own signature is what states the
+        # type its body sees.
+        ctype = declared_object_type(ctx, name, None) \
+            or getattr(param, 'cpp_type', None)
+        # The type whose finalization SEQUENCE applies.  A scalar descriptor
+        # (``class_desc<T>`` / ``scalar_ptr<T>``) states the declared type in
+        # its element slot — that is the type whose final subroutines run,
+        # while the object handed over is the descriptor's pointee.
+        elem: Any = descriptor_element_type(ctype)
+        if not isinstance(elem, CppNamedType):
             continue
         if getattr(sym, 'is_allocatable', False) \
                 or getattr(sym, 'is_array', False):
             continue
-        if not is_finalizable_type(ctx, ctype.name):
+        if not is_finalizable_type(ctx, elem.name):
             continue
-        out.extend(finalize_object(name, ctype, 0, ctx, call_lowerer))
+        out.extend(finalize_object(name, ctype, 0, ctx, call_lowerer,
+                                   sequence_type=elem))
     return out
 
 
@@ -330,15 +461,584 @@ def _finalize_chain(expr: HirExpr, type_name: str, rank: int, ctx: Any,
                                      cpp_type=members[member])
         # These calls are synthesized HERE, so no ABI-classification pass
         # ever sees their actuals.  An ALLOCATABLE scalar is a ``scalar_ptr``
-        # descriptor, which crosses the boundary as the descriptor object
-        # (the classifier's ``descriptor`` class, whose predicate this is) —
-        # the class the call lowerer would otherwise default to "scalar"
-        # and spell ``&x``, handing the callee the descriptor's bytes.
+        # descriptor and a polymorphic one a ``class_desc``, and both cross
+        # the boundary as the descriptor OBJECT (the classifier's
+        # ``descriptor`` class, whose predicate this is) — the class the call
+        # lowerer would otherwise default to "scalar" and spell ``&x``,
+        # handing the callee the descriptor's bytes.  Which of the
+        # descriptor's two objects the callee receives is then the DUMMY's
+        # decision (``abi.call_lowering.descriptor_arg_object``): the final
+        # subroutine's dummy is never polymorphic (F2018 C786), so the
+        # TARGET crosses.
         abi = ('descriptor'
                if is_scalar_descriptor_type(getattr(actual, 'cpp_type', None))
                else '')
-        call = HirCall(name=proc, args=[HirCallArg(expr=actual, arg_abi=abi)])
+        call = HirCall(name=proc, args=[HirCallArg(expr=actual, arg_abi=abi)],
+                       binding_module=_struct_module(ctx, type_name))
         lowered = call_lowerer(call, ctx)
         if lowered:
             out.extend(lowered)
     return out
+
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Statement-level sites (F2018 7.5.6.3)
+# ═══════════════════════════════════════════════════════════════════
+
+#: ``(pre, post, restore)`` — see ``finalization_around_statement``.
+Around = Tuple[List[CppStatement], List[CppStatement], Callable[[], None]]
+
+
+def finalization_around_statement(
+        stmt: HirStmt, ctx: Any, declared: Optional[Dict[str, Any]] = None,
+        call_lowerer: Optional[Callable[..., Optional[List[CppStatement]]]] = None
+        ) -> Around:
+    """The finalization a STATEMENT owes, as ``(pre, post, restore)``.
+
+    F2018 7.5.6.3 lists the events after which an entity is finalized; the
+    ones a statement owns are:
+
+    * (1) an INTRINSIC assignment finalizes the variable it defines, before
+      the store — unless that variable is an unallocated ALLOCATABLE (a
+      run-time fact, so the calls sit inside an ``allocated`` guard);
+    * (3)/(5) a NONPOINTER FUNCTION RESULT is a temporary the caller owns, so
+      it is finalized once the statement that used it has completed.  That is
+      every reference whose result the statement consumes: the RHS of an
+      assignment, an actual argument of a call, an I/O list item.
+
+    *pre* runs before the statement, *post* after it (temporaries in reverse
+    creation order), and *restore* puts the HIR statement back: the HIR is an
+    analysis product and lowering must not consume it.
+
+    A DEFINED assignment (a ``HirCall`` carrying ``is_defined_assignment``)
+    finalizes its left-hand object in the CALLEE — that dummy is
+    ``INTENT(OUT)``, and F2018 8.5.10 makes it undefined on entry — so the
+    call site must not finalize it a second time.  The statement still owns
+    its function-result temporaries.
+
+    EVERY statement reaches this hook because ``stmt_hir.lower_stmt`` calls
+    it, nested ones included.  A hook at the pass's statement loop saw only
+    top-level statements: gap_dg_finalize_41's ``bits(i) = stuff_type(i)``
+    inside a DO loop never materialized — and so never finalized — the
+    ``stuff_type`` result, and ``final_calls`` came out 4 short.
+    """
+    from src.hir.nodes import HirAssignment, HirCall
+
+    call_lowerer = call_lowerer or _default_call_lowerer()
+    pre: List[CppStatement] = []
+    post: List[CppStatement] = []
+    restores: List[Callable[[], None]] = []
+
+    def _merge(res: Around) -> None:
+        p, q, r = res
+        pre.extend(p)
+        post[:0] = list(q)      # later temporaries are finalized FIRST
+        restores.append(r)
+
+    # A COMPONENT-WISE EXPANSION of an intrinsic derived-type assignment
+    # (F2018 10.2.1.3) replaced the source statement, so the rules about that
+    # assignment travel with the expansion's first statement: (1) finalizes
+    # the variable before it is defined, and (3)/(5) finalizes the result
+    # temporary the expansion materialized for the source's RHS once the
+    # statement completes.
+    expansion_target = getattr(stmt, 'expansion_of', None)
+    if expansion_target is not None:
+        _merge(_finalize_designator(expansion_target, ctx, declared,
+                                    call_lowerer))
+        _exp_temp = getattr(stmt, 'expansion_temp', None)
+        if _exp_temp is not None:
+            post[:0] = finalize_object(_exp_temp[0], _exp_temp[1], 0, ctx,
+                                       call_lowerer)
+
+    if isinstance(stmt, HirCall) and \
+            getattr(stmt, 'is_defined_assignment', False) \
+            and len(stmt.args or []) >= 2:
+        # The right-hand expression's result is the value ASSIGNED: it is a
+        # temporary of its own even when the left-hand object is finalized by
+        # the callee (7.5.6.3(2) vs (3)).
+        _merge(finalize_expression_temporaries(
+            stmt.args[1], 'expr', ctx, call_lowerer))
+        # The other actuals are ordinary statement expressions too.
+        for arg in stmt.args[2:]:
+            _merge(finalize_expression_temporaries(
+                arg, 'expr', ctx, call_lowerer))
+        return pre, post, _restore_chain(restores)
+
+    if isinstance(stmt, HirAssignment):
+        if getattr(stmt, 'is_stmt_func', False) or \
+                getattr(stmt, 'is_assign_stmt', False):
+            return [], [], _restore_chain(restores)
+        _merge(_intrinsic_assignment_finalization(stmt, ctx, declared,
+                                                  call_lowerer))
+        return pre, post, _restore_chain(restores)
+
+    # Every other statement: a CALL's arguments, an I/O list, an ALLOCATE
+    # shape, ... — the expressions the statement itself holds.
+    _merge(finalize_expression_temporaries(stmt, '', ctx, call_lowerer))
+    return pre, post, _restore_chain(restores)
+
+
+def _restore_chain(restores: List[Callable[[], None]]
+                   ) -> Callable[[], None]:
+    def restore() -> None:
+        for r in reversed(restores):
+            r()
+    return restore
+
+
+def _default_call_lowerer() -> Callable[..., Optional[List[CppStatement]]]:
+    from src.lowering.call_hir import lower_call
+    return lower_call
+
+
+def declared_object_type(ctx: Any, name: str,
+                         declared: Optional[Dict[str, Any]] = None
+                         ) -> Optional[CppType]:
+    """The type the CURRENT UNIT's body sees for the object *name*.
+
+    Three authorities, in the order that makes each one answer for the
+    object it actually describes:
+
+    1. ``declared`` — the lowering's per-unit declaration map, which is where
+       a LOCAL's declared type lives (``declared`` beats the flat symbol view
+       for a name two units declare).
+    2. the unit's OWN signature (``ctx.callee_signatures[unit].params``) —
+       where a DUMMY's declared type lives.  The symbol table records a
+       dummy's ABI slot (``void``) and ``declared`` deliberately does not
+       override that, so reading either alone says "void" for every dummy
+       (measured: gap_dg_finalize_55's ``x = elem(y)`` on an assumed-shape
+       derived-type dummy ran no final at all — the target looked like
+       ``void``).
+    3. the symbol table — a USE-imported or module variable.
+    """
+    low = (name or '').lower()
+    if not low:
+        return None
+    t = (declared or {}).get(low)
+    if t is not None and not is_void_cpp_type(t):
+        return t
+    sigs = getattr(ctx, 'callee_signatures', None) or {}
+    for unit in (getattr(ctx, 'unit_name', '') or '',
+                 getattr(ctx, 'parent_unit_name', '') or ''):
+        if not unit:
+            continue
+        sig = sigs.get(unit) or sigs.get(unit.lower()) or {}
+        for p in (sig.get('params') or []):
+            if (getattr(p, 'name', '') or '').lower() == low:
+                pt = getattr(p, 'cpp_type', None)
+                if pt is not None and not is_void_cpp_type(pt):
+                    return pt
+    symtab = getattr(ctx, 'global_symbols', None)
+    sym = symtab.lookup_current(low) if symtab is not None else None
+    st = getattr(sym, 'cpp_type', None)
+    return None if st is None or is_void_cpp_type(st) else st
+
+
+def _expr_lowerer() -> Callable[..., Any]:
+    """The ONE expression lowerer (``lowering.expr_hir.lower_expr``).
+
+    Imported lazily because ``expr_hir`` is the largest module of the
+    lowering layer: a synthesized call's actual and a materialized function
+    result are ordinary expressions and must be lowered by the ordinary
+    lowerer, never spelled here.
+    """
+    from src.lowering.expr_hir import lower_expr
+    return lower_expr
+
+
+def _intrinsic_assignment_finalization(
+        stmt: Any, ctx: Any, declared: Optional[Dict[str, Any]],
+        call_lowerer: Callable[..., Optional[List[CppStatement]]]) -> Around:
+    """Statements an INTRINSIC assignment owes (F2018 7.5.6.3(1) and (3)).
+
+    *pre* finalizes the variable the statement defines — the bare variable,
+    or the array SECTION a designator names — and *post* finalizes a
+    finalizable function result of the RHS once the store has happened.
+
+    The restrictions are the ones a case demanded, each a case not yet
+    handled rather than a semantic decision: a component/member target is
+    left alone, and an ALLOCATABLE target is finalized only when allocated,
+    so its calls sit inside an ``allocated`` guard.  A scalar POINTER is not
+    finalized: pointer assignment is a different statement and never reaches
+    this path.
+    """
+    from src.hir.nodes import HirCallArg, HirFunctionCall, HirVariable
+
+    tgt = getattr(stmt, 'target', None)
+    if not isinstance(tgt, HirVariable) or not tgt.name:
+        return _section_target_finalization(tgt, ctx, declared, call_lowerer)
+
+    pre: List[CppStatement] = []
+    post: List[CppStatement] = []
+    restores: List[Callable[[], None]] = []
+
+    # (3): a finalizable function result on the RHS is materialized into a
+    # named temporary finalized AFTER the store — and so is any finalizable
+    # result nested in it (``x = elem2(elem(y), elem(y))``), which is why
+    # the RHS goes through the same expression walk every other statement's
+    # expressions do.
+    pre_val, post_val, restore = finalize_expression_temporaries(
+        stmt, 'value', ctx, call_lowerer)
+    pre.extend(pre_val)
+    post.extend(post_val)
+    restores.append(restore)
+
+    # (1): the variable itself, finalized before the store.
+    pre.extend(_finalize_designator(tgt, ctx, declared, call_lowerer)[0])
+    return pre, post, _restore_chain(restores)
+
+
+def _finalize_designator(
+        tgt: Any, ctx: Any, declared: Optional[Dict[str, Any]],
+        call_lowerer: Callable[..., Optional[List[CppStatement]]]) -> Around:
+    """Rule (1): the variable an assignment DEFINES is finalized first.
+
+    F2018 7.5.6.3(1): "the variable is finalized before the assignment ...
+    unless it is an unallocated allocatable".  The variable is read from the
+    designator's own declaration — the lowering's per-unit map, the unit's
+    signature for a dummy, the symbol table otherwise
+    (``declared_object_type``) — and the final subroutine from the RANK the
+    declaration states (F2018 7.5.3.2(3)).
+
+    An INTENT(OUT) dummy is excluded: it is already undefined on entry and
+    ``entry_finalization`` states that call at the procedure's own entry
+    (F2018 8.5.10), so finalizing it again here would double-count every
+    assignment to such a dummy (measured: gap_dg_finalize_47's
+    ``final_init`` finalized ``this`` twice).  A POINTER is excluded too —
+    pointer assignment is a different statement and never defines an object
+    — and an unallocated ALLOCATABLE holds nothing to finalize, so its calls
+    sit inside an ``allocated`` guard.
+    """
+    from src.hir.nodes import HirCallArg, HirFunctionCall, HirVariable
+
+    if not isinstance(tgt, HirVariable) or not tgt.name:
+        return _section_target_finalization(tgt, ctx, declared, call_lowerer)
+    tsym = (ctx.global_symbols.lookup_current(tgt.name)
+            if getattr(ctx, 'global_symbols', None) else None)
+    ttype: Optional[CppType] = declared_object_type(ctx, tgt.name, declared)
+    if ttype is None:
+        return [], [], lambda: None
+    is_alloc = getattr(tsym, 'is_allocatable', False)
+    if isinstance(ttype, CppArrayType):
+        # An ARRAY entity selects the final subroutine applicable to its RANK
+        # (F2018 7.5.3.2(3)).
+        rank, elem = len(ttype.extents) or 1, ttype.element_type
+    else:
+        rank, elem = 0, (descriptor_element_type(ttype) if is_alloc
+                         else ttype)
+    if not isinstance(elem, CppNamedType) \
+            or not is_finalizable_type(ctx, elem.name) \
+            or str(getattr(tsym, 'intent', '') or '').upper() == 'OUT' \
+            or getattr(tsym, 'is_f90_pointer', False):
+        return [], [], lambda: None
+    calls = finalize_object(tgt.name, ttype, rank, ctx, call_lowerer,
+                            sequence_type=elem)
+    if not calls:
+        return [], [], lambda: None
+    if is_alloc:
+        return _guarded_allocated(tgt.name, ttype, calls, ctx), [], lambda: None
+    return calls, [], lambda: None
+
+
+def _section_target_finalization(
+        tgt: Any, ctx: Any, declared: Optional[Dict[str, Any]],
+        call_lowerer: Callable[..., Optional[List[CppStatement]]]) -> Around:
+    """Statements finalizing an ARRAY SECTION an assignment defines.
+
+    F2018 7.5.6.3(1) finalizes the variable before the store, and for
+    ``b(2:3) = c`` that variable is the SECTION: its elements are the ones
+    being replaced, and the RANK-N final subroutine is the one taken (F2018
+    9.7.3.2).  The section designator is read for what it IS — the number of
+    range subscripts states its rank (a scalar subscript drops its
+    dimension) — and handed to ``finalize_expression``.
+
+    ``[]`` for anything else: a scalar-subscripted element is a different
+    designator (``b(2) = c`` defines one element, whose rank-0 final the
+    object path states).
+    """
+    from src.hir.nodes import HirArrayRef, HirSubstringRef
+
+    if not isinstance(tgt, (HirArrayRef, HirSubstringRef)) or not tgt.name:
+        return [], [], lambda: None
+    if isinstance(tgt, HirSubstringRef):
+        # A rank-ONE section is spelled as the substring node by the parser
+        # (the same node the whole runtime treats as a 1-D section), so its
+        # section-ness is that a range is written.
+        if tgt.start is None and tgt.end is None:
+            return [], [], lambda: None
+        rank = 1
+    else:
+        idx = getattr(tgt, 'indices', None) or []
+        rank = sum(1 for i in idx if isinstance(i, (list, tuple)))
+    if rank <= 0:
+        return [], [], lambda: None
+    arr_t = declared_object_type(ctx, tgt.name, declared)
+    if not isinstance(arr_t, CppArrayType):
+        return [], [], lambda: None
+    elem = arr_t.element_type
+    if not isinstance(elem, CppNamedType) \
+            or not is_finalizable_type(ctx, elem.name):
+        return [], [], lambda: None
+    return (finalize_expression(tgt, elem.name, rank, ctx, call_lowerer),
+            [], lambda: None)
+
+
+def _finalizable_result_type(ctx: Any, val: Any) -> Optional[Any]:
+    """The C++ type of a function result the statement must finalize, or None.
+
+    ``None`` unless *val* is a FUNCTION REFERENCE (a structure constructor
+    parses as a call node but is not one, F2018 7.5.10) whose result — or,
+    for a descriptor result, whose pointee — is a finalizable derived type.
+
+    An ELEMENTAL function applied to an ARRAY actual is answered with the
+    ARRAY type of the result (the shape comes from the actual, F2018 15.8.2),
+    because that result is an array VALUE: the expression layer lowers it to
+    a generator (``f2c::ido``), and materializing the generator is what gives
+    the statement an object to finalize (``_materialize_result``).  The test
+    is ``expr_hir._has_array_expr_arg`` — the SAME predicate the expression
+    lowerer uses to decide the call IS an elemental expansion, so the two
+    cannot disagree about which calls denote an array.
+    """
+    from src.hir.nodes import HirFunctionCall
+    from src.abi.mangle import derived_type_name
+
+    if not isinstance(val, HirFunctionCall):
+        return None
+    if derived_type_name(val.name or '') in (getattr(ctx, 'struct_types', None)
+                                            or {}):
+        return None                       # a structure constructor
+    rt = getattr(val, 'cpp_type', None)
+    if rt is None:
+        return None
+    # An ARRAY result is finalized through its ELEMENT type, at its own rank
+    # (F2018 9.7.3.2): the array is the temporary (``f2c::to_array`` of the
+    # generator, or the result buffer the array-valued call wrote into).
+    elem = rt.element_type if isinstance(rt, CppArrayType) \
+        else descriptor_element_type(rt)
+    if not isinstance(elem, CppNamedType) or not is_finalizable_type(
+            ctx, elem.name):
+        return None
+    symtab = getattr(ctx, 'global_symbols', None)
+    sym = symtab.get((val.name or '').lower()) if symtab is not None else None
+    if sym is not None and getattr(sym, 'is_elemental', False):
+        rank = _elemental_result_rank(ctx, val)
+        if rank:
+            # The expansion's SHAPE is its array operands' (F2018 15.8.2:
+            # an elemental reference over arrays is conformable with them).
+            return CppArrayType(element_type=elem, extents=[''] * rank)
+    return rt
+
+
+def _elemental_result_rank(ctx: Any, val: Any) -> int:
+    """Rank of an ELEMENTAL reference's array result, or 0.
+
+    The result's shape is its array actual's (F2018 15.8.2), and an actual
+    that is itself an elemental reference over arrays is one — so the walk
+    recurses through nested elemental calls (``elem(elem(y))``), the same way
+    ``expr_hir._has_array_expr_arg`` decides that such a nested call denotes
+    an array at all.  The RANK is all that is needed: the loop bound is the
+    runtime's (``f2c::size`` of the materialized result).
+    """
+    from src.hir.nodes import HirFunctionCall
+
+    for a in (val.args or []):
+        arg = getattr(a, 'expr', a)
+        t = getattr(arg, 'cpp_type', None)
+        if isinstance(t, CppArrayType):
+            return len(t.extents) or 1
+        if isinstance(arg, HirFunctionCall):
+            symtab = getattr(ctx, 'global_symbols', None)
+            s = symtab.get((arg.name or '').lower()) \
+                if symtab is not None else None
+            if s is not None and getattr(s, 'is_elemental', False):
+                r = _elemental_result_rank(ctx, arg)
+                if r:
+                    return r
+    return 0
+
+
+def _declare_temp(ctx: Any, name: str, ctype: Any,
+                  is_array: bool = False) -> None:
+    """Register a synthesized result temporary in the CURRENT unit's scope.
+
+    A lowering-synthesized name has no ``HirDeclaration``, and the questions
+    a later argument classification asks about an actual — its RANK above
+    all (``call_hir._assumed_rank_actual_descriptor`` reads the symbol) — are
+    symbol-table questions (AGENTS §8).  Without the registration an array
+    temporary looked like a SCALAR whose element type was the container, so
+    the rank-N final subroutine received a rank-0 descriptor over the array
+    object (measured: gap_dg_finalize_51's ``b = finalizable_type([42,43])``).
+
+    The same mechanism the AST→HIR bridge's ASSOCIATE temporary and
+    ``OperatorOverloadResolvePass._mint_value_temp`` use: one symbol,
+    declared in the unit whose body is being lowered.
+    """
+    symtab = getattr(ctx, 'global_symbols', None)
+    if symtab is None:
+        return
+    from src.hir.nodes import HirSymbol
+    symtab.declare_current(name, HirSymbol(
+        name=name, cpp_name=name, cpp_type=ctype, is_array=is_array))
+
+
+def _materialize_result(
+        val: Any, set_expr: Callable, ctx: Any,
+        call_lowerer: Callable[..., Optional[List[CppStatement]]]) -> Around:
+    """Name a finalizable FUNCTION RESULT the statement holds, or do nothing.
+
+    F2018 7.5.6.3(3)/(5): the result of a nonpointer function is a temporary
+    the caller owns and finalizes once the statement completes, so the
+    statement must name it.  ``set_expr(old, new)`` replaces the value and
+    returns the node it displaced, so the HIR can be restored.
+
+    Only a SCALAR result is materialized.  An ELEMENTAL function over an
+    array lowers to a generator (``f2c::ido``), not to a value, so the
+    temporary this rule wants does not exist at that point — the array case
+    is left to a later landing rather than emitted as invalid C++ (measured:
+    gap_dg_finalize_55's ``x = elem(y)``).
+
+    An ALLOCATABLE result is a ``scalar_ptr`` descriptor: the temporary IS
+    the descriptor (what the callee returns) and the final subroutine belongs
+    to its POINTEE, invoked only when the result is allocated — the same
+    run-time fact the target's own finalization is guarded by.
+
+    An ELEMENTAL result over ARRAY actuals is a generator (``f2c::ido``), so
+    the temporary is the ARRAY VALUE the runtime materializes from it
+    (``f2c::to_array``, the same walk ``arr::operator=(implied_do)`` uses)
+    and the finalization is the rank-N sequence over that array — one
+    element-wise call per element (measured: gap_dg_finalize_55's
+    ``x = elem(y)``, whose two-element result owes two calls).
+    """
+    from src.hir.nodes import HirCallArg, HirFunctionCall, HirVariable
+
+    rt = _finalizable_result_type(ctx, val)
+    if rt is None:
+        return [], [], lambda: None
+    init = _expr_lowerer()(val, ctx)
+    if init is None:
+        return [], [], lambda: None
+    ctx.temp_fin_counter += 1
+    tmp = f"_f2c_fin_{ctx.temp_fin_counter}"
+    if isinstance(rt, CppArrayType):
+        from src.intrinsics import runtime_name as _rn
+        if isinstance(init, CppFunctionCall) and init.name == _rn("ido"):
+            init = CppFunctionCall(name=_rn("to_array"), args=[init],
+                                   is_intrinsic=True)
+        # The temporary is the OWING container: an array-valued call's result
+        # already arrives as a result buffer (a descriptor mirror), and the
+        # assignment the statement performs copies it the same way.
+        arr_t = CppArrayType(element_type=rt.element_type,
+                             extents=[''] * (len(rt.extents) or 1))
+        _declare_temp(ctx, tmp, arr_t, is_array=True)
+        saved = set_expr(None, HirVariable(name=tmp, cpp_type=arr_t))
+        pre: List[CppStatement] = [CppVarDecl(name=tmp, type=arr_t,
+                                              init_expr=init)]
+        post = finalize_object(tmp, arr_t, len(rt.extents) or 1, ctx,
+                               call_lowerer, sequence_type=rt.element_type)
+        return pre, post, lambda: set_expr(None, saved)
+    saved = set_expr(None, HirVariable(name=tmp, cpp_type=rt))
+    pre = [CppVarDecl(name=tmp, type=rt, init_expr=init)]
+    post = finalize_object(tmp, rt, 0, ctx, call_lowerer,
+                           sequence_type=descriptor_element_type(rt))
+    if post and is_scalar_descriptor_type(rt):
+        cond = _expr_lowerer()(
+            HirFunctionCall(
+                name='allocated',
+                args=[HirCallArg(expr=HirVariable(name=tmp, cpp_type=rt))],
+                is_intrinsic=True),
+            ctx)
+        post = [CppIf(cond_obj=cond, then_body=post)]
+    return pre, post, lambda: set_expr(None, saved)
+
+
+def finalize_expression_temporaries(
+        holder: Any, attr: str, ctx: Any,
+        call_lowerer: Callable[..., Optional[List[CppStatement]]]) -> Around:
+    """Materialize the finalizable FUNCTION RESULTS *holder*'s expressions hold.
+
+    F2018 7.5.6.3(5): a nonpointer function result is finalized once the
+    statement that used it completes, so the statement must name it — for an
+    ACTUAL ARGUMENT exactly as for an assignment's RHS (measured:
+    gap_dg_finalize_47's ``final_get(final_set(4))`` never finalized the
+    ``final_set`` result).  Every expression is read through the class-keyed
+    authority ``hir.nodes.HIR_EXPR_ATTRS_BY_CLASS``, the same traversal the
+    call counter and the implicit resolver use.
+
+    *attr* names the ONE field of *holder* to start from; ``""`` walks every
+    expression field of the statement itself (a CALL's arguments, an I/O
+    list, ...).
+    """
+    from src.hir.nodes import HIR_EXPR_ATTRS_BY_CLASS
+
+    pre: List[CppStatement] = []
+    post: List[CppStatement] = []
+    restores: List[Callable[[], None]] = []
+
+    def _is_expr_value(v: Any) -> bool:
+        return v is not None and not isinstance(
+            v, (str, int, float, bool, bytes, list, tuple))
+
+    def _visit(node: Any) -> Any:
+        """Replace *node* with a finalizable result's temporary, or descend.
+
+        A CALL's actuals are visited BEFORE the call itself: an actual that
+        is a finalizable function reference is a temporary of the SAME
+        statement (F2018 7.5.6.3(5)), and materializing it first both gives
+        the outer call a named array/scalar to read and puts the two
+        finalization sequences in the right order.  Measured:
+        gap_dg_finalize_55's ``x = elem2(elem(y), elem(y))`` — the two
+        ``elem(y)`` results were inlined element-wise into the outer
+        expansion, so neither existed as an object and neither was
+        finalized.
+        """
+        def _set_expr(_old: Any, new: Any) -> Any:
+            nonlocal node
+            old, node = node, new
+            return old
+
+        for name in HIR_EXPR_ATTRS_BY_CLASS.get(type(node), ()):
+            cur = getattr(node, name, None)
+            if isinstance(cur, list):
+                for i, item in enumerate(cur):
+                    if not _is_expr_value(item):
+                        continue
+                    rep = _visit(item)
+                    if rep is not item:
+                        restores.append(
+                            lambda lst=cur, j=i, old=item:
+                            lst.__setitem__(j, old))
+                        cur[i] = rep
+            elif _is_expr_value(cur):
+                rep = _visit(cur)
+                if rep is not cur:
+                    restores.append(
+                        lambda obj=node, nm=name, old=cur:
+                        setattr(obj, nm, old))
+                    setattr(node, name, rep)
+        p, q, _r = _materialize_result(node, _set_expr, ctx, call_lowerer)
+        if p:
+            pre.extend(p)
+            post[:0] = list(q)   # an OUTER result is finalized last
+        return node
+
+    fields = (attr,) if attr else HIR_EXPR_ATTRS_BY_CLASS.get(type(holder), ())
+    for name in fields:
+        cur = getattr(holder, name, None)
+        if isinstance(cur, list):
+            for i, item in enumerate(cur):
+                if not _is_expr_value(item):
+                    continue
+                rep = _visit(item)
+                if rep is not item:
+                    restores.append(
+                        lambda lst=cur, j=i, old=item: lst.__setitem__(j, old))
+                    cur[i] = rep
+        elif _is_expr_value(cur):
+            rep = _visit(cur)
+            if rep is not cur:
+                restores.append(
+                    lambda obj=holder, nm=name, old=cur:
+                    setattr(obj, nm, old))
+                setattr(holder, name, rep)
+    return pre, post, _restore_chain(restores)

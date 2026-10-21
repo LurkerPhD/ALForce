@@ -299,6 +299,18 @@ class LowerContext:
     # ── Derived type info for struct constructors ──
     struct_types: Dict[str, list] = field(default_factory=dict)  # struct_name → [(member_name, declared_default), ...]
 
+    # ── Derived type components with a RUN-TIME default association ──
+    # struct_name → [(member_name, declared initializer HIR expr), ...] for
+    # the POINTER components whose declaration initializer names a target
+    # (``integer, pointer :: p => t``).  That default is an ASSOCIATION
+    # (F2018 7.5.4.2 + 10.2.2), and the target is an ordinary variable of
+    # whatever scope the OBJECT is declared in, so it cannot be stated as a
+    # C++ member initializer (the struct definition has no access to it).
+    # It is therefore replayed where the object is constructed — see
+    # ``stmt_hir._decl_emit_var`` — reading the type definition, which is
+    # the authority for a component's declared default.
+    struct_ptr_defaults: Dict[str, List[tuple]] = field(default_factory=dict)
+
     # ── Derived type member types (from PassContext struct_defs) ──
     # struct_name → member_name → (CppType, C-array extents).  Distinguishes
     # plain C array members (``T member[N]``, 0-based ``[]`` subscripts) from

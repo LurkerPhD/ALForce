@@ -2793,9 +2793,19 @@ def _emit_global_var(gv: CppGlobalVar, lines: List[str]) -> None:
     if (isinstance(gv_type, CppStringType) and gv_type.deferred
             and gv.module_name):
         from src.type_mapping import fortran_char_type_name
+        # A POINTER's descriptor carries its default ASSOCIATION (F2018
+        # R742: the initializer names the target), which the declaration
+        # rendered as the association expression — the type's
+        # ``pointer_view`` is what says the object is a pointer.  An
+        # ALLOCATABLE has no initializer: its zero (unallocated) state is
+        # the descriptor's own default, whatever fallback text the
+        # declaration emitter recorded.
+        _init = " = {}"
+        if getattr(gv_type, 'pointer_view', False) and gv.init:
+            _init = f" = {gv.init}"
         lines.append(
             f"{prefix}{fortran_char_type_name()} "
-            f"{DEFAULT_TARGET.char_len_module_symbol(gv.module_name, gv.name)} = {{}};")
+            f"{DEFAULT_TARGET.char_len_module_symbol(gv.module_name, gv.name)}{_init};")
         return
     # Module explicit-shape array: the symbol is flat column-major data — the
     # Fortran ABI for explicit-shape module variables, whether the defining

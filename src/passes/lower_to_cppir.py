@@ -661,6 +661,57 @@ def _broadcast_scalar_array_init(cpp_type: Optional[CppType],
         cpp_type, {pos: scalar_value for pos in range(total)}) or scalar_value
 
 
+def _build_struct_ptr_defaults(ctx_pass: PassContext
+                               ) -> Dict[str, List[tuple]]:
+    """``{struct_name: [(component, declared initializer HIR expr), ...]}``.
+
+    The POINTER components whose declaration initializer names a TARGET
+    (``integer, pointer :: p => t``) — an ASSOCIATION (F2018 7.5.4.2 with
+    10.2.2), not a value.  The target is an ordinary variable of whatever
+    scope an OBJECT of the type is declared in, so the association cannot be
+    stated as a C++ member initializer: the struct DEFINITION has no access
+    to it.  It is replayed where the object is declared
+    (``stmt_hir._decl_emit_var``).
+
+    Read from the SAME authority the struct emission reads (the type
+    definitions: ``HirStructureDef`` in the HIR, which ``TypeDeclPass``
+    turns into ``ctx.struct_defs``), never from a second table of names.  A
+    ``=> null()`` default needs no replay — the descriptor's default state
+    IS disassociated.
+    """
+    from src.hir.nodes import HirStructureDef, is_null_init
+
+    def walk(hu: Any, into: Dict[str, List[tuple]]) -> None:
+        for stmt in getattr(hu, 'body', None) or []:
+            if not isinstance(stmt, HirStructureDef):
+                continue
+            entries = [(m.name.lower(), m.initial_value)
+                       for m in (stmt.members or [])
+                       if getattr(m, 'is_pointer', False)
+                       and m.initial_value is not None
+                       # A PROCEDURE-pointer component's default is the
+                       # procedure's ADDRESS and it is stated by the struct
+                       # definition itself (``type_mapping`` renders it);
+                       # this replay is for DATA-pointer associations.
+                       and not str(getattr(m, 'var_type', '')).startswith(
+                           "PROCEDURE")
+                       and not is_null_init(m.initial_value)]
+            if entries:
+                # A name two scoping units both define denotes the definition
+                # the emitter picked — the LAST one, the same rule
+                # ``TypeDeclPass._one_def_per_name`` applies to a collision
+                # (``struct_members`` and ``struct_types`` are name-keyed for
+                # the same reason).
+                into[stmt.name] = entries
+        for child in getattr(hu, 'contains', None) or []:
+            walk(child, into)
+
+    result: Dict[str, List[tuple]] = {}
+    for hu in ctx_pass.hir_units or []:
+        walk(hu, result)
+    return result
+
+
 def _build_struct_members(ctx_pass: PassContext
                          ) -> Dict[str, Dict[str, Tuple[CppType, List[str]]]]:
     """Build ``{struct_name: {member_name: (CppType, array_extents)}}``.
@@ -1076,6 +1127,7 @@ class LowerToCppIRPass(Pass):
             assigned_targets=assigned_targets,
             assign_label_codes=assign_label_codes,
             struct_types=_struct_type_map(ctx_pass.struct_defs),
+            struct_ptr_defaults=_build_struct_ptr_defaults(ctx_pass),
             struct_members=_build_struct_members(ctx_pass),
             struct_modules=_build_struct_modules(ctx_pass),
             struct_bindings=_build_struct_bindings(ctx_pass),
@@ -2710,6 +2762,16 @@ class LowerToCppIRPass(Pass):
             if visibility.get(mv_info["name"], "public") != "private"
             and not mv_info.get("is_parameter")
         }
+        # A module variable's INITIALIZER may name another variable of the
+        # same module: a POINTER's default association (``integer, pointer ::
+        # p => t``) names its target, and F2018 8.5.10 makes that the one
+        # initializer a module variable may write as a non-constant.  The
+        # reference must render the symbol the DEFINITION uses, so the map is
+        # in place before the initializers below are rendered — the same
+        # map the CONTAINS children read (which is why it is restored to the
+        # caller's value at the end of this unit).
+        saved_own_vars = getattr(self, '_own_module_vars', {})
+        self._own_module_vars = own_module_vars
 
         # ── Storage-associated module names: COMMON / EQUIVALENCE ──
         # A COMMON or EQUIVALENCE statement at MODULE scope declares these
@@ -2834,9 +2896,7 @@ class LowerToCppIRPass(Pass):
         # referenced under the same symbol in the child bodies (expression
         # lowering consults ``_own_module_vars``), so definition and reference
         # never diverge (a bare identifier would be undeclared in the TU).
-        saved_own_vars = getattr(self, '_own_module_vars', {})
         saved_parent_name = getattr(self, '_current_parent_unit_name', '')
-        self._own_module_vars = own_module_vars
         try:
             for child_hu in hu.contains:
                 self._current_parent_unit_name = name
@@ -3051,6 +3111,47 @@ class LowerToCppIRPass(Pass):
                               self._build_lower_ctx())
                 return named_procedure_address(
                     _piname(init_val) or init_val.name, _owner).render()
+            # ``integer, pointer :: p => target`` — a DATA POINTER's
+            # declaration initializer is a POINTER ASSOCIATION (F2018 R803 /
+            # R805), not a value: the descriptor takes the TARGET'S ADDRESS.
+            # That is the rule the local declaration path states
+            # (``stmt_hir._decl_emit_var``'s ``_ptr_assoc``) and the one the
+            # statement form states (``_lower_data_ptr_assign``); a module
+            # variable is the same declaration one scope up, so it reads the
+            # same rule.  Rendered as a VALUE it emitted the zero-initializer
+            # ``= {}`` — a DISASSOCIATED descriptor (measured:
+            # gap_dg_pointer_init_3's ``p1 => t1`` and
+            # gap_dg_deferred_character_24's ``number => int_data``).
+            #
+            # A target that is ITSELF a pointer OBJECT shares its association
+            # at run time, which no static initializer can state — that case
+            # is left to the zero-initializer rather than guessed at.
+            from src.cpp_ir.cpp_types import (CppTemplateType as _CTptr,
+                                              KIND_SCALAR_PTR as _KSPptr)
+            if isinstance(cpp_type, _CTptr) and cpp_type.kind == _KSPptr \
+                    and not _is_null_intrinsic_call(init_val):
+                from src.lowering.stmt_hir import (
+                    _is_scalar_ptr_object_ref as _is_ptr_object_t)
+                lctx = self._build_lower_ctx()
+                if not _is_ptr_object_t(init_val, lctx):
+                    _target_s = expr_to_str(init_val, lctx)
+                    if _target_s is not None:
+                        return f"&{_target_s}"
+            # ``character(:), pointer :: s => target`` — the same
+            # ASSOCIATION, on the CHARACTER descriptor: the (address,
+            # length) pair of the target (F2018 7.4.4.2).  A module
+            # variable's declaration is a static definition, so the
+            # association is built by the runtime helper the local
+            # declaration's ``bind_to`` states in statement form.
+            from src.cpp_ir.cpp_types import CppStringType as _CStr
+            from src.intrinsics import runtime_name as _rtn
+            if isinstance(cpp_type, _CStr) and cpp_type.deferred \
+                    and getattr(cpp_type, 'pointer_view', False) \
+                    and not _is_null_intrinsic_call(init_val):
+                lctx = self._build_lower_ctx()
+                _target_s = expr_to_str(init_val, lctx)
+                if _target_s is not None:
+                    return f"{_rtn('CHAR_ASSOC')}({_target_s})"
         init_str = data_inits.get(vname)
         if init_str is not None:
             if isinstance(init_str, dict):
@@ -4230,16 +4331,10 @@ class LowerToCppIRPass(Pass):
             # declarations (gap_contains_host_char_len_dummy).  A scan
             # that stops at the first non-declaration would place the
             # lambdas before those later declarations and the
-            # host-association reference fails to compile.  Scan the
-            # prologue as: declarations + declaration-lowering companion
-            # initializers (resize/resize_each on a body-declared object)
-            # + initializer assignments whose target storage is declared
-            # nowhere in this body (file-scope SAVE static / COMMON /
-            # EQUIV carrier) + COMMON bind statements; stop at the first
-            # executable statement.
-            from src.cpp_ir.transform import _ASSIGN_OP as _assign_op
-            body_decl_names = {s.name.lower() for s in body
-                               if isinstance(s, CppVarDecl)}
+            # host-association reference fails to compile.  The rule for
+            # what that prologue is — and where it ends — is
+            # ``_prologue_insert_pos``, shared with the DATA placement.
+            #
             # A declaration whose INITIALIZER names a CONTAINS child must sit
             # after that child's lambda — the lambda is the only declaration
             # of the name, so a statement ahead of it reads an undefined
@@ -4249,52 +4344,12 @@ class LowerToCppIRPass(Pass):
             # calls the contained ``foo`` (measured:
             # gap_dg_alloc_comp_auto_array_4 emitted
             # ``auto _f2c_arr_1 = f2c::array<string_t,1>({foo(), foo()});``
-            # above ``auto foo = ...``).  The prologue scan therefore stops
-            # in FRONT of such a declaration; everything after it is
-            # executable as far as the lambdas are concerned.
+            # above ``auto foo = ...``).  Such a declaration ends the
+            # prologue (``stop_names``).
             _lambda_names = {getattr(_lam, 'name', '').lower()
                              for _lam in contains_lambdas
                              if getattr(_lam, 'name', '')}
-            insert_pos = 0
-            for i, s in enumerate(body):
-                if isinstance(s, CppVarDecl):
-                    if _cpp_expr_names(s.init_expr, _lambda_names):
-                        break
-                    insert_pos = i + 1
-                    continue
-                if isinstance(s, CppExprStmt):
-                    eo = getattr(s, 'expr_obj', None)
-                    if isinstance(eo, CppF2CCommonBind):
-                        continue
-                    if self._is_decl_lowering_companion(s, body_decl_names):
-                        continue  # declaration-lowering companion initializer
-                    if (isinstance(eo, CppBinaryOp)
-                            and eo.op == _assign_op
-                            and isinstance(getattr(eo, 'left', None),
-                                           CppVariableRef)
-                            and (getattr(s, 'is_decl_init', False)
-                                 or str(getattr(eo.left, 'name', '')).lower()
-                                 not in body_decl_names)):
-                        # A declaration's initializer, wherever its storage
-                        # lives: a SAVE'd local hoisted to file scope (removed
-                        # declaration, `name = "HELLO"` left in place), a
-                        # COMMON member, or a body-declared object's own
-                        # declaration-initializer statement (``is_decl_init``
-                        # provenance).  None of them is executable code.
-                        #
-                        # An assignment WITHOUT that provenance to a name the
-                        # body DECLARES is not one of them — it is the unit's
-                        # first executable statement, and the lambdas must be
-                        # declared before it or a call to a CONTAINS sibling
-                        # names a lambda the source order has not reached yet
-                        # (measured: gap_dg_assign_12's ``r = f([arr])``
-                        # emitted ahead of ``auto f = ...``).
-                        _lhs_obj = eo.left
-                        if (getattr(s, 'is_decl_init', False)
-                                or getattr(_lhs_obj, 'name', '').lower()
-                                not in body_decl_names):
-                            continue  # declaration initializer / prologue assign
-                break
+            insert_pos = self._prologue_insert_pos(body, _lambda_names)
             # A unit that hands out an internal procedure's address declares
             # the activation's binding scope here, ahead of the lambdas whose
             # addresses it will hand out: the scope is released when the unit
@@ -5143,6 +5198,94 @@ class LowerToCppIRPass(Pass):
             return False
         return target.name.lower() in decl_names
 
+    def _prologue_insert_pos(self, body: List[CppStatement],
+                             stop_names: Optional[Set[str]] = None
+                             ) -> int:
+        """Index just past the unit body's PROLOGUE — the one placement rule.
+
+        Everything a declaration can expand into is prologue, and only
+        prologue; the first genuinely executable statement ends the scan.
+        That set is:
+
+          * declarations (``CppVarDecl``);
+          * COMMON bind statements (``CppF2CCommonBind``);
+          * declaration-lowering companions — the ``resize``/``resize_each``/
+            ``set_lbound`` call that fixes a property a declaration cannot
+            state in C++ (``_is_decl_lowering_companion``);
+          * a declaration's own initializer restated as an assignment
+            (``is_decl_init`` provenance — ``_decl_append_init`` recorded
+            where it came from), wherever that storage lives: a SAVE'd local
+            hoisted to a file-scope static, a COMMON member, or a body
+            object whose declaration kept the initializer as well;
+          * an assignment whose target storage is declared NOWHERE in this
+            body (file-scope SAVE static / COMMON / EQUIVALENCE carrier),
+            which can only be such a restatement — a body-declared name's
+            assignment is executable code and ends the scan.
+
+        Two placements read this rule and must not answer it differently:
+
+          * the CONTAINS lambda declarations, which must come after the whole
+            prologue (they capture host objects, so the host declarations
+            have to precede them) — see ``_unit_functions``;
+          * the DATA statements, which initialize their objects before the
+            first executable statement (F2018 5.6.3) and therefore land at
+            this same point — see ``_lower_hir_body``.  A designator whose
+            base object's declaration sits inside the prologue (after
+            another declaration's initializer restatement) was placed BEFORE
+            its own declaration, which does not compile (measured:
+            gap_dg_pr86322_3's ``data x%j%i/k/`` emitted ``x.j.i = &k;``
+            above ``b x;``).
+
+        *stop_names* are names whose presence in a declaration's INITIALIZER
+        forbids placing anything after that declaration: the initializer is
+        the only declaration of them (the CONTAINS lambdas), so a statement
+        emitted in front of it would name an identifier not yet declared.
+
+        The returned position is just past the last DECLARATION of the
+        prologue (a COMMON bind declares no host object but is prologue
+        storage, so it counts too).  A companion or an initializer
+        restatement is passed over — the scan keeps looking for later
+        declarations — but it does NOT move the insertion point: its own
+        arguments may name a CONTAINS child, whose lambda must be declared
+        before it, so nothing may be spliced in after it on its account.
+        """
+        from src.cpp_ir.transform import _ASSIGN_OP as _assign_op
+        stop = stop_names or set()
+        decl_names = {s.name.lower() for s in body
+                      if isinstance(s, CppVarDecl)}
+        insert_pos = 0
+        for i, s in enumerate(body):
+            if isinstance(s, CppVarDecl):
+                if _cpp_expr_names(s.init_expr, stop):
+                    break
+                insert_pos = i + 1
+                continue
+            if isinstance(s, CppExprStmt):
+                eo = getattr(s, 'expr_obj', None)
+                if isinstance(eo, CppF2CCommonBind):
+                    insert_pos = i + 1
+                    continue
+                if self._is_decl_lowering_companion(s, decl_names):
+                    continue  # declaration-lowering companion initializer
+                # A declaration's initializer restated in the body carries
+                # ``is_decl_init`` provenance whatever its TARGET SHAPE is: a
+                # whole-object assignment (``k = 42``), and a component
+                # default the struct definition could not state
+                # (``u%dpc => i0`` → ``u.dpc = &i0;``).  The provenance is
+                # recorded where the statement was emitted from the same
+                # declaration, so it is the authority — never the shape.
+                if getattr(s, 'is_decl_init', False):
+                    continue
+                if (isinstance(eo, CppBinaryOp)
+                        and eo.op == _assign_op
+                        and isinstance(getattr(eo, 'left', None),
+                                       CppVariableRef)
+                        and str(getattr(eo.left, 'name', '')).lower()
+                        not in decl_names):
+                    continue  # declaration initializer / prologue assign
+            break
+        return insert_pos
+
     def _unit_common_exclusions(self, hu: Any, ctx: PassContext,
                                 is_prog: bool, is_mod: bool
                                 ) -> Tuple[Set[str], Set[str]]:
@@ -5804,30 +5947,15 @@ class LowerToCppIRPass(Pass):
                 f'"#pragma omp {payload}"',
                 SourceLocation(file=str(getattr(hu, "source_file", "") or '')))
 
-        # Insert DATA initializations after the LAST prologue declaration
-        # (before any executable statement).  Only declarations in the
-        # prologue block are considered — DO-loop variables declared later
-        # must not pull DATA stmts past executable code.
+        # Insert DATA initializations after the unit's prologue (before any
+        # executable statement, F2018 5.6.3).  "Where the prologue ends" is
+        # ``_prologue_insert_pos`` — the ONE rule the CONTAINS lambda
+        # placement reads too — so a declaration's initializer restatement
+        # (``k = 42`` for ``integer, save :: k = 42``) is passed over and a
+        # designator's own base object, declared after it, is still ahead of
+        # the DATA statement that initializes it.
         if data_stmts:
-            insert_pos = 0
-            for i, s in enumerate(result):
-                if isinstance(s, CppVarDecl):
-                    insert_pos = i + 1
-                elif isinstance(s, CppExprStmt) and isinstance(getattr(s, 'expr_obj', None), CppF2CCommonBind):
-                    insert_pos = i + 1
-                elif isinstance(s, CppExprStmt) and getattr(s, 'is_decl_init', False):
-                    # A DECLARATION's own initializer restated as an
-                    # assignment (``_decl_append_init``) is prologue, not an
-                    # executable statement: it must not end the scan.  Ending
-                    # it here inserted the DATA initializations BEFORE the
-                    # declarations that follow that statement, so a DATA
-                    # target declared later was still unknown at its own
-                    # initialization (measured: gap_dg_pr86322_3's
-                    # ``x.j.i = &k;`` emitted before ``b x;``, and
-                    # gap_dg_pr93685_1's ``x.a.bind_to(c)`` before ``c``).
-                    insert_pos = i + 1
-                else:
-                    break
+            insert_pos = self._prologue_insert_pos(result)
             result[insert_pos:insert_pos] = data_stmts
 
         # ── Finalization of the unit's local objects ──

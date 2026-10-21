@@ -9036,6 +9036,76 @@ def _decl_emit_var(vname: str, sym: Any, cpp_type: Any, safe_name: str, gs_fallb
         if sym.init_value and init_val and not _inline_null \
                 and not _ptr_assoc:
             _decl_append_init(safe_name, sym, ctx, stmts)
+    # A DERIVED-TYPE object's components are default-initialized when the
+    # object is constructed (F2018 7.5.9).  A POINTER component whose
+    # declared default names a TARGET (``integer, pointer :: p => t``) is an
+    # ASSOCIATION to a variable of whatever scope this object lives in, so
+    # the C++ struct definition cannot state it — the declaration replays it
+    # here, right after the object exists.  The type definition is the
+    # authority for the defaults (``ctx.struct_ptr_defaults``), and the
+    # target is lowered in THIS unit's scope, which is where the default is
+    # written.
+    _decl_struct_default_assocs(safe_name, vname, cpp_type, ctx, stmts)
+
+
+def _decl_struct_default_assocs(safe_name: str, vname: str, cpp_type: Any,
+                                ctx: LowerContext,
+                                stmts: List[CppStatement]) -> None:
+    """Establish the pointer components' declared default associations.
+
+    A SAVE'd object is constructed ONCE, at program start (F2018 7.5.9 with
+    5.4.6 / 8.5.16), so its replay must not run again on every entry — that
+    would clobber a reassociation the program made.  The statement is
+    therefore made the initializer of a function-local ``static``, whose
+    initialization runs exactly once; a non-SAVE object is constructed on
+    every entry by definition, so it needs no guard.
+    """
+    if not isinstance(cpp_type, CppNamedType):
+        return
+    entries = (ctx.struct_ptr_defaults or {}).get(cpp_type.name)
+    if not entries:
+        return
+    from src.abi.mangle import safe_ident as _safe
+    from src.cpp_ir.expressions import CppMemberAccess
+    # The SAVE attribute is the SYMBOL TABLE's answer (``sym`` here is the
+    # declaration's own VariableInfo, which does not carry attributes).
+    _gs = ctx.global_symbols.get(vname)
+    _once = bool(getattr(_gs, 'is_save', False))
+    for member, target in entries:
+        lhs = CppMemberAccess(target=CppVariableRef(name=safe_name),
+                              member=_safe(member))
+        rhs = lower_expr(target, ctx)
+        if rhs is None:
+            # An unresolvable target is not a legal default; leaving it
+            # unreplayed keeps the descriptor disassociated (its C++
+            # default), never a silently wrong association.
+            continue
+        # Same rule ``p => t`` states everywhere else (see
+        # ``_lower_data_ptr_assign``): a CHARACTER pointer takes the
+        # (address, length) view, every other scalar pointer takes the
+        # target's address.
+        _member_t = ((ctx.struct_members or {}).get(cpp_type.name, {})
+                     .get(member) or (None, []))[0]
+        if getattr(_member_t, 'pointer_view', False):
+            assoc: CppExpression = CppMethodCall(
+                target=lhs,
+                method=("bind_to" if getattr(_member_t, 'deferred', False)
+                        else "bind_address"),
+                args=[rhs])
+        else:
+            assoc = CppBinaryOp(left=lhs, op=" = ",
+                                right=CppAddrOf(inner=rhs))
+        if _once:
+            # ``static const bool _f2c_def_<obj>_<member> = (<assoc>, true);``
+            # — a constant expression's side effect, evaluated on the first
+            # entry only (C++ [stmt.dcl]/4).
+            stmts.append(CppVarDecl(
+                name=f"_f2c_def_{safe_name}_{_safe(member)}",
+                type=CppFundamentalType("bool", 1), is_static=True,
+                is_const=True,
+                init=f"({assoc.render()}, true)"))
+        else:
+            stmts.append(CppExprStmt(expr_obj=assoc, is_decl_init=True))
 
 
 # ═══════════════════════════════════════════════════════════════════

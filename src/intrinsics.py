@@ -1409,6 +1409,12 @@ FORTRAN_INTRINSIC_TO_C = {
     # component walks the array once per component, which is
     # component-major; see ``part_ref_rows`` in part_ref.h.
     "PART_REF_ROWS": "f2c::part_ref_rows_of",
+    # The default ASSOCIATION of a deferred-length CHARACTER POINTER, as a
+    # value: a module variable's declaration is a static definition, where
+    # the association statement (``bind_to``) cannot appear, so it
+    # initializes from this helper (F2018 R742 — the initializer names the
+    # target).  See char_assoc in fortran_string.h.
+    "CHAR_ASSOC":  "f2c::char_assoc",
     # The runtime's non-owning POINTER-array wrappers (a POINTER dummy bound
     # to an array actual, and the section binder of a pointer assignment).
     "PTR_ARRAY_VIEW": "f2c::ptr_array_view",

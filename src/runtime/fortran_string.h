@@ -2829,6 +2829,30 @@ inline void fstring_view::bind_to(const fortran_char& t) {
     data_ = const_cast<char*>(t.data()); len_ = t.len();
 }
 
+// ── f2c::char_assoc — a deferred-length CHARACTER pointer's association ──
+//
+// ``character(:), pointer :: p => target`` declares an ASSOCIATION (F2018
+// R742/R805), not a value: p's length parameter becomes the TARGET's and its
+// data pointer designates the target's storage (7.4.4.2).  A LOCAL pointer
+// states that with ``bind_to`` above (its C++ object is the
+// ``fstring_view``).  A MODULE variable's declaration is a static
+// DEFINITION, where no member call can appear, so the definition
+// initializes from this helper's result instead — the association must
+// exist before the first statement of the program that uses the module.
+//
+// The target family is the one ``fstring_view::bind_to`` already enumerates:
+// that overload set is the authority for "how long is this CHARACTER
+// target", so no second list of target types is written here.
+template<typename S>
+inline fortran_char char_assoc(const S& t) {
+    fstring_view v;
+    v.bind_to(t);
+    fortran_char r;
+    r.len_ = v.len();
+    r.data_ = const_cast<char*>(v.data());
+    return r;
+}
+
 // ALLOCATE / DEALLOCATE on a CHARACTER POINTER.  ``alloc_stat_has_stat`` and
 // ``alloc_stat_already_allocated`` are the ALLOCATE statement's own STAT=
 // scope state (array_v2.h); the already-allocated ERROR CONDITION is

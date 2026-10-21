@@ -602,7 +602,6 @@ class ImplicitResolverPass(Pass):
         # dummy is declared by the CONTAINS child that owns it, so reading
         # the name from whichever scope happens to be current answers
         # nothing (and the walk below descends into children).
-        from src.symbol_table import unit_scope_key as _usk
         _saved = gs.current_unit_context()
         gs.set_current_unit(hu.name.lower() if hu.name else None,
                             file_id=hu.file_id or "")

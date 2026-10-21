@@ -276,7 +276,7 @@ class TypeDeclPass(Pass):
     def _scan_hir_body(self, body: List[Any],
                        declared: Dict[str, Optional[CppType]],
                        flags: TypeMappingFlags,
-                       result_type: Optional[Dict[str, CppType]] = None,
+                       result_type: Dict[str, CppType],
                        ) -> None:
         for stmt in body:
             if not isinstance(stmt, HirDeclaration):
@@ -311,10 +311,10 @@ class TypeDeclPass(Pass):
                     # dummy with the result made every actual bound to it a
                     # plain scalar.
                     declared[vname] = _procedure_storage_type()
-                    if result_type is None:
-                        continue
-                    result_type[vname] = self._procedure_result_type(
+                    _rt = self._procedure_result_type(
                         _iface_nm, _type_spec, stmt, flags)
+                    if _rt is not None:
+                        result_type[vname] = _rt
                 continue
 
             if stmt.is_meta and var_type != "DIMENSION":

@@ -1065,6 +1065,26 @@ public:
         // views are covered too.  Each range dim traverses its own
         // descriptor dim; the fixed subscripts' contribution rides in
         // ``_base_off``.
+        // This section as a single contiguous column-major run, given as its
+        // element COUNT (0 = not contiguous).  The count is the section's own
+        // ``size()``, which is the one statement of ``_count(k)`` above — not
+        // the source's ``capacity()``: a source with a larger extent must not
+        // make the copy run past the section's own last element.
+        //
+        // The condition is that every dim iterates a whole descriptor
+        // dimension in order at unit stride, so the elements are adjacent.
+        // That is exactly the ``b(1:6,1:6*elgp)`` shape.
+        ptrdiff_t _contiguous_count() const {
+            if (_arr->_elem_span() != (ptrdiff_t)sizeof(T)) return 0;
+            for (int k = 0; k < R; ++k) {
+                if (_dim[k] != k || _step[k] != 1) return 0;
+                ptrdiff_t lb = _arr->_lbound(k);
+                if (_start[k] != lb) return 0;
+                if (_end[k] != lb + _arr->_extent(k) - 1) return 0;
+            }
+            return size();
+        }
+
         template <typename Fn>
         void _each(Fn&& fn) const {
             // A section with a ZERO-EXTENT dimension has no elements: the
@@ -1135,6 +1155,20 @@ public:
         // shaped form).
         template <int R2, std::enable_if_t<R2 == R && (R != 1), int> = 0>
         slice_view& operator=(const arr<T, R2>& src) {
+            // Contiguous fast path: a full-dimension, stride-1 section of a
+            // contiguous descriptor (``b(1:6,1:6*elgp) = local``) is a flat
+            // memcpy.  Without it the element walk dominated the routine --
+            // MITC_TRANSFORM_B ran 1362 instructions against the Fortran
+            // reference's 161, and the copy is 6*ELGP*6 doubles.
+            if (ptrdiff_t n = _contiguous_count(); n > 0) {
+                ptrdiff_t first = _base_off;
+                for (int k = 0; k < R; ++k)
+                    first += (_start[k] - _arr->_lbound(k))
+                           * _arr->_stride_elems(k);
+                std::memcpy(_arr->_elem_ptr(first), src.data(),
+                            sizeof(T) * (size_t)n);
+                return *this;
+            }
             ptrdiff_t n = 1;
             _each([&](T* p) { *p = src(n); ++n; });
             return *this;

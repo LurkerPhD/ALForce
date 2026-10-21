@@ -17,7 +17,7 @@ This pass ONLY handles:
 from __future__ import annotations
 import re
 from typing import (Any, Callable, Dict, Iterator, List, Optional, Set,
-                    Tuple)
+                    Tuple, cast)
 import os
 
 from src.passes.infrastructure import (
@@ -2448,7 +2448,17 @@ class LowerToCppIRPass(Pass):
                     # ``integer(8), parameter :: i1(2) = transfer([...], 0_8)``
                     # — a SCALAR result by F2018 16.9.209, since the rank
                     # comes from MOLD and SIZE, not from SOURCE).
-                    return _expr
+                    return _av
+                return _mat_gen(_av, sym.init_value, None,
+                                self._build_lower_ctx())
+            # The result is a ``CppVarDecl``'s initializer, so the declaration
+            # supplies the target type: lowered as one (see
+            # ``lower_as_initializer``).  A scalar declaration is an
+            # initialized OBJECT in C++, so it accepts an expression whose
+            # operands are runtime calls (``f2c::epsilon(1.0e0)``).
+            _expr = lower_as_initializer(sym.init_value, self._build_lower_ctx())
+            if _expr is None:
+                continue
             return _expr
         return None
 
@@ -5732,7 +5742,7 @@ class LowerToCppIRPass(Pass):
         _res_sym = self._ctx.global_symbols.get(_res_name)
         _res_ident = (getattr(_res_sym, 'cpp_name', '') or _res_name)
         from src.cpp_ir.cpp_types import CppArrayType as _ArrT
-        _view_decl = None
+        _view_decl: Optional[CppVarDecl] = None
         _new_body: List[CppStatement] = []
         for _s in body:
             if isinstance(_s, CppVarDecl) \
@@ -5778,7 +5788,7 @@ class LowerToCppIRPass(Pass):
                     name=_res_ident, type=_shape,
                     init_expr=CppLiteral(
                         value=self._array_result_view_init(_shape))))
-                _view_decl = _new_body[0]
+                _view_decl = cast(CppVarDecl, _new_body[0])
         if _view_decl is not None:
             _def_init = self._result_element_default_init(_view_decl.type)
             if _def_init is not None:
@@ -5821,7 +5831,7 @@ class LowerToCppIRPass(Pass):
                                type=_CFT("void", 0), is_void_ptr=True))
         return (f"*static_cast<{_emit_type(atype)}*>({_result_ptr})")
 
-    def _result_element_default_init(self, atype: Any):
+    def _result_element_default_init(self, atype: Any) -> Optional[CppExpression]:
         """The default-initialized element of an array result, or None.
 
         A derived type with DEFAULT INITIALIZATION states it on its

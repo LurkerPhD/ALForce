@@ -42,7 +42,6 @@ from src.cpp_ir.cpp_types import (
     is_scalar_descriptor_type, is_ptr_array_descriptor_type,
     is_fortran_character_cpp_type,
     is_complex_cpp_type, is_float_cpp_type, is_logical_cpp_type,
-    is_fortran_character_cpp_type,
 )
 from src.abi.mangle import safe_ident as _safe_ident
 from src.abi.call_lowering import pack_descriptor_slice as _pack_descriptor_slice
@@ -5745,7 +5744,9 @@ def _elementalize_expr(expr: Optional[HirExpr], ctx: LowerContext,
     if isinstance(expr, _HFC) and not expr.is_intrinsic:
         _nm = resolve_rename((expr.name or "").lower(), ctx)
         _esym = gs.get(_nm)
-        _raw_args = [getattr(a, 'expr', a) for a in (expr.args or [])]
+        _raw_args: List[Optional[HirExpr]] = [
+            getattr(a, 'expr', None) or a  # type: ignore[misc]
+            for a in (expr.args or [])]
         if _esym is not None and getattr(_esym, 'is_elemental', False) \
                 and _has_array_expr_arg(_raw_args, ctx):
             # A NESTED user ELEMENTAL reference over array operands is an
@@ -14027,7 +14028,7 @@ def _lower_member_access(expr: HirMemberAccess,
                           return_type="auto&")],
                 is_intrinsic=True)
         if len(_idx_list) == 1 and _idx_list[0] is not None:
-            _idx = _idx_list[0]
+            _one_idx: CppExpression = _idx_list[0]
             _view = CppFunctionCall(
                 name=_rn("PART_REF"),
                 args=[target,
@@ -14038,7 +14039,7 @@ def _lower_member_access(expr: HirMemberAccess,
                                     return_type="auto&")],
                 is_intrinsic=True)
             return CppFunctionCall(name=_view.render(),
-                                   args=[_idx], is_intrinsic=True)
+                                   args=[_one_idx], is_intrinsic=True)
     # Member access on array slice: o%items(1:3)%value
     # Emit f2c::ido() to iterate the slice and project the member
     if isinstance(target, CppSubstringRef) and target.is_char_array:

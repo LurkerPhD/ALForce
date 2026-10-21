@@ -149,7 +149,7 @@ def is_finalizable_type(ctx: Any, type_name: str) -> bool:
 # Local objects at procedure exit
 # ═══════════════════════════════════════════════════════════════════
 
-def finalizable_locals(hu: HirUnit) -> List[Tuple[str, CppType, bool]]:
+def finalizable_locals(hu: HirUnit) -> List[Tuple[str, CppType, bool, int]]:
     """The unit's local objects that are finalized when its scope ends.
 
     A LOCAL non-dummy, non-pointer variable of a finalizable type (F2018
@@ -313,6 +313,7 @@ def entry_finalization(
             continue
         if not is_finalizable_type(ctx, elem.name):
             continue
+        assert ctype is not None
         out.extend(finalize_object(name, ctype, 0, ctx, call_lowerer,
                                    sequence_type=elem))
     return out
@@ -577,6 +578,20 @@ def finalization_around_statement(
     # shape, ... — the expressions the statement itself holds.
     _merge(finalize_expression_temporaries(stmt, '', ctx, call_lowerer))
     return pre, post, _restore_chain(restores)
+
+
+def _list_undo(lst: List[Any], idx: int, old: Any) -> Callable[[], None]:
+    """A restore action that puts *old* back at ``lst[idx]``."""
+    def _undo() -> None:
+        lst[idx] = old
+    return _undo
+
+
+def _attr_undo(obj: Any, attr: str, old: Any) -> Callable[[], None]:
+    """A restore action that puts *old* back at ``obj.attr``."""
+    def _undo() -> None:
+        setattr(obj, attr, old)
+    return _undo
 
 
 def _restore_chain(restores: List[Callable[[], None]]
@@ -1005,16 +1020,12 @@ def finalize_expression_temporaries(
                         continue
                     rep = _visit(item)
                     if rep is not item:
-                        restores.append(
-                            lambda lst=cur, j=i, old=item:
-                            lst.__setitem__(j, old))
+                        restores.append(_list_undo(cur, i, item))
                         cur[i] = rep
             elif _is_expr_value(cur):
                 rep = _visit(cur)
                 if rep is not cur:
-                    restores.append(
-                        lambda obj=node, nm=name, old=cur:
-                        setattr(obj, nm, old))
+                    restores.append(_attr_undo(node, name, cur))
                     setattr(node, name, rep)
         p, q, _r = _materialize_result(node, _set_expr, ctx, call_lowerer)
         if p:
@@ -1031,14 +1042,11 @@ def finalize_expression_temporaries(
                     continue
                 rep = _visit(item)
                 if rep is not item:
-                    restores.append(
-                        lambda lst=cur, j=i, old=item: lst.__setitem__(j, old))
+                    restores.append(_list_undo(cur, i, item))
                     cur[i] = rep
         elif _is_expr_value(cur):
             rep = _visit(cur)
             if rep is not cur:
-                restores.append(
-                    lambda obj=holder, nm=name, old=cur:
-                    setattr(obj, nm, old))
+                restores.append(_attr_undo(holder, name, cur))
                 setattr(holder, name, rep)
     return pre, post, _restore_chain(restores)

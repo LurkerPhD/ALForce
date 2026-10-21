@@ -195,6 +195,7 @@ def _component_actions(name: str,
             # The sequence runs only when the component IS allocated — an
             # unallocated one holds no object (measured: gap_dg_finalize_50's
             # "finalizes an allocatable component object").
+            assert mtype is not None
             fin = _component_finalization(access, mtype, ctx, hir_base,
                                           member)
             if fin:

@@ -9431,7 +9431,7 @@ class FortranParser(_ExprMixin):
             # OPEN — same char-expr shape (F2018 R1209/R1215).
             "DECIMAL": "decimal",
             "ADVANCE": "advance", "NML": "nml_group",
-            "POS": "pos", "IOMSG": "iomsg_var",
+            "POS": "pos",
             # Non-advancing input's own specifiers: EOR= names the label
             # control transfers to at an end-of-record condition, and SIZE=
             # receives the number of characters transferred.  SIZE= is

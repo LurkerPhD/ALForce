@@ -944,7 +944,7 @@ def _emit_defined_io_write(stmt: 'CppDefinedIoWriteStmt', lines: List[str],
     # first (the parser does, lazily, from an I/O specifier path).
     from src.type_mapping import (fstring_type_name,
                                   fortran_descriptor_type_name)
-    abi_array_type_name = fortran_descriptor_type_name
+    abi_array_type_name = fortran_descriptor_type_name  # noqa: F841
     ind = "    " * indent
     itype = default_int_type_name(stmt.int_width)
     obj = stmt.object_expr.render(emit_type) if stmt.object_expr else ""
@@ -1183,8 +1183,9 @@ def _emit_internal_read(stmt: CppReadStmt, fmt: str, lines: List[str],
         chain += f".iomsg({stmt.iomsg_var})"
     # DECIMAL= (F2018 R1215) applies to an internal read exactly as to an
     # external one: it decides which character separates values.
-    if getattr(stmt, 'decimal_expr', None):
-        chain += f".decimal({stmt.decimal_expr.render()})"
+    _dec = getattr(stmt, 'decimal_expr', None)
+    if _dec is not None:
+        chain += f".decimal({_dec.render()})"
     elif getattr(stmt, 'decimal', ""):
         chain += f'.decimal("{stmt.decimal}")'
     # The END=/ERR= handler must be recorded on the builder HERE too — an
@@ -1245,8 +1246,9 @@ def _read_chain_str(stmt: CppReadStmt, unit: str, fmt: str) -> str:
         chain += '.advance("NO")'
     # DECIMAL= (F2018 R1215): which character separates a decimal fraction,
     # and therefore which one separates VALUES in a list-directed read.
-    if getattr(stmt, 'decimal_expr', None):
-        chain += f".decimal({stmt.decimal_expr.render()})"
+    _dec = getattr(stmt, 'decimal_expr', None)
+    if _dec is not None:
+        chain += f".decimal({_dec.render()})"
     elif getattr(stmt, 'decimal', ""):
         chain += f'.decimal("{stmt.decimal}")'
     if getattr(stmt, 'eor_label', None):

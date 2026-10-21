@@ -4379,7 +4379,7 @@ struct write_builder {
                                static_cast<int>(is.size()) + 1;  // "(rs,is)"
             const int item_field = rs_field + is_field + 2;
             const int lead = item_field > packed ? item_field - packed : 1;
-            int actual_width = lead + packed;
+            actual_width = lead + packed;
             // Wrapping check using actual width.  The whole block is dead for
             // a target compiler that does not wrap (see list_directed_wraps) —
             // there is no width to check a column against.

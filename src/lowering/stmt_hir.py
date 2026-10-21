@@ -7113,7 +7113,13 @@ def _forall_snapshot_plans(stmt: HirForall, ctx: LowerContext) -> List[Dict[str,
                 continue
             try:
                 elem = _emit_type_str(ctype.element_type)
-            except Exception:
+            except PipelineError:
+                # The element type has no C++ spelling (``_emit_type_str``
+                # raises ``PipelineError`` for an unknown ``CppType``).  A
+                # temporary is then not constructible, so the construct is
+                # left exactly as it was lowered — the honest fallback the
+                # comment above states.  Catching only this exception keeps
+                # a genuine bug elsewhere from vanishing here.
                 continue
             plan_type = CppFundamentalType(
                 arr_type_name(elem, len(ctype.extents)), 0)
@@ -7161,7 +7167,7 @@ def _lower_hir_forall(stmt: HirForall, hu: HirUnit, ctx: LowerContext, declared:
             root = (_forall_designator_root(s.target)
                     if isinstance(s, HirAssignment) else None)
             plan = by_name.get((root or '').lower())
-            if plan is None:
+            if plan is None or not isinstance(s, HirAssignment):
                 redirected.append(s)
                 continue
             new_target = _forall_rebase_designator(

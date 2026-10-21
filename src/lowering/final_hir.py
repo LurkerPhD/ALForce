@@ -528,6 +528,15 @@ def finalization_around_statement(
         post[:0] = list(q)      # later temporaries are finalized FIRST
         restores.append(r)
 
+    # A COMPONENT-WISE EXPANSION of an intrinsic derived-type assignment
+    # (F2018 10.2.1.3) replaced the source statement, so rule (1) — the
+    # variable is finalized before it is defined — travels with the
+    # expansion's first statement (``HirStmt.expansion_of``).
+    expansion_target = getattr(stmt, 'expansion_of', None)
+    if expansion_target is not None:
+        _merge(_finalize_designator(expansion_target, ctx, declared,
+                                    call_lowerer))
+
     if isinstance(stmt, HirCall) and \
             getattr(stmt, 'is_defined_assignment', False) \
             and len(stmt.args or []) >= 2:
@@ -650,19 +659,6 @@ def _intrinsic_assignment_finalization(
     post: List[CppStatement] = []
     restores: List[Callable[[], None]] = []
 
-    tsym = (ctx.global_symbols.lookup_current(tgt.name)
-            if getattr(ctx, 'global_symbols', None) else None)
-    ttype: Optional[CppType] = declared_object_type(ctx, tgt.name, declared)
-    is_alloc = getattr(tsym, 'is_allocatable', False)
-    if isinstance(ttype, CppArrayType):
-        # An ARRAY entity selects the final subroutine applicable to its RANK
-        # (F2018 7.5.3.2(3)).
-        rank = len(ttype.extents) or 1
-        elem: Optional[CppType] = ttype.element_type
-    else:
-        rank = 0
-        elem = descriptor_element_type(ttype) if is_alloc else ttype
-
     # (3): a finalizable function result on the RHS is materialized into a
     # named temporary finalized AFTER the store — and so is any finalizable
     # result nested in it (``x = elem2(elem(y), elem(y))``), which is why
@@ -675,29 +671,60 @@ def _intrinsic_assignment_finalization(
     restores.append(restore)
 
     # (1): the variable itself, finalized before the store.
-    # An INTENT(OUT) dummy is excluded: it is already undefined on entry and
-    # ``entry_finalization`` states that call at the procedure's entry
-    # (F2018 8.5.10) — finalizing it again here double-counts every
-    # assignment to such a dummy (measured: gap_dg_finalize_47's
-    # ``final_init`` finalized ``this`` twice and ``final_ctr`` came out 2).
-    if isinstance(elem, CppNamedType) and ttype is not None \
-            and str(getattr(tsym, 'intent', '') or '').upper() != 'OUT' \
-            and not getattr(tsym, 'is_f90_pointer', False) \
-            and is_finalizable_type(ctx, elem.name):
-        calls = finalize_object(tgt.name, ttype, rank, ctx, call_lowerer,
-                                sequence_type=elem)
-        if calls and is_alloc:
-            cond = _expr_lowerer()(
-                HirFunctionCall(
-                    name='allocated',
-                    args=[HirCallArg(expr=HirVariable(name=tgt.name,
-                                                      cpp_type=ttype))],
-                    is_intrinsic=True),
-                ctx)
-            pre.append(CppIf(cond_obj=cond, then_body=calls))
-        else:
-            pre.extend(calls)
+    pre.extend(_finalize_designator(tgt, ctx, declared, call_lowerer)[0])
     return pre, post, _restore_chain(restores)
+
+
+def _finalize_designator(
+        tgt: Any, ctx: Any, declared: Optional[Dict[str, Any]],
+        call_lowerer: Callable[..., Optional[List[CppStatement]]]) -> Around:
+    """Rule (1): the variable an assignment DEFINES is finalized first.
+
+    F2018 7.5.6.3(1): "the variable is finalized before the assignment ...
+    unless it is an unallocated allocatable".  The variable is read from the
+    designator's own declaration — the lowering's per-unit map, the unit's
+    signature for a dummy, the symbol table otherwise
+    (``declared_object_type``) — and the final subroutine from the RANK the
+    declaration states (F2018 7.5.3.2(3)).
+
+    An INTENT(OUT) dummy is excluded: it is already undefined on entry and
+    ``entry_finalization`` states that call at the procedure's own entry
+    (F2018 8.5.10), so finalizing it again here would double-count every
+    assignment to such a dummy (measured: gap_dg_finalize_47's
+    ``final_init`` finalized ``this`` twice).  A POINTER is excluded too —
+    pointer assignment is a different statement and never defines an object
+    — and an unallocated ALLOCATABLE holds nothing to finalize, so its calls
+    sit inside an ``allocated`` guard.
+    """
+    from src.hir.nodes import HirCallArg, HirFunctionCall, HirVariable
+
+    if not isinstance(tgt, HirVariable) or not tgt.name:
+        return _section_target_finalization(tgt, ctx, declared, call_lowerer)
+    tsym = (ctx.global_symbols.lookup_current(tgt.name)
+            if getattr(ctx, 'global_symbols', None) else None)
+    ttype: Optional[CppType] = declared_object_type(ctx, tgt.name, declared)
+    if ttype is None:
+        return [], [], lambda: None
+    is_alloc = getattr(tsym, 'is_allocatable', False)
+    if isinstance(ttype, CppArrayType):
+        # An ARRAY entity selects the final subroutine applicable to its RANK
+        # (F2018 7.5.3.2(3)).
+        rank, elem = len(ttype.extents) or 1, ttype.element_type
+    else:
+        rank, elem = 0, (descriptor_element_type(ttype) if is_alloc
+                         else ttype)
+    if not isinstance(elem, CppNamedType) \
+            or not is_finalizable_type(ctx, elem.name) \
+            or str(getattr(tsym, 'intent', '') or '').upper() == 'OUT' \
+            or getattr(tsym, 'is_f90_pointer', False):
+        return [], [], lambda: None
+    calls = finalize_object(tgt.name, ttype, rank, ctx, call_lowerer,
+                            sequence_type=elem)
+    if not calls:
+        return [], [], lambda: None
+    if is_alloc:
+        return _guarded_allocated(tgt.name, ttype, calls, ctx), [], lambda: None
+    return calls, [], lambda: None
 
 
 def _section_target_finalization(

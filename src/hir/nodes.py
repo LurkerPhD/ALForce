@@ -263,6 +263,14 @@ class HirStmt:
     # group, or the question could not be answered — which is also the state
     # of every statement a later pass synthesizes.
     compiled: Optional[bool] = None
+    # The WHOLE-OBJECT intrinsic assignment a COMPONENT-WISE EXPANSION
+    # belongs to (F2018 10.2.1.3): set on the FIRST statement of the
+    # expansion, holding the assignment's left-hand designator.  The
+    # expansion replaces the source statement, so the rules the standard
+    # states about that ASSIGNMENT — 7.5.6.3(1), the variable is finalized
+    # before it is defined — would otherwise have no statement left to hang
+    # on.  ``None`` for every statement that is not such an expansion.
+    expansion_of: Optional[Any] = None
 
 
 @dataclass

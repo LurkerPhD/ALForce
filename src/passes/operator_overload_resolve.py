@@ -606,7 +606,19 @@ class OperatorOverloadResolvePass(Pass):
         for node in plan:
             node.source_loc = stmt.source_loc
             node.compiled = stmt.compiled
-        return prelude + plan
+        # The expansion REPLACES the intrinsic assignment, so the rules the
+        # standard states about that assignment must travel with it: the
+        # first statement carries the whole-object designator, and the
+        # lowering finalizes the variable before anything is defined
+        # (F2018 7.5.6.3(1)).  Without it the whole-object finalization was
+        # simply lost — only the component's own INTENT(OUT) call remained
+        # (measured: gap_dg_finalize_46's ``b = a``, whose gfortran run
+        # finalizes ``b%x`` twice: once for the object, once for the
+        # defined assignment's dummy).
+        expansion = prelude + plan
+        if expansion:
+            expansion[0].expansion_of = stmt.target
+        return expansion
 
     def _target_allocation(self, name: str) -> Optional[Any]:
         """``IF (.NOT. ALLOCATED(name)) ALLOCATE(name)``, or None.

@@ -40,7 +40,7 @@ from src.cpp_ir.cpp_types import (
     CppTemplateType, CppNamedType, KIND_PTR_ARRAY, is_void_cpp_type,
     is_integer_cpp_type, is_numeric_fundamental_cpp_type,
     is_scalar_descriptor_type, is_ptr_array_descriptor_type,
-    is_complex_cpp_type, is_float_cpp_type,
+    is_complex_cpp_type, is_float_cpp_type, is_logical_cpp_type,
 )
 from src.abi.mangle import safe_ident as _safe_ident
 from src.abi.call_lowering import pack_descriptor_slice as _pack_descriptor_slice
@@ -4422,6 +4422,34 @@ def _lower_binary_op(expr: HirBinaryOp,
         left = _one_char_literal_for(expr.right, left)
         right = _one_char_literal_for(expr.left, right)
 
+    # Fortran .AND./.OR. are SHORT-CIRCUIT: the right operand need not be
+    # evaluated when the left one decides the result (F2018 10.1.5.3) and the
+    # reference compiler does skip it, so a side effect there is observable
+    # (measured: gap_dg_short_circuiting — gfortran prints one "check", the
+    # eager form printed two).
+    #
+    # A plain ``a && b`` between two f2c_l4/f2c_l8 values is NOT that operator:
+    # the runtime LOGICAL class defines ``operator&&``/``operator||`` as FRIEND
+    # FUNCTIONS, and for class-type operands C++ resolves the expression to
+    # that CALL, which evaluates both arguments unconditionally.  Converting
+    # each operand to ``bool`` makes the BUILT-IN, short-circuiting operator
+    # apply; the outer cast restores the LOGICAL width the expression's own
+    # resolved type carries, and sits OUTSIDE the ``&&`` so it evaluates
+    # nothing extra.  Array operands are excluded by the type test — their
+    # element-wise operators are a different overload set with no side effect
+    # to skip.
+    _logical = expr.cpp_type
+    if op in (".AND.", ".OR.") \
+            and isinstance(_logical, CppFundamentalType) \
+            and is_logical_cpp_type(_logical):
+        return CppStaticCast(
+            target_type=_logical.name,
+            inner=CppBinaryOp(
+                left=CppStaticCast(target_type="bool", inner=left),
+                op=cpp_op,
+                right=CppStaticCast(target_type="bool", inner=right),
+            ))
+
     return CppBinaryOp(left=left, op=cpp_op, right=right)
 
 
@@ -6539,6 +6567,18 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
             # ``allocated(<T>)``/``allocated(fstring<N>)`` on a value where
             # the intrinsic needs the descriptor (measured:
             # gap_dg_allocatable_scalar_4, gap_dg_move_alloc_19).
+            # An assumed-length CHARACTER dummy is excluded from the
+            # substitution for the same reason a descriptor is: the prologue
+            # binds it to an ``f2c::fstring_view`` whose (address, length)
+            # pair IS the whole value, and an ABSENT actual arrives as
+            # (nullptr, 0) — a well-formed empty view every CHARACTER
+            # intrinsic overload already reads correctly.  The default-value
+            # form below would instead re-read the slot as
+            # ``fstring<N>*`` with N the ASSUMED length's placeholder (0),
+            # so ``len(xstr)`` inside the callee answered 0 for a present
+            # two-character actual (measured: gap_dg_optional_absent_13
+            # printed its absent-argument diagnostic and stopped).  Same
+            # rule, same authority as ``_lower_optional_param_ref``.
             _ohp = _current_param(a.name.lower(), ctx)
             from src.cpp_ir.cpp_types import (
                 is_scalar_descriptor_type as _oisd,
@@ -7190,6 +7230,26 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
             kind_val = _sel_kind_value
         if kind_val is not None:
             c_name = complex_ctor_for_kind(kind_val)
+
+    # LEN of an ASSUMED-LENGTH CHARACTER dummy is a property of the DUMMY, not
+    # of its current association: ``CHARACTER(*)`` fixes the length when the
+    # procedure is entered (F2018 15.5.2.4 / 7.4.4.2), and NULLIFY or
+    # ALLOCATE move only the address.  The prologue binds that length as
+    # ``_f2c_len_<name>_safe``, so LEN names it rather than reading the
+    # binding's current ``len_`` — which a ``NULLIFY`` had reset to zero
+    # (measured: gap_dg_allocate_char_star_scalar_1 printed LEN 0 for a
+    # ``character(5), pointer`` actual whose assumed length was 5).
+    if expr.name.upper() == "LEN" and len(raw_args) == 1:
+        _len_a = raw_args[0]
+        if isinstance(_len_a, _HirVar) \
+                and _is_unit_param(_len_a.name.lower(), ctx) \
+                and _declared_param_attr(_len_a.name.lower(), ctx,
+                                         'is_assumed_char'):
+            from src.abi.calling import hidden_len_safe_name as _hlsn
+            _len_sym = ctx.global_symbols.get(_len_a.name.lower())
+            _len_safe = (getattr(_len_sym, 'cpp_name', '') or '') \
+                or _safe_ident(_len_a.name.lower())
+            return CppVariableRef(name=_hlsn(_len_safe))
 
     # PRESENT intrinsic: pass the void* pointer directly, not the dereferenced
     # typed reference (which doesn't exist for optional params).  Keyed on the

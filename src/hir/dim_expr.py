@@ -177,7 +177,7 @@ def dim_bound_to_str(expr: Optional[HirExpr],
     """
     from src.hir.nodes import (
         HirLiteral, HirVariable, HirBinaryOp, HirUnaryOp, HirFunctionCall,
-        HirArrayRef, HirCallArg,
+        HirArrayRef, HirCallArg, HirMemberAccess,
     )
     from src.intrinsics import runtime_name, type_directed_runtime_name
 
@@ -217,6 +217,27 @@ def dim_bound_to_str(expr: Optional[HirExpr],
     if isinstance(expr, HirArrayRef):
         return _array_element_to_str(expr, resolve_name, is_raw_array,
                                      resolve_call)
+    if isinstance(expr, HirMemberAccess):
+        # A COMPONENT reference is a legal specification expression (F2018
+        # 8.5.8.2: a bound may be built from named constants, variables and
+        # structure components), and it is how an array-valued function
+        # states a result extent in terms of a derived-type dummy —
+        # ``type(t) :: f(self); type(string) :: f(self%n_foo_s)``.
+        # Returning None here left the caller's ``or "0"`` fallback to size
+        # the hidden result buffer to zero (measured: gap_dg_pr92586's
+        # ``bar = data%data_get_foo_s(1)`` produced an empty array).
+        base = dim_bound_to_str(expr.target, resolve_name, is_raw_array,
+                                resolve_call)
+        if base is None or not expr.member:
+            return None
+        if expr.indices:
+            # A subscripted component (``self%k(i)``) is an array-element
+            # bound, whose container spelling is ``_array_element_to_str``'s
+            # question — not one this case answers.
+            return None
+        from src.abi.mangle import safe_ident as _safe_ident
+        op = "->" if getattr(expr, 'via_pointer', False) else "."
+        return f"{_operand_str(expr.target, base)}{op}{_safe_ident(expr.member)}"
     if isinstance(expr, HirFunctionCall):
         if resolve_call is not None:
             # A call the caller can answer as a whole (the result variable's

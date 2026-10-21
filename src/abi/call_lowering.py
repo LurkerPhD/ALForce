@@ -52,6 +52,14 @@ def pack_descriptor_slice(arg_expr: CppExpression) -> CppExpression:
     """
     if isinstance(arg_expr, CppSliceRef) and arg_expr.descriptor_slice:
         return CppMethodCall(target=arg_expr, method="to_arr", args=[])
+    if isinstance(arg_expr, CppSliceRef) \
+            and any(r.step for r in arg_expr.slices):
+        # A STRIDED section of an owning ``f2c::arr``.  Fortran passes the
+        # section's own elements in array-element order (F2018 15.5.5.2
+        # copy-in), while ``.data()`` is the PARENT's storage at the
+        # section's first element — the callee then reads the parent's run.
+        # ``to_arr()`` is the one materialization hook here too.
+        return CppMethodCall(target=arg_expr, method="to_arr", args=[])
     return arg_expr
 
 
@@ -729,10 +737,19 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
                                           args=[arg_expr]),
                     int_width=int_width, real_width=real_width)
             else:
-                if isinstance(arg_expr, (CppSubstringRef, CppSliceRef)) \
+                if isinstance(arg_expr, CppSubstringRef) \
                         and getattr(arg_expr, 'step', None) is not None:
                     arg_expr = CppMethodCall(target=arg_expr, method="to_arr",
                                              args=[])
+                else:
+                    # A descriptor section is a ``slice_view`` with NO
+                    # ``data()`` at all, so ``f2c_arg`` below falls to its
+                    # SCALAR overload and hands the callee the address of the
+                    # view OBJECT — the callee reads its bytes as elements
+                    # (measured: gap_assumed_shape_2d_section_actual's ``call
+                    # take(val(:,i), ...)`` accumulated 6.9e34).  The packing
+                    # rule is the shared one, so both call forms agree.
+                    arg_expr = pack_descriptor_slice(arg_expr)
                 wrapped = CppF2CArg(inner=arg_expr,
                                     int_width=int_width, real_width=real_width)
         # A whole CHARACTER array actual carries a hidden ELEMENT length

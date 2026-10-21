@@ -1447,8 +1447,8 @@ class ExprTypeResolutionPass(Pass):
         """
         if not isinstance(node, HirMemberAccess):
             return
-        if node.indices or node.via_pointer:
-            return                     # element selection, or through a descriptor
+        if node.via_pointer:
+            return                     # reached through a descriptor
         target = node.target
         if isinstance(target, HirSubstringRef):
             # ``a(:)%c`` — a whole-array SECTION denotes the array itself
@@ -1644,6 +1644,30 @@ class ExprTypeResolutionPass(Pass):
         member = (node.member or "").lower()
         if member not in self._struct_member_types.get(struct_name, {}):
             return
+        if node.indices:
+            # A SUBSCRIPTED part reference: ``a%c(2)`` of a rank-1 ``a`` is
+            # still a part reference — the whole-array reference ``a%c``
+            # (F2018 9.7.2) subscripted once, i.e. the runs over the base.
+            # It is NOT ``a``'s element ``a(2)``: the reference keeps the
+            # base's rank, and the view's 1-based ``operator()`` states
+            # exactly that (``part_ref(a, ...)(2)``).  The historical path
+            # emitted ``a.c(2)`` — a member lookup on ``f2c::arr<t, 1>``,
+            # which has no such member (gap_dg_pr19928-2's ``a%field(...)``).
+            #
+            # Only the rank-1, single-subscript form is recorded: the view
+            # is a FLAT rank-1 handle, so it can carry one subscript, and a
+            # rank-N base needs the flat index the view does not compute.
+            # A RANGE subscript is a section, not this shape.
+            if len(t.extents) != 1 or len(node.indices) != 1:
+                return
+            if isinstance(node.indices[0], (list, tuple)):
+                return
+            # Which axis the subscript walks (F2018 9.7.2: the component's
+            # dimensions come first) — from the component's DECLARED type,
+            # the same table the membership test above just consulted.
+            node.part_ref_subscript_in_component = isinstance(
+                self._struct_member_types.get(struct_name, {}).get(member),
+                CppArrayType)
         node.part_ref_of_array = True
 
     # ── Per-kind semantic resolution ─────────────────────────────

@@ -5997,11 +5997,28 @@ inline void ptr_array<T>::assign_elements(const arr<U, M>& a) {
 // data() is its array-view accept), and ``size()``/``capacity()`` keep the
 // object acceptable anywhere an array view is, so the wrapper is invisible
 // to every other consumer.
+template<typename P, typename = void>
+struct _section_arg_elem {
+    using type = std::remove_cv_t<std::remove_pointer_t<
+        decltype(std::declval<P&>().data())>>;
+};
+template<typename P>
+struct _section_arg_elem<P, std::void_t<typename P::value_type>> {
+    using type = std::remove_cv_t<typename P::value_type>;
+};
+
 template<typename P>
 class section_arg {
 public:
-    using T = std::remove_cv_t<std::remove_pointer_t<
-        decltype(std::declval<P&>().data())>>;
+    // The element type is the CONTAINER's own statement when it states one
+    // (every array-shaped type here except the lazy ``arrs_section`` says
+    // ``value_type``), and otherwise the storage its ``data()`` points at.
+    // A native-descriptor SECTION is a strided view with NO ``data()`` at
+    // all (its elements are not one run), and it is exactly the shape this
+    // wrapper must copy in and back — deriving only from ``data()`` made
+    // such a section a substitution failure inside the wrapper's own body
+    // (measured: gap_dg_class_dummy_11's ``call d1(f(np3:1:-1), np3)``).
+    using T = typename _section_arg_elem<P>::type;
     explicit section_arg(const P& p) : _p(p), _buf() {
         const int n = _p.size();
         _buf.resize(n > 0 ? static_cast<std::size_t>(n) : 0);

@@ -295,6 +295,16 @@ class OperatorOverloadResolvePass(Pass):
                                               contained_index, typer,
                                               int_width, real_width)
             if result is not None:
+                # The rewrite produced a CALL whose arguments are the
+                # statement's own operands — expression positions like any
+                # other, and the descent below would never reach them because
+                # the statement itself is gone.  A defined operator inside the
+                # value (``i = -i`` under a defined assignment) stayed
+                # unresolved and reached the emitter as a raw ``-(i)``
+                # (measured: gap_dg_pr114012).
+                self._resolve_expr_ops(result, interface_map,
+                                       contained_index, typer,
+                                       int_width, real_width)
                 return result
 
         # A DECLARATION's initializers are expression positions too.  They
@@ -998,15 +1008,23 @@ class OperatorOverloadResolvePass(Pass):
             elemental = bool(getattr(child, 'is_elemental', False))
             match = True
             for hp, atype in zip(params, arg_types):
-                # ``cpp_type_identity`` answers "is this the same Fortran
-                # type as that?" for a dummy as well as an actual.
-                # ``cpp_type.name`` — the flat view this used to read —
-                # answers None for every type whose class carries no name
-                # (a CHARACTER dummy), so such a specific could never be
-                # matched by anything.
+                # A POLYMORPHIC dummy admits an actual of its declared type
+                # OR of any EXTENSION of it (F2018 15.5.2.4: the declared
+                # types must be type compatible, and CLASS(t) is compatible
+                # with type(t) and with every type extending it).  Identity
+                # equality is the NONPOLYMORPHIC rule and rejects exactly the
+                # case a defined assignment exists for: ``i = 1`` against
+                # ``class(*), intent(in) :: val`` matched nothing, so the
+                # statement stayed an intrinsic assignment of an INTEGER to a
+                # derived type and did not compile (gap_dg_pr114012).
                 if elemental:
                     atype = elemental_actual_identity(atype) or atype
-                if atype is None or cpp_type_identity(hp.cpp_type) != atype:
+                if atype is None:
+                    match = False
+                    break
+                if getattr(hp, 'is_polymorphic', False):
+                    continue
+                if cpp_type_identity(hp.cpp_type) != atype:
                     match = False
                     break
             if match:

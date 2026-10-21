@@ -367,6 +367,12 @@ class ExprTypeResolutionPass(Pass):
         #: GUARD's type (a dynamic branch declares a typed view over the
         #: value, so the name is then a value, not the descriptor).
         self._dynamic_bind_depth: Dict[str, int] = {}
+        #: The same names' DECLARED objects (the storage the construction
+        #: declared): a ``scalar_ptr``/``ptr_array`` selector's associate
+        #: name holds the container, while ``_select_bindings`` states what
+        #: it denotes.  Both are needed by the member-reference questions
+        #: (``_note_descriptor_reach``, ``_note_part_ref_of_array``).
+        self._select_declared: List[Tuple[str, CppType]] = []
 
     def enter_unit(self, hu: HirUnit,
                    host_key: Optional[Tuple[str, str]] = None) -> None:
@@ -752,6 +758,19 @@ class ExprTypeResolutionPass(Pass):
         sel_type = self._selector_value_type(sel, sel_type)
         _desc_bind = bool(node.bind_name) and _is_finite_polymorphic(
             self._selector_declared_type(node))
+        # The selector's DECLARED object, beside its VALUE type.  The
+        # designator the bridge mints holds the selector's object — a
+        # ``f2c::scalar_ptr<T>`` for a POINTER/ALLOCATABLE, an
+        # ``f2c::ptr_array<T>`` for a pointer array — while ``sel_type`` is
+        # what the name DENOTES.  A member reference through the associate
+        # name needs the first answer as well: reaching a component of the
+        # pointee is ``name->comp``, and a component of a pointer array's
+        # elements is a whole-array part reference.  Both questions are
+        # already stated for a parsed node on the node itself; this stack is
+        # what lets them be answered for the minted name, which has no
+        # symbol of its own.
+        sel_decl = (getattr(self._symbol_for(sel), 'cpp_type', None)
+                    if isinstance(sel, HirVariable) else None)
         if node.bind_name:
             # The designator holds the SELECTOR's value, so outside a guarded
             # block a reference to the associate name has the selector's
@@ -772,6 +791,8 @@ class ExprTypeResolutionPass(Pass):
             self._select_static_objects.append((node.bind_name, _static_object))
             if _desc_bind:
                 self._select_descriptor_binds.append(node.bind_name)
+            if sel_decl is not None:
+                self._select_declared.append((node.bind_name, sel_decl))
         try:
             self._walk_select_branches(node, sel_name, sel_type)
         finally:
@@ -780,6 +801,8 @@ class ExprTypeResolutionPass(Pass):
                     self._select_descriptor_binds.pop()
                 self._select_bindings.pop()
                 self._select_static_objects.pop()
+                if sel_decl is not None:
+                    self._select_declared.pop()
 
     def _selector_value_type(self, sel: Any,
                              value_type: Optional[CppType]
@@ -1349,7 +1372,7 @@ class ExprTypeResolutionPass(Pass):
                         node.via_pointer = True
                     return
         if isinstance(target, (HirVariable, HirArrayRef, HirFunctionCall)):
-            t = getattr(self._symbol_for(target), 'cpp_type', None)
+            t = self._declared_type_of(target)
         elif isinstance(target, HirMemberAccess):
             # A NESTED chain: ``a%b%stat`` where ``a%b`` is itself the
             # descriptor.  This asks for the member's DECLARED type — the
@@ -1380,6 +1403,24 @@ class ExprTypeResolutionPass(Pass):
         if not name:
             return None
         return self._symbol(name.lower())
+
+    def _declared_type_of(self, target: HirExpr) -> Optional[CppType]:
+        """The DECLARED object a name denotes (not the value the reference is).
+
+        The symbol table answers it for an ordinary name.  A SELECT TYPE
+        associate name is the construction's own minted designator and has no
+        symbol, so its declaration is read from the binding stack the
+        construction pushed (``_select_declared``) — the same authority that
+        says which storage the name holds.
+        """
+        sym = self._symbol_for(target)
+        t = getattr(sym, 'cpp_type', None) if sym is not None else None
+        if t is None and isinstance(target, HirVariable):
+            name = (target.name or '').lower()
+            for bound, btype in reversed(self._select_declared):
+                if bound == name:
+                    return btype
+        return t
 
     def _note_part_ref_of_array(self, node: object) -> None:
         """Record that *node* is a WHOLE-ARRAY part reference.
@@ -1574,11 +1615,25 @@ class ExprTypeResolutionPass(Pass):
             # because the container's rank lives in its wrapper.  Non-empty
             # ``dimensions`` covers the same declaration before the wrapper is
             # chosen (a POINTER array's ``is_array`` is cleared at that point).
-            _bct = getattr(_bsym, 'cpp_type', None)
-            _base_is_ptr_array = bool(
-                (isinstance(_bct, CppTemplateType)
-                 and _bct.kind == KIND_PTR_ARRAY)
-                or getattr(_bsym, 'dimensions', None))
+            #
+            # A SELECT TYPE associate name over a pointer-array selector is
+            # the construction's minted designator and has no symbol; its
+            # DECLARED object is the container the construction declared, so
+            # the same question is asked of that binding.  Without it
+            # ``select type (p); type is (t); any (p%i ...)`` emitted a
+            # member lookup on ``f2c::ptr_array<t>`` (gap_dg_pointer_array_8:
+            # "'ptr_array<mytype>' has no member named 'i'").
+            if _bsym is None:
+                _bct = self._declared_type_of(_variable_base)
+                _base_is_ptr_array = bool(
+                    isinstance(_bct, CppTemplateType)
+                    and _bct.kind == KIND_PTR_ARRAY)
+            else:
+                _bct = getattr(_bsym, 'cpp_type', None)
+                _base_is_ptr_array = bool(
+                    (isinstance(_bct, CppTemplateType)
+                     and _bct.kind == KIND_PTR_ARRAY)
+                    or getattr(_bsym, 'dimensions', None))
         if not _target_is_array_ref and not _base_is_ptr_array \
                 and not _base_is_array_container and (
                 not isinstance(t, CppArrayType) or is_bare_c_array(t)):

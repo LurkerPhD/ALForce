@@ -97,6 +97,18 @@ struct scalar_ptr {
 
     // Fortran pointer assignment: p => target  →  p = &target
     scalar_ptr& operator=(T* p) { ptr_ = p; owned_ = false; return *this; }
+    // The same statement when the target's DECLARED type extends the
+    // pointer's (F2018 10.2.2): the pointer designates the target's PARENT
+    // part, reached through the struct's EXTENDS conversion operator.  The
+    // exact overload above still serves the same element type; this one is
+    // instantiated only for a differing one, and a target that cannot
+    // convert to ``T&`` fails to compile at the call — which is the right
+    // answer for an association Fortran does not allow.
+    template<typename U>
+    scalar_ptr& operator=(U* p) {
+        ptr_ = p ? &static_cast<T&>(*p) : nullptr;
+        owned_ = false; return *this;
+    }
     scalar_ptr& operator=(std::nullptr_t) {
         ptr_ = nullptr; owned_ = false; return *this;
     }
@@ -114,6 +126,24 @@ struct scalar_ptr {
     // so the two Fortran statements could not both be emitted.
     void bind_ptr(const scalar_ptr& other) {
         ptr_ = other.ptr_; owned_ = false;
+    }
+
+    // The same association where the TARGET's declared type EXTENDS the
+    // pointer's (F2018 10.2.2: the declared type of the pointer shall be an
+    // ancestor of the target's, and the pointer then designates the target's
+    // PARENT part).  The emitted structs state EXTENDS as CONTAINMENT plus a
+    // conversion operator (``operator ::parent&()``), so the parent object is
+    // reached through that conversion — the association SHARES the child's
+    // storage, never a copy.  A member template (not an overload with a
+    // signature-level ``is_base_of``/``is_convertible``): the traits need the
+    // ELEMENT complete, and this class is instantiated while a recursive
+    // element type is still incomplete (see the note on the value overload
+    // below).  It is instantiated only at a call that asks for it, and the
+    // same element type keeps the exact overload above.
+    template<typename U>
+    void bind_ptr(const scalar_ptr<U>& other) {
+        ptr_ = other.ptr_ ? &static_cast<T&>(*other.ptr_) : nullptr;
+        owned_ = false;
     }
 
     // Intrinsic assignment to the target: e = value.  An unallocated

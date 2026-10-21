@@ -137,6 +137,21 @@ def poly_descriptor_arg(arg_expr: CppExpression,
                          real_width=real_width)
     parsed = poly_tag_for_cpp_type(actual_cpp_type)
     if parsed is None:
+        # A scalar POINTER/ALLOCATABLE actual: the VALUE it denotes is its
+        # pointee (F2018 15.5.2.4 — the dummy associates with the target),
+        # and the descriptor carries that value's dynamic type.  The runtime
+        # already stores a ``scalar_ptr`` source as its pointee's value
+        # (``poly_elem``), so only the TAG needs the element type here.
+        # Without it a defined assignment whose value is an ALLOCATABLE
+        # function result refused the reference outright (measured:
+        # gap_dg_pr114012's ``i = neg(i)``, "no dynamic-type tag for
+        # f2c::scalar_ptr<custom_int>").
+        from src.cpp_ir.cpp_types import is_scalar_descriptor_type
+        if is_scalar_descriptor_type(actual_cpp_type):
+            _elem = getattr(actual_cpp_type, 'element_type', None)
+            if _elem is not None:
+                parsed = poly_tag_for_cpp_type(_elem)
+    if parsed is None:
         raise PipelineError(
             "cannot build a CLASS(*) descriptor for an actual whose type has "
             f"no dynamic-type tag ({type_to_string(actual_cpp_type) if actual_cpp_type else 'unknown'})")

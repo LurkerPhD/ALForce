@@ -153,14 +153,23 @@ inline size_t poly_value_len(const fstring_dyn& s) { return s.len(); }
 inline size_t poly_value_len(const fortran_char& s) { return s.len(); }
 template<size_t N>
 inline size_t poly_value_len(const fstring<N>&) { return N; }
+// The FALLBACK — a value with no CHARACTER length of its own — declared
+// BEFORE the descriptor overload below, because that overload's body calls
+// ``poly_value_len(*s.data())`` with a DEPENDENT argument: the unqualified
+// lookup for it happens at this definition point (ADL cannot help — the
+// pointee is a user type in the global namespace while these overloads live
+// in ``f2c``), so a fallback declared after this line is invisible and a
+// derived-type pointee matched nothing ("no matching function for call to
+// poly_value_len(const t&)").  Overload resolution still prefers every
+// more specific overload above, wherever it is declared.
+template<typename T>
+inline size_t poly_value_len(const T&) { return 0; }
 // The descriptor's value is its POINTEE's (see ``poly_elem`` above): a
 // disassociated descriptor has no value at all.
 template<typename T>
 inline size_t poly_value_len(const scalar_ptr<T>& s) {
     return s.data() ? poly_value_len(*s.data()) : 0;
 }
-template<typename T>
-inline size_t poly_value_len(const T&) { return 0; }
 
 inline const char* poly_char_ptr(const char* s) { return s ? s : ""; }
 template<size_t N>

@@ -47,7 +47,8 @@ from __future__ import annotations
 from typing import Callable, List, Optional, Tuple
 
 from src.cpp_ir.cpp_types import (CppType, CppArrayType, CppFundamentalType,
-                                  CppPointerType, CppStringType)
+                                  CppPointerType, CppStringType,
+                                  CppTemplateType, KIND_SCALAR_PTR)
 from src.abi.names import (F2C_INTEGER_CTOR, F2C_REAL_CTOR,
                            F2C_DOUBLE_CTOR, F2C_LOGICAL_CTOR,
                            complex_ctor_name)
@@ -376,6 +377,17 @@ def cpp_type_identity(cpp_type: Optional[CppType]) -> Optional[str]:
         # a void result rather than the placeholder, so a bare ``void`` on
         # either side of a comparison means exactly one thing — a procedure.
         return _PROCEDURE_IDENTITY
+    # A scalar POINTER/ALLOCATABLE object's identity is its POINTEE's: the
+    # descriptor is this build's model of the ATTRIBUTE (``f2c::scalar_ptr``),
+    # and the paragraph above excludes POINTER/ALLOCATABLE from type
+    # compatibility (F2018 15.5.2.4 p2) — ``type(t), allocatable`` and
+    # ``type(t)`` ARE the same type for this question.  Comparing the
+    # container's rendered name instead made an ALLOCATABLE function result
+    # match no specific of a defined operator/unary whose dummy is
+    # ``type(t)`` (measured: gap_dg_pr114012's ``i = - neg(i)``, where
+    # ``neg`` returns ``class(custom_int), allocatable``).
+    if isinstance(cpp_type, CppTemplateType) and cpp_type.kind == KIND_SCALAR_PTR:
+        return cpp_type_identity(cpp_type.element_type)
     if isinstance(cpp_type, CppArrayType):
         # An ARRAY is a different type from its element (F2018 15.5.2.4 p2
         # excludes only the POINTER/ALLOCATABLE attributes, not the RANK), so

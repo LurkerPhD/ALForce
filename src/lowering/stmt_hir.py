@@ -6997,15 +6997,29 @@ def _lower_hir_pointer_assign(stmt: HirPointerAssignment, ctx: LowerContext) -> 
                 _sec_rank = (sum(1 for _r in target_expr.slices
                                  if _r.kind == "range")
                              if isinstance(target_expr, CppSliceRef) else 0)
+                # A section of a NATIVE-FORTRAN DESCRIPTOR already has the
+                # rank-preserving hook: its ``slice_view::to_arr()`` is the
+                # shape-keeping one (the FLAT form belongs to
+                # ``f2c::arr``'s section, whose ``to_arr()`` is rank-1), and
+                # it states no ``to_arr_ranked`` at all.  ``descriptor_slice``
+                # is that distinction, the same flag
+                # ``abi.call_lowering.pack_descriptor_slice`` reads.  Asking
+                # for the ranked spelling on one emitted a member the view
+                # does not have (measured: gap_dg_is_contiguous_2's
+                # ``c => b(::1,:)`` → "'slice_view<2>' has no member named
+                # to_arr_ranked").
+                _ranked = (_sec_rank >= 2
+                           and not (isinstance(target_expr, CppSliceRef)
+                                    and target_expr.descriptor_slice))
                 return [
                     CppVarDecl(name=tmp,
                                type=CppFundamentalType("auto", 0),
                                init_expr=CppMethodCall(
                                    target=target_expr,
-                                   method=("to_arr_ranked" if _sec_rank >= 2
+                                   method=("to_arr_ranked" if _ranked
                                            else "to_arr"),
                                    template_args=([str(_sec_rank)]
-                                                  if _sec_rank >= 2 else []),
+                                                  if _ranked else []),
                                    args=[])),
                     CppExprStmt(expr_obj=CppMethodCall(
                         target=p_ref, method="bind_to",

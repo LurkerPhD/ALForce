@@ -262,6 +262,9 @@ def _assumed_rank_actual_descriptor(ea: Optional[HirExpr],
                  or (getattr(_sym, 'cpp_type', None)))
         if isinstance(_elem, _CppArrType):
             _elem = _elem.element_type
+        # A distinct local from the descriptor arm's ``_elem_name`` above:
+        # that one is a ``str``, this one may be absent and is refused
+        # below, so one name for both states does not typecheck.
         _val_elem_name = (_tts(_elem) if _elem is not None
                           and not isinstance(_elem, _StrT) else None)
         # The runtime's ONE section/materialization hook decides which

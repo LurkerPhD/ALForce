@@ -2983,6 +2983,11 @@ class FortranParser(_ExprMixin):
             # emitted `check_`, a symbol nothing defines (gcc-15 gfortran.dg /
             # bessel_1.f90, erfc_scaled_1.f90, hypot_1.f90,
             # complex_intrinsic_5.f90).
+            # The name after PROCEDURE may be spelled like a KEYWORD
+            # (F2018 6.3.2 — no name is reserved), so the guard accepts
+            # either class; requiring IDENTIFIER here left the whole
+            # branch untaken and the block collected no specific
+            # (gap_dg_pr114012's ``procedure assign``).
             _bare_proc = (self.peek().kind == TokenKind.KEYWORD
                           and self.peek().value.upper() == "PROCEDURE"
                           and self.pos + 1 < len(self.tokens)
@@ -3016,10 +3021,13 @@ class FortranParser(_ExprMixin):
                 # left `add(1.5,2.5)` as a bare `add(...)`).
                 # A PROCEDURE-STMT's name is a plain NAME, and Fortran
                 # reserves none (F2018 6.3.2) — so it may be lexed as a
-                # KEYWORD (``module procedure assign``, an interface that
-                # never registered its specific and left ``a = f()`` an
-                # intrinsic assignment in gap_dg_finalize_48).  Reading only
-                # IDENTIFIER collected nothing there.
+                # KEYWORD.  Reading only IDENTIFIER collected nothing, and
+                # the block then registered no specific: ``module procedure
+                # assign`` left ``a = f()`` an intrinsic assignment
+                # (gap_dg_finalize_48), and gap_dg_pr114012's
+                # ``interface assignment(=) ; procedure assign`` never
+                # registered ``assignment(=)`` at all, so every ``i = 1``
+                # stayed an intrinsic assignment the struct cannot take.
                 while self.peek().kind in (TokenKind.IDENTIFIER,
                                            TokenKind.KEYWORD):
                     _sp = self.advance().value

@@ -41,6 +41,7 @@ from src.cpp_ir.cpp_types import (
     is_integer_cpp_type, is_numeric_fundamental_cpp_type,
     is_scalar_descriptor_type, is_ptr_array_descriptor_type,
     is_complex_cpp_type, is_float_cpp_type, is_logical_cpp_type,
+    is_fortran_character_cpp_type,
 )
 from src.abi.mangle import safe_ident as _safe_ident
 from src.abi.call_lowering import pack_descriptor_slice as _pack_descriptor_slice
@@ -5515,9 +5516,21 @@ def _has_array_expr_arg(raw_args: List[Any], ctx: LowerContext) -> bool:
     _sym_is_array = symbol_is_array
 
     def _is_array_expr(e: Any) -> bool:
-        if isinstance(e, _HirVar) and e.name:
-            return _sym_is_array(gs.get(e.name.lower()))
         from src.cpp_ir.cpp_types import CppArrayType as _CArrM
+        if isinstance(e, _HirVar) and e.name:
+            sym = gs.get(e.name.lower())
+            if sym is not None:
+                return _sym_is_array(sym)
+            # A name with NO symbol of its own — a SELECT TYPE associate name
+            # is the construction's minted designator — is answered by the
+            # typed HIR, which is where its declared shape lives: inside the
+            # branch the name denotes the guard's view of the selector, and
+            # over an array selector that view IS an array.  Reading the
+            # symbol table alone classified it as a scalar, so ``int(p)`` on a
+            # ``class(*), dimension(:)`` associate name emitted a scalar cast
+            # of the whole container instead of elementizing it (measured:
+            # gap_dg_pointer_array_8).
+            return isinstance(getattr(e, 'cpp_type', None), _CArrM)
         from src.hir.nodes import HirMemberAccess as _HM
         if isinstance(e, _HM):
             # A derived-type COMPONENT that is an array (``x%text``) is an
@@ -5544,9 +5557,12 @@ def _has_array_expr_arg(raw_args: List[Any], ctx: LowerContext) -> bool:
             # the subscript FORMS are what tell them apart.  Without this
             # branch a section actual never reached an elemental expansion,
             # so ``len_trim(words(5:6))`` handed the whole slice_proxy to the
-            # scalar helper (measured: gap_dg_char_length_5).
-            return any(isinstance(i, (list, tuple))
-                       for i in (e.indices or []))
+            # scalar helper (measured: gap_dg_char_length_5).  The VECTOR
+            # subscript is the third form and the same answer (F2018 9.5.3.3
+            # groups it with the triplet as an array section), so the shared
+            # predicate — which also reads a subscript's ARRAY type — states
+            # it here rather than a second spelling test.
+            return _is_array_section_actual(e, ctx)
         from src.hir.nodes import HirSubstringRef as _HSR
         if isinstance(e, _HSR):
             # A SECTION is an ARRAY (F2018 9.5.3.2), but a SUBSTRING is a
@@ -5749,6 +5765,15 @@ def _elementalize_expr(expr: Optional[HirExpr], ctx: LowerContext,
                 ref = _HirArrRef(name=expr.name,
                                  indices=[_HirVar(name=_loop_var_name(loop_var))])
             return _lower_array_ref(ref, ctx)
+        if sym is None:
+            # A name with NO symbol of its own — a SELECT TYPE associate name
+            # is the construction's minted designator — denotes the array its
+            # typed HIR says it is (the binding gives it the guard's view of
+            # the selector).  Its element is that name's own 1-based accessor.
+            from src.cpp_ir.cpp_types import CppArrayType as _CArrEL
+            if isinstance(getattr(expr, 'cpp_type', None), _CArrEL):
+                return CppFortranArrayRef(
+                    name=_safe_array_name(expr.name), indices=[loop_var])
         return lower_expr(expr, ctx) or CppLiteral(value="0")
     from src.cpp_ir.cpp_types import CppArrayType as _CArrME
     from src.cpp_ir.expressions import CppMemberAccess as _CMem
@@ -5959,6 +5984,13 @@ def _elemental_loop_size_expr(raw_args: list, ctx: LowerContext,
             sym = gs.get(e.name.lower())
             if sym and sym.is_array and not sym.is_procedure:
                 return e
+            if sym is None:
+                # A name with no symbol of its own (a SELECT TYPE associate
+                # name): the typed HIR states its shape — see the same
+                # fallback in ``_has_array_expr_arg``.
+                from src.cpp_ir.cpp_types import CppArrayType as _CArrV
+                if isinstance(getattr(e, 'cpp_type', None), _CArrV):
+                    return e
             return None
         from src.hir.nodes import HirMemberAccess as _HMem
         from src.cpp_ir.cpp_types import CppArrayType as _CArrS
@@ -8336,9 +8368,30 @@ def _collect_call_arg_exprs(name: str, raw_args: list,
                 # ``substring_arg_parts`` states for a substring actual — one
                 # rule, so the two call forms cannot disagree about which
                 # object a CHARACTER actual hands over.
-                args_with_len.append(CppF2CArg(
-                    inner=CppDataRef(inner=arg_expr),
-                    int_width=ctx.int_width, real_width=ctx.real_width))
+                #
+                # That spelling is the CHARACTER case's alone.  ``.data()``
+                # of a NUMERIC/derived ``f2c::scalar_ptr`` is a bare ``T*``,
+                # and ``f2c_arg`` has no overload for one: its plain-scalar
+                # arm takes the ADDRESS of its argument, i.e. of a temporary
+                # pointer, and the callee then reads that stack slot as the
+                # object (measured: gap_dg_class_63's ``x%get_vector_value()``
+                # handed ``vector_value`` a pointer-to-the-pointer).  The
+                # object a plain dummy associates with is the TARGET
+                # (F2018 15.5.2.4), and ``descriptor_arg_object`` is the one
+                # place that split is stated — the same helper the statement
+                # form and the ``descriptor`` arm above use.
+                if is_fortran_character_cpp_type(a_gs.cpp_type):
+                    args_with_len.append(CppF2CArg(
+                        inner=CppDataRef(inner=arg_expr),
+                        int_width=ctx.int_width, real_width=ctx.real_width))
+                else:
+                    from src.abi.call_lowering import descriptor_arg_object
+                    from src.lowering.call_hir import (
+                        _callee_param_is_descriptor)
+                    args_with_len.append(descriptor_arg_object(
+                        arg_expr,
+                        _callee_param_is_descriptor(
+                            callee_params, i, ctx, name)))
             else:
                 args_with_len.append(CppF2CArg(
                     inner=_pack_descriptor_slice(arg_expr), int_width=ctx.int_width, real_width=ctx.real_width))
@@ -13405,7 +13458,10 @@ def _bound_call_expr(binding: Any, expr: Any,
         # an actual argument, and every actual is lowered by the same path —
         # so the parent component is expressed the way the source would have
         # written it (``t2%p2``) rather than pre-rendered here.
-        from src.hir.nodes import HirMemberAccess as _HirMA
+        from src.hir.nodes import HirMemberAccess as _HirMA, \
+            HirVariable as _HirVar
+        from src.cpp_ir.cpp_types import \
+            is_scalar_descriptor_type as _is_sd
         _inner = obj
         for _parent in _chain:
             _ma = _HirMA(target=_inner, member=_parent)
@@ -13430,6 +13486,27 @@ def _bound_call_expr(binding: Any, expr: Any,
                 (_inner_name or '').lower(), {}).get(_parent)
             if _info:
                 _ma.cpp_type = _info[0]
+            # The access OPERATOR is the DECLARED STORAGE of the object the
+            # chain starts from: when that object is a scalar descriptor
+            # (``class(t), pointer :: p`` → ``f2c::scalar_ptr<t>``) the
+            # parent component is reached ``p->parent``, never ``p.parent``
+            # (C++ looks the member up in the wrapper's own type first).
+            # ``ExprTypeResolutionPass._note_descriptor_reach`` states the
+            # same rule for the parsed nodes it visits; these nodes are
+            # minted here, after it ran, so the answer rides along from the
+            # same two authorities it reads — the recorded DECLARED type of a
+            # member chain, and the symbol table for a name.
+            if _inner is obj:
+                if isinstance(_inner, _HirMA):
+                    _decl = getattr(_inner, 'declared_cpp_type', None)
+                elif isinstance(_inner, _HirVar):
+                    _sym = ctx.global_symbols.get(
+                        (_inner.name or '').lower())
+                    _decl = getattr(_sym, 'cpp_type', None)
+                else:
+                    _decl = None
+                if _is_sd(_decl):
+                    _ma.via_pointer = True
             _inner = _ma
         obj = _inner
     args = _bound_call_args(binding, target, obj, actuals, ctx)
@@ -13611,8 +13688,15 @@ def _lower_member_access(expr: HirMemberAccess,
     # both sides spell the same nesting.  ``target`` stays a CppExpression:
     # the parent object is reached through the same member spellings a direct
     # component uses.
+    #
+    # The chain is spelled for the BASE OBJECT, so it applies whatever the
+    # reference does to the member: an inherited COMPONENT may carry its own
+    # subscripts (``L%next(1)%t1`` — ``next`` is declared on the parent), and
+    # those select within the component, after the parent hop.  Skipping the
+    # chain for a subscripted reference emitted ``x2.next(1)`` against a
+    # struct whose only such member is ``x2.t1.next``.
     _via_ptr = expr.via_pointer
-    if getattr(expr, 'inherited_chain', None) and not expr.indices:
+    if getattr(expr, 'inherited_chain', None):
         for _i, _parent in enumerate(expr.inherited_chain):
             # The descriptor reach belongs to the FIRST link (the object the
             # chain starts from): ``root%left`` of an ALLOCATABLE ``root``

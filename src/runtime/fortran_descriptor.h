@@ -2248,8 +2248,14 @@ private:
 // The second parameter is spelled through the view's OWN ``value_type`` and
 // ``_f2c_rank`` rather than a nested-name form: ``slice_view`` is a member
 // template of ``fortran_array``, so a nested-name parameter is a NON-DEDUCED
-// context and the call could not resolve at all.
-template <typename SV>
+// context and the call could not resolve at all.  Those two names alone are
+// NOT enough to identify a descriptor section, though: ``arr<T,1>``'s
+// ``slice_proxy`` states both as well, and with them this overload became an
+// exact match beside array_v2.h's dedicated ``slice_proxy`` overload — an
+// ambiguity for every ``p => a(lo:hi)`` (measured: gap_dg_is_contiguous_4).
+// The constraint that actually distinguishes the two is the descriptor the
+// view walks (``_arr``), which only a ``fortran_array`` section has.
+template <typename SV, typename = decltype(std::declval<SV&>()._arr)>
 inline void ptr_array_bind_section(ptr_array<typename SV::value_type>& p,
                                    SV s) {
     using T = typename SV::value_type;

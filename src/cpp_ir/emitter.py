@@ -2334,6 +2334,7 @@ def _emit_struct_defs(tu: CppTranslationUnit, lines: List[str]) -> None:
             else:
                 lines.append(f"    {mtype} {mname}{init};")
             _declared_members.append(mname)
+        _emit_component_copy_assign(sd, lines)
         _emit_structure_ctor(sd, lines)
         lines.append("};")
         lines.append("")
@@ -2358,6 +2359,53 @@ def _emit_poly_parents(tu: CppTranslationUnit, lines: List[str]) -> None:
             f"namespace f2c {{ template<> struct poly_parent<{sd.name}> "
             f"{{ using type = {sd.extends}; }}; }}")
     lines.append("")
+
+
+def _emit_component_copy_assign(sd: CppStructDef, lines: List[str]) -> None:
+    """Emit the type's copy assignment when an ALLOCATABLE ARRAY component
+    makes the compiler-generated one state the wrong rule.
+
+    F2018 10.2.1.3 p2: in an intrinsic assignment to a derived type, each
+    ALLOCATABLE component is DEALLOCATED unconditionally and re-allocated
+    "with the same bounds" as the corresponding component of expr — unlike a
+    whole allocatable VARIABLE, which is reallocated only when its shape
+    differs and otherwise keeps its own bounds (p3).  The member's own
+    ``operator=`` states the VARIABLE rule, so a memberwise copy leaves the
+    component at its old bounds whenever the extents happen to conform:
+    ``x = struct_(ia(:))`` with ``x%ib`` allocated ``-1:2`` kept ``-1:2``
+    where the value's bounds are ``1:4`` (measured:
+    gap_dg_alloc_comp_bounds_1's STOP 5).
+
+    Stated once, here, because this is the type's definition — the one place
+    that knows which of ITS members are such components.  ``assign_component``
+    is the descriptor's component entry point; every other member keeps the
+    ordinary assignment the compiler would have generated.
+    """
+    desc_members = [m for m in sd.members
+                    if isinstance(m.type, CppArrayType)
+                    and m.type.owning_descriptor and not m.array_extents]
+    if not desc_members:
+        return
+    parent = safe_ident(sd.extends) if sd.extends else ""
+    lines.append(f"    {sd.name}& operator=(const {sd.name}& _f2c_rhs) {{")
+    if parent:
+        lines.append(f"        {parent} = _f2c_rhs.{parent};")
+    desc_names = {m.name for m in desc_members}
+    for m in sd.members:
+        mname = safe_ident(m.name)
+        if m.name in desc_names:
+            lines.append(
+                f"        {mname}.assign_component(_f2c_rhs.{mname});")
+        elif m.array_extents:
+            # An explicit-shape member array is a C array: no assignment
+            # operator exists for it, and a Fortran type with one cannot be
+            # assigned as a whole either — reached only if a program does,
+            # which the compiler-generated copy would have refused too.
+            continue
+        else:
+            lines.append(f"        {mname} = _f2c_rhs.{mname};")
+    lines.append("        return *this;")
+    lines.append("    }")
 
 
 def _emit_structure_ctor(sd: CppStructDef, lines: List[str]) -> None:
@@ -2430,15 +2478,29 @@ def _emit_structure_ctor(sd: CppStructDef, lines: List[str]) -> None:
     lines.append(f"    {sd.name}(" + ", ".join(args) + ") {")
     if parent:
         lines.append(f"        {safe_ident(sd.extends)} = _f2c_parent;")
-    for i, (m, _) in enumerate(params):
+    for i, (m, _mval_i) in enumerate(params):
         # Assign ONLY a component the braced list actually supplied: an
         # omitted one is not "empty", it is not-to-be-touched — the
         # in-class initializer already gave it whatever the type declares, and
         # for an ALLOCATABLE component that is the UNALLOCATED state
         # (F2018 7.4.4.1).  See ``_OMITTED_TAG``.
+        #
+        # A native-descriptor ARRAY component takes `assign_component`, not
+        # `operator=`: the structure constructor IS the component rule of
+        # F2018 10.2.1.3 p2 (always deallocate, re-allocate with expr's
+        # BOUNDS), while a whole allocatable variable only reallocates when
+        # its extents differ and otherwise keeps its own bounds (p3).  The two
+        # differ exactly when the extents conform and the bounds do not —
+        # `x = struct_(ia(:))` with `x%ib` allocated -1:2 (measured:
+        # gap_dg_alloc_comp_bounds_1's STOP 5) — and `operator=` states the
+        # variable's rule.
+        _assign = (f"{safe_ident(m.name)}.assign_component(_f2c_v{i})"
+                   if (isinstance(m.type, CppArrayType)
+                       and m.type.owning_descriptor)
+                   else f"{safe_ident(m.name)} = _f2c_v{i}")
         lines.append(f"        if constexpr (!std::is_same_v<_T{i}, "
                      + _OMITTED_TAG + ">) {")
-        lines.append(f"            {safe_ident(m.name)} = _f2c_v{i};")
+        lines.append(f"            {_assign};")
         lines.append("        }")
     lines.append("    }")
 

@@ -2057,18 +2057,91 @@ private:
         _store_arr_values(av);
     }
 
+public:
+    // INTRINSIC ASSIGNMENT TO AN ALLOCATABLE **COMPONENT** (F2018 10.2.1.3
+    // p2), which is a different rule from the one a whole allocatable
+    // VARIABLE takes above: the component is DEALLOCATED unconditionally and
+    // re-allocated "with the same bounds" as the corresponding component of
+    // expr — a conformable assignment does NOT keep the old bounds.
+    // ``_realloc_like`` applies the variable's rule (reallocate only when the
+    // extents differ), so the structure constructor — whose body IS this
+    // rule, one statement per component (F2018 7.4.4.1 + C.10.3) — calls this
+    // entry point instead of ``operator=``.
+    //
+    // Measured: gap_dg_alloc_comp_bounds_1 rebuilds ``x`` from
+    // ``struct(ia(:))`` with ``x%ib`` allocated ``-1:2``; gfortran answers
+    // ``1:4`` (the value's bounds) and the extents alone could not tell the
+    // two assignments apart.
+    template <typename A,
+              typename std::enable_if_t<_has_to_arr<std::decay_t<A>>::value,
+                                        int> = 0>
+    fortran_array& assign_component(const A& other) {
+        // An IDENTITY assignment (``y = y``) must not deallocate anything
+        // (F2018 10.2.1.3 p2 is stated for a distinct expr; gfortran's own
+        // test asserts it) — the unconditional re-allocation below would
+        // free the very storage being copied.  An UNALLOCATED source leaves
+        // the component unallocated (same paragraph: step 2 happens only "if
+        // the component of the value of expr is allocated"), and there is no
+        // value to materialize.
+        if constexpr (std::is_same_v<std::decay_t<A>, fortran_array>) {
+            if (static_cast<const void*>(&other)
+                    == static_cast<const void*>(this)) return *this;
+            if (!other._data_ptr()) { deallocate(); return *this; }
+        }
+        _realloc_from(other);
+        _assign_arr(other.to_arr());
+        return *this;
+    }
+    template <typename U>
+    fortran_array& assign_component(const arr<U, Rank>& other) {
+        _realloc_from(other);
+        _assign_arr(other);
+        return *this;
+    }
+private:
+    // Re-allocate this descriptor with the operand's extents AND bounds,
+    // unconditionally — the component rule's shape half.  Extents and bounds
+    // are read from the operand's own metadata (`extent`/`lbound`), so a
+    // section or descriptor operand is asked the same question a
+    // container is.
+    template <typename Src>
+    void _realloc_from(const Src& other) {
+        ptrdiff_t dims[Rank];
+        ptrdiff_t lbs[Rank];
+        for (int k = 0; k < Rank; ++k) {
+            dims[k] = other.extent(k);
+            lbs[k] = other.lbound(k);
+        }
+        _resize_impl(dims, static_cast<int>(Rank));
+        for (int k = 0; k < Rank; ++k) set_lbound(k, static_cast<int>(lbs[k]));
+    }
+
+public:
+
     // Make this descriptor's shape match *other* (same rank, so the extents
-    // and lower bounds map dimension-for-dimension), reusing the storage when
-    // it already has exactly that shape.  Shape compatibility is compared the
-    // way Fortran states it — same extents, same lower bounds — so a
-    // conforming assignment writes in place and only a genuinely different
-    // shape reallocates.
+    // map dimension-for-dimension), reusing the storage when it already has
+    // exactly that shape.
+    //
+    // F2018 10.2.1.3 p3: an ALLOCATED allocatable variable is DEALLOCATED
+    // only "if it has a shape that differs from the shape of expr", and only
+    // a variable that is then unallocated takes the expression's bounds.  A
+    // variable's SHAPE is its extents (F2018 7.4.2.2 — lower bounds are not
+    // part of it), so a conformable assignment writes in place and KEEPS the
+    // target's own bounds even when the expression's differ:
+    // ``allocate(a(7:9))`` then ``a = reshape(b, [size(b)])`` leaves
+    // ``lbound(a) == 7`` (measured: gap_dg_realloc_on_assign_11's STOP 1).
+    // Comparing the bounds here re-based a conformable target on every
+    // assignment — the reallocation the standard forbids.
+    //
+    // An ALLOCATABLE COMPONENT follows a different rule (§10.2.1.3 p2: it is
+    // ALWAYS deallocated and re-allocated "with the same bounds" as the
+    // component of expr), which is ``assign_component`` below — the two
+    // cannot share this test.
     template <typename Src>
     void _realloc_like(const Src& other) {
         bool same = _data_ptr() != nullptr;
         for (int k = 0; same && k < Rank; ++k)
-            same = _extent(k) == other.extent(k)
-                && _lbound(k) == other.lbound(k);
+            same = _extent(k) == other.extent(k);
         if (same) return;
         ptrdiff_t dims[Rank];
         ptrdiff_t lbs[Rank];

@@ -951,13 +951,10 @@ namespace read_fmt_detail {
             if (it != rfm_dataless().end()) return it->second;
         }
         // Scan the Fortran format for a data edit descriptor — the exact set
-        // fortran_format_to_scanf emits specs for (I/F/E/D/A/L/G and the
-        // radix descriptors B/O/Z).  B followed by N or Z is the BLANK
-        // MODIFIER, not a descriptor, and emits no spec — the same
-        // distinction the translator makes.  Everything else
-        // (X, H, T, P, BN/BZ, /, :, quotes, $, literals) is not data, so a
-        // format with only those reads no values (its READ merely advances a
-        // record).
+        // fortran_format_to_scanf emits specs for (I/F/E/D/A/L/G/B/O/Z).
+        // Everything else (X, H, T, P, BN/BZ, /, :, quotes, $, literals) is
+        // not data, so a format with only those reads no values (its READ
+        // merely advances a record).
         bool has_data = false;
         const char* p = fmt;
         if (*p == '(') p++;
@@ -975,6 +972,9 @@ namespace read_fmt_detail {
             while (*p >= '0' && *p <= '9') p++;
             if (!*p || *p == ')' || *p == ',') break;
             char c = (char)toupper((unsigned char)*p);
+            // BN / BZ are blank-interpretation MODIFIERS, not the BINARY
+            // descriptor Bw; the p[1] guard keeps the scan from reading
+            // past the terminating NUL.
             if (c == 'B' && p[1] &&
                 (toupper((unsigned char)p[1]) == 'N' ||
                  toupper((unsigned char)p[1]) == 'Z')) {
@@ -2101,6 +2101,9 @@ struct read_builder {
                         continue;
                     }
                     char c = (char)toupper((unsigned char)*p);
+                    // BN / BZ are blank-interpretation MODIFIERS, not the
+                    // BINARY edit descriptor Bw that this scan now counts;
+                    // the p[1] guard keeps the scan inside the string.
                     if (c == 'B' && p[1] &&
                         (toupper((unsigned char)p[1]) == 'N' ||
                          toupper((unsigned char)p[1]) == 'Z')) {
@@ -3138,6 +3141,94 @@ struct read_builder {
                     read_error = true;
                     return *this;
                 }
+                // BOZ edit descriptor on INPUT: the field is a bit string in
+                // base 2, 8 or 16 and its VALUE is transferred to the item's
+                // storage (F2018 13.7.2.4).  gfortran extends that to any
+                // item type — a REAL receives the pattern, a CHARACTER
+                // receives the character with that code — which is what the
+                // reference's own round-trip test relies on.  The letter the
+                // scanf translator emitted names the base.
+                int boz_base = 0;
+                {
+                    const std::string& _sp = _r_specs()[item_index];
+                    if (!_sp.empty()) {
+                        switch (_sp.back()) {
+                            case 'b': boz_base = 2;  break;
+                            case 'o': boz_base = 8;  break;
+                            case 'z': boz_base = 16; break;
+                            default: break;
+                        }
+                    }
+                }
+                if (boz_base) {
+                    int w = _r_widths()[item_index];
+                    // Bw with no width (B0) is not a legal INPUT descriptor:
+                    // gfortran reports a format error for it.
+                    if (w <= 0) { read_error = true; return *this; }
+                    int avail = std::max(0, _record_len - _record_offset);
+                    int copy = std::min(w, avail);
+                    // BN (the default) drops embedded blanks, BZ reads them
+                    // as zeros — measured: `(b7)` over "1010 11" is 43, and
+                    // `(bz,b7)` over the same field is 83.
+                    unsigned long long uval = 0;
+                    bool neg = false;
+                    bool seen_digit = false;
+                    for (int _i = 0; _i < w; _i++) {
+                        char _c = (_i < copy) ? _record_buf[_record_offset + _i] : ' ';
+                        if (_c == ' ') {
+                            if (_blank_mode != 2) continue;   // BN: skip
+                            _c = '0';
+                        }
+                        // A sign may precede the digits (measured: `(b2)` over
+                        // "-1" is -1); it negates the bit string and is not a
+                        // bit itself.
+                        if (!seen_digit && (_c == '+' || _c == '-')) {
+                            neg = (_c == '-');
+                            continue;
+                        }
+                        int digit;
+                        if (_c >= '0' && _c <= '9') digit = _c - '0';
+                        else if (_c >= 'a' && _c <= 'f') digit = _c - 'a' + 10;
+                        else if (_c >= 'A' && _c <= 'F') digit = _c - 'A' + 10;
+                        else { read_error = true; break; }          // not a digit
+                        if (digit >= boz_base) { read_error = true; break; }
+                        uval = uval * (unsigned)boz_base + (unsigned long long)digit;
+                        seen_digit = true;
+                    }
+                    // An all-blank field is the value 0 (measured), not an
+                    // input error.
+                    if (neg) uval = (unsigned long long)(-(long long)uval);
+                    _record_offset += w;
+                    if (read_error) return *this;
+                    if constexpr (is_fstring<T>::value
+                                  || is_fstring_dyn<T>::value) {
+                        // CHARACTER item: the character with that code, then
+                        // blanks to the end of the variable (measured: reading
+                        // `(z2)` "67" into character(4) gives "g   ").
+                        std::memset(val.data(), ' ', val.capacity());
+                        if (val.capacity() > 0)
+                            val.data()[0] = (char)(uval & 0xFFu);
+                    } else if constexpr (std::is_floating_point_v<T>) {
+                        // REAL item: the bit pattern.  Built byte by byte with
+                        // the low-order byte first, so it does not depend on
+                        // the host's endianness.
+                        T tmp = static_cast<T>(0);
+                        unsigned char* dst = reinterpret_cast<unsigned char*>(&tmp);
+                        for (size_t _b = 0; _b < sizeof(T); ++_b)
+                            dst[_b] = (unsigned char)((uval >> (8 * _b)) & 0xFFu);
+                        val = tmp;
+                    } else if constexpr (std::is_integral_v<T>) {
+                        // INTEGER item: two's complement in the item's own
+                        // width (`(b32)` all ones is -1, `(z10)` into an 8-byte
+                        // integer keeps all ten hex digits).
+                        val = static_cast<T>(uval);
+                    } else {
+                        read_error = true;
+                    }
+                    if (read_error) return *this;
+                    item_index++;
+                    return *this;
+                }
                 if constexpr (is_fstring<T>::value
                               || is_fstring_dyn<T>::value) {
                     // A format: Fortran reads w characters from the record.
@@ -3913,7 +4004,16 @@ struct read_builder {
                     iostat_ptr.assign(0);
                 } else
 #endif
-                iostat_ptr.assign(iostat_end);
+                {
+                    iostat_ptr.assign(iostat_end);
+                    // Leave the unit in the "an EOF read was the last
+                    // transfer" state: the BACKSPACE that follows does not
+                    // move (see UnitInfo::eof_read_pending).
+                    if (unit_num > 0) {
+                        try { units().get_info(unit_num).eof_read_pending = true; }
+                        catch (...) {}
+                    }
+                }
                 // No handler at all — no END=, no ERR=, no IOSTAT= — means
                 // Fortran's own behaviour applies: a READ that runs out of
                 // input TERMINATES the program.  gfortran prints

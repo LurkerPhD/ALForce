@@ -555,6 +555,27 @@ struct UnitInfo {
     // answers 1 after REWIND where a raw byte offset answers 0 (round-26
     // audit O3).
     bool bof_after_rewind = false;
+    // The unit's last data transfer was a READ that reported END-OF-FILE.
+    //
+    // BACKSPACE in that state does NOT move: the next READ still reports
+    // end-of-file, and only the BACKSPACE AFTER it walks to the preceding
+    // record.  Measured on gfortran 15.2 (formatted sequential, formatted
+    // and list-directed reads alike; the unformatted case behaves the same):
+    //
+    //   read / read / read → EOF / BACKSPACE / read        → still EOF
+    //   … then two more BACKSPACEs (no read between) / read → a record
+    //   BACKSPACE / read (repeated)                        → always EOF
+    //
+    // So the position is NOT what decides it: the EOF read leaves the
+    // record pointer after the last record, and one decrement lands on the
+    // end of a record that was already consumed.  Both gfortran.dg tests
+    // this models (backspace_5, backspace_11) carry exactly that extra
+    // BACKSPACE, which is why three of them recover the third-from-last
+    // record.
+    //
+    // Cleared by the BACKSPACE that consumes it and by every reposition
+    // (REWIND, OPEN); a read that transfers data cannot follow without one.
+    bool eof_read_pending = false;
     // ── Pending non-advancing record (F2018 12.6.4.5) ──
     // A READ with ADVANCE='NO' leaves the connection positioned INSIDE the
     // record it read.  The next non-advancing READ on this unit resumes
@@ -2225,6 +2246,7 @@ public:
         info.seq_trunc_end = -1;
         info.fmt_append_pos = -1;   // pure-append tracking likewise invalid
         info.bof_after_rewind = true;  // INQUIRE(POS=) answers 1 next
+        info.eof_read_pending = false;  // a reposition clears the EOF state
         // Mixed build: a unit opened by C++ carries a SECOND connection
         // registered with the Fortran runtime (open_unit →
         // register_with_fortran_runtime).  Publish the reposition so a
@@ -2258,6 +2280,14 @@ public:
         if (!fp) return false;
         clearerr(fp);
         UnitInfo& info = get_info(unit);
+        // BACKSPACE right after an END-OF-FILE read does not move (see
+        // UnitInfo::eof_read_pending): the record it would land on was
+        // already consumed, so the next READ must still report end-of-file.
+        // The flag is consumed here, so the NEXT BACKSPACE walks normally.
+        if (info.eof_read_pending) {
+            info.eof_read_pending = false;
+            return true;
+        }
         // Mixed build — a unit adopted from the Fortran runtime: the
         // runtime owns the LOGICAL record position and the read-ahead
         // buffer (a gfortran formatted READ prefetches whole blocks, so

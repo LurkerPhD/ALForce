@@ -93,6 +93,28 @@ inline bool internal_write_iostat(iostat_var& v, size_t extent, size_t limit) {
     return true;
 }
 
+// Define the IOSTAT= variable of a statement whose FORMAT is malformed — an
+// error condition of the I/O statement (F2018 12.11.5), not literal text.
+//
+// Which formats count is decided once, in fortran_format_to_printf (its
+// invalid_out), because that is the one place that knows what a descriptor
+// is.  The CODE is processor-defined and the two processors disagree, so it
+// is a compiler-conditional assignment like the others in this header:
+//
+//   gfortran 15.2: 5006  (measured over the whole malformed-format set —
+//                         `(foo)`, `(I)`, `(F)`, `(G)`, `(D)`, `(E)`, `(B)`,
+//                         `(3X)` with an item, `(0X,I5)`, `(E15.0)`, `(I5.9)`)
+//   ifort 2021.4:  61    (the code this runtime already reports for the
+//                         descriptor/item type mismatch, see
+//                         _sprintf_spec_mismatch)
+inline void bad_format_iostat(iostat_var& v) {
+#ifdef F2C_COMPILER_IFORT
+    if (v.is_bound()) v.assign(61);
+#else
+    if (v.is_bound()) v.assign(5006);
+#endif
+}
+
 // Does the reference processor report the internal record overflow as an
 // ERROR CONDITION — the class an ERR= specifier transfers control for
 // (F2018 12.11.5) — or as an END-OF-RECORD condition?
@@ -1163,13 +1185,21 @@ inline std::string _fmt_numeric_field(const char* spec, bool is_int,
 // family and its traits), so the definition lives below the traits.
 template<typename T>
 inline std::string fortran_g_marker_field(int w, const T& val);
+// The bit pattern a BOZ edit descriptor outputs for an item, and whether the
+// item HAS one.  A REAL item is edited by its IEEE pattern and a CHARACTER
+// item by its first character's code (gfortran's extension), so the answer
+// needs the CHARACTER family — declared later, like the helper above.
+template<typename T>
+inline bool fortran_boz_value(const T& val, unsigned long long& uval);
 
 template<typename T>
 inline std::string fortran_marker_to_string(const std::string& fmt_spec, const T& val) {
     // Custom Fortran G format marker: \x01G<w>.<d>[,<e>]
     //   w == 0        the UNLIMITED forms G0 and G0.d
-    //   d == 0        d omitted (only the unlimited form may omit it): the
-    //                 processor picks the kind's round-trip digit count
+    //   d == 0 with   d OMITTED (G0): the processor picks the kind's
+    //   w == 0        round-trip digit count.  A fixed-width field never
+    //                 omits d, so `w != 0, d == 0` is an explicit `.0`
+    //                 (no decimals) — see the G arm of the format parser.
     //   <e>           the exponent width of the fixed-width Gw.dEe form
     if (fmt_spec.size() >= 2 && static_cast<unsigned char>(fmt_spec[0]) == 0x01 && fmt_spec[1] == 'G') {
         int w = 0, d = 0, ew = 0;
@@ -1188,7 +1218,7 @@ inline std::string fortran_marker_to_string(const std::string& fmt_spec, const T
             const int digits = (kind_size >= 16) ? 36 : (kind_size >= 8) ? 17 : 9;
             const int edigits = (ew > 0) ? ew
                               : (kind_size >= 16) ? 4 : (kind_size >= 8) ? 3 : 2;
-            int dd = (d == 0) ? digits : d;
+            int dd = (w == 0 && d == 0) ? digits : d;
             return fortran_g_format((double)val, w, dd, ew, edigits);
         } else {
             return fortran_g_marker_field(w, val);
@@ -1227,20 +1257,18 @@ inline std::string fortran_marker_to_string(const std::string& fmt_spec, const T
         // w == 0 is the unlimited field B0/O0/Z0 — the value's own digit
         // count (measured: B0 on 43 -> "101011", Z0 on 1_8<<63 ->
         // "8000000000000000").  It is NOT a width of 1.
-        if constexpr (std::is_integral_v<std::decay_t<T>> ||
-                      std::is_same_v<std::decay_t<T>, f2c_i4> ||
-                      std::is_same_v<std::decay_t<T>, f2c_i8>) {
-            // Fortran Z/O/B output is the value's stored bit pattern, whose
-            // width is set by the value's own type — never sign-extend to 64
-            // bits: i4 int32 -1 → "FFFFFFFF" (Z8 fits), while i8 int64 -1
-            // needs 16 hex digits and overflows Z8 → asterisks.  sizeof(T)
-            // selects the matching unsigned width (same pattern as
-            // write_default_fp).
-            unsigned long long uval;
-            if constexpr (sizeof(std::decay_t<T>) >= 8)      uval = (unsigned long long)(uint64_t)val;
-            else if constexpr (sizeof(std::decay_t<T>) >= 4) uval = (unsigned long long)(uint32_t)val;
-            else if constexpr (sizeof(std::decay_t<T>) >= 2) uval = (unsigned long long)(uint16_t)val;
-            else                                             uval = (unsigned long long)(uint8_t)val;
+        //
+        // The edited VALUE is the item's stored bit pattern, and the item's
+        // own type sets its width — never sign-extend to 64 bits: i4 int32 -1
+        // → "FFFFFFFF" (Z8 fits), while i8 int64 -1 needs 16 hex digits and
+        // overflows Z8 → asterisks.  gfortran edits a REAL the same way (its
+        // IEEE pattern: B0 on 325.56 real(4) -> "100001110100010110001111010
+        // 1110") and a CHARACTER by its code (Z0 on 'g' -> "67"), which is
+        // what the reference's BOZ round-trip test relies on.
+        unsigned long long uval = 0;
+        const bool have_value = fortran_boz_value(val, uval);
+        if (!have_value) return std::string(w, ' ');
+        {
             // Significant digits in this base (never zero-padded here: the
             // field pads to d and then to w, exactly as gfortran does —
             // measured B8.0 on 43 -> "  101011", B4.0 -> "****").
@@ -1267,8 +1295,6 @@ inline std::string fortran_marker_to_string(const std::string& fmt_spec, const T
             if ((int)digs.size() < w)
                 digs.insert(0, (size_t)(w - (int)digs.size()), ' ');
             return digs;
-        } else {
-            return std::string(w, ' ');
         }
     }
     // Custom Fortran E/D/ES/EN format marker:
@@ -1363,9 +1389,30 @@ inline bool format_has_dollar_control(const char* fmt) {
 // state every scan site already interprets, and this is a property of the
 // whole format.
 inline std::string fortran_format_to_printf(const char* fmt,
-                                            bool* unlimited_group_out = nullptr) {
+                                            bool* unlimited_group_out = nullptr,
+                                            bool* invalid_out = nullptr) {
     if (unlimited_group_out) *unlimited_group_out = false;
+    if (invalid_out) *invalid_out = false;
     if (!fmt || !*fmt) return "%g\n";
+
+    // Did this format contain anything gfortran rejects as MALFORMED?
+    //
+    // A malformed format is an ERROR CONDITION of the I/O statement
+    // (F2018 12.11.5), not literal text: gfortran reports IOSTAT 5006 and
+    // transfers to ERR= WITHOUT touching the record, where this translator
+    // used to emit the unrecognized characters verbatim and report nothing.
+    // Measured on gfortran 15.2 (internal WRITE, runtime-built format):
+    //
+    //   (foo) (I) (F) (G) (D) (E) (B) (O) (Z) (ES15) (I-5) (0X,I5)
+    //   (I5.9) (F8.) (I5,) (P) (DT)                       -> 5006
+    //   (A) (L) (G0) (I5) (I0) (I5.3) (F0.3) (ES15.0)     -> 0
+    //   (3X) with an item but no data-edit descriptor     -> 5006
+    //
+    // The rejection is decided HERE because this is the one place that
+    // knows what a descriptor is; a second grammar would drift from this
+    // one.  Everything below is static (a property of the format text), so
+    // the answer is memoized with the rest of the parse.
+    bool invalid = false;
 
     std::string result;
     const char* p = fmt;
@@ -1451,6 +1498,16 @@ inline std::string fortran_format_to_printf(const char* fmt,
                     repeat = repeat * 10 + (*p - '0');
                     p++;
                 }
+                // Were those digits WRITTEN, or is repeat still 0 because the
+                // descriptor had no count?  A bare X is one space, but `0X`
+                // is a malformed descriptor (gfortran 5006), and a bare I is
+                // malformed while I0 is the unlimited field — both hang on
+                // "a count was given, and it was zero".
+                const bool count_given = (p > num_start);
+                // A count that was WRITTEN as zero (`0X`), as opposed to a
+                // descriptor with no count at all (`X`).  repeat is about to
+                // be defaulted to 1, so the fact has to be recorded here.
+                const bool zero_count = count_given && repeat == 0;
                 // The UNLIMITED format item `*(...)` (F2018 13.4 R1301): the
                 // group is repeated as many times as the data list needs.
                 // The marker is the '*' being consumed here; left in the
@@ -1532,10 +1589,16 @@ inline std::string fortran_format_to_printf(const char* fmt,
                         p++;
                         {
                             int w = 0, d = 0;
+                            bool w_given = false, d_digits = false;
                             p = skip_blanks(p);
-                            while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                            while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); w_given = true; p++; }
                             p = skip_blanks(p);
-                            if (*p == '.') { p++; p = skip_blanks(p); while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
+                            if (*p == '.') { p++; p = skip_blanks(p); while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); d_digits = true; p++; } }
+                            // Bw requires its width (B0 is the unlimited
+                            // field), and d must fit the width — the same
+                            // rules Iw states above, measured the same way.
+                            if (!w_given) invalid = true;
+                            if (d_digits && w != 0 && d > w) invalid = true;
                             for (int r = 0; r < repeat; r++)
                                 result += "\x01" "B" + std::to_string(w) + "." + std::to_string(d);
                         }
@@ -1544,10 +1607,13 @@ inline std::string fortran_format_to_printf(const char* fmt,
                     case 'O': case 'o': {
                         // Ow.d — the OCTAL edit descriptor (F2018 13.7.2.4).
                         int w = 0, d = 0;
+                        bool w_given = false, d_digits = false;
                         p++; p = skip_blanks(p);
-                        while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                        while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); w_given = true; p++; }
                         p = skip_blanks(p);
-                        if (*p == '.') { p++; p = skip_blanks(p); while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
+                        if (*p == '.') { p++; p = skip_blanks(p); while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); d_digits = true; p++; } }
+                        if (!w_given) invalid = true;
+                        if (d_digits && w != 0 && d > w) invalid = true;
                         for (int r = 0; r < repeat; r++)
                             result += "\x01" "O" + std::to_string(w) + "." + std::to_string(d);
                         break;
@@ -1603,10 +1669,18 @@ inline std::string fortran_format_to_printf(const char* fmt,
                     }
                     case 'I': case 'i': {
                         int w = 0, d = -1;
+                        bool w_given = false;
                         p++; p = skip_blanks(p);
-                        while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                        while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); w_given = true; p++; }
                         p = skip_blanks(p);
                         if (*p == '.') { p++; d = 0; p = skip_blanks(p); while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
+                        // Iw requires its width (`(I)` is malformed, `(I0)`
+                        // is the unlimited field), and a digit count larger
+                        // than the field cannot be laid out (`(I5.9)` is
+                        // malformed; `(I0.9)` is not).  Both measured on
+                        // gfortran 15.2.
+                        if (!w_given) invalid = true;
+                        if (d > 0 && w != 0 && d > w) invalid = true;
                         for (int r = 0; r < repeat; r++) {
                             if (w == 0) {
                                 // I0: minimum width - just enough digits with no padding
@@ -1621,7 +1695,7 @@ inline std::string fortran_format_to_printf(const char* fmt,
                     }
                     case 'F': case 'f': {
                         int w = 0, d = 0;
-                        bool w_given = false, d_given = false;
+                        bool w_given = false, d_given = false, d_digits = false;
                         p++; p = skip_blanks(p);
                         // Each digit run that actually CONSUMED a character
                         // states that parameter.  The flags were declared and
@@ -1635,7 +1709,13 @@ inline std::string fortran_format_to_printf(const char* fmt,
                         }
                         p = skip_blanks(p);
                         if (*p == '.') { d_given = true; p++; p = skip_blanks(p);
-                            while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
+                            while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); d_digits = true; p++; } }
+                        // Fw.d requires the period AND a digit after it —
+                        // `(F8)` and `(F8.)` are both malformed.  F0 (the
+                        // unlimited field) is the one spelling allowed to
+                        // omit the period, and it must then be width 0.
+                        if (!d_digits && !(!d_given && w_given && w == 0))
+                            invalid = true;
                         // An EXPLICIT `.0` is not an omitted d: Fw.0 is legal
                         // (gfortran requires the period) and prints the
                         // rounded integer with a trailing point — `3742.`,
@@ -1665,7 +1745,7 @@ inline std::string fortran_format_to_printf(const char* fmt,
                     }
                     case 'E': case 'e': {
                         int w = 0, d = 0, ew = 0;
-                        bool d_given = false, ew_given = false;
+                        bool d_given = false, ew_given = false, d_digits = false;
                         p++;
                         // Handle two-letter codes: ES, EN, es, en
                         char spec_type = 'E';
@@ -1674,7 +1754,7 @@ inline std::string fortran_format_to_printf(const char* fmt,
                         p = skip_blanks(p);
                         while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
                         p = skip_blanks(p);
-                        if (*p == '.') { d_given = true; p++; p = skip_blanks(p); while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
+                        if (*p == '.') { d_given = true; p++; p = skip_blanks(p); while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); d_digits = true; p++; } }
                         // Ew.dEe / ES..Ee / EN..Ee: the suffix gives the
                         // EXPONENT DIGIT COUNT (F2018 13.7.2.3.2).  It is
                         // part of the edit descriptor, not a following
@@ -1693,6 +1773,29 @@ inline std::string fortran_format_to_printf(const char* fmt,
                         // is legal (E5.0) and must not become d = 6, exactly
                         // as for the F descriptor above.
                         if (w == 0) w = 12; if (!d_given) d = 6;
+                        // Ew.d / Dw.d require the period and a digit after
+                        // it: `(E15)`, `(E15.)`, `(D15)`, `(ES15)` are all
+                        // malformed (measured on gfortran 15.2).
+                        if (!d_digits) invalid = true;
+                        // The kP decimal-point shift must leave a legal
+                        // significand.  Under E/D the digit count of the
+                        // significand is d for k == 0 and d + 1 for k >= 1,
+                        // so `k == 0 && d == 0` has NO digit to print at all
+                        // and `k >= d + 2` needs more integer digits than the
+                        // field holds.  Measured over the whole kPE12.d
+                        // lattice on gfortran 15.2: `(E15.0)` and `(G15.0)`
+                        // are 5006, `(1PE15.0)` and `(1PG15.0)` are not;
+                        // `(2PE15.0)`, `(3PE15.1)`, `(4PE15.2)` are 5006,
+                        // `(2PE15.1)`, `(3PE15.2)`, `(4PE15.3)` are not.
+                        // ES/EN are exempt: their significand is always
+                        // "d.ddd" whatever the scale, so (ES15.0) is legal.
+                        // (A NEGATIVE k is not checked here: gfortran reaches
+                        // that verdict only on the value's E path, so the
+                        // check stays where the significand is built.)
+                        if (spec_type == 'E' && d_digits && current_scale >= 0
+                                && (current_scale >= d + 2
+                                    || (current_scale == 0 && d == 0)))
+                            invalid = true;
                         for (int r = 0; r < repeat; r++) {
                             // ES/EN format is not affected by P scale factor: always use scale=0
                             int eff_scale = (spec_type == 'S' || spec_type == 'N') ? 0 : current_scale;
@@ -1727,11 +1830,23 @@ inline std::string fortran_format_to_printf(const char* fmt,
                             break;
                         }
                         int w = 0, d = 0;
+                        bool d_given = false, d_digits = false;
                         p++; p = skip_blanks(p);
                         while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
                         p = skip_blanks(p);
-                        if (*p == '.') { p++; p = skip_blanks(p); while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
-                        if (w == 0) w = 23; if (d == 0) d = 10;
+                        if (*p == '.') { d_given = true; p++; p = skip_blanks(p); while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); d_digits = true; p++; } }
+                        // An omitted digit count defaults; an EXPLICIT `.0`
+                        // is legal and must not become d = 10 — the same rule
+                        // the F and E descriptors state above.  gfortran:
+                        // `(1PD20.0)` of -8.0D0 is "             -8.D+00".
+                        if (w == 0) w = 23; if (!d_given) d = 10;
+                        // Dw.d requires the period and a digit after it, and
+                        // the kP significand must be legal (see the E arm).
+                        if (!d_digits) invalid = true;
+                        if (d_digits && current_scale >= 0
+                                && (current_scale >= d + 2
+                                    || (current_scale == 0 && d == 0)))
+                            invalid = true;
                         for (int r = 0; r < repeat; r++) {
                             result += "\x01" "D" + std::to_string(w) + "." + std::to_string(d) + "," + std::to_string(current_scale);
                         }
@@ -1765,6 +1880,9 @@ inline std::string fortran_format_to_printf(const char* fmt,
                     case 'X': case 'x': {
                         // X = spaces: nX outputs n spaces
                         // The repeat already captured the count (since nX is special)
+                        // `0X` is malformed — the count must be positive
+                        // (measured: `(0X,I5)` is 5006 on gfortran 15.2).
+                        if (zero_count) invalid = true;
                         if (repeat > 0) {
                             for (int r = 0; r < repeat; r++) result += " ";
                         } else {
@@ -1811,10 +1929,13 @@ inline std::string fortran_format_to_printf(const char* fmt,
                     }
                     case 'Z': case 'z': {
                         int w = 0, d = 0;
+                        bool w_given = false, d_digits = false;
                         p++; p = skip_blanks(p);
-                        while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                        while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); w_given = true; p++; }
                         p = skip_blanks(p);
-                        if (*p == '.') { p++; p = skip_blanks(p); while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
+                        if (*p == '.') { p++; p = skip_blanks(p); while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); d_digits = true; p++; } }
+                        if (!w_given) invalid = true;
+                        if (d_digits && w != 0 && d > w) invalid = true;
                         for (int r = 0; r < repeat; r++) {
                             result += "\x01Z" + std::to_string(w) + "." + std::to_string(d);
                         }
@@ -1825,18 +1946,23 @@ inline std::string fortran_format_to_printf(const char* fmt,
                         //   w == 0  the processor selects the field width
                         //           (G0 / G0.d); nothing is padded and nothing
                         //           is asterisk-filled.
-                        //   d == 0  "d omitted" — F2018 makes G0.0 illegal, so
-                        //           a zero d can only mean the format did not
-                        //           give one; the marker keeps the 0 and the
-                        //           consumer supplies the processor default.
+                        //   d == 0  two different things, told apart by w:
+                        //           w == 0 is the unlimited form with d
+                        //           OMITTED (G0), where the consumer supplies
+                        //           the kind's digit count; w != 0 is an
+                        //           explicit `.0`, which prints no decimals
+                        //           (`1PG15.0` of 1e5 is "1.E+05").  F2018
+                        //           makes G0.0 illegal, so the two never
+                        //           collide.
                         //   E e     the exponent width of Gw.dEe.  Only the
                         //           fixed-width form has one (gfortran: "E
                         //           specifier not allowed with g0 descriptor").
                         int w = 0, d = 0, ew = 0;
+                        bool d_given = false, d_digits = false;
                         p++; p = skip_blanks(p);
                         while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
                         p = skip_blanks(p);
-                        if (*p == '.') { p++; p = skip_blanks(p); while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
+                        if (*p == '.') { d_given = true; p++; p = skip_blanks(p); while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); d_digits = true; p++; } }
                         const char* after_d = p;
                         p = skip_blanks(p);
                         if (w != 0 && toupper((unsigned char)*p) == 'E') {
@@ -1845,10 +1971,19 @@ inline std::string fortran_format_to_printf(const char* fmt,
                             if (ew > 0) p = q;
                         }
                         if (ew == 0) p = after_d;
-                        // Gw.0 is not a legal descriptor either; a malformed
-                        // format keeps the historical default instead of
-                        // silently changing some other record's layout.
-                        if (w != 0 && d == 0) d = 6;
+                        // A fixed-width G with d OMITTED keeps the historical
+                        // default; an explicit `.0` is carried as 0.
+                        if (w != 0 && !d_given) d = 6;
+                        // Gw.d requires the period and a digit after it; only
+                        // G0 (the unlimited form) may omit them.  The kP
+                        // significand rule is the E arm's, and it is what
+                        // makes `(G15.0)` a format error while `(1PG15.0)` is
+                        // not (measured, gfortran 15.2 — over every value).
+                        if (!d_digits && !(w == 0 && !d_given)) invalid = true;
+                        if (d_digits && current_scale >= 0
+                                && (current_scale >= d + 2
+                                    || (current_scale == 0 && d == 0)))
+                            invalid = true;
                         std::string gmark = "\x01" "G" + std::to_string(w) + "." + std::to_string(d);
                         if (ew > 0) gmark += "," + std::to_string(ew);
                         for (int r = 0; r < repeat; r++) result += gmark;
@@ -1899,8 +2034,12 @@ inline std::string fortran_format_to_printf(const char* fmt,
                         // Unknown char: output verbatim, but '%' must be
                         // escaped for the printf format (it is not a Fortran
                         // format descriptor — always literal text).
+                        // An UNRECOGNIZED character is a malformed format,
+                        // not literal text (gfortran: `(foo)` is 5006 and the
+                        // record is left untouched).  '%' is the one exception
+                        // — it is literal text that printf needs escaped.
                         if (c == '%') result += "%%";
-                        else result += c;
+                        else { result += c; invalid = true; }
                         p++;
                         break;
                     }
@@ -1932,7 +2071,7 @@ inline std::string fortran_format_to_printf(const char* fmt,
                 // symptom observable rather than fatal).
                 if (p == start_of_iter) {
                     if (c == '%') result += "%%";
-                    else result += c;
+                    else { result += c; invalid = true; }
                     p++;
                 }
             }
@@ -1946,6 +2085,7 @@ inline std::string fortran_format_to_printf(const char* fmt,
     if (result.find('\n') == std::string::npos) {
         result += "\n";
     }
+    if (invalid_out) *invalid_out = invalid;
     return result;
 }
 
@@ -2064,6 +2204,47 @@ inline std::string fortran_g_marker_field(int w, const T& val) {
     if (w == 0) return s;
     if ((int)s.size() < w) return std::string(w - s.size(), ' ') + s;
     return s.substr(0, static_cast<size_t>(w));
+}
+
+// The stored bit pattern a BOZ edit descriptor edits (F2018 13.7.2.4), and
+// whether this item type has one at all.
+//
+// gfortran's extension edits a REAL by its IEEE pattern and a CHARACTER by
+// the code of its first character — the reference's own BOZ round-trip test
+// depends on both (measured on gfortran 15.2: B0 on 325.56 real(4) ->
+// "1000011101000101100011110101110", Z0 on 'g' -> "67", and reading those
+// back reproduces the value).  An INTEGER keeps its two's-complement pattern
+// in its OWN width, never sign-extended to 64 bits.
+//
+// Defined here beside fortran_g_marker_field for the same reason: the
+// CHARACTER family it dispatches over is declared just above.
+template<typename T>
+inline bool fortran_boz_value(const T& val, unsigned long long& uval) {
+    uval = 0;
+    if constexpr (std::is_same_v<std::decay_t<T>, char>) {
+        uval = (unsigned long long)(unsigned char)val;
+    } else if constexpr (is_fstring<std::decay_t<T>>::value ||
+                         is_fstring_dyn<std::decay_t<T>>::value) {
+        uval = (unsigned long long)(unsigned char)
+               (val.capacity() > 0 ? val.data()[0] : ' ');
+    } else if constexpr (std::is_floating_point_v<std::decay_t<T>> ||
+                         std::is_same_v<std::decay_t<T>, f2c_r4> ||
+                         std::is_same_v<std::decay_t<T>, f2c_r8>) {
+        // Assembled byte by byte with the low-order byte first, so the
+        // answer does not depend on the host's endianness.
+        std::decay_t<T> v = val;
+        const unsigned char* src = reinterpret_cast<const unsigned char*>(&v);
+        for (size_t _b = 0; _b < sizeof(std::decay_t<T>) && _b < 8; ++_b)
+            uval |= (unsigned long long)src[_b] << (8 * _b);
+    } else if constexpr (std::is_integral_v<std::decay_t<T>>) {
+        if constexpr (sizeof(std::decay_t<T>) >= 8)      uval = (unsigned long long)(uint64_t)val;
+        else if constexpr (sizeof(std::decay_t<T>) >= 4) uval = (unsigned long long)(uint32_t)val;
+        else if constexpr (sizeof(std::decay_t<T>) >= 2) uval = (unsigned long long)(uint16_t)val;
+        else                                             uval = (unsigned long long)(uint8_t)val;
+    } else {
+        return false;
+    }
+    return true;
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -2590,6 +2771,11 @@ struct ParsedFmt {
     // initialization of ParsedFmt keeps its meaning.
     std::vector<int> spec_prefix_colons;
     int trailing_colon = -1;
+    // The format is MALFORMED, i.e. gfortran rejects it as an ERROR CONDITION
+    // of the statement (5006) rather than editing anything with it — see
+    // fortran_format_to_printf's invalid_out.  Memoized with the parse
+    // because it is a pure function of the format text.
+    bool invalid = false;
 };
 
 namespace detail {
@@ -3307,10 +3493,44 @@ struct write_builder {
     // memstream write position sits inside the record; the newline must be
     // written at the record end (the high-water mark), otherwise it would
     // corrupt the already-emitted characters.
+    //
+    // A FORMATTED DIRECT record is FIXED length instead (F2018 12.6.2.2), so
+    // there a '/' does not emit a newline at all: it pads the current record
+    // out to RECL and continues at the next record of the file.  Measured on
+    // gfortran 15.2 — `write(u,rec=1,fmt='(f6.4,/,f6.4)') a, b` with RECL=12
+    // produces "1.1111      " followed by "2.2222      ", i.e. records 1
+    // and 2, where this runtime used to write "1.1111\n2.2222" — a 13-byte
+    // stream that no record boundary could be recovered from.  The reference
+    // test's own reads then found record 2 holding the single byte "2".
     void _fmt_end_record(FILE* f) {
         if (!f) return;
         if (_batched && _ms_high_water > 0 && ftell(f) < _ms_high_water)
             fseek(f, _ms_high_water, SEEK_SET);
+        if (rec_num != 0) {
+            long _recl = 0;
+            try { _recl = (long)units().get_info(unit_num).recl; } catch (...) {}
+            if (_recl > 0) {
+                long _rec_start = (long)(rec_num - 1) * _recl;
+                long _pos = ftell(f);
+                if (_pos >= 0 && _pos < _rec_start + _recl) {
+                    static const char _spaces[128] =
+                        "                                                               "
+                        "                                                               ";
+                    long _need = _rec_start + _recl - _pos;
+                    while (_need > 0) {
+                        long _w = _need > (long)sizeof(_spaces)
+                                      ? (long)sizeof(_spaces) : _need;
+                        fwrite(_spaces, 1, (size_t)_w, f);
+                        _need -= _w;
+                    }
+                }
+                rec_num++;                       // control moves to the next record
+                fseeko(f, (off_t)(rec_num - 1) * _recl, SEEK_SET);
+                _fmt_line_base = 0;
+                _fmt_tab_col = -1;
+                return;
+            }
+        }
         fprintf(f, "\n");
         _fmt_line_base = ftell(f);
         _fmt_tab_col = -1;
@@ -5732,6 +5952,14 @@ struct sprintf_builder {
     // an error (internal_overflow_is_error).  It is what the statement's ERR=
     // specifier transfers control for.
     bool err_met = false;
+    // The format itself is MALFORMED, so the statement met an error condition
+    // before it edited anything (see fortran_format_to_printf's invalid_out
+    // for the rule set).  gfortran then leaves the record untouched and
+    // reports 5006; the destructor below does the same.
+    bool fmt_invalid = false;
+    // Format exhausted with items remaining (no data-edit descriptor at all
+    // in the format): also 5006, but the literal text is still emitted.
+    bool fmt_exhausted = false;
     // The ERR= branch's flag.  Bound by the generated statement and assigned
     // in the destructor exactly as IOSTAT= is — so the branch reads a flag
     // for the condition the destructor is the first to know (the overflow) as
@@ -5876,6 +6104,7 @@ struct sprintf_builder {
             colon_spec = _cached_fmt->colon_spec;
             colon_trailing_len = _cached_fmt->colon_trailing_len;
             trailing_colon = _cached_fmt->trailing_colon;
+            fmt_invalid = _cached_fmt->invalid;
             return;
         }
         ParsedFmt _pf;
@@ -5888,9 +6117,11 @@ struct sprintf_builder {
             colon_spec = _pf.colon_spec;
             colon_trailing_len = _pf.colon_trailing_len;
             trailing_colon = _pf.trailing_colon;
+            fmt_invalid = _pf.invalid;
             return;
         }
-        std::string pf = fortran_format_to_printf(fmt);
+        bool _fmt_invalid = false;
+        std::string pf = fortran_format_to_printf(fmt, nullptr, &_fmt_invalid);
         // A format with no '/' edit descriptor produces exactly ONE record
         // (F2018 12.6.2.2) — but fortran_format_to_printf always ends its
         // translation with a record break, appending a SYNTHETIC one when
@@ -6000,10 +6231,11 @@ struct sprintf_builder {
         // last spec so the spec itself stays a pure printf conversion.
         trailing = prefix;
         trailing_colon = prefix_colon;
+        fmt_invalid = _fmt_invalid;
         fmt_parse_cache_store(_mode, fmt, ParsedFmt{
             pf, specs, spec_prefixes, trailing, "", "", nspec,
             -1, 0, -1, colon_spec, 0, false, colon_trailing_len, false,
-            spec_prefix_colons, trailing_colon});
+            spec_prefix_colons, trailing_colon, _fmt_invalid});
     }
 
     // ── Format a single value (consumes one specifier) ──
@@ -6024,10 +6256,18 @@ struct sprintf_builder {
         // is formatted).
         if (err_met) return *this;
         parse_format();
-        // No data-edit descriptors (e.g. format "(1X)"): Fortran ignores
-        // surplus I/O list items — consume and drop the value instead of
-        // reading specs[0] out of bounds.
-        if (nspec == 0) return *this;
+        // A MALFORMED format is an error condition of the statement, met at
+        // its first data item: gfortran reports it, takes ERR=, and leaves
+        // the record untouched (measured: `(foo)`, `(I)`, `(3X)` etc. on
+        // gfortran 15.2 — see fortran_format_to_printf's invalid_out).
+        if (fmt_invalid) { err_met = true; return *this; }
+        // No data-edit descriptors (e.g. format "(1X)"): an ITEM has arrived
+        // with nothing to edit it with, which is the "format exhausted with
+        // items remaining" error condition (gfortran 5006 for
+        // `write(s,'(3X)') 42`, 0 for the same format with no items).  The
+        // literal text the format does carry is still emitted — that part of
+        // gfortran's behaviour is unchanged here.
+        if (nspec == 0) { err_met = true; fmt_exhausted = true; return *this; }
         char part[128];
         const char* spec = nullptr;
         int used_idx = 0;
@@ -6608,6 +6848,17 @@ struct sprintf_builder {
         // which holds the WHOLE text in that case — stayed empty, leaving the
         // record blank.
         if (fmt) parse_format();
+        // A MALFORMED format: gfortran reports the error condition and leaves
+        // the internal file untouched (measured: `(foo)`, `(I)`, `(F8)`,
+        // `(G15.0)`, `(0X,I5)` … leave the target byte-identical and set
+        // IOSTAT 5006 / take ERR=).  Nothing is formatted, so nothing is
+        // written — including the trailing literal run below.
+        if (fmt_invalid) {
+            bad_format_iostat(iostat_ptr);
+            err_met = true;
+            if (err_flag) *err_flag = true;
+            return;
+        }
         // Trailing literal after the last data-edit descriptor (e.g. ")" in
         // ('A',I4,')') is emitted once at record end.  It must not be glued
         // to the last spec (that would break the spec dispatch), so it is
@@ -6690,6 +6941,9 @@ struct sprintf_builder {
         // instead (see internal_overflow_is_error), in which case the ERR=
         // branch must fire for it.
         if (overflow && internal_overflow_is_error) err_met = true;
+        // A format exhausted with items remaining outranks the extent report:
+        // it is the condition gfortran answers 5006 for (see fmt_exhausted).
+        if (fmt_exhausted) bad_format_iostat(iostat_ptr);
         if (err_flag) *err_flag = err_met;
     }
 

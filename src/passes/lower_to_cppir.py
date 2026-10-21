@@ -2036,13 +2036,29 @@ class LowerToCppIRPass(Pass):
         from src.hir import branch_scope
         if not branch_scope.is_compiled(decl):
             return None
-        from src.lowering.expr_hir import lower_as_initializer
+        from src.lowering.expr_hir import lower_as_initializer, lower_expr
         from src.cpp_ir.cpp_types import CppArrayType as _CppArr
         for sym in decl.variables:
             if not sym.name or sym.init_value is None:
                 continue
             if sym.is_array and sym.dimensions:
-                return None      # an array PARAMETER needs a list, not a value
+                # An array PARAMETER's C++ object is a CONTAINER, so its
+                # initializer must be a value of that container.  A braced
+                # element list is one (the constant fold states it when it
+                # can), and so is an EXPRESSION whose type IS the container —
+                # an array constructor or an array-valued operation such as
+                # ``**``.  The latter is the only shape available when the
+                # fold declines, and it is the right one for a container:
+                # lowering it in a VALUE context (never
+                # ``lower_as_initializer``, whose braced-list form cannot
+                # stand where an array value is meant) produces
+                # ``f2c::pow(...)``/``f2c::ac_values<T>(...)``, whose type is
+                # exactly the declaration's.  A bare C-array declaration has
+                # no such constructor and keeps the loud refusal.
+                if isinstance(sym.cpp_type, _CppArr) \
+                        and not getattr(sym.cpp_type, 'is_c_array', False):
+                    return lower_expr(sym.init_value, self._build_lower_ctx())
+                return None
             if isinstance(sym.cpp_type, _CppArr):
                 return None
             # The result is a ``CppVarDecl``'s initializer, so the declaration

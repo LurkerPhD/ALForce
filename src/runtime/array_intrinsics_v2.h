@@ -2323,17 +2323,35 @@ inline arr<T, N> unpack(const arr<T, 1>& vec, const arr<L, N>& mask, S field) {
 }
 
 // ── POW (element-wise power for arrays) ──────────────────────
+//
+// ``A ** B`` is element-wise (F2018 16.9.179), so each element is the SCALAR
+// ``f2c::pow`` of the corresponding operands — the one authority for ``**``
+// in this runtime.  That is not just delegation for its own sake: the RESULT
+// element type is Fortran's rule for the scalar operation, not the base's
+// type.  ``INTEGER ** REAL`` is REAL, ``REAL ** COMPLEX`` is COMPLEX, and
+// ``INTEGER ** COMPLEX`` is COMPLEX — so the container's element type is
+// deduced from the scalar call and can differ from ``T``.  Spelling the
+// result as ``arr<T, N>`` truncated those results (and for a COMPLEX ``T``
+// it did not even compile: ``static_cast<f2c_c8>(double)`` is ambiguous).
+template<typename T, typename U>
+using _pow_scalar_t = decltype(f2c::pow(std::declval<T>(), std::declval<U>()));
+
+// Integer exponent: Fortran keeps the base's type here, and the scalar call
+// agrees.  ``pow_int`` stays the shared body (repeated multiplication, which
+// is what the standard's INTEGER**INTEGER means).
 template<typename T, int N, typename I,
          std::enable_if_t<std::is_integral_v<I>, int> = 0>
 inline arr<T, N> pow(const arr<T, N>& a, I m) {
     return pow_int(a, static_cast<f2c_i4>(m));
 }
 
-template<typename T, int N>
-inline arr<T, N> pow(const arr<T, N>& a, f2c_r8 y) {
+template<typename T, int N, typename U,
+         typename std::enable_if_t<!std::is_integral_v<U>, int> = 0>
+inline arr<_pow_scalar_t<T, U>, N> pow(const arr<T, N>& a, U y) {
+    using R = _pow_scalar_t<T, U>;
     int n = a.capacity(); auto* d = a.data();
-    arr<T, N> r; r._dims = a.dims(); r._data.resize(n); r._p = r._data.data();
-    for (int i = 0; i < n; i++) r._data[i] = static_cast<T>(std::pow(static_cast<f2c_r8>(d[i]), y));
+    arr<R, N> r; r._dims = a.dims(); r._data.resize(n); r._p = r._data.data();
+    for (int i = 0; i < n; i++) r._data[i] = f2c::pow(d[i], y);
     return r;
 }
 

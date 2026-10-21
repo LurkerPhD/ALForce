@@ -60,7 +60,7 @@ from src.param_expr import resolve_hir_param_expr
 from src.pipeline_utils import PipelineError, try_int as _try_int
 from src.abi.names import (
     default_int_type_name, F2C_INTEGER_CTOR, resize_like_fn_name,
-    alloc_stat_scope_fn_name,
+    alloc_stat_scope_fn_name, char_array_elem_len_fn_name,
 )
 
 
@@ -4338,6 +4338,28 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
         if expr is not None:
             stmts.append(_resize_stmt(expr))
 
+    def _source_elem_len_stmt(target: CppExpression,
+                              obj_type: Optional[Any],
+                              operand: Optional[CppExpression]
+                              ) -> Optional[CppStatement]:
+        """The element LENGTH a deferred-length CHARACTER array takes from SOURCE.
+
+        ``resize_like`` sets the element COUNT; the type parameter (each
+        element's length) is the other half of F2018 9.7.2.2's "the allocated
+        object has SOURCE's bounds and type parameters", applied through the
+        descriptor's own ``resize_each`` — the same entry point
+        ``ALLOCATE(CHARACTER(LEN=n) :: v(3))`` uses, with the length read off
+        the operand instead of a type-spec.
+        """
+        if operand is None or not source_copy:
+            return None
+        if not _alloc_element_is_deferred_char(obj_type):
+            return None
+        return _resize_void_stmt(CppMethodCall(
+            target=target, method="resize_each",
+            args=[CppFunctionCall(name=char_array_elem_len_fn_name(),
+                                  args=[operand])]))
+
     def _guarded(stmt: CppStatement) -> CppStatement:
         """Run *stmt* only when the ALLOCATE has succeeded.
 
@@ -4440,6 +4462,18 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
             return CppMethodCall(target=target, method="resize",
                                  args=own_bounds)
         if operand is not None and _alloc_object_shape_is_length(obj_type):
+            return CppFunctionCall(
+                name=resize_like_fn_name(), args=[target, operand])
+        if (operand is not None and _alloc_element_is_deferred_char(obj_type)
+                and not opt_is_shaped_array):
+            # A deferred-length CHARACTER ARRAY sized by an alloc-opt
+            # (``character(:), allocatable :: z(:); allocate(z, source=[...])``)
+            # takes BOTH characteristics from the operand (F2018 9.7.2.2: the
+            # object gets SOURCE's bounds and type parameters).  The operand
+            # here is an array CONSTRUCTOR, which supplies the element count
+            # but not a ``dims()`` the free ``resize_like`` could read — the
+            # element length is the parameter the shape path cannot express,
+            # and it is applied beside the resize (``_source_len_stmt``).
             return CppFunctionCall(
                 name=resize_like_fn_name(), args=[target, operand])
         if not opt_is_shaped_array or operand is None:
@@ -4627,6 +4661,9 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
                                          alloc.char_len is not None)
         stmts.extend(_pre)
         _shape_stmt(_shape_resize(tgt_ref, dim_exprs, _obj_type, _operand))
+        _len_stmt = _source_elem_len_stmt(tgt_ref, _obj_type, _operand)
+        if _len_stmt is not None:
+            stmts.append(_guarded(_len_stmt))
         if source_copy:
             stmts.append(_guarded(CppExprStmt(expr_obj=CppBinaryOp(
                 left=tgt_ref, op=" = ",
@@ -5354,6 +5391,24 @@ def _alloc_object_shape_is_length(t: Optional[Any]) -> bool:
     from src.cpp_ir.cpp_types import CppStringType as _CST
     return (isinstance(t, _CST) and bool(getattr(t, 'deferred', False))
             and bool(getattr(t, 'allocatable', False)))
+
+
+def _alloc_element_is_deferred_char(t: Optional[Any]) -> bool:
+    """Whether *t* is an ARRAY whose elements are deferred-length CHARACTER.
+
+    ``character(len=:), allocatable :: z(:)`` lowers to a descriptor whose
+    ELEMENT is the runtime-length string, so the ALLOCATE has two things to
+    set from its alloc-opt: the element COUNT (``resize_like``) and every
+    element's LENGTH (``resize_each``).  F2018 9.7.2.2 gives the allocated
+    object SOURCE's bounds AND type parameters, so both come from the same
+    operand — the scalar form of the same rule is
+    ``_alloc_object_shape_is_length``, whose LENGTH *is* its shape.
+    """
+    from src.cpp_ir.cpp_types import CppArrayType as _CAT, CppStringType as _CST
+    if not isinstance(t, _CAT):
+        return False
+    elem = t.element_type
+    return (isinstance(elem, _CST) and bool(getattr(elem, 'deferred', False)))
 
 
 def _alloc_target_ref(name: str, ctx: LowerContext) -> CppExpression:

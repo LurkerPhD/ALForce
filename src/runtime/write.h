@@ -3569,6 +3569,22 @@ struct write_builder {
                 rs = fortran_list_real_ld(val.r);
                 is = fortran_list_real_ld(val.i);
             }
+            // The field each COMPONENT would occupy on its own — the width
+            // the real formatter just produced.  A list-directed COMPLEX item
+            // occupies ``2 * that + 2`` columns and its packed ``(r,i)`` text
+            // is RIGHT-JUSTIFIED in it.  Measured on gfortran (both kinds,
+            // positive/negative/E-notation components):
+            //
+            //   real*4 item = 17 columns  → complex*8 item = 36
+            //   real*8 item = 26 columns  → complex*16 item = 54
+            //   print *, (1.0,0.0)      → 13 spaces + "(1.00000000,0.00000000)"
+            //   print *, (-1.5,-2.5)    → 11 spaces + "(-1.50000000,-2.50000000)"
+            //   print *, (1.0d0,2.0d0)  → 15 spaces + "(1.0000000000000000,2.0…)"
+            //
+            // (The components themselves lose their own padding, so the
+            // leading run is the field width minus the packed text.)
+            const int rs_field = static_cast<int>(rs.size());
+            const int is_field = static_cast<int>(is.size());
             // Strip leading/trailing spaces from components
             size_t rs_start = rs.find_first_not_of(' ');
             size_t is_start = is.find_first_not_of(' ');
@@ -3576,8 +3592,11 @@ struct write_builder {
             if (is_start != std::string::npos) is = is.substr(is_start);
             while (!rs.empty() && rs.back() == ' ') rs.pop_back();
             while (!is.empty() && is.back() == ' ') is.pop_back();
-            int actual_width = 2 + static_cast<int>(rs.size()) + 1 +
-                               static_cast<int>(is.size()) + 1;  // " (rs,is)"
+            const int packed = 1 + static_cast<int>(rs.size()) + 1 +
+                               static_cast<int>(is.size()) + 1;  // "(rs,is)"
+            const int item_field = rs_field + is_field + 2;
+            const int lead = item_field > packed ? item_field - packed : 1;
+            int actual_width = lead + packed;
             // Wrapping check using actual width.  The whole block is dead for
             // a target compiler that does not wrap (see list_directed_wraps) —
             // there is no width to check a column against.
@@ -3587,7 +3606,7 @@ struct write_builder {
                     col_pos = 0;
                 }
             }
-            fprintf(fp, " (%s,%s)", rs.c_str(), is.c_str());
+            fprintf(fp, "%*s(%s,%s)", lead, "", rs.c_str(), is.c_str());
             col_pos += actual_width;
             prev_char = false;
             first = false;

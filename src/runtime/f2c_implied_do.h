@@ -34,6 +34,22 @@ template<typename T> struct is_implied_do : std::false_type {};
 template<typename T> struct is_tuple : std::false_type {};
 template<typename... Ts> struct is_tuple<std::tuple<Ts...>> : std::true_type {};
 
+// An ARRAY-VALUED piece: a container answering the runtime's array-operand
+// spelling (``size()`` elements, ``flat_elem(i)`` in column-major element
+// order) — the same pair RANDOM_NUMBER's harvest walk and write.h's operand
+// classifier read.  Used by ``visit_implied_value`` because an ac-value may
+// be an ARRAY expression (F2018 R769: the ac-value is an ``expr``), and an
+// array ac-value contributes ALL of its elements to the constructor, in
+// array element order — ``[real :: ([1])]`` is one element, not one nested
+// array.
+template<typename V, typename = void>
+struct _is_ac_array : std::false_type {};
+template<typename V>
+struct _is_ac_array<V, std::void_t<
+        decltype(std::declval<const V&>().size()),
+        decltype(std::declval<const V&>().flat_elem(0))>>
+    : std::true_type {};
+
 template<typename T, typename Visitor>
 inline void visit_implied_value(T&& val, Visitor&& visit) {
     using value_t = std::decay_t<T>;
@@ -43,6 +59,9 @@ inline void visit_implied_value(T&& val, Visitor&& visit) {
         std::apply([&](auto&&... elems) {
             (visit_implied_value(std::forward<decltype(elems)>(elems), visit), ...);
         }, std::forward<T>(val));
+    } else if constexpr (_is_ac_array<value_t>::value) {
+        const int n = static_cast<int>(val.size());
+        for (int i = 0; i < n; ++i) visit(val.flat_elem(i));
     } else {
         visit(std::forward<T>(val));
     }

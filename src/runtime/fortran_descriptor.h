@@ -75,6 +75,7 @@ struct _is_arr_operand<A,
 // fortran_descriptor.h before fortran_string.h, and generated code includes
 // common.h).
 template <size_t N> class fstring;
+class fstring_dyn;
 
 // Forward declaration of the arr ABS overload — the fortran_array mirror
 // below calls it with the dependent ``to_arr()`` result; the definition in
@@ -1233,10 +1234,21 @@ public:
     //
     // The extents come from the operand's MATERIALIZATION — the one hook that
     // set shares — for the same reason ``f2c::arr::resize_like`` does.
+    //
+    // The materialization is DEDUCED, not declared as ``arr<T, Rank>``: only
+    // the SHAPE is asked for here, and the operand's element type need not be
+    // this descriptor's.  A deferred-length CHARACTER array allocated with
+    // ``ALLOCATE(z, SOURCE=["xyz"])`` takes its element COUNT from a
+    // fixed-length source (``arr<fstring<3>, 1>``) while its own element type
+    // is ``fstring_dyn`` — there is no conversion between those containers,
+    // and none is needed to read ``dims()``.
     template<typename A,
              typename std::enable_if_t<_has_to_arr<std::decay_t<A>>::value, int> = 0>
     int resize_like(const A& a) {
-        arr<T, Rank> av = a.to_arr();
+        const auto av = a.to_arr();
+        static_assert(std::tuple_size<std::decay_t<decltype(av.dims())>>::value
+                          == Rank,
+                      "ALLOCATE SOURCE=/MOLD= operand must have the object's rank");
         ptrdiff_t dims[Rank];
         for (int k = 0; k < Rank; ++k) dims[k] = av.dims()[k];
         return _resize_impl(dims, Rank);
@@ -1925,6 +1937,22 @@ inline arr<T, 1> ac_values(const std::tuple<Pieces...>& pieces) {
 template <typename R = f2c_i4, size_t N, int Rank>
 inline R len(const fortran_array<fstring<N>, Rank>&) {
     return static_cast<R>(N);
+}
+
+// LEN of a DEFERRED-length CHARACTER array (``character(len=:),
+// allocatable :: m(:)``).  The element length is not a type parameter: each
+// element is a runtime-length string, and the ALLOCATE recorded its width in
+// that element.  So the answer is element 1's own LEN — the same fact the
+// generic ``char_array_elem_len`` (fortran_string.h) reads off element 0 for
+// every other CHARACTER array shape.  The descriptor's ``span`` is NOT that
+// answer for this element type: it is ``sizeof(fstring_dyn)`` (32), the size
+// of the C++ object, not the declared character count.  A zero-size array has
+// no element to ask, so its span (the only width the descriptor records) is
+// the remaining answer.
+template <typename R = f2c_i4, int Rank>
+inline R len(const fortran_array<fstring_dyn, Rank>& d) {
+    if (d.size() <= 0) return static_cast<R>(d.elem_len_bytes());
+    return static_cast<R>(d.base()[0].len());
 }
 
 // ── Unary minus over a native-Fortran array descriptor ──

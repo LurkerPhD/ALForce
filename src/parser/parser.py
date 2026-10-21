@@ -9469,6 +9469,17 @@ class FortranParser(_ExprMixin):
                 self.pos = saved_pos
                 expr = self.parse_expression()
                 val = self._io_expr_to_dict(expr)
+            elif self.peek().kind == TokenKind.OPERATOR \
+                    and self.peek().value not in (",", ")"):
+                # The value CONTINUES as an expression: a specifier is a
+                # scalar-int-expr / scalar-default-char-expr (F2018 R1209),
+                # and taking only the leading name dropped the rest of it —
+                # `REC=np2+1` became `rec(np2)` and the `+1` was read as the
+                # next specifier (measured: gap_dg_direct_io_10 read record 2
+                # where the program names record 3).  Same rule the INTEGER
+                # branch above states for `RECL=10*4`.
+                self.pos = saved_pos
+                val = self._io_expr_to_dict(self.parse_expression())
             elif attr in _CHAR_EXPR_IO_SPECS:
                 # char-expr specifiers (ACCESS=, FORM=, ACTION=, ... — F2018
                 # R1209): a bare identifier is a VARIABLE reference, not a
@@ -9529,6 +9540,12 @@ class FortranParser(_ExprMixin):
                 self.pos = saved_pos
                 expr = self.parse_expression()
                 val = self._io_expr_to_dict(expr)
+            elif _nxt.kind == TokenKind.OPERATOR and _nxt.value not in (",", ")"):
+                # The value continues as an expression — same rule as the
+                # READ/WRITE specifier path (see _parse_io_specifier_value):
+                # INQUIRE(NEXTSCR=n+1) must keep the `+1`.
+                self.pos = saved_pos
+                val = self._io_expr_to_dict(self.parse_expression())
         elif token_kind == TokenKind.OPERATOR and self.peek().value == "*":
             val = "*"
             self.advance()

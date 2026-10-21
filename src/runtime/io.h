@@ -2813,7 +2813,27 @@ struct read_builder {
             // the request before calling fread.
             if (n == 0) return *this;
             size_t _want = sizeof(T) * n;
-            size_t _got = _unf_seq_read(arr.data(), _want);
+            size_t _got = 0;
+            if constexpr (_is_arr_type<std::decay_t<Arr>>::value) {
+                // An OWNING (or whole-array view) operand: its elements are
+                // one contiguous run, so the record transfers in one read.
+                _got = _unf_seq_read(arr.data(), _want);
+            } else {
+                // A SECTION-shaped operand (``a(1:9:2)``, a part reference):
+                // it states its own element sequence through flat_elem, and
+                // a stepped section's elements are NOT adjacent.  Reading the
+                // record into data() therefore wrote the run CONTIGUOUSLY
+                // from the section's first element — measured on
+                // gap_dg_direct_io_10: `read(48,rec=3) bda(1:9:2), ...`
+                // filled bda(1..5) with the two interleaved sections' values
+                // instead of bda(1),bda(3),... The elements are transferred
+                // in array element order (F2018 9.5.3.3), one at a time.
+                for (size_t _i = 0; _i < n; ++_i) {
+                    size_t _one = _unf_seq_read(&arr.flat_elem((int)_i), sizeof(T));
+                    _got += _one;
+                    if (_one < sizeof(T)) break;
+                }
+            }
             if (_got == 0 && !_unf_short_record && !_unf_corrupt)
                 _direct_record_oob();
             else if (_got < _want) _direct_record_short();

@@ -4594,12 +4594,22 @@ struct write_builder {
     }
 
     // ── Direct-access seek ──
+    // Position at the start of the statement's RECORD, ONCE.  Every data item
+    // of a direct WRITE belongs to that one record (F2018 12.6.2.2), so a
+    // second seek would move the stream back over what the earlier items just
+    // wrote.  The formatted arms already carried a `direct_seek_done` guard of
+    // their own; the unformatted arm did not, and re-seeking per item left
+    // only the LAST item's bytes in the record (measured: gap_dg_direct_io_10
+    // — `write(48,rec=3) bda1(1:10:2), bda1(4:3), bda1(2:10:2)` kept the last
+    // section alone, and the READ that followed found the wrong elements).
+    // Owning the guard HERE means no caller can forget it.
     void _seek_to_record() {
-        if (rec_num != 0) {
+        if (rec_num != 0 && !direct_seek_done) {
             auto& info = units().get_info(unit_num);
             if (info.recl > 0 && fp) {
                 fseeko(fp, (off_t)(rec_num - 1) * info.recl, SEEK_SET);
             }
+            direct_seek_done = true;
         }
     }
 

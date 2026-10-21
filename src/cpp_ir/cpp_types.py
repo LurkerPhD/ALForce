@@ -229,6 +229,12 @@ class CppArrayType(CppType):
     # ``is_assumed_shape`` (same slot, same object); this flag is what says
     # the rank itself is a runtime fact.
     is_assumed_rank: bool = False
+    # True → this ASSUMED-RANK dummy is a POINTER/ALLOCATABLE one, so it is
+    # associated with the caller's own object and keeps its BOUNDS (F2018
+    # 15.5.5.2), where an ordinary assumed-rank dummy's index space is fixed
+    # at 1.  The descriptor the call site builds reads it from here, so the
+    # declaration remains the one authority for the attribute.
+    keeps_actual_bounds: bool = False
     # Non-empty → declare as a NON-OWNING view over externally-owned storage:
     # `arr<T> name((T*)::BASE, {extents})`.  BASE is the ABI symbol name
     # (e.g. "bigblk_" — the COMMON block base; the emitter adds the `::`

@@ -1014,6 +1014,11 @@ class ExprTypeResolutionPass(Pass):
     def _declared_array_rank(t: Optional[CppType]) -> Optional[int]:
         t = _descriptor_element_type(t)
         if isinstance(t, CppArrayType):
+            if getattr(t, 'is_assumed_rank', False):
+                # ``x(..)`` states no rank (F2018 R825): answering "1" for
+                # the empty extent list would decide every RANK(n) guard of
+                # an assumed-rank selector at translation time.
+                return None
             return len(t.extents) if t.extents else 1
         return None
 
@@ -1092,7 +1097,32 @@ class ExprTypeResolutionPass(Pass):
             if init is None:
                 continue
             if getattr(init, 'cpp_type', None) is None:
-                init.cpp_type = self._resolve_expr(init)
+                # A SECTION selector (``associate (d => b(:,2:))``) denotes an
+                # ARRAY of its own rank (F2018 9.5.3.2), but ``_resolve_expr``
+                # answers an array reference with its ELEMENT type — the right
+                # answer for ``a(i)`` and the wrong one for the associate
+                # name, which was declared as a scalar and then assigned the
+                # whole section (measured: gap_dg_is_contiguous_2's
+                # ``associate (d => b(:,2:), e => b(::k,:))``).  The section's
+                # rank is the authority ``_array_expr_rank`` already applies;
+                # its extents are the run-time ones every ALLOCATABLE-backed
+                # container is declared with.
+                _rank = self._array_expr_rank(init) or 0
+                _as_arr = self.array_expr_type(init) if _rank else None
+                if isinstance(_as_arr, CppArrayType) and _rank > 0:
+                    # The associate name is a LOCAL OBJECT (the lowering
+                    # copies the selector into it), so it is declared as the
+                    # OWNING container ``f2c::arr<T, N>`` — the same object
+                    # every array-value temporary is — not as the ABI
+                    # descriptor an assumed-shape dummy binds.  Only the RANK
+                    # is read from this type; the extents are the run-time
+                    # ones the container records for itself.
+                    init.cpp_type = CppArrayType(
+                        element_type=_as_arr.element_type,
+                        extents=["0"] * _rank,
+                        lower_bounds=["1"] * _rank)
+                else:
+                    init.cpp_type = self._resolve_expr(init)
             if init.cpp_type is None:
                 continue
             sym.cpp_type = init.cpp_type

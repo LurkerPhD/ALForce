@@ -271,7 +271,16 @@ class ParamTypeResolutionPass(Pass):
                     pname, ctx.int_width, ctx.real_width)
             hp.cpp_type = CppArrayType(
                 element_type=_elem, extents=[], lower_bounds=[],
-                is_assumed_shape=True, is_assumed_rank=True)
+                is_assumed_shape=True, is_assumed_rank=True,
+                # A POINTER/ALLOCATABLE assumed-rank dummy is associated with
+                # the caller's OBJECT itself and keeps its bounds (F2018
+                # 15.5.5.2); every other assumed-rank dummy has its index
+                # space fixed at 1.  Recorded here — the declaration is where
+                # the attribute lives — so the call site states the descriptor
+                # bounds from one authority.
+                keeps_actual_bounds=bool(
+                    getattr(gs_sym, 'is_f90_pointer', False)
+                    or getattr(gs_sym, 'is_allocatable', False)))
             return
 
         # 1) Check explicit declaration in unit body (from HirDeclarations)

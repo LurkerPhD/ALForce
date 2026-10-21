@@ -1018,7 +1018,12 @@ public:
             // wrote past the destination (measured: gap_dg_bound_6,
             // ``dda(2:3,1:3:2,5:4:-1,nf2,nf5:nf2:mf2)`` overflowed a
             // 16-element result).
-            ptrdiff_t idx[Rank] = {0};
+            // ``idx`` is indexed by a DESCRIPTOR dim, so it is sized by the
+            // descriptor's rank.  The rank-erased form (``Rank == 0``, an
+            // assumed-rank dummy) states no bound; Fortran caps the rank at
+            // 15 (F2018 5.4.6), which is the bound the descriptor itself
+            // uses for its own maximum-rank arrays.
+            ptrdiff_t idx[Rank > 0 ? Rank : 15] = {0};
             int cnt[R], seen[R] = {0};
             for (int k = 0; k < R; ++k) {
                 idx[_dim[k]] = _start[k];
@@ -1124,6 +1129,23 @@ public:
         // INTENT(OUT), mirror of f2c::arr's contiguous slice view) reach
         // the caller's storage; a discontiguous section copies (compiler
         // pack of a discontiguous section).
+        // The RANK-PRESERVING materialization hook (F2018 9.5.3.2: a section
+        // is an array of its own rank).  ``to_arr()`` above already keeps the
+        // section's rank — unlike ``arrs_section``, whose ``to_arr()`` is the
+        // flat rank-1 form the value-reading intrinsics want — so the two
+        // names state the same walk here.  It exists because the lowering
+        // spells the hook by NAME (``_section_value_expr``, and the pointer
+        // assignment's explicit ``to_arr_ranked<N>``), and one spelling must
+        // work on every representation a section can take.  ``SR`` is the
+        // requested rank; the copy above states the section's own, so any
+        // other value is a rank the emitter would have had to invent.
+        template<int SR = R>
+        arr<T, SR> to_arr_ranked() const {
+            static_assert(SR == R,
+                          "a section materializes at its own rank");
+            return to_arr();
+        }
+
         arr<T, R> to_arr() const {
             std::array<int, R> dims;
             for (int k = 0; k < R; ++k)
@@ -1281,7 +1303,7 @@ public:
     // prefers this non-template overload with identical behavior.  This
     // keeps the descriptor's slice call convention identical to arr's, so
     // one mixed expression (``ke(1:n) + v1(1:n)``) compiles on both sides.
-    template <int M = Rank, std::enable_if_t<M == 1, int> = 0>
+    template <int M = Rank, std::enable_if_t<M == 1 || M == 0, int> = 0>
     slice_view<1> slice(range r) {
         range rs[1] = {r};
         return slice_view<1>(this, rs);
@@ -1289,7 +1311,7 @@ public:
 
     // ── All-range slice: one variadic template (any rank up to Rank) ──
     template<typename... R,
-             std::enable_if_t<(sizeof...(R) >= 1) && (sizeof...(R) <= Rank)
+             std::enable_if_t<(sizeof...(R) >= 1) && (Rank == 0 || sizeof...(R) <= Rank)
                  && (std::is_same_v<std::decay_t<R>, range> && ...), int> = 0>
     slice_view<sizeof...(R)> slice(R... rs) {
         range rs_arr[sizeof...(R)] = {rs...};
@@ -1328,7 +1350,7 @@ public:
         (0 + ... + (is_section_tag_v<Args> ? 1 : 0));
 
     template<typename... Args,
-             std::enable_if_t<(sizeof...(Args) >= 2) && (sizeof...(Args) == Rank)
+             std::enable_if_t<(sizeof...(Args) >= 2) && (Rank == 0 || sizeof...(Args) == Rank)
                  && ((std::is_same_v<std::decay_t<Args>, range>
                       || std::is_convertible_v<std::decay_t<Args>, int>) && ...)
                  && (std::is_same_v<std::decay_t<Args>, range> || ...)
@@ -1406,29 +1428,29 @@ public:
     }
     range _sec_arg(int, range r) const { return r; }
 #define F2C_DESC_SEC_OP1(T1)                                                \
-    template<int _R = Rank, std::enable_if_t<_R == 1, int> = 0>   \
+    template<int _R = Rank, std::enable_if_t<_R == 1 || _R == 0, int> = 0>   \
     auto operator()(T1 x1) {\
         return this->slice(_sec_arg(0, x1));                              \
     }
 #define F2C_DESC_SEC_OP2(T1, T2)                                            \
-    template<int _R = Rank, std::enable_if_t<_R == 2, int> = 0>   \
+    template<int _R = Rank, std::enable_if_t<_R == 2 || _R == 0, int> = 0>   \
     auto operator()(T1 x1, T2 x2) {\
         return this->slice(_sec_arg(0, x1), _sec_arg(1, x2));             \
     }
 #define F2C_DESC_SEC_OP3(T1, T2, T3)                                        \
-    template<int _R = Rank, std::enable_if_t<_R == 3, int> = 0>   \
+    template<int _R = Rank, std::enable_if_t<_R == 3 || _R == 0, int> = 0>   \
     auto operator()(T1 x1, T2 x2, T3 x3) {\
         return this->slice(_sec_arg(0, x1), _sec_arg(1, x2),              \
                            _sec_arg(2, x3));                              \
     }
 #define F2C_DESC_SEC_OP4(T1, T2, T3, T4)                                    \
-    template<int _R = Rank, std::enable_if_t<_R == 4, int> = 0>   \
+    template<int _R = Rank, std::enable_if_t<_R == 4 || _R == 0, int> = 0>   \
     auto operator()(T1 x1, T2 x2, T3 x3, T4 x4) {\
         return this->slice(_sec_arg(0, x1), _sec_arg(1, x2),              \
                            _sec_arg(2, x3), _sec_arg(3, x4));             \
     }
 #define F2C_DESC_SEC_OP5(T1, T2, T3, T4, T5)                                \
-    template<int _R = Rank, std::enable_if_t<_R == 5, int> = 0>   \
+    template<int _R = Rank, std::enable_if_t<_R == 5 || _R == 0, int> = 0>   \
     auto operator()(T1 x1, T2 x2, T3 x3, T4 x4, T5 x5) {\
         return this->slice(_sec_arg(0, x1), _sec_arg(1, x2),              \
                            _sec_arg(2, x3), _sec_arg(3, x4),              \
@@ -1518,7 +1540,7 @@ public:
     // native descriptor failed to compile (gap_dg_select_type_42).
     template<typename... Ts>
     auto operator()(Ts... args)
-        -> std::enable_if_t<(static_cast<int>(sizeof...(Ts)) == Rank)
+        -> std::enable_if_t<(Rank == 0 || static_cast<int>(sizeof...(Ts)) == Rank)
                                 && ((std::is_convertible_v<std::decay_t<Ts>, int>
                                      || is_section_tag_v<std::decay_t<Ts>>)
                                     && ...)
@@ -1771,7 +1793,7 @@ public:
     // the per-rank overloads (Fortran allows up to 7 dimensions); the flat
     // offset sums (index - lbound) * stride over the argument dimensions.
     template<typename... I,
-             std::enable_if_t<(sizeof...(I) >= 2) && (sizeof...(I) == Rank)
+             std::enable_if_t<(sizeof...(I) >= 2) && (Rank == 0 || sizeof...(I) == Rank)
                  && (std::is_convertible_v<std::decay_t<I>, int> && ...), int> = 0>
     T& operator()(I... idx) {
         int is[] = {static_cast<int>(idx)...};
@@ -1781,7 +1803,7 @@ public:
         return *_elem_ptr(off);
     }
     template<typename... I,
-             std::enable_if_t<(sizeof...(I) >= 2) && (sizeof...(I) == Rank)
+             std::enable_if_t<(sizeof...(I) >= 2) && (Rank == 0 || sizeof...(I) == Rank)
                  && (std::is_convertible_v<std::decay_t<I>, int> && ...), int> = 0>
     const T& operator()(I... idx) const {
         int is[] = {static_cast<int>(idx)...};

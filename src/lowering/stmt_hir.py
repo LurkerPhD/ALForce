@@ -4406,6 +4406,16 @@ def _lower_hir_select_type(stmt: HirSelectType, hu: HirUnit,
         return _lower_dynamic_select_type(stmt, hu, ctx, declared,
                                           call_lowerer, flow_info)
 
+    # A RANK(n) guard over a selector whose declared rank is a RUNTIME fact
+    # (an assumed-rank dummy ``x(..)``) is answered by the descriptor's own
+    # header: ``f2c::rank(sel) == n``, exactly the value the standard says
+    # RANK(x) has (F2018 16.9.157).  Static answers stay on the path below.
+    if stmt.is_rank and any(
+            br.kind == "rank" and br.decided is None and br.rank is not None
+            for br in stmt.branches):
+        return _lower_runtime_rank_select(stmt, hu, ctx, declared,
+                                          call_lowerer, flow_info)
+
     # A selector bound to a synthetic designator is evaluated ONCE here
     # (F2018 11.1.3), whether or not a guard needs the run-time type: the
     # branch bodies refer to that name, and the selector's own expression is
@@ -4452,6 +4462,59 @@ def _lower_hir_select_type(stmt: HirSelectType, hu: HirUnit,
         chain = _lower_body(stmt.default_body, hu, ctx, declared,
                             call_lowerer, flow_info)
     return (prelude + chain) if chain else None
+
+
+def _lower_runtime_rank_select(stmt: HirSelectType, hu: HirUnit,
+                               ctx: LowerContext, declared: Dict[str, Any],
+                               call_lowerer: Optional[Callable[..., Any]] = None,
+                               flow_info: Optional[Dict[Any, Any]] = None
+                               ) -> Optional[List[CppStatement]]:
+    """Lower SELECT RANK guards answered by the selector's RUNTIME rank.
+
+    An assumed-rank dummy (``x(..)``) states no rank, so every ``RANK(n)``
+    guard of a SELECT RANK over it is a run-time question.  The descriptor
+    the dummy binds carries the rank in its header, and ``f2c::rank`` reads
+    it — the same function the RANK intrinsic lowers to, so the guard and
+    the source-level RANK(x) can never disagree.
+
+    The branches form an if / else-if CHAIN whose innermost else is the
+    ``rank default`` body: SELECT RANK takes exactly ONE branch, so the
+    default must not run after a matched one.
+    """
+    from src.intrinsics import runtime_name as _rn
+    from src.cpp_ir.expressions import CppVariableRef as _VarRef
+
+    sel_expr = lower_expr(stmt.selector, ctx) \
+        if stmt.selector is not None else None
+    if sel_expr is None:
+        raise PipelineError(
+            f"SELECT RANK selector in {ctx.unit_name} could not be lowered")
+    prelude: List[CppStatement] = []
+    if stmt.bind_name and stmt.selector is not None:
+        prelude = [CppVarDecl(
+            name=stmt.bind_name,
+            type=CppReferenceType(
+                pointee_type=CppFundamentalType("auto", 0)),
+            init_expr=sel_expr)]
+    sel: CppExpression = _VarRef(name=stmt.bind_name) if stmt.bind_name \
+        else sel_expr
+    rank_of = CppFunctionCall(name=_rn("RANK"), args=[sel], is_intrinsic=True)
+
+    tail: List[CppStatement] = _lower_body(
+        stmt.default_body, hu, ctx, declared, call_lowerer, flow_info)
+    for br in reversed(list(stmt.branches)):
+        if br.kind != "rank" or br.rank is None:
+            # ``RANK (*)`` selects an assumed-size actual (the ABI records
+            # ``-1`` as the last extent) and a guard the declared type
+            # already decided keeps its static answer.
+            continue
+        body = _lower_body(br.body, hu, ctx, declared, call_lowerer,
+                           flow_info)
+        cond = CppBinaryOp(left=rank_of, op=" == ",
+                           right=CppLiteral(value=str(int(br.rank)),
+                                            lit_type="INTEGER"))
+        tail = [CppIf(cond_obj=cond, then_body=body, else_body=tail)]
+    return (prelude + tail) if tail else None
 
 
 def _lower_dynamic_select_type(stmt: HirSelectType, hu: HirUnit,
@@ -8167,9 +8230,27 @@ def _lower_associate_temp_decl(stmt: HirDeclaration, ctx: LowerContext,
             right = lower_expr(sym.init_value, ctx)
             if right is None:
                 continue
-            stmts.append(CppVarDecl(name=safe_name, type=cpp_type))
-            stmts.append(CppExprStmt(expr_obj=CppBinaryOp(
-                left=CppVariableRef(name=safe_name), op=" = ", right=right)))
+            from src.cpp_ir.expressions import (CppSliceRef as _CSlR,
+                                                CppSubstringRef as _CSubR)
+            if isinstance(right, (_CSlR, _CSubR)):
+                # A SECTION selector (``associate (d => b(:,2:))``) is a VIEW,
+                # not an object with storage of its own (F2018 9.5.3.2), so
+                # the local is declared from the runtime's ONE
+                # materialization hook rather than by assigning the view to a
+                # typed object: an owning container has no ``operator=`` for
+                # a slice view, and declaring the view itself (``auto`` over
+                # the raw section) would leave the name with no ``data()``
+                # for the descriptor every later use builds over it.
+                from src.lowering.expr_hir import (
+                    _section_value_expr as _sec_val)
+                stmts.append(CppVarDecl(
+                    name=safe_name, type=CppFundamentalType("auto", 0),
+                    init_expr=_sec_val(right)))
+            else:
+                stmts.append(CppVarDecl(name=safe_name, type=cpp_type))
+                stmts.append(CppExprStmt(expr_obj=CppBinaryOp(
+                    left=CppVariableRef(name=safe_name), op=" = ",
+                    right=right)))
         declared[sym.name.lower()] = cpp_type
     return stmts if stmts else None
 

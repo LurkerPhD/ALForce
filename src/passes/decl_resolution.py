@@ -261,6 +261,23 @@ class DeclResolutionPass(Pass):
                                                 is_assumed_shape=is_assumed_shape_flag,
                                                 is_assumed_rank=has_assumed_rank(sym.dimensions))
                 elif isinstance(sym.cpp_type, CppArrayType):
+                    if has_assumed_rank(sym.dimensions) \
+                            and not sym.cpp_type.is_assumed_rank:
+                        # An ASSUMED-RANK declaration (``x(..)``, F2018 R825)
+                        # states no extents at all: the rank is the ACTUAL's,
+                        # read at run time from the descriptor header.  The
+                        # declaration-derived type carried the parser's
+                        # single ``..`` dimension as one placeholder extent,
+                        # which every reader then answered as "rank 1"
+                        # (measured: gap_dg_assumed_rank_18's ``rank(x)`` and
+                        # the descriptor an assumed-rank actual crosses as).
+                        # Marked on the SHARED object the declaration's own
+                        # symbol holds, exactly as the branch below does for
+                        # the extents.
+                        sym.cpp_type.extents = []
+                        sym.cpp_type.lower_bounds = []
+                        sym.cpp_type.is_assumed_shape = True
+                        sym.cpp_type.is_assumed_rank = True
                     is_assumed_shape = any(
                         d.dim_expr == ":" or getattr(d, 'assumed_rank', False)
                         for d in sym.dimensions)

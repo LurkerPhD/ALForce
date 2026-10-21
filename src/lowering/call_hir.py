@@ -25,6 +25,7 @@ from src.cpp_ir.expressions import (
 )
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppArrayType as _CppArrType,
                                   CppTemplateType, KIND_PTR_ARRAY as _KPA,
+                                  KIND_SCALAR_PTR as KIND_SCALAR_PTR_ELEM,
                                   CppType)
 from src.hir.nodes import (
     HirCall, HirCallArg, HirExpr, HirParam, HirSubstringRef, HirArrayRef,
@@ -112,10 +113,38 @@ def _elem_name_for(ctx: LowerContext, name: str, cat: Any) -> str:
     return _tts(_elem)
 
 
+def _declared_rank_of(sym: Any, cat: Any) -> int:
+    """The rank the ACTUAL was DECLARED with, from the symbol table.
+
+    An assumed-rank dummy's descriptor states the actual's rank, so this
+    question is asked of the actual's DECLARATION — never of the dummy (which
+    has none).  Three representations answer it, and each is read from the
+    structure that OWNS the fact:
+
+    * a plain array's resolved type carries its extents, so their count IS
+      the rank;
+    * a rank-erased CONTAINER (``f2c::ptr_array<T>``, what a POINTER or
+      ALLOCATABLE array becomes) spells no rank, but records the one it was
+      declared with in ``rank`` (``DeclResolutionPass``, before the
+      declaration's dimensions are cleared);
+    * otherwise the declaration's own DIMENSION list is the authority, and an
+      EMPTY one is a SCALAR — rank 0, which Fortran associates with an
+      assumed-rank dummy like any other actual (F2018 15.5.5.2), never an
+      unknown rank.
+    """
+    if isinstance(cat, _CppArrType) and cat.extents:
+        return len(cat.extents)
+    _r = getattr(cat, 'rank', 0)
+    if isinstance(_r, int) and _r > 0:
+        return _r
+    return len(getattr(sym, 'dimensions', None) or [])
+
+
 def _assumed_rank_actual_descriptor(ea: Optional[HirExpr],
                                     arg_expr: CppExpression,
                                     ctx: LowerContext,
-                                    extra_stmts: List[CppStatement]
+                                    extra_stmts: List[CppStatement],
+                                    dummy_type: Any = None,
                                     ) -> CppExpression:
     """The descriptor slot for an ASSUMED-RANK dummy (``x(..)``).
 
@@ -159,23 +188,72 @@ def _assumed_rank_actual_descriptor(ea: Optional[HirExpr],
             and getattr(_cat, 'is_assumed_rank', False):
         return CppAddrOf(inner=arg_expr)
 
+    from src.cpp_ir.expressions import (CppSliceRef as _CSlR,
+                                        CppSubstringRef as _CSubR)
+    # A NAME whose LOWERED form is a SECTION VIEW (the associate name an
+    # ``associate (d => b(:,2:))`` declares, a pointer's target view) has no
+    # storage of its own to describe: it must cross through the contiguous
+    # temporary Fortran associates a section with (F2018 15.5.5.2), exactly
+    # like a section written in the actual-argument list.
     _is_value = (_is_array_value_expr(ea, ctx)
-                 or _is_array_section_actual(ea, ctx))
+                 or _is_array_section_actual(ea, ctx)
+                 or isinstance(arg_expr, (_CSlR, _CSubR)))
     if _an and not _is_value:
-        if not isinstance(_cat, _CppArrType) or not _cat.extents:
-            raise ValueError(
-                "cannot pass this actual to the assumed-rank dummy "
-                f"'{_an}': its rank is not known to this lowering")
-        _rank = len(_cat.extents)
+        _rank = _declared_rank_of(_sym, _cat)
         _dims_holder = cpp_name_of(ctx.global_symbols, _an)
-        _elem_name, _char_data = descriptor_arg_parts(_cat, arg_expr)
-        _data = (CppMethodCall(target=CppVariableRef(name=_dims_holder),
-                               method="base", args=[])
-                 if is_descriptor_view(_cat) else _char_data)
+        if _rank == 0:
+            # A SCALAR actual: Fortran associates it with an assumed-rank
+            # dummy at rank 0 (F2018 15.5.5.2 — the rank of a scalar is 0),
+            # so the descriptor's base is the value's own address and it has
+            # no dimension entries.
+            if isinstance(_cat, CppTemplateType) \
+                    and _cat.kind == KIND_SCALAR_PTR_ELEM \
+                    and isinstance(_cat.element_type, CppType):
+                # A scalar ALLOCATABLE/POINTER is carried by its OWNING
+                # DESCRIPTOR (``f2c::scalar_ptr<T>``), but the rank-0
+                # descriptor the callee binds describes the VALUE: its
+                # element is the descriptor's and its base is the pointee
+                # (``scalar_ptr::data()`` — the object, never the descriptor).
+                _elem_name = _tts(_cat.element_type)
+                _data: CppExpression = CppDataRef(inner=arg_expr)
+            else:
+                _elem = (getattr(_cat, 'element_type', None)
+                         or getattr(ea, 'cpp_type', None))
+                if not isinstance(_elem, CppType):
+                    raise ValueError(
+                        "cannot describe the element type of the scalar "
+                        f"actual '{_an}' for an assumed-rank dummy")
+                _elem_name = _tts(_elem)
+                _data = CppAddrOf(inner=arg_expr)
+        elif isinstance(_cat, _CppArrType):
+            _elem_name, _char_data = descriptor_arg_parts(_cat, arg_expr)
+            _data = (CppMethodCall(target=CppVariableRef(name=_dims_holder),
+                                   method="base", args=[])
+                     if is_descriptor_view(_cat) else _char_data)
+        else:
+            # A RANK-ERASED CONTAINER (``f2c::ptr_array<T>``): it spells no
+            # rank in its type, so the rank came from the declaration above;
+            # its elements are the same ``.data()`` every array answers.
+            _elem = getattr(_cat, 'element_type', None)
+            if not isinstance(_elem, CppType):
+                raise ValueError(
+                    "cannot describe the element type of the array actual "
+                    f"'{_an}' for an assumed-rank dummy")
+            _elem_name = _tts(_elem)
+            _data = CppDataRef(inner=arg_expr)
     else:
         # An array VALUE or SECTION: rank from the source's own subscripts,
         # then one materialization through the runtime's shared hook.
         _rank = _section_rank_of(ea)
+        if not _rank:
+            # A WHOLE-ARRAY PART REFERENCE over a named base (``pp%value``,
+            # R918 designator) denotes an array with the BASE's rank and
+            # shape (F2018 9.7.2 / 10.1.6) — it has no subscripts of its own,
+            # so the resolved type of the reference (which is the part's
+            # array type) is the rank authority, with the base's declaration
+            # behind it for a spelling that states no extent.
+            _rank = _declared_rank_of(
+                _sym, getattr(ea, 'cpp_type', None) or _cat)
         if not _rank:
             raise ValueError(
                 "cannot pass this array-valued actual to the assumed-rank "
@@ -184,14 +262,18 @@ def _assumed_rank_actual_descriptor(ea: Optional[HirExpr],
                  or (getattr(_sym, 'cpp_type', None)))
         if isinstance(_elem, _CppArrType):
             _elem = _elem.element_type
-        _elem_name = (_tts(_elem) if _elem is not None
-                      and not isinstance(_elem, _StrT) else None)
-        _val = _section_value_expr(arg_expr) if (
-            _is_array_section_actual(ea, ctx)) else arg_expr
-        if _elem_name is None:
+        _val_elem_name = (_tts(_elem) if _elem is not None
+                          and not isinstance(_elem, _StrT) else None)
+        # The runtime's ONE section/materialization hook decides which
+        # lowered spellings need converting to an array value (a brace
+        # section, a whole-array PART REFERENCE); every other spelling comes
+        # back unchanged, which is what the materializer accepts.
+        _val = _section_value_expr(arg_expr)
+        if _val_elem_name is None:
             raise ValueError(
                 "cannot describe the element type of this array-valued "
                 "actual for an assumed-rank dummy")
+        _elem_name = _val_elem_name
         _tmp = _array_value_materializer(ea, _elem_name, _rank, _val, ctx,
                                          extra_stmts, elem_type=_elem)
         if _tmp is None:
@@ -201,6 +283,17 @@ def _assumed_rank_actual_descriptor(ea: Optional[HirExpr],
         _dims_holder = _tmp.name
         _data = CppMethodCall(target=_tmp, method="data", args=[])
 
+    # The DUMMY's index space.  An ordinary assumed-rank dummy declares no
+    # bound and Fortran fixes its index space at 1; a POINTER or ALLOCATABLE
+    # one is associated with the caller's object ITSELF, so it keeps the
+    # ACTUAL's bounds (F2018 15.5.5.2) — LBOUND/UBOUND inside the callee must
+    # report them (measured: gap_dg_assumed_rank_bounds_1's
+    # ``integer, pointer :: arg(..)`` over a 2:4,-2:5 target).
+    _keep_actual_bounds = bool(
+        getattr(dummy_type, 'keeps_actual_bounds', False))
+    _lbs = [(f"static_cast<ptrdiff_t>({_dims_holder}.lbound({_di}))"
+             if _keep_actual_bounds else "1")
+            for _di in range(_rank)]
     _exts = []
     for _di in range(_rank):
         if getattr(_cat, 'is_assumed_size', False) and _di == _rank - 1:
@@ -217,7 +310,7 @@ def _assumed_rank_actual_descriptor(ea: Optional[HirExpr],
                  + "::from_contiguous",
             args=[_data,
                   CppLiteral(value="{" + ", ".join(_exts) + "}"),
-                  CppLiteral(value="{" + ", ".join(["1"] * _rank) + "}")])))
+                  CppLiteral(value="{" + ", ".join(_lbs) + "}")])))
     return CppAddrOf(inner=CppVariableRef(name=_dname))
 
 
@@ -992,6 +1085,32 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
                 "cannot pass a CHARACTER section / element to the "
                 f"assumed-shape dummy '{callee_params[i].name}' — this "
                 "lowering builds that descriptor only from a whole array")
+        # A RANK-ERASED descriptor actual (this unit's own ``x(..)`` dummy)
+        # passed to a dummy that is NOT a descriptor — an assumed-size
+        # ``x(*)`` or an explicit-shape array, whose ABI slot is a bare
+        # element pointer.  The descriptor OBJECT's address is what
+        # ``f2c_arg`` yields, and the callee would read its first field as
+        # the first element; ``base()`` is the element array (F2018 15.5.5.2:
+        # the dummy is associated with the actual's target).
+        _cp_dm = (callee_params[i].cpp_type
+                  if callee_params and i < len(callee_params) else None)
+        if isinstance(_cp_dm, _CppArrType) \
+                and not getattr(_cp_dm, 'is_assumed_shape', False) \
+                and not getattr(_cp_dm, 'is_assumed_rank', False) \
+                and _arg_is_named_var(ea):
+            _a_sym = ctx.global_symbols.get(ea.name.lower())
+            # The reference's OWN resolved type first: a SELECT RANK branch
+            # binds the selector to a synthetic name that has no symbol, and
+            # that name's type IS the selector's (F2018 11.1.3).
+            _a_t = (getattr(ea, 'cpp_type', None)
+                    or (getattr(_a_sym, 'cpp_type', None)
+                        if _a_sym is not None else None))
+            if isinstance(_a_t, _CppArrType) \
+                    and getattr(_a_t, 'is_assumed_rank', False):
+                call_args.append(CppMethodCall(
+                    target=arg_expr, method="base", args=[]))
+                n_present_visible += 1
+                continue
         if callee_dummy_assumed_shape and _hp_dims is not None \
                 and getattr(_hp_dims, 'is_assumed_rank', False):
             # ASSUMED-RANK dummy (``x(..)``): the descriptor it binds carries
@@ -1000,7 +1119,8 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
             # array-value arm, whose descriptor is shaped by the DUMMY's rank
             # and so cannot serve it.
             call_args.append(_assumed_rank_actual_descriptor(
-                ea, arg_expr, ctx, extra_stmts))
+                ea, arg_expr, ctx, extra_stmts,
+                dummy_type=_hp_dims))
             n_present_visible += 1
             continue
         if callee_dummy_assumed_shape and _array_value:

@@ -1421,13 +1421,15 @@ inline typename reduce_shape<R, N>::type findloc(const arr<T, N>& a,
 // through ``array_like_bounds`` (it has extent()+lbound(), which is that
 // concept's whole content); only the WHOLE-ARRAY form needs a rank to size
 // its result, and rank is the descriptor's own template parameter.
-template<typename T, int Rank>
-inline arr<int, 1> shape(const fortran_array<T, Rank>& a) {
+template<typename R = f2c_i4, typename T, int Rank>
+inline arr<R, 1> shape(const fortran_array<T, Rank>& a) {
     // ``a.rank()`` is the descriptor's own answer: the template parameter for
     // every fixed-rank form, the header's runtime rank for the rank-erased
-    // form an assumed-rank dummy binds (``Rank == 0``).
+    // form an assumed-rank dummy binds (``Rank == 0``).  The RESULT's kind is
+    // the caller's (``shape<f2c_i4>``), the same parameter the other SHAPE
+    // forms carry.
     const int n = a.rank();
-    arr<int, 1> r(std::array<int, 1>{n});
+    arr<R, 1> r(std::array<int, 1>{n});
     for (int d = 0; d < n; ++d) r.data()[d] = a.extent(d);
     return r;
 }

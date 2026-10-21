@@ -6532,7 +6532,28 @@ def _rank_of_operand(raw_arg: Any, ctx: LowerContext) -> Optional[int]:
         raw_arg = raw_arg.expr
     if raw_arg is None:
         return None
+    # An ASSUMED-RANK name (``x(..)``) states NO rank (F2018 R825) — it is
+    # the ACTUAL's, read from the descriptor header at run time — so nothing
+    # here may answer it.  Asked of the DECLARATION (the symbol's dimension
+    # list), which is where the attribute lives: the reference's resolved type
+    # is the element shape a body would use, and answers 1 for the parser's
+    # single ``..`` dimension.
+    if isinstance(raw_arg, (_HV, _HSR)) and getattr(raw_arg, 'name', None):
+        _sym_r = (ctx.global_symbols.get(raw_arg.name.lower())
+                  if ctx.global_symbols else None)
+        if _sym_r is not None and any(
+                getattr(d, 'assumed_rank', False)
+                for d in (getattr(_sym_r, 'dimensions', None) or [])):
+            return None
     cpp_t = getattr(raw_arg, 'cpp_type', None)
+    if isinstance(cpp_t, _CATr) and getattr(cpp_t, 'is_assumed_rank', False):
+        # An ASSUMED-RANK operand (``x(..)``) states NO rank at all (F2018
+        # R825): its rank is whatever the caller passed, read from the
+        # descriptor header at run time.  Answering the dimension COUNT would
+        # say 1 for every such dummy, and the caller of this helper folds
+        # that into a literal (measured: gap_dg_assumed_rank_16's
+        # ``rank(this)`` became ``1`` inside procr).
+        return None
     if isinstance(cpp_t, _CATr) and cpp_t.extents:
         return len(cpp_t.extents)
     if isinstance(raw_arg, _HV) and raw_arg.name:
@@ -6541,6 +6562,9 @@ def _rank_of_operand(raw_arg: Any, ctx: LowerContext) -> Optional[int]:
         if sym is None:
             return None
         if sym.is_array and sym.dimensions:
+            if any(getattr(d, 'assumed_rank', False)
+                   for d in sym.dimensions):
+                return None   # ``x(..)``: the rank is the ACTUAL's
             return len(sym.dimensions)
         return 0
     if isinstance(raw_arg, _HAR):
@@ -6550,6 +6574,9 @@ def _rank_of_operand(raw_arg: Any, ctx: LowerContext) -> Optional[int]:
         sym = ctx.global_symbols.get(raw_arg.name.lower()) \
             if ctx.global_symbols else None
         if sym is not None and sym.is_array and sym.dimensions:
+            if any(getattr(d, 'assumed_rank', False)
+                   for d in sym.dimensions):
+                return None
             return len(sym.dimensions)
         return 0
     return None

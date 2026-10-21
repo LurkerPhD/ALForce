@@ -25,6 +25,7 @@ from src.hir.dim_expr import (
     dim_bound_to_str, array_layout, is_param_array, constant_extent,
     has_assumed_rank,
 )
+from src.hir.owning import is_assumed_shape_decl
 from src.type_mapping import (
     ptr_array_type_name, scalar_ptr_type_name, fortran_char_type_name,
     fstring_view_type_name, class_desc_type_name,
@@ -41,7 +42,6 @@ def _resolve_dim_expr(dim_expr: str, gs: ScopedSymbolTable) -> str:
         return dim_expr
     sym = gs.get(dim_expr.lower())
     return sym.cpp_name if (sym and sym.cpp_name) else dim_expr
-
 
 
 class DeclResolutionPass(Pass):
@@ -258,7 +258,9 @@ class DeclResolutionPass(Pass):
                     sym.cpp_type = CppArrayType(element_type=sym.cpp_type, extents=extents,
                                                 lower_bounds=lower_bounds,
                                                 is_assumed_size=is_assumed,
-                                                is_assumed_shape=is_assumed_shape_flag,
+                                                is_assumed_shape=(
+                                                    is_assumed_shape_flag
+                                                    and is_assumed_shape_decl(sym)),
                                                 is_assumed_rank=has_assumed_rank(sym.dimensions))
                 elif isinstance(sym.cpp_type, CppArrayType):
                     if has_assumed_rank(sym.dimensions) \
@@ -278,9 +280,18 @@ class DeclResolutionPass(Pass):
                         sym.cpp_type.lower_bounds = []
                         sym.cpp_type.is_assumed_shape = True
                         sym.cpp_type.is_assumed_rank = True
+                    # A `:` on a LOCAL ALLOCATABLE/POINTER is a DEFERRED shape
+                    # (F2018 8.5.8.5), not an assumed one (8.5.8.3) — see
+                    # ``is_assumed_shape_decl``.  Corrected IN PLACE: this
+                    # object is shared with the HirDeclaration's own symbol,
+                    # which is the side the declaration lowerer reads, so a
+                    # copy would leave the declaration spelling the ABI
+                    # descriptor.
+                    if sym.cpp_type.is_assumed_shape:
+                        sym.cpp_type.is_assumed_shape = is_assumed_shape_decl(sym)
                     is_assumed_shape = any(
                         d.dim_expr == ":" or getattr(d, 'assumed_rank', False)
-                        for d in sym.dimensions)
+                        for d in sym.dimensions) and is_assumed_shape_decl(sym)
                     is_assumed_size = any(d.dim_expr == "*" for d in sym.dimensions)
                     lbs = []
                     for d in sym.dimensions:
@@ -320,7 +331,8 @@ class DeclResolutionPass(Pass):
                         sym.cpp_type.extents = extents
                         sym.cpp_type.lower_bounds = lower_bounds
                         sym.cpp_type.is_assumed_size = is_assumed
-                        sym.cpp_type.is_assumed_shape = is_assumed_shape_flag
+                        sym.cpp_type.is_assumed_shape = (
+                            is_assumed_shape_flag and is_assumed_shape_decl(sym))
                     elif is_assumed_shape != sym.cpp_type.is_assumed_shape \
                             or is_assumed_size != sym.cpp_type.is_assumed_size \
                             or (lbs and lbs != sym.cpp_type.lower_bounds):
@@ -440,13 +452,15 @@ class DeclResolutionPass(Pass):
                 ct.extents = extents
                 ct.lower_bounds = lower_bounds
                 ct.is_assumed_size = is_assumed
-                ct.is_assumed_shape = is_assumed_shape_flag
+                ct.is_assumed_shape = (is_assumed_shape_flag
+                                      and is_assumed_shape_decl(sym))
             elif ct is not None:
                 sym.cpp_type = CppArrayType(
                     element_type=ct, extents=extents,
                     lower_bounds=lower_bounds,
                     is_assumed_size=is_assumed,
-                    is_assumed_shape=is_assumed_shape_flag,
+                    is_assumed_shape=(is_assumed_shape_flag
+                                      and is_assumed_shape_decl(sym)),
                     is_assumed_rank=has_assumed_rank(dims))
         ctx.global_symbols.set_current_unit(None)
 
@@ -495,7 +509,8 @@ class DeclResolutionPass(Pass):
                     sym.cpp_type = CppArrayType(
                         element_type=elem_type, extents=extents,
                         lower_bounds=lower_bounds, is_assumed_size=is_assumed,
-                        is_assumed_shape=is_assumed_shape_flag,
+                        is_assumed_shape=(is_assumed_shape_flag
+                                          and is_assumed_shape_decl(sym)),
                         is_assumed_rank=has_assumed_rank(sym.dimensions))
         gs.set_current_unit(None)
 

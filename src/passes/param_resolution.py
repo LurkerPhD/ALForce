@@ -16,7 +16,7 @@ from src.cpp_ir.cpp_types import is_void_cpp_type
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppType,
     CppArrayType)
 from src.hir.implicit import default_implicit_cpp_type
-from src.hir.owning import owning_descriptor_type
+from src.hir.owning import is_assumed_shape_decl, owning_descriptor_type
 from src.hir.nodes import HirDeclaration, HirParam, HirUnit, HirSymbol
 from src.symbol_table import ScopedSymbolTable, unit_scope_key
 from src.hir.dim_expr import array_layout, has_assumed_rank
@@ -101,7 +101,8 @@ class ParamTypeResolutionPass(Pass):
                 extents=extents,
                 lower_bounds=lower_bounds,
                 is_assumed_size=is_assumed,
-                is_assumed_shape=is_assumed_shape_flag,
+                is_assumed_shape=(is_assumed_shape_flag
+                                  and is_assumed_shape_decl(sym)),
                 is_assumed_rank=has_assumed_rank(dims))
         return resolved
 
@@ -167,12 +168,13 @@ class ParamTypeResolutionPass(Pass):
                 extents=extents,
                 lower_bounds=lower_bounds,
                 is_assumed_size=is_assumed,
-                is_assumed_shape=is_assumed_shape_flag,
+                is_assumed_shape=(is_assumed_shape_flag
+                                  and is_assumed_shape_decl(sym)),
                 is_assumed_rank=has_assumed_rank(dims))
         elif (isinstance(dt, CppArrayType) and dims
               and is_arr):
             if any(d.dim_expr == ":" or getattr(d, 'assumed_rank', False)
-                   for d in dims):
+                   for d in dims) and is_assumed_shape_decl(sym):
                 dt.is_assumed_shape = True
             if has_assumed_rank(dims):
                 dt.is_assumed_rank = True

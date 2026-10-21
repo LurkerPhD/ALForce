@@ -124,3 +124,34 @@ def descriptor_element_type(t: Any) -> Any:
     if isinstance(t, CppTemplateType) and t.element_type is not None:
         return t.element_type
     return t
+
+
+def is_assumed_shape_decl(sym: Any) -> bool:
+    """Whether a ``:`` dimension on *sym* is an ASSUMED shape, not a deferred one.
+
+    F2018 8.5.8.3 makes a colon-shaped DUMMY take its bounds from the actual
+    argument; 8.5.8.5 makes the same colon on an ALLOCATABLE/POINTER object a
+    DEFERRED shape that the object's own ALLOCATE sets.  The two select
+    different C++ objects — an assumed shape crosses the ABI as the
+    compiler's array descriptor, while a local deferred shape is the local
+    container (``f2c::arr``, or the owning descriptor when
+    ``owning_descriptor`` already says so) — and ``abi.types.type_to_string``
+    reads ``CppArrayType.is_assumed_shape`` to choose between them.
+
+    ``array_layout`` reports the colon as "assumed shape" because that is
+    what it means on the declarations it was written for; every pass that
+    records the flag therefore asks this predicate, so a local ALLOCATABLE
+    is never spelled as a descriptor it is not (measured:
+    ``character(len=10), allocatable :: xx(:)`` was declared
+    ``f2c::array<f2c::fstring<10>, 1, f2c::abi> xx(0)`` — the descriptor
+    ctor takes no extent, gap_dg_char_expr_3).
+
+    Lives here, beside the other declaration-attribute facts, because three
+    passes record the flag and may not import each other (rule #8).
+    """
+    if sym is None:
+        return True  # an expression type, not a declaration — no attribute
+    if getattr(sym, 'is_dummy', False):
+        return True
+    return not (getattr(sym, 'is_allocatable', False)
+                or getattr(sym, 'is_f90_pointer', False))

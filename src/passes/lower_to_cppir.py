@@ -52,6 +52,7 @@ from src.lowering.call_hir import lower_call as _lower_call
 from src.lowering.final_hir import scope_exit_finalization as _scope_exit_finalization
 from src.lowering.final_hir import entry_finalization as _entry_finalization
 from src.lowering.final_hir import entry_default_init as _entry_default_init
+from src.lowering.intent_hir import entry_initialization as _entry_initialization
 from src.lowering.final_hir import (
     finalize_object as _finalize_object,
     is_finalizable_type as _is_finalizable_type,
@@ -5836,7 +5837,13 @@ class LowerToCppIRPass(Pass):
         # value becoming undefined is what triggers the final call.  Lowered
         # through the ordinary statement path so it reaches the same
         # reference/ABI authority every other assignment does.
-        init_cpp: List[CppStatement] = []
+        # An ALLOCATABLE component is DEALLOCATED as well (F2018 8.5.10:
+        # it becomes unallocated), which the whole-object ``T{}`` assignment
+        # cannot express — a default member initializer runs only at
+        # construction, not on assignment.  ``intent_hir`` states those
+        # per-component actions from the same declaration tables.
+        init_cpp: List[CppStatement] = list(_entry_initialization(
+            hu, self._build_lower_ctx()))
         for init_stmt in _entry_default_init(hu, self._build_lower_ctx()):
             lowered = self._lower_hir_stmt(init_stmt, hu, ctx, declared)
             if lowered:

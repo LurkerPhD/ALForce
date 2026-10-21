@@ -983,8 +983,7 @@ inline f2c_c8 pow(f2c_c8 x, f2c_r4 y) {
 
 // Complex base with an f2c_r8 exponent: a C++ double literal (1.E0/3.E0)
 // never matches f2c_r4, so this overload is always needed.
-inline f2c_c8 pow(f2c_c8 x, f2c_r8 y) {
-    f2c_r8 r = std::sqrt(static_cast<f2c_r8>(x.r) * static_cast<f2c_r8>(x.r) +
+inline f2c_c8 pow(f2c_c8 x, f2c_r8 y) {    f2c_r8 r = std::sqrt(static_cast<f2c_r8>(x.r) * static_cast<f2c_r8>(x.r) +
                              static_cast<f2c_r8>(x.i) * static_cast<f2c_r8>(x.i));
     f2c_r8 theta = std::atan2(static_cast<f2c_r8>(x.i), static_cast<f2c_r8>(x.r));
     f2c_r8 r_y = std::pow(r, y);
@@ -1012,6 +1011,51 @@ inline f2c_c16 pow(f2c_c16 x, f2c_r8 y) {
 // to match Fortran COMPLEX**INTEGER semantics.
 inline f2c_c16 pow(f2c_c16 x, f2c_i4 m) {
     return pow_int(x, m);
+}
+
+// ── COMPLEX exponent: x**y with a COMPLEX y ─────────────────────
+// F2018 16.9.179: the result is COMPLEX when either operand is COMPLEX.
+// Computed as exp(y * log x) in polar form, the same construction the
+// real-exponent complex overloads above use, with y's imaginary part
+// contributing the angle: log x = ln|x| + i·arg(x), and the product
+// y·log x is a complex multiplication.
+inline f2c_c8 pow(f2c_c8 x, f2c_c8 y) {
+    f2c_r8 r = std::hypot(static_cast<f2c_r8>(x.r),
+                          static_cast<f2c_r8>(x.i));
+    f2c_r8 theta = std::atan2(static_cast<f2c_r8>(x.i),
+                              static_cast<f2c_r8>(x.r));
+    f2c_r8 lr = std::log(r);
+    // (y.r + i·y.i) * (lr + i·theta)
+    f2c_r8 a = static_cast<f2c_r8>(y.r) * lr
+             - static_cast<f2c_r8>(y.i) * theta;
+    f2c_r8 b = static_cast<f2c_r8>(y.r) * theta
+             + static_cast<f2c_r8>(y.i) * lr;
+    f2c_r8 m = std::exp(a);
+    return f2c_c8(static_cast<f2c_r4>(m * std::cos(b)),
+                  static_cast<f2c_r4>(m * std::sin(b)));
+}
+
+inline f2c_c16 pow(f2c_c16 x, f2c_c16 y) {
+    f2c_r8 lr = std::log(std::hypot(x.r, x.i));
+    f2c_r8 theta = std::atan2(x.i, x.r);
+    f2c_r8 a = y.r * lr - y.i * theta;
+    f2c_r8 b = y.r * theta + y.i * lr;
+    f2c_r8 m = std::exp(a);
+    return f2c_c16(m * std::cos(b), m * std::sin(b));
+}
+
+// A REAL or INTEGER base with a COMPLEX exponent is a COMPLEX power: the
+// base is the complex value (x, 0), whose log has zero angle.
+inline f2c_c8 pow(f2c_r4 x, f2c_c8 y) { return pow(f2c_c8(x), y); }
+inline f2c_c8 pow(f2c_i4 x, f2c_c8 y) { return pow(f2c_c8(x), y); }
+// The base is spelled as an f2c_r8 FIRST: ``f2c_c16`` has converting
+// constructors from both ``int`` and ``f2c_r8``, and an ``f2c_i8`` argument
+// reaches both through a standard conversion — an ambiguity, not a choice.
+inline f2c_c16 pow(f2c_r8 x, f2c_c16 y) {
+    return pow(f2c_c16(x), y);
+}
+inline f2c_c16 pow(f2c_i8 x, f2c_c16 y) {
+    return pow(f2c_c16(static_cast<f2c_r8>(x)), y);
 }
 
 // ── Mixed-width exponent overloads ──────────────────────────────

@@ -6791,7 +6791,16 @@ def _constructor_container(expr: HirArrayConstructor,
     if len(ct.extents or []) != 1:
         return None
     elem_name = _tts(ct.element_type)
-    if any(isinstance(e, HirImpliedDo) for e in (expr.elements or [])):
+    # An ac-value that is an ac-IMPLIED-DO is a GENERATOR, and one that is an
+    # ARRAY expression contributes ALL of its elements (F2018 R769 makes an
+    # ac-value an ``expr``; ``[real :: ([1])]`` is a one-element REAL array,
+    # not a one-element array OF arrays).  Neither can be an entry in a braced
+    # list — one has no common element type to deduce, the other is a
+    # container rather than an element — so both lists are walked by
+    # ``f2c::ac_values``, whose visitor flattens exactly these two shapes.
+    if any(isinstance(getattr(e, 'cpp_type', None), _CAT)
+           or isinstance(e, HirImpliedDo)
+           for e in (expr.elements or [])):
         return CppTemplateInstantiation(
             template_name=_rn("ac_values"),
             template_args=[elem_name],

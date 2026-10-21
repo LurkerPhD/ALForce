@@ -277,6 +277,20 @@ class OperatorOverloadResolvePass(Pass):
                    typer: ExprTypeResolutionPass,
                    int_width: int, real_width: int) -> Any:
         if isinstance(stmt, HirAssignment):
+            # The operands are expression positions like any other, and they
+            # are resolved BEFORE the statement is rewritten: a DEFINED
+            # ASSIGNMENT replaces the statement with a call WHOSE ARGUMENTS
+            # ARE THOSE SAME EXPRESSIONS, so returning that call early left a
+            # defined operator inside the right-hand side undispatched and
+            # emitted as an intrinsic one on a derived type (``t2 = -t1`` with
+            # an ``INTERFACE OPERATOR(-)`` in scope, gap_dg_alloc_comp_assign_8:
+            # "no match for 'operator-' (operand type is 'alltype')").
+            stmt.target = self._resolve_expr_ops(stmt.target, interface_map,
+                                                 contained_index, typer,
+                                                 int_width, real_width)
+            stmt.value = self._resolve_expr_ops(stmt.value, interface_map,
+                                                contained_index, typer,
+                                                int_width, real_width)
             result = self._resolve_assignment(stmt, interface_map,
                                               contained_index, typer,
                                               int_width, real_width)

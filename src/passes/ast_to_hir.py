@@ -496,7 +496,8 @@ class FortranASTToHIRPass(Pass):
             hir.return_type = self._return_type_from_body_decl(unit)
 
     def _scalar_cpp_type(self, var_type: str, kind: int,
-                         length: int = 0) -> CppType:
+                         length: int = 0,
+                         length_specified: bool = False) -> CppType:
         """Map a scalar Fortran declaration to CppType via the type-mapping
         authority (src/type_mapping.py).
 
@@ -506,6 +507,12 @@ class FortranASTToHIRPass(Pass):
         8-byte double).  Hand-built names drift — REAL+kind=8 emitted as
         ``f2c_real`` (4-byte float in the default i4 config) corrupts the ABI
         when a native-Fortran caller reads an 8-byte double return value.
+
+        *length_specified* says the source WROTE a LEN, which is the only way
+        to tell ``CHARACTER(0)`` from a bare ``CHARACTER`` (whose default LEN
+        is 1, F2018 7.4.4.2) — both arrive as ``length == 0``.  A caller that
+        has the declaration in hand passes it; the ones that only have a type
+        keyword keep the bare defaults.
         """
         from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
         from src.ast_nodes import FortranType
@@ -516,7 +523,8 @@ class FortranASTToHIRPass(Pass):
             compiler=file_flags.compiler,
         )
         return fortran_to_cpp_type(
-            FortranType.from_decl(var_type, kind, length), flags)
+            FortranType.from_decl(var_type, kind, length,
+                                  length_specified=length_specified), flags)
 
     def _type_ref_cpp_type(self, var_type: str) -> CppType:
         """Map a ``TYPE(name)`` reference — a return type, a body declaration
@@ -3539,7 +3547,9 @@ class FortranASTToHIRPass(Pass):
             elif ft:
                 type_spec = self._scalar_cpp_type(
                     ft, raw_spec.get("kind", 0) or 0,
-                    raw_spec.get("length", 0) or 0)
+                    raw_spec.get("length", 0) or 0,
+                    length_specified=bool(
+                        raw_spec.get("length_specified", False)))
                 # A CHARACTER type-spec whose length is a NAME (or an
                 # expression) rather than a literal states a RUN-TIME length:
                 # ``[character(len=ii) :: cten, ctwenty]`` has the length of

@@ -871,6 +871,17 @@ class _ExprMixin(_ExprHost):
 
         self.pos = after
         if base == "CHARACTER":
+            # Whether a LEN was WRITTEN, asked BEFORE the suffix is consumed —
+            # ``length == 0`` afterwards cannot tell ``character(0)`` from a
+            # bare ``CHARACTER`` (whose default LEN is 1, F2018 7.4.4.2), and
+            # the type-spec is what types every ac-value in the constructor
+            # (measured: ``[character(0) :: 'a','b','c']`` in
+            # gap_dg_allocate_with_source_32 came out fstring<1>).
+            _len_specified = (
+                (self.peek().kind == TokenKind.OPERATOR
+                 and self.peek().value == "*")
+                or (self.peek().kind == TokenKind.DELIMITER
+                    and self.peek().value == "("))
             (length, length_name, length_inquiry,
              length_expr, kind, kind_name) = \
                 self._parse_character_length("CHARACTER")
@@ -879,6 +890,7 @@ class _ExprMixin(_ExprHost):
                                length_inquiry=length_inquiry,
                                length_expr=length_expr, kind=kind,
                                kind_name=kind_name,
+                               length_specified=_len_specified,
                                source_file=self.source_file)
         else:
             kind, kind_name = self._parse_type_kind(base)

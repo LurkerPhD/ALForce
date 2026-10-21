@@ -435,6 +435,27 @@ struct class_desc {
         type_info = other.type_info;
     }
 
+    // ``p => target`` where the target is a SCALAR POINTER/ALLOCATABLE
+    // descriptor (``f2c::scalar_ptr<U>``).  F2018 10.2.2 associates the
+    // pointer with the target's TARGET, so the association designates the
+    // POINTEE the descriptor designates — never the descriptor object
+    // itself.  The dynamic type is U, the pointee's DECLARED type: the
+    // lowering that knows it states the tag, exactly as for a concrete
+    // target.  ``bind_ptr(other)`` above would compile for a
+    // ``class_desc<scalar_ptr<U>>`` receiver only, so this template is what
+    // makes ``pointer component => pointer variable`` (gap_dg_pr88688's
+    // ``my%ptr => ip``) expressible at all.
+    //
+    // Gated on U being an ancestor-or-same as T: the descriptor's data field
+    // is ``T*``, so an unrelated U is not an association Fortran allows
+    // (F2018 10.2.2's declared-type rule) and must stay a build failure.
+    template<typename U, std::enable_if_t<
+        std::is_same_v<U, T> || std::is_base_of_v<T, U>, int> = 0>
+    void bind_ptr(const f2c::scalar_ptr<U>& p, const poly_type* tag) {
+        data = p.data() ? static_cast<T*>(p.data()) : nullptr;
+        type_info = tag;
+    }
+
     class_desc& operator=(T* p) { data = p; type_info = nullptr; return *this; }
     class_desc& operator=(std::nullptr_t) {
         data = nullptr; type_info = nullptr; return *this;
@@ -655,6 +676,7 @@ inline class_desc<U> make_class_desc_tagged(const class_desc<U>& src) {
     return src;
 }
 
+
 // ``class_desc`` IS an ABI descriptor: its whole value is the object the
 // native Fortran side defines for a polymorphic dummy, so it must cross the
 // ABI by ADDRESS — ``f2c_arg`` hands over ``&desc``, never the ``data``
@@ -787,6 +809,19 @@ struct poly {
 // descriptor's ADDRESS, never as its data field.
 template <>
 struct is_abi_descriptor<poly> : std::true_type {};
+
+// An UNLIMITED-POLYMORPHIC object (``f2c::poly``) is itself the descriptor a
+// ``class(*)`` dummy takes, tag included — there is no ``class_desc<U>`` to
+// build, because U is a run-time fact.  Forward it the same way the
+// finite-polymorphic forms are forwarded: by reference when the caller owns
+// the object (an element of a polymorphic array, an actual named entity), by
+// value for a temporary, whose lifetime covers the full call expression.
+inline poly& make_class_desc_tagged(poly& src) {
+    return src;
+}
+inline poly make_class_desc_tagged(const poly& src) {
+    return src;
+}
 
 // MOVE_ALLOC(FROM, TO) where TO is a ``class(t)`` entity (F2018 16.9.137):
 // the allocation AND its dynamic type are TRANSFERRED — TO takes FROM's

@@ -5699,18 +5699,26 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
         if operand is not None and _alloc_object_shape_is_length(obj_type):
             return CppFunctionCall(
                 name=resize_like_fn_name(), args=[target, operand])
-        if (operand is not None and _alloc_element_is_deferred_char(obj_type)
-                and not opt_is_shaped_array):
-            # A deferred-length CHARACTER ARRAY sized by an alloc-opt
-            # (``character(:), allocatable :: z(:); allocate(z, source=[...])``)
-            # takes BOTH characteristics from the operand (F2018 9.7.2.2: the
-            # object gets SOURCE's bounds and type parameters).  The operand
-            # here is an array CONSTRUCTOR, which supplies the element count
-            # but not a ``dims()`` the free ``resize_like`` could read — the
-            # element length is the parameter the shape path cannot express,
-            # and it is applied beside the resize (``_source_len_stmt``).
-            return CppFunctionCall(
-                name=resize_like_fn_name(), args=[target, operand])
+        if own_bounds or (opt_is_shaped_array and operand is not None):
+            # A SCALAR object's ALLOCATE never has a shape: a stated
+            # allocate-shape-spec-list sizes an ARRAY, and an array-valued
+            # alloc-opt supplies an array's extents.  Neither is an entry
+            # point a scalar descriptor has, so the statement owes it the
+            # plain allocation chosen below (whose POINTER/ALLOCATABLE
+            # distinction is then the only choice left).
+            if (operand is not None and _alloc_element_is_deferred_char(obj_type)
+                    and not opt_is_shaped_array):
+                # A deferred-length CHARACTER ARRAY sized by an alloc-opt
+                # (``character(:), allocatable :: z(:); allocate(z, source=[...])``)
+                # takes BOTH characteristics from the operand (F2018 9.7.2.2:
+                # the object gets SOURCE's bounds and type parameters).  The
+                # operand here is an array CONSTRUCTOR, which supplies the
+                # element count but not a ``dims()`` the free ``resize_like``
+                # could read — the element length is the parameter the shape
+                # path cannot express, and it is applied beside the resize.
+                return CppFunctionCall(
+                    name=resize_like_fn_name(), args=[target, operand])
+            return None
         if not opt_is_shaped_array or operand is None:
             # Which rule applies is the DECLARATION's own attribute, not the
             # container's type: the same container represents both.  A

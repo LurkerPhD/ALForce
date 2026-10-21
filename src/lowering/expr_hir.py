@@ -12365,12 +12365,51 @@ def _lower_struct_constructor(name: str, raw_args: list, ctx: LowerContext,
     # initializer comes from the same table's layout, never from a re-count.
     nested = nest_component_values(values, getattr(member_names, "layout", ()))
 
+    # Each component's DECLARED C++ type, by component name — the authority
+    # that says what the initializer must produce.
+    member_types: Dict[str, Any] = {}
+    for _mname, _mtype in ((ctx.struct_members or {}).get(cpp_type_name)
+                           or {}).items():
+        member_types[_mname] = _mtype[0] if isinstance(_mtype, tuple) else _mtype
+    # The flat component sequence the values align with, consumed in step as
+    # the nested layout is walked (a parent GROUP holds several of them).
+    flat_names = iter([c[0] for c in (member_names or [])])
+
+    def poly_component_value(member: str, v: Any, el: CppExpression
+                             ) -> CppExpression:
+        """``f2c::make_poly(v, tag)`` for a ``CLASS(*)`` component.
+
+        A structure constructor's actual for an unlimited-polymorphic
+        component (F2018 7.5.10) sets the component's VALUE, and the
+        component's C++ object is the tag-carrying descriptor — so the value
+        must cross as that descriptor, exactly as it does when the same value
+        is assigned to a ``class(*)`` entity (``_poly_assign_stmt``'s one
+        spelling).  Without the wrap the braced initializer handed a bare
+        ``int`` to a ``f2c::poly`` member, which no conversion provides
+        (measured: gap_dg_alloc_comp_assign_17's ``general(1)``).
+        """
+        from src.cpp_ir.cpp_types import is_poly_cpp_type as _is_poly
+        if not _is_poly(member_types.get(member)):
+            return el
+        if _is_poly(getattr(v, 'cpp_type', None)):
+            return el                     # already a descriptor
+        from src.type_mapping import poly_tag_for_cpp_type
+        parsed = poly_tag_for_cpp_type(getattr(v, 'cpp_type', None))
+        if parsed is None:
+            return el
+        from src.abi.names import poly_pack_fn_name as _pack
+        return CppFunctionCall(name=_pack(),
+                               args=[el, CppLiteral(value=parsed[0])])
+
     def element(v: Any) -> CppExpression:
         # A nested list is the parent member's own initializer; an element
         # that is already C++ text is the rendered default of a component no
         # actual initialized; everything else is an HIR expression to lower.
+        # The flat component name is taken from the shared cursor, so a GROUP
+        # consumes one name per component it contains, in binding order.
         if isinstance(v, list):
             return CppInitializerList(elements=[element(e) for e in v])
+        member = next(flat_names, "")
         if isinstance(v, str):
             return CppLiteral(value=v)
         _el = lower_expr(v, ctx)
@@ -12388,7 +12427,7 @@ def _lower_struct_constructor(name: str, raw_args: list, ctx: LowerContext,
             _el.whole_array = False
             _el.lo = None
             _el.hi = None
-        return _el or CppLiteral(value="0")
+        return poly_component_value(member, v, _el or CppLiteral(value="0"))
 
     elements = [element(v) for v in nested]
     return CppAggregateInit(type_name=cpp_type_name, elements=elements)

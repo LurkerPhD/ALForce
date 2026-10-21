@@ -711,6 +711,33 @@ def _build_struct_ptr_defaults(ctx_pass: PassContext
     for hu in ctx_pass.hir_units or []:
         walk(hu, result)
     return result
+def _init_is_array_value(decl: Any, name: str) -> bool:
+    """Whether PARAMETER *name*'s initializer is itself an ARRAY VALUE.
+
+    Read from the initializer's RESOLVED type (``symbol.init_value.cpp_type``,
+    ExprTypeResolutionPass) — the same authority the emitted container is
+    declared from.  The node class cannot answer it (a call returning an
+    array and a call returning a scalar are both calls), and the rendered
+    text cannot either, so a text-driven rule had to guess: it broadcast
+    ``transfer(r1, 1_4, 2)`` once per declared element, making an
+    array-of-arrays initializer out of a single array value (measured:
+    gap_dg_transfer_simplify_2).
+
+    ``False`` when the declaration or the symbol is not found: unknown is not
+    an array value, and the scalar-expansion rule stays in force.
+    """
+    from src.cpp_ir.cpp_types import CppArrayType as _CppArr
+    if decl is None:
+        return False
+    for sym in getattr(decl, 'variables', None) or []:
+        if not sym.name or sym.init_value is None:
+            continue
+        if name and sym.name.lower() != name.lower():
+            continue
+        return isinstance(getattr(sym.init_value, 'cpp_type', None), _CppArr)
+    return False
+
+
 def _static_inquiry_text(decl: Any, name: str, ctx: Any) -> Optional[str]:
     """The constant value of a PARAMETER's storage-inquiry initializer, or None.
 
@@ -2061,7 +2088,8 @@ class LowerToCppIRPass(Pass):
         return global_vars
 
     @staticmethod
-    def _param_array_init_text(init: str, array_type: CppArrayType) -> str:
+    def _param_array_init_text(init: str, array_type: CppArrayType,
+                               is_array_value: bool = False) -> str:
         """The C++ initializer of an ARRAY PARAMETER, as an element LIST.
 
         A container's initializer is a brace-enclosed element list, so a
@@ -2077,8 +2105,21 @@ class LowerToCppIRPass(Pass):
         means; an extent that does not fold to an integer is left EXACTLY as
         it was rather than guessed at, so this cannot silently reduce a
         broadcast to a zero-fill (Compiler Invariant 8).
+
+        *is_array_value* says the text is itself an ARRAY VALUE (a
+        ``TRANSFER(..., SIZE=)`` result, a RESHAPE, a whole-array component),
+        not one scalar.  That is a fact about the initializer's resolved
+        type, which the caller reads from the declaration (see
+        ``_init_is_array_value``) — the text alone cannot state it, since a
+        call that returns an array and a call that returns a scalar render
+        the same way.  Repeating an array value once per element asked for a
+        container-of-containers: ``integer(4), parameter :: i1(2) = transfer
+        (r1, 1_4, 2)`` became ``= {f2c::transfer(...), f2c::transfer(...)}``,
+        which initializes no ``f2c::arr<f2c_i4>`` at all (measured:
+        gap_dg_transfer_simplify_2).  Such a value initializes the container
+        directly, exactly as the expression form does.
         """
-        if init.lstrip().startswith("{"):
+        if init.lstrip().startswith("{") or is_array_value:
             return init
         # One element per ELEMENT of the array, whatever its rank: a C++
         # braced list fills the flat storage, and Fortran's scalar expansion
@@ -2224,7 +2265,10 @@ class LowerToCppIRPass(Pass):
             if pinit:
                 init = self._param_init_text(pinit)
                 if isinstance(emit_type, CppArrayType):
-                    init = self._param_array_init_text(init, emit_type)
+                    init = self._param_array_init_text(
+                        init, emit_type,
+                        is_array_value=_init_is_array_value(
+                            unit_param_decls.get(pname), pname))
             elif init_expr is not None:
                 # The initializer may still be a COMPILE-TIME fact the
                 # expression form cannot state: a standard inquiry about an
@@ -2238,6 +2282,17 @@ class LowerToCppIRPass(Pass):
                     unit_param_decls.get(pname), pname, self._build_lower_ctx())
                 if _folded is not None:
                     init = _folded
+                    init_expr = None
+                elif isinstance(emit_type, CppArrayType) \
+                        and not _init_is_array_value(
+                            unit_param_decls.get(pname), pname):
+                    # A SCALAR-valued initializer of an ARRAY constant is the
+                    # scalar expansion (F2018 C.10.1): broadcast it through
+                    # the same rule a folded scalar takes, so the container
+                    # gets one element per element (see
+                    # ``_param_array_init_text``).
+                    init = self._param_array_init_text(
+                        init_expr.render(), emit_type)
                     init_expr = None
                 else:
                     init = None   # the expression IS the initializer
@@ -2384,10 +2439,18 @@ class LowerToCppIRPass(Pass):
                     return None
                 if not isinstance(getattr(sym.init_value, 'cpp_type', None),
                                   _CppArr):
-                    return None
-                return _mat_gen(_av, sym.init_value, None,
-                                self._build_lower_ctx())
-            # The result is a ``CppVarDecl``'s initializer, so the declaration
+                    # A SCALAR-valued initializer for an array constant is
+                    # legal Fortran — C.10.1's scalar expansion supplies
+                    # every element (``integer :: b(2) = 0``).  It is
+                    # returned here rather than refused, and the declaration
+                    # broadcasts it through the ONE expansion rule
+                    # (``_param_array_init_text``); refusing it dropped the
+                    # declaration outright, so every later reference named
+                    # nothing (measured: gap_dg_transfer_simplify_2's
+                    # ``integer(8), parameter :: i1(2) = transfer([...], 0_8)``
+                    # — a SCALAR result by F2018 16.9.209, since the rank
+                    # comes from MOLD and SIZE, not from SOURCE).
+                    return _expr
             return _expr
         return None
 

@@ -11,6 +11,8 @@
 
 #include <array>
 #include <vector>
+#include <memory>
+#include <algorithm>
 #include <cstring>
 #include <cstdint>
 #include <type_traits>
@@ -374,6 +376,80 @@ struct _no_init_allocator {
     bool operator!=(const _no_init_allocator&) const noexcept { return false; }
 };
 
+// ── arr's backing storage ──────────────────────────────────────────
+// An arr's contract with every whole-array path is a CONTIGUOUS ``T[]``
+// reached through ``data()``.  ``std::vector<bool>`` is the standard's one
+// specialization: it packs bits and DELETES ``data()``, so every one of
+// those paths fails to compile for ``T = bool`` ("use of deleted function
+// std::vector<bool>::data()").  A Fortran LOGICAL wide enough to reach here
+// is spelled ``f2c_l4``/``f2c_l8``, but the element type of a TRANSFER
+// result comes from its MOLD's C++ type, and a bare logical literal is a
+// C++ ``bool`` — so ``arr<bool, N>`` is instantiated by ordinary source
+// (measured: gap_dg_transfer_simplify_4, whose ``transfer(x, .true., 4)``
+// builds one).
+//
+// A bool buffer therefore takes the same contract through a minimal
+// contiguous buffer instead of the bit-packed vector.  Every other element
+// type keeps the vector, including the `_no_init_allocator` growth policy
+// documented above.
+class _bool_buffer {
+public:
+    using value_type = bool;
+    _bool_buffer() = default;
+    _bool_buffer(const _bool_buffer& o) : _n(o._n) {
+        if (_n) { _p.reset(new bool[_n]); std::copy(o._p.get(), o._p.get() + _n, _p.get()); }
+    }
+    _bool_buffer(_bool_buffer&& o) noexcept : _p(std::move(o._p)), _n(o._n) {
+        o._n = 0;
+    }
+    _bool_buffer& operator=(const _bool_buffer& o) {
+        if (this == &o) return *this;
+        _bool_buffer tmp(o);
+        *this = std::move(tmp);
+        return *this;
+    }
+    _bool_buffer& operator=(_bool_buffer&& o) noexcept {
+        _p = std::move(o._p);
+        _n = o._n;
+        o._n = 0;
+        return *this;
+    }
+    // Shrinking and same-size requests keep the address, exactly as
+    // std::vector does: ``arr`` hands out views and ``_p`` into this buffer,
+    // and moving the storage out from under a live pointer is heap
+    // corruption, not a reallocation.
+    void resize(std::size_t n) {
+        if (n == _n) return;
+        std::unique_ptr<bool[]> q(n ? new bool[n] : nullptr);
+        const std::size_t k = n < _n ? n : _n;
+        if (k) std::copy(_p.get(), _p.get() + k, q.get());
+        _p = std::move(q);
+        _n = n;
+    }
+    bool* data() noexcept { return _p.get(); }
+    const bool* data() const noexcept { return _p.get(); }
+    std::size_t size() const noexcept { return _n; }
+    std::size_t capacity() const noexcept { return _n; }
+    bool* begin() noexcept { return _p.get(); }
+    bool* end() noexcept { return _p ? _p.get() + _n : nullptr; }
+    const bool* begin() const noexcept { return _p.get(); }
+    const bool* end() const noexcept { return _p ? _p.get() + _n : nullptr; }
+
+private:
+    std::unique_ptr<bool[]> _p{};
+    std::size_t _n = 0;
+};
+
+template<typename T>
+struct _arr_storage_of {
+    using type = std::vector<T, _no_init_allocator<T>>;
+};
+
+template<>
+struct _arr_storage_of<bool> {
+    using type = _bool_buffer;
+};
+
 template<typename T, int N>
 struct arr {
     // The container's RANK, as a value a helper can name without deducing a
@@ -391,8 +467,10 @@ struct arr {
     // ``no match for operator*``.
     using value_type = T;
     // One storage for every element type, with growth that does NOT zero —
-    // see `_no_init_allocator` above.
-    using Storage = std::vector<T, _no_init_allocator<T>>;
+    // see `_no_init_allocator` above.  ``bool`` takes the contiguous buffer
+    // beside it: ``std::vector<bool>`` packs bits and has no ``data()``, and
+    // an arr's storage contract is a contiguous ``T[]`` (`_bool_buffer`).
+    using Storage = typename _arr_storage_of<T>::type;
 
     Storage _data;              // backing storage
     T* _view_ptr = nullptr;     // raw pointer (non-null = non-owning view)

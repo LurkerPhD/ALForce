@@ -2184,19 +2184,34 @@ def _emit_omitted_tag(lines: List[str]) -> None:
     lines.append("")
 
 
-def _qualify_self_named_type(type_text: str, member: str) -> str:
-    """Qualify a type name that is spelled like the member declaring it.
+def _qualify_self_named_type(type_text: str, member: str,
+                             other_members: Tuple[str, ...] = ()) -> str:
+    """Qualify a type name that a MEMBER of the same class would hide.
 
     ``ptr_array<t> t`` is rejected by C++ ([basic.scope.class]: a declaration
     must not change the meaning of a name it used), while ``ptr_array<::t>
     t`` is the same type found in the enclosing scope and is accepted.  Only
     a WHOLE-TYPE-NAME occurrence is rewritten, so an unrelated substring of a
     longer identifier is untouched.
+
+    *member* is the member being declared; *other_members* are the names the
+    class has ALREADY declared (or injects) before it.  A member name hides
+    any enclosing-scope name for the rest of the class body
+    ([basic.scope.class]/2), so every one of them can capture a type spelled
+    in a later member's declaration — not just the member's own name.  The
+    case that is not hypothetical is the EXTENDS parent component: the
+    injected member carries the PARENT TYPE's name, so the very next
+    ``scalar_ptr<parent>`` component would find the member instead of the
+    type (measured: gap_dg_allocate_with_source_25's ``bar_t``, "invalid use
+    of non-static data member 'bar_t::foo_t'").  ``::`` names the enclosing
+    namespace's type, which is where every generated struct is defined.
     """
-    if not member or member not in type_text:
-        return type_text
-    return re.sub(r"(?<![\w:])" + re.escape(member) + r"(?![\w:])",
-                  "::" + member, type_text)
+    for name in ((member,) + other_members):
+        if not name or name not in type_text:
+            continue
+        type_text = re.sub(r"(?<![\w:])" + re.escape(name) + r"(?![\w:])",
+                           "::" + name, type_text)
+    return type_text
 
 
 def _emit_struct_defs(tu: CppTranslationUnit, lines: List[str]) -> None:
@@ -2220,6 +2235,12 @@ def _emit_struct_defs(tu: CppTranslationUnit, lines: List[str]) -> None:
         lines.append(f"struct {sd.name};")
     for sd in tu.struct_defs:
         lines.append(f"struct {sd.name}" + " {")
+        # Every name the class has declared so far — the injected EXTENDS
+        # parent component included — hides an enclosing-scope name of the
+        # same spelling for the rest of the body ([basic.scope.class]/2).
+        # The member declarations below consult this set so a type they name
+        # is qualified to the global scope instead of resolving to a member.
+        _declared_members: List[str] = []
         if sd.extends:
             # EXTENDS(parent) (F2018 7.5.1): a child object CONTAINS the
             # parent component, and the component's name in Fortran IS the
@@ -2249,6 +2270,7 @@ def _emit_struct_defs(tu: CppTranslationUnit, lines: List[str]) -> None:
             # value read from a const object must convert too.
             lines.append(f"    operator ::{_p}&() {{ return {_p}; }}")
             lines.append(f"    operator const ::{_p}&() const {{ return {_p}; }}")
+            _declared_members.append(_p)
         for m in sd.members:
             # The FIELD name is a C++ identifier, and a Fortran component name
             # is not (F2018 6.3.2 reserves nothing): ``integer :: int`` is
@@ -2286,27 +2308,32 @@ def _emit_struct_defs(tu: CppTranslationUnit, lines: List[str]) -> None:
                        else ["1"] * len(cpp_arr.extents)))
                 from src.abi.names import farrs_type_name
                 init = _member_init_text(m, emit_type)
-                lines.append(
-                    f"    {farrs_type_name(emit_type(cpp_arr.element_type), _spec)}"
-                    f" {mname}{init};")
+                _ftype = _qualify_self_named_type(
+                    farrs_type_name(emit_type(cpp_arr.element_type), _spec),
+                    mname, tuple(_declared_members))
+                lines.append(f"    {_ftype} {mname}{init};")
+                _declared_members.append(mname)
                 continue
             mtype = emit_type(m.type)
-            # A member whose NAME is also the name of a TYPE its own
-            # declaration uses — ``type(t) :: t`` component, i.e. a field
-            # spelled like the derived type it points at.  C++ forbids it:
-            # the member declaration would "change the meaning" of the type
-            # name within the class scope (measured: gap_dg_subref_array_
-            # pointer_2's ``ptr_array<t> t``).  The declaration is the C++
-            # syntax boundary, so the QUALIFICATION is applied here: the
-            # type's own spelling (``::t``) means the enclosing namespace's
-            # name, never the member, so the two cannot collide.
-            mtype = _qualify_self_named_type(mtype, mname)
+            # A member whose declaration names a type that a member of this
+            # same class would HIDE — its own spelling (``type(t) :: t``
+            # component, gap_dg_subref_array_pointer_2's ``ptr_array<t> t``)
+            # or an earlier component's (the EXTENDS parent, whose inserted
+            # member carries the parent type's name,
+            # gap_dg_allocate_with_source_25).  Both are [basic.scope.class]
+            # violations: within the class scope the MEMBER wins, so the
+            # type spelling finds a data member.  The declaration is the C++
+            # syntax boundary, so the QUALIFICATION is applied here: ``::t``
+            # names the enclosing namespace's type, never the member.
+            mtype = _qualify_self_named_type(mtype, mname,
+                                             tuple(_declared_members))
             init = _member_init_text(m, emit_type)
             if m.array_extents:
                 lines.append(
                     f"    {mtype} {mname}[{']['.join(m.array_extents)}]{init};")
             else:
                 lines.append(f"    {mtype} {mname}{init};")
+            _declared_members.append(mname)
         _emit_structure_ctor(sd, lines)
         lines.append("};")
         lines.append("")

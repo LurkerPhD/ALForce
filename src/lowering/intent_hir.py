@@ -26,10 +26,12 @@ from typing import Any, Dict, List, Optional
 
 from src.abi.mangle import safe_ident as _safe_ident
 from src.cpp_ir.cpp_types import (
-    CppArrayType, CppNamedType, CppType, is_scalar_descriptor_type)
+    KIND_CLASS_DESC, CppArrayType, CppNamedType, CppTemplateType, CppType,
+    is_scalar_descriptor_type)
 from src.cpp_ir.expressions import (
-    CppBinaryOp, CppLiteral, CppMemberAccess, CppMethodCall, CppVariableRef)
-from src.cpp_ir.nodes import CppExprStmt, CppStatement
+    CppBinaryOp, CppExpression, CppLiteral, CppMemberAccess, CppMethodCall,
+    CppVariableRef)
+from src.cpp_ir.nodes import CppExprStmt, CppIf, CppStatement
 
 
 def _owns_storage(t: Optional[CppType]) -> bool:
@@ -48,10 +50,14 @@ def entry_initialization(hu: Any, ctx: Any) -> List[CppStatement]:
     """Statements defining an INTENT(OUT) derived-type dummy on entry.
 
     Each dummy is taken from the current unit's own scope, and only a
-    SCALAR, non-allocatable, non-polymorphic derived type is handled: an
-    ALLOCATABLE dummy is deallocated by the ABI prologue, and an array or
-    polymorphic dummy would need a per-element walk (or a dynamic type) this
-    landing does not state.
+    SCALAR, non-allocatable derived type is handled: an ALLOCATABLE dummy is
+    deallocated by the ABI prologue, and an array dummy would need a
+    per-element walk this landing does not state.
+
+    A FINITE polymorphic dummy (``class(t)``) IS handled: its declared type
+    is ``t``, whose components 8.5.10 defines, and the descriptor it binds
+    designates that object.  An UNLIMITED ``class(*)`` names no declared
+    components at all and is still excluded — there is nothing to reset.
     """
     from src.hir.owning import is_scalar_owning_descriptor
 
@@ -71,30 +77,71 @@ def entry_initialization(hu: Any, ctx: Any) -> List[CppStatement]:
         if str(getattr(sym, 'intent', '') or '').upper() != 'OUT':
             continue
         if is_scalar_owning_descriptor(sym) \
-                or getattr(sym, 'is_array', False) \
-                or getattr(sym, 'is_polymorphic', False):
+                or getattr(sym, 'is_array', False):
             continue
         ctype = getattr(sym, 'cpp_type', None)
+        cname = getattr(sym, 'cpp_name', '') or ''
+        # The DECLARED object a POLYMORPHIC dummy designates.  A
+        # ``class(t)`` dummy's C++ object is the descriptor (``class_desc<t>``)
+        # while the components 8.5.10 resets belong to ``t`` — the descriptor's
+        # own ``element_type``, which is the same declared type the member
+        # tables are keyed by.  Unwrapping it here keeps one code path for
+        # both, instead of a second table of "types a descriptor stands for".
+        base: Optional[CppExpression] = None
+        if isinstance(ctype, CppTemplateType) and ctype.kind == KIND_CLASS_DESC:
+            ctype = ctype.element_type
+            # ``y1_->i`` — the descriptor designates the object; ``.`` would
+            # look the member up in the descriptor itself.
+            base = CppVariableRef(name=cname or _safe_ident(pname))
+            _via = True
+        else:
+            _via = False
         if not isinstance(ctype, CppNamedType):
             continue
+        if getattr(sym, 'is_optional', False):
+            # An ABSENT OPTIONAL dummy still has a bound reference (the ABI
+            # prologue binds the caller's object or a placeholder — see
+            # ``abi.calling._emit_scalar_derefs``), so the actions are
+            # guarded on the slot: an absent actual must be a no-op rather
+            # than a write the caller never sees.
+            from src.lowering.expr_hir import optional_dummy_void_slot
+            slot = optional_dummy_void_slot(pname, ctx)
+            actions = _component_actions(
+                pname, ctype.name, struct_types, struct_members,
+                base=base, cname=cname, via_pointer=_via)
+            if not actions:
+                continue
+            if slot is None:
+                out.extend(actions)
+            else:
+                out.append(CppIf(cond_obj=CppVariableRef(name=slot),
+                                 then_body=actions))
+            continue
         out.extend(_component_actions(pname, ctype.name,
-                                      struct_types, struct_members))
+                                      struct_types, struct_members,
+                                      base=base, cname=cname,
+                                      via_pointer=_via))
     return out
 
 
 def _component_actions(name: str,
                        type_name: str,
                        struct_types: Dict[str, Any],
-                       struct_members: Dict[str, Dict[str, Any]]
+                       struct_members: Dict[str, Dict[str, Any]],
+                       base: Optional[CppExpression] = None,
+                       cname: str = "",
+                       via_pointer: bool = False,
                        ) -> List[CppStatement]:
     """The per-component entry actions of one derived-type object."""
     components = list(struct_types.get(type_name) or [])
     member_types = struct_members.get(type_name) or {}
-    base = CppVariableRef(name=_safe_ident(name))
+    if base is None:
+        base = CppVariableRef(name=cname or _safe_ident(name))
     out: List[CppStatement] = []
     for member, declared_default in components:
         mtype = (member_types.get(member) or (None, []))[0]
-        access = CppMemberAccess(target=base, member=_safe_ident(member))
+        access = CppMemberAccess(target=base, member=_safe_ident(member),
+                                 via_pointer=via_pointer)
         if _owns_storage(mtype):
             # F2018 8.5.10: an allocatable component of an INTENT(OUT) dummy
             # is deallocated.  ``deallocate()`` on an unallocated descriptor

@@ -24,7 +24,7 @@ between them.
 """
 
 from __future__ import annotations
-from typing import Mapping, Optional, Protocol, Tuple
+from typing import List, Mapping, Optional, Protocol, Tuple
 
 from src.hir.nodes import (
     HirLiteral, HirSymbol, HirVariable, HirUnaryOp, HirBinaryOp, HirExpr,
@@ -48,6 +48,39 @@ class ConstantScope(Protocol):
 
     def lookup_global(self, name: str) -> Optional[HirSymbol]:
         ...
+
+
+def _declared_extents(node: HirVariable, gs: ConstantScope,
+                      seen: Optional[set] = None,
+                      renames: Optional[Mapping[str, str]] = None
+                      ) -> Optional[List[int]]:
+    """The DECLARED extents of a named array, or ``None`` if any is not constant.
+
+    A shape is a property of the declaration (F2018 8.5.8), and every bound of
+    a named-constant array is itself a constant (19.3.1 through 10.1.12), so
+    the extents are the values its ``HirDim`` bounds fold to.  The extent of a
+    dimension is ``max(ub - lb + 1, 0)`` — an upper bound below the lower one
+    leaves a zero-sized array (5.3.8.3), never a negative count.
+    """
+    name, sym = bind_named_constant(node, gs, seen if seen is not None else set(),
+                                    renames)
+    if sym is None or not getattr(sym, 'is_array', False):
+        return None
+    dims = getattr(sym, 'dimensions', None) or []
+    if not dims:
+        return None
+    out: List[int] = []
+    for d in dims:
+        lo = d.lower if isinstance(d.lower, int) else (
+            eval_kind_constant(d.lower_expr, gs, seen, renames)
+            if d.lower_expr is not None else 1)
+        hi = d.upper if isinstance(d.upper, int) else (
+            eval_kind_constant(d.upper_expr, gs, seen, renames)
+            if d.upper_expr is not None else None)
+        if lo is None or hi is None:
+            return None
+        out.append(max(hi - lo + 1, 0))
+    return out
 
 
 def bind_named_constant(expr: HirVariable, gs: ConstantScope,
@@ -364,6 +397,32 @@ def eval_kind_constant(expr: Optional[HirExpr],
                 _a = intrinsic_module_kind_array(_arg.name or "")
                 if _a is not None:
                     return len(_a)
+                # SIZE of a NAMED ARRAY is the product of its DECLARED
+                # extents (F2018 16.9.168), so it is a constant whenever every
+                # bound is — and a bound of a named-constant array is itself
+                # constant (19.3.1 through 10.1.12):
+                # ``double precision, parameter :: y(size(specStr))`` with
+                # ``character(*), parameter :: specStr(1)`` is ONE element.
+                # Without this the bound stayed a "runtime" shape and the
+                # constant was declared as a raw C array whose size C++
+                # cannot fold (measured: gap_dg_parameter_array_ref_1).
+                _dims = _declared_extents(_arg, gs)
+                if _dims is not None:
+                    _total = 1
+                    for _d in _dims:
+                        _total *= _d
+                    return _total
+        # ``SIZE(array, DIM)``: the one declared extent that dimension selects
+        # — the same fact, sliced (F2018 16.9.168).
+        if (expr.name or "").lower() == "size" and len(expr.args) == 2:
+            _arg = getattr(expr.args[0], "expr", None)
+            if isinstance(_arg, HirVariable):
+                _dims = _declared_extents(_arg, gs)
+                _dim = eval_kind_constant(getattr(expr.args[1], "expr", None),
+                                          gs, seen, renames)
+                if _dims is not None and _dim is not None \
+                        and 1 <= _dim <= len(_dims):
+                    return _dims[_dim - 1]
         # ``KIND(1.d0)`` / ``KIND(1.0)`` — how LAPACK's own la_constants.f90
         # spells its kind parameters (``dp = kind(1.d0)``, ``sp = kind(1.0)``).
         # There was no branch for a call at all, so a kind selector reached

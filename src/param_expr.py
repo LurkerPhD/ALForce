@@ -775,6 +775,17 @@ def resolve_hir_param_expr(expr: Optional[HirExpr], param_values: Optional[Dict[
             return None
         return "{" + ", ".join(section) + "}"
     if isinstance(expr, HirFunctionCall):
+        # An ELEMENTAL intrinsic over ARRAY operands is the element-wise
+        # application (F2018 16.9), so its value is an element LIST — tried
+        # first because ``_resolve_call`` would render one runtime call over
+        # the whole array, which is neither a value nor emittable where the
+        # constant lives.  A call with no array operand (or a non-elemental
+        # one) answers None here and takes the scalar route unchanged.
+        element_text = _resolve_elemental_call(
+            expr, param_values, target_cpp_type, struct_types, renames,
+            flags, const_exprs, array_shape, array_lbound)
+        if element_text is not None:
+            return element_text
         return _resolve_call(expr, param_values, target_cpp_type, struct_types,
                              renames, flags, array_shape, array_lbound)
     if isinstance(expr, HirArrayConstructor):
@@ -1399,6 +1410,19 @@ def _elem_is_array_valued(expr: Optional[HirExpr],
                 or _elem_is_array_valued(expr.right, array_shape, const_exprs))
     if isinstance(expr, HirUnaryOp):
         return _elem_is_array_valued(expr.operand, array_shape, const_exprs)
+    if isinstance(expr, HirFunctionCall):
+        # An ELEMENTAL intrinsic applied to an array operand IS array-valued
+        # (F2018 16.9 — the result has the array's shape).  The name is asked
+        # of the constant fold's own elemental set, so a name the fold cannot
+        # apply element by element is never reported as an array here either.
+        from src.intrinsics import (
+            CONSTANT_ELEMENTAL_INTRINSICS as _CEI)
+        if (expr.name or "").upper() not in _CEI:
+            return False
+        return any(_elem_is_array_valued(
+                       a.expr if isinstance(a, HirCallArg) else a,
+                       array_shape, const_exprs)
+                   for a in (expr.args or []))
     if isinstance(expr, HirVariable):
         # A named constant is an array exactly when its DECLARATION is one —
         # the typed HIR's own answer for the reference, else the declared
@@ -1411,6 +1435,74 @@ def _elem_is_array_valued(expr: Optional[HirExpr],
             return True
         return bool(array_shape and array_shape(expr.name.lower()) is not None)
     return False
+
+
+def _resolve_elemental_call(expr: HirFunctionCall,
+                            param_values: Optional[Dict[str, str]] = None,
+                            target_cpp_type: Optional[Any] = None,
+                            struct_types: Optional[Dict[str, list]] = None,
+                            renames: Optional[Mapping[str, str]] = None,
+                            flags: Optional[TypeMappingFlags] = None,
+                            const_exprs: Optional[Mapping[str, HirExpr]] = None,
+                            array_shape: Optional[Callable[[str], Optional[list]]] = None,
+                            array_lbound: Optional[Callable[[str], Optional[list]]] = None,
+                            ) -> Optional[str]:
+    """The element list of an ELEMENTAL intrinsic applied to array operands.
+
+    F2018 16.9: an elemental intrinsic's array argument makes the result the
+    element-wise application, with the shape of the array.  In a named
+    constant (19.3.1) that result is a VALUE, i.e. the element list a
+    constructor states — ``integer, parameter :: c(10) = ishftc(3, b, 5)``
+    over a constant ``b`` has ten values — and there is no runtime object to
+    call, so the per-element application is the only spelling.
+
+    ``None`` when the call is not elemental, has no array operand (the scalar
+    path owns it), or any element cannot be stated: the caller then keeps its
+    loud fallback rather than a partly-folded constant.
+
+    A SCALAR operand broadcasts over the array operands, which is the same
+    scalar-expansion rule F2018 10.1.4 states for the operators — the element
+    count is the array operands' own, never guessed.
+    """
+    from src.intrinsics import CONSTANT_ELEMENTAL_INTRINSICS as _CEI
+    name = (expr.name or "").upper()
+    if name not in _CEI:
+        return None
+    args = [a.expr if isinstance(a, HirCallArg) else a for a in (expr.args or [])]
+    if not any(_elem_is_array_valued(a, array_shape, const_exprs)
+               for a in args):
+        return None
+    per_arg: List[List[str]] = []
+    for a in args:
+        values = None
+        if _elem_is_array_valued(a, array_shape, const_exprs):
+            values = _array_value_text(a, param_values, struct_types, renames,
+                                       flags, const_exprs, array_shape,
+                                       array_lbound)
+        if values is None:
+            scalar = resolve_hir_param_expr(a, param_values,
+                                            target_cpp_type=target_cpp_type,
+                                            struct_types=struct_types,
+                                            renames=renames, flags=flags,
+                                            const_exprs=const_exprs,
+                                            array_shape=array_shape,
+                                            array_lbound=array_lbound)
+            if scalar is None:
+                return None
+            values = [scalar]
+        per_arg.append(values)
+    n = max(len(v) for v in per_arg)
+    if any(len(v) not in (1, n) for v in per_arg):
+        return None      # operands that are not conformable
+    c_name = _intrinsic_runtime_name(name, args, target_cpp_type)
+    if c_name is None:
+        return None
+    parts = [
+        f"{c_name}(" + ", ".join(v[k] if len(v) > 1 else v[0]
+                                 for v in per_arg) + ")"
+        for k in range(n)
+    ]
+    return "{" + ", ".join(parts) + "}"
 
 
 def _resolve_array_constructor(expr: HirArrayConstructor, param_values: Optional[Dict[str, str]],
@@ -2120,29 +2212,25 @@ def _resolve_reshape(expr: HirFunctionCall,
     """
     if not expr.args or len(expr.args) > 3:
         return None
-    from src.hir.nodes import HirCallArg as _HCA, HirImpliedDo as _HID
+    from src.hir.nodes import HirCallArg as _HCA
     nodes = [a.expr if isinstance(a, _HCA) else a for a in expr.args]
     if nodes[0] is None or nodes[1] is None:
         return None
-    # SOURCE elements, rendered through the scalar channel element by element
-    # (the same rule ``_resolve_array_constructor`` applies).
+    # SOURCE elements — through the ELEMENT-LIST renderer, the same one every
+    # other array-valued constant uses (``_array_value_text``), so an
+    # ac-value that is itself an ARRAY contributes all its elements and an
+    # ac-implied-do contributes the sequence its body produces.  Rendering
+    # each ac-value as one scalar (what this loop used to do) put a nested
+    # constructor's or an elemental call's whole brace list in ONE slot, so
+    # the sequence was short and the constant kept the runtime fallback —
+    # which stands at namespace scope as a capture-default lambda
+    # (measured: gap_dg_reshape_2's ``reshape([[..],[..],max(..)], [132,3])``).
     src = nodes[0]
-    if not isinstance(src, HirArrayConstructor):
+    elements = _array_value_text(src, param_values, struct_types, renames,
+                                 flags)
+    if elements is None:
         return None
-    elems: List[str] = []
-    for e in src.elements:
-        if isinstance(e, _HID):
-            sub = _implied_do_elements(e, param_values, struct_types,
-                                       renames, flags)
-            if sub is None:
-                return None
-            elems.extend(sub)
-            continue
-        s = resolve_hir_param_expr(e, param_values, struct_types=struct_types,
-                                   renames=renames, flags=flags)
-        if s is None:
-            return None
-        elems.append(s)
+    elems: List[str] = elements
     # SHAPE, as the integer list it renders to (a literal constructor, a
     # parameter name, or ``SHAPE(<declared array>)`` — all brace lists of
     # integer literals).
@@ -2286,6 +2374,66 @@ def _transfer_int_constant(expr: HirFunctionCall,
         bits = struct.pack("<f" if width == 4 else "<d", float(value))
         return int.from_bytes(bits, "little", signed=True)
     return int(value)
+
+
+def _intrinsic_runtime_name(name: str, args: Any,
+                            target_cpp_type: Optional[Any]) -> Optional[str]:
+    """The C++ helper a constant fold renders intrinsic call *name* with.
+
+    ``None`` when the intrinsic table has no entry for it, or when the entry's
+    ``{w}`` width placeholder cannot be resolved.
+
+    A GENERIC intrinsic's helper follows its OPERANDS' type, not the name
+    alone: ``MAX('a','b')`` is a CHARACTER reduction and the flat table's
+    ``f2c::max_double`` cannot take it.  The ONE authority for that choice is
+    ``intrinsics.TYPE_DIRECTED_INTRINSICS``, asked through the same
+    ``type_directed_runtime_name`` the statement path uses — so a constant
+    fold and a run-time expression cannot spell one call differently.  An
+    operand here may be a bare HirLiteral (no ``cpp_type``), whose Fortran
+    type is still a fact: CHARACTER is keyed directly, INTEGER as "int".
+
+    A table entry may also carry a ``{w}`` placeholder for a helper whose
+    result or operand kind is the file's DEFAULT kind (the bit family, LEN,
+    NINT, FLOOR, ...).  In a PARAMETER the width is the DECLARATION's, so it
+    is resolved from *target_cpp_type* — the declaration is the authority for
+    the constant's kind.  Resolving here rather than building a name keeps one
+    authority: the table (``runtime_name`` does the same substitution for
+    statement expressions).
+
+    Shared by the scalar renderer (``_resolve_call``) and the ELEMENT-WISE one
+    (``_resolve_elemental_call``): both state the same call for the same
+    intrinsic, so the name may not be derived twice.
+    """
+    c_name = FORTRAN_INTRINSIC_TO_C.get(name)
+    if not c_name:
+        return None
+    from src.intrinsics import type_directed_runtime_name as _tdn
+    _keys: List[Optional[str]] = []
+    for _a in args:
+        _an = _a.expr if isinstance(_a, HirCallArg) else _a
+        _ct = getattr(_an, 'cpp_type', None)
+        if _ct is not None:
+            from src.intrinsics import type_key_of_cpp_type as _tkc
+            _keys.append(_tkc(_ct))
+        else:
+            _lt = (getattr(_an, 'lit_type', '') or '').upper()
+            _keys.append({"CHARACTER": "char", "INTEGER": "int"}.get(_lt))
+    for _key in _keys:
+        _td = _tdn(name, _key) if _key else None
+        if _td is not None:
+            c_name = _td
+            break
+    if '{w}' in c_name and target_cpp_type is not None:
+        tn = getattr(_const_elem_type(target_cpp_type), 'name', '') or ''
+        if tn:
+            # The name is `<prefix><width>` — f2c_i4, f2c_r8, f2c_i8 — so the
+            # width is its TRAILING digit run, not every digit in the name.
+            m = re.search(r'(\d+)$', tn)
+            if m:
+                c_name = c_name.replace('{w}', m.group(1))
+    if '{w}' in c_name:
+        return None   # an unresolved width must not reach the C++ text
+    return c_name
 
 
 def _resolve_call(expr: HirFunctionCall, param_values: Optional[Dict[str, str]],
@@ -2608,50 +2756,9 @@ def _resolve_call(expr: HirFunctionCall, param_values: Optional[Dict[str, str]],
         folded = _const_char_literal(expr, param_values, renames)
         if folded is not None:
             return folded
-    # A table entry may carry a ``{w}`` placeholder for a helper whose result
-    # or operand kind is the file's DEFAULT kind (the bit family, LEN, NINT,
-    # FLOOR, ...).  In a PARAMETER the width is the DECLARATION's, so it is
-    # resolved from `target_cpp_type` — the declaration is the authority for
-    # the constant's kind.  Resolving here rather than building a name keeps
-    # one authority: the table
-    # (`runtime_name` does the same substitution for statement expressions).
-    c_name = FORTRAN_INTRINSIC_TO_C.get(name)
-    if not c_name:
-        return None
-    # A GENERIC intrinsic's helper follows its OPERANDS' type, not the name
-    # alone: ``MAX('a','b')`` is a CHARACTER reduction and the flat table's
-    # ``f2c::max_double`` cannot take it.  The ONE authority for that choice
-    # is ``intrinsics.TYPE_DIRECTED_INTRINSICS``, asked through the same
-    # ``type_directed_runtime_name`` the statement path uses — so a constant
-    # fold and a run-time expression cannot spell one call differently.  An
-    # operand here may be a bare HirLiteral (no ``cpp_type``), whose Fortran
-    # type is still a fact: CHARACTER is keyed directly, INTEGER as "int".
-    from src.intrinsics import type_directed_runtime_name as _tdn
-    _keys: List[Optional[str]] = []
-    for _a in expr.args:
-        _an = _a.expr if isinstance(_a, HirCallArg) else _a
-        _ct = getattr(_an, 'cpp_type', None)
-        if _ct is not None:
-            from src.intrinsics import type_key_of_cpp_type as _tkc
-            _keys.append(_tkc(_ct))
-        else:
-            _lt = (getattr(_an, 'lit_type', '') or '').upper()
-            _keys.append({"CHARACTER": "char", "INTEGER": "int"}.get(_lt))
-    for _key in _keys:
-        _td = _tdn(name, _key) if _key else None
-        if _td is not None:
-            c_name = _td
-            break
-    if '{w}' in c_name and target_cpp_type is not None:
-        tn = getattr(_const_elem_type(target_cpp_type), 'name', '') or ''
-        if tn:
-            # The name is `<prefix><width>` — f2c_i4, f2c_r8, f2c_i8 — so the
-            # width is its TRAILING digit run, not every digit in the name.
-            m = re.search(r'(\d+)$', tn)
-            if m:
-                c_name = c_name.replace('{w}', m.group(1))
-    if '{w}' in c_name:
-        return None   # an unresolved width must not reach the C++ text
+    c_name = _intrinsic_runtime_name(name, expr.args, target_cpp_type)
+    if c_name is None:
+        return None   # no helper, or an unresolved width
     raw_args = []
     from src.cpp_ir.cpp_types import CppArrayType
     from src.intrinsics import INTRINSIC_INIT_LIST_ARGS as _ILA

@@ -1665,6 +1665,22 @@ TYPE_DIRECTED_INTRINSICS = {
 # tests/unit/test_nested_integer_reduction_keeps_kind.py.
 REDUCTION_TYPE_INTRINSICS = frozenset({"MAX", "MIN"})
 
+#: The intrinsics a CONSTANT fold may apply ELEMENT BY ELEMENT to array
+#: operands (``param_expr``: a named constant's declaration IS its value,
+#: F2018 19.3.1, so ``integer, parameter :: c(10) = ishftc(3, b, 5)`` with a
+#: constant ``b`` has ten values).
+#:
+#: The two LOWERING groups (``ELEMENTAL_ARRAY_DIRECT`` /
+#: ``ELEMENTAL_ARRAY_IMPLIED_DO``) plus MIN/MAX, which the lowering never
+#: needed there because the runtime answers whole-array overloads
+#: (``f2c::max_int(arr, arr)``).  A constant fold has no runtime object to
+#: call — the constructor it renders is an element LIST — so an elemental
+#: intrinsic over array operands is the element-wise application and nothing
+#: else (F2018 16.9.134/16.9.156: MIN/MAX over an ARRAY argument).  They stay
+#: out of the lowering groups on purpose: adding them there would replace
+#: working whole-array runtime calls.
+CONSTANT_ELEMENTAL_INTRINSICS = ELEMENTAL_INTRINSICS | REDUCTION_TYPE_INTRINSICS
+
 # The element-wise numeric generics whose result type and kind are those of
 # their VALUE operand (F2018 16.9) — the same family the dispatch table's
 # HYPOT entry records in prose.  Folding ``_promote`` over all arguments is

@@ -1885,55 +1885,15 @@ def _iolength(stmt: HirIoStmt, ctx: LowerContext) -> Optional[List[CppStatement]
 
 def _static_storage_size(t: Any, ctx: LowerContext,
                          seen: Tuple[str, ...] = ()) -> Optional[int]:
-    """The FORTRAN storage size of a declared type, or ``None`` if not static.
+    """The ForTRAN storage size of declared type *t*, via the shared authority.
 
-    The rule is the standard's: an intrinsic occupies its kind's bytes, a
-    CHARACTER its length, an array its element size times its element count,
-    and a derived type the sum of its components (F2018 12.5.6.4 — a data
-    object's size, with no padding between components).  Reading the C++
-    ``sizeof`` instead would add a derived type's alignment padding
-    (``character(20)`` beside an ``integer`` is 24 by sum and 24 by
-    ``sizeof``, but ``character(3)`` beside one is 7 by sum and 8 by
-    ``sizeof``).
+    ``hir.storage_size`` is the ONE rule for "how many bytes does the
+    reference implementation give this declared type" — this module reads it
+    to size an unformatted I/O item, and ``lower_to_cppir`` reads the same
+    rule to fold a named constant's STORAGE_SIZE (F2018 12.5.6.4).
     """
-    from src.cpp_ir.cpp_types import CppStringType as _CStr
-    if t is None:
-        return None
-    if isinstance(t, _CStr):
-        if t.deferred or not t.length:
-            return None
-        return int(t.length)
-    if isinstance(t, CppNamedType):
-        key = t.name.lower()
-        if key in seen:
-            return None
-        members = (ctx.struct_members or {}).get(key) or {}
-        total = 0
-        for mtype, extents in members.values():
-            elem = _static_storage_size(mtype, ctx, seen + (key,))
-            if elem is None:
-                return None
-            count = 1
-            for e in (extents or []):
-                n = _try_int(e)
-                if n is None:
-                    return None
-                count *= n
-            total += elem * count
-        return total or None
-    if isinstance(t, CppArrayType):
-        elem = _static_storage_size(t.element_type, ctx, seen)
-        if elem is None:
-            return None
-        count = 1
-        for e in (t.extents or []):
-            n = _try_int(e)
-            if n is None:
-                return None
-            count *= n
-        return elem * count
-    size = getattr(t, 'size', 0) or 0
-    return int(size) if size > 0 else None
+    from src.hir.storage_size import static_storage_size
+    return static_storage_size(t, ctx.struct_members, seen)
 
 
 def _lower_inquire(stmt: HirIoStmt, unit: str,

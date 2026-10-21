@@ -711,6 +711,53 @@ def _build_struct_ptr_defaults(ctx_pass: PassContext
     for hu in ctx_pass.hir_units or []:
         walk(hu, result)
     return result
+def _static_inquiry_text(decl: Any, name: str, ctx: Any) -> Optional[str]:
+    """The constant value of a PARAMETER's storage-inquiry initializer, or None.
+
+    ``STORAGE_SIZE(x)``, ``SIZE_OF(x)`` and ``C_SIZEOF(x)`` are INQUIRY
+    functions: their result is a property of the ARGUMENT's declared type
+    (F2018 16.9.191 / 16.9.180 / 16.9.49), so a named constant initialized
+    with one has a compile-time value whenever that type has a static shape.
+    Written as an expression instead, the initializer reads a unit object —
+    and a unit PARAMETER is declared BEFORE the unit's own declarations, so
+    a ``static`` initializer naming one does not even see it (measured:
+    gap_dg_pr105954's ``integer, parameter :: k = storage_size(d)`` before
+    ``type(t) :: d``).
+
+    The size is asked of the ONE authority for a declared type's ForTRAN
+    storage size (``lowering.io_hir._static_storage_size``: kind bytes, a
+    CHARACTER's length, an array's element count, a derived type's components
+    with no padding).  STORAGE_SIZE counts BITS of one ELEMENT (an array
+    argument's element, not the whole array), the other two count bytes of
+    the object.
+
+    ``None`` when the initializer is not such a call, when the argument is
+    not an object with a declared static type, or when the authority cannot
+    state the size — the caller then keeps the expression it had.
+    """
+    if decl is None:
+        return None
+    from src.hir.nodes import HirFunctionCall, HirVariable
+    from src.hir.storage_size import inquiry_storage_value
+    for sym in decl.variables:
+        if not sym.name or sym.init_value is None:
+            continue
+        if name and sym.name.lower() != name.lower():
+            continue
+        call = sym.init_value
+        if not isinstance(call, HirFunctionCall) or not call.args:
+            return None
+        intrinsic = (call.name or "").upper()
+        if intrinsic not in ("STORAGE_SIZE", "SIZEOF", "C_SIZEOF"):
+            return None
+        arg = call.args[0]
+        node = getattr(arg, 'expr', arg)
+        if not isinstance(node, HirVariable):
+            return None
+        value = inquiry_storage_value(intrinsic, getattr(node, 'cpp_type', None),
+                                      getattr(ctx, 'struct_members', None))
+        return None if value is None else str(value)
+    return None
 
 
 def _build_struct_members(ctx_pass: PassContext
@@ -2179,7 +2226,21 @@ class LowerToCppIRPass(Pass):
                 if isinstance(emit_type, CppArrayType):
                     init = self._param_array_init_text(init, emit_type)
             elif init_expr is not None:
-                init = None       # the expression IS the initializer
+                # The initializer may still be a COMPILE-TIME fact the
+                # expression form cannot state: a standard inquiry about an
+                # object whose declared type is static has a constant value
+                # (F2018 16.9.191), but written as an expression it reads a
+                # unit object that this declaration PRECEDES — and a static
+                # object's initializer may not.  The value is folded to the
+                # literal the inquiry defines, from the same storage-size
+                # authority the I/O layer reads.
+                _folded = _static_inquiry_text(
+                    unit_param_decls.get(pname), pname, self._build_lower_ctx())
+                if _folded is not None:
+                    init = _folded
+                    init_expr = None
+                else:
+                    init = None   # the expression IS the initializer
             else:
                 # Neither the constant fold nor the unit's own declaration can
                 # state this initializer, so there is nothing honest to emit: a

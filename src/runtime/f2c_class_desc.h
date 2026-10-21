@@ -519,6 +519,18 @@ struct class_desc {
         return 0;
     }
 
+    // ALLOCATE(x) where the DECLARATION says ALLOCATABLE — see
+    // ``scalar_ptr::resize_alloc``: a re-ALLOCATE of an object that already
+    // holds storage IS an error condition (F2018 7.5.6.3), reported through
+    // STAT= when the statement carries one; the object is left exactly as it
+    // was.  The same container also represents a POINTER, so the statement's
+    // own attribute decides which rule applies.
+    int resize_alloc() {
+        if (alloc_stat_has_stat && data != nullptr)
+            return alloc_stat_already_allocated;
+        return resize();
+    }
+
     // ALLOCATE(p) where *p* is a POINTER — see
     // ``scalar_ptr::resize_ptr``: the previous target stays allocated, so
     // this allocates without releasing it.

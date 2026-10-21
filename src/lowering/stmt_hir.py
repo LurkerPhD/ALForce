@@ -7426,8 +7426,23 @@ def _alloc_object_shape_is_length(t: Optional[Any]) -> bool:
     An object the statement cannot reach is not asked about.
     """
     from src.cpp_ir.cpp_types import CppStringType as _CST
+    from src.cpp_ir.cpp_types import CppArrayType as _CAT
+    _from_array_element = False
+    if isinstance(t, _CAT) and isinstance(t.element_type, _CST):
+        # A DEFERRED-LENGTH CHARACTER ARRAY (``character(len=:),
+        # allocatable :: z(:)``): its element length is deferred too, and the
+        # alloc-opt that supplies it (``allocate(z, source=[...])``) also
+        # supplies the extent.  ``resize_like`` is the entry point that reads
+        # a size off an operand, so the same rule covers the array spelling.
+        # The ELEMENT type does not need to repeat the object's ALLOCATABLE
+        # attribute: an ALLOCATE target is allocated by definition, and the
+        # deferred marker is what makes its shape a statement's to state.
+        t = t.element_type
+        _from_array_element = True
     return (isinstance(t, _CST) and bool(getattr(t, 'deferred', False))
-            and bool(getattr(t, 'allocatable', False)))
+            and bool(getattr(t, 'allocatable', False))) \
+        or (isinstance(t, _CST) and bool(getattr(t, 'deferred', False))
+            and _from_array_element)
 
 
 def _alloc_element_is_deferred_char(t: Optional[Any]) -> bool:

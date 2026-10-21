@@ -18,8 +18,11 @@ from src.symbol_table import ScopedSymbolTable
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.passes.hir_utils import collect_hir_var_names, reached_call_name
 from src.cpp_ir.cpp_types import (CppStringType as _CppStringType, CppArrayType,
-                                  CppPointerType, is_scalar_descriptor_type,
+                                  CppPointerType, CppTemplateType,
+                                  KIND_SCALAR_PTR,
+                                  is_scalar_descriptor_type,
                                   is_void_cpp_type)
+from src.hir.owning import descriptor_element_type
 from src.abi.calling import needs_hidden_char_len
 from src.hir.call_args import (bound_expr_actuals, call_actual_dummies,
                                dummy_is_procedure,
@@ -1016,6 +1019,18 @@ class CallABIClassifierPass(Pass):
             # procedure) are both left to the branches that already handle them.
             return 0
         t = getattr(expr, 'cpp_type', None)
+        # A CHARACTER scalar POINTER/ALLOCATABLE actual (``character(5),
+        # pointer :: p``) is the DESCRIPTOR type (``scalar_ptr<fstring<5>>``);
+        # its CHARACTER length is the ELEMENT's, exactly as for a plain
+        # variable — the wrapper is the representation, not a different
+        # type.  Without looking through it the classification answered 0 and
+        # the call site filled the hidden length slot with a runtime
+        # ``.len()`` the wrapper does not have (measured:
+        # gap_dg_allocate_char_star_scalar_1, gap_dg_value_optional_1).
+        # The element is read through the shared owning-descriptor authority,
+        # never by probing the type's slots here.
+        if isinstance(t, CppTemplateType) and t.kind == KIND_SCALAR_PTR:
+            t = descriptor_element_type(t)
         if isinstance(t, _CppStringType):
             ln = getattr(t, 'length', 0)
             if isinstance(ln, int) and ln > 0:

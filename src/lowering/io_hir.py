@@ -618,6 +618,38 @@ def _is_logical_item(item: HirExpr) -> bool:
     return is_logical_cpp_type(_io_item_element_type(item))
 
 
+def _narrow_integer_item(item: HirExpr, lowered: CppExpression
+                         ) -> CppExpression:
+    """Restate a NARROW INTEGER item at its declared width.
+
+    A Fortran INTEGER(1)/(2) expression is a C++ narrow type, but C++'s
+    integral PROMOTION widens it in any arithmetic (``-i1`` is an ``int``,
+    ``i1 + i2`` is an ``int``), so the value handed to the I/O runtime is a
+    4-byte int.  The Z/O/B edit descriptors output the value's STORED bit
+    pattern, whose width is the declared one (F2018 13.7.5; gfortran prints
+    ``-1_1`` under ``Z4`` as ``  FF``, ``-1_2`` under ``Z5`` as `` FFFF``),
+    and the runtime selects that width from the C++ type it receives
+    (``sizeof(T)`` in write.h's Z marker path).  Restating the declared width
+    is therefore the lowering's job — the same widening rule the unformatted
+    path applies in the opposite direction — and it reads the width from the
+    item's resolved TYPE, never from the expression's spelling.
+    """
+    from src.cpp_ir.cpp_types import (CppFundamentalType as _CFT,
+                                      is_integer_cpp_type as _is_int)
+    from src.abi.names import int_cast_type_name as _icn
+    t = getattr(item, 'cpp_type', None)
+    if not _is_int(t):
+        return lowered
+    # The width is the type's own SIZE (bytes), the structured fact the type
+    # carries — never a comparison against a rendered type name.  Only the
+    # kinds NARROWER than C++'s promoted int need the restatement; a 4-byte
+    # (or wider) value already arrives at its declared width.
+    width = getattr(t, 'size', 0) or 0
+    if width not in (1, 2):
+        return lowered
+    return CppFunctionCall(name=_icn(width), args=[lowered], is_intrinsic=True)
+
+
 def _lower_io_items(io_type: str, io_items: List[Optional[HirExpr]],
                     ctx: LowerContext,
                     is_formatted: bool = True,
@@ -684,6 +716,8 @@ def _lower_io_items(io_type: str, io_items: List[Optional[HirExpr]],
                     continue
             e = lower_expr(sub, ctx)
             if e is not None:
+                if io_type in ("WRITE", "PRINT"):
+                    e = _narrow_integer_item(sub, e)
                 if logical_tag is not None and logical_tag(sub):
                     e = CppAsLogical(inner=e)
                 item_exprs.append(e)

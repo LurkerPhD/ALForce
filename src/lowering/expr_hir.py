@@ -4192,6 +4192,27 @@ def _char_constant_body(interior: str) -> Optional[str]:
     return None
 
 
+def _char_value_operand(ea: Any, lowered: CppExpression) -> CppExpression:
+    """*lowered*, made a one-character STRING when *ea* is a CHAR/ACHAR call.
+
+    The CHAR/ACHAR intrinsics denote a CHARACTER(LEN=1) VALUE and their
+    C++ mapping is a bare ``char`` (``intrinsics.FORTRAN_INTRINSIC_TO_C``).
+    A concatenation needs a class-typed operand (C++ cannot overload
+    ``char + char``), so the value crosses into the string domain here — the
+    one place the operand's CHARACTER nature has to be stated.  Which
+    intrinsics those are is read from the mapping table itself, never from a
+    hand-written name list.
+    """
+    from src.hir.nodes import HirFunctionCall as _HFC
+    from src.intrinsics import FORTRAN_INTRINSIC_TO_C
+    if not isinstance(ea, _HFC) or not getattr(ea, 'is_intrinsic', False):
+        return lowered
+    if FORTRAN_INTRINSIC_TO_C.get((ea.name or "").upper()) \
+            != "static_cast<char>":
+        return lowered
+    return CppFunctionCall(name=_rn("CHAR_VALUE"), args=[lowered])
+
+
 def _lower_binary_op(expr: HirBinaryOp,
                      ctx: LowerContext) -> Optional[CppExpression]:
     """Convert HirBinaryOp to CppBinaryOp or CppFunctionCall (for **)."""
@@ -4258,6 +4279,16 @@ def _lower_binary_op(expr: HirBinaryOp,
         folded = constant_fold_string_concat(left, right, op)
         if folded is not None:
             return folded
+        # A CHARACTER(1) VALUE is a C++ ``char`` (the CHAR/ACHAR mapping), and
+        # C++ cannot define ``char + char``: a user-defined operator needs a
+        # class-type operand, so two such values concatenated produced INTEGER
+        # arithmetic (``achar(64+i) // achar(68+i)`` was an int).  State the
+        # operand's CHARACTER nature through the runtime entry point that
+        # makes it a one-character string.  The set of intrinsics whose
+        # mapping IS that char comes from the same table the emission reads,
+        # so a new one cannot drift out of this rule.
+        left = _char_value_operand(expr.left, left)
+        right = _char_value_operand(expr.right, right)
         return CppBinaryOp(left=left, op=" + ", right=right)
 
     # CHARACTER comparison with a substring operand: use the runtime

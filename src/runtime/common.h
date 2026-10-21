@@ -2241,6 +2241,30 @@ inline fstring<N> transfer(const T& src, const fstring<N>& /*mold*/) {
     return result;
 }
 
+// An ARRAY VALUE (an implied-DO / constructor generator) whose elements are
+// CHARACTER values, transferred into a CHARACTER mold.
+//
+// F2018 16.9.203: TRANSFER's result has MOLD's type and the source's bit
+// sequence.  A generator is not an object, so the generic overload above
+// would copy the generator's own representation (a callable plus bounds) —
+// the elements were never read.  Each element is a CHARACTER value of its own
+// declared width, so the byte sequence they denote is their concatenation,
+// which is what ``_concat_operand`` states for every string representation
+// and for a bare one-character value.  The overload is constrained to those
+// element types, so a NUMERIC generator still takes the generic (bit) form.
+template<typename Func, size_t N,
+         typename V = typename implied_do<Func>::value_type,
+         std::enable_if_t<_is_substr_proxy_v<V> || _is_strish_v<V>
+                          || std::is_same_v<std::decay_t<V>, char>, int> = 0>
+inline fstring<N> transfer(const implied_do<Func>& src, const fstring<N>&) {
+    std::string bytes;
+    src.for_each([&](auto&& v) { bytes += _concat_operand(v); });
+    fstring<N> result;
+    size_t copy_n = bytes.size() < N ? bytes.size() : N;
+    if (copy_n) std::memcpy(result.data(), bytes.data(), copy_n);
+    return result;
+}
+
 // General: bit-level copy between POD types
 template<typename T, typename U>
 inline U transfer(const T& src, const U& /*mold*/) {
@@ -2454,9 +2478,30 @@ inline fstring<M - 1> transfer(const arr<V, K>& src,
 }
 
 // The same array source with a fixed-width fstring mold.
+//
+// The bytes that travel are the ELEMENTS' DATA (F2018 16.9.203: the bits of
+// the SOURCE).  For a CHARACTER element that is the characters it denotes,
+// concatenated — never the C++ objects that hold them: a runtime-width
+// string carries its own pointer and length, so ``capacity() * sizeof(V)``
+// copied those fields and the result read back garbage (measured:
+// gap_dg_pr89077's ``transfer([(s(i:i), i=1,len(s))], s)``).  A fixed-width
+// element's raw bytes already ARE its characters, so the two branches agree
+// there; the split exists for the runtime-width one.
 template<typename V, int K, std::size_t N>
 inline fstring<N> transfer(const arr<V, K>& src, const fstring<N>& /*mold*/) {
     fstring<N> result;
+    if constexpr (is_fstring_like_v<V>) {
+        std::size_t pos = 0;
+        const int n = src.capacity();
+        for (int i = 0; i < n && pos < N; ++i) {
+            const V& e = src.data()[i];
+            const std::size_t take =
+                e.size() < N - pos ? e.size() : N - pos;
+            if (take) std::memcpy(result.data() + pos, e.data(), take);
+            pos += take;
+        }
+        return result;
+    }
     const std::size_t src_bytes =
         static_cast<std::size_t>(src.capacity()) * sizeof(V);
     const std::size_t copy_n = src_bytes < N ? src_bytes : N;

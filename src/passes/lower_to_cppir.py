@@ -2090,6 +2090,19 @@ class LowerToCppIRPass(Pass):
             # constexpr spelling.
             init_expr = self._param_init_expr_from_decl(
                 unit_param_decls.get(pname), pinit, ctx, pname)
+            # An ASSUMED-LENGTH CHARACTER PARAMETER whose initializer the
+            # constant fold could not state (``character(*), parameter :: t =
+            # transfer(...)``) takes its length from the VALUE (F2018
+            # 7.4.4.2: the named constant's type parameters are those of its
+            # constant expression).  The declared type carries no length
+            # (``fstring<0>``), while the lowered initializer's own C++ type
+            # does — so the declaration names that type with ``auto``.  Only
+            # the expression form is eligible: a folded literal is a
+            # ``const char*`` under ``auto`` and would lose the element type.
+            if init_expr is not None and isinstance(emit_type, CppStringType) \
+                    and not getattr(emit_type, 'deferred', False) \
+                    and (getattr(emit_type, 'length', 1) or 0) <= 0:
+                emit_type = CppFundamentalType("auto", 0)
             if pinit:
                 init = self._param_init_text(pinit)
                 if isinstance(emit_type, CppArrayType):

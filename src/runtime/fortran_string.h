@@ -2042,6 +2042,19 @@ public:
 
     fstring_dyn& operator=(const fstring_dyn&) = default;
 
+    // MOVE assignment takes the source's whole state — the value INCLUDING its
+    // length, because a moved-from object has no value to conform to.  It must
+    // be declared: a user-declared copy assignment suppresses the implicit
+    // move assignment, so `dst = std::move(fresh)` silently selected the COPY
+    // rule and conformed to the target's old width (measured: an element
+    // rebuilt at the source's length was truncated back).
+    //
+    // The COPY CONSTRUCTOR must then be stated as well: declaring a move
+    // assignment suppresses it, and every container copy (``std::vector``
+    // growth, ``arr``'s initializer list) needs it.
+    fstring_dyn(const fstring_dyn&) = default;
+    fstring_dyn& operator=(fstring_dyn&&) = default;
+
     // ── Substring assignment: s(lo:hi) = src ──
 
     void write_substr(size_t lo, size_t hi, const char* src, size_t src_len) {
@@ -4665,7 +4678,10 @@ struct _has_data_and_size<X, std::void_t<decltype(std::declval<const X&>().data(
 // literal / char has no padding to get wrong.
 template<typename X>
 inline std::string _concat_operand(const X& x) {
-    if constexpr (_is_substr_proxy_v<X>) {
+    if constexpr (std::is_same_v<std::decay_t<X>, char>) {
+        // A one-character CHARACTER value (the CHAR/ACHAR mapping).
+        return std::string(1, x);
+    } else if constexpr (_is_substr_proxy_v<X>) {
         return x.str();
     } else if constexpr (_has_data_and_size<std::decay_t<X>>::value) {
         return std::string(x.data(), x.size());

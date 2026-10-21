@@ -790,6 +790,7 @@ struct ptr_array {
     }
     int dims() const { return 1; }
     int shape_at(int i) const { return i == 0 ? static_cast<int>(size_) : 0; }
+
 };
 
 // ── A pointer array ASSOCIATED WITH an array value ──────────────

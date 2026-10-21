@@ -245,9 +245,26 @@ constexpr bool _is_comparable_scalar_v = _is_comparable_scalar<S, T>::value;
 // a native descriptor.  Asking a scalar question about an array operand means
 // asking it about this type, and going through ``to_arr()`` is the one
 // materialization hook the comparison operators themselves use.
+//
+// The answer is ``void`` for an operand that has no ``to_arr()``.  That is
+// not a value any comparison uses — it exists so the ALIAS itself is a valid
+// substitution in an ``enable_if`` conjunction.  The conjunction's earlier
+// terms (``_has_to_arr<A>``) are evaluated as expressions only after all of
+// them have been SUBSTITUTED, so naming this alias unguarded was a hard error
+// rather than a SFINAE failure whenever the operator was considered for a
+// non-array operand — measured: ``p%a /= "c"`` on a CHARACTER scalar POINTER
+// (``scalar_ptr``) and ``ptr /= [\'S\',...]`` on a CHARACTER pointer ARRAY
+// (``ptr_array``) both failed with "no member named 'to_arr'" from this line
+// instead of falling through to the operand's own comparison.
+template<typename A, typename = void>
+struct _to_arr_elem { using type = void; };
 template<typename A>
-using _to_arr_elem_t = typename std::decay_t<
-    decltype(std::declval<A>().to_arr())>::value_type;
+struct _to_arr_elem<A, std::void_t<decltype(std::declval<A>().to_arr())>> {
+    using type = typename std::decay_t<
+        decltype(std::declval<A>().to_arr())>::value_type;
+};
+template<typename A>
+using _to_arr_elem_t = typename _to_arr_elem<A>::type;
 
 // ── The rule, in one place: may this SCALAR compare against that element ──
 // Fortran compares VALUES, so an operand pair is legal whenever the relation

@@ -48,6 +48,73 @@ class Token:
         return f"Token({self.kind.name}, '{self.value}', line={self.line}, col={self.col})"
 
 
+# ── Blank-omitted END statements ───────────────────────────────────
+#
+# The constructs whose END statement Fortran may spell WITHOUT the blank:
+# ``ENDTYPE`` ≡ ``END TYPE`` (likewise ENDMODULE, ENDSUBROUTINE, ...).  Each
+# maps to the keyword sequence the two-word spelling produces, and every one
+# of those words is already a KEYWORD of this lexer — that is the criterion
+# for membership: a head whose second word lexes as nothing the parser knows
+# (``ENDSUBMODULE``, ``ENDBLOCKDATA``) could not be closed by any block
+# parser even after the split, so it is not listed here.  The unspaced
+# endings that already ARE single keywords (ENDIF, ENDDO, ENDSELECT,
+# ENDWHERE, ENDFORALL, ENDASSOCIATE) need no entry.
+_END_COMPOUND_WORDS = {
+    "ENDTYPE": ("TYPE",),
+    "ENDMODULE": ("MODULE",),
+    "ENDSUBROUTINE": ("SUBROUTINE",),
+    "ENDFUNCTION": ("FUNCTION",),
+    "ENDPROGRAM": ("PROGRAM",),
+    "ENDINTERFACE": ("INTERFACE",),
+    "ENDPROCEDURE": ("PROCEDURE",),
+    "ENDBLOCK": ("BLOCK",),
+}
+
+
+def _at_statement_start(toks: List["Token"], idx: int) -> bool:
+    """Is ``toks[idx]`` the first token of its statement?
+
+    Statement boundaries are the EOL token and the ``;`` separator (F2018
+    6.3.3.1: a semicolon ends a statement).  A statement label is the first
+    token of the statement it labels, so a label counts as "start" for the
+    token after it — a labelled ``100 ENDIF`` is an ordinary spelling.
+    """
+    if idx == 0:
+        return True
+    prev = toks[idx - 1]
+    if prev.kind == TokenKind.EOL:
+        return True
+    if prev.kind == TokenKind.DELIMITER and prev.value == ";":
+        return True
+    if prev.kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT):
+        return _at_statement_start(toks, idx - 1)
+    return False
+
+
+def _only_optional_name_follows(toks: List["Token"], idx: int) -> bool:
+    """Does only the END statement's optional construct NAME follow?
+
+    ``ENDTYPE`` and ``ENDTYPE t`` are END statements; ``endtype = 5``,
+    ``endtype(3) = 5`` and ``endtype%x`` are uses of a variable of that
+    spelling, and gfortran compiles all three (measured).  So the test is the
+    shape of the rest of the statement: at most one more token, and it is a
+    NAME.
+    """
+    n = 0
+    k = idx + 1
+    while k < len(toks):
+        nxt = toks[k]
+        if nxt.kind in (TokenKind.EOL, TokenKind.EOF):
+            return True
+        if nxt.kind == TokenKind.DELIMITER and nxt.value == ";":
+            return True
+        n += 1
+        if n > 1 or nxt.kind not in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+            return False
+        k += 1
+    return True
+
+
 # ── Dotted operator vocabulary ──────────────────────────────────────
 #
 # F2018 R1003/R1023 spell a DEFINED operator ``. letter [letter]... .`` — the
@@ -322,7 +389,58 @@ class FortranLexer:
             self._tokenize_fixed_format()
 
         self.tokens.append(Token(TokenKind.EOF, "", self.line, self.col, self.source_file))
+        self._split_compound_end_statements()
         return self.tokens
+
+    def _split_compound_end_statements(self) -> None:
+        """Rewrite ``ENDTYPE`` / ``ENDMODULE`` / ... as ``END`` + ``TYPE``.
+
+        Fortran spells a construct's END statement two ways — ``END TYPE``
+        and ``ENDTYPE`` are the same statement (this is the one place the
+        language lets a blank stand or go inside a keyword pair).  The
+        two-word spelling already lexes as the END keyword followed by the
+        construct keyword, which is what every block parser matches; the
+        one-word spelling lexed as a plain IDENTIFIER, so the block was never
+        closed and its remainder leaked into the enclosing scope.
+
+        Measured (gap_dg_typebound_proc_35): ``endtype`` after the module's
+        first derived type left that type OPEN, so the following ``type :: P2``
+        and every later declaration became MEMBERS of P1 — a member whose
+        Fortran type is a bare ``TYPE`` with no name, which
+        ``type_mapping`` correctly refuses ("no C++ type for Fortran base
+        'TYPE'") and the pipeline crashed on.  ``endtype`` is exactly how
+        gcc's own gfortran.dg sources write it, and both reference compilers
+        accept it (checked with gfortran), so it is source syntax this
+        lexer must recognize, not something to diagnose.
+
+        WHY A POST-PASS AND WHY THE SHAPE TEST.  Fortran has no reserved
+        words, so ``endtype`` is ALSO a legal variable name — gfortran
+        compiles ``integer :: endtype / endtype = 5`` — and a lexical
+        "split anything starting with END" rule would corrupt it.  What
+        tells the two apart is the shape of the STATEMENT: an END statement
+        is the word alone (``ENDTYPE``) or the word plus the construct's
+        optional name (``ENDTYPE t``), while a use of the variable has a
+        ``=``, ``(``, ``%`` or an operator after it.  The word is only
+        considered at statement start, so ``x = endtype`` never matches.
+        """
+        toks = self.tokens
+        out: List[Token] = []
+        for idx, tok in enumerate(toks):
+            head = _END_COMPOUND_WORDS.get(tok.value.upper()) \
+                if tok.kind == TokenKind.IDENTIFIER else None
+            if head is None or not _at_statement_start(toks, idx):
+                out.append(tok)
+                continue
+            if not _only_optional_name_follows(toks, idx):
+                out.append(tok)
+                continue
+            out.append(Token(TokenKind.KEYWORD, "END", tok.line, tok.col,
+                             tok.source_file))
+            for k, word in enumerate(head):
+                out.append(Token(TokenKind.KEYWORD, word, tok.line,
+                                 tok.col + 3 + k * (len(word) + 1),
+                                 tok.source_file))
+        self.tokens = out
 
     # ── Fixed format tokenization ──────────────────────────────
 

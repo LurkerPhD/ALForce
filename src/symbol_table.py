@@ -788,6 +788,32 @@ class ScopedSymbolTable:
             return False
         return not (sym.is_dummy and getattr(sym, 'used_as_function', False))
 
+    def is_declared_procedure(self, name: str) -> bool:
+        """Whether *name* is a procedure BY ITS OWN DECLARATION here.
+
+        Four roles say the name denotes a procedure rather than data: a
+        PROGRAM UNIT / ENTRY (``is_procedure``), an EXTERNAL
+        (``is_external``), a ``PROCEDURE(iface)`` DUMMY (``is_dummy`` +
+        ``used_as_function``) and a PROCEDURE POINTER (``is_proc_pointer``,
+        an object whose VALUE is an entry point).
+
+        The distinction this predicate exists for: a name with NO such
+        declaration that is merely CALLED is an implicit external, and the
+        calling unit's implicit typing rule gives its RESULT a type.  A
+        declared procedure's result type is stated by its own interface, so
+        the implicit rule must never overwrite it (``pp()`` read as REAL
+        where the declaration says CHARACTER(5), gap_dg_proc_ptr_23).
+        """
+        sym = self.lookup(name)
+        if sym is None:
+            return False
+        return bool(getattr(sym, 'is_procedure', False)
+                    or getattr(sym, 'is_external', False)
+                    or getattr(sym, 'is_proc_pointer', False)
+                    or bool(getattr(sym, 'proc_interface', ''))
+                    or (getattr(sym, 'is_dummy', False)
+                        and getattr(sym, 'used_as_function', False)))
+
     def is_dummy_procedure_symbol(self, name: str) -> bool:
         """Whether *name*, resolved here, is a PROCEDURE dummy.
 

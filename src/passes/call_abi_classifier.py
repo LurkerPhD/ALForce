@@ -799,6 +799,15 @@ class CallABIClassifierPass(Pass):
             for d in (dummies or []))
         if gs.is_dummy_procedure_symbol(name):
             return "external_dummy"
+        # A PROCEDURE POINTER VARIABLE (``procedure(iface), pointer :: p``)
+        # written as an actual hands over the code address its storage
+        # already holds — like a procedure dummy's slot, and unlike a named
+        # procedure, whose address must be TAKEN.  ``&p`` would hand the
+        # callee the address of the variable.
+        _pp_sym = gs.lookup(name)
+        if _pp_sym is not None and getattr(_pp_sym, 'is_proc_pointer', False) \
+                and not getattr(_pp_sym, 'is_dummy', False):
+            return "external_dummy"
         # A CONTAINS (internal) procedure named where the callee's dummy is a
         # PROCEDURE is a code address whose VALUE lives in the closure, not
         # in a parameter slot and not in a linker symbol.  The caller's own

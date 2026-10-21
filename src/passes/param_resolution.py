@@ -222,8 +222,15 @@ class ParamTypeResolutionPass(Pass):
         """
         if gs_sym and gs_sym.is_external:
             return True
+        # A PROCEDURE POINTER dummy (``procedure(iface), pointer :: p``)
+        # crosses the ABI in the same opaque code-address slot a procedure
+        # dummy uses — whether or not the unit happens to CALL through it
+        # (``INTENT(OUT) :: p`` + ``p => abs`` never calls it, and the
+        # implicit-typing fallback then declared the slot as a REAL).
+        if gs_sym is not None and getattr(gs_sym, 'is_proc_pointer', False):
+            return True
         _cur = gs.lookup_current(pname) if gs else None
-        return _cur is not None and _cur.used_as_function
+        return _cur is not None and getattr(_cur, 'used_as_function', False)
 
     def _resolve_array_param(self, pname: str, gs_sym: HirSymbol,
                              gs: ScopedSymbolTable,

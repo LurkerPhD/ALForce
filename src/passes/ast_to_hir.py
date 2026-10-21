@@ -566,6 +566,15 @@ class FortranASTToHIRPass(Pass):
                 vname = vi.get("name", "").lower()
                 if vname != func_name and vname != result_name:
                     continue
+                if var_type == "PROCEDURE":
+                    # ``procedure(integer), pointer :: bar`` as the RESULT
+                    # variable: the function RETURNS a procedure pointer, so
+                    # its value is a code address — the ABI's opaque
+                    # ``void*`` — not the interface's result type
+                    # (``procedure_designator_cpp_type``; the assignment
+                    # ``bar => iabs`` in the body stores an address into it).
+                    from src.type_mapping import procedure_designator_cpp_type
+                    return procedure_designator_cpp_type()
                 if var_type.startswith("TYPE(") and var_type.endswith(")"):
                     return self._type_ref_cpp_type(var_type)
                 if var_type == "CHARACTER":

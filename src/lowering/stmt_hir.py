@@ -6,6 +6,7 @@ All functions are pure — state is passed via parameters.
 """
 
 from __future__ import annotations
+import dataclasses as _dc
 import re
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
@@ -31,8 +32,9 @@ from src.cpp_ir.cpp_types import (
     KIND_PTR_ARRAY, KIND_SCALAR_PTR, is_char_cpp_type,
     is_integer_cpp_type, is_float_cpp_type,
     is_zero_fillable_local_element_type, is_fortran_character_cpp_type,
+    is_scalar_descriptor_type, is_ptr_array_descriptor_type,
 )
-from src.type_mapping import ARR_TEMPLATE, TypeMappingFlags
+from src.type_mapping import ARR_TEMPLATE, TypeMappingFlags, arr_type_name
 from src.hir.owning import owning_descriptor_type
 from src.hir.nodes import (
     HirExpr, HirAssignment, HirCall, HirIf, HirDoLoop, HirGoto,
@@ -48,6 +50,7 @@ from src.hir.nodes import (
 )
 from src.lowering.expr_hir import (
     lower_expr, expr_to_str, expr_to_init_str, LowerContext, _safe_array_name,
+    _emit_type_str,
     external_module_var_info, external_module_var_ref, ExternalModuleVarInfo,
     mangle_external_module_extents, _member_array_info,
     _member_is_scalar_string, _is_assumed_char_elem_array,
@@ -6836,6 +6839,210 @@ def _lower_hir_where(stmt: HirWhere, hu: HirUnit, ctx: LowerContext, declared: D
 # FORALL construct
 # ═══════════════════════════════════════════════════════════════════
 
+def _forall_designator_root(expr: Optional[HirExpr]) -> Optional[str]:
+    """The variable an assignment DESIGNATOR defines (F2018 R919/R920).
+
+    The root of the reference chain is the OBJECT the assignment writes:
+    ``p`` in ``p(p(i)) = i``, ``a`` in ``a(1)(i:i+2)``, ``v`` in
+    ``v(i)%p(1:n) = ...``.  A member-qualified designator writes INTO its
+    base object (``HirMemberAccess.target``, and the ``target`` of the
+    ``HirSubstringRef`` the bridge emits for a member ARRAY), so the chain is
+    followed to the base name: a name written on the qualified node itself
+    (``p`` above) is a COMPONENT, not a variable, and is never the answer.
+    Read off the designator itself, so the answer is never guessed from a
+    name's spelling.
+    """
+    while expr is not None:
+        target = getattr(expr, 'target', None)
+        if target is not None:
+            expr = target
+            continue
+        if isinstance(expr, (HirVariable, HirArrayRef, HirSubstringRef)):
+            return expr.name or None
+        return None
+    return None
+
+
+def _forall_rebase_designator(expr: Any, old_lower: str,
+                              new_name: str) -> Optional[Any]:
+    """Rebuild a DESIGNATOR with its root OBJECT renamed to *new_name*.
+
+    The mirror of ``_forall_designator_root``: the chain is descended to the
+    base node and that node's ``name`` is replaced, leaving its subscripts
+    (which read the ORIGINAL values — ``p(p(i))``'s inner ``p(i)``) and every
+    member/component part exactly as written.  ``None`` when the root is not
+    *old_lower*, so a caller can tell "rewritten" from "does not name it".
+    """
+    target = getattr(expr, 'target', None)
+    if target is not None:
+        new_target = _forall_rebase_designator(target, old_lower, new_name)
+        if new_target is None:
+            return None
+        return _dc.replace(expr, target=new_target)
+    if isinstance(expr, (HirVariable, HirArrayRef, HirSubstringRef)) \
+            and str(getattr(expr, 'name', '')).lower() == old_lower:
+        return _dc.replace(expr, name=new_name)
+    return None
+
+
+def _forall_collect_names(node: Any, out: Set[str],
+                          seen: Optional[Set[int]] = None) -> None:
+    """Add every variable name *node* READS to *out*.
+
+    A generic HIR field walk: the forms that name a variable are the three
+    reference nodes, and every other expression reaches its operands through
+    its own fields.  ``HirStmt`` is never entered — an expression contains no
+    statement.  Names are collected in lower case, the symbol table's key.
+    """
+    if node is None or isinstance(node, (str, bytes, int, float, bool, complex)):
+        return
+    if seen is None:
+        seen = set()
+    if isinstance(node, (list, tuple)):
+        if id(node) in seen:
+            return
+        seen.add(id(node))
+        for item in node:
+            _forall_collect_names(item, out, seen)
+        return
+    if isinstance(node, HirStmt):
+        return
+    if isinstance(node, (HirVariable, HirArrayRef, HirSubstringRef)):
+        out.add(node.name.lower())
+    if _dc.is_dataclass(node):
+        if id(node) in seen:
+            return
+        seen.add(id(node))
+        for f in _dc.fields(node):
+            _forall_collect_names(getattr(node, f.name), out, seen)
+
+
+def _forall_designator_reads(target: Optional[HirExpr], out: Set[str]) -> None:
+    """Add the READ references a designator makes — everything but the entity
+    it defines.
+
+    The base name is the WRITE (``_forall_designator_root``), so it is not a
+    read here; a subscript, a substring bound and a member chain's own
+    subscripts are.  Without that distinction ``p(i) = p(i) + 1`` would look
+    like a body that reads ``p`` only through its own destination, and
+    ``a(i) = a(1)`` would not — the answer has to come from the designator's
+    parts, not from the name appearing anywhere in it.  A member-qualified
+    designator recurses into its target as a DESIGNATOR for the same reason
+    (``v(i)%p(1:v(i)%s)`` reads ``i`` and the base's own subscripts, not the
+    base name).
+    """
+    if isinstance(target, HirMemberAccess) or (
+            isinstance(target, HirSubstringRef) and target.target is not None):
+        _forall_collect_names(target.indices, out)
+        if isinstance(target, HirSubstringRef):
+            for part in (target.start, target.end, target.step):
+                _forall_collect_names(part, out)
+        _forall_designator_reads(target.target, out)
+        return
+    if isinstance(target, HirArrayRef):
+        _forall_collect_names(target.indices, out)
+    elif isinstance(target, HirSubstringRef):
+        _forall_collect_names(target.indices, out)
+        for part in (target.start, target.end, target.step):
+            _forall_collect_names(part, out)
+
+
+def _forall_snapshot_plans(stmt: HirForall, ctx: LowerContext) -> List[Dict[str, Any]]:
+    """The body's variables that are READ and WRITTEN, with their temporaries.
+
+    F2018 10.2.3.4: the forall-body's assignments take effect as if they were
+    all executed simultaneously, and the expressions are evaluated in the
+    enclosing scope — so a value read by one iteration is the PRE-assignment
+    value even when an earlier iteration has already assigned an overlapping
+    element.  Emitting the body as a plain serial loop breaks that whenever a
+    variable is both read and written: ``p(p(i)) = i`` walks a ``p`` that has
+    already been modified (gap_dg_forall_13), and ``a(1)(i:i+2) =
+    a(1)(i-2:i)`` reads characters an earlier iteration wrote
+    (gap_dg_pr50069_1, gap_dg_forall_12).
+
+    The fix is the one the standard describes: every such variable is
+    SNAPSHOT before the loops, each body assignment's DESIGNATOR is rebased
+    onto the snapshot (``_forall_rebase_designator``), and the snapshot is
+    copied back after.  Reads need no redirection at all under this
+    arrangement: nothing writes the original until the copy-back, so every
+    read — the mask, the right-hand side, and a destination's OWN subscripts
+    (``p(p(i))`` reads ``p(i)`` from the untouched array) — already sees the
+    pre-assignment value.  The rebase is done on the HIR designator, which is
+    the structure that defines what the statement writes; the lowering then
+    spells it exactly as it spells the original, member chains included
+    (``_f2c_fsnap_1(i)%p(1:v(i)%s)``).
+
+    Only a body made purely of plain assignments is transformed: a nested
+    construct's writes would not be rebased, and half a snapshot is worse
+    than none.  A written name the lowering cannot express as a reference
+    (a module-mangled array, whose copy has no container form) is left alone
+    for the same reason.
+    """
+    if not stmt.body:
+        return []
+    written: Dict[str, str] = {}
+    read: Set[str] = set()
+    for s in stmt.body:
+        if not isinstance(s, HirAssignment) or s.is_stmt_func or s.is_assign_stmt:
+            return []
+        root = _forall_designator_root(s.target)
+        if not root:
+            return []
+        written.setdefault(root.lower(), root)
+        _forall_collect_names(s.value, read)
+        _forall_designator_reads(s.target, read)
+    _forall_collect_names(stmt.mask, read)
+    for idx in stmt.indices:
+        for part in (idx.start, idx.end, idx.step):
+            _forall_collect_names(part, read)
+
+    plans: List[Dict[str, Any]] = []
+    for lower_name, spelling in written.items():
+        if lower_name not in read:
+            continue
+        base = lower_expr(HirVariable(name=spelling), ctx)
+        if not isinstance(base, CppVariableRef) or base.module_name:
+            continue
+        sym = ctx.global_symbols.get(lower_name) if ctx.global_symbols else None
+        ctype = getattr(sym, 'cpp_type', None)
+        if ctype is None:
+            continue
+        plan_type: CppType
+        plan_init: Optional[CppExpression] = None
+        if isinstance(ctype, CppArrayType):
+            if (not ctype.extents or ctype.is_assumed_rank
+                    or ctype.is_assumed_shape or ctype.is_c_array):
+                # No container form states this variable's shape, so no
+                # owning temporary can be built for it: leave the construct
+                # exactly as it was lowered (the honest fallback, not a
+                # temporary that would alias the original).
+                continue
+            try:
+                elem = _emit_type_str(ctype.element_type)
+            except Exception:
+                continue
+            plan_type = CppFundamentalType(
+                arr_type_name(elem, len(ctype.extents)), 0)
+        elif is_scalar_descriptor_type(ctype) or is_ptr_array_descriptor_type(ctype):
+            # A POINTER/ALLOCATABLE descriptor's copy shares the target it
+            # points at, so snapshotting it would redirect nothing.
+            continue
+        else:
+            # A scalar (a CHARACTER substring's base is the realistic case)
+            # copies by value.
+            plan_type = CppFundamentalType("auto", 0)
+            plan_init = base
+        ctx.char_ret_temp_counter += 1
+        plans.append({
+            'lower': lower_name,
+            'tmp': f"_f2c_fsnap_{ctx.char_ret_temp_counter}",
+            'base': base,
+            'type': plan_type,
+            'init': plan_init,
+        })
+    return plans
+
+
 def _lower_hir_forall(stmt: HirForall, hu: HirUnit, ctx: LowerContext, declared: Dict[str, Any],
                       call_lowerer: Optional[Callable[[HirCall, LowerContext], Optional[List[CppStatement]]]] = None,
                       flow_info: Optional[Dict[Any, Any]] = None) -> Optional[List[CppStatement]]:
@@ -6846,8 +7053,38 @@ def _lower_hir_forall(stmt: HirForall, hu: HirUnit, ctx: LowerContext, declared:
               if (mask) { body; }
           }
         }
+
+    When the body both reads and writes a variable, the loops are wrapped in
+    the snapshot the standard's simultaneous-assignment rule requires — see
+    ``_forall_snapshot_plans`` for the rule and for what it covers.
     """
-    body_stmts = _lower_body(stmt.body, hu, ctx, declared, call_lowerer, flow_info)
+    plans = _forall_snapshot_plans(stmt, ctx)
+    body_hir = stmt.body
+    if plans:
+        by_name = {p['lower']: p for p in plans}
+        redirected: List[HirStmt] = []
+        for s in stmt.body:
+            root = (_forall_designator_root(s.target)
+                    if isinstance(s, HirAssignment) else None)
+            plan = by_name.get((root or '').lower())
+            if plan is None:
+                redirected.append(s)
+                continue
+            new_target = _forall_rebase_designator(
+                s.target, plan['lower'], plan['tmp'])
+            if new_target is None:
+                # A write we cannot redirect: emit the construct exactly as
+                # it was lowered.  Half a snapshot is worse than none — the
+                # copy-back would overwrite the writes that were missed.  The
+                # temporaries' counters stay consumed (monotonic by contract),
+                # but no declaration is emitted for them.
+                plans = []
+                break
+            instance: Any = s
+            redirected.append(_dc.replace(instance, target=new_target))
+        else:
+            body_hir = redirected
+    body_stmts = _lower_body(body_hir, hu, ctx, declared, call_lowerer, flow_info)
     # Default bounds are "1" (the Fortran triple's default bounds/stride);
     # CppForallIndex declares its bounds as str, so an unlowerable bound is
     # an error rather than a None that would render as the text "None".
@@ -6862,8 +7099,20 @@ def _lower_hir_forall(stmt: HirForall, hu: HirUnit, ctx: LowerContext, declared:
                 f"{ctx.unit_name}")
         indices.append(CppForallIndex(var=idx.var, start=start_s, end=end_s, step=step_s))
     mask_s = expr_to_str(stmt.mask, ctx) if stmt.mask else None
-    return [CppForallStmt(indices=indices, mask_var=mask_s,
-                          body=body_stmts, int_width=ctx.int_width)]
+    out: List[CppStatement] = []
+    for p in plans:
+        out.append(CppVarDecl(name=p['tmp'], type=p['type'],
+                              init_expr=p['init']))
+        if p['init'] is None:
+            out.append(CppExprStmt(expr_obj=CppBinaryOp(
+                left=CppVariableRef(name=p['tmp']), op=" = ",
+                right=p['base'])))
+    out.append(CppForallStmt(indices=indices, mask_var=mask_s,
+                             body=body_stmts, int_width=ctx.int_width))
+    for p in plans:
+        out.append(CppExprStmt(expr_obj=CppBinaryOp(
+            left=p['base'], op=" = ", right=CppVariableRef(name=p['tmp']))))
+    return out
 
 
 # ═══════════════════════════════════════════════════════════════════

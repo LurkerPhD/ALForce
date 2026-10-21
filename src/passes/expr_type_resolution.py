@@ -805,6 +805,25 @@ class ExprTypeResolutionPass(Pass):
 
         for br in node.branches:
             gt = br.guard_cpp_type if br.dynamic else None
+            if (gt is None and br.decided is None
+                    and br.kind in ("type_is", "class_is") and br.spec):
+                # F2018 11.1.3: within a selected block the associate name
+                # has the DECLARED type of the guard.  That is a fact about
+                # the BODY and does not depend on whether this build can
+                # decide which branch runs: the guard wrote the type, so the
+                # body is typed from it even when the choice needs the
+                # dynamic type (a guard naming a DESCENDANT of a selector
+                # that is not unlimited polymorphic).  Leaving the body
+                # unbound made every member reference through the associate
+                # name resolve against the SELECTOR's declared type, which
+                # has no such component -> H008 (measured:
+                # gap_dg_select_type_4, gap_dg_dtio_7,
+                # gap_dg_allocate_alloc_opt_10, gap_dg_move_alloc_6).
+                # Only an UNDECIDED guard is affected: a decided one already
+                # agrees with the declared type, and a decided-FALSE branch
+                # is unreachable, so its body keeps the older typing.
+                gt = poly_guard_cpp_type(br.spec, self._flags.int_width,
+                                         self._flags.real_width)
             if gt is None or not sel_name:
                 _walk_body(br.body)
                 continue

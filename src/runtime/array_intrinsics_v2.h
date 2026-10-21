@@ -4821,10 +4821,17 @@ struct _f2c_has_rank_fn<A, std::void_t<decltype(
 template<typename A>
 inline int _f2c_array_rank(const A& a) {
     if constexpr (_f2c_has_rank_fn<A>::value) {
-        return a.rank();
-    } else {
-        return static_cast<int>(std::decay_t<A>::_f2c_rank);
+        // A rank of 0 means the object does NOT state one — ``ptr_array``
+        // records its association's shape only when the target stated it
+        // (``ndim_ == 0`` is "shape not recorded"), and the container's own
+        // rule for that state is the flat rank-1 answer.  Returning the 0
+        // built a ZERO-LENGTH result for every rank inquiry: ``LBOUND(p)`` of
+        // an allocated pointer array was an empty array, so the WRITE printed
+        // nothing at all (measured: gap_dg_associate_67's ``lbound(q)``).
+        const int _n = a.rank();
+        if (_n > 0) return _n;
     }
+    return static_cast<int>(std::decay_t<A>::_f2c_rank);
 }
 
 template<typename R = f2c_i4, typename A, typename = array_like_bounds<A>>

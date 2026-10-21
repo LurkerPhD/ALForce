@@ -7995,7 +7995,11 @@ class FortranParser(_ExprMixin):
                 if nkw == "ENDSELECT":
                     return 'ENDSELECT', lbl
                 if nkw == "END" and self.pos + 2 < len(self.tokens):
-                    saved2 = self.pos + 1
+                    # ``self.pos`` is the LABEL (restored above), so the
+                    # token after END is at +2 — at +1 is END itself, and
+                    # reading it there made a labelled ``10 END SELECT``
+                    # report no label at all.
+                    saved2 = self.pos + 2
                     nt2 = self.tokens[saved2] if saved2 < len(self.tokens) else None
                     self.pos = saved
                     if nt2 and nt2.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER) and nt2.value.upper() == "SELECT":
@@ -8109,6 +8113,12 @@ class FortranParser(_ExprMixin):
                 # body statements on the DEFAULT line are parsed.
             elif kw == "ENDSELECT":
                 self._flush_case(select_node, current_selectors, current_body, is_default)
+                # A label on END SELECT is a GOTO target that means "just
+                # after the construct" (F2018 11.1.6.2), so the block must
+                # carry it — the same fact ``IfBlock.endif_label`` carries
+                # for END IF (measured: gap_dg_goto_2, whose
+                # ``goto 10`` / ``10 end select`` left label_10 undefined).
+                select_node.end_label = lbl or 0
                 if lbl:
                     self.advance()
                 if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "ENDSELECT":

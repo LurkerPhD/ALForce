@@ -724,6 +724,10 @@ class SelectCase(ASTNode):
     expression: Any = None
     cases: list = field(default_factory=list)  # list of (case_expr, body)
     default_body: list = field(default_factory=list)
+    # Label on END SELECT.  The construct's terminating statement may be a
+    # GOTO target (F2018 11.1.6.2), which means "just after the construct" —
+    # the same fact ``IfBlock.endif_label`` records for END IF.
+    end_label: int = 0
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.SELECT_CASE

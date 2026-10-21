@@ -331,6 +331,15 @@ class ExprTypeResolutionPass(Pass):
         #: tag answers) — a statically-decided branch already types its
         #: references from the selector's declared type.
         self._select_bindings: List[Tuple[str, CppType]] = []
+        #: Associate names whose STATIC branch lowering binds to the
+        #: SELECTOR'S OWN OBJECT rather than to a guard-typed view: the C++
+        #: alias is ``auto& name = <selector expression>``, so when that
+        #: object is a scalar descriptor every member reference is a
+        #: ``->`` reach (``_note_descriptor_reach`` reads this).  A DYNAMIC
+        #: select type does not use this list: its branch lowering declares
+        #: the guard-typed view instead (``stmt_hir._dynamic_branch_bind``),
+        #: which is why the entry is only pushed when no branch is dynamic.
+        self._select_static_objects: List[Tuple[str, bool]] = []
 
     def enter_unit(self, hu: HirUnit,
                    host_key: Optional[Tuple[str, str]] = None) -> None:
@@ -713,6 +722,7 @@ class ExprTypeResolutionPass(Pass):
                     (sel.name.lower()
                      if isinstance(sel, HirVariable) and sel.name else ""))
         sel_type = getattr(sel, 'cpp_type', None) if sel is not None else None
+        sel_type = self._selector_value_type(sel, sel_type)
         if node.bind_name:
             # The designator holds the SELECTOR's value, so outside a guarded
             # block a reference to the associate name has the selector's
@@ -721,11 +731,68 @@ class ExprTypeResolutionPass(Pass):
             # first).
             if sel_type is not None:
                 self._select_bindings.append((node.bind_name, sel_type))
+        # The OBJECT the static-path alias stands for.  ``sel_type`` above is
+        # the selector's VALUE type (a scalar descriptor contributes its
+        # pointee), but the C++ alias binds the selector EXPRESSION itself,
+        # so a member reference must be told which object it is looking at.
+        _static_object = bool(
+            node.bind_name
+            and not any(br.dynamic for br in node.branches)
+            and is_scalar_descriptor_type(self._declared_object_type(sel)))
+        if node.bind_name:
+            self._select_static_objects.append((node.bind_name, _static_object))
         try:
             self._walk_select_branches(node, sel_name, sel_type)
         finally:
             if node.bind_name:
                 self._select_bindings.pop()
+                self._select_static_objects.pop()
+
+    def _selector_value_type(self, sel: Any,
+                             value_type: Optional[CppType]
+                             ) -> Optional[CppType]:
+        """The type a SELECT TYPE associate name takes from its selector.
+
+        An ARRAY selector keeps its rank: ``_note_part_ref_of_array`` decides
+        whether ``x%c`` denotes an array of the component (F2018 9.7.2) from
+        the base's type, so answering the ELEMENT made a pointer array's
+        associate name look scalar and ``arg%i`` was lowered as a member of
+        the container (measured: gap_dg_pointer_array_8, "'f2c::ptr_array
+        <mytype>' has no member named 'i'").
+
+        A POINTER/ALLOCATABLE array's rank lives in its rank-erasing
+        container (``f2c::ptr_array<T>`` / ``f2c::fortran_array<T, N>``) and
+        its VALUE type is the element, so the array-ness is read from the
+        DECLARED object and restated as the open array every rank-erased
+        value is stated as.
+        """
+        declared = self._declared_object_type(sel)
+        if isinstance(declared, CppTemplateType) \
+                and declared.kind in (KIND_PTR_ARRAY, KIND_DESC_ARRAY) \
+                and declared.element_type is not None:
+            return CppArrayType(element_type=declared.element_type,
+                                extents=[':'])
+        return value_type
+
+    def _declared_object_type(self, expr: Any) -> Optional[CppType]:
+        """The DECLARED type of the object *expr* denotes (not its value).
+
+        A scalar POINTER/ALLOCATABLE name denotes its pointee as a VALUE
+        (``_symbol_type`` says so) while the object the program holds is the
+        descriptor.  A SELECT TYPE alias binds the OBJECT, so this is the
+        answer its member references need.  Sources: the symbol table for a
+        name, the struct member table for a component — the same authorities
+        ``_symbol`` and ``_member_type`` read.
+        """
+        if isinstance(expr, HirVariable) and expr.name:
+            sym = self._symbol(expr.name.lower())
+            return getattr(sym, 'cpp_type', None) if sym is not None else None
+        if isinstance(expr, HirMemberAccess):
+            return self._member_type(expr)
+        if isinstance(expr, HirArrayRef) and expr.name:
+            sym = self._symbol(expr.name.lower())
+            return getattr(sym, 'cpp_type', None) if sym is not None else None
+        return None
 
     def _walk_select_branches(self, node: HirSelectType, sel_name: str,
                               sel_type: Optional[CppType]) -> None:
@@ -1118,6 +1185,16 @@ class ExprTypeResolutionPass(Pass):
         if not isinstance(node, (HirMemberAccess, HirSubstringRef)):
             return
         target = node.target
+        if isinstance(target, HirVariable) and target.name:
+            # A STATIC SELECT TYPE alias has no symbol of its own — it names
+            # the selector's OBJECT, and the entry pushed by
+            # ``_walk_select_type`` is the authority for what that object is.
+            _low = target.name.lower()
+            for _name, _is_object_desc in reversed(self._select_static_objects):
+                if _name == _low:
+                    if _is_object_desc:
+                        node.via_pointer = True
+                    return
         if isinstance(target, (HirVariable, HirArrayRef, HirFunctionCall)):
             t = getattr(self._symbol_for(target), 'cpp_type', None)
         elif isinstance(target, HirMemberAccess):

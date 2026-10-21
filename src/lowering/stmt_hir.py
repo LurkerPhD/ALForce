@@ -58,7 +58,7 @@ from src.lowering.expr_hir import (
 from src.hir.dim_expr import dim_bound_to_str, cpp_name_of, constant_extent
 from src.intrinsics import runtime_name as _rn, ARRAY_VALUED_INTRINSICS
 from src.abi.mangle import safe_ident as _safe_ident
-from src.cpp_ir.analysis import body_has_goto_to
+from src.cpp_ir.analysis import body_has_goto_to, body_defines_label
 from src.param_expr import resolve_hir_param_expr
 from src.pipeline_utils import PipelineError, try_int as _try_int
 from src.abi.names import (
@@ -3196,6 +3196,17 @@ def _lower_row_col_slice(tgt: HirArrayRef, tgt_name: str, range_indices: List[An
     _own_ref = _own_module_var_ref(tgt_name, ctx)
     target_module = _own_ref.module_name if _own_ref is not None else ""
     ri = range_indices[0][0]
+    # The IDENTIFIER the proxy must carry is the symbol's ``cpp_name`` — the
+    # same one every other reference to this name is lowered to
+    # (``_lower_variable``).  ``tgt_name`` is the FORTRAN spelling, which the
+    # declaration does not always use: an array-valued result of a function
+    # is declared as the escaped ``cpp_name`` (the lambda owns the plain
+    # spelling), so a section write through the result emitted ``foo.row(...)``
+    # against a declaration named ``foo_`` — and ``foo`` is the enclosing
+    # lambda, still under deduction (measured: gap_dg_pr65450's "use of 'foo'
+    # before deduction of 'auto'").
+    _tgt_sym = ctx.global_symbols.get(tgt_name)
+    ref_name = (getattr(_tgt_sym, 'cpp_name', '') or tgt_name)
     # Self-accumulate slice chain whose RHS is NOT the direct ``a(:,j) = a(:,j)
     # ± X`` form (that is handled by the compound-assign below) but a deeper
     # ``(a(:,j) ± T1) ± T2 ...`` chain → fall to _lower_array_slice_loops
@@ -3272,10 +3283,10 @@ def _lower_row_col_slice(tgt: HirArrayRef, tgt_name: str, range_indices: List[An
         if scalar_expr is not None and rhs is not None:
             sliced: Union[CppRowRef, CppColRef]
             if ri == 0:
-                sliced = CppColRef(name=tgt_name, module_name=target_module,
+                sliced = CppColRef(name=ref_name, module_name=target_module,
                                    col_index=scalar_expr)
             else:
-                sliced = CppRowRef(name=tgt_name, module_name=target_module,
+                sliced = CppRowRef(name=ref_name, module_name=target_module,
                                    row_index=scalar_expr)
             sliced.slice_range = _lower_partial_slice_range(
                 range_indices[0][1], ctx)
@@ -3289,7 +3300,7 @@ def _lower_row_col_slice(tgt: HirArrayRef, tgt_name: str, range_indices: List[An
         scalar_expr = lower_expr(tgt.indices[0], ctx)
         if scalar_expr is not None:
             row_slice: Union[CppRowRef, CppColRef] = CppRowRef(
-                name=tgt_name, module_name=target_module,
+                name=ref_name, module_name=target_module,
                 row_index=scalar_expr)
             row_slice.slice_range = _lower_partial_slice_range(
                 range_indices[0][1], ctx)
@@ -3301,7 +3312,7 @@ def _lower_row_col_slice(tgt: HirArrayRef, tgt_name: str, range_indices: List[An
         scalar_expr = lower_expr(tgt.indices[1], ctx)
         if scalar_expr is not None:
             col_slice: Union[CppRowRef, CppColRef] = CppColRef(
-                name=tgt_name, module_name=target_module,
+                name=ref_name, module_name=target_module,
                 col_index=scalar_expr)
             col_slice.slice_range = _lower_partial_slice_range(
                 range_indices[0][1], ctx)
@@ -3579,8 +3590,7 @@ def _lower_hir_do(stmt: HirDoLoop, hu: HirUnit, ctx: LowerContext, declared: Dic
         body = [s for s in body if not (isinstance(s, CppLabel) and s.label == stmt.terminal_label)]
     elif stmt.terminal_label and not is_shared \
             and body_has_goto_to(body, stmt.terminal_label) \
-            and not any(isinstance(s, CppLabel)
-                        and s.label == stmt.terminal_label for s in body):
+            and not body_defines_label(body, stmt.terminal_label):
         # ``DO 10 ... / IF (..) GOTO 10 / 10 ENDDO``: the label belongs to the
         # loop's TERMINATING statement, which the parser records on the loop
         # (``terminal_label``) — no body statement carries it.  A jump to a
@@ -4271,6 +4281,10 @@ def _lower_select_case_as_if_chain(stmt: HirSelectCase, expr_obj: CppExpression,
 
     result: List[CppStatement] = [temp_decl]
     result.extend(inner_else or [])
+    # END SELECT label: like END IF's, a GOTO target that means the point
+    # just after the construct (F2018 11.1.6.2).
+    if stmt.end_label:
+        result.append(CppLabel(label=stmt.end_label))
     return result
 
 
@@ -4332,7 +4346,13 @@ def _lower_hir_select_case(stmt: HirSelectCase, hu: HirUnit, ctx: LowerContext, 
         def_stmts = _lower_body(stmt.default_body, hu, ctx, declared, call_lowerer, flow_info)
         cpp_cases.append(CppCase(value="", body=def_stmts, is_default=True))
 
-    return [CppSwitch(cases=cpp_cases, expr_obj=expr_obj)]
+    result: List[CppStatement] = [CppSwitch(cases=cpp_cases,
+                                            expr_obj=expr_obj)]
+    # END SELECT label: like END IF's, a GOTO target that means the point
+    # just after the construct (F2018 11.1.6.2).
+    if stmt.end_label:
+        result.append(CppLabel(label=stmt.end_label))
+    return result
 
 
 def _lower_hir_select_type(stmt: HirSelectType, hu: HirUnit,

@@ -184,6 +184,14 @@ class CppFunction:
     is_constructor: bool = False         # True for BlockData __attribute__((constructor))
     module_name: str = ""                # parent module name for ABI mangling (F2C_ABI_MODULE)
     is_bind_c: bool = False              # BIND(C): emit bare C name (no module prefix / underscore)
+    #: The Fortran unit this function was lowered from, as its scope identity
+    #: ``(file_id, unit_name)``.  A CppIR post-pass that needs the unit's OWN
+    #: declaration scope (Cray pointee extents, for one) must not re-derive it
+    #: from the function name: a name denotes every unit that carries it, and
+    #: two subroutines of one file may both declare ``dpte1``.  Empty when a
+    #: producer did not record it.
+    source_file: str = ""
+    source_unit: str = ""
 
 
 @dataclass

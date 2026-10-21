@@ -19,7 +19,7 @@ from src.cpp_ir.expressions import (
 )
 from src.cpp_ir.nodes import (
     CppStatement, CppCompound, CppFor, CppWhile, CppIf,
-    CppGoto, CppSwitch, CppWriteStmt, CppReadStmt, CppOpenStmt,
+    CppGoto, CppLabel, CppSwitch, CppWriteStmt, CppReadStmt, CppOpenStmt,
     CppCloseStmt, CppInquireStmt, CppRewindStmt, CppBackspaceStmt,
     CppEndfileStmt, cpp_stmt_body_attrs,
 )
@@ -49,6 +49,31 @@ def body_has_goto_to(stmts: List[CppStatement], target_label: int) -> bool:
         for _attr in cpp_stmt_body_attrs(s):
             _block = getattr(s, _attr, None)
             if _block and body_has_goto_to(_block, target_label):
+                return True
+    return False
+
+
+def body_defines_label(stmts: List[CppStatement], target_label: int) -> bool:
+    """Whether the tree already EMITS *target_label* (recursive).
+
+    A Fortran DO's terminal statement may be SHARED by several loops
+    (F2018 11.1.7.4.3): ``DO 60 J ... / DO 60 I ... / 60 CONTINUE``.  The
+    terminal statement exists ONCE, in the innermost body, so only that loop
+    may emit its label — each enclosing loop that also names it would emit a
+    second ``label_60:`` in the same function, which no C++ compiler accepts
+    (gap_dmfgr_2: "duplicate label 'label_60'").
+
+    The scan recurses through ``cpp_stmt_body_attrs``, the same container
+    authority :func:`body_has_goto_to` reads, so "does a GOTO target this
+    label" and "is this label already emitted" cannot disagree about which
+    blocks they looked in.
+    """
+    for s in stmts:
+        if isinstance(s, CppLabel) and s.label == target_label:
+            return True
+        for _attr in cpp_stmt_body_attrs(s):
+            _block = getattr(s, _attr, None)
+            if _block and body_defines_label(_block, target_label):
                 return True
     return False
 

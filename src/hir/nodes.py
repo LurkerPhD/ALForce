@@ -644,10 +644,16 @@ class HirExit(HirStmt):
 
 @dataclass
 class HirSelectCase(HirStmt):
-    """SELECT CASE construct."""
+    """SELECT CASE construct.
+
+    ``end_label`` is the label written on ``END SELECT``: a GOTO target that
+    denotes the point just after the construct (F2018 11.1.6.2), the same
+    fact ``HirIf.endif_label`` states for ``END IF``.
+    """
     expression: Optional[HirExpr] = None
     cases: List[HirCase] = field(default_factory=list)
     default_body: List[HirStmt] = field(default_factory=list)
+    end_label: int = 0
 
 
 @dataclass

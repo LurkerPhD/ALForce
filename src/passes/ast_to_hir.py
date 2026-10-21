@@ -2132,6 +2132,7 @@ class FortranASTToHIRPass(Pass):
         sc = HirSelectCase(
             expression=self._convert_expr(node.get("expression")),
             label=label,
+            end_label=node.get("end_label", 0),
         )
         for case_pair in node.get("cases", []):
             if isinstance(case_pair, (list, tuple)) and len(case_pair) == 2:

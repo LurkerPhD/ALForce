@@ -12938,6 +12938,17 @@ def _bound_call_expr(binding: Any, expr: Any,
         _inner = obj
         for _parent in _chain:
             _ma = _HirMA(target=_inner, member=_parent)
+            # The FIRST link leaves the object the reference was written on,
+            # so it takes that object's access operator.  The typer records
+            # it on the original node (``via_pointer``: the object IS a
+            # scalar descriptor, reached as ``->``), but this node is minted
+            # HERE — after the typer ran — so the flag must be carried over
+            # explicitly.  Without it ``vec_elem%get_value`` (an INHERITED
+            # binding of an ALLOCATABLE component) emitted
+            # ``vec_elem.gfc_cont_elem_t``, a member lookup on
+            # ``f2c::scalar_ptr<...>`` (measured: gap_dg_class_63).
+            _ma.via_pointer = bool(getattr(expr, 'via_pointer', False)) \
+                if _inner is obj else False
             # The synthesized access carries no semantic type of its own; it
             # is a plain COMPONENT of a structure this conversion declared,
             # so the declared member type is its type — the same table the

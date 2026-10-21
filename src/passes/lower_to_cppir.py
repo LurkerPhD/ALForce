@@ -4316,7 +4316,21 @@ class LowerToCppIRPass(Pass):
         self._current_unit_name = hu.name.lower() if hu.name else ""
         self._parent_hu = hu
         self._current_file_id = file_id
-        ctx.global_symbols.set_current_unit(self._current_unit_name,
+        # A CONTAINS child's host is the unit this lowering call is nested
+        # in, and it is stated EXPLICITLY.  The symbol table's host record is
+        # keyed by the child's scope key, so two same-named children of
+        # DIFFERENT hosts in one file share one key and the record keeps only
+        # the last host registered.  Reading it back then gave module m's
+        # procedure the host of module m2's same-named procedure, which made
+        # m's own variable look shadowed and emitted a bare undeclared
+        # identifier (measured: gap_dg_use_13, ``var_ = 44`` for m's
+        # ``var``).  ``set_current_unit`` documents an explicit host as
+        # authoritative over the record, which is what this is.
+        _host_name = getattr(self, '_current_parent_unit_name', '') or ''
+        ctx.global_symbols.set_current_unit(
+            self._current_unit_name,
+            host_key=((file_id or "", _host_name.lower())
+                      if _host_name else None),
             file_id=file_id or "")
         self._current_unit_param_names = {hp.name.lower() for hp in hu.params}
         self._current_entry_names = entry_names_of(hu)
@@ -5537,6 +5551,8 @@ class LowerToCppIRPass(Pass):
             body=body,
             is_program=is_prog,
             is_bind_c=bool(hu.is_bind_c),
+            source_file=file_id,
+            source_unit=(hu.name or "").lower(),
         )]
         # ── ENTRY points ──
         if hu.entries:
@@ -5780,6 +5796,17 @@ class LowerToCppIRPass(Pass):
                 if isinstance(s, CppVarDecl):
                     insert_pos = i + 1
                 elif isinstance(s, CppExprStmt) and isinstance(getattr(s, 'expr_obj', None), CppF2CCommonBind):
+                    insert_pos = i + 1
+                elif isinstance(s, CppExprStmt) and getattr(s, 'is_decl_init', False):
+                    # A DECLARATION's own initializer restated as an
+                    # assignment (``_decl_append_init``) is prologue, not an
+                    # executable statement: it must not end the scan.  Ending
+                    # it here inserted the DATA initializations BEFORE the
+                    # declarations that follow that statement, so a DATA
+                    # target declared later was still unknown at its own
+                    # initialization (measured: gap_dg_pr86322_3's
+                    # ``x.j.i = &k;`` emitted before ``b x;``, and
+                    # gap_dg_pr93685_1's ``x.a.bind_to(c)`` before ``c``).
                     insert_pos = i + 1
                 else:
                     break

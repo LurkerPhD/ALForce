@@ -8,6 +8,7 @@ C++ types.  Reads from ``ctx.hir_units`` — no raw AST access.
 """
 
 from __future__ import annotations
+import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from src.passes.infrastructure import Pass, PassContext, PassResult, flags_for_file
@@ -35,6 +36,12 @@ from src.hir.implicit import (
 )
 from src.hir.nodes import HirUnit
 from src.intrinsics import intrinsic_module_entity
+
+
+# Identifier token inside a symbolic dimension bound (``n``, ``7*ndofl``).
+# The bound is raw expression TEXT, so the names in it are read token by
+# token rather than requiring the whole bound to be one identifier.
+_EXTENT_IDENT_RE = re.compile(r"[A-Za-z_]\w*")
 
 
 class ImplicitResolverPass(Pass):
@@ -618,6 +625,42 @@ class ImplicitResolverPass(Pass):
             if _init is not None:
                 ImplicitResolverPass._collect_from_expr(
                     _init, result, func_names, first_locs, stmt)
+            for _d in (getattr(_sym, 'dimensions', None) or []):
+                for _e in (getattr(_d, 'lower_expr', None),
+                           getattr(_d, 'upper_expr', None)):
+                    if _e is not None:
+                        ImplicitResolverPass._collect_from_expr(
+                            _e, result, func_names, first_locs, stmt)
+                ImplicitResolverPass._collect_extent_names(
+                    getattr(_d, 'dim_expr', '') or '', result)
+
+    @staticmethod
+    def _collect_extent_names(raw: str, result: Set[str]) -> None:
+        """Collect the variable names a SYMBOLIC dimension bound references.
+
+        An explicit-shape bound that is not a literal is carried as the raw
+        expression text (``HirDim.dim_expr``: ``n``, ``n*m``, ``size(a)``),
+        and every name in it is a reference position — a variable of the
+        scoping unit, implicitly typed when the unit declares none (F2018
+        7.4.4.1.6 applies to names in specification expressions).  Not
+        collecting them left the bound naming a variable no unit declares:
+        ``REAL A(N)`` in one ENTRY of a subroutine whose ``N`` is the other
+        ENTRY's dummy emitted ``f2c::array<f2c_r4> a({n})`` with no ``n``
+        anywhere (measured: gap_dg_entry_array_specs_2).
+
+        A token followed by ``(`` is a CALL designator, not a variable, and
+        an intrinsic name is not an entity of this scope at all — neither is
+        collected.
+        """
+        from src.intrinsics import INTRINSIC_NAMES
+        for _m in _EXTENT_IDENT_RE.finditer(raw or ""):
+            _after = (raw or "")[_m.end():].lstrip()
+            if _after.startswith("("):
+                continue
+            _name = _m.group(0).lower()
+            if _name.upper() in INTRINSIC_NAMES:
+                continue
+            result.add(_name)
 
     @staticmethod
     def _collect_stmt_leaf_refs(stmt: HirStmt, result: Set[str],

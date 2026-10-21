@@ -33,7 +33,7 @@ from src.hir.nodes import (
 )
 from src.hir import branch_scope
 from src.hir.use_visibility import (
-    use_imports_name, use_local_name, var_visibility,
+    use_imports_name, use_local_name, use_local_names, var_visibility,
 )
 from src.hir.bindings import binding_target_names
 from src.ast_nodes import FortranType, NodeType
@@ -1047,15 +1047,18 @@ class ModuleUsePass(Pass):
         # would drop every re-exported variable.  The rename mapping only
         # rewrites the local spelling where the USE renames; otherwise the
         # local name equals the original name.
+        # ``use a, only: u => z, v => z`` binds TWO local spellings to ONE
+        # module entity, so the rename mapping is one-to-MANY.  Reading only
+        # the first pair (the loop used to ``break``) recorded ``u`` and
+        # dropped ``v``, whose every use then emitted the bare Fortran name
+        # with no declaration (measured: gap_dg_module_double_reuse's
+        # ``if (v.ne.u)`` → ``if (z != u)``).  The rule lives in
+        # ``use_local_names`` so this pass and the generic-interface walk
+        # cannot answer it differently.
         for orig, entry in ext_vars.items():
             if entry is None or not use_imports_name(stmt, orig):
                 continue
-            local = orig
-            for _local, _orig in stmt.rename_pairs:
-                if (_orig or "").lower() == orig:
-                    local = (_local or orig)
-                    break
-            local = local.lower()
+            locals_ = [loc.lower() for loc in use_local_names(stmt, orig)]
             if isinstance(entry, dict):
                 cpp_type = entry.get("cpp_type")
                 is_param = entry.get("is_parameter", False)
@@ -1083,14 +1086,15 @@ class ModuleUsePass(Pass):
                 name = orig
             if cpp_type is None or is_void_cpp_type(cpp_type):
                 continue
-            external_module_use.setdefault(key, {})[local] = {
-                "module": owner,
-                "name": name,
-                "cpp_type": cpp_type,
-                "is_parameter": is_param,
-                "init_value": init_value,
-                "lit_type": lit_type,
-            }
+            for local in locals_:
+                external_module_use.setdefault(key, {})[local] = {
+                    "module": owner,
+                    "name": name,
+                    "cpp_type": cpp_type,
+                    "is_parameter": is_param,
+                    "init_value": init_value,
+                    "lit_type": lit_type,
+                }
 
     def _collect_external_module_vars(
             self, ctx: PassContext, converted_modules: Set[str]

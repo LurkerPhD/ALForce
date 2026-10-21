@@ -792,11 +792,31 @@ def inject_common_prelude(body: List[CppStatement],
 
 def fixup_cray_pointers(cpp_units: list, gs: ScopedSymbolTable,
                         cray_entries: list) -> None:
-    """Apply Cray pointer fixups to every function body in the TUs."""
+    """Apply Cray pointer fixups to every function body in the TUs.
+
+    *cray_entries* is ``[(scope_key, pointee, pointer)]``: each pair belongs
+    to the unit that DECLARED it.  A function is fixed up with the pairs of
+    its OWN scope only — the scope is also made current while its helpers
+    resolve the pointee's type and symbolic extents, so ``dpte1(n)`` in one
+    subroutine can never be read with another subroutine's ``dpte1(nnn)``.
+    """
     for tu in cpp_units:
         for block in tu.extern_c_blocks:
             for func in block.functions:
-                fixup_function_body(gs, func.body, cray_entries)
+                key = ((func.source_file, func.source_unit)
+                       if func.source_unit else None)
+                entries = [(n, p) for (k, n, p) in cray_entries
+                           if key is None or k == key]
+                if not entries:
+                    continue
+                saved = gs.current_unit_context()
+                if key is not None:
+                    gs.set_current_unit(func.source_unit,
+                                        file_id=func.source_file)
+                try:
+                    fixup_function_body(gs, func.body, entries)
+                finally:
+                    gs.set_current_unit_context(saved)
 
 
 def fixup_function_body(gs: ScopedSymbolTable, body: List[CppStatement],
@@ -868,7 +888,7 @@ def add_set_ptr_after_assignments(gs: ScopedSymbolTable, body: list,
 
 def is_scalar_pointee(gs: ScopedSymbolTable, pointee_name: str) -> bool:
     """Check if a Cray pointee is a scalar (no real array dimensions)."""
-    sym = gs.lookup_flat(pointee_name.lower())
+    sym = gs.lookup(pointee_name.lower())
     if not sym:
         return True  # Unknown → treat as scalar for safety
     if isinstance(getattr(sym, 'cpp_type', None), CppArrayType):
@@ -883,7 +903,7 @@ def is_scalar_pointee(gs: ScopedSymbolTable, pointee_name: str) -> bool:
 
 def is_target_array(gs: ScopedSymbolTable, target_name: str) -> bool:
     """Check if a LOC target is an array type (has .data())."""
-    sym = gs.lookup_flat(target_name.lower())
+    sym = gs.lookup(target_name.lower())
     if not sym:
         return False
     if getattr(sym, 'cpp_type', None) and isinstance(sym.cpp_type, CppArrayType):
@@ -911,7 +931,7 @@ def get_pointee_type_name(gs: ScopedSymbolTable,
                           pointee_name: str) -> Optional[str]:
     """Get the C++ element type name for a pointee variable."""
     from src.cpp_ir.cpp_types import CppStringType
-    sym = gs.lookup_flat(pointee_name.lower())
+    sym = gs.lookup(pointee_name.lower())
     if not sym or not sym.cpp_type:
         return None
     ct = sym.cpp_type
@@ -929,7 +949,7 @@ def resolve_symbolic_dim(gs: ScopedSymbolTable,
     """Resolve a symbolic dimension expression to its numeric value."""
     if not dim_expr:
         return None
-    sym = gs.lookup_flat(dim_expr.lower())
+    sym = gs.lookup(dim_expr.lower())
     if sym and sym.is_parameter and sym.init_value is not None:
         iv = sym.init_value
         if isinstance(iv, (int, str)):
@@ -940,7 +960,7 @@ def resolve_symbolic_dim(gs: ScopedSymbolTable,
 def build_pointee_set_ptr(gs: ScopedSymbolTable, pointee_name: str,
                           safe_ptr: str) -> Optional[CppExprStmt]:
     """Build a.set_ptr(reinterpret_cast<T*>(ptr1), {dims}) expression."""
-    sym = gs.lookup_flat(pointee_name.lower())
+    sym = gs.lookup(pointee_name.lower())
     if not sym:
         return None
     if is_scalar_pointee(gs, pointee_name):
@@ -1184,7 +1204,7 @@ def _symbol_is_farrs(gs: ScopedSymbolTable, name: str) -> bool:
     a pointer, so every site that used to rely on "the array name IS the
     address" must spell ``.data()`` instead.
     """
-    sym = gs.lookup_flat(name.lower())
+    sym = gs.lookup(name.lower())
     return module_array_is_farrs(getattr(sym, 'cpp_type', None))
 
 
@@ -1197,7 +1217,7 @@ def _symbol_is_descriptor_view(gs: ScopedSymbolTable, name: str) -> bool:
     discriminator ModuleUsePass records.  cpp_ir must not import lowering
     (layer rule), so the predicate is re-stated here on the CppIR type.
     """
-    sym = gs.lookup_flat(name.lower())
+    sym = gs.lookup(name.lower())
     cat = getattr(sym, 'cpp_type', None)
     return isinstance(cat, CppArrayType) and bool(cat.is_assumed_shape)
 

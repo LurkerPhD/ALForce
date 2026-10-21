@@ -961,6 +961,8 @@ def _make_entry_cpp_function(b: _EntryBuild) -> CppFunction:
         early_decls=b.early_decls,
         body=b.entry_body,
         is_bind_c=bool(b.hu.is_bind_c),
+        source_file=b.file_id,
+        source_unit=(b.hu.name or "").lower(),
     )
 
 

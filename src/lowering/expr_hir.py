@@ -8029,8 +8029,27 @@ def _collect_call_arg_exprs(name: str, raw_args: list,
                     inner=arg_expr, int_width=ctx.int_width,
                     real_width=ctx.real_width))
                 continue
+            # The descriptor stores a VALUE, so an actual whose C++ OBJECT is
+            # a scalar descriptor hands over the POINTEE, not the descriptor:
+            # the object is a descriptor while the expression's type is the
+            # pointee's, and tagging the descriptor object as if it were that
+            # value emitted ``make_poly(thing, <tag of base>)`` on a
+            # ``scalar_ptr<base>`` — no such conversion exists
+            # (gap_dg_class_76's ``newContainer(thing)``).  The DECLARED type
+            # is the authority for which object the caller holds, the same
+            # one the ``descriptor`` arm above reads.
+            from src.lowering.call_hir import _call_arg_declared_type
+            from src.cpp_ir.cpp_types import is_scalar_descriptor_type as _sd
+            from src.hir.owning import descriptor_element_type as _dete
+            _poly_expr = arg_expr
+            _poly_type = getattr(ea, 'cpp_type', None)
+            _declared = _call_arg_declared_type(ea, ctx)
+            if _sd(_declared) and not getattr(a, 'poly_rank', 0):
+                from src.abi.names import target_value_fn_name as _tvn
+                _poly_expr = CppFunctionCall(name=_tvn(), args=[arg_expr])
+                _poly_type = _dete(_declared) or _poly_type
             args_with_len.append(poly_descriptor_arg(
-                arg_expr, getattr(ea, 'cpp_type', None),
+                _poly_expr, _poly_type,
                 ctx.int_width, ctx.real_width,
                 poly_rank=getattr(a, 'poly_rank', 0)))
         elif is_stmt_func:

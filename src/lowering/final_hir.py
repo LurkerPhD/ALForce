@@ -19,8 +19,9 @@ from src.cpp_ir.cpp_types import CppArrayType, CppNamedType, CppType
 from src.cpp_ir.nodes import CppStatement
 from src.hir.finalize import finalization_actions, is_finalizable
 from src.hir.nodes import (
-    HirCall, HirCallArg, HirDeclaration, HirExpr, HirMemberAccess,
-    HirUnit, HirUnitKind, HirVariable,
+    HirAssignment, HirCall, HirCallArg, HirDeclaration, HirExpr,
+    HirFunctionCall, HirMemberAccess, HirStmt, HirUnit, HirUnitKind,
+    HirVariable,
 )
 
 
@@ -182,6 +183,95 @@ def entry_finalization(
         if not is_finalizable_type(ctx, ctype.name):
             continue
         out.extend(finalize_object(name, ctype, 0, ctx, call_lowerer))
+    return out
+
+
+def _struct_def(ctx: Any, name: str) -> Optional[Any]:
+    """The ``CppStructDef`` a C++ struct name denotes, or ``None``.
+
+    Read from the two type-declaration tables ``hir.finalize.struct_finals``
+    also reads: ``ctx.struct_defs`` (types of converted modules) and
+    ``ctx.external_struct_defs`` (types of native ones).
+    """
+    for source in (getattr(ctx, 'struct_defs', None) or {},
+                   getattr(ctx, 'external_struct_defs', None) or {}):
+        for file_defs in source.values():
+            for sd in file_defs:
+                if sd.name.lower() == name.lower():
+                    return sd
+    return None
+
+
+def has_default_initialization(ctx: Any, type_name: str) -> bool:
+    """Whether a derived type declares default initialization (F2018 7.5.9).
+
+    The answer is the TYPE's own declaration: a component with a declared
+    initial value (``integer :: i = 3``, ``real, pointer :: p => null()``)
+    makes the type one that has default initialization.  EXTENDS parents are
+    followed — a child's object CONTAINS its parent (F2018 7.5.1), so the
+    parent's defaults apply to it too.
+    """
+    seen: List[str] = []
+    while type_name and type_name.lower() not in seen:
+        seen.append(type_name.lower())
+        sd = _struct_def(ctx, type_name)
+        if sd is None:
+            return False
+        if any(m.init is not None or m.init_expr is not None
+               for m in (getattr(sd, 'members', None) or [])):
+            return True
+        type_name = getattr(sd, 'extends', '') or ''
+    return False
+
+
+def entry_default_init(hu: HirUnit, ctx: Any) -> List[HirStmt]:
+    """Assignments re-establishing an INTENT(OUT) dummy's default initialization.
+
+    F2018 8.5.10: on entry an ``INTENT(OUT)`` dummy becomes undefined, and a
+    dummy whose type has default initialization is then defined with that
+    default (which is why ``call set(d)`` resets ``d%i`` to its declared
+    ``2``, not to whatever the caller left there).
+
+    ALLOCATABLE and POINTER dummies are excluded: the standard deallocates
+    the former and makes the latter's association status undefined, so
+    neither is default-initialized.  Intrinsic types declare no default
+    initialization, so only named types are considered — for an array dummy
+    through its ELEMENT type, the assignment then being the scalar-to-array
+    broadcast the standard defines (each element gets the default).
+
+    The value is the type's own structure constructor written with no
+    actuals — ``T{}`` — which is the SAME authority the emitted struct
+    declares its components' defaults from (C++ default member
+    initializers); nothing here re-lists the components.  Returned as HIR
+    assignments so the ordinary statement lowerer produces them, keeping a
+    second reference/ABI authority out of this module.
+    """
+    out: List[HirStmt] = []
+    symtab = getattr(ctx, 'global_symbols', None)
+    if symtab is None:
+        return out
+    for param in hu.params or []:
+        name = (param.name or '').lower()
+        if not name:
+            continue
+        sym = symtab.lookup_in_unit(hu.name, name,
+                                    getattr(hu, 'file_id', '') or '')
+        if getattr(sym, 'intent', '') != 'OUT':
+            continue
+        if getattr(sym, 'is_allocatable', False) \
+                or getattr(sym, 'is_f90_pointer', False):
+            continue
+        ctype = getattr(sym, 'cpp_type', None) or getattr(param, 'cpp_type',
+                                                         None)
+        elem = (ctype.element_type if isinstance(ctype, CppArrayType)
+                else ctype)
+        if not isinstance(elem, CppNamedType):
+            continue
+        if not has_default_initialization(ctx, elem.name):
+            continue
+        out.append(HirAssignment(
+            target=HirVariable(name=name, cpp_type=ctype),
+            value=HirFunctionCall(name=elem.name, cpp_type=elem)))
     return out
 
 

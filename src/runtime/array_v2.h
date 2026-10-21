@@ -2742,6 +2742,13 @@ public:
     // reads.
     static constexpr int _f2c_rank = R;
 
+    // The element type, under the typedef every array representation states
+    // (``arr::value_type``, ``ptr_array::value_type``, ...): a consumer that
+    // must name a container's element from its TYPE alone reads this one
+    // name, so farrs has to answer it too (``f2c::transfer``'s array-MOLD
+    // overload is such a consumer).
+    using value_type = T;
+
     // The ONLY member, deliberately.  A module explicit-shape array's linker
     // symbol IS the flat column-major data (emitter.py: "the Fortran ABI for
     // an explicit-shape module variable"), so this type must be exactly that

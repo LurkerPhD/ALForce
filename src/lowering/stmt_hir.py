@@ -1020,8 +1020,6 @@ def _lower_strided_ctor_write_1d(stmt: HirAssignment, ctx: LowerContext, sym: An
         return None   # aliasing / runtime-only extents → not raw-writable
     if _ctor is not None:
         elems = _ctor.elements
-        if len(elems) == 1 and isinstance(elems[0], HirImpliedDo):
-            return None
     # The write is ONE section assignment: ``a({lo, hi, step}) = <rhs>``.
     # The runtime's slice_proxy carries the section's stride, so a stepped
     # write lands on exactly the stepped positions (it used to be impossible
@@ -1034,6 +1032,20 @@ def _lower_strided_ctor_write_1d(stmt: HirAssignment, ctx: LowerContext, sym: An
         # overload reads it in the walker's own (column-major positional)
         # order — the same order the conforming section has.
         _rhs = lower_expr(_bare, ctx)
+        if _rhs is None:
+            return None
+        return [CppExprStmt(expr_obj=CppBinaryOp(
+            left=ref, op=" = ", right=_rhs))]
+    _enum = all(not isinstance(el, HirImpliedDo) for el in elems)
+    if not _enum:
+        # A constructor with an implied-DO is an array VALUE like any other
+        # (F2018 7.5.2): its elements are not statically enumerable, so the
+        # value is lowered whole and the runtime's section assignment walks
+        # it positionally — the same route a bare array RHS takes.  Dropping
+        # it left the statement unemitted (measured:
+        # gap_dg_array_constructor_4's ``i(5:1:-1) = (/ (m, m=n, k, -1) /)``,
+        # which then failed the very check that assignment exists to pass).
+        _rhs = lower_expr(_ctor, ctx)
         if _rhs is None:
             return None
         return [CppExprStmt(expr_obj=CppBinaryOp(
@@ -1243,9 +1255,23 @@ def _lower_nonstring_substring_assign(stmt: HirAssignment, tgt: HirSubstringRef,
         _mod2 = _oref.module_name if _oref is not None else ""
         _sym_elem = getattr(sym, 'cpp_type', None) if sym is not None else None
         from src.cpp_ir.expressions import CppSliceRange as _CppSliceRange
+        # The section's STRIDE rides along: ``ch(3:2:-1) = v`` selects two
+        # elements in DESCENDING order, and a range without its step is the
+        # contiguous run 3..2 — empty for a negative step, so the assignment
+        # silently wrote nothing (measured: gap_dg_transfer_array_intrinsic_2
+        # checked ``ch(2:3)`` after ``ch(3:2:-1) = ...``).
+        _char_step_s: Optional[str] = None
+        if tgt.step is not None:
+            from src.hir.nodes import HirLiteral as _HLstep
+            _st_e = lower_expr(tgt.step, ctx)
+            _is_one_step = isinstance(tgt.step, _HLstep) \
+                and str(tgt.step.value) in ("1", "1.0")
+            if _st_e is not None and not _is_one_step:
+                _st_r = getattr(_st_e, "render", None)
+                _char_step_s = _st_r() if _st_r else str(_st_e)
         _char_slice = CppSliceRef(
             name=sname, module_name=_mod2,
-            slices=[_CppSliceRange(lo=lo_s, hi=hi_s)])
+            slices=[_CppSliceRange(lo=lo_s, hi=hi_s, step=_char_step_s)])
         return [CppExprStmt(expr_obj=CppBinaryOp(
             left=_char_slice, op=" = ", right=val_expr))]
     # Numeric array slice: resolve step (F3) + open-end upper bound (F4).
@@ -1424,7 +1450,7 @@ def _lower_substring_assign(stmt: HirAssignment, tgt: HirExpr, ctx: LowerContext
             name=tgt.name, indices=[[tgt.start, tgt.end]])
         return _lower_hir_slice_assign(_sec, ctx)
     if (not tgt.indices and _base_is_char_array
-            and tgt.start is not None):
+            and tgt.start is not None and tgt.step is None):
         from src.abi.names import write_substr_all_fn_name as _wsa
         _nm = (_bsym.cpp_name if _bsym is not None and _bsym.cpp_name
                else tgt.name.lower())

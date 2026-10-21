@@ -51,6 +51,7 @@ from src.lowering.stmt_hir import _is_deferred_char_object
 from src.lowering.call_hir import lower_call as _lower_call
 from src.lowering.final_hir import scope_exit_finalization as _scope_exit_finalization
 from src.lowering.final_hir import entry_finalization as _entry_finalization
+from src.lowering.final_hir import entry_default_init as _entry_default_init
 from src.lowering.final_hir import (
     finalize_object as _finalize_object,
     is_finalizable_type as _is_finalizable_type,
@@ -1079,6 +1080,8 @@ class LowerToCppIRPass(Pass):
             struct_bindings=_build_struct_bindings(ctx_pass),
             struct_finals=_struct_finals(ctx_pass),
             struct_proc_components=_build_struct_proc_components(ctx_pass),
+            struct_defs=ctx_pass.struct_defs or {},
+            external_struct_defs=ctx_pass.external_struct_defs or {},
             format_labels=fmt_labels,
             module_proc_map=ctx_pass.module_proc_map or {},
             module_proc_members=ctx_pass.module_proc_members or {},
@@ -5824,6 +5827,18 @@ class LowerToCppIRPass(Pass):
         # finalized before any executable statement runs (F2018 8.5.10 /
         # 9.7.3.2).  Prepended: an entry action precedes the body.
         entry = _entry_finalization(hu, self._build_lower_ctx(), _lower_call)
+        # An INTENT(OUT) dummy of a type with default initialization is then
+        # DEFINED with that default — after the finalization above, since the
+        # value becoming undefined is what triggers the final call.  Lowered
+        # through the ordinary statement path so it reaches the same
+        # reference/ABI authority every other assignment does.
+        init_cpp: List[CppStatement] = []
+        for init_stmt in _entry_default_init(hu, self._build_lower_ctx()):
+            lowered = self._lower_hir_stmt(init_stmt, hu, ctx, declared)
+            if lowered:
+                init_cpp.extend(lowered if isinstance(lowered, list)
+                                else [lowered])
+        entry = list(entry) + init_cpp
         if entry:
             result = list(entry) + result
 

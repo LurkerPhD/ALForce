@@ -21,6 +21,7 @@ from src.cpp_ir.expressions import (
     CppLiteral, CppFunctionCall, CppFunctionPtrCall, CppStringLen,
     CppBinaryOp, CppF2CArg, CppFortranArrayRef, CppMethodCall,
     CppTemplateInstantiation,
+    CppSubstringRef, CppSliceRef,
 )
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppArrayType as _CppArrType,
                                   CppTemplateType, KIND_PTR_ARRAY as _KPA,
@@ -1296,6 +1297,59 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
                 inner=CppVariableRef(name=_val_name)))
             n_present_visible += 1
             continue
+        # A STRIDED SECTION actual bound to a NON-assumed-shape array dummy
+        # crosses through a copy-in temporary (F2018 15.5.5.2 — a
+        # non-contiguous actual is not associated directly).  The temporary
+        # is named here so the callee's writes can be copied BACK after the
+        # call: ``wrap_call_arg``'s inline ``.to_arr()`` produced an unnamed
+        # value, so every INTENT(OUT)/INOUT write landed in a temporary that
+        # was then discarded (measured: gap_dg_internal_pack_1's
+        # ``call sub_i1(i1(1:3:2))``, whose callee stores never reached i1).
+        # INTENT(IN) has nothing to copy back, so it keeps the inline form.
+        _sec_tmp: Optional[str] = None
+        _sec_lhs: Optional[CppExpression] = None
+        # A SECTION handle (``a({1,n}, {1,n})`` — any rank) is not the
+        # storage the dummy describes: its elements are strided.  A
+        # CHARACTER substring keeps the narrower rule (only a strided one
+        # is materialized) because its own element-width machinery owns the
+        # rest of that path.
+        _is_section_actual = (
+            isinstance(arg_expr, CppSliceRef)
+            or (isinstance(arg_expr, CppSubstringRef)
+                and getattr(arg_expr, 'step', None) is not None))
+        if (_is_section_actual
+                and callee_params and i < len(callee_params)
+                and str(getattr(callee_params[i], 'intent', '') or '')
+                .upper() != "IN"):
+            # The SECTION's element type.  A section reference is typed by
+            # its ELEMENT (the resolver records the rank of the name, not of
+            # the subscript ranges), so the declared type of the BASE is the
+            # authority — the same one the read path uses for the array.
+            _act_t = getattr(ea, 'cpp_type', None)
+            if not isinstance(_act_t, _CppArrType):
+                _base_sym = ctx.global_symbols.get(
+                    (getattr(arg_expr, 'name', '') or '').lower())
+                _act_t = getattr(_base_sym, 'cpp_type', None)
+            _elem_t = getattr(_act_t, 'element_type', None)
+            if isinstance(_act_t, _CppArrType) and _elem_t is not None:
+                ctx.char_ret_temp_counter += 1
+                _sec_tmp = f"_f2c_sec_{ctx.char_ret_temp_counter}"
+                extra_stmts.append(CppVarDecl(
+                    name=_sec_tmp,
+                    type=_CppArrType(element_type=_elem_t, extents=["*"]),
+                    init_expr=CppMethodCall(target=arg_expr,
+                                            method="to_arr", args=[])))
+                _sec_lhs = arg_expr
+                arg_expr = CppVariableRef(name=_sec_tmp)
+                if post_stmts is not None:
+                    # COPY-OUT (F2018 15.5.5.2): the callee wrote through the
+                    # copy-in temporary, so the section receives the values
+                    # back afterwards.  The runtime's section assignment walks
+                    # the stride, exactly as the read side does.
+                    post_stmts.append(CppExprStmt(expr_obj=CppBinaryOp(
+                        left=_sec_lhs, op=" = ",
+                        right=CppVariableRef(name=_sec_tmp))))
+
         wrapped, xtra, temp_counter, second = wrap_call_arg(
             abi, arg_expr, ea, temp_counter,
             char_len=chl, is_raw_ptr=is_raw_ptr,

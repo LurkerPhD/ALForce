@@ -1631,6 +1631,17 @@ public:
     template<typename X,
              std::enable_if_t<!_has_to_arr<std::decay_t<X>>::value, int> = 0>
     fstrs_view& operator=(const X& x) { fstring_view(*this) = x; return *this; }
+    // Assignment of one CHARACTER ARRAY to another is Fortran's intrinsic
+    // assignment (F2018 10.2.1.3): characters, element by element.  Without
+    // this declaration the IMPLICITLY-GENERATED copy assignment wins for two
+    // views and REBINDS the object (copies its pointer and shape), so
+    // ``chr2 = chr1`` between two assumed-length dummies silently left the
+    // target's characters untouched (measured:
+    // gap_dg_actual_array_constructor_2's ``character(*), dimension(:) ::
+    // chr1, chr2`` / ``chr2 = chr1``).  Copy CONSTRUCTION is unaffected — a
+    // view still copies as a view.  Defined out of line, where the element
+    // type ``to_arr`` produces is complete.
+    fstrs_view& operator=(const fstrs_view& x);
     // The RELATIONAL members are the SCALAR half of the one comparison rule
     // (``_cmp_scalar_ok_v``, array_v2.h): forwarding to ``fstring_view``
     // compares this view as ONE CHARACTER, which is what that half means.
@@ -2336,6 +2347,20 @@ inline arr<fstring_dyn, 1> fstrs_view::to_arr() const {
     for (int i = 0; i < n; ++i)
         dst[i] = fstring_view(p + static_cast<size_t>(i) * elem, elem);
     return r;
+}
+
+// fstrs_view copy assignment — see the declaration's comment.
+inline fstrs_view& fstrs_view::operator=(const fstrs_view& x) {
+    if (this == &x) return *this;
+    auto v = x.to_arr();
+    const int n = static_cast<int>(count());
+    const int m = static_cast<int>(v.capacity());
+    const int k = n < m ? n : m;
+    for (int i = 0; i < k; ++i) {
+        fstring_view e(data() + static_cast<size_t>(i) * size(), size());
+        e = v.data()[i];
+    }
+    return *this;
 }
 
 // ── Flat character buffer of an array of OWNING dynamic strings ──

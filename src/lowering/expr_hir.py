@@ -340,6 +340,13 @@ class LowerContext:
     # (F2018 7.5.1.1), which is what this table exists to answer.
     struct_proc_components: Dict[str, Dict[str, tuple]] = field(default_factory=dict)
 
+    # ── The type DEFINITIONS themselves (from PassContext struct_defs) ──
+    # The same two file-keyed tables ``hir.finalize.struct_finals`` reads, for
+    # the questions no derived table above answers — e.g. whether a type
+    # declares default initialization at all (``lowering.final_hir``).
+    struct_defs: Dict[str, list] = field(default_factory=dict)
+    external_struct_defs: Dict[str, list] = field(default_factory=dict)
+
     # ── FORMAT labels for current unit (subset from FormatCollectorPass) ──
     format_labels: Dict[int, str] = field(default_factory=dict)  # label → format string
 
@@ -4858,7 +4865,8 @@ def _lower_function_call(expr: HirFunctionCall,
     # elemental classify their arguments identically.
     if sym and sym.is_elemental and _has_array_expr_arg(raw_args, ctx):
         return _lower_elemental_expr_call(name, raw_args, ctx,
-                                          local_name=expr.name.lower())
+                                          local_name=expr.name.lower(),
+                                          abi_args=list(expr.args or []))
 
     # ── Derived type constructor (structure constructor) ──
     # ``ctx.struct_types`` is keyed by the C++ struct name, so a source name
@@ -5247,7 +5255,8 @@ def _elemental_call_args(raw_args: List[Optional[HirExpr]], ctx: LowerContext,
                          loop_var: CppExpression,
                          names: Optional[Dict[int, str]] = None,
                          callee_params: Optional[list] = None,
-                         callee_name: str = "") -> list:
+                         callee_name: str = "",
+                         abi_classes: Optional[list] = None) -> list:
     """Build ABI call args: array args indexed by *loop_var*, scalars as-is.
 
     An argument that is an array EXPRESSION (a nested elemental intrinsic
@@ -5267,6 +5276,13 @@ def _elemental_call_args(raw_args: List[Optional[HirExpr]], ctx: LowerContext,
     value (measured: gap_dg_elemental_optional_args_3, whose
     ``INTEGER, OPTIONAL :: b`` dummy received ``&scalar_ptr`` and computed
     garbage elements).
+
+    The question is asked of the actual's DECLARED object
+    (``is_scalar_descriptor_type`` over the symbol's own type), and
+    *abi_classes* (``HirCallArg.arg_abi``, index-aligned with *raw_args*) is
+    the CALL CLASSIFIER's corroborating answer for a shape the declared type
+    does not name — the same authority the statement form's
+    ``wrap_call_arg`` consults, so the two call forms cannot disagree.
     """
     from src.hir.nodes import HirVariable as _HirVar
     gs = ctx.global_symbols
@@ -5296,20 +5312,28 @@ def _elemental_call_args(raw_args: List[Optional[HirExpr]], ctx: LowerContext,
             # opt2=opt)``, whose absent ``opt1`` slot emitted ``f2c_arg()``).
             call_args.append(CppLiteral(value="nullptr"))
             continue
-        if callee_params and _idx < len(callee_params):
+        _params = callee_params
+        if _params is None and callee_name:
+            _params = (ctx.callee_signatures.get(callee_name) or {}).get(
+                "params", [])
+        _is_descriptor_actual = bool(
+            abi_classes is not None and _idx < len(abi_classes)
+            and abi_classes[_idx] == "descriptor")
+        if not _is_descriptor_actual and _params and _idx < len(_params):
             # The DESCRIPTOR question is about the actual's DECLARED object
             # (``scalar_ptr<T>`` / ``fortran_char``), not the value type its
             # reference carries — the same distinction the call classifier
             # draws, so the same helper answers it.
-            from src.lowering.call_hir import (_callee_param_is_descriptor,
-                                               _call_arg_declared_type)
-            if is_scalar_descriptor_type(_call_arg_declared_type(a, ctx)):
-                from src.abi.call_lowering import descriptor_arg_object
-                call_args.append(descriptor_arg_object(
-                    lowered,
-                    _callee_param_is_descriptor(callee_params, _idx, ctx,
-                                                callee_name)))
-                continue
+            from src.lowering.call_hir import _call_arg_declared_type
+            _is_descriptor_actual = is_scalar_descriptor_type(
+                _call_arg_declared_type(a, ctx))
+        if _is_descriptor_actual:
+            from src.abi.call_lowering import descriptor_arg_object
+            from src.lowering.call_hir import _callee_param_is_descriptor
+            call_args.append(descriptor_arg_object(
+                lowered,
+                _callee_param_is_descriptor(_params, _idx, ctx, callee_name)))
+            continue
         call_args.append(CppF2CArg(inner=lowered, int_width=ctx.int_width, real_width=ctx.real_width))
     return call_args
 
@@ -5851,7 +5875,8 @@ def _is_literal_one(expr: Any) -> bool:
 
 
 def _elemental_loop_size_expr(raw_args: list, ctx: LowerContext,
-                              names: Optional[Dict[int, str]] = None
+                              names: Optional[Dict[int, str]] = None,
+                              combine: bool = True
                               ) -> CppExpression:
     """Loop bound for the f2c::ido elemental expansion.
 
@@ -5920,6 +5945,35 @@ def _elemental_loop_size_expr(raw_args: list, ctx: LowerContext,
         if isinstance(e, _HU):
             return _first_array_var(e.operand)
         return None
+
+    # ── An ABSENT optional array actual does not contribute a shape ──
+    # F2018 12.5.8.4: the elemental expansion walks the array actuals that ARE
+    # present, and every present one conforms with the others — so when an
+    # OPTIONAL array actual is among them the count is the LARGEST of their
+    # counts (an absent one answers 0 from its empty descriptor).  Without
+    # this the bound came from the FIRST array operand whatever its
+    # presence, and an absent optional array gave a zero-trip loop
+    # (measured: gap_dg_elemental_optional_args_6's ``fun1(arg1, arg2)``
+    # with ``arg1`` absent answered SIZE 0).
+    if combine:
+        _sizes: List[CppExpression] = []
+        _has_optional = False
+        for a in raw_args:
+            found = _first_array_var(a)
+            if found is None:
+                continue
+            if isinstance(found, _HirVar) and _is_optional_dummy(
+                    (found.name or "").lower(), ctx):
+                _has_optional = True
+            _s = _elemental_loop_size_expr([a], ctx, names, combine=False)
+            if isinstance(_s, CppLiteral) and str(_s.value) in ("0", "-1"):
+                continue
+            _sizes.append(_s)
+        if _has_optional and len(_sizes) > 1:
+            out = _sizes[0]
+            for _s in _sizes[1:]:
+                out = CppFunctionCall(name="std::max", args=[out, _s])
+            return out
 
     for a in raw_args:
         found = _first_array_var(a)
@@ -6112,8 +6166,16 @@ def _append_elemental_char_lengths(call_args: List[CppExpression],
 
 def _lower_elemental_expr_call(name: str, raw_args: List[Optional[HirExpr]],
                                ctx: LowerContext,
-                               local_name: str = "") -> CppExpression:
-    """Lower an elemental function call with array args → f2c::ido wrapper."""
+                               local_name: str = "",
+                               abi_args: Optional[list] = None
+                               ) -> CppExpression:
+    """Lower an elemental function call with array args → f2c::ido wrapper.
+
+    *abi_args* is the ``HirCallArg`` list the reference carried, when the
+    caller still has it: each element's ``arg_abi`` class is what tells a
+    scalar POINTER/ALLOCATABLE actual which object crosses the ABI (see
+    ``_elemental_call_args``).
+    """
     loop_var = CppVariableRef(name="_i")
 
     # ``_elemental_loop_size_expr`` (not the static-only ``_elemental_loop_size``
@@ -6138,8 +6200,10 @@ def _lower_elemental_expr_call(name: str, raw_args: List[Optional[HirExpr]],
     # CHARACTER) hands the callee one of two objects depending on the DUMMY
     # (F2018 15.5.2.4), so the callee's signature is what the argument
     # wrapper needs — see ``_elemental_call_args``.
-    call_args = _elemental_call_args(raw_args, ctx, loop_var, _operand_names,
-                                     _callee_params, name)
+    call_args = _elemental_call_args(
+        raw_args, ctx, loop_var, _operand_names, _callee_params, name,
+        abi_classes=[getattr(a, 'arg_abi', '') or '' for a in abi_args]
+        if abi_args is not None else None)
     # Trailing OPTIONAL dummies the source did not write still own an ABI
     # slot (a null pointer says "absent", F2018 15.5.2.12), and a shorter
     # list is a different C++ signature — ``f1(aa(_i))`` against a
@@ -8329,6 +8393,18 @@ def _is_array_value_expr(ea: Any, ctx: Optional["LowerContext"] = None) -> bool:
         _nm = resolve_rename((ea.name or "").lower(), ctx)
         _sym = ctx.global_symbols.get(_nm)
         if _sym is not None and getattr(_sym, 'is_elemental', False):
+            return _has_array_expr_arg(
+                [getattr(a, 'expr', a) for a in (ea.args or [])], ctx)
+    if isinstance(ea, _HFC) and ea.is_intrinsic and ctx is not None:
+        # The same rule for an intrinsic ELEMENTAL (F2018 10.1.5): this
+        # family is decided by the intrinsic table, not by a call's symbol.
+        # ``abs((/.../))`` used as an assumed-shape actual is an array
+        # VALUE like the constructor inside it (measured:
+        # gap_dg_array_constructor_10's bare ``abs((/ ... /))`` argument,
+        # which crossed as its data pointer while the constructor-wrapped
+        # forms — recognized by node kind — crossed as descriptors).
+        from src.intrinsics import ELEMENTAL_INTRINSICS as _ELEM
+        if (ea.name or "").upper() in _ELEM:
             return _has_array_expr_arg(
                 [getattr(a, 'expr', a) for a in (ea.args or [])], ctx)
     return False

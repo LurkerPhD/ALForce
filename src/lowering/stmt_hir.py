@@ -91,7 +91,29 @@ def lower_stmt(stmt: HirStmt, hu: HirUnit, ctx: LowerContext, declared: Dict[str
     Returns:
         List of CppStatement, or None if no-op (CONTINUE, FORMAT).
     """
-    stmts = _lower_stmt_impl(stmt, hu, ctx, declared, call_lowerer, flow_info)
+    # FINALIZATION (F2018 7.5.6.3 / 9.7.3.2).  The statement owns the
+    # entities its own execution finalizes — the variable an intrinsic
+    # assignment defines, and every nonpointer FUNCTION RESULT whose value it
+    # consumes (7.5.6.3(1),(3),(5)).  The hook lives HERE, at the entry every
+    # statement goes through, so a statement nested in a DO loop or an IF
+    # body is treated exactly like a top-level one; the pass's statement
+    # loop saw only top-level statements (measure: gap_dg_finalize_41's
+    # ``bits(i) = stuff_type(i)`` inside a DO never materialized its result).
+    from src.lowering.final_hir import (
+        finalization_around_statement as _fin_around)
+    _fin_pre, _fin_post, _fin_restore = _fin_around(stmt, ctx, declared,
+                                                    call_lowerer)
+    try:
+        stmts = _lower_stmt_impl(stmt, hu, ctx, declared, call_lowerer,
+                                 flow_info)
+    finally:
+        _fin_restore()
+    if _fin_pre or _fin_post:
+        out = list(_fin_pre)
+        if stmts:
+            out.extend(stmts)
+        out.extend(_fin_post)
+        stmts = out
     if stmts:
         src_loc = getattr(stmt, 'source_loc', None)
         for s in stmts:

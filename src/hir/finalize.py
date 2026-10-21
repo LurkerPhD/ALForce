@@ -31,9 +31,8 @@ matches a scalar entity.
 Deliberate limits of this first landing (each extended when a case demands
 it), stated here so a missing call is not mistaken for a rule:
 
-* only a BY-VALUE component (``CppNamedType``, itself possibly an array
-  component of the entity's rank) is followed; an allocatable/pointer
-  component of a finalizable type is not finalized yet;
+* only a BY-VALUE component is followed; an allocatable/pointer component of
+  a finalizable type is not finalized yet;
 * ``rank`` is the object's declared rank, so an ARRAY entity selects the
   array/elemental form only when the call site knows it is an array.
 """
@@ -41,11 +40,41 @@ it), stated here so a missing call is not mistaken for a rule:
 from __future__ import annotations
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from src.cpp_ir.cpp_types import CppNamedType
+from src.cpp_ir.cpp_types import CppArrayType, CppNamedType
 
 #: ``(final subroutine name, component path)`` — the path is empty when the
 #: entity itself is the actual argument.
 FinalAction = Tuple[str, Tuple[str, ...]]
+
+
+def by_value_component(mtype: Any) -> Tuple[str, int]:
+    """``(element type name, declared rank)`` of a by-value component.
+
+    A component's BY-VALUE form is its declared type: a scalar derived type
+    (rank 0) or a fixed-shape array of one (rank = its declared extents,
+    F2018 7.5.1 — a component's rank is its own).  The distinction matters
+    because a final subroutine is selected by the RANK it applies to
+    (7.5.3.2): ``type(foo) :: b(2)`` inside a scalar entity is a rank-1
+    entity whose finalization is ``foo``'s rank-1 (or elemental) subroutine,
+    not its scalar one.
+
+    ``("", -1)`` for a component that is not by-value — an ALLOCATABLE or
+    POINTER component (a descriptor, whose target is finalized by
+    deallocation) or a procedure component — so a caller skips it rather
+    than folding its descriptor's element type into the entity's sequence.
+    """
+    if isinstance(mtype, CppNamedType) and mtype.name:
+        return mtype.name, 0
+    if isinstance(mtype, CppArrayType):
+        extents = getattr(mtype, 'extents', None) or []
+        elem = getattr(mtype, 'element_type', None)
+        # Only a FIXED-shape array is a by-value member: its
+        # ``extents`` state the rank.  An owning ``f2c::arr`` member
+        # (allocatable) carries no extents and is not followed — its target
+        # is finalized when it is deallocated, not with the entity.
+        if extents and isinstance(elem, CppNamedType) and elem.name:
+            return elem.name, len(extents)
+    return "", -1
 
 
 def struct_finals(ctx: Any) -> Dict[str, List[str]]:
@@ -75,8 +104,8 @@ def finalization_actions(
         type_name: str, rank: int,
         finals_of: Callable[[str], List[str]],
         members_of: Callable[[str], Dict[str, Any]],
-        proc_rank: Optional[Callable[[str], int]] = None,
-        proc_is_elemental: Optional[Callable[[str], bool]] = None,
+        proc_rank: Optional[Callable[[str, str], int]] = None,
+        proc_is_elemental: Optional[Callable[[str, str], bool]] = None,
         _seen: Tuple[str, ...] = ()) -> List[FinalAction]:
     """The finalization sequence for a SCALAR or ``rank``-rank entity.
 
@@ -84,27 +113,32 @@ def finalization_actions(
     returns a type's declared final procedure names, and *members_of* returns
     a type's components as ``{component: CppType}`` — both keyed by the
     struct name.  *proc_rank* / *proc_is_elemental* answer for a final
-    procedure (see the module docstring); omitted, every final procedure is
-    taken as scalar and non-elemental.
+    procedure, and receive the name of the type that DECLARES it as their
+    second argument: a final subroutine is a module procedure of the module
+    containing its type (F2018 R454), so its declaration is read in that
+    module's scope rather than from a flat name-keyed table (see
+    ``final_hir._proc_symbol``).  Omitted, every final procedure is taken as
+    scalar and non-elemental.
 
     The result is in F2018 9.7.3.2 order: the entity's own final subroutine,
     its components' finalization in declaration order, then the parent
     component.
     """
-    proc_rank = proc_rank or (lambda _p: 0)
-    proc_is_elemental = proc_is_elemental or (lambda _p: False)
+    proc_rank = proc_rank or (lambda _p, _t: 0)
+    proc_is_elemental = proc_is_elemental or (lambda _p, _t: False)
     name = (type_name or '').lower()
     if not name or name in _seen:
         return []          # a cycle cannot exist by value; guard anyway
     actions: List[FinalAction] = []
 
-    own = applicable_final(finals_of(name), rank, proc_rank,
-                            proc_is_elemental)
+    own = applicable_final(finals_of(name), rank, name, proc_rank,
+                           proc_is_elemental)
     if own is not None:
         actions.append((own, ()))
 
     for member, mtype in (members_of(name) or {}).items():
-        if not isinstance(mtype, CppNamedType):
+        comp_name, comp_rank = by_value_component(mtype)
+        if comp_rank < 0:
             continue       # allocatable / pointer / array component: deferred
         # A component of an ARRAY entity is itself an array of that rank
         # (F2018 7.5.1), but its C++ member is one per ELEMENT — the array
@@ -115,7 +149,7 @@ def finalization_actions(
         if rank:
             continue
         for proc, path in finalization_actions(
-                mtype.name, 0, finals_of, members_of, proc_rank,
+                comp_name, comp_rank, finals_of, members_of, proc_rank,
                 proc_is_elemental, _seen + (name,)):
             actions.append((proc, (member,) + path))
     return actions
@@ -139,26 +173,29 @@ def is_finalizable(type_name: str,
     if finals_of(name):
         return True
     for mtype in (members_of(name) or {}).values():
-        if isinstance(mtype, CppNamedType) and is_finalizable(
-                mtype.name, finals_of, members_of, _seen + (name,)):
+        comp_name, comp_rank = by_value_component(mtype)
+        if comp_rank >= 0 and is_finalizable(
+                comp_name, finals_of, members_of, _seen + (name,)):
             return True
     return False
 
 
-def applicable_final(procs: List[str], rank: int,
-                      proc_rank: Callable[[str], int],
-                      proc_is_elemental: Callable[[str], bool]
+def applicable_final(procs: List[str], rank: int, type_name: str,
+                      proc_rank: Callable[[str, str], int],
+                      proc_is_elemental: Callable[[str, str], bool]
                       ) -> Optional[str]:
     """The declared final subroutine applicable to an entity of *rank*.
 
     F2018 7.5.3.2: a final subroutine has exactly one dummy, and the ones
     with a scalar dummy apply to an array entity only when ELEMENTAL.  The
     first applicable declaration wins (a type may declare one per rank).
+    *type_name* is the type declaring them, which is where *proc_rank* and
+    *proc_is_elemental* read each declaration.
     """
     for proc in procs or []:
-        r = proc_rank(proc)
+        r = proc_rank(proc, type_name)
         if r == rank:
             return proc
-        if rank > 0 and r == 0 and proc_is_elemental(proc):
+        if rank > 0 and r == 0 and proc_is_elemental(proc, type_name):
             return proc
     return None

@@ -54,10 +54,6 @@ from src.lowering.final_hir import scope_exit_finalization as _scope_exit_finali
 from src.lowering.final_hir import entry_finalization as _entry_finalization
 from src.lowering.final_hir import entry_default_init as _entry_default_init
 from src.lowering.intent_hir import entry_initialization as _entry_initialization
-from src.lowering.final_hir import (
-    finalize_object as _finalize_object,
-    is_finalizable_type as _is_finalizable_type,
-)
 from src.lowering.decl_hir import build_implicit_decls as _build_implicit_decls
 from src.lowering.common_hir import build_common_bindings as _build_common_bindings
 from src.lowering.common_hir import collect_unit_common_order as _collect_unit_common_order
@@ -1045,6 +1041,7 @@ class LowerToCppIRPass(Pass):
             self._temp_do_trip_counter = self._lctx_cache.do_trip_counter
             self._temp_char_ret_counter = self._lctx_cache.char_ret_temp_counter
             self._temp_select_counter = self._lctx_cache.select_counter
+            self._temp_fin_counter = self._lctx_cache.temp_fin_counter
 
     def _invalidate_lctx(self) -> None:
         """Discard the per-unit LowerContext cache.
@@ -1252,6 +1249,7 @@ class LowerToCppIRPass(Pass):
             do_trip_counter=self._temp_do_trip_counter,
             char_ret_temp_counter=self._temp_char_ret_counter,
             select_counter=self._temp_select_counter,
+            temp_fin_counter=self._temp_fin_counter,
         )
 
     def _equiv_groups_for(self, ctx_pass: PassContext, file_id: str,
@@ -6178,271 +6176,15 @@ class LowerToCppIRPass(Pass):
             self._collect_data_stmt(stmt, hu, ctx)
 
         # ── Delegate to stmt_hir ──
+        # The statement-level FINALIZATION sites (F2018 7.5.6.3) are applied
+        # by ``stmt_hir.lower_stmt`` itself, so a statement nested in a DO or
+        # IF body gets them too — see ``lowering.final_hir``.
         do_flow_by_key = getattr(self, '_do_flow_by_key', {}) or {}
         lctx = self._build_lower_ctx()
-        # FINAL around an intrinsic assignment (F2018 7.5.6.3 / 9.7.3.2):
-        # the RHS is evaluated first, then the variable is finalized, then
-        # the assignment stores — and a function result of a finalizable
-        # type is finalized after the statement.  The HIR statement is
-        # rewritten for the duration of the lowering and restored
-        # afterwards (the HIR is an analysis product; lowering must not
-        # consume it).
-        pre, post, restore = self._finalization_around_assign(stmt, lctx,
-                                                             declared)
-        try:
-            lowered = _lower_stmt(stmt, hu, lctx, declared,
-                                  call_lowerer=_lower_call,
-                                  flow_info=do_flow_by_key)
-        finally:
-            restore()
-        if not pre and not post:
-            return lowered
-        out = list(pre)
-        if lowered:
-            out.extend(lowered)
-        out.extend(post)
-        return out
-
-    def _finalization_around_assign(self, stmt: Any, lctx: LowerContext,
-                                    declared: Dict[str, Any]
-                                    ) -> Tuple[List[CppStatement],
-                                               List[CppStatement],
-                                               Callable[[], None]]:
-        """Statements finalizing what an intrinsic assignment finalizes.
-
-        Returns ``(pre, post, restore)``: *pre* runs before the assignment,
-        *post* after it, and *restore* puts the HIR statement back.  Only an
-        INTRINSIC assignment is handled here — a defined one was already
-        rewritten to a ``HirCall`` by ``OperatorOverloadResolvePass``, whose
-        ``INTENT(OUT)`` dummy is finalized by the callee (F2018 9.7.3.2),
-        and whose function-result temporary is finalized at the call site.
-
-        The rules implemented are the ones a case demanded; each restriction
-        below is a case not yet handled rather than a semantic decision:
-
-        * the target must be a bare local variable of a scalar derived type.
-          An array or a component/member target is left alone; an
-          ALLOCATABLE target is finalized only when allocated (7.5.6.3(1)),
-          so its calls sit inside an ``allocated`` guard.
-        * the RHS function result is materialized into a temporary only when
-          its type is finalizable — that is when the statement owes it a
-          call.
-        """
-        from src.hir.nodes import (HirAssignment, HirCall, HirCallArg,
-                                   HirFunctionCall, HirVariable)
-        from src.cpp_ir.cpp_types import CppNamedType
-        from src.cpp_ir.nodes import CppIf, CppVarDecl
-
-        # A DEFINED assignment is a CALL to the specific, not a store: the
-        # left-hand variable is the callee's INTENT(OUT)/INTENT(INOUT) dummy,
-        # so the callee finalizes it (8.5.10) and the call site must not.
-        # The statement still owns its function-result temporary.
-        if isinstance(stmt, HirCall):
-            if not getattr(stmt, 'is_defined_assignment', False) \
-                    or len(stmt.args or []) < 2:
-                return [], [], lambda: None
-            return self._finalize_assignment_value(
-                stmt.args[1].expr,
-                lambda _old, new: setattr(stmt.args[1], 'expr', new),
-                lctx,
-                target_type=getattr(stmt.args[0].expr, 'cpp_type', None))
-
-        if not isinstance(stmt, HirAssignment):
-            return [], [], lambda: None
-        if getattr(stmt, 'is_stmt_func', False) or \
-                getattr(stmt, 'is_assign_stmt', False):
-            return [], [], lambda: None
-        tgt = getattr(stmt, 'target', None)
-        val = getattr(stmt, 'value', None)
-        if not isinstance(tgt, HirVariable) or not tgt.name:
-            # An ARRAY SECTION target (``b(2:3) = c``) is a designator of
-            # finalizable elements too, and F2018 7.5.6.3(1) finalizes the
-            # variable the assignment defines — here, the SECTION, which the
-            # rank-N final subroutine receives whole.  Measured:
-            # gap_dg_finalize_40's ``b(2:3) = c`` never called the rank-1
-            # final, so ``final_calls`` stayed 0.
-            pre_sec = self._finalize_section_target(tgt, declared, lctx)
-            return pre_sec, [], lambda: None
-
-        pre: List[CppStatement] = []
-        post: List[CppStatement] = []
-        restore = lambda: None  # noqa: E731
-
-        # (a) and (b) share the target's declaration: the finalizable TYPE of
-        #     the left-hand object is what 7.5.6.3(3) tests the function
-        #     result against, and for an ALLOCATABLE target that type is the
-        #     descriptor's element, not the descriptor.
-        tsym = (lctx.global_symbols.lookup_current(tgt.name)
-                if lctx.global_symbols else None)
-        ttype: Optional[CppType] = (declared.get(tgt.name.lower())
-                                    or getattr(tsym, 'cpp_type', None))
-        is_alloc = getattr(tsym, 'is_allocatable', False)
-        from src.hir.owning import descriptor_element_type as _det
-        elem: Optional[CppType]
-        if isinstance(ttype, CppArrayType):
-            # An ARRAY entity selects the final subroutine applicable to its
-            # RANK (F2018 7.5.3.2(3)).
-            rank = len(ttype.extents) or 1
-            elem = ttype.element_type
-        else:
-            rank = 0
-            elem = _det(ttype) if is_alloc else ttype
-
-        # (a) a finalizable function result on the RHS → a named temporary
-        #     finalized AFTER the assignment (F2018 7.5.6.3(3)).
-        pre_val, post_val, restore = self._finalize_assignment_value(
-            val, lambda _old, new: setattr(stmt, 'value', new), lctx,
-            target_type=elem)
-        pre.extend(pre_val)
-        post.extend(post_val)
-
-        # (b) the variable itself, finalized before the assignment stores
-        #     (F2018 7.5.6.3(1): an unallocated ALLOCATABLE is exempt).
-        # The declared type comes from the lowering's per-unit ``declared``
-        # map (the flat symbol view cannot answer a name two units declare),
-        # and the attributes from the current unit's scope.  An ALLOCATABLE
-        # target IS finalized when it is allocated — the exemption is the
-        # unallocated state, a run-time fact — so its calls are guarded by
-        # ``f2c::allocated``; the descriptor's own assignment then stores
-        # into the existing (or freshly allocated) storage.  A scalar
-        # POINTER is not finalized: pointer assignment is a different
-        # statement, and it never reaches this branch.
-        if isinstance(elem, CppNamedType) and ttype is not None \
-                and not getattr(tsym, 'is_f90_pointer', False) \
-                and _is_finalizable_type(lctx, elem.name):
-            calls = _finalize_object(tgt.name, ttype, rank, lctx, _lower_call,
-                                     sequence_type=elem)
-            if calls and is_alloc:
-                cond = lower_expr(
-                    HirFunctionCall(
-                        name='allocated',
-                        args=[HirCallArg(expr=HirVariable(
-                            name=tgt.name, cpp_type=ttype))],
-                        is_intrinsic=True),
-                    lctx)
-                pre.append(CppIf(cond_obj=cond, then_body=calls))
-            else:
-                pre.extend(calls)
-        return pre, post, restore
-
-    def _finalize_section_target(self, tgt: Any, declared: Dict[str, Any],
-                                 lctx: LowerContext) -> List[CppStatement]:
-        """Statements finalizing an ARRAY SECTION the assignment defines.
-
-        F2018 7.5.6.3(1) finalizes the variable before the store, and for
-        ``b(2:3) = c`` that variable is the SECTION: its elements are the
-        ones being replaced, and the RANK-N final subroutine is the one taken
-        (F2018 9.7.3.2).  The section designator is read for what it IS —
-        the number of range subscripts states its rank (a scalar subscript
-        drops its dimension) — and handed to ``finalize_expression``.
-
-        ``[]`` for anything else: a scalar-subscripted element is a
-        different designator (``b(2) = c`` defines one element, whose
-        rank-0 final the existing object path states).
-        """
-        from src.hir.nodes import HirArrayRef, HirSubstringRef
-        from src.cpp_ir.cpp_types import (CppArrayType as _ArrT,
-                                          CppNamedType as _NamedT)
-        from src.lowering.final_hir import finalize_expression as _fin_expr
-
-        if not isinstance(tgt, (HirArrayRef, HirSubstringRef)):
-            return []
-        if not tgt.name:
-            return []
-        if isinstance(tgt, HirSubstringRef):
-            # A rank-ONE section is spelled as the substring node by the
-            # parser (the same node the whole runtime treats as a 1-D
-            # section), so its section-ness is that a range is written.
-            if tgt.start is None and tgt.end is None:
-                return []
-            rank = 1
-        else:
-            idx = getattr(tgt, 'indices', None) or []
-            rank = sum(1 for i in idx if isinstance(i, (list, tuple)))
-        if rank <= 0:
-            return []
-        arr_t = declared.get(tgt.name.lower())
-        if not isinstance(arr_t, _ArrT):
-            return []
-        elem = arr_t.element_type
-        if not isinstance(elem, _NamedT)                 or not _is_finalizable_type(lctx, elem.name):
-            return []
-        return _fin_expr(tgt, elem.name, rank, lctx, _lower_call)
-
-    def _finalize_assignment_value(self, val: Any, set_expr: Callable,
-                                   lctx: LowerContext,
-                                   target_type: Any = None
-                                   ) -> Tuple[List[CppStatement],
-                                              List[CppStatement],
-                                              Callable[[], None]]:
-        """Materialize a finalizable FUNCTION RESULT and finalize it after.
-
-        *val* is the assignment's right-hand expression and *set_expr(old,
-        new)* replaces it, returning the previous node (used to put it back).
-        F2018 7.5.6.3(3): the value assigned is a temporary of the function's
-        result type, and that temporary is finalized once the assignment has
-        completed.  Returns ``(pre, post, restore)``.
-
-        Only a SCALAR result is materialized.  An ELEMENTAL function over an
-        array lowers to a generator (``f2c::ido``), not to a value, so the
-        temporary this rule wants does not exist at that point — the array
-        case is left to a later landing rather than emitted as invalid C++
-        (measured: gap_dg_finalize_55).
-
-        A STRUCTURE CONSTRUCTOR parses as a call node but is not a function
-        reference (F2018 7.5.10), so 7.5.6.3(3) does not reach it and no
-        temporary is finalized — the distinction is the one the expression
-        lowerer already makes (``derived_type_name(name) in struct_types``).
-        The reference compiler agrees under its default ``-std=gnu``, which
-        is the dialect these fixtures are checked in (measured:
-        gap_dg_finalize_38's ``ThyType2 = simple(99)`` takes one final call,
-        not two).
-        """
-        from src.hir.nodes import HirCallArg, HirFunctionCall, HirVariable
-        from src.cpp_ir.cpp_types import (
-            CppNamedType, is_scalar_descriptor_type)
-        from src.cpp_ir.nodes import CppIf, CppVarDecl
-        from src.abi.mangle import derived_type_name
-        from src.hir.owning import descriptor_element_type
-
-        if not isinstance(val, HirFunctionCall):
-            return [], [], lambda: None
-        if derived_type_name(val.name or '') in (lctx.struct_types or {}):
-            return [], [], lambda: None
-        if not isinstance(target_type, CppNamedType):
-            return [], [], lambda: None
-        rt: Optional[CppType] = getattr(val, 'cpp_type', None)
-        if rt is None:
-            return [], [], lambda: None
-        # An ALLOCATABLE function result is a ``scalar_ptr`` descriptor: the
-        # temporary is the descriptor (that is what the callee returns), and
-        # the final subroutine belongs to its POINTEE — invoked only when the
-        # result is allocated, the same run-time fact the target's own
-        # finalization is guarded by.
-        is_desc = is_scalar_descriptor_type(rt)
-        rt_elem: Optional[CppType] = descriptor_element_type(rt) if is_desc else rt
-        if not isinstance(rt_elem, CppNamedType) \
-                or not _is_finalizable_type(lctx, rt_elem.name):
-            return [], [], lambda: None
-        self._temp_fin_counter += 1
-        tmp = f"_f2c_fin_{self._temp_fin_counter}"
-        init = lower_expr(val, lctx)
-        if init is None:
-            return [], [], lambda: None
-        saved = set_expr(None, HirVariable(name=tmp, cpp_type=rt))
-        pre: List[CppStatement] = [
-            CppVarDecl(name=tmp, type=rt, init_expr=init)]
-        post = _finalize_object(tmp, rt, 0, lctx, _lower_call,
-                                sequence_type=rt_elem)
-        if post and is_desc:
-            cond = lower_expr(
-                HirFunctionCall(
-                    name='allocated',
-                    args=[HirCallArg(expr=HirVariable(name=tmp, cpp_type=rt))],
-                    is_intrinsic=True),
-                lctx)
-            post = [CppIf(cond_obj=cond, then_body=post)]
-        return pre, post, lambda: set_expr(None, saved)
+        lowered = _lower_stmt(stmt, hu, lctx, declared,
+                              call_lowerer=_lower_call,
+                              flow_info=do_flow_by_key)
+        return lowered
 
     def _collect_data_stmt(self, stmt: Any, hu: Any,
                            ctx: PassContext) -> None:

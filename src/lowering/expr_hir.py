@@ -271,6 +271,14 @@ class LowerContext:
     # the audit-round-5 reason recorded on do_trip_counter.
     select_counter: int = 0
 
+    # Monotonic counter for the ``_f2c_fin_<n>`` temporaries a finalizable
+    # FUNCTION RESULT is materialized into (``lowering.final_hir``).  A fixed
+    # name would collide across two such statements in one Fortran scope for
+    # the ``_do_it_<n>`` reason above; seeded from and harvested back to
+    # ``LowerToCppIRPass._temp_fin_counter`` so an ENTRY body and its
+    # label-copy tail continue one sequence.
+    temp_fin_counter: int = 0
+
     # Fortran names whose C++ binding is currently SHADOWED by a
     # ``SELECT TYPE`` branch's typed view (F2018 11.1.3: inside a branch the
     # associate name has the guard's declared type).  The shadow is a C++
@@ -5600,6 +5608,20 @@ def _has_array_expr_arg(raw_args: List[Any], ctx: LowerContext) -> bool:
                 return any(_is_array_expr(a.expr if isinstance(a, _HirCallArg) else a)
                            for a in e.args)
             if not e.is_intrinsic:
+                # An ELEMENTAL procedure is elemental whoever declares it —
+                # F2018 15.8.2 makes no distinction between an intrinsic and
+                # a user's ELEMENTAL function — so a reference whose actuals
+                # are array expressions denotes an array too.  Without this a
+                # NESTED user elemental call was a SCALAR to its caller:
+                # ``elem2(elem(y), elem(y))`` became a scalar call with two
+                # generators as actuals, so the outer expansion (and the
+                # finalization of its result) never happened (measured:
+                # gap_dg_finalize_55).
+                _csym = gs.get(resolve_rename((e.name or "").lower(), ctx))
+                if _csym is not None and getattr(_csym, 'is_elemental', False):
+                    return any(_is_array_expr(
+                        a.expr if isinstance(a, _HirCallArg) else a)
+                        for a in e.args)
                 # An ARRAY-VALUED user function's reference is an array
                 # expression: ``same(["b"])`` (ArrayResultPass is the
                 # authority for which functions those are).
@@ -5718,6 +5740,35 @@ def _elementalize_expr(expr: Optional[HirExpr], ctx: LowerContext,
                                                      loop_var, names))
     if isinstance(expr, _HFC) and not expr.is_intrinsic:
         _nm = resolve_rename((expr.name or "").lower(), ctx)
+        _esym = gs.get(_nm)
+        _raw_args = [getattr(a, 'expr', a) for a in (expr.args or [])]
+        if _esym is not None and getattr(_esym, 'is_elemental', False) \
+                and _has_array_expr_arg(_raw_args, ctx):
+            # A NESTED user ELEMENTAL reference over array operands is an
+            # array expression itself (F2018 15.8.2 — elemental semantics
+            # make no distinction between an intrinsic and a user's
+            # ELEMENTAL function), so its ELEMENT is that same call applied
+            # to the operands' elements.  Without this branch the reference
+            # fell through to the whole-array lowering and each iteration's
+            # value became a GENERATOR over the whole array
+            # (``elem2(elem(y), elem(y))`` inside an expansion emitted two
+            # nested ``f2c::ido`` calls as actuals — measured:
+            # gap_dg_finalize_55).
+            _eparams = (ctx.callee_signatures.get(_nm) or {}).get("params", [])
+            _eargs = _elemental_call_args(
+                _raw_args, ctx, loop_var, names, _eparams, _nm,
+                abi_classes=[getattr(a, 'arg_abi', '') or ''
+                             for a in (expr.args or [])])
+            _append_elemental_char_lengths(_eargs, _nm, ctx)
+            from src.lowering.call_hir import _pad_call_args as _pca2
+            _eargs = _pca2(_eargs, len(_raw_args), _nm, ctx, _eparams)
+            _child = contained_ident(_nm, ctx)
+            if _child is not None:
+                return CppFunctionCall(name=_child, args=_eargs)
+            return CppF2CAbiCall(
+                name=_nm, args=_eargs,
+                mod_name=module_proc_owner(expr.name or _nm, ctx),
+                symbol=call_symbol_override(_nm, ctx))
         if _nm in (ctx.assumed_char_returns or set()):
             # A CHARACTER*(*) elemental result: its value is a buffer the
             # CALL SITE owns, so the buffer must be materialized once for

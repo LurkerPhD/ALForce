@@ -5825,7 +5825,11 @@ class LowerToCppIRPass(Pass):
             hu, self._build_lower_ctx(), _lower_call))
         # ...and on ENTRY, the INTENT(OUT) dummies become undefined and are
         # finalized before any executable statement runs (F2018 8.5.10 /
-        # 9.7.3.2).  Prepended: an entry action precedes the body.
+        # 9.7.3.2).  Prepended: an entry action precedes the body.  A
+        # derived-type dummy is additionally given the partial definition
+        # 8.5.10 mandates (default-initialized components defined,
+        # allocatable components deallocated) — those actions run before the
+        # finalization of the same dummy.
         entry = _entry_finalization(hu, self._build_lower_ctx(), _lower_call)
         # An INTENT(OUT) dummy of a type with default initialization is then
         # DEFINED with that default — after the finalization above, since the
@@ -5916,18 +5920,18 @@ class LowerToCppIRPass(Pass):
         The rules implemented are the ones a case demanded; each restriction
         below is a case not yet handled rather than a semantic decision:
 
-        * the target must be a bare local variable of a non-allocatable,
-          scalar derived type — an array, an ALLOCATABLE (which is finalized
-          only when allocated, 7.5.6.3(1)) or a component/member target is
-          left alone;
+        * the target must be a bare local variable of a scalar derived type.
+          An array or a component/member target is left alone; an
+          ALLOCATABLE target is finalized only when allocated (7.5.6.3(1)),
+          so its calls sit inside an ``allocated`` guard.
         * the RHS function result is materialized into a temporary only when
           its type is finalizable — that is when the statement owes it a
           call.
         """
-        from src.hir.nodes import (HirAssignment, HirCall, HirFunctionCall,
-                                   HirVariable)
+        from src.hir.nodes import (HirAssignment, HirCall, HirCallArg,
+                                   HirFunctionCall, HirVariable)
         from src.cpp_ir.cpp_types import CppNamedType
-        from src.cpp_ir.nodes import CppVarDecl
+        from src.cpp_ir.nodes import CppIf, CppVarDecl
 
         # A DEFINED assignment is a CALL to the specific, not a store: the
         # left-hand variable is the callee's INTENT(OUT)/INTENT(INOUT) dummy,
@@ -5964,11 +5968,31 @@ class LowerToCppIRPass(Pass):
         post: List[CppStatement] = []
         restore = lambda: None  # noqa: E731
 
+        # (a) and (b) share the target's declaration: the finalizable TYPE of
+        #     the left-hand object is what 7.5.6.3(3) tests the function
+        #     result against, and for an ALLOCATABLE target that type is the
+        #     descriptor's element, not the descriptor.
+        tsym = (lctx.global_symbols.lookup_current(tgt.name)
+                if lctx.global_symbols else None)
+        ttype: Optional[CppType] = (declared.get(tgt.name.lower())
+                                    or getattr(tsym, 'cpp_type', None))
+        is_alloc = getattr(tsym, 'is_allocatable', False)
+        from src.hir.owning import descriptor_element_type as _det
+        elem: Optional[CppType]
+        if isinstance(ttype, CppArrayType):
+            # An ARRAY entity selects the final subroutine applicable to its
+            # RANK (F2018 7.5.3.2(3)).
+            rank = len(ttype.extents) or 1
+            elem = ttype.element_type
+        else:
+            rank = 0
+            elem = _det(ttype) if is_alloc else ttype
+
         # (a) a finalizable function result on the RHS → a named temporary
         #     finalized AFTER the assignment (F2018 7.5.6.3(3)).
         pre_val, post_val, restore = self._finalize_assignment_value(
             val, lambda _old, new: setattr(stmt, 'value', new), lctx,
-            target_type=(declared or {}).get(tgt.name.lower()))
+            target_type=elem)
         pre.extend(pre_val)
         post.extend(post_val)
 
@@ -5976,15 +6000,29 @@ class LowerToCppIRPass(Pass):
         #     (F2018 7.5.6.3(1): an unallocated ALLOCATABLE is exempt).
         # The declared type comes from the lowering's per-unit ``declared``
         # map (the flat symbol view cannot answer a name two units declare),
-        # and the attributes from the current unit's scope.
-        tsym = (lctx.global_symbols.lookup_current(tgt.name)
-                if lctx.global_symbols else None)
-        ttype = declared.get(tgt.name.lower()) or getattr(tsym, 'cpp_type', None)
-        if isinstance(ttype, CppNamedType) \
-                and not getattr(tsym, 'is_allocatable', False) \
-                and not getattr(tsym, 'is_array', False) \
-                and _is_finalizable_type(lctx, ttype.name):
-            pre.extend(_finalize_object(tgt.name, ttype, 0, lctx, _lower_call))
+        # and the attributes from the current unit's scope.  An ALLOCATABLE
+        # target IS finalized when it is allocated — the exemption is the
+        # unallocated state, a run-time fact — so its calls are guarded by
+        # ``f2c::allocated``; the descriptor's own assignment then stores
+        # into the existing (or freshly allocated) storage.  A scalar
+        # POINTER is not finalized: pointer assignment is a different
+        # statement, and it never reaches this branch.
+        if isinstance(elem, CppNamedType) and ttype is not None \
+                and not getattr(tsym, 'is_f90_pointer', False) \
+                and _is_finalizable_type(lctx, elem.name):
+            calls = _finalize_object(tgt.name, ttype, rank, lctx, _lower_call,
+                                     sequence_type=elem)
+            if calls and is_alloc:
+                cond = lower_expr(
+                    HirFunctionCall(
+                        name='allocated',
+                        args=[HirCallArg(expr=HirVariable(
+                            name=tgt.name, cpp_type=ttype))],
+                        is_intrinsic=True),
+                    lctx)
+                pre.append(CppIf(cond_obj=cond, then_body=calls))
+            else:
+                pre.extend(calls)
         return pre, post, restore
 
     def _finalize_section_target(self, tgt: Any, declared: Dict[str, Any],
@@ -6050,18 +6088,41 @@ class LowerToCppIRPass(Pass):
         temporary this rule wants does not exist at that point — the array
         case is left to a later landing rather than emitted as invalid C++
         (measured: gap_dg_finalize_55).
+
+        A STRUCTURE CONSTRUCTOR parses as a call node but is not a function
+        reference (F2018 7.5.10), so 7.5.6.3(3) does not reach it and no
+        temporary is finalized — the distinction is the one the expression
+        lowerer already makes (``derived_type_name(name) in struct_types``).
+        The reference compiler agrees under its default ``-std=gnu``, which
+        is the dialect these fixtures are checked in (measured:
+        gap_dg_finalize_38's ``ThyType2 = simple(99)`` takes one final call,
+        not two).
         """
-        from src.hir.nodes import HirFunctionCall, HirVariable
-        from src.cpp_ir.cpp_types import CppNamedType
-        from src.cpp_ir.nodes import CppVarDecl
+        from src.hir.nodes import HirCallArg, HirFunctionCall, HirVariable
+        from src.cpp_ir.cpp_types import (
+            CppNamedType, is_scalar_descriptor_type)
+        from src.cpp_ir.nodes import CppIf, CppVarDecl
+        from src.abi.mangle import derived_type_name
+        from src.hir.owning import descriptor_element_type
 
         if not isinstance(val, HirFunctionCall):
             return [], [], lambda: None
+        if derived_type_name(val.name or '') in (lctx.struct_types or {}):
+            return [], [], lambda: None
         if not isinstance(target_type, CppNamedType):
             return [], [], lambda: None
-        rt = getattr(val, 'cpp_type', None)
-        if not isinstance(rt, CppNamedType) \
-                or not _is_finalizable_type(lctx, rt.name):
+        rt: Optional[CppType] = getattr(val, 'cpp_type', None)
+        if rt is None:
+            return [], [], lambda: None
+        # An ALLOCATABLE function result is a ``scalar_ptr`` descriptor: the
+        # temporary is the descriptor (that is what the callee returns), and
+        # the final subroutine belongs to its POINTEE — invoked only when the
+        # result is allocated, the same run-time fact the target's own
+        # finalization is guarded by.
+        is_desc = is_scalar_descriptor_type(rt)
+        rt_elem: Optional[CppType] = descriptor_element_type(rt) if is_desc else rt
+        if not isinstance(rt_elem, CppNamedType) \
+                or not _is_finalizable_type(lctx, rt_elem.name):
             return [], [], lambda: None
         self._temp_fin_counter += 1
         tmp = f"_f2c_fin_{self._temp_fin_counter}"
@@ -6071,7 +6132,16 @@ class LowerToCppIRPass(Pass):
         saved = set_expr(None, HirVariable(name=tmp, cpp_type=rt))
         pre: List[CppStatement] = [
             CppVarDecl(name=tmp, type=rt, init_expr=init)]
-        post = _finalize_object(tmp, rt, 0, lctx, _lower_call)
+        post = _finalize_object(tmp, rt, 0, lctx, _lower_call,
+                                sequence_type=rt_elem)
+        if post and is_desc:
+            cond = lower_expr(
+                HirFunctionCall(
+                    name='allocated',
+                    args=[HirCallArg(expr=HirVariable(name=tmp, cpp_type=rt))],
+                    is_intrinsic=True),
+                lctx)
+            post = [CppIf(cond_obj=cond, then_body=post)]
         return pre, post, lambda: set_expr(None, saved)
 
     def _collect_data_stmt(self, stmt: Any, hu: Any,

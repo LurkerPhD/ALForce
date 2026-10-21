@@ -31,8 +31,9 @@ matches a scalar entity.
 Deliberate limits of this first landing (each extended when a case demands
 it), stated here so a missing call is not mistaken for a rule:
 
-* only a BY-VALUE scalar component (``CppNamedType``) is followed; an
-  allocatable/pointer component of a finalizable type is not finalized yet;
+* only a BY-VALUE component (``CppNamedType``, itself possibly an array
+  component of the entity's rank) is followed; an allocatable/pointer
+  component of a finalizable type is not finalized yet;
 * ``rank`` is the object's declared rank, so an ARRAY entity selects the
   array/elemental form only when the call site knows it is an array.
 """
@@ -105,6 +106,14 @@ def finalization_actions(
     for member, mtype in (members_of(name) or {}).items():
         if not isinstance(mtype, CppNamedType):
             continue       # allocatable / pointer / array component: deferred
+        # A component of an ARRAY entity is itself an array of that rank
+        # (F2018 7.5.1), but its C++ member is one per ELEMENT — the array
+        # finalizer this rank would select expects a container of them.  The
+        # element-wise walk such an entity needs is not implemented, so the
+        # components of an array entity are left unfinalized rather than
+        # handed a pointer to the first element's member as if it were one.
+        if rank:
+            continue
         for proc, path in finalization_actions(
                 mtype.name, 0, finals_of, members_of, proc_rank,
                 proc_is_elemental, _seen + (name,)):

@@ -5440,7 +5440,8 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
     def _shape_resize(target: CppExpression,
                       own_bounds: List[CppExpression],
                       obj_type: Optional[Any],
-                      operand: Optional[CppExpression]
+                      operand: Optional[CppExpression],
+                      is_allocatable: bool = False
                       ) -> Optional[CppExpression]:
         """The ALLOCATE's resize — chosen from the object's OWN representation.
 
@@ -5505,6 +5506,16 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
             return CppFunctionCall(
                 name=resize_like_fn_name(), args=[target, operand])
         if not opt_is_shaped_array or operand is None:
+            # An ALLOCATABLE scalar takes the entry point that reports the
+            # already-allocated ERROR CONDITION (F2018 7.5.6.3): the same
+            # container also represents a POINTER, whose re-ALLOCATE is not
+            # an error, so the statement's own attribute decides which rule
+            # applies (gap_dg_allocatable_scalar_6's second
+            # ``ALLOCATE(a, STAT=)``).
+            from src.cpp_ir.cpp_types import is_scalar_descriptor_type
+            if is_allocatable and is_scalar_descriptor_type(obj_type):
+                return CppMethodCall(target=target, method="resize_alloc",
+                                     args=own_bounds)
             return CppMethodCall(target=target, method="resize", args=own_bounds)
         return CppFunctionCall(
             name=resize_like_fn_name(), args=[target, operand])
@@ -5708,10 +5719,14 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
         # (gap_allocate_type_spec_raw_name).
         tgt_ref = _alloc_target_ref(alloc.name, ctx)
         _obj_type = _alloc_object_decl_type(None, alloc.name, ctx)
+        _asym = (ctx.global_symbols.lookup_current(alloc.name.lower())
+                 if ctx.global_symbols and alloc.name else None)
         _pre, _operand = _source_operand(_obj_type, dim_exprs,
                                          alloc.char_len is not None)
         stmts.extend(_pre)
-        _shape_stmt(_shape_resize(tgt_ref, dim_exprs, _obj_type, _operand))
+        _shape_stmt(_shape_resize(
+            tgt_ref, dim_exprs, _obj_type, _operand,
+            bool(getattr(_asym, 'is_allocatable', False))))
         # The element LENGTH a deferred-length CHARACTER array takes from the
         # alloc-opt (SOURCE= or MOLD=) is applied BEFORE the copy, whose
         # assignment keeps each element's width — and only when the ALLOCATE
@@ -5774,6 +5789,63 @@ def _alloc_errmsg_stmt(errmsg: Any, stat_ref: Optional[CppVariableRef],
                 args=[CppVariableRef(name=stat_ref.name)])))])
 
 
+def _deallocate_finalization(tgt: Any, name: str, obj_type: Optional[Any],
+                             ctx: LowerContext) -> List[CppStatement]:
+    """The calls F2018 9.7.3.2 owes an object being DEALLOCATEd.
+
+    The sequence comes from the type's declaration (``final_hir``); this
+    function only states WHERE it sits — before the release, and only when
+    the object is allocated (an unallocated DEALLOCATE is an error condition
+    and finalizes nothing).  The actual is spelled as the DESCRIPTOR object
+    when the declaration made one (``f2c::scalar_ptr<T>``): the final
+    subroutine's dummy is a plain derived type, so the classifier's
+    ``descriptor`` arm hands the callee the pointee.
+
+    The designator must be a bare variable: a component or element target
+    would need the walk over its elements, which the caller skips (the
+    statement's own ``targets`` entry is not a variable).
+    """
+    from src.lowering.final_hir import finalize_object, is_finalizable_type
+    from src.hir.owning import descriptor_element_type
+    from src.cpp_ir.cpp_types import CppNamedType
+    from src.hir.nodes import HirVariable as _HV
+    from src.lowering.call_hir import lower_call as _lower_call
+
+    if obj_type is None:
+        return []
+    # An ARRAY entity selects the final subroutine applicable to its RANK
+    # (F2018 7.5.3.2(3)); a scalar one is the rank-0 case.
+    if isinstance(obj_type, CppArrayType):
+        rank = len(obj_type.extents) or 1
+        elem = obj_type.element_type
+    else:
+        rank = 0
+        elem = descriptor_element_type(obj_type)
+    if not isinstance(elem, CppNamedType):
+        return []
+    if not is_finalizable_type(ctx, elem.name):
+        return []
+    # The designator, when there is one; otherwise the statement's own NAME
+    # (the parser leaves ``targets`` unset for a bare identifier).
+    if isinstance(tgt, _HV) and tgt.name:
+        base = tgt.name
+    elif not tgt and name and '%' not in name and '(' not in name:
+        base = name
+    else:
+        return []
+    calls = finalize_object(base, obj_type, rank, ctx, _lower_call,
+                            sequence_type=elem)
+    if not calls:
+        return []
+    cond = lower_expr(
+        HirFunctionCall(
+            name='allocated',
+            args=[HirCallArg(expr=_HV(name=base, cpp_type=obj_type))],
+            is_intrinsic=True),
+        ctx)
+    return [CppIf(cond_obj=cond, then_body=calls)]
+
+
 def _lower_hir_deallocate(stmt: HirDeallocate, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower HirDeallocate.
 
@@ -5799,7 +5871,8 @@ def _lower_hir_deallocate(stmt: HirDeallocate, ctx: LowerContext) -> Optional[Li
         if stmt.stat_var else None
     stat_assigned = False
 
-    def _emit(expr: CppExpression, obj_type: Optional[Any] = None) -> None:
+    def _emit(expr: CppExpression, obj_type: Optional[Any] = None,
+              tgt: Optional[Any] = None, name: str = '') -> None:
         """Append the deallocate for *expr*, plus the STAT write when asked.
 
         The release is owed only by an object that OWNS storage — the same
@@ -5815,6 +5888,12 @@ def _lower_hir_deallocate(stmt: HirDeallocate, ctx: LowerContext) -> Optional[Li
         nonlocal stat_assigned
         release = (_alloc_object_owns_shape(obj_type)
                    if obj_type is not None else True)
+        # F2018 9.7.3.2: the object is finalized before its storage is
+        # released.  Emitted ahead of the release (and of the STAT write,
+        # which is the release's answer).  An object with no shape to
+        # release holds no allocated entity to finalize either.
+        if release:
+            stmts.extend(_deallocate_finalization(tgt, name, obj_type, ctx))
         call: Optional[CppExprStmt] = None if not release else CppExprStmt(
             expr_obj=CppMethodCall(target=expr, method="deallocate", args=[]))
         if stat_ref is None:
@@ -5855,21 +5934,23 @@ def _lower_hir_deallocate(stmt: HirDeallocate, ctx: LowerContext) -> Optional[Li
         if tgt is not None:
             te = lower_expr(tgt, ctx)
             if te is not None:
-                _emit(te, _alloc_object_decl_type(tgt, name, ctx))
+                _emit(te, _alloc_object_decl_type(tgt, name, ctx),
+                      tgt=tgt, name=name)
                 continue
         # USE-imported external-module ALLOCATABLE/POINTER (deferred-shape)
         # array: DEALLOCATE targets its Fortran array descriptor — mangle the
         # reference exactly like ALLOCATE (see _lower_hir_allocate).
         ext_ref = external_module_var_ref(name.lower(), ctx)
         if ext_ref is not None and not isinstance(ext_ref, CppLiteral):
-            _emit(ext_ref)
+            _emit(ext_ref, tgt=tgt, name=name)
             continue
         # The target keeps its DECLARATION's spelling — the same authority
         # ALLOCATE reads (_alloc_target_ref), so a deallocation can never
         # release an identifier the allocation did not create
         # (gap_allocate_type_spec_raw_name).
         _emit(_alloc_target_ref(name, ctx),
-              _alloc_object_decl_type(None, name, ctx))
+              _alloc_object_decl_type(None, name, ctx),
+              tgt=tgt, name=name)
     _msg = _alloc_errmsg_stmt(stmt.errmsg, stat_ref, ctx)
     if _msg is not None:
         stmts.append(_msg)

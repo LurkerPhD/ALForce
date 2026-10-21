@@ -15,7 +15,8 @@ path that emitted the call itself would be a second ABI authority.
 from __future__ import annotations
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from src.cpp_ir.cpp_types import CppArrayType, CppNamedType, CppType
+from src.cpp_ir.cpp_types import (
+    CppArrayType, CppNamedType, CppType, is_scalar_descriptor_type)
 from src.cpp_ir.nodes import CppStatement
 from src.hir.finalize import finalization_actions, is_finalizable
 from src.hir.nodes import (
@@ -277,10 +278,19 @@ def entry_default_init(hu: HirUnit, ctx: Any) -> List[HirStmt]:
 
 def finalize_object(name: str, ctype: CppType, rank: int, ctx: Any,
                     call_lowerer: Callable[..., Optional[List[CppStatement]]],
+                    sequence_type: Optional[CppType] = None,
                     ) -> List[CppStatement]:
-    """Statements finalizing the named object (F2018 9.7.3.2 sequence)."""
+    """Statements finalizing the named object (F2018 9.7.3.2 sequence).
+
+    *sequence_type* is the type whose finalization SEQUENCE applies when the
+    object's own C++ type is a descriptor: an ALLOCATABLE scalar's
+    ``f2c::scalar_ptr<T>`` says nothing about ``T``'s final subroutines,
+    while the actual argument must still be the descriptor (its ``operator
+    T&`` is what hands the callee the pointee).
+    """
     base: HirExpr = HirVariable(name=name, cpp_type=ctype)
-    return _finalize_chain(base, getattr(ctype, 'name', ''), rank,
+    seq = sequence_type if sequence_type is not None else ctype
+    return _finalize_chain(base, getattr(seq, 'name', ''), rank,
                            ctx, call_lowerer)
 
 
@@ -308,7 +318,16 @@ def _finalize_chain(expr: HirExpr, type_name: str, rank: int, ctx: Any,
         for member in path:
             actual = HirMemberAccess(target=actual, member=member,
                                      cpp_type=members[member])
-        call = HirCall(name=proc, args=[HirCallArg(expr=actual)])
+        # These calls are synthesized HERE, so no ABI-classification pass
+        # ever sees their actuals.  An ALLOCATABLE scalar is a ``scalar_ptr``
+        # descriptor, which crosses the boundary as the descriptor object
+        # (the classifier's ``descriptor`` class, whose predicate this is) —
+        # the class the call lowerer would otherwise default to "scalar"
+        # and spell ``&x``, handing the callee the descriptor's bytes.
+        abi = ('descriptor'
+               if is_scalar_descriptor_type(getattr(actual, 'cpp_type', None))
+               else '')
+        call = HirCall(name=proc, args=[HirCallArg(expr=actual, arg_abi=abi)])
         lowered = call_lowerer(call, ctx)
         if lowered:
             out.extend(lowered)

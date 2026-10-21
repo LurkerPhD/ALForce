@@ -22,7 +22,7 @@ from src.cpp_ir.cpp_types import CppNamedType
 from src.hir.nodes import (
     HirUnit, HirUnitKind, HirCall, HirCallArg,
     HirFunctionCall, HirLiteral, HirBinaryOp, HirUnaryOp, HirAssignment,
-    HirExpr, HirStmt, HirVariable, HirMemberAccess, HirDeclaration,
+    HirExpr, HirStmt, HirVariable, HirMemberAccess, HirDeclaration, HirIf,
     HIR_EXPR_ATTRS_BY_CLASS,
 )
 
@@ -125,6 +125,10 @@ class OperatorOverloadResolvePass(Pass):
         # type view, just its result for one question.
         self._assignment_bound = any(
             ASSIGNMENT_GENERIC in table for table in struct_bindings.values())
+        # Per-run counter for the temporaries a component-wise expansion
+        # mints (``_mint_value_temp``); a per-statement counter would collide
+        # across two such assignments in one unit.
+        self._comp_temp_counter = 0
         # The OPERATOR spellings some converted type binds (R450), for the
         # same reason and from the same authority.  An INTRINSIC spelling is
         # overloadable too (``generic :: operator(+) => sum``): the old rule
@@ -505,43 +509,109 @@ class OperatorOverloadResolvePass(Pass):
         component would need a loop, and emitting the rest would be a HALF
         expansion that silently changes the program.
         """
-        # Both operands must be VARIABLES: an expression right-hand side (a
-        # structure constructor, a function result) would have to be
-        # evaluated ONCE into a temporary (F2018 10.2.1.3 speaks of `expr`,
-        # and gfortran builds exactly that temporary), and this pass runs
-        # after the symbol collector, so a HIR temporary minted here would
-        # not be a declared name.  Leaving the statement as it is keeps the
-        # current behaviour rather than calling the expression once per
-        # component.
-        if not isinstance(stmt.target, HirVariable) \
-                or not isinstance(stmt.value, HirVariable):
+        # An expression right-hand side (a structure constructor, a function
+        # result) must be evaluated ONCE into a temporary (F2018 10.2.1.3
+        # speaks of ``expr``, and gfortran builds exactly that temporary):
+        # calling it once per component would evaluate it repeatedly and, for
+        # a function reference, call it more than once.  The temporary is the
+        # same synthetic local the AST→HIR bridge mints for an ASSOCIATE
+        # expression selector (``var_type="ASSOCIATE_TEMP"``): declared here,
+        # typed from its initializer by ExprTypeResolutionPass, and emitted
+        # as a plain declaration by the lowering.
+        prelude: List[Any] = []
+        if not isinstance(stmt.target, HirVariable):
             return None
+        # A scalar POINTER/ALLOCATABLE operand denotes its POINTEE here: the
+        # assignment stores into the target object (F2018 10.2.1.3), so the
+        # type the expansion is about is the pointee's on both sides.  The
+        # type pass already answers that for a reference; a function result
+        # is a DESCRIPTOR value (``p = f()`` where ``f`` returns a pointer),
+        # so its element type is what the components belong to.
+        from src.hir.owning import descriptor_element_type as _elem_of
+        from src.cpp_ir.cpp_types import is_scalar_descriptor_type as _is_desc
+        val_type = _elem_of(val_cpp) if _is_desc(val_cpp) else val_cpp
         if not (isinstance(tgt_cpp, CppNamedType)
-                and isinstance(val_cpp, CppNamedType)
-                and tgt_cpp.name == val_cpp.name):
+                and isinstance(val_type, CppNamedType)
+                and tgt_cpp.name == val_type.name):
             return None
+        value = stmt.value
+        val_name = value.name if isinstance(value, HirVariable) else '_f2c_da_'
+        is_expr = not isinstance(value, HirVariable)
+        # The plan is built (and may refuse — see the array-component rule
+        # below) BEFORE anything is committed, so a refused expansion leaves
+        # the statement exactly as it was.
         plan = self._defined_component_calls(
             HirVariable(name=stmt.target.name),
-            HirVariable(name=stmt.value.name), tgt_cpp.name)
-        if not plan:
+            HirVariable(name=val_name),
+            tgt_cpp.name)
+        if plan is None or not any(isinstance(n, HirCall) for n in plan):
+            # No component declares a binding: the statement IS the intrinsic
+            # assignment and is left exactly as written.
             return None
-        # The WHOLE-OBJECT intrinsic assignment comes FIRST — this is the same
-        # order gfortran documents and implements (resolve.cc's
-        # ``generate_component_assignments``: "Do the intrinsic assignment",
-        # then one defined call per component).  It is not a redundant copy of
-        # what the component assignments do; it is what ALLOCATES the target
-        # when it is an unallocated allocatable (F2018 10.2.1.3 — the
-        # descriptor is allocated on intrinsic assignment), so without it the
-        # defined calls wrote through a null descriptor (measured:
-        # gap_dg_defined_assignment_10, whose ``left`` is
-        # ``type(parent), allocatable`` and whose converted code dereferenced
-        # a null ``scalar_ptr``).  The plan then REPLACES the statement, so
-        # the assignment must be part of it.
-        plan.insert(0, stmt)
+        if is_expr:
+            decl, temp = self._mint_value_temp(value)
+            prelude.append(decl)
+            replan = self._defined_component_calls(
+                HirVariable(name=stmt.target.name),
+                HirVariable(name=temp), tgt_cpp.name)
+            if replan is None:
+                return None
+            plan = replan
+        # An UNALLOCATED allocatable target is allocated first (F2018
+        # 10.2.1.3 p1: the variable is allocated by the intrinsic assignment)
+        # — and ONLY then, so an already-allocated one keeps its storage: a
+        # state-dependent defined assignment reads the components' values
+        # before assigning them (gap_dg_defined_assignment_2's second call).
+        alloc = self._target_allocation(stmt.target.name)
+        if alloc is not None:
+            plan.insert(0, alloc)
         for node in plan:
             node.source_loc = stmt.source_loc
             node.compiled = stmt.compiled
-        return plan
+        return prelude + plan
+
+    def _target_allocation(self, name: str) -> Optional[Any]:
+        """``IF (.NOT. ALLOCATED(name)) ALLOCATE(name)``, or None.
+
+        Only an ALLOCATABLE scalar descriptor needs it: a non-allocatable
+        target is storage the caller already owns, and a POINTER's intrinsic
+        assignment is illegal without association, so neither is allocated
+        here.  Emitted at the HIR level (``HirAllocate``) so the statement
+        crosses exactly like a source ALLOCATE — the lowering owns how a
+        descriptor is allocated.
+        """
+        from src.hir.nodes import (HirAllocate, HirAllocation,
+                                   HirFunctionCall, HirUnaryOp, HirVariable)
+        gs = self._ctx.global_symbols
+        sym = gs.lookup_current(name.lower()) if gs else None
+        if sym is None or not getattr(sym, 'is_allocatable', False) \
+                or getattr(sym, 'is_array', False):
+            return None
+        return HirIf(
+            condition=HirUnaryOp(op=".NOT.", operand=HirFunctionCall(
+                name='allocated',
+                args=[HirCallArg(expr=HirVariable(name=name.lower()))],
+                is_intrinsic=True)),
+            then_body=[HirAllocate(
+                allocations=[HirAllocation(name=name.lower())])])
+
+    def _mint_value_temp(self, value: Any) -> Tuple[Any, str]:
+        """Declare a synthetic local holding an assignment's evaluated RHS.
+
+        The declaration is the shape the AST→HIR bridge mints for an
+        ASSOCIATE expression selector (``ASSOCIATE_TEMP``): a meta
+        declaration whose type ExprTypeResolutionPass takes from the
+        initializer, so the lowering emits an ordinary typed local for it.
+        Registered in the CURRENT unit's scope — this pass runs after the
+        symbol collector, and a name no scope holds would not resolve.
+        """
+        from src.hir.nodes import HirDeclaration, HirSymbol
+        self._comp_temp_counter += 1
+        name = f"_f2c_da_{self._comp_temp_counter}"
+        sym = HirSymbol(name=name, cpp_name=name, init_value=value)
+        self._ctx.global_symbols.declare_current(name, sym)
+        return HirDeclaration(var_type="ASSOCIATE_TEMP",
+                              variables=[sym], is_meta=True), name
 
     def _defined_component_calls(self, tgt: Any, val: Any,
                                  type_name: str, depth: int = 0
@@ -619,7 +689,19 @@ class OperatorOverloadResolvePass(Pass):
                                                       depth + 1)
                 if inner is None:
                     return None
-                plan.extend(inner)
+                if inner:
+                    plan.extend(inner)
+                    continue
+            # No binding anywhere below this component: it takes the ordinary
+            # intrinsic assignment every component of a derived type takes
+            # (F2018 10.2.1.3).  It is emitted HERE rather than left to a
+            # whole-object copy because the whole-object copy would also
+            # assign the BOUND components intrinsically first, and a defined
+            # assignment that reads its left-hand object's previous value
+            # then sees the copied one instead of the object's own
+            # (measured: gap_dg_defined_assignment_2's second assignment,
+            # where ``lhs%i`` must still hold 20 for the doubling branch).
+            plan.append(HirAssignment(target=ltgt, value=lval))
         return plan
 
     def _struct_components(self) -> Dict[str, List[Any]]:

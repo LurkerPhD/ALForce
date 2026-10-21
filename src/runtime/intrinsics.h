@@ -781,6 +781,16 @@ inline f2c_c16 ctan(f2c_c16 z) {
     auto r = std::tan(cz);
     return {r.real(), r.imag()};
 }
+inline f2c_c8 clog10(f2c_c8 z) {
+    std::complex<f2c_r4> cz(z.r, z.i);
+    auto r = std::log10(cz);
+    return {static_cast<f2c_r4>(r.real()), static_cast<f2c_r4>(r.imag())};
+}
+inline f2c_c16 clog10(f2c_c16 z) {
+    std::complex<f2c_r8> cz(z.r, z.i);
+    auto r = std::log10(cz);
+    return {r.real(), r.imag()};
+}
 inline f2c_c8 clog(f2c_c8 z) {
     std::complex<f2c_r4> cz(z.r, z.i);
     auto r = std::log(cz);

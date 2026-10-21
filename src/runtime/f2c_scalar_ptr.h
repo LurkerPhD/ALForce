@@ -306,6 +306,21 @@ struct scalar_ptr {
         return 0;
     }
 
+    // ALLOCATE(e) where the DECLARATION says ALLOCATABLE.  The container is
+    // the same object a POINTER uses (``resize`` above), so which rule
+    // applies is not a property of the type — the statement states it.  With
+    // the ATTRIBUTE, a re-ALLOCATE of an object that already holds storage
+    // IS an error condition (F2018 7.5.6.3), and a statement carrying STAT=
+    // reports it through the same channel ``arr::resize`` /
+    // ``fortran_array`` use, leaving the object exactly as it was; the
+    // reference compiler answers 5014 for gfortran and 151 for ifx, which is
+    // ``alloc_stat_already_allocated``'s own per-ABI value.
+    int resize_alloc() {
+        if (alloc_stat_has_stat && ptr_ != nullptr)
+            return alloc_stat_already_allocated;
+        return resize();
+    }
+
     // ALLOCATE(CHARACTER(LEN=n) :: e) — the deferred-length CHARACTER form,
     // where the statement supplies the declared LENGTH as well as the
     // storage.  The element type states that constructor (``fstring_dyn``

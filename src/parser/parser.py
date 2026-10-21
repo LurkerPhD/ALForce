@@ -2922,7 +2922,8 @@ class FortranParser(_ExprMixin):
             _bare_proc = (self.peek().kind == TokenKind.KEYWORD
                           and self.peek().value.upper() == "PROCEDURE"
                           and self.pos + 1 < len(self.tokens)
-                          and (self.tokens[self.pos + 1].kind == TokenKind.IDENTIFIER
+                          and (self.tokens[self.pos + 1].kind in (
+                                   TokenKind.IDENTIFIER, TokenKind.KEYWORD)
                                or self.tokens[self.pos + 1].value == ":"))
             if ((self.match(TokenKind.KEYWORD, "MODULE") and
                  self.pos + 1 < len(self.tokens) and
@@ -2949,7 +2950,14 @@ class FortranParser(_ExprMixin):
                 # call that matched a later specific emitted an undeclared
                 # name (round-26 audit, O1: `module procedure add_i, add_r`
                 # left `add(1.5,2.5)` as a bare `add(...)`).
-                while self.peek().kind == TokenKind.IDENTIFIER:
+                # A PROCEDURE-STMT's name is a plain NAME, and Fortran
+                # reserves none (F2018 6.3.2) — so it may be lexed as a
+                # KEYWORD (``module procedure assign``, an interface that
+                # never registered its specific and left ``a = f()`` an
+                # intrinsic assignment in gap_dg_finalize_48).  Reading only
+                # IDENTIFIER collected nothing there.
+                while self.peek().kind in (TokenKind.IDENTIFIER,
+                                           TokenKind.KEYWORD):
                     _sp = self.advance().value
                     iface.procedures.append(_sp)
                     iface.module_procedures.append(_sp)

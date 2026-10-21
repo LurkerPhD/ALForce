@@ -1827,15 +1827,22 @@ struct read_builder {
     // separator of the wrong kind is an input error (gfortran's IOSTAT 5010),
     // not a silently accepted value.
     int _decimal_comma = 0;      // 1 = DECIMAL='COMMA'
+    // A STATEMENT specifier overrides the one the connection was opened with
+    // (F2018 12.5.6.7: OPEN's DECIMAL= applies "unless a DECIMAL= specifier
+    // is present in the data transfer statement"), so the connection's value
+    // is consulted only when the statement names none.
+    bool _decimal_stmt = false;
 
     // Apply a DECIMAL= specifier value.  One setter for both the statement
     // form (READ(..., DECIMAL=)) and the connection form (OPEN(DECIMAL=)).
-    void _set_decimal(const char* v) {
+    void _set_decimal(const char* v, bool from_statement = true) {
         if (!v) return;
         std::string s(v);
         for (auto& c : s) c = (char)toupper((unsigned char)c);
         while (!s.empty() && s.back() == ' ') s.pop_back();
         if (s.empty()) return;
+        if (from_statement) _decimal_stmt = true;
+        else if (_decimal_stmt) return;   // the statement's value wins
         _decimal_comma = (s == "COMMA") ? 1 : 0;
     }
     template<size_t N>
@@ -4081,13 +4088,13 @@ struct read_builder {
             // DECIMAL= does not allow (see list_foreign_separator).  It stays
             // set past this item because the rule holds for the whole
             // statement, and is restored by ~read_builder.
-            list_decimal_comma() = (_decimal_comma != 0);
             if (unit_num > 0) {
                 try {
                     const std::string& _ds = units().get_info(unit_num).decimal;
-                    if (!_ds.empty()) _set_decimal(_ds.c_str());
+                    if (!_ds.empty()) _set_decimal(_ds.c_str(), false);
                 } catch (...) {}
             }
+            list_decimal_comma() = (_decimal_comma != 0);
             bool got_token = false;      // a token was read but not parsed
             // A NULL value was read (``c,,c`` or ``r*``).  It leaves its
             // item unchanged, which is a SUCCESSFUL read — without this the

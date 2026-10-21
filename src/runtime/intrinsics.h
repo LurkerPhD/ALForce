@@ -26,14 +26,20 @@ namespace f2c {
 
 // ── SIGN(a, b) — magnitude of a with sign of b ─────────────────
 // Fortran: SIGN(-3.0, 2.0) = 3.0
-
+//
+// DSIGN/ISIGN are the same operation as the generic SIGN's REAL/INTEGER
+// forms, so they state the same sign rule — a REAL zero's sign is its IEEE
+// sign BIT (see the generic template below, which carries the per-compiler
+// measurement).  Kept as one expression per width here because the table
+// names these functions directly.
 inline f2c_r8 sign_double(f2c_r8 a, f2c_r8 b) {
-    // F2018 16.9.165 case (iv): when B is a REAL zero its SIGN decides, and a
-    // negative zero compares equal to +0.0 — so the test must read the sign
-    // bit, not `b >= 0`.
-    return (b < 0 || (b == 0 && std::signbit(b))) ? -std::fabs(a) : std::fabs(a);
+#if defined(F2C_FC_GFORTRAN)
+    return std::signbit(b) ? -std::fabs(a) : std::fabs(a);
+#else
+    return b < 0 ? -std::fabs(a) : std::fabs(a);
+#endif
 }
-inline f2c_i4 sign_int  (f2c_i4 a, f2c_i4 b) { return b >= 0 ? std::abs(a) : -std::abs(a); }
+inline f2c_i4 sign_int  (f2c_i4 a, f2c_i4 b) { return b < 0 ? -std::abs(a) : std::abs(a); }
 
 // ── SIGN(a, b) — generic overload for Fortran's generic SIGN ───
 // Fortran SIGN is a GENERIC intrinsic: its result type follows the

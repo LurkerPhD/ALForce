@@ -42,6 +42,15 @@
 
 namespace f2c {
 
+// The NULL() sentinel (defined in common.h, after this header).  Declared so
+// the descriptor can take it DIRECTLY: copy-initializing a class type from a
+// different class type admits only its own constructors (or the source's
+// conversion functions yielding it), never a constructor reached through a
+// further user-defined conversion — so a pointer INITIALIZED to NULL()
+// (``integer, pointer :: p => NULL()``, F2018 5.2.3) needs this constructor
+// to exist, not merely a convertible sentinel.
+struct null_ptr_t;
+
 // Recognises a scalar POINTER/ALLOCATABLE by SHAPE, so the logical-operator
 // overloads below can take a descriptor operand EXACTLY (no conversion) and
 // therefore outrank the built-in ``&&``/``||`` — see that block.

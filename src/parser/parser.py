@@ -9293,8 +9293,24 @@ class FortranParser(_ExprMixin):
             # dropped ``%ipos``, which then landed in the next positional slot
             # (``read(u, ipos).pos(r)``, 'ipos' undeclared).  The INQUIRE path
             # (_parse_inquire_spec_value) already keeps both.
-            if self.peek().kind == TokenKind.DELIMITER \
-                    and self.peek().value in ("(", "%"):
+            #
+            # The same truncation loses a BINARY expression: ``RECL=size*8``
+            # took the leading name and left ``*8`` unread, so OPEN opened the
+            # file with recl=size and the statement stream desynchronised
+            # (gap_dg_direct_io_12: 'size' undeclared).  Whether the value
+            # continues is not a per-specifier question — it is the expression
+            # grammar's, so it is asked of the one precedence table: an
+            # operator with a precedence is an INFIX operator, and the value
+            # is the whole expression.  A value that is only a bare name (the
+            # keyword spellings ``STATUS=OLD`` / ``FORM=FORMATTED``) is
+            # followed by ',' / ')' and stays on the paths below.
+            _nxt = self.peek()
+            if _nxt.kind == TokenKind.DELIMITER and _nxt.value in ("(", "%"):
+                self.pos = saved_pos
+                expr = self.parse_expression()
+                val = self._io_expr_to_dict(expr)
+            elif (_nxt.kind == TokenKind.OPERATOR
+                  and self._get_prec(_nxt.value) > 0):
                 self.pos = saved_pos
                 expr = self.parse_expression()
                 val = self._io_expr_to_dict(expr)

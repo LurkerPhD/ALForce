@@ -1506,7 +1506,7 @@ class FortranASTToHIRPass(Pass):
             return ("" if expr is not None else raw), expr
 
         def _as_input_ref(key: str) -> Any:
-            """Convert a scalar-int-expr INPUT specifier (POS=/REC=).
+            """Convert a scalar-int-expr INPUT specifier (POS=/REC=/RECL=).
 
             An expression-dict value (array element ``rec(i)`` or derived-type
             component ``r%ipos``) becomes typed HIR so lowering renders the

@@ -60,6 +60,10 @@ struct _ptr_array_rank<A, std::void_t<decltype(A::_f2c_rank)>>
 template<typename A>
 inline constexpr int _rank_of() { return _ptr_array_rank<std::decay_t<A>>::value; }
 
+// The NULL() sentinel (defined in common.h, after this header); see the
+// constructor below for why the descriptor names it directly.
+struct null_ptr_t;
+
 template<typename T>
 struct ptr_array {
     // The element type, stated as every array-shaped operand in the runtime

@@ -6548,7 +6548,21 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
                 _oisd(getattr(_ohp, 'cpp_type', None))
                 or _oipd(getattr(_ohp, 'cpp_type', None))
                 or _oipoly(getattr(_ohp, 'cpp_type', None)))
-            if _oslot is not None and not _odesc \
+            # An ASSUMED-LENGTH CHARACTER dummy is excluded by the same rule
+            # and for the same reason as a descriptor: its prologue binding is
+            # an ``fstring_view`` over the caller's characters
+            # (``_lower_optional_param_ref``), not an object the slot points
+            # at — the slot holds the string BUFFER.  Substituting the
+            # type's default through the slot cast that buffer to an
+            # ``fstring<N>`` and read N from the first bytes of the text, so
+            # ``LEN(optional_character_dummy)`` answered 0 for a PRESENT
+            # actual (measured: gap_dg_optional_absent_13 printed
+            # ``len(xstr) = 0`` for ``xstr="ab"``).  An absent one is
+            # already the empty view the prologue binds, so the reference is
+            # correct without a substitution.
+            _oassumed_char = _declared_param_attr(
+                a.name.lower(), ctx, 'is_assumed_char')
+            if _oslot is not None and not _odesc and not _oassumed_char \
                     and expr.name.upper() not in ("MAX", "MIN"):
                 from src.abi.types import type_to_string as _t2s
                 _ot = _abi_slot_type_name(a, ctx)

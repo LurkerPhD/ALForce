@@ -1565,6 +1565,8 @@ class FortranASTToHIRPass(Pass):
         action, action_expr = _split_char_spec("action")
         position, position_expr = _split_char_spec("position")
         delim, delim_expr = _split_char_spec("delim")
+        sign, sign_expr = _split_char_spec("sign")
+        decimal, decimal_expr = _split_char_spec("decimal")
         pad, pad_expr = _split_char_spec("pad")
         blank, blank_expr = _split_char_spec("blank")
 
@@ -1629,6 +1631,10 @@ class FortranASTToHIRPass(Pass):
             position_expr=position_expr,
             delim=delim,
             delim_expr=delim_expr,
+            sign=sign,
+            sign_expr=sign_expr,
+            decimal=decimal,
+            decimal_expr=decimal_expr,
             pad=pad,
             pad_expr=pad_expr,
             blank=blank,

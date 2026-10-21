@@ -654,6 +654,8 @@ class IoStatement(ASTNode):
     position: str = ""
     action: str = ""
     delim: str = ""
+    sign: str = ""
+    decimal: str = ""
     pad: str = ""
     advance: str = ""
     nml_group: str = ""

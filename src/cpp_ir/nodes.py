@@ -794,6 +794,12 @@ class CppReadStmt(CppStatement):
     # ADVANCE= (F2018 R1213).  ADVANCE='NO' leaves the connection inside the
     # record, so the next such statement continues it.
     advance: str = ""
+    # DECIMAL= (F2018 R1215): 'POINT' / 'COMMA'.  It decides which character
+    # is the decimal separator and therefore which one separates values in a
+    # list-directed read ("3,5" is one value with DECIMAL='COMMA', two with
+    # the default).
+    decimal: str = ""
+    decimal_expr: Optional['CppExpression'] = None
     rec: Optional[str] = None
     pos: Optional[str] = None
     internal_file: Optional[str] = None
@@ -815,7 +821,7 @@ class CppOpenStmt(CppStatement):
     Only one should be set at a time; ``file_expr`` takes precedence.
 
     Every scalar-default-char-expr specifier (STATUS=, ACCESS=, FORM=,
-    ACTION=, POSITION=, DELIM=, PAD=, BLANK= — F2018 R1209) follows the
+    ACTION=, POSITION=, DELIM=, SIGN=, PAD=, BLANK= — F2018 R1209) follows the
     same literal/expression split: the plain ``<spec>`` field holds the
     quoted string literal, the ``<spec>_expr`` field holds a character
     expression (emitted unquoted) and takes precedence.
@@ -836,6 +842,8 @@ class CppOpenStmt(CppStatement):
     position_expr: Optional['CppExpression'] = None
     delim: str = ""
     delim_expr: Optional['CppExpression'] = None
+    sign: str = ""
+    sign_expr: Optional['CppExpression'] = None
     pad: str = ""
     pad_expr: Optional['CppExpression'] = None
     blank: str = ""

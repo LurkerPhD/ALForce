@@ -578,6 +578,78 @@ inline std::string fortran_list_real_ld(long double val) {
     }
 }
 
+// ── List-directed COMPLEX field (gfortran) ─────────────────────
+//
+// A complex item is ONE field holding "(re,im)".  libgfortran's write_complex
+// builds it as `width = 2 * f.u.real.w + 3` and right-justifies the two
+// components in it (`lblanks = width - len1 - len2 - 3`), and it formats the
+// components with `g0_no_blanks` set.  That flag changes one thing: a
+// non-finite component takes build_infnan_string's 3/4-character branch, so it
+// is spelled "Inf"/"-Inf"/"NaN" — NOT the "Infinity" a standalone real gets in
+// its 26-character field.
+//
+// `f.u.real.w` (set_fnode_default) is the component's list-directed field MINUS
+// the leading separator: 16 for REAL*4 and 25 for REAL*8, whose list fields
+// below are 17 and 26.  So the whole item is 2*17+1 = 35 columns for a
+// complex(4) and 2*26+1 = 53 for a complex(8) — plus the list separator, which
+// the caller writes.
+//
+// NOT under a compiler guard: these are pure text helpers, and a translation
+// unit that builds without F2C_FC_GFORTRAN still instantiates the template
+// that calls them (tests/runtime/*.cpp build that way).
+inline std::string _list_blanks_trim(const std::string& s) {
+    size_t b = s.find_first_not_of(' ');
+    if (b == std::string::npos) return std::string();
+    size_t e = s.find_last_not_of(' ');
+    return s.substr(b, e - b + 1);
+}
+// A list-directed COMPLEX component that is not a number: the blank-suppressed
+// spelling the field uses (see above).
+inline const char* _list_complex_nonfinite(double v) {
+    if (std::isnan(v)) return "NaN";
+    return v < 0 ? "-Inf" : "Inf";
+}
+// Build the item from the components' list-directed field texts.
+inline std::string fortran_list_complex_field(const std::string& rs_field,
+                                              const std::string& is_field,
+                                              int comp_width) {
+    std::string rs = _list_blanks_trim(rs_field);
+    std::string is = _list_blanks_trim(is_field);
+    int lblanks = 2 * comp_width - static_cast<int>(rs.size())
+                                 - static_cast<int>(is.size());
+    if (lblanks < 0) lblanks = 0;
+    return std::string((size_t)lblanks, ' ') + "(" + rs + "," + is + ")";
+}
+
+// ── A legacy Hollerith FORMAT held in a numeric object ─────────
+//
+// `FMT=` may name a non-CHARACTER item under the long-standing Hollerith
+// extension (gfortran warns "Non-character in FORMAT tag" and accepts it):
+// the item's BYTES are the format text.  For an ARRAY ELEMENT the text does
+// not stop at the element — gfortran hands the runtime the bytes from that
+// element to the END of the array (trans-io.cc's
+// gfc_convert_array_to_string: `(extent_of_last_dim * stride - flat_index)
+// * elt_size`), which is what makes
+//
+//     integer :: b(1,3)
+//     b(1,2) = 4H (8I ;  b(1,3) = 2H4) ;  write(t, fmt=b(1,2)) ...
+//
+// a valid "(8I4)" format (measured: gap_dg_hollerith6).  Taking only
+// `sizeof(element)` left the text "(8I" — an incomplete format.
+//
+// Contiguous storage is the case this models, and `data()`/`capacity()` are
+// its statement; the offset is measured in the array's own element units so
+// it does not depend on the element type.
+template<typename Arr, typename Elm>
+inline std::string hollerith_format_text(const Arr& arr, const Elm& elm) {
+    const char* p = reinterpret_cast<const char*>(&elm);
+    const char* base = reinterpret_cast<const char*>(arr.data());
+    ptrdiff_t off = (base && p >= base) ? (p - base) / (ptrdiff_t)sizeof(Elm) : 0;
+    ptrdiff_t n = (ptrdiff_t)arr.capacity() - off;
+    if (n < 1) n = 1;
+    return std::string(p, (size_t)n * sizeof(Elm));
+}
+
 // ── Is this significand's leading zero droppable? ──
 //
 // The compact form of an overflowing numeric field removes the '0'
@@ -740,11 +812,29 @@ inline std::string fortran_e_format(double val, int width, int decimals, char ex
     long n_sig = static_cast<long>(decimals)
                  + (scale_factor < 1 ? scale_factor : 1);
     if (n_sig < 1) n_sig = 1;
-    if (n_sig > 100) n_sig = 100;
+    // A significand can never be PRINTED wider than its field, so a digit
+    // count beyond the field can only ever mean "does not fit" — which the
+    // overflow rules below answer with asterisks.  Clamping at the width
+    // (rather than at an arbitrary 100) is what keeps the buffer bounded
+    // while still honouring a legal wide descriptor: `(E199.192)` needs 192
+    // significant digits, and the old cap of 100 printed a 93-column-short
+    // field (gap_dg_edit_real_1, which checks both ends of the field).
+    if (n_sig > width + 2) n_sig = width + 2;
 
-    std::snprintf(buf, sizeof(buf), "%.*e", static_cast<int>(n_sig) - 1, val);
+    // `%.*e` writes n_sig digits, a sign, a point and an exponent — under
+    // 32 bytes beyond the digits.  The stack buffer covers every field up to
+    // ~220 columns; a wider descriptor gets a heap buffer for this call only.
+    std::string _wide_buf;
+    char* _sbuf = buf;
+    size_t _sbuflen = sizeof(buf);
+    if (static_cast<size_t>(n_sig) + 32 > sizeof(buf)) {
+        _wide_buf.assign(static_cast<size_t>(n_sig) + 32, '\0');
+        _sbuf = &_wide_buf[0];
+        _sbuflen = _wide_buf.size();
+    }
+    std::snprintf(_sbuf, _sbuflen, "%.*e", static_cast<int>(n_sig) - 1, val);
 
-    std::string es(buf);
+    std::string es(_sbuf);
     size_t epos = es.find('e');
     int e10 = std::atoi(es.c_str() + epos + 1);
     std::string digits = es.substr(0, epos);
@@ -1903,15 +1993,25 @@ inline std::string fortran_format_to_printf(const char* fmt,
                         break;
                     }
                     case 'X': case 'x': {
-                        // X = spaces: nX outputs n spaces
-                        // The repeat already captured the count (since nX is special)
+                        // X = skip n positions.  Encoded as the SAME marker as
+                        // TRn, not as literal spaces: libgfortran DELAYS the
+                        // blanks X produces until a data-producing descriptor
+                        // ("to suppress trailing spaces", transfer.c) and a
+                        // following Tn recomputes them, so X and TR must be
+                        // distinguishable from a literal " " in the prefix
+                        // text.  Measured on gfortran 15.2 (internal WRITE):
+                        //   (10("."),t1,a5,1x,a5)      -> "RADIX ZZZZZ"   (blank)
+                        //   (10("."),t1,a5," ",a5)     -> "RADIX ZZZZZ"   (blank)
+                        //   (19("."),t1,g0,1x,t21,g0)  -> dots stay (X dropped)
+                        //   (19("."),t1,g0," ",t21,g0) -> blank at column 6
                         // `0X` is malformed — the count must be positive
                         // (measured: `(0X,I5)` is 5006 on gfortran 15.2).
                         if (zero_count) invalid = true;
-                        if (repeat > 0) {
-                            for (int r = 0; r < repeat; r++) result += " ";
-                        } else {
-                            result += " ";
+                        {
+                            int n = repeat > 0 ? repeat : 1;
+                            result += '\x08';
+                            result += 'R';
+                            result += std::to_string(n);
                         }
                         p++;
                         break;
@@ -2389,12 +2489,27 @@ struct has_data_and_size<T, std::void_t<
     decltype(std::declval<const T&>().size())
 >> : std::true_type {};
 
+// SIGN= (F2018 12.5.6.8) of the connection this statement writes to:
+// 'PLUS' makes a NON-NEGATIVE numeric field carry an explicit '+'.  The
+// field WIDTH is unchanged — the '+' takes one of the field's blank
+// positions — so a list-directed integer is printf's "%+<w>d" over the same
+// w.  Measured on gfortran 15.2: OPEN(SIGN='PLUS') then `write(10,*) 789`
+// gives the 12-column record "        +789" where the default gives
+// "         789".
+inline bool unit_sign_plus(int unit_num) {
+    if (unit_num <= 0) return false;
+    std::string s;
+    try { s = units().get_info(unit_num).sign; } catch (...) { return false; }
+    for (auto& c : s) c = (char)toupper((unsigned char)c);
+    return s == "PLUS";
+}
+
 template<typename T>
-inline void write_default_fp(FILE* fp, T val) {
+inline void write_default_fp(FILE* fp, T val, bool sign_plus = false) {
     if constexpr (std::is_same_v<T, f2c_i8>) {
-        fprintf(fp, F2C_FMT_I8, (long long)val);
+        fprintf(fp, sign_plus ? " %+20lld" : F2C_FMT_I8, (long long)val);
     } else if constexpr (std::is_same_v<T, f2c_i4>) {
-        fprintf(fp, F2C_FMT_I4, (int)val);
+        fprintf(fp, sign_plus ? " %+11d" : F2C_FMT_I4, (int)val);
     } else if constexpr (std::is_same_v<T, f2c_r4>) {
 #ifdef F2C_COMPILER_IFORT
         // ifort REAL*4 (float): use 7-digit ifort-compatible format
@@ -2446,11 +2561,6 @@ inline void write_default_fp(FILE* fp, T val) {
 #ifdef F2C_COMPILER_IFORT
         std::string rs = fortran_list_real_r4((double)val.r);
         std::string is = fortran_list_real_r4((double)val.i);
-#else
-        constexpr int cp = F2C_SIGD_R4;
-        std::string rs = fortran_list_real<cp>((double)val.r);
-        std::string is = fortran_list_real<cp>((double)val.i);
-#endif
         // Strip leading spaces
         size_t rs_start = rs.find_first_not_of(' ');
         size_t is_start = is.find_first_not_of(' ');
@@ -2460,7 +2570,18 @@ inline void write_default_fp(FILE* fp, T val) {
         while (!rs.empty() && rs.back() == ' ') rs.pop_back();
         while (!is.empty() && is.back() == ' ') is.pop_back();
         fprintf(fp, " (%s,%s)", rs.c_str(), is.c_str());
+#else
+        constexpr int cp = F2C_SIGD_R4;
+        std::string rs = (std::isnan((double)val.r) || std::isinf((double)val.r))
+                         ? std::string(_list_complex_nonfinite((double)val.r))
+                         : fortran_list_real<cp>((double)val.r);
+        std::string is = (std::isnan((double)val.i) || std::isinf((double)val.i))
+                         ? std::string(_list_complex_nonfinite((double)val.i))
+                         : fortran_list_real<cp>((double)val.i);
+        fprintf(fp, "%s", fortran_list_complex_field(rs, is, 16).c_str());
+#endif
     } else if constexpr (std::is_same_v<T, f2c_c16>) {
+#ifdef F2C_COMPILER_IFORT
         {
             std::string rs = fortran_list_real<F2C_SIGD_R8>((double)val.r);
             std::string is = fortran_list_real<F2C_SIGD_R8>((double)val.i);
@@ -2472,6 +2593,17 @@ inline void write_default_fp(FILE* fp, T val) {
             while (!is.empty() && is.back() == ' ') is.pop_back();
             fprintf(fp, " (%s,%s)", rs.c_str(), is.c_str());
         }
+#else
+        {
+            std::string rs = (std::isnan((double)val.r) || std::isinf((double)val.r))
+                             ? std::string(_list_complex_nonfinite((double)val.r))
+                             : fortran_list_real<F2C_SIGD_R8>((double)val.r);
+            std::string is = (std::isnan((double)val.i) || std::isinf((double)val.i))
+                             ? std::string(_list_complex_nonfinite((double)val.i))
+                             : fortran_list_real<F2C_SIGD_R8>((double)val.i);
+            fprintf(fp, "%s", fortran_list_complex_field(rs, is, 25).c_str());
+        }
+#endif
     } else if constexpr (std::is_same_v<T, f2c_c32>) {
         {
             std::string rs = fortran_list_real_ld(val.r);
@@ -2490,18 +2622,18 @@ inline void write_default_fp(FILE* fp, T val) {
         // dedicated branch, int8_t would print through F2C_FMT_I8 and the
         // "%20lld" specifier would mismatch the (int) argument — UB, with
         // garbage from the high register bits (e.g. -1 as 4294967295).
-        fprintf(fp, " %4d", (int)val);
+        fprintf(fp, sign_plus ? " %+4d" : " %4d", (int)val);
     } else if constexpr (std::is_same_v<T, f2c_i2>) {
         // INTEGER*2: 6-char field (gfortran I6)
-        fprintf(fp, " %6d", (int)val);
+        fprintf(fp, sign_plus ? " %+6d" : " %6d", (int)val);
     } else if constexpr (std::is_same_v<T, bool>) {
         fprintf(fp, " %c", val ? 'T' : 'F');
     } else if constexpr (std::is_same_v<T, f2c_i4>) {
         // INTEGER*4: 12-char field (separator + I11 — F2C_FMT_I4)
-        fprintf(fp, F2C_FMT_I4, (int)val);
+        fprintf(fp, sign_plus ? " %+11d" : F2C_FMT_I4, (int)val);
     } else if constexpr (std::is_same_v<T, f2c_i8>) {
         // INTEGER*8: 20-char field (%20ld, matching gfortran list-directed)
-        fprintf(fp, " %20ld", (long)(int64_t)val);
+        fprintf(fp, sign_plus ? " %+20ld" : " %20ld", (long)(int64_t)val);
     } else if constexpr (std::is_integral_v<T>) {
         // Bare integral values (e.g. size_t from SIZEOF): match the target
         // compiler's list-directed field width for 8-byte integers.  ifort
@@ -2518,7 +2650,7 @@ inline void write_default_fp(FILE* fp, T val) {
             // same 12-column shape a declared INTEGER*4 gets above.
             // Never the 8-byte form here — its "%20lld" would mismatch the
             // (int) argument (UB; the high register bits are garbage).
-            fprintf(fp, F2C_FMT_I4, (int)val);
+            fprintf(fp, sign_plus ? " %+11d" : F2C_FMT_I4, (int)val);
         }
     } else if constexpr (std::is_floating_point_v<T>) {
         // Float/double literal fallback
@@ -2526,11 +2658,12 @@ inline void write_default_fp(FILE* fp, T val) {
 } else if constexpr (is_common_arr<T>::value) {
     // common_arr<T,N>: print each element space-separated
     for (int _i = 0; _i < val.capacity(); _i++) {
-        write_default_fp(fp, val.data()[_i]);
+        write_default_fp(fp, val.data()[_i], sign_plus);
     }
 } else if constexpr (is_common_ref<T>::value) {
     // common_ref<T>: unwrap and print the underlying scalar
-    write_default_fp(fp, static_cast<const typename T::value_type&>(val));
+    write_default_fp(fp, static_cast<const typename T::value_type&>(val),
+                     sign_plus);
 } else if constexpr (is_fstring<T>::value) {
     // fstring<N>: output full width (trailing spaces preserved)
     // Strip trailing null bytes only (zeros, not spaces)
@@ -3026,6 +3159,13 @@ struct write_builder {
     int group_break_spec = -1;           // spec index of the LAST reversion group
     bool has_repeat_group = false;       // true if any \x02 (repeat>1 group) was seen
     bool has_unlimited_group = false;    // the format has a ``*(...)`` group
+    // The format carries a top-level `$` control.  It is NOT the same thing as
+    // ADVANCE='NO': `$` suppresses the record terminator EVERYWHERE in the
+    // statement, including the break format reversion would otherwise take
+    // (F2018 13.4.3).  Measured on gfortran 15.2: ``write(10,'(i3,$)')
+    // 2,3,4,5`` leaves ONE record "  2  3  4  5", while the same statement
+    // with ADVANCE='NO' leaves four (gap_dg_dollar_edit_descriptor_4).
+    bool _dollar_control = false;
     int group_start_spec = -1;           // spec index of the LAST group start (for wrap)
     int group_size = 0;                  // specs per group iteration
     std::string iter_trailing;           // trailing text emitted after each complete iteration
@@ -3215,6 +3355,7 @@ struct write_builder {
         // newline — see format_has_dollar_control.
         if (fm && format_has_dollar_control(fm)) {
             advance_val = "NO";
+            _dollar_control = true;
         }
         _init_write_builder();
     }
@@ -3251,6 +3392,7 @@ struct write_builder {
           _outer_prefix(std::move(other._outer_prefix)),
           group_break_spec(other.group_break_spec),
           has_repeat_group(other.has_repeat_group),
+          _dollar_control(other._dollar_control),
           group_start_spec(other.group_start_spec),
           group_size(other.group_size),
           iter_trailing(std::move(other.iter_trailing)),
@@ -3888,13 +4030,17 @@ struct write_builder {
             const auto& fmt_spec = _spc[item_index];
 
             // A COMPLEX item is TWO real values under a numeric edit
-            // descriptor, so it must be split BEFORE the descriptor is
-            // dispatched: the marker formatter has no real arm for a complex
-            // item and answers a blank field, which is why
-            // `write(74,'(1P,E13.5)') a` produced 13 spaces and never reached
-            // the per-component recursion below (gap_dg_complex_write).  With
-            // one descriptor per record the second part opens the NEXT record
-            // through normal format reversion (F2018 13.4.3).
+            // descriptor — the real part by the first descriptor, the
+            // imaginary by the next (F2018 13.7.5.2.3 with 12.6.4) — so it
+            // must be split BEFORE the descriptor is dispatched: the marker
+            // formatter has no real arm for a complex item and answers a
+            // blank field, which is why `write(74,'(1P,E13.5)') a` produced
+            // 13 spaces and never reached the per-component recursion below
+            // (gap_dg_complex_write).  With one descriptor per record the
+            // second part opens the NEXT record through normal format
+            // reversion (F2018 13.4.3).  This is the ONE split site: it sits
+            // after this item's prefix is emitted and before every descriptor
+            // dispatch the `if (item_index < nspec)` body performs.
             if constexpr (std::is_same_v<std::decay_t<T>, f2c_c8> ||
                           std::is_same_v<std::decay_t<T>, f2c_c16> ||
                           std::is_same_v<std::decay_t<T>, f2c_c32>) {
@@ -3965,26 +4111,6 @@ struct write_builder {
                 } else {
                     _write_fortran_int(fp, fmt_spec.c_str(), val);
                 }
-            }
-            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_c8>) {
-                // A COMPLEX item is TWO real values, so a format that gives
-                // one descriptor per record puts the imaginary part on the
-                // NEXT record (format reversion, F2018 13.4.3) — and that is
-                // what the read side sees: `write(74,'(1P,E13.5)') a` leaves
-                // one value per record (gap_dg_complex_write).
-                write_one_fmt(val.r);
-                write_one_fmt(val.i);
-                return;
-            }
-            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_c16>) {
-                write_one_fmt(val.r);
-                write_one_fmt(val.i);
-                return;
-            }
-            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_c32>) {
-                write_one_fmt(val.r);
-                write_one_fmt(val.i);
-                return;
             }
             else if constexpr (std::is_same_v<std::decay_t<T>, f2c_r4> ||
                                std::is_same_v<std::decay_t<T>, f2c_r8> ||
@@ -4113,7 +4239,7 @@ struct write_builder {
             // Every other reversion ends the record first (13.4.3), which is
             // why this one difference is stated here rather than by
             // choosing a different data_spec_start.
-            if (!has_unlimited_group)
+            if (!has_unlimited_group && !_dollar_control)
                 _fmt_end_record(fp);
             // Next call will process through normal flow, but we need to
             // output the value immediately. Call recursively with a flag
@@ -4168,15 +4294,51 @@ struct write_builder {
                       std::is_same_v<std::decay_t<T>, f2c_c16> ||
                       std::is_same_v<std::decay_t<T>, f2c_c32>) {
             std::string rs, is;
+            int actual_width;
+#ifndef F2C_COMPILER_IFORT
+            // gfortran: ONE field holding "(re,im)", the two components
+            // right-justified in it (see fortran_list_complex_field).
+            int _comp_w;
             if constexpr (std::is_same_v<std::decay_t<T>, f2c_c8>) {
-#ifdef F2C_COMPILER_IFORT
+                constexpr int cp = 9;
+                rs = (std::isnan((double)val.r) || std::isinf((double)val.r))
+                     ? std::string(_list_complex_nonfinite((double)val.r))
+                     : fortran_list_real<cp>((double)val.r);
+                is = (std::isnan((double)val.i) || std::isinf((double)val.i))
+                     ? std::string(_list_complex_nonfinite((double)val.i))
+                     : fortran_list_real<cp>((double)val.i);
+                _comp_w = 16;
+            } else if constexpr (std::is_same_v<std::decay_t<T>, f2c_c16>) {
+                rs = (std::isnan((double)val.r) || std::isinf((double)val.r))
+                     ? std::string(_list_complex_nonfinite((double)val.r))
+                     : fortran_list_real<F2C_SIGD_R8>((double)val.r);
+                is = (std::isnan((double)val.i) || std::isinf((double)val.i))
+                     ? std::string(_list_complex_nonfinite((double)val.i))
+                     : fortran_list_real<F2C_SIGD_R8>((double)val.i);
+                _comp_w = 25;
+            } else {
+                rs = fortran_list_real_ld(val.r);
+                is = fortran_list_real_ld(val.i);
+                _comp_w = 0;
+            }
+            std::string _field = (_comp_w > 0)
+                ? fortran_list_complex_field(rs, is, _comp_w)
+                : (" (" + _list_blanks_trim(rs) + "," + _list_blanks_trim(is) + ")");
+            actual_width = 1 + static_cast<int>(_field.size());  // separator + field
+            // Wrapping check using actual width.  The whole block is dead for
+            // a target compiler that does not wrap (see list_directed_wraps) —
+            // there is no width to check a column against.
+            if (list_directed_wraps && !first) {
+                if (col_pos + actual_width > line_width) {
+                    fputc('\n', fp);
+                    col_pos = 0;
+                }
+            }
+            fprintf(fp, " %s", _field.c_str());
+#else
+            if constexpr (std::is_same_v<std::decay_t<T>, f2c_c8>) {
                 rs = fortran_list_real_r4((double)val.r);
                 is = fortran_list_real_r4((double)val.i);
-#else
-                constexpr int cp = 9;
-                rs = fortran_list_real<cp>((double)val.r);
-                is = fortran_list_real<cp>((double)val.i);
-#endif
             } else if constexpr (std::is_same_v<std::decay_t<T>, f2c_c16>) {
                 rs = fortran_list_real<F2C_SIGD_R8>((double)val.r);
                 is = fortran_list_real<F2C_SIGD_R8>((double)val.i);
@@ -4207,6 +4369,12 @@ struct write_builder {
             if (is_start != std::string::npos) is = is.substr(is_start);
             while (!rs.empty() && rs.back() == ' ') rs.pop_back();
             while (!is.empty() && is.back() == ' ') is.pop_back();
+            // A COMPLEX value written list-directed occupies 2*real_field+2
+            // columns and its packed (r,i) text is right-justified in that
+            // field (measured against gfortran 15.2 on both kinds: a real*4
+            // item is 17 columns so complex*8 is 36; real*8 is 26 so
+            // complex*16 is 54).  The field is derived from the width the
+            // real formatter itself produced, so the two cannot drift.
             const int packed = 1 + static_cast<int>(rs.size()) + 1 +
                                static_cast<int>(is.size()) + 1;  // "(rs,is)"
             const int item_field = rs_field + is_field + 2;
@@ -4222,6 +4390,7 @@ struct write_builder {
                 }
             }
             fprintf(fp, "%*s(%s,%s)", lead, "", rs.c_str(), is.c_str());
+#endif
             col_pos += actual_width;
             prev_char = false;
             first = false;
@@ -4380,10 +4549,11 @@ struct write_builder {
             // which is static — f2c_i4 is 4-byte in every configuration, so a
             // "%11d" field, and f2c_i8 (handled above) gets the 8-byte field.
             // ifort uses 12-char fields for i4 (1 separator + 11-digit value).
-            fprintf(fp, " %11d", (int)val);
+            // SIGN='PLUS' adds the '+' INSIDE that same field.
+            fprintf(fp, unit_sign_plus(unit_num) ? " %+11d" : " %11d", (int)val);
             prev_char = false;
         } else {
-            write_default_fp(fp, val);
+            write_default_fp(fp, val, unit_sign_plus(unit_num));
             prev_char = false;
         }
         first = false;
@@ -6091,8 +6261,50 @@ struct sprintf_builder {
     // Position edit descriptors (Tn/TLn/TRn): pending target column
     // (0-based, -1 = none), resolved lazily before the next emitted char.
     int _tab_col = -1;
+    char _tab_op = 'T';
     size_t _max_pos = 0;   // highest _pos reached (overwrite may retreat _pos)
     size_t _rec_start = 0; // offset just past the last record break ('\n')
+    // ── Deferred positioning blanks ──
+    // libgfortran does not write the blanks an X/TR (or a forward Tn) implies
+    // at the moment it meets the descriptor: it accumulates them and discharges
+    // them just before the next data-producing descriptor, "to suppress
+    // trailing spaces" (transfer.c).  That is observable whenever a Tn follows
+    // an X inside text this statement already wrote:
+    //     (10("."),t1,a5,1x,a5)    -> "RADIX ZZZZZ"   the X blank lands at 6
+    //     (19("."),t1,g0,1x,t21,g0)-> the X blank is DROPPED, the dots stay
+    // and the blanks that do survive are the columns between the highest
+    // column written so far and the new cursor, never the already-written
+    // ones (measured: with 10 columns written and the cursor back at 5,
+    // 8X before the next item blanks only columns 11-13).
+    size_t _sf_pend_from = 0;   // first column to blank at the next transfer
+    size_t _sf_pend_len = 0;    // how many blank columns
+
+    // Discharge the pending blanks into the buffer (called before a literal
+    // character or a data item is written).
+    void _sf_flush_pending() {
+        if (_sf_pend_len == 0) return;
+        for (size_t i = 0; i < _sf_pend_len; i++) {
+            size_t at = _sf_pend_from + i;
+            if (at + 1 >= sizeof(_buf)) break;
+            _buf[at] = ' ';
+        }
+        size_t end = _sf_pend_from + _sf_pend_len;
+        if (end > _max_pos) _max_pos = end;
+        _sf_pend_from = _sf_pend_len = 0;
+    }
+    // Record `len` pending blank columns starting at `from`, merging with a
+    // run that already ends there (consecutive X/TR descriptors accumulate).
+    void _sf_add_pending(size_t from, size_t len) {
+        if (len == 0) return;
+        if (_sf_pend_len > 0 && from == _sf_pend_from + _sf_pend_len) {
+            _sf_pend_len += len;
+            return;
+        }
+        // A gap that starts where the pending run already ends extends it;
+        // anything else is a NEW run (a Tn re-derived the gap).
+        _sf_pend_from = from;
+        _sf_pend_len = len;
+    }
 
     // Terminate the record, and take the opportunity to record the extent.
     // The NUL belongs at the FAR end of what has been written, never at _pos:
@@ -6119,14 +6331,28 @@ struct sprintf_builder {
         // just past the last record break, so both Tn (absolute column) and
         // TLn (backward) are clamped inside the record they belong to.
         int target = _tab_col;
+        char op = _tab_op;
         _tab_col = -1;
         if (target > (int)_pos) {
-            while (_pos < (size_t)target && _pos + 1 < sizeof(_buf)) _buf[_pos++] = ' ';
-            if (_pos > _max_pos) _max_pos = _pos;
+            // Forward move.  The blanks between the highest column written so
+            // far and the target are PENDING (see _sf_pend_len); a relative
+            // move that stays inside already-written text keeps its own count,
+            // because X/TR always advances the record by that much while an
+            // absolute Tn writes nothing there (libgfortran's two branches in
+            // transfer.c differ exactly this way).
+            if (target >= (int)_max_pos) {
+                _sf_add_pending(_max_pos, (size_t)(target - (int)_max_pos));
+            } else if (op == 'R') {
+                _sf_add_pending(_pos, (size_t)(target - (int)_pos));
+            }
+            _pos = (size_t)target;
         } else if (target < (int)_pos) {
             if (_pos > _max_pos) _max_pos = _pos;  // keep pre-overwrite extent
             if (target < (int)_rec_start) target = (int)_rec_start;
             _pos = (size_t)target;   // overwrite from here
+            // A backward move discharges nothing: the columns it skips back
+            // over are already written (or were never going to be).
+            _sf_pend_len = 0;
         }
         // no NUL write here: overwrite may target the middle of _buf, and the
         // caller (value/prefix/trailing emitter) terminates _buf itself
@@ -6149,6 +6375,7 @@ struct sprintf_builder {
                 char op = *s++;
                 int col = 0;
                 while (*s >= '0' && *s <= '9') { col = col * 10 + (*s - '0'); s++; }
+                _tab_op = op;
                 if (op == 'T') {
                     // Tn is column n OF THIS RECORD (see _sf_resolve_tab).
                     _tab_col = (int)_rec_start + col - 1;
@@ -6161,6 +6388,9 @@ struct sprintf_builder {
                 continue;
             }
             _sf_resolve_tab();
+            // A literal character is a data-producing edit: the pending blanks
+            // are discharged before it (transfer.c flushes on FMT_STRING too).
+            _sf_flush_pending();
             bool _sf_wrote = false;
             if (_pos + 1 < sizeof(_buf)) { _buf[_pos++] = *s; _sf_wrote = true; }
             if (_pos > _max_pos) _max_pos = _pos;
@@ -6368,6 +6598,20 @@ struct sprintf_builder {
         // literal text the format does carry is still emitted — that part of
         // gfortran's behaviour is unchanged here.
         if (nspec == 0) { err_met = true; fmt_exhausted = true; return *this; }
+        // A COMPLEX item is edited by TWO successive real edit descriptors —
+        // real part, then imaginary part (F2018 13.7.5.2.3 with 12.6.4).  The
+        // split must happen BEFORE a specifier is taken for this item, or the
+        // complex is formatted by ONE descriptor as list-directed text and the
+        // next descriptor lands on the following item (measured:
+        // gap_dg_read_float_3's `(2F6.2,2E10.3,2E11.4,2E8.1)` over four
+        // COMPLEX items).  Mirrors the external-WRITE path's decomposition.
+        if constexpr (std::is_same_v<std::decay_t<T>, f2c_c8> ||
+                      std::is_same_v<std::decay_t<T>, f2c_c16> ||
+                      std::is_same_v<std::decay_t<T>, f2c_c32>) {
+            (*this), val.r;
+            (*this), val.i;
+            return *this;
+        }
         char part[128];
         const char* spec = nullptr;
         int used_idx = 0;
@@ -6401,6 +6645,9 @@ struct sprintf_builder {
         // what the destructor consults before emitting the trailing run.
         if (colon_spec >= 0 && used_idx >= colon_spec) colon_satisfied = true;
         _sf_resolve_tab();   // a Tn in the prefix positions THIS value
+        // Discharge the blanks the positioning descriptors left pending: a
+        // data-producing edit is what makes them real (see _sf_pend_len).
+        _sf_flush_pending();
         // An edit descriptor applies to an item of ITS type only (F2018
         // 12.6.2.3), and an item of the wrong type is an ERROR CONDITION of
         // the statement (12.11.5) — the condition its ERR= binds.  Record it
@@ -6650,53 +6897,11 @@ struct sprintf_builder {
         } else if constexpr (std::is_same_v<std::decay_t<T>, f2c_c8> ||
                              std::is_same_v<std::decay_t<T>, f2c_c16> ||
                              std::is_same_v<std::decay_t<T>, f2c_c32>) {
-            // A COMPLEX under any descriptor.  The external-WRITE path
-            // already formats one as ``(re,im)`` (see the list-directed arm
-            // above), and a complex edit descriptor lowers to exactly that
-            // text here: the components are formatted by the same
-            // ``fortran_list_real`` the reference does, prefix-free and in
-            // parentheses.  Without this arm an internal WRITE of a COMPLEX
-            // reached the pointer guard (measured: gap_dg_read_float_3).
-            std::string _cs;
-            auto _trim_list_real = [](std::string s) {
-                size_t b = s.find_first_not_of(' ');
-                if (b == std::string::npos) return std::string();
-                s = s.substr(b);
-                while (!s.empty() && s.back() == ' ') s.pop_back();
-                return s;
-            };
-            if constexpr (std::is_same_v<std::decay_t<T>, f2c_c8>) {
-                _cs = "(" + _trim_list_real(fortran_list_real<9>((double)val.r))
-                    + "," + _trim_list_real(fortran_list_real<9>((double)val.i)) + ")";
-            } else if constexpr (std::is_same_v<std::decay_t<T>, f2c_c16>) {
-                _cs = "(" + _trim_list_real(fortran_list_real<F2C_SIGD_R8>((double)val.r))
-                    + "," + _trim_list_real(fortran_list_real<F2C_SIGD_R8>((double)val.i)) + ")";
-            } else {
-                _cs = "(" + _trim_list_real(fortran_list_real_ld(val.r))
-                    + "," + _trim_list_real(fortran_list_real_ld(val.i)) + ")";
-            }
-            // Right-justify a written field width, the way every other arm
-            // does for a ``%Ns``-shaped spec.
-            int _w = 0;
-            {
-                const size_t _sl = std::strlen(spec);
-                if (_sl >= 2 && spec[0] == '%') {
-                    for (size_t i = 1; i + 1 < _sl; i++)
-                        if (spec[i] >= '0' && spec[i] <= '9')
-                            _w = _w * 10 + (spec[i] - '0');
-                }
-            }
-            if (_w > (int)_cs.size()) {
-                for (int i = (int)_cs.size(); i < _w; ++i)
-                    if (_pos < sizeof(_buf) - 1) _buf[_pos++] = ' ';
-            }
-            {
-                size_t cpy = std::min(_cs.size(), sizeof(_buf) - _pos - 1);
-                std::memcpy(_buf + _pos, _cs.data(), cpy);
-                _pos += cpy;
-            }
-            _term();
-            return *this;
+            // A COMPLEX never reaches this chain: it is decomposed into its
+            // two components BEFORE a specifier is taken for it (see the top
+            // of this operator).  The arm is here only because `if constexpr`
+            // instantiates the chain's final `else` for the type anyway — the
+            // same reason the LOGICAL arm below is spelled out.
         } else if constexpr (std::is_arithmetic_v<std::decay_t<T>>) {
             // Fortran Fw.d / Iw field overflow, BEFORE the generic snprintf
             // (see _fmt_numeric_field).  An empty result means the spec is

@@ -589,6 +589,14 @@ struct UnitInfo {
     int nonadv_len = 0;
     int nonadv_off = 0;
     std::string pad;     // YES / NO
+    // SIGN= (F2018 12.5.6.8): "PLUS" / "SUPPRESS" / "PROCESSOR_DEFINED".
+    // A connection-wide property of the OUTPUT field: SIGN='PLUS' makes a
+    // non-negative numeric field carry an explicit '+' (see write.h's
+    // list-directed integer arm).
+    std::string sign = "PROCESSOR_DEFINED";
+    // DECIMAL= (F2018 12.5.6.7): "POINT" / "COMMA" — which character is the
+    // decimal separator, and hence which one cannot separate list values.
+    std::string decimal;
     long unformatted_rec_end = -1;  // ftell() after last unformatted write/read; -1 = unknown
     // ── Sequential-WRITE truncate guard ──
     // Known file end (exclusive) after this unit's last sequential write.
@@ -1197,7 +1205,9 @@ public:
                    const char* position = nullptr,
                    int64_t recl = 0,
                    const char* delim = nullptr,
-                   const char* pad = nullptr) {
+                   const char* pad = nullptr,
+                   const char* sign = nullptr,
+                   const char* decimal = nullptr) {
         // F2018 12.5.6: a unit number must be non-negative unless it was
         // assigned by NEWUNIT=.  A negative unit therefore can never name a
         // unit here — NEWUNIT has already replaced it with a free positive
@@ -1240,6 +1250,8 @@ public:
         if (action) info.action = action;
         if (delim) info.delim = delim;
         if (pad) info.pad = pad;
+        if (sign) info.sign = sign;
+        if (decimal) info.decimal = decimal;
 
         // Determine fopen mode based on action first, then fallback to status
         const char* mode = "w";

@@ -688,6 +688,21 @@ struct namelist_read_builder {
             if (*g == '\0'
                 && !((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z')
                      || (*p >= '0' && *p <= '9') || *p == '_')) {
+                // What FOLLOWS the name decides whether this is the group:
+                // a separator ends it, a ';' is an input error, and anything
+                // else means the name merely STARTS with ours (`&stuffx`),
+                // so the search continues.  libgfortran states exactly these
+                // three cases ("Non blank after namelist name not allowed"
+                // for ';', and a comma for the same reason unless -std=gnu,
+                // which is the default here).
+                if (*p == ';') {
+                    _group_found = true;
+                    error_code = 5010;
+                    return;
+                }
+                if (!(*p == '\0' || *p == '\n' || *p == '\r' || *p == ' '
+                      || *p == '\t' || *p == '/' || *p == ','))
+                    continue;
                 // The rest of the header record is VALUE-LIST text, not part
                 // of the header: `&a x(-4:-2)= -4,-3,-2 /` is one record
                 // carrying the group name AND an assignment, and dropping the

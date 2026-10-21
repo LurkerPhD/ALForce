@@ -1743,6 +1743,13 @@ def _lower_read(stmt: HirIoStmt, ctx: LowerContext,
         size_var=(_lower_iostat_spec(stmt.size_out_var, ctx)
                   if getattr(stmt, 'size_out_var', '') else ""),
         advance=getattr(stmt, 'advance', '') or "",
+        # DECIMAL= (F2018 R1215) is a scalar-default-char-expr like the OPEN
+        # specifier of the same name: a literal stays text, an expression is
+        # rendered by the expression lowering.
+        decimal=getattr(stmt, 'decimal', '') or '',
+        decimal_expr=(lower_expr(stmt.decimal_expr, ctx)
+                      if getattr(stmt, 'decimal_expr', None) is not None
+                      else None),
         rec=rec_str if rec_str else None,
         pos=pos_str if pos_str else None,
         internal_file=internal_file_str if internal_file_str else None,
@@ -1799,6 +1806,8 @@ def _lower_open(stmt: HirIoStmt, unit: str,
         position_expr=_spec_expr('position_expr'),
         delim=getattr(stmt, 'delim', '') or '',
         delim_expr=_spec_expr('delim_expr'),
+        sign=getattr(stmt, 'sign', '') or '',
+        sign_expr=_spec_expr('sign_expr'),
         pad=getattr(stmt, 'pad', '') or '',
         pad_expr=_spec_expr('pad_expr'),
         blank=getattr(stmt, 'blank', '') or '',

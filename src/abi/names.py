@@ -254,6 +254,18 @@ def result_slot_name(elem_name: str, rank: int) -> str:
     return f"f2c::result_slot<{elem_name}, {rank}>"
 
 
+def hollerith_format_text_fn_name() -> str:
+    """C++ name of the helper that reads a FORMAT held in non-CHARACTER
+    storage (the legacy Hollerith extension).
+
+    An ``nH`` format may be carried by an integer/real item, and for an ARRAY
+    ELEMENT its text runs from that element to the END of the array — the
+    extent gfortran's own lowering computes.  Owned here so the emitter never
+    hand-concatenates the spelling (铁律 2).
+    """
+    return "f2c::hollerith_format_text"
+
+
 def retbuf_name() -> str:
     """C++ name of the builder for a CHARACTER function's hidden result buffer.
 

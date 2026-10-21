@@ -34,7 +34,8 @@ from src.cpp_ir.nodes import (
     CppRewindStmt, CppBackspaceStmt, CppEndfileStmt,
     CppWhereStmt, CppForallStmt, CppCommonBlock,
 )
-from src.cpp_ir.expressions import CppLiteral, CppVariableRef, CppExpression
+from src.cpp_ir.expressions import (CppLiteral, CppVariableRef, CppExpression,
+                                    CppArrayRef, CppFortranArrayRef)
 from src.abi.names import default_int_type_name
 from src.abi.mangle import compiler_header_macros, safe_ident
 from src.abi.target import DEFAULT_TARGET
@@ -737,6 +738,19 @@ def _bind_format_expr(fmt_expr: Optional[CppExpression], fmt: str,
     # is its TYPE, never the spelling; only a CHARACTER object states a
     # length, so everything else is taken at its storage width.
     if not is_char:
+        # An ARRAY ELEMENT's storage runs to the end of the array — see
+        # f2c::hollerith_format_text.  The base is rendered from the
+        # reference node's own name/mangling, so a module variable or a
+        # keyword-escaped name is spelled exactly as the element is.
+        if isinstance(fmt_expr, (CppArrayRef, CppFortranArrayRef)):
+            base = (fmt_expr._named_base(fmt_expr.safe_name)
+                    if isinstance(fmt_expr, CppFortranArrayRef)
+                    else fmt_expr._named_base(fmt_expr.name))
+            from src.abi.names import hollerith_format_text_fn_name as _hft
+            return ([f"const auto& {var} = {fmt};",
+                     f"const std::string {var}_s("
+                     f"{_hft()}({base}, {var}));"],
+                    f"{var}_s.c_str()")
         return ([f"const auto& {var} = {fmt};",
                  f"const std::string {var}_s("
                  f"reinterpret_cast<const char*>(&{var}), sizeof({var}));"],
@@ -1167,6 +1181,12 @@ def _emit_internal_read(stmt: CppReadStmt, fmt: str, lines: List[str],
         chain += f".iostat({_render_iostat_arg(stmt.iostat_var)})"
     if stmt.iomsg_var:
         chain += f".iomsg({stmt.iomsg_var})"
+    # DECIMAL= (F2018 R1215) applies to an internal read exactly as to an
+    # external one: it decides which character separates values.
+    if getattr(stmt, 'decimal_expr', None):
+        chain += f".decimal({stmt.decimal_expr.render()})"
+    elif getattr(stmt, 'decimal', ""):
+        chain += f'.decimal("{stmt.decimal}")'
     # The END=/ERR= handler must be recorded on the builder HERE too — an
     # internal READ returns the same builder type, and the runtime's
     # "unhandled-EOF terminates the program" rule reads exactly this
@@ -1223,6 +1243,12 @@ def _read_chain_str(stmt: CppReadStmt, unit: str, fmt: str) -> str:
     # raises the end-of-record condition EOR= catches.
     if stmt.advance and stmt.advance.upper() == "NO":
         chain += '.advance("NO")'
+    # DECIMAL= (F2018 R1215): which character separates a decimal fraction,
+    # and therefore which one separates VALUES in a list-directed read.
+    if getattr(stmt, 'decimal_expr', None):
+        chain += f".decimal({stmt.decimal_expr.render()})"
+    elif getattr(stmt, 'decimal', ""):
+        chain += f'.decimal("{stmt.decimal}")'
     if getattr(stmt, 'eor_label', None):
         chain += f".eor({stmt.eor_label})"
     if getattr(stmt, 'size_var', ""):
@@ -1318,6 +1344,10 @@ def _emit_open(stmt: CppOpenStmt, lines: List[str], indent: int) -> None:
         parts.append(f".delim({stmt.delim_expr.render()})")
     elif stmt.delim:
         parts.append(f'.delim("{stmt.delim}")')
+    if stmt.sign_expr:
+        parts.append(f".sign({stmt.sign_expr.render()})")
+    elif stmt.sign:
+        parts.append(f'.sign("{stmt.sign}")')
     if stmt.pad_expr:
         parts.append(f".pad({stmt.pad_expr.render()})")
     elif stmt.pad:

@@ -9424,6 +9424,12 @@ class FortranParser(_ExprMixin):
             "STATUS": "status", "ACCESS": "access", "FORM": "form",
             "RECL": "recl", "BLANK": "blank", "POSITION": "position",
             "ACTION": "action", "DELIM": "delim", "PAD": "pad",
+            # SIGN= is a scalar-default-char-expr like DELIM=/PAD=
+            # (F2018 R1209): 'PLUS', 'SUPPRESS' or the processor default.
+            "SIGN": "sign",
+            # DECIMAL= ('POINT'/'COMMA') is read on READ/WRITE and open on
+            # OPEN — same char-expr shape (F2018 R1209/R1215).
+            "DECIMAL": "decimal",
             "ADVANCE": "advance", "NML": "nml_group",
             "POS": "pos", "IOMSG": "iomsg_var",
             # Non-advancing input's own specifiers: EOR= names the label

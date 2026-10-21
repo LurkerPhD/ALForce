@@ -83,6 +83,19 @@ inline void _append_uint(std::string& s, unsigned v) {
     do { *--w = (char)('0' + v % 10); v /= 10; } while (v);
     s.append(w, (size_t)(e - w));
 }
+// Ew.dEe / Dw.dEe / Gw.dEe / ESw.dEe / ENw.dEe: the `E<digits>` suffix is the
+// descriptor's own EXPONENT DIGIT COUNT (F2018 13.7.2.3), not a following E
+// descriptor.  BOTH read-side parsers must consume it — the scanf translation
+// below and the spec counter (_parse_record_breaks) — or it becomes a phantom
+// data item that shifts every later field: `2(G10.4E2,1X)` counted 12 specs
+// for 8 items (measured, gap_dg_past_eor).  The write-side translator already
+// consumes it (fortran_format_to_printf's E arm).
+inline void _ffmt_skip_exp_width(const char*& p) {
+    if ((*p == 'E' || *p == 'e') && p[1] >= '0' && p[1] <= '9') {
+        p++;
+        while (*p >= '0' && *p <= '9') p++;
+    }
+}
 // Translate one format level's edit descriptors, advancing `p` past the
 // level's closing ')' (or to the end of the format).  A repeated group
 // `n(...)` is expanded n times, as the Fortran format processor does.  The
@@ -171,6 +184,7 @@ inline void _ffmt_translate_level(const char*& p, std::string& result,
                       p++;
                   while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
                   if (*p == '.') { p++; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
+                  _ffmt_skip_exp_width(p);
                   if (w == 0) w = 12;
                   // Use %wlf for scanf. The decimal count is stored separately
                   // in the spec string using a custom suffix: %wlf_DEC
@@ -253,6 +267,7 @@ inline void _ffmt_translate_level(const char*& p, std::string& result,
                 { int w = 0, d = 0; p++; while (*p == ' ') p++;
                   while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
                   if (*p == '.') { p++; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
+                  _ffmt_skip_exp_width(p);
                   for (int r = 0; r < repeat; r++) { result += '%'; _append_uint(result, (unsigned)w); result += '.'; _append_uint(result, (unsigned)d); result += "lg"; }
                 }
                 break;
@@ -306,6 +321,8 @@ struct open_builder {
     std::string position_;
     std::string action_;
     std::string delim_;
+    std::string sign_;
+    std::string decimal_;
     std::string pad_;
     // RECL= is a scalar-int-expr (F2018 R1209): a 64-bit value is
     // legal and necessary (``recl=12345678901_8``, gap_dg_large_recl),
@@ -458,6 +475,16 @@ struct open_builder {
     template<size_t N>
     open_builder& delim(const fstring<N>& s) { store_spec(delim_, s); return *this; }
     open_builder& delim(const fstring_view& s) { store_spec(delim_, s); return *this; }
+    // SIGN= (F2018 12.5.6.8): 'PLUS', 'SUPPRESS' or 'PROCESSOR_DEFINED'.
+    open_builder& sign(const char* s) { store_spec(sign_, s); return *this; }
+    template<size_t N>
+    open_builder& sign(const fstring<N>& s) { store_spec(sign_, s); return *this; }
+    open_builder& sign(const fstring_view& s) { store_spec(sign_, s); return *this; }
+    // DECIMAL= (F2018 12.5.6.7): 'POINT' (default) or 'COMMA'.
+    open_builder& decimal(const char* d) { store_spec(decimal_, d); return *this; }
+    template<size_t N>
+    open_builder& decimal(const fstring<N>& s) { store_spec(decimal_, s); return *this; }
+    open_builder& decimal(const fstring_view& s) { store_spec(decimal_, s); return *this; }
     open_builder& pad(const char* p) { store_spec(pad_, p); return *this; }
     template<size_t N>
     open_builder& pad(const fstring<N>& s) { store_spec(pad_, s); return *this; }
@@ -484,7 +511,9 @@ struct open_builder {
                                 position_.empty() ? nullptr : position_.c_str(),
                                 recl_,
                                 delim_.empty() ? nullptr : delim_.c_str(),
-                                pad_.empty() ? nullptr : pad_.c_str());
+                                pad_.empty() ? nullptr : pad_.c_str(),
+                                sign_.empty() ? nullptr : sign_.c_str(),
+                                decimal_.empty() ? nullptr : decimal_.c_str());
         if (_ok && newunit_ptr_.bound()) newunit_ptr_.assign(unit);
         if (iostat_ptr_.is_bound()) {
             if (!_ok) {
@@ -1252,6 +1281,29 @@ inline void split_list_repeat(const char* tok, long& count,
 // next one (that is how `READ(10,*) r1` / `READ(10,*) r2` reads one value
 // per record).  Stopping at '\n' would hand the newline back as the next
 // token and fail the read — the regression this comment pins.
+// DECIMAL= (F2018 R1215) as the list-directed tokenizer sees it.
+//
+// The setting swaps two characters' roles, and nothing else:
+//
+//   DECIMAL=   value separator   decimal point
+//   'POINT'    ,                 .              (the default)
+//   'COMMA'    ;                 ,
+//
+// So under 'COMMA' a comma is part of a NUMBER ("3,5" is 3.5) and `;`
+// separates values, while under 'POINT' the comma separates and `;` is
+// ordinary data in a CHARACTER value and a bad character in a numeric one.
+// Measured on gfortran 15.2: a list-directed read of "33;44" into a
+// CHARACTER gives "33;44", of "33,44" gives "33", and with DECIMAL='comma'
+// "a;b c" still gives "a;b" while "33,44" is 5010
+// ("Comma not allowed as separator with DECIMAL='comma'").
+//
+// The tokenizer has no access to the statement's builder, so the mode is
+// published as this flag, set by the reader around its list-directed parse.
+inline bool& list_decimal_comma() {
+    static thread_local bool comma = false;
+    return comma;
+}
+
 inline bool read_list_token(FILE* fp, char* tok, size_t cap) {
     int c;
     do {
@@ -1265,7 +1317,13 @@ inline bool read_list_token(FILE* fp, char* tok, size_t cap) {
     // read failed.  A comma in the VALUE position is a NULL value — an empty
     // slot that leaves its item unchanged — so it answers an EMPTY token
     // (n == 0) rather than "no value"; the caller distinguishes the two.
-    if (c == ',') { tok[0] = '\0'; return true; }
+    // A separator in the value position is a NULL value (an empty slot that
+    // leaves its item unchanged).  Which of the two it is depends on
+    // DECIMAL= (see list_decimal_comma).
+    if ((c == ',' && !list_decimal_comma()) || (c == ';' && list_decimal_comma())) {
+        tok[0] = '\0';
+        return true;
+    }
     // An EXCLAMATION MARK in the value position starts a comment that runs
     // to the end of the record (F2018 13.10.2 / the `!` extension), so the
     // record carries no further value: answer an EMPTY token (a null value,
@@ -1317,12 +1375,19 @@ inline bool read_list_token(FILE* fp, char* tok, size_t cap) {
             // next read sees.  (LAPACK's `sec` driver spun on that shift.)
             int c2 = c;
             while (c2 == ' ' || c2 == '\t' || c2 == '\r') c2 = std::getc(fp);
-            if (c2 == ',') break;            // consumed: this value's terminator
+            // A separator AFTER blanks terminates THIS value rather than
+            // introducing the next one.
+            if ((c2 == ',' && !list_decimal_comma())
+                    || (c2 == ';' && list_decimal_comma())) {
+                break;                        // consumed: this value's terminator
+            }
             if (c2 != EOF) std::ungetc(c2, fp);
             else c = EOF;
             break;
         }
-        if (c == ',') break;   // the separator itself is consumed, not data
+        // The separator itself is consumed, not data.
+        if ((c == ',' && !list_decimal_comma())
+                || (c == ';' && list_decimal_comma())) break;
         if (c == '!') {
             // A `!` ATTACHED to a token makes that token malformed (it is
             // not a separator here): measured `"10  1!2"` gives 5010 with
@@ -1376,6 +1441,25 @@ inline bool next_list_value(FILE* fp, list_repeat& rep, char* tok,
         rep.is_null = is_null;
         rep.value = value;
         std::snprintf(tok, cap, "%s", value.c_str());
+    }
+    return true;
+}
+
+// DECIMAL='COMMA' makes the comma the DECIMAL POINT of a numeric value
+// ("3,5" is 3.5) instead of a value separator.  Normalize the token for the
+// C parsers, which only know '.'.  A token carrying BOTH separators has two
+// decimal points and is not a number.
+inline bool normalize_decimal_point(char* tok) {
+    if (!list_decimal_comma()) return true;
+    bool seen = false;
+    for (char* q = tok; *q; ++q) {
+        if (*q == ',') {
+            if (seen) return false;
+            seen = true;
+            *q = '.';
+        } else if (*q == '.') {
+            return false;   // '.' is not part of a value under DECIMAL='comma'
+        }
     }
     return true;
 }
@@ -1725,6 +1809,59 @@ struct read_builder {
     // looks — from "nothing could be read at all", which is end-of-file
     // (F2018 12.11).
     bool _list_item_ok = false;
+    // 1-based ordinal of the list-directed item being read, for the IOMSG=
+    // text a bad value produces.  libgfortran counts the same way
+    // (list_formatted_read: item_count++ once per element, before the read),
+    // and every one of its list-input messages names it:
+    //   "Bad integer for item 3 in list input"
+    //   "Bad real number in item 4 of list input"
+    //   "Bad logical value while reading item 4"
+    //   "Bad repeat count in item 3 of list input"
+    //   "Bad complex floating point number for item 2"
+    // (gap_dg_pr59700 asserts all five).
+    int _list_item_no = 0;
+    // DECIMAL= (F2018 R1215): 'POINT' (the default) or 'COMMA'.  It names the
+    // character that separates a decimal fraction — and therefore the one
+    // that CANNOT separate values: with DECIMAL='COMMA' a comma is part of
+    // the number and the semicolon is the separator, and vice versa.  A
+    // separator of the wrong kind is an input error (gfortran's IOSTAT 5010),
+    // not a silently accepted value.
+    int _decimal_comma = 0;      // 1 = DECIMAL='COMMA'
+
+    // Apply a DECIMAL= specifier value.  One setter for both the statement
+    // form (READ(..., DECIMAL=)) and the connection form (OPEN(DECIMAL=)).
+    void _set_decimal(const char* v) {
+        if (!v) return;
+        std::string s(v);
+        for (auto& c : s) c = (char)toupper((unsigned char)c);
+        while (!s.empty() && s.back() == ' ') s.pop_back();
+        if (s.empty()) return;
+        _decimal_comma = (s == "COMMA") ? 1 : 0;
+    }
+    template<size_t N>
+    void _set_decimal(const fstring<N>& v) {
+        std::string s(v.data(), v.capacity());
+        _set_decimal(s.c_str());
+    }
+    void _set_decimal(const fstring_view& v) {
+        if (!v.data()) return;
+        std::string s(v.data(), v.capacity());
+        _set_decimal(s.c_str());
+    }
+    enum list_input_err { LIE_INTEGER, LIE_REAL, LIE_LOGICAL, LIE_COMPLEX, LIE_REPEAT };
+    void _list_bad(list_input_err kind) {
+        const char* f = "";
+        switch (kind) {
+            case LIE_INTEGER: f = "Bad integer for item %d in list input"; break;
+            case LIE_REAL:    f = "Bad real number in item %d of list input"; break;
+            case LIE_LOGICAL: f = "Bad logical value while reading item %d"; break;
+            case LIE_COMPLEX: f = "Bad complex floating point number for item %d"; break;
+            case LIE_REPEAT:  f = "Bad repeat count in item %d of list input"; break;
+        }
+        char _m[96];
+        std::snprintf(_m, sizeof(_m), f, _list_item_no);
+        iomsg_ptr.assign(_m);
+    }
 
     // ── Parsed formatted read state ──
     int item_index = 0;
@@ -2246,6 +2383,10 @@ struct read_builder {
                         }
                         while (*p >= '0' && *p <= '9') p++; // width
                         if (*p == '.') { p++; while (*p >= '0' && *p <= '9') p++; } // decimals
+                        // The `E<digits>` suffix belongs to THIS descriptor
+                        // (see _ffmt_skip_exp_width).
+                        if (c == 'E' || c == 'D' || c == 'G')
+                            _ffmt_skip_exp_width(p);
                         for (int rep = 0; rep < repeat; rep++)
                             // A repeat count expands to independent edit
                             // descriptors (1X,2A1 == 1X,A1,A1): the
@@ -2800,6 +2941,12 @@ struct read_builder {
         if (r > 0) _pread_base += r;
         return r < 0 ? 0 : static_cast<size_t>(r);
     }
+    // DECIMAL= (F2018 R1215) as a statement specifier.
+    template<typename S>
+    read_builder&& decimal(const S& v) {
+        _set_decimal(v);
+        return std::move(*this);
+    }
     read_builder&& end(int lbl) { end_label = lbl; return std::move(*this); }
     read_builder&& err(int lbl) { err_label = lbl; return std::move(*this); }
     // ADVANCE='NO' (F2018 12.6.4.5): the statement leaves the connection
@@ -3171,6 +3318,24 @@ struct read_builder {
         if constexpr (is_common_ref<std::decay_t<T>>::value) {
             using _VT = typename std::decay_t<T>::value_type;
             return (*this), static_cast<_VT&>(val);
+        }
+        // A COMPLEX item under a FORMAT is transferred by TWO successive real
+        // edit descriptors — real part, then imaginary part (F2018 13.7.5.2.3
+        // with 12.6.4), each consuming one descriptor of the format and, when
+        // it has only one, its own record through reversion.  The split must
+        // precede the descriptor dispatch, which has no numeric arm for a
+        // complex and would otherwise transfer NOTHING (measured:
+        // gap_dg_read_float_3's `(2F6.2,2E10.3,2E11.4,2E8.1)` over four
+        // COMPLEX items read eight zero components).  The list-directed path
+        // is untouched: there a complex IS one item, taken as a (re,im) pair
+        // by read_complex_pair below.
+        if constexpr (std::is_same_v<std::decay_t<T>, f2c_c8> ||
+                      std::is_same_v<std::decay_t<T>, f2c_c16>) {
+            if (fmt && !is_unformatted) {
+                (*this), val.r;
+                (*this), val.i;
+                return *this;
+            }
         }
         if (is_unformatted) {
             _unformatted_read_marker();
@@ -3911,6 +4076,18 @@ struct read_builder {
             // until its `0` sentinel spins forever.  See
             // fortran_number_to_c above.
             int n = 0;
+            ++_list_item_no;   // the ordinal the IOMSG= text names
+            // Publish the rule for the tokenizer: the separator the ACTIVE
+            // DECIMAL= does not allow (see list_foreign_separator).  It stays
+            // set past this item because the rule holds for the whole
+            // statement, and is restored by ~read_builder.
+            list_decimal_comma() = (_decimal_comma != 0);
+            if (unit_num > 0) {
+                try {
+                    const std::string& _ds = units().get_info(unit_num).decimal;
+                    if (!_ds.empty()) _set_decimal(_ds.c_str());
+                } catch (...) {}
+            }
             bool got_token = false;      // a token was read but not parsed
             // A NULL value was read (``c,,c`` or ``r*``).  It leaves its
             // item unchanged, which is a SUCCESSFUL read — without this the
@@ -3919,7 +4096,13 @@ struct read_builder {
             bool got_null = false;
             if constexpr (is_fstring<T>::value
                           || is_fstring_dyn<T>::value) {
-                std::memset(val.data(), ' ', val.capacity());
+                // NOTE: the target is blanked only once a value has actually
+                // been obtained (below).  A NULL value — `c,,c`, a separator
+                // in the value position — leaves its item UNCHANGED
+                // (F2018 13.10.3.2), so blanking here first destroyed the
+                // value the statement was supposed to preserve (measured:
+                // gap_dg_pr121234's `read("  ;;33 ,44 ",*,decimal='comma') a`
+                // must leave `a` as it was).
                 // A delimited character value: F2018 13.10.3.2 — in
                 // list-directed input a character value may be written as
                 // `'abc'` or `"abc"`, and the delimiters are NOT part of the
@@ -3937,6 +4120,18 @@ struct read_builder {
                 char tok[512];
                 if (next_list_value(fp, _list_rep, tok, sizeof(tok),
                                     got_null) && !got_null && tok[0]) {
+                    // Under DECIMAL='COMMA' the comma is the DECIMAL POINT,
+                    // so it is neither a separator nor data in a CHARACTER
+                    // value: libgfortran reports it and leaves the item
+                    // alone (measured on gfortran 15.2: a list-directed read
+                    // of "33,44" into CHARACTER with DECIMAL='comma' is
+                    // 5010 and the variable keeps its old value).
+                    if (list_decimal_comma() && std::strchr(tok, ',')) {
+                        got_token = true;
+                        iomsg_ptr.assign(
+                            "Comma not allowed as separator with DECIMAL='comma'");
+                    } else {
+                    std::memset(val.data(), ' ', val.capacity());
                     const char* src = tok;
                     size_t len = std::strlen(tok);
                     // The tokenizer already keeps a quoted value whole (see
@@ -3952,6 +4147,7 @@ struct read_builder {
                     std::memcpy(val.data(), src,
                                 std::min(std::strlen(src), val.capacity()));
                     n = 1;
+                    }
                 }
             } else if constexpr (is_f2c_logical<T>::value) {
                 // List-directed LOGICAL: the token is T/t/F/f, or the
@@ -3977,6 +4173,13 @@ struct read_builder {
                         n = 1;
                     } else {
                         got_token = true;
+                        // A token that BEGINS with a digit was taken as a
+                        // repeat count first (libgfortran's parse_repeat runs
+                        // before the logical body): `3.4` is the digits "3"
+                        // followed by something that is not '*', which is the
+                        // Bad-repeat-count condition, not a bad logical.
+                        _list_bad((tok[0] >= '0' && tok[0] <= '9')
+                                  ? LIE_REPEAT : LIE_LOGICAL);
                     }
                 }
             } else if constexpr (std::is_integral_v<T>) {
@@ -3995,12 +4198,17 @@ struct read_builder {
                 char tok[256];
                 if (next_list_value(fp, _list_rep, tok, sizeof(tok),
                                     got_null) && !got_null && tok[0]) {
+                    if (!normalize_decimal_point(tok)) {
+                        got_token = true;
+                        _list_bad(LIE_INTEGER);
+                    } else {
                     char* stop = nullptr;
                     long long iv = std::strtoll(tok, &stop, 10);
                     // A REAL-looking token assigned to an INTEGER is a
                     // conversion error, not a silent truncation.
                     if (stop != tok && *stop == '\0') { val = (T)iv; n = 1; }
-                    else got_token = true;
+                    else { got_token = true; _list_bad(LIE_INTEGER); }
+                    }
                 }
             } else if constexpr (std::is_same_v<T, f2c_r4>
                                  || std::is_same_v<T, float>
@@ -4010,8 +4218,9 @@ struct read_builder {
                 double dv = 0.0;
                 if (next_list_value(fp, _list_rep, tok, sizeof(tok),
                                     got_null) && !got_null && tok[0]) {
-                    if (parse_fortran_number(tok, dv)) { val = (T)dv; n = 1; }
-                    else got_token = true;
+                    if (normalize_decimal_point(tok)
+                            && parse_fortran_number(tok, dv)) { val = (T)dv; n = 1; }
+                    else { got_token = true; _list_bad(LIE_REAL); }
                 }
             } else if constexpr (std::is_same_v<T, f2c_c8>
                                  || std::is_same_v<T, f2c_c16>) {
@@ -4024,7 +4233,7 @@ struct read_builder {
                 double cr = 0.0, ci = 0.0;
                 int r = read_complex_pair(fp, cr, ci, _list_rep);
                 if (r > 0) { val = T((decltype(val.r))cr, (decltype(val.r))ci); n = 1; }
-                else if (r < 0) got_token = true;
+                else if (r < 0) { got_token = true; _list_bad(LIE_COMPLEX); }
             } else
                 n = fscanf(fp, "%s", reinterpret_cast<char*>(&val));
             if (n >= 1 || got_null) _list_item_ok = true;
@@ -4076,6 +4285,9 @@ struct read_builder {
     void _finish_body() {
         if (_finished) return;
         _finished = true;
+        // The tokenizer's DECIMAL= rule belongs to this statement (see
+        // list_decimal_comma); nothing outside it may inherit it.
+        list_decimal_comma() = false;
         if (_src && !fp) {
             // Internal-source mode: no FILE* record-boundary fixup.  The
             // iostat decision mirrors the gfortran internal-file path below:

@@ -750,11 +750,12 @@ class HirCaseSelector:
 
 # HirIoStmt attributes holding character expressions for char-expr I/O
 # specifiers (F2018 R1209 scalar-default-char-expr: STATUS=, ACCESS=, FORM=,
-# ACTION=, POSITION=, DELIM=, PAD=, BLANK=).  Visitors that walk specifier
+# ACTION=, POSITION=, DELIM=, SIGN=, DECIMAL=, PAD=, BLANK=).  Visitors that walk specifier
 # expressions must cover every attribute in this tuple.
 HIR_IO_CHAR_EXPR_ATTRS = ("status_expr", "access_expr", "form_expr",
                           "action_expr", "position_expr", "delim_expr",
-                          "pad_expr", "blank_expr")
+                          "sign_expr", "decimal_expr", "pad_expr",
+                          "blank_expr")
 
 # ── Sub-expression attributes: the authority for "which HIR attributes hold
 # a child expression" ────────────────────────────────────────────────────
@@ -1073,6 +1074,15 @@ class HirIoStmt(HirStmt):
     position_expr: Optional[HirExpr] = None  # character expression for POSITION=
     delim: str = ""
     delim_expr: Optional[HirExpr] = None  # character expression for DELIM=
+    # OPEN(SIGN=) — 'PLUS', 'SUPPRESS' or the processor default (F2018
+    # 12.5.6.8).  Like the other char-expr specifiers it is a literal/expr
+    # split; the value reaches the runtime on the OPEN call.
+    sign: str = ""
+    sign_expr: Optional[HirExpr] = None  # character expression for SIGN=
+    # DECIMAL= (F2018 R1215): 'POINT' or 'COMMA', the decimal separator and
+    # hence the value separator a list-directed READ accepts.
+    decimal: str = ""
+    decimal_expr: Optional[HirExpr] = None  # character expression for DECIMAL=
     pad: str = ""
     pad_expr: Optional[HirExpr] = None  # character expression for PAD=
     blank: str = ""

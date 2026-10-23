@@ -150,4 +150,9 @@ tdd_audit/
 # only carries a diagnostic pid) and lives at the repo root.
 .test_build.lock
 
-# The mine's convert_only cases: not landable (see docs/reference/dg-red-ledger.md §9)
+# The mine's convert_only cases: not landable (see docs/ignore/dg-red-ledger.md §9)
+
+# Green e2e cases parked out of the run set while a red subset is being fixed.
+# Restored by scripts_v2/unpark_e2e_single.py, which this repository does not
+# carry; park and restore are manual (`mv`, and the manifest beside it).
+.parked/

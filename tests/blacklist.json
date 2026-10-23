@@ -47,7 +47,8 @@
         "write_stmt_1"
     ],
     "ifort": [
-        "gap_unit5_cpp_stdin"
+        "gap_unit5_cpp_stdin",
+        "gap_dg_findloc_3"
     ],
     "common": [
         "addIntSize",

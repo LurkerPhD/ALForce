@@ -3524,17 +3524,28 @@ inline f2c_i4 _scan_n(const char* src, size_t len, const char* set,
 
 // Two CHARACTER operands.  The set is taken TRIMMED; the string keeps its own
 // extent, so a set is never given the string's length and vice versa.
-template<typename S, typename T>
-f2c_i4 scan(const S& s, const T& set, bool back = false) {
-    return _scan_n(_sptr(s), _slen(s), _sptr(set), _slen(set), back);
+//
+// ``R`` is the RESULT kind, and it is the DEFAULT INTEGER — F2018 16.9.163 /
+// 16.9.187 make SCAN and VERIFY return it, the same rule LEN / INDEX / ICHAR
+// state.  The result kind appears nowhere in the arguments, so it cannot be
+// deduced and the CALLER names it (``f2c::scan<f2c_i8>(...)`` under -i8).
+// Pinning it to ``f2c_i4`` was a wrong-VALUE defect: the slot was filled with
+// 4 bytes where the callee's default INTEGER is 8, and the comparison that
+// reads it saw the high half as garbage (measured:
+// gap_dg_intrinsics_kind_argument_1's ``check(scan(...), 7)`` under -i8).
+// The default keeps every hand-written use compiling.
+template<typename R = f2c_i4, typename S, typename T>
+R scan(const S& s, const T& set, bool back = false) {
+    return static_cast<R>(_scan_n(_sptr(s), _slen(s), _sptr(set),
+                                  _slen(set), back));
 }
 
 // A single char as the set is a length-1 set — the shape ``SCAN(s,
 // ACHAR(9))`` lowers to (ACHAR is a bare ``static_cast<char>``).  More
 // specialized than the two-operand template above, so it wins for a char set.
-template<typename S>
-f2c_i4 scan(const S& s, char c, bool back = false) {
-    return _scan_n(_sptr(s), _slen(s), &c, 1, back);
+template<typename R = f2c_i4, typename S>
+R scan(const S& s, char c, bool back = false) {
+    return static_cast<R>(_scan_n(_sptr(s), _slen(s), &c, 1, back));
 }
 
 // ── INDEX(s, sub, back) — the operand-shape fallback ─────────────

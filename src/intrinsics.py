@@ -1396,8 +1396,15 @@ FORTRAN_INTRINSIC_TO_C = {
     "STOP":        "f2c::stop",
     "FLUSH":       "f2c::flush",
     "FORTRAN_FLUSH": "f2c::flush",
-    "SCAN":        "f2c::scan",
-    "VERIFY":      "f2c::verify",
+    # SCAN / VERIFY return the DEFAULT INTEGER (F2018 16.9.163 / 16.9.187),
+    # like LEN / INDEX / ICHAR: the result kind appears nowhere in the
+    # argument list, so it cannot be deduced and the caller names the width.
+    # Left un-named, the runtime's ``f2c_i4`` default filled a 4-byte slot
+    # where the caller's default INTEGER is 8 under -i8, and the comparison
+    # reading it saw the high half as garbage (measured:
+    # gap_dg_intrinsics_kind_argument_1's ``check(scan(...), 7)``).
+    "SCAN":        "f2c::scan<f2c_i{w}>",
+    "VERIFY":      "f2c::verify<f2c_i{w}>",
     # MAX/MIN with an ABSENT OPTIONAL argument (F2018 16.9.135/.168: such an
     # argument is ignored).  A distinct entry, not a variant of the type-
     # directed MAX/MIN spellings: the operand list itself changes shape — each

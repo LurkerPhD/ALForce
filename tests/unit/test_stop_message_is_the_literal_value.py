@@ -44,8 +44,9 @@ from src.passes.infrastructure import PassContext, PassPipeline
 from src.passes.pipeline_def import _PIPELINE_PASSES
 from src.steps.step3_parse import ast_to_dict
 
-FIXTURE = Path(__file__).resolve().parents[1] / "e2e_single" / \
-    "gap_stop_message_quote.f90"
+from tests.unit.deck_path import deck_path
+
+FIXTURE = deck_path("gap_stop_message_quote.f90")
 
 #: ``(stop-code as written in Fortran source, the value it denotes, the C++
 #: call the emitter must produce)`` for the three quote-valued spellings the

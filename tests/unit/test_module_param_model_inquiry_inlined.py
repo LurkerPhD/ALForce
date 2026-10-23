@@ -237,5 +237,45 @@ def test_model_inquiry_must_not_guess_when_the_type_is_unknown():
     assert _model_inquiry_value("DIGITS", unknown) is None
 
 
+@pytest.mark.parametrize("type_name, expected", [
+    # F2018 16.9.98: HUGE(X) = r**q - 1 for integer X, r = 2, q = DIGITS.
+    ("f2c_i1", 2 ** 7 - 1),
+    ("f2c_i2", 2 ** 15 - 1),
+    ("f2c_i4", 2 ** 31 - 1),
+    ("f2c_i8", 2 ** 63 - 1),
+])
+def test_huge_of_an_integer_argument_answers_its_own_model(type_name, expected):
+    """整数实参的 `HUGE` 必须按**这个实参的**模型答，不能按 C++ 字面量宽度。
+
+    F2018 16.9.98 的实参是 "integer or real"，整数的结果是 `r**q - 1`。
+    整数模型表里没有 HUGE 时，调用落到通用渲染器，实参按 C++ 字面量的宽度
+    （永远是 32 位 `int`）定型，于是 `integer(8), parameter :: a = huge(0_8)`
+    渲染成 `f2c::huge(0)`、打印 2147483647，而 gfortran 答 9223372036854775807。
+    """
+    from src.param_expr import _model_inquiry_value
+    from src.hir.nodes import HirFunctionCall, HirLiteral, HirCallArg
+    from src.cpp_ir.cpp_types import CppFundamentalType
+
+    literal = HirLiteral(value=0, lit_type="INTEGER")
+    literal.cpp_type = CppFundamentalType(type_name, int(type_name[-1]))
+    call = HirFunctionCall(name="huge", args=[HirCallArg(expr=literal)])
+    assert _model_inquiry_value("HUGE", call) == expected
+
+
+def test_huge_of_a_real_argument_keeps_the_real_model():
+    """REAL 实参走 REAL 模型：`HUGE(1.0)` 是 `(1 - b**-p) * b**emax`。
+
+    同一张表同时持有两类模型，加整数条目时不能把 REAL 的答案挤掉。
+    """
+    from src.param_expr import _model_inquiry_value
+    from src.hir.nodes import HirFunctionCall, HirLiteral, HirCallArg
+    from src.cpp_ir.cpp_types import CppFundamentalType
+
+    literal = HirLiteral(value=1.0, lit_type="REAL")
+    literal.cpp_type = CppFundamentalType("f2c_r4", 4)
+    call = HirFunctionCall(name="huge", args=[HirCallArg(expr=literal)])
+    assert _model_inquiry_value("HUGE", call) == 3.4028234663852886e38
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))

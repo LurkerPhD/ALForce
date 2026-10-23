@@ -39,6 +39,8 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 
+from tests.unit.deck_path import deck_path  # noqa: E402  (after REPO)
+
 # Decks chosen for what they exercise in the implicit-variable path: several
 # unnamed locals (the ordering-sensitive case), ENTRY + EQUIVALENCE, a COMMON
 # block, and an implied-DO array constructor.  Each is a plain e2e_single deck,
@@ -75,7 +77,7 @@ def _convert(deck: str, out: Path, seed: str) -> str:
     out.mkdir(parents=True, exist_ok=True)
     cmd = [
         sys.executable, "-m", "src.pipeline",
-        "--single", str(REPO / "tests" / "e2e_single" / deck),
+        "--single", str(deck_path(deck)),
         "--work-dir", str(out / "w"),
         "--output-dir", str(out / "o"),
         "-q",

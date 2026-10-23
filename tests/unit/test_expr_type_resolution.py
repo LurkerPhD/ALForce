@@ -12,6 +12,7 @@ from src.passes.expr_type_resolution import _promote
 from src.cpp_ir.cpp_types import (
     CppFundamentalType, CppArrayType, CppStringType, is_integer_cpp_type,
 )
+from tests.unit.deck_path import deck_path
 
 
 class TestPromote:
@@ -98,7 +99,7 @@ class TestEndToEndFill:
     def test_2int_fills_all_typed_exprs(self):
         from src.hir.nodes import HirExpr
         import dataclasses
-        res, ctx = self._run("tests/e2e_single/2int.f", True)
+        res, ctx = self._run(str(deck_path("2int.f")), True)
         assert res.ok, [d.message for d in res.diagnostics.errors()]
         filled = unfilled = 0
         def walk(node):
@@ -128,7 +129,7 @@ class TestEndToEndFill:
     def test_hollerith_gate_fills_all(self):
         from src.hir.nodes import HirExpr
         import dataclasses
-        res, ctx = self._run("tests/e2e_single/hollerith.f", False)
+        res, ctx = self._run(str(deck_path("hollerith.f")), False)
         assert res.ok, [d.message for d in res.diagnostics.errors()]
         count = 0
         def walk(node):
@@ -151,7 +152,7 @@ class TestEndToEndFill:
         assert count == 19  # every hollerith.f expr typed at the gate
 
     def test_external_function_call_implicit_type(self):
-        res, _ = self._run("tests/e2e_single/call_grids3_para.f", False)
+        res, _ = self._run(str(deck_path("call_grids3_para.f")), False)
         assert res.ok, [d.message for d in res.diagnostics.errors()]
 
     def test_implicit_real8_kind_resolves_to_r8(self):

@@ -12530,6 +12530,42 @@ def _lower_struct_constructor(name: str, raw_args: list, ctx: LowerContext,
         return CppFunctionCall(name=_pack(),
                                args=[el, CppLiteral(value=parsed[0])])
 
+    def finite_class_component_value(member: str, v: Any, el: CppExpression
+                                     ) -> CppExpression:
+        """Build the descriptor for a FINITE polymorphic (``class(t)``)
+        component.
+
+        The same rule as ``poly_component_value`` above, for the other
+        polymorphic spelling: ``class(t)`` is the tag-carrying descriptor
+        ``f2c::class_desc<t>``, so a structure constructor's actual (F2018
+        7.5.10) must cross as that descriptor — never as the bare object.
+        Handing the object to the braced initializer emitted
+        ``u{t{1}}`` where the member is ``f2c::class_desc<t> ta``:
+        "could not convert 't{1}' from 't' to
+        'f2c::class_desc<t>'" (measured: gap_dg_intent_out_20).
+
+        This is an INITIALIZER, not a call argument, so the builder is used
+        BARE: ``class_descriptor_arg`` answers in ``CppF2CArg``, whose whole
+        job is the ABI crossing (``f2c_arg`` hands the callee the
+        descriptor's ADDRESS).  A braced initializer needs the descriptor
+        VALUE, and the void* that wrapper produces cannot initialize a
+        ``class_desc<t>`` member — ``u{f2c_arg(f2c::make_class_desc_tagged(
+        t{1}))}`` was "invalid conversion from 'void*' to 't*'".  The
+        builder name still comes from the shared ``names`` authority, so the
+        two positions cannot spell the helper differently.
+        """
+        from src.cpp_ir.cpp_types import CppTemplateType as _CTpl, \
+            KIND_CLASS_DESC as _KCD
+        _mt = member_types.get(member)
+        if not (isinstance(_mt, _CTpl) and getattr(_mt, 'kind', None) == _KCD):
+            return el
+        if getattr(v, 'cpp_type', None) is not None \
+                and isinstance(getattr(v, 'cpp_type'), _CTpl) \
+                and getattr(v.cpp_type, 'kind', None) == _KCD:
+            return el                     # already a descriptor
+        from src.abi.names import class_descriptor_make_tagged_fn_name as _fn
+        return CppFunctionCall(name=_fn(), args=[el])
+
     def element(v: Any) -> CppExpression:
         # A nested list is the parent member's own initializer; an element
         # that is already C++ text is the rendered default of a component no
@@ -12556,7 +12592,9 @@ def _lower_struct_constructor(name: str, raw_args: list, ctx: LowerContext,
             _el.whole_array = False
             _el.lo = None
             _el.hi = None
-        return poly_component_value(member, v, _el or CppLiteral(value="0"))
+        return finite_class_component_value(
+            member, v,
+            poly_component_value(member, v, _el or CppLiteral(value="0")))
 
     elements = [element(v) for v in nested]
     return CppAggregateInit(type_name=cpp_type_name, elements=elements)

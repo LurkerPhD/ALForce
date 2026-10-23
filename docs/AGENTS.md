@@ -19,33 +19,46 @@ system **is**:
 A document earns its place by staying true across runs. If re-running the
 tests would change what it says, it does not belong here.
 
-## Temporary research output never enters git or `docs/`
+## Temporary research output goes in `docs/ignore/`
 
 **Investigation results are not documentation.** A roster of currently-failing
-cases, a root-cause clustering table, a per-round scan result, a probe script,
-a ledger of "how many are red today" — these are snapshots of the work in
-progress, not durable knowledge.
+cases, a root-cause clustering table, a per-round scan result, an audit, a
+probe script, a ledger of "how many are red today" — these are snapshots of
+the work in progress, not durable knowledge.
 
-- Keep them in `$CLAUDE_JOB_DIR/tmp/` (or `$TMPDIR`), which is cleaned up with
-  the job.
-- Never `git add` one.
-- Never write one under `docs/`.
+**Put them in [`ignore/`](ignore/), and nowhere else.** That directory is
+listed in [`docs/.gitignore`](.gitignore), so nothing in it can be committed
+by accident. Create a file there instead of in `reference/`, `project/`, or
+anywhere else under `docs/`.
 
-`docs/` is tracked by git, so a file placed here becomes repository
-documentation the moment it is committed, and a stale roster reads exactly
-like a current one.
+- `docs/ignore/` — temporary investigation output. **Never committed.**
+- `$CLAUDE_JOB_DIR/tmp/` — scratch that does not need to survive the session.
+- Everything else under `docs/` — tracked; it becomes repository documentation
+  the moment it is committed.
+
+A stale roster reads exactly like a current one, which is why none of them may
+live in a tracked directory: `reference/dg-red-ledger.md` described 2371 red
+cases long after the red set had shrunk to a fraction of that, and nothing in
+the file said so.
 
 The dividing line is **durability, not size**:
 
-| Belongs in the repository | Belongs in the job's tmp |
+| Belongs in the repository | Belongs in `docs/ignore/` |
 |---|---|
 | `src/` fixes, `tests/` cases | a roster of red cases |
 | `AGENTS.md` / `CLAUDE.md` rules | a root-cause clustering table |
-| `docs/architecture/`, `docs/kernel/` — stable design | per-round measurement output, probe scripts |
+| `docs/architecture/`, `docs/kernel/` — stable design | per-round measurement output, audits, probe scripts |
 
 When a measurement drives a decision, the conclusion goes in the **commit
 message**. That is the record that survives, and it is attached to the change
 it justifies.
+
+### Moving a file into `ignore/`
+
+`git rm` the tracked original and place a copy under `ignore/`. Removing it
+from tracking is the point — leaving it tracked while also copying it changes
+nothing. Fix any link to it in the same commit, or the manual will point at a
+file that no longer exists.
 
 ## Writing style
 

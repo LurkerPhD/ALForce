@@ -213,7 +213,6 @@ Fortran 项目做增量转译。手动建好构建协议与验证协议（只需
 | `reference/`（pitfalls / perf baselines / quick-ref） | [`reference/`](reference/pitfalls.md) |
 | `spec/`（总览 / IR 符号表 / 架构 / ABI / 语法矩阵 / CLI） | [`00-overview.md`](00-overview.md)、[`kernel/`](kernel/README.md)、[`architecture/`](architecture/README.md)、[`syntax/index.md`](syntax/index.md)、[`01-getting-started.md`](01-getting-started.md) |
 | `architecture.md` | [`architecture/`](architecture/README.md)、[`kernel/`](kernel/README.md) |
-| `competitor-research.md` | [`reference/competitor-research.md`](reference/competitor-research.md) |
 | `templates/CMakeLists.txt.target` | [`templates/CMakeLists.txt.target`](templates/CMakeLists.txt.target) |
 
 本手册是**自足**的：从任一页出发都能在其中找到全部所需内容。手册与代码若冲突，

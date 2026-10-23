@@ -1311,15 +1311,22 @@ FORTRAN_INTRINSIC_TO_C = {
     "RAND":    "f2c::rand",
     "RAN":     "f2c::rand",
     "KIND":    "f2c::kind",
-    "SELECTED_INT_KIND": "f2c::selected_int_kind",
-    # SELECTED_REAL_KIND([P,R,RADIX]) / SELECTED_CHAR_KIND(NAME) — F2018
-    # 16.9.170 / 16.9.166.  Their KEYS are named arguments, and the
-    # keyword→dummy order is the same association authority every other
-    # intrinsic uses.  Absent here the reference was an unknown EXTERNAL
-    # procedure and the call site emitted ``F2C_ABI_PROC(selected_real_kind)``
-    # — a symbol nothing defines.
-    "SELECTED_REAL_KIND": "f2c::selected_real_kind",
-    "SELECTED_CHAR_KIND": "f2c::selected_char_kind",
+    # SELECTED_INT_KIND / SELECTED_REAL_KIND / SELECTED_CHAR_KIND — F2018
+    # 16.9.167 / 16.9.169 / 16.9.166.  Their result is the DEFAULT INTEGER,
+    # like LEN / INDEX / FLOOR / NINT: the result kind appears nowhere in the
+    # argument list, so it cannot be deduced and the caller names the width.
+    # Left un-named, the runtime's ``f2c_i4`` default made the value 4 bytes
+    # under -i8, so an inquiry on it (``kind(selected_char_kind(""))``)
+    # answered 4 where the reference answers 8 — a wrong VALUE, not a width
+    # formality (measured: gap_dg_selected_char_kind_1's 11th assertion).
+    "SELECTED_INT_KIND": "f2c::selected_int_kind<f2c_i{w}>",
+    # SELECTED_REAL_KIND([P,R,RADIX]) / SELECTED_CHAR_KIND(NAME).  Their KEYS
+    # are named arguments, and the keyword→dummy order is the same
+    # association authority every other intrinsic uses.  Absent from the
+    # table the reference was an unknown EXTERNAL procedure and the call site
+    # emitted ``F2C_ABI_PROC(selected_real_kind)`` — a symbol nothing defines.
+    "SELECTED_REAL_KIND": "f2c::selected_real_kind<f2c_i{w}>",
+    "SELECTED_CHAR_KIND": "f2c::selected_char_kind<f2c_i{w}>",
     # ── I/O runtime functions ──
     "OPEN":       "f2c::open",
     "CLOSE":      "f2c::close",

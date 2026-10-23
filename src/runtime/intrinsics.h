@@ -2054,8 +2054,22 @@ constexpr f2c_i4 kind(unsigned long) { return 8; }
 constexpr f2c_i4 kind(unsigned long long) { return 8; }
 constexpr f2c_i4 kind(const char *) { return 1; }
 
-inline f2c_i4 selected_int_kind(f2c_i4 n) {
-    return (n <= 4) ? 4 : (n <= 9) ? 4 : 8;
+// ── SELECTED_INT_KIND / SELECTED_REAL_KIND / SELECTED_CHAR_KIND ──────
+//
+// Each returns a KIND value, and F2018 16.9.167 / 16.9.169 / 16.9.166 make
+// that result's type the DEFAULT INTEGER — the same rule LEN / INDEX /
+// FLOOR / NINT state, and the same consequence: the result kind appears
+// nowhere in the argument list, so it cannot be deduced and the CALLER names
+// it.  ``R`` is that name (``f2c::selected_char_kind<f2c_i8>(...)`` under
+// -i8); the default keeps every hand-written use compiling.
+//
+// Pinning the result to ``f2c_i4`` was a wrong-VALUE defect, not a width
+// formality: ``kind(selected_char_kind(""))`` answered 4 under -i8 where the
+// reference answers 8, because the inquiry reads the type of the value it is
+// handed (measured: gap_dg_selected_char_kind_1's 11th assertion).
+template<typename R = f2c_i4>
+constexpr R selected_int_kind(f2c_i4 n) {
+    return static_cast<R>((n <= 4) ? 4 : (n <= 9) ? 4 : 8);
 }
 
 // SELECTED_CHAR_KIND(NAME) — F2018 16.9.166.  One of the two character SETS
@@ -2078,14 +2092,16 @@ inline f2c_i4 _selected_char_kind_name(const char* s, std::size_t len) {
     if (n == "ascii" || n == "default") return 1;
     return -1;
 }
-template<typename S, typename = std::enable_if_t<
+template<typename R = f2c_i4, typename S, typename = std::enable_if_t<
     std::is_convertible_v<decltype(std::declval<const S&>().data()),
                           const char*>>>
-inline f2c_i4 selected_char_kind(const S& name) {
-    return _selected_char_kind_name(name.data(), name.size());
+inline R selected_char_kind(const S& name) {
+    return static_cast<R>(_selected_char_kind_name(name.data(), name.size()));
 }
-inline f2c_i4 selected_char_kind(const char* name) {
-    return _selected_char_kind_name(name, name ? std::strlen(name) : 0);
+template<typename R = f2c_i4>
+inline R selected_char_kind(const char* name) {
+    return static_cast<R>(_selected_char_kind_name(
+        name, name ? std::strlen(name) : 0));
 }
 
 // SELECTED_REAL_KIND([P, R, RADIX]) — F2018 16.9.170.  Answers the kind of a
@@ -2099,19 +2115,20 @@ inline f2c_i4 selected_char_kind(const char* name) {
 // 37) and DOUBLE (f2c_r8: 15 digits, range 307); a request beyond double
 // therefore has no kind, and answers -1/-2 exactly as gfortran does for
 // ``selected_real_kind(p=40)``.
-constexpr f2c_i4 selected_real_kind(f2c_i4 p = 0, f2c_i4 r = 0,
-                                    f2c_i4 radix = 2) {
-    if (radix != 2) return -5;   // no supported real type has another radix
+template<typename R = f2c_i4>
+constexpr R selected_real_kind(f2c_i4 p = 0, f2c_i4 r = 0,
+                               f2c_i4 radix = 2) {
+    if (radix != 2) return static_cast<R>(-5);   // no supported real type has another radix
     const bool ok4 = (p == 0 || p <= 6) && (r == 0 || r <= 37);
-    if (ok4) return 4;
+    if (ok4) return static_cast<R>(4);
     const bool p_ok8 = (p == 0 || p <= 15);
     const bool r_ok8 = (r == 0 || r <= 307);
-    if (p_ok8 && r_ok8) return 8;
+    if (p_ok8 && r_ok8) return static_cast<R>(8);
     // Report WHICH request is unsatisfiable, the standard's three codes.
     f2c_i4 res = 0;
     if (p != 0 && p > 15) res += -1;
     if (r != 0 && r > 307) res += -2;
-    return res == 0 ? -5 : res;
+    return static_cast<R>(res == 0 ? -5 : res);
 }
 
 // ── IEEE_ARITHMETIC (USE, INTRINSIC :: IEEE_ARITHMETIC) ─────────

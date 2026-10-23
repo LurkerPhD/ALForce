@@ -151,6 +151,32 @@ rule and does not follow the language of the rest of the repository.
 | Developer documentation under `docs/` | Chinese or English as already written |
 | Test `.f` / `.f90` sources | Fortran |
 
+## 6. Research Output Never Enters Git
+
+**Temporary investigation results do not go into `git`, and do not go under
+`docs/`.** This covers anything that is a snapshot of the work in progress
+rather than durable project knowledge: a roster of currently-failing cases,
+a root-cause clustering table, a per-round scan result, probe scripts, a
+ledger of "how many are red today".
+
+Keep them in `$CLAUDE_JOB_DIR/tmp/` (or `$TMPDIR`), which is cleaned up with
+the job. Never `git add` one, and never write one under `docs/` — `docs/` is
+tracked, and a file placed there becomes part of the repository's permanent
+documentation the moment it is committed.
+
+The dividing line is durability, not size:
+
+| Belongs in the repository | Belongs in the job's tmp |
+|---|---|
+| `src/` fixes, `tests/` cases | a roster of red cases |
+| `AGENTS.md` / `CLAUDE.md` rules | a root-cause clustering table |
+| `docs/architecture/`, `docs/kernel/` — stable design | per-round measurement output, probe scripts |
+
+A document that describes how the system **is** is durable. A document that
+describes what the current run **found** is not. When a measurement matters
+to a decision, put the conclusion in the commit message — that is the record
+that survives.
+
 ## Documentation
 
 | Read this | For |

@@ -358,12 +358,20 @@ function(flow_add_e2e NAME FORT_SRCS CPP_SRCS)
     # A timed-out reference writes no capture, so this edge stays dirty and
     # re-runs (its 60s bound again) on every build until the reference is
     # fixed: visible and bounded, where the wedge was neither.
+    #
+    # The runner itself is a dependency: the record's FORMAT is part of what
+    # the verdict reads (`ok <status>` carries the reference compiler's exit,
+    # which is the expectation when the source declares none), so a change to
+    # the writer must invalidate every capture written by the old one.  A
+    # golden whose record predates its reader is exactly the stale-artifact
+    # class this edge's OUTPUT pair exists to prevent.
     add_custom_command(
         OUTPUT  ${G}/ref.txt ${G}/ref_status.txt
         COMMAND ${Python3_EXECUTABLE} ${HELPERS}/emit_out.py
                 $<TARGET_FILE:f2c_${NAME}_${FC_COMPILER}> ${G}/ref.txt
                 ${G}/ref_status.txt
-        DEPENDS f2c_${NAME}_${FC_COMPILER} COMMENT "[ref] ${NAME}")
+        DEPENDS f2c_${NAME}_${FC_COMPILER} ${HELPERS}/emit_out.py
+        COMMENT "[ref] ${NAME}")
     # Convert the sources listed for conversion.
     flow_convert(${NAME} CONVERT_OUT "${CPP_SRCS}")
     set_source_files_properties(${CONVERT_OUT} PROPERTIES GENERATED TRUE)
@@ -409,6 +417,7 @@ function(flow_add_e2e NAME FORT_SRCS CPP_SRCS)
         # exits non-zero when a source the pipeline accepted produced no C++.
         DEPENDS f2c_${NAME}_cpp ${G}/ref.txt ${G}/ref_status.txt
                 ${CONVERT_OUT} ${CPP_SRCS}
+                ${HELPERS}/verify.py ${PROJ}/scripts_v2/util/f2c_diff.py
         COMMENT "[diff] ${NAME}")
     add_custom_target(f2c_${NAME}_verdict ALL DEPENDS ${G}/verdict.txt)
     add_test(NAME "${NAME}"

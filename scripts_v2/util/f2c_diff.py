@@ -100,7 +100,8 @@ def save_diff(name: str, diffs: list, fort_exe: str, cpp_exe: str, fc: str):
             if not os.path.isfile(dst) or os.path.getsize(src) != os.path.getsize(dst):
                 shutil.copy2(src, dst)
 
-def run_exe(path: str, timeout: int = 60, expect: int = 0) -> tuple[bool, str]:
+def run_exe(path: str, timeout: int = 60, expect: int = 0,
+            reference_failed: bool = False) -> tuple[bool, str]:
     """Run an executable; (ok, stdout).
 
     WHAT A TEST'S EXIT STATUS MEANS.  The status a test ends with is part of
@@ -123,6 +124,28 @@ def run_exe(path: str, timeout: int = 60, expect: int = 0) -> tuple[bool, str]:
     demand byte-identical diagnostics, and folding it into the text would let
     two different crashes compare equal whenever their messages resemble each
     other.  stdout is what the program produced; stderr is diagnostics.
+
+    *reference_failed* says the reference compiler's own run of this test
+    ended nonzero, i.e. THE REFERENCE COULD NOT PASS ITS OWN TEST.  Fortran
+    fixes only the PARTITION of a process exit status (F2018 5.3.3, 11.4:
+    normal termination zero, error termination a "processor-dependent nonzero
+    value"), so in that state the status carries no information about what
+    the program should do, and it is not used as a criterion in EITHER
+    direction.  Two measured cases force the symmetry:
+
+    * gap_dg_minval_parameter_1 asserts the standard's CHARACTER identity for
+      an all-false mask (``minval(c, dim=1, mask=c>"g")``).  gfortran answers
+      it and so does the C++; ifort's reference exits 17.  Requiring the C++
+      to reproduce that failure would make a compiler bug the specification.
+    * gap_dg_nosigned_zero_1 asserts ``SIGN(-0.0)``, where the two compilers
+      differ BY DESIGN (``intrinsics.h`` documents the per-compiler rule the
+      transpiler reproduces).  The C++ exits 2 exactly as ifx's reference
+      does.  Requiring a clean exit would demand the C++ stop being ifx.
+
+    So a clean exit is accepted, and a nonzero one is accepted; a CRASH is
+    still a failure (returned above), and the golden TEXT is still compared
+    by the caller.  What is skipped is one number that the reference itself
+    could not honour.
     """
     env = os.environ.copy()
     intel = _get_intel_env()
@@ -152,6 +175,12 @@ def run_exe(path: str, timeout: int = 60, expect: int = 0) -> tuple[bool, str]:
         # expectation compares ZERO / NON-ZERO: the deliberate `STOP 2345`
         # cases are unchanged (41 != 0 and it is still not zero), and nothing
         # that ended cleanly can pass a test that declares a failure status.
+        #
+        # A REFERENCE THAT COULD NOT PASS ITS OWN TEST makes its exit status
+        # informationless (see the docstring), so it is not a criterion in
+        # either direction.  A CRASH never reaches here -- that returned above.
+        if reference_failed:
+            return True, out
         if (p.returncode != expect if expect == 0 else p.returncode == 0):
             detail = f'exit {p.returncode}, expected {expect}'
             if err:
@@ -238,19 +267,35 @@ def _cache_looks_bad(text: str) -> bool:
 
 # ── F2C_EXPECT_EXIT: the exit status a test asserts ──────────────────────
 # Written as a comment marker in the test source, the same way NEEDS_* is:
-#   ! F2C_EXPECT_EXIT 41     (STOP 2345)
+#   ! F2C_EXPECT_EXIT 41              (STOP 2345)
+#   ! F2C_EXPECT_EXIT(gfortran) 0     (only when the two compilers differ)
 # Read here rather than passed on the command line so the assertion lives
 # next to the program that makes it, and a copy of a test carries it along.
-_EXPECT_RE = re.compile(r'F2C_EXPECT_EXIT\s+(\d+)')
+#
+# WHY A COMPILER KEY EXISTS.  Fortran does not fix the process exit status of
+# anything but an explicit integer stop-code: F2018 11.4 and 5.3.3 say only
+# that an integer stop-code is *recommended* to become the exit status, that
+# character/absent stop-codes and end-program are *recommended* to be zero,
+# and that ERROR STOP and every other error termination are *recommended* to
+# be a "processor-dependent nonzero value".  A runtime error therefore exits 2
+# under gfortran and 24 under ifort and both are conforming -- the compilers
+# really do differ, so an assertion about such a case has to name the compiler
+# it is asserting for.  An unkeyed marker states the same value for every
+# compiler and remains the common case.
+_EXPECT_RE = re.compile(
+    r'F2C_EXPECT_EXIT(?:\(\s*([A-Za-z0-9_+]+)\s*\))?\s+(\d+)')
 
-def read_expected_exit(name: str) -> int:
-    """The source-declared exit status for *name*, or 0.
+def declared_exit(name: str, fc: str = None) -> "int | None":
+    """The exit status *name*'s source declares for compiler *fc*, or None.
 
-    Looks in tests/e2e_single (and e2e_multi) for a file whose stem is *name*.
-    A test that does not declare one asserts the default, a clean exit 0.
+    None means the source asserts nothing and the caller supplies the default.
+    A marker keyed to *fc* beats an unkeyed one; markers keyed to other
+    compilers are ignored, which is the whole point of the key.
     """
     if _ARGS_EXPECT_EXIT is not None:
         return _ARGS_EXPECT_EXIT
+    generic = None
+    specific = None
     root = _test_dir()
     for sub in ("e2e_single", "e2e_multi"):
         d = os.path.join(root, "tests", sub)
@@ -262,12 +307,24 @@ def read_expected_exit(name: str) -> int:
                 continue
             try:
                 with open(os.path.join(d, fn), errors='replace') as f:
-                    m = _EXPECT_RE.search(f.read())
+                    found = _EXPECT_RE.findall(f.read())
             except OSError:
                 continue
-            if m:
-                return int(m.group(1))
-    return 0
+            for comp, value in found:
+                if not comp:
+                    generic = int(value)
+                elif fc and comp.lower() == fc.lower():
+                    specific = int(value)
+    return specific if specific is not None else generic
+
+def read_expected_exit(name: str, fc: str = None) -> int:
+    """The exit status *name* asserts for compiler *fc*, or 0.
+
+    Looks in tests/e2e_single (and e2e_multi) for a file whose stem is *name*.
+    A test that declares nothing asserts the default, a clean exit 0.
+    """
+    declared = declared_exit(name, fc)
+    return 0 if declared is None else declared
 
 def main():
     p = argparse.ArgumentParser(description="ALForce diff runner")
@@ -288,7 +345,7 @@ def main():
     fort_exe = resolve_fort_exe(args.name, args.fc)
     cpp_exe  = resolve_cpp_exe(args.name)
     int8_suffix = "_i8" if args.int8 else "_i4"
-    expected_exit = read_expected_exit(args.name)
+    expected_exit = read_expected_exit(args.name, args.fc)
 
     # Get Fortran output: from cached .txt (a verified PASS reference) or
     # by running the Fortran executable.  A cache that looks like a runtime

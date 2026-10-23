@@ -27,7 +27,7 @@ _here = pathlib.Path(__file__).resolve()
 sys.path.insert(0, str(_here.parents[2] / 'ALCorpora'))
 sys.path.insert(0, str(_here.parents[1] / 'util'))
 from alcorpora.verify.compare import lockstep            # noqa: E402
-from f2c_diff import read_expected_exit, run_exe         # noqa: E402
+from f2c_diff import declared_exit, run_exe              # noqa: E402
 
 name, cpp = sys.argv[1], sys.argv[2]
 ref, verdict, ref_status = (pathlib.Path(sys.argv[3]), pathlib.Path(sys.argv[4]),
@@ -35,14 +35,32 @@ ref, verdict, ref_status = (pathlib.Path(sys.argv[3]), pathlib.Path(sys.argv[4])
 
 # The record is REQUIRED as much as the golden is: reading it is what makes its
 # absence a failed step (the exception stops the build edge) rather than a PASS.
-if ref_status.read_text().strip() == "TIMEOUT":
+_record = ref_status.read_text().split()
+if _record and _record[0] == "TIMEOUT":
     verdict.parent.mkdir(parents=True, exist_ok=True)
     verdict.write_text("TIMEOUT\n")
     print(f"  {name}: the reference timed out — no golden was captured",
           file=sys.stderr)
     raise SystemExit(0)
 
-ok, out = run_exe(cpp, expect=read_expected_exit(name))
+# WHAT THE C++ EXIT IS COMPARED AGAINST.  The test's own declaration wins;
+# failing that, a clean exit is the expectation.  The reference compiler's
+# outcome is a THRESHOLD only when it is 0: Fortran leaves the value to the
+# processor (F2018 5.3.3, 11.4), so a reference that declares nothing and
+# exits 0 keeps the old rule exactly.  A reference that FAILED its own
+# assertion does not transfer that failure — it says which implementation is
+# suspect, and the C++ side, which ran the same assertions, is the one that
+# gets the benefit of the doubt (measured: gap_dg_minval_parameter_1 asserts
+# the standard's CHARACTER identity for an all-false mask, gfortran and the
+# C++ both answer it, ifort's reference exits 17).  A signal death is not
+# adopted either: that is a crash, not a verdict.
+_expect = declared_exit(name)
+if _expect is None:
+    _expect = 0
+_ref_exit = int(_record[1]) if len(_record) > 1 else 0
+_ref_failed = _ref_exit > 0 and _expect == 0
+
+ok, out = run_exe(cpp, expect=_expect, reference_failed=_ref_failed)
 if not ok:
     # A crash or a wrong exit status: out is the failure detail.
     verdict.parent.mkdir(parents=True, exist_ok=True)

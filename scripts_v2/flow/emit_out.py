@@ -21,6 +21,20 @@ The Intel oneAPI environment is applied, for the same reason ``f2c_diff``
 applies it: an ifort-linked executable cannot start without its runtime on
 ``LD_LIBRARY_PATH``, and an empty golden would make every test DIFF.
 
+WHY THE EXIT STATUS IS RECORDED.  Fortran fixes the process exit status of a
+program only by recommendation, and only in the aggregate: F2018 11.4 makes an
+integer stop-code the recommended status, character/absent stop-codes and
+end-program the recommended zero, and ERROR STOP (with every other error
+termination, 5.3.3) a "processor-dependent nonzero value".  Two conforming
+processors therefore disagree on the number, and the repository measures it --
+an unterminated list-directed READ exits 2 under gfortran and 24 under ifort.
+When a test's source declares no ``F2C_EXPECT_EXIT``, what the C++ side must
+reproduce is therefore the reference compiler's answer *in this build*, and
+this file is where that build's answer is captured.  ``ok <status>`` carries
+it to ``verify.py``; a negative status (a signal death) is recorded as-is and
+is not adopted as an expectation there, because a crash is never something to
+compare against.
+
 usage: emit_out.py <exe> <capture-out> <status-out>
 """
 import os
@@ -62,4 +76,4 @@ except subprocess.TimeoutExpired:
     print(f"emit_out: reference TIMEOUT after {TIMEOUT}s: {exe}", file=sys.stderr)
     sys.exit(0)
 out.write_bytes(stdout)
-status.write_text("ok\n")
+status.write_text(f"ok {p.returncode}\n")

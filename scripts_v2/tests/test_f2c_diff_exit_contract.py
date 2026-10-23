@@ -87,21 +87,92 @@ def test_stderr_is_not_part_of_the_record(prog):
 
 
 # ── the marker is how a test declares its expectation ────────────────────
+#
+# The marker is read from the tree the runner is pointed at, so each case here
+# builds its own tree rather than depending on a named corpus file existing in
+# tests/e2e_single: that directory holds only the cases currently being fixed
+# (a green one is parked out of it), and an assertion that a particular case is
+# red is an assertion about the tree's contents, not about this reader.
 
-def test_the_marker_is_read_from_the_test_source():
+def _tree(tmp_path, body, stem='probe'):
+    root = tmp_path / 'tests' / 'e2e_single'
+    root.mkdir(parents=True, exist_ok=True)
+    (root / f'{stem}.f90').write_text(body)
+    return str(tmp_path)
+
+
+def test_the_marker_is_read_from_the_test_source(tmp_path, monkeypatch):
     """`F2C_EXPECT_EXIT n` in the source is the test's own assertion."""
-    assert f2c_diff.read_expected_exit('stop_integer') == 41
-    assert f2c_diff.read_expected_exit('f90_no_head_space') == 1
+    monkeypatch.setattr(f2c_diff, '_test_dir',
+                        lambda: _tree(tmp_path, '! F2C_EXPECT_EXIT 41\n'))
+    monkeypatch.setattr(f2c_diff, '_ARGS_EXPECT_EXIT', None)
+    assert f2c_diff.read_expected_exit('probe') == 41
 
 
-def test_a_test_without_a_marker_expects_zero():
+def test_a_test_without_a_marker_expects_zero(tmp_path, monkeypatch):
     """Default 0: an ordinary test asserts a clean exit."""
-    assert f2c_diff.read_expected_exit('acos') == 0
+    monkeypatch.setattr(f2c_diff, '_test_dir',
+                        lambda: _tree(tmp_path, 'program p\nend program\n'))
+    monkeypatch.setattr(f2c_diff, '_ARGS_EXPECT_EXIT', None)
+    assert f2c_diff.read_expected_exit('probe') == 0
 
 
-def test_a_test_that_stops_cleanly_needs_no_marker():
-    """`STOP 'Break'` exits 0, so stop_string declares nothing and still passes."""
-    assert f2c_diff.read_expected_exit('stop_string') == 0
+def test_a_test_that_stops_cleanly_needs_no_marker(tmp_path, monkeypatch):
+    """`STOP 'Break'` exits 0, so it declares nothing and still passes."""
+    monkeypatch.setattr(f2c_diff, '_test_dir',
+                        lambda: _tree(tmp_path, "stop 'Break'\n"))
+    monkeypatch.setattr(f2c_diff, '_ARGS_EXPECT_EXIT', None)
+    assert f2c_diff.read_expected_exit('probe') == 0
+
+
+# ── 5. A PROCESSOR-DEPENDENT VALUE GETS A COMPILER KEY ───────────────────
+#
+# Fortran only RECOMMENDS a process exit status (F2018 5.3.3, 11.4): an integer
+# stop-code should become the status, character/absent stop-codes and
+# end-program should be zero, and ERROR STOP — with every other error
+# termination — should be a "processor-dependent nonzero value".  The number is
+# therefore genuinely different between conforming compilers (measured: 2 under
+# gfortran, 24 under ifort for the same runtime error), so an assertion about
+# such a case must be able to name the compiler it is asserting for.
+
+def _marker(tmp_path, body):
+    """Point the reader at a test tree holding one source with *body*."""
+    d = tmp_path / 'tests' / 'e2e_single'
+    d.mkdir(parents=True, exist_ok=True)
+    (d / 'keyed.f90').write_text(body)
+    return str(tmp_path)
+
+
+def test_a_compiler_key_beats_an_unkeyed_marker(tmp_path, monkeypatch):
+    """`(gfortran) 0` wins over the generic value when gfortran is asked for."""
+    monkeypatch.setattr(f2c_diff, '_test_dir',
+                        lambda: _marker(tmp_path,
+                                        '! F2C_EXPECT_EXIT 33\n'
+                                        '! F2C_EXPECT_EXIT(gfortran) 0\n'))
+    monkeypatch.setattr(f2c_diff, '_ARGS_EXPECT_EXIT', None)
+    assert f2c_diff.read_expected_exit('keyed', 'gfortran') == 0
+    assert f2c_diff.read_expected_exit('keyed', 'ifort') == 33
+
+
+def test_a_compiler_key_alone_leaves_other_compilers_on_the_default(
+        tmp_path, monkeypatch):
+    """A marker for one compiler says nothing about the others."""
+    monkeypatch.setattr(f2c_diff, '_test_dir',
+                        lambda: _marker(tmp_path,
+                                        '! F2C_EXPECT_EXIT(gfortran) 0\n'))
+    monkeypatch.setattr(f2c_diff, '_ARGS_EXPECT_EXIT', None)
+    assert f2c_diff.read_expected_exit('keyed', 'gfortran') == 0
+    assert f2c_diff.declared_exit('keyed', 'ifort') is None, (
+        'an unkeyed default would silently apply gfortran\'s assertion to ifort')
+
+
+def test_the_compiler_name_is_matched_case_insensitively(tmp_path, monkeypatch):
+    """The config spells it `gfortran`; a marker may spell it either way."""
+    monkeypatch.setattr(f2c_diff, '_test_dir',
+                        lambda: _marker(tmp_path,
+                                        '! F2C_EXPECT_EXIT(GFORTRAN) 7\n'))
+    monkeypatch.setattr(f2c_diff, '_ARGS_EXPECT_EXIT', None)
+    assert f2c_diff.read_expected_exit('keyed', 'gfortran') == 7
 
 
 # ── a stale cache must not be able to hold a test broken ─────────────────
@@ -128,7 +199,7 @@ def test_a_stale_cache_falls_back_to_a_fresh_reference(tmp_path, monkeypatch):
     monkeypatch.setattr(f2c_diff, 'resolve_cpp_exe', lambda n: str(cpp))
     monkeypatch.setattr(f2c_diff, 'resolve_fort_exe', lambda n, fc: str(ref))
     monkeypatch.setattr(f2c_diff, '_cache_txt_path', lambda n, fc, s: str(cache))
-    monkeypatch.setattr(f2c_diff, 'read_expected_exit', lambda n: 41)
+    monkeypatch.setattr(f2c_diff, 'read_expected_exit', lambda n, fc=None: 41)
     monkeypatch.setattr(sys, 'argv',
                         ['f2c_diff.py', '--name', 'x', '--fc', 'gfortran'])
 
@@ -154,7 +225,7 @@ def test_a_genuine_mismatch_still_fails_with_a_fresh_reference(tmp_path, monkeyp
     monkeypatch.setattr(f2c_diff, 'resolve_cpp_exe', lambda n: str(cpp))
     monkeypatch.setattr(f2c_diff, 'resolve_fort_exe', lambda n, fc: str(ref))
     monkeypatch.setattr(f2c_diff, '_cache_txt_path', lambda n, fc, s: str(cache))
-    monkeypatch.setattr(f2c_diff, 'read_expected_exit', lambda n: 0)
+    monkeypatch.setattr(f2c_diff, 'read_expected_exit', lambda n, fc=None: 0)
     monkeypatch.setattr(f2c_diff, 'save_diff', lambda *a, **k: None)
     monkeypatch.setattr(sys, 'argv',
                         ['f2c_diff.py', '--name', 'x', '--fc', 'gfortran'])

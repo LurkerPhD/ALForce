@@ -943,7 +943,16 @@ def param_array_is_c_storage(cpp_type: Any) -> bool:
         return False
     if any(str(e).strip() == "0" for e in cpp_type.extents):
         return False
-    return not _array_shape_is_compile_time(cpp_type)
+    # A COMPILE-TIME EXTENT is what a raw C array needs — ``T name[N]`` has no
+    # place for a shape the compiler cannot count.  The LOWER BOUND is
+    # deliberately not part of this test: ``arr`` carries it as a runtime
+    # value (``set_lbound``), so ``z(n(2):*) = x`` can be an ordinary
+    # container with its bound applied by a statement, while a raw C array
+    # could only drop the bound.  ``_array_shape_is_compile_time`` answers the
+    # different question its own name asks (every part a literal, which the
+    # inline ``farrs`` template arguments require) and is unchanged.
+    return not all(str(e).strip().isdigit() and int(str(e).strip()) > 0
+                   for e in cpp_type.extents)
 
 
 def param_array_storage_type(cpp_type: Any) -> Any:

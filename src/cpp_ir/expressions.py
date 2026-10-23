@@ -115,6 +115,16 @@ class CppLiteral(CppExpression):
     """A literal value (number, string, etc.)"""
     value: str = ""
     lit_type: str = ""
+    # True when the written value ALREADY states its Fortran type — the
+    # lowering emitted ``f2c_i4(16)`` for ``16_4``, an explicitly-kind-ed
+    # literal.  Consumers that would otherwise re-type a literal to the
+    # BUILD's default width (unformatted I/O widens a bare C++ ``int`` so the
+    # record layout matches the compiler's default INTEGER) must not: the
+    # kind the source wrote outranks the build default.  Measured:
+    # ``write (10) 16_4, 1_4`` under --int8 emitted
+    # ``f2c_i8(f2c_i4(16))`` — 4-byte items written as 8, so a truncated
+    # unformatted file read back without error (gap_dg_unf_read_corrupted_1).
+    explicit_type: bool = False
 
     def render(self, emit_type: Optional[EmitTypeFn] = None) -> str:
         return self.value

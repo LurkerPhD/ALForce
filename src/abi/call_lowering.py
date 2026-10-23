@@ -65,7 +65,8 @@ def pack_descriptor_slice(arg_expr: CppExpression) -> CppExpression:
 
 def class_descriptor_arg(arg_expr: CppExpression, int_width: int,
                          real_width: int, tagged: bool = False,
-                         actual_cpp_type: Optional[CppType] = None
+                         actual_cpp_type: Optional[CppType] = None,
+                         dynamic_type_tag: Optional[str] = None
                          ) -> CppExpression:
     """Wrap an actual bound to a POLYMORPHIC (``class(t)``) dummy.
 
@@ -93,10 +94,22 @@ def class_descriptor_arg(arg_expr: CppExpression, int_width: int,
     expression-form call's) cannot spell the runtime helper differently.
     """
     from src.abi.names import (class_descriptor_make_fn_name,
-                               class_descriptor_make_tagged_fn_name)
+                               class_descriptor_make_tagged_fn_name,
+                               class_descriptor_make_parent_fn_name)
     if _is_finite_polymorphic_descriptor(actual_cpp_type):
         return CppF2CArg(inner=arg_expr, int_width=int_width,
                          real_width=real_width)
+    if dynamic_type_tag:
+        # The address is a PARENT part while the dynamic type is the whole
+        # actual's (F2018 15.5.2.4) — see ``make_class_desc_parent``.  The
+        # tag is stated by the lowering that knows both objects; a call site
+        # that knows only one of them takes the builders below, where the
+        # two coincide.
+        return CppF2CArg(
+            inner=CppFunctionCall(name=class_descriptor_make_parent_fn_name(),
+                                  args=[arg_expr,
+                                        CppLiteral(value=dynamic_type_tag)]),
+            int_width=int_width, real_width=real_width)
     _fn = (class_descriptor_make_tagged_fn_name() if tagged
            else class_descriptor_make_fn_name())
     return CppF2CArg(
@@ -107,7 +120,8 @@ def class_descriptor_arg(arg_expr: CppExpression, int_width: int,
 def poly_descriptor_arg(arg_expr: CppExpression,
                         actual_cpp_type: Optional[CppType],
                         int_width: int, real_width: int,
-                        poly_rank: int = 0) -> CppExpression:
+                        poly_rank: int = 0,
+                        assumed_rank_dummy: bool = False) -> CppExpression:
     """Wrap an actual bound to a ``CLASS(*)`` dummy of a CONVERTED callee.
 
     Unlimited polymorphic has no declared type, so the callee can only read
@@ -158,6 +172,20 @@ def poly_descriptor_arg(arg_expr: CppExpression,
     tag_expr, _kind = parsed
     rank = poly_rank or (len(actual_cpp_type.extents)
                          if isinstance(actual_cpp_type, CppArrayType) else 0)
+    if not rank:
+        # An ASSUMED-RANK dummy states no rank, so ``poly_rank`` is 0 there.
+        # What crosses is still decided by the ACTUAL: a SCALAR is its own
+        # boxed value (below), but an ARRAY is a descriptor over its storage
+        # — and with no rank stated, the assumed-rank form the callee binds
+        # (``poly_array<0>``, the header-carrying one) is the right shape.
+        # Measured: gap_dg_assumed_rank_21's ``sel_rank3(get_tuple(x))``,
+        # whose by-value ``tuple`` result was handed to the ARRAY builder.
+        if isinstance(actual_cpp_type, CppArrayType):
+            call = CppFunctionCall(
+                name=f"{poly_array_view_fn_name()}<0>",
+                args=[arg_expr, CppLiteral(value=tag_expr)])
+            return CppF2CArg(inner=call, int_width=int_width,
+                             real_width=real_width)
     if rank:
         if isinstance(actual_cpp_type, CppArrayType):
             # A WHOLE array: a NON-OWNING descriptor over the actual's own
@@ -175,7 +203,16 @@ def poly_descriptor_arg(arg_expr: CppExpression,
                 name=f"{poly_array_pack_fn_name()}<{rank}>",
                 args=[arg_expr, CppLiteral(value=tag_expr)])
     else:
-        call = CppFunctionCall(name=poly_pack_fn_name(),
+        # A SCALAR actual.  Which builder: ``poly`` is the scalar descriptor
+        # and is what a ``class(*)`` SCALAR dummy binds; an ASSUMED-RANK dummy
+        # binds the rank-erased ARRAY descriptor (``poly_array<0>``) even for
+        # a scalar, because its rank is the actual's and its shape is read
+        # from the header.  ``poly_rank`` cannot tell the two apart — it is 0
+        # for both — so the DUMMY's own form is what the caller passes in.
+        from src.abi.names import (
+            poly_scalar_assumed_rank_fn_name as _scalar_ar)
+        _fn = (_scalar_ar() if assumed_rank_dummy else poly_pack_fn_name())
+        call = CppFunctionCall(name=_fn,
                                args=[arg_expr, CppLiteral(value=tag_expr)])
     return CppF2CArg(inner=call, int_width=int_width, real_width=real_width)
 
@@ -405,10 +442,18 @@ def descriptor_arg_parts(dummy_type: CppType, arg_expr: CppExpression,
     # the actual's DECLARATION, which is where that fact lives.
     from src.cpp_ir.cpp_types import CppArrayType
     assert isinstance(dummy_type, CppArrayType)
-    if actual_is_descriptor:
-        return (_tts(dummy_type.element_type),
-                CppMethodCall(target=arg_expr, method="base", args=[]))
-    return _tts(dummy_type.element_type), CppDataRef(inner=arg_expr)
+    # WHICH element-pointer accessor the actual spells is a property of the
+    # OBJECT, so it is asked in C++ (``f2c::elem_ptr_of``), not decided here
+    # from a declaration.  ``.data()`` and ``.base()`` are each right for one
+    # family of objects and each wrong for the other, and the Fortran
+    # declaration does not tell them apart: an assumed-shape dummy and an
+    # owning ALLOCATABLE local are the same ``f2c::array<T,N,f2c::abi>``, while
+    # a parenthesized expression and a section view are an ``arr``.  A site
+    # that picked by type guessed, and was measured wrong in BOTH directions
+    # (see ``elem_ptr_of``'s comment).  *actual_is_descriptor* is kept for its
+    # remaining caller-side meaning but no longer selects the accessor.
+    return (_tts(dummy_type.element_type),
+            CppFunctionCall(name="f2c::elem_ptr_of", args=[arg_expr]))
 
 
 def _declared_char_len(*types: Optional[CppType]) -> int:
@@ -482,8 +527,10 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
                   int_width: int = 4,
                   real_width: int = 4,
                   poly_rank: int = 0,
+                  assumed_rank_dummy: bool = False,
                   post_stmts: Optional[List[CppStatement]] = None,
                   is_intrinsic_actual: bool = False,
+                  dynamic_type_tag: Optional[str] = None,
                   ) -> Tuple[CppExpression, List[CppStatement], int, Optional[CppExpression]]:
     """Wrap a lowered call argument with ABI-appropriate CppIR wrappers.
 
@@ -585,7 +632,8 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
         return (poly_descriptor_arg(arg_expr,
                                     actual_cpp_type or declared_cpp_type,
                                     int_width, real_width,
-                                    poly_rank=poly_rank),
+                                    poly_rank=poly_rank,
+                                    assumed_rank_dummy=assumed_rank_dummy),
                 extra_stmts, tc, None)
     if abi == "class_descriptor":
         # The actual is bound to a POLYMORPHIC (``class(t)``) dummy of a
@@ -602,7 +650,8 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
         return (class_descriptor_arg(arg_expr, int_width, real_width,
                                      tagged=True,
                                      actual_cpp_type=(actual_cpp_type
-                                                      or declared_cpp_type)),
+                                                      or declared_cpp_type),
+                                     dynamic_type_tag=dynamic_type_tag),
                 extra_stmts, tc, None)
     if abi == "descriptor":
         # A scalar POINTER/ALLOCATABLE actual: which object crosses its
@@ -820,6 +869,24 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
                     inner=CppFunctionCall(name="f2c::arg_section",
                                           args=[arg_expr]),
                     int_width=int_width, real_width=real_width)
+            elif assumed_rank_dummy:
+                # An ASSUMED-RANK dummy (``x(..)``) is bound to the actual's
+                # own DESCRIPTOR, so a section crosses as itself and NOT
+                # through a contiguous temporary.  F2018 15.5.2.4 associates
+                # an array actual with its dummy directly whenever the dummy
+                # can take it, and an assumed-rank descriptor states the
+                # actual's shape AND strides — the copy-in rule of 15.5.5.2
+                # is for dummies that cannot.  Materializing here erased the
+                # one fact the callee may ask about: IS_CONTIGUOUS inside
+                # ``fail_ar (x(..))`` answered for the dense copy rather than
+                # for the section the source wrote.  Measured against both
+                # reference compilers on ``b(::2,::1)``: gfortran and ifort
+                # both answer .false.; the copy answered .true.
+                # (gap_dg_is_contiguous_2, STOP 3.)  The slice_view is left
+                # intact and ``_assumed_rank_actual_descriptor`` builds the
+                # descriptor from its own per-dimension strides.
+                wrapped = CppF2CArg(inner=arg_expr,
+                                    int_width=int_width, real_width=real_width)
             else:
                 if isinstance(arg_expr, CppSubstringRef) \
                         and getattr(arg_expr, 'step', None) is not None:
@@ -1258,8 +1325,58 @@ def _wrap_char_star(arg_expr: CppExpression, ea: object, temp_counter: int,
             return wrapped, extra_stmts, tc, second_arg
         # Fall through: not an addressable character substring after all
         # (array slice / unknown bounds) — keep the temporary-copy path.
+    # AN ARRAY-VALUED CHARACTER ACTUAL THAT IS NOT A NAMED VARIABLE.
+    #
+    # ``pp%name`` over an array of a derived type (F2018 9.7.2) and its
+    # sections (``pp(1::2)%name``) denote ARRAYS, and the classification
+    # flags above only describe DECLARED objects — a whole-array part
+    # reference is neither ``_is_simple_var`` nor ``_is_array_elem_var``, so
+    # it fell through to the scalar temporary.
+    #
+    # The scalar path then copied the WHOLE array into one ``fstring<N>``
+    # (``f2c::fstring<10>(f2c::part_ref(pp, ...))``) — no such constructor
+    # exists, and there could not be one: the shape does not fit into a
+    # scalar.  What the flat CHARACTER ABI wants is the elements' character
+    # buffer plus the hidden element length, exactly what a declared array
+    # actual passes.  The view's own ``to_arr()`` materializes a CONTIGUOUS
+    # element array — required here, because the component fields of a
+    # derived type's array are interleaved with the other components, so
+    # their bytes are not one buffer — and ``char_array_elems`` is the one
+    # place that names "this buffer is the element array".
+    #
+    # The RANK is read from the actual's resolved type, which is where
+    # Fortran's argument association reads it (F2018 15.5.2.4); ``ea`` is
+    # the HIR expression the classifier already answered.
+    if _is_char_array_actual(ea, char_len):
+        from src.abi.names import char_array_elems_fn_name
+        temp_arr = f"_f2c_arr_{temp_counter + 1}"
+        extra_stmts.append(CppVarDecl(
+            name=temp_arr, type=CppFundamentalType("auto", 0),
+            init_expr=CppMethodCall(target=arg_expr, method="to_arr", args=[])))
+        return (CppFunctionCall(name=char_array_elems_fn_name(),
+                                args=[CppVariableRef(name=temp_arr)]),
+                extra_stmts, temp_counter + 1, CppLiteral(value=str(char_len)))
     return _wrap_char_star_temp(
         arg_expr, temp_counter, char_len, callee_is_assumed_char)
+
+
+def _is_char_array_actual(ea: object, char_len: int) -> bool:
+    """Whether *ea*'s resolved type says the CHARACTER actual is an ARRAY.
+
+    One reader of one fact: ``ea.cpp_type``, the type the expression
+    resolved to.  A rank-1-or-more CHARACTER array answers True; a scalar
+    (including a substring, whose type is a scalar CHARACTER) answers False
+    and keeps the existing temporary-copy path.
+
+    ``char_len <= 0`` is refused because then the actual is not a
+    fixed-element-length CHARACTER array the flat ABI can describe — that
+    shape is the unknown-length path's question, not this one's.
+    """
+    if char_len <= 0:
+        return False
+    from src.cpp_ir.cpp_types import CppArrayType as _CArrT
+    t = getattr(ea, 'cpp_type', None)
+    return isinstance(t, _CArrT)
 
 
 def _wrap_char_star_lvalue(arg_expr: CppExpression, ea: object,

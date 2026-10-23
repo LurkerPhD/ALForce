@@ -1266,6 +1266,15 @@ def _entry_implicit_unit_vars(hu: HirUnit, ctx: PassContext,
             # below (is_void_cpp_type is a plain predicate, not a TypeGuard).
             if cpp_type is None or is_void_cpp_type(cpp_type):
                 continue
+            # The symbol's type describes the DUMMY the parent unit declared;
+            # a name this entry does not take as one is a LOCAL here, and an
+            # assumed shape is a dummy's property — ``hir.owning
+            # .declaration_shape_type`` is the ONE statement of that rule (the
+            # parent-body path asks the same function; measured:
+            # gap_dg_entry_3's ``bar`` inheriting ``foo``'s ``a``).
+            from src.hir.owning import declaration_shape_type as _decl_shape_e
+            cpp_type = _decl_shape_e(cpp_type,
+                                     vname_lower in entry_param_names)
             if gs_sym and gs_sym.is_array and gs_sym.dimensions:
                 if isinstance(cpp_type, CppArrayType):
                     # Already a fully-resolved array type (e.g. a parent dummy
@@ -1331,6 +1340,16 @@ def _entry_inherited_param_locals(hu: HirUnit, ctx: PassContext,
             else _safe_ident(pname)
         if safe_name.lower() in existing_var_names:
             continue
+        # A param inherited from the parent: it may be a dummy of THIS entry
+        # (then the entry's own signature states its representation, and the
+        # inherited block — which holds the PARENT's lowered type, a local
+        # object's owning descriptor for an array — must not override it), or
+        # a LOCAL here (then it must not carry a sibling entry's assumed
+        # shape).  One function answers both directions:
+        # ``hir.owning.declaration_shape_type``, which the parent-body
+        # declaration path asks as well.
+        from src.hir.owning import declaration_shape_type as _decl_shape
+        ptype = _decl_shape(ptype, pname in entry_param_names, hp.cpp_type)
         # For array types, use constructor-based init with extents (no brace init)
         if isinstance(ptype, CppArrayType) and ptype.extents:
             # Entry may lack dimension variables — replace unknown refs with "1"

@@ -96,13 +96,28 @@ class ParamTypeResolutionPass(Pass):
         if getattr(sym, 'is_array', False) and dims:
             extents, lower_bounds, is_assumed, \
                 is_assumed_shape_flag = array_layout(dims, gs)
+            # The DUMMY attribute is a property of the NAME in this unit's
+            # scope (``SymbolCollector`` records it there), not of the
+            # declaration's own ``HirSymbol`` — the same authority
+            # ``_collect_cpp_type_decl`` below reads, and for the same
+            # reason: asking the declaration answers "not a dummy" for every
+            # dummy, which inverts ``is_assumed_shape_decl``.  An
+            # ALLOCATABLE dummy ``(:)`` then lost ``is_assumed_shape`` and
+            # crossed the ABI as a static zero-extent array, so the callee's
+            # ALLOCATE grew a local copy and the caller's array was left
+            # empty (measured: gap_dg_char_expr_3's
+            # ``character(len=*), intent(out), allocatable :: yy(:)``,
+            # ``SIZE(xx,1)`` still 2 after the callee allocated ``yy(1)``).
+            _attr_sym = gs.get((sym.name or '').lower())
             resolved = CppArrayType(
                 element_type=resolved,
                 extents=extents,
                 lower_bounds=lower_bounds,
                 is_assumed_size=is_assumed,
                 is_assumed_shape=(is_assumed_shape_flag
-                                  and is_assumed_shape_decl(sym)),
+                                  and is_assumed_shape_decl(
+                                      _attr_sym if _attr_sym is not None
+                                      else sym)),
                 is_assumed_rank=has_assumed_rank(dims))
         return resolved
 
@@ -150,14 +165,26 @@ class ParamTypeResolutionPass(Pass):
             return
         # Merge array attribute from the scope symbol when the type
         # statement itself carries no dimensions (spec-statement merge).
+        #
+        # The SCOPE symbol is also the one to ask about the DUMMY attribute:
+        # a declaration's own ``HirSymbol`` records the type and dimensions,
+        # but ``is_dummy`` is a property of the NAME in this unit's scope
+        # (SymbolCollector records it there), so asking the declaration
+        # answered "not a dummy" for every dummy.  That inverted
+        # ``is_assumed_shape_decl`` — an ALLOCATABLE dummy then looked like a
+        # local deferred-shape object and its lambda bound ``f2c::arr`` over
+        # the slot, printing ``.deallocate()`` on a view that has none
+        # (measured: gap_dg_allocatable_dummy_1's CONTAINS children; the
+        # top-level form, whose dummy the scope resolved, was already right).
+        _scope_sym = gs.get(vname)
         dims = getattr(sym, 'dimensions', [])
         is_arr = getattr(sym, 'is_array', False)
         if not (is_arr and dims):
-            _scope_sym = gs.get(vname)
             if (_scope_sym is not None and _scope_sym.is_array
                     and _scope_sym.dimensions):
                 is_arr = True
                 dims = _scope_sym.dimensions
+        _attr_sym = _scope_sym if _scope_sym is not None else sym
         # Wrap scalar types in CppArrayType when the declaration has dims.
         if (is_arr and dims
                 and not isinstance(dt, CppArrayType)):
@@ -169,12 +196,12 @@ class ParamTypeResolutionPass(Pass):
                 lower_bounds=lower_bounds,
                 is_assumed_size=is_assumed,
                 is_assumed_shape=(is_assumed_shape_flag
-                                  and is_assumed_shape_decl(sym)),
+                                  and is_assumed_shape_decl(_attr_sym)),
                 is_assumed_rank=has_assumed_rank(dims))
         elif (isinstance(dt, CppArrayType) and dims
               and is_arr):
             if any(d.dim_expr == ":" or getattr(d, 'assumed_rank', False)
-                   for d in dims) and is_assumed_shape_decl(sym):
+                   for d in dims) and is_assumed_shape_decl(_attr_sym):
                 dt.is_assumed_shape = True
             if has_assumed_rank(dims):
                 dt.is_assumed_rank = True

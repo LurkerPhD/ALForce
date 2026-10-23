@@ -142,6 +142,36 @@ def register_binding(table: Dict[str, Any], binding: Any) -> None:
         prev.target = binding.target
 
 
+def build_struct_member_types(ctx: Any) -> Dict[str, Dict[str, Any]]:
+    """``{struct_name: {member_name: CppType}}`` for every derived type.
+
+    A component's declared C++ type, read from the same two authorities
+    ``build_struct_bindings`` reads (``ctx.struct_defs`` and
+    ``ctx.external_struct_defs``).  Two consumers need it and may not import
+    each other: ``passes.expr_type_resolution`` types member references from
+    it, and ``lowering.decl_hir`` renders a declaration's extent, where a
+    bound written as a component chain (``integer :: y(a%b%c)``, F2018
+    8.5.8.2) needs to know whether a LINK of that chain is a scalar
+    descriptor — which decides ``->`` over ``.``.
+
+    An ``EXTENDS(parent)`` child also holds the parent COMPONENT (F2018
+    7.5.1), whose Fortran name IS the parent type's name and whose field the
+    emitter declares, so it is registered here as a member like any other.
+    """
+    from src.cpp_ir.cpp_types import CppNamedType
+    result: Dict[str, Dict[str, Any]] = {}
+    for source in (getattr(ctx, 'struct_defs', None) or {},
+                   getattr(ctx, 'external_struct_defs', None) or {}):
+        for file_defs in source.values():
+            for sd in file_defs:
+                declared = result.setdefault(sd.name.lower(), {})
+                declared.update({m.name.lower(): m.type for m in sd.members})
+    for name, parent in build_struct_extends(ctx).items():
+        result.setdefault(name, {}).setdefault(parent.lower(),
+                                              CppNamedType(name=parent))
+    return result
+
+
 def build_struct_extends(ctx: Any) -> Dict[str, str]:
     """``{struct_name: parent_struct_name}`` for every EXTENDS type.
 

@@ -7,7 +7,7 @@ Reads from ``ctx.hir_units`` (HIR) instead of the raw AST dict.
 
 from __future__ import annotations
 import re
-from typing import Any, Callable, Dict, Iterator, List, Optional, Set
+from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 from src.passes.infrastructure import Pass, PassContext, PassResult, flags_for_file
 from src.cpp_ir.cpp_types import (
@@ -149,6 +149,24 @@ class TypeDeclPass(Pass):
         # symbol as ``proc_result_type``.
         proc_result_types: Dict[tuple, Dict[str, CppType]] = {}
         self._rename_map = ctx.module_rename_map or {}
+        # ── Colliding LOCAL derived-type names ─────────────────────────
+        # A derived type's scope is its scoping unit (F2018 19.1), so one
+        # file may declare the same spelling in two units and mean two
+        # DIFFERENT types.  C++ has no such scope — every struct is emitted
+        # at global scope into one header — so one of the two definitions
+        # used to be dropped by ``_one_def_per_name`` and every reference in
+        # the LOSING unit was then typed from the survivor's layout (H008
+        # when the survivor has no such component, or silently the wrong
+        # member otherwise).
+        #
+        # The answer is per UNIT, not per name: an alias is assigned to
+        # every colliding name TOGETHER, for each unit that is not the
+        # survivor, and both the definition and that unit's every
+        # ``TYPE(name)`` reference read the same map (``_renames_for``).
+        # Resolving names one at a time lets two units swap a pair half-way
+        # and leaves a member referring to the other unit's layout — the
+        # failure this supersedes.
+        self._local_type_renames = self._build_local_type_renames(ctx)
         for hu in ctx.hir_units:
             self._iface_return_types = {}
             self._collect_iface_return_types(hu)
@@ -216,6 +234,98 @@ class TypeDeclPass(Pass):
         ctx.proc_result_types = proc_result_types
         return PassResult.success(input_data, diagnostics=self._dc)
 
+    @staticmethod
+    def _build_local_type_renames(
+            ctx: PassContext) -> Dict[tuple, Dict[str, str]]:
+        """``{(file_id, unit): {declared name: emitted name}}`` for a file
+        whose units declare one derived-type spelling more than once.
+
+        A file with no such collision yields no entry at all, so a program
+        that does not reuse a type name cannot be affected.
+
+        The SURVIVOR is the definition the rest of the pipeline already
+        folds by name — the LAST one the scan sees (``_one_def_per_name``
+        keeps that one, and so do ``lower_to_cppir._build_struct_members``,
+        ``hir.bindings`` and ``struct_ctor.struct_type_map``).  Every OTHER
+        unit's definition takes an emitted name derived from the unit that
+        declares it, and that unit's ``{declared: emitted}`` map is what its
+        own references resolve through.
+        """
+        # The type definitions each unit declares, in scan order — the same
+        # order ``_collect_hir_structs`` walks (``ctx.hir_units``, then each
+        # unit's CONTAINS children depth first).
+        def _units(hu: Any) -> Any:
+            yield hu
+            for child in getattr(hu, 'contains', []) or []:
+                yield from _units(child)
+
+        by_file: Dict[str, List[Tuple[tuple, List[str]]]] = {}
+        for hu in ctx.hir_units:
+            for u in _units(hu):
+                names = [stmt.name.lower() for stmt in u.body
+                         if isinstance(stmt, HirStructureDef) and stmt.name]
+                if names:
+                    key = (u.file_id, (u.name or "").lower())
+                    by_file.setdefault(u.file_id, []).append((key, names))
+
+        renames: Dict[tuple, Dict[str, str]] = {}
+        for file_id, units in by_file.items():
+            seen: Dict[str, List[tuple]] = {}
+            for key, names in units:
+                for n in names:
+                    seen.setdefault(n, []).append(key)
+            collide = {n for n, ks in seen.items() if len(ks) > 1}
+            if not collide:
+                continue
+            # The survivor of each colliding name: the last unit that
+            # declares it, matching the by-name folds above.
+            survivor = {n: seen[n][-1] for n in collide}
+            taken = {n for n in seen}
+            for key, names in units:
+                own = [n for n in names if n in collide and survivor[n] != key]
+                if not own:
+                    continue
+                unit = key[1] or "unit"
+                mapped = renames.setdefault(key, {})
+                # Every colliding name of THIS unit is assigned together, so
+                # the unit's members and its definitions stay in step.
+                for n in sorted(own):
+                    candidate = f"{n}_{unit}"
+                    k = 0
+                    while candidate in taken:
+                        k += 1
+                        candidate = f"{n}_{unit}_{k}"
+                    taken.add(candidate)
+                    mapped[n] = candidate
+        return renames
+
+    def _renames_for(self, hu: Any) -> Dict[str, str]:
+        """The renames in force while scanning *hu*.
+
+        Two facts answer "which struct does ``TYPE(name)`` denote here", and
+        they compose: a USE rename maps an ALIAS to the declared spelling
+        (F2018 11.2.2), and a local collision maps that spelling to the
+        EMITTED name (19.1).  One dict, in that order, so a reference that is
+        both aliased and colliding resolves correctly.
+        """
+        key = (hu.file_id, (hu.name or "").lower())
+        use = self._rename_map.get(key) or {}
+        local = getattr(self, '_local_type_renames', {}).get(key) or {}
+        if not local:
+            return use
+        # The two compose in ONE direction: an alias resolves to the
+        # declared spelling, and that spelling resolves to the emitted name.
+        out = {alias: local.get(declared, declared)
+               for alias, declared in use.items()}
+        out.update(local)
+        return out
+
+    def _emitted_struct_name(self, hu: Any, name: str) -> str:
+        """The name *hu*'s definition of *name* is emitted under."""
+        key = (hu.file_id, (hu.name or "").lower())
+        return ((getattr(self, '_local_type_renames', {}).get(key) or {})
+                .get((name or "").lower(), name))
+
     def _scan_hir_unit_decls(self, hu: HirUnit,
                              flags: TypeMappingFlags,
                              results: Optional[Dict[tuple, Dict[str, CppType]]] = None,
@@ -237,8 +347,7 @@ class TypeDeclPass(Pass):
         # ``_procedure_result_type``).
         result_type: Dict[str, CppType] = {}
         _saved_renames = self._unit_renames
-        self._unit_renames = self._rename_map.get(
-            (hu.file_id, (hu.name or "").lower()), {})
+        self._unit_renames = self._renames_for(hu)
         try:
             self._scan_hir_body(hu.body, declared, flags, result_type)
         finally:
@@ -567,8 +676,7 @@ class TypeDeclPass(Pass):
         # The declaration half of this pass switches it the same way in
         # ``_scan_hir_unit_decls``.
         _saved_renames = self._unit_renames
-        self._unit_renames = self._rename_map.get(
-            (hu.file_id, (hu.name or "").lower()), {})
+        self._unit_renames = self._renames_for(hu)
         # The constant table a member's default initializer folds against —
         # built from the in-scope named constants ``_bound_resolver`` reads,
         # once per unit (it depends on the unit's scope, not on a type).
@@ -708,7 +816,8 @@ class TypeDeclPass(Pass):
                 if cpp_member is not None
             ]
             cpp_struct = CppStructDef(
-                name=stmt.name, members=members,
+                name=self._emitted_struct_name(hu, stmt.name),
+                members=members,
                 extends=getattr(stmt, 'extends', '') or '',
                 module=getattr(stmt, 'module', '') or '',
                 finals=[str(f).lower()
@@ -718,6 +827,8 @@ class TypeDeclPass(Pass):
                     pass_arg=getattr(b, 'pass_arg', ''),
                     iface=getattr(b, 'iface', ''),
                     deferred=bool(getattr(b, 'deferred', False)),
+                    non_overridable=bool(
+                        getattr(b, 'non_overridable', False)),
                     generics=list(getattr(b, 'generics', []) or []))
                     for b in getattr(stmt, 'bindings', [])])
             result.append(cpp_struct)

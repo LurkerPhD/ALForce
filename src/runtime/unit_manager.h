@@ -1228,11 +1228,26 @@ public:
         if (unit < 0) return false;
 
         UnitInfo info;
-        // Fortran default filename when none specified: fort.<unit>
-        if (!filename || !*filename) {
+        // Fortran default filename when none specified: fort.<unit>.
+        //
+        // A SCRATCH connection is the exception, and it is decided by
+        // STATUS= — the specifier that DEFINES scratch-ness — not by whether
+        // a name happens to have been filled in yet.  F2018 12.5.6 forbids
+        // FILE= together with STATUS='SCRATCH', so such a connection has no
+        // name at all; the branch below gives it a private temporary file.
+        //
+        // Handing it the default ``fort.<unit>`` instead made every
+        // concurrent process in one working directory share a single file:
+        // measured with gap_dg_pr17286 (``open(unit=10,status='SCRATCH')``)
+        // run 64-way in one CWD, 9-12 of 192 runs took another process's
+        // bytes and tripped the test's own assertion (STOP 1).  gfortran
+        // answers the same program with a private ``/tmp/gfortrantmp*``
+        // opened O_EXCL and unlinked at once (traced), never ``fort.10``.
+        const bool _is_scratch = status && strcasecmp(status, "SCRATCH") == 0;
+        if (!_is_scratch && (!filename || !*filename)) {
             info.filename = std::string("fort.") + std::to_string(unit);
             filename = info.filename.c_str();
-        } else {
+        } else if (filename) {
             info.filename = filename;
         }
         info.set_access(access);

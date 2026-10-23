@@ -247,6 +247,14 @@ class PassContext:
     # of a call: the caller renders it against the actuals, the callee binds
     # its view from it (CharLenPass).
     char_dummy_len_specs: Dict[str, Any] = field(default_factory=dict)
+    # {unit: {local_array_name: [HirDim]}} — a callee's OWN array
+    # declarations, published so a result-length specifier that names one of
+    # them can be resolved at the CALL SITE.  A specifier is written in the
+    # callee's scope (F2018 7.5.2), and its leaves are not only dummies: an
+    # initialisation expression may use a local array's bounds
+    # (``character(lbound(sv2,1)-3) f``), which the caller cannot otherwise
+    # evaluate (CharLenPass).
+    callee_local_array_dims: Dict[str, Any] = field(default_factory=dict)
     array_result_functions: Set[str] = field(default_factory=set)
     array_result_shapes: Dict[str, "CppArrayType"] = field(default_factory=dict)  # fn → defining-side result CppArrayType
     array_result_dims: Dict[str, list] = field(default_factory=dict)  # fn → HIR dims of the result (re-renderable in another scope)
@@ -351,6 +359,11 @@ class PassContext:
     cray_pointer_names: Set[str] = field(default_factory=set)  # pointee-carrying pointer var names
     cray_pointee_names: Set[str] = field(default_factory=set)  # pointee var names (project-wide)
     cray_ptr_to_pointees: Dict[str, Set[str]] = field(default_factory=dict)  # pointer → {pointee names}
+    # (unit_lower, pointer_lower) → {pointee names}.  The same relation with
+    # the DECLARING unit kept, because a POINTER statement introduces its
+    # pointee into that unit and nowhere else (R853) — the project-wide map
+    # above cannot answer "does THIS unit have this pointee".
+    cray_ptr_to_pointees_by_unit: Dict[tuple, Set[str]] = field(default_factory=dict)
 
     # ── Internal fields (_ prefix: implementation detail) ──
     _cray_pointer_map: Dict[tuple, str] = field(default_factory=dict)

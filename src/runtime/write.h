@@ -4360,25 +4360,35 @@ struct write_builder {
             //
             // (The components themselves lose their own padding, so the
             // leading run is the field width minus the packed text.)
-            const int rs_field = static_cast<int>(rs.size());
-            const int is_field = static_cast<int>(is.size());
-            // Strip leading/trailing spaces from components
+            // An IFORT list-directed COMPLEX item is the separator space plus
+            // the packed "(r,i)" text — NOT a right-justified field.  ifort's
+            // own output for this case (measured, i8_ifort golden of
+            // complex_called) is
+            //   print *, "主程序中初始复数: ", test
+            //   → " 主程序中初始复数:  (2.00000000000000,3.00000000000000)"
+            // i.e. the item's leading run is ONE space, whatever the
+            // components' fields are.
+            //
+            // The right-justified field this branch used to build is
+            // GFORTRAN's rule (the comment that described it quoted gfortran
+            // measurements), applied inside an ifort branch: with
+            // fortran_list_real's 24-column ifort field the arithmetic gave a
+            // 16-space lead, so an ifort build emitted 15 extra blanks per
+            // complex item.  The item formatter below — which is compiled for
+            // ifort — has always written the single space, so the two
+            // disagreed; this aligns the width arithmetic with it.
+            // Pack the components: the item prints "(r,i)" with no interior
+            // padding, so the width arithmetic below must measure the PACKED
+            // text (the formatter's fields are padded to a fixed column).
             size_t rs_start = rs.find_first_not_of(' ');
             size_t is_start = is.find_first_not_of(' ');
             if (rs_start != std::string::npos) rs = rs.substr(rs_start);
             if (is_start != std::string::npos) is = is.substr(is_start);
             while (!rs.empty() && rs.back() == ' ') rs.pop_back();
             while (!is.empty() && is.back() == ' ') is.pop_back();
-            // A COMPLEX value written list-directed occupies 2*real_field+2
-            // columns and its packed (r,i) text is right-justified in that
-            // field (measured against gfortran 15.2 on both kinds: a real*4
-            // item is 17 columns so complex*8 is 36; real*8 is 26 so
-            // complex*16 is 54).  The field is derived from the width the
-            // real formatter itself produced, so the two cannot drift.
             const int packed = 1 + static_cast<int>(rs.size()) + 1 +
                                static_cast<int>(is.size()) + 1;  // "(rs,is)"
-            const int item_field = rs_field + is_field + 2;
-            const int lead = item_field > packed ? item_field - packed : 1;
+            const int lead = 1;
             actual_width = lead + packed;
             // Wrapping check using actual width.  The whole block is dead for
             // a target compiler that does not wrap (see list_directed_wraps) —
@@ -5024,10 +5034,21 @@ struct write_builder {
         if (_rejected) {
             // Refused before any transfer: report the condition's own code
             // and message, and write nothing.
+            //
+            // It RETURNS here, because every later arm of this finalization
+            // would report a DIFFERENT condition about the same statement.
+            // A refused statement has no unit at all (its builder was made
+            // with fp == nullptr, which is what makes the refusal reachable
+            // for a unit number no connection could have), so falling
+            // through overwrote the specific code with the generic "no
+            // connection" one — measured: gap_dg_iostat_4's ``write(huge_unit,
+            // iostat=i, iomsg=str)`` answered 5007 where the reference says
+            // 5005, and the test's ``if (i /= 5005) STOP 1`` fired.
             write_error = true;
             iostat_ptr.assign(_reject_code);
             iomsg_ptr.assign(_reject_msg);
             _discard_batching();
+            return;
         }
         // ── The DEFINED-I/O internal unit ──
         // The statement's formatted text belongs to the frame the

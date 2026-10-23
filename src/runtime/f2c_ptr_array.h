@@ -758,6 +758,28 @@ struct ptr_array {
         set_shape(target.ndim_, target.ext_);
     }
 
+    // ── IS_CONTIGUOUS of a SECTION of this pointer ──
+    //
+    // F2018 16.9.96 asks whether the array's elements are contiguous, and for
+    // a SECTION the answer is its STRIDE — nothing else.  The section
+    // designator itself (``p(::s)``) has no C++ object here, because
+    // ``operator()`` materializes a rank-1 section into an owning ``arr``
+    // (F2018 15.5.5.2's copy-in), and a materialized copy is dense by
+    // construction — so the fact being asked about is gone before the
+    // inquiry could read it.  The rank-N form keeps a lazy handle
+    // (``arrs_section``) that states it; this is the rank-1 answer, computed
+    // from the two strides the inquiry is about:
+    //
+    //   * the SECTION's step ``st`` (``p(::2)`` → 2), and
+    //   * the association's own element stride (``p => a(1:9:2)`` → 2).
+    //
+    // Both must be 1 for the elements to be adjacent.  The BOUNDS do not
+    // enter: a zero-sized section answers by stride alone, which is what
+    // every compiler here does (measured against gfortran in
+    // tests/e2e_single/gap_dg_is_contiguous_1.f90 — ``a(2:1:s)`` is false
+    // for s=4 and true for s=1).
+    bool section_contiguous(int st) const { return st == 1 && contiguous(); }
+
     // Fortran array pointer to slice: p => arr(lo:hi)  →  p.bind_slice(arr, {lo, hi})
     // Accepts any type with .data() returning a pointer (f2c::arr<T>, std::vector, etc.)
     // Expects initializer_list with [lo, hi]
@@ -848,6 +870,26 @@ struct ptr_array {
     int shape_at(int i) const { return i == 0 ? static_cast<int>(size_) : 0; }
 
 };
+
+// ── A pointer array ASSOCIATED WITH A SECTION OF ANOTHER POINTER ─
+// ``tp => tt(4:ubound(tt,1):3)`` — the target is a section whose own
+// designator is a POINTER array.  Defined in array_v2.h, beside the section
+// count rule and the sibling binders.
+//
+// Why this is NOT the section accessor: ``tt({lo, hi, st})`` is the section
+// as a VALUE, which F2018 15.5.5.2 associates through a temporary — so it
+// MATERIALIZES, and a materialized value is exactly what a pointer may not
+// designate (the association would outlive it).  The statement being
+// translated here is the pointer assignment (9.7.1 R927), whose object is
+// the SECTION as a designator: the association starts at the section's first
+// element and walks with the SECTION's step composed with the pointer's own,
+// which is what the reference compiler records (``is_contiguous(tp)`` is
+// FALSE for a step of 3).  Routing the designator through the value
+// accessor therefore both gathered (a copy) and lost the step, and the
+// gather is what the "materialized array value" guard refused.
+template<typename T>
+void ptr_array_bind_ptr_section(ptr_array<T>& p, const ptr_array<T>& t,
+                                int lo, int hi, int st);
 
 // ── A pointer array ASSOCIATED WITH an array value ──────────────
 //

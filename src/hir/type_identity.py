@@ -44,7 +44,7 @@ of each re-deriving it.
 """
 
 from __future__ import annotations
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, List, Optional
 
 from src.cpp_ir.cpp_types import (CppType, CppArrayType, CppFundamentalType,
                                   CppPointerType, CppStringType,
@@ -141,15 +141,26 @@ def array_value_cpp_type(expr: HirExpr,
     by rank stops matching and the reference stays untyped -> H008
     (``gap_generic_array_constructor_actual``).
 
+    The RANK is one, whatever the ac-values are.  F2018 7.8: "An array
+    constructor constructs a rank-one array value from a sequence of scalar
+    values, array values, and implied DO loops" — an array ac-value is
+    FLATTENED into that sequence, it does not nest.  So ``[m]`` for a rank-2
+    ``m`` is a rank-1 array of ``size(m)`` elements, not a rank-2 array.
+    (Measured against gfortran: ``rank([m])`` is 1 and ``shape([m])`` is
+    ``size(m)``; ``transpose([[1,2],[3,4]])`` is rejected because its argument
+    "must be of rank 2".  C7110, which an earlier version of this function
+    cited for a rank rule, is a DECLARED-TYPE constraint — "each ac-value
+    expression ... shall have the same declared type and kind type
+    parameters" — and says nothing about rank.  Ranking the constructor
+    ``1 + the ac-value's rank`` made ``[x%c(1:1)]`` rank 2 and the ASSOCIATE
+    name over it a zero-capacity rank-2 container that printed nothing:
+    gap_dg_char_length_23.)
+
     ``resolve`` answers the type of one ac-value expression — the caller's own
-    expression-type accessor.  An ac-value may itself be an ARRAY-VALUED
-    expression, and then the rank it CONTRIBUTES is its own rank, not one:
-    an ``ac-implied-do`` (R771) is not a value of its own — it stands for the
-    values its body produces, so ``(/ (i*i, i=1,3) /)`` contributes rank 0 and
-    the constructor is rank 1, while a nested ``[[1,2],[3,4]]`` contributes
-    rank 1 and is rank 2 (C7110: every ac-value of a rank-n constructor has
-    rank n-1).  That is what the recursion through this same function
-    measures.
+    expression-type accessor.  An ac-value may itself be ARRAY-VALUED (a
+    section, a nested constructor, an implied-DO); all of them contribute
+    their ELEMENTS, which is what the recursion through this same function
+    measures.  Only the ELEMENT type is read from it.
 
     ``None`` when no ac-value's type can be named — "cannot resolve", which a
     caller must never read as "matches" (an empty constructor is the H008
@@ -171,11 +182,11 @@ def array_value_cpp_type(expr: HirExpr,
         return CppArrayType(element_type=stated, extents=["0"],
                             is_assumed_shape=True)
     for item in items:
-        elem, contributed = _ac_value_type_and_rank(item, resolve)
+        elem = _ac_value_element_type(item, resolve)
         if elem is None:
             continue
         return CppArrayType(element_type=_value_element_type(elem),
-                            extents=["0"] * (contributed + 1),
+                            extents=["0"],
                             is_assumed_shape=True)
     return None
 
@@ -210,57 +221,67 @@ def _value_element_type(t: CppType) -> CppType:
     return t
 
 
-def _ac_value_type_and_rank(expr: Optional[HirExpr],
-                            resolve: Callable[..., Optional[CppType]],
-                            ) -> Tuple[Optional[CppType], int]:
-    """``(element type, rank)`` ONE array-constructor ac-value contributes.
+def _ac_value_element_type(expr: Optional[HirExpr],
+                           resolve: Callable[..., Optional[CppType]],
+                           ) -> Optional[CppType]:
+    """The ELEMENT type ONE array-constructor ac-value contributes.
 
-    The rank an ac-value contributes is the rank of the values it STANDS FOR,
-    which is what makes the constructor's own rank ``1 + that`` (F2018 R769,
-    C7110):
+    An ac-value contributes its ELEMENTS to the constructor's rank-one
+    sequence (F2018 7.8), so an ARRAY ac-value answers its element type and
+    contributes no rank of its own — the constructor's rank is one either way.
 
-    * a scalar value contributes rank 0;
-    * a nested CONSTRUCTOR (``[[1,2],[3,4]]``) is ONE array value, so it
-      contributes its own rank (1) and the outer constructor is rank 2;
+    * a scalar value answers its own type;
+    * a nested CONSTRUCTOR (``[[1,2],[3,4]]``) answers its own element type;
     * an ac-IMPLIED-DO (``(/ (i*i, i=1,3) /)``, R771) is not a value at all —
-      it stands for the SEQUENCE its body produces, so the rank it
-      contributes is the rank of ONE body value.  A scalar body contributes
-      0 and the constructor is rank 1; treating the implied-do as an array
-      value of its own would make it 2 and silently mis-dispatch a generic
-      whose specifics differ by rank.
+      it stands for the SEQUENCE its body produces, so one body value's type
+      is the answer.
 
-    ``(None, 0)`` for an ac-value whose type this build cannot name — the
-    caller reads that as "this one does not answer", never as rank 0 of an
-    unknown type (the two are told apart by the element being None, which
-    ``cpp_type_identity`` also refuses to compare).
+    ``None`` for an ac-value whose type this build cannot name — the caller
+    reads that as "this one does not answer", never as an element type, which
+    ``cpp_type_identity`` also refuses to compare.
     """
     if expr is None:
-        return None, 0
+        return None
     if isinstance(expr, HirImpliedDo):
         for item in expr.body or []:
-            t, r = _ac_value_type_and_rank(item, resolve)
+            t = _ac_value_element_type(item, resolve)
             if t is not None:
-                return t, r
-        return None, 0
+                return t
+        return None
     if isinstance(expr, HirArrayConstructor):
         t = array_value_cpp_type(expr, resolve)
         if isinstance(t, CppArrayType):
-            return t.element_type, len(t.extents)
-        return None, 0
+            return t.element_type
+        return None
     t = resolve(expr)
     if t is None or cpp_type_identity(t) is None:
-        return None, 0
+        return None
     if is_scalar_descriptor_type(t):
         # A POINTER / ALLOCATABLE element is not a different TYPE for this
         # question (F2018 15.5.2.4) — the same unwrap ``_ident`` applies to
         # the two sides of the association.
         t = descriptor_element_type(t)
     if isinstance(t, CppArrayType):
-        # An ARRAY ac-value (``[a, b]``, or a whole array variable) is one
-        # value of its own rank — unlike an implied-do, which the branch
-        # above already handled by looking THROUGH it to its body.
-        return t.element_type, len(t.extents)
-    return t, 0
+        # An ARRAY ac-value (``[a, b]``, or a whole array variable) is
+        # flattened into the sequence (F2018 7.8), so its ELEMENTS are what
+        # it contributes.
+        return t.element_type
+    # A POINTER/ALLOCATABLE array is a RANK-ERASED CONTAINER
+    # (``f2c::ptr_array<T>``), not a ``CppArrayType``: its rank lives in the
+    # object, not the type.  It is still an ARRAY ac-value, so it is
+    # flattened like any other (F2018 7.8) and contributes its ELEMENT type.
+    # Without this arm it read as a SCALAR and the container itself became
+    # the constructor's element type —
+    # ``ac_values<f2c::ptr_array<f2c_r4>>`` around ``(/ (gen(i), i=1,n) /)``
+    # where ``gen`` returns a rank-2 REAL pointer array, so the flattened
+    # value was a 1-D array OF pointer arrays and the descriptor built from
+    # it got ``ptr_array<float>*`` where a ``float*`` belongs
+    # (measured: gap_dg_array_constructor_9, "no matching function for call
+    # to fortran_array<float,1>::from_contiguous(ptr_array<float>*, ...)").
+    from src.cpp_ir.cpp_types import is_ptr_array_descriptor_type as _is_pa
+    if _is_pa(t):
+        return getattr(t, 'element_type', None)
+    return t
 
 
 # The identity of every CHARACTER type of the PROCESSOR'S DEFAULT kind.  A

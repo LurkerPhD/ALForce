@@ -38,18 +38,52 @@ from src.hir.nodes import (
     HirFunctionCall, HirExpr, HirVariable, HirLiteral,
     HirArrayRef, HirStmt, hir_expr_positions,
     HirMemberAccess, HirSubstringRef,
+    # A declaration's symbols are a WRAPPER field, so ``hir_expr_positions``
+    # reaches nothing inside them; the initializer / dimension expressions
+    # they hold (and the call sites written there) are asked through this,
+    # the same helper ``hir.call_counts`` reads.
+    hir_declaration_exprs,
     # The shared authority for "which attributes hold a statement body" —
     # the expression side now goes through ``hir_expr_positions`` instead of
     # a flat attribute tuple (see ``_classify_stmt``).
     CONSTRUCT_BODY_ATTRS,
 )
 
+def _poly_dummy_is_assumed_rank(dummy: Any) -> bool:
+    """Whether an unlimited-polymorphic dummy is ``dimension(..)``.
+
+    Its OWN declaration states no rank (F2018 8.5.8.7), so the slot it binds
+    is the rank-erased descriptor whatever the actual's shape is — including
+    a scalar, whose rank-0 descriptor is still the ARRAY form.
+    """
+    from src.cpp_ir.cpp_types import CppArrayType
+    t = getattr(dummy, 'cpp_type', None)
+    # ``cpp_type`` is asked with a default because a dummy of an INTERFACE
+    # has a shape and not necessarily a type; once the value IS a
+    # ``CppArrayType``, the attribute is the class's own and is read
+    # directly — a default there hides a field that moved.
+    return isinstance(t, CppArrayType) and t.is_assumed_rank
+
 
 def _poly_dummy_rank(dummy: Any) -> int:
-    """The rank of an unlimited-polymorphic dummy (0 for a SCALAR one)."""
+    """The rank of an unlimited-polymorphic dummy (0 for a SCALAR one).
+
+    An ASSUMED-RANK dummy (``class(*), dimension(..)``) states no rank of its
+    own — the ACTUAL's is used, read at run time from the descriptor header
+    (F2018 8.5.8.7).  Answering 1 for it (which ``len(extents) or 1`` does,
+    since an assumed-rank type carries no extents) told every call site to
+    build a RANK-1 descriptor, so a SCALAR actual was handed to the
+    array-valued builder and its by-value result was read as an array
+    (measured: gap_dg_assumed_rank_21's ``sel_rank3(get_tuple(x))``, whose
+    ``tuple`` result produced "'const struct tuple' has no member named
+    'data'").  Zero here states the truth: the rank is not known at the call
+    site, so the ACTUAL's own shape decides how it crosses.
+    """
     from src.cpp_ir.cpp_types import CppArrayType
     t = getattr(dummy, 'cpp_type', None)
     if isinstance(t, CppArrayType):
+        if t.is_assumed_rank:
+            return 0
         return len(t.extents) or 1
     return 0
 
@@ -140,6 +174,20 @@ class CallABIClassifierPass(Pass):
         # HIR walk.
         callee_signatures = ctx.callee_signatures or {}
         self._callee_signatures = callee_signatures
+        # The whole context, for the owner-aware signature lookup below.  A
+        # unit test may construct this pass and drive one classify call
+        # without ``run``; there the lookup falls back to the flat record,
+        # which is the behaviour every reader had before.
+        self._ctx = ctx
+        # The qualified entries (``module::name``) live BESIDE the flat ones
+        # in the one table; the name-keyed scans below must see each
+        # procedure once, so they read the flat half only.  Lookups that
+        # know which module the CALLER reaches go through
+        # ``hir.callee_sig.callee_signature``, which prefers the qualified
+        # record — that is what keeps two modules' same-named procedures
+        # apart (gap_dg_optional_absent_10).
+        callee_signatures = {
+            n: sig for n, sig in callee_signatures.items() if '::' not in n}
         self._assumed_char_returns = ctx.assumed_char_returns or set()
         self._module_rename_map = ctx.module_rename_map or {}
         self._struct_bindings = build_struct_bindings(ctx)
@@ -211,6 +259,10 @@ class CallABIClassifierPass(Pass):
                 and needs_hidden_char_len(hp.is_assumed_char, hp.cpp_type)}
             if ac_set:
                 ac_index[name] = ac_set
+                _own2 = sig.get('module', '')
+                if _own2:
+                    from src.hir.callee_sig import qualified_key as _qk3
+                    ac_index.setdefault(_qk3(_own2, name), ac_set)
             char_param_dict: Dict[int, int] = {}
             for i, hp in enumerate(params):
                 if isinstance(hp.cpp_type, _CppStringType):
@@ -225,6 +277,10 @@ class CallABIClassifierPass(Pass):
                     char_param_dict[i] = hp.cpp_type.element_type.length
             if char_param_dict:
                 char_index[name] = char_param_dict
+                _own = sig.get('module', '')
+                if _own:
+                    from src.hir.callee_sig import qualified_key as _qk2
+                    char_index.setdefault(_qk2(_own, name), char_param_dict)
             # Dummy-arg detection looks at each unit's OWN params — ENTRY
             # params are not included (matches the original HIR walk).
             if not sig.get("is_entry"):
@@ -241,9 +297,44 @@ class CallABIClassifierPass(Pass):
 
         return PassResult.success(input_data)
 
+    def _sig_ctx(self) -> Any:
+        """The view ``hir.proc_owner`` reads, with the caller's module set.
+
+        ``module_proc_owner`` needs ``parent_unit_name`` to answer a CONTAINS
+        procedure's own module, and ``PassContext`` does not model that field
+        (the LOWERING context does — ``lower_to_cppir`` sets it per unit).
+        Rather than add a field to the shared pass context for one consumer,
+        this view delegates everything else to the real context and supplies
+        the one datum the classifier tracks itself.
+        """
+        base = getattr(self, '_ctx', None)
+        if base is None:
+            return None
+        parent = getattr(self, '_parent_unit_name', '')
+        if not parent:
+            return base
+
+        class _WithParent:
+            def __getattr__(self, item: str):
+                return getattr(base, item)
+
+            parent_unit_name = parent
+
+        return _WithParent()
+
     def _classify_unit(self, hu: HirUnit, gs: ScopedSymbolTable, unit_names: Set[str],
                        all_params: Dict[str, Set[str]], ac_index: Dict[str, Set[int]],
-                       char_index: Dict[str, Dict[int, int]]) -> None:
+                       char_index: Dict[str, Dict[int, int]],
+                       parent_unit: str = "") -> None:
+        # The module a CONTAINS procedure belongs to.  ``hir.proc_owner``
+        # answers "which module does this name reach?" from the caller's own
+        # module membership FIRST (F2018 11.2.2: a CONTAINS procedure sees its
+        # host's siblings), and it needs this to do so — without it the lookup
+        # degraded to the flat ``module_proc_map``, whose one-owner-per-name
+        # answer is the very ambiguity the qualified signature key exists to
+        # remove (measured: gap_dg_optional_absent_10, where ``m_char`` and
+        # ``m_int`` each declare ``one``/``one_j4``/… with different dummies).
+        self._parent_unit_name = parent_unit
         # Resolve symbols against this unit's own scope (innermost-first) so a
         # same-named variable in an unrelated unit cannot skew the ABI class
         # (flat-table pollution, see scope_nested).
@@ -271,7 +362,7 @@ class CallABIClassifierPass(Pass):
         # Also process contained procedures (module CONTAINS)
         for contained in (hu.contains or []):
             self._classify_unit(contained, gs, unit_names, all_params,
-                                ac_index, char_index)
+                                ac_index, char_index, parent_unit=hu.name or "")
 
     def _classify_stmt(self, node: Any, gs: ScopedSymbolTable, unit_names: Set[str],
                           current_params: Set[str], current_name: str,
@@ -368,6 +459,21 @@ class CallABIClassifierPass(Pass):
         # it is in the shared attribute authority now, and a second visit
         # would be a duplicated walk rather than a second opinion.)
 
+        # A DECLARATION's symbols are a WRAPPER field (``variables``), so the
+        # expression authority above returns nothing from them — but a
+        # variable's initializer and dimension bounds ARE expression
+        # positions, and a call written in one is a call site whose actuals
+        # must be classified.  Read through the one helper that owns the
+        # question (``hir.nodes.hir_declaration_exprs``), which is also what
+        # ``hir.call_counts`` reads, so the declaration's slot count and this
+        # classification cannot disagree.
+        for child in hir_declaration_exprs(node):
+            if isinstance(child, HirExpr):
+                self._classify_stmt(child, gs, unit_names,
+                                    current_params, current_name, all_params,
+                                    ac_index, char_index, entry_names,
+                                    local_var_refs)
+
     def _iface_dummy_at(self, callee_name: str, call: Any, index: int,
                         gs: ScopedSymbolTable) -> Optional[Any]:
         """The INTERFACE's declaration of the dummy this actual binds to.
@@ -440,8 +546,23 @@ class CallABIClassifierPass(Pass):
         # binding is ``get_path`` and whose procedure is ``json_get_path``).
         # ``reached_call_name`` is the same authority the signature lookup
         # below already uses, so the two can no longer disagree.
-        callee_char_dict = char_index.get(callee_name, {})
-        ac_set = ac_index.get(callee_name, set())
+        # The per-name indices below answer "what are this callee's dummies?"
+        # — the SAME question the signature does, and equally ambiguous when
+        # two modules declare the name.  They are therefore read under the
+        # caller's owner first (``hir.callee_sig``), falling back to the flat
+        # entry, exactly as ``callee_sig`` does.
+        from src.hir.callee_sig import qualified_key as _qk
+        _owner_mod = ''
+        try:
+            from src.hir.callee_sig import _owner as _own_fn
+            _owner_mod = _own_fn(self._sig_ctx(), callee_name)
+        except Exception:
+            _owner_mod = ''
+        _qname = _qk(_owner_mod, callee_name) if _owner_mod else ''
+        callee_char_dict = ((char_index.get(_qname) if _qname else None)
+                            or char_index.get(callee_name, {}))
+        ac_set = ((ac_index.get(_qname) if _qname else None)
+                  or ac_index.get(callee_name, set()))
         callee_desc_set = (self._char_desc_index or {}).get(
             callee_name, set())
         # The CALLEE the call reaches, which for a type-bound call is not
@@ -451,7 +572,15 @@ class CallABIClassifierPass(Pass):
         # whether its polymorphic dummies take the descriptor — reading the
         # binding spelling here would find no signature and silently classify
         # every written actual as a plain scalar.
-        callee_sig = self._callee_signatures.get(callee_name)
+        # The qualified record when the CALLER's module is knowable, the
+        # flat one otherwise — ``hir.callee_sig`` owns that decision, and it
+        # reads the owner from the scope this pass has already made current
+        # (``_classify_unit``) plus the module-membership tables.  Two
+        # modules may each declare the callee with different dummies
+        # (gap_dg_optional_absent_10), and the flat table keeps only one.
+        from src.hir.callee_sig import callee_signature as _calsig
+        callee_sig = (_calsig(self._sig_ctx(), callee_name)
+                      or self._callee_signatures.get(callee_name))
         dummies = call_actual_dummies(node, self._callee_signatures,
                                       self._struct_bindings)
         # A type-bound reference with a PASS binding NEVER WRITES the
@@ -536,6 +665,12 @@ class CallABIClassifierPass(Pass):
                 # SECTION's expression type is its element).  Stamped on the
                 # same node as ``arg_abi`` (duck-typed by every consumer).
                 a.poly_rank = _poly_dummy_rank(_poly_dummy)
+                # An ASSUMED-RANK dummy states no rank at all, so the actual's
+                # own shape decides — a scalar still crosses as a DESCRIPTOR
+                # (of rank 0), never as the scalar ``poly``, because the
+                # dummy's C++ slot is the rank-erased ARRAY descriptor.  That
+                # is a different fact from the rank, so it rides beside it.
+                a.poly_assumed_rank = _poly_dummy_is_assumed_rank(_poly_dummy)
                 continue
             # The callee is a PROCEDURE dummy (``PROCEDURE(iface) :: f``):
             # it has no signature of its own, so ``dummies`` is empty and
@@ -819,6 +954,20 @@ class CallABIClassifierPass(Pass):
             for d in (dummies or []))
         if gs.is_dummy_procedure_symbol(name):
             return "external_dummy"
+        # A CONTAINS child of a PROGRAM or SUBROUTINE is a CLOSURE, and that
+        # decides its address BEFORE the EXTERNAL arm below.  The two roles
+        # are not exclusive on one symbol: ``gs.is_external`` is a
+        # project-wide "this spelling is a procedure somewhere", true for an
+        # internal function too, so the arm below answered ``external_func``
+        # and the address was taken at a linker symbol of the MANGLED name —
+        # a symbol no declaration creates ("'g_' was not declared", measured:
+        # gap_dg_pure_formal_proc_4's ``call new(x, g)`` with ``g`` CONTAINS
+        # of the main program).  A MODULE procedure is the other CONTAINS
+        # child and DOES have a linker symbol; ``is_internal_procedure`` is
+        # the predicate that separates them, and it is the same one the arm
+        # further down reads.
+        if _code_address_dummy and gs.is_internal_procedure(name):
+            return "contained_proc"
         # A PROCEDURE POINTER VARIABLE (``procedure(iface), pointer :: p``)
         # written as an actual hands over the code address its storage
         # already holds — like a procedure dummy's slot, and unlike a named

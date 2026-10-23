@@ -493,14 +493,29 @@ class SymbolCollectorPass(Pass):
                     # and each scope's symbol must be annotated independently.
                     self._cray_pointer_map[(uname, pname)] = ptr_name
                 if pname and pname not in self._symbols:
+                    # The POINTER statement's own parenthesised dims are the
+                    # authority for whether the pointee is an ARRAY.  A pointee
+                    # written without them — ``pointer (p, x)`` — designates a
+                    # SCALAR view, or a PROCEDURE when its declaration says so
+                    # (``integer, external :: fnpte``).  Marking it an array
+                    # regardless made every bare pointee ``is_array`` with no
+                    # extents, and a call through one then lowered as a
+                    # SUBSCRIPT of a declared scalar: ``fnpte(7)`` emitted
+                    # ``f2c_i4 fnpte = {0}; tmp = fnpte(7);`` — "'fnpte' cannot
+                    # be used as a function" (gap_dg_cray_pointers_7).
                     self._symbols[pname] = HirSymbol(
                         name=pname, cpp_name=pname,
-                        is_array=True, dimensions=hdims,
+                        is_array=bool(hdims), dimensions=hdims,
                     )
                 elif pname:
                     sym = self._symbols[pname]
-                    sym.is_array = True
+                    # Same rule on the already-declared path: the statement's
+                    # dims decide, and with none the DECLARATION's own answer
+                    # stands (``pointer (p, a)`` + ``real a(10)`` is an array
+                    # because the declaration says so, not because it is a
+                    # pointee).
                     if hdims:
+                        sym.is_array = True
                         sym.dimensions = hdims
                     elem_type = sym.cpp_type
                     if elem_type and not isinstance(elem_type, CppArrayType) and hdims:

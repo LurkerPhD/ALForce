@@ -512,6 +512,13 @@ class HirDeclaration(HirStmt):
     # classification point); consumers read this instead of re-inlining the
     # keyword set (flang R802 attr-spec — these are attribute statements).
     is_meta: bool = False
+    # For a ``var_type == "ASSOCIATE_TEMP"`` declaration: the selector was
+    # written as a PARENTHESIZED group, so the associate name is a VALUE and
+    # an array value is 1-based (F2018 11.1.3 + 9.7.1.1) rather than carrying
+    # the designator's own bounds.  Recorded by the parser (which is the only
+    # place the parentheses still exist) and carried here so the declaration
+    # states the right shape.
+    selector_parenthesized: bool = False
     variables: List[HirSymbol] = field(default_factory=list)
     common_name: str = ""                  # for COMMON blocks
     implicit_rules: dict = field(default_factory=dict)  # first_letter → (type, kind)
@@ -1012,6 +1019,37 @@ def hir_expr_positions(node: Any) -> List[Any]:
     out: List[Any] = []
     for attr in HIR_EXPR_ATTRS_BY_CLASS.get(type(node), ()):
         _collect_expr_value(getattr(node, attr, None), out)
+    return out
+
+
+def hir_declaration_exprs(node: Any) -> List[Any]:
+    """Every expression a declaration introduces through its SYMBOLS.
+
+    A ``HirDeclaration`` holds ``variables: List[HirSymbol]``, and that field
+    is a documented WRAPPER (``tests/unit/test_hir_child_attr_completeness``:
+    "declarations, walked separately") — so ``hir_expr_positions`` does not
+    return anything from it, and a walker that recurses only through that
+    function never sees what the symbols hold.  But a symbol's own entry in
+    the class-keyed authority names two positions, ``dimensions`` and
+    ``init_value``, and both are real EXPRESSION positions: a call written in
+    a variable's initializer (``class(t) :: v = f(x)``) is a call SITE, and
+    its actuals must be classified like any other call's.
+
+    Measured (gap_dg_associate_75): the initializer's call to a procedure with
+    a ``class(t)`` dummy reached lowering with NO ABI class, so the call site
+    emitted ``f2c_arg(phi)`` — the object's address — where the callee binds
+    the two-word descriptor and read its ``data`` word through a non-descriptor
+    (SIGSEGV).  ``call_counts`` had the mirrored gap, so such a callee's
+    declaration was sized one slot short by the same walk.
+
+    One function, so the two walkers cannot disagree about which expressions a
+    declaration owns — the rule ``src/AGENTS.md`` §8 states for every fact
+    several passes need.
+    """
+    out: List[Any] = []
+    for sym in getattr(node, 'variables', None) or []:
+        if isinstance(sym, HirSymbol):
+            out.extend(hir_expr_positions(sym))
     return out
 
 
@@ -1563,6 +1601,14 @@ class HirMemberAccess(HirExpr):
     # ``part_ref_of_array`` by the same pass, from the component's declared
     # type — the lowering must not re-answer it.
     part_ref_subscript_in_component: bool = False
+    #: The ACTUAL's own dynamic-type tag when this node is a PARENT
+    #: PROJECTION built for a passed-object slot (an INHERITED type-bound
+    #: binding, ``expr_hir._bound_call_expr``).  F2018 15.5.2.4 associates the
+    #: dummy with the WHOLE actual, so its dynamic type is the child's while
+    #: the address this node denotes is the parent part — the two facts the
+    #: ABI wrapper needs separately, and only the lowering that built the
+    #: chain knows both.
+    parent_view_tag: Optional[str] = None
     # The procedure this reference calls when the member is a GENERIC
     # type-bound binding (``o%gen(x)`` with ``GENERIC :: gen => s1, s2``):
     # the specific whose dummies match the ACTUALS, selected once by

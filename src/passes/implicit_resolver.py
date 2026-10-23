@@ -29,6 +29,7 @@ from src.hir.nodes import (
     HirPointerAssignment, HirEquivStmt, HirVariable, HirBinaryOp,
     HirUnaryOp, HirArrayRef, HirSubstringRef, HirMemberAccess,
     HirImpliedDo, HirSymbol, HirCase, HirElseIf, HirElsewhere,
+    HirUseStmt,
     CONSTRUCT_BODY_ATTRS, hir_expr_positions,
 )
 from src.hir.implicit import (
@@ -103,7 +104,8 @@ class ImplicitResolverPass(Pass):
 
         # ── Write implicit types into ctx.global_symbols (per unit scope) ──
         gs = ctx.global_symbols
-        self._write_implicit_types(gs, implicit_types, external_names_by_unit)
+        self._write_implicit_types(gs, implicit_types, external_names_by_unit,
+                                   h_units)
 
         # ── Write implicit function-call return types into global_symbols ──
         self._write_func_call_types(gs, func_call_types)
@@ -131,18 +133,44 @@ class ImplicitResolverPass(Pass):
 
     def _write_implicit_types(self, gs: ScopedSymbolTable,
                               implicit_types: Dict[tuple, Dict[str, CppType]],
-                              external_names_by_unit: Dict[Tuple[str, str], Set[str]]) -> None:
+                              external_names_by_unit: Dict[Tuple[str, str], Set[str]],
+                              h_units: Optional[List[Any]] = None,
+                              ) -> None:
         """Write per-unit implicit types into global_symbols (unit scope)."""
+        _units_by_key = {(_hu.file_id, _hu.name.lower()): _hu
+                         for _hu in (h_units or [])}
         for (file_id, uname), var_types in implicit_types.items():
             gs.set_current_unit(uname, file_id=file_id or "")
             unit_external = external_names_by_unit.get((file_id, uname), set())
+            # The procedures this unit can SEE: every ``USE`` it writes
+            # contributes its module's own procedures.  Read from the unit's
+            # body (the statement that states the import) against the
+            # module's OWN scope (the table that states what it exports) —
+            # never from the project-wide procedure set, which also holds
+            # the sibling units of this same file.
+            unit_visible_procs: Set[str] = set()
+            _hunit = _units_by_key.get((file_id, uname))
+            if _hunit is not None:
+                for _st in (getattr(_hunit, 'body', None) or []):
+                    if not isinstance(_st, HirUseStmt):
+                        continue
+                    _mod = (getattr(_st, 'module_name', '') or '').lower()
+                    if not _mod:
+                        continue
+                    for _cand in var_types.keys():
+                        if gs.is_procedure(_cand) and gs.lookup_in_unit(
+                                _mod, _cand, file_id=file_id) is not None:
+                            unit_visible_procs.add(_cand)
             for vname, cpp_type in var_types.items():
                 self._write_unit_implicit_var(
-                    gs, vname, cpp_type, unit_external)
+                    gs, vname, cpp_type, unit_external,
+                    visible_procs=unit_visible_procs)
 
     def _write_unit_implicit_var(self, gs: ScopedSymbolTable, vname: str,
                                  cpp_type: CppType,
-                                 unit_external: Set[str]) -> None:
+                                 unit_external: Set[str],
+                                 visible_procs: Optional[Set[str]] = None
+                                 ) -> None:
         """Mint/type one unit-scope implicit variable symbol.
 
         Resolve against THIS unit's scope only: a bare ``lookup()`` would
@@ -170,14 +198,26 @@ class ImplicitResolverPass(Pass):
         # declaration is the semantic authority.
         if vname in unit_external:
             return
-        # A name the table already records as a PROCEDURE denotes that
-        # procedure, never a datum (F2018 7.8: implicit typing applies to
-        # data entities).  Minting one here made a module procedure written
-        # as an ACTUAL argument ("call recsum(a, b, test1, sumInts)") a
-        # unit-local REAL, so the call passed the address of that variable
+        # A name the table records as a PROCEDURE this unit can SEE denotes
+        # that procedure, never a datum (F2018 7.8: implicit typing applies
+        # to data entities).  Minting one here made a module procedure
+        # written as an ACTUAL argument ("call recsum(a, b, test1, sumInts)")
+        # a unit-local REAL, so the call passed the address of that variable
         # to a procedure dummy instead of the entry point, and the callee
         # jumped through it (measured: gap_dg_interface_25 SIGSEGV).
-        if gs.is_procedure(vname):
+        #
+        # VISIBILITY is the authority, not the project-wide name set.  A
+        # procedure is visible here only when a ``USE`` this unit writes
+        # brings it in — that import is what makes the bare name denote the
+        # module's procedure.  A name that merely happens to match ANOTHER
+        # unit's procedure symbol, with nothing bringing it into scope, is
+        # this unit's own datum.  Reading the global flag made
+        # ``SUBROUTINE CASE`` in one unit retract ``DATA CASE / 4HCASE /``
+        # in a sibling unit of the same file, so the initializer was emitted
+        # against a name nothing declared (measured:
+        # gap_variable_shadow_subroutine, "assignment of function
+        # 'void case_(void*)'").
+        if vname in (visible_procs or set()):
             return
         sym = HirSymbol(name=vname, cpp_name=safe_ident(vname),
                         cpp_type=cpp_type, used_as_variable=True)
@@ -376,10 +416,22 @@ class ImplicitResolverPass(Pass):
         func_result.setdefault(key, {}).update(func_types)
         external_result.setdefault(key, set()).update(unit_external)
 
+        # The host's IMPLICITLY-typed variables are host entities exactly as
+        # its declared ones are (F2018 19.3.1: an implicitly typed variable
+        # is still a local entity of the unit that first uses the name), so
+        # they travel down the same channel.  Without them a child
+        # referencing the host's implicit ``n`` minted its OWN ``n`` and
+        # shadowed it — the child's ``dimension y(n)`` then sized the result
+        # from an uninitialised local (measured: gap_dg_pr98016, whose
+        # host-level ``n = 3`` is implicit and whose contained ``func``
+        # emitted ``f2c_i4 n = {0};`` before ``f2c::array<f2c_r4> y(n);``;
+        # the same source with ``integer :: n`` written out is unaffected,
+        # which is how this was told apart from an association defect).
         for child in getattr(hu, 'contains', []):
             self._resolve_hir_unit(child, result, func_result, flags,
                                     cray_ptr_names, external_result,
-                                    use_imported, host_declared=declared,
+                                    use_imported,
+                                    host_declared=declared | set(unit_types),
                                     host_rules=rules,
                                     host_implicit_none=is_implicit_none,
                                     host_procs=host_procs | _own_procs)

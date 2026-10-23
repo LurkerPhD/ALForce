@@ -970,6 +970,7 @@ class LowerToCppIRPass(Pass):
         "assumed_char_returns", "char_return_len_specs",
         "char_dummy_len_specs", "cray_pointer_names",
         "cray_pointee_names", "cray_ptr_to_pointees",
+        "cray_ptr_to_pointees_by_unit",
         "bind_c_interface_names", "bind_c_interface_params", "bind_c_results",
         "module_proc_members",
         "module_proc_imports",
@@ -1185,6 +1186,8 @@ class LowerToCppIRPass(Pass):
             file_id=cur_file_id,
             current_hu=getattr(self, '_current_hu', None),
             parent_unit_name=getattr(self, '_current_parent_unit_name', ''),
+            as_contained_lambda=getattr(
+                self, '_current_as_contained_lambda', False),
             result_name=cur_result_name,
             array_result_var=getattr(self, '_current_array_result_var', ''),
             entry_names=getattr(self, '_current_entry_names', set()).copy(),
@@ -1196,6 +1199,7 @@ class LowerToCppIRPass(Pass):
             cray_pointer_names=ctx_pass.cray_pointer_names,
             cray_pointee_names=ctx_pass.cray_pointee_names,
             cray_ptr_to_pointees=ctx_pass.cray_ptr_to_pointees,
+            cray_ptr_to_pointees_by_unit=ctx_pass.cray_ptr_to_pointees_by_unit,
             call_arg_counts=ctx_pass.call_arg_counts,
             call_arg_visible_counts=ctx_pass.call_arg_visible_counts,
             call_arg_hidden_counts=ctx_pass.call_arg_hidden_counts,
@@ -1239,6 +1243,8 @@ class LowerToCppIRPass(Pass):
             assumed_char_returns=ctx_pass.assumed_char_returns,
             char_return_len_specs=ctx_pass.char_return_len_specs or {},
             char_dummy_len_specs=ctx_pass.char_dummy_len_specs or {},
+            callee_local_array_dims=(
+                getattr(ctx_pass, 'callee_local_array_dims', None) or {}),
             array_result_functions=ctx_pass.array_result_functions or set(),
             array_result_shapes=ctx_pass.array_result_shapes or {},
             array_result_dims=ctx_pass.array_result_dims or {},
@@ -1437,6 +1443,25 @@ class LowerToCppIRPass(Pass):
             # (tests/e2e_single/equiv_data_local_same_name_two_units.f).
             # Colliding with a PARAMETER is one instance of the premise, not
             # the premise.
+            # ONE entity is named ONCE.  A unit's scope is not a partition of
+            # the file's entities: a module variable is reachable from the
+            # module's own scope AND from every unit that USE-associates it
+            # (``m1``'s ``numclusters`` appears under ``, ``m1``,
+            # ``get_nfirst`` and the using program alike), and the scoped
+            # table stores the SAME symbol object in each.  Walking scopes
+            # therefore visited that one object several times, and since
+            # each visit adds its answer to ``taken``, the second visit found
+            # its OWN name taken and renamed the entity away from itself —
+            # ``numclusters`` → ``numclusters_`` → ``numclusters__``.  Every
+            # reference site lowered in the unit that was processed FIRST
+            # kept the original spelling and the later ones got the mangled
+            # one, so one object was emitted under two names and the file did
+            # not compile (measured: gap_dg_use_12's ``nfirst(1:numclusters)
+            # = get_nfirst()``, whose result extent read ``numclusters__``).
+            # The premise is "two Fortran ENTITIES must not share one name",
+            # so the collision test is against other entities — never
+            # against this entity's own earlier spelling.
+            seen: Set[int] = set()
             for hu in _all:
                 if not hu.name:
                     continue
@@ -1447,6 +1472,10 @@ class LowerToCppIRPass(Pass):
                         _s = ctx.global_symbols.lookup_current(vn)
                         if _s is None or not _s.is_save:
                             continue
+                        if id(_s) in seen:
+                            # Same entity, another scope that can see it.
+                            continue
+                        seen.add(id(_s))
                         # A named constant has no storage and is never
                         # hoisted; COMMON/external storage is global by
                         # another route and keeps its own name.
@@ -4446,6 +4475,11 @@ class LowerToCppIRPass(Pass):
                 # (used to resolve USE-imported variables the child sees through
                 # the host's scope).
                 self._current_parent_unit_name = saved_unit_name
+                # THIS is the one place a unit's body becomes a C++ lambda, so
+                # this is where that fact is stated (see the field's docstring:
+                # a MODULE's CONTAINS procedure also has a host, and is an ABI
+                # function).
+                self._current_as_contained_lambda = True
                 c_name, lambda_node = self._lower_one_contained(
                     child_hu, ctx,
                     recursive=child_hu.name.lower() in recursive_names)
@@ -4550,6 +4584,12 @@ class LowerToCppIRPass(Pass):
         self._current_unit_name = hu.name.lower() if hu.name else ""
         self._parent_hu = hu
         self._current_file_id = file_id
+        # A unit is emitted as an ABI function unless ``_lower_one_contained``
+        # says otherwise; that method is the ONLY producer of a lambda body, so
+        # it is the one place that sets this.  Stated here so a module
+        # procedure (which HAS a host but is NOT a lambda) cannot inherit a
+        # previous unit's answer.
+        self._current_as_contained_lambda = False
         # A CONTAINS child's host is the unit this lowering call is nested
         # in, and it is stated EXPLICITLY.  The symbol table's host record is
         # keyed by the child's scope key, so two same-named children of

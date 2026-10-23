@@ -51,8 +51,20 @@ from src.lowering.expr_hir import (lower_expr, LowerContext, resolve_rename,
                                    optional_dummy_void_slot
                                    as _optional_dummy_void_slot)
 from src.abi.call_lowering import wrap_call_arg
+from src.abi.arg_classes import PRESENCE_IN_OBJECT_ABIS as _PRESENCE_IN_DESCRIPTOR_ABIS
 from src.abi.calling import needs_hidden_char_len, param_void_ptr_name
 from src.abi.names import F2C_INTEGER_CTOR, default_int_type_name
+
+
+def _calsig(ctx, name, module: str = ""):
+    """The callee's signature record through the ONE owner-aware reader.
+
+    ``src/hir/callee_sig`` resolves the module the CALLER reaches (the same
+    owner the mangled symbol uses) and falls back to the flat key, so this
+    file cannot reintroduce a bare-name lookup.
+    """
+    from src.hir.callee_sig import callee_signature
+    return callee_signature(ctx, name, module)
 
 
 # ── Sentinel ──────────────────────────────────────────────────────
@@ -187,6 +199,26 @@ def _assumed_rank_actual_descriptor(ea: Optional[HirExpr],
     if _an and isinstance(_cat, _CppArrType) \
             and getattr(_cat, 'is_assumed_rank', False):
         return CppAddrOf(inner=arg_expr)
+    # An ALLOCATABLE/POINTER assumed-rank dummy is associated with the
+    # caller's OBJECT ITSELF, never with a value derived from it: what the
+    # callee ALLOCATEs, DEALLOCATEs or assigns must be visible in the actual
+    # after the call (F2018 15.5.5.2 p3).  When that object is ALREADY a
+    # descriptor — the native mirror ``f2c::array<T,N,f2c::abi>`` of an
+    # owning ALLOCATABLE array, or the tag-carrying ``f2c::poly_array<N>`` of
+    # an unlimited polymorphic one — its own address is the descriptor the
+    # callee binds, and building a ``from_contiguous`` temporary instead
+    # both loses the association and, for the polymorphic form, names a
+    # ``base()`` that object does not have (``data()`` only).  Measured:
+    # gap_dg_PR100103's three ``allocatable :: that(..)`` dummies, whose
+    # callee bodies assign to the dummy and whose caller then checks
+    # ``allocated`` on its own object.
+    from src.cpp_ir.cpp_types import (is_poly_cpp_type as _is_poly_elem,
+                                      is_native_array_descriptor_type as _is_dsc)
+    if _an and isinstance(_cat, _CppArrType) \
+            and getattr(dummy_type, 'keeps_actual_bounds', False) \
+            and (_is_dsc(_cat)
+                 or _is_poly_elem(getattr(_cat, 'element_type', None))):
+        return CppAddrOf(inner=arg_expr)
 
     from src.cpp_ir.expressions import (CppSliceRef as _CSlR,
                                         CppSubstringRef as _CSubR)
@@ -226,10 +258,20 @@ def _assumed_rank_actual_descriptor(ea: Optional[HirExpr],
                 _elem_name = _tts(_elem)
                 _data = CppAddrOf(inner=arg_expr)
         elif isinstance(_cat, _CppArrType):
-            _elem_name, _char_data = descriptor_arg_parts(_cat, arg_expr)
+            # "Its C++ object IS the descriptor" is the declaration's own
+            # answer (``is_native_array_descriptor_type``: an owning
+            # ALLOCATABLE/POINTER local or an assumed shape), never
+            # ``is_descriptor_view`` alone — that asks about the SHAPE, so a
+            # local ALLOCATABLE fell to the ``.data()`` arm and read the
+            # gfortran layout's ``data`` FIELD as a call (measured:
+            # gap_dg_assumed_rank_16's ``x(..)`` over an ALLOCATABLE local).
+            from src.cpp_ir.cpp_types import is_native_array_descriptor_type
+            _elem_name, _char_data = descriptor_arg_parts(
+                _cat, arg_expr,
+                actual_is_descriptor=is_native_array_descriptor_type(_cat))
             _data = (CppMethodCall(target=CppVariableRef(name=_dims_holder),
                                    method="base", args=[])
-                     if is_descriptor_view(_cat) else _char_data)
+                     if is_native_array_descriptor_type(_cat) else _char_data)
         else:
             # A RANK-ERASED CONTAINER (``f2c::ptr_array<T>``): it spells no
             # rank in its type, so the rank came from the declaration above;
@@ -376,6 +418,53 @@ def _elem_substr_copy_back(ea: Any, ctx: Any, value_expr: Any) -> Any:
         is_intrinsic=True))
 
 
+def _assumed_shape_presence_slot(slot: CppExpression, actual_name: str,
+                                 i: int, callee_params: Any,
+                                 ctx: LowerContext) -> CppExpression:
+    """*slot* — the descriptor the callee binds — with "absent" made visible.
+
+    A NULL slot is how an absent OPTIONAL dummy crosses (F2018 15.5.2.12),
+    and an assumed-shape dummy's slot is a DESCRIPTOR.  When the actual is an
+    UNALLOCATED ALLOCATABLE or a DISASSOCIATED POINTER, the reference
+    compiler passes a null descriptor rather than one over a place that
+    designates nothing (gfortran ``-fdump-tree-original``: ``av (0B)`` for
+    ``call av(pa)`` on a disassociated ``pa(:)``, and ``av (&parm.6)`` for a
+    PRESENT zero-sized ``real :: m(0)``).  So the callee's plain
+    ``present_(_p_x)`` is the whole answer, and the caller is what has to
+    spell the association state.
+
+    Both halves are needed and neither implies the other: a zero-sized array
+    IS present but has no storage, so "storage" cannot answer presence.  The
+    rule therefore lives here, at the call site, keyed on the ACTUAL's
+    declaration attribute — the descriptor's own bytes cannot state it.
+
+    A non-ALLOCATABLE, non-POINTER actual is always present (it designates
+    storage by being declared), so its slot is unchanged.
+    """
+    if not actual_name or not callee_params or i >= len(callee_params):
+        return slot
+    _dp = callee_params[i]
+    if not getattr(_dp, 'is_optional', False):
+        return slot
+    _sym = (ctx.global_symbols.get(actual_name)
+            if ctx.global_symbols is not None else None)
+    if _sym is None:
+        return slot
+    _is_alloc = bool(getattr(_sym, 'is_allocatable', False))
+    _is_ptr = bool(getattr(_sym, 'is_f90_pointer', False))
+    if not (_is_alloc or _is_ptr):
+        return slot
+    # ALLOCATED(a) for an allocatable, ASSOCIATED(p) for a pointer — the
+    # question F2018 15.5.2.12 makes, asked of the object that owns it.
+    from src.intrinsics import FORTRAN_INTRINSIC_TO_C as _M
+    _q = _M.get("ASSOCIATED" if _is_ptr else "ALLOCATED")
+    if not _q:
+        return slot
+    from src.abi.mangle import safe_ident as _si2
+    return CppLiteral(value=(
+        f"({_q}({_si2(actual_name)}) ? {slot.render()} : nullptr)"))
+
+
 def _arg_is_named_var(ea: Optional[HirExpr]) -> TypeGuard[HirVariable]:
     """True when *ea* is a variable reference — an argument that HAS a name.
 
@@ -387,6 +476,17 @@ def _arg_is_named_var(ea: Optional[HirExpr]) -> TypeGuard[HirVariable]:
     checker can see what it establishes.
     """
     return isinstance(ea, _HirVar)
+
+
+def _is_null_actual(ea: Optional[HirExpr]) -> bool:
+    """Whether *ea* is the ``NULL()`` intrinsic's (disassociated pointer) call.
+
+    Read from the HIR node kind and the intrinsic's own name — the same
+    reading ``hir.nodes.is_null_init`` performs for a component DEFAULT, and
+    the only spelling Fortran gives a disassociated pointer value.
+    """
+    from src.hir.nodes import HirFunctionCall as _HFC
+    return isinstance(ea, _HFC) and (ea.name or "").lower() == "null"
 
 
 def _designator_root_name(ea: Optional[HirExpr]) -> Optional[str]:
@@ -766,6 +866,7 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
                      callee_params: List[HirParam], temp_counter: int,
                      void_ptr_signature: bool = False,
                      iface_descriptor_flags: Optional[List[bool]] = None,
+                     iface_decl: Optional[List[Any]] = None,
                      post_stmts: Optional[List[CppStatement]] = None,
                      ) -> Tuple[List[CppStatement], List[CppExpression], int]:
     """Build wrapped ABI argument lists (visible + hidden) for a HirCall.
@@ -778,7 +879,16 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
 
     ``iface_descriptor_flags`` is the callee's own per-dummy descriptor list
     for a callee whose declaration is an INTERFACE the caller holds without a
-    signature — see ``_callee_param_is_descriptor``.
+    signature — see ``_callee_param_is_descriptor``.  ``iface_decl``
+    is the interface's DECLARATION list (``iface_param_types``'s entry for
+    that interface), read here for the other per-dummy ABI question — whether
+    the slot receives a DESCRIPTOR: a procedure-pointer variable or COMPONENT,
+    or a binding whose target is only an interface, has no signature in
+    ``callee_signatures``, so the dummies that shape the call are the
+    interface body's (F2018 15.4.3.2) and asking ``callee_params`` alone
+    answered "no descriptor" for all of them — the callee then read the
+    actual's elements as descriptor fields (measured:
+    gap_dg_proc_ptr_comp_23).
     """
     # Imported here for the WHOLE function, not inside the branches that use
     # it: an ``import ... as _rn`` ANYWHERE in a function binds ``_rn`` as a
@@ -887,6 +997,11 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
             callee_dummy_assumed_shape = (
                 isinstance(_hp.cpp_type, _CppArrType)
                 and _hp.cpp_type.is_assumed_shape)
+        elif iface_decl is not None and i < len(iface_decl):
+            from src.hir.iface_dummies import (
+                iface_dummy_dims_is_assumed_shape as _idash)
+            callee_dummy_assumed_shape = _idash(
+                iface_decl[i][4] if len(iface_decl[i]) > 4 else ())
         # An ARRAY-VALUED actual (constructor / implied-DO) is not a NAME, so
         # the gate above never saw it: it had no storage to forward and fell
         # through to the array arm's ``f2c_arg``, which handed the callee the
@@ -917,10 +1032,46 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
             callee_dummy_assumed_shape = (
                 isinstance(_hp.cpp_type, _CppArrType)
                 and _hp.cpp_type.is_assumed_shape)
+        elif _array_value and iface_decl is not None \
+                and i < len(iface_decl):
+            from src.hir.iface_dummies import (
+                iface_dummy_dims_is_assumed_shape as _idash2)
+            callee_dummy_assumed_shape = _idash2(
+                iface_decl[i][4] if len(iface_decl[i]) > 4 else ())
         # The flags above only mean anything for a dummy whose cpp_type IS
         # an assumed-shape CppArrayType, so state that once for the branch
         # body below (which reads its element type / extents / bounds).
+        # ``_hp`` is the DECLARED dummy — absent for a callee this conversion
+        # has no signature for (an interface-bound call), whose shape came
+        # from the interface above; such a call has no declared lower bounds,
+        # so the branch body's ``callee_params``-keyed arms fall back to the
+        # defaults they always use for an unknown callee.
+        _hp = (callee_params[i] if callee_params and i < len(callee_params)
+               else None)
+        if _hp is None and callee_dummy_assumed_shape \
+                and iface_decl is not None and i < len(iface_decl):
+            # No declaration of this callee exists in this conversion, so the
+            # interface body states the slot: its element type and its rank
+            # are exactly what the descriptor built below must carry.  One
+            # shape, read from the declaration by the shared helper — with
+            # the BUILD's mapping flags, so the element is the type the rest
+            # of the unit uses (``-r8`` makes a default REAL eight bytes).
+            from src.hir.iface_dummies import (
+                iface_dummy_array_type as _idat)
+            from src.type_mapping import TypeMappingFlags as _TMF2
+            from src.lowering.expr_hir import _IfaceDummyShape as _IDS
+            _flags_tm = _TMF2(int_width=ctx.int_width,
+                              real_width=ctx.real_width,
+                              compiler=getattr(ctx, 'fortran_compiler',
+                                               'gfortran'))
+            _idshape = _IDS(iface_decl[i][0] if iface_decl[i] else '',
+                            True,
+                            iface_decl[i][1] if len(iface_decl[i]) > 1
+                            else '')
+            _idshape.cpp_type = _idat(iface_decl[i], _flags_tm)
+            _hp = _idshape
         _hp_dims = (_hp.cpp_type if callee_dummy_assumed_shape
+                    and _hp is not None
                     and isinstance(_hp.cpp_type, _CppArrType) else None)
         # A POINTER ARRAY actual (``f2c::ptr_array<T>``) bound to an ordinary
         # ARRAY dummy.  DeclResolutionPass moves a pointer's rank into that
@@ -1139,7 +1290,25 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
             continue
         if callee_dummy_assumed_shape and _array_value:
             _mat = _array_value_descriptor(ea, _section_value_expr(arg_expr),
-                                           _hp_dims, ctx, extra_stmts)
+                                           _hp_dims, ctx, extra_stmts,
+                                           actual_is_descriptor=(
+                                               # The object the descriptor is
+                                               # built over is what the flag
+                                               # describes, and a parenthesized
+                                               # actual's object is the VALUE
+                                               # temporary declared above —
+                                               # never the descriptor the
+                                               # designator inside the
+                                               # parentheses names.
+                                               not paren_temp
+                                               and isinstance(
+                                                   arg_expr, CppVariableRef)
+                                               and isinstance(
+                                                   getattr(ea, 'cpp_type',
+                                                           None), _CppArrType)
+                                               and getattr(
+                                                   ea.cpp_type,
+                                                   'owning_descriptor', False)))
             if _mat is not None:
                 _vdesc, _vlen, _vtemp = _mat
                 call_args.append(_vdesc)
@@ -1201,10 +1370,21 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
                 # descriptor over its own storage, so a write through the
                 # dummy lands on the caller's elements (F2018 15.5.2.4).
                 from src.abi.call_lowering import poly_array_view_arg
-                call_args.append(poly_array_view_arg(
-                    arg_expr, _rank, getattr(ea, 'cpp_type', None),
-                    ctx.int_width, ctx.real_width,
-                    dummy_bounds=_hp_dims.lower_bounds or []))
+                call_args.append(
+                    # An actual that IS this unit's own OPTIONAL dummy
+                    # forwards its RECEIVED slot: the slot points at the
+                    # descriptor the caller associated (or is null for
+                    # "absent"), while the builder below would construct a
+                    # fresh descriptor over the body's absent placeholder —
+                    # PRESENT() then answered TRUE for a dummy never supplied
+                    # (F2018 15.5.2.12; measured: gap_dg_missing_optional_
+                    # dummy_7).  Same rule, same reason, as the
+                    # ``_PRESENCE_IN_DESCRIPTOR_ABIS`` arm further down.
+                    CppVariableRef(name=absent_slot) if absent_slot is not None
+                    else poly_array_view_arg(
+                        arg_expr, _rank, getattr(ea, 'cpp_type', None),
+                        ctx.int_width, ctx.real_width,
+                        dummy_bounds=_hp_dims.lower_bounds or []))
                 n_present_visible += 1
                 continue
             # ``ea`` is a named variable here: this branch is gated on the
@@ -1250,7 +1430,9 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
                 # top of the descriptor is the classifier's (it is appended
                 # for this shape just below the loop); an ALLOCATABLE one is
                 # the only CHARACTER actual that reaches here.
-                call_args.append(CppAddrOf(inner=_desc_actual))
+                call_args.append(_assumed_shape_presence_slot(
+                    CppAddrOf(inner=_desc_actual), _an, i, callee_params,
+                    ctx))
             elif _dummy_is_char and not isinstance(ea, _HirVar):
                 # A CHARACTER assumed-shape dummy's slot IS a descriptor, and
                 # this lowering can build one only from a whole named array
@@ -1368,12 +1550,32 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
                         char_array_elem_len(getattr(ea, 'cpp_type', None)))
                     if _desc_len is not None:
                         _desc_args.append(_desc_len)
+                # Whether the ELEMENT STEP the actual's association states is
+                # carried by the descriptor.  ``from_contiguous`` states 1 by
+                # construction, so a POINTER bound to a stepped SECTION
+                # (``p => a(1:10:3)``) reached the callee as a dense run: its
+                # IS_CONTIGUOUS answered TRUE and every element walk read the
+                # elements BETWEEN them.  F2018 15.5.2.4 associates the dummy
+                # with the actual's elements directly, so the descriptor must
+                # state the actual's stride — which every array object here
+                # answers (``f2c::elem_stride_of``, 1 for a dense object), the
+                # same object-over-type rule ``elem_ptr_of`` states for the
+                # element pointer.  A CHARACTER dummy has no slot for it (its
+                # fourth argument is the ELEMENT LENGTH, which the descriptor
+                # needs more), so that shape keeps the contiguous factory.
+                _factory = "from_contiguous"
+                if not _dummy_is_char:
+                    from src.abi.names import elem_stride_of_fn_name as _eson
+                    _factory = "from_view"
+                    _desc_args.append(CppFunctionCall(
+                        name=_eson(),
+                        args=[_flat_ref if _flat_ref is not None else arg_expr]))
                 extra_stmts.append(CppVarDecl(
                     name=_dname,
                     type=CppFundamentalType("auto", 0),
                     init_expr=CppFunctionCall(
                         name=fortran_descriptor_type_name(
-                            _elem_name, _rank) + "::from_contiguous",
+                            _elem_name, _rank) + "::" + _factory,
                         args=_desc_args)))
                 _slot: CppExpression = CppAddrOf(
                     inner=CppVariableRef(name=_dname))
@@ -1385,6 +1587,9 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
                     _slot = CppLiteral(value=(
                         f"({_rn('PRESENT')}({absent_slot})"
                         f" ? {_slot.render()} : nullptr)"))
+                else:
+                    _slot = _assumed_shape_presence_slot(
+                        _slot, _an, i, callee_params, ctx)
                 call_args.append(_slot)
             if _flat_ref is not None and _dummy_is_char and not _paren_actual \
                     and str(getattr(callee_params[i] if i < len(callee_params)
@@ -1510,8 +1715,14 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
                              or ctx.global_symbols.is_dummy_param(
                                  ea.name.lower())),
             poly_rank=getattr(a, 'poly_rank', 0),
+            assumed_rank_dummy=getattr(a, 'poly_assumed_rank', False),
             int_width=ctx.int_width, real_width=ctx.real_width,
             post_stmts=post_stmts,
+            # A passed object that was PROJECTED to its parent part carries
+            # the actual's own dynamic type beside it (F2018 15.5.2.4) — see
+            # ``expr_hir``'s inherited-binding chain and
+            # ``make_class_desc_parent``.
+            dynamic_type_tag=getattr(ea, 'parent_view_tag', None),
             # "This name denotes an INTRINSIC here" — the rule
             # ExprTypeResolutionPass types a bare intrinsic name by: the
             # scope holds no entity of the spelling but the INTRINSIC
@@ -1542,6 +1753,45 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
             # descriptor pointer IS the slot (and null when absent).
             wrapped = CppVariableRef(name=absent_slot)
             xtra = []
+        elif absent_slot is not None and abi in _PRESENCE_IN_DESCRIPTOR_ABIS:
+            # A POLYMORPHIC actual that is this unit's own OPTIONAL dummy.
+            # Its OBJECT is the descriptor (``poly_array`` / ``class_desc``),
+            # and the received ``_p_*`` slot points AT that object — or is
+            # null, which is how F2018 15.5.2.12's "absent" travels.  The
+            # descriptor builders below cannot say that: they construct a
+            # FRESH descriptor over the (placeholder) object, so the callee
+            # saw `f2c_arg(msg1)` — the address of the absent placeholder —
+            # and PRESENT() answered TRUE for a dummy the caller never
+            # supplied (measured: gap_dg_missing_optional_dummy_7, whose
+            # STOP 4/6/8 fired while gfortran printed nothing).  Forwarding
+            # the slot is also the only spelling that keeps the caller's
+            # dynamic-type tag and shape, which F2018 15.5.2.4 makes the
+            # callee share.
+            wrapped = CppVariableRef(name=absent_slot)
+            xtra = []
+        elif callee_dummy_is_descriptor and _is_null_actual(ea):
+            # ``CALL pp(NULL())`` with ``integer, pointer, optional :: a``.
+            # F2018 15.5.2.12's absence rule is written for a dummy that is
+            # NEITHER POINTER NOR ALLOCATABLE: for one that is, a supplied
+            # actual leaves the dummy PRESENT and merely DISASSOCIATED, so
+            # the callee's ``present(a)`` is TRUE.  A null slot says the
+            # opposite (``present_`` reads the slot), so the slot must be the
+            # ADDRESS OF A NULL DESCRIPTOR instead — exactly what the
+            # reference compiler passes (gfortran -fdump-tree-original:
+            # ``pp (&C.4693)`` beside ``static void * C.4693 = 0;``).
+            # Measured: gap_dg_optional_absent_1's ``ptr_func(.true.,
+            # null())`` — STOP 4, where gfortran accepts.
+            from src.abi.types import type_to_string as _tts_null
+            from src.abi.names import (null_descriptor_slot_fn_name
+                                       as _ndsn)
+            _dst_t = (_tts_null(callee_params[i].cpp_type)
+                      if callee_params and i < len(callee_params)
+                      and getattr(callee_params[i], 'cpp_type', None)
+                      is not None else "void*")
+            wrapped = CppFunctionCall(
+                name=_ndsn() + "<" + _dst_t + ">",
+                args=[])
+            xtra = []
         extra_stmts.extend(xtra)
         call_args.append(wrapped)
         n_present_visible += 1
@@ -1557,13 +1807,21 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
             # about the named procedure.
             from src.hir.call_args import callee_decl_is_fallback
             if void_ptr_signature or callee_decl_is_fallback(
-                    ctx.callee_signatures.get(stmt.name.lower())):
+                    _calsig(ctx, stmt.name.lower())):
                 from src.cpp_ir.expressions import CppReinterpretCast as _CRC
                 second = _CRC(target_type="void*", inner=second)
             hidden_args.append(second)
 
     # Append hidden CHARACTER length args at end (Fortran ABI convention)
     call_args.extend(hidden_args)
+    # The counter the caller seeded with is shared with every OTHER
+    # temporary this statement materializes (``ctx.char_ret_temp_counter``),
+    # so hand the advanced value back to it.  Leaving it behind gave two
+    # calls in one statement the SAME name for two different temporaries —
+    # a redefinition where both land in one scope (measured: pr99602b's
+    # two ``_f2c_cat_1`` declarations).
+    if temp_counter > ctx.char_ret_temp_counter:
+        ctx.char_ret_temp_counter = temp_counter
     return extra_stmts, call_args, n_present_visible
 
 def _empty_call_stmt(name: str, ctx: LowerContext) -> List[CppStatement]:
@@ -1616,13 +1874,21 @@ def _pad_call_args(call_args: List[CppExpression], n_present_visible: int,
         # arg.  Missing visible args become nullptr; missing hidden
         # lengths become 0 (the hidden slot type is f2c_len, so a nullptr
         # padding would not compile).
+        # The maxima describing THIS callee — qualified by the owner the
+        # caller reaches when that is knowable (see ``unit_hir
+        # .finalize_params``, which reads the same keys on the callee side).
+        from src.hir.callee_sig import qualified_key as _qk4, _owner as _own4
+        _om = _own4(ctx, name)
+        _qn = _qk4(_om, name) if _om else ''
+        def _mx(_m, _d):
+            if _qn and _qn in _m:
+                return _m[_qn]
+            return _m.get(name, _d)
         call_counts = ctx.call_arg_counts or {}
         visible_counts = ctx.call_arg_visible_counts or {}
         hidden_counts = ctx.call_arg_hidden_counts or {}
-        target_visible = max(n_visible_decl,
-                             visible_counts.get(name, 0))
-        target_hidden = max(n_hidden_decl,
-                            hidden_counts.get(name, 0))
+        target_visible = max(n_visible_decl, _mx(visible_counts, 0))
+        target_hidden = max(n_hidden_decl, _mx(hidden_counts, 0))
         hidden_start = n_present_visible
         visible_part = list(call_args[:hidden_start])
         hidden_part = list(call_args[hidden_start:])
@@ -1733,27 +1999,265 @@ def _component_pass_index(decl: Optional[tuple],
              for d in ((ctx.iface_param_types or {}).get(iface_name) or [])]
     if not names:
         names = [str(getattr(p, 'name', '')).lower()
-                 for p in ((ctx.callee_signatures or {}).get(iface_name)
+                 for p in (_calsig(ctx, iface_name)
                            or {}).get("params", [])]
     return names.index(named) if named in names else 0
 
 
+def _deferred_bound_address(obj: CppExpression, binding_name: str
+                            ) -> CppExpression:
+    """``f2c::poly_binding_addr(<object>, "<binding name>")``.
+
+    The ADDRESS a ``DEFERRED`` binding's reference reaches, looked up from
+    the OBJECT's dynamic type (F2018 R446 with 15.5.2.4).  Which type
+    implements which binding is the TYPE DECLARATION's own fact — the
+    emitter publishes it beside the struct (``poly_bindings<T>``), and the
+    runtime walks the EXTENDS chain (inheritance is F2018 7.5.1) — so
+    neither this call site nor the table guesses.
+    """
+    from src.intrinsics import runtime_name as _rn2
+    return CppFunctionCall(
+        name=_rn2("POLY_BINDING_ADDR"),
+        args=[obj, CppLiteral(value=f'"{binding_name.lower()}"')],
+        is_intrinsic=True)
+
+
+def _bound_object_decl_type(obj: Any,
+                            ctx: LowerContext) -> Optional[Any]:
+    """The C++ type the DECLARATION gave the passed object.
+
+    A reference's own ``cpp_type`` is its VALUE type: ``class(t)`` is spelled
+    for the pointee, so a polymorphic object's node says ``t`` while the
+    object the runtime carries — and the tag a dispatch reads — lives in the
+    descriptor.  The DECLARATION is what states the second, and it is stated
+    in one of exactly two places, so both are read here and nothing is
+    re-derived:
+
+    * a bare NAME is asked of its symbol (``DeclResolutionPass`` records
+      ``cpp_type`` once for every consumer);
+    * anything else — a component, an array element, a projected parent part
+      — is asked of ``_alloc_object_decl_type``, the same authority an
+      ALLOCATE/DEALLOCATE statement reads for the object it acts on.
+
+    ``None`` when the declaration cannot answer, so a caller keeps its own
+    fallback rather than acting on a guess.
+    """
+    from src.hir.nodes import HirVariable as _HVarR
+    if isinstance(obj, _HVarR):
+        _nm = (getattr(obj, 'name', '') or '').lower()
+        sym = None
+        if _nm and ctx.global_symbols is not None:
+            sym = (ctx.global_symbols.lookup_current(_nm)
+                   or ctx.global_symbols.get(_nm))
+        return getattr(sym, 'cpp_type', None) if sym is not None else None
+    from src.lowering.stmt_hir import _alloc_object_decl_type as _aodt2
+    return (_aodt2(obj, getattr(obj, 'name', ''), ctx)
+            or getattr(obj, 'cpp_type', None))
+
+
+def _dispatches_dynamically(binding: Any, obj: Any,
+                           ctx: LowerContext) -> bool:
+    """Does a reference through *binding* have to be resolved at run time?
+
+    F2018 15.5.2.4: a reference to a type-bound procedure through a
+    POLYMORPHIC object reaches the implementor of the object's DYNAMIC type —
+    unless the binding is declared ``NON_OVERRIDABLE`` (R446), which forbids
+    an extension from overriding it, so the declaration's own target is the
+    only possible answer.
+
+    Two facts therefore decide it, and both are declarations:
+
+    * the OBJECT is polymorphic (its declared type is one of this runtime's
+      dynamic-type-carrying descriptors) — a ``type(t)`` object has exactly
+      one possible implementor;
+    * the binding is NOT ``NON_OVERRIDABLE``.
+
+    A ``DEFERRED`` binding is NOT exempt: it has no static target at all, so
+    the dynamic type is the ONLY thing that can answer which implementor a
+    reference reaches — the strongest case for dispatching, not an exclusion
+    from it.  Both declarations reach the same builder
+    (``_lower_bound_dispatch``), whose binding table lists every binding the
+    type declares, deferred or not, so the two cases share one dispatch and
+    one runtime entry (``f2c::poly_binding_addr``).  Exempting DEFERRED here
+    refused every reference through one before that builder was ever
+    consulted, even where the interface was in scope and the object did carry
+    a tag (measured: gap_dg_typebound_proc_25's
+    ``CALL db_connect%description()``, gap_dg_actual_array_offset_1,
+    gap_dg_pointer_array_11).
+
+    With no tag in the object's representation the builder declines and the
+    caller keeps its existing refusal (``_reject_deferred_bound_call``), so a
+    non-polymorphic deferred reference is unchanged.
+    """
+    if binding is None:
+        return False
+    if getattr(binding, 'non_overridable', False):
+        return False
+    from src.cpp_ir.cpp_types import (CppTemplateType as _CT,
+                                      KIND_POLY as _KP,
+                                      KIND_CLASS_DESC as _KCD)
+    t = _bound_object_decl_type(obj, ctx)
+    return isinstance(t, _CT) and t.kind in (_KP, _KCD)
+
+
+def _lower_bound_dispatch(binding: Any, obj: Any, actuals: List[Any],
+                          ctx: LowerContext,
+                          keyword_pairs: Any = (),
+                          host_stmts: Optional[List[CppStatement]] = None,
+                          ) -> Optional[CppExpression]:
+    """``o%name(args)`` resolved by the OBJECT's dynamic type, as ONE call.
+
+    Two declarations reach this builder and they are the same rule: a
+    ``DEFERRED`` binding names an INTERFACE (F2018 R446), and an ORDINARY
+    binding reached through a POLYMORPHIC object may be overridden by an
+    extension — in both cases which procedure the reference reaches is a
+    property of the object's DYNAMIC TYPE (15.5.2.4).  The address is looked
+    up from the tag every polymorphic representation in this runtime carries,
+    through the type's OWN binding table (the declaration is the authority on
+    which type implements what; the runtime walks the EXTENDS chain for
+    inheritance, 7.5.1), and the call is spoken with the same all-``void*``
+    signature every indirect call in this build uses.
+
+    ``host_stmts`` is where a temporary the argument wrapping needs is
+    declared.  The CALL-statement form passes its own statement list; the
+    expression form passes ``None`` and the temporaries go on the
+    statement-scope prelude instead (``ctx.pending_char_ret``), which the
+    enclosing statement flushes before it — the same mechanism every
+    expression that must materialize storage uses.
+
+    ``None`` when this build cannot express the dispatch: no dummy list to
+    type the call with, or an object with no dynamic type in its
+    representation.  The caller then takes its own path (the refusing
+    diagnosis for a DEFERRED binding, the static target for an override).
+
+
+    Both spellings of the reference reach here (the CALL statement and the
+    expression form), so the two cannot disagree about one construct.
+    """
+    from src.cpp_ir.cpp_types import CppArrayType as _CArr
+    if binding is None:
+        return None
+    iface = (getattr(binding, 'iface', '') or '').lower()
+    idecl = (ctx.iface_param_types or {}).get(iface) or []
+    # An ORDINARY binding states its dummies by the PROCEDURE it names, not
+    # by an interface (a DEFERRED one has no procedure, so its interface is
+    # the only declaration).  Both are the callee's declaration, so the
+    # passed-object slot and the keyword reorder read whichever exists.
+    _callee_params: List[Any] = []
+    if not idecl:
+        if getattr(binding, 'deferred', False):
+            return None
+        _callee_params = bound_call_params(
+            getattr(binding, 'target', '') or '', binding, ctx)
+        if not _callee_params:
+            return None
+    # The object must BE a pointer/allocatable polymorphic entity: ``obj``
+    # arrives already lowered, so the dynamic type is the tag its own
+    # descriptor holds.  The DECLARATION's type is what says so — a
+    # reference's own ``cpp_type`` is its VALUE type (``class(t)`` spelled
+    # ``t``, not ``class_desc<t>``), so the symbol table answers for a NAME
+    # and ``_alloc_object_decl_type`` for everything else.
+    from src.hir.nodes import HirVariable as _HVarD
+    if isinstance(obj, _HVarD):
+        _sym = ctx.global_symbols.lookup_current(
+            (getattr(obj, 'name', '') or '').lower()) \
+            or ctx.global_symbols.get((getattr(obj, 'name', '') or '').lower())
+        obj_type = getattr(_sym, 'cpp_type', None)
+    else:
+        from src.lowering.stmt_hir import _alloc_object_decl_type as _aodt
+        obj_type = _aodt(obj, getattr(obj, 'name', ''), ctx) \
+            or getattr(obj, 'cpp_type', None)
+    if isinstance(obj_type, _CArr):
+        obj_type = obj_type.element_type
+    from src.cpp_ir.cpp_types import (CppTemplateType as _CTpl,
+                                      KIND_POLY as _KP,
+                                      KIND_CLASS_DESC as _KCD)
+    if not (isinstance(obj_type, _CTpl) and obj_type.kind in (_KP, _KCD)):
+        return None
+    obj_expr = lower_expr(obj, ctx)
+    if obj_expr is None:
+        return None
+    # The passed-object slot: ``passed_object_dummy`` is the ONE authority
+    # for which interface dummy receives it (F2018 R447's PASS(arg-name),
+    # the first dummy when the spec is omitted) — the same answer the
+    # direct-call form of a bound procedure inserts at.
+    from src.hir.call_args import (as_written_call_arg, passed_object_dummy)
+    params = ([_IfaceDummy(name, opt)
+               for (name, _t, _r, opt, _d) in idecl]
+              if idecl else _callee_params)
+    pos = passed_object_dummy(binding, params)
+    # Each written actual keeps the ``HirCallArg`` it arrived in: its
+    # ``arg_abi`` is the CLASSIFICATION the ABIs pass made (F2018 15.5.2.4
+    # — which object crosses a descriptor dummy), and rebuilding the list
+    # from bare expressions dropped it.  A ``class(t), pointer`` dummy then
+    # took the plain scalar wrapper and the emitted call was ``&<rvalue>``
+    # (measured: gap_dg_pr99602b must stay PASS).
+    slots: List[Any] = list(actuals)
+    if pos is not None:
+        slots.insert(min(pos, len(slots)), obj)
+    stmt = HirCall(name=getattr(binding, 'name', '') or "_deferred_",
+                   args=[as_written_call_arg(a) for a in slots],
+                   keyword_args=list(keyword_pairs or ()))
+    # The dummy list is the INTERFACE's, consulted through the same two
+    # readers a procedure-pointer COMPONENT call uses: the descriptor flags
+    # (which slots receive a descriptor, not its target) and the interface's
+    # own parameter table.  Passing the interface's dummies as
+    # ``callee_params`` would require them to answer every per-dummy question
+    # a DEFINED procedure's do (types, assumed CHARACTER, optionality), and
+    # the interface's answer is exactly the component path's answer.
+    _flags = (ctx.iface_descriptor_dummies or {}).get(iface)
+    extra, call_args, _ = _build_call_args(
+        stmt, ctx, _callee_params, ctx.char_ret_temp_counter,
+        void_ptr_signature=True, iface_descriptor_flags=_flags,
+        iface_decl=(idecl or None))
+    if extra:
+        # A wrapped actual needed a temporary (a non-contiguous section
+        # passed by element pointer, a CHARACTER copy for a hidden length
+        # slot).  WHERE it can be declared is the CALLER's answer, not this
+        # builder's: a CALL statement has a statement list to put it in, and
+        # the expression form has the statement-scope prelude its enclosing
+        # statement already flushes.  Declining here instead made a
+        # dispatched reference to an overridable binding with a CHARACTER
+        # actual fall back to the STATIC target — right for a monomorphic
+        # object, silently wrong for a polymorphic one (measured:
+        # gap_dg_pr99602b's ``model%set(model%get_par_data_ptr("bar "))``).
+        if host_stmts is not None:
+            host_stmts.extend(extra)
+        else:
+            from src.cpp_ir.nodes import CppVarDecl as _CVDecl
+            if not all(isinstance(s, _CVDecl) for s in extra):
+                return None
+            for _decl in extra:
+                ctx.pending_char_ret.append(
+                    (_decl.name, _decl.type, None, _decl.init_expr))
+    addr = _deferred_bound_address(obj_expr, getattr(binding, 'name', ''))
+    # The RESULT type is the INTERFACE's (F2018 15.4.3.2 gives the interface
+    # the procedure's declaration), read through the one helper every
+    # indirect call uses — otherwise the cast said ``void`` and the value of
+    # a FUNCTION reference was thrown away.
+    from src.lowering.expr_hir import _proc_result_type_name as _prtn
+    return CppFunctionPtrCall(
+        ptr_expr=addr,
+        return_type=(_prtn(iface, ctx) if iface
+                     else _prtn(getattr(binding, 'target', '') or '', ctx)),
+        n_args=len(call_args), call_args=call_args)
+
+
 def _reject_deferred_bound_call(binding: Any, via: Any) -> None:
-    """Refuse a call through a DEFERRED type-bound binding.
+    """Refuse a reference through a DEFERRED type-bound binding.
 
     A binding declared ``PROCEDURE(iface), DEFERRED`` names an INTERFACE,
     not a procedure of this code (F2018 R446): which implementor a reference
     ``o%name(...)`` reaches is decided at RUN TIME by the object's DYNAMIC
-    type (15.5.2.4).  This transpiler has no dispatch — a polymorphic entity
-    carries no dynamic-type slot of its own, so the answer cannot be looked
-    up from the object at the call site.
-
-    Without this, the reference fell through to the procedure-pointer
-    COMPONENT path and emitted the BINDING NAME as an external procedure
-    (``F2C_ABI_PROC(description)``) — a symbol nothing defines, so the
-    failure surfaced as a link error about generated C++ instead of as a
-    Fortran-level "unsupported".  Refusing keeps the diagnosis at the
-    construct that is unimplemented.
+    type (15.5.2.4).  Every DISPATCHABLE form — an object whose type is a
+    polymorphic descriptor, with the binding's interface known — is lowered
+    by ``_lower_deferred_bound_call`` / the expression mirror; what reaches
+    here has no dynamic type to dispatch on (no tag in the object's
+    representation, or no interface to type the call with), so it is refused
+    at the construct rather than emitted as a call to a symbol nothing
+    defines.  Without that guard the reference fell through to the
+    procedure-pointer COMPONENT path and emitted the BINDING NAME as an
+    external procedure (``F2C_ABI_PROC(description)``).
 
     A binding that is NOT deferred always has a target (its declaration
     states it), so reaching here with a non-deferred binding means the
@@ -1766,8 +2270,8 @@ def _reject_deferred_bound_call(binding: Any, via: Any) -> None:
     raise PipelineError(
         "a reference through the DEFERRED type-bound binding "
         f"'{getattr(binding, 'name', '')}' (F2018 R446) needs dynamic "
-        "dispatch on the object's dynamic type, which this transpiler does "
-        "not implement (the reference has no static target)")
+        "dispatch on the object's dynamic type, and this reference's object "
+        "carries no dynamic type this build can dispatch on")
 
 
 def _lower_component_call(stmt: HirCall,
@@ -1826,6 +2330,7 @@ def _lower_component_call(stmt: HirCall,
     # callee's for the keyword reorder — the same authority the all-void*
     # signature below is built from.  Without it ``c%s(3, o=6)`` passed 6 to
     # the OPTIONAL dummy ``j`` (measured: gap_dg_proc_ptr_comp_11).
+    _iface_decl: Optional[List[Any]] = None
     if decl is not None:
         _idecl = (ctx.iface_param_types or {}).get(decl[2]) or []
         if _idecl:
@@ -1834,12 +2339,21 @@ def _lower_component_call(stmt: HirCall,
                 stmt = _apply_keyword_args(
                     stmt, _kwc,
                     [_IfaceDummy(_n, _o) for (_n, _t, _r, _o, _d) in _idecl])
+            # The same interface, for the slot's SHAPE: a component declared
+            # ``procedure(iface), pointer`` has no signature in this
+            # conversion, so ``callee_params`` cannot answer whether a dummy
+            # is assumed-shape and the assumed-shape descriptor was never
+            # built (measured: gap_dg_proc_ptr_comp_23's
+            # ``funcp%p(nr=3,x=(/.../))`` — the callee read the element
+            # buffer as a descriptor).
+            _iface_decl = _idecl
     ptr_expr = lower_expr(stmt.called_via, ctx)
     if ptr_expr is None:
         return None
     extra_stmts, call_args, _ = _build_call_args(
         stmt, ctx, [], 0, void_ptr_signature=True,
-        iface_descriptor_flags=iface_flags)
+        iface_descriptor_flags=iface_flags,
+        iface_decl=_iface_decl)
     call_expr = CppFunctionPtrCall(
         ptr_expr=ptr_expr, return_type="void",
         n_args=len(call_args), call_args=call_args)
@@ -1862,11 +2376,19 @@ class _IfaceDummy:
     records.
     """
 
-    __slots__ = ("name", "is_optional")
+    __slots__ = ("name", "is_optional", "is_assumed_char")
 
-    def __init__(self, name: str, is_optional: bool = False) -> None:
+    def __init__(self, name: str, is_optional: bool = False,
+                 is_assumed_char: bool = False) -> None:
         self.name = name
         self.is_optional = is_optional
+        #: The ABI question ``_build_call_args`` asks every dummy whose
+        #: actual is a CHARACTER: an assumed-length (``LEN=*``) dummy owes a
+        #: hidden length slot.  An interface states it like any declaration,
+        #: so a delegated dummy answers from the interface rather than
+        #: defaulting to "no length", which would pass none and let the
+        #: callee read the next slot as a length.
+        self.is_assumed_char = is_assumed_char
 
 
 def bound_call_params(target: str, binding: Any,
@@ -1880,7 +2402,7 @@ def bound_call_params(target: str, binding: Any,
     without it no passed-object slot was injected at all (measured:
     ``this%square(x)`` emitted ``square_(x)``, one argument short).
     """
-    params = list(((ctx.callee_signatures or {}).get(target) or {})
+    params = list((_calsig(ctx, target) or {})
                   .get("params") or [])
     if params:
         return params
@@ -1959,7 +2481,7 @@ def passed_object_arg_abi(target: str, ctx: LowerContext,
     reaches this path.
     """
     from src.hir.call_args import dummy_uses_class_descriptor
-    sig = (ctx.callee_signatures or {}).get(target or "")
+    sig = _calsig(ctx, target or "")
     params = (sig or {}).get("params") or []
     if not params:
         # The callee may be an ABSTRACT INTERFACE (a procedure-pointer
@@ -2024,6 +2546,29 @@ def _build_call_expr(name: str, call_args: List[CppExpression],
         # prototype failed to compile (``cannot convert
         # fortran_array<char,0>* to void**``).
         return CppFunctionCall(name=c_name, args=call_args)
+    # ── CRAY POINTEE OF A PROCEDURE (``pointer (subptr, subpte)``) ──
+    # ``CALL subpte(tmp)`` names no procedure of its own: the pointee denotes
+    # whatever the Cray pointer currently designates, and the pointer holds a
+    # code ADDRESS (``subptr = loc(sub)``), so the call is INDIRECT through
+    # that address.  Emitted as ``F2C_ABI_PROC(subpte)(&tmp)`` it named a
+    # linker symbol nothing defines — "undefined reference to `subpte_'".
+    #
+    # The role is the shared ``hir.cray`` fold, the same one the declaration
+    # skip and the expression path read: one fact, one rule.  The Cray pointer
+    # variable is the 8-byte address holder every one of them is
+    # (``decl_hir._implicit_decl_for``'s ``cray_ptr`` bucket).
+    from src.hir.cray import cray_pointee_is_procedure as _cray_is_proc
+    if callee_sym is not None and _cray_is_proc(callee_sym):
+        from src.lowering.expr_hir import _own_module_var_ref as _omvr_c
+        from src.abi.mangle import safe_ident as _si_c
+        _cptr = callee_sym.cray_pointer_name.lower()
+        _cptr_ref = (_omvr_c(_cptr, ctx)
+                     or CppVariableRef(name=_si_c(_cptr)))
+        from src.type_mapping import int_type_name as _itn_c
+        return CppFunctionPtrCall(
+            ptr_expr=_cptr_ref,
+            return_type=_itn_c(ctx.int_width),
+            n_args=len(call_args), call_args=call_args)
     if not gs.is_procedure(name) and (
             gs.is_dummy_param(name)
             or (callee_sym and callee_sym.is_external)
@@ -2187,6 +2732,19 @@ def lower_call(stmt: HirCall, ctx: LowerContext) -> Optional[List[CppStatement]]
         # Only a name that is NOT a binding is a component.
         binding = _type_bound_binding(via, ctx)
         target = bound_target(binding, via) if binding is not None else ''
+        _obj = getattr(via, 'target', None)
+        # A reference through a POLYMORPHIC object resolves on its DYNAMIC
+        # type (F2018 15.5.2.4) unless the binding is NON_OVERRIDABLE; a
+        # DEFERRED one has no static target at all, so it dispatches too.
+        # Both are the same lookup, built once.
+        if _dispatches_dynamically(binding, _obj, ctx):
+            _pre: List[CppStatement] = []
+            _disp = _lower_bound_dispatch(
+                binding, _obj, list(getattr(stmt, 'args', []) or ()), ctx,
+                getattr(stmt, 'keyword_args', None) or (),
+                host_stmts=_pre)
+            if _disp is not None:
+                return _pre + [CppExprStmt(expr_obj=_disp)]
         if target:
             stmt = _bound_call_stmt(stmt, target, binding, ctx)
         else:
@@ -2224,7 +2782,7 @@ def lower_call(stmt: HirCall, ctx: LowerContext) -> Optional[List[CppStatement]]
         # _build_call_args below (see _lower_elemental_call).
 
     # ── General subroutine call ──
-    callee_info = ctx.callee_signatures.get(name, {})
+    callee_info = (_calsig(ctx, name) or {})
     callee_params = callee_info.get("params", [])
 
     # Fortran keyword arguments: ``CALL SHOW(1, C=3, B=2)`` must pass 3 to C
@@ -2264,7 +2822,7 @@ def lower_call(stmt: HirCall, ctx: LowerContext) -> Optional[List[CppStatement]]
     # (gap_optional_only_empty_call: `CALL TOLSET()` → TOLSET(void* _p_eps)).
     # A true zero-parameter callee (no registered signature) keeps the
     # dedicated _empty_call_stmt path.
-    func_hu_params = ctx.callee_signatures.get(name, {}).get("params", [])
+    func_hu_params = (_calsig(ctx, name) or {}).get("params", [])
     if not call_args and not alt_returns and not func_hu_params:
         return _empty_call_stmt(name, ctx)
 
@@ -2646,7 +3204,7 @@ def _lower_elemental_call(name: str, stmt: HirCall,
     _aecl(call_args, name, ctx)
     call_args = _pad_call_args(
         call_args, len(raw_args), name, ctx,
-        ctx.callee_signatures.get(name, {}).get("params", []))
+        (_calsig(ctx, name) or {}).get("params", []))
     call_expr = _call_expr(call_args)
 
     # Elemental CALL must run the per-element call immediately.  f2c::ido

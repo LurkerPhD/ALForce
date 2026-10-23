@@ -113,6 +113,17 @@ def entry_initialization(hu: Any, ctx: Any) -> List[CppStatement]:
             # than a write the caller never sees.
             from src.lowering.expr_hir import optional_dummy_void_slot
             slot = optional_dummy_void_slot(pname, ctx)
+            # The DESIGNATOR is the one the body uses, not the bare name: the
+            # prologue leaves an OPTIONAL non-descriptor dummy UNBOUND on
+            # purpose (its slot may be null, so there is nothing to bind),
+            # and every reference to it in the body lowers through the
+            # slot — ``(*static_cast<t*>(_p_x))``.  Spelling the Fortran name
+            # here named an identifier no declaration creates (measured:
+            # gap_dg_alloc_comp_optional_1's ``arg.chars.deallocate()`` in
+            # the lambda's entry actions, "'arg' was not declared").
+            if base is None:
+                from src.lowering.expr_hir import lower_expr as _lower
+                base = (_lower(_hir_base, ctx) if ctx is not None else None)
             actions = _component_actions(
                 pname, ctype.name, struct_types, struct_members, ctx,
                 base=base, cname=cname, via_pointer=_via,

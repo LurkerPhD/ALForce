@@ -38,4 +38,27 @@ struct null_ptr_t {
 
 inline null_ptr_t null_ptr() { return {}; }
 
+// ── The SLOT a NULL() actual hands to a POINTER/ALLOCATABLE dummy ──
+//
+// F2018 15.5.2.12's absence rule ("a null pointer / unassociated actual
+// makes the dummy not present") is written for a dummy that is NEITHER
+// POINTER NOR ALLOCATABLE.  For one that is, the dummy is PRESENT whenever
+// an actual was supplied — the association state of that actual is the
+// dummy's own state, not its presence — so ``call pp(null())`` reaches a
+// callee whose ``present(a)`` is TRUE and whose ``a`` is disassociated.
+//
+// A null SLOT cannot say that: ``present_`` reads the slot, so null means
+// absent.  The reference compiler passes the ADDRESS OF A NULL OBJECT
+// instead (gfortran ``-fdump-tree-original``: ``pp (&C.4693)`` beside
+// ``static void * C.4693 = 0;``), which is exactly this.
+//
+// The object is typed by the DUMMY's descriptor type, because that is what
+// the callee's ABI block casts the slot to; value-initialization is the
+// disassociated state for every descriptor in this runtime.
+template <typename D>
+inline void* null_descriptor_slot() {
+    static const D _absent{};
+    return const_cast<void*>(static_cast<const void*>(&_absent));
+}
+
 } // namespace f2c

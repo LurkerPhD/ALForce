@@ -203,19 +203,40 @@ inline int _nml_int_width() {
 // 15.2 over the whole range, including the boundary values (9.99999972E-10,
 // 1.00000000E+09, 123456792.) — this is the ONE spelling of a namelist REAL,
 // for both the scalar and the array elements.
-static inline std::string _nml_real_text(double value) {
+static inline std::string _nml_real_text(double value, int sig = 0) {
     char text[64];
+    // SIGNIFICANT DIGITS is a function of (compiler, kind), and the four
+    // reference outputs of gap_dg_namelist_31 pin all four cells:
+    //
+    //   gfortran REAL(4) -> `42.0000000`       (9 digits)
+    //   gfortran REAL(8) -> `42.000000000000000` (17)
+    //   ifort    REAL(4) -> `42.00000`          (7)
+    //   ifort    REAL(8) -> `42.0000000000000`  (15)
+    //
+    // ``sig`` arrives from the overload that knows the C++ type, as
+    // gfortran's count for that kind; a kind-only width would get one of the
+    // four cells wrong (rounding a REAL(4) through ``float`` gave 6 where
+    // ifort writes 7).
+#ifdef F2C_ABI_IFORT
+    const double x = value;
+    const int sig_digits = (sig >= 15) ? 15 : 7;
+#else
     const float x = (float)value;
+    const int sig_digits = (sig >= 15) ? 17 : 9;
+#endif
     if (x == 0.0f) {
-        std::snprintf(text, sizeof(text), "%.8f", 0.0);
+        // Zero carries ``sig_digits - 1`` decimals in both compilers' models
+        // (gfortran 9 -> 8, ifort 6/15 -> 5/14), so the count is not a
+        // second constant.
+        std::snprintf(text, sizeof(text), "%.*f", sig_digits - 1, 0.0);
     } else {
         const double ax = std::fabs((double)x);
         if (ax < 0.1 || ax >= 1e9) {
-            std::snprintf(text, sizeof(text), "%.8E", (double)x);
+            std::snprintf(text, sizeof(text), "%.*E", sig_digits - 1, (double)x);
         } else {
             const int int_digits = ax >= 1.0
                 ? (int)std::floor(std::log10(ax)) + 1 : 0;
-            int decimals = 9 - int_digits;
+            int decimals = sig_digits - int_digits;
             if (decimals < 0) decimals = 0;
             std::snprintf(text, sizeof(text), "%.*f", decimals, (double)x);
             // G editing keeps a decimal point even when no fractional digit
@@ -235,6 +256,17 @@ static inline std::string _nml_real_text(double value) {
         exponent = mantissa.substr(epos);
         mantissa.erase(epos);
     }
+#ifdef F2C_ABI_IFORT
+    // ifort's REAL field is RIGHT-JUSTIFIED in the record with the blank
+    // padding AFTER the value (measured: `10*42.00000       ` — 7 trailing
+    // blanks — where gfortran writes the 16-column G field with the padding
+    // in front).  The field width is the same 16; only the side differs, and
+    // a repeat count moves the value to the left of it.
+    std::string field(mantissa);
+    field += exponent;
+    if (field.size() < 16) field.append(16 - field.size(), ' ');
+    return field;
+#else
     std::string field;
     if (mantissa.size() < 12)
         field.assign(12 - mantissa.size(), ' ');
@@ -242,6 +274,7 @@ static inline std::string _nml_real_text(double value) {
     if (exponent.size() < 4) field.append(4 - exponent.size(), ' ');
     field += exponent;
     return field;
+#endif
 }
 
 // The `(re,im)` spelling of one COMPLEX value, at the component kind's own
@@ -284,7 +317,18 @@ struct namelist_write_builder {
         // the first record of every external group ` &FOO` — a byte the
         // caller can see with `read(unit,'(a)')` (measured:
         // gap_dg_namelist_38).
+        // The record's LEADING BLANK is a compiler ABI difference, not a
+        // preference: gfortran writes `&FOO` to a unit and ` &FOO` into a
+        // CHARACTER object, while ifort blanks the record whatever the
+        // target is.  ``F2C_ABI_IFORT`` is this runtime's existing spelling
+        // for "the reference compiler's output layout differs here" (the
+        // descriptor header uses it the same way); the gfortran form stays
+        // the default, so no gfortran-side byte moves.
+#ifdef F2C_ABI_IFORT
+        std::fputc(' ', fp);
+#else
         if (internal) std::fputc(' ', fp);
+#endif
         std::fprintf(fp, "&%s", gn.c_str());
     }
 
@@ -323,7 +367,14 @@ struct namelist_write_builder {
     void _begin_object(const char* varname) {
         std::string vn = varname;
         for (auto& c : vn) c = toupper((unsigned char)c);
+#ifdef F2C_ABI_IFORT
+        // ifort pads the name to a fixed column before the '=' (measured:
+        // ` Y       = 10*42.00000       ` for one object).  gfortran writes
+        // ` Y=` with no padding, so this is the compiler's layout.
+        std::fprintf(fp, "\n %-8s=", vn.c_str());
+#else
         std::fprintf(fp, "\n %s=", vn.c_str());
+#endif
         num = 1;
     }
 
@@ -339,7 +390,14 @@ struct namelist_write_builder {
     // gfortran's `nml_write_obj` verbatim, down to the second comma it writes
     // when DELIM='NONE' (measured: `i=1,...,5          ,,` under DELIM='NONE').
     void _end_item(bool character) {
+#ifdef F2C_ABI_IFORT
+        // ifort separates namelist values by their FIELDS alone (measured:
+        // ` Y       = 10*42.00000       ` with no comma), while gfortran
+        // writes the value separator.
+        (void)character;
+#else
         if (!character || _delimiter() != '\0') std::fputc(',', fp);
+#endif
         if (num > 5) {
             num = 0;
             if (_delimiter() == '\0') std::fputc(',', fp);
@@ -391,7 +449,12 @@ struct namelist_write_builder {
     namelist_write_builder& add(const char* varname, T value) {
         if (bad_form) return *this;
         _begin_object(varname);
-        _put_value(_nml_real_text((double)value), 1, false);
+        // Significant digits follow the VALUE's own precision: 6 for a
+        // REAL(4), 15 for a REAL(8) (ifort's namelist spelling — see
+        // ``_nml_real_text``).  Read from ``sizeof(T)``, which IS the kind
+        // the declaration selected, so no second table can disagree.
+        _put_value(_nml_real_text((double)value,
+                                  sizeof(T) >= 8 ? 17 : 9), 1, false);
         ++num;
         _end_item(false);
         return *this;
@@ -576,7 +639,11 @@ private:
             else
                 return _nml_complex_text((double)e.r, (double)e.i, 16);
         } else if constexpr (std::is_floating_point_v<T>) {
-            return _nml_real_text((double)value.flat_elem(i));
+            // Same precision rule as the scalar overload: the ELEMENT type
+            // states the kind, so ``sizeof(T)`` is the significant-digit
+            // count's authority in both places.
+            return _nml_real_text((double)value.flat_elem(i),
+                                  sizeof(T) >= 8 ? 17 : 9);
         } else {
             return _nml_int_text((long long)value.flat_elem(i),
                                  _nml_int_width<T>());
@@ -613,6 +680,9 @@ struct namelist_read_builder {
     FILE* fp;
     f2c_i4 error_code = 0;
     iostat_var iostat_ptr;
+    //: The IOMSG= target, bound by ``iomsg``; assigned only on an error
+    //: condition (see the ``iomsg`` member below).
+    iomsg_var iomsg_ptr;
     //: Records read but not consumed, served by ``_next_record`` before the
     //: stream, in stream order.  Two things put one here, and both are
     //: necessary for a deck to be read at all: the group HEADER's record,
@@ -752,6 +822,25 @@ struct namelist_read_builder {
     template<typename T>
     namelist_read_builder& iostat(T& v) {
         iostat_ptr.bind(v);
+        return *this;
+    }
+
+    // IOMSG= on a READ (F2018 12.11.6 through 9.10.5): the message that
+    // accompanies a nonzero IOSTAT.  Binding is all this side does — the
+    // standard leaves the variable UNDEFINED when IOSTAT is zero, and the
+    // reference compiler is observed to leave it untouched in that case
+    // (measured: gfortran 15.2, an internal read that SUCCEEDS leaves a
+    // pre-set IOMSG string exactly as it was), so writing on success would
+    // be a behaviour the reference does not have.  The error paths below
+    // assign it; a statement whose group was found and read assigns nothing.
+    //
+    // The WRITE builder has carried this member (with its one message) since
+    // the unformatted-NAMELIST condition; the READ side had none, so a READ
+    // with IOMSG= did not compile at all (measured:
+    // gap_dg_namelist_59's ``read(lines,nml=cmd,iostat=ios,iomsg=message)``).
+    template<typename T>
+    namelist_read_builder& iomsg(T& v) {
+        iomsg_ptr.bind(v);
         return *this;
     }
 
@@ -2562,6 +2651,13 @@ struct namelist_internal_read_builder {
     template<typename V>
     namelist_internal_read_builder& iostat(V& v) {
         if (_b) _b->iostat(v);
+        return *this;
+    }
+    // The IOMSG= target, forwarded like IOSTAT: an internal file's reader
+    // reports a message through the same member the external one does.
+    template<typename V>
+    namelist_internal_read_builder& iomsg(V& v) {
+        if (_b) _b->iomsg(v);
         return *this;
     }
     // The external reader's two conditions, forwarded: an internal file has

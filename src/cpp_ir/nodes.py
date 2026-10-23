@@ -90,6 +90,11 @@ class CppStructBinding:
     #: of this code, so it has no callable target (see
     #: ``hir.bindings.defined_io_specific``).
     deferred: bool = False
+    #: ``NON_OVERRIDABLE`` (R446): an extension may not override this binding,
+    #: so a reference through it always reaches ``target`` and needs no
+    #: run-time lookup.  It is the one attribute that suppresses the dispatch
+    #: F2018 15.5.2.4 otherwise requires of a polymorphic object.
+    non_overridable: bool = False
 
 
 @dataclass
@@ -727,6 +732,13 @@ class CppDefinedIoWriteStmt(CppStatement):
     #: (``f2c::scalar_ptr``): the passed-object dummy is the plain type, so
     #: the TARGET crosses (``f2c::target_object``), never the descriptor.
     object_is_descriptor: bool = False
+    #: ``object_expr`` is ALREADY the ABI slot expression for the passed
+    #: object — the lowering built it through the same wrapper every other
+    #: polymorphic actual uses (``abi.call_lowering.class_descriptor_arg``),
+    #: because the DTV dummy is a ``class(t)`` descriptor and a plain object's
+    #: address is not one.  Rendered as-is, with no ``(void*)(&(...))``
+    #: wrapper of the emitter's own.
+    object_is_abi_arg: bool = False
     unit: str = ""
     internal_file: Optional[str] = None
     iotype: str = "DT"

@@ -396,6 +396,19 @@ def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int) -> None:
             lines.append("    " * indent
                          + f"{prefix}{farrs_type_name(elem_str, _spec)} "
                            f"{stmt.name};{comment}")
+        elif _is_poly_array_type(cpp_type):
+            # An UNLIMITED POLYMORPHIC array (``class(*), allocatable :: x(:)``)
+            # is the tag-carrying DESCRIPTOR, not a container: it has no
+            # dimensions constructor at all, and its value-initialized form IS
+            # its disassociated state (null storage, no type) — the same
+            # initializer the initialized spelling of the declaration emits.
+            # ``(dims)`` here built a constructor call no such type declares
+            # (measured: gap_dg_pr113363's ASSOCIATE temp, whose selector is a
+            # polymorphic array function result:
+            # "no matching function for call to
+            # 'f2c::poly_array<1>::poly_array(int)'").
+            lines.append("    " * indent
+                         + f"{prefix}{cpp_type_str} {stmt.name} = {{}};{comment}")
         else:
             # --finit-local-zero: declaration = assignment (fill ctor),
             # mirroring gfortran's opt-in flag.  Default (flag off):
@@ -418,6 +431,18 @@ def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int) -> None:
             for dim_idx, lb in enumerate(lbs):
                 if lb != "1":
                     lines.append("    " * indent + f"{stmt.name}.set_lbound({dim_idx}, {lb});")
+
+
+def _is_poly_array_type(cpp_type: CppArrayType) -> bool:
+    """Whether *cpp_type* renders as the polymorphic ARRAY DESCRIPTOR.
+
+    The predicate is the same one ``abi.types.type_to_string`` reads to spell
+    ``f2c::poly_array<N>`` — ``is_poly_cpp_type`` on the ELEMENT type — so the
+    declaration form and the type name cannot disagree about which object is
+    being declared.
+    """
+    from src.cpp_ir.cpp_types import is_poly_cpp_type
+    return is_poly_cpp_type(cpp_type.element_type)
 
 
 def _var_decl_prefix(stmt: CppVarDecl) -> str:
@@ -684,8 +709,15 @@ def _render_write_item(item: CppExpression, emit_type: Callable[[CppType], str],
     matches the Fortran runtime.  Only pure literals are wrapped — variables
     and expressions already carry f2c_* types of the correct width.  This is
     the same widening CppF2CArg applies to ABI call arguments.
+
+    A literal that ALREADY states its Fortran type (``16_4`` lowered to
+    ``f2c_i4(16)``) is left alone: the KIND the source wrote outranks this
+    build's default, and re-wrapping it emitted ``f2c_i8(f2c_i4(16))`` — a
+    4-byte item written as 8, which made a deliberately truncated unformatted
+    file read back cleanly (gap_dg_unf_read_corrupted_1).
     """
-    if unformatted and isinstance(item, CppLiteral) and item.lit_type == "INTEGER":
+    if unformatted and isinstance(item, CppLiteral) \
+            and item.lit_type == "INTEGER" and not item.explicit_type:
         ct = default_int_type_name(int_width)
         return f"{ct}({item.value})"
     return item.render(emit_type)
@@ -966,7 +998,13 @@ def _emit_defined_io_write(stmt: 'CppDefinedIoWriteStmt', lines: List[str],
     from src.type_mapping import fstring_type_name as _fst
     body.append(f'{_fst(DTIO_IOMSG_LEN)} _f2c_dtio_iomsg = "";')
     body.append(f'char _f2c_dtio_iotype[] = "{iotype}";')
-    if stmt.object_is_descriptor:
+    if getattr(stmt, 'object_is_abi_arg', False):
+        # The lowering already built the ABI slot expression — the callee's
+        # DTV dummy is a ``class(t)`` descriptor, and a descriptor is what
+        # crossed.  Wrapping it again would hand the callee the address of a
+        # temporary holding the slot rather than the slot.
+        pass
+    elif stmt.object_is_descriptor:
         obj = f"{_RN('_TARGET_OBJECT')}({obj})"
     else:
         obj = f"(void*)(&({obj}))"
@@ -2353,8 +2391,47 @@ def _emit_poly_parents(tu: CppTranslationUnit, lines: List[str]) -> None:
     why it is emitted here beside the struct and not spelled at any call
     site.  A root type needs no specialization: the default already says it
     extends nothing.
+
+    The same trait carries the type's BINDING TABLE, which is what a
+    reference through a ``DEFERRED`` binding dispatches on (F2018 R446 with
+    15.5.2.4).  A binding is NOT a C++ field, so the table states a name and
+    an address, and both come from this declaration: the binding's own name
+    and the target procedure's ABI symbol.  A DEFERRED binding is skipped —
+    it names an interface, not a procedure of this code, and its implementor
+    is exactly what the dispatch looks up in the object's own type.
     """
     for sd in tu.struct_defs:
+        flat: List[str] = []
+        for b in sd.bindings:
+            if not b.name or not b.target or getattr(b, 'deferred', False):
+                continue
+            # The mangled ABI symbol of the procedure the binding names, and
+            # its FORTRAN module — the two facts ``procedure_address`` reads
+            # for every other code address this build emits.
+            addr = None
+            try:
+                from src.abi.call_lowering import named_procedure_address
+                addr = named_procedure_address(b.target, sd.module)
+            except Exception:
+                addr = None
+            if addr is None:
+                continue
+            flat.append('{"%s", %s}' % (b.name.lower(),
+                                        addr.render(emit_type)))
+        entries = ""
+        arms = "        " if flat else ""
+        if flat:
+            entries = (
+                "        static const f2c::poly_binding _t[] = {\n"
+                + "".join(f"            {e},\n" for e in flat)
+                + "        };\n")
+            body = "n = sizeof(_t) / sizeof(_t[0]); return _t;"
+        else:
+            body = "n = 0; return nullptr;"
+        lines.append(
+            f"namespace f2c {{ template<> struct poly_bindings<{sd.name}> {{ "
+            f"static const poly_binding* table(size_t& n) {{\n"
+            f"{entries}{arms}{body} }} }}; }}")
         if not sd.extends:
             continue
         lines.append(
@@ -2622,6 +2699,18 @@ def _emit_header_global_vars(tu: CppTranslationUnit, lines: List[str]) -> None:
             # pointer lives in a module, and the raw form left ``set_ptr`` no
             # member to call).
             if getattr(gv_type, 'is_cray_pointee', False):
+                lines.append(f"{prefix}{emit_type(gv_type)} "
+                             f"{_global_var_name(gv)};")
+                continue
+            # A DEFERRED-shape ALLOCATABLE/POINTER module array is the native
+            # descriptor object (``owning_descriptor`` — the same declaration
+            # a local one gets, set by DeclResolutionPass for both).  It has
+            # no compile-time extent, so neither the ``farrs`` form (template
+            # arguments must fold) nor the raw C array (``T name[0]``) can
+            # carry it — and the raw form has no ``resize``/``deallocate``,
+            # so the ALLOCATE statement in the module's own body did not even
+            # compile.  ``emit_type`` already names the descriptor.
+            if getattr(gv_type, 'owning_descriptor', False):
                 lines.append(f"{prefix}{emit_type(gv_type)} "
                              f"{_global_var_name(gv)};")
                 continue
@@ -2944,6 +3033,14 @@ def _emit_global_var(gv: CppGlobalVar, lines: List[str]) -> None:
         # header's extern declaration above (measured: gap_dg_cray_pointers_5).
         if getattr(gv_type, 'is_cray_pointee', False):
             lines.append(f"{prefix}{emit_type(gv_type)} {_global_var_name(gv)};")
+            return
+        # A DEFERRED-shape ALLOCATABLE/POINTER module array is the native
+        # descriptor object, exactly as the header's extern declaration above
+        # states it (``owning_descriptor``).  Static storage zero-initializes
+        # it, which IS the unallocated state — the same reason a body-local
+        # one is written ``= {}``.
+        if getattr(gv_type, 'owning_descriptor', False):
+            lines.append(f"{prefix}{emit_type(gv_type)} {_global_var_name(gv)}{{}};")
             return
         # Same choice as the declaration side, and it MUST be the same type
         # or the two translation units disagree about the symbol's type.

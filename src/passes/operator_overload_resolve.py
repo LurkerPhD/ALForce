@@ -12,7 +12,9 @@ from typing import Any, Dict, List, Optional, Set, Tuple, Union
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.lexer.lexer import operator_name as operator_interface_name
 from src.hir.bindings import (build_struct_bindings, select_type_bound_generic,
-                              select_type_bound_operator, build_struct_extends)
+                              select_type_bound_operator, build_struct_extends,
+                              _extends_ancestor)
+from src.hir.owning import is_polymorphic_descriptor
 from src.hir.call_args import dummy_is_unlimited_polymorphic
 from src.hir.type_identity import (literal_cpp_type,
                                    elemental_actual_identity,
@@ -473,9 +475,9 @@ class OperatorOverloadResolvePass(Pass):
                 # specific — the same rule the type-bound path below
                 # documents — but it does not stop the OTHER producer from
                 # naming one.
-                matched = self._match_procedure(specific_procs,
-                                                [tgt_type, val_type],
-                                                contained_index)
+                matched = self._match_procedure(
+                    specific_procs, [tgt_type, val_type], contained_index,
+                    extends=self._struct_extends)
         if matched is None and self._assignment_bound:
             # The assignment is a DERIVED TYPE's binding (R450).  ``str = f3``
             # writes both objects the specific's dummies receive, so the
@@ -1026,7 +1028,9 @@ class OperatorOverloadResolvePass(Pass):
 
     @staticmethod
     def _match_procedure(specific_procs: List[str], arg_types: List[str],
-                         contained_index: Dict[str, HirUnit]) -> Optional[str]:
+                         contained_index: Dict[str, HirUnit],
+                         extends: Optional[Dict[str, str]] = None
+                         ) -> Optional[str]:
         for sp in specific_procs:
             child = contained_index.get(sp)
             if not child:
@@ -1062,10 +1066,27 @@ class OperatorOverloadResolvePass(Pass):
                     # and the statement stayed an intrinsic one
                     # (gap_dg_pr114012's ``i = 1`` on ``type(custom_int)``).
                     continue
-                if atype is None \
-                        or association_identity(hp.cpp_type) != atype:
+                dummy_ident = association_identity(hp.cpp_type)
+                if atype is None or dummy_ident is None:
                     match = False
                     break
+                if dummy_ident == atype:
+                    continue
+                # The EXTENSION half of the same rule, read from the type
+                # definitions' own chain: ``class(shape_type)`` bound to a
+                # ``type(circle_type)`` actual is a legal association, so a
+                # module-level defined ASSIGNMENT declared on the parent
+                # applies to every extension of it.  Without this the
+                # extension actual selected no specific and the statement
+                # stayed an intrinsic assignment — which for a ``class(t),
+                # allocatable`` target then stored a base copy and lost the
+                # extension's parts (measured: gap_dg_finalize_14's
+                # ``p(2)%shape_v = circle_type(...)``).
+                if is_polymorphic_descriptor(hp.cpp_type) \
+                        and _extends_ancestor(atype, dummy_ident, extends):
+                    continue
+                match = False
+                break
             if match:
                 return sp
         return None

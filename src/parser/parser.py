@@ -148,6 +148,19 @@ class FortranParser(_ExprMixin):
         self._host_param_names: set = set()
         # Accumulated NAMELIST group names: group_name.lower() -> bool
         self._namelist_groups: set = set()
+        # Names this file's TYPE definitions introduce, lowercased.  A
+        # ``TYPE name`` statement is an OUTPUT statement or a declaration
+        # depending on whether ``name`` denotes a derived type (see
+        # ``_at_type_output_stmt``), and the definition itself is the only
+        # place to learn that — a ``TYPE`` output statement cannot introduce
+        # a type.  One set, written where the block is parsed.
+        self._declared_type_names: set = set()
+        # Format names this file has used in a ``TYPE`` OUTPUT statement.
+        # ``TYPE fmt`` with an empty output list is spelled exactly like a
+        # definition header (``type point``), and the only evidence is the
+        # name's own role — recorded here the first time the statement is
+        # recognized, so its later occurrences stay output statements too.
+        self._output_format_names: set = set()
         # Top-level cpp directives met BEFORE a unit, waiting for the unit
         # that follows (see :meth:`_flush_directives`).  A directive is not a
         # Fortran statement, so it must not start an implied program.
@@ -667,6 +680,131 @@ class FortranParser(_ExprMixin):
             stmt = self.parse_assignment_or_call()
             self._append_implied_program(stmt, units)
 
+    def _at_type_output_stmt(self) -> bool:
+        """True when the cursor is at a ``TYPE`` OUTPUT statement.
+
+        F2018 12.6.2 spells an output statement as ``TYPE fmt [, output-item
+        ...]`` — no unit, no parentheses — so it begins with the same keyword
+        as a derived-type definition and a ``TYPE name`` declaration.  What
+        separates it is what follows the format operand: an output-item LIST,
+        which only this statement has.  A declaration's header either ends at
+        its name or continues through ``::``; a definition's header ends at
+        its name or at a type-parameter list (see
+        ``_type_keyword_is_followed_by_definition``).  Anything else — a
+        comma, a string literal, ``*``, an integer label — is an output list.
+
+        Measured: gap_dg_dec_type_print's ``type fmtstr, 'Character variable'``
+        and ``type nmlist`` were read as declarations of type ``TYPE`` with a
+        variable named ``fmtstr``, which swallowed the rest of the line as
+        attributes and the next line as the variable's name.
+        """
+        if not self.match(TokenKind.KEYWORD, "TYPE"):
+            return False
+        i = self.pos + 1
+        toks = self.tokens
+        if i >= len(toks):
+            return False
+        t = toks[i]
+        if t.kind in (TokenKind.EOF, TokenKind.EOL):
+            return False
+        # ``TYPE, attr :: name`` — the header of a definition (R727).  The
+        # ``::`` is MANDATORY after the attribute list, so its presence on
+        # this statement is the answer; without one a leading comma belongs
+        # to an output-item list.
+        if t.kind == TokenKind.DELIMITER and t.value == ",":
+            return not self._has_double_colon_before_stmt_end(i)
+        # ``TYPE *`` / ``TYPE n`` / ``TYPE 'literal'`` — a format operand that
+        # no declaration or definition header can start with.
+        if t.kind == TokenKind.STRING_LIT or t.kind == TokenKind.INTEGER_LIT:
+            return True
+        if t.kind == TokenKind.OPERATOR and t.value == "*":
+            return True
+        # ``TYPE fmt, item`` — the format is a NAME and the list follows it.
+        # ``TYPE name(k)`` is a definition (type-parameter list) and
+        # ``TYPE name ::`` does not exist, so a comma after the name is the
+        # output list's separator.
+        if t.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+            j = i + 1
+            if j < len(toks) and toks[j].kind == TokenKind.DELIMITER \
+                    and toks[j].value == "(":
+                return False        # TYPE name(k) — a definition header
+            if j < len(toks) and toks[j].kind == TokenKind.DELIMITER \
+                    and toks[j].value == ",":
+                # ``TYPE fmt, item ...`` — an output list.  Record the format
+                # name: its later ``TYPE fmt`` with an EMPTY list is spelled
+                # exactly like a definition header, and this is the only
+                # evidence that separates them.
+                self._output_format_names.add(str(t.value).lower())
+                return True
+            # ``TYPE name`` with nothing after it on the line.  A definition
+            # header is closed by ``END TYPE`` and by nothing else (F2018
+            # R727 — a derived-type definition is a block construct), so the
+            # NEXT END-family keyword settles it: ``END TYPE`` means this is
+            # a definition header, any other END (or EOF) means it is a
+            # ``TYPE`` output statement whose output list is empty.
+            return not self._type_header_closed_by_end_type(i + 1)
+        return False
+
+    def _type_header_closed_by_end_type(self, i: int) -> bool:
+        """Whether the next END-family keyword at or after *i* is ``END TYPE``.
+
+        The structural answer to "is ``TYPE name`` a definition header?" — a
+        definition is a block construct and can only be closed by ``END TYPE``
+        (F2018 R727/R730), so the first end-of-construct keyword after the
+        header decides.  Reading the header's name and hoping for the best is
+        what made ``type nmlist`` — an output statement with no items — open a
+        type that swallowed the program's remaining statements.
+        """
+        toks = self.tokens
+        n = len(toks)
+        while i < n:
+            t = toks[i]
+            if t.kind == TokenKind.EOF:
+                return False
+            if t.kind == TokenKind.KEYWORD and str(t.value).upper() == "END":
+                j = i + 1
+                while j < n and toks[j].kind in (TokenKind.EOL,):
+                    j += 1
+                if j < n and toks[j].kind in (TokenKind.KEYWORD,
+                                              TokenKind.IDENTIFIER):
+                    return str(toks[j].value).upper() == "TYPE"
+                return False
+            # ``ENDTYPE`` lexes as one keyword in fixed form.
+            if t.kind == TokenKind.KEYWORD and str(t.value).upper() == "ENDTYPE":
+                return True
+            i += 1
+        return False
+
+    def _has_double_colon_before_stmt_end(self, i: int) -> bool:
+        """Whether a ``::`` appears on the statement starting at *i*.
+
+        The separator that makes ``TYPE, attr, attr :: name`` a DEFINITION
+        (F2018 R727) is mandatory there, so its presence settles the shape
+        before any name is read.  The scan stops at the statement's end
+        (newline or ``;``) and ignores the ``:`` inside a parenthesized
+        attribute such as ``BIND(C)``.
+        """
+        toks = self.tokens
+        n = len(toks)
+        depth = 0
+        while i < n:
+            t = toks[i]
+            if t.kind in (TokenKind.EOF, TokenKind.EOL):
+                return False
+            if t.kind == TokenKind.DELIMITER:
+                if t.value == "(":
+                    depth += 1
+                elif t.value == ")":
+                    depth -= 1
+                elif t.value == ":" and depth == 0:
+                    # ``::`` lexes as two ``:`` delimiters (see
+                    # ``_skip_type_colons``), so ONE at depth 0 is enough.
+                    return True
+                elif t.value == ";" and depth == 0:
+                    return False
+            i += 1
+        return False
+
     def _at_derived_type_def(self) -> bool:
         """True when the cursor is at a ``TYPE`` that begins a derived-type
         definition (F2018 R727 ``TYPE [ , type-attr-spec-list ] :: name``).
@@ -685,17 +823,109 @@ class FortranParser(_ExprMixin):
         The token after ``TYPE`` decides it: ``(`` starts the type-declaration
         statement ``TYPE(name) :: v``, which is the only other statement that
         begins with this keyword.
+
+        What follows the NAME decides the one case that looks identical up to
+        that point.  A definition's header is complete at its name — the name
+        is followed by end-of-line, or by a type-parameter list ``(k)``
+        (F2018 R727/R729), and anything else must be separated from it by
+        ``::``.  A ``TYPE`` OUTPUT statement (F2018 12.6.2 ``TYPE fmt, item
+        ...``) instead continues with a comma into its output-item list.  Read
+        as a definition, ``type fmtstr, 'x'`` swallowed the following line as
+        the type's only component and the real ``TYPE`` statement vanished —
+        measured: gap_dg_dec_type_print's ``type fmtstr, 'Character variable'``
+        / ``type nmlist``, which produced ``struct fmtstr { ... nmlist; }`` and
+        then refused at codegen because ``nmlist`` (a namelist GROUP name) is
+        no type at all.
         """
         if not self.match(TokenKind.KEYWORD, "TYPE"):
             return False
         if self.pos + 1 >= len(self.tokens):
             return False
+        # A ``TYPE`` OUTPUT statement first (``TYPE *``, ``TYPE n``,
+        # ``TYPE 'literal'``, ``TYPE fmt, item ...``) — the one spelling that
+        # is not definition-shaped at all.  Asking it here, before the
+        # header-shape rules below, is what keeps ``TYPE *`` out of
+        # ``parse_type_block`` (which read the ``*`` as the block's name and
+        # then swallowed the ``PRINT`` lines as members).
+        if self._at_type_output_stmt():
+            return False
         nxt = self.tokens[self.pos + 1]
         if nxt.kind in (TokenKind.EOF, TokenKind.EOL):
             return False
         if nxt.kind == TokenKind.DELIMITER:
-            return nxt.value in (":", ",")
-        return nxt.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)
+            if nxt.value not in (":", ","):
+                return False
+            if nxt.value == ",":
+                # ``_at_type_output_stmt`` above already refused the output
+                # reading (it requires its ``::``-less shape), and R727 makes
+                # the ``::`` MANDATORY after a type-attr-spec-list — so a
+                # leading comma that survived that check is a definition.
+                return True
+            return True
+        # ``TYPE name`` / ``TYPE name(k)`` — a definition unless the name runs
+        # into a comma (an output list) instead of ending the header.
+        return self._type_keyword_is_followed_by_definition()
+
+    #: Tokens that may legally follow a derived type's NAME inside its
+    #: definition header: nothing (end of line / statement), or a
+    #: type-parameter list (F2018 R729) — after which the header is done too.
+    def _type_keyword_is_followed_by_definition(self) -> bool:
+        """Whether a ``TYPE`` header that is not ``TYPE(...)`` is a definition.
+
+        Walks the header from just after the keyword and answers from what
+        ENDS it:
+
+        * ``TYPE, <attr-list> ::`` — a definition (R727); the ``::`` is
+          mandatory after the list, so its presence is the answer.
+        * ``TYPE <name>`` followed by end of line / EOF — a definition.
+        * ``TYPE <name> ( ... )`` followed by end of line / EOF — a
+          definition with a type-parameter list (R729).
+        * anything else — in particular a COMMA after the name, which is how a
+          ``TYPE`` output statement's output-item list continues
+          (F2018 12.6.2) — is NOT a definition.
+        """
+        i = self.pos + 1
+        toks = self.tokens
+        if i >= len(toks):
+            return False
+        # ``TYPE, attr, attr :: name`` — the list ends at ``::``.
+        if toks[i].kind == TokenKind.DELIMITER and toks[i].value == ",":
+            j = i
+            while j < len(toks):
+                t = toks[j]
+                if t.kind in (TokenKind.EOF, TokenKind.EOL):
+                    return False
+                if t.kind == TokenKind.DELIMITER and t.value == "::":
+                    return True
+                j += 1
+            return False
+        # ``TYPE name`` / ``TYPE name(k)``: the name, an optional parameter
+        # list, then the end of the header.
+        if toks[i].kind == TokenKind.DELIMITER and toks[i].value == "(":
+            return False          # TYPE(...) is the declaration statement
+        j = i + 1
+        if j < len(toks) and toks[j].kind == TokenKind.DELIMITER \
+                and toks[j].value == "(":
+            depth = 0
+            while j < len(toks):
+                t = toks[j]
+                if t.kind in (TokenKind.EOF, TokenKind.EOL):
+                    return False
+                if t.kind == TokenKind.DELIMITER and t.value == "(":
+                    depth += 1
+                elif t.kind == TokenKind.DELIMITER and t.value == ")":
+                    depth -= 1
+                    if depth == 0:
+                        j += 1
+                        break
+                j += 1
+        if j >= len(toks):
+            return True
+        t = toks[j]
+        if t.kind in (TokenKind.EOF, TokenKind.EOL):
+            return True
+        # A ``!`` comment ends the statement as surely as the line does.
+        return False
 
     def _parse_type_keyword(self, units: List[ASTNode]) -> None:
         """Parse a TYPE keyword: TYPE :: name ... END TYPE vs TYPE(name) :: v."""
@@ -749,6 +979,22 @@ class FortranParser(_ExprMixin):
         terminates the implied program).
         """
         if keyword in ("PROGRAM", "SUBROUTINE", "FUNCTION", "MODULE"):
+            self._parse_simple_unit_keyword(keyword, units)
+        elif keyword == "SUBMODULE":
+            # ``SUBMODULE (parent) name`` (F2018 R1521/R1522).  Its body holds
+            # SEPARATE MODULE PROCEDURE definitions, which the module
+            # machinery already parses (``_parse_module_procedure_body``); the
+            # SCOPE it provides is the submodule's own, and a submodule is not
+            # a scope that a later unit can use, so it is modelled as a
+            # MODULE-like unit of its own.
+            #
+            # Without this arm SUBMODULE was an unknown keyword: the dispatch
+            # fell to ``parse_statement``, which produced nothing, and the
+            # whole unit — header, CONTAINS and every MODULE PROCEDURE body —
+            # was silently DROPPED.  The file's next unit then began at the
+            # following PROGRAM, and the leading body of the file looked like
+            # an implied program, so the two collided on ``MAIN__``
+            # ("Duplicate function name: MAIN__", gap_dg_pure_formal_proc_4).
             self._parse_simple_unit_keyword(keyword, units)
         elif keyword in ("INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX", "LOGICAL",
                        "CHARACTER", "BYTE",
@@ -2400,6 +2646,11 @@ class FortranParser(_ExprMixin):
         # every ``y%c`` stayed untyped (H008).
         if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
             name = self.advance().value
+        if name:
+            # This name denotes a derived type from here on, which is what
+            # makes a later ``TYPE name`` statement a DECLARATION rather than
+            # an output statement (see ``_at_type_output_stmt``).
+            self._declared_type_names.add(name.lower())
         # The header ends at the STATEMENT end, not at the newline: a
         # one-line ``type t; integer :: x; end type`` is legal (F2018 6.3.2)
         # and skipping to EOL dropped the members AND the END TYPE, so the
@@ -2725,6 +2976,12 @@ class FortranParser(_ExprMixin):
         # or inserts that slot reads it (``hir.call_args``), which is why
         # discarding it here shifted every actual of such a reference by one.
         pass_arg = ""
+        # ``NON_OVERRIDABLE`` (R446): the binding cannot be overridden, so a
+        # reference through it never needs the run-time lookup F2018 15.5.2.4
+        # otherwise requires.  Recorded because it is the ONLY attribute that
+        # suppresses that lookup; dropping it made every ``class(t)`` binding
+        # call static.
+        non_overridable = False
         while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
             tok = self.peek()
             if tok.kind == TokenKind.DELIMITER and tok.value == ":":
@@ -2743,6 +3000,8 @@ class FortranParser(_ExprMixin):
                 nopass = True
             if str(tok.value).upper() == "DEFERRED":
                 deferred = True
+            if str(tok.value).upper() == "NON_OVERRIDABLE":
+                non_overridable = True
             if str(tok.value).upper() == "PASS":
                 self.advance()
                 if self.peek().kind == TokenKind.DELIMITER \
@@ -2809,7 +3068,7 @@ class FortranParser(_ExprMixin):
                 tdecl.bindings.append(TypeBoundProcedure(
                     name=binding_name, target=target, nopass=nopass,
                     pass_arg=pass_arg, iface=iface_name,
-                    deferred=deferred))
+                    deferred=deferred, non_overridable=non_overridable))
                 continue
             self.advance()  # skip unexpected tokens
 
@@ -3080,13 +3339,31 @@ class FortranParser(_ExprMixin):
             # skipping the line dropped the body entirely — the separate
             # module procedure that implements it then had no declaration at
             # all (gap_dg_module_procedure_6).
-            if self.peek().kind == TokenKind.KEYWORD \
-                    and self.peek().value.upper() == "MODULE" \
-                    and self.pos + 1 < len(self.tokens) \
-                    and self.tokens[self.pos + 1].kind == TokenKind.KEYWORD \
-                    and self.tokens[self.pos + 1].value.upper() in (
-                        "FUNCTION", "SUBROUTINE"):
-                self.advance()  # MODULE
+            #
+            # The prefixes and MODULE come in EITHER order: R1527 lets a
+            # procedure-stmt prefix precede the MODULE keyword, and the corpus
+            # writes ``pure module subroutine b(x, f)``.  Consuming MODULE
+            # once BEFORE the prefix loop therefore missed exactly that
+            # spelling — the block kept only the NESTED interface's ``f``, the
+            # generic ``new`` registered no dummies at all, its procedure
+            # dummy ``f`` was never classified (so a CONTAINS function actual
+            # was passed as a linker symbol), and the whole interface body of
+            # ``b`` disappeared (measured: gap_dg_pure_formal_proc_4).  One
+            # loop consumes both kinds until the head is reached.
+            while True:
+                if self.peek().kind == TokenKind.KEYWORD \
+                        and self.peek().value.upper() == "MODULE" \
+                        and self.pos + 1 < len(self.tokens) \
+                        and self.tokens[self.pos + 1].kind == TokenKind.KEYWORD \
+                        and self.tokens[self.pos + 1].value.upper() in (
+                            "FUNCTION", "SUBROUTINE"):
+                    self.advance()  # MODULE
+                    continue
+                if self.peek().kind == TokenKind.KEYWORD \
+                        and self.peek().value.upper() in _FUNC_PREFIX_WORDS:
+                    self._skip_func_prefixes()
+                    continue
+                break
             # The other prefixes (F2018 R1527): ELEMENTAL / PURE / IMPURE /
             # RECURSIVE may precede the head inside an interface body too.
             # They carry no type information, so they are consumed and
@@ -4095,6 +4372,13 @@ class FortranParser(_ExprMixin):
     def _parse_keyword_statement(self, value: str, label: Optional[int]
                                  ) -> Optional[ASTNode]:
         """Dispatch a keyword-prefixed statement to its parser."""
+        if value == "TYPE" and self._at_type_output_stmt():
+            # ``TYPE fmt, item ...`` (F2018 12.6.2) is an OUTPUT statement,
+            # not a declaration — and it is indistinguishable from a
+            # ``TYPE name`` declaration up to its first comma (see
+            # ``_at_type_output_stmt``).  Checked BEFORE ``_TYPE_KEYWORDS``
+            # below, which would claim every spelling beginning with TYPE.
+            return self.parse_io()
         if value in _TYPE_KEYWORDS:
             return self.parse_declaration()
         if value in _IO_KEYWORDS:
@@ -8491,8 +8775,18 @@ class FortranParser(_ExprMixin):
                     f"Expected '=>' after associate name '{assoc_name}'",
                     self.peek())
             self.advance()
+            _sel_start = self.pos
             target = self.parse_expression()
-            associations.append(Association(name=assoc_name, target=target))
+            # A parenthesized SELECTOR (``associate (q => (p))``) makes the
+            # associate name a VALUE, not a designator, so its array bounds
+            # are the construct's own (1-based) rather than the designator's
+            # (F2018 11.1.3 + 9.7.1.1).  The expression parser drops the
+            # parentheses, so the fact is recorded here where they are still
+            # visible — the same reason ``Call.paren_args`` exists.
+            _paren = self._selector_was_parenthesized(_sel_start, target)
+            associations.append(Association(
+                name=assoc_name, target=target,
+                selector_parenthesized=_paren))
             if self.match(TokenKind.DELIMITER, ","):
                 self.advance()
                 continue
@@ -8554,6 +8848,33 @@ class FortranParser(_ExprMixin):
         node.body = stmts
         node.end_label = end_label
         return node
+
+    def _selector_was_parenthesized(self, start: int, target: Any) -> bool:
+        """Whether the expression starting at token *start* was ``( expr )``.
+
+        Both parentheses must still be visible in the token stream — the
+        opening one AT *start* and a closing one that follows the parsed
+        expression — so a selector like ``(a) + (b)`` (which parses as a
+        ``BinaryOp`` and merely begins with a paren) is not reported.  The
+        whole group must also END the selector: the token after the closing
+        paren is the association separator (``,`` or ``)``), never an operand
+        that would make the group a subexpression.
+        """
+        toks = self.tokens
+        if start >= len(toks):
+            return False
+        t = toks[start]
+        if not (t.kind == TokenKind.DELIMITER and t.value == "("):
+            return False
+        # The closing paren of the group: the last token the selector
+        # consumed, whose successor is the separator.
+        if self.pos <= 0 or self.pos >= len(toks):
+            return False
+        prev = toks[self.pos - 1]
+        if not (prev.kind == TokenKind.DELIMITER and prev.value == ")"):
+            return False
+        nxt = toks[self.pos]
+        return nxt.kind == TokenKind.DELIMITER and nxt.value in (",", ")")
 
     def parse_block_construct(self) -> BlockConstruct:
         """Parse a Fortran BLOCK ... END BLOCK construct.
@@ -9100,7 +9421,15 @@ class FortranParser(_ExprMixin):
         kw = self.advance().value.upper()
         io = IoStatement(io_type=kw)
 
-        if kw == "PRINT":
+        if kw in ("PRINT", "TYPE"):
+            # ``TYPE fmt [, item ...]`` (F2018 12.6.2) is PRINT without a
+            # unit: the same format-operand shapes (``*``, a label, a
+            # character literal, a name) followed by the same output list, so
+            # it takes the same parser.  Left unhandled, the statement kept
+            # only its ``io_type`` and every item was dropped — and the
+            # FORMAT LABEL ``type 10, 'x'`` then also claimed statement label
+            # 10, colliding with the ``10 format (A11)`` it names (measured:
+            # gap_dg_dec_type_print, "duplicate label 'label_10'").
             self._parse_print_stmt(io)
         elif kw == "INQUIRE":
             self._parse_inquire_stmt(io)
@@ -9443,39 +9772,25 @@ class FortranParser(_ExprMixin):
         return int(split_literal_kind_suffix(tok.value)[0])
 
     def _io_expr_to_dict(self, expr: Any) -> Any:
-        """Convert an AST expression node to a JSON-compatible dict for IoStatement storage."""
-        if isinstance(expr, Identifier):
-            return {"__type__": "Identifier", "name": expr.name}
-        elif isinstance(expr, ArrayRef):
-            idx_dicts = []
-            for idx in expr.indices:
-                if isinstance(idx, (Identifier, ArrayRef, Literal, BinaryOp, UnaryOp, FunctionCall)):
-                    idx_dicts.append(self._io_expr_to_dict(idx))
-                else:
-                    idx_dicts.append(idx)
-            return {"__type__": "ArrayRef", "name": expr.name, "indices": idx_dicts}
-        elif isinstance(expr, Literal):
-            return {"__type__": "Literal", "value": expr.value, "lit_type": expr.lit_type,
-                    "raw": getattr(expr, "raw", "")}
-        elif isinstance(expr, BinaryOp):
-            return {"__type__": "BinaryOp", "op": expr.op,
-                    "left": self._io_expr_to_dict(expr.left),
-                    "right": self._io_expr_to_dict(expr.right)}
-        elif isinstance(expr, UnaryOp):
-            return {"__type__": "UnaryOp", "op": expr.op,
-                    "operand": self._io_expr_to_dict(expr.operand)}
-        elif isinstance(expr, FunctionCall):
-            return {"__type__": "FunctionCall", "name": expr.name,
-                    "args": [self._io_expr_to_dict(a) if isinstance(a, (Identifier, ArrayRef, Literal, BinaryOp, UnaryOp, FunctionCall)) else a for a in expr.args]}
-        elif isinstance(expr, MemberAccess):
-            # A derived-type component designator (``x%filesize``) used as an
-            # I/O specifier value.  Kept as a member-access node so lowering
-            # emits ``x.filesize`` — dropping to the bare target name silently
-            # asks the wrong object (round: SIZE=x%filesize emitted size(x)).
-            return {"__type__": "MemberAccess",
-                    "target": self._io_expr_to_dict(expr.target),
-                    "member": expr.member}
-        return str(expr)
+        """The dict form of an I/O statement's specifier expression.
+
+        An ``IoStatement`` stores its specifier expressions (UNIT=, REC=,
+        POS=, the internal file, ...) as the DICTS the HIR bridge reads, not
+        as AST nodes — the node's declared field types are plain data.  So
+        this is a serialization, and the shape of an AST node's serialization
+        is stated ONCE, in ``ast_nodes.ast_node_to_dict``, beside the classes
+        it describes.
+
+        It used to be a hand-written per-node copy, and the copy went stale
+        exactly as a copy does: its ``Literal`` arm carried
+        ``value``/``lit_type``/``raw`` and dropped ``kind``, so every KIND
+        suffix inside an I/O specifier was lost.  Measured:
+        ``write(2_8*int(huge(0_4),kind=8)+9_8, ...)`` lost both ``0_4`` and
+        its own default kind, so under ``-i8`` the unit number was computed
+        in 8 bytes from ``huge(0)`` and never exceeded the unit table.
+        """
+        from src.ast_nodes import ast_node_to_dict
+        return ast_node_to_dict(expr)
 
     def _parse_io_specifier_value(self, io: IoStatement, spec: str) -> None:
         """Parse the value of an I/O specifier (OPEN, CLOSE, REWIND, etc.)."""

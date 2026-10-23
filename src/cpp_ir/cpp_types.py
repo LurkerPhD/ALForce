@@ -431,6 +431,31 @@ def is_ptr_array_descriptor_type(t: Optional[CppType]) -> bool:
     return isinstance(t, CppTemplateType) and t.kind == KIND_PTR_ARRAY
 
 
+def is_native_array_descriptor_type(t: Optional[CppType]) -> bool:
+    """True when *t*'s C++ object IS the native-Fortran array descriptor.
+
+    ``abi.types.type_to_string`` renders ``f2c::array<T, N, f2c::abi>`` for
+    exactly two declarations: an owning descriptor (a local ALLOCATABLE /
+    POINTER deferred-shape array, ``owning_descriptor``) and an
+    ASSUMED-shape array (a dummy, whose ABI slot is already the descriptor,
+    ``is_assumed_shape``).  Both denote the same C++ object, and it has a
+    ``data`` FIELD rather than a ``data()`` accessor — its element pointer is
+    ``base()``.
+
+    Stated once, here, because two readers need it and they may not import
+    each other: the declaration renderer above, and every call-lowering site
+    that must choose ``base()`` over ``.data()``.  Reading only ONE of the two
+    flags is how a local ALLOCATABLE actual kept ``.data()`` and failed to
+    compile against its own declaration (measured: twenty-two
+    ``from_contiguous(<descriptor>.data(), ...)`` sites — ``.data`` is a
+    field, so "expression cannot be used as a function").
+    """
+    if not isinstance(t, CppArrayType):
+        return False
+    return bool(getattr(t, 'owning_descriptor', False)
+                or getattr(t, 'is_assumed_shape', False))
+
+
 def is_fortran_character_cpp_type(t: Optional[CppType]) -> bool:
     """Check if a CppType is a Fortran CHARACTER type (scalar or array).
 

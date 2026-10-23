@@ -708,11 +708,19 @@ class FortranASTToHIRPass(Pass):
                 for vi in node.get("variables", []):
                     if isinstance(vi, str):
                         self._known_arrays.add(vi.lower())
-            # Cray pointer pointees are array-like (POINTER (ptr, arr(*)))
+            # Cray pointer pointees are array-like ONLY when the POINTER
+            # statement subscripted them (``pointer (ptr, arr(*))``).  A
+            # pointee written without dims — ``pointer (p, x)`` — is a scalar
+            # view, or a PROCEDURE when its declaration says so
+            # (``integer, external :: fnpte``), and the call-vs-subscript
+            # disambiguation below reads this very set: adding every pointee
+            # made ``fnpte(7)`` a SUBSCRIPT of a scalar and lowering emitted
+            # ``f2c_i4 fnpte = {0}; tmp = fnpte(7);`` — "'fnpte' cannot be
+            # used as a function" (gap_dg_cray_pointers_7).
             if isinstance(node, dict) and node.get("__type__") == "PointerStmt":
                 for pair in node.get("pairs", []):
                     pname = pair.get("pointee", "").lower()
-                    if pname:
+                    if pname and pair.get("pointee_dims"):
                         self._known_arrays.add(pname)
             # Statement function definition: name(args) = expr where name is not a known array
             if isinstance(node, dict) and node.get("__type__") == "Assignment":
@@ -1147,7 +1155,8 @@ class FortranASTToHIRPass(Pass):
             target = assoc.get("target")
             if not aname or not isinstance(target, dict):
                 continue
-            if self._is_alias_designator(target):
+            if self._is_alias_designator(target) and not assoc.get(
+                    "selector_parenthesized", False):
                 scope[aname] = target
                 continue
             # The selector is evaluated with the aliases bound SO FAR (the
@@ -1167,6 +1176,15 @@ class FortranASTToHIRPass(Pass):
                 # from the selector expression by ExprTypeResolutionPass, and
                 # the symbol must not fall through to the IMPLICIT rule.
                 is_meta=True,
+                # A PARENTHESIZED selector makes the associate name a VALUE
+                # rather than a designator, and an array value is 1-based
+                # (F2018 11.1.3 + 9.7.1.1).  The parser records the fact
+                # because the expression parser drops the parentheses; it
+                # rides here so the declaration this temp materializes states
+                # the construct's own bounds instead of the selector's
+                # (measured: gap_dg_associate_67's ``(p)`` answered LBOUND -3).
+                selector_parenthesized=bool(
+                    assoc.get("selector_parenthesized", False)),
             ))
             scope[aname] = {
                 "__type__": "Identifier",

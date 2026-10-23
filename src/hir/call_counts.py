@@ -29,13 +29,15 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from src.hir.nodes import (HirCall, HirFunctionCall, HirMemberAccess, HirStmt,
                            HirUnit, HirExpr, hir_expr_positions,
+                           hir_declaration_exprs,
                            CONSTRUCT_BODY_ATTRS)
 from src.symbol_table import ScopedSymbolTable
 
 
 def _scan(n: Any, totals: Dict[str, int], visibles: Dict[str, int],  # Any: HIR node
           hiddens: Dict[str, int],
-          gs: Optional[ScopedSymbolTable] = None) -> None:
+          gs: Optional[ScopedSymbolTable] = None,
+          owner: str = '') -> None:
     if isinstance(n, (HirCall, HirFunctionCall)):
         # A TYPE-BOUND call counts the PASSED-OBJECT slot too: the call site
         # emits it (lowering prepends ``o`` to the callee's dummy list) but it
@@ -70,12 +72,20 @@ def _scan(n: Any, totals: Dict[str, int], visibles: Dict[str, int],  # Any: HIR 
             or (getattr(a, 'arg_abi', '') == "array"
                 and getattr(a, 'char_len', 0) > 0))
         t = v + h
-        if nm not in totals or t > totals[nm]:
-            totals[nm] = t
-        if nm not in visibles or v > visibles[nm]:
-            visibles[nm] = v
-        if nm not in hiddens or h > hiddens[nm]:
-            hiddens[nm] = h
+        # Recorded under the bare name AND, when the caller's module is
+        # known, under ``module::name`` — the key a caller in that module
+        # reads (see ``collect_call_arg_counts``).
+        keys = [nm]
+        if owner:
+            from src.hir.callee_sig import qualified_key as _qk
+            keys.append(_qk(owner, nm))
+        for _k in keys:
+            if _k not in totals or t > totals[_k]:
+                totals[_k] = t
+            if _k not in visibles or v > visibles[_k]:
+                visibles[_k] = v
+            if _k not in hiddens or h > hiddens[_k]:
+                hiddens[_k] = h
     elif (isinstance(n, HirMemberAccess) and n.bound_target
             and _count_indices(n)):
         # The EXPRESSION form of a type-bound call — ``x = o%name(a)`` — is a
@@ -121,6 +131,14 @@ def _scan(n: Any, totals: Dict[str, int], visibles: Dict[str, int],  # Any: HIR 
     # call in an assignment was counted (round-24 audit).
     for _child in hir_expr_positions(n):
         _scan(_child, totals, visibles, hiddens, gs)
+    # A DECLARATION's symbols are a WRAPPER field, so the authority above
+    # returns nothing inside them — yet a variable's initializer and its
+    # dimension bounds are expression positions, and a call written in one
+    # contributes hidden CHARACTER slots exactly like any other call site.
+    # Same helper the classifier reads, so the count and the classification
+    # cannot disagree about which expressions a declaration owns.
+    for _child in hir_declaration_exprs(n):
+        _scan(_child, totals, visibles, hiddens, gs)
 
 
 def _count_indices(n: Any) -> int:
@@ -156,14 +174,35 @@ def collect_call_arg_counts(
     ``max_total`` is NOT recoverable as ``max_visible + max_hidden``: the
     two maxima may come from different call sites.
     """
+    # ONE ENTITY, ONE MAXIMUM.  These maxima size the ABI padding of a
+    # callee's definition and of every call to it, so they must describe the
+    # procedure those slots belong to.  A bare name does not: two modules of
+    # one file may each declare ``one`` with different dummies, and a
+    # maximum taken across both padded the INTEGER one with a zero hidden
+    # CHARACTER length that its declaration has no slot for (measured:
+    # gap_dg_optional_absent_10, "too many arguments to function
+    # '__m_int_MOD_one(void*, void*)'").  Each entry is therefore recorded
+    # under the callee's OWNER as well, and a caller in that module reads the
+    # qualified key first (``_pad_call_args``).
     totals: Dict[str, int] = {}
     visibles: Dict[str, int] = {}
     hiddens: Dict[str, int] = {}
     for hu in h_units:
-        for body in _unit_bodies(hu):
+        owner = (getattr(hu, 'module', '') or '').lower()
+        if not owner and str(getattr(hu, 'kind', '')).endswith('MODULE'):
+            owner = (hu.name or '').lower()
+        for _unit, body in _unit_bodies_keyed(hu):
             for s in body:
-                _scan(s, totals, visibles, hiddens, gs)
+                _scan(s, totals, visibles, hiddens, gs,
+                      owner=(getattr(_unit, 'module', '') or owner or '').lower())
     return totals, visibles, hiddens
+
+
+def _unit_bodies_keyed(hu: HirUnit):
+    """``(unit, body)`` for *hu* and every CONTAINS child, recursively."""
+    yield hu, hu.body
+    for child in (getattr(hu, 'contains', None) or []):
+        yield from _unit_bodies_keyed(child)
 
 
 def max_call_arg_counts(

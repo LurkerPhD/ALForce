@@ -208,6 +208,14 @@ template <typename R, typename A, typename GT, typename Sel>
 arr<R, 1> reduce_extreme_subscripts(const A& a, GT wins, Sel selected,
                                    bool back = false);
 
+// Fortran's maximum array rank (F2018 5.4.5.2: RANK shall not exceed 15).
+// A rank-erased descriptor (``fortran_array<T, 0>``, what an assumed-rank
+// dummy binds) has no compile-time rank and no compile-time dim storage, so
+// the shapes it handles are *runtime* vectors and need a bound.  Stated here,
+// in the header that owns the descriptor, and reused by ``fstrs_view`` so the
+// cap has one statement.
+inline constexpr int f2c_max_rank = 15;
+
 template <typename T, int Rank>
 struct fortran_array {
     // The descriptor's RANK, mirroring ``f2c::arr``'s constant so a helper
@@ -225,7 +233,16 @@ struct fortran_array {
     size_t     elem_len;
     ptrdiff_t  _reserved0;
     ptrdiff_t  _flags;
-    ptrdiff_t  _rank;
+    // The rank field STATES the template parameter for a fixed-rank form,
+    // and it must do so from CONSTRUCTION: a caller's own descriptor for
+    // ``allocatable :: a(:)`` is value-initialized at its declaration, long
+    // before any ALLOCATE writes this header, and a rank-erased dummy that
+    // binds it (``x(..)``) answers RANK() from this field.  Leaving it 0
+    // made RANK() of every such actual 0 (measured: gap_dg_PR100103's
+    // SELECT RANK over an unallocated ``allocatable :: b(:)``, STOP 8).
+    // Rank is a property of the DECLARATION (F2018 8.5.8.5), so it is not
+    // allocation state and DEALLOCATE does not clear it either.
+    ptrdiff_t  _rank = Rank;
     ptrdiff_t  _type;
     struct dim_t { ptrdiff_t extent, stride_bytes, lower_bound; } dim[Rank > 0 ? Rank : 1];
 #else
@@ -235,7 +252,7 @@ struct fortran_array {
     struct dtype_t {
         size_t elem_len;
         int version;
-        signed char rank;
+        signed char rank = static_cast<signed char>(Rank);  // see _rank above
         signed char type;
         signed short attribute;
     } dtype;
@@ -457,6 +474,52 @@ public:
             d.dim[k].lbound = lbs[k];
             d.dim[k].ubound = d.dim[k].lbound + extents[k] - 1;
             offset_base += d.dim[k].stride * d.dim[k].lbound;
+        }
+        d.offset = -offset_base;
+#endif
+        return d;
+    }
+
+    // The same factory for an association whose elements are NOT adjacent —
+    // a pointer bound to a stepped section (``p => a(1:10:3)``), which
+    // F2018 9.7.1 R927 allows and which Fortran associates with an
+    // assumed-shape dummy DIRECTLY (15.5.2.4: no copy).  The descriptor the
+    // caller builds therefore has to state the actual's stride; building a
+    // "contiguous" one over a strided association told the callee the
+    // elements were adjacent, so its IS_CONTIGUOUS answered TRUE and every
+    // element walk read the elements BETWEEN them (measured:
+    // gap_dg_is_contiguous_4's ``p => m(1::3)``; gfortran's own caller
+    // records the stride in ``dim[0].stride`` and its callee reads it back).
+    //
+    // ``elem_stride`` is the step in ELEMENTS from one element to the next
+    // along dimension 0; every later dimension follows the running product
+    // exactly as the contiguous form states.  A stride of 1 IS the
+    // contiguous form, so this delegates rather than duplicating it.
+    static fortran_array from_view(T* elems, const ptrdiff_t (&extents)[Rank],
+                                   const ptrdiff_t (&lbs)[Rank],
+                                   ptrdiff_t elem_stride) {
+        fortran_array d = from_contiguous(elems, extents, lbs);
+        if (elem_stride == 1) return d;
+#ifdef F2C_ABI_IFORT
+        // ifx records the stride in BYTES, and it states its element size
+        // separately, so the two are written consistently: ``_stride_elems``
+        // recovers the element step by dividing them.
+        ptrdiff_t st = elem_stride;
+        for (int k = 0; k < Rank; ++k) {
+            d.dim[k].stride_bytes = st * static_cast<ptrdiff_t>(d.elem_len);
+            st *= extents[k];
+        }
+#else
+        // gfortran's element addressing is ``data[offset + k*stride]``, so
+        // the strides AND the offset that folds the lower bounds into it are
+        // one derivation (see ``set_lbound``) — overwriting the strides
+        // alone would leave every element shifted by the bound.
+        ptrdiff_t st = elem_stride;
+        ptrdiff_t offset_base = 0;
+        for (int k = 0; k < Rank; ++k) {
+            d.dim[k].stride = st;
+            offset_base += st * lbs[k];
+            st *= extents[k];
         }
         d.offset = -offset_base;
 #endif
@@ -1085,6 +1148,52 @@ public:
             return size();
         }
 
+        // The byte span this section's elements occupy, as a CONSERVATIVE
+        // bound (a strided section's span includes its gaps).  Fortran's
+        // intrinsic assignment evaluates the right-hand side in full before
+        // the left-hand side defines any element (F2018 10.2.1.3 with
+        // 7.2.1.3), so whether the two designators may share storage decides
+        // between a direct store and a store through a temporary — see
+        // ``_assign_run_at``.  Computed from the per-dimension extents, not
+        // by walking the elements.
+        void _byte_span(uintptr_t& lo, uintptr_t& hi) const {
+            ptrdiff_t omin = _base_off, omax = _base_off;
+            for (int k = 0; k < R; ++k) {
+                int d = _dim[k];
+                ptrdiff_t s = _arr->_stride_elems(d);
+                ptrdiff_t cnt = _count(k);
+                ptrdiff_t e = cnt > 0 ? s * _step[k] * (cnt - 1) : 0;
+                ptrdiff_t a = (_start[k] - _arr->_lbound(d)) * s;
+                omin += a + (e < 0 ? e : 0);
+                omax += a + (e > 0 ? e : 0);
+            }
+            lo = reinterpret_cast<uintptr_t>(_arr->_elem_ptr(omin));
+            hi = reinterpret_cast<uintptr_t>(_arr->_elem_ptr(omax));
+        }
+
+        // Store a flat, column-major source run into THIS section, with the
+        // RHS-first ordering the standard requires (see ``_byte_span`` and
+        // ``_assign_run_at``).  One implementation for every source that
+        // materializes to a flat run — an ``arr``, another section, a local
+        // ``slice_proxy`` — because the ordering rule is a property of the
+        // assignment, not of the source's representation.
+        template<typename S>
+        void _store_flat(const S* src, int n) {
+            if (n <= 0 || _empty()) return;
+            const ptrdiff_t m = size();
+            const int cnt = static_cast<int>(n < m ? n : m);
+            uintptr_t lo, hi;
+            _byte_span(lo, hi);
+            if (!_run_hits(lo, hi, src, cnt)) {
+                int i = 0;
+                _each([&](T* p) { if (i < cnt) *p = src[i]; ++i; });
+                return;
+            }
+            std::vector<S> tmp(src, src + cnt);
+            int i = 0;
+            _each([&](T* p) { if (i < cnt) *p = tmp[(std::size_t)i]; ++i; });
+        }
+
         template <typename Fn>
         void _each(Fn&& fn) const {
             // A section with a ZERO-EXTENT dimension has no elements: the
@@ -1134,8 +1243,7 @@ public:
         // A rank-1 source (rank-reducing RHS slice, e.g. a(i,:) = vec)
         // writes in linear column-major order — the view's own order.
         slice_view& operator=(const arr<T, 1>& src) {
-            ptrdiff_t n = 1;
-            _each([&](T* p) { *p = src(n); ++n; });
+            _store_flat(src.data(), static_cast<int>(src.size()));
             return *this;
         }
         // A section-to-section write (``a(i, :) = b(j, :)`` — both sides
@@ -1144,9 +1252,12 @@ public:
         // compiler-generated copy assignment would shallow-copy the view
         // fields into the temporary and silently drop every write.
         slice_view& operator=(const slice_view& src) {
+            // ``src.to_arr()`` is a NON-OWNING view when the source section
+            // is a contiguous run, so the two sections may be two designators
+            // of one storage — the store goes through the RHS-first rule in
+            // ``_store_flat``.
             arr<T, R> av = src.to_arr();
-            ptrdiff_t n = 1;
-            _each([&](T* p) { *p = av(n); ++n; });
+            _store_flat(av.data(), static_cast<int>(av.capacity()));
             return *this;
         }
         // A rank-R source (whole-section arithmetic, e.g. a(:,:) = b(:,:)+c)
@@ -1165,12 +1276,15 @@ public:
                 for (int k = 0; k < R; ++k)
                     first += (_start[k] - _arr->_lbound(k))
                            * _arr->_stride_elems(k);
-                std::memcpy(_arr->_elem_ptr(first), src.data(),
-                            sizeof(T) * (size_t)n);
+                // ``_assign_run``, not ``memcpy``: ``src`` may be a view of
+                // this very storage (``a(:, 2:) = a(:, 1:n-1)``), and the
+                // forward byte copy would then read what it overwrote
+                // (F2018 10.2.1.3 — see ``_assign_run``).
+                _assign_run(_arr->_elem_ptr(first), src.data(),
+                            static_cast<int>(n));
                 return *this;
             }
-            ptrdiff_t n = 1;
-            _each([&](T* p) { *p = src(n); ++n; });
+            _store_flat(src.data(), static_cast<int>(src.capacity()));
             return *this;
         }
         slice_view& operator=(T val) {
@@ -1196,8 +1310,21 @@ public:
         // operands, the rank-R arr overload below is more specialized, and
         // the class-type constraint keeps scalar operands (``r(1:2) = 133``
         // with an int literal on i8 builds) on the T overload.
+        //
+        // "Is this an ARRAY operand" is ``_has_to_arr`` — the runtime's ONE
+        // statement of that question, which every array-shaped operand
+        // (arr, slice_proxy, fortran_array, fstrs_view, poly_array)
+        // satisfies and no scalar does.  Being a CLASS is not that
+        // question: a CHARACTER VALUE is a class too, and Fortran assigns a
+        // scalar CHARACTER to a section by BROADCASTING it to every element
+        // (F2018 10.2.1.3) — the ``operator=(T val)`` arm above.  Left on
+        // the class test alone, this arm claimed ``chars(lo:) = str`` and
+        // then required ``fstring_view::to_arr()``, which does not exist
+        // (measured: gap_dg_alloc_comp_assign_6's
+        // ``concat_string%chars(len+1:) = string_b``).
         template <typename SliceLike,
                   std::enable_if_t<std::is_class_v<std::decay_t<SliceLike>>
+                      && _has_to_arr<std::decay_t<SliceLike>>::value
                       && !std::is_same_v<std::decay_t<SliceLike>,
                                          std::initializer_list<T>>, int> = 0>
         slice_view& operator=(const SliceLike& src) {
@@ -1208,8 +1335,7 @@ public:
             // here made an INTEGER constructor section-assigned to a REAL
             // array — legal Fortran, converting — a build error.
             auto av = src.to_arr();
-            ptrdiff_t n = 1;
-            _each([&](T* p) { *p = av(n); ++n; });
+            _store_flat(av.data(), static_cast<int>(av.capacity()));
             return *this;
         }
 
@@ -1851,7 +1977,16 @@ public:
         }
         data = nullptr;
         offset = 0;
-        dtype.elem_len = 0; dtype.version = 0; dtype.rank = 0; dtype.type = 0; dtype.attribute = 0;
+        // The RANK is NOT allocation state: DEALLOCATE changes the allocation
+        // status (F2018 9.7.3.3), never the rank of the object, and native
+        // gfortran keeps the descriptor's rank field across it (measured:
+        // ``integer, allocatable :: that(..)`` reports RANK 1 before and
+        // after the callee's own DEALLOCATE).  Clearing it here is read by
+        // the rank-erased ``rank()`` — the one form whose answer comes from
+        // this header field rather than the template parameter — so a
+        // SELECT RANK over a dummy that the callee had just deallocated took
+        // the RANK DEFAULT branch (measured: gap_dg_PR100103's ``stop 8``).
+        dtype.elem_len = 0; dtype.version = 0; dtype.type = 0; dtype.attribute = 0;
         span = 0;
         for (int k = 0; k < Rank; ++k) { dim[k].stride = 0; dim[k].lbound = 0; dim[k].ubound = 0; }
 #endif
@@ -2055,16 +2190,20 @@ private:
     // refuses such an operand outright — which is the shape a materialized
     // array constructor has when the constructor's own type is not the
     // assignment's (F2018 7.4.4.2 gives ``[1,2,3]`` the ac-values' type).
-    template <typename U>
-    void _assign_arr(const arr<U, Rank>& av) {
+    template <typename U, int RS>
+    void _assign_arr(const arr<U, RS>& av) {
         _realloc_like(av);
         _store_arr_values(av);
     }
 
     // The VALUE half of the assignment: the target is already shaped, so this
-    // writes each element in column-major order, converting to ``T``.
-    template <typename U>
-    void _store_arr_values(const arr<U, Rank>& av) {
+    // writes each element in column-major order, converting to ``T``.  The
+    // operand's OWN rank, not this descriptor's: a rank-erased target
+    // (``Rank == 0``) has no compile-time rank to match, and the walk itself
+    // is linear — every array representation materializes to the same
+    // column-major element order.
+    template <typename U, int RS>
+    void _store_arr_values(const arr<U, RS>& av) {
         ptrdiff_t n = size();
         T* dst = base();
         const U* src = av.data();
@@ -2085,8 +2224,8 @@ private:
     // values: an intrinsic assignment takes the source's bounds (10.2.1.3),
     // and the materialized value ``to_arr()`` hands back is 1-based, so a
     // source whose own bounds are not 1 needs its shape read from ITSELF.
-    template <typename SrcShape, typename U>
-    void _assign_arr_like(const SrcShape& shape, const arr<U, Rank>& av) {
+    template <typename SrcShape, typename U, int RS>
+    void _assign_arr_like(const SrcShape& shape, const arr<U, RS>& av) {
         _realloc_like(shape);
         _store_arr_values(av);
     }
@@ -2397,6 +2536,8 @@ inline void ptr_array_bind_section(ptr_array<typename SV::value_type>& p,
     p.data_ = n > 0 ? &s.flat_elem(0) : nullptr;
     p.size_ = static_cast<std::size_t>(n);
     p.owns_ = false;
+    // A SECTION is an ASSOCIATION — see the arr overload in array_v2.h.
+    p.assoc_ = true;
     p.lb_ = 1;
     p.lbs_[0] = 1;
     int _e[7] = {0, 0, 0, 0, 0, 0, 0};

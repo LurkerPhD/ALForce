@@ -362,6 +362,35 @@ def descriptor_object_fn_name() -> str:
     return "f2c::descriptor_object"
 
 
+def elem_stride_of_fn_name() -> str:
+    """C++ name of the runtime helper that answers an array object's ELEMENT
+    STRIDE (the step between adjacent elements along dimension 0).
+
+    The sibling of ``elem_ptr_of``: whether an assumed-shape dummy's
+    elements are adjacent is a property of the ACTUAL's association, and a
+    POINTER bound to a stepped section (``p => a(1:10:3)``) is not.  The
+    CALLER-built descriptor states it (``fortran_array::from_view``), so the
+    callee's IS_CONTIGUOUS and every element walk read the truth instead of
+    assuming adjacency.  Owned here so no lowering site spells it by hand
+    (铁律 2).
+    """
+    return "f2c::elem_stride_of"
+
+
+def null_descriptor_slot_fn_name() -> str:
+    """C++ name of the runtime helper that spells the slot a ``NULL()``
+    actual hands to a POINTER/ALLOCATABLE dummy.
+
+    F2018 15.5.2.12's absence rule is written for a dummy that is NEITHER
+    POINTER NOR ALLOCATABLE; for one that is, a supplied actual makes the
+    dummy PRESENT whatever its association state, so ``NULL()`` denotes a
+    PRESENT, disassociated dummy — which a null slot cannot say (``present_``
+    reads the slot).  The reference compiler passes the address of a null
+    object (``pp (&C.4693)``), which is what this helper yields.
+    """
+    return "f2c::null_descriptor_slot"
+
+
 def target_value_fn_name() -> str:
     """C++ name of the runtime adapter that yields a descriptor actual's
     designated VALUE (the pointee, copied out).
@@ -494,6 +523,17 @@ def class_descriptor_make_tagged_fn_name() -> str:
     return "f2c::make_class_desc_tagged"
 
 
+def class_descriptor_make_parent_fn_name() -> str:
+    """The builder for a descriptor whose ADDRESS is a PARENT part.
+
+    F2018 15.5.2.4: the dummy is associated with the whole actual, so its
+    dynamic type is the actual's even when the address designates the
+    inherited parent part — the case an INHERITED type-bound binding creates.
+    One spelling, beside the other two builders.
+    """
+    return "f2c::make_class_desc_parent"
+
+
 def class_move_alloc_fn_name() -> str:
     """C++ runtime helper for ``MOVE_ALLOC`` into a ``class(t)`` target.
 
@@ -560,6 +600,18 @@ def poly_pack_fn_name() -> str:
 def poly_array_pack_fn_name() -> str:
     """The array form of ``poly_pack_fn_name`` — ``f2c::make_poly_array``."""
     return "f2c::make_poly_array"
+
+
+def poly_scalar_assumed_rank_fn_name() -> str:
+    """A SCALAR actual bound to an ASSUMED-RANK ``class(*)`` dummy.
+
+    The slot is the rank-erased ARRAY descriptor (``poly_array<0>``), because
+    that is what the dummy binds, and a scalar's rank is 0 (F2018 15.5.5.2).
+    ``poly_pack_fn_name``'s ``f2c::make_poly`` produces the SCALAR ``poly``,
+    which is a different object — handing it over made the callee read a
+    ``poly`` as a descriptor (measured: gap_dg_assumed_rank_21).
+    """
+    return "f2c::make_poly_scalar"
 
 
 def poly_move_alloc_fn_name() -> str:

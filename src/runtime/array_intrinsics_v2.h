@@ -619,6 +619,165 @@ F2C_BEST_REDUCTION(maxval, reduce_step_max, reduce_finish_max)
 F2C_BEST_REDUCTION(minval, reduce_step_min, reduce_finish_min)
 #undef F2C_BEST_REDUCTION
 
+// ── REDUCE — F2018 16.9.161 ──────────────────────────────────────
+//
+// ``REDUCE(ARRAY, OPERATION [, DIM, MASK, IDENTITY, ORDERED])`` is the
+// GENERAL reduction: ARRAY is folded with OPERATION — a pure function of two
+// scalars of ARRAY's element type — over the whole array, or along DIM.
+// Every other reduction declared above (SUM, PRODUCT, MAXVAL, MINVAL) is
+// this one with the operation and identity fixed by the standard; REDUCE
+// takes them from the program.
+//
+// OPERATION arrives as a TYPED function pointer.  The opaque ``void*``
+// calling convention — every argument by address — is the LOWERING's fact,
+// and it states it by casting at the call site, exactly as a call through a
+// procedure pointer is emitted.  So this header calls a real C++ function and
+// never reinterprets a raw slot itself: the ABI shape stays in the layer that
+// knows the signature.
+//
+// ARRAY is any array OPERAND, not only ``arr``: a ``class(t)`` dummy is a
+// native descriptor (``fortran_array``), and a kernel written for ``arr``
+// alone had no candidate for one (measured: gap_dg_reduce_1's
+// ``reduce(tarray, t_op, dim=3, ...)``, "no matching function for call to
+// reduce(f2c::array<s, 3, f2c::abi>&, ...)").  Element access goes through
+// ``array_operand_at``/``array_operand_count`` — the pair every other
+// element-reading intrinsic here already uses — and the shape through
+// ``extent(d)`` and ``_f2c_rank``, which every representation spells alike.
+//
+// The fold starts from the FIRST selected element rather than from an
+// identity: REDUCE has no universal identity, and F2018 16.9.161 p3 makes a
+// result defined only for a nonempty selection — or when IDENTITY is present.
+// An empty selection therefore answers IDENTITY where one was given and
+// ``T{}`` otherwise, never a silently invented value.
+template<typename A>
+using reduce_elem_t = std::decay_t<decltype(array_operand_at(
+    std::declval<const A&>(), 0))>;
+
+// The whole-array fold: ``selected(i)`` decides which elements participate.
+// Returns whether anything was selected, so the caller can supply IDENTITY.
+template<typename A, typename Sel>
+inline bool _reduce_all(const A& a, reduce_elem_t<A> (*op)(void*, void*),
+                        reduce_elem_t<A>& acc, Sel selected) {
+    using T = reduce_elem_t<A>;
+    const int n = static_cast<int>(array_operand_count(a));
+    bool have = false;
+    for (int i = 0; i < n; ++i) {
+        if (!selected(i)) continue;
+        T v = array_operand_at(a, i);
+        if (!have) { acc = v; have = true; }
+        else acc = op(&acc, &v);
+    }
+    return have;
+}
+
+// The DIM fold: same rule along one dimension, with that dimension dropped
+// from the result's shape (F2018 16.9.161's DIM form).
+template<typename A, typename Sel>
+inline arr<reduce_elem_t<A>, std::decay_t<A>::_f2c_rank - 1>
+_reduce_dim(const A& a, reduce_elem_t<A> (*op)(void*, void*), int dim,
+            reduce_elem_t<A> ident, Sel selected) {
+    using T = reduce_elem_t<A>;
+    constexpr int N = std::decay_t<A>::_f2c_rank;
+    std::array<int, N - 1> rdims{};
+    int k = 0;
+    for (int d = 0; d < N; ++d) if (d != dim - 1) rdims[k++] = a.extent(d);
+    arr<T, N - 1> r(rdims);
+    int stride[N];
+    { int sd = 1; for (int d = 0; d < N; ++d) { stride[d] = sd; sd *= a.extent(d); } }
+    const int span = a.extent(dim - 1);
+    const int stepx = stride[dim - 1];
+    std::array<int, N - 1> ridx{};
+    const int rn = static_cast<int>(r.capacity());
+    for (int q = 0; q < rn; ++q) {
+        int base = 0, kk = 0;
+        for (int d = 0; d < N; ++d) {
+            if (d == dim - 1) continue;
+            base += ridx[kk++] * stride[d];
+        }
+        T acc{};
+        bool have = false;
+        for (int j = 0; j < span; ++j) {
+            const int p = base + j * stepx;
+            if (!selected(p)) continue;
+            T v = array_operand_at(a, p);
+            if (!have) { acc = v; have = true; }
+            else acc = op(&acc, &v);
+        }
+        r.data()[q] = have ? acc : ident;
+        for (int d = 0; d < N - 1; ++d) { if (++ridx[d] < rdims[d]) break; ridx[d] = 0; }
+    }
+    return r;
+}
+
+// Whole array, no MASK.
+template<typename A, typename = array_operand<A>>
+inline reduce_elem_t<A> reduce(const A& a,
+                               reduce_elem_t<A> (*op)(void*, void*)) {
+    reduce_elem_t<A> acc{};
+    _reduce_all(a, op, acc, [](int) { return true; });
+    return acc;
+}
+
+// Whole array with a MASK and an IDENTITY.
+template<typename A, typename M, typename I, typename = array_operand<A>>
+inline reduce_elem_t<A> reduce(const A& a,
+                               reduce_elem_t<A> (*op)(void*, void*),
+                               const M& m, I ident) {
+    reduce_elem_t<A> acc{};
+    if (!_reduce_all(a, op, acc, [&m](int i) { return mask_at(m, i); }))
+        return static_cast<reduce_elem_t<A>>(ident);
+    return acc;
+}
+
+// Whole array with a MASK and no IDENTITY: defined whenever anything is
+// selected, and ``T{}`` otherwise (an undefined result the program must not
+// read — F2018 16.9.161 p3 without IDENTITY).
+template<typename A, typename M, typename = array_operand<A>>
+inline reduce_elem_t<A> reduce(const A& a,
+                               reduce_elem_t<A> (*op)(void*, void*),
+                               const M& m) {
+    reduce_elem_t<A> acc{};
+    _reduce_all(a, op, acc, [&m](int i) { return mask_at(m, i); });
+    return acc;
+}
+
+// DIM on a rank-one ARRAY: the only dimension IS the one DIM selects, so the
+// result is a SCALAR — the rule every other reduction's DIM form follows.
+template<typename A, typename = array_operand<A>,
+         std::enable_if_t<(std::decay_t<A>::_f2c_rank == 1), int> = 0>
+inline reduce_elem_t<A> reduce(const A& a,
+                               reduce_elem_t<A> (*op)(void*, void*), int dim) {
+    (void)dim;
+    return reduce(a, op);
+}
+
+// DIM on a rank>1 ARRAY.
+template<typename A, typename = array_operand<A>,
+         std::enable_if_t<(std::decay_t<A>::_f2c_rank > 1), int> = 0>
+inline arr<reduce_elem_t<A>, std::decay_t<A>::_f2c_rank - 1>
+reduce(const A& a, reduce_elem_t<A> (*op)(void*, void*), int dim) {
+    return _reduce_dim(a, op, dim, reduce_elem_t<A>{},
+                       [](int) { return true; });
+}
+
+// DIM + MASK + IDENTITY, and DIM + MASK without one.
+template<typename A, typename M, typename I, typename = array_operand<A>,
+         std::enable_if_t<(std::decay_t<A>::_f2c_rank > 1), int> = 0>
+inline arr<reduce_elem_t<A>, std::decay_t<A>::_f2c_rank - 1>
+reduce(const A& a, reduce_elem_t<A> (*op)(void*, void*), int dim,
+       const M& m, I ident) {
+    return _reduce_dim(a, op, dim, static_cast<reduce_elem_t<A>>(ident),
+                       [&m](int i) { return mask_at(m, i); });
+}
+
+template<typename A, typename M, typename I, typename = array_operand<A>,
+         std::enable_if_t<(std::decay_t<A>::_f2c_rank == 1), int> = 0>
+inline reduce_elem_t<A> reduce(const A& a, reduce_elem_t<A> (*op)(void*, void*),
+                               int dim, const M& m, I ident) {
+    (void)dim;
+    return reduce(a, op, m, ident);
+}
+
 // ═══ The same forms over the DESCRIPTOR representation ══════════
 //
 // ``f2c::array<T,N,f2c::abi>`` IS ``f2c::fortran_array<T,N>``
@@ -4295,6 +4454,22 @@ inline auto _reshape_rv(const A& source,
                 if (pos[d2] < pos[d]) s *= dims[d2];
             stride[d] = s;
         }
+        // The PAD ordinal is the element's position in the SOURCE-then-PAD
+        // sequence, which with ORDER is ``f`` — the PERMUTED ordinal the
+        // element takes from SOURCE — and never ``lin``, its position in the
+        // result's array element order.  Reading ``lin`` was wrong twice
+        // over: ``lin - m`` goes NEGATIVE where the permutation puts a source
+        // element later than ``m`` (``RESHAPE([1..6], [2,4], [0,0], [2,1])``
+        // has source index 6 at result position 5, so ``5 - 6 == -1``, which
+        // read the word before PAD's first element and printed 33 for an
+        // 8-byte element — gap_dg_pr15957, i8 only, i4 agreeing by luck), and
+        // counting PAD fill-ups in ``lin`` order hands out the PAD elements in
+        // the wrong sequence whenever the permutation interleaves them
+        // (measured: gfortran.dg/char_reshape_1.f90, 3-D ORDER=(3,1,2), whose
+        // padded positions take PAD(2), PAD(3), ... while the counter kept
+        // returning PAD(1)).  ``f`` is already the sequence position, so
+        // ``f - m`` is the PAD ordinal by construction — and it cannot go
+        // negative, because this arm is reached only when ``f >= m``.
         for (long long lin = 0; lin < total; ++lin) {
             long long rem = lin;
             int coords[R];
@@ -4302,7 +4477,7 @@ inline auto _reshape_rv(const A& source,
             long long f = 0;
             for (int k = 0; k < R; ++k) f += (long long)coords[k] * stride[k];
             r._data.data()[lin] = (f < m) ? static_cast<T>(array_operand_at(source, (int)f))
-                                          : _reshape_pad_at<T>(pad, lin - m);
+                                          : _reshape_pad_at<T>(pad, f - m);
         }
     } else {
         for (long long lin = 0; lin < total; ++lin)
@@ -4379,6 +4554,50 @@ inline auto reshape(const A& source,
     int o[R]; int k = 0;
     for (auto x : order) if (k < R) o[k++] = x;
     return _reshape_r<R>(source, shape, pad, o);
+}
+// ORDER (and SHAPE) passed as declared ARRAYS rather than brace lists.
+//
+// F2018 16.9.163 makes ORDER an array argument; a caller commonly passes a
+// VARIABLE (``integer, dimension(3) :: shape, order``).  A declared ``arr``
+// is not convertible to ``std::initializer_list``, so none of the forms above
+// accepts it:
+//
+//   char_reshape_1.cpp:81: no matching function for call to
+//     'reshape<3>(arr<fstring<9>>&, arr<int>&, arr<fstring<9>>&, arr<int>&)'
+//   (gap_dg_char_reshape_1)
+//
+// ``R`` stays an explicit template argument here — the lowering states it
+// from the typed HIR (see ``expr_type_resolution``'s RESHAPE rule), so these
+// forms never have to infer a rank from a run-time array.  They read the
+// elements through the same ``array_operand`` accessors every other array
+// intrinsic uses, so one rule serves a descriptor, a section and an ``arr``.
+template<int R, typename A, typename P, typename O,
+         typename = array_operand<A>,
+         std::enable_if_t<!std::is_same_v<std::decay_t<O>,
+                                          std::initializer_list<int>>, int> = 0,
+         typename = array_operand<O>>
+inline auto reshape(const A& source,
+                    std::initializer_list<int> shape, P pad, const O& order) {
+    int o[R]; int k = 0;
+    for (int i = 0; i < (int)array_operand_count(order) && k < R; ++i)
+        o[k++] = static_cast<int>(array_operand_at(order, i));
+    return _reshape_r<R>(source, shape, pad, o);
+}
+// SHAPE as a declared array, with PAD and ORDER also spelled as arrays.
+template<int R, typename A, typename S, typename P, typename O,
+         typename = array_operand<A>,
+         std::enable_if_t<!std::is_same_v<std::decay_t<S>,
+                                          std::initializer_list<int>>, int> = 0,
+         typename = array_operand<S>,
+         typename = array_operand<O>>
+inline auto reshape(const A& source, const S& shape, P pad, const O& order) {
+    int dims[R]; int k = 0;
+    for (int i = 0; i < (int)array_operand_count(shape) && k < R; ++i)
+        dims[k++] = static_cast<int>(array_operand_at(shape, i));
+    int o[R]; int j = 0;
+    for (int i = 0; i < (int)array_operand_count(order) && j < R; ++i)
+        o[j++] = static_cast<int>(array_operand_at(order, i));
+    return _reshape_rv<R>(source, dims, pad, o);
 }
 // PAD written as a BRACE LIST (``RESHAPE(s, [2,4], [0,0], [2,1])``): a
 // braced-init-list is not deducible, so the generic-P form above cannot bind

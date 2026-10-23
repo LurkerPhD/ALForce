@@ -119,6 +119,19 @@ def dummy_uses_class_descriptor(dummy: Any, callee_sig: Any) -> bool:
     """
     if dummy is None or not getattr(dummy, 'is_polymorphic', False):
         return False
+    # ``CLASS(*)`` is polymorphic too (F2018 R703), but its descriptor is a
+    # DIFFERENT object: unlimited polymorphic has no declared type, so the
+    # callee reads the value through ``f2c::poly``, which carries the dynamic
+    # type among fields a ``class_desc<T>`` does not have (``data``/``type``/
+    # ``len`` rather than ``data``/``type_info``).  Answering True here handed
+    # a ``class_desc`` to a ``class(*)`` slot: a string actual then reached
+    # the runtime as ``class_desc<const char(*)[4]>`` and failed to compile
+    # ("invalid const_cast from 'const char (*)[4]' to 'const char**'",
+    # gap_dg_unlimited_polymorphic_26).  The two shapes are told apart by the
+    # same predicate the ``class(*)`` side already uses, so this function
+    # answers only for the FINITE descriptor.
+    if dummy_is_unlimited_polymorphic(dummy):
+        return False
     t = getattr(dummy, 'cpp_type', None)
     if t is None:
         return True
@@ -356,6 +369,43 @@ def bound_expr_actuals(reference: Any) -> Optional[List[Any]]:
     from src.hir.nodes import HirExpr
     return [i for i in (getattr(reference, 'indices', None) or [])
             if isinstance(i, HirExpr)]
+
+
+#: The per-argument ABI facts CallABIClassifierPass stamps on an actual.
+#: It writes them onto the ``HirCallArg`` slot of a CALL statement, but the
+#: EXPRESSION form of a type-bound reference has no wrapper to stamp — its
+#: actuals are the member access's ``indices`` — so there it records them on
+#: the expression node itself, and every consumer reads the pair duck-typed
+#: (``getattr(a, 'arg_abi', '')``).  A lowering that REPACKS the actuals into
+#: wrappers therefore has to carry these across, or a CHARACTER actual loses
+#: its hidden length and a descriptor actual its descriptor (measured:
+#: gap_dg_pr99602b's ``model%set(model%get_par_data_ptr("bar "))`` emitted
+#: ``&"bar "`` with no length slot).
+_ARG_ABI_FACTS = ("arg_abi", "char_len", "parenthesized", "by_val",
+                  "poly_rank", "poly_assumed_rank")
+
+
+def as_written_call_arg(actual: Any) -> Any:
+    """The ``HirCallArg`` for an actual written at a type-bound reference.
+
+    One actual, two carriers: a CALL statement holds ``HirCallArg`` slots
+    (the classifier's home for the ABI class), while the expression form
+    holds the bare expression nodes with the same facts set on them.  A
+    caller that needs the SLOT SHAPE for both spellings — the lowering of a
+    synchronized dynamic dispatch does, because it rebuilds the argument
+    list with the passed-object inserted — asks here rather than converting
+    the two carriers itself, so the facts cannot be dropped in one spelling
+    and kept in the other.
+    """
+    from src.hir.nodes import HirCallArg
+    if isinstance(actual, HirCallArg):
+        return actual
+    kw = {}
+    for fact in _ARG_ABI_FACTS:
+        val = getattr(actual, fact, None)
+        if val:
+            kw[fact] = val
+    return HirCallArg(expr=actual, **kw)
 
 
 def call_actual_dummies(call: Any, callee_signatures: Optional[Dict[str, Any]],

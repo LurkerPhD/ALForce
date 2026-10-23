@@ -31,6 +31,23 @@ from src.type_mapping import (
     fstring_view_type_name, class_desc_type_name,
 )
 
+def _ETR_SM(ctx: PassContext) -> Dict[str, Dict[str, Any]]:
+    """The struct-member table, for a declaration's extent rendering.
+
+    ``array_layout`` renders a bound that names a COMPONENT CHAIN
+    (``a%b%c``) through ``struct_members``, which is the table
+    ``ExprTypeResolutionPass`` types its own member references from.  Every
+    declaration layout in this file must therefore pass the SAME table: a
+    declaration rendered without it emits ``a.b.c`` even when ``b`` is a
+    POINTER component that owes ``a->b.c`` (measured: gap_dg_generic_24).
+    Built from the ctx on demand — the table is derived from
+    ``ctx.struct_defs`` / ``ctx.external_struct_defs``, the two authorities,
+    so there is nothing to cache and nothing to drift.
+    """
+    from src.hir.bindings import build_struct_member_types as _bsm
+    return _bsm(ctx)
+
+
 def _resolve_dim_expr(dim_expr: str, gs: ScopedSymbolTable) -> str:
     """Resolve a symbolic dimension expression through global_symbols cpp_name.
 
@@ -197,6 +214,58 @@ class DeclResolutionPass(Pass):
             if table:
                 sym.cpp_type = _fix(getattr(sym, 'cpp_type', None), table)
 
+    def _wrap_decl_array_snapshots(self, gs: ScopedSymbolTable,
+                                   ctx: PassContext) -> None:
+        """Give each HIR DECLARATION's own symbol the same array type.
+
+        ONE DECLARATION, TWO SNAPSHOTS.  The scoped symbol table and the
+        ``HirDeclaration``'s ``variables`` list hold two DIFFERENT
+        ``HirSymbol`` objects for every declared name, and both are read: the
+        table by every reference and by PARAMETER emission, the declaration
+        by the declaration lowerer (``stmt_hir._decl_resolve_cpp_type`` starts
+        from ``sym.cpp_type``).  ``_wrap_array_types`` writes the array
+        wrapper to the TABLE only, so a declaration whose ``ast_to_hir``
+        cpp_type was ``None`` — one written with an assumed LEN type
+        parameter — kept a bare ELEMENT type while the table held the array.
+
+        That is what a ``character(len=*), parameter :: names(2) = ...``
+        reaches: ``CharLenResolutionPass`` gives it ``fstring<1>`` (the
+        initializer's width) as a SCALAR type, ``is_array`` is set, and the
+        declaration lowerer therefore saw a scalar.  The PARAMETER emitter
+        then asked whether the initializer could fill a CONTAINER, was
+        answered "that symbol is not an array", and emitted no declaration at
+        all — every later reference named nothing (measured:
+        gap_dg_pr83874's ``names2``/``names3``, "was not declared in this
+        scope", beside a correctly declared ``names1``).
+
+        The wrapper is built by the SAME ``array_layout`` call the table walk
+        makes, so the two snapshots cannot disagree about the shape either.
+        """
+        for hu, sym in self._iter_decl_symbols(ctx):
+            if not (getattr(sym, 'is_array', False)
+                    and getattr(sym, 'dimensions', None)):
+                continue
+            if isinstance(getattr(sym, 'cpp_type', None), CppArrayType):
+                continue
+            gs.set_current_unit((hu.name or '').lower() or None,
+                                file_id=hu.file_id or "")
+            try:
+                extents, lower_bounds, is_assumed, is_assumed_shape_flag = \
+                    array_layout(sym.dimensions, gs,
+                                 struct_members=_ETR_SM(ctx))
+            finally:
+                gs.set_current_unit(None)
+            elem = getattr(sym, 'cpp_type', None)
+            if elem is None:
+                continue
+            sym.cpp_type = CppArrayType(
+                element_type=elem, extents=extents,
+                lower_bounds=lower_bounds,
+                is_assumed_size=is_assumed,
+                is_assumed_shape=(is_assumed_shape_flag
+                                  and is_assumed_shape_decl(sym)),
+                is_assumed_rank=has_assumed_rank(sym.dimensions))
+
     def _set_cpp_names(self, gs: ScopedSymbolTable) -> None:
         """Assign cpp_name to every symbol (intrinsic collisions get _)."""
         # ── Set cpp_name for all symbols (including intrinsic name collisions) ──
@@ -270,8 +339,17 @@ class DeclResolutionPass(Pass):
             _is_module_var = vname in _module_var_names.get(_unit or "", set())
             if sym.is_array and sym.dimensions and sym.cpp_type is not None:
                 if not isinstance(sym.cpp_type, CppArrayType):
+                    # The struct-member table goes with the layout: a bound of
+                    # the form ``a%b%c`` is a COMPONENT chain, and rendering it
+                    # needs the declared type of each link — the same table
+                    # ``_recompute_expr_extents`` below already passes.  Without
+                    # it the chain's inner descriptor reach is unknown and the
+                    # emit spells ``a.b.c`` for an ``a->b.c`` (measured:
+                    # gap_dg_generic_24's ``integer :: neigh(ele_n%numbering%
+                    # boundaries)`` with ``numbering`` a pointer component).
                     extents, lower_bounds, is_assumed, is_assumed_shape_flag = \
-                        array_layout(sym.dimensions, gs)
+                        array_layout(sym.dimensions, gs,
+                                     struct_members=_ETR_SM(ctx))
                     sym.cpp_type = CppArrayType(element_type=sym.cpp_type, extents=extents,
                                                 lower_bounds=lower_bounds,
                                                 is_assumed_size=is_assumed,
@@ -344,7 +422,8 @@ class DeclResolutionPass(Pass):
                     # HirSymbol (set in SymbolCollectorPass).
                     if has_expr_bounds:
                         extents, lower_bounds, is_assumed, is_assumed_shape_flag = \
-                            array_layout(sym.dimensions, gs)
+                            array_layout(sym.dimensions, gs,
+                                         struct_members=_ETR_SM(ctx))
                         sym.cpp_type.extents = extents
                         sym.cpp_type.lower_bounds = lower_bounds
                         sym.cpp_type.is_assumed_size = is_assumed
@@ -385,9 +464,17 @@ class DeclResolutionPass(Pass):
                 # its ABI slot IS the descriptor already.  Never without a
                 # deferred dimension: an ALLOCATABLE/POINTER declared with an
                 # explicit shape is a fixed-size object whose ``f2c::arr`` view
-                # is correct and cheaper.  Never on a MODULE-level array: it is
-                # already a descriptor through the module path, and its body
-                # reaches it by the mangled symbol.
+                # is correct and cheaper.  A MODULE-level array gets the same
+                # answer as a local one, and through this same flag: the
+                # module path used to be assumed to produce a descriptor by
+                # itself, but it produces one only when the shape is a
+                # compile-time ``farrs`` — a DEFERRED shape (this branch's
+                # case, extents ``["0"]``) fell through to the emitter's raw
+                # C-array branch and became ``T name[0]``, an object with no
+                # ``resize``/``deallocate`` at all (measured:
+                # gap_module_alloc_array_abs and its three siblings, plus
+                # gap_module_save_init_and_alloc, all ``request for member
+                # 'resize' in ... which is of non-class type``).
                 #
                 # The ELEMENT type is NOT a discriminator.  An ALLOCATABLE
                 # array of a DERIVED type needs the same descriptor as an
@@ -407,20 +494,25 @@ class DeclResolutionPass(Pass):
                 # derived-type ABI is — so this descriptor is as faithful for it
                 # as for a fundamental element.
                 #
-                # A CHARACTER element keeps its own array authority (the
-                # ``fstring`` element types and the descriptor's runtime element
-                # length), so it stays with the representation that authority
-                # selects — EXCEPT the deferred-length one, whose element marker
-                # ``fstring<0>`` is by construction the runtime-length element
-                # the descriptor carries.
+                # A CHARACTER element is not a discriminator either.  Its
+                # element length IS a compile-time property of the element
+                # type here — ``character(len=8), allocatable :: x(:)`` has
+                # elements of ``fstring<8>``, whose size is the descriptor's
+                # ``elem_len`` — so the descriptor states the same access the
+                # ``f2c::arr`` container would.  Only the DEFERRED-length
+                # form (``fstring<0>`` marker, runtime elem_len) was admitted
+                # before, and the exclusion dropped every declared-length
+                # ALLOCATABLE CHARACTER array to the emitter's raw C-array
+                # branch: ``f2c::fstring<8> name[0]``, an object with no
+                # ``resize``, ``deallocate`` or ``allocated`` at all, so the
+                # module's own ALLOCATE did not even compile (measured:
+                # gap_dg_arrayio_14's module ALLOCATABLE array, and
+                # gap_assumed_len_alloc_char_array_dummy_writable's
+                # ``gv_star``/``gv_const``).
                 if (sym.is_array
                         and (sym.is_allocatable or sym.is_f90_pointer)
                         and not sym.is_dummy
-                        and not _is_module_var
                         and isinstance(sym.cpp_type, CppArrayType)
-                        and (not isinstance(sym.cpp_type.element_type,
-                                            CppStringType)
-                             or sym.cpp_type.element_type.deferred)
                         and any(d.dim_expr == ":" for d in sym.dimensions)):
                     sym.cpp_type.owning_descriptor = True
 
@@ -451,6 +543,17 @@ class DeclResolutionPass(Pass):
         Walking the HIR tree reaches every declaration by construction, so no
         symbol can be missed because a name-keyed table lost it.
         """
+        # The DERIVED-TYPE tables a bound may need: an extent that names a
+        # component of a derived-type dummy is a parent hop away when the
+        # component is INHERITED (F2018 7.5.1), and the tables that answer
+        # that are the same ones ExprTypeResolutionPass reads for an ordinary
+        # reference — built here from their one producer rather than
+        # re-derived, so a bound and an expression cannot disagree.
+        from src.hir.bindings import build_struct_extends as _bse
+        extends = _bse(ctx)
+        from src.passes.expr_type_resolution import \
+            ExprTypeResolutionPass as _ETR
+        members = _ETR._build_struct_member_types(ctx)
         for hu, sym in self._iter_decl_symbols(ctx):
             dims = getattr(sym, 'dimensions', None)
             if not (getattr(sym, 'is_array', False) and dims):
@@ -463,7 +566,8 @@ class DeclResolutionPass(Pass):
             gs.set_current_unit(hu.name.lower() or None,
                                 file_id=hu.file_id or "")
             extents, lower_bounds, is_assumed, is_assumed_shape_flag = \
-                array_layout(dims, gs)
+                array_layout(dims, gs, extends_map=extends,
+                             struct_members=members)
             ct = getattr(sym, 'cpp_type', None)
             if isinstance(ct, CppArrayType):
                 ct.extents = extents
@@ -522,7 +626,8 @@ class DeclResolutionPass(Pass):
                 elem_type = fortran_to_cpp_type(ft, flags)
                 if not is_void_cpp_type(elem_type):
                     extents, lower_bounds, is_assumed, is_assumed_shape_flag = \
-                        array_layout(sym.dimensions, gs)
+                        array_layout(sym.dimensions, gs,
+                                     struct_members=_ETR_SM(ctx))
                     sym.cpp_type = CppArrayType(
                         element_type=elem_type, extents=extents,
                         lower_bounds=lower_bounds, is_assumed_size=is_assumed,
@@ -547,14 +652,15 @@ class DeclResolutionPass(Pass):
         # Same per-scope convention as ``_wrap_f90_pointer_types`` below.
         for _unit, vname, sym in gs.items_each_scope():
             if sym.is_cray_pointee and sym.cray_pointer_name:
-                # Check if pointee has real array dimensions (not placeholder "0")
-                has_real_dims = False
-                if sym.dimensions:
-                    for d in sym.dimensions:
-                        if d.upper is not None and d.upper > 0:
-                            has_real_dims = True
-                            break
-                if not has_real_dims:
+                # Does the pointee state a REAL extent?  The one fold that
+                # answers it is ``hir.cray`` — the same one the lowering's
+                # declaration skip reads, so the type wrapped here and the
+                # storage the body emits cannot disagree.  A pointee with no
+                # real extent is a SCALAR view or a PROCEDURE, and neither
+                # takes the array wrapper.
+                from src.hir.cray import (
+                    cray_pointee_states_real_extent as _cray_real_extent)
+                if not _cray_real_extent(sym):
                     # Scalar pointee — keep original scalar type
                     # (The CrayPointerFixupPass will handle the dereference)
                     continue
@@ -1068,6 +1174,11 @@ class DeclResolutionPass(Pass):
         self._set_cpp_names(gs)
         self._fix_array_extent_names(gs)
         self._wrap_array_types(gs, ctx)
+        # …and the SAME wrapper onto each declaration's own snapshot, which
+        # the declaration lowerer reads instead of the table (see the
+        # function's docstring).  Before ``_recompute_expr_extents``, so a
+        # snapshot this wraps still gets its expression bounds recomputed.
+        self._wrap_decl_array_snapshots(gs, ctx)
         self._recompute_expr_extents(ctx)
         self._wrap_untyped_arrays(gs, ctx)
         self._wrap_cray_pointee_types(gs, ctx)

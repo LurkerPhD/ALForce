@@ -316,10 +316,46 @@ def expand_void_params(params: Iterable[CppParam]) -> Tuple[List[str], List[str]
     _emit_scalar_derefs(void_params, used_void_names, deref_lines)
     _emit_array_derefs(void_params, used_void_names, deref_lines)
     _emit_assumed_char_derefs(assumed_char_params, used_void_names, deref_lines)
+    _emit_declared_len_safe(assumed_char_params, deref_lines)
     _emit_intent_out_deallocs(params, deref_lines)
     _emit_intent_out_default_inits(params, deref_lines)
 
     return deref_lines, decl_lines
+
+
+def _emit_declared_len_safe(assumed_char_params: Iterable[CppParam],
+                            deref_lines: List[str]) -> None:
+    """Make ``_f2c_len_<d>_safe`` carry the DECLARED length when one exists.
+
+    F2018 8.5.8: a CHARACTER dummy whose declaration states its length
+    (``CHARACTER(LEN=LEN(s)-20) :: t``) HAS that length, whatever the actual's
+    is.  The hidden ABI slot carries the ACTUAL's length, which is why the
+    view binding above already prefers ``assumed_char_len_expr`` — but the
+    ``_safe`` local itself kept the slot's value, and ``LEN(t)`` inside the
+    unit reads THAT local (``_emit_assumed_char_derefs`` writes it, and
+    ``expr_hir``'s LEN-of-an-assumed-length-dummy arm names it).  So the body
+    answered the caller's width while the binding had the declared one.
+
+    Measured in the length of a CHARACTER RESULT, which is a specification
+    expression over the dummies: ``function f4(string)`` with
+    ``character(len=len(text)-10) :: string`` and
+    ``character(len=len(string)+len(text)+a) :: f4`` must size the buffer
+    ``70+80+42 = 192``; the body read ``LEN(string)`` off the slot and
+    answered ``80+80+42 = 202`` (gap_dg_char_result_1).
+
+    Assigned rather than redeclared: the local must keep the name and type
+    every reader already spells, and an ABSENT specifier leaves the slot's
+    value — which is the correct answer for an assumed-length dummy.
+    """
+    for p in assumed_char_params:
+        _declared = (getattr(p, 'assumed_char_len_expr', '') or '')
+        if not _declared:
+            continue
+        from src.type_mapping import f2c_len_type_name as _ltn
+        _safe = _safe_param_name(p)
+        deref_lines.append(
+            f"{hidden_len_safe_name(_safe)} = "
+            f"static_cast<{_ltn()}>({_declared});")
 
 
 def _emit_intent_out_default_inits(params: Iterable[CppParam],

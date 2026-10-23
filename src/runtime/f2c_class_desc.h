@@ -111,6 +111,19 @@ inline constexpr uint64_t POLY_TAG_MAGIC = 0x6632635F706F6C79ULL;
 //: "the length comes from the value" — the default of the builders below.
 inline constexpr size_t POLY_LEN_FROM_VALUE = static_cast<size_t>(-1);
 
+// One operation a dynamic type implements: the binding NAME a reference
+// wrote (``o%name(...)``) and the address that type implements it at.  A
+// ``DEFERRED`` binding names no procedure at all (F2018 R446), so which
+// address a reference reaches is decided by the OBJECT's dynamic type — the
+// same rule that decides every other use of a polymorphic entity
+// (F2018 15.5.2.4).  The address is a plain ``void*``: every converted
+// procedure crosses the Fortran ABI as the all-``void*`` form, so the call
+// site casts it to the interface it already knows.
+struct poly_binding {
+    const char* name;
+    void* addr;
+};
+
 // The STORAGE element of a polymorphic array.  A CHARACTER element is a raw
 // ``char``: the array's storage is the FLAT CHARACTER BUFFER a native
 // descriptor points at, with the element length beside it — the layout
@@ -237,6 +250,15 @@ struct poly_type {
     // token.  ``clone`` cannot answer it (it copies an existing value) and
     // the byte count alone cannot construct one.
     void* (*create)();
+    // The type's OWN operations, for a call the dynamic type decides
+    // (a ``DEFERRED`` type-bound binding, F2018 R446 with 15.5.2.4).  Each
+    // entry states a name the type implements and the address it implements
+    // it at; the entry is emitted BESIDE THE STRUCT DECLARATION, because the
+    // declaration is the only authority on what a type's bindings are.
+    // ``nullptr``/0 on a type with none, which is every intrinsic type and
+    // every derived type that overrides nothing.
+    const poly_binding* bindings;
+    size_t n_bindings;
 };
 
 // A value's storage: the element type is the TAG's declared one, so an
@@ -336,6 +358,7 @@ inline const poly_type* poly_tag_scalar() {
         &poly_destroy_scalar<T>, &poly_clone_scalar<T>,
         &poly_destroy_array<T>, &poly_clone_array<T>, &poly_alloc_array<T>,
         &poly_create_scalar<T>,
+        nullptr, 0,
     };
     return &tag;
 }
@@ -345,6 +368,16 @@ inline const poly_type* poly_tag_scalar() {
 // of the type declaration (the authority) and not of any call site.
 template<typename T>
 struct poly_parent { using type = void; };
+
+// The operations a derived type implements, for the calls its dynamic type
+// decides.  Defaulted empty and specialised by the emitter BESIDE THE
+// STRUCT DECLARATION — the same arrangement, and for the same reason, as
+// ``poly_parent``: which bindings a type has is a fact about its
+// declaration, and no call site may guess it.
+template<typename T>
+struct poly_bindings {
+    static const poly_binding* table(size_t& n) { n = 0; return nullptr; }
+};
 
 template<typename T>
 inline const poly_type* poly_tag_derived();
@@ -363,12 +396,15 @@ inline const poly_type* poly_tag_derived_parent() {
 // trait, so every site that tags a value of this type gets the same chain.
 template<typename T>
 inline const poly_type* poly_tag_derived() {
+    size_t nb = 0;
+    const poly_binding* bt = poly_bindings<T>::table(nb);
     static const poly_type tag = {
         POLY_TAG_MAGIC, poly_derived, 0, sizeof(T),
         poly_tag_derived_parent<T>(), nullptr,
         &poly_destroy_scalar<T>, &poly_clone_scalar<T>,
         &poly_destroy_array<T>, &poly_clone_array<T>, &poly_alloc_array<T>,
         &poly_create_scalar<T>,
+        bt, nb,
     };
     return &tag;
 }
@@ -430,6 +466,23 @@ struct class_desc {
     // association carries the source's own tag, because a polymorphic
     // target's dynamic type is a run-time fact.
     void bind_ptr(T* p, const poly_type* tag) { data = p; type_info = tag; }
+    // The same association where the target's declared type EXTENDS this
+    // descriptor's (F2018 10.2.2): the descriptor designates the target's
+    // PARENT part.  ``EXTENDS`` is a named base subobject in this runtime,
+    // so the conversion is the struct's own converting operator — a
+    // ``static_cast`` between the two unrelated struct types is not a cast
+    // C++ has.  Constrained on that recorded parent (``poly_parent``), so an
+    // unrelated pointer stays a build failure (measured:
+    // gap_dg_class_63's ``ptr => this%container%vec_elem``, a
+    // ``class(gfc_cont_elem_t)`` pointer over ``vector_elem_t``).
+    template<typename U, std::enable_if_t<
+        !std::is_same_v<U, T>
+        && (std::is_base_of_v<T, U>
+            || std::is_same_v<typename poly_parent<U>::type, T>), int> = 0>
+    void bind_ptr(U* p, const poly_type* tag) {
+        data = p ? &static_cast<T&>(*p) : nullptr;
+        type_info = tag;
+    }
     void bind_ptr(const class_desc& other) {
         data = other.data;
         type_info = other.type_info;
@@ -449,10 +502,26 @@ struct class_desc {
     // Gated on U being an ancestor-or-same as T: the descriptor's data field
     // is ``T*``, so an unrelated U is not an association Fortran allows
     // (F2018 10.2.2's declared-type rule) and must stay a build failure.
+    //
+    // "Ancestor" is the DECLARATION's relation, and an ``EXTENDS`` parent is
+    // a NAMED BASE SUBOBJECT in this runtime rather than C++ inheritance —
+    // the emitter records the chain in ``poly_parent`` and gives the struct
+    // a converting operator to that subobject.  So the constraint reads
+    // ``is_base_of`` OR that recorded parent (a plain ``is_base_of`` rejected
+    // every genuine extension: gap_dg_class_63's ``ptr => this%container%vec_elem``
+    // on ``class(gfc_cont_elem_t)`` over ``vector_elem_t``), and the address
+    // is taken through the same conversion the ``operator=(U*)`` above uses —
+    // ``static_cast<T*>(U*)`` is not a cast C++ has between two unrelated
+    // struct types.
     template<typename U, std::enable_if_t<
-        std::is_same_v<U, T> || std::is_base_of_v<T, U>, int> = 0>
+        std::is_same_v<U, T> || std::is_base_of_v<T, U>
+        || std::is_same_v<typename poly_parent<U>::type, T>, int> = 0>
     void bind_ptr(const f2c::scalar_ptr<U>& p, const poly_type* tag) {
-        data = p.data() ? static_cast<T*>(p.data()) : nullptr;
+        // The SAME conversion ``operator=(U*)`` uses — the pointee IS the
+        // target object, and an ``EXTENDS`` child reaches its parent
+        // through the struct's own converting operator.
+        U* _u = const_cast<U*>(p.data());
+        data = _u ? &static_cast<T&>(*_u) : nullptr;
         type_info = tag;
     }
 
@@ -478,6 +547,32 @@ struct class_desc {
     // ``scalar_ptr::operator=`` states.
     class_desc& operator=(const T& v) {
         assign_value(v, tag_of<T>());
+        return *this;
+    }
+
+    // ``x = value`` where the value's type EXTENDS the declared one
+    // (F2018 10.2.1.3): an intrinsic assignment gives the entity the VALUE's
+    // dynamic type, so the storage must be the extension's — and the parts
+    // the extension adds stay readable by a later ``type is (ext)`` branch.
+    //
+    // This overload exists because the base one above would otherwise WIN:
+    // an extension in this runtime is CONTAINMENT with a converting
+    // operator to its parent (7.5.1), so ``d = child_value`` matches
+    // ``operator=(const T&)`` after one user-defined conversion — a better
+    // sequence than any template — and the assignment then stored a BASE
+    // copy.  Measured: gap_dg_finalize_14's ``p(2)%shape_v =
+    // circle_type(...)`` dropped ``radius_`` and set the tag to the parent,
+    // so the following ``draw`` dispatched to the parent's implementor.
+    //
+    // Constrained on the DECLARATION's parent chain (``poly_parent``), the
+    // same trait ``bind_ptr`` reads, so an unrelated type is still not an
+    // assignment Fortran allows.
+    template<typename U, std::enable_if_t<
+        !std::is_same_v<U, T>
+        && (std::is_base_of_v<T, U>
+            || std::is_same_v<typename poly_parent<U>::type, T>), int> = 0>
+    class_desc& operator=(const U& v) {
+        assign_value(v, poly_tag_derived<U>());
         return *this;
     }
 
@@ -633,6 +728,29 @@ inline class_desc<T> make_class_desc(T& obj) {
     return class_desc<T>(&obj, nullptr);
 }
 
+// The same descriptor when the ADDRESS and the DYNAMIC TYPE come from two
+// different objects.
+//
+// F2018 15.5.2.4: when the actual is an object whose type EXTENDS the
+// dummy's, the dummy is associated with the WHOLE actual — its dynamic type
+// is the actual's — while the address it designates is the parent part.  In
+// this runtime that part is a NAMED BASE SUBOBJECT (the struct holds it under
+// the parent's own name and offers a converting operator), so a caller that
+// projects it explicitly — an INHERITED type-bound binding, whose passed
+// object is reached through the parent component — would otherwise state the
+// PARENT as the dynamic type, and the dispatch finds the parent's
+// implementor instead of the child's.
+//
+// ``tag`` is the actual's own dynamic type; ``part`` is what the descriptor
+// addresses.  Stated as one operation because the two must always travel
+// together.
+template<typename Part>
+inline class_desc<std::decay_t<Part>> make_class_desc_parent(
+        Part&& part, const poly_type* tag) {
+    using P = std::decay_t<Part>;
+    return class_desc<P>(const_cast<P*>(std::addressof(part)), tag);
+}
+
 // The TAGGED builders (a CONVERTED callee's ``f2c::class_desc<T>`` dummy,
 // whose SELECT TYPE guard reads the tag).  One per SHAPE an actual can have,
 // because the dynamic type is a property of the OBJECT and each shape keeps
@@ -767,11 +885,30 @@ struct poly {
             deallocate();
             return;
         }
-        void* fresh = rhs.type->clone(rhs.data, rhs.stretch());
+        assign_tagged(rhs.data, rhs.type, rhs.stretch());
+    }
+
+    // Deep copy of a value whose dynamic type is a RUN-TIME fact held by the
+    // caller's descriptor (a ``class(t)`` source reached through a
+    // ``class(*)`` assignment or an ``ALLOCATE(x, SOURCE=y)``).  The clone
+    // goes through the tag, so an object whose dynamic type is a DESCENDANT
+    // of the tag's declared parent is copied whole rather than sliced — the
+    // same operation ``assign_poly`` performs, with the tag supplied by the
+    // source descriptor instead of by another ``poly``.
+    void assign_tagged(const void* src, const poly_type* tag, size_t n) {
+        if (src == nullptr || tag == nullptr || tag->clone == nullptr) {
+            deallocate();
+            return;
+        }
+        void* fresh = tag->clone(src, n);
+        if (fresh == nullptr) {
+            deallocate();
+            return;
+        }
         if (data != nullptr && type != nullptr) type->destroy(data, stretch());
         data = fresh;
-        type = rhs.type;
-        len = rhs.len;
+        type = tag;
+        len = n;
         owns = true;
     }
 
@@ -894,6 +1031,17 @@ inline void poly_assign(poly& p, const T& v, const poly_type* tag,
 // Assignment from another polymorphic value (deep copy).
 inline void poly_assign(poly& p, const poly& v) { p.assign_poly(v); }
 
+// Assignment from a FINITE polymorphic value (``class(t)`` — a
+// ``class_desc<T>`` whose dynamic type may be a descendant of ``T``).  The
+// dynamic type is a RUN-TIME fact the source descriptor already carries, so
+// no token is asked of the caller: the copy goes through the source's tag
+// (exactly as ``class_desc::assign_from`` copies one).  An untagged source
+// falls back to its DECLARED type — the only type such a descriptor knows.
+template<typename T>
+inline void poly_assign(poly& p, const class_desc<T>& v) {
+    p.assign_tagged(v.data, v.type_info ? v.type_info : tag_of<T>(), 1);
+}
+
 // MOVE_ALLOC(FROM, TO) where TO is unlimited polymorphic (F2018 16.9.137):
 // TO takes FROM's value AND its allocation, and the value's dynamic type is
 // FROM's declared type — which the runtime cannot derive from the C++ type
@@ -926,6 +1074,208 @@ inline void poly_move_alloc(poly& from, poly& to) {
     from.deallocate();
 }
 
+// ── The array surface every polymorphic path reads ────
+// These traits and helpers sit ABOVE ``poly_array`` because its member
+// ``assign_from`` calls them.  C++ resolves an unqualified call in a class
+// TEMPLATE's member at two points (definition and instantiation), but the
+// second point is argument-dependent only: a source whose element type is
+// not in ``f2c`` (any derived type of the program under conversion) finds
+// nothing, so a definition seen only AFTER ``poly_array`` is invisible
+// (measured: gap_dg_assumed_rank_21 -- "'poly_arr_of' was not declared in
+// this scope, and no declarations were found by argument-dependent
+// lookup").  Their own dependencies (``poly_elem``, ``poly_value_len``)
+// are above this point already.
+//
+// The array-shaped surface the view builder reads, whichever container the
+// actual is: an owning ``arr`` answers ``to_arr()`` with itself, while a
+// ``ptr_array``/descriptor answers the same members directly.
+template<typename A, typename = void>
+struct poly_has_to_arr : std::false_type {};
+template<typename A>
+struct poly_has_to_arr<A, std::void_t<decltype(
+    std::declval<const A&>().to_arr())>> : std::true_type {};
+
+// A native-descriptor mirror (``fortran_array``) spells its element pointer
+// ``base()`` and its own ``to_arr()`` is a COPY.  Taking the copy would leave
+// the view pointing at a temporary that dies with this expression, so the
+// pointer accessor is preferred whenever the object has one.
+template<typename A, typename = void>
+struct poly_has_base : std::false_type {};
+template<typename A>
+struct poly_has_base<A, std::void_t<decltype(
+    std::declval<const A&>().base())>> : std::true_type {};
+
+// The element pointer of the object ``poly_arr_of`` returned.
+// Whether the object's ``to_arr()`` hands back the storage ITSELF (a
+// reference — ``arr`` returns ``*this``) rather than a materialized copy (a
+// section view returns a value).  A pointer into a copy dies with the full
+// expression, so only a reference may back a non-owning view.
+template<typename A, typename = void>
+struct poly_to_arr_is_ref : std::false_type {};
+template<typename A>
+struct poly_to_arr_is_ref<A, std::void_t<decltype(
+    std::declval<const A&>().to_arr())>>
+    : std::is_reference<decltype(std::declval<const A&>().to_arr())> {};
+
+// The element STRIDE of an array object, in elements — the sibling of
+// ``elem_ptr_of`` for the other fact a CALLER-built descriptor cannot read
+// from the type.
+//
+// Fortran associates an assumed-shape dummy with the actual's elements
+// DIRECTLY (F2018 15.5.2.4 — no copy), and a POINTER may designate a stepped
+// SECTION (``p => a(1:10:3)``), so the descriptor the caller builds must
+// carry the actual's stride.  ``fortran_array::from_contiguous`` states 1 by
+// construction, which told the callee the elements were adjacent: its
+// IS_CONTIGUOUS read back TRUE and every element walk stepped ONE element
+// instead of three (measured: gap_dg_is_contiguous_4's ``p => m(1::3)``,
+// where gfortran answers FALSE and reads m(1), m(4), m(7)).
+//
+// Which objects state a stride is a property of the OBJECT, exactly like
+// ``elem_ptr_of``'s accessor: ``ptr_array`` answers ``elem_stride()`` (1 for
+// every contiguous association, the step for a strided one), and every other
+// representation here is dense by construction and answers 1.
+template<typename A, typename = void>
+struct poly_has_elem_stride : std::false_type {};
+template<typename A>
+struct poly_has_elem_stride<A, std::void_t<decltype(
+    std::declval<const A&>().elem_stride())>> : std::true_type {};
+
+template<typename A>
+inline ptrdiff_t elem_stride_of(const A& a) {
+    if constexpr (poly_has_elem_stride<A>::value) {
+        return static_cast<ptrdiff_t>(a.elem_stride());
+    } else {
+        return 1;
+    }
+}
+
+// The object whose storage a view may point at: one that states its own
+// element pointer (``base()``, the native descriptor mirror), whose
+// ``to_arr()`` is the object itself, or — the third case — a container that
+// STATES ITS ASSOCIATION: ``elem_stride()`` beside ``data()`` is exactly the
+// shape of an object whose storage belongs to someone else and which knows
+// how far apart its elements are (``ptr_array``).  Such an object's
+// ``to_arr()`` is a dense COPY, and taking it made a polymorphic view of a
+// POINTER a copy of the association instead of the association itself: the
+// callee's ``is_contiguous`` then answered TRUE for a stride-3 association
+// and a write through the dummy never reached the caller's elements, while
+// F2018 15.5.2.4 makes the dummy denote the actual's own elements
+// (measured: gap_dg_is_contiguous_4's ``sub_star``).
+template<typename A>
+struct poly_storage_in_place
+    : std::integral_constant<bool,
+          poly_has_base<A>::value || poly_to_arr_is_ref<A>::value
+          || poly_has_elem_stride<A>::value> {};
+
+template<typename A>
+inline const void* poly_data_of(const A& a) {
+    if constexpr (poly_has_base<A>::value) {
+        return static_cast<const void*>(a.base());
+    } else {
+        return static_cast<const void*>(a.data());
+    }
+}
+
+// The element pointer of *a*, with its ELEMENT TYPE — the typed sibling of
+// ``poly_data_of``, for a caller that must hand a ``T*`` to something
+// (``fortran_array::from_contiguous`` and its siblings).
+//
+// WHY THIS EXISTS, and why a lowering site must not answer it itself: whether
+// an array object spells its element pointer ``base()`` or ``data()`` is a
+// property of the OBJECT, and the two cases are indistinguishable from the
+// Fortran declaration — an assumed-shape dummy and an owning ALLOCATABLE local
+// are both ``f2c::array<T,N,f2c::abi>`` (so ``base()``), while a parenthesized
+// expression, an ``arr`` and a section view answer ``data()``.  A lowering
+// site that picked from a TYPE therefore guessed, and guessed wrong on any
+// actual whose HIR type and lowered object disagree — measured both ways:
+// a descriptor that received ``.data()`` ("expression cannot be used as a
+// function", twenty-two sites) and an ``f2c::arr`` that received ``.base()``
+// ("'struct f2c::arr<float, 1>' has no member named 'base'",
+// gap_dg_zero_sized_14).
+//
+// Asking the OBJECT removes the choice: ``if constexpr`` on the same
+// ``poly_has_base`` trait every other poly_ helper uses, so the answer is
+// decided by C++ overload resolution at compile time and no Python site can
+// disagree with it.
+template<typename A>
+inline auto elem_ptr_of(A& a) {
+    if constexpr (poly_has_base<A>::value) {
+        return a.base();
+    } else {
+        return a.data();
+    }
+}
+template<typename A>
+inline auto elem_ptr_of(const A& a) {
+    if constexpr (poly_has_base<A>::value) {
+        return a.base();
+    } else {
+        return a.data();
+    }
+}
+
+template<typename A>
+inline decltype(auto) poly_arr_of(const A& src) {
+    if constexpr (poly_has_base<A>::value) {
+        return (src);
+    } else if constexpr (poly_has_elem_stride<A>::value) {
+        // An object that STATES ITS ASSOCIATION (``ptr_array``: ``data()``
+        // plus ``elem_stride()``) is already the array the descriptor
+        // describes — its ``to_arr()`` is a dense COPY, and taking it both
+        // lost the stride and pointed the descriptor at a temporary that
+        // dies at the end of this expression (F2018 15.5.2.4 makes the
+        // dummy denote the actual's own elements).
+        return (src);
+    } else if constexpr (poly_has_to_arr<A>::value) {
+        return src.to_arr();
+    } else {
+        return (src);
+    }
+}
+
+// The FIRST element of the object ``poly_arr_of`` returned — the source of
+// the storage-unit type ``assign_from`` derives (``base()`` for a
+// native-descriptor mirror, ``data()`` for an ``arr``/view).
+template<typename A>
+inline decltype(auto) poly_first_ref(const A& a) {
+    if constexpr (poly_has_base<A>::value) {
+        return a.base()[0];
+    } else {
+        return a.data()[0];
+    }
+}
+
+// A view of a flat CHARACTER buffer (``fstrs_view``) states its element
+// length directly; every other array states it through its element type.
+template<typename A, typename = void>
+struct poly_has_len_fn : std::false_type {};
+template<typename A>
+struct poly_has_len_fn<A, std::void_t<decltype(
+    std::declval<const A&>().len())>> : std::true_type {};
+
+// The element COUNT of the object ``poly_arr_of`` returned — ``arr`` and the
+// views spell it ``capacity()``, the native descriptor mirror ``size()``.
+template<typename A>
+inline size_t poly_count_of(const A& a) {
+    if constexpr (poly_has_base<A>::value) {
+        return static_cast<size_t>(a.size());
+    } else {
+        return static_cast<size_t>(a.capacity());
+    }
+}
+
+template<typename A>
+inline size_t poly_first_elem_len(const A& a) {
+    if (poly_count_of(a) == 0) return 0;
+    if constexpr (poly_has_len_fn<A>::value) {
+        return a.len();
+    } else if constexpr (poly_has_base<A>::value) {
+        return poly_value_len(a.base()[0]);
+    } else {
+        return poly_value_len(a.data()[0]);
+    }
+}
+
 // ── The unlimited-polymorphic ARRAY descriptor ─────────────────
 //
 // A class(*) array's dynamic type is shared by all its elements (F2018
@@ -939,10 +1289,54 @@ struct poly_array {
     void* _data = nullptr;
     const poly_type* type = nullptr;
     size_t len = 0;                 // CHARACTER element length
-    ptrdiff_t _ext[N] = {};
-    ptrdiff_t _lb[N] = {};
+    // The rank this descriptor DESCRIBES.  ``N`` is the rank its TYPE states,
+    // and the two differ for exactly one declaration: an ASSUMED-RANK
+    // ``class(*), dimension(..)`` dummy, whose rank is the ACTUAL's and
+    // therefore a run-time fact (``poly_array<0>`` — the rank-erased form,
+    // F2018 8.5.8.7).  Same rule ``fortran_array<T,0>`` states with its
+    // descriptor header: the object answers the question the type cannot.
+    // Placed BEFORE ``_ext`` so its offset is the same for every N — the
+    // callee binds ``poly_array<0>`` while the caller built ``poly_array<R>``.
+    int _rank = N;
+    // The SHAPE area, sized for the MAXIMUM rank in EVERY form.  A
+    // rank-erased descriptor (``poly_array<0>``, what an assumed-rank
+    // ``class(*)`` dummy binds) has no compile-time rank, so its ``N`` is 0
+    // and an ``_ext[N]`` array would have no entries at all — every
+    // ``for (int d = 0; d < N; ++d)`` below then wrote NOTHING, so an
+    // intrinsic assignment through the dummy left the caller's extents
+    // unset (measured: gap_dg_PR100103's ``bar_u`` compared against an
+    // 11-element array and reported every element different, STOP 6).
+    // Sizing both arrays the same for every N keeps the member prefix
+    // identical, which is what lets the callee reinterpret the caller's
+    // object, and lets an accessor index by the OBJECT's rank.
+    ptrdiff_t _ext[N > 0 ? N : f2c_max_rank] = {};
+    ptrdiff_t _lb[N > 0 ? N : f2c_max_rank] = {};
     bool has_lower = false;         // false → all lower bounds are 1
     bool owns = true;               // false for an association / a view
+    // The ELEMENT STEP along dimension 0, in elements.  1 for a dense
+    // descriptor (an allocation, a whole array, a materialized copy) and the
+    // section's step for an ASSOCIATION with a stepped section
+    // (``class(*), pointer :: p(:); p => v(1:10:3)`` — F2018 9.7.1 R927).
+    // Fortran associates such an actual with an assumed-shape dummy DIRECTLY
+    // (15.5.2.4), so the caller's descriptor must state it: without the field
+    // the callee's IS_CONTIGUOUS read TRUE and every element walk stepped one
+    // element instead of three (measured: gap_dg_is_contiguous_4's
+    // ``sub_star``).  Placed with the other scalar members, before ``_ext``,
+    // so its offset is the same for every N — the same requirement ``_rank``
+    // states above, since a rank-erased dummy binds the caller's object.
+    ptrdiff_t _stride = 1;
+
+    // The container's rank as a value, mirroring ``arr::_f2c_rank`` /
+    // ``fortran_array::rank()``: the two spellings the shared rank inquiry
+    // (``f2c::_f2c_array_rank``) reads, so SELECT RANK over a polymorphic
+    // array asks the object instead of needing a new case at the call site.
+    // A fixed-rank form answers from the template parameter (the same
+    // authority ``fortran_array::rank`` uses); only the rank-erased form
+    // reads the header field.
+    static constexpr int _f2c_rank = N;
+    int rank() const {
+        return N > 0 ? N : static_cast<int>(_rank);
+    }
 
     // The descriptor's storage, named as every other array container names
     // it, so the shared result/composer helpers can take it.  ``shape()``
@@ -954,12 +1348,31 @@ struct poly_array {
         return r;
     }
 
+    // The number of dimension entries THIS OBJECT carries.  A fixed-rank
+    // form's answer is its template parameter; the rank-erased form reads
+    // the header field the caller's own object wrote (``_rank`` sits at one
+    // offset for every N, and the caller always builds a fixed-rank one).
+    // Every shape walk below counts with this, never with ``N``: ``N == 0``
+    // would make each of them a no-op, which is how a rank-erased dummy's
+    // assignment wrote no extents at all.
+    int _nd() const { return N > 0 ? N : (static_cast<int>(_rank) > 0
+                                          ? static_cast<int>(_rank) : 0); }
+
     bool allocated() const { return _data != nullptr; }
+
+    // IS_CONTIGUOUS's answer for this descriptor (F2018 16.9.96): its
+    // elements are adjacent exactly when the recorded step is 1.  The one
+    // fact the caller's association states, kept here rather than assumed.
+    bool contiguous() const { return _stride == 1; }
+    // The step every element walk below (and the shared element-pointer
+    // helper) steps by — one spelling, so a reader and an accessor cannot
+    // disagree about the layout.
+    ptrdiff_t elem_stride() const { return _stride; }
 
     size_t capacity() const {           // element count (SIZE)
         if (_data == nullptr) return 0;
         size_t n = 1;
-        for (int d = 0; d < N; ++d) n *= static_cast<size_t>(_ext[d]);
+        for (int d = 0; d < _nd(); ++d) n *= static_cast<size_t>(_ext[d]);
         return n;
     }
     size_t count() const { return capacity(); }
@@ -984,7 +1397,7 @@ struct poly_array {
         _data = nullptr;
         type = nullptr;
         len = 0;
-        for (int d = 0; d < N; ++d) { _ext[d] = 0; _lb[d] = 1; }
+        for (int d = 0; d < _nd(); ++d) { _ext[d] = 0; _lb[d] = 1; }
         has_lower = false;
     }
 
@@ -995,16 +1408,17 @@ struct poly_array {
             type->destroy_array(_data);
         }
         _data = nullptr;
+        const int nd = _nd();
         int d = 0;
-        for (ptrdiff_t e : dims) { if (d < N) { _ext[d] = e; _lb[d] = 1; } ++d; }
-        for (; d < N; ++d) { _ext[d] = 1; _lb[d] = 1; }
+        for (ptrdiff_t e : dims) { if (d < nd) { _ext[d] = e; _lb[d] = 1; } ++d; }
+        for (; d < nd; ++d) { _ext[d] = 1; _lb[d] = 1; }
         has_lower = false;
         if (type != nullptr) _data = type->alloc_array(bytes());
         return 0;
     }
 
     void set_lbound(int d, ptrdiff_t v) {
-        if (d >= 0 && d < N) { _lb[d] = v; has_lower = true; }
+        if (d >= 0 && d < _nd()) { _lb[d] = v; has_lower = true; }
     }
 
     void set_type(const poly_type* t, size_t n = 0) { type = t; len = n; }
@@ -1024,7 +1438,7 @@ struct poly_array {
         _data = fresh;
         type = rhs.type;
         len = rhs.len;
-        for (int d = 0; d < N; ++d) {
+        for (int d = 0; d < _nd(); ++d) {
             _ext[d] = rhs._ext[d];
             _lb[d] = rhs._lb[d];
         }
@@ -1043,7 +1457,7 @@ struct poly_array {
         _data = src._data;
         type = src.type;
         len = src.len;
-        for (int d = 0; d < N; ++d) {
+        for (int d = 0; d < _nd(); ++d) {
             _ext[d] = src._ext[d];
             _lb[d] = src._lb[d];
         }
@@ -1070,11 +1484,30 @@ struct poly_array {
             type->destroy_array(_data);
         }
         type = tag;
+        // The storage allocated below is DENSE (this copy is
+        // element-by-element), so the descriptor states that whatever the
+        // SOURCE's association was — a materialized copy is contiguous by
+        // construction (F2018 15.5.5.2's temporary).
+        _stride = 1;
         len = (elen == POLY_LEN_FROM_VALUE) ? poly_first_elem_len(a)
                                             : elen;
-        for (int d = 0; d < N; ++d) {
+        // The SHAPE's rank: this object's when it has a compile-time one,
+        // else the SOURCE's — a rank-erased dummy takes the array's rank
+        // from the array it is assigned (F2018 10.2.1.3 makes the
+        // allocatable take the expression's shape, rank included).
+        const int nd = N > 0 ? N
+                             : static_cast<int>(_f2c_array_rank(a));
+        if (N == 0) _rank = nd;
+        for (int d = 0; d < nd; ++d) {
             _ext[d] = static_cast<ptrdiff_t>(a.extent(d));
             _lb[d] = static_cast<ptrdiff_t>(a.lbound(d));
+        }
+        // A rank-erased object may be assigned a LOWER-rank array than the
+        // last one it held, so the entries past the new rank are cleared.  A
+        // fixed-rank object's arrays hold exactly N entries and have nothing
+        // past them to touch.
+        if constexpr (N == 0) {
+            for (int d = nd; d < f2c_max_rank; ++d) { _ext[d] = 0; _lb[d] = 1; }
         }
         has_lower = true;
         if constexpr (std::is_same_v<SE, char>) {
@@ -1100,6 +1533,53 @@ struct poly_array {
         owns = true;
     }
 
+    // MOLD= from a TYPED array (F2018 9.7.1.2): the target takes the
+    // operand's SHAPE and the tag it names, and NONE of the operand's value
+    // — the storage is allocated and left uninitialized, exactly as a bare
+    // ``ALLOCATE(x(dims))`` leaves it.  Stated beside ``assign_from`` because
+    // the two differ in ONE thing (the copy), so a reader can see the rule
+    // rather than a second shape derivation.
+    //
+    // The tag and CHARACTER element length arrive from the lowering for the
+    // same reason they do there: the operand's Fortran type is the
+    // lowering's fact.
+    template<typename A>
+    void mould_from(const A& src, const poly_type* tag,
+                    size_t elen = POLY_LEN_FROM_VALUE) {
+        const auto& a = poly_arr_of(src);
+        if (_data != nullptr && type != nullptr && owns) {
+            type->destroy_array(_data);
+        }
+        type = tag;
+        // The storage this allocates is DENSE — MOLD= copies no value, it
+        // just takes the operand's TYPE PARAMETERS and shape — so the
+        // descriptor states that whatever the source's association was.
+        _stride = 1;
+        len = (elen == POLY_LEN_FROM_VALUE) ? poly_first_elem_len(a) : elen;
+        // The rank: this object's when it has a compile-time one, else the
+        // SOURCE's — a rank-erased target takes the rank of the array it was
+        // moulded from, exactly as ``assign_from`` states.
+        const int nd = N > 0 ? N : static_cast<int>(_f2c_array_rank(a));
+        if (N == 0) _rank = nd;
+        for (int d = 0; d < nd; ++d) {
+            _ext[d] = static_cast<ptrdiff_t>(a.extent(d));
+            _lb[d] = static_cast<ptrdiff_t>(a.lbound(d));
+        }
+        if constexpr (N == 0) {
+            for (int d = nd; d < f2c_max_rank; ++d) { _ext[d] = 0; _lb[d] = 1; }
+        }
+        has_lower = true;
+        _data = type->alloc_array(bytes());
+        owns = true;
+    }
+
+    // MOLD= from ANOTHER polymorphic array: the operand's dynamic type is a
+    // run-time fact its own descriptor states, so the tag travels with it
+    // and nothing about the operand's value does.
+    void mould_from(const poly_array& src) {
+        mould_from(src, src.type, src.len);
+    }
+
     // A scalar ELEMENT as a non-owning ``poly`` (``a(i)`` outside a guard):
     // shares the element's storage and tag, so passing it to a class(*)
     // dummy, or copying it, is the same value.
@@ -1112,7 +1592,13 @@ struct poly_array {
             step *= _ext[d];
         }
         poly r;
-        r.data = static_cast<char*>(_data) + static_cast<size_t>(off) * stride();
+        // ``off`` counts ELEMENTS along the association's own walk; a stepped
+        // association's elements are ``_stride`` of them apart, so the byte
+        // offset scales with the step (the dense case is the same product
+        // with 1).
+        r.data = static_cast<char*>(_data)
+                 + static_cast<size_t>(off) * stride()
+                   * static_cast<size_t>(_stride);
         r.type = type;
         r.len = len;
         r.owns = false;
@@ -1132,10 +1618,17 @@ struct poly_array {
         r.len = len;
         r._lb[0] = 1;
         r.has_lower = false;
-        if (st == 1) {
+        // The step an ELEMENT of this association is away from the previous
+        // one, in elements of the descriptor's array: the base association
+        // may itself be stepped (``p => v(1:10:3)``), and a section of it
+        // scales that step rather than replacing it.
+        const int out_st = st * static_cast<int>(_stride);
+        if (out_st == 1) {
             r._data = static_cast<char*>(_data) +
-                      static_cast<size_t>(lo - lb) * stride();
+                      static_cast<size_t>(lo - lb) * stride()
+                        * static_cast<size_t>(_stride);
             r._ext[0] = hi - lo + 1;
+            r._stride = 1;
             r.owns = false;
         } else {
             const int n = (hi - lo) / st + 1;
@@ -1146,10 +1639,14 @@ struct poly_array {
             for (int i = 0; i < n; ++i) {
                 std::memcpy(buf + static_cast<size_t>(i) * esz,
                             static_cast<char*>(_data) +
-                                static_cast<size_t>((lo - lb) + i * st) * esz,
+                                static_cast<size_t>((lo - lb) + i * st)
+                                * esz * static_cast<size_t>(_stride),
                             esz);
             }
             r._data = buf;
+            // The copy above is ELEMENT BY ELEMENT into adjacent storage, so
+            // the result is dense whatever the source's association was.
+            r._stride = 1;
             r.owns = true;
         }
         return r;
@@ -1193,7 +1690,13 @@ struct poly_array {
             dims[d] = static_cast<int>(_ext[d]);
             lbs[d] = static_cast<int>(_lb[d]);
         }
-        return arr<T, N>(static_cast<T*>(_data), dims, lbs);
+        // The association's own ELEMENT STEP travels into the view: a
+        // SELECT TYPE branch's associate name designates the SAME elements
+        // the selector does (F2018 11.1.3), so a view over a stepped
+        // association must walk them, not the adjacent ones (measured:
+        // gap_dg_is_contiguous_4's ``sub_star(2)``).
+        return arr<T, N>(static_cast<T*>(_data), dims, lbs,
+                         static_cast<int>(_stride));
     }
 };
 
@@ -1214,6 +1717,10 @@ inline void ptr_array_bind_section(ptr_array<T>& p, const poly_array<N>& s) {
     p.data_ = n > 0 ? static_cast<T*>(s.data()) : nullptr;
     p.size_ = n;
     p.owns_ = false;
+    // A SECTION is an ASSOCIATION: the status is its own fact (F2018 16.9.160
+    // p1 — a zero-SIZED target is associated with no element address), not
+    // ``data_ != nullptr``.  See the arr overload in array_v2.h.
+    p.assoc_ = true;
     p.stride_ = 1;
     p.lb_ = 1;
     p.lbs_[0] = 1;
@@ -1267,108 +1774,6 @@ inline void poly_move_alloc(A& from, poly_array<N>& to, const poly_type* tag) {
     from.deallocate();
 }
 
-// The array-shaped surface the view builder reads, whichever container the
-// actual is: an owning ``arr`` answers ``to_arr()`` with itself, while a
-// ``ptr_array``/descriptor answers the same members directly.
-template<typename A, typename = void>
-struct poly_has_to_arr : std::false_type {};
-template<typename A>
-struct poly_has_to_arr<A, std::void_t<decltype(
-    std::declval<const A&>().to_arr())>> : std::true_type {};
-
-// A native-descriptor mirror (``fortran_array``) spells its element pointer
-// ``base()`` and its own ``to_arr()`` is a COPY.  Taking the copy would leave
-// the view pointing at a temporary that dies with this expression, so the
-// pointer accessor is preferred whenever the object has one.
-template<typename A, typename = void>
-struct poly_has_base : std::false_type {};
-template<typename A>
-struct poly_has_base<A, std::void_t<decltype(
-    std::declval<const A&>().base())>> : std::true_type {};
-
-template<typename A>
-inline decltype(auto) poly_arr_of(const A& src) {
-    if constexpr (poly_has_base<A>::value) {
-        return (src);
-    } else if constexpr (poly_has_to_arr<A>::value) {
-        return src.to_arr();
-    } else {
-        return (src);
-    }
-}
-
-// The FIRST element of the object ``poly_arr_of`` returned — the source of
-// the storage-unit type ``assign_from`` derives (``base()`` for a
-// native-descriptor mirror, ``data()`` for an ``arr``/view).
-template<typename A>
-inline decltype(auto) poly_first_ref(const A& a) {
-    if constexpr (poly_has_base<A>::value) {
-        return a.base()[0];
-    } else {
-        return a.data()[0];
-    }
-}
-
-// The element pointer of the object ``poly_arr_of`` returned.
-// Whether the object's ``to_arr()`` hands back the storage ITSELF (a
-// reference — ``arr`` returns ``*this``) rather than a materialized copy (a
-// section view returns a value).  A pointer into a copy dies with the full
-// expression, so only a reference may back a non-owning view.
-template<typename A, typename = void>
-struct poly_to_arr_is_ref : std::false_type {};
-template<typename A>
-struct poly_to_arr_is_ref<A, std::void_t<decltype(
-    std::declval<const A&>().to_arr())>>
-    : std::is_reference<decltype(std::declval<const A&>().to_arr())> {};
-
-// The object whose storage a view may point at: one that states its own
-// element pointer (``base()``, the native descriptor mirror) or whose
-// ``to_arr()`` is the object itself.
-template<typename A>
-struct poly_storage_in_place
-    : std::integral_constant<bool,
-          poly_has_base<A>::value || poly_to_arr_is_ref<A>::value> {};
-
-template<typename A>
-inline const void* poly_data_of(const A& a) {
-    if constexpr (poly_has_base<A>::value) {
-        return static_cast<const void*>(a.base());
-    } else {
-        return static_cast<const void*>(a.data());
-    }
-}
-
-// A view of a flat CHARACTER buffer (``fstrs_view``) states its element
-// length directly; every other array states it through its element type.
-template<typename A, typename = void>
-struct poly_has_len_fn : std::false_type {};
-template<typename A>
-struct poly_has_len_fn<A, std::void_t<decltype(
-    std::declval<const A&>().len())>> : std::true_type {};
-
-// The element COUNT of the object ``poly_arr_of`` returned — ``arr`` and the
-// views spell it ``capacity()``, the native descriptor mirror ``size()``.
-template<typename A>
-inline size_t poly_count_of(const A& a) {
-    if constexpr (poly_has_base<A>::value) {
-        return static_cast<size_t>(a.size());
-    } else {
-        return static_cast<size_t>(a.capacity());
-    }
-}
-
-template<typename A>
-inline size_t poly_first_elem_len(const A& a) {
-    if (poly_count_of(a) == 0) return 0;
-    if constexpr (poly_has_len_fn<A>::value) {
-        return a.len();
-    } else if constexpr (poly_has_base<A>::value) {
-        return poly_value_len(a.base()[0]);
-    } else {
-        return poly_value_len(a.data()[0]);
-    }
-}
-
 // Build the descriptor a concrete array actual crosses as (a COPY: an
 // array-valued actual is associated through a temporary, F2018 15.5.5.2).
 template<int N, typename A>
@@ -1382,6 +1787,36 @@ inline poly_array<N> make_poly_array(
     for (int d = 0; d < N && li != lbs.end(); ++d) p._lb[d] = *li++;
     return p;
 }
+
+// A descriptor for a SCALAR actual bound to an ASSUMED-RANK ``class(*)``
+// dummy (``class(*), dimension(..)``).  The dummy's C++ slot is the
+// tag-carrying ARRAY descriptor — the rank-erased ``poly_array<0>``, whose
+// rank comes from the object's header and which may describe a rank-0
+// value — so a scalar crosses as that descriptor holding the value, never
+// as the scalar ``poly`` above: the callee reads the slot as a
+// ``poly_array<0>``, and a ``poly`` is a different object (F2018 15.5.5.2:
+// the dummy's rank IS the actual's, and a scalar's rank is 0).
+//
+// The value is allocated from its tag, exactly as ``make_poly`` does — one
+// element, no dimensions — and the descriptor reports rank 0 because
+// ``_rank`` is 0 and ``capacity()`` is 1 over zero dimensions.
+template<typename T>
+inline poly_array<0> make_poly_scalar(const T& v, const poly_type* tag,
+                                      size_t n = POLY_LEN_FROM_VALUE) {
+    poly_array<0> p;
+    p.set_type(tag, n == POLY_LEN_FROM_VALUE ? poly_value_len(v) : n);
+    p._rank = 0;
+    p.owns = true;
+    poly tmp = make_poly(v, tag, n);
+    // TAKEOVER, not a copy: the boxed value's storage becomes the
+    // descriptor's, and the temporary gives up ownership so its destructor
+    // leaves the block alone.
+    p._data = tmp.data;
+    tmp.data = nullptr;
+    tmp.owns = false;
+    return p;
+}
+
 
 // ``p => target`` where ``p`` is a ``CLASS(*), POINTER :: p(:)`` and the
 // target is an ARRAY DESIGNATOR (F2018 10.2.2): the descriptor SHARES the
@@ -1432,6 +1867,14 @@ inline poly_array<N> poly_array_view(
     }
     const auto& a = poly_arr_of(src);
     poly_array<N> p;
+    // The association's ELEMENT STEP travels with it: the actual may be a
+    // stepped section's pointer, and F2018 15.5.2.4 makes the dummy denote
+    // that actual's elements, not a dense copy of them (measured:
+    // gap_dg_is_contiguous_4's ``sub_star``, where the callee answered
+    // present-and-contiguous for a stride-3 association).  Read from the
+    // OBJECT by the same helper the caller uses for the native descriptor —
+    // one answer, two descriptors.
+    p._stride = elem_stride_of(a);
     p._data = const_cast<void*>(poly_data_of(a));
     p.type = tag;
     p.len = (elen == POLY_LEN_FROM_VALUE) ? poly_first_elem_len(a)
@@ -1543,6 +1986,48 @@ inline bool poly_class_is(const class_desc<T>& p, const poly_type* guard,
     return false;
 }
 
+// ── Dynamic dispatch (DEFERRED type-bound bindings) ────────────
+//
+// ``o%name(...)`` where ``name`` is declared ``PROCEDURE(iface), DEFERRED``
+// (F2018 R446): the binding names an INTERFACE, so which procedure the
+// reference reaches is decided by the OBJECT's dynamic type (15.5.2.4) —
+// the same rule SELECT TYPE applies, and answered from the same tag.  The
+// walk is up the EXTENDS chain because a binding is INHERITED (7.5.1): a
+// descendant that does not override ``name`` implements it at the address
+// its ancestor's declaration states.
+//
+// One lookup for every polymorphic representation, because the question —
+// "the object's dynamic type" — is one question and each representation
+// keeps the tag in its own field.
+inline void* poly_binding_addr(const poly_type* tag, const char* name) {
+    if (tag == nullptr || name == nullptr) return nullptr;
+    if (!poly_tag_matches(tag)) return nullptr;
+    for (const poly_type* t = tag; t != nullptr; t = t->extends) {
+        for (size_t k = 0; k < t->n_bindings; ++k) {
+            if (t->bindings[k].name != nullptr
+                    && std::strcmp(t->bindings[k].name, name) == 0)
+                return t->bindings[k].addr;
+        }
+    }
+    return nullptr;
+}
+
+inline void* poly_binding_addr(const poly& p, const char* name) {
+    return poly_binding_addr(p.type, name);
+}
+
+template<int N>
+inline void* poly_binding_addr(const poly_array<N>& p, const char* name) {
+    return poly_binding_addr(p.type, name);
+}
+
+template<typename T>
+inline void* poly_binding_addr(const class_desc<T>& p, const char* name) {
+    // An untagged descriptor's dynamic type IS its declared type — the only
+    // type such a descriptor knows (see ``class_desc::assign_from``).
+    return poly_binding_addr(p.type_info ? p.type_info : tag_of<T>(), name);
+}
+
 // ── Intrinsic support ──────────────────────────────────────────
 
 // ALLOCATED() of a polymorphic entity (F2018 16.9.16).
@@ -1582,6 +2067,26 @@ inline f2c_l4 associated(const class_desc<T>& p) {
     return p.data != nullptr ? F2C_TRUE4 : F2C_FALSE4;
 }
 
+// ASSOCIATED(pointer, target) — the TWO-argument inquiry (F2018 16.9.160).
+// The TARGET must be "allowable as the data-target in a pointer assignment"
+// (10.2.2), and a polymorphic pointer is: two pointers are associated when
+// they designate the same object, which is a comparison of the descriptors'
+// DATA words, never of the descriptor objects.  A disassociated operand is
+// associated with nothing, so ``p`` holding a target is part of the answer
+// rather than a redundant guard — the same rule the typed descriptor's
+// overload states.
+//
+// The target is taken by ``const&`` because the reference may be an
+// EXPRESSION (a function result), and binding a prvalue to the parameter is
+// exactly what makes ``associated(p, f())`` expressible; its lifetime spans
+// the call.
+template<typename T>
+inline f2c_l4 associated(const class_desc<T>& p,
+                         const class_desc<T>& target) {
+    return (p.data != nullptr && p.data == target.data)
+               ? F2C_TRUE4 : F2C_FALSE4;
+}
+
 // LEN() of a polymorphic CHARACTER value: the descriptor's length word.
 template<typename R>
 inline R len(const poly& p) {
@@ -1595,6 +2100,14 @@ inline arr<R, 1> shape(const poly_array<N>& a) {
     for (int d = 0; d < N; ++d) r(d + 1) = static_cast<R>(a._ext[d]);
     return r;
 }
+
+// RANK() of a polymorphic array.  The descriptor's own answer, not the
+// template parameter: a rank-erased ``poly_array<0>`` (an assumed-rank
+// ``class(*), dimension(..)`` dummy) states the ACTUAL's rank, which only the
+// object knows.  Stated here beside ``shape``/``size`` because it is one of
+// the same family of inquiries over this descriptor.
+template<int N>
+inline int rank(const poly_array<N>& a) { return a.rank(); }
 
 template<typename R = f2c_i4, int N>
 inline R size(const poly_array<N>& a, int dim = 0) {

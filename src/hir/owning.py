@@ -126,6 +126,93 @@ def descriptor_element_type(t: Any) -> Any:
     return t
 
 
+def member_base_is_polymorphic(target: Any, lookup: Any,
+                               rendered_as: Optional[str] = None) -> bool:
+    """Whether a member access's TARGET designates a POLYMORPHIC entity.
+
+    ``class(t) :: x`` is the tag-carrying descriptor ``f2c::class_desc<t>``,
+    whose components are the DECLARED type's (F2018 7.5.1) — reached through
+    the descriptor's ``data``, never through a member of the descriptor
+    itself.  Every renderer of ``x%c`` therefore has to make the same
+    decision, and it has two independent sources for it:
+
+    * the target NODE's resolved ``cpp_type`` — present once
+      ``ExprTypeResolutionPass`` has typed it, and for any base reached
+      through an already-typed expression (a SELECT TYPE view, an element of
+      a polymorphic array);
+    * the SYMBOL's ``is_polymorphic`` flag — the declaration's own fact
+      (``ast_to_hir``), which is the one that survives when the node carries
+      no type.  It is needed as well as the type because ``CLASS(t)`` and
+      ``TYPE(t)`` state the same declared type NAME — only the attribute
+      says which object the entity becomes.
+
+    Two renderers asked this question and read different halves: the
+    declaration renderer (``hir.dim_expr``) read both, and the expression
+    renderer (``lowering.expr_hir._lower_member_access``) read only the
+    node's type.  One function then, in ``src/hir/``, because the two sit in
+    layers that may not import each other (the same reason as the rest of
+    this module).
+
+    THE SCOPE IS THE AUTHORITY.  When a *lookup* is supplied it is the symbol
+    table of the scope the reference is being RENDERED IN, and a name it
+    cannot resolve is not that scope's object at all — so the answer is
+    False and the node's ``cpp_type`` is not consulted.  That ordering
+    matters for a CROSS-SCOPE rendering: an array-valued function's result
+    extent is written in the CALLEE's scope (``dimension(self%n)`` with
+    ``class(t) :: self``) and rendered at the CALL SITE, where ``self`` has
+    been substituted by the actual the caller bound to it.  Reading the
+    node's type there applied the CALLEE's descriptor reach to the CALLER's
+    object, emitting ``data.data->n_foo_s`` for a concrete ``type(data_t)``
+    actual (measured: gap_dg_pr92586).  A base that reaches here as a
+    non-name (a nested member access, an element) has no symbol to look up
+    and keeps the type test, which is the only statement it has.
+
+    THE NODE'S OWN TYPE WINS.  ``ExprTypeResolutionPass`` types a reference
+    in the scope it is WRITTEN in, so the node's ``cpp_type`` already reflects
+    a SELECT TYPE branch's typed view (F2018 11.1.3 re-binds the associate
+    name, and the bound reference is the guard's concrete type there).  Asking
+    the SYMBOL table first would answer for the SELECTOR instead and put a
+    ``.data`` reach on the typed view — the symbol is the declaration's fact
+    about the OBJECT, not about a name that the construct has re-bound.  The
+    symbol is therefore read only when the node carries no type at all, which
+    is the case a declaration renderer has (it walks the HIR, not a typed
+    expression).
+
+    ``rendered_as`` is the C++ text the base will be SPELLED as, when that is
+    not simply its own name.  That happens for a SUBSTITUTION: an
+    array-valued result's extent is written against the CALLEE's dummies and
+    rendered at the CALL SITE with each dummy replaced by the actual bound to
+    it, so the text may also be an EXPRESSION (``self.data->foo(ith)``).  The
+    object being reached is then the CALLER's, and only this table describes
+    it — the callee's declared ``class(t)`` dummy does not.  Answering from
+    the node's type there applied the callee's descriptor reach to the
+    caller's object (measured: gap_dg_pr92586, ``data->n_foo_s`` for a
+    ``type(data_t)`` actual).
+    """
+    name = (getattr(target, 'name', '') or '').lower()
+    if rendered_as is not None and rendered_as != name:
+        # Ask about the SUBSTITUTE, never the original name: the emitted text
+        # is a different object, and the original name is the CALLEE's (which
+        # may share a spelling with a caller-scope variable that is a
+        # different entity altogether).  A substitute that is not an
+        # identifier — ``self.data->foo(ith)`` — cannot be found and needs no
+        # reach here: its own lowering already chose one.
+        sym = lookup(rendered_as.lower()) if lookup is not None else None
+        if sym is None:
+            return False
+        return bool(getattr(sym, 'is_polymorphic', False)) \
+            or is_polymorphic_descriptor(getattr(sym, 'cpp_type', None))
+    node_type = getattr(target, 'cpp_type', None)
+    if node_type is not None:
+        return is_polymorphic_descriptor(node_type)
+    if lookup is not None and name:
+        sym = lookup(name)
+        if sym is not None:
+            return bool(getattr(sym, 'is_polymorphic', False)) \
+                or is_polymorphic_descriptor(getattr(sym, 'cpp_type', None))
+    return False
+
+
 def is_assumed_shape_decl(sym: Any) -> bool:
     """Whether a ``:`` dimension on *sym* is an ASSUMED shape, not a deferred one.
 
@@ -155,3 +242,50 @@ def is_assumed_shape_decl(sym: Any) -> bool:
         return True
     return not (getattr(sym, 'is_allocatable', False)
                 or getattr(sym, 'is_f90_pointer', False))
+
+
+def declaration_shape_type(t: Any, is_dummy_here: bool,
+                           own_param_type: Any = None) -> Any:
+    """*t* as the type a DECLARATION of the current procedure may state.
+
+    An ASSUMED-SHAPE array is a property of a DUMMY (F2018 8.5.8.2: the
+    shape comes from the caller), so it and "is a dummy of THIS procedure"
+    are the same fact stated twice.  An ENTRY's declaration block is the
+    parent unit's and ``hu.params`` is shared by every entry, so both
+    directions of that mismatch occur and each needs the OTHER spelling:
+
+    * a name this procedure does NOT take as a dummy but whose type says
+      assumed shape — the type describes a SIBLING entry's dummy, and for
+      this scope the object is a local of that shape: the owning descriptor,
+      which always exists and starts unallocated.  The assumed-shape spelling
+      is a reference bound to the caller's descriptor and cannot be
+      constructed at all, so leaving it emits an initializer it has no
+      constructor for (``b(0)``, "no matching function for call to
+      f2c::fortran_array<int, 1>::fortran_array(int)").
+    * a name this procedure DOES take as a dummy, whose inherited type states
+      a DEFERRED shape (``:`` on a local ALLOCATABLE — the parent was lowered
+      as an owning object).  ``own_param_type`` is the real signature's own
+      answer, and it is used, because the parameter's representation is
+      decided by the ABI, not by the block it was declared in.
+
+    Both producers ask THIS function — an ENTRY's inherited-param pass and
+    the parent body's declaration loop — so a declaration and the object it
+    initializes cannot be spelled by two different rules.
+
+    *is_dummy_here* is the caller's answer to "is this name a dummy of the
+    procedure being declared", read from that scope's own dummy list — never
+    from the shared ``hu.params``, which is exactly the set that is wrong
+    here.  Measured: gap_dg_entry_3 (``foo``'s ``b`` and ``bar``'s ``a``,
+    the two directions of one defect).
+    """
+    from src.cpp_ir.cpp_types import CppArrayType
+    if not isinstance(t, CppArrayType):
+        return t
+    if is_dummy_here:
+        if own_param_type is not None:
+            return own_param_type
+        return t
+    if t.is_assumed_shape:
+        from dataclasses import replace
+        return replace(t, is_assumed_shape=False, owning_descriptor=True)
+    return t

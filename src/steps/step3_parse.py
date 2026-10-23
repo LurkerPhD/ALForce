@@ -14,74 +14,13 @@ from src.parser.parser import FortranParser, ParseError
 
 
 def ast_to_dict(node: Any) -> Any:
-    """Convert an AST node to a JSON-serializable dict."""
-    if node is None:
-        return None
+    """Convert an AST node to a JSON-serializable dict.
 
-    if isinstance(node, (list, tuple)):
-        return [ast_to_dict(n) for n in node]
-
-    if not hasattr(node, "__dict__") and not isinstance(node, dict):
-        return node
-
-    if hasattr(node, "__dataclass_fields__"):
-        return _dataclass_to_dict(node)
-    if hasattr(node, "__dict__"):
-        return _plain_to_dict(node)
-    if isinstance(node, dict):
-        return {k: ast_to_dict(v) for k, v in node.items()}
-    return {}
-
-
-def _dataclass_to_dict(node: Any) -> Dict[str, Any]:
-    """Serialize a dataclass AST node (declared fields + dynamic attrs)."""
-    # Use __type__ if set in __dict__ (e.g. PAUSE), else use class name.
-    result = {"__type__": node.__dict__.get("__type__", type(node).__name__)}
-    for field_name in node.__dataclass_fields__:
-        value = getattr(node, field_name)
-        if field_name == "node_type":
-            if value is not None:
-                result["node_type"] = value.value if hasattr(value, 'value') else value
-            continue
-        if isinstance(value, (list, tuple)):
-            result[field_name] = [ast_to_dict(v) for v in value]
-        elif isinstance(value, (set, frozenset)):
-            result[field_name] = [ast_to_dict(v) for v in value]
-        elif hasattr(value, "__dataclass_fields__"):
-            result[field_name] = ast_to_dict(value)
-        elif isinstance(value, dict):
-            result[field_name] = ast_to_dict(value)
-        else:
-            result[field_name] = value
-    # Dynamic attributes set at runtime (e.g. loop_name on EXIT/CYCLE nodes)
-    # live in __dict__ but are not declared dataclass fields.
-    for key, value in node.__dict__.items():
-        if key in node.__dataclass_fields__ or key in result:
-            continue
-        if key == "node_type":
-            continue
-        if isinstance(value, (list, tuple)):
-            result[key] = [ast_to_dict(v) for v in value]
-        elif hasattr(value, "__dataclass_fields__") or hasattr(value, "__dict__"):
-            result[key] = ast_to_dict(value)
-        else:
-            result[key] = value
-    return result
-
-
-def _plain_to_dict(node: Any) -> Dict[str, Any]:
-    """Serialize a plain (non-dataclass) AST node with ``__dict__``."""
-    result = {}
-    for key, value in node.__dict__.items():
-        if key == "node_type":
-            result["node_type"] = value.value if hasattr(value, 'value') else value
-        elif isinstance(value, (list, tuple)):
-            result[key] = [ast_to_dict(v) for v in value]
-        elif hasattr(value, "__dataclass_fields__") or hasattr(value, "__dict__"):
-            result[key] = ast_to_dict(value)
-        else:
-            result[key] = value
-    return result
+    The SHAPE is ``ast_nodes.ast_node_to_dict``'s (stated once, beside the
+    classes it describes); this is the entry the parse step publishes under.
+    """
+    from src.ast_nodes import ast_node_to_dict
+    return ast_node_to_dict(node)
 
 
 def parse_file(file_text: str, source_file: str, free_format: bool) -> dict:

@@ -124,7 +124,31 @@ def module_proc_owner(name: str, ctx: Any, declaring_module: str = "") -> str:
         owner = ctx.module_rename_owner.get((name, orig))
         if owner:
             return owner
-    # 2a. The name is a procedure of the CALLING unit's OWN module.  The flat
+    # 2a. The module this unit's own USE association imported the name FROM.
+    # That is what Fortran name resolution binds (F2018 11.2.2), and it is
+    # the only answer that survives two modules exporting one name: the flat
+    # map below keeps ONE owner per bare name, so every caller of ``func``
+    # reached the same module even though each unit had ``use``d its own
+    # (gap_dg_entry_14).  ``module_proc_imports`` holds one owner per
+    # spelling by construction; an ambiguous import is absent from it.
+    #
+    # USE association outranks HOST association, so this is asked BEFORE the
+    # own-module membership below (F2018 19.3.1: the host scoping unit is
+    # consulted only when the reference is not otherwise resolved — "if (1),
+    # (2) and (3) do not apply, if the scoping unit has a host scoping unit").
+    # A module procedure calls ``fun`` with ``use m`` in scope while its OWN
+    # module ``m2`` also contains a ``fun``: the used one is meant, and
+    # answering with the host's called the wrong body — the exact defect
+    # gap_dg_use_13 is a regression test for (PR44360, "the used subroutine
+    # was not the use-associated but the host associated one"; its reference
+    # run reaches no STOP).
+    _imports = (getattr(ctx, 'module_proc_imports', None) or {}).get(
+        (ctx.file_id, (ctx.unit_name or "").lower()))
+    if _imports:
+        _owner = _imports.get(name.lower())
+        if _owner:
+            return _owner
+    # 2b. The name is a procedure of the CALLING unit's OWN module.  The flat
     # ``module_proc_map`` below holds ONE owner per bare name, so when two
     # modules each declare a procedure of the same name it answers with
     # whichever was built last — and a call written inside the other module
@@ -135,24 +159,14 @@ def module_proc_owner(name: str, ctx: Any, declaring_module: str = "") -> str:
     # both.  The per-module membership is the authority the flat map cannot
     # represent.  ``parent_unit_name`` is the containing module for a CONTAINS
     # procedure (the unit whose body is being lowered).
+    #
+    # Reached only when this unit did not USE-import the name, which is when
+    # host association is what the source means.
     _own_mod = (ctx.parent_unit_name or ctx.unit_name or "").lower()
     if _own_mod:
         _members = ctx.module_proc_members.get(_own_mod)
         if _members and name.lower() in _members:
             return _own_mod
-    # 2b. The module this unit's own USE association imported the name FROM.
-    # That is what Fortran name resolution binds (F2018 11.2.2), and it is
-    # the only answer that survives two modules exporting one name: the flat
-    # map below keeps ONE owner per bare name, so every caller of ``func``
-    # reached the same module even though each unit had ``use``d its own
-    # (gap_dg_entry_14).  ``module_proc_imports`` holds one owner per
-    # spelling by construction; an ambiguous import is absent from it.
-    _imports = (getattr(ctx, 'module_proc_imports', None) or {}).get(
-        (ctx.file_id, (ctx.unit_name or "").lower()))
-    if _imports:
-        _owner = _imports.get(name.lower())
-        if _owner:
-            return _owner
     return ctx.module_proc_map.get(resolve_rename(name, ctx), "")
 
 

@@ -104,7 +104,17 @@ struct scalar_ptr {
     // instantiated only for a differing one, and a target that cannot
     // convert to ``T&`` fails to compile at the call — which is the right
     // answer for an association Fortran does not allow.
-    template<typename U>
+    // The EXTENDS case only.  The constraint is the Fortran rule itself
+    // (F2018 10.2.2: the target's declared type is the pointer's type or an
+    // extension of it), so ``U*`` must actually convert to ``T*``.  Without
+    // it this template is an EXACT match for every unrelated pointer —
+    // ``p = "abc"`` on a ``scalar_ptr<fstring<3>>`` bound ``const char*``
+    // here and then failed inside the body, instead of letting the CHARACTER
+    // value convert to ``T`` and reach the intrinsic-assignment overload
+    // (measured: gap_dg_allocatable_scalar_8/12, gap_dg_move_alloc_19,
+    // gap_dg_value_optional_1).
+    template<typename U,
+             std::enable_if_t<std::is_convertible_v<U*, T*>, int> = 0>
     scalar_ptr& operator=(U* p) {
         ptr_ = p ? &static_cast<T&>(*p) : nullptr;
         owned_ = false; return *this;

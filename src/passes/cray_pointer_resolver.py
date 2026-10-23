@@ -32,7 +32,8 @@ class CrayPointerResolverPass(Pass):
     output_type = dict
     requires: Set[str] = {"_cray_pointer_map", "global_symbols"}
     produces: Set[str] = {"global_symbols", "cray_pointer_names",
-                          "cray_pointee_names", "cray_ptr_to_pointees"}
+                          "cray_pointee_names", "cray_ptr_to_pointees",
+                          "cray_ptr_to_pointees_by_unit"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         cray_map = ctx._cray_pointer_map
@@ -41,10 +42,21 @@ class CrayPointerResolverPass(Pass):
 
         self._dc = DiagnosticCollector()
         gs = ctx.global_symbols
+        # (unit, pointer) → pointees, taken from the POINTER statements
+        # THEMSELVES.  This is the authority the per-unit question needs and
+        # it is only available here: ``cray_map`` is keyed by the unit that
+        # WROTE each statement, while the symbol the annotation below lands on
+        # is decided by where the pointee happened to be declared — a bare
+        # ``EXTERNAL`` pointee has only a GLOBAL symbol, so reading the unit
+        # back off the symbol loses it.
+        ptr_to_pointees_by_unit: Dict[tuple, Set[str]] = {}
         # The map is keyed by (unit, pointee) so that same-named pointees in
         # different program units annotate their OWN scope's symbol instead of
         # whichever scope happens to win the flat lookup.
         for (uname, pointee_name), ptr_name in cray_map.items():
+            ptr_to_pointees_by_unit.setdefault(
+                ((uname or "").lower(), ptr_name.lower()),
+                set()).add(pointee_name.lower())
             gs.set_current_unit(uname or None)
             sym = gs.lookup_current(pointee_name.lower())
             if sym is None:
@@ -100,12 +112,26 @@ class CrayPointerResolverPass(Pass):
             name for _unit, name, sym in _each_scope
             if sym.is_cray_pointee and sym.cray_pointer_name
         }
+        # …and the same relation PER UNIT.  A POINTER statement is what
+        # introduces its pointee into the declaring unit (R853), so "which
+        # pointees does THIS unit have?" is answerable only from that unit's
+        # own declarations — never from a project-wide name set.  Collapsing
+        # the map to ``pointer -> pointees`` dropped exactly that, and the
+        # consumer (``decl_hir._cray_extra_ptr_decls``) then fell back to
+        # asking whether the pointee NAME happened to have a symbol in the
+        # unit scope.  A pointee declared only by a bare ``EXTERNAL`` has a
+        # GLOBAL symbol and no unit-scope one (``integer, external :: fnpte``
+        # creates a local; ``external subpte`` does not), so the pointer to
+        # it was left undeclared while its sibling was not — one unit, two
+        # pointees, opposite answers (measured: gap_dg_cray_pointers_7's
+        # ``subptr``, "was not declared in this scope").
         ptr_to_pointees: Dict[str, Set[str]] = {}
         for _unit, name, sym in _each_scope:
             if sym.is_cray_pointee and sym.cray_pointer_name:
                 ptr_to_pointees.setdefault(
                     sym.cray_pointer_name.lower(), set()).add(name.lower())
         ctx.cray_ptr_to_pointees = ptr_to_pointees
+        ctx.cray_ptr_to_pointees_by_unit = ptr_to_pointees_by_unit
 
         return PassResult.success(input_data, diagnostics=self._dc)
 

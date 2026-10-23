@@ -334,10 +334,19 @@ struct part_ref_rows {
 };
 
 // ``part_ref_rows(a, acc_i, acc_c)`` — see the class comment.
+//
+// The base is a FORWARDING reference, because an I/O list may name an
+// ARRAY-VALUED expression (``write(u,'(...)') reshape(b(:), [2,6])%r``): the
+// value is materialized as a temporary and handed here directly, and a
+// ``Base&`` parameter refused the rvalue outright ("cannot bind non-const
+// lvalue reference ... to an rvalue", measured: gap_dg_reshape,
+// gap_dg_reshape_transpose_1).  The view keeps a POINTER to it, which is
+// valid for exactly as long as the temporary is — the enclosing full
+// expression, which is the whole statement that consumes the view.
 template<typename Base, typename... Accs>
-inline part_ref_rows<Base, Accs...> part_ref_rows_of(Base& base,
-                                                     Accs... accs) {
-    return part_ref_rows<Base, Accs...>(base, accs...);
+inline part_ref_rows<std::decay_t<Base>, Accs...> part_ref_rows_of(
+        Base&& base, Accs... accs) {
+    return part_ref_rows<std::decay_t<Base>, Accs...>(base, accs...);
 }
 
 // ── Comparison against a SCALAR ──────────────────────────────────

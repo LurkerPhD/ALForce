@@ -1319,6 +1319,17 @@ public:
     // statement's STAT= scope state, which lives in array_v2.h.
     int resize();
     int resize(size_t n);
+    // ``ALLOCATE(p)`` where *p* has the POINTER attribute.  The one rule that
+    // separates this entry point from ``resize()`` is F2018 9.7.1: a POINTER's
+    // re-ALLOCATE is NOT an error condition and its previous target stays
+    // allocated (another pointer may still designate it), so the old bytes are
+    // deliberately not released here — the same rule
+    // ``scalar_ptr::resize_ptr`` and ``class_desc::resize_ptr`` state.  The
+    // ALLOCATE statement chooses between the two entry points from the
+    // DECLARATION's attribute, so a type that offers only ``resize`` cannot
+    // serve both (`character(len=5), pointer :: c` → "no member named
+    // 'resize_ptr'").
+    int resize_ptr();
     // DEALLOCATE(p): release only what this pointer allocated; an
     // association to somebody else's target is left untouched (a
     // DEALLOCATE of it is not conforming).
@@ -2336,6 +2347,71 @@ inline size_t char_array_elem_len(const T& a) {
     return char_array_elem_len(a.data()[0]);
 }
 
+// A CHARACTER SECTION VALUE — ``cc(1:0)``, a ``slice_view<R>`` over a
+// deferred-length array.  It is not one of the storage-shaped views above
+// (no ``data()``/``extent(0)``), so the arm above cannot see it; it does
+// state the runtime's ONE materialization hook, ``to_arr()``, which every
+// array operand carries.  Materializing is free for a contiguous section —
+// the hook returns a non-owning view of the same storage — and the answer
+// is then the element answer for the materialized shape, so no second
+// spelling of "how wide is one element" is introduced.
+//
+// The gate excludes anything the arm above already answers, or the two
+// would be ambiguous for every type that states BOTH spellings.
+template <typename T, typename = void>
+struct _char_has_storage_face : std::false_type {};
+template <typename T>
+struct _char_has_storage_face<T, std::void_t<
+    decltype(std::declval<const T&>().data()),
+    decltype(std::declval<const T&>().extent(0))>> : std::true_type {};
+
+template <typename T, typename = decltype(
+    std::declval<const T&>().to_arr()),
+    std::enable_if_t<!_char_has_storage_face<T>::value, int> = 0>
+inline size_t char_array_elem_len(const T& a) {
+    auto av = a.to_arr();
+    return char_array_elem_len(av);
+}
+
+// ── SIZEOF / STORAGE_SIZE of a CHARACTER-array DESCRIPTOR ─────────────
+// ``array_intrinsics_v2.h`` owns both questions for the array-like shapes,
+// and its descriptor overloads read the element's BYTE SPAN — correct for
+// every element whose storage is a C++ object, and WRONG for a CHARACTER
+// one: the span of a deferred-length element is the width of the C++ string
+// object (32 for ``fstring_dyn``), not the LEN the ALLOCATE recorded. A
+// ``character(len=10), allocatable :: a(:)`` with 5 elements therefore
+// answered 160 bytes instead of 50, and the test that pins it
+// (gap_dg_pr98408's ``sizeof(a) .ne. 50``) failed.
+//
+// ``char_array_elem_len`` is the ONE authority for "how many characters is
+// one element", stated above for every character spelling, so these two
+// overloads only multiply by the element count. They are declared HERE
+// rather than beside the others because ``fstring``/``fstring_dyn`` and the
+// descriptor template must all be complete — and they are more specialized
+// than the generic descriptor overloads, so a fixed-length element
+// (``fstring<10>``) resolves to them as well, which is the same answer the
+// generic one would have given (10 bytes per element either way).
+template <size_t N, int Rank>
+inline size_t size_of(const fortran_array<fstring<N>, Rank>& a) {
+    return static_cast<size_t>(a.size()) * N;
+}
+
+template <int Rank>
+inline size_t size_of(const fortran_array<fstring_dyn, Rank>& a) {
+    return static_cast<size_t>(a.size()) * char_array_elem_len(a);
+}
+
+template <size_t N, int Rank>
+inline f2c_i8 storage_size(const fortran_array<fstring<N>, Rank>& a) {
+    (void)a;
+    return static_cast<f2c_i8>(N) * 8;
+}
+
+template <int Rank>
+inline f2c_i8 storage_size(const fortran_array<fstring_dyn, Rank>& a) {
+    return static_cast<f2c_i8>(char_array_elem_len(a)) * 8;
+}
+
 
 // ── The hidden result buffer of a CHARACTER-valued function call ──────
 // A Fortran function returning CHARACTER passes its result through a hidden
@@ -2465,6 +2541,19 @@ inline fstring_dyn char_array_flat(const Src& src) {
 
 template <int Rank>
 inline fstring_dyn char_array_flat(const fortran_array<fstring_dyn, Rank>& src) {
+    auto av = src.to_arr();
+    return char_array_flat(av);
+}
+
+// The SECTION form of the same copy-in temporary: ``call foo(cc(1:0))`` — a
+// ``slice_view`` over a deferred-length array — states the materialization
+// hook rather than the storage face, so the generic arm above cannot deduce
+// its element.  Materializing first is what the descriptor form above does
+// for exactly the same reason, and for a contiguous section it is free.
+template <typename Src,
+          typename = decltype(std::declval<const Src&>().to_arr()),
+          std::enable_if_t<!_char_has_storage_face<Src>::value, int> = 0>
+inline fstring_dyn char_array_flat(const Src& src) {
     auto av = src.to_arr();
     return char_array_flat(av);
 }
@@ -2920,6 +3009,17 @@ inline int fstring_view::resize(size_t n) {
     std::memset(fresh, ' ', n);
     release_owned();
     data_ = fresh; len_ = n; owned_ = fresh;
+    return 0;
+}
+// ALLOCATE(CHARACTER(LEN*) :: p) where p is a POINTER: the previous target
+// stays allocated (F2018 9.7.1), so unlike ``resize`` above this neither
+// reports the already-allocated condition nor releases the old bytes.
+inline int fstring_view::resize_ptr() {
+    const size_t n = len_ ? len_ : 1;
+    char* fresh = static_cast<char*>(std::malloc(n));
+    if (!fresh) return 1;
+    std::memset(fresh, ' ', n);
+    data_ = fresh; owned_ = fresh;
     return 0;
 }
 inline int fstring_view::deallocate() {
@@ -4037,13 +4137,48 @@ template<typename R = f2c_i4, size_t N, int ND>
 inline R len(const arr<fstring<N>, ND>&) {
     return static_cast<R>(N);
 }
+// ASSOCIATED of a deferred-length CHARACTER POINTER.
+//
+// ``character(len=:), pointer :: p`` is represented by this view, and its
+// association state is exactly the address the view holds: ``p => NULL()``
+// sets it to nullptr (see the null-assignment operators above) and
+// ``p => target`` binds the target's address and length.  F2018 16.9.160
+// asks only whether the pointer is associated with a target, so the answer is
+// that address — the same rule ``associated(const scalar_ptr<T>&)`` states
+// for the typed descriptors; this overload states it here because this view,
+// not ``scalar_ptr``, is what a deferred-length CHARACTER pointer IS.
+//
+// Without it the intrinsic has no candidate at all for a ``fstring_view``
+// operand (measured: gap_dg_optional_deferred_char_1's ``associated(err_msg2)``
+// after an assumed-length CHARACTER dummy came back), even though this class's
+// declaration comment says the overload exists.
+inline f2c_l4 associated(const fstring_view& p) {
+    return f2c_l4(p.data() != nullptr ? F2C_LOGICAL_TRUE_4 : 0);
+}
+// The TARGET form (F2018 16.9.160 p2): true when the pointer designates that
+// target — the two denote the same address.
+inline f2c_l4 associated(const fstring_view& p, const fstring_view& t) {
+    return f2c_l4(p.data() != nullptr && p.data() == t.data()
+                  ? F2C_LOGICAL_TRUE_4 : 0);
+}
 // LEN of a CHARACTER POINTER/ALLOCATABLE descriptor: the length parameter is
 // the OBJECT's DECLARATION (F2018 16.9.116 — LEN of a pointer is the length
 // of its declared type, not of the target), which the descriptor's own
 // ``len()`` member states; a disassociated pointer still answers it.  Same
 // rule as ``f2c::len(const scalar_ptr<T>&)`` in f2c_scalar_ptr.h would state,
 // placed here beside the other LEN overloads of the CHARACTER family.
-template<typename R = f2c_i4, typename T>
+// ``scalar_ptr<T>::len()`` is itself a template that exists ONLY for a
+// pointee that has a length (``f2c_scalar_ptr.h`` states that).  This free
+// overload must therefore carry the SAME constraint, or naming it at all
+// instantiates ``p.len()`` for a numeric pointee and the whole candidate set
+// fails to compile: ``scalar_ptr<int>::len()`` does not exist, and the error
+// surfaced as "no matching function for call to
+// ‘f2c::scalar_ptr<int>::len() const’" rather than as "LEN of a non-character
+// is not a thing" (measured: gap_dg_optional_absent_10, whose generic
+// ``character, pointer :: pp`` pair reaches LEN through the intrinsic's
+// overload set).
+template<typename R = f2c_i4, typename T,
+         typename = decltype(std::declval<const T&>().len())>
 inline R len(const scalar_ptr<T>& p) {
     return static_cast<R>(p.len());
 }

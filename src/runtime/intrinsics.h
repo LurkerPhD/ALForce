@@ -950,13 +950,27 @@ inline f2c_l4 associated(const f2c::ptr_array<T>& p,
                       ? F2C_LOGICAL_TRUE_4 : 0);
 }
 
-// The element pointer of an array-shaped object: ``data()`` for the
-// containers and views, ``base()`` for the native descriptor (whose ``data``
-// member is the compiler's FIELD, not an accessor — the one place this
-// runtime spells the element pointer differently).
+// The element pointer of an array-shaped object: ``first_elem()`` where the
+// type offers one (a SECTION — its first element in array element order,
+// which a strided section has even though it has no contiguous buffer),
+// ``data()`` for the containers and views, ``base()`` for the native
+// descriptor (whose ``data`` member is the compiler's FIELD, not an
+// accessor — the one place this runtime spells the element pointer
+// differently).
+//
+// ``first_elem()`` comes FIRST because the question below is IDENTITY: which
+// storage does this designator start at?  ``data()`` answers a different
+// question — "is this a buffer the element-reading intrinsics may walk?" — and
+// asserts for a strided section rather than answering it.
 template<typename A, typename = void>
 struct _array_elems {
-    static const void* get(const A& a) { return a.data(); }
+    template<typename B, typename = void>
+    struct pick { static const void* get(const B& b) { return b.data(); } };
+    template<typename B>
+    struct pick<B, std::void_t<decltype(std::declval<const B&>().first_elem())>> {
+        static const void* get(const B& b) { return b.first_elem(); }
+    };
+    static const void* get(const A& a) { return pick<A>::get(a); }
 };
 template<typename A>
 struct _array_elems<A, std::void_t<decltype(std::declval<const A&>().base())>> {

@@ -455,6 +455,137 @@ inline f2c_c8 operator/(f2c_c8 a, int s) { return {a.r / static_cast<f2c_r4>(s),
 inline f2c_c8 operator+(int s, f2c_c8 a) { return {static_cast<f2c_r4>(s) + a.r, a.i}; }
 inline f2c_c8 operator-(int s, f2c_c8 a) { return {static_cast<f2c_r4>(s) - a.r, -a.i}; }
 inline f2c_c8 operator*(int s, f2c_c8 a) { return {static_cast<f2c_r4>(s) * a.r, static_cast<f2c_r4>(s) * a.i}; }
+// ── Any OTHER integer width against a COMPLEX ────────────────────────
+// An -i8 build spells an INTEGER scalar `f2c_i8` (``int64_t``), which is
+// neither ``int`` nor a floating type.  With only the ``int`` forms above as
+// integer candidates, ``f2c_i8 * f2c_c8`` matched ``(int)``, ``(f2c_r4)`` and
+// ``(f2c_r8)`` equally well — each needs one conversion and the three are
+// equally ranked — so the expression was AMBIGUOUS and the TU did not
+// compile.  It compiled on -i4, where the scalar IS ``int``, which is what
+// made this a WIDTH-dependent build failure rather than an obvious one
+// (measured: gap_dg_array_constructor_34's ``-2 * pi * f2c_c8(0,1)``, and
+// gap_dg_pr69514_2 the same way).
+//
+// The rule is the one this header already states for the f2c_c16
+// constructors and operator=: a template that DEDUCES the argument's exact
+// type, so its conversion sequence is the identity — strictly better than
+// every non-template candidate, and no existing call changes meaning (cf.
+// the zblat3_64 ``f2c_c16``/``f2c_i8`` ambiguity it fixes).
+//
+// ALL FOUR OPERATORS are covered together, not just the reported one: after
+// ``*`` was fixed the same line failed on ``/``.  ``operator/(I, CT)`` needs
+// its own body regardless — INTEGER / COMPLEX is a full complex division,
+// not element-wise scaling — and it stayed ambiguous when only the scaling
+// forms were widened (caught by tests/runtime/complex_int_width_scaling.cpp).
+//
+// ``std::is_integral`` keeps a floating scalar off these: a REAL must keep
+// going through the ``f2c_r4``/``f2c_r8`` overloads, not truncate here.
+template<typename I,
+         typename = std::enable_if_t<std::is_integral<I>::value>,
+         typename = std::enable_if_t<!std::is_same_v<I, int>>>
+inline f2c_c8 operator*(I s, f2c_c8 a) {
+    const f2c_r4 c = static_cast<f2c_r4>(s);
+    return {c * a.r, c * a.i};
+}
+template<typename I,
+         typename = std::enable_if_t<std::is_integral<I>::value>,
+         typename = std::enable_if_t<!std::is_same_v<I, int>>>
+inline f2c_c8 operator*(f2c_c8 a, I s) {
+    const f2c_r4 c = static_cast<f2c_r4>(s);
+    return {a.r * c, a.i * c};
+}
+template<typename I,
+         typename = std::enable_if_t<std::is_integral<I>::value>,
+         typename = std::enable_if_t<!std::is_same_v<I, int>>>
+inline f2c_c8 operator/(f2c_c8 a, I s) {
+    const f2c_r4 c = static_cast<f2c_r4>(s);
+    return {a.r / c, a.i / c};
+}
+template<typename I,
+         typename = std::enable_if_t<std::is_integral<I>::value>,
+         typename = std::enable_if_t<!std::is_same_v<I, int>>>
+inline f2c_c8 operator+(I s, f2c_c8 a) {
+    return {static_cast<f2c_r4>(s) + a.r, a.i};
+}
+template<typename I,
+         typename = std::enable_if_t<std::is_integral<I>::value>,
+         typename = std::enable_if_t<!std::is_same_v<I, int>>>
+inline f2c_c8 operator-(I s, f2c_c8 a) {
+    return {static_cast<f2c_r4>(s) - a.r, -a.i};
+}
+template<typename I,
+         typename = std::enable_if_t<std::is_integral<I>::value>,
+         typename = std::enable_if_t<!std::is_same_v<I, int>>>
+inline f2c_c8 operator+(f2c_c8 a, I s) {
+    return {a.r + static_cast<f2c_r4>(s), a.i};
+}
+// INTEGER / COMPLEX is a FULL complex division, so it cannot delegate to the
+// scaling forms above — its own body, and its own template (see the note).
+template<typename I,
+         typename = std::enable_if_t<std::is_integral<I>::value>,
+         typename = std::enable_if_t<!std::is_same_v<I, int>>>
+inline f2c_c8 operator/(I s, f2c_c8 a) {
+    double qr, qi;
+    f2c_complex_div_parts(static_cast<double>(s), 0.0, a.r, a.i, qr, qi);
+    return {static_cast<f2c_r4>(qr), static_cast<f2c_r4>(qi)};
+}
+// The COMPLEX*16 face of the SAME rule.  ``f2c_c16`` had the identical gap —
+// ``(int)`` forms and nothing wider — so any -i8 build with COMPLEX*16
+// arithmetic failed to compile.  Verified with a two-line probe before
+// writing it, not assumed either way.
+template<typename I,
+         typename = std::enable_if_t<std::is_integral<I>::value>,
+         typename = std::enable_if_t<!std::is_same_v<I, int>>>
+inline f2c_c16 operator*(I s, f2c_c16 a) {
+    const f2c_r8 c = static_cast<f2c_r8>(s);
+    return {c * a.r, c * a.i};
+}
+template<typename I,
+         typename = std::enable_if_t<std::is_integral<I>::value>,
+         typename = std::enable_if_t<!std::is_same_v<I, int>>>
+inline f2c_c16 operator*(f2c_c16 a, I s) {
+    const f2c_r8 c = static_cast<f2c_r8>(s);
+    return {a.r * c, a.i * c};
+}
+template<typename I,
+         typename = std::enable_if_t<std::is_integral<I>::value>,
+         typename = std::enable_if_t<!std::is_same_v<I, int>>>
+inline f2c_c16 operator/(f2c_c16 a, I s) {
+    const f2c_r8 c = static_cast<f2c_r8>(s);
+    return {a.r / c, a.i / c};
+}
+template<typename I,
+         typename = std::enable_if_t<std::is_integral<I>::value>,
+         typename = std::enable_if_t<!std::is_same_v<I, int>>>
+inline f2c_c16 operator/(I s, f2c_c16 a) {
+    double qr, qi;
+    f2c_complex_div_parts(static_cast<double>(s), 0.0, a.r, a.i, qr, qi);
+    return {qr, qi};
+}
+template<typename I,
+         typename = std::enable_if_t<std::is_integral<I>::value>,
+         typename = std::enable_if_t<!std::is_same_v<I, int>>>
+inline f2c_c16 operator+(I s, f2c_c16 a) {
+    return {static_cast<f2c_r8>(s) + a.r, a.i};
+}
+template<typename I,
+         typename = std::enable_if_t<std::is_integral<I>::value>,
+         typename = std::enable_if_t<!std::is_same_v<I, int>>>
+inline f2c_c16 operator-(I s, f2c_c16 a) {
+    return {static_cast<f2c_r8>(s) - a.r, -a.i};
+}
+template<typename I,
+         typename = std::enable_if_t<std::is_integral<I>::value>,
+         typename = std::enable_if_t<!std::is_same_v<I, int>>>
+inline f2c_c16 operator+(f2c_c16 a, I s) {
+    return {a.r + static_cast<f2c_r8>(s), a.i};
+}
+template<typename I,
+         typename = std::enable_if_t<std::is_integral<I>::value>,
+         typename = std::enable_if_t<!std::is_same_v<I, int>>>
+inline f2c_c16 operator-(f2c_c16 a, I s) {
+    return {a.r - static_cast<f2c_r8>(s), a.i};
+}
 inline f2c_c8 operator/(int s, f2c_c8 a) {
     // s / (zr,zi) = (s,0) / (zr,zi) = complex division, NOT element-wise
     double qr, qi;
@@ -1975,6 +2106,19 @@ inline T value_of(const T& v) { return v; }
 // ``l`` through the copy where gfortran answers 5).
 template<typename T>
 inline T value_of(const scalar_ptr<T>& p) { return *p.ptr_; }
+
+// An ARRAY DESCRIPTOR's value is the ARRAY, and it must be a copy of it.
+// The generic overload above is a copy CONSTRUCTOR, and for a descriptor
+// that is a copy of the SHAPE ONLY: ``fortran_array`` holds the caller's
+// data pointer, so ``value_of(y)`` would alias ``y`` — the opposite of what
+// the parentheses are for (F2018 9.4.2: ``(y)`` is an expression, so the
+// dummy is associated with a temporary).  ``to_arr()`` is the runtime's one
+// materialization hook for this object and packs element by element, which
+// also makes the result CONTIGUOUS — what a descriptor built over it needs.
+template<typename T, int Rank>
+inline arr<T, Rank> value_of(const fortran_array<T, Rank>& v) {
+    return v.to_arr();
+}
 } // namespace f2c
 
 
@@ -2570,15 +2714,26 @@ inline fstring<N> transfer(const T& src, const fstring<N>& /*mold*/) {
 }
 
 // MOLD is a CHARACTER of RUN-TIME length — an assumed-length dummy
-// (``fstring_view``), a deferred-length variable (``fstring_dyn``) or the
-// adopted-length descriptor.  The result has that length, so it must be an
-// OWNING runtime-length string: returning the MOLD's own view type would
-// rebind the mold instead of filling it (measured: gap_dg_transfer_simplify_8's
+// (``fstring_view``), a deferred-length variable (``fstring_dyn``), the
+// adopted-length descriptor, or a CHARACTER VALUE (``std::string``, which is
+// how this runtime spells TRIM/ADJUSTL/REPEAT results and any
+// concatenation).  The result has MOLD's length, so it must be an OWNING
+// runtime-length string: returning the MOLD's own view type would rebind the
+// mold instead of filling it (measured: gap_dg_transfer_simplify_8's
 // ``a = transfer('Sample#2', a)`` on a ``character(len=*)`` dummy).
+//
+// ``std::string`` is part of that class, not of the scalar arm below: F2018
+// 16.9.204 gives the result the TYPE AND TYPE PARAMETERS OF MOLD, and a
+// CHARACTER value's type parameters are its length — a character, not the
+// smallest integer that fits its bytes.  Leaving it out matched no overload
+// at all (measured: gap_dg_achar_4's
+// ``transfer(merge(achar(...),...), repeat("x", len(string)))``, "no matching
+// function for call to 'transfer(arr<fstring<1>,1>, std::string)'").
 template<typename T, typename M, std::enable_if_t<
     std::is_same_v<std::decay_t<M>, fstring_view>
     || std::is_same_v<std::decay_t<M>, fstring_dyn>
-    || std::is_same_v<std::decay_t<M>, fortran_char>, int> = 0>
+    || std::is_same_v<std::decay_t<M>, fortran_char>
+    || std::is_same_v<std::decay_t<M>, std::string>, int> = 0>
 inline fstring_dyn transfer(const T& src, const M& mold) {
     fstring_dyn result(mold.size());
     const std::string bits = transfer_bits(src);

@@ -2999,7 +2999,8 @@ struct read_builder {
 
     // ── Bytes left in the CURRENT unformatted sequential record ──
     // -1 when this read is not a sequential unformatted record read (a
-    // DIRECT record is bounded by RECL, and a STREAM has no markers).
+    // DIRECT record is bounded by RECL — see ``_unf_direct_remaining`` — and
+    // a STREAM has no markers).
     long _unf_seq_remaining() {
         if (rec_num != 0 || _unformatted_rec_data_size < 0) return -1;
         if (_is_stream()) return -1;
@@ -3009,17 +3010,54 @@ struct read_builder {
         return (long)_unformatted_rec_data_size - here;
     }
 
+    // ── Bytes left in the CURRENT DIRECT-access record ──
+    // -1 when this read is not a direct record read, or the connection states
+    // no RECL.
+    //
+    // A direct-access unformatted record has a FIXED length: every record is
+    // RECL storage units long (F2018 12.5.2.6, and RECL= is required for
+    // direct access by 12.5.6.12), so the bytes a record can deliver are
+    // [rec_start, rec_start + RECL) and nothing beyond them belongs to this
+    // transfer.  An input list that asks for more is the statement's own
+    // error condition (gfortran 5016), exactly as it is past the trailer
+    // marker of a sequential record.
+    //
+    // Without this bound the read walked straight on into whatever the file
+    // held after the record: with a 4-byte record followed by other bytes,
+    // ``read (10, rec=1, err=20) i, j`` read BOTH integers and never reached
+    // ERR=, so a statement the reference rejects succeeded here (measured:
+    // gap_dg_readwrite_unf_direct_eor_1).
+    //
+    // The record's start is stated in RECL units the same way ``_seek_to_record``
+    // positions the stream, and the position is the tracked one for an adopted
+    // stream (``_unf_pread``), never the shared kernel offset.
+    long _unf_direct_remaining() {
+        if (rec_num == 0 || !fp) return -1;
+        long recl = 0;
+        try { recl = (long)units().get_info(unit_num).recl; }
+        catch (...) { return -1; }
+        if (recl <= 0) return -1;
+        long start = (long)(rec_num - 1) * recl;
+        long here = _unf_pread() ? (long)_pread_base : (long)ftell(fp);
+        if (here < 0) return -1;
+        long rem = start + recl - here;
+        return rem < 0 ? 0 : rem;
+    }
+
     // Read up to *n* bytes of the current unformatted record's DATA,
     // stopping at the record boundary: the trailer marker is not data, and
     // reading into it both wrote garbage into the item and desynced the
     // marker chain (measured: a 3-character list over a 1-byte record
-    // consumed the marker and the next record's header).
+    // consumed the marker and the next record's header).  A DIRECT record's
+    // boundary is RECL instead of a marker, and it bounds the transfer for
+    // the same reason.
     //   - the list asked for more than the record holds  → 5016 (short)
     //   - the file ended inside a record that promised more → 5017 (corrupt)
     size_t _unf_seq_read(void* p, size_t n) {
         long rem = _unf_seq_remaining();
         const bool seq = rem >= 0;
-        if (seq && (long)n > rem) {
+        if (!seq) rem = _unf_direct_remaining();
+        if (rem >= 0 && (long)n > rem) {
             n = rem > 0 ? (size_t)rem : 0;
             _unf_short_record = true;
         }

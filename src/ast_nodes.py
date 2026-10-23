@@ -12,6 +12,87 @@ import re
 
 
 # ═══════════════════════════════════════════════════════════════════
+# AST → dict — the ONE statement of what an AST node serializes to
+# ═══════════════════════════════════════════════════════════════════
+# An AST node's dict form is what the parse step publishes and what every
+# consumer of ``ast_to_dict`` reads.  It has two producers: that step, for a
+# whole unit, and the PARSER itself, for the expression trees it stores on
+# a node whose fields are plain dicts (an I/O statement's specifier
+# expressions).  The second one used to be a hand-written copy per node
+# type, and a copy of a field list is a copy that goes stale: its ``Literal``
+# arm carried ``value``/``lit_type``/``raw`` and dropped ``kind``, so
+# ``2_8`` arrived at the HIR as a bare ``2`` and — when the build's default
+# integer was also 8 — the mistake was invisible until a 4-byte literal
+# appeared next to it (measured: gap_dg_iostat_4's
+# ``write(2_8*int(huge(0_4),kind=8)+9_8, ...)`` under ``-i8``, where
+# ``huge(0_4)`` became ``huge(f2c_i8(0))`` and the unit number never
+# exceeded the unit table).
+#
+# So the shape is stated ONCE, here, beside the classes it describes: a
+# dataclass node serializes every DECLARED field plus the dynamic ones in
+# ``__dict__``, and a plain node serializes its ``__dict__``.  One writer,
+# and a field added to a node reaches the dict without anyone remembering to
+# add it to a list.
+def ast_node_to_dict(node: Any) -> Any:
+    """Serialize an AST node (or a list of them) to a JSON-compatible dict."""
+    if node is None:
+        return None
+    if isinstance(node, (list, tuple)):
+        return [ast_node_to_dict(n) for n in node]
+    if isinstance(node, dict):
+        return {k: ast_node_to_dict(v) for k, v in node.items()}
+    if hasattr(node, '__dataclass_fields__'):
+        return _dataclass_node_to_dict(node)
+    if hasattr(node, '__dict__'):
+        return _plain_node_to_dict(node)
+    return node
+
+
+def _node_field_to_dict(value: Any) -> Any:
+    if isinstance(value, (list, tuple)):
+        return [ast_node_to_dict(v) for v in value]
+    if isinstance(value, (set, frozenset)):
+        return [ast_node_to_dict(v) for v in value]
+    if hasattr(value, '__dataclass_fields__') or hasattr(value, '__dict__'):
+        return ast_node_to_dict(value)
+    if isinstance(value, dict):
+        return ast_node_to_dict(value)
+    return value
+
+
+def _dataclass_node_to_dict(node: Any) -> dict:
+    result = {"__type__": node.__dict__.get("__type__", type(node).__name__)}
+    for field_name in node.__dataclass_fields__:
+        value = getattr(node, field_name)
+        if field_name == "node_type":
+            if value is not None:
+                result["node_type"] = (value.value
+                                       if hasattr(value, 'value') else value)
+            continue
+        result[field_name] = _node_field_to_dict(value)
+    # Dynamic attributes set at runtime (e.g. loop_name on EXIT/CYCLE nodes)
+    # live in __dict__ but are not declared dataclass fields.
+    for key, value in node.__dict__.items():
+        if key in node.__dataclass_fields__ or key in result:
+            continue
+        if key == "node_type":
+            continue
+        result[key] = _node_field_to_dict(value)
+    return result
+
+
+def _plain_node_to_dict(node: Any) -> dict:
+    result = {}
+    for key, value in node.__dict__.items():
+        if key == "node_type":
+            result["node_type"] = (value.value
+                                   if hasattr(value, 'value') else value)
+        else:
+            result[key] = _node_field_to_dict(value)
+    return result
+
+
+# ═══════════════════════════════════════════════════════════════════
 # Fortran literal text — a LEXICAL fact, so it lives below both the parser
 # and the type mapper.
 # ═══════════════════════════════════════════════════════════════════
@@ -531,9 +612,22 @@ class Association:
 
     ``target`` is the selector expression node; the AST→HIR bridge binds
     ``name`` to it so references to the associate name resolve through it.
+
+    ``selector_parenthesized`` records whether the selector was written as a
+    PARENTHESIZED group (``associate (q => (p))``).  That is not cosmetic: a
+    selector that is a DESIGNATOR makes the associate name a variable
+    designated by it, while a selector that is any other expression makes the
+    name a VALUE, and an array value has the default lower bound 1 (F2018
+    11.1.3 + 9.7.1.1).  ``(p)`` on a pointer array ``p`` therefore has ``p``'s
+    extent with a 1 lower bound, so ``LBOUND`` of the associate name is 1
+    where ``p``'s own is whatever it was allocated with.  The fact cannot be
+    recovered downstream — the expression parser drops the parentheses (the
+    same rule ``Call.paren_args`` states for actuals) — so it is recorded
+    where they are still visible.
     """
     name: str = ""
     target: Any = None
+    selector_parenthesized: bool = False
 
 
 @dataclass
@@ -1050,6 +1144,15 @@ class TypeBoundProcedure:
     #: of this code.  A defined-I/O generic whose specific is deferred has
     #: no procedure this build could call (F2018 12.6.4.8.3).
     deferred: bool = False
+    #: ``NON_OVERRIDABLE`` (R446 binding-attr): the binding may NOT be
+    #: overridden by an extension, so a reference through it always reaches
+    #: THIS declaration's procedure and needs no dynamic dispatch.  It is the
+    #: one attribute that suppresses the run-time lookup F2018 15.5.2.4
+    #: otherwise requires, which is why it must be recorded rather than
+    #: dropped: without it every ``class(t)`` binding call was resolved
+    #: statically and a child's override was never reached (measured:
+    #: gap_dg_typebound_proc_35's ``C2_square``).
+    non_overridable: bool = False
     #: ``procedure (iface-name) :: binding`` (R446): the interface-name names
     #: the binding's procedure when there is no ``=> target`` — in particular
     #: for a DEFERRED binding, whose implementing procedure is chosen at run

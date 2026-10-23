@@ -45,6 +45,21 @@ from src.intrinsics import runtime_name as _rn
 
 # ── Fortran format string → C++ string literal conversion ─────────
 
+def is_output_io_stmt(io_type: str) -> bool:
+    """Whether *io_type* names one of the OUTPUT statements.
+
+    Fortran spells "write to the default unit" three ways and gives them one
+    meaning: ``WRITE`` (with a unit), ``PRINT`` (F2018 12.6.1), and ``TYPE``
+    (12.6.2 — PRINT without a unit, lexical apart).  Every rule that asks
+    "is this statement producing output?" — the implicit unit, the NAMELIST
+    form, the zero-format operand — must answer for all three, so the set is
+    stated ONCE here and read by each of them.  Gating on two of the three
+    dropped a ``TYPE`` statement's item list entirely (measured:
+    gap_dg_dec_type_print).
+    """
+    return io_type.upper() in ("WRITE", "PRINT", "TYPE")
+
+
 def fortran_fmt_to_cpp(fmt: str) -> str:
     """Convert a Fortran format literal to a C++ string literal.
 
@@ -716,7 +731,7 @@ def _lower_io_items(io_type: str, io_items: List[Optional[HirExpr]],
                     continue
             e = lower_expr(sub, ctx)
             if e is not None:
-                if io_type in ("WRITE", "PRINT"):
+                if is_output_io_stmt(io_type):
                     e = _narrow_integer_item(sub, e)
                 if logical_tag is not None and logical_tag(sub):
                     e = CppAsLogical(inner=e)
@@ -1393,7 +1408,7 @@ def _dispatch_io_statement(io_type: str, stmt: HirIoStmt, ctx: LowerContext,
                             ) -> Optional[List[CppStatement]]:
     """Dispatch an I/O statement to its lowering handler."""
     # ── Dispatch ──
-    if io_type in ("WRITE", "PRINT"):
+    if is_output_io_stmt(io_type):
         return _lower_write(stmt, ctx, unit, fmt, item_exprs,
                            iostat_var, err_label, end_label, advance,
                            rec_str, internal_file_str,
@@ -1473,7 +1488,7 @@ def lower_io(stmt: HirIoStmt, ctx: LowerContext,
     # READ never tags: the tag is an output-formatting device and reading
     # is a different mechanism.
     logical_tag = None
-    if (io_type in ("WRITE", "PRINT") and is_formatted and fmt_expr is None
+    if (is_output_io_stmt(io_type) and is_formatted and fmt_expr is None
             and fmt_raw_orig.strip() == "*"):
         logical_tag = _is_logical_item if internal_file_str \
             else _is_aliased_logical_item
@@ -1483,7 +1498,7 @@ def lower_io(stmt: HirIoStmt, ctx: LowerContext,
     # (with unit / iotype / v_list / iostat / iomsg), not by handing the
     # object to the ordinary writer.  Checked before the item expansion: a
     # defined-I/O type's components are not its transfer representation.
-    if io_type in ("WRITE", "PRINT") and not nml_group:
+    if is_output_io_stmt(io_type) and not nml_group:
         dtio = _defined_io_write(stmt, ctx, fmt, fmt_expr, unit,
                                  internal_file_str)
         if dtio is not None:
@@ -1602,16 +1617,75 @@ def _defined_io_write(stmt: HirIoStmt, ctx: LowerContext, fmt: str,
     obj = lower_expr(item, ctx)
     if obj is None:
         return None
+    # The DTV dummy is ``class(t)`` in the reference processors' defined-I/O
+    # dummy list (F2018 12.6.4.8.2 spells it ``dtv`` and every implementation
+    # takes it polymorphic), and this build renders such a dummy as the
+    # tag-carrying descriptor — the CALLEE here is the very procedure this
+    # conversion just emitted, whose prologue restores
+    # ``const f2c::class_desc<t>& this_`` from its slot.  Handing it the plain
+    # object's address made the callee read the struct's first fields as a
+    # descriptor: ``this_.data`` became the struct's own first member and the
+    # dereference SEGV'd (measured: gap_dg_pr107872, whose
+    # ``generic :: write(formatted) => write_t`` recurses into itself).
+    #
+    # Whether that is the dummy's form is read from the SAME authority the
+    # call site reads — the generic's own specific's declared parameter — so
+    # a type-bound procedure declared with a non-polymorphic DTV (legal: the
+    # standard requires only that it be of the derived type) keeps the plain
+    # address.
+    _dtv_poly = _defined_io_dtv_is_polymorphic(specific, module, ctx)
+    _obj_expr: Optional[CppExpression] = obj
+    _obj_is_arg = False
+    if _dtv_poly:
+        from src.abi.call_lowering import (class_descriptor_arg,
+                                           descriptor_value_expr)
+        from src.hir.owning import descriptor_element_type
+        if _is_pointer_object(item, ctx):
+            # A POINTER/ALLOCATABLE item: the descriptor's POINTEE is the
+            # object the DTV dummy denotes, and the descriptor must address
+            # that pointee — so its VALUE is taken first and the descriptor
+            # built around it, exactly as the parenthesized-actual rule does
+            # for the same shape.
+            _elem = descriptor_element_type(t) or t
+            _obj_expr = class_descriptor_arg(descriptor_value_expr(obj),
+                                             ctx.int_width, ctx.real_width,
+                                             tagged=True, actual_cpp_type=_elem)
+        else:
+            _obj_expr = class_descriptor_arg(obj, ctx.int_width, ctx.real_width,
+                                             tagged=True, actual_cpp_type=t)
+        _obj_is_arg = True
     return [CppDefinedIoWriteStmt(
         proc_symbol=_module_symbol(module, specific),
-        object_expr=obj,
+        object_expr=_obj_expr,
         object_is_descriptor=_is_pointer_object(item, ctx),
+        object_is_abi_arg=_obj_is_arg,
         unit=unit,
         internal_file=internal_file or None,
         iotype=iotype,
         iostat_var=_lower_iostat_spec(stmt.iostat_var or "", ctx) or None,
         int_width=ctx.int_width,
     )]
+
+
+def _defined_io_dtv_is_polymorphic(specific: str, module: str,
+                                   ctx: LowerContext) -> bool:
+    """Whether the defined-I/O procedure's FIRST dummy is polymorphic.
+
+    Read from the callee's own declaration — the signature the call site
+    binds against, keyed by the procedure's name exactly as every other call
+    is — never from the argument this statement happens to be writing.  A
+    missing signature (a specific this conversion never saw) answers
+    ``False``, leaving the historical plain-address crossing.
+    """
+    sig = (getattr(ctx, 'callee_signatures', None) or {}).get(
+        (specific or '').lower()) or {}
+    params = sig.get('params') or []
+    if not params:
+        return False
+    first = params[0]
+    from src.cpp_ir.cpp_types import CppTemplateType, KIND_CLASS_DESC
+    ct = getattr(first, 'cpp_type', None)
+    return isinstance(ct, CppTemplateType) and ct.kind == KIND_CLASS_DESC
 
 
 def _is_pointer_object(item: HirExpr, ctx: LowerContext) -> bool:
@@ -1647,7 +1721,7 @@ def _lower_write(stmt: HirIoStmt, ctx: LowerContext,
                  fmt_expr: Optional[CppExpression] = None,
                  internal_file_is_array: bool = False) -> List[CppStatement]:
     """Lower WRITE/PRINT to CppWriteStmt."""
-    is_print = stmt.io_type.upper() == "PRINT"
+    is_print = stmt.io_type.upper() in ("PRINT", "TYPE")
     actual_unit = "6" if is_print else unit
 
     # Detect NAMELIST

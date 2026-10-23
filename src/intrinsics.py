@@ -68,8 +68,52 @@ ARRAY_VALUED_INTRINSICS = frozenset({
 # runtime name.
 ARRAY_SCALAR_INQUIRY_INTRINSICS = frozenset({
     "SIZE",    # SIZE(ARRAY[,DIM][,KIND])  -> INTEGER scalar (default kind)
-    "COUNT",   # COUNT(MASK[,DIM][,KIND])  -> INTEGER scalar (default kind)
 })
+
+# ── Reductions whose DIM changes the result's RANK ──────────────────
+#
+# F2018 16.9.45 COUNT / 16.9.23 ALL / 16.9.21 ANY / 16.9.86 IALL /
+# 16.9.90 IANY / 16.9.143 IPARITY / 16.9.129 NORM2: each reduces its ARRAY
+# argument, so DIM ABSENT gives a SCALAR and DIM PRESENT gives rank
+# RANK(ARRAY)-1 — the same rule ``MINVAL``'s entry states.  They are NOT
+# ``ARRAY_SCALAR_INQUIRY_INTRINSICS``, which says the result is a scalar
+# whatever the arguments (true of SIZE, whose result is the SHAPE's length
+# and never the shape itself).
+#
+# COUNT used to be listed there, and that single wrong entry is what
+# repeated a whole reduction once per element of the declared shape: with
+# ``integer, parameter :: ze(3) = count(d, dim=2)`` the initializer was
+# typed scalar, so ``_param_array_init_text`` read it as Fortran's SCALAR
+# expansion and emitted ``{count(d,2), count(d,2), count(d,2)}`` — three
+# copies of the call the standard does not make (measured:
+# gap_dg_zero_sized_9).
+#
+# The dummy names are UPPER CASE, the spelling ``ARRAY_TRANSFORM_DUMMY_NAMES``
+# uses and the one a keyword is compared in.
+#
+# The SECOND value is the result's ELEMENT rule, because a reduction does not
+# always keep its operand's type: ALL/ANY answer LOGICAL while their MASK is
+# LOGICAL too, COUNT answers INTEGER from a LOGICAL mask, and NORM2 answers
+# REAL from a COMPLEX array (16.9.129).  ``"source"`` is "the ARRAY
+# argument's own element type", which is what IALL/IANY/IPARITY keep.
+ARRAY_REDUCTION_INTRINSICS = {
+    "ALL":     ("logical", ("MASK", "DIM")),
+    "ANY":     ("logical", ("MASK", "DIM")),
+    "COUNT":   ("integer", ("MASK", "DIM", "KIND")),
+    "IALL":    ("source", ("ARRAY", "DIM", "MASK")),
+    "IANY":    ("source", ("ARRAY", "DIM", "MASK")),
+    "IPARITY": ("source", ("ARRAY", "DIM", "MASK")),
+    "NORM2":   ("real", ("ARRAY", "DIM")),
+    # The VALUE reductions: SUM/PRODUCT/MINVAL/MAXVAL answer the ARRAY's own
+    # element type (F2018 16.9.200 / 16.9.159 / 16.9.130 / 16.9.146).  MINVAL
+    # and MAXVAL were stated in ``ARRAY_TRANSFORM_INTRINSICS`` — where the
+    # same rank rule lives twice — and are stated here, with their siblings,
+    # so ONE table answers "what does a reduction over ARRAY produce".
+    "SUM":     ("source", ("ARRAY", "DIM", "MASK", "KIND")),
+    "PRODUCT": ("source", ("ARRAY", "DIM", "MASK", "KIND")),
+    "MINVAL":  ("source", ("ARRAY", "DIM", "MASK", "KIND")),
+    "MAXVAL":  ("source", ("ARRAY", "DIM", "MASK", "KIND")),
+}
 
 # ── Inquiries whose result IS a property of the OPERAND ITSELF ─────
 # SHAPE(ARRAY) is ARRAY's extents and LBOUND/UBOUND(ARRAY[,DIM]) are its
@@ -100,6 +144,22 @@ OPERAND_AS_WRITTEN_INTRINSICS = frozenset({
     "LBOUND",         # LBOUND(ARRAY[,DIM][,KIND])-> ARRAY's lower bounds
     "UBOUND",         # UBOUND(ARRAY[,DIM][,KIND])-> ARRAY's upper bounds
     "IS_CONTIGUOUS",  # IS_CONTIGUOUS(ARRAY)       -> ARRAY's strides
+})
+
+# Inquiries whose result is a property of the operand's IDENTITY — the storage
+# the designator denotes — rather than of the values it holds.  A SECTION must
+# therefore be handed over AS WRITTEN: materializing it (the ``to_arr()`` hook
+# every value-reading intrinsic takes) builds a fresh temporary with a
+# different address, and the question becomes about the copy.
+#
+# Distinct from ``OPERAND_AS_WRITTEN_INTRINSICS`` above, which is about SHAPE:
+# that rule keeps the section so its extents/rank survive, and it is applied at
+# spelling sites (a parenthesized actual is rewritten to a whole-array section
+# for those inquiries) that must NOT apply here — parentheses change what a
+# designator denotes, which is the very thing this set is about (F2018 9.4.2:
+# ``(x)`` is an expression, not a variable).
+OPERAND_IDENTITY_INTRINSICS = frozenset({
+    "ASSOCIATED",     # ASSOCIATED(POINTER[, TARGET]) -> does P designate TARGET
 })
 
 # Inquiries whose result is the OPERAND's RANK, a compile-time fact of the
@@ -179,6 +239,18 @@ KEYWORD_DUMMY_ORDER: Dict[str, Tuple[Tuple[str, ...],
     "PRODUCT": (("array", "dim", "mask"), {1: None, 2: "f2c_l4{true}"}),
     "MAXVAL":  (("array", "dim", "mask"), {1: None, 2: "f2c_l4{true}"}),
     "MINVAL":  (("array", "dim", "mask"), {1: None, 2: "f2c_l4{true}"}),
+    # F2018 16.9.161 — REDUCE(ARRAY, OPERATION [, DIM [, MASK [, IDENTITY
+    # [, ORDERED]]]]).  The dummy order is the STANDARD's, which is NOT the
+    # order a keyword call writes them in: ``reduce(a, add, mask=m,
+    # identity=i)`` names MASK before DIM is ever mentioned, so passing the
+    # actuals in written order put the mask where DIM belongs.  The runtime
+    # declares the DIM form as ``(array, op, dim)`` and the DIM+MASK form as
+    # ``(array, op, dim, mask)``, so a MASK written without DIM is dropped
+    # here rather than guessed into the DIM slot — which keeps the call loud
+    # (no candidate) instead of silently reducing along a dimension the
+    # program never named.
+    "REDUCE": (("array", "operation", "dim", "mask", "identity", "ordered"),
+               {2: None, 3: None, 4: None, 5: None}),
     "ANY":     (("mask", "dim"), {1: None}),
     "ALL":     (("mask", "dim"), {1: None}),
     "COUNT":   (("mask", "dim", "kind"), {1: None, 2: None}),
@@ -210,6 +282,17 @@ ARRAY_TRANSFORM_INTRINSICS = {
     # encoded as an argument index because no single argument decides it.
     "MATMUL":   ("matmul", 0),
     "SPREAD":   ("rank+1", 0),
+    # MINVAL/MAXVAL are REDUCTIONS over the whole array, so their result is a
+    # SCALAR — unless DIM selects one dimension, which F2018 16.9.130 /
+    # 16.9.146 removes: ``MINVAL(A, DIM=d)`` has rank RANK(A)-1 (a scalar
+    # again for a rank-one A).  The rule is named rather than spelled as two
+    # entries because the DIM's presence, not the argument's value, is what
+    # changes the rank.
+    # REDUCE(ARRAY, OPERATION [, DIM ...]) — F2018 16.9.161.  The result is
+    # the reduction's scalar, or the ARRAY with dimension DIM removed when
+    # DIM is present; the rule is the same one MINVAL's entry states, so the
+    # rank comes from the DIM's presence and never from a second table.
+    "REDUCE":   ("dim_reduce", 0),
 }
 
 # The transforms whose first argument may be a SCALAR (RANK 0).  Their
@@ -246,6 +329,10 @@ ARRAY_TRANSFORM_DUMMY_NAMES = {
     "TRANSPOSE": ("MATRIX",),
     "MATMUL":    ("MATRIX_A", "MATRIX_B"),
     "TRANSFER":  ("SOURCE", "MOLD", "SIZE"),
+    # The two reductions.  Their DIM is what changes the RESULT RANK, so a
+    # keyword call has to be placed by name like every other entry here —
+    # without it ``minval(a, dim=1)`` stayed untyped purely because its DIM
+    # was written as a keyword (F2018 16.9.130).
 }
 
 
@@ -274,6 +361,17 @@ ARRAY_INQUIRY_ARRAY_INTRINSICS = {
     "MAXLOC":  ("dim_reduce", 1),
     "MINLOC":  ("dim_reduce", 1),
     "FINDLOC": ("dim_reduce", 1),
+}
+
+# WHICH BOUND of a dimension each bound inquiry answers (F2018 16.9.109 /
+# 16.9.196) — the fact a caller needs when it substitutes the operand's own
+# declaration for the inquiry, and the ONE place the two names are told
+# apart.  Spelled here rather than compared at the consumer, because the
+# consumer is a pass/lowering site where branching on an intrinsic's NAME is
+# 铁律 1 (enforced by tests/unit/test_arch_guards.py).
+BOUND_INQUIRY_SIDE = {
+    "LBOUND": "lower",
+    "UBOUND": "upper",
 }
 
 # The LENGTH of such an inquiry's result, for the ones the standard states as
@@ -887,6 +985,13 @@ FORTRAN_INTRINSIC_TO_C = {
     "PRODUCT":     "f2c::product",
     "MAXVAL":      "f2c::maxval",
     "MINVAL":      "f2c::minval",
+    # REDUCE(ARRAY, OPERATION [, DIM, MASK, IDENTITY, ORDERED]) — F2018
+    # 16.9.161, a general reduction (a TRANSFORMATIONAL function, not an
+    # elemental one).  Without an entry the name resolved to no intrinsic at
+    # all and the call was emitted as an EXTERNAL procedure ``reduce_``,
+    # which nothing defines (measured: gap_dg_reduce_1/3/4 — undefined
+    # reference to `reduce_').
+    "REDUCE":      "f2c::reduce",
     "MAXLOC": "f2c::maxloc<f2c_i{w}>",
     # FINDLOC (F2018 16.9.76) — the same result kind convention as MAXLOC's.
     "FINDLOC": "f2c::findloc<f2c_i{w}>",
@@ -1438,6 +1543,13 @@ FORTRAN_INTRINSIC_TO_C = {
     # name (see part_ref.h for the two halves of the Fortran meaning it
     # carries — a value on the right, a section of the base on the left).
     "PART_REF":    "f2c::part_ref",
+    # The ADDRESS a ``DEFERRED`` type-bound binding's reference reaches
+    # (F2018 R446 with 15.5.2.4): the binding names an interface, so which
+    # procedure implements it is a property of the OBJECT's dynamic type.
+    # The runtime walks the type's own binding table (published beside the
+    # struct by the emitter, and through its EXTENDS chain), so the call
+    # site passes the object and the binding NAME the source wrote.
+    "POLY_BINDING_ADDR": "f2c::poly_binding_addr",
     # A GROUP of part references over ONE array base, for a construct that
     # must visit a derived-type array's components ELEMENT-major (F2018
     # 12.6.4.8 — an I/O list item of derived-type array type contributes
@@ -1463,6 +1575,13 @@ FORTRAN_INTRINSIC_TO_C = {
     # storage IS the array's, and a section's lower bounds are 1 (F2018
     # 9.7.1.1).
     "PTR_ARRAY_BIND_WHOLE": "f2c::ptr_array_bind_whole",
+    # The same association where the TARGET is a section of another POINTER
+    # (``tp => tt(4:ubound(tt,1):3)``).  A separate entry point because a
+    # section of a pointer has no storage of its own to hand over: the
+    # association must be stated as a designator (start + composed step), and
+    # the value spelling the section accessor produces would be a
+    # materialized temporary a pointer may not designate.
+    "PTR_ARRAY_BIND_PTR_SECTION": "f2c::ptr_array_bind_ptr_section",
     "VECTOR_SUBSCRIPT": "f2c::vector_subscript",
     # A ``CLASS(*)`` POINTER association whose target is an ARRAY.  The
     # array descriptor's own free function, beside the scalar
@@ -1693,7 +1812,18 @@ REDUCTION_TYPE_INTRINSICS = frozenset({"MAX", "MIN"})
 #: else (F2018 16.9.134/16.9.156: MIN/MAX over an ARRAY argument).  They stay
 #: out of the lowering groups on purpose: adding them there would replace
 #: working whole-array runtime calls.
-CONSTANT_ELEMENTAL_INTRINSICS = ELEMENTAL_INTRINSICS | REDUCTION_TYPE_INTRINSICS
+#:
+#: MERGE belongs here for the same reason as MIN/MAX, and its absence was a
+#: MEASURED build failure rather than a latent one: 16.9.129 makes MERGE
+#: elemental, so ``integer, parameter :: a(3) = MERGE(array, 0, .TRUE.)`` is
+#: three values.  Without this membership the call was not known to be
+#: array-valued, the whole call stayed one brace-list entry, and the emitted
+#: declaration was ``{f2c::merge({1,2,3}, 0, true)}`` — a braced-init-list is
+#: not an expression, so no overload could match
+#: (gap_dg_merge_init_expr).  Its runtime spelling resolves per element
+#: through the ordinary table (``f2c::merge``), which is what the fold emits.
+CONSTANT_ELEMENTAL_INTRINSICS = (ELEMENTAL_INTRINSICS | REDUCTION_TYPE_INTRINSICS
+                                 | frozenset({"MERGE"}))
 
 # The element-wise numeric generics whose result type and kind are those of
 # their VALUE operand (F2018 16.9) — the same family the dispatch table's

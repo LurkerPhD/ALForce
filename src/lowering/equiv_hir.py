@@ -1794,9 +1794,18 @@ def _build_component_buffers(em: _EquivEmit) -> None:
                 # never a ``>`` join (which is a comparison, i.e. an array of
                 # size 1 — measured here as a one-byte buffer for a 64-byte
                 # alias).
+                # Every entry is a BYTE COUNT, so the literal fallback is
+                # spelled as ``std::size_t`` too: ``std::max({sizeof(T), 8})``
+                # deduces ``initializer_list<unsigned long>`` from one element
+                # and ``initializer_list<int>`` from the other, and matches
+                # NEITHER overload — the buffer then has no declarable
+                # extent.  The case is width-dependent and therefore only
+                # showed up under --int8, where ``sizeof`` of a one-member
+                # type equals the literal (measured: gap_dg_equiv_constraint_4
+                # in the i8 configs).
                 extent_str = "std::max({" + ", ".join(
                     sz if sz is not None
-                    else str(_elem_byte_size(em.declared.get(v)))
+                    else "std::size_t(%d)" % _elem_byte_size(em.declared.get(v))
                     for v, sz in zip(pos, _sizes)) + "})"
             else:
                 extent_str = str(layout_extent)

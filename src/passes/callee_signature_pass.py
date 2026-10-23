@@ -68,7 +68,8 @@ class CalleeSignaturePass(Pass):
                     kind: Any = None, is_entry: bool = False,
                     is_contained: bool = False,
                     external_module: bool = False,
-                    is_elemental: bool = False) -> dict:
+                    is_elemental: bool = False,
+                    module: str = '') -> dict:
         """The ONE shape of a ``callee_signatures`` record.
 
         Every field a consumer reads is named here, so a new one cannot be
@@ -97,6 +98,10 @@ class CalleeSignaturePass(Pass):
             # rank mismatch.  Recorded from the unit's own header by the one
             # registration site that sees it.
             "is_elemental": is_elemental,
+            # The module this procedure belongs to — the OWNER half of its
+            # own key, so an index built from this record can be qualified
+            # the same way the record itself is.
+            "module": (module or '').lower(),
         }
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
@@ -107,11 +112,14 @@ class CalleeSignaturePass(Pass):
         for hu in ctx.hir_units:
             # Register the unit itself as a callable
             if hu.name:
-                callee_signatures[hu.name.lower()] = self._sig_record(
-                    hu.params, hu.return_type,
-                    result_name=getattr(hu, 'result_name', ''),
-                    file_id=hu.file_id, kind=hu.kind,
-                    is_elemental=bool(getattr(hu, 'is_elemental', False)))
+                self._register(
+                    callee_signatures, getattr(hu, 'module', '') or '',
+                    hu.name, self._sig_record(
+                        hu.params, hu.return_type,
+                        result_name=getattr(hu, 'result_name', ''),
+                        file_id=hu.file_id, kind=hu.kind,
+                        is_elemental=bool(getattr(hu, 'is_elemental', False)),
+                        module=getattr(hu, 'module', '') or ''))
 
             # Register ENTRY points
             for entry in hu.entries:
@@ -121,14 +129,16 @@ class CalleeSignaturePass(Pass):
                     # the record carries the PARENT's return_type and
                     # RESULT-clause name — the entry's own name is not the
                     # result variable's name.
-                    callee_signatures[ename] = self._sig_record(
-                        entry.params, hu.return_type,
-                        result_name=getattr(hu, 'result_name', ''),
-                        file_id=hu.file_id,
-                        kind=HirUnitKind.SUBROUTINE
-                        if hu.kind == HirUnitKind.SUBROUTINE
-                        else HirUnitKind.FUNCTION,
-                        is_entry=True)
+                    self._register(
+                        callee_signatures, getattr(hu, 'module', '') or '',
+                        ename, self._sig_record(
+                            entry.params, hu.return_type,
+                            result_name=getattr(hu, 'result_name', ''),
+                            file_id=hu.file_id,
+                            kind=HirUnitKind.SUBROUTINE
+                            if hu.kind == HirUnitKind.SUBROUTINE
+                            else HirUnitKind.FUNCTION,
+                            is_entry=True))
                     if hu.kind == HirUnitKind.SUBROUTINE:
                         entry_names.add(ename)
 
@@ -229,6 +239,24 @@ class CalleeSignaturePass(Pass):
                 if isinstance(nested, list):
                     self._scan_calls(nested, callee_signatures, dc)
 
+    @staticmethod
+    def _register(sigs: dict, module: str, name: str, rec: dict) -> None:
+        """Publish one record under the FLAT key and, when known, its OWNER.
+
+        The flat key is what every reader that cannot name a caller still
+        uses, and it keeps the historical "last registration wins" meaning.
+        The owner-qualified key is what ``hir.callee_sig.callee_signature``
+        prefers, and it is the ONLY way two modules' same-named procedures
+        can both be described: the flat table keeps one of them, so a caller
+        in the other module was classified against the wrong dummies
+        (measured: gap_dg_optional_absent_10).
+        """
+        low = name.lower()
+        sigs[low] = rec
+        if module:
+            from src.hir.callee_sig import qualified_key
+            sigs.setdefault(qualified_key(module, low), rec)
+
     def _scan_contains(self, hu: HirUnit, callee_signatures: dict,
                        entry_names: Set[str]) -> None:
         """Register the callables *hu* CONTAINS, recursively.
@@ -249,12 +277,18 @@ class CalleeSignaturePass(Pass):
         """
         for child in getattr(hu, 'contains', []):
             if child.name:
-                callee_signatures[child.name.lower()] = self._sig_record(
-                    child.params, child.return_type,
-                    result_name=getattr(child, 'result_name', ''),
-                    file_id=getattr(hu, 'file_id', ''), kind=child.kind,
-                    is_contained=True,
-                    is_elemental=bool(getattr(child, 'is_elemental', False)))
+                self._register(
+                    callee_signatures, getattr(child, 'module', '')
+                    or getattr(hu, 'name', '') or '',
+                    child.name, self._sig_record(
+                        child.params, child.return_type,
+                        result_name=getattr(child, 'result_name', ''),
+                        file_id=getattr(hu, 'file_id', ''), kind=child.kind,
+                        is_contained=True,
+                        is_elemental=bool(
+                            getattr(child, 'is_elemental', False)),
+                        module=(getattr(child, 'module', '')
+                                or getattr(hu, 'name', '') or '')))
             for entry in child.entries:
                 if entry.name:
                     ename = entry.name.lower()
@@ -271,11 +305,14 @@ class CalleeSignaturePass(Pass):
                     _entry_kind = (HirUnitKind.SUBROUTINE
                                    if child.kind == HirUnitKind.SUBROUTINE
                                    else HirUnitKind.FUNCTION)
-                    callee_signatures[ename] = self._sig_record(
-                        entry.params, child.return_type,
-                        result_name=getattr(child, 'result_name', ''),
-                        file_id=getattr(hu, 'file_id', ''),
-                        kind=_entry_kind, is_entry=True)
+                    self._register(
+                        callee_signatures, getattr(child, 'module', '')
+                        or getattr(hu, 'name', '') or '',
+                        ename, self._sig_record(
+                            entry.params, child.return_type,
+                            result_name=getattr(child, 'result_name', ''),
+                            file_id=getattr(hu, 'file_id', ''),
+                            kind=_entry_kind, is_entry=True))
                     if _entry_kind == HirUnitKind.SUBROUTINE:
                         entry_names.add(ename)
             self._scan_contains(child, callee_signatures, entry_names)

@@ -14,7 +14,7 @@ Reads from ``ctx.hir_units`` (typed HIR) — no raw AST dict access.
 """
 
 from __future__ import annotations
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.symbol_table import ScopedSymbolTable, unit_scope_key
@@ -34,6 +34,7 @@ class CharLenPass(Pass):
     requires: Set[str] = {"global_symbols", "hir_units"}
     produces: Set[str] = {"assumed_char_params", "assumed_char_returns",
                           "char_return_len_specs", "char_dummy_len_specs",
+                          "callee_local_array_dims",
                           "global_symbols", "hir_units"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
@@ -41,6 +42,10 @@ class CharLenPass(Pass):
         char_returns: Set[str] = set()
         len_specs: Dict[str, HirExpr] = {}
         dummy_len_specs: Dict[str, Dict[str, HirExpr]] = {}
+        # {unit: {local array: dims}} — a specifier may name the
+        # callee's OWN array (an initialisation expression), and the
+        # caller can only evaluate that through these dims.
+        local_array_dims: Dict[str, Dict[str, Any]] = {}
         # Names withdrawn from ``len_specs`` because two same-named units
         # disagree about the result length (see ``_scan_return``).  ``len_specs``
         # alone cannot express it: a deleted key is indistinguishable from one
@@ -53,13 +58,15 @@ class CharLenPass(Pass):
             gs.set_current_unit(hu.name.lower() if hu.name else None,
                                 file_id=hu.file_id or "")
             self._scan_units(hu, result, char_returns, len_specs, gs,
-                             dummy_len_specs=dummy_len_specs)
+                             dummy_len_specs=dummy_len_specs,
+                             local_array_dims=local_array_dims)
         gs.set_current_unit(None)
 
         ctx.assumed_char_params = result
         ctx.assumed_char_returns = char_returns
         ctx.char_return_len_specs = len_specs
         ctx.char_dummy_len_specs = dummy_len_specs
+        ctx.callee_local_array_dims = local_array_dims
 
         # Mark assumed-char return functions on global symbol
         for func_name in char_returns:
@@ -101,7 +108,9 @@ class CharLenPass(Pass):
                     gs: ScopedSymbolTable,
                     host_key: Optional[Tuple[str, str]] = None,
                     dummy_len_specs: Optional[
-                        Dict[str, Dict[str, HirExpr]]] = None) -> None:
+                        Dict[str, Dict[str, HirExpr]]] = None,
+                    local_array_dims: Optional[
+                        Dict[str, Dict[str, Any]]] = None) -> None:
         """Scan a HirUnit (and its contains) for CHARACTER*(*) params and returns.
 
         Each unit is scanned in its OWN scope — a CONTAINS child's symbols
@@ -117,10 +126,15 @@ class CharLenPass(Pass):
             self._scan_return(hu, char_returns, len_specs, gs)
             if dummy_len_specs is not None:
                 self._scan_dummy_len_specs(hu, dummy_len_specs, gs)
+            if local_array_dims is not None:
+                _dims = self._local_array_dims(hu)
+                if _dims:
+                    local_array_dims[hu.name.lower()] = _dims
         for child in hu.contains:
             self._scan_units(child, result, char_returns, len_specs, gs,
                              host_key=unit_scope_key(hu),
-                             dummy_len_specs=dummy_len_specs)
+                             dummy_len_specs=dummy_len_specs,
+                             local_array_dims=local_array_dims)
 
     def _scan_return(self, hu: HirUnit, char_returns: Set[str],
                      len_specs: Dict[str, HirExpr],
@@ -203,6 +217,37 @@ class CharLenPass(Pass):
             # record the withdrawal, so it stays withdrawn.
             del len_specs[key]
             self._conflicting.add(key)
+
+    @staticmethod
+    def _local_array_dims(hu: HirUnit) -> Dict[str, Any]:
+        """The callee's OWN array declarations: ``{name: [HirDim]}``.
+
+        A result-length specifier is written in the CALLEE's scope (F2018
+        7.5.2), and its leaves are not only dummies: a declaration's bounds
+        may be an INITIALISATION expression, which is legal in a specification
+        expression even when it names a local array —
+        ``character(0) :: h4(1:minval([(1,i=1,0)],1))``,
+        ``character(0) :: sv1(size(x,1):size(h4))``,
+        ``character(lbound(sv2,1)-3) :: f`` — and gfortran accepts exactly
+        this (measured: it REJECTS a plain local in the same position but
+        accepts the empty-array form, gap_dg_array_constructor_22).
+
+        The caller has no other way to evaluate such a bound: the published
+        signature carries only the dummies, and the caller's scope does not
+        hold another unit's locals (measured: ``gs.get('sv2')`` is empty at
+        the call site).  So the dims are published here, from the same HIR
+        declarations ``_decl_len_spec`` already reads, and the call site
+        substitutes them.
+        """
+        out: Dict[str, Any] = {}
+        for stmt in (getattr(hu, 'body', []) or []):
+            if not isinstance(stmt, HirDeclaration):
+                continue
+            for sym in getattr(stmt, 'variables', []) or []:
+                dims = getattr(sym, 'dimensions', None)
+                if dims:
+                    out[(sym.name or '').lower()] = list(dims)
+        return out
 
     @staticmethod
     def _decl_len_spec(hu: HirUnit, var_name: str,

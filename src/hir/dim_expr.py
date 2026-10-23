@@ -17,7 +17,7 @@ per-consumer string re-writing.
 from __future__ import annotations
 import ast
 import re
-from typing import Any, Callable, List, Optional, Set, Tuple
+from typing import Any, Callable, List, Mapping, Optional, Set, Tuple
 
 from src.hir.nodes import HirArrayRef, HirDim, HirExpr, HirLiteral
 from src.symbol_table import ScopedSymbolTable
@@ -157,7 +157,10 @@ def _operand_str(child: Optional[HirExpr], rendered: str,
 def dim_bound_to_str(expr: Optional[HirExpr],
                      resolve_name: Callable[[str], Optional[str]],
                      is_raw_array: Optional[Callable[[str], bool]] = None,
-                     resolve_call: Optional[Callable[[Any], Optional[str]]] = None
+                     resolve_call: Optional[Callable[[Any], Optional[str]]] = None,
+                     symbol_lookup: Optional[Callable[[str], Any]] = None,
+                     extends_map: Optional[Mapping[str, str]] = None,
+                     struct_members: Optional[Mapping[str, Any]] = None
                      ) -> Optional[str]:
     """Convert a parsed dimension-bound ``HirExpr`` to a C++ expression string.
 
@@ -174,12 +177,33 @@ def dim_bound_to_str(expr: Optional[HirExpr],
     character length specifier (``dimension r(len(r)+1)``).  ``None`` falls
     through to the ordinary intrinsic rendering.  Returns ``None`` when the
     expression is outside the supported constant/symbolic subset.
+
+    ``symbol_lookup(name)`` answers that name's SYMBOL-TABLE entry.  It is
+    the authority for the one question a bound cannot answer from the
+    expression node alone — whether the base object is POLYMORPHIC, whose
+    components live behind the descriptor's ``data`` (``_member_to_str``).
+    A symbol entry is needed rather than a type: ``CLASS(t)`` and ``TYPE(t)``
+    share one declared type NAME (the parser normalizes the spelling), so
+    polymorphism lives in the symbol's own flag, never in its type.
     """
     from src.hir.nodes import (
         HirLiteral, HirVariable, HirBinaryOp, HirUnaryOp, HirFunctionCall,
         HirArrayRef, HirCallArg, HirMemberAccess,
     )
     from src.intrinsics import runtime_name, type_directed_runtime_name
+
+    # EVERY recursive descent goes through this forwarder.  The parameters
+    # below are not all used at every level, but they are AUTHORITY: a bound
+    # like ``size(self%foo_s)`` reaches the member renderer only by
+    # recursing into the CALL's arguments, and a recursion that passed just
+    # ``(resolve_name, is_raw_array, resolve_call)`` starved it of
+    # ``symbol_lookup`` — so ``_member_to_str`` saw no symbol, answered "not
+    # polymorphic", and emitted ``size(self.foo_s)`` against a
+    # ``class_desc`` (measured: gap_dg_pr92586's result-variable extent).
+    def _recur(sub: Optional[HirExpr]) -> Optional[str]:
+        return dim_bound_to_str(sub, resolve_name, is_raw_array,
+                                resolve_call, symbol_lookup, extends_map,
+                                struct_members)
 
     if expr is None:
         return None
@@ -189,8 +213,7 @@ def dim_bound_to_str(expr: Optional[HirExpr],
         name = (expr.name or "").lower()
         return resolve_name(name) or name
     if isinstance(expr, HirUnaryOp):
-        operand_str = dim_bound_to_str(expr.operand, resolve_name, is_raw_array,
-                                       resolve_call)
+        operand_str = _recur(expr.operand)
         if operand_str is None:
             return None
         # A unary parent is the tightest binding there is, so its operand is
@@ -198,10 +221,8 @@ def dim_bound_to_str(expr: Optional[HirExpr],
         guarded = _operand_str(expr.operand, operand_str)
         return f"-{guarded}" if expr.op == "-" else f"+{guarded}"
     if isinstance(expr, HirBinaryOp):
-        left = dim_bound_to_str(expr.left, resolve_name, is_raw_array,
-                                resolve_call)
-        right = dim_bound_to_str(expr.right, resolve_name, is_raw_array,
-                                 resolve_call)
+        left = _recur(expr.left)
+        right = _recur(expr.right)
         if left is None or right is None:
             return None
         if expr.op == "**":
@@ -218,7 +239,8 @@ def dim_bound_to_str(expr: Optional[HirExpr],
         return _array_element_to_str(expr, resolve_name, is_raw_array,
                                      resolve_call)
     if isinstance(expr, HirMemberAccess):
-        return _member_to_str(expr, resolve_name, is_raw_array, resolve_call)
+        return _member_to_str(expr, resolve_name, is_raw_array, resolve_call,
+                              symbol_lookup, extends_map, struct_members)
     if isinstance(expr, HirFunctionCall):
         if resolve_call is not None:
             # A call the caller can answer as a whole (the result variable's
@@ -247,8 +269,7 @@ def dim_bound_to_str(expr: Optional[HirExpr],
             # itself.  Narrow explicitly — a ``getattr`` default would be
             # checked against the wrong type.
             inner = a.expr if isinstance(a, HirCallArg) else a
-            s = dim_bound_to_str(inner, resolve_name, is_raw_array,
-                                 resolve_call)
+            s = _recur(inner)
             if s is None:
                 return None
             args.append(s)
@@ -256,10 +277,70 @@ def dim_bound_to_str(expr: Optional[HirExpr],
     return None
 
 
+def _declared_member_type(target: Any, symbol_lookup: Optional[Callable[[str], Any]],
+                          struct_members: Optional[Mapping[str, Any]]) -> Any:
+    """The DECLARED C++ type of a member access's BASE object.
+
+    The one question a bound such as ``a%b%c`` needs answered about ``a%b``:
+    is it a descriptor (``f2c::scalar_ptr``/``f2c::class_desc``), in which
+    case ``c`` is reached with ``->``, or a plain object (``.``)?  Two
+    authorities can answer it, and which one applies is fixed by the base's
+    shape, not by preference:
+
+    * a NAME — the symbol table's declared type;
+    * a MEMBER ACCESS — the struct-member table, keyed by the declaring
+      struct and the component name.  This is the same table
+      ``ExprTypeResolutionPass`` builds its own member answers from, so a
+      bound and an expression cannot disagree about a component's type.
+
+    ``None`` when neither applies (a call, an element), which leaves the
+    caller's original operator untouched.
+    """
+    from src.hir.nodes import HirMemberAccess as _HMA, HirVariable as _HV
+    if isinstance(target, _HMA) and getattr(target, 'member', None) \
+            and struct_members:
+        # The struct that DECLARES this component is the base's own declared
+        # type — followed one link further back for a nested chain.  The
+        # answer is that component's declared CppType, so the caller can ask
+        # whether the LINK ITSELF is a descriptor.
+        _oname = _type_name_of(_declared_member_type(
+            target.target, symbol_lookup, struct_members))
+        if _oname:
+            return (struct_members.get(_oname.lower()) or {}).get(
+                target.member.lower())
+        return None
+    if isinstance(target, _HV) and getattr(target, 'name', None) \
+            and symbol_lookup is not None:
+        _sym = symbol_lookup(target.name.lower())
+        if _sym is not None:
+            return getattr(_sym, 'cpp_type', None)
+    return None
+
+
+def _type_name_of(t: Any) -> Optional[str]:
+    """The struct NAME a declared type states, or None.
+
+    ``CppNamedType`` is a derived-type object and ``CppTemplateType`` is a
+    wrapper AROUND one (``scalar_ptr<T>``, ``class_desc<T>``): the member
+    table is keyed by the inner name for both, because the components of a
+    descriptor's pointee are the pointee type's.
+    """
+    from src.cpp_ir.cpp_types import CppNamedType as _CNT, \
+        CppTemplateType as _CTT
+    if isinstance(t, _CNT):
+        return t.name
+    if isinstance(t, _CTT) and isinstance(t.element_type, _CNT):
+        return t.element_type.name
+    return None
+
+
 def _member_to_str(expr: Any,
                    resolve_name: Callable[[str], Optional[str]],
                    is_raw_array: Optional[Callable[[str], bool]],
-                   resolve_call: Optional[Callable[[Any], Optional[str]]] = None
+                   resolve_call: Optional[Callable[[Any], Optional[str]]] = None,
+                   symbol_lookup: Optional[Callable[[str], Any]] = None,
+                   extends_map: Optional[Mapping[str, str]] = None,
+                   struct_members: Optional[Mapping[str, Any]] = None
                    ) -> Optional[str]:
     """Render a derived-type COMPONENT used as an array bound.
 
@@ -284,16 +365,149 @@ def _member_to_str(expr: Any,
     if expr.part_ref_of_array or expr.indices \
             or getattr(expr, 'inherited_chain', None):
         return None
+    # The target recurses with the FULL parameter set for the same reason
+    # ``dim_bound_to_str``'s own forwarder exists: a nested member chain
+    # (``a%b%c``) reaches another ``_member_to_str``, which needs the same
+    # symbol authority to answer whether ITS base is polymorphic.
     target = dim_bound_to_str(expr.target, resolve_name, is_raw_array,
-                              resolve_call)
+                              resolve_call, symbol_lookup, extends_map,
+                              struct_members)
     if target is None:
         return None
     from src.abi.target import DEFAULT_TARGET
     member = DEFAULT_TARGET.safe_ident(expr.member)
+    # ── A component of a POLYMORPHIC entity ──
+    # ``class(t) :: a`` is ``f2c::class_desc<t>``: the entity's ADDRESS plus
+    # the token naming its dynamic type.  The components ``a%c`` denotes are
+    # the DECLARED type's (F2018 7.5.1), and the declared type's object is
+    # what the descriptor DESIGNATES — the descriptor itself has no ``c``
+    # field and cannot have one, since the dynamic type may be any extension.
+    # The reach is therefore the descriptor's ``data``, the same spelling the
+    # EXPRESSION lowering uses (``expr_hir._lower_member_access``); without it
+    # this renderer emitted ``a.max_degree`` against a ``class_desc`` and the
+    # declaration did not compile (measured: gap_dg_unresolved_fixup_1,
+    # ``integer :: get_neighbors(A%max_degree)`` with ``class(bsr_matrix) A``).
+    #
+    # The question is asked of the target's TYPE — the authority — through the
+    # ONE predicate both halves share, never of the rendered text: a spelling
+    # test would also match a genuine ``class_desc`` component.
+    from src.hir.owning import member_base_is_polymorphic as _poly_base_q
+    _tgt_type = getattr(expr.target, 'cpp_type', None)
+    _sym = None
+    # The base's own Fortran name, read unconditionally: the substitution test
+    # below compares it against the RENDERED spelling, and a renderer that got
+    # no symbol table (a layout rendered for a scope with nothing to say) must
+    # still be able to make that comparison.
+    _tn = (getattr(expr.target, 'name', '') or '').lower()
+    if symbol_lookup is not None:
+        if _tn:
+            _sym = symbol_lookup(_tn)
+            if _tgt_type is None:
+                _tgt_type = getattr(_sym, 'cpp_type', None)
+    _via_ptr = bool(expr.via_pointer)
+    # A name this scope does not hold means the reference is being rendered
+    # for a DIFFERENT scope: an array-valued result's extent is written
+    # against the callee's dummies and rendered here with each of them
+    # replaced by the actual bound to it.  ``expr.via_pointer`` records the
+    # reach for the CALLEE's object (a ``class(t)`` dummy is a descriptor, so
+    # ``->``), and carrying it onto the substitute applied a descriptor reach
+    # to a concrete object (measured: gap_dg_pr92586's ``data->n_foo_s`` for
+    # a ``type(data_t)`` actual).  Only this scope's symbol table may then
+    # state the reach.
+    # A POLYMORPHIC base is asked of the SYMBOL (its own flag), because
+    # ``CLASS(t)`` and ``TYPE(t)`` carry the same declared type NAME — the
+    # descriptor the entity becomes is the fact, and only the symbol records
+    # it.  The type test stays for a base reached through an already-typed
+    # expression (a SELECT TYPE view, an element of a polymorphic array).
+    # Both facts are read by ONE function so the expression renderer cannot
+    # answer this question differently (it did — see
+    # ``member_base_is_polymorphic``).
+    # A SUBSTITUTED base is the CALLER's object: the extent was written
+    # against the callee's dummies and is rendered here with each of them
+    # replaced by the actual bound to it.  The question is asked of the
+    # RESOLVER, which is the one structure that knows whether it answered for
+    # this name — comparing the rendered text cannot tell a substitution from
+    # a nested chain that happens to differ from its first name.
+    _substituted = bool(_tn) and resolve_name(_tn) is not None \
+        and (getattr(expr.target, 'name', '') or '').lower() != target
+    _poly_base = _poly_base_q(expr.target, symbol_lookup,
+                              rendered_as=(target if _substituted else None))
+    # The recorded reach belongs to the scope the node was TYPED in.  When the
+    # base is being rendered as something OTHER than its own name, the
+    # reference is a SUBSTITUTION (the callee's dummy standing for the
+    # caller's actual, or an element of it), and the caller's expression
+    # ALREADY states its own reach — ``data->n`` needs no second ``->``,
+    # ``self.data->foo(i)`` is an lvalue, not a descriptor.  So the callee's
+    # recorded operator does not carry over (measured: gap_dg_pr92586's
+    # ``self.data->foo(ith)->foo_s``).
+    #
+    if _substituted:
+        _via_ptr = False
+    if _poly_base:
+        target = f"{target}.data"
+        _via_ptr = True
+    # ── A base that is itself a SCALAR DESCRIPTOR ──
+    # ``a%b%c`` where ``b`` is a POINTER/ALLOCATABLE component: ``a%b`` is the
+    # descriptor OBJECT (``f2c::scalar_ptr<T>``), and the component ``c``
+    # belongs to the object it holds — so the reach is ``a.b->c``, never
+    # ``a.b.c`` (C++ looks ``c`` up in the wrapper's own type first and finds
+    # nothing).  ``ExprTypeResolutionPass._note_descriptor_reach`` states this
+    # for a TYPED node and the expression renderer reads its flag; a
+    # declaration's bound is rendered from HIR that was never typed that way,
+    # so the same answer is read here from the two authorities that carry it:
+    # the struct-member table (which type declares ``b``) and the symbol table
+    # (a base that is a NAME).
+    if not _poly_base and not _substituted:
+        from src.cpp_ir.cpp_types import is_scalar_descriptor_type as _is_sd_d
+        _base_decl = _declared_member_type(expr.target, symbol_lookup,
+                                           struct_members)
+        if _is_sd_d(_base_decl):
+            _via_ptr = True
+    # ── An INHERITED component ──
+    # ``TYPE, EXTENDS(parent) :: child`` CONTAINS the parent's object, so a
+    # parent component named on the child is reached through that nesting
+    # (F2018 7.5.1): ``child.parent.<member>``, the spelling the struct
+    # DEFINITION emits (a nested member plus ``operator parent&()``).
+    # Rendering ``child.<member>`` asks the child struct for a field it does
+    # not have — measured on gap_dg_unresolved_fixup_2, whose
+    # ``integer :: get_neighbors(A%max_degree)`` names ``matrix``'s component
+    # of a ``bsr_matrix``.
+    #
+    # The tables are the ones the caller threads in, which are the SAME ones
+    # ``ExprTypeResolutionPass`` reads to record ``inherited_chain`` on an
+    # ordinary reference — so a bound and an expression spell the parent hop
+    # identically instead of each deriving it.  The child's OWN table wins: a
+    # child that declares a component of the same name keeps the flat
+    # spelling, exactly as the expression path does.
+    #
+    # The two hops COMPOSE and their order is fixed by the shapes: the
+    # descriptor's ``data`` is a POINTER to the object, the parent is a
+    # nested FIELD of that object.  So a polymorphic child is
+    # ``a.data->parent.member`` (measured: gap_dg_unresolved_fixup_1, the
+    # same program with ``class(bsr_matrix)`` instead of ``type``).
+    _mname = (expr.member or "").lower()
+    _sn = getattr(getattr(_sym, 'cpp_type', None), 'name', None)
+    if extends_map and struct_members and _sn:
+        _own = (struct_members.get(_sn.lower()) or {})
+        if _mname not in _own:
+            _parent = (extends_map.get(_sn.lower()) or '')
+            while _parent:
+                if _mname in (struct_members.get(_parent.lower()) or {}):
+                    # The parent is a FIELD OF THE OBJECT, so it takes the
+                    # operator the object itself took: ``->`` when the base
+                    # is a descriptor's ``data`` pointer, ``.`` otherwise.
+                    # After this hop the target IS an lvalue object, so the
+                    # component access that follows is always ``.``.
+                    _pop = "->" if _via_ptr else "."
+                    target = (f"{target}{_pop}"
+                              f"{DEFAULT_TARGET.safe_ident(_parent)}")
+                    _via_ptr = False
+                    break
+                _parent = (extends_map.get(_parent.lower()) or '')
     # Member access binds tighter than every operator this renderer emits,
     # so a computed target is the only one that needs grouping.
     return (f"{_operand_str(expr.target, target, None)}"
-            f"{'->' if expr.via_pointer else '.'}{member}")
+            f"{'->' if _via_ptr else '.'}{member}")
 
 
 def _array_element_to_str(expr: HirArrayRef,
@@ -392,7 +606,9 @@ def _has_div(expr: Any) -> bool:
 
 def array_layout(dimensions: List[HirDim], gs: Optional[ScopedSymbolTable],
                  name_resolver: Optional[Callable[[str], Optional[str]]] = None,
-                 call_resolver: Optional[Callable[[Any], Optional[str]]] = None
+                 call_resolver: Optional[Callable[[Any], Optional[str]]] = None,
+                 extends_map: Optional[Mapping[str, str]] = None,
+                 struct_members: Optional[Mapping[str, Any]] = None
                  ) -> Tuple[List[str], List[str], bool, bool]:
     """Compute a CppArrayType layout from a ``HirDim`` list.
 
@@ -465,7 +681,15 @@ def array_layout(dimensions: List[HirDim], gs: Optional[ScopedSymbolTable],
                 return str(_v)
         return dim_bound_to_str(expr, _resolve_name,
                                 lambda n: is_param_array(gs, n),
-                                call_resolver) or "0"
+                                call_resolver,
+                                # The SYMBOL TABLE's declared type: the only
+                                # authority for "is this base object a
+                                # POLYMORPHIC descriptor", whose components
+                                # live behind its ``data`` (``_member_to_str``).
+                                # ``gs`` is already here, so the fact is read
+                                # from the same table that answers the name.
+                                (lambda n: gs.get(n) if gs else None),
+                                extends_map, struct_members) or "0"
 
     for d in dimensions:
         if d.lower is not None:

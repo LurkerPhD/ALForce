@@ -256,12 +256,25 @@ def finalize_params(params: List[CppParam], name: str,
     ``LowerContext`` was a claim about the caller that was never true.
     """
     # Pad to match max call args
+    # Read the maxima for the procedure THIS declaration defines: a caller
+    # in the same module writes ``module::name`` and the qualified maximum is
+    # the one that describes these slots.  The bare name is the fallback for
+    # every caller that could not state its module, and it keeps the
+    # historical meaning (the project-wide maximum).
+    from src.hir.callee_sig import qualified_key as _qk
+    _mod = (getattr(ctx, 'unit_module', '') or '').lower()
+    _qname = _qk(_mod, name) if _mod else ''
+    def _pick(m: dict) -> Any:
+        return m.get(_qname) if _qname and _qname in m else m.get(name)
     call_counts = ctx.call_arg_counts or {}
     visible_counts = ctx.call_arg_visible_counts or {}
     hidden_counts = ctx.call_arg_hidden_counts or {}
-    max_total = call_counts.get(name, -1)
-    max_visible = visible_counts.get(name, 0)
-    max_hidden = hidden_counts.get(name, 0)
+    _ct = _pick(call_counts)
+    _vc = _pick(visible_counts)
+    _hc = _pick(hidden_counts)
+    max_total = _ct if _ct is not None else -1
+    max_visible = _vc if _vc is not None else 0
+    max_hidden = _hc if _hc is not None else 0
     if max_total > len(params):
         # Extra slots absorb surplus slots from call sites (implicit-
         # interface surplus actuals are legal Fortran and are ignored by

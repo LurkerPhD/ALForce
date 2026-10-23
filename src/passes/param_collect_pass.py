@@ -425,6 +425,22 @@ class ParamCollectPass(Pass):
                                      self._renames, flags,
                                      const_exprs=const_exprs)
         if count is None or count < 1:
+            # The VALUE may be a NAMED constant array rather than a
+            # constructor (``integer, parameter :: x(1) = 7`` then
+            # ``z(n(2):*) = x``): its declaration IS its value (F2018
+            # 19.3.1), so its extent is that declaration's — the same
+            # authority the rank-two branch above reads, and the same
+            # question ``_elem_is_array_valued`` asks of a bare name.  A
+            # constructor-only fold answered ``None`` here, which left the
+            # ``*`` placeholder 0 as the extent: the constant was declared as
+            # a zero-element array and ``set_lbound`` then refused to record
+            # its lower bound at all (measured: gap_dg_pr68053's
+            # ``z(n(2):*)`` reporting LBOUND 1 where the reference says 2).
+            value_shape = self._array_value_shape(sym.init_value, ctx)
+            if value_shape is None or len(value_shape) != 1:
+                return cpp_type
+            count = value_shape[0]
+        if count is None or count < 1:
             return cpp_type
         # The count IS a compile-time fact, so the raw-C-array flag must be
         # restated with it: ``decl_resolution._mark_param_array_globals``
@@ -435,10 +451,30 @@ class ParamCollectPass(Pass):
         # shape) and the subscript form (which reads the flag) disagree:
         # ``p(3)`` would be written ``p[(3 - 1)]`` against an ``f2c::array``.
         # The predicate is that authority's own.
+        # The declaration's own LOWER bounds, when it wrote any: an
+        # implied-shape array may spell them beside the ``*``
+        # (``z(n(2):*)``), and F2018 5.4.7 takes only the EXTENTS from the
+        # value — the bounds stay the declaration's, exactly as the rank-two
+        # branch above states.  Forcing "1" here made ``lbound = 1`` correct
+        # for ``p(*) = [7, 11]`` and silently wrong for every bounded form.
+        #
+        # A symbolic lower bound is an EXPRESSION (``n(2)``), not the
+        # ``lower`` int slot, so it is rendered through the one bound
+        # renderer the array-layout mapper uses — the same call
+        # ``decl_resolution`` makes for the same field.
+        from src.hir.dim_expr import dim_bound_to_str as _dbs
+        _lbs: list = []
+        for d in dims:
+            if getattr(d, 'lower', None) is not None:
+                _lbs.append(str(d.lower))
+            elif getattr(d, 'lower_expr', None) is not None:
+                _lbs.append(_dbs(d.lower_expr, lambda n: n.lower()) or "1")
+            else:
+                _lbs.append("1")
         fixed = CppArrayType(
             element_type=cpp_type.element_type,
             extents=[str(count)],
-            lower_bounds=["1"],
+            lower_bounds=_lbs,
             is_c_array=False,
             is_assumed_size=False,
             is_assumed_shape=False,

@@ -94,6 +94,19 @@ def _implicit_decl_for(vname: str, gs_sym: Optional[HirSymbol],
         if isinstance(cpp_type, CppArrayType):
             arr_type = cpp_type
         else:
+            # A bound's COMPONENT CHAIN needs the same authorities the
+            # declaration passes use: ``a%b%c`` is rendered by
+            # ``dim_bound_to_str``, whose member case reads the SYMBOL TABLE
+            # (is the base polymorphic? — a descriptor reach is owed) and the
+            # struct-member tables (which link of the chain is a component of
+            # which type, so an inner POINTER hop becomes ``a->b.c``).
+            # Passing only the two name predicates starved both, and the
+            # chain emitted flat member access against a ``scalar_ptr``
+            # (measured: gap_dg_generic_24's
+            # ``integer :: neigh(ele_n%numbering%boundaries)``).
+            from src.hir.bindings import (
+                build_struct_member_types as _bsm)
+            _struct_members = _bsm(ctx)
             extents = []
             for d in gs_sym.dimensions:
                 lb = d.lower if d.lower is not None else 1
@@ -104,7 +117,10 @@ def _implicit_decl_for(vname: str, gs_sym: Optional[HirSymbol],
                     up = dim_bound_to_str(
                         d.upper_expr,
                         lambda n: cpp_name_of(ctx.global_symbols, n),
-                        lambda n: is_param_array(ctx.global_symbols, n)) or "0"
+                        lambda n: is_param_array(ctx.global_symbols, n),
+                        None,
+                        ctx.global_symbols.get,
+                        None, _struct_members) or "0"
                     extents.append(up if lb == 1 else f"({up})-({lb})+1")
                 elif d.dim_expr:
                     extents.append(d.dim_expr
@@ -150,7 +166,21 @@ def _cray_extra_ptr_decls(cray_ptr_names: set, ctx: LowerContext,
     # Project-wide pointer → pointees map, precomputed once by
     # CrayPointerResolverPass (scanning gs.items() here would rebuild the
     # merged view once per unit — O(total symbols) per file).
+    #
+    # …and its PER-UNIT half, which is the one this question is actually
+    # about.  ``pointer (p, x)`` introduces ``x`` into the unit that wrote the
+    # statement (R853), so "this unit has a pointee of *ptr_name*" is a fact
+    # about the DECLARING unit — not about whether the name happens to carry a
+    # symbol in the current unit's scope.  The old test
+    # (``pointees & all_unit_vars``) was a name coincidence: a pointee
+    # declared only by a bare ``EXTERNAL`` registers in the GLOBAL scope, so it
+    # was missing from the unit scope while a pointee declared
+    # ``integer, external ::`` was present, and one unit's two pointers got
+    # opposite answers (measured: gap_dg_cray_pointers_7's ``subptr``,
+    # "was not declared in this scope", beside a correctly declared
+    # ``fnptr``).
     ptr_to_pointees: Dict[str, set] = ctx.cray_ptr_to_pointees
+    by_unit: Dict[tuple, set] = getattr(ctx, 'cray_ptr_to_pointees_by_unit', None) or {}
     scope_var_names = set(gs.current_scope_keys()) if gs else set()
     all_unit_vars = scope_var_names | body_var_names
     for ptr_name in sorted(cray_ptr_names):
@@ -160,8 +190,18 @@ def _cray_extra_ptr_decls(cray_ptr_names: set, ctx: LowerContext,
         safe_name = _safe_ident(ptr_lower)
         if safe_name in body_var_names or ptr_lower in body_var_names:
             continue  # already declared
-        pointees = ptr_to_pointees.get(ptr_lower, set())
-        if pointees & all_unit_vars:
+        _key = ((ctx.unit_name or "").lower(), ptr_lower)
+        if _key in by_unit:
+            # The declaring unit itself: its POINTER statement is the
+            # authority, whatever the pointee's own declaration looks like.
+            cray_ptr_decls.append(CppVarDecl(
+                name=safe_name, type=CppFundamentalType(int_type_name(8), 8),
+                init="{0}"))
+        elif ptr_to_pointees.get(ptr_lower, set()) & all_unit_vars:
+            # A unit that did not write the POINTER statement but can SEE the
+            # pointee (a CONTAINS child, a module consumer): the name test is
+            # the only evidence available there, and it is what this path
+            # always used.
             cray_ptr_decls.append(CppVarDecl(
                 name=safe_name, type=CppFundamentalType(int_type_name(8), 8),
                 init="{0}"))

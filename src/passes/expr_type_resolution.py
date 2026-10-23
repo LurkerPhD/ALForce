@@ -41,7 +41,7 @@ from src.hir.nodes import (
 )
 from src.hir.params import collect_unit_param_decls
 from src.hir.bindings import (build_struct_bindings, select_generic_target,
-                              build_struct_extends)
+                              build_struct_extends, build_struct_member_types)
 from src.hir.call_args import call_actual_dummies, dummy_is_procedure
 from src.hir.type_identity import literal_cpp_type, array_value_cpp_type
 from src.cpp_ir.cpp_types import (
@@ -51,7 +51,7 @@ from src.cpp_ir.cpp_types import (
 )
 from src.abi.names import (F2C_INTEGER_CTOR, F2C_REAL_CTOR,
                            F2C_DOUBLE_CTOR, F2C_REAL_NAME, F2C_LOGICAL_CTOR,
-                           default_real_type_name)
+                           complex_ctor_name, default_real_type_name)
 from src.type_mapping import (TypeMappingFlags, poly_tag_for_guard_spec,
                               poly_guard_cpp_type)
 from src.cpp_ir.cpp_types import is_poly_cpp_type as _is_poly_cpp_type
@@ -440,7 +440,32 @@ class ExprTypeResolutionPass(Pass):
             return CppArrayType(element_type=elem,
                                 extents=["1"] * rank, lower_bounds=["1"] * rank)
         t = self._resolve(expr)
-        return t if isinstance(t, CppArrayType) else None
+        if isinstance(t, CppArrayType):
+            return t
+        # A POINTER/ALLOCATABLE array's symbol carries the OWNING CONTAINER
+        # (``f2c::ptr_array<T>``), which is not a ``CppArrayType`` — so the
+        # rank the caller just proved array-ness with would be thrown away
+        # here, and a consumer that needs the array's type got None.  The
+        # CONTAINER states both facts this answer is made of: its element
+        # (``element_type``) and its declared rank (``rank``), read exactly
+        # as ``_array_expr_rank`` reads them so the two cannot disagree.
+        #
+        # Read from the SYMBOL, not from ``_resolve``: a reference to a
+        # pointer denotes its TARGET, so ``_resolve`` answers the element
+        # (measured: ``type(t), pointer :: p(:)`` resolved to a bare ``t``).
+        # ``_array_expr_rank`` reads the symbol for the same reason, and the
+        # two must agree about which authority describes the container.
+        _sym = (self._symbol(expr.name.lower())
+                if isinstance(expr, HirVariable) and expr.name else None)
+        _ct = getattr(_sym, 'cpp_type', None) if _sym is not None else None
+        if isinstance(_ct, CppTemplateType) \
+                and getattr(_ct, 'kind', '') == KIND_PTR_ARRAY:
+            _r = int(getattr(_ct, 'rank', 0) or 0) or rank
+            if _ct.element_type is not None and _r > 0:
+                return CppArrayType(element_type=_ct.element_type,
+                                    extents=["0"] * _r,
+                                    lower_bounds=["1"] * _r)
+        return None
 
     # ── Struct member type index ─────────────────────────────────
 
@@ -449,30 +474,13 @@ class ExprTypeResolutionPass(Pass):
         """``{struct_name: {member_name: CppType}}`` from ctx.struct_defs
         (converted modules) and ctx.external_struct_defs (native modules).
 
-        Both are ANALYSIS PRODUCTS, so this typer's ``prepare`` treats them as
-        absent-able: a consumer that carries only the fields the type rule
-        reads (the generic / defined-operator matchers — see ``prepare``)
-        simply has no derived-type table, and an empty table is the honest
-        answer there rather than an AttributeError that aborts the pass.
+        Delegated to ``hir.bindings.build_struct_member_types``, which is
+        where both consumers of this table read it from: this pass types
+        member references with it, and ``lowering.decl_hir`` renders a
+        declaration's component-chain extent with it.  A fold here would be a
+        second answer waiting to drift (and a lowering import of a pass).
         """
-        result: Dict[str, Dict[str, CppType]] = {}
-        for source in (getattr(ctx, 'struct_defs', None) or {},
-                       getattr(ctx, 'external_struct_defs', None) or {}):
-            for file_defs in source.values():
-                for sd in file_defs:
-                    declared = result.setdefault(sd.name.lower(), {})
-                    declared.update({m.name.lower(): m.type for m in sd.members})
-        # EXTENDS(parent) contributes the parent COMPONENT (F2018 7.5.1): its
-        # Fortran name IS the parent type's name, and that is the field the
-        # emitter declares.  Registering it here is what makes
-        # ``child%parent%...`` a component reference like any other — the
-        # object really does hold it.
-        from src.cpp_ir.cpp_types import CppNamedType as _CNT
-        for name, parent in (ExprTypeResolutionPass
-                             ._build_struct_extends(ctx)).items():
-            result.setdefault(name, {}).setdefault(
-                parent.lower(), _CNT(name=parent))
-        return result
+        return build_struct_member_types(ctx)
 
     @staticmethod
     def _build_struct_extends(ctx: PassContext) -> Dict[str, str]:
@@ -951,6 +959,7 @@ class ExprTypeResolutionPass(Pass):
     def _resolve_select_type_guards(self, st: HirSelectType) -> None:
         sel_type = self._selector_declared_type(st)
         declared = self._guard_declared_class(sel_type)
+
         rank = self._selector_declared_rank(st)
         # A selector whose entity is POLYMORPHIC carries its dynamic type in
         # its descriptor (``runtime/f2c_class_desc.h``): ``class(*)`` has no
@@ -1641,9 +1650,27 @@ class ExprTypeResolutionPass(Pass):
         # The member must BE a component of the element type.  A type-bound
         # procedure name is not one (it is a CALL, lowered elsewhere), and a
         # container API name is not one either — neither is a part reference.
+        #
+        # An INHERITED component is one: F2018 7.5.1 makes the parent's
+        # components components of the child, so ``prev(:)%i`` on a
+        # ``class(exttype), allocatable :: prev(:)`` where ``i`` is
+        # ``basetype``'s is a whole-array part reference exactly like
+        # ``prev(:)%i2``.  Asking only the element type's OWN table answered
+        # "not a component" and the reference fell through to a member lookup
+        # on the ARRAY (``prev.basetype.i``, "'fortran_array<exttype,1>' has
+        # no member named 'basetype'"; measured:
+        # gap_dg_allocate_with_source_16).  The walk is the same one
+        # ``_part_ref_type`` performs and records in ``inherited_chain``, so
+        # the gate and the type it guards cannot disagree about which
+        # declaration the component came from.
         member = (node.member or "").lower()
-        if member not in self._struct_member_types.get(struct_name, {}):
-            return
+        _own = self._struct_member_types.get(struct_name, {})
+        if member not in _own:
+            for _parent in self._extends_chain(struct_name):
+                if member in self._struct_member_types.get(_parent, {}):
+                    break
+            else:
+                return
         if node.indices:
             # A SUBSCRIPTED part reference: ``a%c(2)`` of a rank-1 ``a`` is
             # still a part reference — the whole-array reference ``a%c``
@@ -2971,7 +2998,7 @@ class ExprTypeResolutionPass(Pass):
         read from their authority in ``src/intrinsics.py``:
 
         * the array INQUIRIES whose result is a DEFAULT INTEGER scalar
-          (``ARRAY_SCALAR_INQUIRY_INTRINSICS``) — ``SIZE``/``COUNT``;
+          (``ARRAY_SCALAR_INQUIRY_INTRINSICS``) — ``SIZE``;
         * the array TRANSFORMS whose result is an ARRAY of their FIRST
           argument's type and type parameters, at the rank the standard fixes
           per intrinsic (``ARRAY_TRANSFORM_INTRINSICS``) — ``RESHAPE``/
@@ -2996,6 +3023,7 @@ class ExprTypeResolutionPass(Pass):
         the table.
         """
         from src.intrinsics import (ARRAY_SCALAR_INQUIRY_INTRINSICS,
+                                    ARRAY_REDUCTION_INTRINSICS,
                                     ARRAY_TRANSFORM_INTRINSICS,
                                     ARRAY_TRANSFORM_SCALAR_SOURCE,
                                     ARRAY_INQUIRY_ARRAY_INTRINSICS,
@@ -3013,6 +3041,9 @@ class ExprTypeResolutionPass(Pass):
         if name in MOLD_TYPED_TRANSFORM_INTRINSICS:
             return self._mold_typed_transform_type(
                 expr, MOLD_TYPED_TRANSFORM_INTRINSICS[name])
+        if name in ARRAY_REDUCTION_INTRINSICS:
+            return self._array_reduction_type(
+                expr, ARRAY_REDUCTION_INTRINSICS[name])
         if name in ARRAY_INQUIRY_ARRAY_INTRINSICS:
             return self._array_inquiry_array_type(
                 expr, ARRAY_INQUIRY_ARRAY_INTRINSICS[name])
@@ -3041,6 +3072,14 @@ class ExprTypeResolutionPass(Pass):
         # gap_dg_eoshift_3).
         _ordered = self._intrinsic_dummy_order(expr, name)
         if _ordered is None:
+            return None
+        # A KIND selector fixes a result width that is part of the identity a
+        # generic matcher compares, and this rule does not read it — the same
+        # choice SIZE/COUNT and the array inquiries make.  The reductions are
+        # the family that HAS one (F2018 16.9.130's KIND), so the check is
+        # stated for the call rather than per entry.
+        if any(str(n).lower() == "kind"
+               for (n, _i) in (getattr(expr, 'keyword_args', None) or ())):
             return None
         element = self._array_source_element_type(
             _ordered, allow_scalar=name in ARRAY_TRANSFORM_SCALAR_SOURCE)
@@ -3071,8 +3110,13 @@ class ExprTypeResolutionPass(Pass):
         The node is returned unchanged when the call has no keywords at all,
         which is the common case.
         """
-        from src.intrinsics import ARRAY_TRANSFORM_DUMMY_NAMES
-        dummies = ARRAY_TRANSFORM_DUMMY_NAMES.get(name)
+        from src.intrinsics import (ARRAY_REDUCTION_INTRINSICS,
+                                    ARRAY_TRANSFORM_DUMMY_NAMES)
+        # The reduction family states its dummies beside its rank rule, so
+        # the two tables are read through ONE lookup here instead of the
+        # names being written a second time.
+        dummies = (ARRAY_TRANSFORM_DUMMY_NAMES.get(name)
+                   or (ARRAY_REDUCTION_INTRINSICS.get(name) or (None, None))[1])
         pairs = list(getattr(expr, 'keyword_args', None) or ())
         if not pairs:
             return expr
@@ -3156,6 +3200,89 @@ class ExprTypeResolutionPass(Pass):
                                 F2C_INTEGER_CTOR, self._ctx.int_width),
                             extents=["0"] * out_rank,
                             is_assumed_shape=True)
+
+    def _array_reduction_type(self, expr: HirFunctionCall,
+                              rule: Any) -> Optional[CppType]:
+        """Result type of a reduction whose DIM changes its RANK.
+
+        *rule* is the ``ARRAY_REDUCTION_INTRINSICS`` value: the result's
+        ELEMENT rule and the dummy names, in the standard's order.  The RANK
+        is the same rule ``MINVAL`` states — DIM absent gives a SCALAR, DIM
+        present gives rank ``RANK(ARRAY)-1`` (F2018 16.9.45 and its siblings)
+        — and both facts are read from the call's own association, never from
+        a second table of positions.
+
+        A KIND selector decides the result's WIDTH, which is part of the
+        identity a generic matcher compares; it is not resolved here, so a
+        call carrying one stays untyped rather than defaulting — the same
+        choice ``_array_inquiry_array_type`` records.
+        """
+        element_rule, dummies = rule
+        ordered = self._intrinsic_dummy_order(expr, (expr.name or "").upper())
+        if ordered is None:
+            return None
+        written = [str(n).lower()
+                   for (n, _i) in (getattr(expr, 'keyword_args', None) or ())]
+        if "kind" in dummies and "kind" in written:
+            return None
+        _args = list(getattr(ordered, 'args', None) or [])
+        src = getattr(_args[0], 'expr', None) if _args else None
+        t = self._resolve(src) if src is not None else None
+        if not isinstance(t, CppArrayType):
+            return None
+        rank = len(t.extents or [])
+        has_dim = "dim" in written or (
+            len(_args) > 1 and "dim" not in written)
+        # An ARRAY argument's rank is a compile-time fact; a reduction over a
+        # rank-one array with DIM is a SCALAR, and so is a DIM-less one over
+        # any rank.
+        out_rank = 0 if (not has_dim or rank <= 1) else rank - 1
+        element = self._reduction_element_type(element_rule, t)
+        if element is None:
+            return None
+        if out_rank == 0:
+            return element
+        return CppArrayType(element_type=element, extents=["0"] * out_rank,
+                            is_assumed_shape=True)
+
+    def _reduction_element_type(self, rule: str,
+                                source: CppArrayType) -> Optional[CppType]:
+        """The ELEMENT type a reduction's result carries, per its table rule.
+
+        ``"source"`` keeps the ARRAY argument's own element (IALL/IANY/
+        IPARITY: 16.9.86/16.9.90/16.9.143 fix the result as "of the same type
+        and type parameters as ARRAY").  The others are the result types the
+        standard states outright, each at the ARRAY's OWN kind — the width
+        the operand's element carries, not the file default.
+        """
+        if rule == "source":
+            return source.element_type
+        _elem = source.element_type
+        _w = getattr(_elem, 'size', 0) or self._ctx.int_width
+        if rule == "logical":
+            # ALL/ANY's result is of type LOGICAL of the ARRAY's kind
+            # (16.9.21/16.9.23).
+            return CppFundamentalType(F2C_LOGICAL_CTOR,
+                                      _w or self._ctx.int_width)
+        if rule == "integer":
+            # COUNT's result is a default INTEGER (16.9.45 leaves the kind to
+            # the processor's default when no KIND= is written, and a call
+            # that writes one stays untyped above).
+            return CppFundamentalType(F2C_INTEGER_CTOR, self._ctx.int_width)
+        if rule == "real":
+            # NORM2's result is REAL of the ARRAY's kind (16.9.129), so a
+            # COMPLEX array answers the REAL of the same component width
+            # rather than the COMPLEX it holds.
+            # Both complex widths name their storage size, and the REAL of
+            # that kind is HALF it (a complex is two reals).  Asked through
+            # the pair of spellings the ABI authority states, never by
+            # slicing the name.
+            if isinstance(_elem, CppFundamentalType) \
+                    and _elem.name in (complex_ctor_name(False),
+                                       complex_ctor_name(True)):
+                _w = _w // 2
+            return CppFundamentalType(F2C_REAL_CTOR, _w or self._ctx.real_width)
+        return None
 
     def _actual_is_dim(self, arg: Any) -> bool:
         """True when a POSITIONAL actual in MAXLOC/MINLOC's second slot is DIM.
@@ -3267,11 +3394,21 @@ class ExprTypeResolutionPass(Pass):
         result untyped rather than guessing.
         """
         if isinstance(expr, HirArrayRef):
+            # A VECTOR subscript keeps its dimension (F2018 9.5.3.3): an
+            # array-valued index selects a SEQUENCE, exactly as a triplet
+            # does, so it is a section of the base's rank.  Counting only
+            # triplets as "ranged" made ``a(:,v)`` rank ONE — the LHS of
+            # ``c = matmul(a(:,v), b(v,:))`` read as a vector, the MATMUL
+            # rank rule (F2018 16.9.127) answered rank one, and the emitted
+            # call mixed a rank-1 answer with rank-2 operands
+            # (gap_dg_inline_matmul_10).  One fold, shared with the lowering
+            # that decides between ``.col()`` and the gather helper.
+            from src.hir.subscripts import subscript_keeps_dimension
             ranged = [i for i in (expr.indices or [])
-                      if isinstance(i, (list, tuple))]
+                      if subscript_keeps_dimension(i)]
             if ranged:
                 return len(ranged)
-            # No ranged subscript: an ELEMENT reference, a scalar.
+            # No kept dimension: an ELEMENT reference, a scalar.
             return 0 if expr.indices else None
         if isinstance(expr, HirVariable) and expr.name:
             # A POINTER/ALLOCATABLE array's symbol carries the OWNING
@@ -3379,6 +3516,22 @@ class ExprTypeResolutionPass(Pass):
         arg = getattr(expr.args[index], 'expr', None)
         if arg is None:
             return None
+        if _kind == "dim_reduce":
+            # F2018 16.9.130 MINVAL / 16.9.146 MAXVAL: DIM selects the one
+            # dimension reduced, so the result has rank RANK(ARRAY)-1 — and
+            # a rank-one ARRAY (or an absent DIM) makes it a SCALAR.  The
+            # DIM's PRESENCE is what changes the rank, never its value, so
+            # it is read from the written argument list (positionally, or by
+            # the ``DIM=`` keyword the dummy-order permutation already
+            # resolved).  The operand's rank is the typed HIR's, like every
+            # other rule here.
+            r = self._array_expr_rank(arg)
+            if r is None:
+                return None
+            has_dim = len(expr.args) > 1
+            if not has_dim:
+                return 0
+            return r - 1 if r > 1 else 0
         if _kind == "arg":
             return self._array_expr_rank(arg)
         if _kind == "rank+1":
@@ -3449,6 +3602,38 @@ class ExprTypeResolutionPass(Pass):
 
             _r = self._array_expr_rank(src) if src is not None else None
             return _r
+        # A SHAPE written as a NAMED ARRAY (``integer, dimension(3) :: shape``
+        # … ``RESHAPE(a, shape, pad, order)``): its LENGTH is the result rank
+        # (F2018 16.9.163: the result's shape is SHAPE, so RANK(RESULT) is
+        # SIZE(SHAPE)), and for a declared array that length is a
+        # compile-time fact of the DECLARATION — an explicit-shape extent.
+        # The rule above answers only a compile-time CONSTRUCTOR; a plain
+        # selector fell to ``None`` and left the whole RESHAPE untyped, which
+        # surfaced as a compile failure rather than as H008 because lowering
+        # cannot spell the result's rank either:
+        #
+        #   char_reshape_1.cpp:81: no matching function for call to
+        #     'reshape(arr<fstring<9>>&, arr<int>&, arr<fstring<9>>&, arr<int>&)'
+        #   (gap_dg_char_reshape_1; the call has no ``<R>`` because the
+        #   lowering reads R from this very type)
+        #
+        # An ALLOCATABLE/POINTER shape has no declared extent and stays
+        # unmeasured — the honest ``None`` rather than a guessed rank.
+        if arg is not None and getattr(arg, 'name', ''):
+            _sym = (self._ctx.global_symbols.get((arg.name or '').lower())
+                    if self._ctx.global_symbols is not None else None)
+            _t = getattr(_sym, 'cpp_type', None) if _sym is not None else None
+            from src.cpp_ir.cpp_types import CppArrayType as _CArrS
+            if isinstance(_t, _CArrS) and _t.extents:
+                _ext = _t.extents
+                # Only a shape whose length is NOT deferred states its rank;
+                # a deferred extent is spelled "0" by the declaration layer.
+                if all(str(e).strip().isdigit() and str(e).strip() != "0"
+                       for e in _ext):
+                    _prod = 1
+                    for e in _ext:
+                        _prod *= int(str(e).strip())
+                    return _prod
         return None
 
     def _is_struct_name(self, name: str) -> bool:

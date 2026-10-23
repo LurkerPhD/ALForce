@@ -87,13 +87,15 @@ _REAL_TEXT_RE = re.compile(
 #
 # These are the values `std::numeric_limits<T>` holds at the two widths the
 # runtime supports — the numbers src/runtime/intrinsics.h answers and
-# tests/unit/test_runtime_width_paths_compile.py pins against gfortran.
-# tests/unit/test_param_model_inquiry_fold.py pins THIS fold against the
-# same reference end-to-end, so either side drifting from gfortran fails
+# tests/runtime/model_inquiry_intrinsics.cpp pins against gfortran.
+# tests/unit/test_module_param_model_inquiry_inlined.py pins THIS fold against
+# the same reference end-to-end, so either side drifting from gfortran fails
 # loudly instead of silently mis-scaling a norm.
 #
 # A REAL entry also carries EPSILON/TINY/HUGE — the model's own values, in the
-# same three lines of <limits> the runtime helpers wrap.  They belong HERE
+# same three lines of <limits> the runtime helpers wrap.  HUGE is on the
+# INTEGER side as well: 16.9.98 gives its argument as "integer or real", so
+# that entry carries ``2**DIGITS - 1`` for the same reason.  They belong HERE
 # with the properties because the two are the same fact asked two ways, and
 # because the VALUE channel is what an arithmetic operator needs: this fold
 # answers what an expression EQUALS, and a call that stays a call equals
@@ -121,13 +123,22 @@ _REAL_TEXT_RE = re.compile(
 # deliberately absent: they have no INTEGER model, and gfortran rejects the
 # call, so the fold must refuse it rather than invent an answer.
 def _integer_model(width: int) -> Dict[str, Union[int, float]]:
-    """The INTEGER model at *width* bytes: RADIX / DIGITS / RANGE (F2018 16.9).
+    """The INTEGER model at *width* bytes: RADIX / DIGITS / RANGE / HUGE.
+
+    HUGE belongs to this model too.  F2018 16.9.98 gives its argument as
+    "integer or real" and its result as ``r**q - 1`` for an integer X (and
+    ``(1 - b**-p) * b**emax`` for a real one), so leaving it out of this table
+    did not merely leave the inquiry unfolded — it sent the call down the
+    generic renderer, which typed the operand by the C++ literal's own width
+    and answered the 32-bit model for every integer argument.  Measured:
+    ``integer(8), parameter :: a = huge(0_8)`` rendered ``f2c::huge(0)`` and
+    printed 2147483647 where gfortran answers 9223372036854775807.
     """
     p = 8 * width - 1          # DIGITS(INTEGER(k)) = 8*k - 1 significant bits
     r = 0
     while 10 ** (r + 1) <= 2 ** p - 1:
         r += 1
-    return {"RADIX": 2, "DIGITS": p, "RANGE": r}
+    return {"RADIX": 2, "DIGITS": p, "RANGE": r, "HUGE": (2 ** p) - 1}
 
 
 def _real_model(digits: int, precision: int, range_: int,
@@ -1031,6 +1042,32 @@ def _array_element_exprs(expr: Optional[HirExpr],
         return _constant_array_value_literals(expr, const_exprs, param_values,
                                               renames, array_shape,
                                               array_lbound)
+    if isinstance(expr, HirVariable) and const_exprs is not None:
+        # A WHOLE constant array named as an operand — ``MERGE(array, -array,
+        # mask)``.  A named constant's declaration IS its value (F2018
+        # 19.3.1), so its element expressions are that declaration's values
+        # in array-element order.  Without this arm the name contributed
+        # nothing, the enclosing elemental call could not be applied element
+        # by element, and the whole call was emitted as one brace-list entry
+        # — which is not an expression, so nothing compiled
+        # (gap_dg_merge_init_expr's ``array_6 = MERGE(array, -array, mask)``).
+        # A SCALAR constant answers None here: its rendered value is not a
+        # brace list, so the caller's scalar-broadcast path takes it.
+        base = (const_exprs or {}).get((expr.name or "").lower())
+        if base is None:
+            return None
+        values = _constant_array_values(base, const_exprs, param_values,
+                                        struct_types, renames, flags,
+                                        array_shape, array_lbound)
+        if values is None:
+            return None
+        out: List[HirExpr] = []
+        for v in values:
+            lit = _value_text_literal(v)
+            if lit is None:
+                return None
+            out.append(lit)
+        return out
     if isinstance(expr, HirBinaryOp):
         op = (expr.op or "").strip()
         left = _array_element_exprs(expr.left, const_exprs, param_values,
@@ -1437,6 +1474,51 @@ def _elem_is_array_valued(expr: Optional[HirExpr],
     return False
 
 
+def _drop_kind_selector(name: str, arg_nodes: List[Any],
+                        keyword_args: Any = None) -> List[Any]:
+    """*arg_nodes* without the trailing KIND selector an intrinsic may take.
+
+    The statement path drops that selector through
+    ``intrinsics.KIND_SELECTOR_VALUE_ARITY`` — the runtime helper's result
+    already carries the selector's width.  The CONSTANT path had no such rule
+    and rendered the selector as an extra operand:
+    ``f2c::len_trim<f2c_i4>("aa", 4)`` against a one-operand helper, which is
+    the CPP_BUILD_FAIL behind gap_dg_len_trim.
+
+    F2018 16.9.113 (LEN_TRIM) and the rest of the table make KIND an optional
+    SELECTOR whose value fixes only the RESULT's kind — the very fact the
+    ``{w}`` substitution already reads from the declaration.  Passing it on
+    states the width twice and in a form no helper declares.
+
+    Keyed on the ARITY the standard's argument lists state, never on the
+    argument's spelling, so a positional and a ``KIND=`` selector are one
+    fact.  CMPLX is excluded: its own block already dropped and recorded its
+    selector, and truncating again would discard the width it resolved.
+
+    A ``KIND=`` KEYWORD needs its own reading.  Arity alone truncates a
+    TRAILING selector, which is where the positional form always sits — but a
+    keyword call may omit value operands before it:
+    ``index(s, 'b', kind=8)`` has THREE value operands, so nothing is
+    trailing and the selector survived as an operand
+    (``f2c::index<f2c_i8>(s, "b", 8)``).  The statement path never sees that
+    shape because it pads omitted optionals with ``nullptr`` slots; the
+    constant fold has no padding, so it drops the actual the node itself
+    recorded.  Both spellings therefore land on one rule.
+    """
+    from src.intrinsics import KIND_SELECTOR_VALUE_ARITY as _KSVA
+    up = (name or "").upper()
+    if up == "CMPLX":
+        return arg_nodes
+    # The KEYWORD form: the node recorded WHICH actual is the selector.
+    for _kw, _idx in (keyword_args or ()):
+        if str(_kw).lower() == "kind":
+            return [a for _i, a in enumerate(arg_nodes) if _i != _idx]
+    arity = _KSVA.get(up)
+    if arity is None:
+        return arg_nodes
+    return arg_nodes[:arity] if len(arg_nodes) > arity else arg_nodes
+
+
 def _resolve_elemental_call(expr: HirFunctionCall,
                             param_values: Optional[Dict[str, str]] = None,
                             target_cpp_type: Optional[Any] = None,
@@ -1469,6 +1551,11 @@ def _resolve_elemental_call(expr: HirFunctionCall,
     if name not in _CEI:
         return None
     args = [a.expr if isinstance(a, HirCallArg) else a for a in (expr.args or [])]
+    # A trailing KIND selector is not an operand of the element-wise
+    # application either (F2018 16.9.113): the width belongs to the result,
+    # which the ``{w}`` substitution in the runtime name already states.
+    args = _drop_kind_selector(name, args,
+                               getattr(expr, 'keyword_args', None))
     if not any(_elem_is_array_valued(a, array_shape, const_exprs)
                for a in args):
         return None
@@ -2617,6 +2704,25 @@ def _resolve_call(expr: HirFunctionCall, param_values: Optional[Dict[str, str]],
                 return "{" + ", ".join(str(v) for v in inner) + "}"
             if isinstance(value, str):
                 return value
+            # An ARRAY-valued component (``vec3((/1.,2.,3./))``) cannot be
+            # stated by this fold: its rendered form here is a brace list,
+            # and a brace list is not a C++ expression.  That was invisible
+            # while the struct stayed an AGGREGATE (the list fed aggregate
+            # initialization directly, where the surrounding declaration
+            # supplies the type), but a struct with an array component gets a
+            # CONSTRUCTOR (emitter's ``_structure_ctor_members``), so
+            # ``vec3{{1.,2.,3.}}`` became a call whose template parameter
+            # cannot be deduced from a braced-init-list — no candidate at all
+            # (measured: gap_dg_derived_comp_array_ref_5's
+            # ``type(vec3),parameter :: v1 = vec3((/ 1.0, 2.0, 3.0 /))``).
+            # This renderer cannot spell the container (its element type and
+            # rank are the typed node's, and LOWERING is the layer that
+            # spells them — the same reason the call-argument path below
+            # declines), so it answers None and the caller falls back to its
+            # own authority, exactly as for any other unfoldable initializer.
+            from src.cpp_ir.cpp_types import CppArrayType as _CATcomp
+            if isinstance(getattr(value, 'cpp_type', None), _CATcomp):
+                return None
             return resolve_hir_param_expr(value, param_values,
                                           struct_types=struct_types,
                                           renames=renames, flags=flags)
@@ -2833,6 +2939,25 @@ def _resolve_call(expr: HirFunctionCall, param_values: Optional[Dict[str, str]],
                               else (getattr(flags, 'real_width', 4) or 4))
             if _boz_width not in (4, 8):
                 _boz_width = None      # a width this build has no real type for
+    # ── A trailing KIND selector is not an OPERAND here either ──
+    # The statement path drops it through this same table
+    # (``KIND_SELECTOR_VALUE_ARITY``: the runtime helper's result already
+    # carries the selector's width), but the CONSTANT path had no such rule
+    # and rendered the selector as a second argument:
+    # ``f2c::len_trim<f2c_i4>("aa", 4)`` against a one-operand helper — the
+    # CPP_BUILD_FAIL behind gap_dg_len_trim.  F2018 16.9.113 makes KIND an
+    # optional selector whose value fixes only the RESULT's kind, so it is
+    # exactly the fact the ``{w}`` substitution already reads from the
+    # declaration; passing it on states the width twice and, worse, in a form
+    # no helper declares.
+    #
+    # Keyed on the ARITY the standard's own argument lists state, never on
+    # the argument's spelling, so a positional and a ``KIND=`` selector are
+    # the same fact (the emitter's keyword reordering leaves both in place).
+    # CMPLX is excluded: its block above already dropped and recorded its
+    # selector, and re-truncating here would discard the width it resolved.
+    _arg_nodes = _drop_kind_selector(name, _arg_nodes,
+                                    getattr(expr, 'keyword_args', None))
     for _i, inner in enumerate(_arg_nodes):
         # An argument may itself be a call to a default-kind helper
         # (``ISHFT(ISHFT(A,1),-1)``), which needs the same declaration type to

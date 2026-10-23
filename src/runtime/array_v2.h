@@ -65,6 +65,65 @@ inline void _run_span(const T* p, int n, int stride,
     hi = stride < 0 ? p0 : p0 + d;
 }
 
+// True when the flat run of ``n`` elements at ``p`` shares storage with the
+// byte span [lo, hi].
+template<typename T>
+inline bool _run_hits(uintptr_t lo, uintptr_t hi, const T* p, int n) {
+    if (n <= 0) return false;
+    uintptr_t l, h;
+    _run_span(p, n, 1, l, h);
+    return !(hi < l || h < lo);
+}
+
+// Store ``n`` elements from a flat source run at ``src`` into the destination
+// elements yielded by ``dst_at(i)``, given that every such destination element
+// lies inside the byte span [lo, hi].
+//
+// Fortran intrinsic assignment evaluates the right-hand side in FULL before
+// the left-hand side defines any element (F2018 10.2.1.3 with 7.2.1.3, which
+// makes the statement equivalent to ``lhs = <value of rhs>``, not to a
+// pairwise store).  Whether the two designators OVERLAP is a run-time fact —
+// both subscripts are evaluated at run time and may denote the same storage
+// (``d(1:5) = t%data(3:7)`` with ``d`` associated with ``t%data(5:9)``) — so
+// the ordering rule belongs to the COPY, not to a caller's special case.  A
+// forward store that reads storage it has already written collapses the
+// destination onto its first element (measured: gap_dg_dependency_39, whose
+// ``d`` read back ``3 4 3 4 3`` where the reference has ``3 4 5 6 7``).
+//
+// The span test is deliberately conservative: a false "overlaps" costs one
+// temporary, a false "disjoint" is a wrong answer.  ``dst_at`` states the
+// destination's addressing, so a STRIDED association (a pointer, whose
+// elements are ``stride`` apart) uses this same rule.
+template<typename Fn, typename TS>
+inline void _assign_run_at(Fn&& dst_at, int n, const TS* src,
+                           uintptr_t lo, uintptr_t hi) {
+    if (n <= 0) return;
+    if (!_run_hits(lo, hi, src, n)) {
+        for (int i = 0; i < n; ++i) dst_at(i) = src[i];
+        return;
+    }
+    std::vector<TS> tmp(src, src + n);
+    for (int i = 0; i < n; ++i) dst_at(i) = tmp[(std::size_t)i];
+}
+
+// The contiguous-destination form.  Same element type and trivially
+// copyable: one byte move, which IS the temporary semantics and costs what
+// the forward loop did when the runs are disjoint (the same reasoning
+// ``slice_proxy``'s section copy states).
+template<typename TD, typename TS>
+inline void _assign_run(TD* dst, const TS* src, int n) {
+    if (n <= 0) return;
+    if constexpr (std::is_same_v<TD, TS>
+                  && std::is_trivially_copyable_v<TD>) {
+        std::memmove(static_cast<void*>(dst), static_cast<const void*>(src),
+                     static_cast<std::size_t>(n) * sizeof(TD));
+    } else {
+        uintptr_t lo, hi;
+        _run_span(dst, n, 1, lo, hi);
+        _assign_run_at([dst](int i) -> TD& { return dst[i]; }, n, src, lo, hi);
+    }
+}
+
 // ── A section bound the source left OUT ──────────────────────────
 // Fortran 2018 9.5.3.3 makes both bounds of a subscript-triplet optional:
 //
@@ -474,6 +533,20 @@ struct arr {
 
     Storage _data;              // backing storage
     T* _view_ptr = nullptr;     // raw pointer (non-null = non-owning view)
+    // FLAT element step of a non-owning VIEW.  1 for every view over a dense
+    // run, and the association's stride for a view of a STEPPED section
+    // (``p => a(1:10:3)``).
+    //
+    // A pointer may designate a stepped section (F2018 9.7.1 R927) and an
+    // assumed-shape dummy denotes that actual's elements DIRECTLY
+    // (15.5.2.4), so a SELECT TYPE branch's typed view has to walk the same
+    // elements the association does.  Without a step the view indexed
+    // adjacent elements and answered IS_CONTIGUOUS TRUE for a stride-3
+    // association (measured: gap_dg_is_contiguous_4's ``sub_star(2)``).
+    // The OWNING path never reads it — `_owns` is the same flag that already
+    // selects the branch — so the container's hot loop is unchanged; only a
+    // view pays the multiply, and a view of a dense run multiplies by 1.
+    int _step = 1;
     bool _owns = true;          // true = _data owns storage (view rebind sets false)
     T* _p = nullptr;            // unified data pointer: owning->_data.data(),
                                 // view->_view_ptr.  operator()/[]/data() use _p
@@ -624,10 +697,13 @@ struct arr {
             _lb = other._lb;
         }
         if (_is_view()) {
-            // View: write other's elements INTO the view's memory
+            // View: write other's elements INTO the view's memory.  The
+            // source may be another window on this very storage
+            // (``a(1:5) = b`` where ``b`` is a view of ``a``), so the store
+            // follows Fortran's RHS-first rule — see ``_assign_run``.
             int total = capacity();
             const T* src = other._is_view() ? other._view_ptr : other._data.data();
-            std::copy(src, src + total, _view_ptr);
+            _assign_run(_view_ptr, src, total);
         } else {
             // Owning: deep-copy data.  A non-owning other keeps its elements
             // behind _view_ptr (its _data storage is empty), so copy the
@@ -696,9 +772,17 @@ struct arr {
         std::fill(_data.begin(), _data.end(), fill_val);
     }
     template<typename U = T, std::enable_if_t<!_is_array_elem_v<U> && N == 1, int> = 0>
-    arr(int d1, const U& fill_val) : _dims{d1} {
-        int s = d1;
-        _data.resize(s);
+    arr(int d1, const U& fill_val) : _dims{d1 > 0 ? d1 : 0} {
+        // The SAME extent rule as every other dims constructor (see
+        // ``_extent_count``): a negative extent is ZERO, never a huge
+        // ``size_t``.  This overload resized the raw argument, so an empty
+        // dimension reached ``std::vector::resize`` unnormalized and threw
+        // ``length_error`` before the program could observe an empty array
+        // (measured: gap_dg_array_constructor_22's ``sv2(2*lbound(sv1,1):
+        // size(h4))``, whose upper bound is below its lower one because both
+        // neighbours are empty; the sibling fill constructors already
+        // normalize, this one did not).
+        _data.resize(_extent_count(_dims));
         _p = _data.data();
         _lb.fill(1);
         std::fill(_data.begin(), _data.end(), fill_val);
@@ -817,6 +901,15 @@ struct arr {
         _normalize_dims();
         _p = _view_ptr; _owns = false;
     }
+    // The same, for a view whose elements are NOT adjacent: *step* is the
+    // flat distance between consecutive elements of dimension 0 (see
+    // ``_step``).  Used by a polymorphic descriptor's typed view over a
+    // stepped association.
+    arr(T* src, std::array<int, N> dims, std::array<int, N> lb, int step)
+        : _view_ptr(src), _dims(dims), _lb(lb), _step(step ? step : 1) {
+        _normalize_dims();
+        _p = _view_ptr; _owns = false;
+    }
 
     // Move from storage (owning)
     arr(Storage&& data, std::array<int, N> dims)
@@ -824,6 +917,16 @@ struct arr {
 
     // ── Ownership query ──
     bool _is_view() const { return _view_ptr != nullptr; }
+
+    // IS_CONTIGUOUS's answer for this object (F2018 16.9.96): its elements
+    // are adjacent.  An OWNING array always is (it is one dense vector); a
+    // VIEW is exactly when it walks with step 1.  Stated through the same
+    // member name the section and ``ptr_array`` views use, so the shared
+    // inquiry ``f2c::is_contiguous`` (array_intrinsics_v2.h) dispatches here
+    // instead of answering its "states no contiguity" default of TRUE —
+    // which was right for every arr until a view could carry a step
+    // (measured: gap_dg_is_contiguous_4's ``sub_star(2)``).
+    bool contiguous() const { return _owns || _step == 1; }
 
     // Is this object ALLOCATED (the state ALLOCATE's already-allocated error
     // condition is about)?  An owning ``arr`` holds storage exactly when its
@@ -887,15 +990,19 @@ struct arr {
         // reachable in the same path).
         if (__builtin_expect(_owns, 0)) {
             if (__builtin_expect(_idx < 0 || _p == nullptr, 0)) { static T _sink{}; return _sink; }
+            // The OWNING path is unchanged — the step multiply below is
+            // reached only by a view, and a dense view's step is 1.
+            return _p[_idx];
         }
-        return _p[_idx];
+        return _p[_idx * _step];
     }
     const T& operator()(int i) const {
         int _idx = i - _lb[0];
         if (__builtin_expect(_owns, 0)) {
             if (__builtin_expect(_idx < 0 || _p == nullptr, 0)) { static T _sink{}; return _sink; }
+            return _p[_idx];
         }
-        return _p[_idx];
+        return _p[_idx * _step];
     }
 
     // Fortran-style N-dimensional access: one variadic template replaces
@@ -1387,7 +1494,7 @@ struct arr {
         int n = cap < other.capacity() ? cap : other.capacity();
         T* dest = _is_view() ? _view_ptr : _data.data();
         const U* src = other._is_view() ? other._view_ptr : other._data.data();
-        for (int i = 0; i < n; i++) dest[i] = static_cast<T>(src[i]);
+        _assign_run(dest, src, n);
         return *this;
     }
 
@@ -1417,7 +1524,7 @@ struct arr {
         int n = cap < other.capacity() ? cap : other.capacity();
         T* dest = _is_view() ? _view_ptr : _data.data();
         const U* src = other.data();
-        for (int i = 0; i < n; ++i) dest[i] = static_cast<T>(src[i]);
+        _assign_run(dest, src, n);
         return *this;
     }
 
@@ -1446,6 +1553,17 @@ struct arr {
         // one-element selector).  A VIEW is never reshaped — its shape is
         // the designator's — and an already-shaped target keeps its own
         // bounds, exactly as ``operator=(const arr&)`` states.
+        // The source's shape is adoptable only when it HAS this object's rank.
+        // ``to_arr()`` is deliberately FLAT for a section (rank one), so a
+        // rank-N target assigned a rank-N section receives an ``arr<T,1>``
+        // whose ``_dims``/``_lb`` are a different ``std::array`` — adopting
+        // them was a hard compile error for every such assignment
+        // (``farrs_view<T,2> = a(2:ihi, 3:ihi)``).  Skipping the adoption is
+        // also the right SEMANTICS there: a declared-shape target keeps its
+        // own shape and the values copy in column-major order, which is what
+        // F2018 10.2.1.3 says.  The rank-1 case — the one this branch exists
+        // for — is unaffected.
+        if constexpr (AV::_f2c_rank == N) {
         if (!_is_view() && capacity() == 0 && av.capacity() > 0) {
             _dims = av._dims;
             _lb = av._lb;
@@ -1456,11 +1574,16 @@ struct arr {
             _data.resize(static_cast<std::size_t>(_extent_count(_dims)));
             _p = _data.data();
         }
+        }
         int cap = capacity();
         int n = cap < av.capacity() ? cap : av.capacity();
         T* dest = _is_view() ? _view_ptr : _data.data();
         const auto* src = av.data();
-        for (int i = 0; i < n; ++i) dest[i] = static_cast<T>(src[i]);
+        // ``src`` may be a NON-OWNING view of the very storage ``dest``
+        // writes — the section materialization above hands back a view
+        // whenever the section is a contiguous run — so the store has to
+        // honour Fortran's RHS-first rule (see ``_assign_run``).
+        _assign_run(dest, src, n);
         return *this;
     }
 
@@ -2153,7 +2276,13 @@ struct arr {
         // Assign from a 1D array (result of element-wise expression like a(1:3) = b(1:3) + c(1:3))
         slice_proxy& operator=(const arr<T, 1>& src) {
             int n = src.size() < _count ? src.size() : _count;
-            for (int i = 0; i < n; i++) _at(i) = src(i + 1);
+            // ``src`` may be a VIEW over this very run (``a(1:5) = b`` where
+            // ``b`` aliases ``a``), so the store follows Fortran's RHS-first
+            // rule — see ``_assign_run_at``.
+            uintptr_t lo, hi;
+            _run_span(_start, n, _stride, lo, hi);
+            _assign_run_at([this](int i) -> T& { return _at(i); }, n,
+                           src.data(), lo, hi);
             return *this;
         }
         // Scalar assignment: arr(2:4) = val → broadcasts scalar to all elements
@@ -2224,7 +2353,12 @@ struct arr {
             auto av = src.to_arr();
             int n = static_cast<int>(av.size()) < _count
                 ? static_cast<int>(av.size()) : _count;
-            for (int i = 0; i < n; i++) _at(i) = av(i + 1);
+            // ``av`` may be a non-owning VIEW of this very storage, so the
+            // store follows Fortran's RHS-first rule (see ``_assign_run_at``).
+            uintptr_t lo, hi;
+            _run_span(_start, n, _stride, lo, hi);
+            _assign_run_at([this](int i) -> T& { return _at(i); }, n,
+                           av.data(), lo, hi);
             return *this;
         }
         int size() const { return _count; }
@@ -5074,6 +5208,21 @@ public:
         return _p + o;
     }
 
+    // The FIRST element in array element order, whatever the strides are.
+    //
+    // ``data()`` above hands out a BUFFER, which only a contiguous section
+    // has; it asserts otherwise.  An IDENTITY question — does this designator
+    // denote the same storage another designator does? (F2018 16.9.160, which
+    // is what ``ASSOCIATED`` asks) — needs only the address of the element
+    // the walk starts at, and a strided section has that as surely as a dense
+    // one.  Same arithmetic as ``data()``: the start is the SUM of every
+    // dimension's offset.
+    T* first_elem() const {
+        int o = 0;
+        for (int d = 0; d < R; ++d) o += _off[d];
+        return _p + o;
+    }
+
     template<typename... I>
     T& operator()(I... idx) const {
         static_assert(sizeof...(I) == R, "section: one subscript per dimension");
@@ -5767,6 +5916,79 @@ inline arr<T, 1> ptr_array_open_section_impl(const T* base, std::size_t size,
                              lb + static_cast<int>(size) - 1, 1, lb, st);
 }
 
+// The pointer-to-a-section-of-a-pointer association (declared in
+// f2c_ptr_array.h).  ``tp => tt(lo:hi:st)`` where ``tt`` is itself a
+// POINTER array: the object of the statement is the SECTION as a
+// DESIGNATOR (F2018 9.7.1 R927), not the section as a value — so no
+// temporary is involved and the pointer designates the first element the
+// section names, walking with the SECTION's step composed with ``tt``'s own.
+//
+// This is the association the section accessor cannot express: ``tt({lo,
+// hi, st})`` is the section as a VALUE, which 15.5.5.2 materializes, and a
+// materialized value is exactly what a pointer may not outlive.  Measured
+// on gap_dg_is_contiguous_4: routing the designator through the accessor
+// gathered the elements into a fresh owning array and the bind refused it
+// ("pointer assignment to a materialized array value"), while the
+// reference compiler keeps ``size(tp)`` at the section's count and answers
+// ``is_contiguous(tp)`` FALSE for a step of 3.
+//
+// Bounds are expressed in ``tt``'s own elements, like every other section
+// spelling here; ``0`` markers are ELIDED bounds resolved against ``tt``'s
+// span (the same contract ``ptr_array_section`` states).
+template<typename T>
+inline void ptr_array_bind_ptr_section(ptr_array<T>& p,
+                                       const ptr_array<T>& t,
+                                       int lo, int hi, int st) {
+    const int lb = t.lbound(0);
+    if (lo == sec_elided) lo = lb;
+    if (hi == sec_elided) hi = lb + static_cast<int>(t.size()) - 1;
+    if (st == 0) st = 1;
+    const int n = section_count(lo, hi, st);
+    assert(n == 0 || (lo >= lb && hi <= lb + static_cast<int>(t.size()) - 1)
+           && "pointer-array section out of bounds");
+    // The section's own bounds default to 1 (F2018 9.7.1.1), and its
+    // elements are a run of ``n`` pointers apart by the composed step.  A
+    // ZERO-SIZED section is still an ASSOCIATION (16.9.160 p1), so the
+    // status is set whatever the count — only the address is withheld.
+    p.data_ = n > 0 ? const_cast<T*>(t.data()) + (lo - lb) * t.elem_stride()
+                    : nullptr;
+    p.size_ = static_cast<std::size_t>(n);
+    p.owns_ = false;
+    p.assoc_ = true;
+    p.stride_ = st * t.elem_stride();
+    p.lb_ = 1;
+    p.lbs_[0] = 1;
+    int _e[7] = {0, 0, 0, 0, 0, 0, 0};
+    _e[0] = n;
+    p.set_shape(1, _e);
+}
+
+// The open-bound tag form of the same operation: the elided bound is
+// ``tt``'s own, resolved exactly the way ``arr``'s section resolves it.
+template<typename T>
+inline void ptr_array_bind_ptr_section(ptr_array<T>& p,
+                                       const ptr_array<T>& t,
+                                       all_bound, int st = 1) {
+    const int lb = t.lbound(0);
+    ptr_array_bind_ptr_section(
+        p, t, lb, lb + static_cast<int>(t.size()) - 1, st);
+}
+template<typename T>
+inline void ptr_array_bind_ptr_section(ptr_array<T>& p,
+                                       const ptr_array<T>& t,
+                                       upto_bound u, int st = 1) {
+    ptr_array_bind_ptr_section(
+        p, t, t.lbound(0), u.hi, st);
+}
+template<typename T>
+inline void ptr_array_bind_ptr_section(ptr_array<T>& p,
+                                       const ptr_array<T>& t,
+                                       from_bound f, int st = 1) {
+    const int lb = t.lbound(0);
+    ptr_array_bind_ptr_section(
+        p, t, f.lo, lb + static_cast<int>(t.size()) - 1, st);
+}
+
 // Fortran array pointer to a SECTION value: ``p => a(lo:)``.  The section
 // lowers to an ``arr`` over the SAME storage (a non-owning view), which is
 // what makes the association legal: the pointer takes its buffer and length,
@@ -5782,6 +6004,13 @@ inline void ptr_array_bind_section(ptr_array<T>& p, const arr<T, N>& target) {
     p.data_ = const_cast<T*>(target.data());
     p.size_ = static_cast<std::size_t>(target.capacity());
     p.owns_ = false;
+    // A SECTION of a target is an ASSOCIATION, and the status is its own fact
+    // rather than ``data_ != nullptr`` (F2018 16.9.160 p1: a zero-SIZED target
+    // is associated and has no element address).  Without this every
+    // ``p => a(...)`` left ``associated(p)`` false — the section binds set
+    // the storage and the stride and never the status, so the one inquiry
+    // every pointer program asks answered FALSE for a live association.
+    p.assoc_ = true;
     p.stride_ = 1;
     // A section's own bounds default to 1 (F2018 9.7.1.1).
     p.lb_ = 1;
@@ -5811,6 +6040,7 @@ inline void ptr_array_bind_section(
     p.data_ = target._start;
     p.size_ = static_cast<std::size_t>(target._count);
     p.owns_ = false;
+    p.assoc_ = true;   // see the arr overload above: the status is its own fact
     p.stride_ = target._stride;
     // A section's own bounds default to 1 (F2018 9.7.1.1).
     p.lb_ = 1;
@@ -6069,9 +6299,30 @@ inline void ptr_array<T>::assign_elements(const arr<U, M>& a) {
         for (int k = 0; k < 7; ++k) lbs_[k] = 1;
     }
     if (data_) {
-        for (int i = 0; i < n && i < static_cast<int>(size_); ++i)
+        // The source's run may be a VIEW over the very storage this pointer
+        // designates: ``d(1:5) = t%data(3:7)`` with ``d`` associated with
+        // ``t%data(5:9)``.  Fortran evaluates the right-hand side in full
+        // before the left-hand side defines any element (F2018 10.2.1.3 with
+        // 7.2.1.3), so the forward store must not read storage it has
+        // already written — see ``_assign_run_at``.  The destination's span
+        // comes from THIS association's own stride, which may be strided.
+        const int m = n < static_cast<int>(size_) ? n
+                                                  : static_cast<int>(size_);
+        uintptr_t lo, hi;
+        _run_span(data_, m, stride_, lo, hi);
+        if (!_run_hits(lo, hi, a.data(), m)) {
+            for (int i = 0; i < m; ++i)
+                _assign_elem(flat_elem(static_cast<std::size_t>(i)),
+                             a.data()[i]);
+            return;
+        }
+        // Overlapping: the value is taken first, element by element (each
+        // element's own store may rebind a view or resize a string, so this
+        // copies through the same ``_assign_elem`` the direct path uses).
+        std::vector<U> tmp(a.data(), a.data() + m);
+        for (int i = 0; i < m; ++i)
             _assign_elem(flat_elem(static_cast<std::size_t>(i)),
-                         a.data()[i]);
+                         tmp[static_cast<std::size_t>(i)]);
     }
 }
 

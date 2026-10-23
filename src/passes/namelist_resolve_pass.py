@@ -117,6 +117,22 @@ class NamelistResolvePass(Pass):
                 group_key = stmt.nml_group.lower()
                 if group_key in nml_groups:
                     stmt.namelist_vars = list(nml_groups[group_key])
+            # A NAMELIST-directed output statement spells the group where the
+            # FORMAT goes — ``PRINT nml`` (F2018 12.6.1) and ``TYPE nml``
+            # (12.6.2) — rather than through ``NML=``.  The group name is
+            # therefore sitting in ``fmt``, and without this the lowering
+            # emitted the group name as a VARIABLE reference (``f2c::write(6,
+            # nmlist)``, "'nmlist' was not declared in this scope").  Asked
+            # of the same table as ``NML=``, so the two spellings cannot
+            # resolve to different members.
+            elif (isinstance(stmt, HirIoStmt) and not stmt.nml_group
+                  and stmt.io_type.upper() in ("WRITE", "PRINT", "TYPE")):
+                _fmt_name = (getattr(stmt, 'fmt', '') or '').strip().lower()
+                if (_fmt_name and not stmt.fmt_label
+                        and not stmt.fmt_expr
+                        and _fmt_name in nml_groups):
+                    stmt.nml_group = _fmt_name
+                    stmt.namelist_vars = list(nml_groups[_fmt_name])
             for attr in _STMT_BODY_ATTRS:
                 nested = getattr(stmt, attr, None)
                 if isinstance(nested, list):

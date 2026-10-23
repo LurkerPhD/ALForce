@@ -22,7 +22,7 @@ declaration from the HIR body.
 """
 
 from __future__ import annotations
-from typing import Dict, Iterable, List, Tuple
+from typing import Any, Dict, Iterable, List, Tuple
 
 from src.hir.nodes import HirInterfaceBlock, HirUnit
 
@@ -95,6 +95,98 @@ def interface_param_types(hir_units: Iterable[HirUnit],
     for hu in hir_units or []:
         _scan(hu)
     return out
+
+
+def iface_dummy_dims_is_assumed_shape(dims: Any) -> bool:
+    """Whether an interface dummy's recorded dimension list is ``(:)``-style.
+
+    An assumed-shape dummy writes every dimension's UPPER bound as a bare
+    ``:`` (F2018 R825); an explicit-shape or assumed-size one writes a bound
+    expression or ``*``.  The interface body's own dimension list is that
+    statement, and it is recorded PER DIMENSION — ``x(:)`` arrives as
+    ``[[':']]``, ``y(2,:)`` as ``[[2], [':']]`` — the same encoding
+    ``type_mapping._map_array_type`` decodes for a declaration's dimensions.
+
+    One reader for the question, because three places ask it (the lowering's
+    two call forms and its assumed-shape descriptor builder) and a
+    hand-written comparison per place is a comparison that drifts: the
+    lowering's copy compared each DIMENSION's rendered text against ``':'``,
+    which is true only for a flat ``[':']`` that no producer writes, so every
+    interface-declared assumed-shape dummy answered "not assumed".  Its slot
+    then carried the actual's element pointer instead of a descriptor and the
+    callee read elements as descriptor fields (measured:
+    gap_dg_proc_ptr_comp_23 — a procedure POINTER and a procedure-pointer
+    COMPONENT, both with an interface declaring ``x(:)``, read past a
+    two-element array).
+    """
+    if not dims:
+        return False
+    for dim in dims:
+        bounds = dim if isinstance(dim, (list, tuple)) else [dim]
+        if not bounds:
+            return False
+        last = bounds[-1]
+        if isinstance(last, dict):
+            last = last.get("value", last)
+        if str(last).strip() != ":":
+            return False
+    return True
+
+
+def iface_dummy_array_type(entry: Any, flags: Any = None) -> Any:
+    """The ``CppArrayType`` an interface dummy's ARRAY declaration describes.
+
+    An interface-bound call's callee has no signature in
+    ``callee_signatures``, so the facts an array slot depends on — the
+    ELEMENT type and the RANK — are the interface body's declaration
+    (F2018 15.4.3.2).  Those are exactly the two fields a
+    ``CppArrayType`` states, so the declaration is rendered into one here:
+    every consumer that asks "is this dummy assumed-shape / what does its
+    descriptor look like" then reads the SAME shape a declared callee's dummy
+    would give it, rather than a per-call-site guess.
+
+    The element type goes through ``type_mapping`` — the one mapping a
+    declaration's type takes — so an interface dummy and a declared dummy of
+    the same type spell the same element.  A text that does not map keeps the
+    ``void`` placeholder, which fails loudly at the site instead of
+    silently describing the elements as something else.
+
+    The *flags* are the BUILD's type-mapping flags (``-r8`` makes a default
+    REAL eight bytes wide), so the element type is the one the emitted
+    declaration uses — an interface dummy must not describe its elements at a
+    width the rest of the translation unit does not use.
+    """
+    from src.cpp_ir.cpp_types import (CppArrayType, CppFundamentalType)
+    type_text = str((entry[1] if len(entry) > 1 else '') or '').strip()
+    elem = CppFundamentalType("void", 0)
+    if type_text and type_text.upper() != "CHARACTER":
+        try:
+            from src.ast_nodes import ScalarType
+            from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
+            mapped = fortran_to_cpp_type(ScalarType(base=type_text, kind=0),
+                                         flags or TypeMappingFlags())
+            if mapped is not None:
+                elem = mapped
+        except Exception:
+            elem = CppFundamentalType("void", 0)
+    rank = int(entry[2]) if len(entry) > 2 and entry[2] else 0
+    return CppArrayType(element_type=elem, extents=[""] * max(rank, 1),
+                        is_assumed_shape=True)
+
+
+def iface_dummy_assumed_shapes(decl: Any) -> List[bool]:
+    """Per-dummy "is this one ASSUMED shape", from an interface's declarations.
+
+    ``decl`` is one entry of ``interface_param_types`` — the
+    ``(name, type text, rank, optional, dims)`` list — so the answer is a
+    property of the interface body and of nothing else.  A caller that holds
+    the interface but no procedure of that name (a procedure POINTER
+    variable or COMPONENT, a DEFERRED binding) reads it here rather than
+    re-deciding which of its dummies gets a descriptor.
+    """
+    return [iface_dummy_dims_is_assumed_shape(entry[4] if len(entry) > 4
+                                              else ())
+            for entry in (decl or [])]
 
 
 def dummy_decl_is_unlimited_polymorphic(type_text: str) -> bool:

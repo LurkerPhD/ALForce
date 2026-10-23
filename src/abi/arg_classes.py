@@ -79,6 +79,24 @@ ARG_ABI_CLASSES: FrozenSet[str] = frozenset({
 # a truncated set must fail loudly instead of agreeing with itself.
 MIN_ARG_ABI_CLASSES = 14
 
+#: The classes whose slot holds the ACTUAL'S OWN OBJECT, so an OPTIONAL
+#: dummy forwarding it passes that slot on unchanged.
+#:
+#: Every polymorphic actual's object IS its descriptor (``poly`` /
+#: ``poly_array`` / ``class_desc``), and the received ``_p_*`` ABI slot points
+#: at that object — or is null, which is how F2018 15.5.2.12's "absent"
+#: travels across a call.  Both halves of that sentence are the reason this
+#: is a set of CLASSES and not a per-call-site decision: a wrapper that builds
+#: a fresh descriptor from the actual instead (which is what the descriptor
+#: BUILDERS do, correctly, for a concrete actual) hands the callee the address
+#: of the absent placeholder, and PRESENT() then answers TRUE for a dummy the
+#: caller never supplied.
+PRESENCE_IN_OBJECT_ABIS: FrozenSet[str] = frozenset({
+    "poly_descriptor",
+    "class_descriptor",
+    "class_descriptor_tagged",
+})
+
 
 def is_known_arg_abi(name: str) -> bool:
     """True when *name* is a class this vocabulary defines."""

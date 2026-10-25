@@ -543,16 +543,25 @@ public:
             st *= extents[k];
         }
 #else
-        ptrdiff_t st = span_bytes;
+        // gfortran's ``dim[k].stride`` is in ELEMENTS of the descriptor's own
+        // span — ``from_contiguous`` / ``from_view`` / ``set_lbound`` all
+        // state it that way, and ``_elem_ptr`` supplies the multiplication by
+        // ``span``.  Writing the BYTE step here made every walk step
+        // ``span_bytes`` elements (measured: 576 bytes for element 2 of a
+        // 2-element array whose elements are 24 bytes apart, so
+        // gap_dg_class_to_type_2's ``subpr_array`` wrote outside the array).
+        // ``offset`` is element-unit for the same reason: a native callee
+        // addresses ``data + (offset + sum(index*stride)) * span``.
+        ptrdiff_t st = 1;
         ptrdiff_t offset_base = 0;
         for (int k = 0; k < Rank; ++k) {
             d.dim[k].stride = st;
             d.dim[k].lbound = lbs[k];
             d.dim[k].ubound = lbs[k] + extents[k] - 1;
-            offset_base += (lbs[k] - 1) * st;
+            offset_base += st * lbs[k];
             st *= extents[k];
         }
-        d.offset = static_cast<ptrdiff_t>(sizeof(dtype_t) + 8) - offset_base;
+        d.offset = -offset_base;
 #endif
         return d;
     }

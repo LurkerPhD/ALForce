@@ -68,3 +68,13 @@ file that no longer exists.
 - When a document describes a mechanism, name the file and symbol that
   implements it, so a reader can check whether the description is still true.
 - Do not duplicate `AGENTS.md` rules into `docs/`; link to them instead.
+
+## Report what is true, not what pleases
+
+The root [`AGENTS.md`](../AGENTS.md) §3 states this in full, and it binds here
+more than anywhere: a document is where a wrong claim becomes durable.
+
+- Never open with agreement, and never soften a finding to match what the
+  reader appears to want.
+- A later measurement beats an earlier statement — correct the document, and
+  retract the old claim explicitly. Never leave two versions standing.

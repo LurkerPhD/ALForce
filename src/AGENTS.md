@@ -170,3 +170,19 @@ and the ban on a foreign BLAS.
 [`../ROADMAP.md`](../ROADMAP.md): 11 safe AST-level transformations, no CFG. O1c
 must operate on the pass pipeline — never bypass the existing lowering.
 Not yet implemented.
+
+## Report what is true, not what pleases
+
+The root [`AGENTS.md`](../AGENTS.md) §3 states this in full. Here it decides
+whether a fix claim is honest:
+
+- **Never open with agreement, and never soften a finding** to match what the
+  reader appears to want — including when the finding is that the reader's own
+  instruction or design is what is wrong.
+- A working directory artifact is not evidence. `gen/<stem>/<stem>.cpp` exists
+  whether or not the current `src/` produces it (`flow/convert.py` keeps the
+  mtime of unchanged bytes, and fails the edge without writing a verdict when a
+  conversion produces no C++). Ask `ninja -n` or look for the verdict; never
+  `stat`.
+- A later measurement beats an earlier statement: retract the old one out loud,
+  in the same turn.

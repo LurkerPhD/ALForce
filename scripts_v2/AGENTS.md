@@ -112,3 +112,17 @@ A performance claim additionally requires an isolated micro-benchmark that
 reproduces the effect with the same direction and roughly the same magnitude,
 plus the full-corpus A/B confirming the fix moves the real number. A plausible
 story about the code is not a cause (see root `AGENTS.md` §3).
+
+## Report what is true, not what pleases
+
+The root [`AGENTS.md`](../AGENTS.md) §3 states this in full. In this directory
+it has a sharp edge, because the harness is where a number is produced:
+
+- **A self-written build/run loop is not a measurement.** If a number did not
+  come from `test.py` (or from `ninja -n` / a verdict file), say so when you
+  report it, and never present it as the gate's answer.
+- **Never open with agreement, and never soften a finding** to match what the
+  reader appears to want — least of all about a flag, a threshold, or a
+  verdict.
+- A later measurement beats an earlier statement: retract the old one out
+  loud.

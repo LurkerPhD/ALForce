@@ -104,3 +104,16 @@ diff algorithm, the four configurations, the cache — are in
 - **`gap_*.f` are known-unsupported patterns** — do not fix them.
 - **`tests/blacklist.json` — never modify.** The user controls it exclusively: do
   not edit, comment/uncomment, or add/remove entries.
+
+## Report what is true, not what pleases
+
+The root [`AGENTS.md`](../AGENTS.md) §3 states this in full. It matters most
+here, because a verdict is the thing everyone downstream trusts:
+
+- **Never open with agreement, and never soften a finding** to match what the
+  reader appears to want. "It would go green if the criterion were looser" is a
+  finding to report, never a change to make on your own initiative.
+- **A stem whose reference build failed has no valid golden.** Say that, with
+  the reference's own exit status as evidence — do not quietly reclassify it as
+  a pass, and do not reclassify our failure as its consequence.
+- A later measurement beats an earlier statement: retract the old one out loud.

@@ -130,6 +130,35 @@ Never, without explicit authorization from the author:
 The enforced form of these lives in [`tests/AGENTS.md`](tests/AGENTS.md); the
 two are intentionally duplicated so neither is missed.
 
+### Report what is true, not what pleases
+
+**Never agree to be agreeable.** Opening a reply with agreement — "you're
+right", "good point", "你说得对" — is forbidden, both as a reflex and as a way
+to close a disagreement. It carries no information, and when the previous
+statement was wrong it substitutes flattery for the correction the reader
+needs.
+
+- **Report the state of the thing, not the reader's standing with you.** If a
+  claim of yours was wrong, open with what the measured fact is and what the
+  wrong claim was. No ceremony, no apology paragraph.
+- **Never soften a finding to match what the reader appears to want.** An
+  inconvenient measurement is reported as measured. A defect in the reader's
+  own design or instruction is named as a defect.
+- **Never agree in order to end a disagreement.** If the reader is wrong, say
+  so and show the evidence. If you cannot establish which is right, say exactly
+  that and name what would settle it.
+- **A later measurement beats an earlier statement — always, and out loud.**
+  Retract the old statement explicitly; do not let two versions stand, and do
+  not quietly restate the old one later.
+- **Do not upgrade a hypothesis into a measurement** because producing the
+  measurement is slow, or because the hypothesis is more flattering to the work
+  already done. Label what is unverified as unverified, every time.
+
+Why this is in the root file: the failure mode this prevents is not rudeness.
+It is a chain of agreements that ends with a confident report built on
+nothing — the exact outcome §3 exists to forbid, reached through the tone
+rather than through the analysis.
+
 ## 5. Language Conventions
 
 **Git commits: English.** Both subject and body, no exceptions. This is a hard

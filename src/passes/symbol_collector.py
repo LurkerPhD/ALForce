@@ -578,6 +578,7 @@ class SymbolCollectorPass(Pass):
         # (position-dependent pollution) or the global scope.
         if hu.kind in (HirUnitKind.SUBROUTINE, HirUnitKind.FUNCTION,
                        HirUnitKind.PROGRAM, HirUnitKind.MODULE,
+                       HirUnitKind.SUBMODULE,
                        HirUnitKind.BLOCK_DATA):
             # The scope is keyed by (file_id, unit name): same-named units in
             # DIFFERENT files must not share a declaration table (14
@@ -607,8 +608,45 @@ class SymbolCollectorPass(Pass):
         # declaration walk below and by _collect_external_decl.
         dummy_names: Set[str] = {hp.name.lower() for hp in hu.params
                                  if hp.name and not hp.is_alternate_return}
-        self._collect_declarations(hu.body, flags, dummy_names,
-                                   self._interface_body_names(hu.body))
+        iface_names = self._interface_body_names(hu.body)
+        self._collect_declarations(hu.body, flags, dummy_names, iface_names)
+        # ── An interface BODY declares its name in this unit ──
+        #
+        # F2018 15.4.3.2: "An interface body ... specifies the EXTERNAL
+        # attribute and an explicit specific interface for an external
+        # procedure or a dummy procedure.  IF THE NAME OF THE DECLARED
+        # PROCEDURE IS THAT OF A DUMMY ARGUMENT IN THE SUBPROGRAM CONTAINING
+        # THE INTERFACE BODY, THE PROCEDURE IS A DUMMY PROCEDURE; otherwise,
+        # it is an external procedure."
+        #
+        # The set above was collected for one purpose — combining it with a
+        # POINTER attribute to recognize a PROCEDURE POINTER — and the two
+        # name classifications the same sentence states were never made.  A
+        # dummy whose name a body declares therefore had NO symbol claiming
+        # it: the implicit-typing fallback typed it by its first letter, and
+        # the ABI slot became an ordinary value.  Measured: gap_dg_mapping_1's
+        # ``interface yoagly / pure function ugly(n) ...`` inside
+        # ``function tricky(str,ugly)``, whose ``ugly`` came out
+        # ``f2c_r4`` and was then CALLED as a function pointer — SIGSEGV.
+        #
+        # Both facts are the unit's own (its dummy list, its interface
+        # bodies), so no sidecar is involved: the same two inputs decide both
+        # classifications, exactly as the standard's sentence does.
+        #
+        # Only the DUMMY-PROCEDURE half is recorded here.  The other half of
+        # the same sentence (``otherwise, it is an external procedure``) adds
+        # nothing this collector can state correctly: an interface body's
+        # name may be a MODULE procedure of this module (``module procedure``
+        # in the generic, or a body for a function the module also defines),
+        # and marking it ``is_external`` would type it as an opaque code
+        # address instead of the procedure it is — the symbol a direct call
+        # resolves through must keep whatever the declaration layer gave it.
+        # A name that really is an external procedure already gets that fact
+        # from the call sites that reference it (``used_as_function``),
+        # which is the per-unit answer the ABI reads.
+        for _nm in sorted(iface_names & dummy_names):
+            self._add_or_update_symbol(_nm, used_as_function=True,
+                                       is_dummy=True)
 
         # ── EXTERNAL is a per-unit declaration ──
         self._collect_external_flags(hu)

@@ -396,6 +396,18 @@ class TypeDeclPass(Pass):
             return (getattr(self, '_local_type_renames', {}).get(key) or {})
         return rename_table(ctx, key)
 
+    def _scalar_final_of(self, stmt: Any) -> str:
+        """The final subroutine of *stmt* that applies ELEMENT BY ELEMENT.
+
+        Delegated to ``src.hir.finalize.scalar_final_of``, the fold's own
+        authority, because the lowering's dynamic-type finalization walks a
+        dynamic array one element at a time and must ask the same question —
+        and this layer may not import the lowering to reach it.
+        """
+        from src.hir.finalize import scalar_final_of
+        return scalar_final_of(self._ctx, getattr(stmt, 'name', '') or '',
+                               getattr(stmt, 'finals', None))
+
     def _emitted_struct_name(self, hu: Any, name: str) -> str:
         """The name *hu*'s definition of *name* is emitted under."""
         key = (hu.file_id, (hu.name or "").lower())
@@ -916,6 +928,14 @@ class TypeDeclPass(Pass):
                 module=getattr(stmt, 'module', '') or '',
                 finals=[str(f).lower()
                         for f in (getattr(stmt, 'finals', None) or [])],
+                # The final that applies ELEMENT BY ELEMENT (F2018 7.5.3.2):
+                # a scalar dummy or an ELEMENTAL one.  Chosen here because the
+                # callee signatures that answer rank/elemental live in this
+                # layer's ctx; the emitter only states the winner.  A rank-N
+                # final is not eligible — the runtime's dynamic-type walk
+                # finalizes one element at a time.
+                scalar_final=self._scalar_final_of(stmt),
+                scalar_final_module=(getattr(stmt, 'module', '') or ''),
                 bindings=[CppStructBinding(
                     name=b.name, target=b.target, nopass=b.nopass,
                     pass_arg=getattr(b, 'pass_arg', ''),

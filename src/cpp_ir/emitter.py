@@ -2464,6 +2464,8 @@ def _emit_poly_parents(tu: CppTranslationUnit, lines: List[str]) -> None:
     it names an interface, not a procedure of this code, and its implementor
     is exactly what the dispatch looks up in the object's own type.
     """
+    by_name: Dict[str, CppStructDef] = {
+        _sd.name.lower(): _sd for _sd in tu.struct_defs}
     for sd in tu.struct_defs:
         flat: List[str] = []
         for b in sd.bindings:
@@ -2505,12 +2507,81 @@ def _emit_poly_parents(tu: CppTranslationUnit, lines: List[str]) -> None:
             f"namespace f2c {{ template<> struct poly_bindings<::{sd.name}> {{ "
             f"static const poly_binding* table(size_t& n) {{\n"
             f"{entries}{arms}{body} }} }}; }}")
+        # The type's SCALAR final subroutine, for a finalization whose
+        # sequence the DYNAMIC type decides (F2018 7.5.6.2(1)).  Emitted
+        # beside the struct like every other declaration fact, so no call site
+        # guesses which final a type has.
+        #
+        # Only a SCALAR (or elemental — the same thing per element, F2018
+        # 7.5.3.2) final is recorded: the runtime walks a dynamic array
+        # ELEMENT BY ELEMENT, and a rank-N final wants a whole-array
+        # descriptor a per-element walk cannot build.  A type whose only
+        # finals are rank-N states ``has = false``, and its call sites keep
+        # the declared-type sequence they have always emitted.
+        lines.append(
+            f"namespace f2c {{ template<> struct poly_final<::{sd.name}> {{ "
+            f"static void scalar(void* p) "
+            f"{{ {_poly_final_body(sd, by_name)} }} "
+            f"static constexpr bool has = "
+            f"{'true' if _poly_final_has(sd, by_name) else 'false'}; }}; }}")
         if not sd.extends:
             continue
         lines.append(
             f"namespace f2c {{ template<> struct poly_parent<::{sd.name}> "
             f"{{ using type = ::{sd.extends}; }}; }}")
     lines.append("")
+
+
+def _poly_final_body(sd: CppStructDef, by_name: Dict[str, "CppStructDef"]
+                     ) -> str:
+    """The body of the type's ``poly_final<T>::scalar`` hook.
+
+    F2018 7.5.6.2(2): finalization runs the entity's OWN final subroutines and
+    then, if it extends a finalizable parent, the parent component's.  The
+    hook therefore states the WHOLE chain — its own scalar final, then the
+    parent's hook — because the chain must be complete wherever the hook is
+    called from, and the caller (the runtime's dynamic-type walk) knows only
+    the run-time token.
+
+    Composing it here is what makes the runtime walk type-erased: it calls
+    ``tag->finalize_scalar(element)`` and the right chain runs, whichever
+    extension the element actually is.
+
+    The final subroutine's ABI symbol is rendered through the same authority
+    every call site uses, so the dynamic path cannot name a different symbol
+    from the declared-type one.
+    """
+    from src.abi.target import DEFAULT_TARGET
+    calls: List[str] = []
+    if sd.scalar_final:
+        calls.append(DEFAULT_TARGET.call_symbol(
+            sd.scalar_final, sd.scalar_final_module or "") + "(p);")
+    parent = by_name.get((sd.extends or "").lower())
+    if parent is not None:
+        calls.append(f"::f2c::poly_final<::{parent.name}>::scalar("
+                     f"static_cast<void*>(static_cast<::{parent.name}*>(p)));")
+    return " ".join(calls) if calls else "(void)p;"
+
+
+def _poly_final_has(sd: CppStructDef, by_name: Dict[str, "CppStructDef"]
+                    ) -> bool:
+    """Whether the chain through *sd* runs anything at all.
+
+    True when the type declares a scalar final OR any ancestor does: a type
+    with no final of its own still inherits its parent's behaviour (F2018
+    7.5.6.2(2)), and a ``has = false`` here would stop the walk before it
+    reached the parent.
+    """
+    if sd.scalar_final:
+        return True
+    seen: set = set()
+    cur: Optional[CppStructDef] = sd
+    while cur is not None and cur.name.lower() not in seen:
+        seen.add(cur.name.lower())
+        cur = by_name.get((cur.extends or "").lower())
+        if cur is not None and cur.scalar_final:
+            return True
+    return False
 
 
 def _emit_component_copy_assign(sd: CppStructDef, lines: List[str]) -> None:

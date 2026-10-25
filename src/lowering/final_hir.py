@@ -18,10 +18,12 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from src.cpp_ir.cpp_types import (
     CppArrayType, CppFundamentalType, CppNamedType, CppType,
     is_scalar_descriptor_type, is_void_cpp_type)
-from src.cpp_ir.expressions import CppFunctionCall
-from src.cpp_ir.nodes import CppIf, CppStatement, CppVarDecl
+from src.cpp_ir.expressions import (CppExpression, CppFunctionCall,
+                                    CppMethodCall, CppVariableRef)
+from src.cpp_ir.nodes import (CppExprStmt, CppIf, CppStatement, CppVarDecl)
 from src.hir.finalize import (
-    ANY_RANK, finalization_actions, is_finalizable)
+    ANY_RANK, finalization_actions, is_finalizable, proc_is_elemental,
+    proc_rank, struct_module)
 from src.hir.owning import descriptor_element_type
 from src.hir.nodes import (
     HirAssignment, HirCall, HirCallArg, HirDeclaration, HirExpr,
@@ -40,75 +42,6 @@ def _members_of(ctx: Any) -> Callable[[str], Dict[str, CppType]]:
     return members
 
 
-def _struct_module(ctx: Any, type_name: str) -> str:
-    """The module that DECLARES *type_name*, or ``""``.
-
-    ``ctx.struct_modules`` — the module a derived type is declared in
-    (``CppStructDef.module``).  It is the module a type's final subroutines
-    are module procedures of (F2018 R454 declares them in the type's own
-    CONTAINS block), so it is the module their mangled symbol belongs to.
-    """
-    return ((getattr(ctx, 'struct_modules', None) or {})
-            .get((type_name or '').lower(), '') or '')
-
-
-def _proc_symbol(ctx: Any, proc: str, module: str) -> Any:
-    """The symbol a final subroutine's NAME denotes, read in *module*'s scope.
-
-    A final subroutine is a module procedure of the module declaring the type,
-    and the symbol table is name-keyed above unit scope: two modules may
-    declare the same final-subroutine name (finalize_44's ``foo_destroy``
-    exists in three), so the flat lookup answers with whichever was collected
-    last — and the ELEMENTAL/RANK answer it gives is then the other module's
-    subroutine's.  Read the declaring module's OWN scope first (F2018 11.2.2:
-    the name resolves inside the module that declares it) and fall back to the
-    flat lookup only when the module is unknown.
-    """
-    symtab = getattr(ctx, 'global_symbols', None)
-    if symtab is None:
-        return None
-    if module:
-        sym = symtab.lookup_in_unit(module, proc)
-        if sym is not None:
-            return sym
-    return symtab.get(proc)
-
-
-def _proc_rank(ctx: Any, proc: str, module: str = "") -> int:
-    """Rank of a final subroutine's sole dummy (0 when not declared).
-
-    Read from the subROUTINE's declaration in its own module — the same
-    authority a call's actual is classified against.
-
-
-    An ASSUMED-RANK dummy (``x(..)``) is answered with ``ANY_RANK``: F2018
-    7.5.6.2 p1 makes such a subroutine applicable to an entity of ANY rank,
-    so reading it as rank 1 selected it for array entities only (measured:
-    gap_dg_finalize_51's ``dimension(..)`` finalize, whose rank-0
-    ``a = finalizable_type(42)`` never called it).
-    """
-    sym = _proc_symbol(ctx, proc, module)
-    sig = (getattr(ctx, 'callee_signatures', None) or {}).get(proc, {})
-    if module:
-        sig = ((getattr(ctx, 'callee_signatures_by_module', None) or {})
-               .get((module, proc), sig))
-    params = (sig or {}).get('params', [])
-    dummy = getattr(params[0], 'cpp_type', None) if params else None
-    if dummy is None and sym is not None:
-        dummy = getattr(sym, 'cpp_type', None)
-    if isinstance(dummy, CppArrayType):
-        if getattr(dummy, 'is_assumed_rank', False):
-            return ANY_RANK
-        return len(getattr(dummy, 'extents', None) or []) or 1
-    return 0
-
-
-def _proc_is_elemental(ctx: Any, proc: str, module: str = "") -> bool:
-    """Whether the final subroutine is ELEMENTAL (F2018 7.5.3.2(3))."""
-    sym = _proc_symbol(ctx, proc, module)
-    return bool(getattr(sym, 'is_elemental', False))
-
-
 def finalization_sequence(ctx: Any, type_name: str, rank: int = 0
                           ) -> List[Tuple[str, Tuple[str, ...]]]:
     """The ``(procedure, component path)`` sequence for an object of a type.
@@ -116,24 +49,24 @@ def finalization_sequence(ctx: Any, type_name: str, rank: int = 0
     Each final procedure is read in the scope that DECLARES it — the module
     holding the entity's type — rather than in the flat name-keyed table, so
     two modules' same-named final subroutines keep their own rank/elemental
-    answers (``_proc_symbol``).  One module is used for the WHOLE chain: a
+    answers (``proc_symbol``).  One module is used for the WHOLE chain: a
     final subroutine declared by a type reachable from this entity must be
     accessible in the module that defines the entity's type, and the nested
     component's own struct name may be a name several modules declare
     (gap_dg_finalize_44's three ``foo`` types, whose name-keyed module table
     keeps only one of them — picking by the component's name alone read
     mod3's non-elemental ``foo_destroy`` for a ``bar1`` declared in mod1,
-    whose ``foo_destroy`` IS elemental).  ``_proc_symbol`` falls back to the
+    whose ``foo_destroy`` IS elemental).  ``proc_symbol`` falls back to the
     flat lookup when this module declares no such procedure.
     """
     finals = getattr(ctx, 'struct_finals', None) or {}
-    module = _struct_module(ctx, type_name)
+    module = struct_module(ctx, type_name)
     return finalization_actions(
         type_name, rank,
         finals_of=lambda name: list(finals.get(name) or []),
         members_of=_members_of(ctx),
-        proc_rank=lambda proc, _owner: _proc_rank(ctx, proc, module),
-        proc_is_elemental=lambda proc, _owner: _proc_is_elemental(
+        proc_rank=lambda proc, _owner: proc_rank(ctx, proc, module),
+        proc_is_elemental=lambda proc, _owner: proc_is_elemental(
             ctx, proc, module))
 
 
@@ -203,7 +136,7 @@ def finalizable_entities(decls: Any, ctx: Any = None
         if (attr('is_save') or attr('is_common') or attr('is_equivalence')
                 or attr('is_parameter') or attr('is_f90_pointer')):
             continue
-        if not isinstance(descriptor_element_type(ctype), CppNamedType):
+        if not isinstance(_entity_element_type(ctype), CppNamedType):
             continue
         out.append((name, ctype, attr('is_allocatable'),
                     len(field('dimensions') or [])))
@@ -346,6 +279,16 @@ def _finalize_entries(entries: List[Tuple[str, CppType, bool, int]],
     for name, ctype, is_alloc, rank in reversed(entries):
         rank, elem = (rank, _rank_and_element(ctype)[1]) if rank else \
             _rank_and_element(ctype)
+        # A POLYMORPHIC entity first: what runs is decided by each element's
+        # DYNAMIC type (F2018 7.5.6.2(1)), which no declared-type sequence can
+        # state — including the case where the DECLARED type has no final at
+        # all while the allocated one does.  Asked before the declared-type
+        # test, because that test rejects exactly that case.
+        dyn = _dynamic_finalization(name, ctype, ctx)
+        if dyn:
+            out.extend(dyn if not is_alloc
+                       else _guarded_allocated(name, ctype, dyn, ctx))
+            continue
         if not isinstance(elem, CppNamedType) \
                 or not is_finalizable_type(ctx, elem.name):
             continue
@@ -357,6 +300,72 @@ def _finalize_entries(entries: List[Tuple[str, CppType, bool, int]],
     return out
 
 
+def _dynamic_finalization(name: str, ctype: Any, ctx: Any
+                          ) -> List[CppStatement]:
+    """The statement finalizing a POLYMORPHIC entity by its dynamic type.
+
+    F2018 7.5.6.2(1): "the final subroutine ... is the one whose dummy ... is
+    of the DYNAMIC type".  A ``class(t)`` entity may hold elements of ``t`` or
+    of any extension, so the sequence is a RUN-TIME question and the
+    declared-type calls the rest of this module emits cannot state it.
+
+    ``poly_array::finalize_by_tag`` is the runtime's answer: it walks the
+    descriptor's elements at the descriptor's own stride and hands each to the
+    object's DYNAMIC type token, whose ``finalize_scalar`` hook the emitter
+    generated beside that type's struct declaration.  The hook states the
+    WHOLE chain — the type's own final and then its parent's (F2018
+    7.5.6.2(2)) — so the runtime needs no type from the call site at all: the
+    token it already holds is the only type authority in the walk.  Emitting a
+    callback instead would force this site to name a CONCRETE type, and the
+    declared element type is precisely what the dynamic type may refine
+    (measured: gap_dg_finalize_52, where the callback was instantiated with
+    the declared ``solver_base_t`` and ran nothing at all).
+
+    Only a descriptor (``f2c::poly_array``) has that walk.  Anything else —
+    including a polymorphic SCALAR, whose ``class_desc`` carries ONE value
+    rather than a shape — returns nothing, and the caller keeps the
+    declared-type sequence as before.
+    """
+    from src.cpp_ir.cpp_types import CppTemplateType
+    inner = ctype.element_type if hasattr(ctype, 'element_type') else None
+    if not (isinstance(inner, CppTemplateType) and inner.kind == 'class_desc'):
+        return []
+    if inner.element_type is None:
+        return []
+    return [CppExprStmt(expr_obj=CppMethodCall(
+        target=CppVariableRef(name=name),
+        method="finalize_by_tag",
+        args=[]))]
+
+
+def _entity_element_type(ctype: Any) -> Any:
+    """The type an entity of *ctype* has, seen through its own wrappers.
+
+    A finalizable entity is named by the type its ELEMENTS are, and that type
+    sits behind up to two wrappers: an ARRAY container's element slot, and —
+    for a polymorphic entity — the ``f2c::class_desc<T>`` descriptor the
+    container holds.  ``class(t), allocatable :: a(:)`` is therefore
+    ``CppArrayType`` → ``class_desc<t>`` → ``t``, and reading only the first
+    link answered the DESCRIPTOR, which is not a named type at all: the entity
+    was dropped before any finalization could be emitted (measured:
+    gap_dg_finalize_52's ``solver``, 0 of the 22 required calls).
+
+    LOCAL to the finalization sequence, deliberately.  The shared
+    ``hir.owning.descriptor_element_type`` answers "where does a member chain
+    continue" for EVERY consumer, most of which address the container
+    itself and would be wrong to see through an extra link — unwrapping
+    twice there turned ``br({1,12,2})`` into the element type and emitted a
+    ``->`` on an array value across 19 stems (measured: gap_dg_reshape,
+    "'f2c::arr<foo, 2>' has no operand of type 'pointer'").  Finalization is
+    the one question that needs the FULL chain, because what it selects is
+    the final subroutine of the type the element denotes.
+    """
+    from src.cpp_ir.cpp_types import CppArrayType
+    if isinstance(ctype, CppArrayType) and ctype.element_type is not None:
+        ctype = ctype.element_type
+    return descriptor_element_type(ctype)
+
+
 def _rank_and_element(ctype: Any) -> Tuple[int, Any]:
     """``(rank, element type)`` an entity of *ctype* finalizes with.
 
@@ -366,8 +375,8 @@ def _rank_and_element(ctype: Any) -> Tuple[int, Any]:
     final subroutines).
     """
     if isinstance(ctype, CppArrayType):
-        return (len(ctype.extents) or 1), ctype.element_type
-    return 0, descriptor_element_type(ctype)
+        return (len(ctype.extents) or 1), _entity_element_type(ctype.element_type)
+    return 0, _entity_element_type(ctype)
 
 
 def _guarded_allocated(name: str, ctype: Any,
@@ -601,7 +610,7 @@ def _finalize_chain(expr: HirExpr, type_name: str, rank: int, ctx: Any,
                if is_scalar_descriptor_type(getattr(actual, 'cpp_type', None))
                else '')
         call = HirCall(name=proc, args=[HirCallArg(expr=actual, arg_abi=abi)],
-                       binding_module=_struct_module(ctx, type_name))
+                       binding_module=struct_module(ctx, type_name))
         lowered = call_lowerer(call, ctx)
         if lowered:
             out.extend(lowered)

@@ -38,6 +38,19 @@ class CppStructDef:
     # resolve them through the declared type — never through a name-keyed
     # side table (``src/hir/finalize.py`` is the one fold).
     finals: List[str] = field(default_factory=list)
+    # The FIRST final that applies ELEMENT BY ELEMENT — a scalar dummy or an
+    # ELEMENTAL one (F2018 7.5.3.2) — as its emitted ABI symbol, or "" when
+    # the type declares none of that shape.  Decided in LOWERING, where the
+    # callee signatures that answer rank/elemental live (``final_hir``'s
+    # ``_proc_rank``/``_proc_is_elemental``), and carried here so the emitter
+    # can state the runtime's dynamic-type finalizer without a symbol-table
+    # lookup of its own.  A rank-N final is deliberately NOT recorded: the
+    # dynamic-type walk finalizes one element at a time, and a whole-array
+    # descriptor cannot be built from a per-element walk.
+    scalar_final: str = ""
+    # The defining module of ``scalar_final``, for ABI mangling; "" when the
+    # final is not module-contained.
+    scalar_final_module: str = ""
     # EXTENDS(parent): the C++ struct name of the parent type, empty when the
     # Fortran type is not an extension.  The emitter spells the containment
     # the standard defines (F2018 7.5.1): a child object CONTAINS the parent

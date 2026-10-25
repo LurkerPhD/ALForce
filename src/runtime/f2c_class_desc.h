@@ -261,6 +261,23 @@ struct poly_type {
     // every derived type that overrides nothing.
     const poly_binding* bindings;
     size_t n_bindings;
+    // A SCALAR final subroutine of this type (F2018 9.7.3.2), as the
+    // ``void*`` actual it takes, or nullptr when the type declares none.
+    //
+    // Finalization is selected by the DYNAMIC type (F2018 7.5.6.2(1)), so a
+    // polymorphic entity cannot be finalized by the call sites generated from
+    // its DECLARATION: the declared type's final is the wrong one whenever an
+    // element was allocated with a type-spec naming an extension.
+    //
+    // Only a SCALAR final (or an ELEMENTAL one, which is the same thing per
+    // element — F2018 7.5.3.2) is recorded here, because that is the shape
+    // the measurement supports: on gap_dg_finalize_52 gfortran runs the
+    // dynamic type's final once and the inherited parent's final once FOR
+    // EACH ELEMENT, and both dummies are scalars.  A RANK-N final takes a
+    // whole-array descriptor, which a per-element walk cannot build — a type
+    // that declares only rank-N finals records nullptr here and the caller
+    // keeps the declared-type sequence it has always emitted.
+    void (*finalize_scalar)(void*);
 };
 
 // A value's storage: the element type is the TAG's declared one, so an
@@ -361,6 +378,7 @@ inline const poly_type* poly_tag_scalar() {
         &poly_destroy_array<T>, &poly_clone_array<T>, &poly_alloc_array<T>,
         &poly_create_scalar<T>,
         nullptr, 0,
+        nullptr,
     };
     return &tag;
 }
@@ -380,6 +398,33 @@ template<typename T>
 struct poly_bindings {
     static const poly_binding* table(size_t& n) { n = 0; return nullptr; }
 };
+
+// The SCALAR final subroutine a type's declaration owes (F2018 9.7.3.2):
+// defaulted to "none" and specialised by the emitter BESIDE THE STRUCT
+// DECLARATION — the same arrangement, and for the same reason, as
+// ``poly_parent``, ``poly_bindings`` and ``poly_finals``.  Whether a type has
+// a final, and which, is a fact about its declaration; no call site may guess
+// it.
+template<typename T>
+struct poly_final {
+    static void scalar(void*) {}
+    static constexpr bool has = false;
+};
+
+// The final subroutine to record in the token: the type's own, unless it
+// declares none and its PARENT does — F2018 7.5.6.2(2): finalization
+// finalizes the entity with its own finals and then (if the parent extends a
+// finalizable type) the parent component, so a type with no final of its own
+// still inherits its ancestors' behaviour.
+// The token's entry: the type's OWN scalar final, or nullptr when it declares
+// none.  A type that carries only its ANCESTOR's final still finalizes
+// through the parent chain at run time, so the entry is never a promoted
+// ancestor's.
+template<typename T>
+inline void (*poly_final_scalar())(void*) {
+    if constexpr (poly_final<T>::has) return &poly_final<T>::scalar;
+    else return nullptr;
+}
 
 template<typename T>
 inline const poly_type* poly_tag_derived();
@@ -407,6 +452,7 @@ inline const poly_type* poly_tag_derived() {
         &poly_destroy_array<T>, &poly_clone_array<T>, &poly_alloc_array<T>,
         &poly_create_scalar<T>,
         bt, nb,
+        poly_final_scalar<T>(),
     };
     return &tag;
 }
@@ -1493,6 +1539,32 @@ struct poly_array {
     // the SHAPE's size, not SIZE(): an allocation is asked for the storage it
     // is about to take, before any is held.
     size_t bytes() const { return count_of_shape() * stride(); }
+
+    // FINALIZE every element by its DYNAMIC type (F2018 7.5.6.2(1)).
+    //
+    // The sequence is decided by each element's dynamic type, which the
+    // descriptor carries as its token.  The token's ``finalize_scalar`` hook
+    // is the type's WHOLE chain — its own finals and then its parent
+    // component's (F2018 7.5.6.2(2)) — so this walk needs no type from the
+    // call site, and in particular never the DECLARED element type, which is
+    // the one thing the dynamic type may refine away.
+    //
+    // The element stride is the DESCRIPTOR's (``stride() * _stride``), the
+    // same walk ``flat_elem`` performs, so a strided association finalizes
+    // the elements it designates and no others.
+    bool finalize_by_tag() {
+        const poly_type* tag = type;   // the OBJECT's dynamic type
+        if (_data == nullptr || !owns || tag == nullptr
+                || tag->category != poly_derived
+                || tag->finalize_scalar == nullptr) {
+            return false;
+        }
+        char* base = static_cast<char*>(_data);
+        const size_t st = stride() * static_cast<size_t>(_stride);
+        const size_t n = count_of_shape();
+        for (size_t i = 0; i < n; ++i) tag->finalize_scalar(base + i * st);
+        return true;
+    }
 
     void deallocate() {
         if (_data != nullptr && type != nullptr && owns) {

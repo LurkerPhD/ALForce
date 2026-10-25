@@ -206,3 +206,119 @@ def applicable_final(procs: List[str], rank: int, type_name: str,
         if rank > 0 and r == 0 and proc_is_elemental(proc, type_name):
             return proc
     return None
+
+
+# ---------------------------------------------------------------------------
+# The declaration facts a caller supplies to ``finalization_actions``
+# ---------------------------------------------------------------------------
+#
+# ``proc_rank`` / ``proc_is_elemental`` are answered from a final subroutine's
+# DECLARATION, which lives in the symbol table and in ``ctx.callee_signatures``
+# — both analysis-layer facts.  They are here rather than in the lowering
+# because TWO layers ask them: the fold (``finalization_actions``, below the
+# pass layer) and ``TypeDeclPass``, which records the element-by-element final
+# a type owes its dynamic-type finalization hook (``CppStructDef
+# .scalar_final``).  A copy in each is exactly the drift this module exists to
+# prevent, and the pass layer may not import the lowering, so the authority
+# sits here beside the fold it feeds.
+
+def struct_module(ctx: Any, type_name: str) -> str:
+    """The module that DECLARES *type_name*, or ``""``.
+
+    ``ctx.struct_modules`` — the module a derived type is declared in
+    (``CppStructDef.module``).  It is the module a type's final subroutines
+    are module procedures of (F2018 R454 declares them in the type's own
+    CONTAINS block), so it is the module their mangled symbol belongs to.
+    """
+    return ((getattr(ctx, 'struct_modules', None) or {})
+            .get((type_name or '').lower(), '') or '')
+
+
+def proc_symbol(ctx: Any, proc: str, module: str = "") -> Any:
+    """The symbol a final subroutine's NAME denotes, read in *module*'s scope.
+
+    A final subroutine is a module procedure of the module declaring the type,
+    and the symbol table is name-keyed above unit scope: two modules may
+    declare the same final-subroutine name (finalize_44's ``foo_destroy``
+    exists in three), so the flat lookup answers with whichever was collected
+    last — and the ELEMENTAL/RANK answer it gives is then the other module's
+    subroutine's.  Read the declaring module's OWN scope first (F2018 11.2.2:
+    the name resolves inside the module that declares it) and fall back to the
+    flat lookup only when the module is unknown.
+    """
+    symtab = getattr(ctx, 'global_symbols', None)
+    if symtab is None:
+        return None
+    if module:
+        sym = symtab.lookup_in_unit(module, proc)
+        if sym is not None:
+            return sym
+    return symtab.get(proc)
+
+
+def proc_rank(ctx: Any, proc: str, module: str = "") -> int:
+    """Rank of a final subroutine's sole dummy (0 when not declared).
+
+    Read from the subROUTINE's declaration in its own module — the same
+    authority a call's actual is classified against.
+
+    An ASSUMED-RANK dummy (``x(..)``) is answered with ``ANY_RANK``: F2018
+    7.5.6.2 p1 makes such a subroutine applicable to an entity of ANY rank,
+    so reading it as rank 1 selected it for array entities only (measured:
+    gap_dg_finalize_51's ``dimension(..)`` finalize, whose rank-0
+    ``a = finalizable_type(42)`` never called it).
+    """
+    sym = proc_symbol(ctx, proc, module)
+    sig = (getattr(ctx, 'callee_signatures', None) or {}).get(proc, {})
+    if module:
+        sig = ((getattr(ctx, 'callee_signatures_by_module', None) or {})
+               .get((module, proc), sig))
+    params = (sig or {}).get('params', [])
+    dummy = getattr(params[0], 'cpp_type', None) if params else None
+    if dummy is None and sym is not None:
+        dummy = getattr(sym, 'cpp_type', None)
+    if isinstance(dummy, CppArrayType):
+        if getattr(dummy, 'is_assumed_rank', False):
+            return ANY_RANK
+        return len(getattr(dummy, 'extents', None) or []) or 1
+    return 0
+
+
+def proc_is_elemental(ctx: Any, proc: str, module: str = "") -> bool:
+    """Whether the final subroutine is ELEMENTAL (F2018 7.5.3.2(3))."""
+    return bool(getattr(proc_symbol(ctx, proc, module), 'is_elemental', False))
+
+
+def scalar_final_of(ctx: Any, type_name: str, finals: Any) -> str:
+    """The declared final of *type_name* that applies ELEMENT BY ELEMENT.
+
+    F2018 7.5.3.2: an ELEMENTAL final, or one whose sole dummy is a SCALAR,
+    applies to each element on its own; a rank-N final takes the whole array.
+    The runtime's dynamic-type finalization walks a dynamic array one element
+    at a time (``poly_array::finalize_by_tag``), so only the first kind can be
+    driven through it — a rank-N final would need a whole-array descriptor a
+    per-element walk cannot build.
+
+    Read from the declaration, never from a call site's shape: *finals* is the
+    type's declared ``final ::`` list and the subroutine's own signature and
+    ``is_elemental`` attribute answer the rest, in the module that declares
+    the type (F2018 R454).
+
+    ``""`` when the type declares no final of that shape, so the emitter's
+    dynamic-type hook states ``has = false`` and every declared-type call site
+    keeps the sequence it has always emitted.
+    """
+    module = struct_module(ctx, type_name)
+    for name in (finals or []):
+        low = str(name).lower()
+        if not low:
+            continue
+        if proc_is_elemental(ctx, low, module):
+            return low
+        # An ASSUMED-RANK dummy finalizes an entity of ANY rank, so it is not
+        # an element-by-element shape and is excluded with the rank-N ones
+        # (the per-element walk cannot hand it a whole-array descriptor
+        # either).
+        if proc_rank(ctx, low, module) == 0:
+            return low
+    return ""

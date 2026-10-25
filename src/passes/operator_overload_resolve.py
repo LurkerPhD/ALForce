@@ -13,6 +13,7 @@ from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.lexer.lexer import operator_name as operator_interface_name
 from src.hir.bindings import (build_struct_bindings, select_type_bound_generic,
                               select_type_bound_operator, build_struct_extends,
+                              type_bound_binding_name as _assignment_binding_name,
                               _extends_ancestor)
 from src.hir.owning import is_polymorphic_descriptor
 from src.hir.call_args import dummy_is_unlimited_polymorphic
@@ -59,7 +60,58 @@ def operator_name(op: str) -> str:
 # table's key), a type's ``generic :: assignment(=) => s`` binding carries it
 # (R450 — the parser builds both names from the same spec), and this pass
 # looks each table up by it.
+def _member_type_key(mtype: Any) -> str:
+    """The derived-type name a component's C++ type designates, or ``""``.
+
+    An ARRAY component's element type is what a defined assignment is
+    declared by — F2018 10.2.1.3 assigns the component element by element,
+    so each element is an object of the ELEMENT type and the binding that
+    applies is that type's.  Reading the array's own ``name`` (empty: a
+    ``CppArrayType`` has none) answered ``""``, so the element type's
+    binding table was never consulted and the expansion declined
+    (measured: gap_dg_defined_assignment_3).
+    """
+    from src.cpp_ir.cpp_types import CppArrayType as _CATk
+    t = mtype
+    if isinstance(t, _CATk):
+        t = t.element_type
+    return (getattr(t, 'name', '') or '').lower() if t is not None else ''
+
+
+def _operand_element_type(t: Any) -> Any:
+    """The ELEMENT type of an array-shaped operand, or *t* itself.
+
+    Both array spellings this runtime has are unwrapped: the native
+    descriptor mirror / owning array (``CppArrayType``, i.e.
+    ``f2c::array<T, N>``) and the POINTER array (``ptr_array<T>``, a
+    ``CppTemplateType``).  Used where an intrinsic ARRAY assignment is the
+    element-wise form of the same statement (F2018 10.2.1.3), so the type
+    the component rules are about is the element's.
+    """
+    from src.cpp_ir.cpp_types import CppArrayType as _CATo
+    from src.hir.owning import descriptor_element_type as _delem
+    if isinstance(t, _CATo):
+        return t.element_type if t.element_type is not None else t
+    return _delem(t)
+
+
 ASSIGNMENT_GENERIC = "assignment(=)"
+
+
+def _is_array_member(member: Any) -> bool:
+    """Whether a type's component (a ``CppStructMember``) is an ARRAY.
+
+    The component's declared TYPE is the authority: ``TypeDeclPass`` maps a
+    declared ``integer :: foo(2)`` component to a ``CppArrayType`` carrying
+    that extent, and a scalar component to a fundamental.  Asking only the
+    separate ``array_extents`` field answered False for a component whose
+    shape the type states, so an intrinsic derived-type assignment took the
+    whole-object copy for an array component that declares a defined
+    assignment (measured: gap_dg_defined_assignment_3's
+    ``type(component) :: foo(2)``).
+    """
+    from src.cpp_ir.cpp_types import CppArrayType as _CATm
+    return (isinstance(member.type, _CATm) or bool(member.array_extents))
 
 
 class OperatorOverloadResolvePass(Pass):
@@ -464,6 +516,7 @@ class OperatorOverloadResolvePass(Pass):
                                           int_width, real_width)
 
         matched = None
+        _via_binding = ""
         if specific_procs:
             # A module-level ``INTERFACE ASSIGNMENT(=)`` in scope.  Its
             # candidates are compared on type IDENTITY (``_match_procedure``
@@ -489,6 +542,15 @@ class OperatorOverloadResolvePass(Pass):
                 self._struct_bindings,
                 self._ctx.callee_signatures,
                 extends=self._struct_extends)
+            if matched:
+                # The SPECIFIC binding the generic names, for the dispatch
+                # below.  ``select_type_bound_generic`` answers which
+                # PROCEDURE the operands select; the reference that reaches
+                # it is ``<variable>%<binding>`` (F2018 R450 makes the
+                # generic-spec a set of bindings), so the binding's own name
+                # is what a polymorphic object resolves on its dynamic type.
+                _via_binding = _assignment_binding_name(
+                    self._struct_bindings, key, matched)
 
         if matched is None:
             # Neither producer binds the TARGET's own type.  It may still be a
@@ -509,6 +571,28 @@ class OperatorOverloadResolvePass(Pass):
         _value = self._resolve_expr_ops(stmt.value, interface_map,
                                         contained_index, typer,
                                         int_width, real_width)
+        # A TYPE-BOUND defined assignment is a reference through the
+        # variable (R450: the generic-spec names bindings, and
+        # ``assignment(=) => s`` is how a type declares ``var = expr`` to
+        # reach ``s``).  Spelled as that reference, the call goes through the
+        # ONE rule every other type-bound reference does: a POLYMORPHIC
+        # variable resolves the binding on its DYNAMIC type (F2018 15.5.2.4),
+        # so an extension that overrides the binding is reached — measured:
+        # gap_dg_typebound_assignment_7, where ``item2 = item1`` on
+        # ``class(itemType), allocatable`` objects allocated as ``myItem``
+        # must reach ``myItem``'s override, and a direct call to the parent's
+        # procedure left ``item2%name`` unassigned.  The object is the
+        # reference's TARGET and the value is its one actual, exactly as
+        # ``item2%the_assignment(item1)`` writes it; for a non-polymorphic
+        # variable the same path reaches the same static procedure it always
+        # did.
+        if _via_binding:
+            return HirCall(
+                called_via=HirMemberAccess(target=stmt.target,
+                                           member=_via_binding),
+                args=[HirCallArg(expr=_value)],
+                is_defined_assignment=True,
+            )
         return HirCall(
             name=matched,
             args=[
@@ -570,11 +654,34 @@ class OperatorOverloadResolvePass(Pass):
         from src.hir.owning import descriptor_element_type as _elem_of
         from src.cpp_ir.cpp_types import is_scalar_descriptor_type as _is_desc
         val_type = _elem_of(val_cpp) if _is_desc(val_cpp) else val_cpp
+        # An ARRAY operand of a NON-elemental RHS is the same statement
+        # applied element by element (F2018 10.2.1.3 makes an intrinsic
+        # array assignment element-wise), so the TYPE the component rules are
+        # about is the ELEMENT's — and each plan statement below is spoken
+        # over the whole designator, which is what makes the call elemental.
+        #
+        # Only a VARIABLE right-hand side is expanded here.  An array
+        # EXPRESSION needs the value materialized first, and the temporary
+        # this fold mints for an expression (``_mint_value_temp``) is
+        # declared from the RHS's own type — for an array constructor that is
+        # the ABI descriptor, which a braced initializer does not construct
+        # (measured: gap_dg_defined_assignment_12's
+        # ``j = [lc(rm(2)), lc(rm(3))]`` → "cannot convert 'lc' to 'void*'").
+        # Refusing keeps that statement's existing behaviour instead of
+        # trading a wrong answer for a build failure.
+        value = stmt.value
+        if isinstance(value, HirVariable):
+            _t_el = _operand_element_type(tgt_cpp)
+            _v_el = _operand_element_type(val_type)
+            if isinstance(_t_el, CppNamedType) or isinstance(_v_el, CppNamedType):
+                tgt_cpp, val_type = (_t_el if isinstance(_t_el, CppNamedType)
+                                     else tgt_cpp,
+                                     _v_el if isinstance(_v_el, CppNamedType)
+                                     else val_type)
         if not (isinstance(tgt_cpp, CppNamedType)
                 and isinstance(val_type, CppNamedType)
                 and tgt_cpp.name == val_type.name):
             return None
-        value = stmt.value
         val_name = value.name if isinstance(value, HirVariable) else '_f2c_da_'
         is_expr = not isinstance(value, HirVariable)
         # The plan is built (and may refuse — see the array-component rule
@@ -604,7 +711,7 @@ class OperatorOverloadResolvePass(Pass):
         # — and ONLY then, so an already-allocated one keeps its storage: a
         # state-dependent defined assignment reads the components' values
         # before assigning them (gap_dg_defined_assignment_2's second call).
-        alloc = self._target_allocation(stmt.target.name)
+        alloc = self._target_allocation(stmt.target.name, shape_from=val_name)
         if alloc is not None:
             plan.insert(0, alloc)
         for node in plan:
@@ -631,30 +738,42 @@ class OperatorOverloadResolvePass(Pass):
             first.expansion_temp = temp_decl
         return expansion
 
-    def _target_allocation(self, name: str) -> Optional[Any]:
+    def _target_allocation(self, name: str,
+                           shape_from: Optional[str] = None) -> Optional[Any]:
         """``IF (.NOT. ALLOCATED(name)) ALLOCATE(name)``, or None.
 
-        Only an ALLOCATABLE scalar descriptor needs it: a non-allocatable
-        target is storage the caller already owns, and a POINTER's intrinsic
-        assignment is illegal without association, so neither is allocated
-        here.  Emitted at the HIR level (``HirAllocate``) so the statement
-        crosses exactly like a source ALLOCATE — the lowering owns how a
-        descriptor is allocated.
+        A non-allocatable target is storage the caller already owns, and a
+        POINTER's intrinsic assignment is illegal without association, so
+        neither is allocated here.  Emitted at the HIR level (``HirAllocate``)
+        so the statement crosses exactly like a source ALLOCATE — the
+        lowering owns how a descriptor is allocated.
+
+        An ARRAY target is allocated to the EXPRESSION's shape (F2018 10.2.1.3
+        p1), which is what ``MOLD=`` states (F2018 9.7.1.2: MOLD supplies the
+        shape, never the values) — so *shape_from* names the RHS and becomes
+        the mold.  Without it the array case declined, the statement lowered
+        to an EMPTY block (``if (!allocated(left)) { }``), and the expansion's
+        element loop was bounded by ``size(left)`` — ZERO — so nothing was
+        assigned and the following test read freed storage (measured:
+        gap_dg_defined_assignment_9's array block, SIGSEGV).
         """
         from src.hir.nodes import (HirAllocate, HirAllocation,
                                    HirFunctionCall, HirUnaryOp, HirVariable)
         gs = self._ctx.global_symbols
         sym = gs.lookup_current(name.lower()) if gs else None
-        if sym is None or not getattr(sym, 'is_allocatable', False) \
-                or getattr(sym, 'is_array', False):
+        if sym is None or not getattr(sym, 'is_allocatable', False):
             return None
+        alloc = HirAllocate(allocations=[HirAllocation(name=name.lower())])
+        if getattr(sym, 'is_array', False):
+            if not shape_from:
+                return None
+            alloc.mold = HirVariable(name=shape_from.lower())
         return HirIf(
             condition=HirUnaryOp(op=".NOT.", operand=HirFunctionCall(
                 name='allocated',
                 args=[HirCallArg(expr=HirVariable(name=name.lower()))],
                 is_intrinsic=True)),
-            then_body=[HirAllocate(
-                allocations=[HirAllocation(name=name.lower())])])
+            then_body=[alloc])
 
     def _mint_value_temp(self, value: Any) -> Tuple[Any, str]:
         """Declare a synthetic local holding an assignment's evaluated RHS.
@@ -703,17 +822,9 @@ class OperatorOverloadResolvePass(Pass):
             return None
         plan: List[Any] = []
         for mname, mtype, is_array, is_parent in members:
-            # A component that is an ARRAY of a defined-assignment type has
-            # no element-wise call this fold can spell (the binding takes a
-            # scalar element and the expansion would need a loop over
-            # elements); leaving the statement untouched is honest, whereas a
-            # HALF expansion silently changes the program.
-            if is_array:
-                return None
             ltgt = HirMemberAccess(target=tgt, member=mname)
             lval = HirMemberAccess(target=val, member=mname)
-            nested_key = (getattr(mtype, 'name', '') or '').lower() \
-                if mtype is not None else ''
+            nested_key = _member_type_key(mtype)
             # The binding must be declared by the COMPONENT's own type, not
             # inherited: F2018 10.2.1.3 names "a type that has a type-bound
             # defined assignment consistent with the component", and gfortran
@@ -741,10 +852,32 @@ class OperatorOverloadResolvePass(Pass):
                         own, self._ctx.callee_signatures)
                     if self._assignment_bound else None)
             if spec is not None:
+                if is_array:
+                    # F2018 10.2.1.3 assigns an ARRAY component element by
+                    # element, and the binding takes a SCALAR element — so
+                    # only an ELEMENTAL specific can be spoken that way: the
+                    # elemental call lowering expands an array actual into
+                    # the per-element loop (``f2c::ido``), which IS the
+                    # standard's rule.  A non-elemental specific has no such
+                    # expansion this fold can type, so the statement is left
+                    # untouched rather than half-expanded (measured:
+                    # gap_dg_defined_assignment_3's ``infant0 = child([...])``
+                    # with ``impure elemental subroutine assign0`` bound to
+                    # the array component ``foo(2)``).
+                    _sig = (self._ctx.callee_signatures or {}).get(spec) or {}
+                    if not _sig.get('is_elemental', False):
+                        return None
                 plan.append(HirCall(
                     name=spec,
                     args=[HirCallArg(expr=ltgt), HirCallArg(expr=lval)]))
                 continue
+            # A component that is an ARRAY and declares no binding of its own
+            # has no element-wise call this fold can spell, and the components
+            # BELOW it would need the same expansion; leaving the statement
+            # untouched is honest, whereas a HALF expansion silently changes
+            # the program.
+            if is_array:
+                return None
             if nested_key and self._struct_components().get(nested_key):
                 inner = self._defined_component_calls(ltgt, lval, nested_key,
                                                       depth + 1)
@@ -790,7 +923,7 @@ class OperatorOverloadResolvePass(Pass):
                                         CppNamedType(name=sd.extends.lower()),
                                         False, True))
                     members.extend(
-                        (m.name, m.type, bool(m.array_extents), False)
+                        (m.name, m.type, _is_array_member(m), False)
                         for m in sd.members)
                     result[sd.name] = members
         self._components_memo = result

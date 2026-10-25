@@ -333,6 +333,41 @@ def defined_io_specific(struct_bindings: Dict[str, Dict[str, Any]],
     return None
 
 
+def type_bound_binding_name(struct_bindings: Dict[str, Any],
+                            generic_spec: str,
+                            specific: str) -> str:
+    """The BINDING NAME whose target is *specific*, under *generic_spec*.
+
+    A GENERIC binding names no procedure of its own (F2018 R446): it lists
+    the SPECIFIC bindings, and each of those names the procedure.  A
+    reference ``var%<binding>(...)`` is therefore spelled with the SPECIFIC's
+    name — ``generic :: assignment(=) => rma`` gives the binding ``rma``,
+    whose target is ``rma``.
+
+    *specific* is the procedure a matcher selected among those specifics
+    (``select_type_bound_generic`` answers the procedure).  The binding that
+    names it is read back from the same declaration, so a caller that must
+    spell the REFERENCE rather than the call does not have to guess a name.
+
+    Empty when no binding under *generic_spec* reaches *specific*, which a
+    caller reads as "there is no reference to spell".
+    """
+    want = (specific or '').lower()
+    if not want:
+        return ""
+    for type_table in (struct_bindings or {}).values():
+        generic = type_table.get((generic_spec or '').lower())
+        if generic is None:
+            continue
+        for name in (getattr(generic, 'generics', None) or []):
+            spec_binding = type_table.get((name or '').lower())
+            if spec_binding is None:
+                continue
+            if (getattr(spec_binding, 'target', '') or '').lower() == want:
+                return (name or '').lower()
+    return ""
+
+
 def defined_io_binding(struct_bindings: Dict[str, Any],
                        type_name: str,
                        generic_spec: str) -> Optional[Any]:

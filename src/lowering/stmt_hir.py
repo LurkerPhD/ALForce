@@ -6715,10 +6715,15 @@ def _deallocate_finalization(tgt: Any, name: str, obj_type: Optional[Any],
     if obj_type is None:
         return []
     # An ARRAY entity selects the final subroutine applicable to its RANK
-    # (F2018 7.5.3.2(3)); a scalar one is the rank-0 case.
+    # (F2018 7.5.3.2(3)); a scalar one is the rank-0 case.  The element is
+    # what the declared element type HOLDS — a ``class(t)`` array's elements
+    # are ``class_desc<t>`` descriptors and the final subroutine is ``t``'s —
+    # so the same unwrap the scalar branch below performs applies here too.
+    # Reading the wrapper made DEALLOCATE of such an array finalize nothing
+    # (measured: gap_dg_finalize_38's ``deallocate (MyClassArray)``).
     if isinstance(obj_type, CppArrayType):
         rank = len(obj_type.extents) or 1
-        elem = obj_type.element_type
+        elem = descriptor_element_type(obj_type.element_type)
     else:
         rank = 0
         elem = descriptor_element_type(obj_type)

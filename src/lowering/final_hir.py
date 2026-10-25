@@ -864,7 +864,19 @@ def _finalize_designator(
     if isinstance(ttype, CppArrayType):
         # An ARRAY entity selects the final subroutine applicable to its RANK
         # (F2018 7.5.3.2(3)).
-        rank, elem = len(ttype.extents) or 1, ttype.element_type
+        #
+        # The ELEMENT is the one the declared element type HOLDS, which is not
+        # always the type object itself: a ``class(t)`` array's elements are
+        # ``class_desc<t>`` descriptors, and the final subroutine is declared
+        # by ``t``.  Reading the wrapper as the element type made the entity
+        # look like it had no finalizable type at all, so the assignment
+        # finalized nothing (measured: gap_dg_finalize_38's
+        # ``MyClassArray = [simple(7), simple(8)]``, whose rank-1 final owes
+        # one call).  This is the same unwrap ``descriptor_element_type``
+        # already performs for the scalar descriptor below — one rule for
+        # "what element does this wrapper describe", used by both branches.
+        rank = len(ttype.extents) or 1
+        elem = descriptor_element_type(ttype.element_type)
     else:
         rank, elem = 0, (descriptor_element_type(ttype) if is_alloc
                          else ttype)
@@ -917,7 +929,10 @@ def _section_target_finalization(
     arr_t = declared_object_type(ctx, tgt.name, declared)
     if not isinstance(arr_t, CppArrayType):
         return [], [], lambda: None
-    elem = arr_t.element_type
+    # The element the declared element type HOLDS (see
+    # ``_finalize_designator``): a ``class(t)`` section's elements are
+    # ``class_desc<t>`` descriptors and its final subroutine is ``t``'s.
+    elem = descriptor_element_type(arr_t.element_type)
     if not isinstance(elem, CppNamedType) \
             or not is_finalizable_type(ctx, elem.name):
         return [], [], lambda: None

@@ -286,10 +286,28 @@ inline nml_derived_rows<std::remove_reference_t<A>, Ms...> nml_rows(
 // where digits(kind) is the standard's decimal digit count for that kind
 // (F2018 16.4: 3, 5, 10, 19).  The trailing comma is the value separator and
 // the record always begins with one blank before the object name.
+// The INTEGER field a namelist value occupies.  F2018 12.6.4.8 leaves the
+// value's layout to the processor, so the authority here is each reference
+// compiler's OWN output, measured byte for byte:
+//
+//   gfortran:  ` I= 123        ,`   — LEFT-justified, field 11 wide
+//   ifort:     ` I       =           0,` and ` N=         123/`
+//                                   — RIGHT-justified in 12, the `=` glued
+//                                     to the name's own 8-column pad
+//
+// The ifort form was previously claimed to have "no comma"; its reference
+// writes one after every item but the last, so that was wrong too.
 static inline std::string _nml_int_text(long long v, int width) {
     std::string s = std::to_string(v);
+#ifdef F2C_ABI_IFORT
+    if ((int)s.size() < width) {
+        std::string p((std::size_t)(width - (int)s.size()), ' ');
+        s = p + s;              // right-justified: the value fills the field
+    }
+#else
     if ((int)s.size() < width)
         s.append((std::size_t)(width - (int)s.size()), ' ');
+#endif
     return s;
 }
 
@@ -297,12 +315,20 @@ static inline std::string _nml_int_text(long long v, int width) {
 // width: the largest decimal value of the Fortran kind, plus its sign.
 template<typename T>
 inline int _nml_int_width() {
+#ifdef F2C_ABI_IFORT
+    // Measured on invocations with three objects: ` K       =           2`
+    // (11 blanks + digit) and, on a one-object group, ` N=         123`
+    // (9 blanks + 3 digits) — one field, RIGHT-justified in 12.
+    (void)sizeof(T);
+    return 12;
+#else
     switch (sizeof(T)) {
         case 1:  return 4;    // INTEGER(1): -128..127        → 3 digits + sign
         case 2:  return 6;    // INTEGER(2): -32768..32767    → 5 digits + sign
         case 8:  return 20;   // INTEGER(8): 19 digits + sign
         default: return 11;   // INTEGER(4): 10 digits + sign
     }
+#endif
 }
 
 // The REAL field gfortran writes in a namelist value.  Unlike the INTEGER
@@ -413,6 +439,14 @@ struct namelist_write_builder {
     //: NAME counting as one.  The layout wraps a value list after it passes
     //: five (see ``_end_item``); the count restarts with every object.
     int num = 1;
+    //: Whether this group has already written an object (ifort's separator is
+    //: written before each object but the first).
+    bool any_object = false;
+    //: The destination is an INTERNAL file, whose record layout differs from
+    //: an external one on both references (see the constructor and
+    //: ``_begin_object``).  A member rather than a constructor parameter
+    //: because every later emission decision needs it.
+    bool to_internal = false;
     //: The connection is FORM='UNFORMATTED', which a namelist group cannot be
     //: written to (F2018 12.6.4.8: namelist formatting is defined for a
     //: formatted connection only).  Nothing is written and the condition is
@@ -423,7 +457,7 @@ struct namelist_write_builder {
 
     namelist_write_builder(FILE* f, const char* gname, char d = '"',
                            bool internal = false, bool unformatted = false)
-        : fp(f), delim(d), bad_form(unformatted) {
+        : fp(f), delim(d), bad_form(unformatted), to_internal(internal) {
         if (bad_form) return;
         std::string gn = gname;
         for (auto& c : gn) c = toupper((unsigned char)c);
@@ -441,10 +475,15 @@ struct namelist_write_builder {
         // for "the reference compiler's output layout differs here" (the
         // descriptor header uses it the same way); the gfortran form stays
         // the default, so no gfortran-side byte moves.
+        // Whether the record carries a leading blank is a layout the
+        // standard leaves to the processor (F2018 12.6.4.8), and the two
+        // references answer it OPPOSITELY — measured:
+        //   gfortran: internal ` &FOO`   external `&FOO`   (gap_dg_namelist_38)
+        //   ifort:    internal `&FOO`    external ` &FOO`  (namelist_53, dec_type_print)
 #ifdef F2C_ABI_IFORT
-        std::fputc(' ', fp);
+        if (!to_internal) std::fputc(' ', fp);
 #else
-        if (internal) std::fputc(' ', fp);
+        if (to_internal) std::fputc(' ', fp);
 #endif
         std::fprintf(fp, "&%s", gn.c_str());
     }
@@ -459,8 +498,19 @@ struct namelist_write_builder {
             return;
         }
         // Each object opened its record with a newline, so this one ends the
-        // last object's record and writes the group terminator.
+        // last object's record and writes the group terminator.  An INTERNAL
+        // file's terminator is glued to the last value instead, and ifort
+        // pads the result to the record's width (measured:
+        // ` &STUFF N=         123/        `, while an external group writes
+        // the ` /` on a line of its own).
+#ifdef F2C_ABI_IFORT
+        // ifort's INTERNAL group ends on the value's own record; its external
+        // groups use the ` /` record like gfortran's.
+        if (to_internal) std::fputc('/', fp);
+        else             std::fprintf(fp, "\n /\n");
+#else
         std::fprintf(fp, "\n /\n");
+#endif
         std::fflush(fp);
         iostat_ptr.assign(0);
     }
@@ -488,7 +538,19 @@ struct namelist_write_builder {
         // ifort pads the name to a fixed column before the '=' (measured:
         // ` Y       = 10*42.00000       ` for one object).  gfortran writes
         // ` Y=` with no padding, so this is the compiler's layout.
-        std::fprintf(fp, "\n %-8s=", vn.c_str());
+        //
+        // The separator goes BEFORE each object but the first: ifort writes
+        // ` I       =           0,` / ` J       =           1,` / ` K       =           2`
+        // — between values, never trailing — which ``_end_item`` cannot
+        // express because it does not know whether another object follows.
+        if (any_object) std::fputc(',', fp);
+        any_object = true;
+        // The 8-column name pad is the layout of an EXTERNAL record only: an
+        // internal file's group is written compactly.
+        //   external: ` I       =           0,`        (dec_type_print)
+        //   internal: ` &STUFF N=         123/`        (namelist_53)
+        if (to_internal) std::fprintf(fp, "\n %s=", vn.c_str());
+        else             std::fprintf(fp, "\n %-8s=", vn.c_str());
 #else
         std::fprintf(fp, "\n %s=", vn.c_str());
 #endif
@@ -508,9 +570,12 @@ struct namelist_write_builder {
     // when DELIM='NONE' (measured: `i=1,...,5          ,,` under DELIM='NONE').
     void _end_item(bool character) {
 #ifdef F2C_ABI_IFORT
-        // ifort separates namelist values by their FIELDS alone (measured:
-        // ` Y       = 10*42.00000       ` with no comma), while gfortran
-        // writes the value separator.
+        // ifort separates namelist values but writes NO trailing separator:
+        // ` I       =           0,` / ` J       =           1,` / ` K       =           2`
+        // for a three-object group, and ` Y       = 10*42.00000       ` for a
+        // one-object group (both measured).  Emitting it AFTER each value
+        // cannot express that, so the separator is written BEFORE each value
+        // but the first (see ``_begin_object``).
         (void)character;
 #else
         if (!character || _delimiter() != '\0') std::fputc(',', fp);

@@ -307,6 +307,45 @@ class CppStringType(CppType):
                                 # pointer assignment means.
 
 
+def is_packed_char_array(t: Any) -> bool:
+    """Whether *t* is a PACKED deferred-length CHARACTER array.
+
+    ``character(:), allocatable :: c(:)`` is ONE contiguous character
+    buffer whose element length is a runtime value carried by the object's
+    own descriptor — what the reference compilers build for the declaration
+    (``-fdump-tree-original``:
+    ``struct array01_character(kind=1) c; c.dtype = {.elem_len=..., .rank=1,
+    .type=6}``).  Its C++ form is therefore ``f2c::array<f2c::fstring<0>, N,
+    f2c::abi>``: the zero-width marker says only "the elements are
+    CHARACTERs", and the descriptor states the width (``set_elem_len`` /
+    ``elem_len_bytes``).
+
+    The alternative representation — an array of OWNING dynamic strings
+    (``fstring_dyn``, one ``std::string`` per element) — cannot be aliased
+    at all: its characters live somewhere other than its element slots, so
+    no ``character(:), pointer :: p(:)`` can associate with it and no
+    ``LOC`` of it is the characters' address.  That is why the owning
+    DESCRIPTOR selects the packed form: the object is a Fortran descriptor,
+    whose whole purpose is to be the array another name associates with.
+
+    ONE question, asked by every reader: the declaration renderer
+    (``abi.types.type_to_string``), the module-symbol renderers
+    (``cpp_ir.emitter``), and the call sites that must tell an
+    already-packed actual from one whose characters have to be copied into
+    a temporary (``lowering.expr_hir``, ``lowering.call_hir``).
+    """
+    if not isinstance(t, CppArrayType):
+        return False
+    if not (getattr(t, 'owning_descriptor', False)
+            or getattr(t, 'is_assumed_shape', False)):
+        return False
+    elem = t.element_type
+    return (isinstance(elem, CppStringType)
+            and bool(getattr(elem, 'deferred', False))
+            and not getattr(elem, 'allocatable', False)
+            and not getattr(elem, 'pointer_view', False))
+
+
 def fundamental_kind(cpp_type: Optional[CppType]) -> Optional[int]:
     """The Fortran KIND of a declared type, or ``None`` when not a fact.
 
@@ -374,6 +413,37 @@ def is_poly_cpp_type(t: Optional[CppType]) -> bool:
     not statically known — not how the type is spelled.
     """
     return isinstance(t, CppTemplateType) and t.kind == KIND_POLY
+
+
+def is_poly_array_element(t: Optional[CppType]) -> bool:
+    """True when *t* is the ELEMENT of a POLYMORPHIC array.
+
+    Both polymorphic forms are ONE C++ object, ``f2c::poly_array<N>``
+    (``runtime/f2c_class_desc.h``): a dense buffer, ONE dynamic-type tag for
+    the whole array (F2018 7.3.2.2 — every element of a polymorphic array has
+    the array's dynamic type) and the run-time shape.  What differs between
+    them is only how much the DECLARATION says about that tag:
+
+    * ``KIND_POLY`` (``class(*)``) — no declared type at all;
+    * ``KIND_CLASS_DESC`` (``class(t)``) — the declared type, so the element
+      also states the type its components are read through.
+
+    The predicate is about the C++ OBJECT, which is why it lives here in
+    ``cpp_ir`` and not in a pass: the type spelling
+    (``abi.types.type_to_string``), the declaration form (``emitter``) and
+    the ABI's "this slot already IS the descriptor" question must agree about
+    which object a polymorphic array is, or one of them spells a container
+    of descriptor OBJECTS where the others see a descriptor.
+    """
+    if is_poly_cpp_type(t):
+        return True
+    return isinstance(t, CppTemplateType) and t.kind == KIND_CLASS_DESC
+
+
+def is_poly_array_cpp_type(t: Optional[CppType]) -> bool:
+    """True when *t* IS a polymorphic array (``f2c::poly_array<N>``)."""
+    return (isinstance(t, CppArrayType)
+            and is_poly_array_element(t.element_type))
 
 
 def is_scalar_ptr_like(t: Optional[CppType]) -> bool:
@@ -560,6 +630,13 @@ class CppTemplateType(CppType):
     # fixes RESHAPE's result rank — has no other structured answer.  ``0``
     # means "not modelled" (every other template), never "rank 0".
     rank: int = 0
+    # Whether the CHARACTER element's LEN type parameter is DEFERRED
+    # (``character(len=:), pointer``), as opposed to declared by a length
+    # expression or assumed from the actual (``len=*``).  It matters at
+    # exactly one place — the procedure prologue that fixes the association's
+    # element width: only a DEFERRED LEN takes the target's on every
+    # association (F2018 7.4.4.2), so only it must be left unset.
+    char_len_deferred: bool = False
 
     def __post_init__(self) -> None:
         # A semantic kind without rendered text would silently emit an

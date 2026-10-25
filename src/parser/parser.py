@@ -12,7 +12,7 @@ if TYPE_CHECKING:
     from src.diagnostics import DiagnosticCollector, SourceLocation
 from src.lexer.lexer import Token, TokenKind, FORTRAN_KEYWORDS
 from src.ast_nodes import (
-    Program, Subroutine, Function, BlockData, Module,
+    Program, Subroutine, Function, BlockData, Module, Submodule,
     Declaration, VariableInfo, Assignment, PointerAssignment, Call, IfBlock,
     BlockConstruct, AssociateConstruct, Association, DoLoop, Goto, ComputedGoto, ArithmeticIf, Return,
     Stop, IoStatement, Format, DataStmt, SelectCase, SelectType,
@@ -165,6 +165,13 @@ class FortranParser(_ExprMixin):
         # that follows (see :meth:`_flush_directives`).  A directive is not a
         # Fortran statement, so it must not start an implied program.
         self._pending_directives: list = []
+        # The MODULE / SUBMODULE units parsed in this file, by lowercased
+        # name.  A SUBMODULE's specification part extends its ancestors'
+        # (F2018 11.2.1), and which ancestor declares a ``module procedure``
+        # its body implements is answered by walking this registry — the
+        # chain is spelled by the units' own SUBMODULE headers, so no side
+        # table of scopes is kept (see ``_submodule_ancestors``).
+        self._scope_units: Dict[str, ASTNode] = {}
 
     def _record_param_value(self, name: str, value: int) -> None:
         """Record a named constant DECLARED by the unit being parsed.
@@ -981,21 +988,17 @@ class FortranParser(_ExprMixin):
         if keyword in ("PROGRAM", "SUBROUTINE", "FUNCTION", "MODULE"):
             self._parse_simple_unit_keyword(keyword, units)
         elif keyword == "SUBMODULE":
-            # ``SUBMODULE (parent) name`` (F2018 R1521/R1522).  Its body holds
-            # SEPARATE MODULE PROCEDURE definitions, which the module
-            # machinery already parses (``_parse_module_procedure_body``); the
-            # SCOPE it provides is the submodule's own, and a submodule is not
-            # a scope that a later unit can use, so it is modelled as a
-            # MODULE-like unit of its own.
-            #
-            # Without this arm SUBMODULE was an unknown keyword: the dispatch
-            # fell to ``parse_statement``, which produced nothing, and the
-            # whole unit — header, CONTAINS and every MODULE PROCEDURE body —
-            # was silently DROPPED.  The file's next unit then began at the
-            # following PROGRAM, and the leading body of the file looked like
-            # an implied program, so the two collided on ``MAIN__``
-            # ("Duplicate function name: MAIN__", gap_dg_pure_formal_proc_4).
-            self._parse_simple_unit_keyword(keyword, units)
+            # ``SUBMODULE (parent) name`` (F2018 R1417).  Its body holds
+            # SEPARATE MODULE PROCEDURE definitions, whose dummy lists and
+            # result types are declared by an interface body — in this unit
+            # or in an ancestor (15.4.3.2, 15.6.2.5).  The header is where the
+            # ancestor is written, so it must be parsed for its own sake: the
+            # entity scope a submodule's module procedures are emitted under
+            # is the scope that DECLARED them, which for this case is the
+            # ancestor module.
+            unit = self._try_parse_unit(self.parse_submodule)
+            if unit:
+                units.append(unit)
         elif keyword in ("INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX", "LOGICAL",
                        "CHARACTER", "BYTE",
                        "DIMENSION", "COMMON", "PARAMETER",
@@ -1191,8 +1194,9 @@ class FortranParser(_ExprMixin):
         the units it declared, so a file-scope type block beside them stays
         the separate node it was parsed as and no established shape moves.
         """
-        if any(type(u).__name__ in ("Program", "Module", "Subroutine", "Function",
-                                    "BlockData") for u in units):
+        if any(type(u).__name__ in ("Program", "Module", "Submodule",
+                                    "Subroutine", "Function", "BlockData")
+               for u in units):
             return units
         if not units:
             return units
@@ -1804,6 +1808,7 @@ class FortranParser(_ExprMixin):
         return_type = self._normalize_double_type(return_type)
         char_spec = None
         return_kind_name = ""
+        return_kind_inquiry = ""
         if return_type in ("TYPE", "CLASS") and self.match(
                 TokenKind.DELIMITER, "("):
             # Derived-type result: ``type(t) function f()`` / ``class(t) ...``.
@@ -1842,7 +1847,7 @@ class FortranParser(_ExprMixin):
             # DECLARATION exactly as a symbolic kind on a variable does.
             if char_spec is None and return_kind == 0 \
                     and self.match(TokenKind.DELIMITER, "("):
-                return_kind, return_kind_name = \
+                return_kind, return_kind_name, return_kind_inquiry = \
                     self._parse_type_kind(return_type)
         # F2018 R1528: a prefix-spec may also FOLLOW the type-spec
         # (``integer pure function f(x)``).  The dispatch reaches this
@@ -1912,6 +1917,7 @@ class FortranParser(_ExprMixin):
                 VariableInfo as _VarInfo
             rdecl = _Decl(var_type=return_type, kind=0,
                           kind_name=return_kind_name,
+                          kind_inquiry=return_kind_inquiry,
                           source_file=self.source_file, line=line)
             rdecl.variables = [_VarInfo(name=result_name or name)]
             self._populate_fortran_types(rdecl, return_type, 0, 0)
@@ -2041,7 +2047,24 @@ class FortranParser(_ExprMixin):
             self.advance()
             if self.match(TokenKind.DELIMITER, "("):
                 self.advance()
-                if self.peek().kind == TokenKind.IDENTIFIER:
+                # A RESULT name is an ordinary IDENTIFIER, and Fortran has no
+                # reserved words (F2018 6.3.2): ``RESULT(out)`` names the
+                # result ``out`` even though OUT also spells an INTENT
+                # specifier, so the lexer's KEYWORD classification must not
+                # decide this.  Reading only IDENTIFIER left the name empty AND
+                # the ``(out)`` tokens unconsumed, so they leaked into the body
+                # as a stray expression and the function's result variable
+                # never matched its own declaration — the return type then fell
+                # through to the implicit default (measured:
+                # gap_dg_elemental_function_5's ``elemental function
+                # add_derived(x, y) result(out)``, emitted ``f2c_r4`` for an
+                # INTEGER result, so the caller read garbage).
+                #
+                # The ENTRY clause's RESULT parser has always accepted both
+                # kinds; this is the same rule at the FUNCTION header, not a
+                # second one.
+                if self.peek().kind in (TokenKind.IDENTIFIER,
+                                        TokenKind.KEYWORD):
                     result_name = self.advance().value
                 if self.match(TokenKind.DELIMITER, ")"):
                     self.advance()
@@ -2171,7 +2194,7 @@ class FortranParser(_ExprMixin):
             # left to be skipped — an unparsed body dropped the procedure and
             # every reference to it stayed unresolved (gap_dg_module_procedure_6).
             _mod_child: Optional[_PrefixFlags] = \
-                self._parse_module_procedure_body(getattr(func, 'body', []))
+                self._parse_module_procedure_body(func)
             if _mod_child is not None:
                 self._apply_prefix_flags(_mod_child, is_elemental, is_pure)
                 func.contains.append(_mod_child)
@@ -2334,16 +2357,31 @@ class FortranParser(_ExprMixin):
             self._parse_one_contained(mod)
 
     def _parse_module_procedure_body(
-            self, host_body: List[ASTNode]) -> Optional[_PrefixFlags]:
+            self, host: ASTNode) -> Optional[_PrefixFlags]:
         """Parse a ``MODULE PROCEDURE name ... END PROCEDURE`` body (R1544).
 
         This is the SEPARATE MODULE PROCEDURE form.  Its dummy list, their
         declarations and the result type are stated by the interface block
-        that declared it (F2018 15.4.3.2) — the block appears in the module's
-        specification part, which ``host_body`` already holds — so the header
-        is reconstructed from that interface rather than invented.  A body
-        whose interface cannot be found is still parsed as a SUBROUTINE, so
-        the executable statements are converted instead of being dropped.
+        that declared it (F2018 15.4.3.2).  WHICH interface that is depends on
+        where the procedure is implemented:
+
+        * in a MODULE — the block is in that module's own specification part;
+        * in a SUBMODULE — the block may be in this submodule's specification
+          part, OR IN ANY OF ITS ANCESTORS (15.4.3.2 / 15.6.2.5; a submodule
+          may implement a module procedure its ancestor module declared).  The
+          chain is the one the SUBMODULE statements spell: parent submodule
+          first, then that one's parent, ... then the ancestor MODULE.
+
+        Both cases are searched here, in that order, so the separate module
+        procedure's header is reconstructed from the interface that really
+        declares it rather than left empty.  Searching only the containing
+        unit's body — the old behaviour — found nothing for the ancestor case,
+        so the procedure came out with NO dummies: its ``x`` became a fresh
+        local instead of the caller's argument (gap_dg_pure_formal_proc_4).
+
+        A body whose interface cannot be found is still parsed as a
+        SUBROUTINE, so the executable statements are converted instead of
+        being dropped.
 
         Returns the parsed unit, or None when the header names nothing.
         """
@@ -2358,18 +2396,20 @@ class FortranParser(_ExprMixin):
         # The interface that declared this procedure: a MODULE SUBROUTINE /
         # MODULE FUNCTION body inside an INTERFACE block.  Its dummy ORDER and
         # result type are the declaration (a separate module procedure body
-        # writes neither).
+        # writes neither), and the SCOPE that declares it is the scope the
+        # procedure's linker symbol is mangled with — so the owner travels
+        # with the reconstruction.
         params: List[Dict[str, Any]] = []
         is_func = False
         ret_type = ""
         result_name = ""
         dummy_decls: List[ASTNode] = []
-        for stmt in host_body:
-            if not isinstance(stmt, InterfaceBlock):
-                continue
+        decl_owner: Optional[ASTNode] = None
+        for owner, stmt in self._module_procedure_interfaces(host, low):
             order = (stmt.proc_params or {}).get(low)
             if order is None:
                 continue
+            decl_owner = owner
             params = [{"type": "variable", "name": d}
                       for d, _attrs in order]
             ret_type = (stmt.proc_return_types or {}).get(low, "")
@@ -2418,6 +2458,25 @@ class FortranParser(_ExprMixin):
                 # assumed/deferred length is the marker the declaration layer
                 # reads (-1 / -2), a fixed width is that width.
                 clen = int(plens.get(dname, 0) or 0)
+                if upper_t.startswith("PROCEDURE(") and upper_t.endswith(")"):
+                    # A PROCEDURE DUMMY: the interface body declared it by
+                    # writing ``interface / function f ... / end interface``
+                    # inside its own body (F2018 15.4.3.2), and the type text
+                    # this reconstruction carries says so.  It is spelled the
+                    # way the declaration syntax spells it —
+                    # ``PROCEDURE(iface), attrs :: name`` — because that is
+                    # the form every reader of a PROCEDURE declaration
+                    # recognises (``type_decl_pass._procedure_interface_of``
+                    # reads the attribute, not the type field).  Emitting the
+                    # bare text as a `var_type` left the dummy a plain
+                    # variable of an unknown type: the actual bound to it was
+                    # passed as an object address instead of a code address
+                    # (gap_dg_pure_formal_proc_4's ``&g_``).
+                    return Declaration(
+                        var_type="PROCEDURE",
+                        attributes=[upper_t] + list(attrs or ()),
+                        variables=[var],
+                    )
                 return Declaration(
                     var_type=upper_t,
                     length=clen,
@@ -2468,12 +2527,69 @@ class FortranParser(_ExprMixin):
         else:
             unit = Subroutine(name=name, params=params,
                               source_file=self.source_file, line=line)
+        # WHICH scope declared this procedure's interface is a fact of the
+        # emitted symbol: gfortran mangles a module procedure with the
+        # module/submodule whose interface block declared it (measured with
+        # ``nm``: an interface in module ``a`` and the body in
+        # ``submodule(a) a_b`` gives ``__a_MOD_b``, while an interface
+        # declared in the submodule itself gives ``__a.a_b_MOD_b``).  The
+        # containing unit is that scope by default, so only a declaration
+        # found in an ANCESTOR is recorded.
+        if decl_owner is not None and decl_owner is not host:
+            unit.module_scope = (getattr(decl_owner, 'name', '') or '').lower()
         self.skip_eol()
         unit.body.extend(dummy_decls)
         self._parse_until_end_procedure(unit.body)
         self._parse_contains_section(unit)
         self._extract_entries(unit)
         return unit
+
+    def _module_procedure_interfaces(self, host: ASTNode, proc: str):
+        """Yield ``(owning unit, INTERFACE block)`` for *proc*'s declaration.
+
+        F2018 15.4.3.2 declares a separate module procedure through an
+        interface body, and 15.6.2.5 lets that body live in ANY ANCESTOR scope
+        of the unit implementing it.  The scopes are walked nearest first —
+        the host itself, then (for a SUBMODULE) its parent submodule chain and
+        finally the ancestor module — because the nearest declaration wins if
+        a name were ever declared twice.
+
+        The blocks a unit can offer are the interface blocks of its own
+        specification part; a declaration the unit only reaches through USE
+        is not one of them (a module procedure's declaring scope is an
+        ancestor, F2018 15.6.2.5, never a USEd module).
+        """
+        for unit in [host] + self._submodule_ancestors(host):
+            for stmt in getattr(unit, 'body', []) or []:
+                if isinstance(stmt, InterfaceBlock):
+                    yield unit, stmt
+
+    def _submodule_ancestors(self, host: ASTNode) -> List[ASTNode]:
+        """The units that enclose a SUBMODULE's scope, nearest first.
+
+        A submodule's scope extends its parent scope (F2018 11.2.1): the
+        PARENT SUBMODULE named by its header, then that submodule's own
+        ancestors, and at the root of the chain the ANCESTOR MODULE.  Only
+        units parsed in this file are reachable here — the chain is built from
+        the ``_scope_units`` registry of the units already parsed.
+        """
+        chain: List[ASTNode] = []
+        if not isinstance(host, Submodule):
+            return chain
+        parent = getattr(host, 'parent_submodule', "") or ""
+        seen = set()
+        while parent and parent not in seen:
+            seen.add(parent)
+            unit = self._scope_units.get(parent)
+            if unit is None:
+                break
+            chain.append(unit)
+            parent = getattr(unit, 'parent_submodule', "") or ""
+        ancestor = self._scope_units.get(
+            getattr(host, 'ancestor_module', "") or "")
+        if ancestor is not None and ancestor not in chain:
+            chain.append(ancestor)
+        return chain
 
     def _parse_until_end_procedure(self, body: List[ASTNode]) -> None:
         """Parse statements into *body* until ``END PROCEDURE`` consumes it.
@@ -2602,9 +2718,89 @@ class FortranParser(_ExprMixin):
         self.skip_eol()
 
         mod = Module(name=name, source_file=self.source_file, line=line)
+        self._register_scope_unit(mod)
+        self._parse_module_scope_body(mod)
+        return mod
 
-        # Parse module body, handling F90 CONTAINS section manually.
-        body = mod.body
+    def parse_submodule(self) -> Submodule:
+        """Parse ``SUBMODULE (parent-identifier) submodule-name`` (F2018 R1416).
+
+        The HEADER is the whole point of this method.  Routing a SUBMODULE to
+        ``parse_module`` (which consumes what it thinks is a MODULE keyword and
+        then reads a NAME) read the ``(`` as the name, so the submodule
+        reached codegen as an UNNAMED module: its ``module procedure`` body was
+        emitted in the "unnamed" scope and the parent — the scope that
+        declares the procedure and owns its interface — was lost entirely
+        (``F2C_ABI_MODULE(unnamed, b)`` for a reference symbol gfortran spells
+        ``__a_MOD_b``).
+
+        ``parent-identifier`` (R1418) is ``ancestor-module-name
+        [: parent-submodule-name]``.  Both halves are recorded: the ancestor
+        module is the root of the scope chain whose interface blocks may
+        declare a ``module procedure`` written here, and the parent submodule
+        is the next link of that chain.  Fortran has no reserved words, so
+        either name may be lexed as a KEYWORD (6.3.2).
+        """
+        line = self._unit_line()
+        self.advance()  # SUBMODULE
+        ancestor = ""
+        parent_sub = ""
+        if self.match(TokenKind.DELIMITER, "("):
+            self.advance()  # (
+            ancestor = self._read_scope_name()
+            if self.match(TokenKind.DELIMITER, ":"):
+                self.advance()  # :
+                parent_sub = self._read_scope_name()
+            if self.match(TokenKind.DELIMITER, ")"):
+                self.advance()  # )
+        name = self._read_scope_name()
+        self.skip_to_stmt_end()
+        sub = Submodule(name=name.lower(), ancestor_module=ancestor.lower(),
+                        parent_submodule=parent_sub.lower(),
+                        source_file=self.source_file, line=line)
+        self._register_scope_unit(sub)
+        self._parse_module_scope_body(sub)
+        return sub
+
+    def _register_scope_unit(self, unit: ASTNode) -> None:
+        """Record a MODULE/SUBMODULE so a later SUBMODULE can find its ancestors.
+
+        The registry is the answer to "where is the unit whose NAME this
+        header wrote" — the chain itself is then read from those units' own
+        headers, so nothing here duplicates the scope relation.
+        """
+        low = (getattr(unit, 'name', '') or '').lower()
+        if low:
+            self._scope_units[low] = unit
+
+    def _read_scope_name(self) -> str:
+        """Read one module/submodule NAME of a ``SUBMODULE`` header.
+
+        Fortran ignores blanks inside a name, so consecutive name tokens are
+        joined (``my mod`` is ``mymod``).  Reading stops at the first token
+        that cannot be part of a name — the ``:`` separator or the ``)`` that
+        closes ``parent-identifier`` — or at the end of the statement, which
+        is what ends the ``submodule-name`` that follows the group.
+        """
+        parts: List[str] = []
+        while self.peek().kind not in (TokenKind.EOF, TokenKind.EOL):
+            tok = self.peek()
+            if tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD,
+                            TokenKind.INTEGER_LIT):
+                parts.append(str(self.advance().value))
+                continue
+            break
+        return "".join(parts)
+
+    def _parse_module_scope_body(self, unit) -> None:
+        """Parse the specification part and CONTAINS of a MODULE-like unit.
+
+        One loop for MODULE and SUBMODULE: both spell a specification part of
+        declarations and interface blocks followed by an optional CONTAINS
+        section, and both end at their own END statement (``_parse_module_end``
+        treats ``END SUBMODULE`` the same way as ``END MODULE``).
+        """
+        body = unit.body
         while self.peek().kind != TokenKind.EOF:
             self.skip_eol()
             if self.peek().kind == TokenKind.EOF:
@@ -2612,7 +2808,7 @@ class FortranParser(_ExprMixin):
             if self._parse_module_end():
                 break
             if self.match(TokenKind.KEYWORD, "CONTAINS"):
-                self._parse_module_contains(mod)
+                self._parse_module_contains(unit)
                 continue
             if self._parse_module_type(body):
                 continue
@@ -2620,7 +2816,7 @@ class FortranParser(_ExprMixin):
             label = 0
             if self.peek().kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT):
                 label = int(self.advance().value)
-            if self._parse_module_visibility(mod):
+            if self._parse_module_visibility(unit):
                 continue
             stmt = self.parse_statement()
             if stmt is not None:
@@ -2630,13 +2826,11 @@ class FortranParser(_ExprMixin):
             else:
                 self.skip_to_eol()
 
-        return mod
-
 
     def parse_type_block(self) -> ASTNode:
         """Parse TYPE [, attr-spec-list] :: name ... END TYPE block."""
         self.advance()  # consume TYPE
-        parent_name = self._skip_type_attr_list()
+        parent_name, access_spec = self._skip_type_attr_list()
         self._skip_type_colons()
         name = ""
         # Fortran has no reserved words: a derived type may be named after a
@@ -2659,7 +2853,7 @@ class FortranParser(_ExprMixin):
         self.skip_to_stmt_end()
 
         tdecl = TypeDeclaration(name=name, source_file=self.source_file,
-                                extends=parent_name)
+                                extends=parent_name, access=access_spec)
 
         # Parse members/bindings until END TYPE.  The type's CONTAINS section
         # is tracked here rather than inside _parse_type_block_line: it is a
@@ -2683,7 +2877,7 @@ class FortranParser(_ExprMixin):
                 break
         return tdecl
 
-    def _skip_type_attr_list(self) -> str:
+    def _skip_type_attr_list(self) -> Tuple[str, str]:
         """Read a derived-type statement's optional ``, type-attr-spec-list``.
 
         F2018 R728: ``ABSTRACT | access-spec | BIND(C) | EXTENDS(parent)``.
@@ -2691,21 +2885,36 @@ class FortranParser(_ExprMixin):
         parenthesized spec (``EXTENDS(parent)``) holds no ``:`` of its own,
         so stopping at the first ``:`` delimiter is exact.
 
-        Returns the EXTENDS parent's name (lower case, empty when the type
-        does not extend another) — the ONE fact in the list that changes what
-        the type MEANS rather than how it is accessed: a child object holds
-        its parent as a component (F2018 7.5.1), so every component of the
-        parent is reachable through the child.  The rest of the list is
-        skipped as before.
+        Returns ``(extends parent name, access spec)``, both lower case and
+        empty when absent.  TWO facts in the list change what a consumer may
+        conclude, so neither is skipped:
+
+        * the EXTENDS parent — a child object holds its parent as a component
+          (F2018 7.5.1), so every component of the parent is reachable
+          through the child;
+        * the ACCESS SPEC — ``type, public :: t`` is the type's access
+          attribute (F2018 8.4.1.2), and it is the ONLY statement of that
+          attribute for a type whose module writes a bare ``private``.  It is
+          not in the module's ``public ::`` list, so a reader that consulted
+          only that list treated a public type as private and dropped
+          everything derived from it — including the generic INTERFACE that
+          carries the type's own name (measured: gap_dg_constructor_6, whose
+          ``interface temp_node_t`` never resolved and the reference fell back
+          to a structure constructor).
         """
         parent = ""
+        access = ""
         if not (self.peek().kind == TokenKind.DELIMITER
                 and self.peek().value == ","):
-            return parent
+            return parent, access
         while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
             if self.peek().kind == TokenKind.DELIMITER \
                     and self.peek().value == ":":
                 break
+            if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) \
+                    and str(self.peek().value).upper() in ("PUBLIC", "PRIVATE"):
+                access = str(self.advance().value).lower()
+                continue
             if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) \
                     and str(self.peek().value).upper() == "EXTENDS":
                 self.advance()
@@ -2723,7 +2932,7 @@ class FortranParser(_ExprMixin):
                         self.advance()
                 continue
             self.advance()
-        return parent
+        return parent, access
 
     def _skip_type_colons(self) -> None:
         """Skip the ``::`` separator after TYPE."""
@@ -3454,13 +3663,23 @@ class FortranParser(_ExprMixin):
         Returns the Fortran type keyword (``LOGICAL``, ``DOUBLE PRECISION``,
         ...) for the caller to hand to ``FortranType.from_decl``, or None
         when no type keyword is present.  ``DOUBLE PRECISION`` is spelled
-        with a blank in the source, so it is joined here; a ``*N`` suffix and
-        a ``(KIND=...)`` selector are consumed but NOT folded into the
-        returned string — the corpus form is a default-kind ``LOGICAL``, and
-        a kind selector would need the full constant-expression machinery to
-        fold.  A token that is not a plain type keyword stops the scan
-        immediately without being consumed.
+        with a blank in the source, so it is joined here.  A token that is
+        not a plain type keyword stops the scan immediately without being
+        consumed.
+
+        The KIND selector is RECORDED, not merely consumed: it is part of the
+        declaration (F2018 7.4.4.2), and a call THROUGH an interface dummy
+        reads the result type from here.  Dropping it made every
+        ``real(kind=8) function`` inside an INTERFACE block a default-width
+        REAL, so the call site cast the dummy to ``f2c_r4(*)(void*)`` and read
+        a 4-byte value out of an 8-byte result — measured: gap_dg_interface_19,
+        whose ``write(temp,'(f16.10)') a(4.0d0)`` printed garbage and tripped
+        its own comparison.  The kind rides on the same side channel the kind
+        SELECTOR of a variable declaration uses (``self._iface_prefix_kind``),
+        because the return value is a single type keyword by contract and two
+        of its callers pass it straight through.
         """
+        self._iface_prefix_kind = 0
         tok = self.peek()
         if tok.kind != TokenKind.KEYWORD \
                 or tok.value.upper() not in _TYPE_KEYWORDS:
@@ -3470,8 +3689,28 @@ class FortranParser(_ExprMixin):
                 and self.peek().value.upper() == "PRECISION":
             self.advance()
             base = "DOUBLE PRECISION"
-        # Consume (but do not fold) a kind/length selector.
-        if self.peek().kind == TokenKind.DELIMITER and self.peek().value == "(":
+        # The kind/length selector.  CHARACTER's parenthesized form is its
+        # LEN (a different type parameter, handled by the result-variable
+        # declaration), so it keeps the plain skip below — the same split
+        # ``_parse_typed_function`` makes for a typed header.
+        if base != "CHARACTER" \
+                and (self.peek().kind == TokenKind.DELIMITER
+                     and self.peek().value == "("
+                     or self.peek().value == "*"):
+            # ``_parse_type_kind`` is the ONE scalar-kind reader: literal,
+            # KIND() inquiry, positional and ``*N`` forms all go through it,
+            # so an interface head folds exactly what a variable declaration
+            # folds.  It consumes the selector itself.
+            _kind, _kind_name, _kind_inquiry = self._parse_type_kind(base)
+            if _kind_name:
+                # A SYMBOLIC selector cannot be folded before the unit's
+                # PARAMETER table and USE imports exist; it rides on the
+                # declaration instead, exactly as a variable's does.
+                self._iface_prefix_kind_name = _kind_name
+            else:
+                self._iface_prefix_kind = _kind
+        elif self.peek().kind == TokenKind.DELIMITER \
+                and self.peek().value == "(":
             depth = 0
             while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
                 if self.peek().kind == TokenKind.DELIMITER:
@@ -3486,7 +3725,16 @@ class FortranParser(_ExprMixin):
         elif self.peek().value == "*":
             self.advance()  # *
             if self.peek().kind == TokenKind.INTEGER_LIT:
-                self.advance()
+                self._iface_prefix_kind = int(self.advance().value)
+        # A folded KIND rides on the type TEXT (``REAL*8``), not on a side
+        # map: ``proc_return_types`` is the single published statement of an
+        # interface procedure's result type, and every reader hands the text
+        # to ``FortranType.from_decl`` — which already understands the ``*N``
+        # spelling.  A parallel ``proc_return_kinds`` map would be a second
+        # snapshot of one declaration, and the two could drift.
+        if self._iface_prefix_kind and base not in ("CHARACTER",
+                                                    "DOUBLE PRECISION"):
+            base = f"{base}*{self._iface_prefix_kind}"
         return base
 
     def _parse_interface_bind_c_name(self, proc_name: str = "") -> str:
@@ -3601,6 +3849,54 @@ class FortranParser(_ExprMixin):
                     self.advance()
                 self.skip_to_eol()
                 return
+            # A NESTED interface block inside this procedure's body::
+            #
+            #     module subroutine b(x, f)
+            #       integer, intent(inout) :: x
+            #       interface
+            #         pure function f(x) result(r)
+            #           real, intent(in) :: x
+            #           real :: r
+            #         end function f
+            #       end interface
+            #     end subroutine b
+            #
+            # F2018 15.4.3.2: an interface body IS the procedure's
+            # declaration, so this nested block is the declaration of the
+            # PROCEDURE dummy ``f`` — the block's own procedure name is the
+            # dummy's name, and its body is the interface ``f`` is called
+            # through.  Skipped line by line (the old behaviour) it produced
+            # two measured errors at once: ``f`` was left UNTYPED, so the
+            # actual for it was passed as a scalar object instead of a code
+            # address, and the block's own ``real :: r`` was read as a
+            # declaration of THIS procedure's dummy ``r``, which ``b`` does
+            # not have (gap_dg_pure_formal_proc_4).
+            if (self.peek().kind == TokenKind.KEYWORD
+                    and self.peek().value.upper() == "INTERFACE") \
+                    or (self.peek().kind == TokenKind.IDENTIFIER
+                        and str(self.peek().value).upper() == "ABSTRACT"
+                        and self.pos + 1 < len(self.tokens)
+                        and self.tokens[self.pos + 1].kind == TokenKind.KEYWORD
+                        and self.tokens[self.pos + 1].value.upper() == "INTERFACE"):
+                if str(self.peek().value).upper() == "ABSTRACT":
+                    self.advance()  # ABSTRACT
+                nested = self.parse_interface()
+                # The declaration travels with the block that contains it, so
+                # every scan that reads interface blocks by name (the one
+                # ``hir.iface_dummies`` owns) finds ``f``'s signature.
+                iface.nested.append(nested)
+                _order = [d for d, _a in (iface.proc_params or {})
+                          .get(proc_name.lower(), [])]
+                for _np in (nested.procedures or []):
+                    _low = str(_np).lower()
+                    if _low in _order:
+                        # A dummy procedure's declared type: its interface is
+                        # the named one, exactly as ``procedure(f) :: f``
+                        # spells it (F2018 R1512 proc-interface).
+                        iface.proc_param_types.setdefault(
+                            proc_name.lower(), {}).setdefault(
+                                _low, f"PROCEDURE({_low})")
+                continue
             if bind_c_proc:
                 decl = self._parse_interface_bind_c_decl()
                 if decl is not None:
@@ -3790,6 +4086,31 @@ class FortranParser(_ExprMixin):
         if first.value.upper() == "CHARACTER":
             char_len = self._iface_decl_char_length(toks[1:])
         # type-spec selector: (KIND) / (LEN=*) ...  or *N
+        #
+        # The KIND is part of the type (F2018 7.4.4.2), so it rides on the
+        # returned type TEXT (``REAL*8``) rather than being skipped: the third
+        # element of this tuple is the ONE published statement of what this
+        # declaration says the entity IS, and every reader hands it to
+        # ``FortranType.from_decl`` — which understands ``*N``.  Dropping the
+        # selector made ``real(kind=8) :: a`` inside an INTERFACE body a
+        # default-width REAL, so a call THROUGH the dummy was cast to a
+        # 4-byte-result function pointer and read half of an 8-byte value
+        # (measured: gap_dg_interface_19).  CHARACTER keeps its own path:
+        # its parenthesized specifier is the LEN, already read above.
+        _decl_type = first.value.upper()
+        if _decl_type != "CHARACTER" \
+                and i < len(toks) and toks[i].kind == TokenKind.DELIMITER \
+                and toks[i].value == "(":
+            _inner = [t.value for t in toks[i + 1:i + 4]]
+            _num = None
+            if _inner and _inner[0].upper() in ("KIND", "KIND="):
+                _rest = [v for v in _inner[1:] if v not in ("=", "KIND")]
+                if _rest and str(_rest[0]).isdigit():
+                    _num = int(_rest[0])
+            elif _inner and str(_inner[0]).isdigit():
+                _num = int(_inner[0])
+            if _num:
+                _decl_type = f"{_decl_type}*{_num}"
         if i < len(toks) and toks[i].kind == TokenKind.DELIMITER \
                 and toks[i].value == "(":
             depth = 0
@@ -3805,6 +4126,8 @@ class FortranParser(_ExprMixin):
         elif i < len(toks) and toks[i].value == "*":
             i += 1
             if i < len(toks) and toks[i].kind == TokenKind.INTEGER_LIT:
+                if _decl_type == first.value.upper():
+                    _decl_type = f"{_decl_type}*{toks[i].value}"
                 i += 1
         attrs: List[str] = []
         # Rank of a ``DIMENSION(:,:)`` attribute's own shape, when the
@@ -3919,7 +4242,7 @@ class FortranParser(_ExprMixin):
         # dummies with no result type at all.
         # The selector is the parenthesized group right after the keyword
         # (the scan above ends ``i`` after it), never the attributes.
-        type_text = toks[0].value.upper()
+        type_text = _decl_type
         if type_text in ("CLASS", "TYPE") and len(toks) > 2 \
                 and toks[1].kind == TokenKind.DELIMITER and toks[1].value == "(":
             close = next((k for k in range(2, len(toks))
@@ -4331,6 +4654,44 @@ class FortranParser(_ExprMixin):
                     s.label = label
         else:
             stmt.label = label
+
+    def _parse_body_stmt(self) -> Tuple[int, str, Optional[ASTNode]]:
+        """One statement of a construct BODY: its label, name, and node.
+
+        F2018 R1116 (and R1113, R1123, ...) makes a construct NAMED by a
+        ``name:`` prefix on its first statement, and a construct may be nested
+        in any body.  Every body loop therefore owes the same three steps in
+        the same order — statement label, construct name, statement — and this
+        is the one place that states them.  A loop that parsed the statement
+        directly read the prefix's identifier as a statement of its own: a
+        nested ``INNER: select rank (x)`` never became a construct, its
+        branches attached to the ENCLOSING one and the enclosing ``rank
+        default`` body was replaced (measured: gap_dg_select_rank_1), and
+        ``wh: where (a>0)`` emitted an ``Identifier`` statement before the
+        WHERE (probe, this round).
+
+        The returned name is only meaningful for a node that carries one
+        (``DoLoop.construct_name``); elsewhere the prefix is consumed so the
+        parse continues at the construct's own keyword, which is what the
+        construct parser reads to build the node.
+        """
+        label = self._consume_stmt_label()
+        name = self._try_parse_construct_name()
+        return label, name, self.parse_statement()
+
+    @staticmethod
+    def _attach_construct_name(stmt: Any, name: str) -> None:
+        """Record a construct name on the node whose field states it.
+
+        ``DoLoop`` is the one node that carries ``construct_name`` — the
+        others do not need it (the prefix is consumed exactly so the
+        construct's own keyword is what the construct parser reads next, and
+        the ``END <KIND> <name>`` terminator is matched by kind).  Keeping the
+        assignment here rather than at each body loop is what lets one helper
+        serve every body.
+        """
+        if name and isinstance(stmt, DoLoop):
+            stmt.construct_name = name
 
     def parse_statement(self) -> Optional[ASTNode]:
         """Parse a single statement (stamping source position onto the node).
@@ -4915,7 +5276,8 @@ class FortranParser(_ExprMixin):
                     # the actual (F2018 7.4.4.2); there is no value to record.
                     self.advance()
                 else:
-                    char_kind, char_kind_name = self._parse_kind_selector()
+                    char_kind, char_kind_name, _ck_inq = \
+                        self._parse_kind_selector()
             elif tok.value.upper() == "LEN":
                 saved = self.pos
                 self.advance()  # consume LEN
@@ -5077,7 +5439,7 @@ class FortranParser(_ExprMixin):
         IDENTIFIER and KEYWORD tokens are accepted.
         """
         if self.peek().kind == TokenKind.INTEGER_LIT:
-            return int(self.advance().value), ""
+            return int(self.advance().value), "", ""
         if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
             ident = self.advance().value
             if self.match(TokenKind.DELIMITER, "("):
@@ -5092,9 +5454,9 @@ class FortranParser(_ExprMixin):
                 return self._fold_kind_inquiry(ident)
             _pv = self._param_value(ident)
             if _pv is not None:
-                return _pv, ""
-            return 0, ident
-        return 0, ""
+                return _pv, "", ""
+            return 0, ident, ""
+        return 0, "", ""
 
     def _fold_kind_inquiry(self, name: str) -> tuple:
         """Fold ``NAME(args)`` at a kind-selector position via the PARAMETER
@@ -5111,28 +5473,65 @@ class FortranParser(_ExprMixin):
         args: List[Any] = []
         if not self.match(TokenKind.DELIMITER, ")"):
             args.append(self.parse_expression())
+        # Whether the group held MORE than the one expression parsed above.
+        # The skip loop below is what keeps the declaration's own ``)``
+        # balanced, but the tokens it walks past are part of the selector —
+        # ``len(z)+1`` parses ``z`` and leaves ``+1`` for this loop — so the
+        # group is only a bare name when this loop consumed nothing.
+        extra = False
         while not self.match(TokenKind.DELIMITER, ")"):
             if self.peek().kind in (TokenKind.EOF, TokenKind.EOL):
                 break
+            extra = True
             self.advance()
         if self.match(TokenKind.DELIMITER, ")"):
             self.advance()
         value = self._eval_param_call(
             FunctionCall(name=name, args=[a for a in args if a is not None]))
         if value is not None:
-            return value, ""
-        return 0, ""
+            return value, "", ""
+        # A KIND inquiry whose argument is a NAME that could not be folded
+        # here is still a KIND selector, and the name is what the semantic
+        # pass must resolve — the same contract ``_parse_kind_selector``
+        # states for a bare symbol (``integer(kind=wp)``).  Dropping it left
+        # the declaration with NO kind selector at all, so it silently took
+        # the build's default width (measured: gap_dg_associate_49's
+        # ``integer(kind(z))`` inside ``associate (z => 1_8)``, where z is an
+        # associate name only the HIR knows).
+        #
+        # Only a BARE name is recorded.  Any other unfoldable expression is
+        # left empty rather than re-spelled: ``kind_name`` means "a symbol
+        # whose declared kind answers this", and an arithmetic expression is
+        # not one — ``len(z)+1`` is not ``len(z)``, and recording only ``z``
+        # would answer the selector with a number derived from ``z`` alone
+        # (measured on the same case, whose second construct spells exactly
+        # that, so the declared kind came out 3 where the selector says 4).
+        if not extra and len(args) == 1 and isinstance(args[0], Identifier) \
+                and getattr(args[0], 'name', ''):
+            # WHICH inquiry it was is part of the answer: ``type(KIND(x))``
+            # takes x's declared KIND, ``type(LEN(x))`` takes x's LENGTH, and
+            # the two are different numbers for the same x (measured:
+            # gap_dg_associate_49's ``integer(len(z))`` under -fdefault-
+            # integer-8, where z's length is 4 but the default integer kind
+            # is 8 — reading the length inquiry as a kind reported kind 8
+            # and the program stopped on ``kind(a) .ne. 4``).
+            return 0, args[0].name, name.upper()
+        return 0, "", ""
 
-    def _parse_type_kind(self, var_type: str) -> Tuple[int, str]:
+    def _parse_type_kind(self, var_type: str) -> Tuple[int, str, str]:
         """Parse a ``*kind`` / ``type(kind=N)`` / ``type(N)`` suffix.
 
-        Returns ``(kind, kind_name)``.  ``kind`` is the resolved integer kind
-        (0 = default); ``kind_name`` is the unresolved kind-selector symbol
-        name (empty when the kind resolved or was absent).
+        Returns ``(kind, kind_name, kind_inquiry)``.  ``kind`` is the resolved
+        integer kind (0 = default); ``kind_name`` is the unresolved
+        kind-selector symbol name (empty when the kind resolved or was
+        absent); ``kind_inquiry`` is the INQUIRY that symbol is the operand
+        of — ``""`` for a bare symbol (the symbol's own KIND answers),
+        ``"LEN"`` for ``type(LEN(x))`` (the operand's LENGTH answers).
         """
         # Handle *kind: INTEGER*4, REAL*8, etc.
         kind = 0
         kind_name = ""
+        kind_inquiry = ""
         # Handle type(kind=N): REAL(kind=4), INTEGER(kind=8), etc., and the
         # positional shorthand type(N): REAL(8), REAL(DOUBLE).
         # Skip for TYPE(name) — already consumed the (name) part above
@@ -5142,29 +5541,41 @@ class FortranParser(_ExprMixin):
                 self.advance()  # KIND
                 if self.match(TokenKind.OPERATOR, "="):
                     self.advance()  # =
-                    kind, kind_name = self._parse_kind_selector()
+                    kind, kind_name, kind_inquiry = self._parse_kind_selector()
                 elif self.match(TokenKind.DELIMITER, "("):
                     # The selector IS the KIND inquiry applied to an
                     # expression (``REAL(KIND(1.D0))``) — the ``KIND`` just
                     # consumed names the inquiry, not the ``KIND=`` keyword.
-                    kind, kind_name = self._fold_kind_inquiry("KIND")
+                    kind, kind_name, kind_inquiry = \
+                        self._fold_kind_inquiry("KIND")
                 else:
-                    kind, kind_name = self._parse_kind_selector()
+                    kind, kind_name, kind_inquiry = self._parse_kind_selector()
             else:
                 # Positional kind-selector: type(expr) == type(kind=expr).
-                kind, kind_name = self._parse_kind_selector()
-            # Skip to ')'
+                kind, kind_name, kind_inquiry = self._parse_kind_selector()
+            # Skip to ')'.  Anything this loop walks past is part of the
+            # SELECTOR, so a returned symbol no longer spells it: the
+            # reader below folded only the leading sub-expression
+            # (``integer(len(z)+1)`` yields ``z`` and leaves ``+1`` here),
+            # and carrying the symbol forward would answer the whole
+            # selector with a value derived from ``z`` alone — measured on
+            # gap_dg_associate_49, whose second construct declares exactly
+            # that and came out INTEGER*3 where the selector says 4.
+            _skipped = False
             while not self.match(TokenKind.DELIMITER, ")"):
                 if self.peek().kind in (TokenKind.EOF, TokenKind.EOL):
                     break
+                _skipped = True
                 self.advance()
             if self.match(TokenKind.DELIMITER, ")"):
                 self.advance()
+            if _skipped:
+                kind, kind_name, kind_inquiry = 0, "", ""
         elif self.match(TokenKind.OPERATOR, "*"):
             self.advance()
             if self.peek().kind == TokenKind.INTEGER_LIT:
                 kind = star_suffix_kind(var_type, int(self.advance().value))
-        return kind, kind_name
+        return kind, kind_name, kind_inquiry
 
     def _capture_intent_attribute(self) -> str:
         """Capture an INTENT(IN/OUT/INOUT) qualifier string."""
@@ -5416,7 +5827,7 @@ class FortranParser(_ExprMixin):
         else:
             char_kind, char_kind_name = 0, ""
 
-        kind, kind_name = self._parse_type_kind(var_type)
+        kind, kind_name, kind_inquiry = self._parse_type_kind(var_type)
         if char_kind_name:
             # CHARACTER's KIND type parameter, spelled by name
             # (``CHARACTER(KIND=ISO_10646)``): it is the SAME kind-selector
@@ -5428,6 +5839,7 @@ class FortranParser(_ExprMixin):
             kind = char_kind
 
         decl = Declaration(var_type=var_type, kind=kind, kind_name=kind_name,
+                           kind_inquiry=kind_inquiry,
                            length=length, length_name=length_name,
                            length_inquiry=length_inquiry,
                            length_expr=length_expr,
@@ -6050,7 +6462,7 @@ class FortranParser(_ExprMixin):
             return char_len, len_spec
         # Non-character type: ``(KIND=N)`` / ``(N)`` — the same suffix
         # ``_parse_type_kind`` reads on a declaration.
-        kind, kind_name = self._parse_type_kind(var_type)
+        kind, kind_name, _kind_inquiry = self._parse_type_kind(var_type)
         if kind_name:
             self._reject_implicit_selector(
                 f"a kind selector that is not a constant at parse time "
@@ -8433,8 +8845,10 @@ class FortranParser(_ExprMixin):
                 raise ParseError(
                     f"Statement outside any SELECT {'RANK' if node.is_rank else 'TYPE'} "
                     f"branch", tok)
-            stmt = self.parse_statement()
+            _bl, _cn, stmt = self._parse_body_stmt()
             if stmt is not None:
+                self._attach_label(stmt, _bl)
+                self._attach_construct_name(stmt, _cn)
                 if isinstance(stmt, (list, tuple)):
                     current_body.extend(stmt)
                 else:
@@ -8624,10 +9038,10 @@ class FortranParser(_ExprMixin):
                 self.skip_to_eol()
                 break
             else:
-                _bl = self._consume_stmt_label()
-                stmt = self.parse_statement()
+                _bl, _cn, stmt = self._parse_body_stmt()
                 if stmt:
                     self._attach_label(stmt, _bl)
+                    self._attach_construct_name(stmt, _cn)
                     current_body.append(stmt)
 
     def parse_where(self) -> ASTNode:
@@ -8704,10 +9118,10 @@ class FortranParser(_ExprMixin):
                         break
                     self.pos = saved  # not END WHERE, restore
             # Parse a regular statement.
-            _bl = self._consume_stmt_label()
-            stmt = self.parse_statement()
+            _bl, _cn, stmt = self._parse_body_stmt()
             if stmt:
                 self._attach_label(stmt, _bl)
+                self._attach_construct_name(stmt, _cn)
                 if in_elsewhere and node.elsewhere_body:
                     node.elsewhere_body[-1][1].append(stmt)
                 else:
@@ -8835,8 +9249,10 @@ class FortranParser(_ExprMixin):
                     # Bare END — the enclosing unit's; leave it unconsumed.
                     self.pos = save
                     break
-            stmt = self.parse_statement()
+            _bl, _cn, stmt = self._parse_body_stmt()
             if stmt is not None:
+                self._attach_label(stmt, _bl)
+                self._attach_construct_name(stmt, _cn)
                 if isinstance(stmt, (list, tuple)):
                     stmts.extend(stmt)
                 else:
@@ -8912,8 +9328,10 @@ class FortranParser(_ExprMixin):
                 # A bare END here is an error in valid Fortran; stop parsing
                 # the block and let the outer loop handle it.
                 break
-            stmt = self.parse_statement()
+            _bl, _cn, stmt = self._parse_body_stmt()
             if stmt is not None:
+                self._attach_label(stmt, _bl)
+                self._attach_construct_name(stmt, _cn)
                 if isinstance(stmt, (list, tuple)):
                     stmts.extend(stmt)
                 else:
@@ -8989,10 +9407,10 @@ class FortranParser(_ExprMixin):
                         self.pos = saved  # not END FORALL, restore
 
             # Parse a regular statement
-            _bl = self._consume_stmt_label()
-            stmt = self.parse_statement()
+            _bl, _cn, stmt = self._parse_body_stmt()
             if stmt:
                 self._attach_label(stmt, _bl)
+                self._attach_construct_name(stmt, _cn)
                 node.body.append(stmt)
 
         return node

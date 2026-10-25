@@ -1018,6 +1018,75 @@ def ptr_array_type_name(elem_name: str) -> str:
     return f"f2c::ptr_array<{elem_name}>"
 
 
+def ptr_array_element_char_len_deferred(elem: Any) -> bool:
+    """Whether a CHARACTER element of an array POINTER has a DEFERRED LEN.
+
+    ``character(len=:), pointer :: p(:)`` is the one shape whose element
+    length is re-taken at every association (F2018 7.4.4.2).  A declared
+    length (``len=10`` or ``len=<expr>``) and an assumed one (``len=*``) are
+    both fixed at procedure entry, so the prologue records those once.  The
+    fact rides on the pointer's type because that is where the declaration
+    stated it — the same class of fact as ``rank``.
+    """
+    if not isinstance(elem, CppStringType):
+        return False
+    return bool(getattr(elem, 'deferred', False))
+
+
+def ptr_array_carries_char_len(t: Any) -> bool:
+    """Whether an array POINTER's element is the runtime-length CHARACTER.
+
+    True for ``f2c::ptr_array<f2c::fstring<0>>`` — the association whose
+    element width the container records itself (see
+    ``ptr_array_element_type``), and therefore the only shape with a
+    ``set_elem_len`` to call.  Asked from the ELEMENT the pointer states, so
+    no consumer re-derives it from the rendered name.
+    """
+    from src.cpp_ir.cpp_types import CppTemplateType, KIND_PTR_ARRAY
+    if not isinstance(t, CppTemplateType) or t.kind != KIND_PTR_ARRAY:
+        return False
+    elem = t.element_type
+    return (isinstance(elem, CppStringType)
+            and getattr(elem, 'length', None) == 0
+            and not getattr(elem, 'deferred', False)
+            and not getattr(elem, 'pointer_view', False))
+
+
+def ptr_array_element_type(elem: Any) -> Any:
+    """The element type an array POINTER's association stores.
+
+    A CHARACTER array pointer's LEN is a property of the ASSOCIATION, not of
+    a C++ element: ``character(:), pointer :: p(:)`` takes its length from
+    the target on each association, while ``character(len=*), pointer`` takes
+    it from the caller (F2018 7.4.4.2).  Neither is a compile-time fact, so
+    the association's elements are PACKED characters whose width the pointer
+    records, not an array of owning string objects.  The runtime's marker for
+    "a CHARACTER of runtime length" is ``f2c::fstring<0>`` — the same one
+    ``as_char_array`` gives the descriptor form of this array — so the element
+    type here is a zero-width, NON-deferred, non-view ``CppStringType``.
+
+    A CHARACTER whose length IS a compile-time constant keeps it: the width is
+    then the type's, every element is that many bytes, and the container
+    stores them exactly as any other element type.  That is the discriminator
+    between the two representations, and it is the type that states it.
+
+    Every other element type is returned unchanged.
+    """
+    from src.cpp_ir.cpp_types import CppStringType, char_kind_of
+    if not isinstance(elem, CppStringType):
+        return elem
+    if getattr(elem, 'pointer_view', False):
+        # An ASSUMED-length single CHARACTER pointer shaped like an element:
+        # same runtime-width situation, same marker.
+        return CppStringType(length=0, char_kind=char_kind_of(elem))
+    if getattr(elem, 'deferred', False):
+        return CppStringType(length=0, char_kind=char_kind_of(elem))
+    length = elem.length
+    if not isinstance(length, int) or length <= 0:
+        return CppStringType(length=0, char_kind=char_kind_of(elem))
+    return elem
+
+
 def scalar_ptr_type_name(elem_name: str) -> str:
     """C++ runtime type name for a Fortran POINTER scalar."""
     return f"f2c::scalar_ptr<{elem_name}>"
@@ -1456,6 +1525,20 @@ def poly_tag_for_cpp_type(cpp_type: Optional[CppType]) -> Optional[Tuple[str, in
         # An array's dynamic type is its ELEMENT's (F2018 7.3.2.2: one type
         # for the whole array).
         return poly_tag_for_cpp_type(cpp_type.element_type)
+    from src.cpp_ir.cpp_types import CppTemplateType as _CT, \
+        KIND_PTR_ARRAY as _KPA, KIND_SCALAR_PTR as _KSP, \
+        KIND_CLASS_DESC as _KCD, KIND_POLY as _KPOLY
+    if isinstance(cpp_type, _CT):
+        # A WRAPPED entity's dynamic type is its ELEMENT's: ``ptr_array<t>``
+        # is a POINTER to ``t`` objects, ``scalar_ptr<t>`` one designated
+        # ``t``, and ``class_desc<t>`` the finite descriptor whose DECLARED
+        # type is ``t`` (its dynamic one is the tag it carries, which a call
+        # site confirms from the declaration).  ``class(*)``'s ``poly``
+        # states no declared type and answers None.
+        if cpp_type.kind in (_KPA, _KSP, _KCD):
+            return poly_tag_for_cpp_type(cpp_type.element_type)
+        if cpp_type.kind == _KPOLY:
+            return None
     if isinstance(cpp_type, CppStringType):
         return _poly_intrinsic_tag("character", 1)
     if isinstance(cpp_type, CppNamedType):
@@ -1841,7 +1924,12 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
         # the scalar ALLOCATABLE branch below applies to the same declaration
         # (``var_type == "CHARACTER" and char_len <= 0``), applied at the
         # ELEMENT so the array path and the scalar path agree.
-        _deferred_char = (var_type == "CHARACTER" and member.is_allocatable
+        # The same is true of a POINTER component: ``character(len=:),
+        # pointer :: p(:)`` states no length either — its LEN is the
+        # TARGET's on each association (F2018 7.4.4.2), which the pointer
+        # container records (see ``ptr_array_element_type``).
+        _deferred_char = (var_type == "CHARACTER"
+                          and (member.is_allocatable or member.is_pointer)
                           and (member.char_len or 0) <= 0)
         ft = FortranType.from_decl(member.var_type, member.kind,
                                    member.char_len, deferred=_deferred_char)
@@ -1951,9 +2039,18 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
         ptr_type: CppType
         if extents:
             # Array POINTER component — the runtime owning array pointer.
+            # A CHARACTER element whose LEN is a runtime value is stored as
+            # packed characters, exactly as it is for a pointer VARIABLE
+            # (one rule, both declaration sites — see
+            # ``ptr_array_element_type``).
+            _len_deferred = ptr_array_element_char_len_deferred(cpp_elem)
+            cpp_elem = ptr_array_element_type(cpp_elem)
+            elem_name = type_to_string(cpp_elem)
             ptr_type = CppTemplateType(kind=KIND_PTR_ARRAY,
                                        name=ptr_array_type_name(elem_name),
-                                       element_type=cpp_elem)
+                                       element_type=cpp_elem,
+                                       rank=len(extents),
+                                       char_len_deferred=_len_deferred)
         elif isinstance(cpp_elem, CppStringType) \
                 and not (isinstance(member.char_len, int)
                          and member.char_len > 0):
@@ -2076,13 +2173,28 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
         # (``array_extents=[]``) — the arr type itself carries the shape.
         from src.abi.types import type_to_string
         from src.cpp_ir.cpp_types import is_poly_cpp_type as _is_poly
-        if _is_poly(cpp_elem):
-            # ``class(*), allocatable :: a(:)`` — the tag-carrying ARRAY
-            # descriptor (see the pointer branch above).  The ELEMENT type
-            # renders the array descriptor (``abi.types.type_to_string``).
+        if _is_poly(cpp_elem) or getattr(member, 'is_polymorphic', False):
+            # A POLYMORPHIC array component — ``class(*), allocatable :: a(:)``
+            # or ``class(t), allocatable :: a(:)`` — is the tag-carrying ARRAY
+            # descriptor (see the pointer branch above): one dynamic type for
+            # the whole array (F2018 7.3.2.2), with the DECLARED element type
+            # recorded for the finite form (``abi.types.type_to_string``
+            # spells ``f2c::poly_array<N, t>``).  Leaving the finite form as
+            # the monomorphic mirror kept its elements' dynamic type out of
+            # the struct entirely, so a guard or an ALLOCATE through the
+            # component had no tag to read (measured:
+            # gap_dg_intent_out_22's ``c(i)%ta``).
+            _pel = cpp_elem
+            if getattr(member, 'is_polymorphic', False) and not _is_poly(cpp_elem):
+                from src.type_mapping import class_desc_type_name as _cdtn
+                from src.cpp_ir.cpp_types import KIND_CLASS_DESC as _KCDm
+                _pel = CppTemplateType(
+                    kind=_KCDm,
+                    name=_cdtn(type_to_string(cpp_elem)),
+                    element_type=cpp_elem)
             return CppStructMember(
                 name=member.name.lower(),
-                type=CppArrayType(element_type=cpp_elem,
+                type=CppArrayType(element_type=_pel,
                                   extents=list(extents) or ["0"],
                                   lower_bounds=["1"] * (len(extents) or 1)),
                 array_extents=[], init="{}")

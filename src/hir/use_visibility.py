@@ -113,11 +113,38 @@ def name_is_public(mod: HirUnit, name: str) -> bool:
     A module's ``PRIVATE`` statement covers everything it declares AND
     everything it imports (F2018 8.4.1.2), so a bare ``private`` facade
     re-exports nothing.
+
+    A derived type's own type statement states its access the same way
+    (``type, public :: t`` — F2018 8.4.1.2 makes an ``access-spec`` there the
+    entity's access attribute), and that is often the ONLY statement of it: a
+    module with a bare ``private`` never lists the type in ``public ::``, so
+    reading only that list hid it.  It hid more than the type — a generic
+    INTERFACE may carry the type's own name (``interface t / module procedure
+    construct_t``), and accessibility is by NAME (19.3.1), so a public name is
+    public for the interface too.  Dropping it left the caller's
+    ``t("x")`` unresolved and the lowering fell back to a structure
+    constructor — which, for a type whose interface really does construct it,
+    silently skipped the function (measured: gap_dg_constructor_6).
+
+    Both spellings come from the same declaration table, so the explicit lists
+    are UNIONED with the type statements' own specs rather than one replacing
+    the other.
     """
+    explicit_public = {n.lower() for n in getattr(mod, 'public_names', [])}
+    explicit_private = {n.lower() for n in getattr(mod, 'private_names', [])}
+    for stmt in getattr(mod, 'body', []) or []:
+        if not getattr(stmt, 'access', ''):
+            continue
+        _tname = (getattr(stmt, 'name', '') or '').lower()
+        if not _tname:
+            continue
+        if stmt.access == "public":
+            explicit_public.add(_tname)
+        elif stmt.access == "private":
+            explicit_private.add(_tname)
     return var_visibility(
         name, False, False, bool(getattr(mod, 'private_default', False)),
-        {n.lower() for n in getattr(mod, 'public_names', [])},
-        {n.lower() for n in getattr(mod, 'private_names', [])}) == "public"
+        explicit_public, explicit_private) == "public"
 
 
 def module_generic_specifics(mod: HirUnit) -> Dict[str, Set[str]]:

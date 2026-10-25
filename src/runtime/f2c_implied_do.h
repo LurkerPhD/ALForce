@@ -185,6 +185,21 @@ struct implied_do {
              std::enable_if_t<!is_implied_do<std::decay_t<V>>::value, int> = 0>
     int lbound(int = 0) const { return 1; }
 
+    // ``flat_elem`` — the ELEMENT accessor every container here carries, and
+    // the one the whole-array writers walk (``write_substr_all``'s
+    // ``_ws_has_flat`` gate asks for exactly this signature).  A generator
+    // IS an array value (F2018 R769/R771), so a statement that assigns one
+    // element by element must reach it through the same accessor it uses for
+    // a container: without this the gate answered "not an array" and the
+    // writer tried to pass the whole GENERATOR as one CHARACTER value, which
+    // has no ``write_substr`` (measured: gap_dg_deferred_character_8's
+    // ``b(:)(i:i) = char(ichar(a(:)(i:i)) + 4)``).  It materializes through
+    // ``data()`` (cached), the accessor family above, so the element count
+    // and the elements come from ONE materialization.
+    template<typename V = value_type,
+             std::enable_if_t<!is_implied_do<std::decay_t<V>>::value, int> = 0>
+    leaf_type flat_elem(int i) const { return data()[i]; }
+
     // ── The materialized ARRAY value ──────────────────────────────
     //
     // ``to_arr()`` is the runtime's single array-operand hook (``_has_to_arr``

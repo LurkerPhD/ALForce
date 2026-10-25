@@ -168,6 +168,19 @@ class ModuleUsePass(Pass):
             h_units, module_vars, external_module_vars, module_visibility,
             flags)
 
+        # The MODULE each USE-associated spelling is bound to, per using unit:
+        # (file_id, unit) → {local spelling → (module, declared spelling)}.
+        # ``module_use_map`` records only the NAMES, so the install step below
+        # could not tell two modules' same-named declarations apart and took
+        # whichever reached the GLOBAL scope first (gap_dg_function_kinds_4:
+        # ``three`` USEs ``m2``, yet its ``i1`` resolved to ``m1``'s constant).
+        # The USE statement is what states the association (F2018 11.2.2), so
+        # the owner is recorded here, while the statement is in hand.  A
+        # spelling two used modules both export is ambiguous (illegal without
+        # a rename) and is recorded as ``None``, leaving the flat answer — the
+        # same rule ``_finalize_proc_imports`` applies to procedures.
+        import_owner: Dict[Tuple[str, str],
+                           Dict[str, Optional[Tuple[str, str]]]] = {}
         for hu in h_units:
             self._scan_hir_use(hu, module_use_map, module_rename_map,
                                module_vars, module_visibility,
@@ -176,7 +189,8 @@ class ModuleUsePass(Pass):
                                converted_exports, rename_owner, flags,
                                proc_import_sets=proc_import_sets,
                                external_module_procs=external_module_procs,
-                               proc_import_members=self._build_module_proc_members(h_units))
+                               proc_import_members=self._build_module_proc_members(h_units),
+                               import_owner=import_owner)
         self._propagate_host_renames(h_units, module_rename_map,
                                      module_use_map, ctx.global_symbols)
         ctx.module_proc_imports = self._finalize_proc_imports(
@@ -212,8 +226,22 @@ class ModuleUsePass(Pass):
             if not uname:
                 continue
             gs.set_current_unit(uname, file_id=fid or "")
+            _unit_owners = (import_owner or {}).get((fid, uname), {})
             for vn in vnames:
                 gsym = gs.lookup_global(vn)
+                # A converted module's declaration is looked up in ITS OWN
+                # scope, which is the entity this USE binds (F2018 11.2.2) —
+                # not the flat global answer, which is whichever module of
+                # that name was recorded first.  An alias (``k1 => k``) is
+                # bound through ``module_rename_map`` at the reference, so it
+                # keeps the flat behaviour that path already handles.
+                _own = _unit_owners.get(vn)
+                if _own is not None and _own[1] == vn:
+                    _mod_sym = gs.lookup_in_unit(
+                        _own[0], _own[1],
+                        file_id=module_file_map.get(_own[0], "") or "")
+                    if _mod_sym is not None:
+                        gsym = _mod_sym
                 if gsym is None:
                     continue
                 # A module variable's declaration is its semantic authority.
@@ -341,7 +369,13 @@ class ModuleUsePass(Pass):
         module_vars: Dict[str, List[Dict]] = {}
         module_visibility: Dict[str, Dict[str, str]] = {}
         for hu in h_units:
-            if hu.kind != HirUnitKind.MODULE:
+            # A SUBMODULE opens a module-like scope too: its variables are
+            # defined under its own scope name (gfortran: ``__a.a_b_MOD_v``),
+            # so they must be collected here or the unit's own body finds no
+            # declaration for them.  It is still not a USE target — that
+            # question is asked of ``kind == MODULE`` at every USE-facing
+            # site.
+            if not hu.is_module_scope:
                 continue
             mname = hu.name.lower()
             info_list: List[Dict] = []
@@ -528,15 +562,31 @@ class ModuleUsePass(Pass):
 
     @staticmethod
     def _build_module_proc_map(h_units: List[HirUnit]) -> Dict[str, str]:
-        """Build the procedure → parent module map."""
+        """Build the procedure → declaring module-scope map.
+
+        The owner of a module procedure is the scope that DECLARED it, which
+        is not always the unit that contains its body: a SUBMODULE may
+        implement a procedure whose interface body sits in an ancestor scope
+        (F2018 15.4.3.2 / 15.6.2.5), and the compiler mangles such a procedure
+        with the DECLARING scope's name (measured with ``nm``: interface in
+        module ``a``, body in ``submodule(a) a_b`` → ``__a_MOD_b``).  The
+        parser records that scope on the procedure itself
+        (``HirUnit.module_scope``), so this map reads it rather than assuming
+        the container.
+
+        SUBMODULE units participate: their CONTAINS children are module
+        procedures with linker symbols of their own, exactly as a module's
+        are.
+        """
         module_proc_map: Dict[str, str] = {}
         for hu in h_units:
-            if hu.kind != HirUnitKind.MODULE:
+            if not hu.is_module_scope:
                 continue
             mname = hu.name.lower()
             for child in hu.contains:
+                owner = child.module_scope or mname
                 for name in ModuleUsePass._module_symbol_names(child):
-                    module_proc_map[name] = mname
+                    module_proc_map[name] = owner
         return module_proc_map
 
     @staticmethod
@@ -572,7 +622,7 @@ class ModuleUsePass(Pass):
         """
         members: Dict[str, Set[str]] = {}
         for hu in h_units:
-            if hu.kind != HirUnitKind.MODULE:
+            if not hu.is_module_scope:
                 continue
             names: Set[str] = set()
             for child in hu.contains:
@@ -654,7 +704,9 @@ class ModuleUsePass(Pass):
                        proc_import_sets: Optional[Dict[Tuple[str, str],
                                                          Dict[str, Set[str]]]] = None,
                        external_module_procs: Optional[Dict[str, str]] = None,
-                       proc_import_members: Optional[Dict[str, Set[str]]] = None
+                       proc_import_members: Optional[Dict[str, Set[str]]] = None,
+                       import_owner: Optional[Dict[Tuple[str, str],
+                                                   Dict[str, Optional[Tuple[str, str]]]]] = None
                        ) -> None:
         """Recursively scan a HIR unit (and its CONTAINS) for USE statements.
 
@@ -664,6 +716,8 @@ class ModuleUsePass(Pass):
         fid = hu.file_id
         uname = hu.name.lower()
         key = (fid, uname)
+        if import_owner is None:
+            import_owner = {}
 
         if module_visibility is None:
             module_visibility = {}
@@ -754,6 +808,22 @@ class ModuleUsePass(Pass):
                 for vn in imported:
                     if vn not in module_use_map[key]:
                         module_use_map[key].append(vn)
+                # WHICH module each imported spelling denotes, for a converted
+                # module (its declaration is lowered in this run, so the
+                # install step below can read it from the module's own scope).
+                if module_name in converted_modules:
+                    _owners = import_owner.setdefault(key, {})
+                    for vn in imported:
+                        _entry = (_mod_exports or {}).get(vn) or {}
+                        _own = (_entry.get("owner") or module_name,
+                                _entry.get("declared") or vn)
+                        if vn in _owners and _owners[vn] != _own:
+                            # Two used modules export this spelling: ambiguous
+                            # (F2018 11.2.2 forbids it without a rename), so
+                            # no owner is recorded and the flat answer stays.
+                            _owners[vn] = None
+                        else:
+                            _owners.setdefault(vn, _own)
 
             # USE ... ONLY/rename of an external (unconverted) module: record
             # the imported variable's type + defining module so lowering can
@@ -945,7 +1015,8 @@ class ModuleUsePass(Pass):
                                converted_exports, flags=flags,
                                proc_import_sets=proc_import_sets,
                                external_module_procs=external_module_procs,
-                               proc_import_members=proc_import_members)
+                               proc_import_members=proc_import_members,
+                               import_owner=import_owner)
 
     @staticmethod
     def _propagate_host_renames(h_units: List[HirUnit],

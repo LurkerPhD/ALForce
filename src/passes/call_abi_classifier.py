@@ -25,11 +25,15 @@ from src.cpp_ir.cpp_types import (CppStringType as _CppStringType, CppArrayType,
 from src.hir.owning import descriptor_element_type
 from src.abi.calling import needs_hidden_char_len
 from src.hir.call_args import (bound_expr_actuals, call_actual_dummies,
+                               proc_component_actuals, struct_name_of_cpp_type,
                                dummy_is_procedure,
                                dummy_uses_class_descriptor,
+                               dummy_is_poly_array,
                                dummy_is_unlimited_polymorphic,
                                passed_object_index, without_passed_object)
-from src.hir.bindings import build_struct_bindings
+from src.hir.bindings import (build_struct_bindings,
+                              build_struct_proc_components)
+from src.hir.iface_dummies import interface_dummy_list
 from src.hir.iface_dummies import dummy_decl_is_unlimited_polymorphic
 from src.hir.keyword_args import associate_actuals
 from src.hir.entries import entry_names_of
@@ -88,6 +92,38 @@ def _poly_dummy_rank(dummy: Any) -> int:
     return 0
 
 
+def _is_finite_poly_element(expr: Any, gs: Any) -> bool:
+    """Whether *expr* is an ELEMENT of a finite polymorphic array.
+
+    ``v(i)`` on ``class(t) :: v(:)`` denotes one element whose dynamic type is
+    the array's (F2018 7.3.2.2) and whose declared type is ``t``.  The
+    lowering spells that as the scalar descriptor ``class_desc<t>``, so the
+    call site must treat the actual as a descriptor — see the ABI decision in
+    ``_classify_calls``.
+
+    Asked of the DECLARATION (the base's resolved type), never of a name or
+    of the expression's own value type: the value type is ``t`` — that is
+    exactly what a monomorphic dummy wants and exactly what hides the
+    descriptor.
+    """
+    from src.hir.nodes import HirArrayRef
+    from src.cpp_ir.cpp_types import CppArrayType, CppTemplateType, \
+        KIND_CLASS_DESC
+    if not isinstance(expr, HirArrayRef):
+        return False
+    if any(isinstance(ix, (list, tuple)) for ix in (expr.indices or [])):
+        return False          # a section, not one element
+    if not expr.indices:
+        return False
+    name = (getattr(expr, 'name', '') or '').lower()
+    sym = gs.get(name) if (name and gs is not None) else None
+    t = getattr(sym, 'cpp_type', None) if sym is not None else None
+    if not isinstance(t, CppArrayType):
+        return False
+    el = t.element_type
+    return isinstance(el, CppTemplateType) and el.kind == KIND_CLASS_DESC
+
+
 def _is_poly_actual(expr: Any) -> bool:
     """Whether an actual IS the dynamic-type descriptor already (CLASS(*))."""
     from src.cpp_ir.cpp_types import CppArrayType, is_poly_cpp_type
@@ -138,6 +174,13 @@ class CallABIClassifierPass(Pass):
         # of raising — the same reason ``TypeDeclPass`` builds ``_dc`` at
         # construction.
         self._char_desc_index: Dict[str, Set[int]] = {}
+        # The PROCEDURE-POINTER components of every declared type, keyed by
+        # struct then member name (``hir.bindings.build_struct_proc_components``).
+        # Built by ``run``; initialized here for the same reason
+        # ``_char_desc_index`` is — a derivation entry point called on its own
+        # (``_classify_stmt`` from a unit test) must read an empty table, not
+        # raise.
+        self._struct_proc_components: Dict[str, Dict[str, Dict[str, Any]]] = {}
         # Names of procedures whose FUNCTION result is CHARACTER*(*) — the
         # authority for "this call's result width is a run-time fact" (see
         # ``_get_char_len``).  Empty off ``run``.
@@ -191,6 +234,12 @@ class CallABIClassifierPass(Pass):
         self._assumed_char_returns = ctx.assumed_char_returns or set()
         self._module_rename_map = ctx.module_rename_map or {}
         self._struct_bindings = build_struct_bindings(ctx)
+        # The PROCEDURE-POINTER components, whose declared interface is the
+        # callee's declaration for a call through them (F2018 R741 +
+        # 15.4.3.2).  Built from the same type definitions ``bindings`` is,
+        # through the one fold both this pass and the lowering read.
+        self._struct_proc_components = build_struct_proc_components(
+            ctx.struct_defs, getattr(ctx, 'external_struct_defs', None))
         self._iface_param_types = getattr(ctx, 'iface_param_types', None) or {}
         self._char_desc_index = {}
         unit_names = {name for name, sig in callee_signatures.items()
@@ -384,23 +433,27 @@ class CallABIClassifierPass(Pass):
                 self._classify_call_args(node, gs, unit_names, current_params,
                                          current_name, all_params, ac_index,
                                          char_index, entry_names, local_var_refs)
-        elif bound_expr_actuals(node):
-            # The EXPRESSION form of a type-bound call — ``x = o%name(a)`` —
-            # is a HirMemberAccess, not a call node: the actuals ride on
-            # ``indices`` and the procedure reached is ``bound_target``.  Its
-            # written actuals are as much a call's actuals as a CALL
-            # statement's are (F2018 R1031/R1033 make the two spellings the
-            # same reference), so they take the same classification — without
-            # this branch the expression form carries NO ABI class at all, and
-            # the lowering's shape-keyed fallback decides instead of the
-            # callee.  Measured on json-fortran's
-            # ``if (json%name_equal(child,name))`` (json_value_module.F90:5845):
-            # ``child`` (``type(json_value), pointer``) was emitted
+        elif bound_expr_actuals(node) or proc_component_actuals(
+                node, self._struct_proc_components):
+            # The EXPRESSION form of an INDIRECT call — a type-bound
+            # reference ``x = o%name(a)`` (its ``bound_target`` names the
+            # procedure) or a call through a PROCEDURE-POINTER COMPONENT
+            # ``res = o%p(a)`` (F2018 R741: the callee is the INTERFACE the
+            # component was declared with, so it has no ``bound_target``).
+            # Both are HirMemberAccess, not call nodes: the actuals ride on
+            # ``indices``, and they are as much a call's actuals as a CALL
+            # statement's are — so they take the same classification.  Without
+            # this branch an indirect call's actuals carry NO ABI class at
+            # all, and the lowering's shape-keyed fallback decides instead of
+            # the callee: measured on json-fortran's
+            # ``if (json%name_equal(child,name))`` (json_value_module.F90:5845),
+            # where ``child`` (``type(json_value), pointer``) was emitted
             # ``f2c_arg(child.data())`` — the address of the temporary holding
-            # the POINTER — where ``name_equal``'s ``p`` is a plain
-            # ``type(json_value), intent(in)`` dummy and must receive the
-            # TARGET; the callee copied 104 bytes of the caller's stack and
-            # reported every child "not found" (jf_test_01, jf_test_20).
+            # the POINTER — while the callee's ``p`` is a plain
+            # ``type(json_value), intent(in)`` dummy that must receive the
+            # TARGET (jf_test_01, jf_test_20); and on
+            # gap_dg_proc_ptr_48, whose ``class(t)`` dummy received the
+            # object's address where its body reads a ``class_desc``.
             self._classify_call_args(node, gs, unit_names, current_params,
                                      current_name, all_params, ac_index,
                                      char_index, entry_names, local_var_refs)
@@ -530,10 +583,34 @@ class CallABIClassifierPass(Pass):
             _written_args: List[Any] = _expr_written
             _via = node
             callee_name = (getattr(node, 'bound_target', '') or '').lower()
+            _proc_comp_iface = ''
         else:
-            _written_args = list(getattr(node, 'args', None) or [])
-            _via = getattr(node, 'called_via', None)
-            callee_name = reached_call_name(node) or (node.name or '').lower()
+            # A call through a PROCEDURE-POINTER COMPONENT (``o%p(a)``,
+            # F2018 R741) carries its actuals the same way the type-bound
+            # expression form does, but it has no ``bound_target`` — the
+            # callee is the interface the COMPONENT was declared with.  Left
+            # to the arms below the node fell through as an ordinary member
+            # reference and its actuals were never classified at all, so a
+            # ``class(t)`` dummy received the object's address where the
+            # callee reads the two-word descriptor (measured:
+            # gap_dg_proc_ptr_48's ``res = actual%boog()``).
+            _pc = proc_component_actuals(node, self._struct_proc_components)
+            if _pc is not None:
+                _written_args = _pc
+                _via = node
+                callee_name = ''
+                _struct = struct_name_of_cpp_type(
+                    getattr(getattr(node, 'target', None), 'cpp_type', None))
+                _entry = ((self._struct_proc_components or {})
+                          .get(_struct or '', {})
+                          .get((getattr(node, 'member', '') or '').lower()))
+                _proc_comp_iface = (_entry or {}).get('iface', '')
+            else:
+                _written_args = list(getattr(node, 'args', None) or [])
+                _via = getattr(node, 'called_via', None)
+                callee_name = (reached_call_name(node)
+                               or (node.name or '').lower())
+                _proc_comp_iface = ''
         # The per-position indexes below (``char_index`` / ``ac_index`` /
         # ``_char_desc_index``) are keyed by the PROCEDURE reached, which for a
         # type-bound reference is NOT ``node.name``: that is the BINDING
@@ -581,8 +658,28 @@ class CallABIClassifierPass(Pass):
         from src.hir.callee_sig import callee_signature as _calsig
         callee_sig = (_calsig(self._sig_ctx(), callee_name)
                       or self._callee_signatures.get(callee_name))
-        dummies = call_actual_dummies(node, self._callee_signatures,
-                                      self._struct_bindings)
+        # The interface's own DECLARATION of the callee (its dummy list), when
+        # the callee is reachable only as an INTERFACE body — a deferred
+        # binding with no signature.  ``PassContext`` owns that table, so it is
+        # read as a CONTEXT attribute: ``self._sig_ctx()`` is the context view
+        # this classifier already reads every other pass field through, and
+        # ``requires`` is what promises ``iface_param_types`` exists.  Probing
+        # it defensively would state a doubt the pass-metadata contract
+        # settles (and the HIR-walker guard treats such a probe as a dead
+        # branch on a field no HIR node has).
+        _sig_ctx = self._sig_ctx()
+        _iface = None if _sig_ctx is None else _sig_ctx.iface_param_types
+        dummies = call_actual_dummies(
+            node, self._callee_signatures, self._struct_bindings, _iface)
+        if _proc_comp_iface:
+            # The callee of a call through a PROCEDURE-POINTER COMPONENT has
+            # no signature in this conversion: the component's declaration
+            # names an INTERFACE, and that body is the callee's declaration
+            # (F2018 15.4.3.2) — the same authority ``_callee_param_is_
+            # descriptor`` reads for a ``PROCEDURE(iface)`` dummy.
+            _pcd = interface_dummy_list(_iface, _proc_comp_iface)
+            dummies = [[_pcd[i]] if i < len(_pcd) else []
+                       for i in range(len(_written_args))]
         # A type-bound reference with a PASS binding NEVER WRITES the
         # passed-object dummy, and WHICH dummy that is comes from the binding
         # declaration (``PASS(arg-name)``, F2018 R447) — not always its first
@@ -656,7 +753,8 @@ class CallABIClassifierPass(Pass):
             # forwarded) crosses as itself and needs no repacking.
             _poly_dummy = next(
                 (d for d in (dummies[i] if i < len(dummies) else [])
-                 if dummy_is_unlimited_polymorphic(d)), None)
+                 if dummy_is_unlimited_polymorphic(d)
+                 or dummy_is_poly_array(d)), None)
             if _poly_dummy is not None:
                 a.arg_abi = "poly_descriptor"
                 # The DUMMY's rank decides which descriptor the call site
@@ -688,6 +786,26 @@ class CallABIClassifierPass(Pass):
                 a.poly_rank = _iface_entry[2]
                 continue
             declared_char_len = callee_char_dict.get(di, 0)
+            # An ELEMENT of a FINITE polymorphic array (``class(t) :: v(:)``,
+            # ``v(i)``) lowers to that array's element descriptor
+            # (``poly_array::element_as<t>`` — the declared type's tag and
+            # the array's dynamic type, F2018 7.3.2.2).  A dummy that is not
+            # itself polymorphic associates with the ELEMENT OBJECT, so the
+            # slot carries the designated object — the same rule a scalar
+            # POINTER/ALLOCATABLE actual follows (``descriptor_arg_object``,
+            # which spells ``f2c::target_object``).  Without this the actual
+            # crossed as a plain scalar: the callee received the address of
+            # the descriptor OBJECT and wrote its first bytes over the tag
+            # (measured: gap_dg_class_to_type_2's ``subpr_elem`` loop).
+            _dum_i = dummies[i] if i < len(dummies) else []
+            if _dum_i \
+                    and not any(dummy_uses_class_descriptor(d, callee_sig)
+                                or dummy_is_unlimited_polymorphic(d)
+                                or dummy_is_poly_array(d)
+                                for d in _dum_i) \
+                    and _is_finite_poly_element(ea, gs):
+                a.arg_abi = "descriptor"
+                continue
             a.arg_abi = self._classify_arg(
                 ea, di, ac_set, gs, unit_names, current_params, all_params,
                 declared_char_len=declared_char_len,

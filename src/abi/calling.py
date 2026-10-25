@@ -147,14 +147,36 @@ def is_deferred_char_array(cpp_type: Any) -> bool:
     """True when *cpp_type* is a CHARACTER array of DEFERRED element length.
 
     ``character(len=:), allocatable :: v(:)`` — the element length is set by
-    ALLOCATE and lives in the array's own descriptor (``f2c::fortran_array``
-    over ``fstring_dyn`` elements), not in a type parameter.
+    ALLOCATE and lives in the array's own descriptor (``f2c::fortran_array``),
+    not in a type parameter.
+
+    WHICH element type the representation carries is a second question
+    (``is_packed_char_array_type``): a packed array's element is the
+    zero-width marker, an owning one's is ``fstring_dyn``.  This predicate
+    answers only the Fortran fact the two share.
     """
     from src.cpp_ir.cpp_types import CppArrayType, CppStringType
     if not isinstance(cpp_type, CppArrayType):
         return False
     elem = cpp_type.element_type
     return isinstance(elem, CppStringType) and bool(elem.deferred)
+
+
+def is_packed_char_array_type(cpp_type: Any) -> bool:
+    """True when *cpp_type* is a PACKED deferred-length CHARACTER array.
+
+    Its storage is ONE contiguous character buffer and the element length
+    lives in its own descriptor — the representation the reference compilers
+    build for the declaration, and the reason the same array can be
+    associated with a ``pointer``, forwarded to an assumed-length dummy with
+    NO copy-in temporary, and asked for ``LOC``.
+
+    Asked of the type through the one authority
+    (``cpp_types.is_packed_char_array``) so the declaration, the ABI and the
+    lowerings cannot disagree about which arrays are packed.
+    """
+    from src.cpp_ir.cpp_types import is_packed_char_array
+    return is_packed_char_array(cpp_type)
 
 
 def char_array_runtime_elem_len(cpp_type: Any) -> bool:
@@ -733,7 +755,6 @@ def _emit_array_derefs(void_params: Iterable[CppParam],
     from src.cpp_ir.cpp_types import (
         CppArrayType, is_void_cpp_type,
     )
-    from src.abi.types import type_to_string as _emit_type_str
     for p in void_params:
         if is_void_cpp_type(p.type):
             continue
@@ -744,7 +765,74 @@ def _emit_array_derefs(void_params: Iterable[CppParam],
         vname = param_void_ptr_name(p, used_void_names)
         used_void_names.add(vname)
         safe_pname = _safe_param_name(p)
-        elem_type = _emit_type_str(p.type.element_type)
+        # The ELEMENT spelling comes from the ONE authority, so a packed
+        # deferred-length CHARACTER array binds the same zero-width marker
+        # the declaration and the call site spell (see
+        # ``abi.types.descriptor_element_name``).
+        from src.abi.types import descriptor_element_name as _desc_elem_name
+        elem_type = _desc_elem_name(p.type)
+
+        # A POLYMORPHIC array dummy ALWAYS binds the tag-carrying descriptor
+        # (``f2c::poly_array<N>``), whatever its shape — explicit, assumed
+        # size or assumed shape.  The descriptor carries the dynamic type
+        # (ONE tag for the whole array, F2018 7.3.2.2) and the run-time
+        # shape, and the CALL SITE builds exactly that object for any
+        # polymorphic actual (``abi.call_lowering.poly_descriptor_arg``).
+        # This is asked BEFORE the shape arms below because it is not a
+        # shape rule: an assumed-size ``class(t) :: a(*)`` binds the
+        # descriptor just as an assumed-shape one does, and binding it as an
+        # element view instead made ``a(1:n)`` a container of descriptor
+        # OBJECTS whose slice carried no tag, so the guard could not be
+        # tested at all (measured: gap_dg_class_dummy_7).
+        from src.cpp_ir.cpp_types import is_poly_array_element, \
+            is_poly_cpp_type
+        if is_poly_array_element(p.type.element_type):
+            # An ASSUMED-RANK dummy states no rank (F2018 8.5.8.7): it binds
+            # the RANK-ERASED form, whose rank comes from the object's
+            # header.  Every other shape states its rank.
+            n = 0 if getattr(p.type, 'is_assumed_rank', False) \
+                else (len(p.type.extents) or 1)
+            # The bound type must be the one the DECLARATION spells
+            # (``abi.types.type_to_string``), declared element type
+            # included: the callee's element access and its whole-array
+            # walk read that parameter, and a slot bound without it would
+            # hand a ``class(*)`` descriptor to a ``class(t)`` body.
+            from src.abi.types import type_to_string as _tts
+            _decl = p.type.element_type
+            _suffix = ("" if is_poly_cpp_type(_decl)
+                       else ", " + _tts(_decl.element_type))
+            desc_type = f"f2c::poly_array<{n}{_suffix}>"
+            # An EXPLICIT-SHAPE polymorphic dummy (``class(t) :: x(2)``)
+            # associates exactly its own element count (F2018 15.5.2.4), so
+            # the body reads a descriptor SHAPED by the declaration over the
+            # actual's storage.  Binding the caller's descriptor directly
+            # made SIZE(x) the caller's (measured: gap_dg_select_type_48).
+            _explicit = (not getattr(p.type, 'is_assumed_shape', False)
+                         and not getattr(p.type, 'is_assumed_rank', False)
+                         and p.type.extents
+                         and all(str(e).isdigit() for e in p.type.extents))
+            if _explicit:
+                _shape = ", ".join(str(e) for e in p.type.extents)
+                _lbs = ", ".join(str(b) for b in
+                                 (p.type.lower_bounds or ["1"] * n))
+                deref_lines.append(
+                    f"{desc_type} _f2c_shaped_{safe_pname} = "
+                    f"f2c::poly_array_shaped(*{_boundary_cast(p, desc_type, vname)}, "
+                    f"{{{_shape}}}, {{{_lbs}}});")
+                deref_lines.append(
+                    f"{desc_type}& {safe_pname} = _f2c_shaped_{safe_pname};")
+                continue
+            if p.is_optional:
+                _abs = f"_f2c_absent_{safe_pname}"
+                deref_lines.append(f"{desc_type} {_abs}{{}};")
+                deref_lines.append(
+                    f"{desc_type}& {safe_pname} = {vname} "
+                    f"? *{_boundary_cast(p, desc_type, vname)} : {_abs};")
+                continue
+            deref_lines.append(
+                f"{desc_type}& {safe_pname} "
+                f"= *{_boundary_cast(p, desc_type, vname)};")
+            continue
 
         # Assumed-size arrays (``REAL A(LDA,*)``, ``INTEGER IWORK(*)``).
         #
@@ -786,31 +874,6 @@ def _emit_array_derefs(void_params: Iterable[CppParam],
             continue
 
         n = len(p.type.extents)
-        # An UNLIMITED POLYMORPHIC array dummy ALWAYS binds the tag-carrying
-        # descriptor (``f2c::poly_array<N>``), whatever its shape: the CALL
-        # SITE builds exactly that object for any ``class(*)`` array actual
-        # (``abi.call_lowering.poly_array_arg``), and the descriptor carries
-        # both the dynamic type and the run-time shape.  Binding an
-        # EXPLICIT-shape one as ``f2c::array<f2c::poly, N>`` — what the
-        # generic arm below would produce — made the callee read the
-        # descriptor's own bytes as elements (measured:
-        # gap_dg_unlimited_polymorphic_18's ``class(*), intent(in) :: vec(n)``
-        # read element 3's ``poly`` from the descriptor header, so SELECT TYPE
-        # took the CLASS DEFAULT branch).
-        from src.cpp_ir.cpp_types import is_poly_cpp_type
-        if is_poly_cpp_type(p.type.element_type):
-            desc_type = f"f2c::poly_array<{n}>"
-            if p.is_optional:
-                _abs = f"_f2c_absent_{safe_pname}"
-                deref_lines.append(f"{desc_type} {_abs}{{}};")
-                deref_lines.append(
-                    f"{desc_type}& {safe_pname} = {vname} "
-                    f"? *{_boundary_cast(p, desc_type, vname)} : {_abs};")
-                continue
-            deref_lines.append(
-                f"{desc_type}& {safe_pname} "
-                f"= *{_boundary_cast(p, desc_type, vname)};")
-            continue
         # Assumed-shape arrays → bind the native-Fortran descriptor view.
         # The unified assumed-shape ABI: the slot is a pointer to a
         # ``f2c::fortran_array<T, N>`` (byte-exact mirror of the gfortran/
@@ -822,7 +885,6 @@ def _emit_array_derefs(void_params: Iterable[CppParam],
         # shape.
         if getattr(p.type, 'is_assumed_shape', False):
             from src.type_mapping import fortran_descriptor_type_name
-            from src.cpp_ir.cpp_types import is_poly_cpp_type
             # An ASSUMED-RANK dummy (``x(..)``) has NO compile-time rank: it
             # binds the RANK-ERASED descriptor form (``Rank == 0``), whose
             # accessors read rank/extent/lbound from the header the caller
@@ -831,13 +893,7 @@ def _emit_array_derefs(void_params: Iterable[CppParam],
             # fact it cannot know (``rank(x)`` = a constant, ``size(x)`` the
             # wrong product).
             desc_rank = 0 if getattr(p.type, 'is_assumed_rank', False) else n
-            if is_poly_cpp_type(p.type.element_type):
-                # UNLIMITED POLYMORPHIC array dummy: its slot is the
-                # tag-carrying array descriptor, which also carries the shape
-                # (``runtime/f2c_class_desc.h``).
-                desc_type = f"f2c::poly_array<{n}>"
-            else:
-                desc_type = fortran_descriptor_type_name(elem_type, desc_rank)
+            desc_type = fortran_descriptor_type_name(elem_type, desc_rank)
             if p.is_optional:
                 # An OPTIONAL assumed-shape dummy may arrive ABSENT (a null
                 # slot, or a forwarded absent dummy).  Binding
@@ -1025,6 +1081,35 @@ def _emit_assumed_char_derefs(assumed_char_params: Iterable[CppParam],
                 f"{_bound_len}, "
                 f"{_dims}{_lbs_s});")
             continue
+        # A CHARACTER ALLOCATABLE/POINTER scalar whose type IS an owning
+        # scalar descriptor — ``f2c::scalar_ptr<T>``, the wrap
+        # ``DeclResolutionPass`` gives ``character(len=n), allocatable :: x``
+        # (a declared length that is not the deferred marker, so it is NOT
+        # the ``fortran_char`` arm below).  The slot carries that DESCRIPTOR,
+        # and the call site says so: ``descriptor_arg_object`` hands over
+        # ``f2c::descriptor_object(x)``, the descriptor's own address
+        # (F2018 15.5.2.4 — the dummy is the ALLOCATABLE entity, so the
+        # association is with the descriptor object, not with a value).
+        #
+        # Binding it as the fallback ``fstring_view(static_cast<char*>(slot))``
+        # read the descriptor's OWN two fields as if they were characters:
+        # the caller's ``str = '1bcde'`` then compared against the
+        # descriptor's bytes and ``ALLOCATED``/``DEALLOCATE`` through the
+        # dummy acted on a view (measured: gap_dg_allocatable_scalar_12's
+        # ``character(len=n), allocatable :: x`` — ``if (x /= '1bcde') STOP 6``
+        # fired against a correct actual).
+        #
+        # ``is_scalar_ptr_like`` is the one authority for "this type IS a
+        # scalar descriptor"; the CHARACTER element is what makes it this
+        # arm's rather than the numeric one's.
+        from src.cpp_ir.cpp_types import is_scalar_ptr_like as _is_sp
+        if _is_sp(p.type) and isinstance(
+                getattr(p.type, 'element_type', None), _CppStrT):
+            from src.abi.types import type_to_string as _dtts
+            _desc_ty = _dtts(p.type)
+            deref_lines.append(
+                f"{_desc_ty}& {safe_pname} = {_src(_desc_ty)};")
+            continue
         # A deferred-length ALLOCATABLE/POINTER CHARACTER scalar dummy is the
         # DESCRIPTOR object itself, not a view over a caller buffer: the
         # native side's ``a4`` symbol is that descriptor (confirmed against
@@ -1063,9 +1148,24 @@ def _emit_assumed_char_derefs(assumed_char_params: Iterable[CppParam],
         # (measured: gap_dg_pr55086_1's ``lbound<f2c_i4>(fstring_view&)``).
         if is_ptr_array_descriptor_type(p.type):
             from src.abi.types import type_to_string as _pa_tts
+            from src.type_mapping import ptr_array_carries_char_len as _pacl
             _pa_ty = _pa_tts(p.type)
             deref_lines.append(
                 f"{_pa_ty}& {safe_pname} = {_src(_pa_ty)};")
+            # The association's ELEMENT WIDTH, when the declaration fixes it.
+            # A CHARACTER array pointer's LEN belongs to the ASSOCIATION, not
+            # to any C++ element (F2018 7.4.4.2), so the container records it
+            # rather than encoding it in an element type — and only a DEFERRED
+            # LEN leaves it to each association.  ``len=*`` and a stated
+            # length are both fixed by this declaration at procedure entry
+            # (F2018 8.5.8), which is exactly what ``_bound_len`` answers.
+            # `continue` above already ended the shared binding, so this arm
+            # emits the width beside it.
+            if _pacl(p.type) \
+                    and not getattr(p.type, 'char_len_deferred', False):
+                deref_lines.append(
+                    f"{safe_pname}.set_elem_len("
+                    f"static_cast<size_t>({_bound_len}));")
             continue
         _ty = fstring_view_type_name()
         deref_lines.append(

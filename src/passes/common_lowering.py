@@ -267,8 +267,8 @@ class CommonLoweringPass(Pass):
             # Bare COMPLEX follows the real width: promoted to COMPLEX*16
             # (f2c_c16) under -r8, COMPLEX*8 (f2c_c8) otherwise.
             if flags.real_width >= 8:
-                return CppFundamentalType(complex_ctor_name(True), 16)
-            return CppFundamentalType(complex_ctor_name(False), 8)
+                return CppFundamentalType(complex_ctor_name(8), 16)
+            return CppFundamentalType(complex_ctor_name(4), 8)
         if fort_type in ("LOGICAL",):
             return CppFundamentalType(F2C_LOGICAL_CTOR, flags.int_width)
         if fort_type.startswith("CHARACTER"):

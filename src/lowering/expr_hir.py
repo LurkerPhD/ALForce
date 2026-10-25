@@ -37,7 +37,8 @@ from src.cpp_ir.expressions import (
 from src.cpp_ir.nodes import CppStatement  # type-checking only (annotation)
 from src.cpp_ir.cpp_types import (
     CppStringType, CppFundamentalType, CppType, CppArrayType as _CAT,
-    CppTemplateType, CppNamedType, KIND_PTR_ARRAY, is_void_cpp_type,
+    CppTemplateType, CppNamedType, KIND_PTR_ARRAY, KIND_CLASS_DESC,
+    is_void_cpp_type,
     is_integer_cpp_type, is_numeric_fundamental_cpp_type,
     is_scalar_descriptor_type, is_ptr_array_descriptor_type,
     is_fortran_character_cpp_type,
@@ -50,6 +51,7 @@ from src.intrinsics import runtime_name as _rn, \
     ELEMENTAL_INTRINSICS, FORTRAN_INTRINSIC_TO_C, \
     OPERAND_AS_WRITTEN_INTRINSICS, OPERAND_IDENTITY_INTRINSICS, \
     KEYWORD_DUMMY_ORDER, \
+    TAGGED_INTRINSIC_ARGS, \
     OPERAND_KIND_INTRINSICS, widest_integer_operand_width
 from src.type_mapping import (hollerith_type_name, hollerith_chars,
                               f2c_len_type_name, int_type_name,
@@ -312,6 +314,36 @@ class LowerContext:
     # view).  Maintained by ``stmt_hir._lower_dynamic_select_type``.
     dyn_branch_shadow: Set[str] = field(default_factory=set)
 
+    # The C++ type each construct BINDING currently in scope gives its
+    # associate name, innermost construct last — the type twin of
+    # ``dyn_branch_shadow`` above, and maintained by the same lowering sites.
+    #
+    # A SELECT RANK / SELECT TYPE associate name has no symbol entry: the
+    # bridge mints it as a synthetic identifier (``_f2c_selsel_x_1``) whose
+    # association lives in the construct, not in a declaration.  F2018 11.1.10
+    # makes the name denote the SELECTOR, so the statements inside a branch
+    # that act on the OBJECT — ALLOCATE, DEALLOCATE — act on the selector's
+    # object, and the strategies that pick an entry point from the object's
+    # type need that type.  Asking the symbol table answered nothing and the
+    # statement fell back to a spelling derived from the statement alone
+    # (``class(*), allocatable, dimension(..) :: w``; ``allocate(c, source=
+    # [...])`` inside ``rank (3)`` emitted a bare ``=`` and the descriptor was
+    # never sized or tagged).
+    assoc_bind_types: List[Dict[str, Any]] = field(default_factory=list)
+
+    # The RANK each construct binding currently in scope states, innermost
+    # construct last — the companion of ``assoc_bind_types`` above.
+    #
+    # A ``RANK (n)`` case of SELECT RANK makes the associate name an object of
+    # rank *n* (F2018 11.1.10), and *n* is a COMPILE-TIME constant of the
+    # source even when the selector's declared rank is a run-time fact (an
+    # assumed-rank ``x(..)``).  So a typed view built over the selector inside
+    # that case needs the number: the rank-erased descriptor's own rank
+    # parameter is 0, and a view built from it has one element (measured:
+    # gap_dg_select_rank_1's ``rank (3)`` case, ``sum(c)`` answered 1 where
+    # the standard's answer is 36).
+    assoc_bind_ranks: List[Dict[str, int]] = field(default_factory=list)
+
     # ── Alternate return tracking ──
     has_alt_return: bool = False  # subroutine uses RETURN N (alt return mechanism)
 
@@ -383,6 +415,18 @@ class LowerContext:
     # NOPASS the object is still passed as the call's first actual argument
     # (F2018 7.5.1.1), which is what this table exists to answer.
     struct_proc_components: Dict[str, Dict[str, tuple]] = field(default_factory=dict)
+
+    # ── Data-POINTER components, per derived type ──
+    # ``{type name: {member name: is_pointer}}``.  A component's mapped C++
+    # type states the REPRESENTATION (``scalar_ptr<T>``, ``poly``,
+    # ``ptr_array``), not the ATTRIBUTE, so a semantic question about the
+    # owner object — "does this selector have the POINTER attribute?" (F2018
+    # 19.5.1.6 decides what a construct's associate name is associated with) —
+    # cannot read it off ``struct_members``.  Produced from the HIR
+    # declarations by ``lower_to_cppir`` (``hir.struct_members.
+    # pointer_member_table``), like the rest of the struct tables beside it.
+    struct_pointer_members: Dict[str, Dict[str, bool]] = field(
+        default_factory=dict)
 
     # ── The type DEFINITIONS themselves (from PassContext struct_defs) ──
     # The same two file-keyed tables ``hir.finalize.struct_finals`` reads, for
@@ -980,7 +1024,18 @@ def _lower_complex_literal(value: Any, lit_type: str,
     scalar fallback below needs none.
     """
     if isinstance(value, list) and len(value) >= 2:
-        func_name = complex_ctor_name(lit_type == "DOUBLE_COMPLEX")
+        # The constructor's width is the COMPONENTS' own kind, and the build
+        # default only when they state none — the same fact
+        # ``literal_cpp_type`` types this node with
+        # (``hir.type_identity.complex_component_width``), so the emitted
+        # constructor and the type cannot disagree.  A COMPLEX literal is two
+        # REALs of ONE kind (F2018 7.4.4.2), so the first part whose
+        # resolved type states a width answers for the whole value.
+        from src.hir.type_identity import complex_component_width as _ccw
+        _comp_w = 8 if lit_type == "DOUBLE_COMPLEX" else _ccw(
+            value, int(getattr(ctx, 'real_width', 4) or 4)
+            if ctx is not None else 4)
+        func_name = complex_ctor_name(_comp_w)
         assert ctx is not None
         re_expr = lower_expr(value[0], ctx)
         im_expr = lower_expr(value[1], ctx)
@@ -1441,6 +1496,28 @@ def external_module_var_ref(name: str, ctx: LowerContext) -> Optional[CppExpress
     return CppVariableRef(name=info["name"], module_name=info["module"])
 
 
+def assoc_binding_type(ctx: Optional["LowerContext"], name: str) -> Any:
+    """The C++ type a construct BINDING in scope gives *name*.
+
+    A SELECT RANK / SELECT TYPE / ASSOCIATE associate name has no symbol
+    entry: the bridge mints a synthetic identifier whose association lives in
+    the construct (F2018 11.1.3, 11.1.10).  The construct lowering records
+    what that name denotes (``ctx.assoc_bind_types``, innermost last), and
+    this is the one reader of it — the same place the symbol table would have
+    answered from if the name had been declared.
+
+    ``None`` when no construct in scope binds *name*, which is every ordinary
+    reference.
+    """
+    if ctx is None:
+        return None
+    low = (name or "").lower()
+    for scope in reversed(getattr(ctx, 'assoc_bind_types', None) or []):
+        if low in scope:
+            return scope[low]
+    return None
+
+
 def is_descriptor_view(cat: Any) -> TypeGuard[_CAT]:
     """True when *cat* is the native-Fortran descriptor view of a module array.
 
@@ -1647,14 +1724,22 @@ def abi_descriptor_actual_ref(name: str,
             # is not a call: measured, ``call allocate_array(s4)`` with
             # ``character(:), allocatable :: s4(:)`` (gap_dg_deferred_character_14).
             return CppVariableRef(name=cpp_name_of(ctx.global_symbols, name))
-        # A DEFERRED-length CHARACTER element is an owning std::string
-        # apiece, while the callee binds the slot as the flat character
-        # buffer of a ``fstrs_view`` — the two representations are not the
-        # same object, so this name CANNOT be forwarded.  The caller builds
-        # the flat copy-in temporary instead (F2018 15.5.5.2).
+        # A CONTAINER of OWNING strings (``fstring_dyn`` elements) is not a
+        # flat character buffer, so the callee's ``fstrs_view`` binding would
+        # read pointers as text.  Since the owning DESCRIPTOR selects the
+        # PACKED representation (``cpp_types.is_packed_char_array``), no
+        # descriptor-shaped object is such a container any more: a deferred
+        # element inside one IS the zero-width marker over one packed
+        # buffer.  The exclusion is therefore stated on the packed fact and
+        # not on ``deferred`` alone — a descriptor whose element is still an
+        # owning string would be the only case it could catch, and forwarding
+        # THAT would be the defect this test guards (measured before the
+        # packed form: ``p => x`` over an array of std::string).
         _elem_t = getattr(cat, 'element_type', None)
-        from src.cpp_ir.cpp_types import CppStringType as _CStrT
-        if isinstance(_elem_t, _CStrT) and _elem_t.deferred:
+        from src.cpp_ir.cpp_types import CppStringType as _CStrT, \
+            is_packed_char_array as _is_packed_cat
+        if (isinstance(_elem_t, _CStrT) and _elem_t.deferred
+                and not _is_packed_cat(cat)):
             return None
         if is_assumed_shape_char_array(cat):
             if (getattr(sym, 'is_allocatable', False)
@@ -2056,7 +2141,15 @@ def _lower_variable(expr: HirVariable, ctx: LowerContext) -> CppExpression:
     # argument classifier and ``wrap_proc_pointer_target`` ask.
     if ctx.global_symbols.is_dummy_procedure_symbol(name):
         from src.abi.call_lowering import wrap_proc_pointer_target as _wppt
-        return _wppt(name, is_param=True)
+        # A ``procedure(iface), POINTER`` dummy is a POINTER OBJECT: the ABI
+        # hands over its address and the prologue binds the body name to the
+        # object's VALUE (``_emit_proc_pointer_bindings``).  Passing that
+        # attribute is what keeps this site and the prologue answering the
+        # same question — see ``wrap_proc_pointer_target``.
+        _psym = ctx.global_symbols.get(name)
+        return _wppt(name, is_param=True,
+                     is_proc_pointer=bool(
+                         getattr(_psym, 'is_proc_pointer', False)))
 
     # A NAMED procedure in a VALUE position is its code address.  Fortran
     # gives a procedure name exactly one non-call meaning — the designator,
@@ -2530,6 +2623,22 @@ def _lower_array_slice(expr: HirArrayRef, sym: Optional[HirSymbol],
         _sym_cat = getattr(sym, 'cpp_type', None)
         if getattr(_sym_cat, 'owning_descriptor', False) \
                 or is_descriptor_view(_sym_cat):
+            is_descriptor = True
+    else:
+        # A name the SYMBOL TABLE does not model — a SELECT RANK / SELECT
+        # TYPE associate name, whose declaration is the construct's and whose
+        # object is the SELECTOR (F2018 11.1.10, 11.1.3).  The construct
+        # lowering recorded that object's type; asking it is what keeps the
+        # elided bound a RUNTIME question for a rank-erased descriptor.  Left
+        # unanswered, ``x(:,2,:)`` inside a ``rank (3)`` branch of a
+        # ``dimension(..)`` dummy collapsed to the literals ``{1,1}`` — one
+        # element per dimension — because no compile-time extent existed to
+        # expand it (measured: gap_dg_select_rank_1's ``call ifoo(x(:,2,:),
+        # 'r')``, STOP 2).
+        _bind_cat = assoc_binding_type(ctx, expr.name)
+        if _bind_cat is not None and (
+                getattr(_bind_cat, 'owning_descriptor', False)
+                or is_descriptor_view(_bind_cat)):
             is_descriptor = True
     # A POINTER array's shape lives in its CONTAINER, not in the symbol's
     # declared dims (the declaration pass clears them), so a dimension
@@ -3199,10 +3308,21 @@ def _lower_external_module_array(
 
 
 def _is_poly_object_type(t: Any) -> bool:
-    """Whether *t* is the tag-carrying polymorphic descriptor (scalar/array)."""
-    from src.cpp_ir.cpp_types import CppArrayType, is_poly_cpp_type
+    """Whether *t* is the tag-carrying ``CLASS(*)`` descriptor (scalar/array).
+
+    An ARRAY answers for BOTH polymorphic forms: a finite ``class(t)`` array
+    is the same ``poly_array`` object, and every array-level operation
+    (element access, sections, whole-array assignment) is the descriptor's.
+    A SCALAR answers only for ``class(*)`` — a finite polymorphic scalar is
+    ``class_desc<t>``, a different object with its own allocatable/pointer
+    operations, and treating it as the unlimited one took the ALLOCATE away
+    from it (it looked like ``class(*)``, which allocates nothing until an
+    assignment states a type).
+    """
+    from src.cpp_ir.cpp_types import (CppArrayType, is_poly_array_element,
+                                      is_poly_cpp_type)
     if isinstance(t, CppArrayType):
-        t = t.element_type
+        return is_poly_array_element(t.element_type)
     return is_poly_cpp_type(t)
 
 
@@ -3420,6 +3540,21 @@ def _lower_array_ref(expr: HirArrayRef, ctx: LowerContext) -> CppExpression:
         _poly_own = _own_module_var_ref(name, ctx)
         _poly_ref = _poly_own if _poly_own is not None \
             else CppVariableRef(name=safe_name)
+        # A FINITE polymorphic array (``class(t) :: v(:)``) states its
+        # DECLARED type, so its element is the scalar descriptor of that
+        # type — the object ``v(i)%component``, ``v(i) = value`` and
+        # ``select type (x => v(i))`` all need.  A ``class(*)`` array states
+        # no declared type and keeps the untyped element view.
+        from src.cpp_ir.cpp_types import (
+            CppArrayType as _CPPArrayType, KIND_CLASS_DESC as _KCD)
+        _at = getattr(sym, 'cpp_type', None)
+        _el = _at.element_type if isinstance(_at, _CPPArrayType) else None
+        if isinstance(_el, CppTemplateType) and _el.kind == _KCD:
+            from src.abi.types import type_to_string as _tts
+            _decl = _tts(_el.element_type)
+            return CppMethodCall(target=_poly_ref,
+                                 method=f"element_as<{_decl}>",
+                                 args=list(indices))
         return CppMethodCall(target=_poly_ref, method="element",
                              args=list(indices))
 
@@ -3633,6 +3768,26 @@ def _runtime_section_bound(base_name: str, module_name: str,
         args=[ref, CppLiteral(value=str(dim), lit_type="INTEGER")])
 
 
+def _member_states_array(t: Any) -> bool:
+    """Whether a component's DECLARED type is an array.
+
+    Two declarations state one: the explicit/deferred-shape container
+    (``CppArrayType``) and the rank-erased POINTER container
+    (``f2c::ptr_array``).  Both denote an array to Fortran, so a part
+    reference over either is a whole-array part reference (F2018 9.7.2) —
+    reading only the first left ``t%p(:)%c`` on the member-slice path, which
+    asked the SECTION for the component (measured:
+    gap_dg_subref_array_pointer_2's ``ptr2 => tar3.t(:)%chr(2:3)``,
+    "'struct f2c::arr<t, 1>' has no member named 'chr'").
+    """
+    from src.cpp_ir.cpp_types import (CppArrayType as _CATm,
+                                      CppTemplateType as _CTm,
+                                      KIND_PTR_ARRAY as _KPAm)
+    if isinstance(t, _CATm):
+        return True
+    return isinstance(t, _CTm) and t.kind == _KPAm
+
+
 def _is_array_designator(e: Any, ctx: LowerContext) -> bool:
     """True when *e* denotes an ARRAY object (a whole section or a call).
 
@@ -3658,11 +3813,18 @@ def _is_array_designator(e: Any, ctx: LowerContext) -> bool:
     # into exactly this node shape by ast_to_hir.
     if isinstance(e, _HMAd):
         _sname = _resolve_struct_name(ctx, e.target)
-        if _sname and not e.indices:
+        if _sname:
             _info = (ctx.struct_members or {}).get(_sname, {}).get(
                 (e.member or "").lower())
-            if _info is not None:
-                return isinstance(_info[0], _CAT)
+            if _info is not None and _member_states_array(_info[0]):
+                # With NO subscript the reference IS the member array.  With
+                # a RANGED one it is a SECTION of it — still an array, and
+                # the base a part reference needs (``t%p(:)%c`` where ``p``
+                # is a pointer array).  A SCALAR subscript selects one
+                # ELEMENT instead, so that spelling is not an array base.
+                if not e.indices:
+                    return True
+                return all(isinstance(_i, (list, tuple)) for _i in e.indices)
         return False
     if isinstance(e, _HFCd):
         return isinstance(getattr(e, 'cpp_type', None), _CAT)
@@ -3692,6 +3854,22 @@ def _is_array_designator(e: Any, ctx: LowerContext) -> bool:
                 or any(isinstance(_i, (list, tuple))
                        for _i in (e.indices or []))):
             return True
+        # A whole-array SECTION of a COMPONENT — ``t(:)`` of
+        # ``type(t), pointer :: t(:)`` — is folded by the parser into this
+        # same named-section node (no bound at all), so the name is a
+        # COMPONENT of the base object rather than a unit symbol.  The
+        # component's own declaration is the authority that says it is an
+        # array; asking only the symbol table left ``tar3.t(:)%chr(2:3)`` on
+        # the member-slice path, which asked the SECTION for the component
+        # (measured: gap_dg_subref_array_pointer_2, "'struct f2c::arr<t, 1>'
+        # has no member named 'chr'").
+        if e.target is not None:
+            _sname = _resolve_struct_name(ctx, e.target)
+            if _sname:
+                _info = (ctx.struct_members or {}).get(_sname, {}).get(
+                    e.name.lower())
+                if _info is not None and _member_states_array(_info[0]):
+                    return True
         # The WHOLE-ARRAY section spelling ``t(:)`` carries no bound at all
         # (the parser folds a 1-D range with both ends elided into an
         # unbounded HirSubstringRef), so the base's OWN declared shape is
@@ -3778,12 +3956,24 @@ def _elem_substr_section_expr(expr: HirSubstringRef,
             from src.hir.nodes import HirMemberAccess as _HMA
             return _lower_member_access(
                 _HMA(target=expr.target, member=expr.name,
-                     indices=list(expr.indices)), ctx)
+                     indices=list(expr.indices),
+                     # The BASE's descriptor reach travels with the base: this
+                     # node is a re-spelling of the one the typing scope
+                     # already classified, and ``_lower_member_access`` reads
+                     # ``via_pointer`` to pick ``->`` over ``.``.  Dropping it
+                     # named the component on the DESCRIPTOR object instead of
+                     # its designated value (measured:
+                     # gap_dg_associate_47's ``x%d(:)(2:4)`` →
+                     # ``x.d``, "'f2c::scalar_ptr<t>' has no member named
+                     # 'd'").
+                     via_pointer=bool(getattr(expr, 'via_pointer', False))),
+                ctx)
         from src.hir.nodes import HirSubstringRef as _HSRm
         _m = _HSRm(
             name=expr.name, target=expr.target,
             start=_rng[0] if _rng else None,
-            end=_rng[1] if _rng else None)
+            end=_rng[1] if _rng else None,
+            via_pointer=bool(getattr(expr, 'via_pointer', False)))
         return _lower_substring_ref(_m, ctx)
     # A VECTOR SUBSCRIPT (``a([2,3,1])``) selects elements by a list of
     # subscripts, so the section is the runtime's gather helper over that
@@ -3802,6 +3992,84 @@ def _elem_substr_section_expr(expr: HirSubstringRef,
                                    is_intrinsic=True)
     return _lower_array_ref(
         _HARsec(name=expr.name, indices=list(expr.indices)), ctx)
+
+
+def _is_elem_substr_section(node: Any) -> bool:
+    """True for a substring reference whose range applies to an ARRAY SECTION.
+
+    ``exprs(:)(1:1)`` / ``w(:,:)(2:3)`` — F2018 R918 spells this
+    ``data-ref ( substring-range )``: the SUBSCRIPTS select the elements and
+    the range slices each of them (F2018 9.4.2 with 9.5.3.2).  On such a node
+    ``indices`` — never ``start``/``end`` — carries the element selection,
+    so every consumer that needs the elements must ask this instead of
+    reading the range.  This function is that fact's one statement.
+    """
+    from src.hir.nodes import HirSubstringRef as _HSRpred
+    return isinstance(node, _HSRpred) and bool(
+        getattr(node, 'elem_substr_section', False))
+
+
+def _elem_substr_section_element(expr: HirSubstringRef, ctx: LowerContext,
+                                 loop_var: CppExpression,
+                                 ) -> Optional[CppExpression]:
+    """The *k*-th ELEMENT of an element-wise substring section (F2018 R918).
+
+    ``a(:)(i:i)`` designates the array whose *k*-th element is the substring
+    ``(i:i)`` of the *k*-th element of the section ``a(:)`` — not the
+    *k*-th character of the first element, which is what reading the
+    substring range as the element range produced.  The element subscript is
+    the section's own (``lo + (k-1)*step``, an elided lower bound taken from
+    the base's declaration exactly as a bracket section's is), so the element
+    is the ordinary element-substring designator ``a(<subscript>)(i:i)`` —
+    the same HIR a plain ``a(1)(i:i)`` read carries, lowered through the same
+    path and answering the same (view) value type.
+
+    ``None`` when the element selection is not a subscript list on this node
+    (a member chain, or a vector subscript): the caller then falls back to
+    the section value's own *k*-th element.
+    """
+    from src.hir.nodes import (HirLiteral as _HLel, HirBinaryOp as _HBel,
+                               HirSubstringRef as _HSRel,
+                               HirVariable as _HVel, HirFunctionCall as _HFCel,
+                               HirCallArg as _HCAel)
+    if expr.target is not None or not expr.name:
+        return None
+    indices = list(expr.indices or [])
+    _ranged = [k for k, ix in enumerate(indices)
+               if isinstance(ix, (list, tuple))]
+    if len(_ranged) != 1:
+        return None
+    k = _ranged[0]
+    rng = indices[k]
+    lo: Any = rng[0] if len(rng) > 0 else None
+    st: Any = rng[2] if len(rng) > 2 else None
+    if lo is None:
+        # An ELIDED lower bound is the base's own first subscript, never a
+        # fabricated one (F2018 9.5.3.2 for the section; the dimension's
+        # declared lower bound is what ``_lower_array_ref``'s element path
+        # reads for the same question).  An explicit-shape dimension with a
+        # known extent and no written lower bound has the language's default
+        # 1; a deferred/assumed one is a run-time fact the object answers.
+        _sym_e = ctx.global_symbols.get((expr.name or "").lower())
+        _dims_e = getattr(_sym_e, 'dimensions', None) or []
+        _d_e = _dims_e[k] if k < len(_dims_e) else None
+        if _d_e is not None and isinstance(getattr(_d_e, 'lower', None), int):
+            lo = _HLel(value=_d_e.lower, lit_type="INTEGER")
+        elif _d_e is not None and isinstance(getattr(_d_e, 'upper', None), int):
+            lo = _HLel(value=1, lit_type="INTEGER")
+        else:
+            lo = _HFCel(name="lbound", is_intrinsic=True,
+                        args=[_HCAel(expr=_HVel(name=expr.name)),
+                              _HCAel(expr=_HLel(value=k + 1,
+                                                lit_type="INTEGER"))])
+    off: Any = _HBel(op="-", left=_HVel(name=_loop_var_name(loop_var)),
+                     right=_HLel(value=1, lit_type="INTEGER"))
+    if st is not None and not _is_literal_one(st):
+        off = _HBel(op="*", left=off, right=st)
+    indices[k] = _HBel(op="+", left=off, right=lo)
+    return lower_expr(_HSRel(name=expr.name, indices=indices,
+                             start=expr.start, end=expr.end,
+                             step=expr.step), ctx)
 
 
 def _lower_substring_ref(expr: HirSubstringRef,
@@ -5015,6 +5283,21 @@ def _lower_function_call(expr: HirFunctionCall,
     # tag (``file_handle``) is keyed escaped.
     from src.abi.mangle import derived_type_name
     if derived_type_name(name) in ctx.struct_types:
+        # WHICH struct this constructor builds is the typer's answer, not a
+        # second spelling of the source name: a derived type's scope is its
+        # scoping unit (F2018 19.1), so a file may declare one spelling in
+        # several units and every definition but the survivor is emitted
+        # under a unit-derived name.  The expression's resolved type carries
+        # that name (``ExprTypeResolutionPass._emitted_type_name``); reading
+        # the source spelling here built the SURVIVOR's component list, which
+        # is a different type — the initializer then had neither the
+        # variables's struct nor its components (measured:
+        # gap_dg_transfer_simplify_2, ``mytype_dt_to_integer1 dt1 =
+        # mytype{i1}``, which no conversion accepts).
+        _ct = getattr(expr, 'cpp_type', None)
+        _ctor_name = name
+        if isinstance(_ct, CppNamedType) and _ct.name in ctx.struct_types:
+            _ctor_name = _ct.name
         # The ORIGINAL actuals go with the binding: a derived type has no
         # callee signature, so the dispatcher's reorder is a no-op for it and
         # ``ordered_component_values`` applies the association itself, ONCE.
@@ -5022,7 +5305,7 @@ def _lower_function_call(expr: HirFunctionCall,
         # it twice — and for a type whose name is also a procedure here, the
         # dispatcher's reorder is NOT a no-op, so the two would disagree.)
         return _lower_struct_constructor(
-            name, _call_args_exprs(expr.args), ctx,
+            _ctor_name, _call_args_exprs(expr.args), ctx,
             list(expr.keyword_args or []))
 
     # ── General user-defined function call ──
@@ -5469,6 +5752,30 @@ def _elemental_call_args(raw_args: List[Optional[HirExpr]], ctx: LowerContext,
         if isinstance(a, _HirVar) and a.name:
             sym = gs.get(a.name.lower())
             if sym and sym.is_array:
+                # The per-iteration element of a FINITE POLYMORPHIC array
+                # (``class(t) :: v(:)``) is that array's element descriptor
+                # (``poly_array::element_as<t>``).  A dummy that is not
+                # polymorphic associates with the element OBJECT, so the slot
+                # is the designated object — the same rule the statement form
+                # states through ``descriptor_arg_object``.  ``f2c_arg`` on
+                # the descriptor object handed the callee the descriptor's
+                # own first word (measured: gap_dg_class_to_type_2's elemental
+                # ``subpr_elem`` loop wrote the tag instead of ``x%i``).
+                from src.cpp_ir.cpp_types import CppArrayType as _CAel, \
+                    CppTemplateType as _CTel, KIND_CLASS_DESC as _KCDel
+                _st = getattr(sym, 'cpp_type', None)
+                if isinstance(_st, _CAel) and isinstance(_st.element_type,
+                                                         _CTel) \
+                        and _st.element_type.kind == _KCDel:
+                    from src.hir.nodes import HirArrayRef as _HARel
+                    from src.abi.call_lowering import descriptor_arg_object
+                    from src.cpp_ir.expressions import CppVariableRef as _CVR
+                    _pel = lower_expr(_HARel(name=a.name, indices=[loop_var]),
+                                      ctx)
+                    if _pel is not None:
+                        call_args.append(descriptor_arg_object(
+                            _pel, False))
+                        continue
                 call_args.append(CppF2CArg(
                     inner=CppFortranArrayRef(name=a.name, indices=[loop_var]),
                     int_width=ctx.int_width, real_width=ctx.real_width))
@@ -5979,6 +6286,28 @@ def _elementalize_expr(expr: Optional[HirExpr], ctx: LowerContext,
         # The ELEMENT of an array component: ``x%text`` → ``x.text(_i)``, the
         # same access the scalar member path emits, with the loop variable
         # supplying the subscript (the member container exposes operator()).
+        #
+        # A component SECTION (``t%d(:,1)``) is the same question with one
+        # answered subscript already in place: its k-th element is the
+        # section with its RANGED subscript replaced by the loop variable —
+        # exactly the rewrite the ``HirArrayRef`` section arm below performs.
+        # Without it the lowered SECTION came back unchanged, so every
+        # iteration handed the callee the whole column and no element was
+        # ever written (measured: gap_dg_dependency_25's
+        # ``Table%RealData(:,1) = Table%RealData(:,1) * CENTIMETER``, whose
+        # loop body was ``assign(whole_column, whole_column * cm)``).
+        _rng_m = [k for k, ix in enumerate(expr.indices or [])
+                  if isinstance(ix, (list, tuple))]
+        if len(_rng_m) == 1:
+            _k_m = _rng_m[0]
+            _idx_m: List[Any] = list(expr.indices)
+            _idx_m[_k_m] = _HirVar(name=_loop_var_name(loop_var))
+            import copy as _cp_m
+            _mm = _cp_m.copy(expr)
+            _mm.indices = _idx_m
+            _lowered = lower_expr(_mm, ctx)
+            if _lowered is not None:
+                return _lowered
         _mem = lower_expr(expr, ctx)
         if isinstance(_mem, _CMem):
             import copy as _copy
@@ -6059,6 +6388,33 @@ def _elementalize_expr(expr: Optional[HirExpr], ctx: LowerContext,
             return lower_expr(expr, ctx) or CppLiteral(value="0")
 
         if isinstance(expr, _HSRs):
+            if _is_elem_substr_section(expr):
+                # ``a(:)(i:i)`` — an ARRAY of substrings (F2018 R918): the
+                # subscripts select the ELEMENTS and ``start``/``end`` are the
+                # SUBSTRING range applied to each of them.  Its k-th element
+                # is therefore the substring of the section's k-th element,
+                # built as HIR so it lowers through the same element-substring
+                # path a plain ``a(1)(i:i)`` read uses.  Reading ``start``/
+                # ``end`` as the element range emitted ``a(_i - 1 + i)`` — the
+                # first element's characters at the wrong index, and with the
+                # section's element count replaced by the substring width
+                # (measured: gap_dg_deferred_character_8's
+                # ``b(:)(i:i) = char(ichar(a(:)(i:i)) + 4)``).
+                _el = _elem_substr_section_element(expr, ctx, loop_var)
+                if _el is not None:
+                    return _el
+                # Shapes whose element selection is not a subscript list on
+                # this node (a member chain, a vector subscript): the element
+                # is the section VALUE's k-th element — the same ``flat_elem``
+                # spelling the rank-N section branch above emits.
+                _whole_s = lower_expr(expr, ctx)
+                if _whole_s is not None:
+                    return CppMethodCall(
+                        target=_whole_s, method="flat_elem",
+                        args=[CppBinaryOp(left=loop_var, op=" - ",
+                                          right=CppLiteral(value="1",
+                                                           lit_type="INTEGER"))])
+                return CppLiteral(value="0")
             # The rank-1 section spelling: its k-th element is the base
             # array's element ``start + (k-1)*step`` (F2018 9.5.3.2), with k
             # the loop variable.  Built as HIR so it goes through the SAME
@@ -6260,6 +6616,21 @@ def _elemental_loop_size_expr(raw_args: list, ctx: LowerContext,
             _ref = lower_expr(found, ctx)
             if _ref is not None:
                 return CppFunctionCall(name=_rn("size"), args=[_ref],
+                                       is_intrinsic=True)
+            continue
+        if _is_elem_substr_section(found):
+            # An element-wise substring SECTION (``a(:)(i:i)``) has as many
+            # elements as the section its subscripts select (F2018 9.5.3.2:
+            # R918 applies the range to EVERY selected element) — never the
+            # substring width, which is what reading start/end gave (one
+            # element where the section had two, measured:
+            # gap_dg_deferred_character_8's ``char(ichar(a(:)(i:i)) + 4)``).
+            # Asked the same way a bracket section's count is: the size of
+            # the section value, whose authority is the same helper the READ
+            # side materializes and the WRITE side copies back through.
+            _sec_sz = _elem_substr_section_expr(found, ctx)
+            if _sec_sz is not None:
+                return CppFunctionCall(name=_rn("size"), args=[_sec_sz],
                                        is_intrinsic=True)
             continue
         if isinstance(found, _HSRc):
@@ -7198,6 +7569,15 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
     # selector was dropped from it (it is a type selector, not a value).  The
     # permutation below works in RAW positions — that is where the keyword
     # indices point — so the lowered list is reached through this map.
+    # A dummy the runtime cannot tell from another by TYPE alone is TAGGED
+    # (``intrinsics.TAGGED_INTRINSIC_ARGS``), for a WRITTEN actual only: the
+    # fillers already spell their own defaults.  ``_tag_done`` records that
+    # the keyword permutation below already applied it.
+    _tagged = TAGGED_INTRINSIC_ARGS.get(expr.name.upper())
+    _tag_order = (KEYWORD_DUMMY_ORDER.get(expr.name.upper()) or ((), {}))[0]
+    _tag_slot = (_tag_order.index(_tagged[0])
+                 if _tagged is not None and _tagged[0] in _tag_order else -1)
+    _tag_done = False
     _lowered_of_raw = {
         _i: _j for _j, _i in enumerate(
             _i for _i in range(len(raw_args))
@@ -7231,6 +7611,12 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
         # as ``(c, 1, shift, boundary)`` — an order the runtime does not
         # declare at all (gap_dg_simplify_eoshift_1).
         _order, _fillers = KEYWORD_DUMMY_ORDER[expr.name.upper()]
+        # A dummy the runtime cannot tell from another by TYPE alone is
+        # TAGGED here (``intrinsics.TAGGED_INTRINSIC_ARGS``), for a written
+        # actual only: the fillers already spell their own defaults.
+        _tagged = TAGGED_INTRINSIC_ARGS.get(expr.name.upper())
+        _tag_slot = (_order.index(_tagged[0])
+                     if _tagged is not None and _tagged[0] in _order else -1)
         _by_slot: dict = {}
         _n_pos = len(raw_args) - len(expr.keyword_args)
         for _j in range(_n_pos):
@@ -7249,7 +7635,11 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
                             or _by_slot[_s] in _kind_selector_idx:
                         continue                   # KIND: a type selector
                     _j = _lowered_of_raw[_by_slot[_s]]
-                    _e.append(args_exprs[_j])
+                    _a = args_exprs[_j]
+                    if _s == _tag_slot:
+                        _a = CppFunctionCall(name=_tagged[1], args=[_a],
+                                             is_intrinsic=True)
+                    _e.append(_a)
                     _r.append(raw_args[_by_slot[_s]])
                     _h.append(arg_hir[_j])
                 else:
@@ -7260,6 +7650,23 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
                     _r.append(None)
                     _h.append(None)
             args_exprs, raw_args, arg_hir = _e, _r, _h
+            _tag_done = _tag_slot >= 0
+    if not _tag_done and _tag_slot >= 0 \
+            and len(_lowered_of_raw) == len(args_exprs) \
+            and _tag_slot in _lowered_of_raw:
+        # A POSITIONAL call has no keyword to permute, but it still writes
+        # its actuals in the STANDARD's order (F2018 16.9.71 lists BOUNDARY
+        # before DIM), so the tagged dummy sits at the table's own slot
+        # index.  This is the case the permutation above never reached — it
+        # requires keywords or four arguments — and it is the one that made
+        # ``eoshift(a, 4, boundary=42)`` shift along dimension 42: the
+        # keyword rewrite saw three arguments, declined, and the runtime's
+        # three-argument overload took the third as DIM.
+        _tj = _lowered_of_raw[_tag_slot]
+        args_exprs = list(args_exprs)
+        args_exprs[_tj] = CppFunctionCall(name=_tagged[1],
+                                          args=[args_exprs[_tj]],
+                                          is_intrinsic=True)
     # A builtin runtime helper's argument ABI is registered once
     # (intrinsics.BUILTIN_ARG_STRATEGY) and applies to BOTH forms of the call.
     # The statement path applies it; without this the expression path passed
@@ -8223,6 +8630,7 @@ def _collect_call_arg_exprs(name: str, raw_args: list,
         # (same rule as ``_substring_len_added`` above).
         _elem_desc_added = False
         ea = a.expr if hasattr(a, 'expr') else a
+
         # A parenthesized actual denotes a VALUE (F2018 9.4.2): its slot is
         # the value's, so every designator-keyed classification below is
         # skipped and the generic ``f2c_arg(value_of(...))`` arm is taken.
@@ -8687,6 +9095,39 @@ def _collect_call_arg_exprs(name: str, raw_args: list,
                                     if _cp_sec is not None else None)
                     _sec_is_rank = (isinstance(_sec_dummy_t, _CAT)
                                     and _sec_dummy_t.is_assumed_shape)
+                    # An ASSUMED-RANK dummy (``x(..)``) is associated with a
+                    # SECTION's own elements (F2018 15.5.2.4), and its rank
+                    # is a RUN-TIME property, so the descriptor must state the
+                    # section's own shape AND its per-dimension steps.  The
+                    # copy-in route below states neither: it densifies through
+                    # ``to_arr()``, and the dense temporary's own contiguity
+                    # then answered for the section the source wrote — every
+                    # ``IS_CONTIGUOUS`` inside the callee read TRUE for a
+                    # strided section (measured: gap_dg_is_contiguous_2's
+                    # ``fail_ar (b(::2,::1), .false.)``, STOP 3).
+                    #
+                    # ``slice_view::to_descriptor()`` is the section's own
+                    # statement of that descriptor (its bounds are (1:count),
+                    # 9.5.3.2; its steps are the subscript step times the
+                    # parent's element stride), so the call site needs no
+                    # shape arithmetic of its own — and the temporary it
+                    # declares is ``auto``, which is exactly the section's
+                    # rank.
+                    if isinstance(_sec_dummy_t, _CAT) \
+                            and getattr(_sec_dummy_t, 'is_assumed_rank',
+                                        False) \
+                            and isinstance(arg_expr, CppSliceRef) \
+                            and getattr(arg_expr, 'descriptor_slice', False):
+                        ctx.char_ret_temp_counter += 1
+                        _sdnm = f"_f2c_sdesc_{ctx.char_ret_temp_counter}"
+                        ctx.pending_char_ret.append((
+                            _sdnm, CppFundamentalType("auto", 0), None,
+                            CppMethodCall(target=arg_expr,
+                                          method="to_descriptor",
+                                          args=[])))
+                        args_with_len.append(CppAddrOf(
+                            inner=CppVariableRef(name=_sdnm)))
+                        continue
                     _mat = (_array_value_descriptor(
                         ea, _section_value_expr(arg_expr),
                         _sec_dummy_t, ctx, None)
@@ -9072,6 +9513,22 @@ def _array_value_materializer(ea: Any, elem_name: str, rank: int,
                                HirImpliedDo as _HID)
     from src.type_mapping import arr_type_name
     if elem_type is not None:
+        # A FINITE POLYMORPHIC array's element type is the tag-carrying
+        # SCALAR descriptor (``class_desc<t>``), but the VALUE stored here is
+        # the DECLARED type's object — the container holds values, and the
+        # call site hands it the declared view (``poly_array::view<t>()``)
+        # for any non-polymorphic dummy.  Declaring the temporary at the
+        # descriptor would ask the typed view to initialize a container of
+        # descriptor OBJECTS (measured: gap_dg_class_to_type_2's
+        # ``yy({1,2}).view<foo>()`` against an
+        # ``arr<class_desc<foo>,1>``).
+        from src.cpp_ir.cpp_types import (CppTemplateType as _CTm,
+                                          KIND_CLASS_DESC as _KCDm)
+        if isinstance(elem_type, _CTm) and elem_type.kind == _KCDm \
+                and elem_type.element_type is not None:
+            elem_type = elem_type.element_type
+            from src.abi.types import type_to_string as _tts0
+            elem_name = _tts0(elem_type)
         # The container holds VALUES, so an assumed-length CHARACTER element
         # (the function-result marker, not an instantiable type) is the
         # owning runtime-length string — see ``_value_container_element``.
@@ -9281,12 +9738,13 @@ def _array_value_descriptor(ea: Any, value_expr: CppExpression,
     if not (isinstance(dummy_type, _CAT) and dummy_type.is_assumed_shape
             and dummy_type.extents and dummy_type.element_type is not None):
         return None
-    from src.cpp_ir.cpp_types import is_poly_cpp_type as _is_poly_t
-    if _is_poly_t(dummy_type.element_type):
-        # An UNLIMITED POLYMORPHIC array dummy takes the tag-carrying
-        # descriptor (``runtime/f2c_class_desc.h``), which the caller builds
-        # from ITS OWN type — a ``from_contiguous`` mirror over an
-        # ``arr<poly,1>`` would be a container of descriptor OBJECTS.
+    from src.cpp_ir.cpp_types import is_poly_array_element as _ipae_t
+    if _ipae_t(dummy_type.element_type):
+        # A POLYMORPHIC array dummy (``class(*)`` or ``class(t)``) takes the
+        # tag-carrying descriptor (``runtime/f2c_class_desc.h``), which the
+        # caller builds from ITS OWN type — a ``from_contiguous`` mirror over
+        # an ``arr<poly,1>``/``arr<class_desc<t>,1>`` would be a container of
+        # descriptor OBJECTS.
         return None
     rank = len(dummy_type.extents)
     if ctx is None:
@@ -9760,14 +10218,38 @@ def _emit_assumed_shape_descriptor(dims: Any, name_ref: str,
     """
     from src.type_mapping import fortran_descriptor_type_name
     from src.abi.call_lowering import descriptor_arg_parts
+    # WHOSE rank this descriptor states.  An ASSUMED-SHAPE dummy declares its
+    # rank, so ``dims.extents`` is the answer.  An ASSUMED-RANK dummy
+    # (``x(..)``, F2018 R825) declares NONE — ``extents`` is empty there, and
+    # ``len([]) == 0`` then described every actual as a RANK-0 object with no
+    # dimension entries.  The callee's LBOUND/UBOUND/SHAPE then walked a
+    # two-dimensional actual as empty and read out of bounds (measured:
+    # gap_dg_assumed_rank_bounds_2, SIGSEGV in ``_arr_ew_add`` on
+    # ``lbound(arg) + (/10,100/)``).  The rank is the ACTUAL's, read from its
+    # declaration by the same authority the statement form uses
+    # (``call_hir._declared_rank_of``) — this is the second reader of that
+    # one rule, not a second rule.
     _rank = len(dims.extents)
+    _keeps_actual_bounds = bool(
+        getattr(dims, 'keeps_actual_bounds', False))
+    if getattr(dims, 'is_assumed_rank', False) and actual_sym is not None:
+        from src.lowering.call_hir import _declared_rank_of
+        _rank = _declared_rank_of(
+            actual_sym, getattr(actual_sym, 'cpp_type', None))
     _dims = ", ".join(
         f"static_cast<ptrdiff_t>({name_ref}.extent({di}))"
         for di in range(_rank))
     # Dummy's declared lower bounds (arr(0:) → lbound 0): the callee's
     # index math is data[offset + Σ(idx−lb)·stride], so the descriptor
-    # carries the DUMMY's bounds — same rule as the statement path.
-    _lbs = dims.lower_bounds or ["1"] * _rank
+    # carries the DUMMY's bounds — same rule as the statement path.  An
+    # ASSUMED-RANK dummy declares NO bounds; Fortran fixes its index space
+    # at 1 unless the dummy is a POINTER/ALLOCATABLE, which is associated
+    # with the caller's object itself and keeps ITS bounds (F2018 15.5.5.2)
+    # — the rule ``call_hir`` states with ``keeps_actual_bounds``.
+    if getattr(dims, 'is_assumed_rank', False) and _keeps_actual_bounds:
+        _lbs = [f"{name_ref}.lbound({di})" for di in range(_rank)]
+    else:
+        _lbs = dims.lower_bounds or ["1"] * _rank
     _lb_str = ", ".join(
         f"static_cast<ptrdiff_t>({lb})" for lb in _lbs)
     # The descriptor's element type and the buffer it is built over come
@@ -9782,12 +10264,19 @@ def _emit_assumed_shape_descriptor(dims: Any, name_ref: str,
     # the pending-prelude mechanism exactly as the descriptor itself is.
     # The copy-out reads the same buffer when the dummy is definable — see
     # ``char_array_unflat``.
-    from src.abi.calling import is_deferred_char_array as _is_dc2
+    from src.abi.calling import is_deferred_char_array as _is_dc2, \
+        is_packed_char_array_type as _is_packed2
     from src.abi.names import char_array_flat_fn_name as _cafn2
     from src.type_mapping import fstring_dyn_type_name as _fdtn2
     _carg: CppExpression = CppVariableRef(name=name_ref)
+    # ...and NOT when the actual is a PACKED deferred-length CHARACTER
+    # array: its characters already ARE the flat buffer the dummy reads,
+    # so copying them into a temporary would both waste the copy and, worse,
+    # associate the callee with a buffer that dies with the call
+    # (``p => x`` must outlive it).
     if (ctx is not None
-            and _is_dc2(getattr(actual_sym, 'cpp_type', None))):
+            and _is_dc2(getattr(actual_sym, 'cpp_type', None))
+            and not _is_packed2(getattr(actual_sym, 'cpp_type', None))):
         ctx.char_ret_temp_counter += 1
         _flat2 = CppVariableRef(
             name=f"_f2c_charflat_{ctx.char_ret_temp_counter}")
@@ -9810,14 +10299,32 @@ def _emit_assumed_shape_descriptor(dims: Any, name_ref: str,
     assert ctx is not None
     ctx.char_ret_temp_counter += 1
     _tname = f"_f2c_desc_{ctx.char_ret_temp_counter}"
+    # WHICH FACTORY — the same rule, and for the same reason, as the
+    # statement form's ``_assumed_rank_actual_descriptor``: the descriptor
+    # must state the ACTUAL's own per-dimension element steps (F2018
+    # 15.5.2.4), not the "dense" a contiguous factory asserts.  A POINTER
+    # bound to a strided section (``c => b(::2,:)``) has elements two apart,
+    # and stating adjacency made the callee's IS_CONTIGUOUS answer for an
+    # array it was never given (measured: gap_dg_is_contiguous_2's
+    # ``fail_ar (c, .false.)``, STOP 15).  ``f2c::elem_stride_of(obj, d)``
+    # asks the OBJECT, and a dense object answers the running product —
+    # which ``from_strides`` recognises and delegates to ``from_contiguous``.
+    from src.abi.names import elem_stride_of_fn_name as _eson2
+    _steps_str = ", ".join(
+        CppFunctionCall(name=_eson2(),
+                        args=[CppVariableRef(name=name_ref),
+                              CppLiteral(value=str(di), lit_type="INTEGER")]
+                        ).render()
+        for di in range(_rank))
     ctx.pending_char_ret.append((
         _tname, _desc_type, None,
         CppFunctionCall(
             name=fortran_descriptor_type_name(_elem_name, _rank)
-            + "::from_contiguous",
+            + "::from_strides",
             args=[_data,
                   CppLiteral(value="{" + _dims + "}"),
-                  CppLiteral(value="{" + _lb_str + "}")])))
+                  CppLiteral(value="{" + _lb_str + "}"),
+                  CppLiteral(value="{" + _steps_str + "}")])))
     args_with_len.append(CppAddrOf(
         inner=CppVariableRef(name=_tname)))
 
@@ -10624,12 +11131,29 @@ def _names_visible_in_caller(expr: Any, ctx: LowerContext) -> bool:
     A CHARACTER length specifier is written in the CALLEE's scope, and its
     leaves are normally the callee's dummies — which this caller must bind.
     A leaf may also be a module variable or a constant the callee's own
-    module declares; when the caller resolves the SAME name to a non-dummy
-    entity it denotes the same object and the reference needs no rewriting.
+    module declares; the caller resolves the SAME spelling to a non-dummy
+    entity, so the reference needs no rewriting.
 
     A name that resolves to nothing here, or to a DUMMY of this unit, is not
     the callee's entity and must not be emitted — a dummy of the same
     spelling is a different object, and an unresolved name would not compile.
+
+    KNOWN GAP — a callee-local SHADOW of a caller-visible name.  A leaf the
+    callee declares LOCALLY designates the callee's object, which is a
+    different object whenever the same spelling also resolves here.  This
+    predicate cannot express that: ``CharLenPass`` publishes the callee's
+    declarations per unit and the lowering layer has no callee handle, so the
+    caller's resolution wins.  Measured: gap_dg_char_result_15's ``Get(i)``,
+    whose result length is ``LEN_TRIM(names(i))`` over the function's OWN
+    ``names`` (``Apple``…), while the module — and therefore the caller
+    ``fruity`` — has a PUBLIC ``names`` holding ``Pomme``…; the width comes
+    out 6 instead of 5 and ``buffer`` reads " 6Mango" where gfortran writes
+    " 5Mango" (STOP 2).  Refusing here is NOT the fix: the caller then has no
+    width at all and ``_lower_char_ret_call`` sizes the buffer with
+    ``f2c::retbuf(0)``, which the callee writes past.  Closing this needs the
+    callee's local PARAMETER materialized at the call site (gfortran hoists
+    it to file scope and reads it from the caller — see its own tree dump),
+    which is a mechanism this file does not have yet.
     """
     from src.hir.nodes import (HirVariable as _HVc, HirArrayRef as _HARc,
                                HirSubstringRef as _HSRc,
@@ -10643,8 +11167,11 @@ def _names_visible_in_caller(expr: Any, ctx: LowerContext) -> bool:
         if e is None:
             return True
         if isinstance(e, _HVc):
-            _s = gs.get((e.name or "").lower())
-            return _s is not None and not gs.is_dummy_param(e.name.lower())
+            _nm = (e.name or "").lower()
+            _s = gs.get(_nm)
+            if _s is None or gs.is_dummy_param(_nm):
+                return False
+            return True
         if isinstance(e, _HARc):
             return _ok(_HVc(name=e.name)) and all(_ok(i) for i in
                                                   (e.indices or [])
@@ -13866,12 +14393,22 @@ def _type_struct_name(t: Any) -> Optional[str]:
     answer and a designator's own typed HIR both go through it, so a member
     chain cannot resolve differently depending on which of the two answered.
     A container/descriptor is stripped first: ``type(t) :: a(:)`` and a bare
-    ``type(t)`` name the same struct.
+    ``type(t)`` name the same struct.  BOTH wrappers are stripped, in
+    whichever order they nest: an ARRAY of a polymorphic element is
+    ``CppArrayType`` around the tag-carrying descriptor
+    (``f2c::poly_array<class_desc<t>>``), and its components are the DECLARED
+    type's (F2018 7.5.1).  The pass side's ``_resolve_struct_name`` unwraps
+    the same way, because the typer and the lowering must name one struct.
     """
     from src.cpp_ir.cpp_types import CppNamedType as _CNT
-    t = _descriptor_element_type(t)
-    if isinstance(t, _CAT):
-        t = t.element_type
+    while t is not None:
+        if isinstance(t, _CAT):
+            t = t.element_type
+            continue
+        _inner = _descriptor_element_type(t)
+        if _inner is t:
+            break
+        t = _inner
     return t.name if isinstance(t, _CNT) else None
 
 
@@ -13879,6 +14416,22 @@ def _symbol_struct_name(ctx: LowerContext, name: str) -> Optional[str]:
     """Struct name a symbol (possibly an array of the derived type) refers to."""
     sym = ctx.global_symbols.get(name)
     return _type_struct_name(getattr(sym, 'cpp_type', None) if sym else None)
+
+
+def _member_base_declared_type(target: Any, ctx: LowerContext) -> Any:
+    """The DECLARED type of a member reference's base object.
+
+    The symbol table answers for a name the scope declares (the declaration
+    is the authority); any other designator answers with its own resolved
+    type.  Same two sources, same order, as ``_designator_struct_name`` —
+    a consumer that must know WHICH C++ object a polymorphic base is needs
+    the declared type, not the struct name.
+    """
+    name = (getattr(target, 'name', '') or '').lower()
+    sym = ctx.global_symbols.get(name) if name else None
+    if sym is not None:
+        return getattr(sym, 'cpp_type', None)
+    return getattr(target, 'cpp_type', None)
 
 
 def _designator_struct_name(ctx: LowerContext,
@@ -13913,16 +14466,44 @@ def _resolve_struct_name(ctx: LowerContext, expr: Any) -> Optional[str]:
     if isinstance(expr, (HirVariable, HirArrayRef)):
         return _designator_struct_name(ctx, expr)
     if isinstance(expr, HirSubstringRef):
-        # A SECTION designator (``T(:)``, ``T(2:)``) denotes elements of the
-        # same object, so the struct asked about is its BASE's — the section
-        # does not change the element's type.  Without this the member chain
-        # of ``T(:)%A(2:2)`` stopped here, ``_member_is_char_member``
-        # answered False, and the substring range was taken as an ELEMENT
-        # selection (measured: gap_dg_char_length_8's PR31197 case returned
-        # the whole component instead of its second character).
-        if expr.target is not None:
-            return _resolve_struct_name(ctx, expr.target)
-        return _symbol_struct_name(ctx, expr.name)
+        # A SECTION designator denotes ELEMENTS — of the object the
+        # reference names.  Two spellings reach here and they name
+        # different objects:
+        #
+        #  * ``T(:)`` / ``T(2:)`` — a section of a plain variable: the base
+        #    is the variable itself, so the struct asked about is the name's
+        #    own (``_symbol_struct_name``).  Without this the member chain of
+        #    ``T(:)%A(2:2)`` stopped here, ``_member_is_char_member``
+        #    answered False, and the substring range was taken as an ELEMENT
+        #    selection (measured: gap_dg_char_length_8's PR31197 case
+        #    returned the whole component instead of its second character).
+        #
+        #  * ``obj%t(:)`` — a section of a COMPONENT: the object is the
+        #    MEMBER, so its elements are the member's, and the base's struct
+        #    is the CONTAINER.  Answering the container made
+        #    ``tar3%t(:)%chr(2:3)`` look up ``chr`` in ``type(s)`` (which
+        #    declares only ``t``), answer "not a CHARACTER component", and
+        #    emit an ELEMENT range over the part reference instead of a
+        #    substring of each element (measured:
+        #    gap_dg_subref_array_pointer_2).  The member's own declared type
+        #    is the authority the struct definition was emitted from — the
+        #    same table ``_member_is_char_member`` reads — and the answer
+        #    matches the typing scope's ``_resolve_struct_name`` (its
+        #    mirror), so the two layers cannot disagree about the base.
+        if expr.target is None and not expr.indices:
+            return _symbol_struct_name(ctx, expr.name)
+        _base_s = _resolve_struct_name(ctx, expr.target)
+        if _base_s is None:
+            return None
+        _minfo = (ctx.struct_members or {}).get(_base_s, {}).get(
+            (expr.name or "").lower())
+        if _minfo is None:
+            return None
+        _mtype = _minfo[0]
+        from src.cpp_ir.cpp_types import CppArrayType as _CATst
+        if isinstance(_mtype, _CATst):
+            _mtype = _mtype.element_type
+        return _type_struct_name(_mtype)
     if isinstance(expr, HirMemberAccess):
         sname = _resolve_struct_name(ctx, expr.target)
         if sname is None:
@@ -13939,10 +14520,7 @@ def _resolve_struct_name(ctx: LowerContext, expr: Any) -> Optional[str]:
                     break
         if info is None:
             return None
-        t = _descriptor_element_type(info[0])  # member CppType
-        if isinstance(t, _CAT):
-            t = t.element_type
-        return t.name if isinstance(t, CppNamedType) else None
+        return _type_struct_name(info[0])
     return None
 
 
@@ -14140,7 +14718,15 @@ def _bound_call_args(binding: Any, target: str, obj: Any, actuals: List[Any],
     actual's dummy and shifted every other actual one slot left.
     """
     from src.hir.call_args import passed_object_dummy
+    from src.hir.bindings import binding_reaching
     from src.lowering.call_hir import bound_call_params
+    # The spec is the BINDING DECLARATION's, and for a GENERIC binding that
+    # means the SPECIFIC the dispatch selected — the generic's own
+    # ``pass_arg``/``nopass`` say nothing about it (see ``binding_reaching``).
+    sname = _resolve_struct_name(ctx, obj)
+    binding = binding_reaching(
+        binding, target,
+        (ctx.struct_bindings or {}).get(sname or "", {}) if sname else {})
     args = list(actuals)
     params = bound_call_params(target, binding, ctx)
     pos = passed_object_dummy(binding, params)
@@ -14285,43 +14871,69 @@ def _proc_component_call(expr: HirMemberAccess,
                        call_args=[_slot] + _call_args),
                  temp_init))
             return CppVariableRef(name=temp_name)
-    # A COMPONENT whose interface declares an ASSUMED-SHAPE dummy cannot take
-    # the plain ``f2c_arg`` wrapper for that actual: its slot is a DESCRIPTOR
-    # (the callee's dummy is ``x(:)``, so its body binds the descriptor, never
-    # the elements).  That decision is the CALL's, made from the interface's
-    # own declaration — and the statement form of the same reference already
-    # makes it through ``_build_call_args``, whose per-dummy reader is the one
-    # this form must not re-derive.  So the actuals cross there and the
-    # temporaries it needs are declared on the statement-scope prelude, which
-    # is where every expression that must materialize storage puts them.
-    from src.hir.iface_dummies import iface_dummy_assumed_shapes as _ias4
+    # A COMPONENT call's actuals cross through ``_build_call_args`` — the ONE
+    # wrapper rule, keyed on the ABI class the classifier stamped for each
+    # actual.  This form used to wrap them itself with a blanket
+    # ``CppF2CArg``, which is right only for a plain scalar: a ``class(t)``
+    # dummy must receive the two-word descriptor, an assumed-shape dummy a
+    # descriptor object, a CHARACTER dummy its hidden length.  Re-deriving the
+    # wrapper here is how the expression form disagreed with the statement
+    # form of the SAME reference (measured: gap_dg_proc_ptr_48's
+    # ``res = actual%boog()``, whose interface dummy is ``class(Bug) A`` and
+    # which received the object's address where the callee reads a
+    # ``class_descriptor``).
+    from src.hir.nodes import HirCall as _HC, HirCallArg as _HCA
+    from src.cpp_ir.nodes import CppVarDecl as _CVD
+    from src.lowering.call_hir import _build_call_args as _bca
     _idecl = (ctx.iface_param_types or {}).get(iface_name) or []
-    _iface_shapes = _ias4(_idecl) if _idecl else None
-    if _iface_shapes and any(_iface_shapes):
-        from src.lowering.call_hir import _build_call_args as _bca
-        from src.hir.nodes import HirCall as _HC, HirCallArg as _HCA
-        from src.cpp_ir.nodes import CppVarDecl as _CVD
-        _pos4 = None if nopass else _cpi(decl, iface_name, ctx)
-        _slots4: List[Any] = []
-        for _i4, _a4 in enumerate(visible):
-            if _pos4 is not None and _i4 == _pos4:
-                _slots4.append(_HCA(expr=expr.target))
-            _slots4.append(_HCA(expr=_a4))
-        if _pos4 is not None and _pos4 >= len(visible):
-            _slots4.append(_HCA(expr=expr.target))
-        _extra4, _args4, _ = _bca(
-            _HC(name="", args=_slots4), ctx, [], 0,
-            void_ptr_signature=True,
-            iface_descriptor_flags=(ctx.iface_descriptor_dummies
-                                    or {}).get(iface_name),
-            iface_decl=_idecl)
-        if all(isinstance(_s, _CVD) for _s in _extra4):
-            for _d4 in _extra4:
-                ctx.pending_char_ret.append(
-                    (_d4.name, _d4.type, None, _d4.init_expr))
-            return _CFPC(
-                ptr_expr=_ptr, return_type=ret_type,
-                n_args=len(_args4), call_args=_args4)
+    _pos4 = None if nopass else _cpi(decl, iface_name, ctx)
+    _slots4: List[Any] = []
+    # ``as_written_call_arg``, not a fresh ``HirCallArg``: the ABI class the
+    # classifier stamped lives ON the expression node for this spelling (a
+    # member access has no wrapper), so rebuilding the slot would drop it —
+    # and ``_build_call_args`` would then wrap every actual by its shape
+    # instead of by the callee's declaration (measured: gap_dg_proc_ptr_48's
+    # ``class(Bug) A`` actual crossed as ``&actual``).
+    #
+    # The PASSED-OBJECT slot has no written actual, so no classifier ever saw
+    # it: its class is decided HERE, from the interface dummy it binds — the
+    # same authority (and the same tagged-descriptor spelling) the direct-call
+    # path's ``class_descriptor_tagged`` uses, since a converted callee reads
+    # the actual's dynamic type from the tag word.
+    from src.hir.call_args import as_written_call_arg as _awca
+    from src.hir.iface_dummies import (
+        iface_dummy_class_descriptor as _idcd)
+
+    def _slot_of_iface(_idx: int, _expr: Any) -> Any:
+        _dtype = (_idecl[_idx][1] if _idx < len(_idecl) else '')
+        _s = _awca(_expr)
+        if _idcd(_dtype):
+            _s.arg_abi = "class_descriptor_tagged"
+        return _s
+
+    for _i4, _a4 in enumerate(visible):
+        if _pos4 is not None and _i4 == _pos4:
+            _slots4.append(_slot_of_iface(_i4, expr.target))
+        _slots4.append(_slot_of_iface(
+            _i4 if _pos4 is None or _i4 < _pos4 else _i4 + 1, _a4))
+    if _pos4 is not None and _pos4 >= len(visible):
+        _slots4.append(_slot_of_iface(_pos4, expr.target))
+    # A ZERO-argument reference has no slot to classify (a bare ``o%p()``):
+    # ``_build_call_args`` would answer an empty list either way, so it takes
+    # the same path and nothing is lost.
+    _extra4, _args4, _ = _bca(
+        _HC(name="", args=_slots4), ctx, [], 0,
+        void_ptr_signature=True,
+        iface_descriptor_flags=(ctx.iface_descriptor_dummies
+                                or {}).get(iface_name),
+        iface_decl=_idecl)
+    if all(isinstance(_s, _CVD) for _s in _extra4):
+        for _d4 in _extra4:
+            ctx.pending_char_ret.append(
+                (_d4.name, _d4.type, None, _d4.init_expr))
+        return _CFPC(
+            ptr_expr=_ptr, return_type=ret_type,
+            n_args=len(_args4), call_args=_args4)
     call_args: List[CppExpression] = []
     # ``PASS(arg-name)`` (F2018 R742) decides WHICH slot receives the
     # object; the omitted spec means the first (F2018 7.5.1.1).  Injecting
@@ -14631,6 +15243,53 @@ def _lower_member_access(expr: HirMemberAccess,
         from src.hir.nodes import HirExpr as _HirExprD
         if bound_target(_bound, expr) and not _ddyn(
                 _bound, getattr(expr, 'target', None), ctx):
+            # ── An ELEMENTAL binding called through an ARRAY object ──
+            #
+            # F2018 15.5.2.4 makes a reference to an elemental procedure with
+            # an array actual an ELEMENT-WISE invocation, and the passed
+            # object is such an actual: ``flv(:n,1)%get_mass()`` on
+            # ``type(t), allocatable :: flv(:,:)`` calls ``get_mass`` once per
+            # selected ELEMENT.  This path passed the whole SECTION as the
+            # passed object instead, so the callee's scalar ``class(flv_t)``
+            # dummy received a rank-2 section descriptor — and the element
+            # type resolved to the section's own ``slice_view``, which the
+            # polymorphic ALLOCATE then tried to value-initialise
+            # (measured: gap_dg_allocate_with_source_6's ``allocate(...,
+            # source = phs_config%flv(:n,1)%get_mass())``, "no matching
+            # function for call to
+            # f2c::fortran_array<flavor_t,2>::slice_view<1>::slice_view()").
+            #
+            # The expansion is the ONE the free-function elemental path
+            # already uses.  Its operands are the passed-object slot
+            # ``_bound_call_args`` inserts (a plain ``HirExpr``, which is
+            # what ``_elemental_loop_size_expr`` walks) followed by the
+            # written actuals, so the two spellings of an elemental call
+            # cannot derive their arguments differently.
+            _bt = bound_target(_bound, expr)
+            from src.lowering.call_hir import _calsig as _calsig_b
+            _bsig = _calsig_b(ctx, str(_bt).lower()) or {}
+            _bobj = getattr(expr, 'target', None)
+            if _bsig.get("is_elemental") and _bobj is not None \
+                    and _has_array_expr_arg([_bobj], ctx):
+                _bargs = _bound_call_args(
+                    _bound, _bt, _bobj,
+                    [i for i in (expr.indices or [])
+                     if isinstance(i, _HirExprD)], ctx)
+                # The expansion walks ``HirExpr`` operands; ``_bound_call_args``
+                # hands back the ``HirCallArg`` wrappers the ABI classifier
+                # attaches, so the OBJECTS are taken before the shape walk —
+                # otherwise ``_elemental_loop_size_expr`` sees no array operand
+                # at all and folds the bound to 0, which is how this
+                # expansion silently fell back to the scalar call with the
+                # whole SECTION as the passed object.
+                from src.hir.nodes import HirCallArg as _HirCallArgB
+                _bexprs = [a.expr if isinstance(a, _HirCallArgB) else a
+                           for a in _bargs]
+                return _lower_elemental_expr_call(
+                    _bt, _bexprs, ctx, local_name=str(_bt).lower(),
+                    abi_args=[getattr(a, 'arg_abi', '') or ''
+                              if isinstance(a, _HirCallArgB) else ''
+                              for a in _bargs])
             return _bound_call_expr(_bound, expr, ctx)
         _disp = _ldbc(_bound, getattr(expr, 'target', None),
                       [i for i in (expr.indices or [])
@@ -14698,10 +15357,45 @@ def _lower_member_access(expr: HirMemberAccess,
     # emitted as ``_f2c_selsel_dtv_1.name`` against a ``class_desc<person>``).
     from src.hir.owning import member_base_is_polymorphic as _poly_base_q
     if _poly_base_q(expr.target, ctx.global_symbols.get):
-        target = CppMemberAccess(target=target, member="data")
-        # The reach is a POINTER dereference from here on, whatever the
-        # Fortran designator was: the descriptor's ``data`` is what is left.
-        _via_ptr = True
+        # WHICH object is behind the descriptor is decided by its SHAPE, and
+        # the two shapes are different C++ objects:
+        #
+        #   * a SCALAR ``class_desc<t>`` holds ``t* data`` — the reach is that
+        #     pointer (F2018 7.5.1: the components are the DECLARED type's);
+        #   * a POLYMORPHIC ARRAY is ``f2c::poly_array<N>`` — a dense buffer
+        #     and a tag, with no ``data`` FIELD at all (``data()`` is its
+        #     element-count-free storage accessor).  The components of the
+        #     elements are read through the DECLARED type's view over that
+        #     buffer, which is the same typed view a SELECT TYPE branch binds
+        #     and the type the whole-array part reference then walks.
+        #
+        # Emitting the scalar spelling for both asked ``poly_array`` for a
+        # ``data`` FIELD and produced "invalid use of non-static member
+        # function" (measured: gap_dg_PR100103's ``bar_p%i``).
+        #
+        # A SUBSCRIPTED base (``res(1)%x``) is not this case at any rank: the
+        # reference denotes ONE element, whose lowered form is already the
+        # scalar descriptor (``poly_array::element_as<t>``), so the reach
+        # below is that descriptor's ``data`` — exactly the scalar spelling.
+        _pt = _member_base_declared_type(expr.target, ctx)
+        _el = _pt.element_type if isinstance(_pt, _CAT) else None
+        if isinstance(_el, CppTemplateType) and _el.kind == KIND_CLASS_DESC \
+                and _el.element_type is not None \
+                and getattr(expr, 'part_ref_of_array', False):
+            # A whole-array part reference walks the DESCRIPTOR itself: its
+            # ``flat_elem`` states the step between elements as the TAG's
+            # storage size, which is the only correct one — a polymorphic
+            # array whose dynamic type is an extension stores objects larger
+            # than the declared type, so a view over ``t`` would read the
+            # middle of one object as the next.  ``target`` is left as the
+            # descriptor; ``part_ref`` below walks it.
+            _via_ptr = False
+        else:
+            target = CppMemberAccess(target=target, member="data")
+            # The reach is a POINTER dereference from here on, whatever the
+            # Fortran designator was: the descriptor's ``data`` is what is
+            # left.
+            _via_ptr = True
     _chain = list(getattr(expr, 'inherited_chain', None) or [])
     _part_ref_here = bool(getattr(expr, 'part_ref_of_array', False))
     if _chain and not _part_ref_here:
@@ -14960,6 +15654,33 @@ def _lower_member_access(expr: HirMemberAccess,
     if expr.indices:
         has_range = any(isinstance(i, (list, tuple)) for i in expr.indices)
         if has_range:
+            # A VECTOR SUBSCRIPT BESIDE A TRIPLET — ``t%d(:,[1,2,3,5])``.
+            # The member chain is the same ARRAY the plain ``a(:,[...])``
+            # spelling names, so the construct is the same one and takes the
+            # same answer: ``_mixed_vector_selectors`` states it once (a
+            # vector subscript denotes a SET of positions, F2018 9.5.3.3, so
+            # the result is the gather, never a section), and the member
+            # reference is simply its base.  Reading the range spelling
+            # first built a section HANDLE over the member and handed the
+            # constructor in as a subscript — a call the container has no
+            # operator for (measured: gap_dg_dependency_25's
+            # ``Table%RealData(:,[1,2,3,5])``, "no match for call to
+            # (f2c::fortran_array<float, 2>) (f2c::all_bound&,
+            # f2c::arr<int,1>&)").  The member is spelled the same way the
+            # returns below spell it, so the gather's base cannot differ from
+            # the section's.
+            from src.hir.nodes import HirArrayRef as _HARmv
+            _mv = _mixed_vector_selectors(
+                _HARmv(name="", indices=list(expr.indices)),
+                CppMemberAccess(target=target, member=_cpp_member,
+                                via_pointer=_via_ptr),
+                ctx)
+            if _mv is not None:
+                return CppFunctionCall(
+                    name=_vs_helper_name(ctx),
+                    args=[CppMemberAccess(target=target,
+                                          member=_cpp_member,
+                                          via_pointer=_via_ptr)] + _mv)
             # Multi-dimensional member slice: obj%member(1:n, 1:m)
             # → obj.member.slice({1, n}, {1, m}) (runtime slice_proxy).
             # A scalar (non-range) subscript is a fixed index, not a slice:

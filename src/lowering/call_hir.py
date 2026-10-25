@@ -17,7 +17,7 @@ from src.cpp_ir.nodes import (
 )
 from src.cpp_ir.expressions import (
     CppExpression, CppF2CAbiCall, CppDataRef,
-    CppAddrOf, CppReinterpretCast, CppVariableRef,
+    CppAddrOf, CppReinterpretCast, CppVariableRef, CppMemberAccess, CppDeref,
     CppLiteral, CppFunctionCall, CppFunctionPtrCall, CppStringLen,
     CppBinaryOp, CppF2CArg, CppFortranArrayRef, CppMethodCall,
     CppTemplateInstantiation,
@@ -157,6 +157,7 @@ def _assumed_rank_actual_descriptor(ea: Optional[HirExpr],
                                     ctx: LowerContext,
                                     extra_stmts: List[CppStatement],
                                     dummy_type: Any = None,
+                                    post_stmts: Optional[List[CppStatement]] = None,
                                     ) -> CppExpression:
     """The descriptor slot for an ASSUMED-RANK dummy (``x(..)``).
 
@@ -220,6 +221,71 @@ def _assumed_rank_actual_descriptor(ea: Optional[HirExpr],
                  or _is_poly_elem(getattr(_cat, 'element_type', None))):
         return CppAddrOf(inner=arg_expr)
 
+    # The SCALAR half of the same rule, and the same paragraph of the
+    # standard: an ALLOCATABLE assumed-rank dummy is associated with the
+    # caller's OBJECT, so the callee's INTENT(OUT) deallocation (F2018
+    # 8.5.10.2) and any later ALLOCATE must land on it.  A scalar
+    # ``class(*)`` actual is ``f2c::poly`` (four words) while the dummy's
+    # slot is the rank-erased ``poly_array<0>`` — different objects, so the
+    # association crosses as a DESCRIPTOR over the same target and is copied
+    # back after the call, exactly the copy-out rule this file applies to a
+    # copy-in temporary (F2018 15.5.5.2).
+    #
+    # Without it the callee bound a ``from_contiguous`` MIRROR over the
+    # descriptor's own address: ``x.deallocate()`` released the mirror and
+    # the caller's object stayed allocated (measured: gap_dg_intent_out_19
+    # and _20, both ``STOP`` on ``allocated(c)`` after a call whose dummy
+    # declared ``intent(out)``).
+    #
+    # The actual need not be a bare NAME: ``c(c(1)%ta%i)%ta`` is the same
+    # designator one member-chain deep, and it lowers to an lvalue of the
+    # descriptor type, which is all this association needs.  Its declared
+    # type comes from the node when there is no symbol behind it.
+    _scalar_poly = None
+    from src.cpp_ir.cpp_types import (CppTemplateType as _CTmpl,
+                                      KIND_CLASS_DESC as _KCDsc,
+                                      is_poly_cpp_type as _is_psc)
+
+    def _is_scalar_descriptor(t: Any) -> bool:
+        """A rank-0 polymorphic OBJECT the caller holds: ``poly`` or
+        ``class_desc<T>`` — never the rank-erased ``poly_array<0>`` the
+        assumed-rank dummy itself binds."""
+        return bool(_is_psc(t)
+                    or (isinstance(t, _CTmpl) and t.kind == _KCDsc))
+
+    if _an:
+        # A rank-0 polymorphic object of either form.  Both are the CALLER's
+        # object that an ALLOCATABLE assumed-rank dummy must be associated
+        # with (F2018 15.5.5.2 p3).
+        if _declared_rank_of(_sym, _cat) == 0 and _is_scalar_descriptor(_cat):
+            _scalar_poly = arg_expr
+    else:
+        _node_t = getattr(ea, 'cpp_type', None)
+        if _is_scalar_descriptor(_node_t) and not isinstance(ea, HirVariable):
+            _scalar_poly = arg_expr
+    if _scalar_poly is not None \
+            and getattr(dummy_type, 'keeps_actual_bounds', False):
+        # Which PAIR of runtime helpers: the object the caller holds decides
+        # the representation (``poly`` or ``class_desc<T>``), and the two are
+        # different layouts, so one shape of association cannot serve both.
+        _eff_t = _cat if _an else getattr(ea, 'cpp_type', None)
+        from src.abi.names import (
+            poly_class_assoc_fn_name as _pca, poly_class_sync_fn_name as _pcs,
+            poly_scalar_assoc_fn_name as _psa, poly_scalar_sync_fn_name as _pss)
+        _fn_a, _fn_s = ((_pca(), _pcs())
+                        if (isinstance(_eff_t, _CTmpl) and _eff_t.kind == _KCDsc)
+                        else (_psa(), _pss()))
+        ctx.char_ret_temp_counter += 1
+        _sd = f"_f2c_arsc_{ctx.char_ret_temp_counter}"
+        extra_stmts.append(CppVarDecl(
+            name=_sd,
+            type=CppFundamentalType("auto", 0),
+            init_expr=CppFunctionCall(name=_fn_a, args=[_scalar_poly])))
+        if post_stmts is not None:
+            post_stmts.append(CppExprStmt(expr_obj=CppFunctionCall(
+                name=_fn_s, args=[CppVariableRef(name=_sd), _scalar_poly])))
+        return CppAddrOf(inner=CppVariableRef(name=_sd))
+
     from src.cpp_ir.expressions import (CppSliceRef as _CSlR,
                                         CppSubstringRef as _CSubR)
     # A NAME whose LOWERED form is a SECTION VIEW (the associate name an
@@ -246,6 +312,17 @@ def _assumed_rank_actual_descriptor(ea: Optional[HirExpr],
                 # descriptor the callee binds describes the VALUE: its
                 # element is the descriptor's and its base is the pointee
                 # (``scalar_ptr::data()`` — the object, never the descriptor).
+                #
+                # The POLYMORPHIC scalar descriptor (``f2c::class_desc<T>``)
+                # is deliberately NOT admitted here: it needs an association
+                # with the CALLER's own object (an ALLOCATABLE assumed-rank
+                # dummy, F2018 15.5.5.2 p3), and a ``from_contiguous`` mirror
+                # would hand the callee a temporary — measured: gap_dg_PR100040
+                # compiled and then stopped on ``allocated(pout)`` because the
+                # callee's assignment landed in the mirror.  Per AGENTS.md §3,
+                # a wrong program is not an improvement on a loud build
+                # failure; the association stays unimplemented until the
+                # runtime states a shared representation for it.
                 _elem_name = _tts(_cat.element_type)
                 _data: CppExpression = CppDataRef(inner=arg_expr)
             else:
@@ -309,24 +386,49 @@ def _assumed_rank_actual_descriptor(ea: Optional[HirExpr],
         # below, so one name for both states does not typecheck.
         _val_elem_name = (_tts(_elem) if _elem is not None
                           and not isinstance(_elem, _StrT) else None)
-        # The runtime's ONE section/materialization hook decides which
-        # lowered spellings need converting to an array value (a brace
-        # section, a whole-array PART REFERENCE); every other spelling comes
-        # back unchanged, which is what the materializer accepts.
-        _val = _section_value_expr(arg_expr)
         if _val_elem_name is None:
             raise ValueError(
                 "cannot describe the element type of this array-valued "
                 "actual for an assumed-rank dummy")
         _elem_name = _val_elem_name
-        _tmp = _array_value_materializer(ea, _elem_name, _rank, _val, ctx,
-                                         extra_stmts, elem_type=_elem)
-        if _tmp is None:
-            raise ValueError(
-                "cannot materialize this array-valued actual for the "
-                "assumed-rank dummy")
-        _dims_holder = _tmp.name
-        _data = CppMethodCall(target=_tmp, method="data", args=[])
+        # A SECTION is associated through a COPY-IN / COPY-OUT temporary
+        # (F2018 15.5.2.4, 15.5.5.2): it is not one storage run of its own,
+        # and the callee's writes have to reach the parent's elements again.
+        # ``to_arr_ranked`` materializes a dense COPY, so the callee wrote
+        # into the copy and the parent kept its old values — measured:
+        # gap_dg_select_rank_1's ``call ifoo(x(:,2,:), 'r')`` followed by
+        # ``q .ne. reshape([...])``, STOP 2, where gfortran stores the
+        # callee's ``x = reshape([10,11,12,13], [2,2])`` into ``q``.
+        #
+        # ``f2c::arg_section`` IS that temporary — its constructor is the
+        # copy-in and its destructor the copy-back — so the descriptor is
+        # built over its buffer and its shape, and the object is declared
+        # NAMED (not bound to a forwarding reference) so its lifetime covers
+        # the call site in the enclosing block.
+        if isinstance(arg_expr, _CSlR) and not arg_expr.raw_array:
+            from src.abi.names import section_arg_fn_name as _safn
+            ctx.char_ret_temp_counter += 1
+            _sec = f"_f2c_sec_{ctx.char_ret_temp_counter}"
+            extra_stmts.append(CppVarDecl(
+                name=_sec, type=CppFundamentalType("auto", 0),
+                init_expr=CppFunctionCall(name=_safn(), args=[arg_expr])))
+            _dims_holder = _sec
+            _data = CppMethodCall(
+                target=CppVariableRef(name=_sec), method="data", args=[])
+        else:
+            # The runtime's ONE section/materialization hook decides which
+            # lowered spellings need converting to an array value (a brace
+            # section, a whole-array PART REFERENCE); every other spelling
+            # comes back unchanged, which is what the materializer accepts.
+            _val = _section_value_expr(arg_expr)
+            _tmp = _array_value_materializer(ea, _elem_name, _rank, _val, ctx,
+                                             extra_stmts, elem_type=_elem)
+            if _tmp is None:
+                raise ValueError(
+                    "cannot materialize this array-valued actual for the "
+                    "assumed-rank dummy")
+            _dims_holder = _tmp.name
+            _data = CppMethodCall(target=_tmp, method="data", args=[])
 
     # The DUMMY's index space.  An ordinary assumed-rank dummy declares no
     # bound and Fortran fixes its index space at 1; a POINTER or ALLOCATABLE
@@ -348,15 +450,64 @@ def _assumed_rank_actual_descriptor(ea: Optional[HirExpr],
                 f"static_cast<ptrdiff_t>({_dims_holder}.extent({_di}))")
     ctx.char_ret_temp_counter += 1
     _dname = f"_f2c_desc_{ctx.char_ret_temp_counter}"
+    # WHICH FACTORY: the association's per-dimension element steps.
+    #
+    # F2018 15.5.2.4 associates an assumed-rank dummy with the ACTUAL's own
+    # elements, so the descriptor must state the steps the actual has —
+    # ``from_contiguous`` states "dense" by construction, which is wrong for
+    # any actual that is a strided association (a POINTER bound to a section:
+    # ``c => b(::2,:)``).  Its IS_CONTIGUOUS then answered for a dense array
+    # the callee was never given, and every element walk took the elements
+    # between (measured: gap_dg_is_contiguous_2's ``fail_ar (c, .false.)``,
+    # STOP 15, where the call site stated contiguity it had not checked).
+    #
+    # ``f2c::elem_stride_of(obj, d)`` asks the OBJECT (the runtime's one
+    # rule for "how far apart are this object's elements"), and a dense
+    # object answers the running product — which ``from_strides`` recognises
+    # and delegates to ``from_contiguous``, so nothing changes for it.
+    from src.abi.names import elem_stride_of_fn_name as _eson
+    _steps = [CppFunctionCall(name=_eson(),
+                              args=[CppVariableRef(name=_dims_holder),
+                                    CppLiteral(value=str(_di),
+                                               lit_type="INTEGER")])
+              for _di in range(_rank)]
     extra_stmts.append(CppVarDecl(
         name=_dname, type=CppFundamentalType("auto", 0),
         init_expr=CppFunctionCall(
             name=fortran_descriptor_type_name(_elem_name, _rank)
-                 + "::from_contiguous",
+                 + "::from_strides",
             args=[_data,
                   CppLiteral(value="{" + ", ".join(_exts) + "}"),
-                  CppLiteral(value="{" + ", ".join(_lbs) + "}")])))
+                  CppLiteral(value="{" + ", ".join(_lbs) + "}"),
+                  CppLiteral(value="{" + ", ".join(
+                      s.render() for s in _steps) + "}")])))
     return CppAddrOf(inner=CppVariableRef(name=_dname))
+
+
+def _extent_names_are_caller_scope(extent: Any, ctx: Any) -> bool:
+    """Whether *extent* mentions only names THIS unit declares or imports.
+
+    An explicit-shape dummy's extent is written in the CALLEE's scope, where
+    its own dummies are in scope; the call site lives in the caller's, where
+    they are not.  ``class(*) :: vec(n)`` therefore states a shape the caller
+    cannot spell — and emitting ``n`` there is undeclared C++ (measured:
+    gap_dg_unlimited_polymorphic_18's ``MAIN__`` calling ``checktexttextvector``).
+
+    The question is answered on the tokens: every IDENTIFIER in the extent
+    text must resolve in the caller's symbol table.  Numeric literals,
+    operators and the bare ``*`` placeholder have no name and pass.
+    """
+    import re as _re
+    _txt = str(extent or "")
+    _gs = getattr(ctx, 'global_symbols', None)
+    if _gs is None:
+        return False
+    for _tok in _re.findall(r"[A-Za-z_][A-Za-z_0-9]*", _txt):
+        if _tok.lower() in ("int", "real", "size", "len"):
+            continue          # an intrinsic the emitted expression spells
+        if _gs.get(_tok.lower()) is None:
+            return False
+    return True
 
 
 def _section_rank_of(ea: Optional[HirExpr]) -> int:
@@ -440,11 +591,29 @@ def _assumed_shape_presence_slot(slot: CppExpression, actual_name: str,
 
     A non-ALLOCATABLE, non-POINTER actual is always present (it designates
     storage by being declared), so its slot is unchanged.
+
+    The rule has a LEADING clause this function must honour too: F2018
+    15.5.2.12 p1 applies it to a dummy "that does NOT have the ALLOCATABLE or
+    POINTER attribute".  When the DUMMY itself is ALLOCATABLE/POINTER it is
+    associated with the caller's OBJECT and its presence is a separate fact —
+    the actual argument was written, so the dummy IS present, however the
+    object's allocation status reads (measured on gfortran 15: one unallocated
+    ALLOCATABLE actual reports PRESENT = T through ``allocatable, optional ::
+    x(:)`` and F through ``optional :: x(:)``).  Reading only the actual
+    dropped the association instead: ``call test_rank1(msg3)`` with an
+    UNALLOCATED ``msg3`` passed a null slot, the callee's ``present`` test then
+    failed, its ``resize`` never ran, and the caller's own ``ALLOCATED`` check
+    answered false (measured: gap_dg_optional_deferred_char_1, STOP 21).
     """
     if not actual_name or not callee_params or i >= len(callee_params):
         return slot
     _dp = callee_params[i]
     if not getattr(_dp, 'is_optional', False):
+        return slot
+    if getattr(_dp, 'is_allocatable', False) \
+            or getattr(_dp, 'is_f90_pointer', False):
+        # The dummy owns the association: presence is the caller's spelling of
+        # the argument list, which has already put a real object in the slot.
         return slot
     _sym = (ctx.global_symbols.get(actual_name)
             if ctx.global_symbols is not None else None)
@@ -588,6 +757,191 @@ def _call_arg_is_raw_ptr(ea: Optional[HirExpr], ctx: LowerContext) -> bool:
         if isinstance(a_gs.cpp_type, _CppArrType) and getattr(a_gs.cpp_type, 'is_assumed_size', False):
             return True
     return False
+
+def _elemental_call_slot(a: Any, ctx: LowerContext,
+                         loop_var: CppExpression, names: Any,
+                         arg_abi: str = "") -> CppExpression:
+    """One per-iteration ABI slot of an ELEMENTAL call.
+
+    An array operand contributes its ELEMENT (``_elementalize_expr``), and
+    that element crosses the ABI exactly as the scalar form's would.  For a
+    FINITE POLYMORPHIC array (``class(t) :: v(:)``) the element lowers to the
+    array's element descriptor (``poly_array::element_as<t>``), so:
+
+    * a POLYMORPHIC dummy takes that descriptor as it stands (the classifier
+      already said so — ``class_descriptor*`` / ``poly_descriptor``);
+    * every other dummy associates with the element OBJECT, which is the
+      descriptor's designated value — ``f2c::target_object``, the same
+      adapter the statement form uses (``descriptor_arg_object``).
+
+    Without the split, ``f2c_arg(element_as<t>(_i))`` handed the callee the
+    address of the DESCRIPTOR and it wrote its first field over the tag
+    (measured: gap_dg_class_to_type_2's elemental ``subpr_elem`` loop).
+    """
+    from src.lowering.expr_hir import _elementalize_expr
+    inner = (_elementalize_expr(a, ctx, loop_var, names)
+             if a is not None else _NULLPTR)
+    if arg_abi in ("class_descriptor", "class_descriptor_tagged"):
+        # A POLYMORPHIC dummy takes the two-word descriptor built from the
+        # ELEMENT, exactly as the scalar form builds it from a scalar actual
+        # (``abi.call_lowering.class_descriptor_arg`` — the ONE authority for
+        # this wrapper, which the scalar path in ``expr_hir`` also calls).
+        #
+        # This arm is NOT the "leave a descriptor alone" case: the element a
+        # ``poly_array`` yields is a ``class_desc<t>`` VIEW, while an ordinary
+        # array of derived type yields a plain ``T&``.  Falling through to the
+        # bare ``f2c_arg`` handed the callee the ELEMENT's address for a slot
+        # it reads as ``{data, type_info}``, so it dereferenced the element's
+        # first component as a pointer — measured: gap_dg_elemental_subroutine_
+        # 10's ``call ast%rast%assertion_character(name)``, SEGV inside the
+        # elemental callee on its first ``ast%name`` write.
+        from src.abi.call_lowering import class_descriptor_arg
+        return class_descriptor_arg(
+            inner, ctx.int_width, ctx.real_width,
+            tagged=(arg_abi == "class_descriptor_tagged"))
+    if arg_abi == "poly_descriptor":
+        from src.abi.call_lowering import poly_descriptor_arg
+        return poly_descriptor_arg(inner, getattr(a, 'cpp_type', None),
+                                   ctx.int_width, ctx.real_width)
+    if arg_abi not in ("class_descriptor", "class_descriptor_tagged",
+                       "poly_descriptor"):
+        from src.hir.nodes import HirVariable as _HV_e
+        from src.cpp_ir.cpp_types import (CppArrayType as _CA_e,
+                                          CppTemplateType as _CT_e,
+                                          KIND_CLASS_DESC as _KCD_e)
+        _sym_e = (ctx.global_symbols.get(a.name.lower())
+                  if isinstance(a, _HV_e) and a.name else None)
+        _t_e = getattr(_sym_e, 'cpp_type', None) if _sym_e is not None else None
+        if isinstance(_t_e, _CA_e) and isinstance(_t_e.element_type, _CT_e) \
+                and _t_e.element_type.kind == _KCD_e:
+            from src.abi.call_lowering import descriptor_arg_object
+            return descriptor_arg_object(inner, False)
+    return CppF2CArg(inner=inner, int_width=ctx.int_width,
+                     real_width=ctx.real_width)
+
+
+def _finite_poly_actual_type(ea: Any, declared: Any,
+                             ctx: Any = None) -> Any:
+    """The CppArrayType of a FINITE POLYMORPHIC array actual, else None.
+
+    ``class(t) :: v(:)`` states a declared element type, so its descriptor
+    carries the array's dynamic-type size as well as its shape.
+    ``class(*)`` returns None: it has no declared type to view or to span.
+    """
+    from src.cpp_ir.cpp_types import (CppArrayType as _CAp, CppTemplateType
+                                      as _CTp, KIND_CLASS_DESC as _KCDp)
+    # The SYMBOL TABLE first: it is the declaration's own record, while
+    # ``declared`` may be the declaration SNAPSHOT a different pass kept
+    # (``_call_arg_declared_type``) and is not guaranteed to carry the
+    # element wrapping this pass recorded.
+    t = None
+    if ctx is not None and _arg_is_named_var(ea):
+        _sy = ctx.global_symbols.get(ea.name.lower())
+        t = getattr(_sy, 'cpp_type', None) if _sy is not None else None
+    if not isinstance(t, _CAp) and ctx is not None:
+        # A COMPONENT actual (``c(i)%ta``) — its declared type is the
+        # member table's answer, the same one the struct definition was
+        # emitted from.
+        from src.lowering.expr_hir import _member_declared_type as _mdt
+        _mt = _mdt(ctx, ea)
+        if isinstance(_mt, _CAp):
+            t = _mt
+    if not isinstance(t, _CAp):
+        t = declared if isinstance(declared, _CAp) else None
+    if not isinstance(t, _CAp):
+        t = getattr(ea, 'cpp_type', None)
+    if not isinstance(t, _CAp):
+        return None
+    el = t.element_type
+    if isinstance(el, _CTp) and el.kind == _KCDp:
+        return t
+    return None
+
+
+def _poly_actual_to_mono_dummy(act_poly_t: Any, callee_params: Any,
+                               i: int) -> bool:
+    """Whether a finite polymorphic array actual crosses to a MONOMORPHIC
+    array dummy — the one case where the descriptor's DATA POINTER is the
+    slot, not the descriptor itself.
+
+    ``f2c::poly_array<N, t>`` is an ABI descriptor (``is_abi_descriptor``), so
+    ``f2c_arg`` hands the callee the descriptor OBJECT's address.  That is
+    right for a ``class(*)``/``class(t)`` dummy, which reads the tag and the
+    run-time shape from it, and wrong for every other array dummy: those bind
+    the STORAGE — an assumed-size dummy (``TYPE(REC) A(*)``) as a plain
+    element pointer, an explicit-shape one as the same pointer plus its own
+    extents — so the callee read the descriptor's own words as elements.
+
+    The shape that reaches ``abi.call_lowering``'s array arm is exactly the
+    non-assumed-shape one (an assumed-shape dummy builds its own descriptor
+    further up), which is why the flag is a call-site answer rather than a
+    runtime one.
+    """
+    if act_poly_t is None or not callee_params or i >= len(callee_params):
+        return False
+    from src.cpp_ir.cpp_types import (
+        CppArrayType as _CApd, is_poly_array_element as _ipaed)
+    dt = getattr(callee_params[i], 'cpp_type', None)
+    return (isinstance(dt, _CApd)
+            and not _ipaed(dt.element_type)
+            and not dt.is_assumed_shape)
+
+
+def _finite_poly_declared_view(arg_expr: CppExpression,
+                               ea: Optional[HirExpr],
+                               declared_cpp_type: Optional[CppType],
+                               callee_params: Any,
+                               i: int) -> CppExpression:
+    """Cross a ``class(t)`` array ACTUAL as the declared type's view.
+
+    A finite polymorphic array is ``f2c::poly_array<N, t>``: one tag for the
+    whole array (F2018 7.3.2.2) plus the DECLARED element type.  A dummy that
+    is not itself polymorphic associates with the elements as ``t`` objects
+    (F2018 7.5.1 — they ARE ``t``'s components, and an argument association
+    to a non-polymorphic dummy requires the dynamic type to be ``t``), so the
+    actual is handed as ``view<t>()`` — the typed, non-owning view over the
+    same storage.
+
+    A POLYMORPHIC dummy keeps the descriptor: it is the object that answers
+    the dummy's own SELECT TYPE, and ``abi.call_lowering`` repacks or
+    forwards it from there.
+
+    Applied at the ONE point every call argument passes through, so no
+    downstream site (a section temp, ``from_contiguous``, an element pointer)
+    has to decide what a polymorphic array is on its own.
+    """
+    from src.cpp_ir.cpp_types import (CppArrayType as _CA, CppTemplateType
+                                      as _CT, KIND_CLASS_DESC as _KCD,
+                                      is_poly_array_element as _ipae)
+    t = declared_cpp_type or getattr(ea, 'cpp_type', None)
+    if not isinstance(t, _CA):
+        return arg_expr
+    el = t.element_type
+    if not (isinstance(el, _CT) and el.kind == _KCD):
+        return arg_expr
+    dummy = callee_params[i] if callee_params and i < len(callee_params) \
+        else None
+    dt = getattr(dummy, 'cpp_type', None)
+    if isinstance(dt, _CA) and _ipae(dt.element_type):
+        return arg_expr
+    if isinstance(dt, _CA):
+        # An ARRAY dummy: the actual crosses as a DESCRIPTOR built from the
+        # object (``from_span`` when its elements are the dynamic type's
+        # size), never as a hand-built view — a view of ``t`` cannot state a
+        # step that is not ``sizeof(t)``.
+        #
+        # Measured limitation: ``from_span`` is reached only for an
+        # ASSUMED-SHAPE dummy, so an assumed-SIZE one (``TYPE(REC) A(*)``)
+        # still forwards the polymorphic descriptor to a callee that strides
+        # by ``sizeof(REC)`` — gap_dg_class_dummy_7 reads descriptor slots as
+        # component values.  The fix is a descriptor-shaped crossing for this
+        # dummy class (the ``poly_array`` element is the DYNAMIC type's
+        # width, which ``arr<t, N>`` cannot state), not a view here: a view
+        # over the same storage walks ``sizeof(t)`` and reads the middle of
+        # an extension.  Stated so the gap is visible rather than papered
+        # over with a view that compiles and is wrong.
+        return arg_expr
+
 
 def _call_arg_declared_type(ea: Optional[HirExpr],
                             ctx: LowerContext) -> Optional[CppType]:
@@ -940,6 +1294,79 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
         is_descriptor_view = _call_arg_is_descriptor_view(ea, ctx)
         is_bare_c_array = _call_arg_is_bare_c_array(ea, ctx)
         declared_cpp_type = _call_arg_declared_type(ea, ctx)
+        # A FINITE POLYMORPHIC array actual is a descriptor of its OWN
+        # layout (``f2c::poly_array<N, t>``); it is not the native
+        # ``fortran_array`` mirror a monomorphic array dummy binds, so it
+        # must BUILD that descriptor (``from_span`` below) rather than be
+        # forwarded as "already a descriptor".
+        _act_poly_t = _finite_poly_actual_type(ea, declared_cpp_type, ctx)
+        if _act_poly_t is not None:
+            # A finite polymorphic array is a descriptor of a DIFFERENT
+            # object than the native ``fortran_array`` mirror, so every
+            # dummy shape BUILDS its descriptor below (``from_span`` for an
+            # assumed-shape one) rather than forwarding the actual as
+            # "already a descriptor".
+            is_descriptor_view = False
+        # An actual that is a FINITE POLYMORPHIC ARRAY (``class(t) :: v(:)``)
+        # carries the tag and the DECLARED element type in its descriptor
+        # (``abi.types.type_to_string`` spells ``f2c::poly_array<N, t>``).
+        # A dummy that is NOT itself polymorphic takes the elements as the
+        # DECLARED type's (F2018 7.5.1 — the actual's elements are ``t``'s
+        # components whenever the dynamic type is ``t``, which an argument
+        # association to a non-polymorphic dummy requires), so the actual
+        # crosses as that typed view.  Doing it HERE, once, is what keeps
+        # every downstream site — the section temp, ``from_contiguous``, the
+        # element pointer — reading one object instead of each deciding for
+        # itself what a ``poly_array`` is.
+        arg_expr = _finite_poly_declared_view(
+            arg_expr, ea, declared_cpp_type, callee_params, i)
+        # NOTE (measured, gap_dg_class_dummy_7): NO copy-in is inserted here.
+        # An assumed-SIZE dummy (``TYPE(REC) A(*)``) is associated with the
+        # actual's storage itself (F2018 15.5.2.4 — an assumed-size dummy has
+        # no shape to fill, so there is no temporary to build and none to
+        # copy back), and the callee then walks it at ITS declared type's
+        # stride.  That is what both reference compilers do: over
+        # ``A = [(REC2(I, I+1), I = 1, 10)]`` (a ``rec2`` array, 8-byte
+        # elements) gfortran's ``A(:N)%A`` inside the ``TYPE(REC)`` callee
+        # reads ``1 2 2 3 3 4 4 5 5 6`` — the raw ``rec``-strided walk — and
+        # the test's ``IARRAY`` literal is written to match exactly that.
+        # A ``to_arr()`` copy-in was tried and is WRONG here: it materializes
+        # the declared-type values (1..10) and the comparison then fails on
+        # the same source the reference accepts.
+        # An actual that IS a finite polymorphic descriptor but is not an
+        # OBJECT — an ELEMENT of a polymorphic array lowers to a descriptor
+        # VALUE (``poly_array::element_as<t>()``), and so does a projected
+        # parent part.  Such an actual crosses the ABI as the descriptor's
+        # ADDRESS (``f2c_arg``'s ``is_abi_descriptor`` overload), which an
+        # rvalue does not have: "taking address of rvalue" (measured:
+        # gap_dg_actual_array_offset_1's ``array(i)%lower()``).  Materialize
+        # it once, here, so the call hands over a named object whose lifetime
+        # is the full call expression — exactly what a native caller's stack
+        # descriptor is.
+        from src.cpp_ir.cpp_types import (
+            CppTemplateType as _CTcd, KIND_CLASS_DESC as _KCDcd,
+            CppArrayType as _CAcd)
+        from src.cpp_ir.expressions import CppArrayRef as _CAref
+        _cd_t = declared_cpp_type or getattr(ea, 'cpp_type', None)
+        if isinstance(_cd_t, _CAcd):
+            _cd_t = _cd_t.element_type
+        # SCALAR descriptor actuals only: an ARRAY actual is materialized by
+        # the array arms below (a section through its own copy-in/copy-out
+        # pair), and wrapping it here would make the copy-out read the
+        # temporary instead of the section.
+        from src.lowering.expr_hir import _is_array_value_expr as _iave2
+        if isinstance(_cd_t, _CTcd) and _cd_t.kind == _KCDcd \
+                and abi not in ("array",) \
+                and not _iave2(ea, ctx) \
+                and not isinstance(arg_expr, (
+                    CppVariableRef, CppMemberAccess, CppDeref,
+                    _CAref, CppFortranArrayRef)):
+            ctx.char_ret_temp_counter += 1
+            _cd_name = f"_f2c_cdesc_{ctx.char_ret_temp_counter}"
+            extra_stmts.append(CppVarDecl(
+                name=_cd_name, type=CppFundamentalType("auto", 0),
+                init_expr=arg_expr))
+            arg_expr = CppVariableRef(name=_cd_name)
         callee_is_assumed_char = _callee_param_is_char(callee_params, i, a)
         # Whether the callee's dummy at this position is itself a scalar
         # POINTER/ALLOCATABLE (or deferred-length CHARACTER) descriptor.  A
@@ -1163,6 +1590,40 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
             call_args.append(CppAddrOf(inner=CppVariableRef(name=_pvn)))
             n_present_visible += 1
             continue
+        # A POLYMORPHIC array actual bound to an EXPLICIT-SHAPE POLYMORPHIC
+        # dummy (``class(t) :: x(2)``): the dummy associates only its own
+        # extent (F2018 15.5.2.4), so the descriptor the callee binds states
+        # the DUMMY's shape over the actual's storage.  Forwarding the
+        # actual's own descriptor handed the callee the caller's extent
+        # (measured: gap_dg_select_type_48's ``s(c)``, size(x) = 3 vs 2).
+        #
+        # The DUMMY being POLYMORPHIC is part of the rule, not a detail: a
+        # non-polymorphic explicit-shape / assumed-size array dummy binds the
+        # STORAGE (``TYPE(REC) A(*)`` → a plain element pointer), so the
+        # actual's descriptor is the wrong object for it altogether.  Without
+        # that test this branch caught every array dummy with a stated extent
+        # and forwarded the descriptor, which the callee then read as
+        # elements (measured: gap_dg_class_dummy_7, whose ``sub2`` printed
+        # the descriptor's own words).  A non-polymorphic array dummy falls
+        # through to the ordinary array ABI, where the slot is the actual's
+        # data pointer and the callee strides it at ITS declared type — the
+        # association both reference compilers emit.
+        _cp_es = (callee_params[i].cpp_type
+                  if callee_params and i < len(callee_params) else None)
+        from src.cpp_ir.cpp_types import is_poly_array_element as _ipaes
+        if _act_poly_t is not None and isinstance(_cp_es, _CppArrType) \
+                and _ipaes(_cp_es.element_type) \
+                and not _cp_es.is_assumed_shape \
+                and not getattr(_cp_es, 'is_assumed_rank', False) \
+                and _cp_es.extents:
+            from src.abi.call_lowering import poly_array_view_arg
+            call_args.append(poly_array_view_arg(
+                arg_expr, len(_cp_es.extents), _act_poly_t,
+                ctx.int_width, ctx.real_width,
+                dummy_bounds=_cp_es.lower_bounds or [],
+                dummy_extents=list(_cp_es.extents)))
+            n_present_visible += 1
+            continue
         # A PARENTHESIZED actual is an EXPRESSION, not a designator (F2018
         # R1520): it has no definable storage, so its VALUE is copied into a
         # temporary that lives across the call and the callee's writes never
@@ -1283,9 +1744,37 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
             # of the actual, not of this declaration.  Handled BEFORE the
             # array-value arm, whose descriptor is shaped by the DUMMY's rank
             # and so cannot serve it.
-            call_args.append(_assumed_rank_actual_descriptor(
+            _ar_slot = _assumed_rank_actual_descriptor(
                 ea, arg_expr, ctx, extra_stmts,
-                dummy_type=_hp_dims))
+                dummy_type=_hp_dims, post_stmts=post_stmts)
+            call_args.append(_ar_slot)
+            # ── A POINTER dummy's association must reach the CALLER ──
+            # F2018 15.5.2.4: a POINTER dummy is associated with the actual
+            # itself, so ``that => a`` inside the callee must leave the
+            # caller's pointer associated with ``a``.  The two objects are
+            # NOT layout-compatible — a ``ptr_array`` is 104 bytes and the
+            # assumed-rank descriptor 64 (measured), so forwarding the
+            # pointer's address and reinterpreting it there would read the
+            # callee's descriptor fields out of the wrong offsets.  The
+            # callee therefore binds a descriptor of its own and the
+            # ASSOCIATION is copied back into the pointer after the call —
+            # the copy-out rule this file already applies to a copy-in
+            # temporary (F2018 15.5.5.2).
+            #
+            # Which actuals need it is a fact of the DUMMY's declaration
+            # (``HirParam.is_f90_pointer``), never of the actual's spelling.
+            _pr_an = (ea.name.lower()
+                      if isinstance(ea, _HirVar) else "")
+            _pr_sym = (ctx.global_symbols.get(_pr_an)
+                       if _pr_an else None)
+            _pr_cat = (getattr(_pr_sym, 'cpp_type', None)
+                       if _pr_sym is not None else None)
+            if getattr(_hp, 'is_f90_pointer', False) and _pr_an \
+                    and isinstance(_pr_cat, CppTemplateType) \
+                    and _pr_cat.kind == _KPA and post_stmts is not None:
+                post_stmts.append(CppExprStmt(expr_obj=CppMethodCall(
+                    target=arg_expr, method="bind_to",
+                    args=[CppDeref(inner=_ar_slot)])))
             n_present_visible += 1
             continue
         if callee_dummy_assumed_shape and _array_value:
@@ -1361,8 +1850,8 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
             from src.abi.calling import char_array_elem_len
             assert _hp_dims is not None
             _rank = len(_hp_dims.extents)
-            from src.cpp_ir.cpp_types import is_poly_cpp_type as _is_poly_t
-            if _is_poly_t(_hp_dims.element_type):
+            from src.cpp_ir.cpp_types import is_poly_array_element as _ipae_t
+            if _ipae_t(_hp_dims.element_type):
                 # UNLIMITED POLYMORPHIC array dummy: its slot is the
                 # tag-carrying array descriptor (``runtime/f2c_class_desc.h``),
                 # not the native-array mirror.  An actual that already IS one
@@ -1382,7 +1871,9 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
                     # ``_PRESENCE_IN_DESCRIPTOR_ABIS`` arm further down.
                     CppVariableRef(name=absent_slot) if absent_slot is not None
                     else poly_array_view_arg(
-                        arg_expr, _rank, getattr(ea, 'cpp_type', None),
+                        arg_expr, _rank,
+                        (_act_poly_t or declared_cpp_type
+                         or getattr(ea, 'cpp_type', None)),
                         ctx.int_width, ctx.real_width,
                         dummy_bounds=_hp_dims.lower_bounds or []))
                 n_present_visible += 1
@@ -1407,11 +1898,62 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
             # copy-out reads).  Initialized here so the shared tail can test
             # it whichever arm built the slot.
             _flat_ref: Optional[CppVariableRef] = None
+            # The ACTUAL's element representation, asked once: a PACKED
+            # deferred-length CHARACTER array (the declared form) already
+            # addresses element ``i`` at ``buffer + i*span`` CHARACTERS —
+            # the very layout this branch's dummy reads — while an OWNING
+            # one (``fstring_dyn`` apiece) does not.  Same Fortran type,
+            # different C++ representation.
+            from src.abi.calling import is_deferred_char_array as _is_dc
+            _actual_deferred_char = _is_dc(getattr(ea, 'cpp_type', None))
+            # ...and whether that representation is PACKED characters with
+            # the element length in its own descriptor.  A packed actual IS
+            # what the CHARACTER-array dummy's ``fstrs_view`` is built over
+            # (``as_char_array``), so it is forwarded by ADDRESS — no
+            # copy-in temporary, and therefore no association that dies with
+            # the call (measured: gap_dg_pr113956's ``p => x`` must outlive
+            # the call for ``loc(p)`` to equal ``loc(chr)``).
+            from src.abi.calling import is_packed_char_array_type as _is_packed
+            _actual_packed_char = _is_packed(getattr(ea, 'cpp_type', None))
+            # An owning descriptor whose ELEMENTS are owning strings cannot
+            # be FORWARDED to that dummy: the callee's ``as_char_array``
+            # would record the element length into this object's span and
+            # then walk ``fstring_dyn`` objects at character stride, reading
+            # string headers as text (measured: gap_dg_pr113956 aborts in
+            # ``std::bad_alloc`` after ``p => x``).  Fortran associates a
+            # representation-mismatched actual through a copy-in temporary
+            # (F2018 15.5.5.2), which is what the arm below builds — the
+            # same rule the non-owning deferred actual already takes.
+            #
+            # Two shapes are NOT this one:
+            #  * a DEFERRED-length CHARACTER DUMMY (``is_assumed_shape_char_
+            #    array`` excludes it) stores the very same owning elements, so
+            #    F2018 15.5.2.4 makes it the actual itself and the descriptor
+            #    is forwarded by address (gap_dg_deferred_character_14,
+            #    gap_alloc_char_array_dummy_abi);
+            #  * an ALLOCATABLE or POINTER CHARACTER dummy cannot receive a
+            #    deferred-length actual at all — the reference compiler
+            #    rejects the pair ("Actual argument ... to allocatable or
+            #    pointer dummy argument must have a deferred length type
+            #    parameter if and only if the dummy has one"), so the copy
+            #    below can never stand in for an object the callee must
+            #    ALLOCATE.
+            # A copy preserves VALUES only.  A pointer the callee associates
+            # with this dummy cannot outlive the call through it — which is
+            # why a deferred-length CHARACTER array is declared PACKED
+            # (``cpp_types.is_packed_char_array``): its characters ARE one
+            # buffer, so the association is expressible and this arm is not
+            # taken for it (``_actual_packed_char``).  What remains here is
+            # the residue for which no packed object exists.
+            _dummy_repr_differs = bool(_dummy_is_char
+                                       and _actual_deferred_char
+                                       and not _actual_packed_char)
             # A parenthesized actual is the TEMPORARY declared above, never
             # the source object's descriptor: forwarding the original would
             # alias the callee's writes back into the designator (and, for an
             # ALLOCATABLE, let a re-ALLOCATE move the caller's storage).
-            _desc_actual = (None if paren_temp
+            _desc_actual = (None if (paren_temp or _act_poly_t is not None
+                                     or _dummy_repr_differs)
                             else abi_descriptor_actual_ref(_an, ctx))
             if _desc_actual is not None and absent_slot is not None:
                 # The actual is this unit's own ASSUMED-SHAPE dummy: its slot
@@ -1484,13 +2026,12 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
                 # is declared here (``char_array_flat``) and the descriptor
                 # is built over ITS characters.  ``_flat_ref`` is what the
                 # copy-out reads when the dummy is definable.
-                from src.abi.calling import is_deferred_char_array as _is_dc
                 from src.abi.names import (
                     char_array_flat_fn_name as _cafn,
                     char_array_unflat_fn_name as _caun)
                 from src.type_mapping import fstring_dyn_type_name as _fdtn
-                _flat_ok = bool(_dummy_is_char
-                                and _is_dc(getattr(ea, 'cpp_type', None)))
+                _flat_ok = bool(_dummy_is_char and _actual_deferred_char
+                                and not _actual_packed_char)
                 if _flat_ok:
                     ctx.char_ret_temp_counter += 1
                     _flat = f"_f2c_charflat_{ctx.char_ret_temp_counter}"
@@ -1570,6 +2111,22 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
                     _desc_args.append(CppFunctionCall(
                         name=_eson(),
                         args=[_flat_ref if _flat_ref is not None else arg_expr]))
+                # A POLYMORPHIC array actual whose dynamic type may be an
+                # EXTENSION: the elements are the array's tag-sized objects
+                # (F2018 7.3.2.2), not ``sizeof(t)``, so the descriptor must
+                # state the BYTE step it saw — ``from_span`` is that factory
+                # (``from_contiguous``/``from_view`` can only say
+                # ``sizeof(T)`` and an element count).  Measured:
+                # gap_dg_class_to_type_2's ``call subpr_array(yy)`` over
+                # ``class(foo), allocatable :: yy(:)`` holding ``foo_1``.
+                _act_poly = _finite_poly_actual_type(ea, declared_cpp_type,
+                                                    ctx)
+                if _act_poly is not None:
+                    _factory = "from_span"
+                    _desc_args = _desc_args[:3] + [CppMethodCall(
+                        target=(_flat_ref if _flat_ref is not None
+                                else arg_expr),
+                        method="elem_bytes", args=[])]
                 extra_stmts.append(CppVarDecl(
                     name=_dname,
                     type=CppFundamentalType("auto", 0),
@@ -1598,9 +2155,35 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
                 # COPY-OUT: the callee wrote through the flat copy-in
                 # temporary, so the owning elements receive its characters
                 # back (F2018 15.5.5.2) — at the width the copy was made at.
+                # It belongs AFTER the call: a copy-out scheduled with the
+                # copy-in copies the caller's ORIGINAL characters back over
+                # the temporary and throws away everything the callee wrote
+                # (measured: the write-through variant reads 'aabbcc' — its
+                # own old value — with the copy-out in ``extra_stmts``).
+                # ``post_stmts`` is the list the other copy-backs in this
+                # function already use (the strided section and the scalar
+                # descriptor), emitted as ``extra + [call] + post``.
+                #
+                # The INTENT(IN) test above reads ``HirParam.intent``, which
+                # no pass populates yet, so an INTENT(IN) dummy takes this
+                # copy-out too.  That is the conservative answer and is a
+                # byte-identical rewrite: the temporary cannot have changed
+                # (a conforming callee may not write it) and the width is the
+                # one the copy-in used.  Populating that field would only
+                # save the write, never a value.
+                if post_stmts is None:
+                    # This call shape has no statement list after the call
+                    # (an indirect call whose list is built by its caller).
+                    # Emitting the copy-out anywhere else would silently
+                    # discard the callee's writes, so refuse instead.
+                    raise ValueError(
+                        "cannot emit the CHARACTER copy-out for the actual "
+                        f"'{getattr(ea, 'name', '?')}' of the assumed-shape "
+                        f"dummy '{_hp_dims}': this call form has no statement "
+                        "list after the call")
                 from src.abi.names import (
                     char_array_elem_len_fn_name as _caeln2)
-                extra_stmts.append(CppExprStmt(expr_obj=CppFunctionCall(
+                post_stmts.append(CppExprStmt(expr_obj=CppFunctionCall(
                     name=_caun(),
                     args=[arg_expr, _flat_ref,
                           CppFunctionCall(
@@ -1692,6 +2275,42 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
                         left=_sec_lhs, op=" = ",
                         right=CppVariableRef(name=_sec_tmp))))
 
+        # A WHOLE-ARRAY PART REFERENCE (``T(:)%c``) bound to a
+        # NON-polymorphic array dummy crosses the same way and for the same
+        # reason (F2018 15.5.5.2): ``f2c::part_ref`` is a strided view over
+        # the base's elements — the component of every element, one
+        # ``sizeof(T)`` apart — so it has no contiguous storage a callee
+        # binding a plain element pointer could address, and it has no
+        # ``data()`` at all (``f2c_arg`` would fall to its scalar overload
+        # and hand over the VIEW OBJECT's address).  Both reference
+        # compilers materialize a temporary here: ``-fdump-tree-original``
+        # for gap_dg_class_dummy_7's ``call sub2(B%REC, …)`` shows the
+        # element-by-element copy into ``atmp.2`` before the call.
+        #
+        # ``to_arr()`` is the view's own materialization (the same hook the
+        # array-valued read path uses), and its ``operator=`` walks the
+        # stride back, which is the copy-out.
+        if _is_part_ref_value(arg_expr) and _act_poly_t is None \
+                and callee_params and i < len(callee_params):
+            _pr_dt = getattr(callee_params[i], 'cpp_type', None)
+            from src.cpp_ir.cpp_types import (
+                is_poly_array_element as _ipaepr)
+            if isinstance(_pr_dt, _CppArrType) \
+                    and not _pr_dt.is_assumed_shape \
+                    and not getattr(_pr_dt, 'is_assumed_rank', False) \
+                    and not _ipaepr(_pr_dt.element_type):
+                ctx.char_ret_temp_counter += 1
+                _pr_tmp = f"_f2c_part_{ctx.char_ret_temp_counter}"
+                extra_stmts.append(CppVarDecl(
+                    name=_pr_tmp, type=CppFundamentalType("auto", 0),
+                    init_expr=CppMethodCall(target=arg_expr,
+                                            method="to_arr", args=[])))
+                if post_stmts is not None:
+                    post_stmts.append(CppExprStmt(expr_obj=CppBinaryOp(
+                        left=arg_expr, op=" = ",
+                        right=CppVariableRef(name=_pr_tmp))))
+                arg_expr = CppVariableRef(name=_pr_tmp)
+
         from src.intrinsics import INTRINSIC_NAMES as _INTRINSIC_NAMES
         wrapped, xtra, temp_counter, second = wrap_call_arg(
             abi, arg_expr, ea, temp_counter,
@@ -1716,6 +2335,46 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
                                  ea.name.lower())),
             poly_rank=getattr(a, 'poly_rank', 0),
             assumed_rank_dummy=getattr(a, 'poly_assumed_rank', False),
+            # An ALLOCATABLE/POINTER assumed-rank dummy is associated with the
+            # caller's OBJECT (F2018 15.5.5.2 p3), which is the fact that
+            # decides between boxing the value and associating the object —
+            # read from the DUMMY's declaration, like every other ABI class.
+            assumed_rank_keeps_bounds=bool(getattr(
+                callee_params[i] if callee_params and i < len(callee_params)
+                else None, 'cpp_type', None) is not None
+                and getattr(
+                    getattr(callee_params[i], 'cpp_type', None),
+                    'keeps_actual_bounds', False)),
+            poly_descriptor_actual=_poly_actual_to_mono_dummy(
+                _act_poly_t, callee_params, i),
+            # The DUMMY's declared shape, when it states one.  An
+            # explicit-shape polymorphic dummy associates only its own extent
+            # (F2018 15.5.2.4), so the descriptor the callee binds must carry
+            # it instead of the actual's — measured: gap_dg_class_dummy_11's
+            # ``class(foo) :: x(n)`` over a 7-element section with n = 6
+            # negated seven elements, where gfortran negates six.
+            dummy_bounds=(list(getattr(
+                getattr(_hp, 'cpp_type', None), 'lower_bounds', None)
+                or []) or None),
+            # ONLY when the extent is spelled with names the CALLER can
+            # resolve.  A dummy ``class(*) :: vec(n)`` whose ``n`` is one of
+            # its OWN dummies states a shape the call site cannot see: the
+            # identifier is not in the caller's scope, so emitting it is
+            # undeclared C++ (measured: gap_dg_unlimited_polymorphic_18's
+            # ``MAIN__`` calling ``checktextvector``, where ``n`` belongs to
+            # the callee).  The declaration is split into its identifier
+            # tokens; every one of them must be a name the CALLER declares.
+            dummy_extents=(list(_hp.cpp_type.extents)
+                           if _hp is not None
+                           and isinstance(getattr(_hp, 'cpp_type', None),
+                                          _CppArrType)
+                           and getattr(_hp.cpp_type, 'extents', None)
+                           and not getattr(_hp.cpp_type,
+                                           'is_assumed_shape', False)
+                           and all(
+                               _extent_names_are_caller_scope(e, ctx)
+                               for e in _hp.cpp_type.extents)
+                           else None),
             int_width=ctx.int_width, real_width=ctx.real_width,
             post_stmts=post_stmts,
             # A passed object that was PROJECTED to its parent part carries
@@ -2093,6 +2752,26 @@ def _dispatches_dynamically(binding: Any, obj: Any,
         return False
     if getattr(binding, 'non_overridable', False):
         return False
+    # A GENERIC binding names NO procedure of its own (F2018 R446: it names
+    # the specifics), so there is nothing here to dispatch TO: the procedure
+    # a reference reaches is one of the type's SPECIFIC bindings, and which
+    # one is decided from the arguments' types — statically, by
+    # ``select_generic_target`` — before the call is emitted.  The runtime
+    # table a dispatch looks the address up in is published per binding that
+    # NAMES a procedure (``cpp_ir.emitter._publish_poly_bindings`` skips a
+    # binding without a target), so a generic's own name is not a key it
+    # holds and a dispatch through one would find nothing.
+    #
+    # Claiming a generic here was not merely useless — the builder below
+    # then read the generic's empty ``target``, found no dummy list, and
+    # returned ``None``, so the reference fell PAST the static call form
+    # (which handles generics through ``bound_target``) into the ordinary
+    # member-access spelling and emitted the binding NAME as a struct field:
+    # ``this_.data->get_int`` against a struct declaring no such member
+    # (measured: gap_dg_allocate_with_source_6's ``this%get_int()`` and
+    # gap_dg_elemental_subroutine_11's generic call).
+    if not getattr(binding, 'target', ''):
+        return False
     from src.cpp_ir.cpp_types import (CppTemplateType as _CT,
                                       KIND_POLY as _KP,
                                       KIND_CLASS_DESC as _KCD)
@@ -2350,16 +3029,17 @@ def _lower_component_call(stmt: HirCall,
     ptr_expr = lower_expr(stmt.called_via, ctx)
     if ptr_expr is None:
         return None
+    post_stmts: List[CppStatement] = []
     extra_stmts, call_args, _ = _build_call_args(
         stmt, ctx, [], 0, void_ptr_signature=True,
         iface_descriptor_flags=iface_flags,
-        iface_decl=_iface_decl)
+        iface_decl=_iface_decl, post_stmts=post_stmts)
     call_expr = CppFunctionPtrCall(
         ptr_expr=ptr_expr, return_type="void",
         n_args=len(call_args), call_args=call_args)
     call_stmt = CppExprStmt(expr_obj=call_expr)
-    if extra_stmts:
-        return [CppCompound(stmts=extra_stmts + [call_stmt])]
+    if extra_stmts or post_stmts:
+        return [CppCompound(stmts=extra_stmts + [call_stmt] + post_stmts)]
     return [call_stmt]
 
 
@@ -2431,7 +3111,15 @@ def _bound_call_stmt(stmt: HirCall, target: str,
     """
     import dataclasses
     from src.hir.call_args import passed_object_dummy
+    from src.hir.bindings import binding_reaching
     obj = getattr(stmt.called_via, 'target', None)
+    # The spec is the BINDING DECLARATION's, and for a GENERIC that means the
+    # SPECIFIC the dispatch selected — see ``binding_reaching``.
+    from src.lowering.expr_hir import _type_bound_binding_on as _tbbo
+    _found = _tbbo(stmt.called_via, ctx)
+    binding = binding_reaching(
+        binding, target,
+        (ctx.struct_bindings or {}).get(_found[1], {}) if _found else {})
     params = bound_call_params(target, binding, ctx)
     pos = passed_object_dummy(binding, params)
     args = list(stmt.args)
@@ -2633,7 +3321,9 @@ def _build_call_expr(name: str, call_args: List[CppExpression],
 
 def _build_alt_return_stmts(call_expr: CppExpression, alt_returns: List[int],
                             extra_stmts: List[CppStatement],
-                            ctx: LowerContext) -> List[CppStatement]:
+                            ctx: LowerContext,
+                            post_stmts: Optional[List[CppStatement]] = None,
+                            ) -> List[CppStatement]:
     """Build the alternate-return dispatch statements for a call."""
     ret_var = "_f2c_ret"
     ret_decl = CppVarDecl(
@@ -2641,6 +3331,10 @@ def _build_alt_return_stmts(call_expr: CppExpression, alt_returns: List[int],
         type=CppFundamentalType(F2C_INTEGER_CTOR, ctx.int_width),
         init_expr=call_expr)
     alt_stmts: List[CppStatement] = [ret_decl]
+    # The call's own COPY-OUT (F2018 15.5.5.2) runs as part of the call and
+    # before any alternate-return branch transfers control.
+    if post_stmts:
+        alt_stmts.extend(post_stmts)
     for idx, lbl in enumerate(alt_returns, start=1):
         alt_stmts.append(CppIf(
             cond_obj=CppBinaryOp(
@@ -2835,7 +3529,8 @@ def lower_call(stmt: HirCall, ctx: LowerContext) -> Optional[List[CppStatement]]
                                  alt_return_index=bool(alt_returns))
 
     if alt_returns:
-        return _build_alt_return_stmts(call_expr, alt_returns, extra_stmts, ctx)
+        return _build_alt_return_stmts(call_expr, alt_returns, extra_stmts, ctx,
+                                       post_stmts=post_stmts)
 
     call_stmt = CppExprStmt(expr_obj=call_expr)
     if extra_stmts or post_stmts:
@@ -3180,11 +3875,41 @@ def _lower_elemental_call(name: str, stmt: HirCall,
     # Elemental: wrap the per-element ABI call in a loop.  Array args are
     # subscripted by the loop variable; scalars pass through unchanged.
     loop_var = CppVariableRef(name="_i")
-    call_args: List[CppExpression] = [CppF2CArg(
-        inner=(_elementalize_expr(a, ctx, loop_var, _operand_names)
-               if a is not None else _NULLPTR),
-        int_width=ctx.int_width, real_width=ctx.real_width)
-        for a in raw_args]
+    _defined_assign = bool(getattr(stmt, 'is_defined_assignment', False))
+    _alloc_loop: List[CppStatement] = []
+    if _defined_assign and len(raw_args) >= 2:
+        # F2018 10.2.1.3: an intrinsic DEFINED assignment to an
+        # ALLOCATABLE array makes the target the RHS's shape before any
+        # element is assigned.  Without it the loop below is bounded by
+        # ``size(left)`` — which is ZERO for a not-yet-allocated target — so
+        # the assignment to the elements never ran and the following test
+        # read elements that were never written (measured:
+        # gap_dg_defined_assignment_9's array block, whose ``left`` is
+        # unallocated when ``left = right`` executes).
+        #
+        # ``resize_like`` is the ALLOCATE-side operation that takes an
+        # operand's extents (the same helper the intrinsic array-assignment
+        # path uses), and it is a no-op-ish resize on an already-sized
+        # target.  The loop bound becomes the RHS's, which is what the
+        # standard's "the variable has the shape of the expression" means.
+        from src.abi.names import resize_like_fn_name as _rl
+        _tm = getattr(stmt, 'target', None) or raw_args[0]
+        _tname = (getattr(_tm, 'name', '') or '').lower()
+        _tsym = ctx.global_symbols.get(_tname) if _tname else None
+        if _tsym is not None and getattr(_tsym, 'is_allocatable', False):
+            _lhs = lower_expr(_tm, ctx) if _tm is not None else None
+            _rhs = lower_expr(raw_args[1], ctx)
+            if _lhs is not None and _rhs is not None:
+                _alloc_loop.append(CppExprStmt(expr_obj=CppFunctionCall(
+                    name=_rl(), args=[_lhs, _rhs])))
+                array_size_expr = _elemental_loop_size_expr(
+                    [raw_args[1]], ctx, _operand_names)
+    call_args: List[CppExpression] = [
+        _elemental_call_slot(
+            a, ctx, loop_var, _operand_names,
+            getattr(stmt.args[i], 'arg_abi', '') or ""
+            if i < len(stmt.args) else "")
+        for i, a in enumerate(raw_args)]
     # The loop body is the SAME ABI call the scalar path makes, so it takes
     # the SAME slot layout: a callee with a trailing OPTIONAL dummy is still
     # called with one void* slot per dummy, and an omitted one is an absent
@@ -3210,7 +3935,7 @@ def _lower_elemental_call(name: str, stmt: HirCall,
     # Elemental CALL must run the per-element call immediately.  f2c::ido
     # is a lazy implied-DO (it only executes when consumed by for_each),
     # so emit a plain for loop over the element indices instead.
-    return _prelude + [CppFor(
+    return _prelude + _alloc_loop + [CppFor(
         init=f"{default_int_type_name(ctx.int_width)} _i = 1",
         cond_obj=CppBinaryOp(
             left=CppVariableRef(name="_i"),

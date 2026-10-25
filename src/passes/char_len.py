@@ -24,6 +24,27 @@ from src.hir.nodes import (
 )
 
 
+def _written_key(node: Any) -> Any:
+    """The WRITTEN structure of an HIR expression, for equality of spelling.
+
+    ``HirExpr`` nodes compare field by field, ``source_loc`` included, so the
+    same specifier written on two lines (`len(x)` in two ALLOCATE statements)
+    is "different" — an artefact of where it was written, not of what it says.
+    Analysis state (``cpp_type``) is excluded for the same reason: it is what
+    later passes derived, not what the source stated.  Lists and plain values
+    are carried through so two specifiers can be compared as one tree.
+    """
+    import dataclasses as _dc
+    if isinstance(node, list):
+        return tuple(_written_key(x) for x in node)
+    if node is None or not _dc.is_dataclass(node):
+        return node
+    return (type(node).__name__,) + tuple(
+        (f.name, _written_key(getattr(node, f.name)))
+        for f in _dc.fields(node)
+        if f.name not in ("source_loc", "cpp_type"))
+
+
 class CharLenPass(Pass):
     """Detect CHARACTER*(*) parameters needing hidden length args."""
 
@@ -195,6 +216,17 @@ class CharLenPass(Pass):
             char_returns.add(hu.name.lower())
         spec = self._decl_len_spec(hu, result_name, gs)
         if spec is None:
+            # The DECLARATION states no length: it is DEFERRED
+            # (``CHARACTER(LEN=:), ALLOCATABLE``).  F2018 9.7.1.2 makes the
+            # ALLOCATE statement's type-spec the place that ESTABLISHES the
+            # allocated object's type parameters, so that specifier — not the
+            # declaration — is the result's element width.  A deferred-length
+            # array result therefore published nothing here, and the call site
+            # could not size its element width at all (measured:
+            # gap_dg_deferred_character_8's ``g``: "has a run-time CHARACTER
+            # result width but CharLenPass published no length specifier").
+            spec = self._alloc_len_spec(hu, result_name)
+        if spec is None:
             return
         key = hu.name.lower()
         if key in self._conflicting:
@@ -302,6 +334,55 @@ class CharLenPass(Pass):
                 return HirVariable(name=name)
             return None
         return None
+
+    @staticmethod
+    def _alloc_len_spec(hu: HirUnit, var_name: str) -> Optional[HirExpr]:
+        """The element width a unit's ALLOCATEs establish for its RESULT.
+
+        A ``CHARACTER(LEN=:), ALLOCATABLE`` result states no length in its
+        declaration — the length does not exist until the object is
+        allocated, and F2018 9.7.1.2 makes the ALLOCATE statement's
+        type-spec (``ALLOCATE (CHARACTER(LEN=expr) :: res(...))``) the point
+        that establishes the allocated object's type parameters.  That
+        specifier is therefore this result's element width, written in the
+        CALLEE's scope over its dummies exactly like a declared one, and the
+        call site renders it against the actuals it binds
+        (``lowering.expr_hir._result_len_for_caller``).
+
+        Published ONLY when the unit's allocations of the result AGREE on one
+        specifier.  Two paths allocating different widths state no single
+        width a call site could use, and an ALLOCATE written without a
+        type-spec leaves the length unstated altogether; in both cases the
+        honest answer is ``None`` and the call site keeps its loud refusal
+        rather than sizing the width by whichever statement came first.
+
+        "Agree" is the WRITTEN expression's structure (``_written_key``): the
+        same specifier written on two different lines carries two different
+        source locations and would otherwise compare unequal.
+        """
+        from src.hir.nodes import HirAllocate, CONSTRUCT_BODY_ATTRS
+        if not var_name:
+            return None
+        specs: List[Optional[HirExpr]] = []
+
+        def _scan(body: List[HirStmt]) -> None:
+            for stmt in body or []:
+                if isinstance(stmt, HirAllocate):
+                    for alloc in stmt.allocations:
+                        if (alloc.name or "").lower() == var_name:
+                            specs.append(alloc.char_len)
+                for attr in CONSTRUCT_BODY_ATTRS:
+                    nested = getattr(stmt, attr, None)
+                    if isinstance(nested, list):
+                        _scan(nested)
+
+        _scan(hu.body)
+        if not specs or any(s is None for s in specs):
+            return None
+        key = _written_key(specs[0])
+        if any(_written_key(s) != key for s in specs[1:]):
+            return None
+        return specs[0]
 
     def _scan_dummy_len_specs(self, hu: HirUnit,
                               out: Dict[str, Dict[str, HirExpr]],

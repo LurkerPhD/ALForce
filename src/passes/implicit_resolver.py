@@ -65,10 +65,17 @@ class ImplicitResolverPass(Pass):
         # "is the object on the left of ``=>`` a PROCEDURE pointer?"
         # (``_proc_designator_names``).
         self._gs: Any = None
+        # ``{type name: HirStructureDef}`` for this run — the declaration a
+        # procedure-pointer COMPONENT is asked of (``hir.struct_members``).
+        # Built once from the HIR this pass already walks; no pass-aware
+        # reader exists yet at pass 6 (expressions are typed at pass 28).
+        self._struct_defs: dict = {}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         self._dc = DiagnosticCollector()
         self._gs = ctx.global_symbols
+        from src.hir.struct_members import structure_defs as _sdefs
+        self._struct_defs = _sdefs(ctx.hir_units)
         cray_ptr_names = self._collect_cray_ptr_names(ctx)
 
         implicit_types: Dict[tuple, Dict[str, CppType]] = {}
@@ -392,7 +399,7 @@ class ImplicitResolverPass(Pass):
             rules, flags, cray_ptr_names, hu, first_locs,
             unit_defined_procs=_own_procs,
             designator_only=self._proc_designator_names(
-                hu, self._gs))
+                hu, self._gs, self._struct_defs))
         self._type_implicit_params(hu, unit_types, rules, flags)
         # A name that is already DECLARED — in this unit, or in a host or
         # module it is associated with — has a binding of its own, and
@@ -633,7 +640,8 @@ class ImplicitResolverPass(Pass):
         return procs
 
     @staticmethod
-    def _proc_designator_names(hu: HirUnit, gs: Any) -> Set[str]:
+    def _proc_designator_names(hu: HirUnit, gs: Any,
+                               defs: Any = None) -> Set[str]:
         """Names written as the TARGET of a procedure-pointer assignment.
 
         ``p => abs`` associates the pointer p with the procedure ABS
@@ -659,16 +667,18 @@ class ImplicitResolverPass(Pass):
                             file_id=hu.file_id or "")
         try:
             out |= ImplicitResolverPass._designators_in_body(
-                getattr(hu, 'body', None), gs)
+                getattr(hu, 'body', None), gs, defs)
         finally:
             gs.set_current_unit_context(_saved)
 
         for child in getattr(hu, 'contains', None) or []:
-            out |= ImplicitResolverPass._proc_designator_names(child, gs)
+            out |= ImplicitResolverPass._proc_designator_names(child, gs,
+                                                              defs)
         return out
 
     @staticmethod
-    def _designators_in_body(body: Any, gs: Any) -> Set[str]:
+    def _designators_in_body(body: Any, gs: Any, defs: Any = None
+                             ) -> Set[str]:
         """The procedure DESIGNATOR names of one unit body (see above)."""
         out: Set[str] = set()
 
@@ -680,16 +690,31 @@ class ImplicitResolverPass(Pass):
                     _lhs = (getattr(stmt, 'pointer_name', '') or '').lower()
                     _sym = gs.lookup(_lhs) if _lhs else None
                     # A MEMBER target (``x%p => cos``) names no variable: the
-                    # object on the left is a procedure-pointer COMPONENT,
-                    # whose resolved type is a code address
-                    # (``is_procedure_cpp_type``) — the same answer the
-                    # lowering's member rule reads.
-                    from src.hir.type_identity import (
-                        is_procedure_cpp_type as _ipc)
-                    _member_proc = (
-                        getattr(stmt, 'pointer_target', None) is not None
-                        and _ipc(getattr(stmt.pointer_target, 'cpp_type',
-                                         None)))
+                    # object on the left is a procedure-pointer COMPONENT.
+                    # Its declaration is what says so, and this pass runs
+                    # BEFORE any expression is typed (pass 6; the typer is
+                    # pass 28), so ``pointer_target.cpp_type`` is still None
+                    # here and cannot answer — reading it made every such
+                    # assignment look like a data one, the RHS ``cos`` was
+                    # then counted as a variable reference and implicitly
+                    # typed, and the association stored the address of that
+                    # phantom local (measured: gap_dg_proc_ptr_comp_45,
+                    # ``template%obs1_int => cos`` SIGSEGV at a stack address).
+                    from src.hir.struct_members import (
+                        member_is_procedure_pointer as _mpp)
+                    _pt = getattr(stmt, 'pointer_target', None)
+                    # The base's DECLARED type, read from the SYMBOL TABLE:
+                    # an expression node carries no type until the typer runs
+                    # (pass 28), but the symbol's ``cpp_type`` is recorded by
+                    # the declaration walk that already ran.
+                    _base = getattr(_pt, 'target', None)
+                    _base_nm = (getattr(_base, 'name', '') or '').lower()
+                    _base_sym = gs.lookup(_base_nm) if _base_nm else None
+                    _member_proc = bool(
+                        _pt is not None and getattr(_pt, 'member', None)
+                        and _mpp(defs or {},
+                                 getattr(_base_sym, 'cpp_type', None),
+                                 _pt.member))
                     if _member_proc or (
                             _sym is not None
                             and getattr(_sym, 'is_proc_pointer', False)):

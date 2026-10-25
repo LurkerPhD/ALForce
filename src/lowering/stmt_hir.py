@@ -21,10 +21,10 @@ from src.cpp_ir.expressions import (
     CppExpression, CppBinaryOp, CppVariableRef, CppLiteral,
     CppFunctionCall, CppStringLiteral,
     CppFortranArrayRef, CppInitializerList, CppAddrOf,
-    CppSliceRef, CppSliceRange, CppRowRef, CppColRef,
+    CppSliceRef, CppSliceRange, CppRowRef, CppColRef, CppSubstringRef,
     CppArrayRef, CppMethodCall, CppTemplateInstantiation,
-    CppF2CAbiCall, CppFunctionPtrCall,
-    is_one_literal,
+    CppF2CAbiCall, CppFunctionPtrCall, CppMemberAccess,
+    is_one_literal, CppUnaryOp,
 )
 from src.cpp_ir.cpp_types import (
     CppFundamentalType, CppArrayType, CppTemplateType, CppNamedType, CppType,
@@ -35,14 +35,15 @@ from src.cpp_ir.cpp_types import (
     is_scalar_descriptor_type, is_ptr_array_descriptor_type,
 )
 from src.type_mapping import ARR_TEMPLATE, TypeMappingFlags, arr_type_name
-from src.hir.owning import owning_descriptor_type
+from src.hir.owning import (owning_descriptor_type,
+                            is_scalar_owning_descriptor)
 from src.hir.nodes import (
     HirExpr, HirAssignment, HirCall, HirIf, HirDoLoop, HirGoto,
     HirReturn, HirStop, HirContinue, HirDeclaration, HirIoStmt,
     HirArithmeticIf, HirSelectCase, HirSelectType, HirDataStmt,
     HirAllocate,
     HirDeallocate, HirWhere, HirForall,
-    HirPointerAssignment, HirNullify, HirCycle, HirExit,
+    HirPointerAssignment, HirNullify, HirCycle, HirExit, HirBlockEnd,
     HirCppDirective, HirOmpDirective, HirStmt, HirUnit,
     HirVariable, HirArrayRef, HirSubstringRef, HirBinaryOp,
     HirUnaryOp, HirFunctionCall, HirCallArg, HirImpliedDo, HirLiteral,
@@ -74,7 +75,6 @@ from src.abi.names import (
 # ═══════════════════════════════════════════════════════════════════
 # Main dispatcher
 # ═══════════════════════════════════════════════════════════════════
-
 
 def _calsig(ctx, name, module: str = ""):
     """The callee's signature record through the ONE owner-aware reader.
@@ -132,7 +132,6 @@ def lower_stmt(stmt: HirStmt, hu: HirUnit, ctx: LowerContext, declared: Dict[str
                 s.source_loc = src_loc
     return stmts
 
-
 def _lower_stmt_impl(stmt: HirStmt, hu: HirUnit, ctx: LowerContext, declared: Dict[str, Any],
                      call_lowerer: Optional[Callable[[HirCall, LowerContext], Optional[List[CppStatement]]]] = None,
                      flow_info: Optional[Dict[Any, Any]] = None) -> Optional[List[CppStatement]]:
@@ -177,7 +176,6 @@ _StmtLowerer = Callable[
 
 _LOWER_DISPATCH: Dict[type, _StmtLowerer] = {}
 
-
 def _dispatch_call(stmt: HirCall, hu: HirUnit, ctx: LowerContext, declared: Dict[str, Any],
                    call_lowerer: Optional[Callable[[HirCall, LowerContext], Optional[List[CppStatement]]]],
                    flow_info: Optional[Dict[Any, Any]]) -> Optional[List[CppStatement]]:
@@ -217,14 +215,16 @@ def _lower_poly_assignment(stmt: HirAssignment, tgt: CppExpression,
         # type (F2018 11.1.3), so this is an ordinary assignment to that
         # type — not a store into the descriptor.
         return None
+    from src.lowering.expr_hir import _is_array_value_expr as _iave
     stmt_out = _poly_assign_stmt(tgt, getattr(stmt.target, 'cpp_type', None),
                                  val, getattr(stmt.value, 'cpp_type', None),
-                                 getattr(stmt.value, 'name', ''))
+                                 getattr(stmt.value, 'name', ''),
+                                 val_is_array=_iave(stmt.value, ctx))
     return [stmt_out] if stmt_out is not None else None
 
-
 def _poly_assign_stmt(tgt: CppExpression, tgt_type: Any, val: CppExpression,
-                      val_type: Any, val_name: str = "") -> Optional[CppStatement]:
+                      val_type: Any, val_name: str = "",
+                      val_is_array: bool = False) -> Optional[CppStatement]:
     """The ONE spelling of "store a value into a ``CLASS(*)`` entity".
 
     Shared by intrinsic assignment and by ALLOCATE's ``SOURCE=`` copy: both
@@ -274,8 +274,20 @@ def _poly_assign_stmt(tgt: CppExpression, tgt_type: Any, val: CppExpression,
             f"tag, and '{val_name or 'the value'}' has a type this build "
             "cannot tag")
     tag_expr, _kind = parsed
-    from src.cpp_ir.cpp_types import CppArrayType
+    from src.cpp_ir.cpp_types import CppArrayType, CppTemplateType as _CTm, \
+        KIND_CLASS_DESC as _KCDm
     if isinstance(tgt_type, CppArrayType):
+        _tel = tgt_type.element_type
+        if isinstance(_tel, _CTm) and _tel.kind == _KCDm:
+            # A FINITE polymorphic array states its element type, so a
+            # SCALAR value is assigned to every element (F2018 10.2.1.3) —
+            # the same expansion a monomorphic array performs.  Handing it to
+            # the array form instead asked the descriptor to read a scalar as
+            # an array (measured: gap_dg_dependency_53's ``c = t(13)``).
+            if not val_is_array and not isinstance(val_type, CppArrayType):
+                return CppExprStmt(expr_obj=CppMethodCall(
+                    target=tgt, method="assign_scalar",
+                    args=[val, CppLiteral(value=tag_expr)]))
         return CppExprStmt(expr_obj=CppMethodCall(
             target=tgt, method="assign_from",
             args=[val, CppLiteral(value=tag_expr)]))
@@ -283,7 +295,6 @@ def _poly_assign_stmt(tgt: CppExpression, tgt_type: Any, val: CppExpression,
     return CppExprStmt(expr_obj=CppFunctionCall(
         name=_poly_assign_fn(),
         args=[tgt, val, CppLiteral(value=tag_expr)]))
-
 
 def _is_ptr_array_designator(target: Optional[HirExpr],
                              ctx: LowerContext) -> bool:
@@ -308,7 +319,6 @@ def _is_ptr_array_designator(target: Optional[HirExpr],
     else:
         t = getattr(target, 'cpp_type', None)
     return isinstance(t, CppTemplateType) and t.kind == KIND_PTR_ARRAY
-
 
 def _lower_hir_assign(stmt: HirAssignment, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower HirAssignment to CppExprStmt."""
@@ -443,8 +453,43 @@ def _lower_hir_assign(stmt: HirAssignment, ctx: LowerContext) -> Optional[List[C
         # materialized value takes (``to_array_like``).
         val = _materialize_generator_operand(val, side=stmt.target, ctx=ctx)
 
-    return [CppExprStmt(expr_obj=CppBinaryOp(left=tgt, op=" = ", right=val))]
+    # ── A CONFORMING assignment: the target has no ALLOCATABLE attribute ──
+    #
+    # F2018 10.2.1.3's re-establishing assignment is stated for an
+    # ALLOCATABLE VARIABLE; where the target is not one, 10.2.2 makes the
+    # statement conform to the target it already has — its shape AND its
+    # length type parameter.  The attribute, not the type, is what decides:
+    # ``associate (y => x)`` gives the name the selector's TYPE and none of
+    # its attributes (F2018 11.1.3.2), and the bridge FLATTENS the name into
+    # the selector's reference, so the symbol table necessarily answers with
+    # the selector's ALLOCATABLE.  ``HirVariable.via_assoc`` is the fact the
+    # HIR still carries for exactly this statement.
+    #
+    # Measured against both reference compilers (byte-identical goldens):
+    # ``associate (y => x); y = ['abcd']`` over a len-3 ``x`` leaves LEN(x) 3
+    # and the value 'abc'; we re-lengthed it to 4 (gap_dg_deferred_character_21,
+    # exit 0 with the one integer wrong).
+    if isinstance(stmt.target, HirVariable) \
+            and getattr(stmt.target, 'via_assoc', ''):
+        _assoc_sym = ctx.global_symbols.get(stmt.target.name.lower())
+        from src.cpp_ir.cpp_types import (CppArrayType as _CATc,
+                                          CppStringType as _CSc)
+        _assoc_t = (getattr(stmt.target, 'cpp_type', None)
+                    or getattr(_assoc_sym, 'cpp_type', None))
+        _elem = (getattr(_assoc_t, 'element_type', None)
+                 if isinstance(_assoc_t, _CATc) else None)
+        # Deliberately narrow: the divergence this statement has is the
+        # CHARACTER length one, and ``assign_conforming`` is stated for the
+        # packed-CHARACTER descriptor.  Any other element type keeps the
+        # ordinary assignment this branch has always emitted, so the change
+        # cannot reach a shape this round did not measure.
+        if isinstance(_elem, _CSc) or (
+                isinstance(_elem, CppNamedType)
+                and 'fstring' in (getattr(_elem, 'name', '') or '')):
+            return [CppExprStmt(expr_obj=CppMethodCall(
+                target=tgt, method="assign_conforming", args=[val]))]
 
+    return [CppExprStmt(expr_obj=CppBinaryOp(left=tgt, op=" = ", right=val))]
 
 def _assignment_value_may_read_target(stmt: HirAssignment,
                                       ctx: LowerContext) -> bool:
@@ -483,7 +528,6 @@ def _assignment_value_may_read_target(stmt: HirAssignment,
     if sym is None or not getattr(sym, 'is_array', False):
         return False
     return _expr_mentions_variable(stmt.value, tname)
-
 
 def _expr_mentions_variable(node: Any, name: str, depth: int = 0) -> bool:
     """True when the expression tree *node* mentions the VARIABLE *name*.
@@ -524,7 +568,6 @@ def _expr_mentions_variable(node: Any, name: str, depth: int = 0) -> bool:
 # operator.  `.EQ.`-style logicals and `**` are absent on purpose: they have
 # no compound C++ form or do not mean the same thing.
 _COMPOUND_OPS = {"+": "+", "-": "-", "*": "*", "/": "/"}
-
 
 def _whole_array_compound_candidate(stmt: HirAssignment,
                                     ctx: LowerContext) -> bool:
@@ -590,7 +633,6 @@ def _whole_array_compound_candidate(stmt: HirAssignment,
         return False
     return True
 
-
 def _has_ranged_subscript(node: Any) -> bool:
     """True when ``node`` reads a section (an array ref with a range index).
 
@@ -613,7 +655,6 @@ def _has_ranged_subscript(node: Any) -> bool:
     if isinstance(node, (list, tuple)):
         return any(_has_ranged_subscript(i) for i in node)
     return False
-
 
 def _collect_hir_array_names(node: Any, out: Set[str]) -> None:
     """Collect lower-cased names of every array reference under ``node``.
@@ -640,7 +681,6 @@ def _collect_hir_array_names(node: Any, out: Set[str]) -> None:
         for item in node:
             _collect_hir_array_names(item, out)
 
-
 def _is_slice_assign(stmt: HirAssignment) -> bool:
     """True when the assignment target is an array/substring slice."""
     from src.hir.nodes import HirArrayRef, HirSubstringRef
@@ -650,12 +690,10 @@ def _is_slice_assign(stmt: HirAssignment) -> bool:
         return stmt.target.start is not None or stmt.target.end is not None
     return False
 
-
 def _flat_size_expr(extents: List[str]) -> str:
     """Total element count expression from per-dimension extents."""
     parts = [e for e in extents if e]
     return " * ".join(parts) if parts else "1"
-
 
 def _resolve_module_array_target(stmt: HirAssignment, ctx: LowerContext) -> Optional[tuple]:
     """Resolve a whole-array assignment target to module-scoped storage.
@@ -716,7 +754,6 @@ def _resolve_module_array_target(stmt: HirAssignment, ctx: LowerContext) -> Opti
     if sym is None or not _is_nat_desc(sym.cpp_type):
         return None
     return (own_ref.name, own_ref.module_name, sym.cpp_type, None)
-
 
 def _lower_module_array_whole_assign(
         stmt: HirAssignment, ctx: LowerContext) -> Optional[List[CppStatement]]:
@@ -820,7 +857,6 @@ def _lower_module_array_whole_assign(
         incr=f"++{loop_var}",
         body=bcast_body)]
 
-
 def _rhs_is_array_valued(value: HirExpr, ctx: LowerContext) -> bool:
     """True when an assignment RHS expression is array-valued (whole-array
     copy into the target) rather than a scalar (broadcast to every element).
@@ -865,7 +901,6 @@ def _rhs_is_array_valued(value: HirExpr, ctx: LowerContext) -> bool:
         return bool(info is not None and isinstance(info.get("cpp_type"), _ArrT))
     return isinstance(getattr(value, "cpp_type", None), _ArrT)
 
-
 def _lower_assign_stmt(stmt: HirAssignment, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower ``ASSIGN label TO var`` to a label assignment."""
     from src.hir.nodes import HirVariable
@@ -890,7 +925,6 @@ def _lower_assign_stmt(stmt: HirAssignment, ctx: LowerContext) -> Optional[List[
     assign_var = f"_f2c_assign_{raw_name}"
     return [CppExprStmt(expr_obj=CppBinaryOp(
         left=CppVariableRef(name=assign_var), op=" = ", right=val))]
-
 
 def _lower_func_ret_call(stmt: HirAssignment, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower a CHARACTER/array-valued function return (void call + LHS buffer)."""
@@ -979,7 +1013,6 @@ def _lower_func_ret_call(stmt: HirAssignment, ctx: LowerContext) -> Optional[Lis
             op=" = ", right=call_expr))]
     return [CppExprStmt(expr_obj=call_expr)]
 
-
 def _rename_ret_target(stmt: HirAssignment, tgt: CppExpression, ctx: LowerContext) -> CppExpression:
     """Rename a function-result assignment target to the ``_ret_`` variable.
 
@@ -1005,7 +1038,6 @@ def _rename_ret_target(stmt: HirAssignment, tgt: CppExpression, ctx: LowerContex
         return CppVariableRef(name=ret)
     return tgt
 
-
 def _char_literal_single_quote(stmt: HirAssignment, val: CppExpression, ctx: LowerContext) -> CppExpression:
     """char ← single-char string literal: emit ``'c'`` instead of ``\"c\"``."""
     from src.hir.nodes import HirVariable
@@ -1028,7 +1060,6 @@ def _char_literal_single_quote(stmt: HirAssignment, val: CppExpression, ctx: Low
             if body is not None:
                 return CppLiteral(value=f"'{body}'", lit_type="CHAR")
     return val
-
 
 def _lower_hir_stmt_func(stmt: HirAssignment, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower a statement function definition to a CppLambda."""
@@ -1080,7 +1111,6 @@ def _lower_hir_stmt_func(stmt: HirAssignment, ctx: LowerContext) -> Optional[Lis
         body=[CppReturn(value_expr=val_expr)],
         return_type=CppFundamentalType("auto", 0),
     )]
-
 
 def _lower_simple_substring_assign(stmt: HirAssignment, tgt: HirSubstringRef, ctx: LowerContext, lo: CppExpression, hi: CppExpression,
                                   lo_s: str, hi_s: str) -> Optional[List[CppStatement]]:
@@ -1144,7 +1174,6 @@ def _lower_simple_substring_assign(stmt: HirAssignment, tgt: HirSubstringRef, ct
             name=sname, lo=lo, hi=hi, value=val_expr))]
     return _lower_nonstring_substring_assign(
         stmt, tgt, ctx, sym, sname, val_expr, lo_s, hi_s, loop_var)
-
 
 def _lower_strided_ctor_write_1d(stmt: HirAssignment, ctx: LowerContext, sym: Any, sname: str, mod: Optional[str],
                                  lo_s: str, hi_s: str, step_s: str) -> Optional[List[CppStatement]]:
@@ -1238,7 +1267,6 @@ def _lower_strided_ctor_write_1d(stmt: HirAssignment, ctx: LowerContext, sym: An
         right=CppInitializerList(elements=[
             CppLiteral(value=v) for v in val_strs])))]
 
-
 def _resolve_numeric_slice_bounds(tgt: HirSubstringRef, sym: Any, ctx: LowerContext, lo_s: str, hi_s: str,
                                   sname: str = "", mod: str = "") -> tuple:
     """Resolve the final lo/hi/step strings for a 1-D numeric array-section
@@ -1312,7 +1340,6 @@ def _resolve_numeric_slice_bounds(tgt: HirSubstringRef, sym: Any, ctx: LowerCont
                                            step_s)
     return lo_s, hi_s, step_s
 
-
 def _deferred_section_bound(sname: str, mod: str, which: str,
                             ctx: LowerContext,
                             step_s: Optional[str]) -> str:
@@ -1370,7 +1397,6 @@ def _is_compile_time_constant(rendered: Optional[str]) -> bool:
     compact = re.sub(r"\s+", "", s)
     return bool(re.match(r"^[+-]?\d+(\.\d+)?([eE][+-]?\d+)?$", compact))
 
-
 def _step_sign_class(step_s: Optional[str]) -> str:
     """Classify a rendered slice/DO step string's direction.
 
@@ -1402,7 +1428,6 @@ def _step_sign_class(step_s: Optional[str]) -> str:
             return "neg"
     return "runtime"
 
-
 def _section_step_cond(loop_var: str, hi_s: str, step_s: str) -> CppExpression:
     """Loop-condition CppExpression for a hand-emitted section write loop.
 
@@ -1426,7 +1451,6 @@ def _section_step_cond(loop_var: str, hi_s: str, step_s: str) -> CppExpression:
             f"(({step_s}) > 0 ? {loop_var} <= ({hi_s}) : "
             f"{loop_var} >= ({hi_s}))"))
     return CppBinaryOp(left=lv, op=" <= ", right=hi)
-
 
 def _lower_nonstring_substring_assign(stmt: HirAssignment, tgt: HirSubstringRef, ctx: LowerContext, sym: Any,
                                       sname: str, val_expr: CppExpression, lo_s: str, hi_s: str,
@@ -1750,14 +1774,35 @@ def _lower_substring_assign(stmt: HirAssignment, tgt: HirExpr, ctx: LowerContext
             # reached through its descriptor (``e%arr(1:3) = x`` is
             # ``e->arr({1, 3}) = x``).  ``.`` is a compile error against
             # ``f2c::scalar_ptr<T>``.  Same HIR flag as the read paths.
-            _base_op = "->" if getattr(tgt, 'via_pointer', False) else "."
+            #
+            # A POLYMORPHIC base reaches its component through the
+            # DESCRIPTOR's ``data`` first, exactly as the read path does: the
+            # components of a ``class(t)`` object are the DECLARED type's
+            # (F2018 7.5.1) and the declared type's object is what the
+            # descriptor designates.  Reading only ``via_pointer`` here made
+            # this writer and ``expr_hir._lower_member_section`` disagree
+            # about the SAME section — the read emitted
+            # ``…element_as<t>(1,1).data->cl`` and the write emitted
+            # ``…element_as<t>(1,1).cl({2, 3})``, i.e. a member of
+            # ``f2c::class_desc<t>``, which has none (measured:
+            # gap_dg_pointer_array_component_3's ``cls(1,1)%CL(2:3) = [2,1]``).
+            # One predicate, both renderers — ``member_base_is_polymorphic``
+            # is the authority the read path already asks.
+            from src.hir.owning import (
+                member_base_is_polymorphic as _mbp_sec_w)
+            _poly_w = _mbp_sec_w(tgt.target, ctx.global_symbols.get)
+            _base_s = tgt_expr.render()
+            if _poly_w:
+                _base_s = f"{_base_s}.data"
+            _base_op = "->" if (_poly_w
+                                or getattr(tgt, 'via_pointer', False)) else "."
             # The component's C++ FIELD spelling, escaped by the same ONE
             # mangler the struct definition and the read paths use (see
             # expr_hir._lower_member_access).  ``tgt.name`` stays the Fortran
             # component name for the metadata lookups below; only the emitted
             # identifier is escaped — a write to ``x%int(1:2)`` must name the
             # field the struct actually declares.
-            base = (f"{tgt_expr.render()}{_base_op}"
+            base = (f"{_base_s}{_base_op}"
                     f"{_safe_ident(tgt.name)}")
             member_lo_s = lo.render() if hasattr(lo, 'render') else str(lo)
             member_hi_s = hi.render() if hasattr(hi, 'render') else str(hi)
@@ -1964,7 +2009,6 @@ def _lower_substring_assign(stmt: HirAssignment, tgt: HirExpr, ctx: LowerContext
     return _lower_simple_substring_assign(
         stmt, tgt, ctx, lo, hi, elem_lo_s, elem_hi_s)
 
-
 def _lower_external_array_slice_assign(
         stmt: HirAssignment, tgt: Union[HirArrayRef, HirSubstringRef],
         ctx: LowerContext, lo: CppExpression, hi: CppExpression,
@@ -2116,8 +2160,6 @@ def _lower_external_array_slice_assign(
         name=_rn("raw_array_slice_write"),
         args=_hdr + [val]))]
 
-
-
 def _make_cross_dim_replacer(covered_dims: Any, lv: Optional[str]
                              ) -> Callable[[Optional[HirExpr]], Optional[HirExpr]]:
     def _replace(expr: Optional[HirExpr]) -> Optional[HirExpr]:
@@ -2140,7 +2182,6 @@ def _make_cross_dim_replacer(covered_dims: Any, lv: Optional[str]
             return HirUnaryOp(op=expr.op, operand=_replace(expr.operand))
         return expr
     return _replace
-
 
 def _lv_for_section(rhs_idx: Any, lv: str, lhs_lo: Optional[HirExpr]) -> HirExpr:
     """``lv`` (running the LHS range) → the RHS section's own index.
@@ -2177,7 +2218,6 @@ def _lv_for_section(rhs_idx: Any, lv: str, lhs_lo: Optional[HirExpr]) -> HirExpr
                               right=HirBinaryOp(op="-", left=rhs_lo,
                                                 right=_one()))
     return lv_expr
-
 
 def _make_range_replacer(dim_pos: int, lv: str, lhs_lo: Optional[HirExpr] = None
                          ) -> Callable[[Optional[HirExpr]], Optional[HirExpr]]:
@@ -2253,7 +2293,6 @@ def _make_range_replacer(dim_pos: int, lv: str, lhs_lo: Optional[HirExpr] = None
         return expr
     return _replace_ranges
 
-
 def _hir_is_literal_one(expr: Optional[HirExpr]) -> bool:
     """True when a HIR step expression is structurally the integer 1.
 
@@ -2267,7 +2306,6 @@ def _hir_is_literal_one(expr: Optional[HirExpr]) -> bool:
         except (TypeError, ValueError):
             return False
     return isinstance(expr, int) and expr == 1
-
 
 def _nest_slice_loops(loop_vars: List[tuple], inner_body: List[CppStatement], int_width: int) -> List[CppStatement]:
     """Nest CppFor loops from innermost to outermost for slice assignment.
@@ -2335,7 +2373,6 @@ def _nest_slice_loops(loop_vars: List[tuple], inner_body: List[CppStatement], in
     # statement's identically-named bound local could be deduped against
     # this one while its references bind these values.
     return [CppCompound(stmts=pre + result_loop)]
-
 
 def _lower_descriptor_array_slice_assign(
         tgt: HirArrayRef, stmt: HirAssignment, ctx: LowerContext,
@@ -2406,7 +2443,6 @@ def _lower_descriptor_array_slice_assign(
                               slices=slice_args, descriptor_slice=True)
     return [CppExprStmt(expr_obj=CppBinaryOp(
         left=desc_target, op=" = ", right=val))]
-
 
 def _lower_single_range_ctor_raw_write(
         tgt: HirArrayRef, tgt_name: str, range_indices: List[Any], stmt: HirAssignment, ctx: LowerContext, is_bare: bool, ext_info: Any,
@@ -2552,7 +2588,6 @@ def _lower_single_range_ctor_raw_write(
         left=ref, op=" = ",
         right=CppInitializerList(elements=[
             CppLiteral(value=v) for v in val_strs])))]
-
 
 def _lower_array_slice_loops(tgt: HirArrayRef, range_indices: List[Any], stmt: HirAssignment, ctx: LowerContext) -> Optional[List[CppStatement]]:
     # A USE-imported external-module EXPLICIT-shape array is a bare C array
@@ -3068,6 +3103,35 @@ def _lower_array_slice_loops(tgt: HirArrayRef, range_indices: List[Any], stmt: H
             return [CppCompound(stmts=pre + nested)]
     return _nest_slice_loops(loop_vars, inner_body, ctx.int_width)
 
+def _target_has_vector_subscript(tgt: Any, ctx: LowerContext) -> bool:
+    """True when a subscript of *tgt* is a VECTOR SUBSCRIPT (a set of positions).
+
+    F2018 9.5.3.3: a subscript that is an array designates a SET of elements,
+    so the reference is not a triplet and not a single position.  The test is
+    the TYPED HIR's — the subscript's own ``cpp_type`` is an array — the same
+    authority ``_lower_array_ref`` asks when it decides to route the reference
+    to the gather/scatter helper, so the statement path and the expression
+    path cannot disagree about which subscripts are vector ones.
+
+    A subscript written as a RANGE (a ``[lo, hi, step]`` list) is not
+    array-valued here: it is the triplet form, which the section machinery
+    handles.
+    """
+    for _idx in getattr(tgt, 'indices', None) or ():
+        if isinstance(_idx, (list, tuple)):
+            continue
+        if isinstance(getattr(_idx, 'cpp_type', None), CppArrayType):
+            return True
+        # An index that is a bare ARRAY NAME whose declared type the pass
+        # sequence has not attached is still a vector subscript — ask the
+        # symbol table, the authority the *declaration* lives in.
+        _nm = getattr(_idx, 'name', None)
+        if _nm:
+            _sym = ctx.global_symbols.get(str(_nm).lower())
+            if _sym is not None and getattr(_sym, 'is_array', False):
+                return True
+    return False
+
 
 def _lower_hir_slice_assign(stmt: HirAssignment, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower array slice assignment to nested CppFor loops.
@@ -3100,6 +3164,33 @@ def _lower_hir_slice_assign(stmt: HirAssignment, ctx: LowerContext) -> Optional[
     if not range_indices:
         return None
 
+    # ── A VECTOR SUBSCRIPT in the target ──
+    # ``a(:, v)`` with ``integer :: v(:)`` states the SET of elements the
+    # index lists name (F2018 9.5.3.3), and it is a reference in its own
+    # right — not a triplet, so neither the ``.row()``/``.col()`` proxies (one
+    # ``int`` position each) nor the per-element loop below (which substitutes
+    # only RANGE dimensions, and would hand the whole index array to the
+    # element accessor) can state it.
+    #
+    # The runtime already writes it: ``vector_subscript_ref(base, sel...)`` is
+    # the scatter mirror of the gather, and ``_lower_array_ref`` already
+    # builds exactly that call — with the same per-dimension selector
+    # spelling the READ path uses — whenever ``in_assign_target`` says this is
+    # a target.  So this is not a second construction of the same call; it is
+    # the one construction, reached from the statement path that used to
+    # intercept the statement before the reference could be lowered.
+    if _target_has_vector_subscript(tgt, ctx):
+        _saved_vs = ctx.in_assign_target
+        ctx.in_assign_target = True
+        try:
+            _vs_tgt = lower_expr(tgt, ctx)
+        finally:
+            ctx.in_assign_target = _saved_vs
+        _vs_val = lower_expr(stmt.value, ctx)
+        if _vs_tgt is not None and _vs_val is not None:
+            return [CppExprStmt(expr_obj=CppBinaryOp(
+                left=_vs_tgt, op=" = ", right=_vs_val))]
+
     # ── 1D slice with array constructor RHS → use slice() + initializer list ──
     if len(range_indices) == 1:
         tgt_name = tgt.name.lower()
@@ -3115,7 +3206,6 @@ def _lower_hir_slice_assign(stmt: HirAssignment, ctx: LowerContext) -> Optional[
     # ── Build nested loops from outermost to innermost ──
     return _lower_array_slice_loops(tgt, range_indices, stmt, ctx)
 
-
 def _hir_bound_same(x: Any, y: Any) -> bool:
     """Compare two range-bound expressions, treating a None (full-range
     ``:`` marker) as compatible with an explicit literal ``1`` (the lower
@@ -3129,7 +3219,6 @@ def _hir_bound_same(x: Any, y: Any) -> bool:
     if xv is not None and yv is not None:
         return str(xv) == str(yv)
     return x == y
-
 
 def _hir_refs_same_ref(a: Any, b: Any) -> bool:
     """True when two HIR refs name the same element/section of the same array."""
@@ -3163,7 +3252,6 @@ def _hir_refs_same_ref(a: Any, b: Any) -> bool:
                 and a.step == b.step)
     return False
 
-
 def _hir_refs_name(expr: Any, name: str) -> bool:
     """True when ``expr``'s subtree references array ``name`` (alias-safety)."""
     name = name.lower()
@@ -3191,8 +3279,6 @@ def _hir_refs_name(expr: Any, name: str) -> bool:
     if isinstance(expr, (list, tuple)):
         return any(_hir_refs_name(i, name) for i in expr)
     return False
-
-
 
 def _hir_expr_refs_var(expr: Any, varname: str) -> bool:
     """True when expr references HIR variable ``varname`` (a loop var)."""
@@ -3248,7 +3334,6 @@ def _hir_scalar_arr_accesses(expr: Any, avoid_vars: Any) -> List[HirArrayRef]:
         if not any(f == u for u in uniq):
             uniq.append(f)
     return uniq
-
 
 def _hir_has_fullrange_section_read(expr: Any) -> bool:
     """True when ``expr`` reads an array FULL-RANGE section — a ranged index
@@ -3307,7 +3392,6 @@ def _hir_has_fullrange_section_read(expr: Any) -> bool:
     walk(expr)
     return found
 
-
 def _hir_is_section_ref(expr: Any) -> bool:
     """True when ``expr`` is an array reference with at least one ranged index.
 
@@ -3319,7 +3403,6 @@ def _hir_is_section_ref(expr: Any) -> bool:
     if not isinstance(expr, HirArrayRef):
         return False
     return any(isinstance(i, (list, tuple)) for i in expr.indices)
-
 
 def _hir_pure_additive_scalar_section_rhs(expr: Any) -> bool:
     """True when ``expr`` is an additive (+/-) chain of ``scalar*section`` terms.
@@ -3353,7 +3436,6 @@ def _hir_pure_additive_scalar_section_rhs(expr: Any) -> bool:
         return _hir_pure_additive_scalar_section_rhs(expr.operand)
     # bare section leaf: a(1,:) alone
     return _hir_is_section_ref(expr)
-
 
 def _hir_no_section(expr: Any) -> bool:
     """True when ``expr``'s subtree contains no array SECTION reference.
@@ -3389,7 +3471,6 @@ def _hir_no_section(expr: Any) -> bool:
     if isinstance(expr, HirUnaryOp):
         return _hir_no_section(expr.operand)
     return True
-
 
 def _lower_row_col_slice(tgt: HirArrayRef, tgt_name: str, range_indices: List[Any], stmt: HirAssignment, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower a 2D mixed scalar+range slice via ``.row()``/``.col()``."""
@@ -3578,7 +3659,6 @@ def _lower_row_col_slice(tgt: HirArrayRef, tgt_name: str, range_indices: List[An
                 left=col_slice, op=" = ", right=val_expr))]
     return None
 
-
 def _lower_partial_slice_range(idx: Any, ctx: LowerContext) -> Optional[CppSliceRange]:
     """Build the CppSliceRange of a section dimension's lo:hi[:step].
 
@@ -3605,7 +3685,6 @@ def _lower_partial_slice_range(idx: Any, ctx: LowerContext) -> Optional[CppSlice
             f"cannot lower section bound(s) {lo_expr!r}:{hi_expr!r}")
     step_s = expr_to_str(step_expr, ctx) if step_expr else None
     return CppSliceRange(lo=lo_s, hi=hi_s, step=step_s)
-
 
 def _lower_external_row_col_slice(tgt: HirArrayRef, tgt_name: str, range_indices: List[Any], stmt: HirAssignment, ctx: LowerContext,
                                   ext_info: ExternalModuleVarInfo, ext_cat: Any
@@ -3672,7 +3751,6 @@ def _lower_external_row_col_slice(tgt: HirArrayRef, tgt_name: str, range_indices
               CppLiteral(value="{" + ", ".join(his) + "}"),
               val_expr]))]
 
-
 def _lower_1d_slice_constructor(tgt: HirArrayRef, tgt_name: str, range_indices: List[Any], stmt: HirAssignment, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower a 1D slice with array-constructor RHS via ``slice()``.
 
@@ -3722,7 +3800,6 @@ def _lower_hir_call_builtin(stmt: HirCall, ctx: LowerContext) -> Optional[List[C
     from src.lowering.call_hir import _lower_builtin_runtime
     name = stmt.name.lower()
     return _lower_builtin_runtime(name, stmt, ctx)
-
 
 def _lower_body(body_stmts: List[HirStmt], hu: HirUnit, ctx: LowerContext,
                 declared: Dict[str, Any],
@@ -3829,7 +3906,6 @@ def _lower_hir_if(stmt: HirIf, hu: HirUnit, ctx: LowerContext, declared: Dict[st
         result.append(CppLabel(label=stmt.endif_label))
     return result
 
-
 def _lower_hir_do(stmt: HirDoLoop, hu: HirUnit, ctx: LowerContext, declared: Dict[str, Any],
                   call_lowerer: Optional[Callable[[HirCall, LowerContext], Optional[List[CppStatement]]]] = None,
                   flow_info: Optional[Dict[Any, Any]] = None) -> Optional[List[CppStatement]]:
@@ -3861,7 +3937,37 @@ def _lower_hir_do(stmt: HirDoLoop, hu: HirUnit, ctx: LowerContext, declared: Dic
 
     # DO WHILE
     if stmt.is_do_while and stmt.while_condition:
-        cond = lower_expr(stmt.while_condition, ctx)
+        # A DO WHILE condition is evaluated EVERY iteration (F2018 11.1.7.4),
+        # so any statement its lowering materializes belongs INSIDE the loop.
+        # The prelude buffer is otherwise flushed before the enclosing
+        # STATEMENT (``lower_stmts``), which for a loop is before its first
+        # trip.  That hoisted a descriptor over the loop variable out of the
+        # loop: ``do while (array(i)%lower(v))`` emitted
+        # ``auto _f2c_cdesc_2 = array.element_as<myclass>(i);`` once, then
+        # called ``lower(&_f2c_cdesc_2, ...)`` while the body advanced ``i``
+        # — so the test read element 1 forever and the loop never terminated
+        # (measured: gap_dg_actual_array_offset_1's quicksort, an infinite
+        # loop where the reference terminates).
+        _saved_cond_pending = ctx.pending_char_ret
+        ctx.pending_char_ret = []
+        try:
+            cond = lower_expr(stmt.while_condition, ctx)
+            _cond_pre = _char_ret_prelude(ctx.pending_char_ret) \
+                if ctx.pending_char_ret else []
+        finally:
+            ctx.pending_char_ret = _saved_cond_pending
+        if _cond_pre:
+            # Order: the condition's own statements, then the test, then the
+            # Fortran body — the prelude belongs to the CONDITION, which is
+            # evaluated before the body on every trip.
+            _guard = CppIf(
+                cond_obj=CppUnaryOp(op="!", operand=(
+                    cond or CppLiteral(value="true"))),
+                then_body=[CppBreak()])
+            return _wrap_construct_name_while(
+                [CppWhile(cond_obj=CppLiteral(value="true"),
+                          body=_cond_pre + [_guard] + body)],
+                stmt.construct_name)
         return _wrap_construct_name_while(
             [CppWhile(cond_obj=cond or CppLiteral(value="true"), body=body)],
             stmt.construct_name)
@@ -3872,7 +3978,6 @@ def _lower_hir_do(stmt: HirDoLoop, hu: HirUnit, ctx: LowerContext, declared: Dic
             [CppWhile(cond_obj=CppLiteral(value="true"), body=body)],
             stmt.construct_name)
     return _lower_counted_do(stmt, ctx, body)
-
 
 def _lower_counted_do(stmt: HirDoLoop, ctx: LowerContext, body: List[CppStatement]) -> Optional[List[CppStatement]]:
     """Lower a counted DO loop (``var = start, end [, step]``) to CppFor."""
@@ -4037,8 +4142,6 @@ def _lower_counted_do(stmt: HirDoLoop, ctx: LowerContext, body: List[CppStatemen
     decl = CppVarDecl(name=var, type=CppFundamentalType(F2C_INTEGER_CTOR, ctx.int_width))
     return _wrap_construct_name_for(pre + [decl, loop], stmt.construct_name)
 
-
-
 def _mentions_name(expr: Any, name: str) -> bool:
     """True when *expr* references the identifier *name*.
 
@@ -4072,7 +4175,6 @@ def _mentions_name(expr: Any, name: str) -> bool:
             return True
     return False
 
-
 def _is_element_ref(node: Any) -> bool:
     """An array ELEMENT access, whichever container name carries it.
 
@@ -4085,7 +4187,6 @@ def _is_element_ref(node: Any) -> bool:
     """
     return isinstance(node, (CppArrayRef, CppFortranArrayRef))
 
-
 def _array_ref_key(ref: Any) -> tuple:
     """Identity of an element reference: (name, module, rendered indexes).
 
@@ -4095,7 +4196,6 @@ def _array_ref_key(ref: Any) -> tuple:
     """
     return (ref.name, getattr(ref, "module_name", "") or "",
             tuple(i.render() for i in (ref.indices or [])))
-
 
 def _calls_in(expr: Any) -> bool:
     """True when *expr* contains any call (free, ABI, method or fptr).
@@ -4118,8 +4218,6 @@ def _calls_in(expr: Any) -> bool:
             return True
     return False
 
-
-
 def _wrap_construct_name_for(stmts: List[CppStatement], cname: str) -> List[CppStatement]:
     """Wrap a counted-DO for-loop in construct-name labels (CYCLE/EXIT).
 
@@ -4136,7 +4234,6 @@ def _wrap_construct_name_for(stmts: List[CppStatement], cname: str) -> List[CppS
                           CppExprStmt(expr_obj=CppLiteral(value=""))]
     return [CppCompound(stmts=scope_body)]
 
-
 def _wrap_construct_name_while(stmts: List[CppStatement], cname: str) -> List[CppStatement]:
     """Wrap a while-loop in construct-name labels (CYCLE/EXIT).
 
@@ -4151,7 +4248,6 @@ def _wrap_construct_name_while(stmts: List[CppStatement], cname: str) -> List[Cp
             + [CppLabel(name=f"f2c_exit_{cname}"),
                CppExprStmt(expr_obj=CppLiteral(value=""))])
 
-
 def _do_loop_compare(var: str, step_s: Optional[str]) -> tuple:
     """Comparison op and increment for a DO loop step (negative → ``>=``)."""
     # Only a statically-negative literal gets the descending ``>=`` guard.
@@ -4161,7 +4257,6 @@ def _do_loop_compare(var: str, step_s: Optional[str]) -> tuple:
     comp_op = " >= " if _step_sign_class(step_s) == "neg" else " <= "
     incr = f"{var} += {step_s}" if step_s else f"++{var}"
     return comp_op, incr
-
 
 def _do_step_is_runtime(step_s: Optional[str]) -> bool:
     """True when a DO-loop step's sign is not statically knowable.
@@ -4177,12 +4272,10 @@ def _do_step_is_runtime(step_s: Optional[str]) -> bool:
     """
     return _step_sign_class(step_s) == "runtime"
 
-
 def _int_model_limits(int_width: int) -> Tuple[int, int]:
     """The (MIN, MAX) values of the build's default INTEGER kind."""
     tmax = 2 ** (8 * int_width - 1) - 1
     return -tmax - 1, tmax
-
 
 def _literal_int_value(rendered: Optional[str]) -> Optional[int]:
     """The integer a rendered PURE numeric literal denotes, else None."""
@@ -4193,7 +4286,6 @@ def _literal_int_value(rendered: Optional[str]) -> Optional[int]:
         s = s[1:-1].strip()
     compact = re.sub(r"\s+", "", s)
     return int(compact) if re.match(r"^[+-]?\d+$", compact) else None
-
 
 def _mentions_intrinsic(node: Any, name: str) -> bool:
     """True when *node* contains a call of the intrinsic *name*."""
@@ -4208,7 +4300,6 @@ def _mentions_intrinsic(node: Any, name: str) -> bool:
         return any(_mentions_intrinsic(getattr(node, f.name), name)
                    for f in fields(node))
     return False
-
 
 def _do_end_can_reach_model(end_hir: Any, end_s: Optional[str],
                             step_s: Optional[str], int_width: int) -> bool:
@@ -4246,7 +4337,6 @@ def _do_end_can_reach_model(end_hir: Any, end_s: Optional[str],
     if value is not None:
         return (value > tmax - mag) if cls == "pos" else (value < tmin + mag)
     return _mentions_intrinsic(end_hir, "huge")
-
 
 def _lower_counted_do_tripcount(stmt: HirDoLoop, ctx: LowerContext, body: List[CppStatement], var: str, start_s: str, end_s: str, step_s: Optional[str],
                                 is_common_loop_var: bool,
@@ -4360,7 +4450,6 @@ def _lower_counted_do_tripcount(stmt: HirDoLoop, ctx: LowerContext, body: List[C
         [_vdecl(it_n, _count_t), _vdecl(var)] + pre + [loop],
         stmt.construct_name)
 
-
 def _selects_on_character(stmt: HirSelectCase) -> bool:
     """Is this SELECT CASE over a CHARACTER selector?
 
@@ -4401,7 +4490,6 @@ def _selects_on_character(stmt: HirSelectCase) -> bool:
                     return True
     return False
 
-
 def _has_open_range_selector(stmt: HirSelectCase) -> bool:
     """Check if any case selector has open range (low is None or high is None).
 
@@ -4415,7 +4503,6 @@ def _has_open_range_selector(stmt: HirSelectCase) -> bool:
             if sel.low is None or sel.high is None:
                 return True
     return False
-
 
 def _case_label_text(expr: Optional[HirExpr], ctx: LowerContext) -> Optional[str]:
     """The C++ text of one ``case`` label bound.
@@ -4456,7 +4543,6 @@ def _case_label_text(expr: Optional[HirExpr], ctx: LowerContext) -> Optional[str
         return folded
     return expr_to_str(expr, ctx)
 
-
 def _build_selector_condition(expr_ref: CppExpression, selectors: list,
                               ctx: LowerContext) -> Optional[CppExpression]:
     """Build a boolean CppExpression matching a case's selectors against expr_ref.
@@ -4493,7 +4579,6 @@ def _build_selector_condition(expr_ref: CppExpression, selectors: list,
     for cond in conditions[1:]:
         result = CppBinaryOp(left=result, op=" || ", right=cond)
     return result
-
 
 def _lower_select_case_as_if_chain(stmt: HirSelectCase, expr_obj: CppExpression,
                                    hu: HirUnit, ctx: LowerContext, declared: Dict[str, Any],
@@ -4564,7 +4649,6 @@ def _lower_select_case_as_if_chain(stmt: HirSelectCase, expr_obj: CppExpression,
         result.append(CppLabel(label=stmt.end_label))
     return result
 
-
 def _lower_hir_select_case(stmt: HirSelectCase, hu: HirUnit, ctx: LowerContext, declared: Dict[str, Any],
                            call_lowerer: Optional[Callable[[HirCall, LowerContext], Optional[List[CppStatement]]]] = None,
                            flow_info: Optional[Dict[Any, Any]] = None) -> Optional[List[CppStatement]]:
@@ -4631,7 +4715,6 @@ def _lower_hir_select_case(stmt: HirSelectCase, hu: HirUnit, ctx: LowerContext, 
         result.append(CppLabel(label=stmt.end_label))
     return result
 
-
 def _lower_hir_select_type(stmt: HirSelectType, hu: HirUnit,
                            ctx: LowerContext, declared: Dict[str, Any],
                            call_lowerer: Optional[Callable[..., Any]] = None,
@@ -4679,40 +4762,96 @@ def _lower_hir_select_type(stmt: HirSelectType, hu: HirUnit,
             # not an object: it is materialized once here and is safe to copy
             # into the designator, while ``auto&`` cannot bind it at all
             # ("cannot bind non-const lvalue reference ... to an rvalue").
-            from src.cpp_ir.expressions import CppSliceRef as _CSlR
-            _by_value = isinstance(sel_expr, _CSlR)
+            _by_value = _selector_binds_by_value(sel_expr)
+            ctx.select_counter += 1
+            _sel_name = f"_f2c_dynsel_{ctx.select_counter}"
+            from src.hir.owning import selector_entity_type as _sel_entity
             prelude = [CppVarDecl(
-                name=stmt.bind_name,
+                name=_sel_name,
                 type=(CppFundamentalType("auto", 0) if _by_value
                       else CppReferenceType(
                           pointee_type=CppFundamentalType("auto", 0))),
                 init_expr=sel_expr)]
+            # A POINTER selector associates the name with its TARGET
+            # (F2018 19.5.1.6), which is a different thing from the pointer
+            # object the reference above holds — see
+            # ``_associate_name_binding``.
+            prelude.extend(_associate_name_binding(
+                stmt.bind_name, _sel_name, stmt.selector,
+                _sel_entity(stmt.selector, ctx.global_symbols.get), ctx))
 
     # Walk the branches from the LAST to the first: a statically-true guard
     # wins over every branch after it, and the earliest true guard wins.
     chain: List[CppStatement] = []
     reachable = True
-    for br in reversed(list(stmt.branches)):
-        if not reachable:
-            # Everything after a statically-taken branch is unreachable; do
-            # not lower it (and do not let an undecidable guard there fail
-            # the file).
-            continue
-        if br.decided is None:
-            detail = br.undecidable or "needs the run-time type tag"
-            raise PipelineError(
-                f"SELECT {'RANK' if stmt.is_rank else 'TYPE'} guard "
-                f"'{br.kind.replace('_', ' ').upper()}"
-                f"{' (' + br.spec + ')' if br.spec else ''}' in "
-                f"{ctx.unit_name}: {detail}")
-        body = _lower_body(br.body, hu, ctx, declared, call_lowerer, flow_info)
-        if br.decided:
-            chain = body
-            reachable = False
-    if reachable:
-        chain = _lower_body(stmt.default_body, hu, ctx, declared,
-                            call_lowerer, flow_info)
+    _push_assoc_binding(ctx, stmt.bind_name,
+                        getattr(stmt.selector, 'cpp_type', None))
+    try:
+        for br in reversed(list(stmt.branches)):
+            if not reachable:
+                # Everything after a statically-taken branch is unreachable;
+                # do not lower it (and do not let an undecidable guard there
+                # fail the file).
+                continue
+            if br.decided is None:
+                detail = br.undecidable or "needs the run-time type tag"
+                raise PipelineError(
+                    f"SELECT {'RANK' if stmt.is_rank else 'TYPE'} guard "
+                    f"'{br.kind.replace('_', ' ').upper()}"
+                    f"{' (' + br.spec + ')' if br.spec else ''}' in "
+                    f"{ctx.unit_name}: {detail}")
+            body = _lower_body(br.body, hu, ctx, declared, call_lowerer,
+                               flow_info)
+            if br.decided:
+                chain = body
+                reachable = False
+        if reachable:
+            chain = _lower_body(stmt.default_body, hu, ctx, declared,
+                                call_lowerer, flow_info)
+    finally:
+        _pop_assoc_binding(ctx)
     return (prelude + chain) if chain else None
+
+def _push_assoc_binding(ctx: LowerContext, bind_name: str,
+                        sel_type: Any, rank: Optional[int] = None) -> None:
+    """Record what a construct's associate name currently denotes.
+
+    F2018 11.1.10 (SELECT RANK) and 11.1.3 (SELECT TYPE / ASSOCIATE) make the
+    associate name a name FOR the selector, so a statement inside a branch
+    that acts on the OBJECT — ALLOCATE, DEALLOCATE — acts on the selector's
+    object and needs the selector's type.  The name has no symbol entry (the
+    bridge mints it as a synthetic identifier whose association lives in the
+    construct), so the type is recorded here, by the construct lowering that
+    knows both facts.
+
+    *rank* is the rank the name states inside the branches — a ``RANK (n)``
+    case's own constant (F2018 11.1.10), or None when the construct states
+    no rank.  The caller pops with ``_pop_assoc_binding`` in a ``finally`` so
+    a nested construct's binding never outlives it.
+    """
+    if not bind_name:
+        return
+    low = (bind_name or "").lower()
+    if sel_type is not None:
+        ctx.assoc_bind_types.append({low: sel_type})
+    if rank is not None:
+        ctx.assoc_bind_ranks.append({low: rank})
+
+
+def _pop_assoc_binding(ctx: LowerContext) -> None:
+    if ctx.assoc_bind_types:
+        ctx.assoc_bind_types.pop()
+    if ctx.assoc_bind_ranks:
+        ctx.assoc_bind_ranks.pop()
+
+
+def assoc_binding_rank(ctx: LowerContext, name: str) -> Optional[int]:
+    """The rank a construct binding in scope states for *name*, else None."""
+    low = (name or "").lower()
+    for scope in reversed(getattr(ctx, 'assoc_bind_ranks', None) or []):
+        if low in scope:
+            return scope[low]
+    return None
 
 
 def _lower_runtime_rank_select(stmt: HirSelectType, hu: HirUnit,
@@ -4732,6 +4871,24 @@ def _lower_runtime_rank_select(stmt: HirSelectType, hu: HirUnit,
     ``rank default`` body: SELECT RANK takes exactly ONE branch, so the
     default must not run after a matched one.
     """
+    from src.intrinsics import runtime_name as _rn
+    from src.cpp_ir.expressions import CppVariableRef as _VarRef
+    _push_assoc_binding(ctx, stmt.bind_name,
+                        getattr(stmt.selector, 'cpp_type', None))
+    try:
+        return _lower_runtime_rank_select_body(stmt, hu, ctx, declared,
+                                               call_lowerer, flow_info)
+    finally:
+        _pop_assoc_binding(ctx)
+
+
+def _lower_runtime_rank_select_body(
+        stmt: HirSelectType, hu: HirUnit, ctx: LowerContext,
+        declared: Dict[str, Any],
+        call_lowerer: Optional[Callable[..., Any]] = None,
+        flow_info: Optional[Dict[Any, Any]] = None
+        ) -> Optional[List[CppStatement]]:
+    """The body of ``_lower_runtime_rank_select`` (see its docstring)."""
     from src.intrinsics import runtime_name as _rn
     from src.cpp_ir.expressions import CppVariableRef as _VarRef
 
@@ -4759,14 +4916,191 @@ def _lower_runtime_rank_select(stmt: HirSelectType, hu: HirUnit,
             # ``-1`` as the last extent) and a guard the declared type
             # already decided keeps its static answer.
             continue
-        body = _lower_body(br.body, hu, ctx, declared, call_lowerer,
-                           flow_info)
+        # The associate name's RANK inside this case is the guard's own
+        # constant (F2018 11.1.10), and it is a COMPILE-TIME fact even when
+        # the selector's declared rank is not — so a typed view built here
+        # over a rank-erased descriptor needs the number.  Recorded around
+        # this branch's body only: the next case states a different rank.
+        _push_assoc_binding(ctx, stmt.bind_name, None, int(br.rank))
+        try:
+            body = _lower_body(br.body, hu, ctx, declared, call_lowerer,
+                               flow_info)
+        finally:
+            _pop_assoc_binding(ctx)
+        if stmt.bind_name and int(br.rank) == 0:
+            # F2018 11.1.10: in a ``RANK (0)`` case the associate name is a
+            # SCALAR, not the rank-erased descriptor the prelude bound — the
+            # construct's name takes the RANK OF ITS CASE.  Without this
+            # re-binding, every reference in that branch spoke about the
+            # descriptor: ``x .ne. 42`` compared the array object, so the
+            # condition did not even typecheck (measured:
+            # gap_dg_select_rank_1's ``if ((chr .eq. 'i') .and. (x .ne. 42))``
+            # → "no match for operator&&(bool, f2c::arr<f2c_l4, 0>)").
+            # ``scalar()`` is the descriptor's own statement of "the one
+            # element this association denotes".
+            #
+            # The scalar is materialized under its OWN name first: a
+            # declaration whose initializer names the variable it declares
+            # reads the new (auto) variable, not the outer descriptor
+            # ("use before deduction of auto"), and C++ has no way to write
+            # "the outer one" once the inner name is introduced.
+            ctx.char_ret_temp_counter += 1
+            _sc_name = f"_f2c_rank0_{stmt.bind_name}_{ctx.char_ret_temp_counter}"
+            # A MONOMORPHIC descriptor's ``scalar()`` is the element itself
+            # (an lvalue), so the name binds by reference and a write through
+            # it reaches the selector.  A POLYMORPHIC descriptor's is an
+            # ELEMENT DESCRIPTOR by value — bind that by value, which is not
+            # a copy of the object (see ``poly_array::scalar``).
+            from src.cpp_ir.cpp_types import is_poly_array_cpp_type as _ipac
+            _poly_sel = _ipac(getattr(stmt.selector, 'cpp_type', None))
+            _sc_type = (CppFundamentalType("auto", 0) if _poly_sel
+                        else CppReferenceType(
+                            pointee_type=CppFundamentalType("auto", 0)))
+            body = [
+                CppVarDecl(
+                    name=_sc_name,
+                    type=_sc_type,
+                    init_expr=CppMethodCall(target=sel, method="scalar",
+                                            args=[])),
+                CppVarDecl(
+                    name=stmt.bind_name,
+                    type=_sc_type,
+                    is_shadow=True,
+                    init_expr=_VarRef(name=_sc_name)),
+            ] + body
+            if _poly_sel:
+                # A WRITE through the case's name must reach the selector:
+                # the element descriptor above is a (pointer, tag) VALUE, so
+                # an assignment replaces its own pointer.  Copy it back —
+                # F2018 11.1.10 makes the name that element, not a copy of
+                # it (measured: gap_dg_PR100040's ``that = a`` left the
+                # caller's object unallocated).
+                #
+                # The DESTINATION must be read from an alias declared BEFORE
+                # the shadowing declaration: inside this block the construct's
+                # name denotes the element view, and C++ has no way to spell
+                # the outer object once the inner name exists (the same
+                # constraint the ``_sc_name`` materialization above states).
+                _desc_name = f"{_sc_name}_sel"
+                body = [
+                    CppVarDecl(
+                        name=_desc_name,
+                        type=CppReferenceType(
+                            pointee_type=CppFundamentalType("auto", 0)),
+                        init_expr=sel),
+                ] + body
+                from src.abi.names import poly_rank0_sync_fn_name as _r0s
+                body.append(CppExprStmt(expr_obj=CppFunctionCall(
+                    name=_r0s(),
+                    args=[_VarRef(name=stmt.bind_name),
+                          _VarRef(name=_desc_name)])))
         cond = CppBinaryOp(left=rank_of, op=" == ",
                            right=CppLiteral(value=str(int(br.rank)),
                                             lit_type="INTEGER"))
         tail = [CppIf(cond_obj=cond, then_body=body, else_body=tail)]
     return (prelude + tail) if tail else None
 
+def _selector_binds_by_value(sel_expr: Any) -> bool:
+    """Whether a SELECT TYPE selector must be bound by VALUE, not reference.
+
+    The selector is evaluated ONCE (F2018 11.1.3) and held in a designator
+    the branches read.  A DESIGNATOR (a variable, a component) is an lvalue
+    and binds by reference — the branches must see the object itself.  A
+    SECTION is a view VALUE: it is materialized by the lowering, so
+    ``auto&`` cannot bind it at all ("cannot bind non-const lvalue reference
+    to an rvalue"), and copying it is what materializing it means.
+
+    Asked of the LOWERED node's kind, not of the Fortran syntax: every
+    producer of a section — the ``CppSliceRef`` spelling, the container's
+    own brace-section spelling (``CppSubstringRef`` with ``numeric_slice``,
+    ``CppRowRef``/``CppColRef``) and a direct call to a section member —
+    yields an rvalue, while a DESIGNATOR lowers to ``CppVariableRef`` /
+    ``CppMemberAccess`` / ``CppDeref`` / ``CppArrayRef`` and stays
+    reference-bound so the branches see the object itself.
+    """
+    from src.cpp_ir.expressions import CppSliceRef as _CSlR
+    return isinstance(sel_expr, (_CSlR, CppSubstringRef, CppRowRef,
+                                 CppColRef, CppMethodCall, CppFunctionCall))
+
+
+def _associate_name_binding(bind_name: str, sel_name: str,
+                            selector: Any, sel_type: Any,
+                            ctx: LowerContext) -> List[CppStatement]:
+    """The declaration the construct's associate name is bound by.
+
+    WHAT it is associated with is the whole content of this function, and
+    F2018 19.5.1.6 states the two cases:
+
+    * a POINTER selector — "the associate name is associated with the TARGET
+      of the pointer and does not have the POINTER attribute".  Binding the
+      name to the selector OBJECT (a C++ reference to the descriptor) makes
+      it follow the pointer, so a later ``p => other`` silently re-points the
+      associate name too.  Measured (gap_dg_pr88688): the selector's pointer
+      component is re-associated between the construct's entry and its use,
+      and the name tracked it — ``i`` stayed 3 and ``j`` became 7, the exact
+      inversion of the standard's answer.  The binding therefore CAPTURES the
+      designation: a ``poly``/``class_desc`` selector is shared through its
+      own ``bind_from``/``bind_ptr(other)`` (allocate nothing, copy nothing —
+      F2018 10.2.2), and every other pointer descriptor through its pointee
+      address.
+    * anything else — the name denotes the selector's VALUE with the
+      selector's own type, held by reference so the branches see the object
+      (F2018 11.1.3); a copy would break an INTENT(IN) qualifier or a write.
+
+    Only the run-time-type descriptor kinds are handled: a selector whose
+    declared type already decides its guards keeps the reference binding it
+    has always had, because there is no reassociation for the name to follow.
+    """
+    from src.cpp_ir.cpp_types import (
+        CppArrayType as _CArrT, CppTemplateType as _CTplT,
+        KIND_POLY as _KP, KIND_CLASS_DESC as _KCD)
+    from src.hir.struct_members import type_name_of as _tno
+
+    ref = CppVarDecl(
+        name=bind_name,
+        type=CppReferenceType(pointee_type=CppFundamentalType("auto", 0)),
+        init_expr=CppVariableRef(name=sel_name))
+    _poly_sel = (isinstance(sel_type, _CTplT)
+                 and sel_type.kind in (_KP, _KCD)) \
+        or (isinstance(sel_type, _CArrT)
+            and isinstance(sel_type.element_type, _CTplT)
+            and sel_type.element_type.kind in (_KP, _KCD))
+    if not _poly_sel or isinstance(sel_type, _CArrT):
+        # An ARRAY selector's associate name is the array object's own
+        # descriptor (shape included); the scalar-target capture below has
+        # no meaning for it.
+        return [ref]
+    from src.hir.owning import selector_is_pointer as _sel_ptr
+    # The component's POINTER attribute comes from the HIR declaration, via
+    # the table ``lower_to_cppir`` folded for exactly this question — a
+    # component's mapped C++ type states its representation, not its
+    # attribute.  The base's declared type name is what keys the table: an
+    # ``EXTENDS`` chain is walked by the table's own producer.
+    _ptr_tbl = getattr(ctx, 'struct_pointer_members', None) or {}
+
+    def _member_is_pointer(base: Any, member: str) -> bool:
+        cpp_t = getattr(base, 'cpp_type', None)
+        if isinstance(cpp_t, _CTplT) and cpp_t.kind == _KCD:
+            cpp_t = cpp_t.element_type
+        return bool(_ptr_tbl.get(_tno(cpp_t), {}).get((member or '').lower()))
+
+    if not _sel_ptr(selector, ctx.global_symbols.get, _member_is_pointer):
+        return [ref]
+    # The capture is the descriptor's ASSOCIATION STATE at construct entry,
+    # which each kind states with its own operation: ``poly::bind_from``
+    # (shares the value and its tag, allocates nothing — F2018 10.2.2) and
+    # ``class_desc::bind_ptr(other)``.  A plain copy is NOT that operation:
+    # both types define ``operator=`` as a DEEP copy, so ``auto x = sel``
+    # would be an intrinsic assignment and the name would denote a private
+    # clone instead of the target.
+    _bind = "bind_from" if sel_type.kind == _KP else "bind_ptr"
+    from src.cpp_ir.expressions import CppMethodCall
+    return [
+        CppVarDecl(name=bind_name, type=sel_type, init_expr=None),
+        CppExprStmt(expr_obj=CppMethodCall(
+            target=CppVariableRef(name=bind_name),
+            method=_bind, args=[CppVariableRef(name=sel_name)])),
+    ]
 
 def _lower_dynamic_select_type(stmt: HirSelectType, hu: HirUnit,
                                ctx: LowerContext, declared: Dict[str, Any],
@@ -4811,11 +5145,15 @@ def _lower_dynamic_select_type(stmt: HirSelectType, hu: HirUnit,
     sel_name = f"_f2c_dynsel_{ctx.select_counter}"
     # ``auto&`` rather than the descriptor type: an INTENT(IN) selector's
     # deref block binds it ``const`` (the Fortran read-only contract), and a
-    # ``poly&`` would discard that qualifier.
+    # ``poly&`` would discard that qualifier.  A SECTION selector is a VALUE
+    # the lowering materializes (see ``_selector_binds_by_value``) and
+    # ``auto&`` cannot bind it at all.
     prelude: List[CppStatement] = [
         CppVarDecl(name=sel_name,
-                   type=CppReferenceType(
-                       pointee_type=CppFundamentalType("auto", 0)),
+                   type=(CppFundamentalType("auto", 0)
+                         if _selector_binds_by_value(sel_expr)
+                         else CppReferenceType(
+                             pointee_type=CppFundamentalType("auto", 0))),
                    init_expr=sel_expr)]
     if bind_name:
         # OUTSIDE a guarded block the associate name denotes the SELECTOR's
@@ -4826,11 +5164,28 @@ def _lower_dynamic_select_type(stmt: HirSelectType, hu: HirUnit,
         # it a default body that names the selector referred to an
         # identifier no scope declared (measured: gap_dg_dtio_7's
         # ``class default`` write of ``dtv%name``).
-        prelude.append(CppVarDecl(
-            name=bind_name,
-            type=CppReferenceType(pointee_type=CppFundamentalType("auto", 0)),
-            init_expr=CppVariableRef(name=sel_name)))
+        #
+        # WHAT the name is associated WITH is ``_associate_name_binding``'s
+        # decision — a pointer selector associates it with the TARGET
+        # (F2018 19.5.1.6), not with the pointer.
+        prelude.extend(_associate_name_binding(
+            bind_name, sel_name, stmt.selector, sel_type, ctx))
     sel: CppExpression = CppVariableRef(name=sel_name)
+
+    # The RANK this construct's associate name states, inherited from an
+    # enclosing construct that already decided it: F2018 11.1.3 makes the
+    # name denote its SELECTOR, so a name bound to a rank-*n* case's view is
+    # itself rank *n*.  That is the number a nested ``TYPE IS`` branch's
+    # typed view needs when the storage is a rank-erased descriptor
+    # (``class(*), dimension(..)`` inside ``rank (3)``) — without it the view
+    # is built at rank 0 and every element walk sees one element (measured:
+    # gap_dg_select_rank_1's ``sum(c) .ne. 36``, STOP 24).
+    _sel_rank: Optional[int] = None
+    if bind_name:
+        if isinstance(stmt.selector, HirVariable):
+            _sel_rank = assoc_binding_rank(ctx, stmt.selector.name)
+        if _sel_rank is None:
+            _sel_rank = assoc_binding_rank(ctx, bind_name)
 
     chain: List[CppStatement] = _lower_body(
         stmt.default_body, hu, ctx, declared, call_lowerer, flow_info)
@@ -4871,7 +5226,7 @@ def _lower_dynamic_select_type(stmt: HirSelectType, hu: HirUnit,
                                flow_info)
         if br.dynamic:
             body = _dynamic_branch_bind(br, sel, sel_is_array, sel_type,
-                                        bind_name, ctx) + body
+                                        bind_name, ctx, _sel_rank) + body
             cond: CppExpression = CppFunctionCall(
                 name=(_class_is() if br.kind == "class_is" else _type_is()),
                 args=[sel,
@@ -4884,7 +5239,6 @@ def _lower_dynamic_select_type(stmt: HirSelectType, hu: HirUnit,
             chain = body
             reachable = False
     return prelude + chain if chain else None
-
 
 def _dynamic_select_bind_name(stmt: HirSelectType,
                               ctx: LowerContext) -> str:
@@ -4919,7 +5273,6 @@ def _dynamic_select_bind_name(stmt: HirSelectType,
         return sym.cpp_name
     return _safe_ident(fname)
 
-
 def _is_finite_polymorphic(t: Any) -> bool:
     """Whether *t* is a FINITE POLYMORPHIC (``class(t)``) descriptor.
 
@@ -4930,10 +5283,34 @@ def _is_finite_polymorphic(t: Any) -> bool:
     from src.cpp_ir.cpp_types import CppTemplateType, KIND_CLASS_DESC
     return isinstance(t, CppTemplateType) and t.kind == KIND_CLASS_DESC
 
+def _declared_dynamic_tag(t: Any) -> Optional[str]:
+    """The tag of a FINITE polymorphic object's DECLARED type, else None.
+
+    ``ALLOCATE`` on a ``class(t)`` object with no type-spec gives it the
+    DECLARED type as its dynamic type (F2018 9.7.2.1), so the tag the
+    statement must write is the declaration's.  It cannot be read off the
+    object: the descriptor's own tag IS the dynamic type, which is what this
+    ALLOCATE is setting.
+
+    An ARRAY answers through its ELEMENT — one dynamic type for the whole
+    array (F2018 7.3.2.2), and the finite element is where the declaration's
+    type is recorded (``decl_resolution._wrap_polymorphic_types``).
+    ``class(*)`` answers None: it has no declared type, so an ALLOCATE on it
+    must state one through a type-spec, SOURCE= or MOLD= (F2018 9.7.2).
+    """
+    from src.cpp_ir.cpp_types import CppArrayType
+    from src.type_mapping import poly_tag_for_cpp_type
+    if isinstance(t, CppArrayType):
+        t = t.element_type
+    if not _is_finite_polymorphic(t):
+        return None
+    parsed = poly_tag_for_cpp_type(getattr(t, 'element_type', None))
+    return parsed[0] if parsed is not None else None
 
 def _dynamic_branch_bind(br: Any, sel: CppExpression, sel_is_array: bool,
                          sel_type: Any, bind_name: str,
-                         ctx: LowerContext) -> List[CppStatement]:
+                         ctx: LowerContext,
+                         view_rank: Optional[int] = None) -> List[CppStatement]:
     """Declare the associate name as a TYPED view of the dynamic value.
 
     F2018 11.1.3: inside a ``TYPE IS``/``CLASS IS`` branch the associate name
@@ -4941,6 +5318,12 @@ def _dynamic_branch_bind(br: Any, sel: CppExpression, sel_is_array: bool,
     its tag; this binds the guard's C++ type over them — a reference for a
     scalar, a non-owning array view for an array, and an ``fstring_view`` for
     a CHARACTER (whose LEN is the value's own, not part of the type).
+
+    *view_rank* is the rank the view must state when the DESCENDANT's own type
+    cannot supply it — see ``poly_array::view``: an enclosing ``RANK (n)`` case
+    of a SELECT RANK makes the name denote a rank-*n* object (F2018 11.1.10),
+    while the storage it is bound to may be a rank-erased descriptor whose
+    template rank is 0.
     """
     from src.cpp_ir.expressions import CppMemberAccess, CppDeref, CppStaticCast
     from src.abi.types import type_to_string as _emit_type_str
@@ -4963,7 +5346,11 @@ def _dynamic_branch_bind(br: Any, sel: CppExpression, sel_is_array: bool,
                            type=CppFundamentalType("auto", 0),
                            is_shadow=True,
                            init_expr=CppMethodCall(
-                               target=sel, method=f"view<{elem}>", args=[]))]
+                               target=sel,
+                               method=(f"view<{elem}, {view_rank}>"
+                                       if view_rank is not None
+                                       else f"view<{elem}>"),
+                               args=[]))]
     if is_char:
         from src.type_mapping import fstring_view_type_name
         return [CppVarDecl(
@@ -5069,7 +5456,6 @@ def _lower_hir_return(stmt: HirReturn, hu: HirUnit, ctx: LowerContext) -> List[C
         return [CppReturn(value="0")]
     return [CppReturn(value="")]
 
-
 def _lower_hir_stop(stmt: HirStop) -> List[CppStatement]:
     """Lower HirStop to CppFunctionCall."""
     if stmt.message:
@@ -5129,7 +5515,6 @@ _OMP_CLAUSE_KEYWORDS = frozenset((
     'master', 'close', 'spread', 'novariants', 'nocontext', 'indirect',
     'filter', 'use_device_ptr', 'is_device_ptr',
 ))
-
 
 def omp_payload_to_c(payload: str) -> Tuple[Optional[str], bool]:
     """``(c_payload, mapped)`` — the C pragma text for a Fortran directive.
@@ -5228,7 +5613,6 @@ def omp_payload_to_c(payload: str) -> Tuple[Optional[str], bool]:
     return text, all(w in _OMP_SAME_SPELLING for w in name_words) and bool(
         name_words)
 
-
 def _lower_hir_omp(stmt: HirOmpDirective) -> Optional[List[CppStatement]]:
     """Lower HirOmpDirective — the ONE Fortran->C translation of a directive.
 
@@ -5243,7 +5627,6 @@ def _lower_hir_omp(stmt: HirOmpDirective) -> Optional[List[CppStatement]]:
     if payload is None:
         return None
     return [CppOmpDirective(payload=payload, mapped=mapped)]
-
 
 def unmapped_omp_directives(stmts: List[CppStatement]) -> List[str]:
     """The payloads of every pragma whose Fortran name was not recognised.
@@ -5266,7 +5649,6 @@ def unmapped_omp_directives(stmts: List[CppStatement]) -> List[str]:
                     and isinstance(value[0], CppStatement):
                 out.extend(unmapped_omp_directives(value))
     return out
-
 
 def attach_omp_directive(pragmas: List[CppStatement],
                          items: List[CppStatement]) -> List[CppStatement]:
@@ -5294,7 +5676,6 @@ def attach_omp_directive(pragmas: List[CppStatement],
     # is a region marker and stands where the source put it.
     return [*pragmas, *items]
 
-
 def _before_loop(pragmas: List[CppStatement],
                  items: List[CppStatement]) -> Optional[List[CppStatement]]:
     """*items* with *pragmas* inserted before its last loop, or ``None``."""
@@ -5308,7 +5689,6 @@ def _before_loop(pragmas: List[CppStatement],
                 node.stmts = inner
                 return items
     return None
-
 
 def _lower_hir_goto(stmt: HirGoto, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower HirGoto — handles unconditional, computed, and assigned GOTO.
@@ -5336,7 +5716,6 @@ def _lower_hir_goto(stmt: HirGoto, ctx: LowerContext) -> Optional[List[CppStatem
 
     return None
 
-
 def _lower_computed_goto(stmt: HirGoto, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower a computed GOTO: ``GOTO (L1, ..., Ln), expr`` → switch."""
     if stmt.computed_expr is None:
@@ -5359,7 +5738,6 @@ def _lower_computed_goto(stmt: HirGoto, ctx: LowerContext) -> Optional[List[CppS
                   CppExprStmt(expr_obj=CppLiteral(value="break"))],
         ))
     return [CppSwitch(expr_obj=expr_obj, cases=cases)]
-
 
 def _lower_assigned_goto_list(stmt: HirGoto, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower ``GOTO var, (L1, ..., Ln)`` → switch on the label variable."""
@@ -5393,7 +5771,6 @@ def _lower_assigned_goto_list(stmt: HirGoto, ctx: LowerContext) -> Optional[List
         ))
     return [CppSwitch(expr_obj=expr_obj, cases=cases)]
 
-
 def _lower_assigned_goto_var(stmt: HirGoto, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower ``GOTO var`` (no label list) → switch over assigned targets."""
     label_var = stmt.label_variable.lower()
@@ -5425,7 +5802,6 @@ def _lower_assigned_goto_var(stmt: HirGoto, ctx: LowerContext) -> Optional[List[
     # Default case with break avoids an empty-body C++ error.
     cases.append(CppCase(value="", body=[CppBreak()], is_default=True))
     return [CppSwitch(expr_obj=expr_obj, cases=cases)]
-
 
 def _lower_hir_arithmetic_if(stmt: HirArithmeticIf, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower HirArithmeticIf to three CppIf nodes.
@@ -5505,7 +5881,6 @@ def _lower_hir_arithmetic_if(stmt: HirArithmeticIf, ctx: LowerContext) -> Option
         from src.cpp_ir.nodes import CppCompound
         return [CppCompound(stmts=pre + _stmts)]
     return _stmts
-
 
 def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower HirAllocate.
@@ -5815,7 +6190,6 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
         from src.abi.mangle import derived_type_name as _dtn
         return _dtn((name or "").strip().lower())
 
-
     def _alloc_is_pointer(name: str, ctx: LowerContext) -> bool:
         """Whether the ALLOCATE target is a POINTER (F2018 9.7.1).
 
@@ -5829,7 +6203,6 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
         sym = ctx.global_symbols.get((name or "").lower()) if name else None
         return bool(sym is not None
                     and getattr(sym, 'is_f90_pointer', False))
-
 
     def _shape_resize(target: CppExpression,
                       own_bounds: List[CppExpression],
@@ -5898,12 +6271,35 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
                             target=target, method="mould_from",
                             args=[operand, CppLiteral(value=_mparsed[0])])
                 return None
+            # A STATED SHAPE on a polymorphic ARRAY also states the dynamic
+            # type the storage must be of (F2018 9.7.2.1): the type-spec's
+            # when the statement gives one, the DECLARED type otherwise.
+            # ``resize_as`` writes the tag and the extents together, so a
+            # descriptor can never allocate against a tag it does not hold
+            # (measured: gap_dg_class_dummy_7, where ``allocate(rec2 :: v(3))``
+            # emitted the bare ``resize`` and every guard fell to CLASS
+            # DEFAULT).  A ``class(*)`` object must state its type through a
+            # type-spec or SOURCE=/MOLD= (F2018 9.7.2), so it has no declared
+            # tag to fall back on and keeps the plain resize.
+            _own_tag = None
+            if opt_type_spec:
+                from src.abi.names import (
+                    class_descriptor_tag_of_fn_name as _tag_of_fn)
+                _own_tag = "%s<%s>()" % (_tag_of_fn(),
+                                         _derived_name(opt_type_spec))
+            else:
+                _own_tag = _declared_dynamic_tag(obj_type)
+            if _own_tag is not None and own_bounds:
+                return CppMethodCall(
+                    target=target, method="resize_as",
+                    args=[CppLiteral(value=_own_tag),
+                          CppLiteral(value="{" + ", ".join(
+                              b.render() for b in own_bounds) + "}")])
             return CppMethodCall(
                 target=target, method="resize",
                 args=[CppLiteral(value="{" + ", ".join(
                     b.render() for b in own_bounds) + "}")])
         if _is_finite_polymorphic(obj_type):
-            # A ``class(t)`` target takes its dynamic type from the statement:
             # the type-spec's, the SOURCE='s, or the MOLD's (F2018 9.7.1.2),
             # and only the bare ``resize()`` falls back to the DECLARED type.
             # ``mould_from`` states the MOLD rule in the runtime, where the
@@ -5948,6 +6344,23 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
             return CppMethodCall(target=target, method="resize",
                                  args=own_bounds)
         if operand is not None and _alloc_object_shape_is_length(obj_type):
+            return CppFunctionCall(
+                name=resize_like_fn_name(), args=[target, operand])
+        # ``ALLOCATE(arr, MOLD=operand)`` for an ARRAY object: the shape is
+        # the OPERAND's (F2018 9.7.1.2 — MOLD supplies shape and type
+        # parameters, never values), which is exactly what ``resize_like``
+        # does (the same entry point the SHAPE-IS-LENGTH case above and the
+        # intrinsic array assignment use).  Without this the statement fell to
+        # the refusal below and lowered to an EMPTY block: the object stayed
+        # unallocated while the source said it was, and the next statement
+        # read its zero extent (measured — the intrinsic assignment of an
+        # allocatable array to an array, the shape rule F2018 10.2.1.3 p1,
+        # which the defined-assignment expansion emits as this ALLOCATE;
+        # ``if (!allocated(left)) { }`` in gap_dg_defined_assignment_9).
+        #
+        # SOURCE= is deliberately NOT taken here: it must also copy the
+        # values, and that copy is its own statement (``source_copy``).
+        if opt_is_mold and operand is not None:
             return CppFunctionCall(
                 name=resize_like_fn_name(), args=[target, operand])
         if own_bounds or (opt_is_shaped_array and operand is not None):
@@ -6248,7 +6661,6 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
         stmts.append(_msg)
     return stmts if stmts else None
 
-
 def _alloc_errmsg_stmt(errmsg: Any, stat_ref: Optional[CppVariableRef],
                        ctx: LowerContext) -> Optional[CppStatement]:
     """``ERRMSG=`` (F2018 R928/R933): the message of a FAILED statement.
@@ -6277,7 +6689,6 @@ def _alloc_errmsg_stmt(errmsg: Any, stat_ref: Optional[CppVariableRef],
             right=CppFunctionCall(
                 name=alloc_stat_msg_fn_name(),
                 args=[CppVariableRef(name=stat_ref.name)])))])
-
 
 def _deallocate_finalization(tgt: Any, name: str, obj_type: Optional[Any],
                              ctx: LowerContext) -> List[CppStatement]:
@@ -6334,7 +6745,6 @@ def _deallocate_finalization(tgt: Any, name: str, obj_type: Optional[Any],
             is_intrinsic=True),
         ctx)
     return [CppIf(cond_obj=cond, then_body=calls)]
-
 
 def _lower_hir_deallocate(stmt: HirDeallocate, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower HirDeallocate.
@@ -6501,11 +6911,9 @@ def _where_mask_value(mask: Any, ctx: LowerContext) -> tuple:
             f"{name}(_f2c_wi)",
             f"{name}.size()")
 
-
 def _where_mask_var(mask_s: str, mask_init: Optional[str]) -> str:
     """The mask expression the emitted sweep tests."""
     return mask_s
-
 
 def _mask_to_str(mask: Any, ctx: LowerContext) -> Optional[str]:
     """Render a mask that is either an HIR expression or an already-lowered
@@ -6522,7 +6930,6 @@ def _mask_to_str(mask: Any, ctx: LowerContext) -> Optional[str]:
     if isinstance(mask, _CE):
         return mask.render()
     return expr_to_str(mask, ctx)
-
 
 def _where_mask_elementwise(mask: Optional[Any], ctx: LowerContext,
                             index_var: str) -> Any:
@@ -6557,7 +6964,6 @@ def _where_mask_elementwise(mask: Optional[Any], ctx: LowerContext,
         if _v is not None:
             return _v
     return _make_element_wise(mask, ctx, index_var)
-
 
 def _make_element_wise(expr: Optional[HirExpr], ctx: LowerContext,
                        index_var: str = "_f2c_wi") -> Any:
@@ -6638,7 +7044,6 @@ def _make_element_wise(expr: Optional[HirExpr], ctx: LowerContext,
     # HirLiteral, HirArrayConstructor, HirImpliedDo — pass through
     return expr
 
-
 def _element_wise_var(expr: HirVariable, ctx: LowerContext, index_var: str) -> Any:
     """Wrap an array variable reference element-wise in WHERE context."""
     name = expr.name.lower()
@@ -6646,7 +7051,6 @@ def _element_wise_var(expr: HirVariable, ctx: LowerContext, index_var: str) -> A
     if sym and sym.is_array:
         return HirArrayRef(name=name, indices=[HirVariable(name=index_var)])
     return expr
-
 
 def _element_wise_call_args(expr: HirFunctionCall, ctx: LowerContext, index_var: str) -> list:
     """Transform a function call's args for element-wise evaluation.
@@ -6679,7 +7083,6 @@ def _element_wise_call_args(expr: HirFunctionCall, ctx: LowerContext, index_var:
         else:
             new_args.append(_make_element_wise(a, ctx, index_var))
     return new_args
-
 
 def _element_wise_substring(expr: HirSubstringRef, ctx: LowerContext, index_var: str) -> Any:
     """Transform a substring/section reference element-wise.
@@ -6720,7 +7123,6 @@ def _element_wise_substring(expr: HirSubstringRef, ctx: LowerContext, index_var:
                  for i in expr.indices],
     )
 
-
 def _element_wise_base_is_array(target: Any, ctx: LowerContext) -> bool:
     """Whether a part reference's BASE still denotes an ARRAY after the
     element-wise transform reduced it.
@@ -6753,7 +7155,6 @@ def _element_wise_base_is_array(target: Any, ctx: LowerContext) -> bool:
         # itself; a section with explicit subscripts is not.
         return target.target is None and not target.indices
     return False
-
 
 def _element_wise_member(expr: Any, ctx: LowerContext, index_var: str) -> Any:
     """Transform a member access element-wise.
@@ -6846,7 +7247,6 @@ def _element_wise_member(expr: Any, ctx: LowerContext, index_var: str) -> Any:
             setattr(_out, _attr, _val)
     return _out
 
-
 def _first_array_name_in_expr(ctx: LowerContext, expr: Any) -> Optional[str]:
     """Return the cpp_name of the first array variable in an HIR expression."""
     from src.hir.nodes import (
@@ -6887,7 +7287,6 @@ def _first_array_name_in_expr(ctx: LowerContext, expr: Any) -> Optional[str]:
                 return r
     return None
 
-
 def _find_where_loop_bound(stmt: HirWhere, ctx: LowerContext) -> str:
     """Find the loop bound expression from arrays in a WHERE construct.
 
@@ -6914,7 +7313,6 @@ def _find_where_loop_bound(stmt: HirWhere, ctx: LowerContext) -> str:
             if r:
                 return f"{r}.size()"
     return ""
-
 
 def _actual_intents(call: Any, ctx: LowerContext) -> dict:
     """Position of each of *call*'s actuals → its dummy's INTENT, uppercased.
@@ -6946,7 +7344,6 @@ def _actual_intents(call: Any, ctx: LowerContext) -> dict:
             out[_i] = _intent
     return out
 
-
 def _definable_actual_positions(call: Any, ctx: LowerContext) -> set:
     """Positions of *call*'s actuals whose dummy is INTENT(OUT)/INOUT.
 
@@ -6956,7 +7353,6 @@ def _definable_actual_positions(call: Any, ctx: LowerContext) -> set:
     """
     return {_i for _i, _it in _actual_intents(call, ctx).items()
             if _it in ("OUT", "INOUT", "IN OUT")}
-
 
 def _lower_where_body(body_stmts: List[HirStmt], hu: HirUnit, ctx: LowerContext, declared: Dict[str, Any],
                        call_lowerer: Optional[Callable[[HirCall, LowerContext], Optional[List[CppStatement]]]], flow_info: Optional[Dict[Any, Any]], index_var: str,
@@ -7141,7 +7537,6 @@ def _lower_where_body(body_stmts: List[HirStmt], hu: HirUnit, ctx: LowerContext,
                 result.extend(lowered)
     return result
 
-
 def _lower_hir_where(stmt: HirWhere, hu: HirUnit, ctx: LowerContext, declared: Dict[str, Any],
                      call_lowerer: Optional[Callable[[HirCall, LowerContext], Optional[List[CppStatement]]]] = None,
                      flow_info: Optional[Dict[Any, Any]] = None,
@@ -7246,7 +7641,6 @@ def _forall_designator_root(expr: Optional[HirExpr]) -> Optional[str]:
         return None
     return None
 
-
 def _forall_rebase_designator(expr: Any, old_lower: str,
                               new_name: str) -> Optional[Any]:
     """Rebuild a DESIGNATOR with its root OBJECT renamed to *new_name*.
@@ -7267,7 +7661,6 @@ def _forall_rebase_designator(expr: Any, old_lower: str,
             and str(getattr(expr, 'name', '')).lower() == old_lower:
         return _dc.replace(expr, name=new_name)
     return None
-
 
 def _forall_collect_names(node: Any, out: Set[str],
                           seen: Optional[Set[int]] = None) -> None:
@@ -7300,7 +7693,6 @@ def _forall_collect_names(node: Any, out: Set[str],
         for f in _dc.fields(node):
             _forall_collect_names(getattr(node, f.name), out, seen)
 
-
 def _forall_designator_reads(target: Optional[HirExpr], out: Set[str]) -> None:
     """Add the READ references a designator makes — everything but the entity
     it defines.
@@ -7329,7 +7721,6 @@ def _forall_designator_reads(target: Optional[HirExpr], out: Set[str]) -> None:
         _forall_collect_names(target.indices, out)
         for part in (target.start, target.end, target.step):
             _forall_collect_names(part, out)
-
 
 def _forall_snapshot_plans(stmt: HirForall, ctx: LowerContext) -> List[Dict[str, Any]]:
     """The body's variables that are READ and WRITTEN, with their temporaries.
@@ -7431,7 +7822,6 @@ def _forall_snapshot_plans(stmt: HirForall, ctx: LowerContext) -> List[Dict[str,
             'init': plan_init,
         })
     return plans
-
 
 def _lower_hir_forall(stmt: HirForall, hu: HirUnit, ctx: LowerContext, declared: Dict[str, Any],
                       call_lowerer: Optional[Callable[[HirCall, LowerContext], Optional[List[CppStatement]]]] = None,
@@ -7549,6 +7939,39 @@ def _lower_hir_pointer_assign(stmt: HirPointerAssignment, ctx: LowerContext) -> 
     # the Fortran name, which no declaration creates.
     from src.lowering.expr_hir import _ret_var_name
     _ret_p = _ret_var_name(pname.lower(), ctx)
+    # A POLYMORPHIC ARRAY pointer bound to a SECTION (``cp => ct(4::3)``): the
+    # association shares the section's elements and keeps its STEP — the fact
+    # IS_CONTIGUOUS reads (F2018 9.7.1 R927).  Without this the section was
+    # dropped and the pointer took the WHOLE target, so a stepped association
+    # answered contiguous (measured: gap_dg_is_contiguous_4's ``cp => ct(4::3)``,
+    # STOP 99).
+    from src.cpp_ir.cpp_types import (CppArrayType as _CAsec2,
+                                      is_poly_array_element as _ipaesec)
+    _plhs_t = getattr(psym, 'cpp_type', None) if psym is not None else None
+    if isinstance(_plhs_t, _CAsec2) and _ipaesec(_plhs_t.element_type) \
+            and isinstance(stmt.target, HirVariable) \
+            and getattr(stmt, 'array_bounds', None):
+        _p_ref = (CppVariableRef(name=_ret_p) if _ret_p is not None
+                  else _own_module_ref_or_ident(pname, ctx, safe_p))
+        _t_ref = _own_module_ref_or_ident(
+            stmt.target.name.lower(), ctx,
+            _safe_array_name(stmt.target.name.lower()))
+
+        def _pb(i: int) -> CppExpression:
+            b = stmt.array_bounds[i] if i < len(stmt.array_bounds) else None
+            if b is None:
+                from src.abi.names import sec_elided_name as _se
+                return CppLiteral(value=_se())
+            return lower_expr(b, ctx) or CppLiteral(value="1")
+        _pst = (_pb(2) if len(stmt.array_bounds) > 2
+                and stmt.array_bounds[2] is not None
+                else CppLiteral(value="1"))
+        return [CppExprStmt(expr_obj=CppFunctionCall(
+            name=_rn("POLY_BIND_PTR_SECTION"),
+            args=[_p_ref, _t_ref, _pb(0),
+                  (_pb(1) if len(stmt.array_bounds) > 1
+                   else CppLiteral(value=_rn("SEC_ELIDED"))),
+                  _pst]))]
     if _pointer_is_array(psym):
         # LHS pointer and RHS target may both be own-module PUBLIC variables
         # (host association in a CONTAINS child — defined under the
@@ -7614,6 +8037,42 @@ def _lower_hir_pointer_assign(stmt: HirPointerAssignment, ctx: LowerContext) -> 
             if getattr(stmt.target, 'part_ref_of_array', False):
                 return [CppExprStmt(expr_obj=CppMethodCall(
                     target=p_ref, method="bind_to", args=[target_expr]))]
+            # ``p => a(:)(2:3)`` — a SUBSTRING designator over an array
+            # section.  The pointee is one CHARACTER WINDOW inside each
+            # selected element (F2018 R918 with 9.7.1), so the association is
+            # a STRIDED view of the target's storage: the first window's
+            # address and width, and the distance between consecutive
+            # windows.  The element-substring helper MATERIALIZES the same
+            # expression — the value semantics a READ wants — and binding the
+            # pointer to that copy would make every later write through it
+            # land in a temporary nothing else can reach (measured:
+            # gap_dg_subref_array_pointer_1's ``a => b(:)(2:3)``, whose
+            # ``a = "aa"`` must show up in ``b``).  ``elem_substr_view`` is
+            # the runtime's DESIGNATOR form of the very same (section, range)
+            # pair, so both spellings address the same characters.
+            if getattr(stmt.target, 'elem_substr_section', False):
+                from src.lowering.expr_hir import (
+                    _elem_substr_section_expr as _essv)
+                _sub_sec = _essv(stmt.target, ctx)
+                if _sub_sec is not None:
+                    _sub_lo = (lower_expr(stmt.target.start, ctx)
+                               if getattr(stmt.target, 'start', None)
+                               is not None else None)
+                    _sub_hi = (lower_expr(stmt.target.end, ctx)
+                               if getattr(stmt.target, 'end', None)
+                               is not None else None)
+                    return [CppExprStmt(expr_obj=CppMethodCall(
+                        target=p_ref, method="bind_to",
+                        args=[CppFunctionCall(
+                            name=_rn("ELEM_SUBSTR_VIEW"),
+                            args=[_sub_sec,
+                                  _sub_lo if _sub_lo is not None
+                                  else CppLiteral(value="1",
+                                                  lit_type="INTEGER"),
+                                  _sub_hi if _sub_hi is not None
+                                  else CppLiteral(value="-1",
+                                                  lit_type="INTEGER")],
+                            is_intrinsic=True)]))]
             if stmt.is_array or _is_slice_target(stmt.target) \
                     or _iav(stmt.target, ctx):
                 # A SECTION is not a designator of the base's storage in the
@@ -7650,6 +8109,43 @@ def _lower_hir_pointer_assign(stmt: HirPointerAssignment, ctx: LowerContext) -> 
                 _ranked = (_sec_rank >= 2
                            and not (isinstance(target_expr, CppSliceRef)
                                     and target_expr.descriptor_slice))
+                # ── A SECTION is a DESIGNATOR, not a value ──
+                #
+                # F2018 9.7.1 R927 associates the pointer with the SECTION
+                # itself: it designates the section's first element and walks
+                # it with the section's own steps.  The hooks below are
+                # MATERIALIZATIONS (``to_arr``/``to_arr_ranked`` are the
+                # copy-in a VALUE wants, F2018 15.5.5.2), so the pointer then
+                # designates memory nothing else can reach — every write
+                # through it is lost, and ``ASSOCIATED(p, that_section)`` can
+                # never be true because the two designators start at
+                # different storage (measured: gap_dg_associated_target_2's
+                # ``TLA2L => TDA2R(2:1:-2, 3:1:-2)``, whose
+                # ``ASSOCIATED(TLA2L1, TDA2R(2:2,3:1:-2))`` must be TRUE).
+                #
+                # The binder takes the section HANDLE as written — the lazy
+                # ``arrs_section`` an ``f2c::arr``'s brace section already is
+                # — so nothing is materialized and the association keeps the
+                # base's storage.
+                #
+                # A NATIVE-DESCRIPTOR slice is the SAME statement over the
+                # other array representation: its handle is a ``slice_view``,
+                # and ``ptr_array_bind_section`` has an overload matched on
+                # the section's own association accessors (``assoc_base``/
+                # ``assoc_rank``/``assoc_extent``/``assoc_step``).  It used to
+                # take the materializing path below, which put the pointer on
+                # a dense temporary — so ``is_contiguous(c)`` answered for the
+                # copy and ``c(2)` ` read the wrong element (measured:
+                # gap_dg_is_contiguous_2's ``c => b(::2,:)``, STOP 15).
+                if isinstance(target_expr, CppSliceRef) \
+                        and not target_expr.raw_array:
+                    if not target_expr.descriptor_slice:
+                        return [CppExprStmt(expr_obj=CppFunctionCall(
+                            name=_rn("PTR_ARRAY_BIND_SEC_DESIGNATOR"),
+                            args=[p_ref, target_expr]))]
+                    return [CppExprStmt(expr_obj=CppFunctionCall(
+                        name=_rn("PTR_ARRAY_BIND_SECTION"),
+                        args=[p_ref, target_expr]))]
                 return [
                     CppVarDecl(name=tmp,
                                type=CppFundamentalType("auto", 0),
@@ -7663,6 +8159,36 @@ def _lower_hir_pointer_assign(stmt: HirPointerAssignment, ctx: LowerContext) -> 
                     CppExprStmt(expr_obj=CppMethodCall(
                         target=p_ref, method="bind_to",
                         args=[CppVariableRef(name=tmp)]))]
+            # A SUBSTRING of an ARRAY part reference (``p => Z(:)%A(2:2)``):
+            # the lowered target is the runtime's element-substring call — the
+            # VALUE form, which materializes one owning string per element.
+            # The association needs the DESIGNATOR over the same (view, range)
+            # pair instead, or a later write through the pointer would land in
+            # the copy (see the section branch below).  Asked from the node
+            # the expression layer already built, so the two spellings cannot
+            # disagree about which elements and which window are meant.
+            #
+            # This test comes BEFORE the array-type branch below, because the
+            # reference such a target denotes IS an array (F2018 7.4.4.2: a
+            # range over a whole-array part reference selects per element) —
+            # so reading the type first routed an element-substring
+            # association to the generic ``bind_to`` with the VALUE form,
+            # which no ``ptr_array`` can bind (measured:
+            # gap_dg_subref_array_pointer_2's ``ptr2 => tar1(:)%chr(1:2)``,
+            # "no matching function for call to bind_to(arr<fstring_dyn,1>)").
+            # The designator spelling is the more specific statement, so it
+            # wins on the same target regardless of how the type layer
+            # classifies it.
+            if isinstance(target_expr, CppFunctionCall) and \
+                    target_expr.name in (_rn("ELEM_SUBSTR"),
+                                         _rn("ELEM_SUBSTR_FROM")):
+                _vargs = list(target_expr.args)
+                if target_expr.name == _rn("ELEM_SUBSTR_FROM"):
+                    _vargs.append(CppLiteral(value="-1", lit_type="INTEGER"))
+                return [CppExprStmt(expr_obj=CppMethodCall(
+                    target=p_ref, method="bind_to",
+                    args=[CppFunctionCall(name=_rn("ELEM_SUBSTR_VIEW"),
+                                          args=_vargs, is_intrinsic=True)]))]
             # A target whose RESOLVED TYPE is an array denotes an array
             # object, so the association is the container's own binding —
             # the same rule the named-variable path below states.  Leaving it
@@ -7757,7 +8283,6 @@ def _lower_hir_pointer_assign(stmt: HirPointerAssignment, ctx: LowerContext) -> 
         return [CppExprStmt(expr_obj=CppBinaryOp(left=p_ref, op=" = ", right=rhs))]
     return _lower_data_ptr_assign(stmt.target, p_ref, ctx,
                                   getattr(psym, 'cpp_type', None))
-
 
 def _lower_member_ptr_assign(stmt: HirPointerAssignment,
                              ctx: LowerContext) -> Optional[List[CppStatement]]:
@@ -7891,6 +8416,32 @@ def _lower_member_ptr_assign(stmt: HirPointerAssignment,
                 return [CppExprStmt(expr_obj=CppFunctionCall(
                     name=_rn("PTR_ARRAY_BIND_SECTION"),
                     args=[lhs, _sec]))]
+        # ``p%comp => Z(:)%A(2:2)`` — a substring designator over an array
+        # section, whose pointee is one CHARACTER WINDOW inside each element.
+        # Same rule as the named-pointer path above: bind the DESIGNATOR, not
+        # the materialized copy.
+        if getattr(stmt.target, 'elem_substr_section', False):
+            from src.lowering.expr_hir import (
+                _elem_substr_section_expr as _essvm)
+            _msec = _essvm(stmt.target, ctx)
+            if _msec is not None:
+                _mlo = (lower_expr(stmt.target.start, ctx)
+                        if getattr(stmt.target, 'start', None) is not None
+                        else None)
+                _mhi = (lower_expr(stmt.target.end, ctx)
+                        if getattr(stmt.target, 'end', None) is not None
+                        else None)
+                return [CppExprStmt(expr_obj=CppMethodCall(
+                    target=lhs, method="bind_to",
+                    args=[CppFunctionCall(
+                        name=_rn("ELEM_SUBSTR_VIEW"),
+                        args=[_msec,
+                              _mlo if _mlo is not None
+                              else CppLiteral(value="1", lit_type="INTEGER"),
+                              _mhi if _mhi is not None
+                              else CppLiteral(value="-1",
+                                              lit_type="INTEGER")],
+                        is_intrinsic=True)]))]
         rhs = lower_expr(stmt.target, ctx)
         if rhs is None:
             return None
@@ -7917,7 +8468,6 @@ def _lower_member_ptr_assign(stmt: HirPointerAssignment,
         or getattr(stmt.pointer_target, 'cpp_type', None)
     return _lower_data_ptr_assign(stmt.target, lhs, ctx, _declared)
 
-
 def _is_slice_target(t: Optional[HirExpr]) -> bool:
     """Whether a pointer-assignment target is a SECTION (a range subscript).
 
@@ -7933,7 +8483,6 @@ def _is_slice_target(t: Optional[HirExpr]) -> bool:
     if isinstance(t, HirArrayRef):
         return any(isinstance(i, (list, tuple)) for i in (t.indices or []))
     return False
-
 
 def _is_array_section(t: Optional[HirExpr], ctx: LowerContext) -> bool:
     """True when *t* denotes an ARRAY SECTION (F2018 9.7.2).
@@ -7957,7 +8506,6 @@ def _is_array_section(t: Optional[HirExpr], ctx: LowerContext) -> bool:
         return True
     _sym = ctx.global_symbols.get(t.name.lower())
     return bool(_sym is not None and _sym.is_array)
-
 
 def _lower_data_ptr_assign(target: Optional[HirExpr], lhs: CppExpression,
                            ctx: LowerContext,
@@ -8070,6 +8618,29 @@ def _lower_data_ptr_assign(target: Optional[HirExpr], lhs: CppExpression,
             args=[rhs]))]
     from src.cpp_ir.cpp_types import CppTemplateType as _CTpl2, \
         is_scalar_ptr_like as _is_sp_like2
+    # ``p => x`` where x is POLYMORPHIC and p is NOT.  F2018 10.2.2 makes
+    # the association designate the TARGET OBJECT, and for a polymorphic
+    # target that object is what its descriptor designates — ``data`` —
+    # never the descriptor, which is a different C++ object with a different
+    # layout.  ``&rhs`` took the DESCRIPTOR's address, which no scalar_ptr
+    # over the declared type accepts: measured, gap_dg_typebound_proc_36's
+    # ``self%data_structure => data_structure`` on a
+    # ``class(DataStructure), TARGET`` dummy ("no match for operator=
+    # (scalar_ptr<datastructure>, class_desc<datastructure>*)").
+    #
+    # The polymorphic-LHS case was already claimed above, and it is the
+    # OTHER statement: there the association carries x's dynamic type, so it
+    # copies the descriptor's tag (``bind_ptr(other)``).  Here the pointer's
+    # declared type is not polymorphic, so there is no tag to carry and only
+    # the object is designated.
+    if isinstance(lhs_type, _CTpl2) and _is_sp_like2(lhs_type) \
+            and _rhs_is_polymorphic_object(target, ctx):
+        rhs = lower_expr(target, ctx)
+        if rhs is None:
+            return None
+        return [CppExprStmt(expr_obj=CppBinaryOp(
+            left=lhs, op=" = ",
+            right=CppMemberAccess(target=rhs, member="data")))]
     if isinstance(lhs_type, _CTpl2) and _is_sp_like2(lhs_type) \
             and _rhs_is_pointer_object(target, ctx):
         # SHARE the descriptor's target, which is what ``p => q`` means
@@ -8081,14 +8652,23 @@ def _lower_data_ptr_assign(target: Optional[HirExpr], lhs: CppExpression,
     return [CppExprStmt(expr_obj=CppBinaryOp(
         left=lhs, op=" = ", right=CppAddrOf(inner=rhs)))]
 
-
 def _is_poly_object_type(t: Any) -> bool:
-    """Whether *t* is the tag-carrying polymorphic descriptor (scalar/array)."""
-    from src.cpp_ir.cpp_types import CppArrayType, is_poly_cpp_type
-    if isinstance(t, CppArrayType):
-        t = t.element_type
-    return is_poly_cpp_type(t)
+    """Whether *t* is the tag-carrying ``CLASS(*)`` descriptor (scalar/array).
 
+    An ARRAY answers for BOTH polymorphic forms: a finite ``class(t)`` array
+    is the same ``poly_array`` object, and every array-level operation
+    (element access, sections, whole-array assignment) is the descriptor's.
+    A SCALAR answers only for ``class(*)`` — a finite polymorphic scalar is
+    ``class_desc<t>``, a different object with its own allocatable/pointer
+    operations, and treating it as the unlimited one took the ALLOCATE away
+    from it (it looked like ``class(*)``, which allocates nothing until an
+    assignment states a type).
+    """
+    from src.cpp_ir.cpp_types import (CppArrayType, is_poly_array_element,
+                                      is_poly_cpp_type)
+    if isinstance(t, CppArrayType):
+        return is_poly_array_element(t.element_type)
+    return is_poly_cpp_type(t)
 
 def _designated_value_tag(target: Optional[HirExpr]
                           ) -> Optional[Tuple[str, int]]:
@@ -8112,7 +8692,6 @@ def _designated_value_tag(target: Optional[HirExpr]
     from src.hir.owning import descriptor_element_type as _det
     from src.type_mapping import poly_tag_for_cpp_type as _tag
     return _tag(_det(getattr(target, 'cpp_type', None)))
-
 
 def _lower_poly_ptr_assign(target: Optional[HirExpr], lhs: CppExpression,
                            ctx: LowerContext,
@@ -8162,8 +8741,21 @@ def _lower_poly_ptr_assign(target: Optional[HirExpr], lhs: CppExpression,
         target, getattr(target, 'name', ''), ctx)
     if _is_poly_desc(_rhs_decl_t):
         from src.cpp_ir.cpp_types import (
-            CppTemplateType as _CTplP, KIND_POLY as _KP)
-        _lhs_poly = (isinstance(lhs_type, _CTplP) and lhs_type.kind == _KP)
+            CppTemplateType as _CTplP, KIND_POLY as _KP, CppArrayType as _CAtP,
+            is_poly_array_element as _ipaeP)
+        # WHICH operation is the RECEIVER's to name.  A SCALAR descriptor
+        # states it as ``bind_from`` (``class(*)``'s ``poly``) or
+        # ``bind_ptr(other)`` (``class_desc<T>``); an ARRAY one is the
+        # tag-carrying array descriptor either way, and a polymorphic ARRAY
+        # target is shared by ``bind_from`` (a pointer assignment never
+        # copies its target, F2018 10.2.2).  Asking only the scalar kind
+        # emitted ``bind_ptr`` for a ``class(t), pointer :: cp(:)`` receiver,
+        # which the array descriptor does not have (measured:
+        # gap_dg_is_contiguous_4's ``cp => ct``).
+        _lhs_array = isinstance(lhs_type, _CAtP) \
+            and _ipaeP(lhs_type.element_type)
+        _lhs_poly = _lhs_array or (
+            isinstance(lhs_type, _CTplP) and lhs_type.kind == _KP)
         return [CppExprStmt(expr_obj=CppMethodCall(
             target=lhs, method=("bind_from" if _lhs_poly else "bind_ptr"),
             args=[rhs]))]
@@ -8202,7 +8794,6 @@ def _lower_poly_ptr_assign(target: Optional[HirExpr], lhs: CppExpression,
     return [CppExprStmt(expr_obj=CppMethodCall(
         target=lhs, method="bind_ptr", args=_args))]
 
-
 def _poly_target_char_len(target: Any, rhs: CppExpression,
                           ctx: LowerContext) -> Optional[CppExpression]:
     """The LEN a ``CLASS(*)`` association must record for a CHARACTER target.
@@ -8225,7 +8816,6 @@ def _poly_target_char_len(target: Any, rhs: CppExpression,
         return CppMethodCall(target=rhs, method="len", args=[])
     return CppLiteral(value=str(t.length))
 
-
 def _lower_ptr_object_alias(target: Optional[HirExpr], lhs: CppExpression,
                             ctx: LowerContext) -> Optional[List[CppStatement]]:
     """``lhs.bind_ptr(<the RHS pointer object>)`` — the ONE alias spelling.
@@ -8246,7 +8836,6 @@ def _lower_ptr_object_alias(target: Optional[HirExpr], lhs: CppExpression,
         return None
     return [CppExprStmt(expr_obj=CppMethodCall(
         target=lhs, method="bind_ptr", args=[arg]))]
-
 
 def _is_scalar_ptr_object_ref(target: Optional[HirExpr],
                               ctx: LowerContext) -> bool:
@@ -8273,25 +8862,45 @@ def _is_scalar_ptr_object_ref(target: Optional[HirExpr],
         CppTemplateType as _CTplType, is_scalar_ptr_like as _is_sp_like3)
     tname = getattr(target, "name", "")
     t = None
+    _named = False
     if tname:
         _sym = ctx.global_symbols.get(tname.lower())
+        _named = _sym is not None
         t = owning_descriptor_type(_sym)
-        if t is None and getattr(_sym, 'is_polymorphic', False):
-            # A ``class(t)`` entity is a descriptor for EVERY attribute —
-            # the declaration records that in its type, not in a POINTER or
-            # ALLOCATABLE flag (``DeclResolutionPass._wrap_polymorphic_types``).
+        if t is None and getattr(_sym, 'is_polymorphic', False) \
+                and is_scalar_owning_descriptor(_sym):
+            # A ``class(t)`` entity that is ALSO a POINTER/ALLOCATABLE is a
+            # descriptor whose association shares its target, and its kind is
+            # in its type (``DeclResolutionPass._wrap_polymorphic_types``).
+            #
+            # The ATTRIBUTE is what this predicate is about, and it is the
+            # declaration's to state: ``p => x`` SHARES x's target only when
+            # x IS a pointer/allocatable object (F2018 10.2.2); otherwise x
+            # is the TARGET and the association takes its address.  A
+            # polymorphic entity's REPRESENTATION is a descriptor for every
+            # attribute, so answering from the type alone claimed a plain
+            # ``class(t), target`` dummy as a pointer object and emitted
+            # ``bind_ptr(the class descriptor)`` — a scalar_ptr receiver has
+            # no such overload (measured: gap_dg_typebound_proc_36's
+            # ``self%data_structure => data_structure``, whose dummy is
+            # ``class(DataStructure), target``).
             t = getattr(_sym, 'cpp_type', None)
-    if t is None:
+    if not _named and t is None:
         # A member reference's ``cpp_type`` is its VALUE type (the pointee of
         # a descriptor component), so the DECLARED member type is read from
         # the struct table — otherwise ``self%i => x%i`` was taken for an
         # intrinsic value assignment (gap_dg_finalize_46).
         from src.lowering.expr_hir import _member_declared_type
         t = _member_declared_type(ctx, target)
-    if t is None:
+    if not _named and t is None:
+        # Only an un-named reference (a component, an element) falls back to
+        # its own resolved type.  A NAME that the symbol table RESOLVED has
+        # its answer already: falling through to the expression type re-asked
+        # the same question of the VALUE type, which for a ``class(t)``
+        # entity is a descriptor whatever the attribute — the exact
+        # conflation the branch above exists to prevent.
         t = getattr(target, "cpp_type", None)
     return isinstance(t, _CTplType) and _is_sp_like3(t)
-
 
 def _rhs_is_pointer_object(target: Optional[HirExpr],
                            ctx: LowerContext) -> bool:
@@ -8337,6 +8946,24 @@ def _rhs_is_pointer_object(target: Optional[HirExpr],
     from src.hir.owning import is_polymorphic_descriptor as _ipd5
     return _ipd5(return_type)
 
+def _rhs_is_polymorphic_object(target: Optional[HirExpr],
+                               ctx: LowerContext) -> bool:
+    """Whether a pointer-assignment RHS *is a polymorphic DESCRIPTOR*.
+
+    The question ``_rhs_is_pointer_object`` asks of a pointer-returning call,
+    asked of the RHS's DECLARATION for any designator: a ``class(t)`` entity
+    crosses as the tag-carrying ``class_desc<T>`` whatever its attribute
+    (``DeclResolutionPass._wrap_polymorphic_types``), so a pointer whose own
+    declared type is NOT polymorphic must still reach THROUGH it to the
+    object it designates (F2018 10.2.2) instead of taking its address.
+
+    The declaration is what answers, not the expression's type: an entity's
+    resolved value type is the pointee, so asking the node would report the
+    target object and hide the descriptor that holds it.
+    """
+    from src.hir.owning import is_polymorphic_descriptor as _ipd6
+    return _ipd6(_alloc_object_decl_type(
+        target, getattr(target, 'name', '') or '', ctx))
 
 def _rhs_returns_view(target: Optional[HirExpr],
                       ctx: LowerContext) -> bool:
@@ -8356,7 +8983,6 @@ def _rhs_returns_view(target: Optional[HirExpr],
         return False
     sig = _calsig(ctx, name) or {}
     return bool(getattr(sig.get('return_type'), 'pointer_view', False))
-
 
 def _rhs_return_is_pointer_array(target: Optional[HirExpr],
                                  ctx: LowerContext) -> bool:
@@ -8380,7 +9006,6 @@ def _rhs_return_is_pointer_array(target: Optional[HirExpr],
     return_type = sig.get('return_type')
     return (isinstance(return_type, _CT) and return_type.kind == _KPA)
 
-
 def _is_null_intrinsic_call(target: Optional[HirExpr]) -> bool:
     """Whether *target* is the Fortran ``null()`` intrinsic reference.
 
@@ -8396,7 +9021,6 @@ def _is_null_intrinsic_call(target: Optional[HirExpr]) -> bool:
     # ``null()`` and its MOLD form ``null(mold)``; a result is disassociated
     # either way, so the MOLD is not read (its type is already the LHS's).
     return len(target.args) <= 1
-
 
 def _lower_proc_pointer_value(target: Optional[HirExpr],
                               ctx: LowerContext) -> Optional[CppExpression]:
@@ -8465,13 +9089,11 @@ def _lower_proc_pointer_value(target: Optional[HirExpr],
     # A component or another procedure pointer already holds the address.
     return lower_expr(target, ctx)
 
-
 def _fallback_ptr_assign(safe_p: str, target_expr: CppExpression) -> List[CppStatement]:
     """Fallback pointer assignment using the lowered target expression."""
     return [CppExprStmt(expr_obj=CppBinaryOp(
         left=CppVariableRef(name=safe_p), op=" = ",
         right=CppAddrOf(inner=target_expr)))]
-
 
 def _own_module_ref_or_ident(name: str, ctx: LowerContext,
                              fallback: str) -> CppExpression:
@@ -8489,7 +9111,6 @@ def _own_module_ref_or_ident(name: str, ctx: LowerContext,
     if ref is not None:
         return ref
     return CppVariableRef(name=fallback)
-
 
 def _alloc_object_decl_type(target: Optional[HirExpr], name: str,
                             ctx: LowerContext) -> Optional[Any]:
@@ -8551,11 +9172,49 @@ def _alloc_object_decl_type(target: Optional[HirExpr], name: str,
         _decl = _mdt(ctx, target)
         if _decl is not None:
             return _decl
-    if t is not None:
+    # A BARE NAME is asked of its SYMBOL FIRST.  The expression pass types a
+    # reference by its VALUE (a POINTER/ALLOCATABLE entity is spelled for its
+    # POINTEE, F2018 6.2), so the node's ``cpp_type`` is the object the
+    # designator DENOTES, not the object the declaration created.  This helper
+    # answers the second question.  Asking the node first hid every scalar
+    # descriptor behind its pointee: ``class(s), pointer :: tgt`` reported
+    # plain ``s``, and the pointer association ``c => tgt`` then took the
+    # FIELD ``data`` for a member function (measured: gap_dg_proc_ptr_51,
+    # "expression cannot be used as a function").  A component and an element
+    # are asked above/elsewhere — their ``cpp_type`` is not a symbol's.
+    #
+    # The node's type is still the answer for a name the SYMBOL TABLE does not
+    # model.  That is not a silent default for an unresolved reference (the
+    # invariant AGENTS.md §8 forbids): a SELECT TYPE associate temp
+    # (``_f2c_selsel_x_n``) is declared by the select-type emission itself and
+    # has no symbol entry, so its node type is the only statement of the
+    # object's type that exists.  Reading the table alone made ``lp => ap``
+    # fail with "a CLASS(*) pointer association needs its target's
+    # dynamic-type tag" (measured: gap_dg_pr88688).
+    from src.hir.nodes import HirVariable as _HVarDecl
+    _bare_name = isinstance(target, _HVarDecl) and bool((name or '').strip())
+    if t is not None and not _bare_name:
         return t
     lowered = (name or '').lower()
     if not lowered:
         return None
+    # A CONSTRUCT BINDING (``SELECT RANK (x => w)`` / ``SELECT TYPE`` /
+    # ``ASSOCIATE``) is not a symbol: the bridge mints a synthetic
+    # identifier whose association lives in the construct, and F2018 11.1.10
+    # makes it denote the SELECTOR.  A statement inside a branch that acts on
+    # the OBJECT therefore acts on the selector's object, whose declaration
+    # the construct lowering recorded (``ctx.assoc_bind_types``).  Without
+    # this the question went unanswered and the statement fell back to a
+    # spelling derived from the statement alone: ``allocate(c(3,3), source=
+    # thytype(...))`` on a ``class(mytype), allocatable, dimension(..)``
+    # dummy emitted a bare ``=``, so the descriptor was neither sized nor
+    # tagged and the rank-3 ``class(*)`` case's ``allocate(c, source=[...])``
+    # assigned a typed array to a ``poly_array`` with no overload for it
+    # (measured: gap_dg_select_rank_1, "no match for 'operator=' (operand
+    # types are 'f2c::poly_array<0>' and 'f2c::arr<float, 3>')").
+    for _scope in reversed(ctx.assoc_bind_types or []):
+        if lowered in _scope:
+            return _scope[lowered]
     hu = ctx.current_hu
     # The unit's own result variable: under whichever of its three names the
     # unit gave it (the unit's own name without a RESULT clause, an ENTRY's
@@ -8579,8 +9238,12 @@ def _alloc_object_decl_type(target: Optional[HirExpr], name: str,
         return getattr(hu, 'return_type', None)
     sym = ctx.global_symbols.get(lowered) \
         if ctx.global_symbols is not None else None
-    return getattr(sym, 'cpp_type', None) if sym is not None else None
-
+    if sym is not None:
+        return getattr(sym, 'cpp_type', None)
+    # The table has no entry — see the SELECT TYPE associate temp above, whose
+    # declaration is the emission's.  The node's type is then the only
+    # statement of it.
+    return t
 
 def _alloc_object_owns_shape(t: Optional[Any]) -> bool:
     """Whether a C++ object of type *t* holds a SHAPE an ALLOCATE can set and
@@ -8610,7 +9273,6 @@ def _alloc_object_owns_shape(t: Optional[Any]) -> bool:
     if isinstance(t, _CT) and t.kind in (_KPA, _KDA):
         return True
     return bool(_is_descriptor(t))
-
 
 def _alloc_object_shape_is_length(t: Optional[Any]) -> bool:
     """Whether *t* is a CHARACTER descriptor whose SHAPE IS ITS LENGTH.
@@ -8648,7 +9310,6 @@ def _alloc_object_shape_is_length(t: Optional[Any]) -> bool:
         or (isinstance(t, _CST) and bool(getattr(t, 'deferred', False))
             and _from_array_element)
 
-
 def _alloc_element_is_deferred_char(t: Optional[Any]) -> bool:
     """Whether *t* is an ARRAY whose elements are deferred-length CHARACTER.
 
@@ -8665,7 +9326,6 @@ def _alloc_element_is_deferred_char(t: Optional[Any]) -> bool:
         return False
     elem = t.element_type
     return (isinstance(elem, _CST) and bool(getattr(elem, 'deferred', False)))
-
 
 def _alloc_target_ref(name: str, ctx: LowerContext) -> CppExpression:
     """The C++ reference for a bare ALLOCATE/DEALLOCATE target *name*.
@@ -8699,7 +9359,6 @@ def _alloc_target_ref(name: str, ctx: LowerContext) -> CppExpression:
         return ref
     return CppVariableRef(name=name.lower().replace('%', '.'))
 
-
 def _pointer_is_array(psym: Any) -> bool:
     """True when a pointer symbol is an ``arr<T,N>`` or ``ptr_array<T>`` type."""
     if psym is None or psym.cpp_type is None:
@@ -8714,7 +9373,6 @@ def _pointer_is_array(psym: Any) -> bool:
         return False
     return isinstance(psym.cpp_type, _CArrType) or (
         isinstance(psym.cpp_type, _CTplType) and psym.cpp_type.kind == _KPA)
-
 
 def _lower_array_ptr_bind(stmt: HirPointerAssignment, ctx: LowerContext, p_ref: CppExpression,
                           t_ref: CppExpression, tsym: Any) -> List[CppStatement]:
@@ -8747,6 +9405,40 @@ def _lower_array_ptr_bind(stmt: HirPointerAssignment, ctx: LowerContext, p_ref: 
             target=p_ref, method="set_lbound",
             args=[CppLiteral(value="0"), _lb_expr])))
         return stmts
+
+    # ``p => a(:)(2:3)`` — a SUBSTRING designator over an array section.  The
+    # pointee is one CHARACTER WINDOW inside each selected element
+    # (F2018 R918 with 9.7.1), so the association is a strided view of the
+    # target's storage: the window's address and width, and the distance
+    # between two consecutive elements.  The element-substring helper
+    # (``elem_substr``) MATERIALIZES the same expression into an owning array,
+    # which is the value semantics of a read — a pointer association must
+    # instead keep designating those windows, or a later write through the
+    # pointer would land in a copy (measured: gap_dg_subref_array_pointer_1's
+    # ``a => b(:)(2:3)``, whose ``a = "aa"`` must show up in ``b``).
+    # ``elem_substr_view`` is the runtime's designator form of the very same
+    # (section, range) pair, so both spellings address the same elements.
+    if getattr(stmt.target, 'elem_substr_section', False):
+        from src.lowering.expr_hir import (
+            _elem_substr_section_expr as _essv)
+        _sec = _essv(stmt.target, ctx)
+        if _sec is not None:
+            _lo = (lower_expr(stmt.target.start, ctx)
+                   if getattr(stmt.target, 'start', None) is not None
+                   else None)
+            _hi = (lower_expr(stmt.target.end, ctx)
+                   if getattr(stmt.target, 'end', None) is not None
+                   else None)
+            if _lo is None:
+                _lo = CppLiteral(value="1", lit_type="INTEGER")
+            _view = CppFunctionCall(
+                name=_rn("ELEM_SUBSTR_VIEW"),
+                args=[_sec, _lo,
+                      _hi if _hi is not None
+                      else CppLiteral(value="-1", lit_type="INTEGER")],
+                is_intrinsic=True)
+            return _with_bound([CppExprStmt(expr_obj=CppMethodCall(
+                target=p_ref, method="bind_to", args=[_view]))])
 
     if stmt.is_array and stmt.array_bounds and len(stmt.array_bounds) >= 2:
         # ``p => a(lo:)`` / ``p => a(lo:hi)`` — the association is over the
@@ -8820,6 +9512,31 @@ def _lower_array_ptr_bind(stmt: HirPointerAssignment, ctx: LowerContext, p_ref: 
             return _with_bound([CppExprStmt(expr_obj=CppFunctionCall(
                 name=_rn("PTR_ARRAY_BIND_PTR_SECTION"),
                 args=[p_ref, t_ref, _bound(0), _bound(1), _st]))])
+        # The same association for a POLYMORPHIC array pointer
+        # (``class(t), pointer :: cp(:)``): its object is the tag-carrying
+        # array descriptor, whose section member states the step the
+        # association keeps (F2018 9.7.1 R927).
+        from src.cpp_ir.cpp_types import (CppArrayType as _CArrSec,
+                                          is_poly_array_element as _ipaeS)
+        if (len(stmt.array_bounds) <= 3
+                and isinstance(_tsec_type, _CArrSec)
+                and _ipaeS(_tsec_type.element_type)):
+            def _pbound(i: int) -> CppExpression:
+                b = stmt.array_bounds[i] if i < len(stmt.array_bounds) else None
+                if b is None:
+                    from src.abi.names import sec_elided_name as _se
+                    return CppLiteral(value=_se())
+                return (lower_expr(b, ctx) or CppLiteral(value="1"))
+            _pst = (_pbound(2)
+                    if len(stmt.array_bounds) > 2
+                    and stmt.array_bounds[2] is not None
+                    else CppLiteral(value="1"))
+            return _with_bound([CppExprStmt(expr_obj=CppFunctionCall(
+                name=_rn("POLY_BIND_PTR_SECTION"),
+                args=[p_ref, t_ref, _pbound(0),
+                      (_pbound(1) if len(stmt.array_bounds) > 1
+                       else CppLiteral(value=_rn("SEC_ELIDED"))),
+                      _pst]))])
         _sec = HirSubstringRef(name=_tgt_name.lower(),
                                start=stmt.array_bounds[0],
                                end=stmt.array_bounds[1],
@@ -8833,14 +9550,12 @@ def _lower_array_ptr_bind(stmt: HirPointerAssignment, ctx: LowerContext, p_ref: 
     return _with_bound([CppExprStmt(expr_obj=CppMethodCall(
         target=p_ref, method="bind_to", args=[t_ref]))])
 
-
 def _lower_ptr_to_array(p_ref: CppExpression, tsafe: str) -> List[CppStatement]:
     """Scalar/array pointer to an array: ``p => arr`` → ``p = &arr[1]``."""
     return [CppExprStmt(expr_obj=CppBinaryOp(
         left=p_ref, op=" = ",
         right=CppAddrOf(inner=CppFortranArrayRef(
             name=tsafe, indices=[CppLiteral(value="1")]))))]
-
 
 def _nullify_target_is_array_pointer(target: HirExpr,
                                      ctx: LowerContext) -> bool:
@@ -8873,7 +9588,6 @@ def _nullify_target_is_array_pointer(target: HirExpr,
     if isinstance(t, _CArrType):
         return True
     return isinstance(t, _CTplType) and t.kind == _KPA
-
 
 def _lower_hir_nullify(stmt: HirNullify, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower HirNullify to clear each pointer-object.
@@ -8918,13 +9632,29 @@ def _lower_hir_cycle(stmt: HirCycle, ctx: LowerContext) -> Optional[List[CppStat
         return [CppGoto(name=f"f2c_continue_{name}")]
     return [CppContinue()]
 
-
 def _lower_hir_exit(stmt: HirExit, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower HirExit → break; for unnamed, goto f2c_exit_{name} for named."""
     name = stmt.construct_name
     if name:
         return [CppGoto(name=f"f2c_exit_{name}")]
     return [CppBreak()]
+
+
+def _lower_hir_block_end(
+        stmt: HirBlockEnd, ctx: LowerContext,
+        call_lowerer: Optional[Callable[..., Optional[List[CppStatement]]]]
+        ) -> Optional[List[CppStatement]]:
+    """Lower a BLOCK construct's termination → the FINAL calls it owes.
+
+    F2018 9.7.3.2(3): the construct's nonpointer nonallocatable local
+    variables are finalized immediately before they become undefined at its
+    termination.  The entities and the rule live on the marker and in
+    ``final_hir`` — this handler only states that the point emits code
+    rather than a no-op.
+    """
+    from src.lowering.final_hir import block_end_finalization
+    calls = block_end_finalization(stmt, ctx, call_lowerer)
+    return calls or None
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -9024,7 +9754,6 @@ def _lower_hir_data(stmt: HirDataStmt, hu: HirUnit, ctx: LowerContext) -> Option
             stmts.extend(_lower_data_scalar(pair, ctx, target_base, tsym))
     return stmts if stmts else None
 
-
 def _lower_data_designator(pair: Any, ctx: LowerContext) -> List[CppStatement]:
     """Lower a DATA pair whose target is a component DESIGNATOR.
 
@@ -9049,7 +9778,6 @@ def _lower_data_designator(pair: Any, ctx: LowerContext) -> List[CppStatement]:
     if val is None:
         return []
     return [CppExprStmt(expr_obj=CppBinaryOp(left=lhs, op=" = ", right=val))]
-
 
 def _lower_data_array_values(pair: Any, ctx: LowerContext, target_base: str
                              ) -> List[CppStatement]:
@@ -9083,7 +9811,6 @@ def _lower_data_array_values(pair: Any, ctx: LowerContext, target_base: str
             right=ve)))
     return stmts
 
-
 def _lower_data_section(pair: Any, ctx: LowerContext, target_base: str,
                         tsym: Any) -> List[CppStatement]:
     """Lower a DATA pair whose target is an ARRAY SECTION (``a(lo:hi)``).
@@ -9115,7 +9842,6 @@ def _lower_data_section(pair: Any, ctx: LowerContext, target_base: str,
             left=_DSCall(name=target_name, args=[idx]),
             op=" = ", right=ve)))
     return stmts
-
 
 def _lower_data_scalar(pair: Any, ctx: LowerContext, target_base: str,
                        tsym: Any) -> List[CppStatement]:
@@ -9297,8 +10023,6 @@ def _decl_should_skip(vname: str, sym: Any, ctx: LowerContext) -> Optional[str]:
         return "PARAMETER global"
     return None
 
-
-
 def _lower_hir_decl(stmt: HirDeclaration, ctx: LowerContext, declared: Dict[str, Any]) -> Optional[List[CppStatement]]:
     """Lower HirDeclaration to CppVarDecl list."""
     from src.cpp_ir.cpp_types import is_void_cpp_type
@@ -9325,7 +10049,6 @@ def _lower_hir_decl(stmt: HirDeclaration, ctx: LowerContext, declared: Dict[str,
                        declared, stmts, stmt)
 
     return stmts if stmts else None
-
 
 def _lower_associate_temp_decl(stmt: HirDeclaration, ctx: LowerContext,
                                declared: Dict[str, Any]
@@ -9438,7 +10161,6 @@ def _lower_associate_temp_decl(stmt: HirDeclaration, ctx: LowerContext,
         declared[sym.name.lower()] = cpp_type
     return stmts if stmts else None
 
-
 def _decl_already_declared(vname: str, sym: Any, stmt: HirDeclaration, ctx: LowerContext, declared: Dict[str, Any], stmts: List[CppStatement]) -> bool:
     """Handle a name already in *declared*; True when the name is done.
 
@@ -9466,7 +10188,6 @@ def _decl_already_declared(vname: str, sym: Any, stmt: HirDeclaration, ctx: Lowe
                 left=CppVariableRef(name=safe_name), op=" = ",
                 right=val_expr)))
     return True
-
 
 def _decl_resolve_cpp_type(vname: str, sym: Any, ctx: LowerContext) -> tuple:
     """Resolve a declaration variable's cpp_type (with global fallback)."""
@@ -9572,14 +10293,12 @@ def _decl_resolve_cpp_type(vname: str, sym: Any, ctx: LowerContext) -> tuple:
         cpp_type = _pdt()
     return cpp_type, _gs_fallback
 
-
 def _decl_safe_name(vname: str, ctx: LowerContext) -> str:
     """Resolve a declaration's cpp_name (DeclResolutionPass) or safe_ident."""
     gs_sym = ctx.global_symbols.get(vname)
     if gs_sym and gs_sym.cpp_name:
         return gs_sym.cpp_name
     return _safe_ident(vname)
-
 
 def _result_var_len_resolver(sym: Any, ctx: LowerContext
                              ) -> Any:
@@ -9623,7 +10342,6 @@ def _result_var_len_resolver(sym: Any, ctx: LowerContext
         return txt or None
 
     return resolve
-
 
 def _decl_array_type(cpp_type: Any, sym: Any, gs_fallback: Any, ctx: LowerContext) -> Any:
     """Build the array CppType for an array declaration (extents from dims)."""
@@ -9696,7 +10414,6 @@ def _decl_array_type(cpp_type: Any, sym: Any, gs_fallback: Any, ctx: LowerContex
         element_type=cpp_type, extents=extents,
         owning_descriptor=(_deferred and _owns_deferred_storage(sym, ctx)))
 
-
 def _owns_deferred_storage(sym: Any, ctx: LowerContext) -> bool:
     """Whether a deferred-shape declaration OWNS the storage it will allocate.
 
@@ -9716,7 +10433,6 @@ def _owns_deferred_storage(sym: Any, ctx: LowerContext) -> bool:
     return bool(gs_sym is not None and (
         getattr(gs_sym, 'is_allocatable', False)
         or getattr(gs_sym, 'is_f90_pointer', False)))
-
 
 def _decl_append_init(safe_name: str, sym: Any, ctx: LowerContext, stmts: List[CppStatement]) -> None:
     """Append the declared initial value as an assignment on the object.
@@ -9740,7 +10456,6 @@ def _decl_append_init(safe_name: str, sym: Any, ctx: LowerContext, stmts: List[C
         stmts.append(CppExprStmt(expr_obj=CppBinaryOp(
             left=CppVariableRef(name=safe_name), op=" = ", right=val_expr),
             is_decl_init=True))
-
 
 def _is_deferred_char_object(cpp_type: Any, sym: Any) -> bool:
     """True for a deferred-length CHARACTER object (array or scalar).
@@ -9767,7 +10482,6 @@ def _is_deferred_char_object(cpp_type: Any, sym: Any) -> bool:
         return True
     return not (sym.is_dummy or sym.is_allocatable or sym.is_f90_pointer)
 
-
 def _is_auto_len_char(cpp_type: Any, sym: Any, stmt: HirDeclaration) -> bool:
     """True for an automatic-length CHARACTER local object.
 
@@ -9785,7 +10499,6 @@ def _is_auto_len_char(cpp_type: Any, sym: Any, stmt: HirDeclaration) -> bool:
                 and not stmt.length_deferred
                 and (stmt.length_name or stmt.length_expr is not None))
 
-
 def _is_auto_len_char_arr(cpp_type: Any, sym: Any, stmt: HirDeclaration) -> bool:
     """True for an automatic-length CHARACTER array declaration.
 
@@ -9802,7 +10515,6 @@ def _is_auto_len_char_arr(cpp_type: Any, sym: Any, stmt: HirDeclaration) -> bool
     return bool(_is_deferred_char_object(cpp_type.element_type, sym)
                 and not stmt.length_deferred
                 and (stmt.length_name or stmt.length_expr is not None))
-
 
 def _auto_len_expr(stmt: HirDeclaration, ctx: LowerContext) -> CppExpression:
     """Lower the run-time length expression of an automatic CHARACTER.
@@ -9838,7 +10550,6 @@ def _auto_len_expr(stmt: HirDeclaration, ctx: LowerContext) -> CppExpression:
     # the object valid; it cannot be a silently wrong nonzero constant.
     return CppLiteral(value="0")
 
-
 def _char_length_of(expr: CppExpression) -> CppExpression:
     """Normalise a run-time CHARACTER length to its nonnegative value.
 
@@ -9850,7 +10561,6 @@ def _char_length_of(expr: CppExpression) -> CppExpression:
     """
     from src.abi.names import char_length_fn_name
     return CppFunctionCall(name=char_length_fn_name(), args=[expr])
-
 
 def _declared_char_len_expr(name: str,
                             ctx: LowerContext) -> Optional[CppExpression]:
@@ -9886,7 +10596,6 @@ def _declared_char_len_expr(name: str,
             if v.name.lower() == low:
                 return _auto_len_expr(stmt, ctx)
     return None
-
 
 def _decl_emit_var(vname: str, sym: Any, cpp_type: Any, safe_name: str, gs_fallback: Any, ctx: LowerContext,
                    declared: Dict[str, Any], stmts: List[CppStatement], stmt: HirDeclaration) -> None:
@@ -10082,7 +10791,6 @@ def _decl_emit_var(vname: str, sym: Any, cpp_type: Any, safe_name: str, gs_fallb
     # written.
     _decl_struct_default_assocs(safe_name, vname, cpp_type, ctx, stmts)
 
-
 def _decl_struct_default_assocs(safe_name: str, vname: str, cpp_type: Any,
                                 ctx: LowerContext,
                                 stmts: List[CppStatement]) -> None:
@@ -10174,5 +10882,7 @@ _LOWER_DISPATCH.update({
     HirPointerAssignment: lambda s, hu, ctx, d, cl, fi: _lower_hir_pointer_assign(s, ctx),
     HirNullify: lambda s, hu, ctx, d, cl, fi: _lower_hir_nullify(s, ctx),
     HirCycle: lambda s, hu, ctx, d, cl, fi: _lower_hir_cycle(s, ctx),
+    HirBlockEnd: lambda s, hu, ctx, d, cl, fi:
+        _lower_hir_block_end(s, ctx, cl),
     HirExit: lambda s, hu, ctx, d, cl, fi: _lower_hir_exit(s, ctx),
 })

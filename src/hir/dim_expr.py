@@ -426,10 +426,28 @@ def _member_to_str(expr: Any,
     # against the callee's dummies and is rendered here with each of them
     # replaced by the actual bound to it.  The question is asked of the
     # RESOLVER, which is the one structure that knows whether it answered for
-    # this name — comparing the rendered text cannot tell a substitution from
-    # a nested chain that happens to differ from its first name.
+    # this name.
+    #
+    # What the text is compared AGAINST is this scope's own spelling of the
+    # name — the symbol's ``cpp_name`` — never the bare Fortran name.  A name
+    # whose C++ identifier is mangled or escaped (``this`` → ``this_``) made
+    # every SAME-scope reference look like a substitution: the descriptor
+    # reach this scope's own symbol records was then dropped, and the bound
+    # named a component of the ``class_desc`` wrapper itself instead of the
+    # object it designates (measured: gap_dg_allocate_with_source_6's
+    # ``dimension(this%n-1)``, which rendered ``this_.n`` in the same unit
+    # whose next statement correctly rendered ``this_.data->n``).
+    #
+    # The cross-scope hazard this comparison exists for is unaffected: a
+    # callee dummy bound to a DIFFERENT caller object renders that object's
+    # spelling, which is not this scope's spelling of the dummy's name — and
+    # when this scope holds no such name at all, the Fortran name is the only
+    # spelling there is, which is the previous behaviour.
+    _own_spelling = _tn
+    if _sym is not None:
+        _own_spelling = getattr(_sym, 'cpp_name', None) or _tn
     _substituted = bool(_tn) and resolve_name(_tn) is not None \
-        and (getattr(expr.target, 'name', '') or '').lower() != target
+        and target != _own_spelling
     _poly_base = _poly_base_q(expr.target, symbol_lookup,
                               rendered_as=(target if _substituted else None))
     # The recorded reach belongs to the scope the node was TYPED in.  When the

@@ -848,6 +848,32 @@ fstring<N>& fstring<N>::operator=(const substr_proxy<S>& p) {
     return *this = p.str();
 }
 
+// ── The CHARACTER element types a POINTER array measures itself by ─────
+//
+// ``ptr_array`` (f2c_ptr_array.h) asks two questions of its element type, and
+// both are answered by the TYPE — the one place that knows how a CHARACTER
+// states its width:
+//
+//   _ptr_elem_width<fstring<N>>   N — the width is the type's, exactly the
+//                                 number ``sizeof`` gives for a packed
+//                                 CHARACTER.
+//   _ptr_runtime_char<fstring<0>> the zero-width marker means "a CHARACTER
+//                                 whose length is a RUNTIME value" (the same
+//                                 meaning ``as_char_array`` gives it over
+//                                 ``fortran_array<fstring<0>, Rank, abi>``),
+//                                 so a container of them stores PACKED
+//                                 characters whose width its own association
+//                                 records — never ``sizeof``, which is 1.
+//
+// Stated here, beside the types, because f2c_ptr_array.h is included before
+// this header and must not speak about the string family.
+template<size_t N>
+struct _ptr_elem_width<fstring<N>> {
+    static constexpr std::size_t value = N;
+};
+template<>
+struct _ptr_runtime_char<fstring<0>> : std::true_type {};
+
 // The reduction IDENTITY of a CHARACTER element — the answer to the hook
 // ``array_intrinsics_v2.h`` asks through ``reduce_ident_extreme_for``.  A
 // CHARACTER reduction over an EMPTY selection answers the smallest (MAXVAL)
@@ -911,13 +937,21 @@ public:
     fstring_view() : data_(nullptr), len_(0) {}
     fstring_view(char* data, size_t len) : data_(data), len_(len) {}
     fstring_view(const char* data, size_t len) : data_(const_cast<char*>(data)), len_(len) {}
-    // ``p => NULL()`` on a deferred-length CHARACTER pointer: a disassociated
-    // pointer is a null address, and LEN of it is zero (F2018 16.9.140 +
-    // 7.4.4.2 — the length is the TARGET's, and there is no target).
+    // ``p => NULL()`` on a CHARACTER pointer: a disassociated pointer is a
+    // null address.  LEN follows from the length type parameter (F2018
+    // 7.4.4.2): a DEFERRED one is the target's, and there is no target, so
+    // it is 0; a DECLARED one is the declaration's and no association —
+    // absent included — can change it.
     fstring_view(null_ptr_t) : data_(nullptr), len_(0) {}
-    fstring_view& operator=(null_ptr_t) { data_ = nullptr; len_ = 0; return *this; }
+    fstring_view& operator=(null_ptr_t) {
+        data_ = nullptr;
+        if (!len_fixed_) len_ = 0;
+        return *this;
+    }
     fstring_view& operator=(std::nullptr_t) {
-        data_ = nullptr; len_ = 0; return *this;
+        data_ = nullptr;
+        if (!len_fixed_) len_ = 0;
+        return *this;
     }
 
     // ── Pointer association: ``p => target`` (F2018 10.2.2) ──
@@ -949,8 +983,11 @@ public:
     template<typename A>
     void bind_address(const A& t) { data_ = const_cast<char*>(t.data()); }
     // The declared length of a non-deferred length pointer, fixed once at
-    // procedure entry (``character(len=i), pointer :: p``).
-    void set_len(size_t n) { len_ = n; }
+    // procedure entry (``character(len=i), pointer :: p``).  Recording that
+    // the length is the DECLARATION's is what keeps a later NULLIFY from
+    // clearing it: this call is emitted for exactly the non-deferred form
+    // (see ``len_fixed_``), so it is also the one place the flag is set.
+    void set_len(size_t n) { len_ = n; len_fixed_ = true; }
 
     // ── Data access ──
     const char* data() const { return data_; }
@@ -1307,6 +1344,20 @@ private:
     // released by ``deallocate``.  It trails the (address, length) pair, so
     // the bytes a native caller reads as this descriptor are unchanged.
     char* owned_ = nullptr;
+    // Whether ``len_`` is the DECLARATION's length rather than the current
+    // target's (F2018 7.4.4.2).  A CHARACTER pointer whose length type
+    // parameter is not deferred keeps its declared length whatever it is
+    // associated with — including nothing at all — while a deferred one
+    // takes the target's, and is therefore 0 until it has one.  The
+    // declaration lowering states which by calling ``set_len`` (it emits
+    // that call only for the non-deferred form), so the flag records exactly
+    // what the declaration said and no call site re-derives it.
+    //
+    // Without it, a nullify cleared the length too, and the next
+    // ``cp = "d"`` wrote nothing (measured: gap_dg_value_optional_1's
+    // ``character, pointer :: cp`` — 1 character declared, the callee then
+    // read a blank because LEN had been reset to 0).
+    bool len_fixed_ = false;
 
 public:
     // ── ALLOCATE(p) / DEALLOCATE(p) on a CHARACTER POINTER ──
@@ -1541,6 +1592,12 @@ public:
         for (int k = 0; k < _ndim; ++k) n *= static_cast<size_t>(_dims[k]);
         return n;
     }
+    // The association's RANK — the number of dimensions ``extent``/``lbound``
+    // answer for.  A consumer copying this (buffer, element length, shape)
+    // triple into another array representation needs it, and deriving it by
+    // probing ``extent`` until it reads 0 would confuse a zero EXTENT with
+    // the end of the shape.
+    int rank() const { return _ndim; }
 
     // The Fortran element JCARD(i) — 1-based, mutable, so ``jcard(i) = word``
     // and ``jcard(i)(1:6)`` both work through the returned view.  The
@@ -1812,6 +1869,23 @@ private:
     void* _desc;
     const fstrs_owner_ops* _ops;
 };
+
+// ── A PACKED deferred-length CHARACTER array's element ─────────────
+//
+// ``fortran_array<fstring<0>, Rank>`` holds ONE contiguous character
+// buffer whose element width is its own descriptor's ``elem_len``
+// (``_elem_span()``), so an element is the (address, length) view every
+// CHARACTER operation speaks — never a stored object.  Defined here rather
+// than in fortran_descriptor.h because ``fstring_view`` is completed only
+// after it (the header is included first).
+template <typename T, int Rank>
+inline fstring_view fortran_array<T, Rank>::_marker_elem(
+        ptrdiff_t flat_off) const {
+    const ptrdiff_t w = this->_elem_span();
+    char* p = static_cast<char*>(this->_data_ptr())
+        + flat_off * w;
+    return fstring_view(p, w > 0 ? static_cast<size_t>(w) : size_t(0));
+}
 
 // ── binding an fstrs_view over a native-Fortran CHARACTER descriptor ──
 //
@@ -2297,6 +2371,17 @@ private:
 //
 // This is what fills the ABI's hidden string-length slot when the length is
 // not a compile-time fact (see ``abi.call_lowering.char_array_hidden_len``).
+// Whether an array object STATES its own element width.  An object that
+// packs its elements at a run-time width has to record it (there is no
+// ``fstring<N>`` N to read), and this is the one member every such object
+// names.  Asked structurally so a second such representation needs no edit
+// here.
+template<typename A, typename = void>
+struct has_elem_len : std::false_type {};
+template<typename A>
+struct has_elem_len<A, std::void_t<
+    decltype(std::declval<const A&>().elem_len())>> : std::true_type {};
+
 inline size_t char_array_elem_len(const fstrs_view& s) { return s.len(); }
 
 template <size_t N>
@@ -2401,6 +2486,14 @@ inline size_t size_of(const fortran_array<fstring_dyn, Rank>& a) {
     return static_cast<size_t>(a.size()) * char_array_elem_len(a);
 }
 
+// The PACKED form: the element width is the descriptor's own recorded
+// element size, which ``char_array_elem_len`` already answers for every
+// CHARACTER array shape (``fortran_array<fstring<N>>`` → ``elem_len_bytes``).
+template <int Rank>
+inline size_t size_of(const fortran_array<fstring<0>, Rank>& a) {
+    return static_cast<size_t>(a.size()) * char_array_elem_len(a);
+}
+
 template <size_t N, int Rank>
 inline f2c_i8 storage_size(const fortran_array<fstring<N>, Rank>& a) {
     (void)a;
@@ -2412,6 +2505,10 @@ inline f2c_i8 storage_size(const fortran_array<fstring_dyn, Rank>& a) {
     return static_cast<f2c_i8>(char_array_elem_len(a)) * 8;
 }
 
+template <int Rank>
+inline f2c_i8 storage_size(const fortran_array<fstring<0>, Rank>& a) {
+    return static_cast<f2c_i8>(char_array_elem_len(a)) * 8;
+}
 
 // ── The hidden result buffer of a CHARACTER-valued function call ──────
 // A Fortran function returning CHARACTER passes its result through a hidden
@@ -2437,7 +2534,6 @@ inline f2c_i8 storage_size(const fortran_array<fstring_dyn, Rank>& a) {
 inline fstring_dyn retbuf(size_t len) {
     return fstring_dyn(len);
 }
-
 
 // fstring_view::operator=(const fstring_dyn&) — a local automatic-length
 // CHARACTER (``CHARACTER(LEN=LEN(dummy))``, lowered to fstring_dyn) writing
@@ -2480,6 +2576,128 @@ inline fstrs_view& fstrs_view::operator=(const fstrs_view& x) {
         e = v.data()[i];
     }
     return *this;
+}
+
+// ── The pointer-array face of a PACKED CHARACTER association ────────────
+//
+// ``ptr_array<fstring<0>>`` denotes an array of CHARACTERs whose element
+// length is a RUNTIME value (see ``_ptr_runtime_char``).  Its elements are
+// packed characters ``elem_len()`` bytes apart, so the members that must name
+// one are stated here, where the string family is complete — the same
+// arrangement ``fstrs_view::to_arr`` and ``char_array_elem_len`` use for the
+// descriptor spelling of the same array.
+template<>
+struct _ptr_to_arr_type<fstring<0>> { using type = arr<fstring_dyn, 1>; };
+
+template<typename T>
+template<typename U, std::enable_if_t<_ptr_runtime_char_v<U>, int>>
+inline fstring_view ptr_array<T>::elem_view(const T* at) const {
+    return fstring_view(const_cast<char*>(reinterpret_cast<const char*>(at)),
+                        _elem_span());
+}
+
+// The association as an OWNING rank-1 array of CHARACTER values — the
+// materialization every shared array operator asks an operand for.  Each
+// element takes ITS OWN declared length, exactly as ``fstrs_view::to_arr``
+// states for the assumed-length dummy over the same bytes.
+template<typename T>
+inline typename _ptr_to_arr_type<T>::type ptr_array<T>::to_arr() const {
+    if constexpr (_ptr_runtime_char_v<T>) {
+        const int n = static_cast<int>(size_);
+        const std::size_t w = _elem_span();
+        arr<fstring_dyn, 1> r(n);
+        for (int i = 0; i < n; ++i) {
+            const char* at =
+                reinterpret_cast<const char*>(data_)
+                + i * static_cast<std::size_t>(stride_) * w;
+            r.data()[i].resize(w);
+            r.data()[i].assign(at, w);
+        }
+        return r;
+    } else {
+        arr<T, 1> r(static_cast<int>(size_));
+        if (data_ != nullptr)
+            for (std::size_t i = 0; i < size_; ++i)
+                _assign_elem(r.data()[i], flat_elem(i));
+        return r;
+    }
+}
+
+// ``p => x`` where x is the assumed-length / assumed-shape CHARACTER array a
+// dummy is bound as (``fstrs_view``).  The pointer's LEN is the TARGET's
+// (F2018 7.4.4.2 — for a DEFERRED length parameter; a declared one was fixed
+// at procedure entry and ``len_bound_`` says so), and the target's shape is
+// the association's shape.
+template<typename T>
+template<typename U, std::enable_if_t<_ptr_runtime_char_v<U>, int>>
+inline void ptr_array<T>::bind_to(const fstrs_view& target) {
+    data_ = reinterpret_cast<T*>(const_cast<char*>(target.data()));
+    size_ = target.count();
+    assoc_ = target.data() != nullptr;
+    owns_ = false;
+    stride_ = 1;
+    lb_ = 1;
+    int _e[7] = {0, 0, 0, 0, 0, 0, 0};
+    const int _r = target.rank();
+    for (int k = 0; k < _r && k < 7; ++k) {
+        _e[k] = static_cast<int>(target.extent(k));
+        lbs_[k] = static_cast<int>(target.lbound(k));
+    }
+    if (_r > 0) lb_ = lbs_[0];
+    set_shape(_r, _e);
+    if (!len_bound_) elem_ = target.size();
+}
+
+// ``p => a(:)(2:3)`` — the association takes the SECTION's windows: the
+// first one's address and width, and the byte distance between consecutive
+// ones, which the view answers through the same per-element interface the
+// I/O runtime walks.  See the declaration in f2c_ptr_array.h.
+template<typename T>
+template<typename S>
+inline void ptr_array<T>::bind_to(const elem_substr_view<S>& target) {
+    static_assert(_ptr_is_packed_char_v<T>,
+                  "a substring association is a strided CHARACTER window; "
+                  "only a CHARACTER element type can designate one");
+    const int n = target.size();
+    size_ = static_cast<std::size_t>(n > 0 ? n : 0);
+    assoc_ = n > 0;
+    owns_ = false;
+    lb_ = 1;
+    ndim_ = 1;
+    ext_[0] = static_cast<int>(size_);
+    if (n <= 0) {
+        data_ = nullptr;
+        stride_ = 1;
+        return;
+    }
+    const auto w0 = target.flat_elem(0);
+    data_ = reinterpret_cast<T*>(const_cast<char*>(w0.data()));
+    if constexpr (_ptr_runtime_char_v<T>) {
+        if (!len_bound_) elem_ = w0.capacity();
+    }
+    // The stride is expressed in THIS container's elements, so it is the
+    // byte distance divided by the width one element covers — 1 whenever the
+    // windows are their elements (a plain section).
+    const std::size_t w = _elem_span() ? _elem_span() : 1;
+    if (n > 1) {
+        const auto w1 = target.flat_elem(1);
+        stride_ = static_cast<int>(
+            (static_cast<const char*>(w1.data())
+             - static_cast<const char*>(w0.data())) / static_cast<ptrdiff_t>(w));
+    } else {
+        stride_ = 1;
+    }
+}
+
+// The same element copied into a MATERIALIZED dynamic string, whose fresh
+// value is zero wide — defined here because ``fstring_dyn`` is completed
+// only after ``_marker_elem``'s own definition above.
+template <typename T, int Rank>
+inline void fortran_array<T, Rank>::_copy_marker_elem(
+        fstring_dyn* dst, ptrdiff_t flat_off) const {
+    fstring_view e = _marker_elem(flat_off);
+    dst->resize(e.capacity());
+    *dst = e;
 }
 
 // ── Flat character buffer of an array of OWNING dynamic strings ──
@@ -2674,6 +2892,30 @@ public:
         if (data_) std::free(data_);
         data_ = nullptr;
         return was ? 0 : 1;
+    }
+
+    // ``ALLOCATE(x)`` where *x* has the ALLOCATABLE attribute — the entry
+    // point the ALLOCATE statement selects from the DECLARATION's attribute
+    // (``lowering.stmt_hir``) for every scalar descriptor, so a type that
+    // offers only ``resize`` cannot serve an ALLOCATABLE declaration.
+    //
+    // The rule is F2018 7.5.6.3: a re-ALLOCATE of an object that already
+    // holds storage IS an error condition, reported through STAT= and
+    // leaving the object exactly as it was.  ``resize(n)`` above already
+    // carries it for the ALLOCATABLE case (the only form this descriptor
+    // represents — a deferred-length POINTER is
+    // ``scalar_ptr<fstring_dyn>``, see ``type_mapping``), so this only
+    // states the same rule at the entry point the STATEMENT names.  The
+    // three scalar descriptors must agree about which entry points exist
+    // (``scalar_ptr::resize_alloc``, ``class_desc::resize_alloc``).
+    //
+    // Without it the declaration ``character(len=n), allocatable :: x``
+    // emitted ``x.resize_alloc()`` against a type that had no such member
+    // (measured: gap_dg_allocatable_scalar_12).
+    int resize_alloc() {
+        if (alloc_stat_has_stat && data_ != nullptr)
+            return alloc_stat_already_allocated;
+        return resize(len_);
     }
 
     // LEN() — current declared length
@@ -3136,7 +3378,6 @@ inline std::string substring_value(const S& v, int lo, int hi) {
 inline fstring_view char_value(const char* s, int len) {
     return fstring_view(s, static_cast<size_t>(len < 0 ? 0 : len));
 }
-
 
 // ── Assignment from fstring_view to fstring<N> (Fortran: str = char_star_param) ──
 
@@ -4112,6 +4353,23 @@ inline R size(const fstrs_view& s, int dim = 0) {
     return dim > 0 ? static_cast<R>(s.extent(dim - 1))
                    : static_cast<R>(s.count());
 }
+// SIZE of that view's SECTION (``size(x(1:))`` over an assumed-length
+// CHARACTER array).  A section is an ARRAY — its extent is its own element
+// COUNT (F2018 16.9.189: SIZE is the extent), and its ``elem_len`` is the
+// element LENGTH, which is the quantity ``capacity()`` means for a CHARACTER
+// container.  Neither of the two shape-based ``size`` overloads in
+// array_intrinsics_v2.h can serve it: the array form is constrained on
+// ``array_operand`` (which the section does not satisfy — it carries no
+// ``_f2c_rank``/``data()``/``capacity()``), so the call fell to the SCALAR
+// fallback, which answers 1.  Measured: the implied-DO the lowering builds
+// for ``b(:)(i:i) = char(ichar(a(:)(i:i)) + 4)`` took its upper bound from
+// ``size(a(:))``, walked ONE element, and every later element of the write
+// read past the generator's materialized buffer —
+// gap_dg_deferred_character_8's second element came back as garbage.
+template<typename R = f2c_i4>
+inline R size(const fstrs_view::section& s, int dim = 0) {
+    return dim <= 1 ? static_cast<R>(s.size()) : R(0);
+}
 template<typename R = f2c_i4>
 inline R len(const fstring_dyn& s) {
     return static_cast<R>(s.capacity());
@@ -4206,8 +4464,17 @@ template<typename R = f2c_i4, typename A,
              std::remove_reference_t<decltype(
                  std::declval<const A&>().data()[0])>>>>>
 inline R len(const A& a) {
-    return a.capacity() > 0
-        ? static_cast<R>(char_array_elem_len(a.data()[0])) : R(0);
+    // An object that RECORDS its element width answers from that record
+    // first.  It is the only correct source when the element type states no
+    // width of its own — the runtime-length marker (``fstring<0>``) is one
+    // byte by ``sizeof`` and its elements are packed at the width the
+    // ASSOCIATION carries (F2018 7.4.4.2), which no element type can say.
+    if constexpr (has_elem_len<A>::value) {
+        return static_cast<R>(a.elem_len());
+    } else {
+        return a.capacity() > 0
+            ? static_cast<R>(char_array_elem_len(a.data()[0])) : R(0);
+    }
 }
 // Bare C-array view of a module explicit-shape CHARACTER array — the
 // cross-file linker symbol is emitted as ``f2c::fstring<N> ...[M]`` (no
@@ -4870,8 +5137,6 @@ inline std::string trim(const fstring<N>& s) {
     return std::string(s.data(), s.len_trim());
 }
 
-
-
 // ── REPEAT (STRING, NCOPIES) (F2018 16.9.163) ──
 // The result is a CHARACTER whose length is NCOPIES*LEN(STRING) — a
 // runtime length, so the result is the dynamic string.  It was a NAME with
@@ -4918,7 +5183,6 @@ inline std::string repeat(char s, f2c_i4 ncopies) {
 inline std::string repeat(const fortran_char& s, f2c_i4 ncopies) {
     return repeat(std::string(s.data(), s.size()), ncopies);
 }
-
 
 // ── substr_proxy: the definitions that need a complete string type ──
 // The proxy is defined before every string class it wraps, so anything that
@@ -5245,22 +5509,53 @@ inline void write_substr_all(const Arr& a, int lo, int hi, char value) {
 // element's own last character — the same marker ``write_substr_all``
 // reads for the write form, so the two halves agree on it.
 // One element's substring as an owning runtime-length string.
+//
+// The element's WIDTH is asked of its own type first (every string class
+// states ``len()``), but the element type is not always able to answer: a
+// CHARACTER array whose LEN is a runtime value carries the zero-length
+// MARKER ``fstring<0>`` as its element type, and that marker's ``len()`` is
+// 0 for every element — so the characters were never read, whatever the
+// array said.  The width then belongs to the ARRAY (its descriptor records
+// the real span), which is what the caller passes here as *width*.
 template <typename E>
-inline fstring_dyn _elem_substr_of(const E& e, int lo, int hi) {
-    const int end = hi < 0 ? static_cast<int>(e.len()) : hi;
-    const std::string v = e.substr(static_cast<std::size_t>(lo),
-                                   static_cast<std::size_t>(end));
-    fstring_dyn r(v.size());
-    r = v;
+inline fstring_dyn _elem_substr_of(const E& e, int lo, int hi,
+                                   int width = -1) {
+    const int len = width >= 0 ? width : static_cast<int>(e.len());
+    const int end = hi < 0 ? len : hi;
+    const char* p = e.data();
+    const int b = lo > 0 ? lo - 1 : 0;
+    const int n = end > b ? end - b : 0;
+    fstring_dyn r(static_cast<std::size_t>(n));
+    if (n > 0) std::memcpy(r.data(), p + b, static_cast<std::size_t>(n));
     return r;
+}
+
+// The array's own element width, or -1 when its element TYPE states it.
+// Structural: an object that records a span answers ``elem_len_bytes``
+// (the descriptor and its section do), and its elements are then the
+// zero-length marker that cannot answer for itself.
+template <typename A, typename = void>
+struct _elem_width_of : std::integral_constant<int, -1> {};
+template <typename A>
+struct _elem_width_of<A, std::void_t<
+    decltype(std::declval<const A&>().elem_len_bytes())>>
+    : std::integral_constant<int, 0> {};
+
+template <typename A>
+inline int _elem_width(const A& a) {
+    if constexpr (_elem_width_of<A>::value == 0)
+        return static_cast<int>(a.elem_len_bytes());
+    else
+        return -1;
 }
 
 template <typename Arr>
 inline arr<fstring_dyn, 1> elem_substr(const Arr& a, int lo, int hi) {
     const int n = static_cast<int>(a.size());
+    const int w = _elem_width(a);
     arr<fstring_dyn, 1> r(n);
     for (int i = 0; i < n; ++i)
-        r.flat_elem(i) = _elem_substr_of(a.flat_elem(i), lo, hi);
+        r.flat_elem(i) = _elem_substr_of(a.flat_elem(i), lo, hi, w);
     return r;
 }
 
@@ -5277,8 +5572,12 @@ inline arr<fstring_dyn, R> elem_substr_ranked(const Arr& a, int lo, int hi) {
     for (int d = 0; d < R; ++d) dims[d] = src.extent(d);
     arr<fstring_dyn, R> r(dims);
     const int n = src.capacity();
+    // The width comes from the OPERAND, before the rank-preserving
+    // materialization: ``to_arr_ranked`` produces an element type of its own,
+    // and the recorded span is the operand's fact (see ``_elem_width``).
+    const int w = _elem_width(a);
     for (int i = 0; i < n; ++i)
-        r.flat_elem(i) = _elem_substr_of(src.flat_elem(i), lo, hi);
+        r.flat_elem(i) = _elem_substr_of(src.flat_elem(i), lo, hi, w);
     return r;
 }
 
@@ -5368,7 +5667,6 @@ inline void elem_substr_write_flat(Sec&& sec, int lo, int hi,
                        buf.data() + static_cast<size_t>(i) * elem, elem);
     }
 }
-
 
 // ── Fortran ``//`` applied to ARRAYS: ELEMENTAL concatenation ─────────
 //

@@ -27,6 +27,7 @@ from src.hir.type_identity import (cpp_type_identity, literal_cpp_type,
                                    association_identity,
                                    elemental_actual_identity)
 from src.symbol_table import ScopedSymbolTable
+from src.type_mapping import procedure_designator_cpp_type
 from src.hir import branch_scope
 from src.hir.nodes import (
     HirUnit, HirUnitKind, HirStmt, HirCall, HirCallArg,
@@ -36,7 +37,7 @@ from src.hir.nodes import (
 # This pass walks it so that a generic call ANYWHERE in an expression is
 # rewritten — not only one that is the whole right-hand side.
 from src.passes.hir_utils import CONSTRUCT_BODY_ATTRS
-from src.hir.nodes import hir_expr_positions
+from src.hir.nodes import hir_expr_positions, hir_declaration_exprs
 
 
 def _walk_expr_calls(expr: Any, visit: Any) -> None:
@@ -89,6 +90,10 @@ class GenericInterfaceResolvePass(Pass):
     _gs: Optional[ScopedSymbolTable] = None
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
+        # The pass's own context, for the facts its helpers read
+        # (``iface_param_types`` — see ``_iface_params``).  Same convention as
+        # ``call_abi_classifier`` / ``operator_overload_resolve``.
+        self._ctx = ctx
         interface_map: Dict[str, List[str]] = ctx.interface_map or {}
         if not interface_map:
             return PassResult.success(input_data)
@@ -343,7 +348,7 @@ class GenericInterfaceResolvePass(Pass):
         # module graph does not own, so no owner is recorded there and
         # ``module_proc_owner`` answers.
         _family_owner = (hu.name or "").lower() \
-            if hu.kind == HirUnitKind.MODULE else ""
+            if hu.is_module_scope else ""
         for u in family:
             for stmt in getattr(u, 'body', []) or []:
                 if branch_scope.is_compiled(stmt) \
@@ -467,6 +472,18 @@ class GenericInterfaceResolvePass(Pass):
         for _child in hir_expr_positions(stmt):
             _walk_expr_calls(_child, _visit)
 
+        # A DECLARATION's expression positions live in its symbols (the
+        # ``dimensions`` / ``init_value`` of each ``HirSymbol``), which is a
+        # documented WRAPPER field — ``hir_expr_positions`` returns nothing
+        # from it.  So a generic call written in a specification expression
+        # was never rewritten: ``logical :: la(size(yoagly(size(ia_ik1))))``
+        # kept the generic spelling and reached the H008 gate untyped
+        # (measured: gap_dg_mapping_1).  The sibling helper is the shared
+        # authority for exactly that gap, so the two readers cannot disagree
+        # about which expressions a declaration owns.
+        for _child in hir_declaration_exprs(stmt):
+            _walk_expr_calls(_child, _visit)
+
         # Bodies: recursion into nested statement lists, through the shared
         # body-attribute authority.
         for attr in CONSTRUCT_BODY_ATTRS:
@@ -551,6 +568,26 @@ class GenericInterfaceResolvePass(Pass):
             if _owner:
                 call.module_owner = _owner
 
+    @staticmethod
+    def _is_data_entity(gs: ScopedSymbolTable, unit_name: str,
+                        vname: str) -> bool:
+        """Whether *vname*, as *unit_name* sees it, denotes a DATA entity.
+
+        ``ScopedSymbolTable.is_data_entity`` answers against the table's
+        CURRENT unit, so the question is put with that unit selected and the
+        previous context restored — the same save/restore every per-unit
+        caller of the table uses (``current_unit_context``).  A name the table
+        has no symbol for is NOT data here: an undeclared name written at a
+        procedure dummy denotes the procedure itself (F2018 15.5.2.4), which
+        is what ``is_data_entity`` returns for it.
+        """
+        saved = gs.current_unit_context()
+        try:
+            gs.set_current_unit(unit_name)
+            return gs.is_data_entity(vname)
+        finally:
+            gs.set_current_unit_context(saved)
+
     def _get_arg_types(self, call: Union[HirCall, HirFunctionCall],
                        type_cache: Dict[str, str],
                        int_width: int = 4, real_width: int = 4,
@@ -582,9 +619,27 @@ class GenericInterfaceResolvePass(Pass):
                 # lookup existed).
                 _gs = self._gs
                 if isinstance(_gs, ScopedSymbolTable) and unit_name:
-                    _own = _gs.lookup_in_unit(unit_name, vname)
-                    if _own is not None:
-                        atype = association_identity(_own.cpp_type)
+                    if not self._is_data_entity(_gs, unit_name, vname):
+                        # A bare name that denotes a PROCEDURE is a
+                        # PROCEDURE ACTUAL (F2018 15.5.2.4): its association
+                        # identity is the entry point itself, never the type
+                        # of the value a CALL of it would return.  Reading the
+                        # symbol's stored type answered the RESULT type for a
+                        # function (``g`` → ``f2c_r4``), so the actual could
+                        # not match an interface dummy declared
+                        # ``procedure(f)`` and the generic stayed unresolved
+                        # (gap_dg_pure_formal_proc_4's ``call new(x, g)``
+                        # emitted ``new_``, a symbol nothing defines).  WHICH
+                        # names are procedures is the symbol table's question
+                        # (``is_data_entity``), not this pass's — the same
+                        # predicate the ABI classifier asks before it treats
+                        # an actual as a code address.
+                        atype = association_identity(
+                            procedure_designator_cpp_type())
+                    else:
+                        _own = _gs.lookup_in_unit(unit_name, vname)
+                        if _own is not None:
+                            atype = association_identity(_own.cpp_type)
                 if atype is None:
                     atype = type_cache.get(vname)
                 if atype:
@@ -618,6 +673,72 @@ class GenericInterfaceResolvePass(Pass):
                         continue
                 return None  # Complex expression — can't resolve
         return arg_types
+
+    def _iface_params(self, specific: str) -> Optional[List[Any]]:
+        """The dummies an INTERFACE BODY declares for *specific*, or None.
+
+        F2018 15.4.3.2: an interface body IS the procedure's declaration, so
+        its dummy list answers the same question a definition's does.  The
+        fact is read from the ONE authority for that shape —
+        ``ctx.iface_param_types``, which ``hir.iface_dummies`` fills with
+        ``(name, type_text, kind, is_optional, dims)`` per dummy — rather
+        than re-derived here.
+
+        The entries are adapted to the fields ``_matches`` reads from a
+        parameter (``name`` for keyword association, ``is_optional`` for the
+        trailing-dummy rule), as a tiny shim that keeps the tuple format in
+        its owning module.
+        """
+        table = getattr(self._ctx, 'iface_param_types', None) or {}
+        entries = table.get((specific or '').lower())
+        if not entries:
+            return None
+        # The BUILD's type-mapping flags, captured here because the shim below
+        # has no route to the pass: ``-i8`` makes a default INTEGER eight
+        # bytes, so a default-4 table described an interface dummy as
+        # ``f2c_i4`` while every actual in that build is ``f2c_i8`` — the
+        # match then failed and the generic stayed untranslated (measured:
+        # gap_dg_mapping_1 under both i8 configs, H008).
+        from src.type_mapping import TypeMappingFlags as _TMF0
+        _flags0 = _TMF0(int_width=self._ctx.int_width,
+                        real_width=self._ctx.real_width,
+                        compiler=self._ctx.fortran_compiler)
+
+        class _IfaceDummy:
+            __slots__ = ('name', 'is_optional', 'is_alternate_return',
+                         'cpp_type')
+
+            def __init__(self, entry: Any) -> None:
+                self.name = str(entry[0] or '').lower()
+                # The tuple's fourth element is the OPTIONAL attribute.
+                self.is_optional = bool(entry[3]) if len(entry) > 3 else False
+                # An interface body may declare an alternate return (``(*)``),
+                # which occupies a declared position but never a call-site
+                # one — the same rule ``CalleeSignaturePass._visible_params``
+                # applies to a definition's dummies.  The tuple form does not
+                # record it, so it is False; a body that does declare one
+                # simply has no signature here and stays unresolved.
+                self.is_alternate_return = False
+                # The type the association rule compares.  The tuple stores
+                # the body's own TYPE TEXT, so it is mapped through the one
+                # declaration→type table (``type_mapping``) — the same
+                # decision ``iface_dummy_array_type`` makes for an
+                # interface-bound ARRAY dummy, and the same one a declared
+                # dummy's ``HirParam.cpp_type`` already holds.
+                from src.ast_nodes import ScalarType as _ST
+                from src.type_mapping import (
+                    fortran_to_cpp_type as _f2c_t,
+                    TypeMappingFlags as _TMF)
+                _text = str(entry[1] if len(entry) > 1 else '' or '').strip()
+                _mapped = None
+                if _text and _text.upper() != "CHARACTER":
+                    try:
+                        _mapped = _f2c_t(_ST(base=_text, kind=0), _flags0)
+                    except Exception:
+                        _mapped = None
+                self.cpp_type = _mapped
+
+        return [_IfaceDummy(e) for e in entries]
 
     def _match_procedure(self, specific_procs: List[str], arg_types: List[str],
                          contained_index: Dict[str, HirUnit],
@@ -713,6 +834,27 @@ class GenericInterfaceResolvePass(Pass):
                     continue
                 rec = (self._sigs or {}).get(sp.lower())
                 if rec is None:
+                    # A specific declared by an INTERFACE BODY only — the
+                    # ordinary ``interface yoagly / function ugly(n) ... /
+                    # end interface`` shape, where ``ugly`` is described but
+                    # never defined in this conversion.  Its dummies are
+                    # recorded by the one authority for that shape
+                    # (``ctx.iface_param_types``, filled by
+                    # ``hir.iface_dummies.interface_param_types``), and
+                    # F2018 15.4.3.2 makes an interface body the procedure's
+                    # DECLARATION — so it answers "what are this specific's
+                    # dummies?" exactly as a definition would.  Without this
+                    # the candidate set came out empty, ``_had_sig`` stayed
+                    # false, and the generic name survived to the H008 gate
+                    # (measured: gap_dg_mapping_1's ``yoagly(1)``, untyped).
+                    # ``_matches`` reads a param list through
+                    # ``_visible_params``, so the interface entry's tuple form
+                    # is adapted to the one field it reads (``name``,
+                    # ``is_optional``, ``cpp_type``).
+                    _if_params = self._iface_params(sp)
+                    if _if_params is None:
+                        continue
+                    out.append((sp, _if_params, False))
                     continue
                 out.append((sp, rec.get('params') or [],
                             bool(rec.get('is_elemental', False))))

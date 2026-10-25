@@ -390,6 +390,55 @@ class KindResolutionPass(Pass):
                 # linker symbol uses, which is not what a kind selector says.
                 ext_params[(_local or "").lower()] = _val
 
+        def _resolve_inquiry(name: str, inquiry: str) -> Optional[int]:
+            """The KIND a ``type(<inquiry>(name))`` selector denotes.
+
+            F2018 7.4.4.2: a kind selector is a constant expression, and the
+            two inquiries it may hold answer DIFFERENT facts about the same
+            operand — ``KIND(x)`` is x's declared kind, ``LEN(x)`` is x's
+            CHARACTER length.  Both are constants of the build (the length is
+            a length type parameter, not a run-time value), so both are
+            answered here rather than at the lowering, and the answer is a
+            KIND because that is what the declaration's selector asks for.
+
+            A bare symbolic selector (``inquiry == ""``) keeps the historical
+            reading: the symbol's own value IS the kind.  Measured on
+            gap_dg_associate_49: ``integer(len(z))`` with a length-4 selector
+            must be kind 4 under every integer width, while ``integer(kind(z))``
+            with a ``1_8`` selector is kind 8.
+            """
+            low = (name or "").lower()
+            if inquiry == "LEN":
+                # The operand's CHARACTER length.  Read from the symbol
+                # table, which is where the declaration (and CharLenPass's
+                # resolution of it) is recorded — the same authority every
+                # other length question uses.
+                sym = gs.get(low)
+                cand = sym
+                if cand is None:
+                    cand = gs.lookup_current(low)
+                from src.cpp_ir.cpp_types import CppStringType as _CStr
+                t = getattr(cand, 'cpp_type', None)
+                if isinstance(t, _CStr):
+                    ln = getattr(t, 'length', 0)
+                    if isinstance(ln, int) and ln > 0:
+                        return ln
+                return None
+            if inquiry == "KIND":
+                # ``KIND(x)`` is x's declared kind — the same question the
+                # declaration of x answered, so it is read from the type
+                # rather than from the symbol's VALUE (which for a named
+                # constant is a kind NUMBER in most programs and a length in
+                # the rest; the type is always the answer).
+                sym = gs.get(low)
+                from src.cpp_ir.cpp_types import fundamental_kind as _fk
+                t = getattr(sym, 'cpp_type', None)
+                k = _fk(t) if t is not None else None
+                if k is not None:
+                    return k
+                return _resolve_kind(low)
+            return _resolve_kind(low)
+
         def _resolve_kind(kind_name: str) -> Optional[int]:
             """Own PARAMETER, then the USE-imported one, then the flat table.
 
@@ -433,7 +482,8 @@ class KindResolutionPass(Pass):
                 continue
             if not stmt.kind_name:
                 continue
-            kind = _resolve_kind(stmt.kind_name)
+            kind = _resolve_inquiry(stmt.kind_name,
+                                    getattr(stmt, 'kind_inquiry', '') or '')
             if kind is None:
                 continue
             stmt.kind = kind

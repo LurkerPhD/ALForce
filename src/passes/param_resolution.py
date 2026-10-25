@@ -294,6 +294,17 @@ class ParamTypeResolutionPass(Pass):
         pname = hp.name.lower()
         gs_sym = gs.get(pname)
 
+        # The DUMMY's ALLOCATABLE/POINTER attributes, which decide argument
+        # PRESENCE independently of the actual's state (F2018 15.5.2.12: the
+        # absence rule applies only to a dummy that "does not have the
+        # ALLOCATABLE or POINTER attribute").  Recorded here, where the
+        # declaration is resolved, because the C++ type cannot answer it: an
+        # assumed-shape ALLOCATABLE dummy and a plain assumed-shape one are
+        # the same ``f2c::array<T,N,f2c::abi>`` object.
+        if gs_sym is not None:
+            hp.is_allocatable = bool(getattr(gs_sym, 'is_allocatable', False))
+            hp.is_f90_pointer = bool(getattr(gs_sym, 'is_f90_pointer', False))
+
         # 0) ASSUMED RANK (``x(..)``, F2018 R825) decides the ABI by itself.
         # Such a dummy crosses as the RANK-ERASED descriptor whatever its
         # other attributes say: the rank/extents are the ACTUAL's, read at run

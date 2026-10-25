@@ -162,11 +162,26 @@ class _HirVarCollector:
             # ``abs`` as a variable use made the implicit resolver mint
             # ``f2c_r4 abs_ = {0}`` and the association take the address of
             # that phantom local (gap_dg_proc_ptr_6 called junk).
-            _pointee_is_proc = bool(
-                self._gs is not None
-                and getattr(self._gs.lookup(
+            #
+            # BOTH spellings of the pointer object are asked.  The statement
+            # has two forms (F2018 R1033): a bare name (``p => abs``, which
+            # is ``pointer_name``) and a data-ref component
+            # (``obj%comp => abs``, which is ``pointer_target``, and for
+            # which ``pointer_name`` is empty).  Reading only the name left
+            # a procedure-pointer COMPONENT's assignment unguarded, so
+            # ``template%obs1_int => cos`` counted ``cos`` as a variable use,
+            # the implicit resolver declared ``f2c_r4 cos_ = {0}``, and the
+            # component was associated with ``&cos_`` — the ADDRESS OF THAT
+            # LOCAL, a stack slot called as if it were the procedure
+            # (measured: gap_dg_proc_ptr_comp_45, SIGSEGV at a stack address).
+            from src.hir.type_identity import is_procedure_cpp_type
+            _pointee_is_proc = bool(self._gs is not None and (
+                getattr(self._gs.lookup(
                     (getattr(stmt, 'pointer_name', '') or '').lower()),
-                    'is_proc_pointer', False))
+                    'is_proc_pointer', False)
+                or is_procedure_cpp_type(
+                    getattr(getattr(stmt, 'pointer_target', None),
+                            'cpp_type', None))))
             if not _pointee_is_proc:
                 self._visit_expr(stmt.target)
             for _b in getattr(stmt, 'array_bounds', []) or []:

@@ -124,11 +124,18 @@ class CrossFileMapPass(Pass):
         """
         owner = owner_module or (hu.name or "").lower()
         for child in getattr(hu, 'contains', []):
+            # The scope a procedure's symbol belongs to is the one that
+            # DECLARED it: a separate module procedure a SUBMODULE implements
+            # under an ancestor's interface is emitted (and mangled) under
+            # that ancestor, so that is the owner a linker-name question must
+            # answer with — the same owner ``module_proc_map`` records.
+            child_owner = getattr(child, 'module_scope', '') or owner
             if child.name:
                 func_def_file.setdefault(child.name.lower(), set()).add(
-                    DefSite(fid, module_child=True, owner_module=owner))
+                    DefSite(fid, module_child=True, owner_module=child_owner))
             for entry in child.entries:
                 if entry.name:
                     func_def_file.setdefault(entry.name.lower(), set()).add(
-                        DefSite(fid, module_child=True, owner_module=owner))
-            self._scan_contains(child, fid, func_def_file, owner)
+                        DefSite(fid, module_child=True,
+                                owner_module=child_owner))
+            self._scan_contains(child, fid, func_def_file, child_owner)

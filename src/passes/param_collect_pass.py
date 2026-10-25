@@ -21,6 +21,7 @@ from src.hir.nodes import (
 from src.hir.implicit import collect_implicit_rules
 from src.hir import branch_scope
 from src.symbol_table import unit_scope_key
+from src.abi.mangle import unique_suffix as _unique_suffix
 from src.param_expr import resolve_hir_param_expr, seed_param_values_from_imports
 
 
@@ -55,6 +56,16 @@ class ParamCollectPass(Pass):
         flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width,
                                  compiler=ctx.fortran_compiler)
         self._param_values = {}
+        # Declaring file → the file-scope definition names already spoken for
+        # by that file's MODULE constants (see ``_collect_param_symbol``).
+        self._file_def_names: Dict[Optional[str], Set[str]] = {}
+        # ``id(HirSymbol)`` → the scope key ``(file_id, unit)`` that DECLARES
+        # that constant.  A use-associated name resolves to the *declaring
+        # module's own symbol object* (ModuleUsePass installs that object into
+        # the using unit's scope), so identity is what says which unit's value
+        # a spelling denotes — never the spelling, which two modules of one
+        # file may both declare (see ``_unit_param_values``).
+        self._param_sym_owner: Dict[int, Tuple[Optional[str], str]] = {}
         from src.hir.struct_ctor import struct_type_map
         self._struct_types = struct_type_map(ctx.struct_defs)
 
@@ -195,17 +206,23 @@ class ParamCollectPass(Pass):
 
         Recorded TWICE: in the declaring-unit table (``_unit_param_values``,
         per program unit) and in the emission list.  The two scopes are
-        independent: ``seen`` implements the dedup that keeps a name from
-        being defined twice, but it must not hide a sibling unit's same-named
-        constant from the unit-scoped table (audit round-18 F-3).
+        independent: ``seen`` implements the dedup that keeps one SCOPE's
+        constant from being emitted twice, but it must not hide a sibling
+        unit's same-named constant from the unit-scoped table (audit round-18
+        F-3).
 
-        The dedup key follows the SCOPE the constant will be emitted in — the
-        declaring unit for a program-unit constant, the file for a module
-        constant.  Two same-named PARAMETERs in sibling units of one file are
-        different entities with different values (F2018 19.3.1: a named
-        constant is program-unit scoped and carries no link symbol), so a
-        per-NAME dedup would silently drop one — the collision this model
-        exists to fix.
+        The dedup key is the DECLARING SCOPE — never the name.  A named
+        constant is program-unit scoped (F2018 19.3.1) and carries no link
+        symbol, and a MODULE is a program unit: two modules of one file are
+        two scoping units, so a same-named constant declared in each is two
+        entities with two values.  Keying a module constant by name alone
+        merged them and kept whichever module was scanned first
+        (gap_dg_function_kinds_4: ``i1 = 1`` in ``m1`` and ``i1 = 8`` in
+        ``m2``; the using unit's kind selector folded to 1).
+
+        What DOES have to be unique is the C++ name the file-scope definition
+        takes, because all module constants of one file share one namespace
+        (see the disambiguation at the end of this method).
         """
         from src.hir.nodes import HirUnitKind
         # Record the DECLARATION before folding this initializer, so a
@@ -219,14 +236,23 @@ class ParamCollectPass(Pass):
             getattr(hu, 'file_id', None), _unit_low_now)
         _const_exprs = self._unit_const_decls.setdefault(_unit_key_now, {})
         _const_exprs.setdefault(vname, init_expr)
+        # The constants THIS unit's initializer may name, in ITS scope: its
+        # own already-collected declarations, the use-associated ones (each
+        # read from the module that declares it), and the flat fallback for a
+        # name the scoped table cannot attribute (a cross-file import).
+        _fold_values = self._visible_param_values(_unit_key_now, ctx)
         cpp_type = self._param_target_type(sym, stmt, vname, ctx, flags, hu)
         cpp_type = self._implied_shape_type(cpp_type, sym, flags, ctx,
                                             const_exprs=_const_exprs)
         init_str = self._resolve_hir_expr(
             init_expr, flags, cpp_type, ctx, const_exprs=_const_exprs,
-            unit_key=_unit_key_now)
+            unit_key=_unit_key_now, param_values=_fold_values)
         unit_low = (hu.name or "").lower()
-        is_module = getattr(hu, 'kind', None) == HirUnitKind.MODULE
+        # A module-like scope (MODULE or SUBMODULE) holds ONE entity per
+        # name, emitted at file scope under the scope-mangled symbol; a
+        # program unit's constant is one entity per unit.
+        is_module = getattr(hu, 'kind', None) in (HirUnitKind.MODULE,
+                                                  HirUnitKind.SUBMODULE)
         # Declaring-unit table (see run()): a consumer that must resolve a
         # constant in its OWN program unit's scope (the BLOCK DATA fold)
         # reads this instead of the first-wins flat per-file table.
@@ -236,13 +262,23 @@ class ParamCollectPass(Pass):
             _unit_key: Tuple[Optional[str], str] = (
                 getattr(hu, 'file_id', None), unit_low)
             self._unit_param_values.setdefault(_unit_key, {})[vname] = init_str
-        # A module constant is one entity per file; a program-unit constant is
-        # one per (unit, name).  Keying both by name alone would merge the
-        # sibling units' constants.
-        _key = (("", vname) if is_module else (unit_low, vname))
+        # One entry per DECLARING SCOPE: a module constant is one entity per
+        # MODULE (not per file — see the docstring), a program-unit constant
+        # one per unit.
+        _key = (unit_low, vname)
         if _key in seen:
             return
         seen.add(_key)
+        # Remember WHOSE value this spelling denotes, by the identity of the
+        # symbol the declaring scope holds (see ``_visible_param_values``).
+        # It is the scope's symbol — the object ModuleUsePass installs into
+        # every using unit — not the declaration's own copy, because identity
+        # is read at the USE site.
+        if ctx is not None:
+            _decl_sym = ctx.global_symbols.lookup_current(vname)
+            if _decl_sym is not None and _decl_sym.is_parameter:
+                self._param_sym_owner[id(_decl_sym)] = (
+                    getattr(hu, 'file_id', None), unit_low)
         if init_str:
             self._param_values[vname] = init_str
         # The entry carries its declaring file, declaring unit and unit kind:
@@ -258,6 +294,24 @@ class ParamCollectPass(Pass):
         _gs_sym = ctx.global_symbols.get(vname) if ctx else None
         _cpp_name = (_gs_sym.cpp_name if _gs_sym and _gs_sym.cpp_name
                      else vname)
+        # The FILE-SCOPE C++ namespace is shared by every MODULE constant of
+        # this file, so each definition needs its own name: two same-named
+        # ``constexpr`` at namespace scope in one translation unit is a
+        # redefinition.  The DECLARING MODULE identifies the entity, so the
+        # loser of the name takes the existing file-scope disambiguation
+        # (``abi.mangle.unique_suffix`` — the same '_' convention a SAVE local
+        # already uses against a PARAMETER name), and the name is written back
+        # onto the declaring module's OWN symbol: that object is what every
+        # reference in the module, and every use site that use-associates it,
+        # resolves through, so definition and uses cannot disagree.  A
+        # program-unit constant is emitted inside its unit's body and takes no
+        # part in this namespace.
+        if is_module and _gs_sym is not None:
+            _taken = self._file_def_names.setdefault(src_file, set())
+            if _cpp_name.lower() in _taken:
+                _cpp_name = _unique_suffix(_cpp_name, _taken)
+                _gs_sym.cpp_name = _cpp_name
+            _taken.add(_cpp_name.lower())
         result.append((vname, cpp_type, init_str, src_file, _cpp_name,
                        unit_low, is_module))
 
@@ -487,12 +541,64 @@ class ParamCollectPass(Pass):
                 gs_sym.cpp_type = fixed
         return fixed
 
+    def _fold_param_values(self, scoped: Optional[Dict[str, str]]) -> Dict[str, str]:
+        """*scoped* first, the flat table behind it (see ``_resolve_hir_expr``).
+
+        The scoped table holds every constant the DECLARING unit can name
+        with the value of the entity that spelling denotes THERE.  The flat
+        ``self._param_values`` is name-keyed across the whole file, so with
+        two modules declaring one spelling it holds only the last value
+        scanned; it is therefore consulted only for a name the scoped table
+        cannot answer (a cross-file USE import seeded by
+        ``seed_param_values_from_imports``).
+        """
+        if not scoped:
+            return self._param_values
+        out = dict(scoped)
+        for k, v in self._param_values.items():
+            out.setdefault(k, v)
+        return out
+
+    def _visible_param_values(self, unit_key: Tuple[Optional[str], str],
+                              ctx: Optional[PassContext]) -> Dict[str, str]:
+        """``name → rendered value`` for the constants *unit_key* can name.
+
+        The scope is the authority, not the spelling: the unit's own
+        declarations (``_unit_param_values``), then every constant its scope
+        holds through USE association — read from the module that DECLARES
+        it, via ``_param_sym_owner`` (ModuleUsePass installs the declaring
+        module's OWN symbol object into the using unit's scope, so identity
+        answers "which unit's value does this spelling denote" for the two
+        modules of one file, which a name-keyed table cannot).
+
+        A same-file module is defined before the units that USE it (F2018
+        11.2.1 / a USE of a module defined later in the same file is not
+        accepted by the reference compiler), so the declaring unit is always
+        scanned first and its value is already in ``_unit_param_values``.
+        """
+        out: Dict[str, str] = dict(self._unit_param_values.get(unit_key) or {})
+        gs = getattr(ctx, 'global_symbols', None) if ctx is not None else None
+        if gs is None:
+            return out
+        for name in gs.current_scope_keys():
+            sym = gs.lookup_current(name)
+            if sym is None or not sym.is_parameter:
+                continue
+            owner = self._param_sym_owner.get(id(sym))
+            if owner is None or owner == unit_key:
+                continue
+            value = (self._unit_param_values.get(owner) or {}).get(name)
+            if value:
+                out.setdefault(name, value)
+        return out
+
     def _resolve_hir_expr(self, expr: Optional[HirExpr],
                           flags: TypeMappingFlags,
                           target_cpp_type: Optional[Any] = None,
                           ctx: Optional[PassContext] = None,
                           const_exprs: Optional[Dict[str, HirExpr]] = None,
-                          unit_key: Optional[Tuple[Any, str]] = None) -> str:
+                          unit_key: Optional[Tuple[Any, str]] = None,
+                          param_values: Optional[Dict[str, str]] = None) -> str:
         """Resolve a PARAMETER initializer expression to a C++ literal string.
 
         Operates on HIR expression nodes, not raw AST dicts.  Rendering
@@ -501,6 +607,11 @@ class ParamCollectPass(Pass):
         ModuleUsePass for USE-imported module PARAMETER inlining), so the
         file-scope and cross-file paths can never diverge on what a constant
         expression renders to.
+
+        *param_values* is the table of constants the spelling refers to in
+        the DECLARING unit's scope (``_visible_param_values``); the flat
+        ``self._param_values`` is only its fallback for a name the scoped
+        table cannot attribute.
 
         ``ctx`` supplies the DECLARED SHAPE of an array entity by name —
         the symbol table's own ``dimensions`` — so a constant expression
@@ -585,7 +696,7 @@ class ParamCollectPass(Pass):
         if unit_key is not None:
             _const.update(self._unit_const_decls.get(unit_key, {}))
         return resolve_hir_param_expr(
-            expr, param_values=self._param_values,
+            expr, param_values=self._fold_param_values(param_values),
             target_cpp_type=target_cpp_type,
             struct_types=self._struct_types,
             renames=self._renames, flags=flags,

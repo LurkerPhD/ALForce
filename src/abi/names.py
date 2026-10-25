@@ -48,15 +48,31 @@ def real_cast_type_name(width: int) -> str:
     return f"static_cast<f2c_r{width}>"
 
 
-def complex_ctor_name(is_double: bool) -> str:
-    """C++ runtime COMPLEX constructor name for a COMPLEX literal.
+def complex_ctor_name(component_width: int) -> str:
+    """C++ runtime COMPLEX constructor name for a COMPLEX value of a width.
 
-    ``(1.0, 2.0)`` → ``f2c_c8(1.0, 2.0)``; a DOUBLE_COMPLEX literal →
-    ``f2c_c16(...)``.  The runtime complex type names are the ABI
-    authority here (type_mapping's COMPLEX/DOUBLE COMPLEX base map); this
-    helper is the single place lowering asks for the literal ctor name.
+    ``(1.0, 2.0)`` under default REAL → ``f2c_c8``; the same literal under
+    ``-r8`` → ``f2c_c16``; DOUBLE COMPLEX → ``f2c_c16``.  The parameter is
+    the COMPONENT width in bytes, because that is the fact a Fortran COMPLEX
+    type parameter states (F2018 7.4.4.2) and the fact this build's
+    ``-r8`` promotes — the runtime object is twice that many bytes
+    (``type_mapping``'s COMPLEX base map: ``f2c_c{w}`` with w = 2 *
+    component).
+
+    Taking a BOOLEAN ``is_double`` instead made a bare COMPLEX literal a
+    hardcoded ``f2c_c8`` whatever the build width, while the very same
+    expression's TYPE (``literal_cpp_type``) correctly said
+    ``CppFundamentalType("f2c_c8", real_width * 2)``.  Under ``-i8`` the
+    harness also turns REAL8 on (scripts_v2/flow/run.py — that config
+    promotes REAL as well as INTEGER), so the emitted
+    ``_ret_z1_ = f2c_c8(1.0, 2.0) * u`` multiplied a 4-byte-complex literal
+    into a 16-byte complex operand and gfortran's `(3,4)*v` result came out
+    wrong (measured: gap_dg_entry_6, i8 configs only — the same source is
+    green on i4, where f2c_c8 IS the right answer).  Reading the width from
+    the caller's own flags is what keeps the constructor and the type it is
+    given from disagreeing.
     """
-    return "f2c_c16" if is_double else "f2c_c8"
+    return f"f2c_c{component_width * 2}"
 
 
 def default_int_type_name(int_width: int) -> str:
@@ -362,16 +378,23 @@ def descriptor_object_fn_name() -> str:
     return "f2c::descriptor_object"
 
 
-def elem_stride_of_fn_name() -> str:
+def elem_stride_of_fn_name(dim: Optional[int] = None) -> str:
     """C++ name of the runtime helper that answers an array object's ELEMENT
-    STRIDE (the step between adjacent elements along dimension 0).
+    STEP — dimension 0's, or the one *dim* names.
 
     The sibling of ``elem_ptr_of``: whether an assumed-shape dummy's
     elements are adjacent is a property of the ACTUAL's association, and a
     POINTER bound to a stepped section (``p => a(1:10:3)``) is not.  The
-    CALLER-built descriptor states it (``fortran_array::from_view``), so the
-    callee's IS_CONTIGUOUS and every element walk read the truth instead of
-    assuming adjacency.  Owned here so no lowering site spells it by hand
+    CALLER-built descriptor states it (``fortran_array::from_view`` /
+    ``from_strides``), so the callee's IS_CONTIGUOUS and every element walk
+    read the truth instead of assuming adjacency.
+
+    The PER-DIMENSION form exists because one flat stride cannot express a
+    section that strides along a later axis: ``c => b(::1,::2)`` selects every
+    element of a column and then every second column, so dimension 1's step is
+    ``2 * extent(0)``, not ``extent(0)`` (F2018 9.7.1 R927, 15.5.2.4).  A
+    dense object answers the running product for either form, so both spell
+    the same helper family.  Owned here so no lowering site spells it by hand
     (铁律 2).
     """
     return "f2c::elem_stride_of"
@@ -430,6 +453,17 @@ F2C_REAL_NAME = "f2c_r4"
 F2C_LOGICAL_NAME = "f2c_l4"
 
 
+def poly_bind_ptr_section_fn_name() -> str:
+    """The runtime entry point that binds a poly ARRAY POINTER to a SECTION.
+
+    ``p => t(lo:hi:st)`` on ``class(t), pointer :: p(:)`` shares the section's
+    elements and keeps its STEP (F2018 9.7.1 R927) — the fact IS_CONTIGUOUS
+    reads.  Named here beside the ``ptr_array`` sibling so both association
+    spellings come from one table.
+    """
+    return "f2c::poly_bind_ptr_section"
+
+
 def sec_elided_name() -> str:
     """C++ sentinel for an ELIDED section bound (``f2c::sec_elided``).
 
@@ -455,6 +489,19 @@ def range_type_name() -> str:
     name authority both may share.
     """
     return "f2c::range"
+
+
+def section_arg_fn_name() -> str:
+    """C++ runtime helper wrapping a SECTION actual in a copy-in temporary.
+
+    F2018 15.5.2.4: an array section bound to a dummy that needs a plain
+    element pointer crosses through a contiguous temporary, and the callee's
+    writes are copied BACK to the parent's elements after the call.
+    ``section_arg`` is that temporary — its constructor is the copy-in and its
+    destructor the copy-back, so the two halves cannot get out of step
+    (``runtime/array_v2.h``).
+    """
+    return "f2c::arg_section"
 
 
 def open_section_arg(lo: Optional[str], hi: Optional[str]) -> str:
@@ -612,6 +659,45 @@ def poly_scalar_assumed_rank_fn_name() -> str:
     ``poly`` as a descriptor (measured: gap_dg_assumed_rank_21).
     """
     return "f2c::make_poly_scalar"
+
+
+def poly_scalar_assoc_fn_name() -> str:
+    """An ALLOCATABLE scalar actual bound to an assumed-rank dummy.
+
+    F2018 15.5.5.2 p3 associates the dummy with the CALLER's object, so the
+    callee's INTENT(OUT) deallocation and any later ALLOCATE must land on it.
+    The descriptor crosses by value and is synced back after the call — see
+    ``f2c::poly_scalar_assoc`` / ``f2c::poly_scalar_sync``.
+    """
+    return "f2c::poly_scalar_assoc"
+
+
+def poly_scalar_sync_fn_name() -> str:
+    """Copy the callee's associate-rank descriptor back into the caller's
+    scalar object (the partner of ``poly_scalar_assoc_fn_name``)."""
+    return "f2c::poly_scalar_sync"
+
+
+def poly_class_assoc_fn_name() -> str:
+    """A FINITE polymorphic (``class(t)``) ALLOCATABLE scalar actual bound to
+    an assumed-rank dummy — the ``class_desc<T>`` partner of
+    ``poly_scalar_assoc_fn_name``."""
+    return "f2c::poly_class_assoc"
+
+
+def poly_class_sync_fn_name() -> str:
+    """Copy the callee's assumed-rank descriptor back into the caller's
+    ``class_desc<T>`` object (the partner of ``poly_class_assoc_fn_name``)."""
+    return "f2c::poly_class_sync"
+
+
+def poly_rank0_sync_fn_name() -> str:
+    """Copy a ``RANK (0)`` case's element descriptor back into the selector.
+
+    F2018 11.1.10 makes the associate name that element, and the element
+    descriptor is a value — see ``f2c::poly_rank0_sync``.
+    """
+    return "f2c::poly_rank0_sync"
 
 
 def poly_move_alloc_fn_name() -> str:

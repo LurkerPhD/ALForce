@@ -2286,6 +2286,59 @@ template<> struct is_fstring_dyn<fstring_dyn> : std::true_type {};
 // (data()/capacity()/len()) and shares the fstring_dyn output paths.
 template<> struct is_fstring_dyn<fortran_char> : std::true_type {};
 
+// Whether an operand STATES AN ARRAY SHAPE.  One member answers it —
+// ``extent(d)`` — and no scalar shape in this runtime has one, so this is
+// the same question ``common.h``'s ``is_array_value`` asks (which is
+// declared after this header's include site and so is not visible here).
+template<typename A, typename = void>
+struct ws_has_shape : std::false_type {};
+template<typename A>
+struct ws_has_shape<A, std::void_t<decltype(
+    std::declval<const A&>().extent(0))>> : std::true_type {};
+
+// Whether an array operand states its ELEMENT COUNT under the name
+// ``count()``.  ``size()`` is the count for most representations, but not
+// for every one: ``fstrs_view``'s ``size()`` is its ELEMENT LENGTH (the
+// hidden ABI argument — see the class comment in fortran_string.h), so a
+// walk that spells ``size()`` writes ``elem_len`` fields instead of one per
+// element.  ``count()`` is the spelling that means elements wherever it
+// exists.
+template<typename A, typename = void>
+struct ws_has_count : std::false_type {};
+template<typename A>
+struct ws_has_count<A, std::void_t<decltype(
+    std::declval<const A&>().count())>> : std::true_type {};
+
+// The ELEMENT COUNT of an array operand: ``count()`` where the shape states
+// one, ``size()`` otherwise.  THE rule, so the formatted, list-directed and
+// internal-file array walks cannot disagree about how many elements an
+// operand has.
+template<typename A>
+inline std::size_t ws_elem_count(const A& a) {
+    if constexpr (ws_has_count<A>::value) {
+        return static_cast<std::size_t>(a.count());
+    } else {
+        return static_cast<std::size_t>(a.size());
+    }
+}
+
+// An ARRAY operand the write walks element by element.
+//
+// ``size()`` + ``flat_elem(0)`` is the container interface, but on its own
+// it is NOT the answer: the scalar CHARACTER shapes (``fstring_dyn``,
+// ``fstring_view``, ``fortran_char``) also spell ``flat_elem(i)`` — there it
+// means the i-th CHARACTER of ONE string — so iterating on the interface
+// alone would write a string a character per field.  That is why the
+// CHARACTER types are excluded.
+//
+// The exclusion is conditional on having no SHAPE, because one CHARACTER
+// shape is an ARRAY: ``fstrs_view`` (an assumed-length / assumed-size
+// CHARACTER array dummy) is registered as a CHARACTER for its
+// ``data()``/``capacity()`` read surface while being a real array whose
+// ``capacity()`` is its ELEMENT length.  Excluding it unconditionally made
+// ``write(*,*) str`` write the FIRST ELEMENT only — measured on
+// gap_dg_nested_array_constructor_3, whose reference prints ``" acac"`` and
+// whose converted form printed ``" ac"``.
 template<typename T, typename = void>
 struct has_size_and_bracket : std::false_type {};
 template<typename T>
@@ -2294,8 +2347,9 @@ struct has_size_and_bracket<T, std::void_t<
     decltype(std::declval<const T&>().flat_elem(0))
 >> : std::bool_constant<
     !std::is_same_v<std::decay_t<T>, std::string> &&
-    !is_fstring<std::decay_t<T>>::value &&
-    !is_fstring_dyn<std::decay_t<T>>::value
+    ((!is_fstring<std::decay_t<T>>::value &&
+      !is_fstring_dyn<std::decay_t<T>>::value)
+     || ws_has_shape<std::decay_t<T>>::value)
   > {};
 
 // ── The G descriptor's field for a NON-REAL item ────────────────
@@ -3297,8 +3351,21 @@ struct write_builder {
         // in the file, so each format record break must pad the current slot
         // and seek to the next one (see _fmt_end_record) — a memstream of
         // newline-separated text cannot express that.
+        //
+        // The DEFINED-I/O internal unit is excluded for a different reason:
+        // its transfer is not delivered to a stream at all.  The statement's
+        // bytes must reach the running procedure's FRAME (``internal_io_end``
+        // reads ``fr->text``), and that handoff lives in the destructor's
+        // ``unit_num == internal_unit_number`` arm — which a batched
+        // statement never reaches, because ``_flush_batched`` writes to the
+        // destination and returns.  Batching here therefore produced a
+        // statement that formatted correctly and delivered NOTHING:
+        // ``write (buffer, '(dt)') a`` left the internal file blank and the
+        // program stopped on its own assertion (measured: gap_dg_pr107872,
+        // whose write_t recursion and data line both vanished — the frame's
+        // ``text`` was 0 bytes at ``internal_io_end``).
         if (fp && !_batched && !write_error && !_suppressed && rec_num == 0 &&
-            !active_batched_write) {
+            !active_batched_write && unit_num != internal_unit_number) {
             FILE* ms = _f2c_batch_ms.acquire();
             if (ms) {
                 _real_fp = fp; fp = ms; _batched = true;
@@ -3363,6 +3430,13 @@ struct write_builder {
     // ── List-directed constructor ──
     explicit write_builder(FILE* f, int u = 0) : fp(f), unit_num(u) {
         _init_write_builder();
+        // A NON-ADVANCING list-directed piece left its record open AND left
+        // the value separator unwritten (it wrote it at the end, which only
+        // a terminating transfer owes).  This statement continues that
+        // record, so it owes the separator FIRST — one per record, exactly
+        // as if the whole thing had been one statement (F2018 12.6.5.2: the
+        // separator separates adjacent values).
+        if (f && _take_pending_separator(u)) fputc(' ', f);
     }
 
     // ── List-directed constructor (with unformatted flag) ──
@@ -3416,6 +3490,28 @@ struct write_builder {
 
     // ── Chainable options ──
     write_builder& advance(const char* v) { advance_val = v; return *this; }
+    // Whether this transfer ENDS its record.  One statement of the rule, so
+    // the list-directed and formatted arms cannot disagree about it.
+    // The separator a continuing list-directed record still owes, held on
+    // the UNIT because the record outlives the builder that wrote it.
+    static bool _take_pending_separator(int u) {
+        if (u <= 0) return false;
+        try {
+            UnitManager& U = units();
+            auto& info = U.get_info(u);
+            const bool owed = info.sep_pending;
+            info.sep_pending = false;
+            return owed;
+        } catch (...) { return false; }
+    }
+    // Remember one, on the unit that will continue the record.
+    void _owe_separator() {
+        if (unit_num <= 0) return;
+        try { units().get_info(unit_num).sep_pending = true; } catch (...) {}
+    }
+    bool _advancing() const {
+        return !advance_val || std::strcmp(advance_val, "NO") != 0;
+    }
     write_builder& unformatted()          { _discard_batching(); is_unformatted = true; return *this; }
     template<typename T>
     write_builder& iostat(T& v) { iostat_ptr.bind(v); return *this; }
@@ -4727,8 +4823,19 @@ struct write_builder {
         ptrdiff_t _n = farr.size();
         if (is_unformatted) {
             _unformatted_begin_record();
-            for (ptrdiff_t _i = 1; _i <= _n; ++_i) {
-                _unf_append_bytes(&farr(_i), sizeof(T));
+            if constexpr (f2c::fortran_array<T, N>::_is_char_marker) {
+                // A PACKED deferred-length CHARACTER array's element is a
+                // (address, length) VIEW, so there is no element OBJECT to
+                // take the address of: an unformatted write transfers each
+                // element's characters, at the width the descriptor records.
+                const size_t _w = static_cast<size_t>(farr.elem_len_bytes());
+                const char* _b = reinterpret_cast<const char*>(farr.base());
+                for (ptrdiff_t _i = 0; _i < _n; ++_i)
+                    _unf_append_bytes(_b + static_cast<size_t>(_i) * _w, _w);
+            } else {
+                for (ptrdiff_t _i = 1; _i <= _n; ++_i) {
+                    _unf_append_bytes(&farr(_i), sizeof(T));
+                }
             }
         } else if (fmt) {
             for (ptrdiff_t _i = 1; _i <= _n; ++_i) {
@@ -4942,7 +5049,7 @@ struct write_builder {
                     write_one_fmt(val.data()[_i]);
                 }
             } else if constexpr (has_size_and_bracket<T>::value) {
-                for (int _i = 0; _i < static_cast<int>(val.size()); ++_i) {
+                for (int _i = 0; _i < static_cast<int>(ws_elem_count(val)); ++_i) {
                     write_one_fmt(val.flat_elem(_i));
                 }
             } else {
@@ -4950,7 +5057,7 @@ struct write_builder {
             }
         } else {
             if constexpr (has_size_and_bracket<T>::value) {
-                for (int _i = 0; _i < static_cast<int>(val.size()); ++_i) {
+                for (int _i = 0; _i < static_cast<int>(ws_elem_count(val)); ++_i) {
                     write_one_default(val.flat_elem(_i));
                 }
             } else {
@@ -5002,6 +5109,30 @@ struct write_builder {
             // where I/O statements inside function calls within WRITE create
             // a record break without outputting values.
             //
+            // EXCEPT to the DEFINED-I/O internal unit.  That unit has no
+            // stream at all: its transfer must reach the running procedure's
+            // FRAME (``internal_io_end`` reads ``fr->text``), and a defined-I/O
+            // procedure's OWN transfers are BY DEFINITION nested — the
+            // procedure is called from inside a WRITE statement, so
+            // ``f2c_write_depth`` is already 1 when its body writes.  Skipping
+            // the frame for them dropped every line the procedure produced:
+            // measured on gap_dg_pr107872's ``recursive subroutine write_t``,
+            // where the frame's ``text`` was 0 bytes at ``internal_io_end``
+            // and the internal file came back blank.  The frame arm below is
+            // the ONLY place that stream is filled, so it has to run here.
+            if (unit_num == internal_unit_number && internal_io_top) {
+                internal_io_frame* _fr = internal_io_top;
+                if (_fr->fp) {
+                    fflush(_fr->fp);
+                    if (_fr->buf && _fr->size) {
+                        size_t _len = _fr->size;
+                        if (_len && _fr->buf[_len - 1] == '\n') --_len;
+                        _fr->text.append(_fr->buf, _len);
+                    }
+                }
+                return;
+            }
+            //
             // When the nested write targets a unit whose outer record is
             // still mid-assembly in the user-space buffer (unformatted
             // WRITE with a same-unit WRITE inside its item list), the break
@@ -5020,11 +5151,13 @@ struct write_builder {
                     }
                 } catch (...) {}
                 if (!_appended) {
-                    if (!fmt) write_end_record_fp(fp);
+                    if (!fmt && _advancing()) write_end_record_fp(fp);
+                    else if (!fmt) {}
                     else fprintf(fp, "\n");
                 }
             } else if (fp) {
-                if (!fmt) write_end_record_fp(fp);
+                if (!fmt && _advancing()) write_end_record_fp(fp);
+                else if (!fmt) {}
                 else fprintf(fp, "\n");
             }
             _flush_batched();
@@ -5316,8 +5449,23 @@ struct write_builder {
             return;
         }
         if (!fmt) {
-            // List-directed: emit newline
-            write_end_record_fp(fp);
+            // List-directed: terminate the record.
+            //
+            // ADVANCE='NO' leaves it OPEN so the NEXT statement continues it
+            // (gap_dg_pr106731's ``print *, 'n=',n,automatic`` is ONE record
+            // on both reference compilers, and the pieces of a list-directed
+            // statement carrying a defined-I/O item are emitted as separate
+            // statements joined by exactly this flag).  The list-directed
+            // field writer ends its output with the value SEPARATOR, which is
+            // right only when the record ends there: a continuing piece owes
+            // the same separator at its START, which is what the next piece's
+            // leading field would otherwise be missing (measured: the two
+            // pieces came out as ``1dummy``).
+            if (_advancing()) {
+                write_end_record_fp(fp);
+            } else {
+                _owe_separator();
+            }
         } else {
             if (!fmt_parsed) {
                 // No items were written (format has only literal text).
@@ -5741,6 +5889,8 @@ inline write_builder write(int unit, const char* fmt) {
 template<typename U, std::enable_if_t<std::is_integral_v<U>
                                       && (sizeof(U) > sizeof(int)), int> = 0>
 inline write_builder write(U unit) {
+    if (unit == internal_unit_number)
+        return write(static_cast<int>(internal_unit_number));
     if (unit >= 0 && (long long)unit <= 0x7fffffffLL)
         return write(static_cast<int>(unit));
     write_builder b(nullptr, -1);
@@ -5752,6 +5902,18 @@ inline write_builder write(U unit) {
 template<typename U, std::enable_if_t<std::is_integral_v<U>
                                       && (sizeof(U) > sizeof(int)), int> = 0>
 inline write_builder write(U unit, const char* fmt) {
+    // The DEFINED-I/O internal unit is NEGATIVE (``internal_unit_number``)
+    // and is not a connection at all: it is the running procedure's frame.
+    // The range test below reads ``unit >= 0`` as "a real unit number", which
+    // is right for every user unit and wrong for this one — the transfer was
+    // rejected with 5005 ("Unit number in I/O statement too large") and the
+    // frame never received the text.  Measured on gap_dg_pr107872, whose
+    // ``write (unit, '(i2)')`` inside the defined-I/O procedure took THIS
+    // overload because the procedure's ``unit`` dummy is ``f2c_i8`` under
+    // ``-i8``; the identical program on an i4 build reaches
+    // ``write(int, const char*)`` and was already green.
+    if (unit == internal_unit_number)
+        return write(static_cast<int>(internal_unit_number), fmt);
     if (unit >= 0 && (long long)unit <= 0x7fffffffLL)
         return write(static_cast<int>(unit), fmt);
     write_builder b(nullptr, fmt, -1);
@@ -7606,6 +7768,12 @@ struct sprintf_list_builder {
             std::declval<const T&>().flat_elem(0))>;
     };
 
+    // The ELEMENT COUNT of an array operand: ``ws_elem_count``, declared at
+    // namespace scope above so this builder, ``write_builder`` and the
+    // formatted paths all read the same answer.  (``fstrs_view``'s ``size()``
+    // is its ELEMENT LENGTH while ``count()`` is the element count, so a walk
+    // that spells ``size()`` writes the wrong number of fields for it.)
+
     // One CHARACTER item, list-directed.
     //
     // The separator is measured, not assumed (gfortran 15): a blank is
@@ -7645,25 +7813,43 @@ struct sprintf_list_builder {
     template<typename T>
     sprintf_list_builder& operator,(const T& val) {
         char tmp[128];
-        if constexpr (is_fstring<T>::value || is_fstring_dyn<T>::value) {
-            // A CHARACTER VALUE of any storage shape — fstring<N>, the
-            // deferred-length forms, a substring section (substr_proxy) and
-            // an fstrs_view.  Taken here for the shapes that have no
-            // dedicated overload below; without it a section fell through
-            // to the integer branch and did not even compile
-            // ("invalid cast from substr_proxy to int", gap_dg_associate_23).
-            _put_char(val.data(), val.capacity());
-            return *this;
-        } else if constexpr (is_fstring<typename _elem_of<T>::type>::value
-                             || is_fstring_dyn<typename _elem_of<T>::type>::value) {
+        if constexpr (is_fstring<typename _elem_of<T>::type>::value
+                      || is_fstring_dyn<typename _elem_of<T>::type>::value) {
             // An ARRAY of CHARACTER — ``character(:), allocatable :: v(:)``
             // written list-directed is one field per element, in storage
             // order (gap_dg_deferred_type_component_3).
-            const int _n = static_cast<int>(val.size());
+            //
+            // This branch comes FIRST, before the ""is a CHARACTER value"'
+            // one, because the two are not disjoint by that test alone: an
+            // ``fstrs_view`` is registered as a CHARACTER (it has the same
+            // ``data()``/``capacity()`` read surface) while being an ARRAY
+            // whose ``capacity()`` is its ELEMENT LENGTH.  Taking the value
+            // branch for one emitted the first element alone — measured on
+            // gap_dg_nested_array_constructor_3, whose ``write(*,*) str``
+            // printed "" ac"" where the reference prints "" acac"".  An
+            // object whose ``flat_elem(0)`` names an element is an array of
+            // whatever that element is, and ``_elem_of`` is the local trait
+            // that asks exactly that.
+            //
+            // The COUNT is ``element_count``'s answer, never ``size()``: on
+            // an ``fstrs_view`` those are different numbers (the element
+            // LENGTH vs the element count), and that accessor is the one
+            // spelling that reads the right one for every array
+            // representation.
+            const int _n = static_cast<int>(ws_elem_count(val));
             for (int _i = 0; _i < _n; ++_i) {
                 const auto& _e = val.flat_elem(_i);
                 _put_char(_e.data(), _e.capacity(), true);
             }
+            return *this;
+        } else if constexpr (is_fstring<T>::value || is_fstring_dyn<T>::value) {
+            // A CHARACTER VALUE of any storage shape — fstring<N>, the
+            // deferred-length forms, a substring section (substr_proxy).
+            // Taken here for the shapes that have no dedicated overload
+            // below; without it a section fell through to the integer branch
+            // and did not even compile ("invalid cast from substr_proxy to
+            // int", gap_dg_associate_23).
+            _put_char(val.data(), val.capacity());
             return *this;
         } else if constexpr (std::is_same_v<T, bool>) {
             // Fortran LOGICAL: list-directed output spells " T"/" F", never
@@ -8020,6 +8206,26 @@ struct is_char_array_like : std::false_type {};
 template<typename T>
 struct is_char_array_like<T, std::void_t<decltype(
     std::declval<T&>().flat_elem(0).capacity())>> : std::true_type {};
+
+// Continue a LIST-DIRECTED record: write the value separator this item owes
+// and leave the record OPEN.
+//
+// A defined-I/O call hands the transfer to a procedure that writes through
+// the unit itself, so the call site owes whatever a list-directed item owes
+// between two values — the separator — and must not terminate the record
+// while the statement still has items to transfer (measured:
+// gap_dg_pr106731's ``print *, 'n=',n,automatic``, ONE record on both
+// reference compilers).  A previous non-advancing piece stages its own
+// separator on the unit (see write_builder's constructor), so this hook
+// settles that first and then emits the one this item owes.
+inline void listdirected_continue(int unit) {
+    if (unit <= 0) return;
+    UnitManager& U = units();
+    UnitInfo& info = U.get_info(unit);
+    if (info.fp) fputc(' ', info.fp);
+    info.sep_pending = false;
+    info.record_open = true;
+}
 
 // Push a frame for one defined-I/O transfer of an INTERNAL file.  The
 // generated statement calls this immediately before the procedure and

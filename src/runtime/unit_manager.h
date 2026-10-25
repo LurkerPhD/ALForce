@@ -629,6 +629,11 @@ struct UnitInfo {
     // (gap_dg_advance_5's ``write(10,'(a,t1,a)',advance='no')`` followed by
     // an append).
     bool record_open = false;
+    // A list-directed record left OPEN (ADVANCE='NO') still owes its value
+    // separator: the field writer emits one at the END of each value, which
+    // only a terminating transfer may keep.  The next piece of the same
+    // record writes it first — see write_builder's constructor.
+    bool sep_pending = false;
     // ── Where an open record's terminator belongs ──
     // The bytes from an open record's TRANSFER CURSOR to its current END, as
     // left by an ADVANCE='NO' write whose Tn positioning put the cursor

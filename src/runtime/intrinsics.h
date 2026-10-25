@@ -1384,12 +1384,106 @@ inline f2c_i4 pow(f2c_i4 x, f2c_i8 m) {
     return pow_int(x, static_cast<f2c_i4>(m));
 }
 
+// ── MIXED scalar pairs, by F2018 10.1.4's promotion of `**` ─────
+// The result of `x ** y` is NOT always the base's type, and WHICH type it is
+// follows from the two operands' types alone.  Measured with gfortran 15
+// (`KIND(x**y)`, every pair in the grid):
+//
+//   INTEGER ** INTEGER   base's type and kind
+//   INTEGER ** REAL(k)   REAL(k)          — the EXPONENT's kind (i8**r4 = 4)
+//   INTEGER ** COMPLEX(k) COMPLEX(k)      — the EXPONENT's kind (i8**c4 = 4)
+//   REAL ** REAL(k)      REAL(max)
+//   REAL ** COMPLEX(k)   COMPLEX(max)
+//   COMPLEX ** REAL/COMPLEX  COMPLEX(max)
+//
+// So an INTEGER base takes the exponent's type outright, and every other
+// base takes the wider of the two.  That is the whole rule; the overloads
+// below are its cells, not special cases.
+//
+// They are EXACT-MATCH overloads, and that is why they exist as separate
+// functions rather than as conversions to an existing one: `f2c_c16` has a
+// converting constructor from `f2c_c8`, so `pow(f2c_r8, f2c_c8)` reached
+// `pow(f2c_r8, f2c_c16)` (convert the exponent) AND `pow(f2c_c8, f2c_c8)`
+// (convert the base) with neither candidate better — an AMBIGUITY, not a
+// missing overload.  Measured in the -i8 build, where `f2c_i8` (long) and
+// `f2c_r8` (double) are distinct from `int`/`f2c_r4`, so the same call has
+// more equally-ranked conversions to choose between: four `pow(double,
+// f2c_c8)` / `pow(f2c_c16, f2c_c8)` / `pow(long, double)` ambiguities and
+// the four `_pow_scalar_t` deductions that died with them
+// (gap_dg_pr107680).  An exact match beats every conversion-based
+// candidate, so these also remove the ambiguity rather than merely adding a
+// candidate to it.
+inline f2c_c16 pow(f2c_r8 x, f2c_c8 y) {
+    // REAL(8) ** COMPLEX(4) → COMPLEX(8): the wider of the two.
+    return pow(f2c_c16(x), f2c_c16(y));
+}
+inline f2c_c16 pow(f2c_c16 x, f2c_c8 y) {
+    // COMPLEX(8) ** COMPLEX(4) → COMPLEX(8).
+    return pow(x, f2c_c16(y));
+}
+inline f2c_c8 pow(f2c_i8 x, f2c_c8 y) {
+    // INTEGER(8) ** COMPLEX(4) → COMPLEX(4): the exponent's kind.
+    return pow(f2c_c8(static_cast<f2c_r4>(x)), y);
+}
+inline f2c_r8 pow(f2c_i8 x, f2c_r8 y) {
+    // INTEGER(8) ** REAL(8) → REAL(8): the exponent's kind.
+    return std::pow(static_cast<f2c_r8>(x), y);
+}
+inline f2c_r4 pow(f2c_i8 x, f2c_r4 y) {
+    // INTEGER(8) ** REAL(4) → REAL(4): the exponent's kind.
+    return static_cast<f2c_r4>(std::pow(static_cast<f2c_r4>(x), y));
+}
+inline f2c_c16 pow(f2c_r4 x, f2c_c16 y) {
+    // REAL(4) ** COMPLEX(8) → COMPLEX(8).
+    return pow(f2c_c16(x), y);
+}
 
-// ── LOC(x) — address of variable (Cray pointer / LOC() intrinsic) ──
+
+// ── LOC(x) — the ADDRESS the object designates (Cray pointer / LOC) ──
 // Returns f2c_ptr_int (intptr_t) — guaranteed pointer-sized on all platforms.
+//
+// LOC answers "where is this object", and for everything but a plain scalar
+// that is NOT the address of the C++ object the runtime models it with:
+//
+//   an ARRAY value (``arr``, the native descriptor mirror, ``ptr_array``,
+//   ``farrs``) is a HANDLE — its storage lives elsewhere, and ``&handle``
+//   names the handle (measured: gap_dg_pr113956's ``loc(chr) .ne. loc(p)``
+//   after ``p => chr``, where both sides designate the same characters);
+//   a POINTER/ALLOCATABLE descriptor states the target it designates;
+//   a CHARACTER object's address is its characters.
+//
+// So the answer is the object's own ``data()``/``base()`` when it states one,
+// and ``&x`` otherwise — the same two members ``c_loc`` accepts for exactly
+// the same question, asked in one place so LOC and C_LOC cannot disagree.
+// The traits are local because this header is included before the shared
+// ones; each requires the member to be a CALL returning a pointer (a
+// descriptor whose ``data`` is a FIELD, e.g. ``class_desc``, is excluded and
+// correctly answers ``&x``).
+namespace _loc_detail {
+template<typename T, typename = void>
+struct has_data : std::false_type {};
+template<typename T>
+struct has_data<T, std::void_t<decltype(std::declval<T&>().data())>>
+    : std::is_pointer<decltype(std::declval<T&>().data())> {};
+template<typename T, typename = void>
+struct has_base : std::false_type {};
+template<typename T>
+struct has_base<T, std::void_t<decltype(std::declval<T&>().base())>>
+    : std::is_pointer<decltype(std::declval<T&>().base())> {};
+} // namespace _loc_detail
+
 template<typename T>
 inline f2c_ptr_int loc(T& x) {
-    return reinterpret_cast<f2c_ptr_int>(&x);
+    using D = std::remove_cv_t<T>;
+    if constexpr (_loc_detail::has_data<D>::value) {
+        return reinterpret_cast<f2c_ptr_int>(const_cast<void*>(
+            static_cast<const void*>(x.data())));
+    } else if constexpr (_loc_detail::has_base<D>::value) {
+        return reinterpret_cast<f2c_ptr_int>(const_cast<void*>(
+            static_cast<const void*>(x.base())));
+    } else {
+        return reinterpret_cast<f2c_ptr_int>(&x);
+    }
 }
 
 // Pointer overload: return the pointer value itself (the address it holds),

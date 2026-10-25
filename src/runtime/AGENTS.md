@@ -84,3 +84,16 @@ headers right now, so changing a header always re-runs it.
 | `common.h` type aliases, ABI macros | [`../../docs/reference/runtime-and-abi.md`](../../docs/reference/runtime-and-abi.md) |
 | Why MATMUL has two kernels, and the corpora's link line | [`../../docs/reference/`](../../docs/reference/) |
 | Layering rules this directory must respect | [`../../docs/architecture/ir-layers.md`](../../docs/architecture/ir-layers.md) |
+
+## Report what is true, not what pleases
+
+The root [`AGENTS.md`](../../AGENTS.md) §3 states this in full. In these headers
+it has a specific form: a generic that silently accepts a type it cannot
+represent is not a fix, however convenient it is to claim one.
+
+- **Never open with agreement, and never soften a finding** to match what the
+  reader appears to want — least of all to describe an overload or a
+  conversion that would mask a wrong declaration as a "fix".
+- **Say which shape is measured and which is inferred.** `sizeof` on the real
+  headers, or a probe that runs; not "it should be layout-compatible".
+- A later measurement beats an earlier statement: retract the old one out loud.

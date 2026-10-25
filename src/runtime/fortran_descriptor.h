@@ -120,6 +120,13 @@ class fstring_view;
 class fstring_dyn;
 class fortran_char;
 template <typename S> class substr_proxy;
+// A CHARACTER ARRAY view (``character(len=*) :: a(:)``).  Declared here for
+// the ac-value trait below: it is an ARRAY, yet it carries the container
+// SHAPE — ``data()`` + ``capacity()`` — for an unrelated meaning (its
+// ``capacity()`` is the ELEMENT LENGTH, not the element count), so the shape
+// test alone classifies it as a container and the generic accessors walk its
+// CHARACTERS as elements.
+class fstrs_view;
 
 // ── An ac-value that is an ARRAY contributes its ELEMENTS ──────────
 // F2018 R769/R771: an ac-value may be an array, and then it contributes all
@@ -158,11 +165,29 @@ template <typename S> struct is_ac_char_scalar<substr_proxy<S>> : std::true_type
 template <typename T>
 struct is_array_descriptor : std::false_type {};
 
+// An ARRAY whose ``data()``/``capacity()`` pair is NOT its element
+// pointer/count, so the generic accessors below cannot walk it: it must
+// materialize through ``to_arr()``, the runtime's one element-materialization
+// hook, before it contributes elements.  ``fstrs_view`` is the case —
+// its ``data()`` is the flat character buffer and its ``capacity()`` is the
+// element LENGTH, both for the same reason a CHARACTER scalar has them
+// (which is why naming it a SCALAR would be the other wrong answer: it is an
+// array, and its elements must all be contributed).  Measured:
+// ``res = [a, b]`` in gap_dg_deferred_character_8, where ``a`` is a
+// ``character(len=*) :: a(:)`` dummy — the walk read TWO CHARACTERS of
+// ``a`` as two one-character elements, so ``res`` came back as
+// ``[' ', ' ', 'e', 'g']`` where gfortran makes ``['ab','cd','ef','gh']``.
+template <typename T>
+struct ac_materializes_first : std::false_type {};
+template <>
+struct ac_materializes_first<fstrs_view> : std::true_type {};
+
 template <typename V>
 inline constexpr bool is_ac_array_value_v =
     (is_array_like<std::decay_t<V>>::value
      || is_array_descriptor<std::decay_t<V>>::value) &&
-    !is_ac_char_scalar<std::decay_t<V>>::value;
+    !is_ac_char_scalar<std::decay_t<V>>::value &&
+    !ac_materializes_first<std::decay_t<V>>::value;
 
 template <typename V>
 inline auto ac_value_data(const V& v) { return v.data(); }
@@ -227,6 +252,28 @@ struct fortran_array {
     // of this array-shaped operand" reads one spelling for every
     // representation (``f2c::huge`` does exactly that).
     using value_type = T;
+    // ── PACKED deferred-length CHARACTER array ──────────────────
+    // ``character(len=:), allocatable :: c(:)`` is ONE contiguous character
+    // buffer with the element length in this descriptor (the layout the
+    // reference compilers emit: ``c.dtype = {.elem_len=..., .rank=1,
+    // .type=6}``).  Its element type is therefore the ZERO-WIDTH MARKER
+    // ``fstring<0>`` — "a CHARACTER whose length is a run-time value" — and
+    // every element operation below reads the width from
+    // ``elem_len_bytes()`` instead of from a type parameter.
+    //
+    // The alternative (an array of OWNING strings, ``fstring_dyn``) has no
+    // flat character buffer at all, so a ``character(:), pointer :: p(:)``
+    // could not associate with it and ``LOC`` of it is not the characters'
+    // address.  See ``cpp_types.is_packed_char_array`` for the declaration
+    // side of the same fact.
+    static constexpr bool _is_char_marker = std::is_same_v<T, fstring<0>>;
+    // The ELEMENT TYPE OF A VALUE: what a materialization (``to_arr()``, a
+    // section's ``to_arr``) stores.  A packed CHARACTER array's element is
+    // a (address, length) VIEW, not an object, so its value form is the
+    // owning dynamic string every CHARACTER-array operation speaks —
+    // comparison, an array constructor, an intrinsic.  Every other element
+    // type materializes as itself.
+    using _value_elem_t = std::conditional_t<_is_char_marker, fstring_dyn, T>;
 #ifdef F2C_ABI_IFORT
     // ── Intel ifort/ifx descriptor ──────────────────────────────
     void*      base_addr;
@@ -313,6 +360,26 @@ struct fortran_array {
     // ── Typed accessors ─────────────────────────────────────────
     T* base() const { return static_cast<T*>(_data_ptr()); }
 
+    // THE OBJECT A RANK-0 ASSOCIATION DENOTES — the one element this
+    // descriptor describes (F2018 11.1.10: in a ``RANK (0)`` case of a
+    // SELECT RANK the associate name is a SCALAR, not an array; the same
+    // rule 15.5.5.2 states for a rank-0 actual, which is how a caller here
+    // builds the descriptor — ``from_contiguous(&scalar, {}, {})``).
+    //
+    // A rank-0 object has no subscript to name it with, so the descriptor's
+    // own element addresses are the only way to reach it.  Stated HERE, on
+    // the object, so a lowering site does not have to spell an element
+    // offset over a descriptor it did not build.  The packed-CHARACTER form
+    // answers its element view, exactly like every other element accessor on
+    // this descriptor (``_marker_elem`` reads the recorded width).
+    decltype(auto) scalar() const {
+        if constexpr (_is_char_marker) {
+            return _marker_elem(0);
+        } else {
+            return *_elem_ptr(0);
+        }
+    }
+
     // ── Rank ────────────────────────────────────────────────────
     // For a fixed-rank form the template parameter IS the answer (and it
     // stays authoritative even for a zero-initialized descriptor, whose
@@ -338,9 +405,19 @@ struct fortran_array {
     // never assumed — because a native module's array may be a view whose
     // storage is not one dense run, and because an ASSUMED-SHAPE dummy's
     // descriptor is the caller's.
+    //
+    // The dimension count is ``rank()``, never the template parameter: the
+    // RANK-ERASED form (``Rank == 0``, an assumed-rank dummy) has no template
+    // rank, so a loop to ``Rank`` executed zero iterations and answered TRUE
+    // for EVERY actual — including a strided section, which is the one case
+    // the inquiry exists to refuse (measured: gap_dg_is_contiguous_2, whose
+    // ``fail_ar (b(::2,::1), .false.)`` saw .true. and stopped).  For a
+    // fixed-rank form ``rank()`` IS the template parameter, so this is the
+    // same statement it always was.
     bool contiguous() const {
+        const int _r = rank();
         long long run = 1;
-        for (int k = 0; k < Rank; ++k) {
+        for (int k = 0; k < _r; ++k) {
             const long long st = static_cast<long long>(_stride_elems(k));
             if (st != run) return false;
             run *= static_cast<long long>(_extent(k));
@@ -374,6 +451,44 @@ struct fortran_array {
             static_cast<char*>(_data_ptr()) + flat_off * _elem_span());
     }
 
+    // The descriptor's MEMORY offset for a 0-based column-major FLAT index.
+    //
+    // ``_elem_ptr`` takes a memory offset in element units, so a caller that
+    // holds a FLAT index must fold it through the descriptor's own recorded
+    // strides first.  Doing the fold is not optional: ``from_view`` builds a
+    // descriptor whose strides are the association's step (a POINTER to a
+    // COMPONENT of a derived-type array is one element every
+    // ``sizeof(t)/sizeof(component)`` of them), and a walk that treated the
+    // flat index as memory offset read the neighbouring COMPONENT instead —
+    // measured, a stride-3 ``INTEGER`` descriptor over ``type t; real r;
+    // integer i;`` answered 6513249 (the ``r``'s bits) for element 1 where
+    // the element is 4.
+    //
+    // A DENSE descriptor — the overwhelming majority: every converted module
+    // / COMMON array, every contiguous actual — has stride_k equal to the
+    // running product of the extents, and the fold is the identity.  That is
+    // asked of ``contiguous()``, the descriptor's own statement of the fact,
+    // so the two cannot drift apart.
+    ptrdiff_t _flat_off(ptrdiff_t i) const {
+        if (contiguous()) return i;
+        ptrdiff_t off = 0;
+        ptrdiff_t rem = i;
+        for (int k = 0; k < Rank; ++k) {
+            const ptrdiff_t e = _extent(k);
+            if (e <= 0) break;
+            off += (rem % e) * _stride_elems(k);
+            rem /= e;
+        }
+        return off;
+    }
+
+    // The ELEMENT a flat index names — the one address every array-shaped
+    // walk here uses (``fill``, ``flat_elem``), so no walk can re-derive the
+    // fold and disagree with the descriptor's own strides.
+    T* _flat_elem_ptr(ptrdiff_t i) const {
+        return _elem_ptr(_flat_off(i));
+    }
+
 public:
     // ── Runtime element size ────────────────────────────────────
     // The recorded element stride, in bytes — the same field the element
@@ -400,6 +515,46 @@ public:
         dtype.elem_len = n;
         span = static_cast<ptrdiff_t>(n);
 #endif
+    }
+
+    // The same descriptor for a POLYMORPHIC array's storage, whose elements
+    // are ``span_bytes`` apart rather than ``sizeof(T)``.
+    //
+    // A ``class(t)`` array stores objects of the array's DYNAMIC type
+    // (F2018 7.3.2.2), which may be an EXTENSION of ``t`` and therefore
+    // larger.  The declared type's bytes sit at the head of each object, so
+    // a monomorphic ``type(t)`` dummy associates with them through a step of
+    // the dynamic type's size — the fact the SENDING descriptor states and
+    // the one this factory exists to carry.  Building a plain
+    // ``from_contiguous`` descriptor instead told the callee the elements
+    // were ``sizeof(T)`` apart and every write after the first landed inside
+    // the wrong object (measured: gap_dg_class_to_type_2's ``subpr_array``).
+    static fortran_array from_span(T* elems, const ptrdiff_t (&extents)[Rank],
+                                   const ptrdiff_t (&lbs)[Rank],
+                                   ptrdiff_t span_bytes) {
+        fortran_array d = from_contiguous(elems, extents, lbs);
+        if (span_bytes <= 0
+            || span_bytes == static_cast<ptrdiff_t>(sizeof(T))) return d;
+        d.set_elem_len(static_cast<size_t>(span_bytes));
+#ifdef F2C_ABI_IFORT
+        ptrdiff_t st = span_bytes;
+        for (int k = 0; k < Rank; ++k) {
+            d.dim[k].stride_bytes = st;
+            st *= extents[k];
+        }
+#else
+        ptrdiff_t st = span_bytes;
+        ptrdiff_t offset_base = 0;
+        for (int k = 0; k < Rank; ++k) {
+            d.dim[k].stride = st;
+            d.dim[k].lbound = lbs[k];
+            d.dim[k].ubound = lbs[k] + extents[k] - 1;
+            offset_base += (lbs[k] - 1) * st;
+            st *= extents[k];
+        }
+        d.offset = static_cast<ptrdiff_t>(sizeof(dtype_t) + 8) - offset_base;
+#endif
+        return d;
     }
 
     // Element kind → gfortran dtype.type code.  gfortran writes a type code
@@ -526,7 +681,51 @@ public:
         return d;
     }
 
-    // The same factory for an array whose element STRIDE is a runtime value —
+    // The general form of ``from_view``: EVERY dimension's element step, as
+    // a runtime array.  ``from_view`` states only dimension 0 and derives the
+    // rest from the running product — right for a section that strides along
+    // one axis (``a(::2)``, ``a(::3,:)``) and WRONG for one that strides
+    // along a LATER axis: ``b(::1,::2)`` selects every element of column 1
+    // then every other column, so the step of dimension 1 is 2 * extent(0)
+    // elements, not ``extent(0)``.
+    //
+    // F2018 9.7.1 R927 lets a pointer designate exactly such a section, and
+    // 15.5.2.4 associates an assumed-shape/assumed-rank dummy with it
+    // DIRECTLY (no copy) — so the descriptor the caller builds must carry the
+    // association's own strides, or the callee's IS_CONTIGUOUS answers for a
+    // dense array it was never given (measured: gap_dg_is_contiguous_2's
+    // ``fail_ar (b(::1,::2), .false.)``, where the call site densified the
+    // section first and the callee answered TRUE for the copy).
+    //
+    // A step of 1 in every dimension IS the contiguous form, so this
+    // delegates rather than restating it.
+    static fortran_array from_strides(T* elems, const ptrdiff_t (&extents)[Rank],
+                                      const ptrdiff_t (&lbs)[Rank],
+                                      const ptrdiff_t (&steps)[Rank]) {
+        bool dense = true;
+        for (int k = 0; k < Rank; ++k) {
+            if (steps[k] != (k == 0 ? 1 : steps[k - 1] * extents[k - 1])) {
+                dense = false;
+                break;
+            }
+        }
+        if (dense) return from_contiguous(elems, extents, lbs);
+        fortran_array d = from_contiguous(elems, extents, lbs);
+#ifdef F2C_ABI_IFORT
+        for (int k = 0; k < Rank; ++k)
+            d.dim[k].stride_bytes =
+                steps[k] * static_cast<ptrdiff_t>(d.elem_len);
+#else
+        ptrdiff_t offset_base = 0;
+        for (int k = 0; k < Rank; ++k) {
+            d.dim[k].stride = steps[k];
+            offset_base += steps[k] * lbs[k];
+        }
+        d.offset = -offset_base;
+#endif
+        return d;
+    }
+
     // a CHARACTER array, whose element length is not a compile-time property
     // of the descriptor's element type (that type is the zero-length marker
     // ``fstring<0>``, so the three-argument form records 1).  Fortran's own
@@ -565,14 +764,82 @@ public:
         return d;
     }
 
+    // ── The SHAPE of an association whose rank is a RUN-TIME fact ──
+    //
+    // A rank-erased descriptor (``Rank == 0``, an assumed-rank dummy) has no
+    // template rank to loop over, so every shape statement elsewhere in this
+    // class writes NOTHING for it: ``bind_to(arr<T,N>&)`` loops to ``Rank``
+    // (zero iterations) and ``_rebind_from`` copies ``Rank`` dims (none).
+    // A POINTER association through such a dummy — ``p(..)``, whose body does
+    // ``that => a`` — then left the descriptor pointing at the right storage
+    // with extent 0, so the caller's ``ASSOCIATED(p, a)`` answered FALSE on
+    // the zero-sized guard (measured: gap_dg_PR100094, after the association
+    // itself had already been carried back correctly).
+    //
+    // ``rank_in`` is the rank the ASSOCIATED OBJECT has, which for an
+    // assumed-rank entity is a run-time property (the actual's rank), so the
+    // caller states it.  Writes the same header fields the same way the
+    // factories above do — one place that knows the two ABI layouts.
+    // The BASE ADDRESS of an association, stated without a compile-time
+    // rank: the one operation the rank-erased path needs and no factory
+    // provides (each factory takes ``(&e)[Rank]``, a zero-length array when
+    // ``Rank == 0``).  The storage field is named differently by the two
+    // ABIs, and this is the place that knows it — the same ``#ifdef`` the
+    // factories above use.
+    void set_base_runtime(T* elems) {
+#ifdef F2C_ABI_IFORT
+        base_addr = elems;
+#else
+        data = elems;
+#endif
+        set_elem_len(static_cast<size_t>(sizeof(T)));
+    }
+
+    void set_shape_runtime(int rank_in, const ptrdiff_t* extents,
+                           const ptrdiff_t* lbs = nullptr) {        const int r = (rank_in > 0 && rank_in <= 7) ? rank_in : 0;
+#ifdef F2C_ABI_IFORT
+        _rank = static_cast<int8_t>(r);
+        ptrdiff_t stride_elems = 1;
+        for (int k = 0; k < r; ++k) {
+            const ptrdiff_t e = extents[k];
+            dim[k].extent = e;
+            dim[k].stride_bytes = stride_elems
+                                  * static_cast<ptrdiff_t>(sizeof(T));
+            dim[k].lower_bound = lbs ? lbs[k] : 1;
+            stride_elems *= e;
+        }
+#else
+        dtype.rank = static_cast<signed char>(r);
+        ptrdiff_t offset_base = 0;
+        for (int k = 0; k < r; ++k) {
+            const ptrdiff_t e = extents[k];
+            const ptrdiff_t lbv = lbs ? lbs[k] : 1;
+            dim[k].stride = (k == 0) ? 1 : dim[k - 1].stride * extents[k - 1];
+            dim[k].lbound = lbv;
+            dim[k].ubound = lbv + e - 1;
+            offset_base += dim[k].stride * lbv;
+        }
+        offset = -offset_base;
+#endif
+    }
+
     // Whole-array assignment: me(:,:) = v  →  me.fill(v).
     // A directly-allocated module array is contiguous column-major storage,
     // so element i is at flat offset i — addressed in bytes off the
     // descriptor's own span (never sizeof(T)) so derived-type elements
     // whose native size differs from the C++ view stride are still hit.
+    //
+    // The flat index goes through ``_flat_elem_ptr``, NOT straight to
+    // ``_elem_ptr``: a descriptor built by ``from_view`` carries the
+    // ASSOCIATION's strides, and for one of those flat index i is not memory
+    // offset i.  Writing through the raw offset corrupted the neighbouring
+    // component of every element but the first (measured:
+    // gap_dg_subref_array_pointer_2's ``call foo(ptr)``, where ``arg = arg -
+    // 1`` over a stride-3 component association rewrote ``tar1%r`` instead
+    // of ``tar1%i``, STOP 6).
     void fill(const T& v) {
         ptrdiff_t n = size();
-        for (ptrdiff_t i = 0; i < n; ++i) *_elem_ptr(i) = v;
+        for (ptrdiff_t i = 0; i < n; ++i) *_flat_elem_ptr(i) = v;
     }
 
     // Whole-array assignment from an ARRAY RHS: me(:,:) = arr → me.fill(arr).
@@ -594,7 +861,7 @@ public:
         // the conversion happens in the store below.  Naming ``const T*``
         // here instead refuses every operand whose element type differs.
         const auto* src = v.data();
-        for (ptrdiff_t i = 0; i < n; ++i) *_elem_ptr(i) = src[i];
+        for (ptrdiff_t i = 0; i < n; ++i) *_flat_elem_ptr(i) = src[i];
     }
 
     // The same whole-array fill from an operand that is ITSELF a descriptor (a
@@ -702,21 +969,38 @@ public:
     template<typename Func, typename R>
     void fill(const implied_do<Func, R>& ido) {
         if constexpr (Rank == 1) {
-            // Intrinsic assignment to an UNALLOCATED allocatable ALLOCATES it
-            // with the value's shape (F2018 10.2.1.3).  A flat generator
-            // states no shape of its own, but a rank-one target's shape IS
-            // its element count, which ``to_arr()`` — the runtime's single
-            // one-walk materializer — already knows.  The values are then
-            // copied from that one materialization, never re-walked.
-            if (_data_ptr() == nullptr) {
-                const auto vals = ido.to_arr();
-                resize(static_cast<ptrdiff_t>(vals.capacity()));
-                const ptrdiff_t n = size();
-                for (ptrdiff_t i = 0; i < n; ++i)
-                    *_elem_ptr(i) = static_cast<T>(vals(i + 1));
-                return;
-            }
+            // RANK ONE is the case where a generator's shape IS its element
+            // count, so the statement here is full intrinsic assignment
+            // (F2018 10.2.1.3): the target takes the expression's shape —
+            // reallocating when it differs, or when the target is
+            // unallocated — and, being a deferred-length CHARACTER object,
+            // the expression's length type parameter with it.
+            //
+            // One walk, then the rule every OTHER array-valued operand of
+            // this descriptor already takes (``_assign_arr``: shape from the
+            // value, then ``_store_packed_char_values`` / element-wise
+            // conversion).  Materializing first is not a choice: an ac-value
+            // may call a function, so counting the elements to decide the
+            // shape and then walking again would invoke it twice where
+            // Fortran invokes it once (measured: gap_dg_elemental_function_3
+            // asserts the call count exactly).
+            //
+            // Filling the target's EXISTING storage is what this used to do,
+            // and it was wrong for every target whose shape or element width
+            // did not already match: the surplus generator values were
+            // dropped and a packed CHARACTER element was stored through
+            // ``fstring<0>``'s one-byte view instead of at the recorded
+            // width (measured: the same stem's ``c = my_adjustl([" uv ",
+            // " xy "])`` left ``c`` at its old ten 20-wide elements, so
+            // ``trim(c(2))`` was not "xy").
+            _assign_arr(f2c::to_array(ido));
+            return;
         }
+        // RANK TWO AND ABOVE: a flat generator states values in column-major
+        // order but no SHAPE (``extent(k)`` is 0 above k == 0), so
+        // reallocating from it would resize a rank-2 target to (n, 0).
+        // Conformance is the caller's obligation here (F2018 10.2.2
+        // requires it), and the fill stops at the target's own element count.
         ptrdiff_t k = 0;
         const ptrdiff_t n = size();
         ido.for_each([&](auto val) {
@@ -769,7 +1053,13 @@ public:
         // width — ``assign`` pads/truncates — rather than being replaced by
         // a string object of the value's width, which would re-length them.
         for (ptrdiff_t i = 0; i < n; ++i) {
-            if constexpr (std::is_same_v<T, fstring_dyn>) {
+            if constexpr (_is_char_marker) {
+                // PACKED CHARACTER: the element is (address, length) at the
+                // object's own width, and the assignment pads/truncates —
+                // the ``,assign`` rule the ``fstring_dyn`` arm below states,
+                // without a per-element width.
+                _marker_elem(i) = val;
+            } else if constexpr (std::is_same_v<T, fstring_dyn>) {
                 _elem_ptr(i)->assign(_sptr(val), _slen(val));
             } else {
                 *_elem_ptr(i) = static_cast<T>(val);
@@ -838,6 +1128,31 @@ public:
         return *this;
     }
 
+    // ── CONFORMING intrinsic assignment (F2018 10.2.2) ──
+    //
+    // The same statement where the target is NOT an allocatable variable, so
+    // 10.2.1.3's re-establishing rule does not apply: the target keeps its
+    // own shape AND its length type parameter, and the value is copied into
+    // it position by position.  The ALLOCATABLE attribute — not the target's
+    // type — is what decides, which is why this is a separate entry point
+    // rather than a branch inside ``operator=``: an associate name has the
+    // selector's TYPE and none of its attributes (F2018 11.1.3.2), and an
+    // assumed-shape dummy is the same class.
+    //
+    // Measured against both reference compilers: ``associate (y => x);
+    // y = ['abcd']`` over a len-3 ``x`` leaves LEN(x) 3 and the value 'abc'
+    // (gap_dg_deferred_character_21).  Every other array shape reaches the
+    // same store the re-establishing form uses once the shape rule is
+    // skipped, so nothing else about the copy diverges.
+    template <typename A,
+              typename std::enable_if_t<_has_to_arr<std::decay_t<A>>::value,
+                                        int> = 0>
+    fortran_array& assign_conforming(const A& other) {
+        auto av = other.to_arr();
+        _store_arr_values(av, /*conform=*/true);
+        return *this;
+    }
+
     // Copy assignment for a DESCRIPTOR source.  The compiler-generated one
     // would be a memberwise copy of the descriptor FIELDS — i.e. the two
     // objects would share one buffer, so ``b = a`` then ``a = 0`` would
@@ -857,9 +1172,25 @@ public:
             return *this;
         }
         _realloc_like(other);
-        ptrdiff_t n = size();
-        for (ptrdiff_t i = 0; i < n; ++i) *_elem_ptr(i) = *other._elem_ptr(i);
-        return *this;
+        if constexpr (_is_char_marker) {
+            // PACKED CHARACTER: copy the BYTES at the source's element
+            // width, not the marker objects one byte apiece.
+            const ptrdiff_t cur_span = _elem_span();
+            const size_t w = static_cast<size_t>(other._elem_span());
+            if (cur_span != static_cast<ptrdiff_t>(w)) _restripe(w);
+            else set_elem_len(w);
+            const ptrdiff_t total = size();
+            if (total > 0 && w > 0)
+                std::memcpy(static_cast<void*>(_data_ptr()),
+                            static_cast<const void*>(other._data_ptr()),
+                            static_cast<size_t>(total) * w);
+            return *this;
+        } else {
+            ptrdiff_t n = size();
+            for (ptrdiff_t i = 0; i < n; ++i)
+                *_elem_ptr(i) = *other._elem_ptr(i);
+            return *this;
+        }
     }
 
     // ── Whole-array materialization into a contiguous f2c::arr ──
@@ -883,6 +1214,20 @@ public:
     // both provide their element count structurally, never by name.
     template <int N>
     void bind_to(arr<T, N>& target) {
+        if constexpr (Rank == 0) {
+            // An ASSUMED-RANK descriptor: the association's rank is the
+            // TARGET's, a run-time value this class has no template
+            // parameter for.  Stating it is what makes ``that => a`` inside a
+            // ``SELECT RANK`` branch give the caller a descriptor with a
+            // SHAPE, not just a base address (see ``set_shape_runtime``).
+            //
+            ptrdiff_t _e[7] = {0, 0, 0, 0, 0, 0, 0};
+            const int _r = (N > 0 && N <= 7) ? N : 0;
+            for (int k = 0; k < _r; ++k) _e[k] = target.extent(k);
+            set_base_runtime(target.data());
+            set_shape_runtime(_r, _e);
+            return;
+        }
         ptrdiff_t extents[Rank];
         ptrdiff_t lbs[Rank];
         for (int k = 0; k < Rank; ++k) {
@@ -918,10 +1263,17 @@ public:
         _rebind_from(from_contiguous(target.data(), extents, lbs));
     }
 
-    arr<T, Rank> to_arr() const {
+    auto to_arr() const {
+        // PACKED CHARACTER: an element is not a stored object, so the value
+        // form of the array is a container of the OWNING dynamic strings a
+        // CHARACTER-array operation speaks (comparison, a constructor, an
+        // intrinsic) — the same materialization ``fstrs_view::to_arr``
+        // states for an assumed-length view.  Every other element type
+        // materializes as itself.
+        using _Out = _value_elem_t;
         std::array<int, Rank> dims;
         for (int k = 0; k < Rank; ++k) dims[k] = static_cast<int>(_extent(k));
-        arr<T, Rank> r(dims);
+        arr<_Out, Rank> r(dims);
         // A ZERO-SIZE array has no elements to copy: the walk below is a
         // do-while (it reads one element before it can decide to stop), so it
         // would read element 0 of a buffer that holds none — measured as the
@@ -929,7 +1281,7 @@ public:
         ptrdiff_t ntot = 1;
         for (int k = 0; k < Rank; ++k) ntot *= dims[k];
         if (ntot <= 0) return r;
-        T* dst = r.data();
+        _Out* dst = r.data();
         ptrdiff_t n = 0;
         ptrdiff_t idx[Rank];
         for (int k = 0; k < Rank; ++k) idx[k] = _lbound(k);
@@ -937,7 +1289,17 @@ public:
             ptrdiff_t off = 0;
             for (int k = 0; k < Rank; ++k)
                 off += (idx[k] - _lbound(k)) * _stride_elems(k);
-            dst[n++] = *_elem_ptr(off);
+            if constexpr (_is_char_marker) {
+                // The element is a VIEW at the object's width, and a fresh
+                // dynamic string is zero wide — the definition (in
+                // fortran_string.h, where the view is complete) gives it the
+                // width before the conforming assignment copies the
+                // characters.
+                _copy_marker_elem(dst + n, off);
+                ++n;
+            } else {
+                dst[n++] = *_elem_ptr(off);
+            }
             int k = 0;
             while (k < Rank) {
                 idx[k] += 1;
@@ -1069,6 +1431,81 @@ public:
             return true;
         }
 
+        // ── This SECTION, stated as an ASSOCIATION ──
+        //
+        // A section as a pointer's target (F2018 9.7.1 R927) and a section as
+        // an actual argument bound to an assumed-rank / assumed-shape dummy
+        // (F2018 15.5.2.4) are ONE association: the callee and the pointer
+        // both denote the section's own elements, at the section's own steps.
+        // The three accessors below are that association's statement, so the
+        // descriptor bridge and the pointer binder read the same three facts
+        // instead of each deriving them from the view's internals.
+        //
+        // The ELEMENT SPAN is the parent's: a section's elements ARE the
+        // parent's (a derived type whose native size differs from
+        // ``sizeof(T)``, a CHARACTER array whose width is a runtime value), so
+        // the base address is a BYTE-corrected parent address, not
+        // ``parent_base + flat_index``.
+        T* assoc_base() const {
+            ptrdiff_t off = _base_off;
+            for (int k = 0; k < R; ++k) {
+                const int d = _dim[k];
+                off += (_start[k] - _arr->_lbound(d))
+                       * _arr->_stride_elems(d);
+            }
+            return _arr->_elem_ptr(off);
+        }
+        static constexpr int assoc_rank() { return R; }
+        // The section's own index space is (1 : count) per dimension
+        // (F2018 9.5.3.2) — the parent's subscripts are NOT its bounds.
+        ptrdiff_t assoc_extent(int k) const { return _count(k); }
+        ptrdiff_t assoc_lbound(int) const { return 1; }
+        // The step, in ELEMENTS, between consecutive elements of dimension
+        // *k* of the SECTION: its subscript step composed with the parent's
+        // stride for the descriptor dimension it walks.
+        ptrdiff_t assoc_step(int k) const {
+            if (_step[k] == 0) return 0;      // a scalar subscript
+            return static_cast<ptrdiff_t>(_step[k])
+                   * _arr->_stride_elems(_dim[k]);
+        }
+        ptrdiff_t assoc_elem_span() const { return _arr->_elem_span(); }
+
+        // ── This SECTION, as the descriptor a callee binds ──
+        //
+        // F2018 15.5.2.4 associates an assumed-rank / assumed-shape dummy
+        // with the ACTUAL's own elements — no copy — so the descriptor the
+        // call site hands over must state the SECTION's shape AND its own
+        // per-dimension steps.  ``to_arr()`` is the opposite operation (a
+        // dense copy), and building a descriptor over it told the callee the
+        // elements were adjacent: every ``IS_CONTIGUOUS`` then answered for
+        // the temporary rather than for the section the source wrote, and an
+        // element walk skipped the elements between (measured:
+        // gap_dg_is_contiguous_2's ``fail_ar (b(::2,::1), .false.)``, STOP 3,
+        // where the call site had densified the section first).
+        fortran_array<T, R> to_descriptor() const {
+            ptrdiff_t ext[R], lbs[R], steps[R];
+            for (int k = 0; k < R; ++k) {
+                ext[k] = assoc_extent(k);
+                lbs[k] = assoc_lbound(k);
+                steps[k] = assoc_step(k);
+            }
+            fortran_array<T, R> d = fortran_array<T, R>::from_strides(
+                assoc_base(), ext, lbs, steps);
+            // ``from_strides`` writes ``sizeof(T)``; ifx states the stride in
+            // BYTES beside the element size, so the two are rewritten
+            // together — ``_stride_elems`` divides one by the other, and
+            // correcting only one collapses every index onto element 1.
+            const ptrdiff_t sp = assoc_elem_span();
+            if (sp != static_cast<ptrdiff_t>(sizeof(T))) {
+                d.set_elem_len(static_cast<size_t>(sp));
+#ifdef F2C_ABI_IFORT
+                for (int k = 0; k < R; ++k)
+                    d.dim[k].stride_bytes = steps[k] * sp;
+#endif
+            }
+            return d;
+        }
+
         // Flat (0-based, column-major) element access — the same member
         // ``f2c::arr``'s section proxies expose, and for the same reason: the
         // I/O path classifies an operand as array-shaped by ``size()`` +
@@ -1092,6 +1529,18 @@ public:
             }
             return *_arr->_elem_ptr(off);
         }
+
+        // The ELEMENT WIDTH this section's elements have, in bytes — the
+        // PARENT's recorded span, because a section's elements ARE the
+        // parent's elements (F2018 9.5.3.2: a section denotes a set of the
+        // parent's elements, not a copy).  Needed wherever the element TYPE
+        // cannot state the width: a CHARACTER array whose LEN is a runtime
+        // value carries the zero-length marker ``fstring<0>`` as its element
+        // type, so ``flat_elem(i).len()`` is 0 for every element and a
+        // consumer that asked it produced empty strings from a section that
+        // reads correctly through the parent (measured:
+        // gap_dg_deferred_type_component_3's ``this%vc(2:)(2:3)``).
+        ptrdiff_t elem_len_bytes() const { return _arr->elem_len_bytes(); }
 
         // The 1-based Fortran element accessor, mirroring ``flat_elem``.
         // A SECTION is an array VALUE of its own rank (F2018 9.5.3.2), and
@@ -1362,19 +1811,20 @@ public:
         // requested rank; the copy above states the section's own, so any
         // other value is a rank the emitter would have had to invent.
         template<int SR = R>
-        arr<T, SR> to_arr_ranked() const {
+        arr<_value_elem_t, SR> to_arr_ranked() const {
             static_assert(SR == R,
                           "a section materializes at its own rank");
             return to_arr();
         }
 
-        arr<T, R> to_arr() const {
+        arr<_value_elem_t, R> to_arr() const {
             std::array<int, R> dims;
             for (int k = 0; k < R; ++k)
                 dims[k] = (_end[k] - _start[k]) / _step[k] + 1;
             bool contig = true;
             for (int k = 0; k < R; ++k)
                 if (_dim[k] != k || _step[k] != 1) { contig = false; break; }
+            if constexpr (!_is_char_marker) {
             if (contig) {
                 ptrdiff_t first = _base_off, last = _base_off;
                 for (int k = 0; k < R; ++k) {
@@ -1390,7 +1840,8 @@ public:
                 // descriptor's own span matches the C++ view size; a
                 // derived-type element whose native span differs (e.g. 440
                 // vs 296) must copy, addressed byte-wise by _each below.
-                if (contig && _arr->_elem_span() == (ptrdiff_t)sizeof(T)) {
+                if (contig && !_is_char_marker
+                        && _arr->_elem_span() == (ptrdiff_t)sizeof(T)) {
                     // 1-based, like the ``_each`` fallback below: ``to_arr()``
                     // has ONE contract — a 1-based owning arr in column-major
                     // order — and every consumer reads it that way (the
@@ -1401,25 +1852,45 @@ public:
                     // value: ``c(2:3) = a(2:3)`` then copied ``a(1:2)``.
                     std::array<int, R> lbs;
                     for (int k = 0; k < R; ++k) lbs[k] = 1;
-                    return arr<T, R>(_arr->_elem_ptr(first), dims, lbs);
+                    return arr<_value_elem_t, R>(_arr->_elem_ptr(first),
+                                                 dims, lbs);
                 }
             }
-            arr<T, R> result(dims);
+            }
+            arr<_value_elem_t, R> result(dims);
             ptrdiff_t n = 1;
-            _each([&](T* p) { result(n) = *p; ++n; });
+            if constexpr (_is_char_marker) {
+                // A packed CHARACTER element is a VIEW over the section's
+                // own characters (``_elem_ptr`` already applies the
+                // descriptor's byte stride), so the value is that view
+                // copied into an owning string of the same width.
+                const size_t w = static_cast<size_t>(_arr->_elem_span());
+                _each([&](T* p) {
+                    fstring_view v(reinterpret_cast<char*>(p), w);
+                    result(n).resize(w);
+                    result(n) = v;
+                    ++n;
+                });
+            } else {
+                _each([&](T* p) { result(n) = *p; ++n; });
+            }
             return result;
         }
 
-        friend arr<T, R> operator+(const slice_view& a, const slice_view& b) {
+        friend arr<_value_elem_t, R> operator+(const slice_view& a,
+                                               const slice_view& b) {
             return a.to_arr() + b.to_arr();
         }
-        friend arr<T, R> operator-(const slice_view& a, const slice_view& b) {
+        friend arr<_value_elem_t, R> operator-(const slice_view& a,
+                                               const slice_view& b) {
             return a.to_arr() - b.to_arr();
         }
-        friend arr<T, R> operator*(const slice_view& a, const slice_view& b) {
+        friend arr<_value_elem_t, R> operator*(const slice_view& a,
+                                               const slice_view& b) {
             return a.to_arr() * b.to_arr();
         }
-        friend arr<T, R> operator/(const slice_view& a, const slice_view& b) {
+        friend arr<_value_elem_t, R> operator/(const slice_view& a,
+                                               const slice_view& b) {
             return a.to_arr() / b.to_arr();
         }
         // Scalar operands only — an array operand must never fall into the
@@ -1527,6 +1998,23 @@ public:
     // one mixed expression (``ke(1:n) + v1(1:n)``) compiles on both sides.
     template <int M = Rank, std::enable_if_t<M == 1 || M == 0, int> = 0>
     slice_view<1> slice(range r) {
+        range rs[1] = {r};
+        return slice_view<1>(this, rs);
+    }
+
+    // The STEPPED spelling of the same section — ``a(2:1:-1)``.  The
+    // lowering picks between the two by ``is_one_literal(step)``: a unit step
+    // is the contiguous view above, anything else is the descending or
+    // strided walk.  ``f2c::arr`` states BOTH spellings (``slice`` and
+    // ``slice_stride``), so a descriptor that stated only the first had no
+    // candidate at all for a reversed section — measured:
+    // gap_dg_associate_47's ``associate (y => [x%d(2:1:-1)])``,
+    // "'f2c::array<f2c::fstring<0>, 1, f2c::abi>' has no member named
+    // 'slice_stride'".  The section itself is one view either way: its
+    // ``_step`` is what the walk reads, so the stepped form is the same
+    // construction.
+    template <int M = Rank, std::enable_if_t<M == 1 || M == 0, int> = 0>
+    slice_view<1> slice_stride(range r) {
         range rs[1] = {r};
         return slice_view<1>(this, rs);
     }
@@ -1822,8 +2310,16 @@ public:
     // Resize: variadic dimension list (any rank up to Rank) — the single
     // implementation replaces per-rank overloads; the runtime rank is the
     // argument count (column-major).
+    //
+    // The RANK-ERASED form (``Rank == 0``, an assumed-rank dummy) has no
+    // template rank to bound the list, so its bound is the standard's maximum
+    // rank: ``ALLOCATE(x(d1,...,dn))`` on such a dummy sizes the CALLER's
+    // descriptor, whose own rank the statement must match (F2018 9.7.1.2).
+    // Without this arm that statement had no candidate at all (measured:
+    // gap_dg_select_rank_1's ``allocate(x(1,1))`` inside ``rank (2)``).
     template<typename... D,
-             std::enable_if_t<(sizeof...(D) >= 1) && (sizeof...(D) <= Rank)
+             std::enable_if_t<(sizeof...(D) >= 1)
+                 && (sizeof...(D) <= (Rank > 0 ? Rank : f2c_max_rank))
                  && (std::is_convertible_v<D, ptrdiff_t> && ...), int> = 0>
     int resize(D... ds) {
         ptrdiff_t dims[sizeof...(D)] = {static_cast<ptrdiff_t>(ds)...};
@@ -1899,9 +2395,65 @@ public:
     // element storage is the descriptor's own (``base()``) and whose element
     // count is ``size()``.  The template body is instantiated only where
     // called, so arithmetic element types are unaffected.
+    //
+    // AN OBJECT WITH NO ELEMENTS STILL HAS A LENGTH.  F2018 9.7.1.2 makes the
+    // element length of a deferred-length CHARACTER object a property of the
+    // ALLOCATABLE object, established by the ALLOCATE type-spec — it is not a
+    // fact about any element.  So when there is nothing to walk, the length is
+    // RECORDED in the descriptor's own element-length field instead
+    // (``set_elem_len``: ``dtype.elem_len`` + ``span`` for gfortran,
+    // ``elem_len`` for ifx) — the same field ``f2c::len`` answers from for a
+    // zero-size array and a native caller reads as the element stride.
+    //
+    // Both halves of "no elements" occur and neither may poke ``base()``:
+    // an UNALLOCATED descriptor has a null base while gfortran's all-zero dim
+    // pair still answers extent 1 (``ubound - lbound + 1``), and a zero-size
+    // ALLOCATE (``allocate(character(n) :: a(0))``) has an allocated block
+    // with no element in it.  Walking either one dereferenced a null base —
+    // measured: ``gap_dg_deferred_character_8``'s caller-side result buffer,
+    // ``resize_each`` on a zero-initialized descriptor, exit 139.
     void resize_each(size_t n) {
-        T* p = base();
-        for (ptrdiff_t i = 0, c = size(); i < c; ++i) p[i].resize(n);
+        if constexpr (_is_char_marker) {
+            // PACKED CHARACTER array: there are no per-element widths to
+            // set — the object has ONE length (F2018 9.7.1.2), carried by
+            // this descriptor.  The shape was already sized by ``resize``,
+            // which could only stride by ``sizeof(fstring<0>)`` (one byte,
+            // the marker's C++ footprint); this is the call that knows the
+            // real width, so it RE-STRIDES the block to it.  An object with
+            // no elements keeps the length in the descriptor alone.
+            if (_data_ptr() == nullptr || size() <= 0) {
+                set_elem_len(n);
+                return;
+            }
+            _restripe(n);
+            return;
+        } else {
+            if (_data_ptr() == nullptr || size() <= 0) {
+                set_elem_len(n);
+                return;
+            }
+            T* p = base();
+            for (ptrdiff_t i = 0, c = size(); i < c; ++i) p[i].resize(n);
+        }
+    }
+
+    // Give this descriptor's storage the element stride *esz*, keeping its
+    // shape and bounds.  ALLOCATE's storage is uninitialized (F2018
+    // 9.7.1.2), so reallocating is the correct operation — nothing is
+    // preserved.  ``_resize_impl`` is the one place the descriptor fields
+    // (data/offset/stride/lbound and their ifx twins) are written, so the
+    // re-strided object is byte-identical to what a direct
+    // ``resize_with_elem`` would have produced.
+    void _restripe(size_t esz) {
+        ptrdiff_t dims[Rank > 0 ? Rank : 1];
+        ptrdiff_t lbs[Rank > 0 ? Rank : 1];
+        for (int k = 0; k < Rank; ++k) {
+            dims[k] = _extent(k);
+            lbs[k] = _lbound(k);
+        }
+        _resize_impl(dims, Rank, esz);
+        for (int k = 0; k < Rank; ++k)
+            set_lbound(k, static_cast<int>(lbs[k]));
     }
 
     // ── ALLOCATE(v(lo:hi)) — set one dimension's lower bound ────────
@@ -2011,13 +2563,21 @@ public:
         return _elem_span() == static_cast<ptrdiff_t>(sizeof(T))
             && _stride_elems(0) == 1;
     }
-    T& operator()(int i1) {
-        if (_contig_fast_ok()) return base()[i1 - _lbound(0)];
-        return *_elem_ptr((i1 - _lbound(0)) * _stride_elems(0));
+    decltype(auto) operator()(int i1) {
+        if constexpr (_is_char_marker) {
+            return _marker_elem((i1 - _lbound(0)) * _stride_elems(0));
+        } else {
+            if (_contig_fast_ok()) return base()[i1 - _lbound(0)];
+            return *_elem_ptr((i1 - _lbound(0)) * _stride_elems(0));
+        }
     }
-    const T& operator()(int i1) const {
-        if (_contig_fast_ok()) return base()[i1 - _lbound(0)];
-        return *_elem_ptr((i1 - _lbound(0)) * _stride_elems(0));
+    decltype(auto) operator()(int i1) const {
+        if constexpr (_is_char_marker) {
+            return _marker_elem((i1 - _lbound(0)) * _stride_elems(0));
+        } else {
+            if (_contig_fast_ok()) return base()[i1 - _lbound(0)];
+            return *_elem_ptr((i1 - _lbound(0)) * _stride_elems(0));
+        }
     }
 
     // Fortran-style 1-based element access: one variadic template replaces
@@ -2026,22 +2586,24 @@ public:
     template<typename... I,
              std::enable_if_t<(sizeof...(I) >= 2) && (Rank == 0 || sizeof...(I) == Rank)
                  && (std::is_convertible_v<std::decay_t<I>, int> && ...), int> = 0>
-    T& operator()(I... idx) {
+    decltype(auto) operator()(I... idx) {
         int is[] = {static_cast<int>(idx)...};
         ptrdiff_t off = 0;
         for (int d = 0; d < (int)sizeof...(I); ++d)
             off += (is[d] - _lbound(d)) * _stride_elems(d);
-        return *_elem_ptr(off);
+        if constexpr (_is_char_marker) return _marker_elem(off);
+        else return *_elem_ptr(off);
     }
     template<typename... I,
              std::enable_if_t<(sizeof...(I) >= 2) && (Rank == 0 || sizeof...(I) == Rank)
                  && (std::is_convertible_v<std::decay_t<I>, int> && ...), int> = 0>
-    const T& operator()(I... idx) const {
+    decltype(auto) operator()(I... idx) const {
         int is[] = {static_cast<int>(idx)...};
         ptrdiff_t off = 0;
         for (int d = 0; d < (int)sizeof...(I); ++d)
             off += (is[d] - _lbound(d)) * _stride_elems(d);
-        return *_elem_ptr(off);
+        if constexpr (_is_char_marker) return _marker_elem(off);
+        else return *_elem_ptr(off);
     }
 
     // ── Public accessors mirroring f2c::arr's spelling ──────────────
@@ -2069,8 +2631,27 @@ public:
     // fact it exists to carry.  Element i therefore goes through ``_elem_ptr``,
     // the SAME flat walk ``fill`` uses, so this accessor and the whole-array
     // assignment cannot disagree about which element index i names.
-    T& flat_elem(int i) { return *_elem_ptr(i); }
-    const T& flat_elem(int i) const { return *_elem_ptr(i); }
+    decltype(auto) flat_elem(int i) {
+        if constexpr (_is_char_marker) return _marker_elem(_flat_off(i));
+        else return *_flat_elem_ptr(i);
+    }
+    decltype(auto) flat_elem(int i) const {
+        if constexpr (_is_char_marker) return _marker_elem(_flat_off(i));
+        else return *_flat_elem_ptr(i);
+    }
+
+    // A packed CHARACTER element as the (address, length) view every
+    // CHARACTER operation in this runtime speaks — the same view
+    // ``fstrs_view::operator()`` hands out for a runtime-length element.
+    // Declared here and DEFINED in fortran_string.h, where ``fstring_view``
+    // is complete (the same arrangement ``bind_to(const fstrs_view&)``
+    // uses).  ``flat_off`` is the column-major flat element index.
+    fstring_view _marker_elem(ptrdiff_t flat_off) const;
+
+    // The same element copied into a materialized dynamic string, whose
+    // width a fresh value does not have (see ``to_arr``'s marker arm).
+    // Declared here, defined in fortran_string.h for the same reason.
+    void _copy_marker_elem(fstring_dyn* dst, ptrdiff_t flat_off) const;
 
     // ── Row / column sections, mirroring f2c::arr's spelling ────────
     // ``a(i, :)`` on a 2-D array lowers to ``a.row(i)`` (and a partial
@@ -2203,20 +2784,87 @@ private:
     // is linear — every array representation materializes to the same
     // column-major element order.
     template <typename U, int RS>
-    void _store_arr_values(const arr<U, RS>& av) {
-        ptrdiff_t n = size();
-        T* dst = base();
+    void _store_arr_values(const arr<U, RS>& av, bool conform = false) {
+        if constexpr (_is_char_marker) {
+            _store_packed_char_values(av, conform);
+        } else {
+            ptrdiff_t n = size();
+            const U* src = av.data();
+            // A DEFERRED-length CHARACTER element (``fstring_dyn``) has a
+            // RUNTIME width, and intrinsic assignment gives an unallocated
+            // allocatable the SOURCE's length type parameter (F2018
+            // 10.2.1.3: "the length type parameter ... is taken from the
+            // source").  The fresh storage arrives zero wide, whose
+            // assignment stores nothing — so each element takes the width of
+            // the value it receives first.
+            constexpr bool kDynChar = std::is_same_v<T, fstring_dyn>;
+            // Element i is ``_flat_elem_ptr(i)``, never ``base()[i]``: this
+            // descriptor's strides are the ASSOCIATION's, and a
+            // ``from_view`` descriptor over a derived-type COMPONENT steps
+            // one element every ``sizeof(t)/sizeof(T)`` of them.  Writing at
+            // the raw flat offset clobbered the element's neighbours —
+            // measured: gap_dg_subref_array_pointer_2's ``arg = arg - 1``
+            // over ``tar1%i`` rewrote ``tar1%r`` and read back the old
+            // integers, STOP 6.
+            for (ptrdiff_t i = 0; i < n; ++i) {
+                T* dst = _flat_elem_ptr(i);
+                if constexpr (kDynChar) dst->resize(_slen(src[i]));
+                *dst = src[i];
+            }
+        }
+    }
+
+    // PACKED CHARACTER target: the object's element length is ONE value
+    // (F2018 9.7.1.2) taken from the source — the value's own length type
+    // parameter, which every element of a CHARACTER array shares — and the
+    // characters are then copied element by element at that width, padded
+    // with blanks / truncated by the conforming assignment (F2018
+    // 10.2.1.3).  The shape is already this object's (``_realloc_like``
+    // ran), so only the stride can still be wrong: ``resize`` sized it by
+    // the marker's one byte.
+    template <typename U, int RS>
+    void _store_packed_char_values(const arr<U, RS>& av, bool conform = false) {
+        const ptrdiff_t n = size();
+        // The stride the block CURRENTLY has, read BEFORE the new length is
+        // recorded: ``set_elem_len`` overwrites the ifx ``elem_len`` field
+        // that ``_elem_span`` answers from, so asking afterwards would claim
+        // the block was already restriped.
+        const ptrdiff_t cur_span = _elem_span();
+        size_t w = 0;
+        if (av.capacity() > 0) w = _slen(av.data()[0]);
+        // A CONFORMING assignment (``conform``) does NOT re-establish the
+        // length: the target keeps its own and the value is padded or
+        // truncated to it (F2018 10.2.2 — shapes and lengths must conform;
+        // 10.2.1.3's re-establishing rule is stated only for an allocatable
+        // VARIABLE, and F2018 11.1.3.2 gives an associate name no ALLOCATABLE
+        // attribute however its selector is declared).  Measured against both
+        // reference compilers: ``associate (y => x); y = ['abcd']`` on a
+        // len-3 ``x`` leaves LEN 3 and the value 'abc'
+        // (gap_dg_deferred_character_16/21), where this restriped to 4.
+        if (conform && _data_ptr() != nullptr) w = cur_span;
+        if (_data_ptr() == nullptr) {
+            ptrdiff_t dims[Rank > 0 ? Rank : 1];
+            for (int k = 0; k < Rank; ++k) dims[k] = _extent(k);
+            _resize_impl(dims, Rank, w);
+        } else if (cur_span != static_cast<ptrdiff_t>(w)) {
+            _restripe(w);
+        } else {
+            set_elem_len(w);
+        }
+        char* dstb = static_cast<char*>(_data_ptr());
         const U* src = av.data();
-        // A DEFERRED-length CHARACTER element (``fstring_dyn``) has a
-        // RUNTIME width, and intrinsic assignment gives an unallocated
-        // allocatable the SOURCE's length type parameter (F2018 10.2.1.3:
-        // "the length type parameter ... is taken from the source").  The
-        // fresh storage arrives zero wide, whose assignment stores nothing —
-        // so each element takes the width of the value it receives first.
-        constexpr bool kDynChar = std::is_same_v<T, fstring_dyn>;
-        for (ptrdiff_t i = 0; i < n; ++i) {
-            if constexpr (kDynChar) dst[i].resize(_slen(src[i]));
-            dst[i] = src[i];
+        const ptrdiff_t m = n < static_cast<ptrdiff_t>(av.capacity())
+            ? n : static_cast<ptrdiff_t>(av.capacity());
+        for (ptrdiff_t i = 0; i < m; ++i) {
+            const char* s = _sptr(src[i]);
+            const size_t sl = _slen(src[i]);
+            const size_t cp = sl < w ? sl : w;
+            // The element's own memory offset, through the descriptor's
+            // strides — ``i * w`` is right only for a dense descriptor (see
+            // ``_flat_off``).
+            char* dstb_i = dstb + _flat_off(i) * static_cast<ptrdiff_t>(w);
+            if (cp) std::memcpy(dstb_i, s, cp);
+            for (size_t j = cp; j < w; ++j) dstb_i[j] = ' ';
         }
     }
 
@@ -2269,6 +2917,24 @@ public:
     fortran_array& assign_component(const arr<U, Rank>& other) {
         _realloc_from(other);
         _assign_arr(other);
+        return *this;
+    }
+    // The structure-constructor NULL() case, in its ``assign_component``
+    // spelling.  The same statement ``operator=(null_ptr_t)`` above answers
+    // for a whole ALLOCATABLE variable is reached here as a COMPONENT
+    // initializer, and the constructor's body calls this entry point for
+    // every component (F2018 10.2.1.3 p2).  Without the arm the call had no
+    // candidate at all — the two ``_has_to_arr`` overloads above require an
+    // array operand — so the constructor itself failed to compile
+    // (measured: gap_dg_transfer_null_1's ``vehicle_t1(NULL())``,
+    // "no matching function for call to
+    // 'fortran_array<int, 1>::assign_component(f2c::null_ptr_t&)'").
+    //
+    // The state it states is the one ``operator=`` documents: NULL() denotes
+    // a disassociated pointer (F2018 16.9.141), so the component holds NO
+    // storage — deallocated, never a value broadcast to every element.
+    fortran_array& assign_component(null_ptr_t) {
+        deallocate();
         return *this;
     }
 private:
@@ -2388,8 +3054,22 @@ public:
         // crashed (gap_dg_zero_sized_3).  The extent is therefore clamped,
         // not rejected: the shape recorded in the dim records is the one the
         // native compiler records too.
-        ptrdiff_t cdims[Rank > 0 ? Rank : 1];
-        const int ncd = rank < (Rank > 0 ? Rank : 1) ? rank : (Rank > 0 ? Rank : 1);
+        // How many dim records this descriptor has, and how many of them this
+        // allocation WRITES.
+        //
+        // A fixed-rank descriptor records ``Rank`` of them and the two counts
+        // are the same.  The RANK-ERASED form (``Rank == 0``, an assumed-rank
+        // dummy ``x(..)``) has no compile-time count at all: it addresses the
+        // CALLER's descriptor through ``_dims()``, so what it may write is the
+        // rank the statement allocates — and F2018 9.7.1.2 requires exactly
+        // that ("the rank of the allocate-object shall be the same as the rank
+        // of its shape"), so ``rank`` IS the caller's own rank.  The buffer
+        // the clamp below reads is sized for the standard's maximum rank
+        // (``f2c_max_rank``), which bounds every legal shape.
+        constexpr int _rec_max = Rank > 0 ? Rank : f2c_max_rank;
+        const int _nrec = Rank > 0 ? Rank : rank;
+        ptrdiff_t cdims[_rec_max];
+        const int ncd = rank < _rec_max ? rank : _rec_max;
         for (int k = 0; k < ncd; ++k) cdims[k] = dims[k] > 0 ? dims[k] : 0;
         dims = cdims;
         ptrdiff_t total = 1;
@@ -2445,12 +3125,12 @@ public:
         _flags = 0x40000085;              // allocated marker (type-independent)
         _rank = rank;
         _type = 0;                        // ifx leaves this slot unused
-        for (int k = 0; k < Rank; ++k) {
-            dim[k].extent = (k < rank) ? dims[k] : 0;
+        for (int k = 0; k < _nrec; ++k) {
+            _dims()[k].extent = (k < rank) ? dims[k] : 0;
             ptrdiff_t stride_elems = 1;
             for (int j = 0; j < k; ++j) stride_elems *= dims[j];
-            dim[k].stride_bytes = stride_elems * static_cast<ptrdiff_t>(esz);
-            dim[k].lower_bound = 1;
+            _dims()[k].stride_bytes = stride_elems * static_cast<ptrdiff_t>(esz);
+            _dims()[k].lower_bound = 1;
         }
 #else
         data = mem;
@@ -2475,12 +3155,12 @@ public:
         // (and the historical grid(1,1)=40 bug, when offset was 0, are the
         // same class: a native reader always sees data[offset + flat]).
         ptrdiff_t offset_base = 0;
-        for (int k = 0; k < Rank; ++k) {
-            dim[k].stride = (k == 0) ? 1
-                : dim[k - 1].stride * ((k - 1 < rank) ? dims[k - 1] : 1);
-            dim[k].lbound = 1;
-            dim[k].ubound = (k < rank) ? dims[k] : 0;
-            if (k < rank) offset_base += dim[k].stride;  // lbound == 1
+        for (int k = 0; k < _nrec; ++k) {
+            _dims()[k].stride = (k == 0) ? 1
+                : _dims()[k - 1].stride * ((k - 1 < rank) ? dims[k - 1] : 1);
+            _dims()[k].lbound = 1;
+            _dims()[k].ubound = (k < rank) ? dims[k] : 0;
+            if (k < rank) offset_base += _dims()[k].stride;  // lbound == 1
         }
         offset = -offset_base;
 #endif
@@ -2497,11 +3177,19 @@ public:
 //
 // The association's own bounds are 1 in every dimension (F2018 9.7.1.1: a
 // section's bounds are its own, not the parent's), and its storage is the
-// parent array's — which is exactly what makes the association legal.  A
-// pointer stores a BASE POINTER and a LENGTH, so the section must be a
-// CONTIGUOUS run of the parent; one whose elements are not adjacent (a
-// stride, or a range that skips parent elements) is refused loudly, the same
-// choice the stepped-section overload in array_v2.h makes.
+// parent array's — which is exactly what makes the association legal.
+//
+// A STEPPED section is a legal target too (F2018 9.7.1 R927: ``p => a(1:9:2)``
+// is the standard's own example), so nothing is refused here.  The pointer
+// records one ELEMENT STEP per dimension, which is the only spelling that can
+// express ``c => b(::1,::2)`` (dimension 0 dense, dimension 1 two columns
+// apart) — a single flat stride cannot.  ``ptr_array::elem_stride(d)`` and
+// ``ptr_array::contiguous()`` read those recorded steps, so a later
+// ``is_contiguous(c)`` and every element access answer for the SECTION.
+// Measured before this: the section was materialized first, so the pointer
+// designated a dense copy and ``fail_ar (c, .false.)`` saw .true.
+// (gap_dg_is_contiguous_2, STOP 15.)
+//
 // The second parameter is spelled through the view's OWN ``value_type`` and
 // ``_f2c_rank`` rather than a nested-name form: ``slice_view`` is a member
 // template of ``fortran_array``, so a nested-name parameter is a NON-DEDUCED
@@ -2519,33 +3207,28 @@ inline void ptr_array_bind_section(ptr_array<typename SV::value_type>& p,
     constexpr int R = SV::_f2c_rank;
     static_assert(R > 0, "a section view states its rank");
     (void)sizeof(T);
-    for (int k = 0; k < R; ++k)
-        if (s._step[k] != 1)
-            throw std::invalid_argument(
-                "pointer assignment to a stepped section: a pointer holds a "
-                "contiguous run, and this section's elements are not adjacent");
-    ptrdiff_t expect = 1;
-    for (int k = 0; k < R; ++k) {
-        if (s._arr->_stride_elems(s._dim[k]) != expect)
-            throw std::invalid_argument(
-                "pointer assignment to a non-contiguous descriptor section: "
-                "a pointer holds a contiguous run");
-        expect *= s._count(k);
-    }
-    const ptrdiff_t n = s.size();
-    p.data_ = n > 0 ? &s.flat_elem(0) : nullptr;
-    p.size_ = static_cast<std::size_t>(n);
+    p.data_ = const_cast<T*>(s.assoc_base());
+    p.size_ = static_cast<std::size_t>(s.size());
     p.owns_ = false;
     // A SECTION is an ASSOCIATION — see the arr overload in array_v2.h.
     p.assoc_ = true;
+    // The FLAT stride stays 1: a section's own elements are addressed through
+    // the recorded per-dimension steps below, and ``stride_`` is the FLAT
+    // scale only a dense or rank-1-stepped association uses.
+    p.stride_ = 1;
     p.lb_ = 1;
     p.lbs_[0] = 1;
     int _e[7] = {0, 0, 0, 0, 0, 0, 0};
     for (int k = 0; k < R && k < 7; ++k) {
-        _e[k] = static_cast<int>(s._count(k));
+        _e[k] = static_cast<int>(s.assoc_extent(k));
         p.lbs_[k] = 1;
     }
+    // ``set_shape`` first: it CLEARS the recorded steps (they belong to the
+    // association being replaced), so the steps of THIS one are written after
+    // it.  Every binder in this header follows that order.
     p.set_shape(R, _e);
+    for (int k = 0; k < R && k < 7; ++k)
+        p.steps_[k] = static_cast<int>(s.assoc_step(k));
 }
 
 // ── DOT_PRODUCT over a native-Fortran descriptor slice view ──
@@ -2850,6 +3533,13 @@ inline size_t ac_char_len(char) { return 1; }
 template <typename T, int N>
 struct is_array_descriptor<fortran_array<T, N>> : std::true_type {};
 
+// A PACKED deferred-length CHARACTER array contributes its elements through
+// ``to_arr()``, not through ``base()``: its element type is the zero-width
+// MARKER (a descriptor fact, not a value), while ``to_arr()`` yields the
+// owning dynamic strings an array constructor's ac-values convert from.
+template <int N>
+struct ac_materializes_first<fortran_array<fstring<0>, N>> : std::true_type {};
+
 template <typename T, int N>
 inline const T* ac_value_data(const fortran_array<T, N>& v) { return v.base(); }
 template <typename T, int N>
@@ -2980,6 +3670,18 @@ inline arr<T, 1> ac_values_len(std::ptrdiff_t len,
 template <typename R = f2c_i4, size_t N, int Rank>
 inline R len(const fortran_array<fstring<N>, Rank>&) {
     return static_cast<R>(N);
+}
+
+// LEN of a PACKED deferred-length CHARACTER array (``character(len=:),
+// allocatable :: c(:)``).  The element type carries no width — the marker
+// says only "CHARACTER" — and the LENGTH is the descriptor's own recorded
+// element size (F2018 9.7.1.2: a property of the ALLOCATABLE object,
+// established by ALLOCATE's type-spec), which is the field a native callee
+// reads as the element stride.  Answered like this for a ZERO-SIZE array
+// too: the object has a length whether or not it has elements.
+template <typename R = f2c_i4, int Rank>
+inline R len(const fortran_array<fstring<0>, Rank>& d) {
+    return static_cast<R>(d.elem_len_bytes());
 }
 
 // LEN of a DEFERRED-length CHARACTER array (``character(len=:),

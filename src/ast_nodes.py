@@ -196,6 +196,10 @@ class NodeType(Enum):
     # Reusing SELECT_CASE would be a lie — the construct is a different
     # statement with different branch guards.
     SELECT_TYPE = auto()
+    # Likewise appended last: the SUBMODULE program unit (F2018 R1416).
+    # It shares the MODULE body machinery but is not a MODULE — no USE names
+    # it, and its entities belong to a scope of its own.
+    SUBMODULE = auto()
 
 
 # ── AST Node base ──────────────────────────────────────────────────
@@ -236,6 +240,13 @@ class Subroutine(ASTNode):
     is_pure: bool = False
     is_bind_c: bool = False           # BIND(C): C calling convention
     bind_c_name: str = ""             # BIND(C, NAME='x'): the C linker symbol
+    # The module/submodule whose INTERFACE BLOCK declared this procedure, when
+    # that is not the unit it is written in.  A separate module procedure may
+    # be implemented in a SUBMODULE while its interface body sits in an
+    # ANCESTOR scope (F2018 15.4.3.2 / 15.6.2.5), and the declaring scope is
+    # what the emitted symbol is mangled with — see
+    # ``_parse_module_procedure_body``.  Empty means "the containing unit".
+    module_scope: str = ""
     body_pos: int = -1  # Index in parent body (for ENTRY points)
 
     def __post_init__(self) -> None:
@@ -256,6 +267,9 @@ class Function(ASTNode):
     is_bind_c: bool = False           # BIND(C): C calling convention
     bind_c_name: str = ""             # BIND(C, NAME='x'): the C linker symbol
     result_name: str = ""  # Name from RESULT(result_name) clause
+    # Declaring scope of a separate module procedure whose interface body is
+    # in an ancestor — see ``Subroutine.module_scope``.
+    module_scope: str = ""
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.FUNCTION
@@ -281,6 +295,38 @@ class Module(ASTNode):
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.MODULE
+
+
+@dataclass
+class Submodule(ASTNode):
+    """Fortran SUBMODULE unit: ``SUBMODULE (parent-identifier) name``.
+
+    F2018 R1416/R1417.  The header has TWO names and both are load-bearing:
+
+    * ``parent-identifier`` (R1418) is ``ancestor-module-name
+      [ : parent-submodule-name ]`` — the scope this submodule extends.  Its
+      entities are visible here by host association, and it may hold the
+      interface body that declares a ``module procedure`` this submodule
+      implements (15.4.3.2).
+    * ``submodule-name`` — the name of the scope this unit itself opens, which
+      is what every entity DECLARED here is emitted under.
+
+    A submodule is modelled separately from `Module` rather than as one with a
+    flag: no USE statement may name it, so nothing that walks the module graph
+    may find it, while it still needs the module body machinery (a
+    specification part, CONTAINS, ``module procedure`` bodies).
+    """
+    name: str = ""                  # submodule-name
+    ancestor_module: str = ""       # ancestor-module-name (the ROOT module)
+    parent_submodule: str = ""      # parent-submodule-name (absent → "")
+    body: list = field(default_factory=list)
+    contains: list = field(default_factory=list)
+    private_default: bool = False
+    private_names: list = field(default_factory=list)
+    public_names: list = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.node_type = NodeType.SUBMODULE
 
 
 
@@ -368,6 +414,25 @@ class FortranType:
         ``KIND_TO_BYTE_SIZE`` keys on.
         """
         upper = var_type.upper()
+        # A ``*N`` kind suffix written ON the type text (``REAL*8``,
+        # ``INTEGER*4``) states the same kind parameter the separate
+        # ``kind`` argument carries, and Fortran allows both spellings
+        # (F2018 R705 ``kind-param`` is ``digit-string`` or a named
+        # constant).  Folding it here is what makes the ONE published type
+        # TEXT a complete statement of the declaration: a producer that has
+        # only the text — an INTERFACE body's result/parameter declaration,
+        # whose published form is a string — would otherwise lose the kind,
+        # and a call through that dummy was cast to a default-width function
+        # pointer (measured: gap_dg_interface_19's ``real(kind=8) function
+        # a(x)`` inside an INTERFACE block, read as ``f2c_r4(*)(void*)``).
+        # An explicit ``kind`` argument still wins: it is the declaration's
+        # own field, and the text form is the fallback for producers that
+        # have no field to carry.
+        if not kind and "*" in upper:
+            _base, _, _k = upper.rpartition("*")
+            if _base and _k.isdigit() and int(_k) > 0:
+                upper = _base
+                kind = int(_k)
         is_arr = bool(dimension)
         dims = list(dimension) if dimension else []
         if upper == "CHARACTER":
@@ -437,6 +502,12 @@ class Declaration(ASTNode):
     kind_name: str = ""      # KIND selector symbol when the kind could not be
                              # resolved at parse time (e.g. a USE-imported
                              # PARAMETER named constant like REAL(DOUBLE)).
+    # The INQUIRY ``kind_name`` is the operand of, when the selector named one:
+    # "KIND" for ``type(KIND(x))`` (x's declared kind answers), "LEN" for
+    # ``type(LEN(x))`` (x's LENGTH answers).  Empty for a bare symbolic
+    # selector, whose own KIND is the answer.  Without it the two inquiries are
+    # indistinguishable, and ``integer(len(z))`` was answered with z's KIND.
+    kind_inquiry: str = ""
     length: int = 0          # CHARACTER length
     length_name: str = ""    # CHARACTER length specifier symbol when the length
                              # cannot be folded at parse time (a USE-imported
@@ -1186,6 +1257,15 @@ class TypeDeclaration(ASTNode):
     # resolves up the chain).  Recorded from the type statement's
     # type-attr-spec-list, which is where the standard puts it.
     extends: str = ""
+    #: The type's ACCESS SPEC as written in its own type statement —
+    #: ``"public"`` / ``"private"`` / ``""`` (absent).  F2018 8.4.1.2 makes an
+    #: ``access-spec`` in the type declaration the entity's access attribute,
+    #: and for a type in a module whose bare ``private`` sets the default it
+    #: is the ONLY statement of that fact: the name never enters the module's
+    #: ``public ::`` list, so a visibility reader that consulted only that
+    #: list treated a public type as private (and dropped the generic
+    #: INTERFACE carrying the type's name with it).
+    access: str = ""
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.TYPE_DECLARATION
@@ -1267,6 +1347,14 @@ class InterfaceBlock(ASTNode):
     # which is why an ABI decision keyed on the callee's own declaration
     # reads it (``hir.iface_dummies``).
     proc_params: dict = field(default_factory=dict)
+    # Interface blocks written INSIDE this block's procedure bodies, one level
+    # per nested block: ``interface ... module subroutine s(x, f) ... interface
+    # / function f(y) ... / end interface ...``.  Such a nested block is a
+    # DECLARATION of the dummy procedure it names (F2018 15.4.3.2 — the
+    # interface body IS the procedure's declaration), so it must survive as a
+    # declaration the interface scans can find by the dummy's name; it is
+    # therefore emitted as its own interface block beside this one.
+    nested: list = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.INTERFACE

@@ -476,6 +476,34 @@ def eval_kind_constant(expr: Optional[HirExpr],
             arg = getattr(expr.args[0], "expr", None)
             if isinstance(arg, HirLiteral):
                 return select_char_kind(arg.value)
+        # ``MERGE(TSOURCE, FSOURCE, MASK)`` — the result is TSOURCE where
+        # MASK is true and FSOURCE where it is false, and its type is that of
+        # FSOURCE (F2018 16.9.117).  A constant MASK therefore SELECTS one of
+        # the two sources rather than combining them, which makes the call a
+        # constant expression whenever the selected source is one — the same
+        # standing ``KIND`` and the SELECTED_*_KIND family above already have
+        # in this channel.
+        #
+        # Only a SCALAR logical MASK selects: an array MASK makes the result
+        # an array, and this channel answers a scalar integer.  A source that
+        # is not an integer (``merge('a','b',.true.)``, whose result type is
+        # CHARACTER) answers None for the same reason — never a folded 0.
+        #
+        # Without this arm a DIMENSION written
+        # ``integer, parameter :: karray(merge(3,7,.true.):merge(3,7,.false.))``
+        # had no compile-time bounds at all: its two extents rendered as
+        # runtime expressions over an array the declaration had not shaped,
+        # so ``size``/``lbound``/``ubound`` of it folded to a one-element
+        # object and the program's own assertion failed
+        # (gap_dg_pr82314: expected l=3, u=7, i=5).
+        if (expr.name or "").upper() == "MERGE" and len(expr.args) >= 3:
+            _mask = getattr(expr.args[2], "expr", None)
+            if isinstance(_mask, HirLiteral) \
+                    and str(_mask.lit_type).upper() == "LOGICAL":
+                # MERGE picks TSOURCE on a true mask, FSOURCE otherwise.
+                _pick = 0 if _mask.value else 1
+                return eval_kind_constant(
+                    getattr(expr.args[_pick], "expr", None), gs, seen, renames)
         return None
     if isinstance(expr, HirVariable):
         name, sym = bind_named_constant(expr, gs, seen, renames)

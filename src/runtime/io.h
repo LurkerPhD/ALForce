@@ -1982,6 +1982,21 @@ struct read_builder {
     // boundary look-ahead may only run in the false case — see ~read_builder().
     bool _record_ended_with_nl = false;
 
+    // Did this statement already advance past one whole record itself?
+    // Only ``_consume_record`` — the emitter's spelling of a READ with an
+    // EMPTY input list — does that, and it does it *before* the destructor
+    // runs.  A data transfer statement with no input items still positions
+    // the file after the current record (F2018 12.6.4: the statement is a
+    // data transfer whatever its item list holds), and the destructor's
+    // formatted / list-directed fixup below performs exactly that advance.
+    // Both running means TWO records are discarded per statement, so a
+    // driver looping until ``IOSTAT /= 0`` over three records stopped after
+    // the first two and reported the count of a read that never happened
+    // (measured: gap_dg_list_read_8's ``i /= 4``).  The flag makes the two
+    // mutually exclusive: whoever advanced the stream says so here, and the
+    // other leaves it alone.
+    bool _record_consumed = false;
+
     // ── BN/BZ blank mode and P-scale factor ──
     int _blank_mode = 0;             // 0=default, 1=BN (blanks nullified), 2=BZ (blanks as zeros)
     int _scale_factor = 0;           // P-scale factor (e.g., 1 for 1P, -1 for -1P)
@@ -2128,6 +2143,7 @@ struct read_builder {
           _record_offset(other._record_offset), _record_len(other._record_len),
           _blank_mode(other._blank_mode), _scale_factor(other._scale_factor),
           _record_ended_with_nl(other._record_ended_with_nl),
+          _record_consumed(other._record_consumed),
           _unformatted_rec_data_size(other._unformatted_rec_data_size),
           _unformatted_rec_start_pos(other._unformatted_rec_start_pos),
           _unformatted_rec_marker_read(other._unformatted_rec_marker_read),
@@ -2193,6 +2209,7 @@ struct read_builder {
             _blank_mode = other._blank_mode;
             _scale_factor = other._scale_factor;
             _record_ended_with_nl = other._record_ended_with_nl;
+            _record_consumed = other._record_consumed;
             _unformatted_rec_data_size = other._unformatted_rec_data_size;
             _unformatted_rec_start_pos = other._unformatted_rec_start_pos;
             _unformatted_rec_marker_read = other._unformatted_rec_marker_read;
@@ -2737,6 +2754,7 @@ struct read_builder {
     // Read and discard one record (for READ with no data items).
     // After this call, was_eof() reflects EOF status.
     void _consume_record() {
+        _record_consumed = true;
         if (!fp && !_src) {
             // Unopened unit: always an error condition (not EOF)
             read_error = true;
@@ -4378,7 +4396,7 @@ struct read_builder {
                 if (_rd_info.recl > 0 && fp)
                     fseeko(fp, (off_t)rec_num * _rd_info.recl, SEEK_SET);
                 clearerr(fp);
-            } else if (fmt) {
+            } else if (fmt && !_record_consumed) {
                 // Adopted Fortran-runtime stream: the pread record path
                 // (_read_sequential_record) already advanced past the record
                 // including its newline and synced the shared fd offset, so
@@ -4438,7 +4456,7 @@ struct read_builder {
                         }
                     }
                 }
-            } else if (!is_unformatted) {
+            } else if (!is_unformatted && !_record_consumed) {
                 // List-directed (fmt == nullptr, formatted only).  An
                 // UNFORMATTED read also has fmt == nullptr, and its bytes are
                 // binary record data — eating them here corrupts the stream

@@ -142,6 +142,74 @@ struct part_ref_view {
     }
     decltype(auto) operator()(int i) const { return flat_elem(i - 1); }
 
+    // ── The ASSOCIATION this view IS ─────────────────────────────
+    //
+    // A part reference denotes elements that live INSIDE the base's, at a
+    // constant offset and a constant distance apart, so it is an association
+    // with somebody else's storage — the same shape ``ptr_array`` states
+    // (``data()`` beside ``elem_stride()``).  Naming the pair here is what
+    // keeps a descriptor built over the reference an ASSOCIATION instead of a
+    // copy: ``poly_arr_of`` prefers an object that states its own stride
+    // exactly because every other reading ``to_arr()`` MATERIALIZES, and a
+    // descriptor pointed at that temporary dangles as soon as the statement
+    // ends, while a dense walk over the base's elements reads the wrong ones.
+    // (Measured: gap_dg_pointer_array_8's ``cptr(1:3) => tgt%der%r``, whose
+    // ``int(cptr)`` read freed storage afterwards, STOP 5.)
+    //
+    // The distance between two consecutive components is the BASE element's
+    // size — a layout fact of the derived type, not of the component — stated
+    // in units of the COMPONENT, which is the unit every element walk in this
+    // runtime steps in (``poly_array::_stride``, ``arr``'s strided view).
+    value_type* data() const {
+        if (capacity() == 0) return nullptr;
+        return const_cast<value_type*>(
+            std::addressof(_acc((*_base).flat_elem(0))));
+    }
+    // The BYTE distance between two consecutive elements of an array object,
+    // read from the object's own statement of it.  A container states the
+    // distance in ITS element type (``arr::elem_step``, one of the elements;
+    // ``ptr_array::elem_stride``, likewise); an object that already IS a
+    // part reference states it in the same units, and its distance is the one
+    // the nested reference inherits — a component of a component sits
+    // ``elem_stride`` of the INNER view times the inner element width apart,
+    // not ``sizeof(inner element)``.
+    //
+    // Reading the base's own answer (rather than ``sizeof(elem_ref_t)``) is
+    // what makes a NESTED part reference right: ``tgt%der%r`` over
+    // ``array<thytype>`` has its elements one ``thytype`` apart, and the
+    // inner ``%der`` view's element type (``mytype``) is not that distance
+    // (measured: gap_dg_pointer_array_8's ``cptr(1:3) => tgt%der%r``, where
+    // the descriptor stepped 2 floats instead of 4 and read the integers
+    // between the reals, STOP 5).
+    template<typename A, typename = void>
+    struct _part_states_stride : std::false_type {};
+    template<typename A>
+    struct _part_states_stride<A, std::void_t<decltype(
+        std::declval<const A&>().elem_stride())>> : std::true_type {};
+    template<typename A, typename = void>
+    struct _part_states_step : std::false_type {};
+    template<typename A>
+    struct _part_states_step<A, std::void_t<decltype(
+        std::declval<const A&>().elem_step())>> : std::true_type {};
+
+    template<typename A>
+    static std::size_t _base_byte_step(const A& a) {
+        if constexpr (_part_states_stride<A>::value) {
+            return sizeof(typename A::value_type)
+                   * static_cast<std::size_t>(a.elem_stride());
+        } else if constexpr (_part_states_step<A>::value) {
+            return sizeof(typename A::value_type)
+                   * static_cast<std::size_t>(a.elem_step());
+        } else {
+            return sizeof(std::decay_t<decltype(a.flat_elem(0))>);
+        }
+    }
+
+    ptrdiff_t elem_stride() const {
+        return static_cast<ptrdiff_t>(_base_byte_step(*_base))
+               / static_cast<ptrdiff_t>(sizeof(value_type));
+    }
+
     // ── Value form ───────────────────────────────────────────────
     // The materialized ARRAY the reference denotes.  This is what makes the
     // view usable anywhere Fortran allows the section, and what the

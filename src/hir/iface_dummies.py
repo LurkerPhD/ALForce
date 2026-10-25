@@ -267,3 +267,78 @@ def interface_descriptor_dummies(hir_units: Iterable[HirUnit],
     for hu in hir_units or []:
         _scan(hu)
     return out
+
+
+def iface_dummy_class_descriptor(type_text: str) -> bool:
+    """Whether an interface dummy's declared type text is a FINITE polymorphic
+    (``CLASS(t)``) dummy — so an actual bound to it crosses as the
+    ``class_desc<T>`` two-word descriptor.
+
+    ``CLASS(*)`` answers False: its descriptor is a different object
+    (``f2c::poly``), the same split ``dummy_uses_class_descriptor`` states
+    from the resolved dummy type.
+
+    The TYPE TEXT is the authority here because an interface body's dummies
+    have no ``HirParam`` of their own — ``proc_param_types`` is the parser's
+    record of that body's declarations (F2018 15.4.3.2), which is exactly
+    what a call through the interface binds its actuals by.
+    """
+    t = (type_text or '').strip().upper().replace(' ', '')
+    return t.startswith('CLASS(') and t != 'CLASS(*)'
+
+
+class InterfaceDummy:
+    """A dummy of an ABSTRACT INTERFACE, as a call site binds actuals to it.
+
+    A DEFERRED type-bound binding (``procedure(iface), deferred :: b``,
+    F2018 R446) names no procedure of the code: the implementing procedure is
+    chosen by the object's dynamic type at run time.  Its dummies are still
+    fully declared — by the interface body — and a call site must associate
+    its actuals by THAT declaration, or a polymorphic dummy receives the
+    pointee where the callee reads a descriptor (measured:
+    gap_dg_actual_array_offset_1's ``call v%copy(array((j+i)/2))``, whose
+    interface dummy is ``class(myclass), intent(in)``; the actual crossed as
+    ``target_object`` and the callee dereferenced the tag word of a plain
+    ``mysortable``).
+
+    This is a read-only VIEW of one ``proc_param_types`` entry, shaped like
+    the ``HirParam`` the other dummy paths carry, so the predicates that ask
+    a dummy about itself (``dummy_uses_class_descriptor``,
+    ``dummy_is_unlimited_polymorphic``) answer for it without a second rule.
+    """
+    __slots__ = ('name', 'cpp_type', 'is_polymorphic', '_unlimited', 'rank',
+                 'is_optional', 'is_alternate_return', 'is_value',
+                 'is_proc_pointer', 'is_allocatable', 'is_f90_pointer',
+                 'is_assumed_char')
+
+    def __init__(self, name: str, type_text: str, rank: int = 0,
+                 is_optional: bool = False) -> None:
+        self.name = name
+        self.rank = rank
+        self.is_optional = is_optional
+        t = (type_text or '').strip().upper().replace(' ', '')
+        self._unlimited = t == 'CLASS(*)'
+        self.is_polymorphic = t.startswith('CLASS(')
+        self.cpp_type = None
+        # Attributes a HirParam carries that the association predicates read.
+        # An interface body's OPTIONAL/rank are already extracted by the
+        # traversal; the rest have no representation here, and False is the
+        # answer for a dummy that does not declare them.
+        self.is_alternate_return = False
+        self.is_value = False
+        self.is_proc_pointer = False
+        self.is_allocatable = False
+        self.is_f90_pointer = False
+        self.is_assumed_char = False
+
+
+def interface_dummy_list(iface_param_types: Dict[str, Any],
+                         iface_name: str) -> List[Any]:
+    """The dummies of interface *iface_name*, in declaration order.
+
+    Empty when the interface is unknown to this run — the caller then keeps
+    its own answer rather than associating on a guess.
+    """
+    entries = (iface_param_types or {}).get((iface_name or '').lower()) or []
+    return [InterfaceDummy(name, text, rank, opt)
+            for (name, text, rank, opt, _dims) in entries]

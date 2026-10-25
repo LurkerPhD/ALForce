@@ -47,7 +47,10 @@ class NamelistResolvePass(Pass):
         # by the per-unit resolution, never re-derived.
         group_modules: Dict[str, Dict[str, List[str]]] = {}
         for hu in ctx.hir_units:
-            if hu.kind != HirUnitKind.MODULE:
+            # A SUBMODULE opens a module-like scope and may declare a
+            # NAMELIST group its own module procedures read; the group is
+            # keyed by the scope's name like a module's.
+            if not hu.is_module_scope:
                 continue
             module_groups: Dict[str, List[str]] = {}
             self._collect_groups(hu.body, module_groups)

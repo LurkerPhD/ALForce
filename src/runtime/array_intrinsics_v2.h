@@ -3421,6 +3421,79 @@ struct default_boundary_t {
 };
 inline constexpr default_boundary_t default_boundary{};
 
+// ── "this actual IS the BOUNDARY" as a fact of the TYPE ──────────────────
+//
+// The position of EOSHIFT's BOUNDARY is only ambiguous when the C++ call is
+// POSITIONAL and BOUNDARY could be read as DIM.  The overloads below tell the
+// two apart by type — "BOUNDARY is not INTEGER" — which is true for every
+// element type EXCEPT INTEGER, and INTEGER is a perfectly legal element type:
+// ``eoshift([1,2,3], 4, boundary=42)`` has an INTEGER BOUNDARY and no DIM at
+// all.  Every candidate with three arguments reads its third as DIM, so the
+// call bound ``42`` to DIM, found the dimension out of range, and returned
+// the array unchanged (measured; and the same call with FOUR arguments read
+// ``eoshift(c, 1, 33, 1)`` as DIM=33 — the standard's ``BOUNDARY`` first).
+//
+// The lowering therefore STATES which actual is the boundary, through this
+// wrapper, whenever it emits one.  A wrapped boundary can never be mistaken
+// for DIM: it is not an integer type, so every "BOUNDARY is not INTEGER"
+// overload matches it exactly while the DIM-taking ones need a conversion
+// this type does not offer.  The element type is not part of the tag — the
+// implementation already converts the boundary to the array's element type
+// (``static_cast<T>``), exactly as ``default_boundary_t`` relies on.
+template<typename B>
+struct eoshift_boundary_t {
+    B value;
+};
+
+// Whether a type IS a tagged boundary.  Every generic ``B boundary``
+// overload excludes it, so a tagged actual has exactly ONE candidate — the
+// tagged overload written for its argument order.  Without the exclusion a
+// tag is a non-integral, non-array type like any other and the generic arm
+// for the same argument list matched it too, which is an ambiguity rather
+// than a fix.
+template<typename B>
+struct is_eoshift_boundary : std::false_type {};
+template<typename B>
+struct is_eoshift_boundary<eoshift_boundary_t<B>> : std::true_type {};
+
+template<typename B>
+inline eoshift_boundary_t<std::decay_t<B>> eoshift_boundary(B&& v) {
+    return eoshift_boundary_t<std::decay_t<B>>{std::forward<B>(v)};
+}
+
+// The VALUE behind a boundary actual, tagged or not.  Overloaded on the
+// wrapper rather than tested with ``if constexpr`` at each use, so a walk
+// that reads ``boundary`` stays a single expression.
+template<typename B>
+inline const B& _eoshift_unwrap(const B& v) { return v; }
+template<typename B>
+inline const B& _eoshift_unwrap(const eoshift_boundary_t<B>& v) {
+    return v.value;
+}
+
+// The TAG's only route to the implementation.  Every tagged overload
+// forwards here rather than to another ``eoshift`` overload: re-entering
+// overload resolution with an unwrapped value landed on the element-typed
+// ``(a, shift, dim, B)`` form, whose ``static_cast<T>(boundary)`` is not a
+// conversion the tag offers — an error the compiler reported as
+// "invalid static_cast from f2c::eoshift_boundary_t<int> to int".  Which of
+// the two implementations runs is decided by the boundary's SHAPE, the same
+// ``_has_to_arr`` test the untagged overloads use.
+template<typename T, int N, typename B,
+         typename std::enable_if_t<!_has_to_arr<std::decay_t<B>>::value,
+                                   int> = 0>
+inline arr<T, N> _eoshift_dispatch(const arr<T, N>& a, f2c_i4 shift, int dim,
+                                   const eoshift_boundary_t<B>& boundary) {
+    return _eoshift_impl(a, shift, dim, static_cast<T>(boundary.value));
+}
+
+template<typename T, int N, typename B,
+         typename std::enable_if_t<_has_to_arr<std::decay_t<B>>::value, int> = 0>
+inline arr<T, N> _eoshift_dispatch(const arr<T, N>& a, f2c_i4 shift, int dim,
+                                   const eoshift_boundary_t<B>& boundary) {
+    return _eoshift_impl(a, shift, dim, boundary.value);
+}
+
 
 // No-DIM form (Fortran default DIM=1): legal for any rank.
 template<typename T, int N>
@@ -3555,7 +3628,9 @@ inline arr<T, N> _eoshift_impl(const arr<T, N>& a, f2c_i4 shift, int dim,
 // ``integer`` array.
 template<typename T, int N, typename B,
          typename std::enable_if_t<!std::is_integral<B>::value
-                                   && !_has_to_arr<std::decay_t<B>>::value,
+                                   && !_has_to_arr<std::decay_t<B>>::value
+                                   && !is_eoshift_boundary<
+                                          std::decay_t<B>>::value,
                                    int> = 0>
 inline arr<T, N> eoshift(const arr<T, N>& a, f2c_i4 shift, int dim,
                          B boundary) {
@@ -3569,6 +3644,19 @@ inline arr<T, N> eoshift(const arr<T, N>& a, f2c_i4 shift, int dim,
     return _eoshift_impl(a, shift, dim, boundary);
 }
 
+// An ARRAY boundary with an ARRAY shift, DIM-less: the two boundary shapes
+// the walk takes are independent of the SHIFT's shape, so this only
+// supplies the DIM default (F2018 16.9.71) and forwards to the
+// ``(shift, dim, boundary)`` walk whose boundary arm is selected by
+// ``_has_to_arr`` — the same arms the scalar-shift forms use.
+template<typename T, int N, int M, typename B,
+         typename std::enable_if_t<_has_to_arr<std::decay_t<B>>::value,
+                                   int> = 0>
+inline arr<T, N> eoshift(const arr<T, N>& a, const arr<f2c_i4, M>& shift,
+                         const B& boundary) {
+    return eoshift(a, shift, 1, boundary);
+}
+
 template<typename T, int N>
 inline arr<T, N> eoshift(const arr<T, N>& a, f2c_i4 shift, int dim,
                          f2c_i4 boundary) {
@@ -3578,6 +3666,58 @@ inline arr<T, N> eoshift(const arr<T, N>& a, f2c_i4 shift, int dim,
 template<typename T, int N>
 inline arr<T, N> eoshift(const arr<T, N>& a, f2c_i4 shift, int dim) {
     return eoshift(a, shift, dim, eoshift_default_boundary<T>());
+}
+
+// ── A TAGGED BOUNDARY (see ``eoshift_boundary_t``) ──────────────────────
+//
+// The tag makes "this actual is the BOUNDARY" a fact of the TYPE, which is
+// what the positional spelling needs: the element-typed overloads below tell
+// the two orders apart by "BOUNDARY is not INTEGER", and that test is FALSE
+// for an INTEGER array — the very case these overloads exist for.  An exact
+// match on ``eoshift_boundary_t`` also outranks every converting candidate,
+// so the tag cannot be read as DIM.
+//
+// All four spellings the source may write are covered: BOUNDARY alone (DIM
+// defaults to 1), the standard order BOUNDARY-then-DIM, and the tagged value
+// as the fourth argument after an explicit DIM.  Both a scalar and an array
+// BOUNDARY are tagged; which implementation runs is decided by
+// ``_has_to_arr`` exactly as for the untagged forms.
+template<typename T, int N, typename B,
+         typename std::enable_if_t<!_has_to_arr<std::decay_t<B>>::value,
+                                   int> = 0>
+inline arr<T, N> eoshift(const arr<T, N>& a, f2c_i4 shift, int dim,
+                         const eoshift_boundary_t<B>& boundary) {
+    return _eoshift_dispatch(a, shift, dim, boundary);
+}
+
+template<typename T, int N, typename B,
+         typename std::enable_if_t<_has_to_arr<std::decay_t<B>>::value, int> = 0>
+inline arr<T, N> eoshift(const arr<T, N>& a, f2c_i4 shift, int dim,
+                         const eoshift_boundary_t<B>& boundary) {
+    return _eoshift_dispatch(a, shift, dim, boundary);
+}
+
+// ``eoshift(a, shift, boundary)`` — DIM absent, so it defaults to 1
+// (F2018 16.9.71).  Without this arm the three-argument call matched the
+// ``(a, shift, int dim)`` overload instead, with the BOUNDARY read as DIM:
+// ``eoshift([1,2,3], 4, boundary=42)`` shifted along dimension 42, found it
+// out of range, and returned its argument unchanged (measured: STOP 4 of
+// gap_dg_simplify_eoshift_1, where every shifted element must become 42).
+template<typename T, int N, typename S, typename B,
+         typename std::enable_if_t<std::is_integral<S>::value, int> = 0>
+inline arr<T, N> eoshift(const arr<T, N>& a, S shift,
+                         const eoshift_boundary_t<B>& boundary) {
+    return _eoshift_dispatch(a, static_cast<f2c_i4>(shift), 1, boundary);
+}
+
+// ``eoshift(a, shift, boundary, dim)`` — the standard's own order
+// (F2018 16.9.71 lists BOUNDARY first), which is the order a positional
+// call writes.
+template<typename T, int N, typename S, typename B,
+         typename std::enable_if_t<std::is_integral<S>::value, int> = 0>
+inline arr<T, N> eoshift(const arr<T, N>& a, S shift,
+                         const eoshift_boundary_t<B>& boundary, int dim) {
+    return _eoshift_dispatch(a, static_cast<f2c_i4>(shift), dim, boundary);
 }
 
 // EOSHIFT's optional arguments are ``[BOUNDARY] [, DIM]`` (F2018 16.9.71) —
@@ -3591,7 +3731,9 @@ inline arr<T, N> eoshift(const arr<T, N>& a, f2c_i4 shift, int dim) {
 // unchanged and stopped the fixture at its first check.
 template<typename T, int N, typename S, typename B,
          typename std::enable_if_t<std::is_integral<S>::value
-                                   && !std::is_integral<B>::value, int> = 0>
+                                   && !std::is_integral<B>::value
+                                   && !is_eoshift_boundary<
+                                          std::decay_t<B>>::value, int> = 0>
 inline arr<T, N> eoshift(const arr<T, N>& a, S shift, B boundary, int dim) {
     return eoshift(a, static_cast<f2c_i4>(shift), dim, boundary);
 }
@@ -3642,6 +3784,10 @@ template<typename T, int N, int M, typename B,
              && !_is_owning_arr<std::decay_t<B>>::value, int> = 0>
 inline arr<T, N> eoshift(const arr<T, N>& a, const arr<f2c_i4, M>& shift,
                          int dim, B boundary) {
+    // A TAGGED boundary states "this is the BOUNDARY, not DIM" (see
+    // ``eoshift_boundary_t``); unwrap it here so the walk below keeps
+    // working on the value, exactly as the untagged spelling does.
+    const auto& _bnd = _eoshift_unwrap(boundary);
     arr<T, N> r;
     r._dims = a.dims(); r._lb.fill(1);
     r._data.resize(a.capacity()); r._p = r._data.data();
@@ -3655,10 +3801,27 @@ inline arr<T, N> eoshift(const arr<T, N>& a, const arr<f2c_i4, M>& shift,
     if (d < 0 || d >= N) { r = a; return r; }
     int n = a._dims[d];
     if (n <= 0) return r;
-    if constexpr (std::is_arithmetic_v<T>)
-        std::fill(r._data.begin(), r._data.end(), static_cast<T>(boundary));
-    else
-        std::fill(r._data.begin(), r._data.end(), static_cast<T>(boundary));
+    // BOUNDARY has two SHAPES and they fill differently.  A SCALAR fills
+    // every vacated element with itself; an ARRAY is rank one less than
+    // ARRAY (F2018 16.9.71), with one element per slice, selected by the
+    // subscripts other than DIM in column-major order.  One lambda so the
+    // body below reads the value it needs at one place, and so neither
+    // shape is approximated by the other.
+    const auto _bnd_at = [&](const int (&coords)[N]) -> T {
+        if constexpr (_has_to_arr<std::decay_t<decltype(_bnd)>>::value) {
+            const auto _bv = _bnd.to_arr();
+            long long bo = 0, bs = 1;
+            for (int k = 0; k < N; ++k) {
+                if (k == d) continue;
+                bo += (long long)coords[k] * bs;
+                bs *= a._dims[k];
+            }
+            return (bo >= 0 && bo < (long long)_bv.capacity())
+                   ? static_cast<T>(_bv.data()[bo]) : T{};
+        } else {
+            return static_cast<T>(_bnd);
+        }
+    };
     long long stride[N]; stride[0] = 1;
     for (int k = 1; k < N; ++k) stride[k] = stride[k-1] * a._dims[k-1];
     const T* src = a._is_view() ? a._view_ptr : a._data.data();
@@ -3675,7 +3838,10 @@ inline arr<T, N> eoshift(const arr<T, N>& a, const arr<f2c_i4, M>& shift,
             cs *= a._dims[k];
         }
         int src_d = coords[d] + (int)sh[col];
-        if (src_d < 0 || src_d >= n) continue;
+        if (src_d < 0 || src_d >= n) {
+            r._data.data()[lin] = _bnd_at(coords);
+            continue;
+        }
         long long src_off = 0;
         for (int k = 0; k < N; ++k) {
             int c = (k == d) ? src_d : coords[k];
@@ -3693,6 +3859,34 @@ template<typename T, int N, int M, typename I, typename B,
          typename std::enable_if_t<!std::is_integral<B>::value, int> = 0>
 inline arr<T, N> eoshift(const arr<T, N>& a, const arr<I, M>& shift,
                          B boundary, int dim) {
+    return eoshift(a, shift, dim, boundary);
+}
+
+// The same two forms with a TAGGED boundary — the spelling the lowering
+// emits.  ``(shift, BOUNDARY)`` and ``(shift, BOUNDARY, DIM)`` are the two
+// orders a source may write, and the DIM-less one defaults DIM to 1
+// (F2018 16.9.71).  Both forward to the ``(shift, DIM, boundary)`` walk,
+// which unwraps the tag itself — forwarding to an overload with the SAME
+// signature (``(shift, dim, tag)``) re-entered this very arm and recursed
+// until the stack ran out, which is how the boundary-array case died with
+// SIGSEGV rather than a diagnostic.
+template<typename T, int N, int M, typename B>
+inline arr<T, N> eoshift(const arr<T, N>& a, const arr<f2c_i4, M>& shift,
+                         const eoshift_boundary_t<B>& boundary) {
+    return eoshift(a, shift, 1, boundary);
+}
+
+template<typename T, int N, int M, typename B>
+inline arr<T, N> eoshift(const arr<T, N>& a, const arr<f2c_i4, M>& shift,
+                         const eoshift_boundary_t<B>& boundary, int dim) {
+    return eoshift(a, shift, dim, boundary);
+}
+
+template<typename T, int N, int M, typename I, typename B,
+         typename std::enable_if_t<!std::is_same<I, f2c_i4>::value,
+                                   int>::type = 0>
+inline arr<T, N> eoshift(const arr<T, N>& a, const arr<I, M>& shift,
+                         const eoshift_boundary_t<B>& boundary, int dim) {
     return eoshift(a, shift, dim, boundary);
 }
 
@@ -3775,6 +3969,60 @@ template<typename A, typename Sh, typename Bnd,
              && !std::is_integral<Bnd>::value, int> = 0>
 inline auto eoshift(const A& a, const Sh& shift, Bnd boundary) {
     return eoshift(a.to_arr(), shift, 1, boundary);
+}
+
+// The same descriptor forms, with the boundary TAGGED (see
+// ``eoshift_boundary_t``): the tag is forwarded unchanged, so it reaches the
+// ``arr<T, N>`` overloads that unwrap it.
+template<typename A, typename Sh, typename B,
+         typename std::enable_if_t<
+             _has_to_arr<std::decay_t<A>>::value
+             && !_is_owning_arr<std::decay_t<A>>::value
+             && is_array_operand_v<Sh>, int> = 0>
+inline auto eoshift(const A& a, const Sh& shift,
+                    const eoshift_boundary_t<B>& boundary) {
+    return eoshift(a.to_arr(), shift, 1, boundary);
+}
+
+template<typename A, typename S, typename B,
+         typename std::enable_if_t<
+             _has_to_arr<std::decay_t<A>>::value
+             && !_is_owning_arr<std::decay_t<A>>::value
+             && std::is_integral<S>::value, int> = 0>
+inline auto eoshift(const A& a, S shift,
+                    const eoshift_boundary_t<B>& boundary) {
+    return eoshift(a.to_arr(), static_cast<f2c_i4>(shift), 1, boundary);
+}
+
+template<typename A, typename S, typename B,
+         typename std::enable_if_t<
+             _has_to_arr<std::decay_t<A>>::value
+             && !_is_owning_arr<std::decay_t<A>>::value
+             && std::is_integral<S>::value, int> = 0>
+inline auto eoshift(const A& a, S shift, int dim,
+                    const eoshift_boundary_t<B>& boundary) {
+    return eoshift(a.to_arr(), static_cast<f2c_i4>(shift), dim, boundary);
+}
+
+template<typename A, typename S, typename B,
+         typename std::enable_if_t<
+             _has_to_arr<std::decay_t<A>>::value
+             && !_is_owning_arr<std::decay_t<A>>::value
+             && std::is_integral<S>::value, int> = 0>
+inline auto eoshift(const A& a, S shift,
+                    const eoshift_boundary_t<B>& boundary, int dim) {
+    return eoshift(a.to_arr(), static_cast<f2c_i4>(shift), dim, boundary);
+}
+
+// A tagged boundary with an ARRAY shift in the standard order.
+template<typename A, typename Sh, typename B,
+         typename std::enable_if_t<
+             _has_to_arr<std::decay_t<A>>::value
+             && !_is_owning_arr<std::decay_t<A>>::value
+             && is_array_operand_v<Sh>, int> = 0>
+inline auto eoshift(const A& a, const Sh& shift,
+                    const eoshift_boundary_t<B>& boundary, int dim) {
+    return eoshift(a.to_arr(), shift, dim, boundary);
 }
 
 template<typename A, typename S, typename Bnd,

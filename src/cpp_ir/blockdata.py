@@ -228,9 +228,11 @@ def init_value_expr(val: Any, cpp_type_str: str, is_char: bool,
             # authority), never to a rendered literal form.  The double check
             # compares against the ABI-name authority (complex_ctor_name),
             # never a hand-written "f2c_..." literal (铁律 2 extension).
-            is_double = (cpp_type_str == complex_ctor_name(True))
+            # ``f2c_c16`` is the 16-byte object — an 8-byte COMPONENT — and
+            # every other complex name carries its own component width.
+            is_double = (cpp_type_str == complex_ctor_name(8))
             return CppFunctionCall(
-                name=complex_ctor_name(is_double),
+                name=complex_ctor_name(8 if is_double else 4),
                 args=[CppLiteral(value=re_text),
                       CppLiteral(value=im_text)])
         # A COMPLEX DATA value whose real/imag part is not renderable as a C++

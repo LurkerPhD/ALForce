@@ -32,7 +32,8 @@ from src.cpp_ir.cpp_types import (CppFundamentalType, CppType,
     CppArrayType, CppReferenceType, CppStringType,
     CppTemplateType, KIND_COMMON_REF, is_auto_cpp_type, is_void_cpp_type,
     collect_named_type_names, char_kind_of,
-    is_numeric_fundamental_cpp_type)
+    is_numeric_fundamental_cpp_type,
+    is_zero_fillable_local_element_type)
 from src.cpp_ir.expressions import CppAggregateInit, CppBinaryOp, CppVariableRef, CppLiteral, CppFunctionCall, CppF2CCommonBind, CppTemplateInstantiation, CppMethodCall, contains_call, is_zero_init, CppExpression
 from dataclasses import fields as dataclass_fields
 from src.cpp_ir.emitter import emit_abi_func_name, emit_fwd_decl
@@ -837,6 +838,21 @@ def _build_struct_component_defaults(ctx_pass: PassContext
     return result
 
 
+def _pointer_member_table(ctx_pass: PassContext) -> Dict[str, Dict[str, bool]]:
+    """``{struct_name: {member_name: is_pointer}}`` — the DATA-pointer components.
+
+    Folded by ``hir.struct_members.pointer_member_table`` from
+    ``ctx.hir_units``, the declaration itself.  ``ctx.struct_defs`` cannot
+    answer it: the emitted ``CppStructMember`` states the component's
+    REPRESENTATION (which already encodes the attribute) but not the
+    attribute, so a consumer asking a semantic question about the owner
+    object (F2018 19.5.1.6 — what a construct's associate name is associated
+    with when the selector is a pointer) has no entry to read.
+    """
+    from src.hir.struct_members import pointer_member_table
+    return pointer_member_table(ctx_pass.hir_units)
+
+
 def _build_struct_proc_components(ctx_pass: PassContext
                                   ) -> Dict[str, Dict[str, tuple]]:
     """``{struct_name: {member_name: (nopass, init_target, iface, pass_arg)}}``.
@@ -1221,6 +1237,7 @@ class LowerToCppIRPass(Pass):
             struct_bindings=_build_struct_bindings(ctx_pass),
             struct_finals=_struct_finals(ctx_pass),
             struct_proc_components=_build_struct_proc_components(ctx_pass),
+            struct_pointer_members=_pointer_member_table(ctx_pass),
             struct_defs=ctx_pass.struct_defs or {},
             external_struct_defs=ctx_pass.external_struct_defs or {},
             format_labels=fmt_labels,
@@ -2221,6 +2238,7 @@ class LowerToCppIRPass(Pass):
         """
         from src.hir.nodes import HirUnitKind
         if getattr(hu, 'kind', None) in (HirUnitKind.MODULE,
+                                         HirUnitKind.SUBMODULE,
                                          HirUnitKind.BLOCK_DATA):
             return []
         src_norm = os.path.normpath(getattr(hu, 'source_file', '') or "")
@@ -3116,8 +3134,14 @@ class LowerToCppIRPass(Pass):
                     child_hu.file_id, "")
                 for cf in child_funcs:
                     # BIND(C) children keep a bare C symbol — no module prefix.
+                    # The scope the symbol is mangled with is the one that
+                    # DECLARED the procedure: a separate module procedure a
+                    # SUBMODULE implements under an ancestor's interface is
+                    # emitted under that ancestor's name (the same owner
+                    # ``module_proc_map`` records, so definition and reference
+                    # cannot disagree).
                     if not cf.module_name and not cf.is_bind_c:
-                        cf.module_name = name
+                        cf.module_name = (child_hu.module_scope or name)
                 mod_funcs.extend(child_funcs)
         finally:
             self._own_module_vars = saved_own_vars
@@ -3175,14 +3199,14 @@ class LowerToCppIRPass(Pass):
 
         Returns ``{name_lower: rendered C++ literal}`` for every constant a
         module-variable initialization expression may reference: the
-        file-scope PARAMETERs declared in this module's own source file
-        (``ctx.param_globals`` carries the declaring file; a same-named
-        PARAMETER in another file is an independent entity, so only this
-        file's entries qualify) and the PARAMETERs this module imports via
-        ``USE`` from other modules (``ctx.external_module_use``, which
-        already carries the inlined literal for both external-module and
-        converted-module imports).  Both are existing pass-produced
-        authorities — no new collection is built.
+        PARAMETERs declared by THIS module (``ctx.param_globals`` carries the
+        declaring file, unit and unit kind; a same-named PARAMETER declared by
+        another module — of this file or another — is an independent entity,
+        F2018 19.3.1, so only this module's own entries qualify) and the
+        PARAMETERs this module imports via ``USE`` from other modules
+        (``ctx.external_module_use``, which already carries the inlined
+        literal for both external-module and converted-module imports).  Both
+        are existing pass-produced authorities — no new collection is built.
 
         The rendered literal strings feed ``resolve_hir_param_expr`` (the
         shared constant-expression renderer), so the fold is the SAME fold a
@@ -3194,24 +3218,49 @@ class LowerToCppIRPass(Pass):
         ctx = self._ctx
         values: Dict[str, str] = {}
         src_norm = os.path.normpath(getattr(hu, 'source_file', '') or '')
+        unit_low = (getattr(hu, 'name', '') or "").lower()
+        fid = getattr(hu, 'file_id', '') or ""
+        gs = getattr(ctx, 'global_symbols', None)
+        # Which ENTRY a spelling denotes is answered below by symbol IDENTITY,
+        # never by the spelling: two modules of one file may both declare it
+        # (F2018 19.3.1 — a named constant is program-unit scoped, and a
+        # MODULE is a program unit).
         for _entry in (ctx.param_globals or []):
             pname, _ptype, pinit, psrc, pcpp_name = _entry[:5]
             if not pinit:
                 continue
             if os.path.normpath(psrc or '') != src_norm:
                 continue
+            # Entries written before the declaring-unit field existed are
+            # program-unit constants of an unknown unit.
+            if len(_entry) <= 6:
+                continue
+            _decl_unit = _entry[5]
+            if _decl_unit != unit_low:
+                # A constant of ANOTHER unit: it belongs here only when this
+                # module's scope resolves that spelling to the declaring
+                # module's OWN symbol object — i.e. the USE association that
+                # the reference would follow (F2018 11.2.2).  Where the two
+                # modules both declare the name, this is what picks the one
+                # the USE statement names.
+                if gs is None:
+                    continue
+                _here = gs.lookup_in_unit(hu.name.lower(), pname, file_id=fid)
+                _there = gs.lookup_in_key((fid, _decl_unit), pname)
+                if _here is None or _here is not _there:
+                    continue
             # Both spellings: the declaration name and the file-scope
             # definition name (they diverge when the PARAMETER was renamed
             # for a C++ collision).
             values.setdefault(pname.lower(), pinit)
             if pcpp_name:
                 values.setdefault(pcpp_name.lower(), pinit)
-        # USE-imported module PARAMETERs fold through the shared seeding
-        # helper (same one ParamCollectPass uses for PARAMETER-declaration
-        # folding), so the module-variable path can never diverge from it.
+        # Constants this module reaches from ANOTHER file (a converted module
+        # of another TU, or a still-native one) fold through the shared
+        # seeding helper — the same one ParamCollectPass uses — so the
+        # module-variable path can never diverge from it.
         seed_param_values_from_imports(
-            values, ctx.external_module_use,
-            getattr(hu, 'file_id', ''), hu.name.lower())
+            values, ctx.external_module_use, fid, unit_low)
         return values
 
     def _module_init_text(self, mv_info: Dict[str, Any], cpp_type: CppType,
@@ -4807,7 +4856,30 @@ class LowerToCppIRPass(Pass):
                 has_ret_decl = any(isinstance(s, CppVarDecl)
                                    and s.name == ret_var_name for s in body)
                 if not has_ret_decl:
-                    body.insert(0, CppVarDecl(name=ret_var_name, type=ret_type))
+                    # --finit-local-zero: the result variable is a LOCAL of
+                    # the callee, so the flag initializes it exactly as it
+                    # initializes any other local (gfortran's flag description
+                    # names `local variables`, and the result slot is one).
+                    # The reference build carries that flag, so an untouched
+                    # result is a ZERO there and indeterminate here — a
+                    # function whose body leaves its result unassigned on some
+                    # path then returns garbage (measured:
+                    # gap_dg_actual_array_offset_1's ``lower_sortable``, whose
+                    # SELECT TYPE guard does not fire for a mixed call and
+                    # which therefore returned a stack leftover, driving its
+                    # caller's ``do while`` into an infinite loop).
+                    #
+                    # The element-type SCOPE is the same one the array path
+                    # uses (``is_zero_fillable_local_element_type``): the flag
+                    # initializes the numeric fundamentals and CHARACTER, and
+                    # derived types belong to the separate -finit-derived.
+                    _zero_ret = bool(
+                        getattr(flags_for_file(ctx, hu.file_id),
+                                'finit_local_zero', False)
+                        and is_zero_fillable_local_element_type(ret_type))
+                    body.insert(0, CppVarDecl(
+                        name=ret_var_name, type=ret_type,
+                        init="{0}" if _zero_ret else None))
             # No per-ENTRY result slot is declared: a function and its ENTRY
             # points share ONE result variable (F2018 15.6.2.4), and
             # ``expr_hir._ret_var_name`` maps every entry name to this unit's
@@ -6089,7 +6161,10 @@ class LowerToCppIRPass(Pass):
         name = hu.name.lower() if hu.name else "unnamed"
         is_func = hu.kind == HirUnitKind.FUNCTION
         is_prog = hu.kind == HirUnitKind.PROGRAM
-        is_mod = hu.kind == HirUnitKind.MODULE
+        # A SUBMODULE is lowered with the same machinery (a specification
+        # part of module entities + CONTAINS module procedures); only the
+        # USE-facing passes may treat the two differently.
+        is_mod = hu.is_module_scope
         if is_mod:
             return self._lower_module_body(hu, ctx, file_static_vars,
                                            common_blocks)
@@ -6314,7 +6389,8 @@ class LowerToCppIRPass(Pass):
                 self._collect_common_data(ctx, pair, target_base,
                                           mixed=stmt_mixed)
             elif (not is_common and hu.kind not in
-                  (HirUnitKind.BLOCK_DATA, HirUnitKind.MODULE)
+                  (HirUnitKind.BLOCK_DATA, HirUnitKind.MODULE,
+                   HirUnitKind.SUBMODULE)
                   and pair.target_substr_lo is None
                   and pair.target_substr_hi is None):
                 # ── Scalar DATA init (bare identifier, single value) ──

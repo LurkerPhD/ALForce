@@ -50,12 +50,29 @@ def type_to_string(t: CppType) -> str:
                 else fstring_dyn_type_name()
         return fstring_type_name(t.length)
     if isinstance(t, CppArrayType):
-        from src.cpp_ir.cpp_types import is_poly_cpp_type
-        if is_poly_cpp_type(t.element_type):
-            # An UNLIMITED POLYMORPHIC array is its own descriptor — value,
-            # dynamic type (one tag for the whole array, F2018 7.3.2.2) and
-            # the run-time shape (``runtime/f2c_class_desc.h``) — not the
-            # ``f2c::arr`` container the element type would otherwise imply.
+        from src.cpp_ir.cpp_types import is_poly_array_element, \
+            is_poly_cpp_type
+        if is_poly_array_element(t.element_type):
+            # A POLYMORPHIC array — ``class(*)`` or ``class(t)`` alike — is
+            # its own descriptor: value, dynamic type (ONE tag for the whole
+            # array, F2018 7.3.2.2 — every element has the array's dynamic
+            # type) and the run-time shape (``runtime/f2c_class_desc.h``).
+            # Never the ``f2c::arr`` container the element type would
+            # otherwise imply: a container of descriptor OBJECTS is not what
+            # a polymorphic array of the declared type means.
+            #
+            # The FINITE form names its DECLARED element type as the second
+            # template parameter.  The object is the same one either way; the
+            # parameter only says how much the declaration knows, which is
+            # what the descriptor's own element access, whole-array walk and
+            # element pointer read (``poly_array``'s declared-type surface).
+            _elem = t.element_type
+            if is_poly_cpp_type(_elem):
+                return f"f2c::poly_array<{len(t.extents) or 1}>"
+            _decl = getattr(_elem, 'element_type', None)
+            if _decl is not None:
+                return (f"f2c::poly_array<{len(t.extents) or 1}, "
+                        f"{type_to_string(_decl)}>")
             return f"f2c::poly_array<{len(t.extents) or 1}>"
         elem = type_to_string(t.element_type)
         # An OWNING-DESCRIPTOR array (a local ALLOCATABLE/POINTER, and the
@@ -72,7 +89,18 @@ def type_to_string(t: CppType) -> str:
         # ``owning_descriptor`` says otherwise (the ABI binder names a dummy's
         # descriptor from the parameter, not from this function).
         if t.owning_descriptor:
-            from src.type_mapping import fortran_descriptor_type_name
+            from src.type_mapping import fortran_descriptor_type_name, \
+                fstring_type_name
+            from src.cpp_ir.cpp_types import is_packed_char_array
+            # A DEFERRED-length CHARACTER array's element is the zero-width
+            # marker, not the owning ``fstring_dyn``: the object is one
+            # packed character buffer whose element length lives in the
+            # descriptor (see ``is_packed_char_array``).  The ELEMENT VALUE
+            # keeps ``fstring_dyn`` — that is what a section/temporary holds
+            # — so the two spellings differ on purpose and this is the ONE
+            # place the declaration's is decided.
+            if is_packed_char_array(t):
+                elem = fstring_type_name(0)
             return fortran_descriptor_type_name(elem, len(t.extents))
         if getattr(t, 'is_assumed_shape', False):
             # An assumed-SHAPE (or assumed-RANK) array's C++ object IS the
@@ -106,6 +134,29 @@ def type_to_string(t: CppType) -> str:
 
 # Backward-compatible alias for old code that imports emit_type
 emit_type = type_to_string
+
+
+def descriptor_element_name(t: CppType) -> str:
+    """The ELEMENT spelling of a native-descriptor array.
+
+    A PACKED deferred-length CHARACTER array (``character(:), allocatable ::
+    c(:)``) records its element length in the descriptor, so its element
+    type is the zero-width marker ``f2c::fstring<0>`` — one contiguous
+    character buffer, the representation the reference compilers give the
+    same object.  Every other array keeps its own element type.
+
+    ONE answer for every site that names a descriptor's element: the type's
+    own rendering (``type_to_string``, the ``owning_descriptor`` arm), the
+    module symbol's ``extern``/definition in ``cpp_ir.emitter``, and the
+    DUMMY's binding in ``abi.calling._emit_array_derefs``.  A second reading
+    anywhere is how the caller and the callee came to spell the same dummy
+    with different element types.
+    """
+    from src.cpp_ir.cpp_types import CppArrayType, is_packed_char_array
+    from src.type_mapping import fstring_type_name
+    if isinstance(t, CppArrayType) and is_packed_char_array(t):
+        return fstring_type_name(0)
+    return type_to_string(t.element_type if isinstance(t, CppArrayType) else t)
 
 
 def module_var_type_to_string(t: CppType) -> str:

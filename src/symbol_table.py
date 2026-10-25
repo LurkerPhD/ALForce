@@ -280,7 +280,13 @@ class ScopedSymbolTable:
         """
         if child_key and host_key:
             self._host_unit[child_key] = host_key
-            self._host_unit_is_module[child_key] = host_kind is HirUnitKind.MODULE
+            # A MODULE or SUBMODULE host's child is a MODULE PROCEDURE with a
+            # linker symbol of its own; only a program/subprogram host's child
+            # is an internal procedure lowered to a closure.  A SUBMODULE
+            # therefore counts here for the same reason a MODULE does — its
+            # ``module procedure`` bodies are separate module procedures.
+            self._host_unit_is_module[child_key] = host_kind in (
+                HirUnitKind.MODULE, HirUnitKind.SUBMODULE)
 
     def host_chain(self, unit_name: str) -> List[Tuple[str, str]]:
         """Host-association chain of *unit_name*, as scope KEYS: the direct

@@ -19,11 +19,13 @@ from typing import Dict, List, Set, Any, Optional, Sequence, Tuple
 from src.passes.infrastructure import Pass, PassContext, PassResult, flags_for_file
 from src.diagnostics import DiagnosticCollector, SourceLocation
 from src.pipeline_utils import PipelineError
+from src.hir.block_scope import rename_block_locals
 from src.hir.nodes import (
     HirUnit, HirUnitKind, HirSymbol, HirParam, HirEntry, HirDim,
     HirStmt, HirAssignment, HirCall, HirCallArg, HirIf, HirElseIf,
     HirArithmeticIf, HirDoLoop, HirGoto, HirReturn, HirStop,
     HirContinue, HirCycle, HirExit, HirSelectCase, HirCase,
+    HirBlockEnd,
     HirCaseSelector, HirSelectType, HirTypeBranch, HirIoStmt, HirFormat,
     HirDataStmt, HirDataPair,
     HirAllocate, HirAllocation, HirDeallocate, HirWhere, HirElsewhere,
@@ -50,6 +52,7 @@ _UNIT_KIND_MAP: Dict[str, HirUnitKind] = {
     "Function":   HirUnitKind.FUNCTION,
     "BlockData":  HirUnitKind.BLOCK_DATA,
     "Module":     HirUnitKind.MODULE,
+    "Submodule":  HirUnitKind.SUBMODULE,
 }
 
 
@@ -83,6 +86,10 @@ class FortranASTToHIRPass(Pass):
         # lowering side's ``select_counter``: a name reused across two
         # constructs in one unit would collide in ``_dedup_unit_body``.
         self._assoc_temp_counter = 0
+        # BLOCK-construct scoping (``hir.block_scope``): a counter, not a
+        # name-keyed map, so two constructs in one unit never share a
+        # generated spelling.
+        self._block_scope_counter = 0
         # The current file's compiled-line set (``None`` = no conditional
         # answer for it); bound per file in ``run``, read by ``_line_compiled``.
         self._compiled_lines: Optional[frozenset] = None
@@ -810,7 +817,8 @@ class FortranASTToHIRPass(Pass):
         # The unit whose body is converted next: a type defined in it is
         # owned by that scoping unit (see ``_current_unit_name``).
         self._current_unit_name = (unit.get("name", "") or "").lower()
-        self._current_unit_is_module = kind == HirUnitKind.MODULE
+        self._current_unit_is_module = kind in (HirUnitKind.MODULE,
+                                                HirUnitKind.SUBMODULE)
         body = list(leading or []) + self._convert_body(body_stmts)
         hir = HirUnit(
             kind=kind,
@@ -827,6 +835,17 @@ class FortranASTToHIRPass(Pass):
             params=self._convert_params(unit.get("params", []), optional_names,
                                         value_names, polymorphic_names),
             body=body,
+            # The scope whose symbol this procedure is emitted under, when the
+            # parser found its declaring interface in an ANCESTOR scope
+            # (``_parse_module_procedure_body``).  It is the HIR's statement
+            # of "this is a module procedure OF that scope", which
+            # ``module_proc_map`` is built from.
+            module_scope=(unit.get("module_scope", "") or "").lower(),
+            # The SUBMODULE header's `parent-identifier` (F2018 R1418): the
+            # scopes this unit's specification part extends.  Empty for every
+            # other unit kind.
+            ancestor_module=(unit.get("ancestor_module", "") or "").lower(),
+            parent_submodule=(unit.get("parent_submodule", "") or "").lower(),
         )
         hir.entries = entry_list
         if not entry_list:
@@ -1039,23 +1058,106 @@ class FortranASTToHIRPass(Pass):
     # Body / statement conversion
     # ═══════════════════════════════════════════════════════════════
 
-    def _convert_body(self, body: Sequence[Any]) -> List[HirStmt]:
+    def _convert_body(self, body: Sequence[Any],
+                      direct_decls: Optional[List[HirSymbol]] = None
+                      ) -> List[HirStmt]:
+        """Convert one construct body's AST nodes to HIR statements.
+
+        *direct_decls*, when given, receives the entities the statements at
+        THIS level declare — the ``HirDeclaration`` symbols built by this
+        call's own loop, not those of a body the loop recursed into.  A
+        BLOCK construct's termination closes exactly that set
+        (``HirBlockEnd``), and the recursion is what separates the two: a
+        nested construct passes its own fresh list.
+        """
         stmts = []
         for node in body:
             if not isinstance(node, dict):
                 continue
             if node.get("__type__", "") == "BlockConstruct":
-                # BLOCK ... END BLOCK (F2008 8.1.4): ALForce has no block
-                # scoping, so the block's inner statements (declarations and
-                # executable code) are flattened into the enclosing body.
-                # This is the single expansion point — the parser emits one
-                # BlockConstruct node per construct, whatever construct body
-                # (program, IF/ELSEIF/ELSE, DO, SELECT, WHERE, FORALL) it
-                # appears in.
-                stmts.extend(self._convert_body(node.get("body", [])))
+                # BLOCK ... END BLOCK (F2008 8.1.4): the block's inner
+                # statements (declarations and executable code) are flattened
+                # into the enclosing body.  This is the single expansion point
+                # — the parser emits one BlockConstruct node per construct,
+                # whatever construct body (program, IF/ELSEIF/ELSE, DO,
+                # SELECT, WHERE, FORALL) it appears in.
+                # The construct's own declarations must be visible while its
+                # body is converted, and only there.  Two facts depend on it:
+                # ``_known_arrays`` decides call-vs-subscript (F2018 9.5.2 —
+                # ``t(1,1)`` is a subscript when ``t`` is an array of the same
+                # rank) and a BLOCK's entities are scoped to the construct
+                # (8.1.4 + 19.1), so the host must not learn them.  Without
+                # the scoped pre-scan the name was absent, ``t(1,1)%r`` became
+                # a CALL and its member access was left untyped (H008,
+                # gap_dg_select_rank_1); a unit-wide union instead would leak a
+                # block-local array onto a same-spelled host procedure.
+                _saved = (set(self._known_arrays), dict(self._array_ranks),
+                          dict(self._known_array_sizes),
+                          dict(self._known_array_dims),
+                          set(self._unit_stmt_funcs))
+                self._precollect_array_decls(node.get("body", []))
+                self._precollect_stmt_funcs(node.get("body", []))
+                try:
+                    _direct: List[HirSymbol] = []
+                    _inner = self._convert_body(node.get("body", []), _direct)
+                finally:
+                    (self._known_arrays, self._array_ranks,
+                     self._known_array_sizes, self._known_array_dims,
+                     self._unit_stmt_funcs) = _saved
+                # FLATTENING MUST NOT MERGE two constructs' entities: F2018
+                # 8.1.4 with 19.1 makes a BLOCK construct a SCOPING UNIT, so
+                # two constructs may each declare a spelling and mean two
+                # different entities (19.3.1 then shadows the outer one inside
+                # the construct).  With both declarations at the host's level,
+                # the symbol table keeps ONE entry per spelling and every
+                # reference in both constructs reads it — measured on
+                # gap_dg_associate_49, where four constructs each declare
+                # ``integer a`` of a different KIND and ``kind(a)`` answered
+                # the survivor's kind in all four.  The per-construct rename is
+                # ``hir.block_scope``; it runs AFTER the recursion, so a nested
+                # construct has already renamed its own entities and this map
+                # (keyed on the source spelling) can no longer match them —
+                # which is exactly the standard's shadowing, by construction.
+                self._block_scope_counter += 1
+                rename_block_locals(_inner, _direct, self._block_scope_counter)
+                stmts.extend(_inner)
+                # The flattening removes the construct BOUNDARY, and
+                # F2018 9.7.3.2(3) hangs a finalization on it: a
+                # nonpointer nonallocatable local variable of a BLOCK
+                # construct is finalized immediately before it would become
+                # undefined due to the construct's termination.  The marker
+                # states where that point is and which entities it closes;
+                # the finalization itself is the lowering's (final_hir),
+                # reading the same declaration authority as the unit exit.
+                # ``_direct`` is renamed already, so the marker closes the
+                # SAME entities the body declares.
+                stmts.append(self._block_end_marker(_direct))
                 continue
             if node.get("__type__", "") == "AssociateConstruct":
                 stmts.extend(self._convert_associate(node))
+                continue
+            if node.get("__type__", "") == "InterfaceBlock" \
+                    and node.get("nested"):
+                # An interface block written INSIDE an interface body is a
+                # DECLARATION of the dummy procedure it names (F2018
+                # 15.4.3.2 — an interface body IS the procedure's
+                # declaration), so it enters the unit's declaration set
+                # beside the block that contains it.  Every scan that reads
+                # interface blocks by procedure name (``iface_return_types``,
+                # ``iface_param_types``, TypeDeclPass's interface maps) finds
+                # the dummy's signature there; keeping it nested left ``f``
+                # with no result type at all, and the call through it was an
+                # untyped expression (H008, gap_dg_pure_formal_proc_4).
+                s = self._convert_stmt(node)
+                if s is not None:
+                    s.source_loc = SourceLocation(
+                        file=node.get("source_file", "") or "",
+                        line=node.get("line", 0) or 0,
+                        col=node.get("col", 0) or 0,
+                    )
+                    s.compiled = self._line_compiled(node.get("line", 0) or 0)
+                    stmts.append(s)
+                stmts.extend(self._convert_body(node.get("nested") or []))
                 continue
             s = self._convert_stmt(node)
             if s is not None:
@@ -1068,7 +1170,21 @@ class FortranASTToHIRPass(Pass):
                 )
                 s.compiled = self._line_compiled(node.get("line", 0) or 0)
                 stmts.append(s)
+                if direct_decls is not None and isinstance(s, HirDeclaration):
+                    direct_decls.extend(s.variables or [])
         return stmts
+
+    @staticmethod
+    def _block_end_marker(direct: Sequence[Any]) -> "HirBlockEnd":
+        """The ``HirBlockEnd`` closing a BLOCK construct just flattened.
+
+        *direct* is the construct's own declaration entities, as the
+        ``direct_decls`` out-parameter of ``_convert_body`` collected them:
+        the declarations at THIS level, never those of a construct nested in
+        it (each nested construct states its own list on its own marker, and
+        its entities' scope ends there, not here).
+        """
+        return HirBlockEnd(variables=list(direct))
 
     def _branch_scope_of(self, source_path: str,
                          ctx: Any) -> Optional[List[int]]:
@@ -1190,6 +1306,25 @@ class FortranASTToHIRPass(Pass):
                 "__type__": "Identifier",
                 "name": temp,
                 "is_associate_temp": True,
+                # The SELECTOR's Fortran kind, when it is a literal and so
+                # known here.  An associate name has the selector's declared
+                # type (F2018 11.1.3), so ``integer(kind(z))`` inside
+                # ``associate (z => 1_8)`` selects 8 — and this bridge is the
+                # only layer that still knows ``z`` denotes that literal: the
+                # temp's own type is not resolved until pass 28, long after
+                # the kind selector is consumed (pass 8).
+                "kind": (int(init.kind or 0)
+                         if isinstance(init, HirLiteral) else 0),
+                # The selector's LENGTH, for the other inquiry a kind selector
+                # may hold: ``integer(len(z))`` takes the selector's length,
+                # not its kind (F2018 16.9.100 vs 16.9.40).  Known here for the
+                # same reason ``kind`` is — F2018 11.1.3 makes the associate
+                # name denote the selector, and this is the last layer that
+                # still knows which selector that was.
+                "length": (len(str(init.value).strip().strip("'\""))
+                           if isinstance(init, HirLiteral)
+                           and (init.lit_type or "").upper() == "CHARACTER"
+                           else 0),
                 "line": target.get("line", 0),
                 "col": target.get("col", 0),
                 "source_file": target.get("source_file", ""),
@@ -1297,6 +1432,33 @@ class FortranASTToHIRPass(Pass):
             if low in scope:
                 return scope, scope[low]
         return None
+
+    def _alloc_bound_name(self, name: str) -> str:
+        """*name* as the identifier the construct's BINDING gave it.
+
+        An allocate/deallocate object is a VARIABLE, so its name resolves
+        through the same binding every other reference of the construct
+        resolves through: inside ``SELECT RANK (x => w)`` the name ``x``
+        denotes ``w``, and the binding this build records for it is the
+        synthetic designator (``_f2c_selsel_x_1``) that stands for the
+        selector's storage.  Taking the spelling from the statement instead
+        emitted an identifier no declaration introduces — measured,
+        gap_dg_select_rank_1's ``allocate(x(1,1))`` → ``x.resize(1, 1)``
+        against a callee that declares no ``x`` ("'x' was not declared in
+        this scope").
+
+        A name that is NOT a construct binding keeps its spelling — the
+        ordinary ALLOCATE of a declared variable, which is what every
+        statement outside a construct is.
+        """
+        found = self._resolve_assoc_name((name or "").lower())
+        if found is None:
+            return name
+        entry = found[1]
+        if isinstance(entry, dict) and entry.get("is_associate_temp") \
+                and entry.get("name"):
+            return str(entry["name"])
+        return name
 
     def _subscript_selector(self, selector: Any, indices: list,
                             node: dict) -> Optional[dict]:
@@ -1450,6 +1612,67 @@ class FortranASTToHIRPass(Pass):
             return {"__type__": "ArrayRef",
                     "name": selector.get("name", ""),
                     "indices": _out, **loc}
+        if base == "MemberArrayRef":
+            # The selector is a SECTION OF A COMPONENT
+            # (``associate (y => x%d(:))``) — bound as an alias for the same
+            # reason a plain section is (``_is_alias_designator``: a range on
+            # an array is still a designator, and assignment through the name
+            # must reach the elements).  A subscript of the NAME indexes INTO
+            # that section, so the base component's subscript list is what it
+            # becomes: every fixed subscript rides along and the n-th RANGE
+            # dimension takes the n-th subscript of the name — the identical
+            # rule the ``ArrayRef`` branch above applies to a plain section.
+            #
+            # Without this branch ``_subscript_selector`` answered None, the
+            # caller kept ``HirArrayRef(name='y')``, and the assignment named
+            # a variable no declaration introduces ("'y' cannot be used as a
+            # function"; measured: gap_dg_associate_47's
+            # ``associate (y => x%d(:))`` then ``y(1) = 'zqrtyd'``).  The
+            # READ side of the same name already worked (``HirSubstringRef``
+            # via ``_convert_array_ref_expr``'s alias path), so only the
+            # write was broken — a shape that silently loses the store rather
+            # than failing to build.
+            sel_idx = selector.get("indices") or []
+            _n_ranges = sum(1 for d in sel_idx if isinstance(d, list))
+            if _n_ranges == 0 or len(indices) != _n_ranges:
+                return None
+            if _n_ranges != 1 and any(isinstance(i, list) for i in indices):
+                return None
+            _out_m: List[Any] = []
+            _rm = 0
+            for _dm in sel_idx:
+                if not isinstance(_dm, list):
+                    _out_m.append(_dm)
+                    continue
+                if len(_dm) < 2:
+                    return None
+                _dlo_m = _dm[0]
+                _dstep_m = (_dm[2] if len(_dm) > 2 and _dm[2] is not None
+                            else None)
+                _idx_m = indices[_rm]
+                _rm += 1
+                if isinstance(_idx_m, list):
+                    _lo_m = _idx_m[0]
+                    _hi_m = _idx_m[1] if len(_idx_m) > 1 else None
+                    _new_lo_m = (_dm[0] if _lo_m is None
+                                 else self._shift_section_subscript(
+                                     _lo_m, _dlo_m, _dstep_m))
+                    _new_hi_m = (_dm[1] if _hi_m is None
+                                 else self._shift_section_subscript(
+                                     _hi_m, _dlo_m, _dstep_m))
+                    if _new_lo_m is None or _new_hi_m is None:
+                        return None
+                    _out_m.append([_new_lo_m, _new_hi_m])
+                    continue
+                _shifted_m = self._shift_section_subscript(
+                    _idx_m, _dlo_m, _dstep_m)
+                if _shifted_m is None:
+                    return None
+                _out_m.append(_shifted_m)
+            return {"__type__": "MemberArrayRef",
+                    "target": selector.get("target"),
+                    "member": selector.get("member", ""),
+                    "indices": _out_m, **loc}
         return None
 
     def _shift_char_range(self, idx: Any, lo: Any) -> Any:
@@ -2283,7 +2506,7 @@ class FortranASTToHIRPass(Pass):
         allocs = []
         for a in node.get("allocations", []):
             allocs.append(HirAllocation(
-                name=a.get("name", ""),
+                name=self._alloc_bound_name(a.get("name", "")),
                 # The shape is a subscript-triplet list ([[lo, hi(, step)], ...]),
                 # so it goes through the same converter array subscripts use.
                 # A bare _convert_expr per element returns None for the list
@@ -2316,11 +2539,11 @@ class FortranASTToHIRPass(Pass):
         names, targets = [], []
         for a in node.get("allocations", []):
             if isinstance(a, dict):
-                names.append(str(a.get("name", "")))
+                names.append(self._alloc_bound_name(str(a.get("name", ""))))
                 tgt = a.get("target")
                 targets.append(self._convert_expr(tgt) if tgt is not None else None)
             else:
-                names.append(str(a))
+                names.append(self._alloc_bound_name(str(a)))
                 targets.append(None)
         return HirDeallocate(
             names=names, targets=targets,
@@ -2757,6 +2980,12 @@ class FortranASTToHIRPass(Pass):
                                            (node.get("finals", []) or [])],
                                    extends=derived_type_name(
                                        (node.get("extends") or "").lower()),
+                                   # The type statement's own access-spec
+                                   # (F2018 8.4.1.2) — the entity's access
+                                   # attribute when the module's default
+                                   # ``private`` is what would otherwise
+                                   # decide.
+                                   access=(node.get("access") or "").lower(),
                                    # The scoping unit that declares the type
                                    # — a binding's target is resolved in it
                                    # (F2018 C774).  A local type has none.
@@ -2860,6 +3089,54 @@ class FortranASTToHIRPass(Pass):
         # ── Unsupported / pass-through ──
         return None
 
+    def _kind_of_selector(self, node: dict) -> int:
+        """The integer KIND a declaration's selector states, or 0 (default).
+
+        The parser folds a selector it can (a literal, a PARAMETER, a KIND
+        inquiry over one) and records the unresolved SYMBOL in ``kind_name``
+        for the semantic passes.  One selector neither layer can answer alone
+        is a KIND inquiry over an ASSOCIATE NAME — ``integer(kind(z))`` where
+        ``z`` is the associate name of a literal selector.  The parser has the
+        syntax but not the binding; the passes that resolve ``kind_name`` run
+        against the symbol table, and an associate name is not a symbol (its
+        binding lives only in this bridge's ``_assoc_scopes``).
+
+        This bridge is where the two meet, so it is where the question is
+        answered: F2018 11.1.3 makes the associate name denote the SELECTOR,
+        whose literal type fixes the kind.  A selector the bridge had to
+        materialize into a temp is a VALUE rather than a designator, and its
+        kind is likewise the initializer's.
+
+        Anything else keeps ``node['kind']``: an unresolved selector that is
+        a genuine named constant resolves in the passes, which must see it
+        unchanged.
+
+        WHICH inquiry the selector holds is part of the answer.  A kind
+        selector may be ``type(KIND(x))`` or ``type(LEN(x))`` (F2018 R704
+        admits any constant expression), and for the same ``x`` the two are
+        different numbers: KIND is the declared kind, LEN is the CHARACTER
+        length.  Both are constants of the build, so both are answered here
+        for the one operand this bridge knows the binding of.  Measured on
+        gap_dg_associate_49: under ``-fdefault-integer-8``,
+        ``integer(len(z))`` over a length-4 selector must be kind 4, while
+        ``integer(kind(z))`` over a ``1_8`` selector is 8.
+        """
+        kind = int(node.get("kind", 0) or 0)
+        name = (node.get("kind_name", "") or "").lower()
+        if kind or not name:
+            return kind
+        _inquiry = (node.get("kind_inquiry", "") or "").upper()
+        for scope in reversed(self._assoc_scopes):
+            bound = scope.get(name)
+            if isinstance(bound, dict) and bound.get("is_associate_temp"):
+                if _inquiry == "LEN":
+                    _ln = int(bound.get("length", 0) or 0)
+                    return _ln or kind
+                return int(bound.get("kind", 0) or 0)
+            if isinstance(bound, dict):
+                break
+        return kind
+
     def _convert_declaration(self, node: dict, label: int) -> Optional[HirDeclaration]:
         """Convert a Declaration dict node to HirDeclaration."""
         from src.hir.nodes import HirDeclaration
@@ -2882,8 +3159,9 @@ class FortranASTToHIRPass(Pass):
 
         decl = HirDeclaration(
             var_type=var_type,
-            kind=node.get("kind", 0),
+            kind=self._kind_of_selector(node),
             kind_name=node.get("kind_name", ""),
+            kind_inquiry=node.get("kind_inquiry", ""),
             length=raw_length,
             length_name=node.get("length_name", ""),
             length_inquiry=bool(node.get("length_inquiry", False)),
@@ -3147,7 +3425,17 @@ class FortranASTToHIRPass(Pass):
             real_width=file_flags.real_width,
             compiler=file_flags.compiler,
         )
-        kind = node.get("kind", 0) or vi.get("kind", 0)
+        # The selector's KIND, through the ONE resolver.  ``node['kind']`` is
+        # only what the PARSER could fold; a selector naming an ASSOCIATE NAME
+        # (``integer(kind(z))`` where ``z`` is an associate name) is answered
+        # by ``_kind_of_selector``, which has the bridge's own binding scopes.
+        # Reading the raw node here — while ``_convert_declaration`` reads the
+        # resolved value — gave ONE declaration two answers, and the snapshot's
+        # (default-kind) one then outranked the declaration's resolved kind in
+        # SymbolCollectorPass, which takes an already-typed ``sym.cpp_type``
+        # over remapping (measured: gap_dg_associate_49's ``integer(kind(z))``
+        # with a kind-8 associate name emitted ``f2c_i4``).
+        kind = self._kind_of_selector(node) or vi.get("kind", 0)
         raw_length = node.get("length", 0)
         raw_dims = vi.get("dimension", [])
         if vt_upper == "CHARACTER":
@@ -3306,7 +3594,23 @@ class FortranASTToHIRPass(Pass):
                 scope, target = found
                 del scope[low]
                 try:
-                    return self._convert_expr(target)
+                    # The reference resolves to the SELECTOR's AST, but it was
+                    # written through an ASSOCIATE name, and F2018 11.1.3.2
+                    # gives that name no ALLOCATABLE attribute however the
+                    # selector is declared.  The difference is observable: an
+                    # intrinsic assignment to an allocatable variable
+                    # RE-ESTABLISHES its shape and length (10.2.1.3), while one
+                    # to the associate name must conform to the object it is
+                    # associated with.  Measured against both reference
+                    # compilers: ``associate (y => x); y = ['abcd']`` on a
+                    # len-3 ``x`` leaves LEN(x) 3 and the value 'abc'
+                    # (gap_dg_deferred_character_21), where we re-lengthed it.
+                    # Carried on the node because this is the last layer that
+                    # knows the name came from the construct.
+                    _conv = self._convert_expr(target)
+                    if isinstance(_conv, HirVariable):
+                        _conv.via_assoc = low
+                    return _conv
                 finally:
                     scope[low] = target
             return HirVariable(name=low)

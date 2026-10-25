@@ -17,6 +17,8 @@ can import — instead of being duplicated in the parser.
 from typing import Optional
 
 KIND_CHARACTER = 1        # default character kind
+KIND_INT1 = 1             # one-byte INTEGER (SELECTED_INT_KIND(1..2))
+KIND_INT2 = 2             # two-byte INTEGER (SELECTED_INT_KIND(3..4))
 KIND_DEFAULT_INT = 4      # default integer kind
 KIND_SINGLE_REAL = 4      # default real (single precision) kind
 KIND_DOUBLE = 8           # double precision kind
@@ -34,7 +36,24 @@ KIND_DOUBLE = 8           # double precision kind
 # to the one layer that knows the build.
 KIND_DEFAULT = 0
 
-# SELECTED_INT_KIND(R): returns kind such that -10^R < n < 10^R
+# SELECTED_INT_KIND(R): returns the kind of the narrowest integer type whose
+# decimal exponent RANGE covers R — F2018 16.9.170 asks for "the value of the
+# kind type parameter of the INTEGER type with the smallest kind value" that
+# supports the request, so the tiers are the TYPES, not the build's defaults.
+# Every width below is one the pipeline already represents (``f2c_i1`` /
+# ``f2c_i2`` / ``f2c_i4`` / ``f2c_i8``), and the boundaries are gfortran's,
+# measured by asking it directly:
+#
+#     R:      1-2   3-4   5-9   10-18   19+
+#     kind:     1     2     4      8      16
+#
+# Modelling only the 4- and 8-byte tiers made ``SELECTED_INT_KIND(2)`` answer
+# 4, i.e. a FOUR-byte integer where the standard and both reference compilers
+# say one byte — so a kind parameter spelled that way silently widened, and
+# ``SIZE(TRANSFER(t, [0_ik1]))`` divided a 64-byte struct by 4 instead of 1
+# (measured: gap_dg_transfer_null_1, 16 where gfortran answers 64).
+INT_KIND_1_MAX_RANGE = 2
+INT_KIND_2_MAX_RANGE = 4
 INT_KIND_4_MAX_RANGE = 9
 INT_KIND_8_MAX_RANGE = 18
 
@@ -67,12 +86,13 @@ def select_kind_from_precision(name: str, p: int,
     range, so a caller passes it as *p* and leaves *r* unset — the thresholds
     are the same numbers.
 
-    Unlike the standard's kind set, this models only the two default widths
-    the pipeline represents (4 and 8 bytes).  A request beyond the wider one
-    saturates there; gfortran would name a larger kind (16 for REAL/INTEGER,
-    or the 80-bit extended kind 10 for a RANGE up to 4931) that f2c has no
-    width for.  Saturating is what the PARAMETER renderer always did, so no
-    input that folded correctly before folds differently now.
+    Unlike the standard's kind set, this models the four INTEGER widths the
+    pipeline represents (1, 2, 4 and 8 bytes) and the two REAL ones.  A
+    request beyond the widest saturates there: gfortran would name kind 16
+    for a RANGE past 18 (and for REAL, the 80-bit extended kind 10 up to a
+    RANGE of 4931) that f2c has no width for.  Saturating is what the
+    PARAMETER renderer always did, so no input that folded correctly before
+    folds differently now.
 
     ``None`` only for a name that is neither inquiry.
     """
@@ -81,7 +101,9 @@ def select_kind_from_precision(name: str, p: int,
         tiers = ((REAL_KIND_4_MAX_PREC, REAL_KIND_4_MAX_EXP, KIND_SINGLE_REAL),
                  (REAL_KIND_8_MAX_PREC, REAL_KIND_8_MAX_EXP, KIND_DOUBLE))
     elif n == "SELECTED_INT_KIND":
-        tiers = ((INT_KIND_4_MAX_RANGE, INT_KIND_4_MAX_RANGE, KIND_DEFAULT_INT),
+        tiers = ((INT_KIND_1_MAX_RANGE, INT_KIND_1_MAX_RANGE, KIND_INT1),
+                 (INT_KIND_2_MAX_RANGE, INT_KIND_2_MAX_RANGE, KIND_INT2),
+                 (INT_KIND_4_MAX_RANGE, INT_KIND_4_MAX_RANGE, KIND_DEFAULT_INT),
                  (INT_KIND_8_MAX_RANGE, INT_KIND_8_MAX_RANGE, KIND_DOUBLE))
     else:
         return None
@@ -148,6 +170,8 @@ def select_char_kind(request: str) -> Optional[int]:
 
 KIND_TO_BYTE_SIZE = {
     KIND_CHARACTER: 1,
+    KIND_INT1: 1,
+    KIND_INT2: 2,
     KIND_DEFAULT_INT: 4,
     KIND_SINGLE_REAL: 4,
     KIND_DOUBLE: 8,

@@ -23,6 +23,7 @@ from src.hir.nodes import (
     HirDeclaration, HirStructureDef,
     HirInterfaceBlock, HirUnit,
 )
+from src.hir.type_renames import module_scope_keys, rename_table
 from src.diagnostics import (
     DiagnosticCollector, E_CODEGEN_TYPE, SourceLocation,
 )
@@ -93,7 +94,8 @@ class TypeDeclPass(Pass):
                           "module_rename_owner", "module_proc_imports"}
     produces: Set[str] = {"type_decls", "struct_defs", "interface_map",
                           "bind_c_interface_names", "bind_c_interface_params",
-                          "bind_c_results", "proc_result_types"}
+                          "bind_c_results", "proc_result_types",
+                          "local_type_renames", "module_scope_keys"}
 
     # The diagnostic collector, created at construction rather than only in
     # ``run`` so a derivation entry point called on its own reports the same
@@ -113,6 +115,11 @@ class TypeDeclPass(Pass):
         # ``_iface_return_types`` is).  Empty outside ``run``.
         self._unit_renames: Dict[str, str] = {}
         self._rename_map: Dict[Any, Dict[str, str]] = {}
+        # The context the composition in ``hir.type_renames`` reads its three
+        # authorities from (the USE-rename map, the collision map and the
+        # owning-module map).  Held because ``_renames_for`` is also called
+        # from derivation entry points that have no ctx parameter.
+        self._ctx: Any = None
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         self._dc = DiagnosticCollector()
@@ -149,6 +156,13 @@ class TypeDeclPass(Pass):
         # symbol as ``proc_result_type``.
         proc_result_types: Dict[tuple, Dict[str, CppType]] = {}
         self._rename_map = ctx.module_rename_map or {}
+        # Published before anything reads the rename composition: an alias
+        # denotes the entity declared by the module it was IMPORTED FROM
+        # (F2018 11.2.2), and that module's own collision renames are what
+        # its references spell — so ``module_rename_owner`` (a module NAME)
+        # must be resolvable to that module's scope key.
+        ctx.module_scope_keys = module_scope_keys(ctx.hir_units)
+        self._ctx = ctx
         # ── Colliding LOCAL derived-type names ─────────────────────────
         # A derived type's scope is its scoping unit (F2018 19.1), so one
         # file may declare the same spelling in two units and mean two
@@ -167,6 +181,15 @@ class TypeDeclPass(Pass):
         # and leaves a member referring to the other unit's layout — the
         # failure this supersedes.
         self._local_type_renames = self._build_local_type_renames(ctx)
+        # Published: this is the ONE map from a colliding local type's
+        # DECLARED spelling to the name its struct is emitted under, and every
+        # consumer of a ``CppNamedType`` that came from a ``TYPE(name)``
+        # reference needs it (DeclResolutionPass rewrites the symbol's type
+        # through it — the symbol was typed by SymbolCollectorPass, before
+        # this map existed).  Held on ``ctx`` for the same reason
+        # ``module_rename_map`` is: a rename map is an authority, not a
+        # re-derivation from the symbol table.
+        ctx.local_type_renames = self._local_type_renames
         for hu in ctx.hir_units:
             self._iface_return_types = {}
             self._collect_iface_return_types(hu)
@@ -175,7 +198,17 @@ class TypeDeclPass(Pass):
                                      real_width=file_flags.real_width,
                                      compiler=file_flags.compiler,
                                      mixed_build=ctx.mixed_build)
-            key = (hu.file_id, hu.name)
+            # The key is the SCOPE key — ``(file_id, lowercased unit name)``,
+            # the convention every per-unit table in ``ctx`` carries and the
+            # one ``ScopedSymbolTable`` keys its scopes by.  Reading the name
+            # as written made the entry unreachable for a unit whose name the
+            # parser uppercased (``_read_spaced_name`` returns the source
+            # spelling in upper case): a separate module procedure's
+            # ``procedure(iface) :: f`` declaration was then never merged into
+            # its scope, and the procedure dummy stayed implicitly typed
+            # (gap_dg_pure_formal_proc_4 — the actual was passed as an object
+            # address instead of a code address).
+            key = (hu.file_id, (hu.name or "").lower())
             declared = self._scan_hir_unit_decls(hu, flags,
                                                  proc_result_types)
 
@@ -297,28 +330,71 @@ class TypeDeclPass(Pass):
                         candidate = f"{n}_{unit}_{k}"
                     taken.add(candidate)
                     mapped[n] = candidate
+
+        # HOST ASSOCIATION (F2018 19.1 / 11.2.1): a derived type's scope is
+        # its scoping unit, and a CONTAINS child sees its host's types — so a
+        # child that declares no collision of its own still resolves the
+        # host's colliding spelling to the HOST's emitted name.  Without this
+        # the child's references fell through to the bare declared spelling,
+        # which is the SURVIVOR's name: another unit's type of the same
+        # spelling, structurally unrelated (measured: gap_dg_pr104908, where a
+        # program's ``type vec`` with ``x(3)`` became ``vec_test`` and its
+        # contained ``sub`` resolved ``class(vec)`` to the external ``sub2``'s
+        # rank-2 ``vec``, so ``v(1)%x(k)`` indexed rank 2 with one subscript).
+        #
+        # The propagation runs down the SAME ``contains`` recursion the scan
+        # above walked, so the host of each child is exact even when one file
+        # hosts two same-named children — a name-keyed host lookup could not
+        # tell them apart.
+        #
+        # A name the CHILD ITSELF declares is NOT inherited, whether or not it
+        # carries a rename of its own: its own declaration is what its
+        # references resolve to (and, when the child holds the survivor, that
+        # declaration is precisely the one that did NOT get a rename — so the
+        # host's entry for it names the host's object, which is the wrong
+        # type inside this child; measured: gap_dg_alloc_comp_assign_4, whose
+        # program declares ``type b`` and whose ``test_ab6`` declares its own
+        # ``type b``, and inheriting the host's rename pointed the child's
+        # ``type(b) :: bv`` at the program's struct).
+        declared_by: Dict[tuple, set] = {}
+        for hu in ctx.hir_units:
+            for u in _units(hu):
+                _names = {stmt.name.lower() for stmt in u.body
+                          if isinstance(stmt, HirStructureDef) and stmt.name}
+                if _names:
+                    declared_by[(u.file_id, (u.name or "").lower())] = _names
+
+        def _inherit(hu: Any, inherited: Dict[str, str]) -> None:
+            key = (hu.file_id, (hu.name or "").lower())
+            own = renames.get(key) or {}
+            effective = {n: v for n, v in inherited.items()
+                         if n not in (declared_by.get(key) or set())}
+            effective.update(own)
+            if effective and effective != own:
+                renames[key] = effective
+            for child in getattr(hu, 'contains', []) or []:
+                _inherit(child, effective)
+
+        for hu in ctx.hir_units:
+            _inherit(hu, {})
         return renames
 
     def _renames_for(self, hu: Any) -> Dict[str, str]:
         """The renames in force while scanning *hu*.
 
-        Two facts answer "which struct does ``TYPE(name)`` denote here", and
-        they compose: a USE rename maps an ALIAS to the declared spelling
-        (F2018 11.2.2), and a local collision maps that spelling to the
-        EMITTED name (19.1).  One dict, in that order, so a reference that is
-        both aliased and colliding resolves correctly.
+        The composition — USE alias → the owning module's emitted spelling →
+        this unit's own collision rename — is ``hir.type_renames.rename_table``,
+        the ONE statement of it: ``DeclResolutionPass`` and
+        ``ExprTypeResolutionPass`` ask the same question about a symbol and a
+        constructor value, and three copies of the order is how they drift.
         """
         key = (hu.file_id, (hu.name or "").lower())
-        use = self._rename_map.get(key) or {}
-        local = getattr(self, '_local_type_renames', {}).get(key) or {}
-        if not local:
-            return use
-        # The two compose in ONE direction: an alias resolves to the
-        # declared spelling, and that spelling resolves to the emitted name.
-        out = {alias: local.get(declared, declared)
-               for alias, declared in use.items()}
-        out.update(local)
-        return out
+        ctx = self._ctx
+        if ctx is None:
+            # A derivation entry point called without ``run``: only the
+            # collision half is reachable, which is what it is computing.
+            return (getattr(self, '_local_type_renames', {}).get(key) or {})
+        return rename_table(ctx, key)
 
     def _emitted_struct_name(self, hu: Any, name: str) -> str:
         """The name *hu*'s definition of *name* is emitted under."""
@@ -377,7 +453,7 @@ class TypeDeclPass(Pass):
         """
         declared = self._scan_hir_unit_decls(hu, flags, proc_result_types)
         if declared:
-            type_decls[(hu.file_id, hu.name)] = declared
+            type_decls[(hu.file_id, (hu.name or "").lower())] = declared
         for child in getattr(hu, 'contains', []):
             self._record_child_decls(child, type_decls, flags,
                                      proc_result_types)
@@ -440,7 +516,9 @@ class TypeDeclPass(Pass):
                     if has_explicit_type and sym.fortran_type else effective_vt
                 dims = sym.dimensions
                 new_type = self._decl_type_for(
-                    sym, ft, stmt.kind, stmt.length, flags)
+                    sym, ft, stmt.kind, stmt.length, flags,
+                    length_deferred=bool(
+                        getattr(stmt, 'length_deferred', False)))
                 if dims and new_type is not None:
                     new_type = self._wrap_decl_dims(new_type, dims)
                 self._merge_declared_type(
@@ -495,7 +573,8 @@ class TypeDeclPass(Pass):
         return fortran_to_cpp_type(ft_obj, flags)
 
     def _decl_type_for(self, sym: Any, ft: str, kind: Any, length: Any,
-                       flags: TypeMappingFlags) -> Optional[CppType]:
+                       flags: TypeMappingFlags,
+                       length_deferred: bool = False) -> Optional[CppType]:
         """Resolve one declaration variable's CppType from its Fortran type."""
         # ``is_assumed_char`` is set by CharLenPass (pass 20), i.e. AFTER this
         # pass (14), so it cannot answer for the declaration being typed here.
@@ -513,10 +592,25 @@ class TypeDeclPass(Pass):
         if not ft:
             return None
         if ft.startswith("CHARACTER"):
+            # ``CHARACTER(LEN=:)`` states a LENGTH type parameter with no
+            # compile-time value — the ALLOCATE's type-spec establishes it
+            # (F2018 9.7.1.2) — so the C++ type has to carry the DEFERRED
+            # marker.  The numeric ``length`` cannot say so: 0 is also what
+            # a bare ``CHARACTER`` and an explicit ``CHARACTER(LEN=0)``
+            # mean, and this pass re-derives the element type from that
+            # number alone.  The declaration's own ``length_deferred`` is
+            # the only place the fact lives, so read it HERE rather than
+            # letting the information stop at the statement.
+            # (measured: a ``character(len=:), pointer :: p(:)`` dummy came
+            # out as length 1, so its ``ptr_array`` element was
+            # ``fstring<1>`` and binding a deferred-length target to it did
+            # not compile — gap_dg_pr113956, gap_dg_pr67740.)
+            _ck = char_kind_of(sym.cpp_type)
+            if length_deferred:
+                return CppStringType(length=0, deferred=True, char_kind=_ck)
             char_len = sym.cpp_type.length \
                 if hasattr(sym.cpp_type, 'length') else (0 if cl else 1)
             # The CHARACTER KIND type parameter rides along with the length.
-            _ck = char_kind_of(sym.cpp_type)
             if isinstance(char_len, int) and char_len > 0:
                 return CppStringType(length=char_len, char_kind=_ck)
             return CppStringType(length=0, char_kind=_ck)

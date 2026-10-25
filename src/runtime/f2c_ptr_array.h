@@ -32,6 +32,9 @@ struct from_bound;
 // below can name it; the definition is written in part_ref.h, where the view
 // is complete (the same arrangement ``to_arr`` uses).
 template<typename Base, typename Acc> struct part_ref_view;
+// The substring DESIGNATOR over an array section (``a(:)(2:3)``), defined in
+// fortran_string.h beside the value form.
+template<typename Sec> struct elem_substr_view;
 
 // The pointer-array SECTION (``p({lo, hi[, st]})``).  Declared here, beside
 // the class that produces it, and DEFINED in array_v2.h where ``arr`` and the
@@ -49,7 +52,6 @@ f2c::arr<T, 1> ptr_array_section(T* base, std::size_t size,
                                  int lo, int hi, int st, int lb = 1,
                                  int es = 1);
 
-
 // Rank a descriptor-shaped binding target states, or 0 when it states none.
 // ``_f2c_rank`` is the constant every array representation carries; a type
 // without it is treated as flat rather than assumed to have one.
@@ -64,6 +66,122 @@ inline constexpr int _rank_of() { return _ptr_array_rank<std::decay_t<A>>::value
 // The NULL() sentinel (defined in common.h, after this header); see the
 // constructor below for why the descriptor names it directly.
 struct null_ptr_t;
+
+// The string family is defined by headers included AFTER this one (see
+// common.h's include order), so the few members that must hand back or accept
+// a CHARACTER name them by declaration here and define the body there — the
+// same arrangement ``to_arr`` and the part-reference binding already use.
+class fstring_view;
+class fstrs_view;
+class fstring_dyn;
+
+// ── "a CHARACTER of RUNTIME length" as an ELEMENT type ──
+//
+// ``f2c::fstring<0>`` is the runtime's zero-width CHARACTER marker, and its
+// meaning inside a container is the one the descriptor machinery already
+// gives it: a CHARACTER whose length is a RUNTIME value rather than a
+// compile-time one (see ``as_char_array`` over
+// ``fortran_array<fstring<0>, Rank, abi>``).  A container of such elements
+// therefore stores PACKED characters — element i begins at element i's byte
+// offset and is ``elem_len()`` bytes wide — and ``sizeof(T)`` is NOT that
+// width (it is 1).  The trait is specialised in fortran_string.h, where the
+// string family is complete; the primary template says "not one of those".
+template<typename T> struct _ptr_runtime_char : std::false_type {};
+template<typename T>
+inline constexpr bool _ptr_runtime_char_v = _ptr_runtime_char<T>::value;
+
+// The COMPILE-TIME byte width of one element of ``T``, for the element types
+// that state one in the type itself (a fixed-length ``fstring<N>`` states
+// N — the same number ``sizeof`` gives, but as the CHARACTER length the type
+// means).  0 means "no compile-time CHARACTER width": either an arithmetic
+// element (whose width IS ``sizeof``) or the runtime-length marker above.
+template<typename T> struct _ptr_elem_width {
+    static constexpr std::size_t value = 0;
+};
+
+// The VALUE type an association materializes to.  For every compiled-width
+// element it is ``arr<T,1>``; for the runtime-length CHARACTER marker it is
+// an array of CHARACTER VALUES (``fstring_dyn``), because a zero-width
+// CHARACTER is not the value of anything.  Specialised beside the string
+// family, where that type is complete.
+template<typename T> struct _ptr_to_arr_type { using type = arr<T, 1>; };
+
+// A NON-DEDUCED spelling of a template parameter: it keeps the parameter's
+// default (the element type) in force, so an operand still converts to it
+// exactly as a plain ``const T&`` parameter allowed, while leaving the
+// ``enable_if`` on that parameter available to switch the family off.
+template<typename T> struct _ptr_nondeduced { using type = T; };
+template<typename T> using _ptr_nondeduced_t = typename _ptr_nondeduced<T>::type;
+
+// Whether an operand has the runtime's array-value materialization hook.
+// Asked here so the two broadcast/assign families below can each state when
+// they apply, instead of one silently capturing the other's operands.
+template<typename V, typename = void>
+struct _ptr_has_to_arr : std::false_type {};
+template<typename V>
+struct _ptr_has_to_arr<V, std::void_t<
+    decltype(std::declval<const V&>().to_arr())>> : std::true_type {};
+template<typename V>
+inline constexpr bool _ptr_has_to_arr_v = _ptr_has_to_arr<V>::value;
+
+// A PACKED CHARACTER element type: one that states its width in the type (a
+// ``fstring<N>``) or is the runtime-length marker (``fstring<0>``), whose
+// elements are packed characters whose width the container records.  An
+// OWNING string type is neither — its characters live in that string's own
+// storage, which no stride-based association can address.
+template<typename E>
+inline constexpr bool _ptr_is_packed_char_v =
+    (_ptr_elem_width<E>::value > 0) || _ptr_runtime_char_v<E>;
+
+// ── Is one element type CONVERTIBLE to another, element by element? ────
+// Two CHARACTER arrays whose element widths differ are still the same
+// Fortran object kind (F2018 7.4.4.2 makes each element its own value of its
+// own declared length), so a pointer/array operation between them converts
+// element by element — pad or truncate, the assignment rule (10.2.1.3) — as
+// long as BOTH elements ARE their characters.  An OWNING string element is
+// not, and neither is a non-CHARACTER one: those keep exact type identity.
+template<typename A, typename B>
+struct _ptr_elem_like
+    : std::bool_constant<
+          std::is_same_v<A, B>
+          || (_ptr_is_packed_char_v<A> && _ptr_is_packed_char_v<B>)> {};
+template<typename A, typename B>
+inline constexpr bool _ptr_elem_like_v = _ptr_elem_like<A, B>::value;
+
+// The BASE ADDRESS of an association, as THIS container's element pointer.
+// Two element types that are both packed CHARACTERs describe the same bytes
+// at possibly different widths (F2018 7.4.4.2 — a pointer's LEN is the
+// association's, and a CHARACTER target's storage is characters either way),
+// so that conversion is a reinterpretation and not an element conversion.
+// Every other pair keeps the exact identity the old ``static_cast`` implied,
+// which is what makes a storage-shape mismatch a loud build failure.
+template<typename T, typename U>
+inline T* _ptr_bind_base(U* p) {
+    if constexpr (_ptr_is_packed_char_v<T> && _ptr_is_packed_char_v<U>)
+        return reinterpret_cast<T*>(p);
+    else
+        return const_cast<T*>(p);
+}
+
+// The BYTE width of one element of a BINDING TARGET: the target's own
+// descriptor is the authority where it states one (``elem_len_bytes`` — the
+// native span, which a runtime-length CHARACTER array records its element
+// length in), and the element type's stated width otherwise.
+template<typename A, typename = void>
+struct _ptr_src_elem_width {
+    template<typename E>
+    static std::size_t get(const A&, E*) {
+        return static_cast<std::size_t>(_ptr_elem_width<std::decay_t<E>>::value);
+    }
+};
+template<typename A>
+struct _ptr_src_elem_width<A, std::void_t<
+    decltype(std::declval<const A&>().elem_len_bytes())>> {
+    template<typename E>
+    static std::size_t get(const A& a, E*) {
+        return static_cast<std::size_t>(a.elem_len_bytes());
+    }
+};
 
 template<typename T>
 struct ptr_array {
@@ -131,6 +249,49 @@ struct ptr_array {
     // falls back to the flat rank-1 answer, so nothing else changes.
     int ndim_ = 0;
     int ext_[7] = {0, 0, 0, 0, 0, 0, 0};
+    // ── Per-dimension ELEMENT STEPS of a strided association ──────
+    // A pointer may designate a section whose elements are not adjacent in
+    // ANY of its dimensions (F2018 9.7.1 R927: ``c => b(::2,:)`` selects
+    // every second element of dimension 1, ``b(::1,::2)`` every second COLUMN),
+    // and the association then denotes exactly those elements.  ``stride_``
+    // above states the FLAT step, which is only expressible when the elements
+    // ARE one arithmetic run (a rank-1 stepped section, ``p => a(1:9:2)``);
+    // a rank-N association needs one step per dimension, which is what the
+    // reference compiler records in the descriptor it builds
+    // (``-fdump-tree-original``: one ``stride`` per dimension, and its
+    // ``is_contiguous`` walks them against the running product).
+    //
+    // ``steps_[k] == 0`` means "not recorded": the association is dense in
+    // that dimension and every reader falls back to the flat ``stride_``, so
+    // every existing path (allocation, whole-array bind, contiguous section)
+    // is byte-identical.  Only a strided rank-N section bind records them.
+    int steps_[7] = {0, 0, 0, 0, 0, 0, 0};
+
+    // ── The ELEMENT WIDTH of the association, when it is a runtime value ──
+    // A CHARACTER pointer's LEN is a property of the ASSOCIATION, not of any
+    // C++ element: ``character(:), pointer :: p(:)`` takes its length from
+    // the target on each association (F2018 7.4.4.2), while
+    // ``character(len=l), pointer :: q(:)`` fixes it once at procedure entry
+    // from ``l``.  Neither is a compile-time fact, so neither can be the
+    // element type's ``sizeof``.  ``elem_`` is the byte width for the
+    // runtime-length element marker (``fstring<0>``); it stays 0 for every
+    // other element type, whose width IS ``sizeof(T)``/``_ptr_elem_width``.
+    //
+    // Both fields are stated UNCONDITIONALLY, for every element type: a
+    // CHARACTER pointer crosses the ABI as ``void*`` to this very object, and
+    // the callee may name a different element type for the same bytes (a
+    // ``character(len=*), pointer`` dummy over a ``character(len=5)``
+    // pointer actual reads it through the runtime-length marker).  The
+    // object must therefore describe itself identically under either
+    // spelling, which a per-instantiation field could not.
+    std::size_t elem_ = _ptr_elem_width<T>::value;
+    // Whether ``elem_`` was FIXED by the pointer's own declaration (a LEN
+    // expression — ``character(len=l), pointer``), as opposed to being
+    // established by an association or an ALLOCATE type-spec (the deferred
+    // case).  Only a DEFERRED length type parameter takes the target's length
+    // (F2018 7.4.4.2); a declared one keeps its own across every
+    // association, so the binding must not overwrite it.
+    bool len_bound_ = false;
 
     ptr_array() = default;
     ptr_array(T* data, std::size_t sz) : data_(data), size_(sz) {}
@@ -156,12 +317,47 @@ struct ptr_array {
     // elements between them instead.  Asked here, every such consumer makes
     // the same decision ``flat_elem`` does.
     int elem_stride() const { return stride_; }
+    // The element step of DIMENSION *d* of this association, in elements.
+    // ``steps_`` is the recorded per-dimension association (a strided rank-N
+    // section bind); zeros mean "dense in that dimension", whose step is the
+    // running product of the extents before it — the same formula every
+    // descriptor factory states, so a recorded and a derived answer cannot
+    // disagree about a dense dimension.
+    ptrdiff_t elem_stride(int d) const {
+        if (d < 0 || d >= 7) return 1;
+        if (steps_[d] != 0) return static_cast<ptrdiff_t>(steps_[d]);
+        ptrdiff_t run = 1;
+        for (int k = 0; k < d; ++k) {
+            const int e = extent(k);
+            if (e <= 0) return 0;
+            run *= e;
+        }
+        return run * static_cast<ptrdiff_t>(stride_);
+    }
     // IS_CONTIGUOUS's answer for the object this pointer designates
-    // (F2018 16.9.96).  A whole association is one dense run exactly when
-    // its elements are adjacent — the same fact ``elem_stride`` states for
-    // the I/O path — so ``p => a(1:9:2)`` is not contiguous and a fresh
-    // allocation is.
-    bool contiguous() const { return stride_ == 1; }
+    // (F2018 16.9.96).  Walking the association in array element order, each
+    // dimension's step must be the running product of the extents before it
+    // — the same rule ``fortran_array::contiguous`` states for a descriptor,
+    // because this object IS that descriptor's other spelling.
+    //
+    // A rank-1 association reduces to ``stride_ == 1``, which is what this
+    // used to answer for every case: a rank-N bind recorded only the flat
+    // stride 1, so ``c => b(::2,:)`` was reported contiguous although its
+    // dimension-0 elements are two apart (measured: gap_dg_is_contiguous_2's
+    // ``c => b(::2,:)`` then ``fail_ar (c, .false.)``, STOP 15).
+    bool contiguous() const {
+        long long run = 1;
+        const int _r = ndim_ > 0 ? ndim_ : 1;
+        for (int k = 0; k < _r; ++k) {
+            const long long st =
+                static_cast<long long>(elem_stride(k));
+            if (st != run) return false;
+            const long long e = static_cast<long long>(extent(k));
+            if (e <= 0) return true;   // a zero extent: no elements to split
+            run *= e;
+        }
+        return true;
+    }
     // ── Bounds, for the LBOUND/UBOUND inquiries ───────────────────────
     // A pointer array's own bounds are the ones its allocation/target gave
     // it.  This representation records only the element COUNT, so the
@@ -174,6 +370,28 @@ struct ptr_array {
         if (d > 0 && ndim_ > 0 && d < ndim_) return lbs_[d];
         return lb_;
     }
+
+    // ── The association's ELEMENT WIDTH ───────────────────────────────
+    // ``elem_len()`` is the byte width of ONE element of the object this
+    // pointer designates — the number a CHARACTER association carries as its
+    // LEN type parameter.  For an arithmetic element or a fixed-length
+    // CHARACTER it is the type's own width; for the runtime-length marker it
+    // is the value the association recorded.
+    std::size_t elem_len() const { return _elem_span(); }
+    // The pointer's OWN LEN, fixed once at procedure entry from the
+    // declaration's length expression (``character(len=l), pointer``).  A
+    // declared length parameter never changes across associations
+    // (F2018 7.4.4.2), which is what ``len_bound_`` then states to the
+    // binding below.
+    void set_elem_len(std::size_t n) {
+        if constexpr (_ptr_runtime_char_v<T>) { elem_ = n; len_bound_ = true; }
+    }
+
+    // The CHARACTER view of one element (the runtime-length arm of
+    // ``_elem_at``).  Declared here and defined in fortran_string.h, where
+    // ``fstring_view`` is complete.
+    template<typename U = T, std::enable_if_t<_ptr_runtime_char_v<U>, int> = 0>
+    fstring_view elem_view(const T* at) const;
 
     // ALLOCATE(p(lo:hi)) / a declared bound: ``set_lbound(dim, lo)``.
     // ``dim`` is ZERO-BASED, the convention every other container here uses
@@ -192,13 +410,31 @@ struct ptr_array {
         }
     }
 
-    T& flat_elem(std::size_t i) {
+    // ── Element access: one rule, two shapes ─────────────���────────────
+    // Every accessor below names a FLAT element index and hands back "the
+    // element".  What that object IS depends on the element type:
+    //
+    //   arithmetic / fixed-length CHARACTER   ``T&`` — a reference to storage
+    //                                         whose width is the type's
+    //   runtime-length CHARACTER (``fstring<0>``)
+    //                                         a CHARACTER VIEW over
+    //                                         ``elem_len()`` bytes.  There is
+    //                                         no ``T`` object to refer to: the
+    //                                         elements are packed characters
+    //                                         and the width belongs to the
+    //                                         ASSOCIATION (F2018 7.4.4.2).
+    //
+    // Returning `decltype(auto)` keeps the reference arm byte-for-byte what
+    // it was (every ``p(i) = x`` site still writes the pointee) and gives the
+    // packed arm the value it denotes.  Both arms are asserted against the
+    // same null rule the old accessors stated.
+    decltype(auto) flat_elem(std::size_t i) {
         assert(data_ != nullptr || size_ == 0);
-        return data_[i * static_cast<std::size_t>(stride_)];
+        return _elem_at(i);
     }
-    const T& flat_elem(std::size_t i) const {
+    decltype(auto) flat_elem(std::size_t i) const {
         assert(data_ != nullptr || size_ == 0);
-        return data_[i * static_cast<std::size_t>(stride_)];
+        return _elem_at(i);
     }
 
     // Fortran 1-based () indexing
@@ -220,13 +456,13 @@ struct ptr_array {
         return idx;
     }
 
-    T& operator()(int i) {
+    decltype(auto) operator()(int i) {
         assert(data_ != nullptr || size_ == 0);
-        return data_[(i - lb_) * stride_];
+        return _elem_at(static_cast<std::size_t>(i - lb_));
     }
-    const T& operator()(int i) const {
+    decltype(auto) operator()(int i) const {
         assert(data_ != nullptr || size_ == 0);
-        return data_[(i - lb_) * stride_];
+        return _elem_at(static_cast<std::size_t>(i - lb_));
     }
 
     // Rank-2 indexing ``p(i, j)`` — COLUMN-major, the Fortran order every
@@ -235,15 +471,15 @@ struct ptr_array {
     // which the rank-2 ALLOCATE above sets; dimension 1 keeps ``lb_`` as its
     // lower bound and the higher dimensions are 1-based (this container
     // records one lower bound, exactly as its declaration does).
-    T& operator()(int i, int j) {
+    decltype(auto) operator()(int i, int j) {
         assert(data_ != nullptr || size_ == 0);
-        return data_[((i - lb_) + (j - lbound(1)) * extent(0)) *
-                     stride_];
+        return _elem_at(static_cast<std::size_t>(
+            (i - lb_) + (j - lbound(1)) * extent(0)));
     }
-    const T& operator()(int i, int j) const {
+    decltype(auto) operator()(int i, int j) const {
         assert(data_ != nullptr || size_ == 0);
-        return data_[((i - lb_) + (j - lbound(1)) * extent(0)) *
-                     stride_];
+        return _elem_at(static_cast<std::size_t>(
+            (i - lb_) + (j - lbound(1)) * extent(0)));
     }
 
     // Rank 3+ indexing — the same column-major rule (first subscript varies
@@ -255,16 +491,74 @@ struct ptr_array {
     // recorded lower bound is ``lb_``; the higher ones are 1-based, exactly
     // as the rank-2 overload states.
     template<typename... Rest>
-    T& operator()(int i, int j, int k, Rest... rest) {
+    decltype(auto) operator()(int i, int j, int k, Rest... rest) {
         assert(data_ != nullptr || size_ == 0);
-        return data_[_flat_index(i, j, k, rest...) *
-                     static_cast<std::size_t>(stride_)];
+        return _elem_at(_flat_index(i, j, k, rest...));
     }
     template<typename... Rest>
-    const T& operator()(int i, int j, int k, Rest... rest) const {
+    decltype(auto) operator()(int i, int j, int k, Rest... rest) const {
         assert(data_ != nullptr || size_ == 0);
-        return data_[_flat_index(i, j, k, rest...) *
-                     static_cast<std::size_t>(stride_)];
+        return _elem_at(_flat_index(i, j, k, rest...));
+    }
+
+    // The width of ONE element of the association, in bytes.  Asked once,
+    // here, so every consumer (element addressing, I/O, LEN, ALLOCATE) reads
+    // the same answer — the rule ``char_array_elem_len`` states for the
+    // descriptor spelling of the same array.
+    std::size_t _elem_span() const {
+        if constexpr (_ptr_runtime_char_v<T>) return elem_;
+        else return _ptr_elem_width<T>::value ? _ptr_elem_width<T>::value
+                                              : sizeof(T);
+    }
+    // The ELEMENT OFFSET from ``data_`` for a FLAT (column-major) index.
+    //
+    // A DENSE association is one arithmetic run: element *i* sits ``stride_``
+    // elements further on, which is what every association this container
+    // made before strided rank-N binds needs.  An association with RECORDED
+    // per-dimension steps (``steps_``) is not one run — ``c => b(::1,::2)``
+    // visits every element of a column and then skips to the one two columns
+    // on — so the flat index is decomposed over the recorded extents and
+    // folded with those steps instead.  One implementation, so the element
+    // accessors, ``flat_elem`` and the descriptor bridge cannot disagree
+    // about which element an index names.
+    ptrdiff_t _flat_off(std::size_t i) const {
+        bool recorded = false;
+        for (int k = 0; k < 7; ++k)
+            if (steps_[k] != 0) { recorded = true; break; }
+        if (!recorded)
+            return static_cast<ptrdiff_t>(i) *
+                   static_cast<ptrdiff_t>(stride_);
+        ptrdiff_t off = 0;
+        std::size_t rem = i;
+        const int r = ndim_ > 0 ? ndim_ : 1;
+        for (int k = 0; k < r; ++k) {
+            const std::size_t e =
+                static_cast<std::size_t>(extent(k) > 0 ? extent(k) : 1);
+            off += static_cast<ptrdiff_t>(rem % e) * elem_stride(k);
+            rem /= e;
+        }
+        return off;
+    }
+    // The BYTE distance from element 0 to element *i*: ``stride_`` element
+    // steps, each ``_elem_span()`` bytes wide.  For a compiled-width element
+    // this is exactly the old ``data_[i * stride_]``.
+    std::size_t _flat_byte_off(std::size_t i) const {
+        return static_cast<std::size_t>(_flat_off(i))
+               * static_cast<std::size_t>(_elem_span());
+    }
+    // Flat element *i*, in the shape its element type states (see the
+    // element-access comment above).
+    decltype(auto) _elem_at(std::size_t i) {
+        if constexpr (_ptr_runtime_char_v<T>)
+            return elem_view(data_ + _flat_byte_off(i));
+        else
+            return (data_[_flat_off(i)]);
+    }
+    decltype(auto) _elem_at(std::size_t i) const {
+        if constexpr (_ptr_runtime_char_v<T>)
+            return elem_view(data_ + _flat_byte_off(i));
+        else
+            return static_cast<const T&>(data_[_flat_off(i)]);
     }
 
     // Section notation over the pointer-array view: ``p({2, 3})`` is the
@@ -366,6 +660,10 @@ struct ptr_array {
     f2c::arrs_section<T, 3> operator()(A1 x1, A2 x2,
                                        std::initializer_list<int> x3) const;
 
+    // Iteration over ELEMENTS.  For a compiled-width element the pointer
+    // arithmetic is the storage's own; a runtime-length association packs its
+    // elements, so the range walk goes through the element accessor (the same
+    // range-for spelling that already reached this container).
     T* begin() { return data_; }
     T* end() { return data_ + size_; }
     const T* begin() const { return data_; }
@@ -392,8 +690,31 @@ struct ptr_array {
     // via the implicit conversion of ``v``): a scalar of an incompatible type
     // resolves elsewhere and is a loud build failure, not a silent
     // reinterpretation.
-    ptr_array& operator=(const T& v) {
+    //
+    // The runtime-length element type has no such value: its ``T`` is the
+    // zero-width marker, and what a whole-array CHARACTER assignment stores
+    // is a CHARACTER, padded/truncated to the association's element length
+    // (F2018 10.2.1.3).  That family is stated separately below; this one
+    // stops applying when the element type is the marker, so neither spelling
+    // silently answers for the other.
+    template<typename U = T, std::enable_if_t<!_ptr_runtime_char_v<U>, int> = 0>
+    ptr_array& operator=(const _ptr_nondeduced_t<U>& v) {
         for (std::size_t i = 0; i < size_; ++i) flat_elem(i) = v;
+        return *this;
+    }
+
+    // Whole-array CHARACTER assignment to a runtime-length association:
+    // ``p = 'xyz'`` writes every element the association holds, each one
+    // padded/truncated to ``elem_len()``.  The element accessor hands back a
+    // view over exactly those bytes, and the view's own assignment is the
+    // CHARACTER assignment rule — one implementation, not a second copy of
+    // it.  Operands that ARE array values (they materialize) belong to the
+    // element-wise family below, hence the exclusion.
+    template<typename V,
+             std::enable_if_t<_ptr_runtime_char_v<T>
+                              && !_ptr_has_to_arr_v<V>, int> = 0>
+    ptr_array& operator=(const V& v) {
+        for (std::size_t i = 0; i < size_; ++i) _elem_at(i) = v;
         return *this;
     }
 
@@ -409,7 +730,17 @@ struct ptr_array {
     // gap_dg_auto_pointer_array_result_1).  Defined in array_v2.h, where
     // ``arr`` is complete — the same arrangement the section accessor above
     // uses.
-    f2c::arr<T, 1> to_arr() const;
+    //
+    // TWO element types are possible, and the runtime-length one cannot
+    // materialize as ``arr<fstring<0>>`` (a zero-width CHARACTER is not the
+    // materialization of anything): the value of such an element is the
+    // CHARACTER it designates, so the materialized rank-1 array holds
+    // CHARACTER VALUES of their own lengths — ``fstring_dyn``, exactly as
+    // ``fstrs_view::to_arr`` states for the same array.  That is also what
+    // lets every shared array operator (``==``, ``SUM``, ``WRITE``) reach a
+    // runtime-length pointer by the route it already uses for
+    // ``character(len=*), dimension(:)``.  The choice is ``_ptr_to_arr_type``.
+    typename _ptr_to_arr_type<T>::type to_arr() const;
 
     // The container's own RANK — the constant every array-shaped type states
     // (``arr``, ``fortran_array``, a section), so a helper that must answer
@@ -417,14 +748,55 @@ struct ptr_array {
     static constexpr int _f2c_rank = 1;
 
     // Fortran array constructor assignment: p = {1.0, 2.0, 3.0}
+    // Fortran array constructor assignment: p = {1.0, 2.0, 3.0}
     ptr_array& operator=(std::initializer_list<T> il) {
-        if (owns_) delete[] data_;
+        if (owns_ && data_) { delete[] data_; data_ = nullptr; }
         size_ = il.size();
         data_ = new (std::nothrow) T[size_]();
         assoc_ = true;
         owns_ = data_ != nullptr;
         if (data_) {
             std::copy(il.begin(), il.end(), data_);
+        }
+        return *this;
+    }
+
+    // The same statement for a runtime-length association.  A constructor
+    // states the elements themselves, so each value keeps its OWN length —
+    // the width recorded is the widest, which is the only one the values
+    // state among themselves — and the storage is packed at that width.
+    template<typename U,
+             std::enable_if_t<
+                 _ptr_runtime_char_v<T> && _ptr_elem_like_v<T, U>, int> = 0>
+    ptr_array& operator=(std::initializer_list<U> il) {
+        if (owns_ && data_) { delete[] data_; data_ = nullptr; }
+        size_ = il.size();
+        if constexpr (_ptr_runtime_char_v<T>) {
+            // The width is the WIDEST value (Fortran requires every value of a
+            // CHARACTER array constructor to be conformable with the declared
+            // type, which the constructor's own type-spec states; absent one,
+            // this is the only width the values state among themselves).
+            std::size_t w = 0;
+            for (const auto& v : il) {
+                const std::size_t vw = static_cast<std::size_t>(
+                    _ptr_elem_width<std::decay_t<decltype(v)>>::value
+                        ? _ptr_elem_width<std::decay_t<decltype(v)>>::value
+                        : sizeof(std::decay_t<decltype(v)>));
+                if (vw > w) w = vw;
+            }
+            if (!len_bound_) elem_ = w;
+            const std::size_t bytes = size_ * (elem_ ? elem_ : 1);
+            data_ = bytes ? new (std::nothrow) T[bytes]() : nullptr;
+            owns_ = data_ != nullptr;
+            assoc_ = true;
+            if (data_) std::memset(static_cast<void*>(data_), ' ', bytes);
+            std::size_t i = 0;
+            for (const auto& v : il) _elem_at(i++) = v;
+        } else {
+            data_ = new (std::nothrow) T[size_]();
+            assoc_ = true;
+            owns_ = data_ != nullptr;
+            if (data_) std::copy(il.begin(), il.end(), data_);
         }
         return *this;
     }
@@ -450,9 +822,31 @@ struct ptr_array {
     // DISASSOCIATED pointer (or one whose extent the value exceeds) takes
     // new storage; Fortran requires conformability for the in-place case.
     template<typename V,
-             typename = decltype(std::declval<const V&>().to_arr())>
+             std::enable_if_t<!_ptr_runtime_char_v<T>
+                              && _ptr_has_to_arr_v<V>, int> = 0>
     ptr_array& operator=(const V& v) {
         assign_elements(v.to_arr());
+        return *this;
+    }
+
+    // The same statement for a runtime-length association.  The destination
+    // elements are CHARACTER VIEWS over packed bytes, not storage objects, so
+    // the shared element-store rule cannot serve them: a view's own
+    // ``operator=`` is what writes characters (binding the view instead would
+    // rebind a temporary and write nothing — measured for
+    // ``ptr_array<fstring_view>``, see ``_elem_is_view`` in array_v2.h).  The
+    // write therefore goes through that assignment, element by element, and
+    // the source is materialized first so an overlapping operand
+    // (``p = p``) is evaluated in full before the destination is defined
+    // (F2018 10.2.1.3 with 7.2.1.3).
+    template<typename V,
+             std::enable_if_t<_ptr_runtime_char_v<T>
+                              && _ptr_has_to_arr_v<V>, int> = 0>
+    ptr_array& operator=(const V& v) {
+        const auto a = v.to_arr();
+        const std::size_t n = static_cast<std::size_t>(a.capacity());
+        const std::size_t m = n < size_ ? n : size_;
+        for (std::size_t i = 0; i < m; ++i) _elem_at(i) = a.data()[i];
         return *this;
     }
 
@@ -521,14 +915,39 @@ struct ptr_array {
     // a pointer, where the same program's ALLOCATABLE reports a positive
     // value).  The old storage is released and replaced, as before.
     int resize(std::size_t n) {
-        if (owns_) delete[] data_;
-        data_ = new (std::nothrow) T[n]();
-        size_ = data_ ? n : 0;
-        assoc_ = true;
-        owns_ = data_ != nullptr;
+        if (owns_ && data_) { delete[] data_; data_ = nullptr; }
+        if constexpr (_ptr_runtime_char_v<T>) {
+            // The elements are PACKED CHARACTERS, so the buffer is
+            // ``n * width`` bytes.  ALLOCATE states the SHAPE first and the
+            // type-spec's length afterwards (``resize`` then
+            // ``resize_each``), so a first allocation has no width yet and
+            // takes one byte per element — ``resize_each`` will re-shape it.
+            // A pointer that already carries a width (a declared LEN, or a
+            // re-ALLOCATE) allocates at that width here.
+            const std::size_t w = elem_ ? elem_ : 1;
+            data_ = n ? new (std::nothrow) T[n * w]() : new (std::nothrow) T[0]();
+            size_ = n;
+            assoc_ = true;
+            owns_ = data_ != nullptr;
+            if (data_ && elem_) std::memset(static_cast<void*>(data_), ' ', n * elem_);
+        } else {
+            data_ = new (std::nothrow) T[n]();
+            size_ = data_ ? n : 0;
+            assoc_ = true;
+            owns_ = data_ != nullptr;
+        }
         stride_ = 1;   // fresh storage is contiguous
         lb_ = 1;   // a fresh allocation has the default lower bound
         for (int k = 0; k < 7; ++k) lbs_[k] = 1;
+        // The SHAPE is the new association's, not the previous one's.  A
+        // rank-N association recorded extents; ALLOCATE(p(n)) replaces it
+        // with a rank-1 object of extent n (F2018 9.7.1.2), so a stale
+        // ``ndim_``/``ext_`` would answer SIZE from the array this pointer no
+        // longer designates (measured: gap_dg_auto_char_dummy_array_1's
+        // ``ptr => t`` followed by ``allocate(ptr(3))``, where SIZE still
+        // answered the target's 2).
+        ndim_ = 1;
+        ext_[0] = static_cast<int>(size_);
         return owns_ ? 0 : 1;
     }
 
@@ -540,6 +959,24 @@ struct ptr_array {
     // association may be strided, so the walk goes through ``flat_elem`` — the
     // same element addressing every other operation here uses.
     void resize_each(std::size_t n) {
+        if constexpr (_ptr_runtime_char_v<T>) {
+            // ALLOCATE(CHARACTER(LEN=n) :: p(m)) — the type-spec's element
+            // length, which for a runtime-length association IS the
+            // association's own width (F2018 9.7.1.2: the length belongs to
+            // the ALLOCATABLE object, not to any element).  The shape was
+            // stated first, when the width was still unknown, so the storage
+            // is re-shaped here to ``size_ * n`` bytes.
+            if (elem_ != n) {
+                const std::size_t keep = size_;
+                if (owns_ && data_) { delete[] data_; data_ = nullptr; }
+                const std::size_t bytes = keep * n;
+                data_ = bytes ? new (std::nothrow) T[bytes]() : nullptr;
+                owns_ = data_ != nullptr;
+                elem_ = n;
+            }
+            if (data_) std::memset(static_cast<void*>(data_), ' ', size_ * n);
+            return;
+        }
         for (std::size_t i = 0; i < size_; ++i) flat_elem(i).resize(n);
     }
 
@@ -599,6 +1036,9 @@ struct ptr_array {
         assoc_ = false;
         owns_ = false;
         stride_ = 1;
+        // A disassociated pointer designates no object, so it has no shape
+        // to report — the same reason ``size_`` goes to zero.
+        ndim_ = 0;
     }
 
     // Fortran DEALLOCATE — frees only what ``resize`` allocated.  A pointer
@@ -631,14 +1071,44 @@ struct ptr_array {
         stride_ = 1;
     }
 
+    // Fortran array pointer to an ASSUMED-LENGTH CHARACTER array — the
+    // (buffer, element length, shape) view an assumed-length / assumed-shape
+    // CHARACTER dummy is bound as (``fstrs_view``).  The pointer's LEN is the
+    // TARGET's (F2018 7.4.4.2), so the association takes the view's element
+    // length and shape; the target's storage is packed characters of exactly
+    // that width, which is what the runtime-length element arm addresses.
+    // Declared here (where the binding lives) and DEFINED in fortran_string.h,
+    // where the view is complete — the same arrangement ``to_arr`` uses.
+    template<typename U = T, std::enable_if_t<_ptr_runtime_char_v<U>, int> = 0>
+    void bind_to(const fstrs_view& target);
+
     // Fortran array pointer to array: p => arr  →  p.bind_to(arr)
-    template<int N>
-    void bind_to(arr<T, N>& target) {
-        data_ = target.data();
+    //
+    // The target's element type need not be this container's: a CHARACTER
+    // pointer's LEN is the ASSOCIATION's (F2018 7.4.4.2), so a
+    // ``character(len=:), pointer :: p(:)`` binds a ``character(len=10)``
+    // target.  What is required of it is that its elements ARE their
+    // characters (``_ptr_elem_like``) — an array of OWNING strings keeps its
+    // characters outside its element slots and cannot be addressed by a
+    // stride at all, which stays a loud build failure.
+    template<int N, typename U,
+             std::enable_if_t<
+                 _ptr_elem_like_v<T, U>, int> = 0>
+    void bind_to(arr<U, N>& target) {
         size_ = static_cast<std::size_t>(target.capacity());
         assoc_ = true;
         owns_ = false;
         stride_ = 1;
+        if constexpr (_ptr_runtime_char_v<T>) {
+            // Packed characters at the TARGET's width, which its element type
+            // states — unless this pointer's own declaration fixed the length
+            // (only a DEFERRED type parameter takes the target's).
+            if (!len_bound_)
+                elem_ = static_cast<std::size_t>(_ptr_elem_width<U>::value);
+            data_ = _ptr_bind_base<T>(const_cast<U*>(target.data()));
+        } else {
+            data_ = _ptr_bind_base<T>(target.data());
+        }
         // F2018 9.7.1.2: a whole-array target gives the pointer the TARGET's
         // bounds, so ``ap => a`` on ``a(100:104)`` makes ap(100) the same
         // element a(100) is.  A SECTION target does not come through here —
@@ -663,21 +1133,45 @@ struct ptr_array {
     // its extent ``extent(k)``; constrained on exactly those, so it cannot
     // capture a scalar.  Kept apart from the ``data()`` overload because
     // this header is included before the descriptor's.
+    //
+    // The target's ELEMENT type need not be this container's: a CHARACTER
+    // pointer's LEN is the ASSOCIATION's (F2018 7.4.4.2), so
+    // ``character(len=:), pointer :: p(:)`` binds a ``character(len=10)``
+    // target — packed characters either way, at the TARGET's width.  What
+    // cannot be bound is a target whose storage is not packed characters at
+    // all (an array of OWNING strings, whose elements sit ``sizeof(string)``
+    // apart with their characters somewhere else entirely): the constraint
+    // below admits only packed CHARACTER element types, so that case stays a
+    // loud build failure rather than a silently wrong stride.
     template <typename Arr,
               typename = decltype(std::declval<Arr&>().base()),
-              typename = decltype(std::declval<const Arr&>().extent(0))>
+              typename = decltype(std::declval<const Arr&>().extent(0)),
+              typename = std::enable_if_t<
+                  !_ptr_runtime_char_v<T>
+                  || _ptr_is_packed_char_v<std::decay_t<
+                         decltype(std::declval<Arr&>().base()[0])>>>>
     void bind_to(Arr& target) {
-        data_ = target.base();
-        size_ = static_cast<std::size_t>(target.extent(0));
-        assoc_ = true;
-        owns_ = false;
-        stride_ = 1;
         // A descriptor-shaped target states its own rank (``_f2c_rank``, the
         // constant every array representation carries); without it the
         // binding recorded only the flat element count.
         using _At = std::decay_t<Arr>;
+        using _Ae = std::decay_t<decltype(std::declval<Arr&>().base()[0])>;
         int _e[7] = {0, 0, 0, 0, 0, 0, 0};
         const int _r = _rank_of<_At>();
+        size_ = static_cast<std::size_t>(target.extent(0));
+        assoc_ = true;
+        owns_ = false;
+        stride_ = 1;
+        if constexpr (_ptr_runtime_char_v<T>) {
+            // The width is the TARGET's — unless this pointer's own
+            // declaration FIXED it (``len_bound_``), because only a DEFERRED
+            // length type parameter takes the target's (F2018 7.4.4.2).
+            if (!len_bound_) elem_ = _ptr_src_elem_width<_At>::get(
+                target, static_cast<_Ae*>(nullptr));
+            data_ = _ptr_bind_base<T>(target.base());
+        } else {
+            data_ = _ptr_bind_base<T>(target.base());
+        }
         for (int k = 0; k < _r && k < 7; ++k) {
             _e[k] = target.extent(k);
             lbs_[k] = target.lbound(k);
@@ -698,13 +1192,29 @@ struct ptr_array {
               typename = decltype(std::declval<const Arr&>().data()),
               typename = decltype(std::declval<const Arr&>().capacity()),
               typename = decltype(std::declval<const Arr&>().extent(0)),
-              typename = std::enable_if_t<(std::decay_t<Arr>::_f2c_rank > 0)>>
+              typename = std::enable_if_t<(std::decay_t<Arr>::_f2c_rank > 0)>,
+              typename = std::enable_if_t<
+                  !_ptr_runtime_char_v<T>
+                  || _ptr_is_packed_char_v<std::decay_t<
+                         decltype(std::declval<const Arr&>().data()[0])>>>>
     void bind_to(Arr& target) {
-        data_ = const_cast<T*>(target.data());
+        using _At = std::decay_t<Arr>;
+        using _Ae = std::decay_t<decltype(std::declval<const Arr&>().data()[0])>;
         size_ = static_cast<std::size_t>(target.capacity());
         owns_ = false;
         stride_ = 1;
         lb_ = 1;
+        if constexpr (_ptr_runtime_char_v<T>) {
+            // Same rule as the descriptor overload above: the width belongs
+            // to the association, and the TARGET states its own.
+            if (!len_bound_) elem_ = _ptr_src_elem_width<_At>::get(
+                target, static_cast<_Ae*>(nullptr));
+            data_ = _ptr_bind_base<T>(const_cast<_Ae*>(target.data()));
+            assoc_ = size_ > 0 || target.data() != nullptr;
+        } else {
+            data_ = _ptr_bind_base<T>(const_cast<_Ae*>(target.data()));
+            assoc_ = size_ > 0 || target.data() != nullptr;
+        }
         int _e[7] = {0, 0, 0, 0, 0, 0, 0};
         constexpr int _r = std::decay_t<Arr>::_f2c_rank;
         for (int k = 0; k < _r && k < 7; ++k) {
@@ -729,6 +1239,21 @@ struct ptr_array {
                   decltype(std::declval<const part_ref_view<Base, Acc>&>()
                                .flat_elem(0))>, T>>>
     void bind_to(const part_ref_view<Base, Acc>& target);
+
+    // Fortran array pointer to a SUBSTRING designator over an array section
+    // (``p => a(:)(2:3)``).  The pointee is one CHARACTER WINDOW inside each
+    // selected element (F2018 R918 with 9.7.1), so the association is a
+    // STRIDED view of the base's storage: the first window's address, the
+    // window's own width, and the distance between two consecutive windows
+    // — which is the base element's width whenever the windows are narrower
+    // than their elements (``a(:)(2:3)`` over ``character(4)`` is 2 bytes at
+    // a 4-byte stride).  The window view states all three through the
+    // interface it already offers the I/O runtime (``data()``/``capacity()``
+    // per element), so no second model of a substring is introduced.
+    // Declared here and DEFINED in fortran_string.h, where the view is
+    // complete — the same arrangement ``to_arr`` uses.
+    template <typename S>
+    void bind_to(const elem_substr_view<S>& target);
 
     // Fortran array pointer to another POINTER ARRAY: ``q => p``.  A pointer
     // array denotes its TARGET, so the binding takes the target's buffer and
@@ -807,6 +1332,7 @@ struct ptr_array {
         assoc_ = false;
         owns_ = false;
         stride_ = 1;
+        ndim_ = 0;
     }
 
     // Fortran array slice view: p(2:4) → p.slice({2, 4}) returns slice_view.
@@ -862,9 +1388,18 @@ struct ptr_array {
     // Record the shape an association gives the pointer.  F2018 9.7.1.2: a
     // pointer's bounds ARE its target's bounds, so a rank-N target states N
     // extents and the container stops answering "rank 1".
+    //
+    // The per-dimension STEPS are cleared here: they belong to the association
+    // being replaced.  A ``ptr_array`` is rebound many times in a program
+    // (``c => b(::2,:)`` then ``c => d``), and a stale step would make the
+    // second association address the wrong elements and report the wrong
+    // contiguity.  Every binder states its shape through this one function
+    // AFTER setting its steps, so declaration order is the rule and there is
+    // no path that records a shape without also stating its steps.
     void set_shape(int ndim, const int* ext) {
         ndim_ = (ndim > 0 && ndim <= 7) ? ndim : 0;
         for (int k = 0; k < ndim_; ++k) ext_[k] = ext[k];
+        for (int k = 0; k < 7; ++k) steps_[k] = 0;
     }
     int dims() const { return 1; }
     int shape_at(int i) const { return i == 0 ? static_cast<int>(size_) : 0; }

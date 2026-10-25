@@ -284,7 +284,8 @@ class CrossFileIncludePass(Pass):
             return
         referenced: Set[str] = set()
         for hu in units:
-            for cpp_type in (type_decls.get((file_id, hu.name), {}) or {}).values():
+            for cpp_type in (type_decls.get(
+                    (file_id, (hu.name or "").lower()), {}) or {}).values():
                 collect_named_type_names(cpp_type, referenced)
         if not referenced:
             return

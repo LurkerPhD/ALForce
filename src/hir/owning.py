@@ -213,6 +213,45 @@ def member_base_is_polymorphic(target: Any, lookup: Any,
     return False
 
 
+def selector_is_pointer(selector: Any, lookup: Any,
+                        member_is_pointer: Any = None) -> bool:
+    """Whether a construct SELECTOR has the POINTER attribute.
+
+    This decides WHAT the associate name is associated with, and it is not a
+    detail: F2018 19.5.1.6 — "If a selector has the POINTER attribute, it
+    shall be associated; the associate name is associated with the TARGET of
+    the pointer and does not have the POINTER attribute."  An associate name
+    bound to the selector OBJECT therefore tracks the pointer, so a later
+    ``p => other`` re-points it too; one bound to the TARGET keeps denoting
+    what was designated at construct entry.  Measured (gap_dg_pr88688): the
+    program re-points ``tp%ptr`` between the selector and the use, and the
+    associate name followed the re-association, so ``i`` kept 3 and ``j``
+    became 7 — gfortran reports the opposite, and the standard says why.
+
+    The question is about the DECLARATION, never the resolved expression
+    type: a reference to a pointer denotes its pointee, so the value type of
+    ``p`` and of a plain object of the same type are identical.
+
+    ``lookup(name)`` reaches the symbol table for a named selector.  A
+    member-chain selector (``x%comp``) has no symbol of its own — its
+    declaration is the component statement — so the caller supplies
+    ``member_is_pointer(base, member)``, which answers about the base
+    DESIGNATOR the reference spells.  Answers False when the declaration
+    cannot be reached: an unknown object is not a pointer, and the caller
+    keeps the plain association rather than acting on a guess.
+    """
+    from src.hir.nodes import HirMemberAccess, HirVariable
+
+    if isinstance(selector, HirVariable):
+        sym = lookup(selector.name.lower()) if lookup is not None else None
+        return bool(sym is not None
+                    and getattr(sym, 'is_f90_pointer', False))
+    if isinstance(selector, HirMemberAccess) and member_is_pointer is not None:
+        return bool(member_is_pointer(getattr(selector, 'target', None),
+                                      getattr(selector, 'member', '') or ''))
+    return False
+
+
 def is_assumed_shape_decl(sym: Any) -> bool:
     """Whether a ``:`` dimension on *sym* is an ASSUMED shape, not a deferred one.
 

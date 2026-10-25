@@ -1927,9 +1927,14 @@ def _defined_io_write(stmt: HirIoStmt, ctx: LowerContext, fmt: str,
             # call with, and guessing one would emit a call into a function
             # of the wrong shape.
             return None
+    # ``_static_specific`` is the procedure a DIRECT transfer calls.  It is
+    # empty exactly when the generic's specific is DEFERRED, and the three
+    # sites below that need it are all gated on ``_binding is None`` — the
+    # same fact, stated once here so the type checker can see it too.
+    _static_specific = "" if _binding is not None else (specific or "")
     module = ("" if _binding is not None
               else _module_proc_owner(
-                  specific, ctx,
+                  _static_specific, ctx,
                   declaring_module=(ctx.struct_modules or {}).get(type_name,
                                                                  '')))
     obj = lower_expr(item, ctx)
@@ -1954,7 +1959,7 @@ def _defined_io_write(stmt: HirIoStmt, ctx: LowerContext, fmt: str,
     _dtv_poly = (_defined_io_iface_dtv_is_polymorphic(
         (getattr(_binding, 'iface', '') or '').lower(), ctx)
         if _binding is not None
-        else _defined_io_dtv_is_polymorphic(specific, module, ctx))
+        else _defined_io_dtv_is_polymorphic(_static_specific, module, ctx))
     # A DEFERRED binding's dispatch reads the DTV's dynamic type, so the item
     # must BE a polymorphic descriptor — the thing that carries a tag.  A
     # non-polymorphic item of such a type is a program with no implementor at
@@ -2018,7 +2023,7 @@ def _defined_io_write(stmt: HirIoStmt, ctx: LowerContext, fmt: str,
                                              tagged=True, actual_cpp_type=t)
         _obj_is_arg = True
     _dtio = CppDefinedIoWriteStmt(
-        proc_symbol=(_module_symbol(module, specific)
+        proc_symbol=(_module_symbol(module, _static_specific)
                      if _binding is None else ""),
         # The deferred case: the DTV descriptor itself is what the runtime's
         # table is keyed by, so the SAME object that crosses as the first

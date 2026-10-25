@@ -13,7 +13,7 @@ path that emitted the call itself would be a second ABI authority.
 """
 
 from __future__ import annotations
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from src.cpp_ir.cpp_types import (
     CppArrayType, CppFundamentalType, CppNamedType, CppType,
@@ -149,6 +149,97 @@ def is_finalizable_type(ctx: Any, type_name: str) -> bool:
 # Local objects at procedure exit
 # ═══════════════════════════════════════════════════════════════════
 
+def finalizable_entities(decls: Any, ctx: Any = None
+                         ) -> List[Tuple[str, CppType, bool, int]]:
+    """The entries of *decls* whose scope end finalizes them.
+
+    *decls* is a sequence of declaration ``HirSymbol`` snapshots — the
+    ``variables`` of a ``HirDeclaration``, or the list a ``HirBlockEnd``
+    carries.  The RULE is scope-independent and stated once here, so the
+    unit exit and a BLOCK construct's termination cannot answer it
+    differently:
+
+    * SAVE / COMMON / EQUIVALENCE storage outlives the scope;
+    * PARAMETER names a constant, which has no storage to finalize;
+    * POINTER is not finalizable (its target is);
+    * anything that is not a derived type is not finalizable.
+
+    The ATTRIBUTE tests read the merged symbol table when *ctx* offers one,
+    falling back to the declaration snapshot.  That order matters: the
+    snapshot is what the bridge built from the declaration statement, while
+    flags like SAVE are conferred by later statements (a ``SAVE`` statement,
+    a DATA statement, ``-fno-automatic``) and recorded on the table's
+    symbol — reading the snapshot alone would finalize storage that
+    outlives the scope.
+
+    Returns ``(name, ctype, is_allocatable, rank)`` per entry, in the order
+    given; the caller states the rank-selected final subroutine and, for an
+    ALLOCATABLE entry, the ``allocated`` guard.
+
+    The TYPE and the RANK come from the merged symbol when there is one: a
+    declaration snapshot is what the bridge built from the declaration
+    statement, and the later resolution passes write their answers to the
+    table (``CharLenResolutionPass`` says so at its own site).  A snapshot is
+    the fallback for a name the table does not hold.
+    """
+    symtab = getattr(ctx, 'global_symbols', None) if ctx is not None else None
+    out: List[Tuple[str, CppType, bool, int]] = []
+    for sym in decls or []:
+        name = (sym.name or '').lower()
+        if not name:
+            continue
+        merged = symtab.lookup_current(name) if symtab is not None else None
+
+        def field(attr: str, _m: Any = merged, _s: Any = sym) -> Any:
+            v = getattr(_m, attr, None) if _m is not None else None
+            return v if v is not None else getattr(_s, attr, None)
+
+        def attr(flag: str, _m: Any = merged, _s: Any = sym) -> bool:
+            return bool(getattr(_m, flag, False) or getattr(_s, flag, False))
+
+        ctype = field('cpp_type')
+        if ctype is None or is_void_cpp_type(ctype):
+            continue
+        if (attr('is_save') or attr('is_common') or attr('is_equivalence')
+                or attr('is_parameter') or attr('is_f90_pointer')):
+            continue
+        if not isinstance(descriptor_element_type(ctype), CppNamedType):
+            continue
+        out.append((name, ctype, attr('is_allocatable'),
+                    len(field('dimensions') or [])))
+    return out
+
+
+def block_scoped_names(hu: HirUnit) -> Set[str]:
+    """The names whose storage a BLOCK construct, not the unit, closes.
+
+    A ``HirBlockEnd`` lists the entities its construct declared; the union
+    over the unit's body is therefore the set of names the UNIT's own exit
+    must NOT finalize — their scope ended earlier, at the construct's
+    termination, and finalizing them again would run a second time on an
+    object that no longer exists (F2018 9.7.3.2 puts each finalization at
+    ONE scope end, the innermost one the entity belongs to).
+
+    Walked through the shared body-attribute authority so a BLOCK inside an
+    IF/DO/SELECT body is found exactly like a top-level one.
+    """
+    from src.hir.nodes import CONSTRUCT_BODY_ATTRS, HirBlockEnd
+
+    out: Set[str] = set()
+
+    def walk(stmts: Any) -> None:
+        for s in stmts or []:
+            if isinstance(s, HirBlockEnd):
+                out.update((v.name or '').lower() for v in s.variables or [])
+            for attr in CONSTRUCT_BODY_ATTRS:
+                body = getattr(s, attr, None)
+                if isinstance(body, list):
+                    walk(body)
+
+    walk(getattr(hu, 'body', None))
+    return out
+
+
 def finalizable_locals(hu: HirUnit) -> List[Tuple[str, CppType, bool, int]]:
     """The unit's local objects that are finalized when its scope ends.
 
@@ -159,6 +250,9 @@ def finalizable_locals(hu: HirUnit) -> List[Tuple[str, CppType, bool, int]]:
       procedure returns (its storage belongs to the caller);
     * the function RESULT — the caller owns the result object; it is
       finalized by the statement that consumes it, not on return;
+    * an entity a BLOCK construct declared — its scope ended at the
+      construct's termination, where ``block_end_finalization`` states the
+      calls (``block_scoped_names``);
     * SAVE / COMMON / EQUIVALENCE storage — it outlives the scope;
     * POINTER — a pointer is not finalizable (its target is).
 
@@ -170,28 +264,17 @@ def finalizable_locals(hu: HirUnit) -> List[Tuple[str, CppType, bool, int]]:
     params = {p.name.lower() for p in (hu.params or []) if p.name}
     if hu.kind == HirUnitKind.FUNCTION:
         params.add((hu.result_name or hu.name or '').lower())
-    entries = []
+    block_names = block_scoped_names(hu)
+    decls: List[Any] = []
     for stmt in hu.body or []:
         if not isinstance(stmt, HirDeclaration):
             continue
         for sym in stmt.variables or []:
-            name = (sym.name or '').lower()
-            ctype = getattr(sym, 'cpp_type', None)
-            if not name or name in params or ctype is None \
-                    or is_void_cpp_type(ctype):
+            if (sym.name or '').lower() in params:
                 continue
-            if (getattr(sym, 'is_save', False)
-                    or getattr(sym, 'is_common', False)
-                    or getattr(sym, 'is_equivalence', False)
-                    or getattr(sym, 'is_parameter', False)
-                    or getattr(sym, 'is_f90_pointer', False)):
-                continue
-            if not isinstance(descriptor_element_type(ctype), CppNamedType):
-                continue
-            entries.append((name, ctype,
-                            bool(getattr(sym, 'is_allocatable', False)),
-                            len(getattr(sym, 'dimensions', None) or [])))
-    return entries
+            decls.append(sym)
+    return [e for e in finalizable_entities(decls)
+            if e[0] not in block_names]
 
 
 def scope_exit_finalization(
@@ -216,8 +299,51 @@ def scope_exit_finalization(
     """
     if hu.kind == HirUnitKind.PROGRAM:
         return []
+    return _finalize_entries(finalizable_locals(hu), ctx, call_lowerer)
+
+
+def block_end_finalization(
+        stmt: Any, ctx: Any,
+        call_lowerer: Callable[..., Optional[List[CppStatement]]]
+        ) -> List[CppStatement]:
+    """Statements a BLOCK construct's termination owes (F2018 9.7.3.2(3)).
+
+    "A nonpointer nonallocatable local variable of a BLOCK construct is
+    finalized immediately before it would become undefined due to
+    termination of the BLOCK construct."  *stmt* is the ``HirBlockEnd``
+    marker the bridge placed at that point, carrying the construct's own
+    declaration entities; which of them the rule finalizes, and how, is
+    ``finalizable_entities`` — the same predicate the unit exit reads.
+
+    The same reversal applies, and for the same reason (each entity's own
+    scope ends at this one point, and the standard leaves their relative
+    order processor-dependent while the components of one entity are not).
+
+    Restrictions of this landing, each a case not yet demanding it: the
+    construct is exited by FALL-THROUGH.  A RETURN or a GOTO that leaves
+    the construct jumps past the marker, so an entity it skips is not
+    finalized on that path — the full rule would place the same calls on
+    every exit edge (including a DO loop's CYCLE/EXIT), which is a
+    control-flow question this marker does not answer.
+    """
+    if not getattr(stmt, 'variables', None):
+        return []
+    return _finalize_entries(finalizable_entities(stmt.variables, ctx),
+                             ctx, call_lowerer)
+
+
+def _finalize_entries(entries: List[Tuple[str, CppType, bool, int]],
+                      ctx: Any,
+                      call_lowerer: Callable[..., Optional[List[CppStatement]]]
+                      ) -> List[CppStatement]:
+    """The calls for *entries*, in reverse order, under their guards.
+
+    The ONE place a set of scope-ending entities becomes statements, so the
+    unit exit and a BLOCK construct's termination cannot state the rank
+    selection or the ALLOCATABLE guard differently.
+    """
     out: List[CppStatement] = []
-    for name, ctype, is_alloc, rank in reversed(finalizable_locals(hu)):
+    for name, ctype, is_alloc, rank in reversed(entries):
         rank, elem = (rank, _rank_and_element(ctype)[1]) if rank else \
             _rank_and_element(ctype)
         if not isinstance(elem, CppNamedType) \

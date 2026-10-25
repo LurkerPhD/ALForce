@@ -299,10 +299,26 @@ class PassContext:
     # name two modules both export.
     module_proc_members: Dict[str, Set[str]] = field(default_factory=dict)
     module_rename_map: Dict[Tuple[str, str], Dict[str, str]] = field(default_factory=dict)  # (file_id, unit) → {local: original}
+    # (file_id, unit) → {declared local derived-type spelling: the name its
+    # struct is EMITTED under}.  A derived type's scope is its scoping unit
+    # (F2018 19.1), so one file may declare the same spelling in several units
+    # and mean several different types; C++ has one global struct namespace, so
+    # every definition but the survivor takes a unit-derived name.  This is
+    # that map — built once by TypeDeclPass (which emits the structs) and read
+    # by DeclResolutionPass, which spells a declaration's ``TYPE(name)`` with
+    # it.  Empty for a file that declares no colliding type name.
+    local_type_renames: Dict[Tuple[str, str], Dict[str, str]] = field(default_factory=dict)
     # (local_alias, original_name) → the module the alias was imported from.
     # ``module_proc_map`` keys on the ORIGINAL name, which two modules may both
     # export; an alias identifies one of them exactly.
     module_rename_owner: Dict[Tuple[str, str], str] = field(default_factory=dict)
+    # module name → the scope key ``(file_id, unit)`` its HIR unit is
+    # registered under.  The bridge ``module_rename_owner`` needs: it names a
+    # module, while every per-unit table (``local_type_renames`` above all) is
+    # keyed by the scope key.  Built once from ``hir_units`` by TypeDeclPass —
+    # only MODULE units are indexed, since a USE statement can only name a
+    # module (a SUBMODULE is a distinct kind for exactly that reason).
+    module_scope_keys: Dict[str, Tuple[str, str]] = field(default_factory=dict)
     # (file_id, unit) → {local procedure spelling → the module whose
     # ``F2C_ABI_MODULE(mod, name)`` symbol it reaches}.  This is the CALLING
     # unit's USE association, which is what Fortran name resolution actually

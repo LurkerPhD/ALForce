@@ -9028,8 +9028,48 @@ def _collect_call_arg_exprs(name: str, raw_args: list,
                 and isinstance(_cp_dims.cpp_type, _CAT)
                 and _cp_dims.cpp_type.is_assumed_shape
                 and isinstance(ea, _HirVar))
+            # An ASSUMED-RANK dummy bound to an actual that is not a
+            # VARIABLE — a scalar function result, ``sel_rank1(get_tuple(x))``.
+            # Such an actual has a ``name`` (the callee's!) and no storage,
+            # so the two arms above and below both miss it: the name-keyed
+            # one asks the symbol table for the FUNCTION's name, and the
+            # value one is not reached because the node carries a name.  The
+            # slot then fell to the generic ``f2c_arg`` wrapping, and the
+            # callee read the RESULT OBJECT's bytes as a descriptor —
+            # ``f2c::rank`` answered 1 for a tuple scalar and took the
+            # ``rank (1)`` branch (measured: gap_dg_assumed_rank_21, STOP 1).
+            #
+            # The rank of a scalar is 0 (F2018 15.5.5.2), and the value is
+            # bound to a named temporary first because ``&prvalue`` is not
+            # C++.  The descriptor itself comes from the SAME shared builder
+            # the whole-array arm uses (``_emit_assumed_shape_descriptor``),
+            # so a rank-0 value and a rank-0 variable cannot disagree.
+            _assumed_rank_value = (
+                _cp_dims is not None
+                and isinstance(_cp_dims.cpp_type, _CAT)
+                and getattr(_cp_dims.cpp_type, 'is_assumed_rank', False)
+                and not isinstance(ea, _HirVar)
+                and not isinstance(_act_t, _CAT)
+                # A SECTION is an array VALUE, not a scalar one: it crosses
+                # as the layout view's own descriptor (the arm below), and
+                # its element pointer is not the view object's address
+                # (measured: gap_dg_is_contiguous_2's ``fail_ar (b(::2,::1),
+                # .false.)``, "cannot convert slice_view<float,2>* to
+                # float*").
+                and not isinstance(arg_expr, (CppSliceRef,
+                                              CppSubstringRef)))
             if _scalar_slot is not None:
                 args_with_len.append(CppVariableRef(name=_scalar_slot))
+            elif _assumed_rank_value and _cp_dims is not None:
+                ctx.char_ret_temp_counter += 1
+                _arval = f"_f2c_arval_{ctx.char_ret_temp_counter}"
+                ctx.pending_char_ret.append(
+                    (_arval, CppFundamentalType("auto", 0), None, arg_expr))
+                _emit_assumed_shape_descriptor(
+                    _cp_dims.cpp_type, _arval, args_with_len, ctx,
+                    scalar_value=True,
+                    actual_elem_type=(_act_t if isinstance(_act_t, CppType)
+                                      else None))
             elif _is_assumed_shape_dummy:
                 _collect_assumed_shape_dims(ea, i, _get_callee_param,
                                             args_with_len, ctx)
@@ -10256,7 +10296,9 @@ def _emit_assumed_shape_descriptor(dims: Any, name_ref: str,
                                    args_with_len: list,
                                    ctx: Optional[LowerContext],
                                    actual_sym: Any = None,
-                                   actual_is_descriptor: bool = False) -> None:
+                                   actual_is_descriptor: bool = False,
+                                   scalar_value: bool = False,
+                                   actual_elem_type: Any = None) -> None:
     """Append ``&temp`` for a descriptor built over *name_ref*'s data + shape.
 
     *name_ref* is the C++ identifier the buffer AND the extents are read from
@@ -10338,14 +10380,43 @@ def _emit_assumed_shape_descriptor(dims: Any, name_ref: str,
             _flat2.name, CppFundamentalType(_fdtn2(), 0), None,
             CppFunctionCall(name=_cafn2(), args=[_carg])))
         _carg = _flat2
-    _elem_name, _data = descriptor_arg_parts(
-        dims, _carg,
-        # The actual's DECLARATION says whether its C++ object already IS
-        # the native descriptor (an allocatable array local, a cross-file
-        # module array) — the same fact ``abi_descriptor_actual_ref`` reads.
-        # Its element pointer is ``base()``; ``data`` is that descriptor's
-        # own field, so ``.data()`` does not exist on it.
-        actual_is_descriptor=actual_is_descriptor)
+    #: The descriptor's base operand.  Declared once, before the two arms,
+    #: because each arm assigns a DIFFERENT node kind (``CppAddrOf`` vs
+    #: whatever ``descriptor_arg_parts`` builds) and an inferred type from the
+    #: first arm would reject the second.
+    _data: CppExpression
+    if scalar_value:
+        # A rank-0 VALUE actual (a scalar function result) has no elements to
+        # take a pointer to: the object the descriptor describes IS the
+        # element (F2018 15.5.5.2 — a scalar's rank is 0), so its address is
+        # the descriptor's base.  ``descriptor_arg_parts`` builds an
+        # ``elem_ptr_of`` call, which every ARRAY answers and a scalar struct
+        # does not (measured: gap_dg_assumed_rank_21's
+        # ``elem_ptr_of(get_tuple(x))``, "'struct tuple' has no member named
+        # 'data'").
+        # The ELEMENT is the ACTUAL's, never the dummy's: an ASSUMED-TYPE
+        # dummy (``type(*)``) declares a placeholder byte while the value is
+        # whatever the caller holds (measured: gap_dg_is_contiguous_2's
+        # ``fail_at (b(10,k), .true.)``, whose ``type(*), dimension(..)``
+        # dummy would otherwise describe a REAL element as ``char``).  When
+        # the caller supplies no element type either, the descriptor falls
+        # back to the dummy's — the only statement left.
+        from src.abi.types import type_to_string as _tts2
+        _sv_elem = (actual_elem_type if actual_elem_type is not None
+                    else getattr(dims, 'element_type', None))
+        _elem_name = (_tts2(_sv_elem) if _sv_elem is not None
+                      else _tts2(dims))
+        _data = CppAddrOf(inner=_carg)
+    else:
+        _elem_name, _data = descriptor_arg_parts(
+            dims, _carg,
+            # The actual's DECLARATION says whether its C++ object already
+            # IS the native descriptor (an allocatable array local, a
+            # cross-file module array) — the same fact
+            # ``abi_descriptor_actual_ref`` reads.  Its element pointer is
+            # ``base()``; ``data`` is that descriptor's own field, so
+            # ``.data()`` does not exist on it.
+            actual_is_descriptor=actual_is_descriptor)
     _desc_type = CppFundamentalType(
         fortran_descriptor_type_name(_elem_name, _rank), 0)
     # A context must be present: the ctx-less zero-copy path (forward the

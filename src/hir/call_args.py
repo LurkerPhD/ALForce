@@ -33,6 +33,9 @@ predicate the matcher compares types with.
 from __future__ import annotations
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from src.hir.iface_dummies import interface_dummy_list
+from src.hir.owning import descriptor_element_type
+
 
 def callee_decl_is_fallback(callee_sig: Optional[Dict[str, Any]]) -> bool:
     """Whether this callee's declaration in THIS translation unit is the
@@ -89,6 +92,28 @@ def dummy_is_procedure(dummy: Any) -> bool:
         return False
     from src.hir.type_identity import is_procedure_cpp_type
     return is_procedure_cpp_type(getattr(dummy, 'cpp_type', None))
+
+
+def dummy_is_poly_array(dummy: Any) -> bool:
+    """Whether *dummy* is a POLYMORPHIC ARRAY — ``class(t) :: a(:)``.
+
+    Such a dummy binds the tag-carrying ARRAY descriptor
+    (``f2c::poly_array<N>``), exactly as a ``class(*)`` array does: one
+    dynamic type for the whole array (F2018 7.3.2.2), carried in the
+    descriptor, so the callee's SELECT TYPE can ask it.  The question is
+    asked of BOTH halves of the declaration — the polymorphic attribute (the
+    parser records CLASS before normalizing the type-spec) and the rank (a
+    scalar crosses as ``class_desc<T>``, a different object) — never inferred
+    from a name or a shape.
+
+    The predicate lives here, beside ``dummy_is_unlimited_polymorphic``,
+    because the classifier and the lowering both decide from it which
+    builder the call site uses.
+    """
+    if dummy is None or not getattr(dummy, 'is_polymorphic', False):
+        return False
+    from src.cpp_ir.cpp_types import CppArrayType
+    return isinstance(getattr(dummy, 'cpp_type', None), CppArrayType)
 
 
 def dummy_uses_class_descriptor(dummy: Any, callee_sig: Any) -> bool:
@@ -155,6 +180,10 @@ def dummy_is_unlimited_polymorphic(dummy: Any) -> bool:
     """
     if dummy is None:
         return False
+    # An ABSTRACT-INTERFACE dummy states this in its declaration's type text
+    # and has no resolved C++ type to ask (see ``iface_dummies.InterfaceDummy``).
+    if getattr(dummy, '_unlimited', None) is not None:
+        return bool(dummy._unlimited)
     from src.cpp_ir.cpp_types import CppArrayType, is_poly_cpp_type
     t = getattr(dummy, 'cpp_type', None)
     if isinstance(t, CppArrayType):
@@ -283,7 +312,8 @@ def passed_object_index(via: Any,
 
 def binding_dummy_lists(via: Any, index: int,
                         callee_signatures: Dict[str, Any],
-                        struct_bindings: Dict[str, Any]
+                        struct_bindings: Dict[str, Any],
+                        iface_param_types: Optional[Dict[str, Any]] = None
                         ) -> List[Optional[Any]]:
     """The candidate dummies for actual *index* of a TYPE-BOUND call.
 
@@ -329,13 +359,29 @@ def binding_dummy_lists(via: Any, index: int,
     dummies: List[Optional[Any]] = []
     for binding, name in bound_binding_pairs(via, struct_bindings):
         sig = (callee_signatures or {}).get(name)
-        if not sig:
+        if sig:
+            params = list(sig.get("params") or [])
+            written = without_passed_object(
+                params, passed_object_dummy(binding, params))
+            if 0 <= index < len(written):
+                dummies.append(written[index])
             continue
-        params = list(sig.get("params") or [])
-        written = without_passed_object(
-            params, passed_object_dummy(binding, params))
-        if 0 <= index < len(written):
-            dummies.append(written[index])
+        # A DEFERRED binding (F2018 R446) has no ``=> target``, so no callee
+        # signature exists under any spelling — the implementing procedure is
+        # chosen by the object's dynamic type at run time.  Its dummies are
+        # still declared, by the ABSTRACT INTERFACE the binding names
+        # (``binding.iface``), and the association must use them: without
+        # this the actual bound to a ``class(t)`` interface dummy crossed as
+        # the pointee and the callee read a descriptor out of it (measured:
+        # gap_dg_actual_array_offset_1).
+        iface = (getattr(binding, 'iface', '') or '').lower()
+        if iface:
+            iface_params = interface_dummy_list(
+                iface_param_types or {}, iface)
+            written = without_passed_object(
+                iface_params, passed_object_dummy(binding, iface_params))
+            if 0 <= index < len(written):
+                dummies.append(written[index])
     return dummies
 
 
@@ -369,6 +415,63 @@ def bound_expr_actuals(reference: Any) -> Optional[List[Any]]:
     from src.hir.nodes import HirExpr
     return [i for i in (getattr(reference, 'indices', None) or [])
             if isinstance(i, HirExpr)]
+
+
+def proc_component_actuals(reference: Any,
+                           proc_components: Any) -> Optional[List[Any]]:
+    """The written actuals of a call through a PROCEDURE-POINTER COMPONENT.
+
+    ``res = actual%boog(a)`` is a member access whose ``member`` names a
+    component declared ``PROCEDURE(iface), POINTER`` (F2018 R741) — a third
+    spelling of an indirect call beside the type-bound binding (whose
+    ``bound_target`` is recorded) and the plain procedure pointer.  Its
+    actuals ride on ``indices`` exactly as the type-bound expression form's
+    do, and its CALLEE is the interface the component names, so the same
+    association rule applies to them.
+
+    ``None`` when the reference is not such a call: a call node (its actuals
+    are ``args``), a designator with no subscripts, or a member the
+    DECLARATION does not list as a procedure component.  The table is
+    ``hir.bindings.build_struct_proc_components``'s — the same one the
+    lowering reads, so the two spellings of "this member is a procedure
+    pointer" cannot disagree.
+
+    The struct name comes from the reference's own resolved type, which the
+    type pass records on the node; a name-keyed scan of every struct would
+    let a same-named component of an unrelated type answer.
+    """
+    from src.hir.nodes import HirExpr, HirMemberAccess
+    if getattr(reference, 'args', None) is not None:
+        return None
+    if not isinstance(reference, HirMemberAccess):
+        return None
+    idx = [i for i in (getattr(reference, 'indices', None) or [])
+           if isinstance(i, HirExpr)]
+    if not idx:
+        return None                      # not a call — a bare component ref
+    member = (getattr(reference, 'member', '') or '').lower()
+    if not member or not proc_components:
+        return None
+    base = getattr(reference, 'target', None)
+    sname = struct_name_of_cpp_type(getattr(base, 'cpp_type', None))
+    if sname is None:
+        return None
+    entry = (proc_components or {}).get(sname, {}).get(member)
+    return idx if entry is not None else None
+
+
+def struct_name_of_cpp_type(t: Any) -> Optional[str]:
+    """The derived-type name a C++ type designates, containers unwrapped."""
+    from src.cpp_ir.cpp_types import CppArrayType, CppNamedType
+    while t is not None:
+        if isinstance(t, CppArrayType):
+            t = t.element_type
+            continue
+        inner = descriptor_element_type(t)
+        if inner is t:
+            break
+        t = inner
+    return t.name.lower() if isinstance(t, CppNamedType) else None
 
 
 #: The per-argument ABI facts CallABIClassifierPass stamps on an actual.
@@ -409,7 +512,8 @@ def as_written_call_arg(actual: Any) -> Any:
 
 
 def call_actual_dummies(call: Any, callee_signatures: Optional[Dict[str, Any]],
-                        struct_bindings: Optional[Dict[str, Any]] = None
+                        struct_bindings: Optional[Dict[str, Any]] = None,
+                        iface_param_types: Optional[Dict[str, Any]] = None
                         ) -> List[List[Optional[Any]]]:
     """Per written actual of *call*, the dummy candidates it may bind to.
 
@@ -430,7 +534,8 @@ def call_actual_dummies(call: Any, callee_signatures: Optional[Dict[str, Any]],
     written = bound_expr_actuals(call)
     if written is not None:
         return [binding_dummy_lists(call, i, callee_signatures or {},
-                                    struct_bindings or {})
+                                    struct_bindings or {},
+                                    iface_param_types)
                 for i in range(len(written))]
     callee = (getattr(call, 'name', '') or '').lower()
     via = getattr(call, 'called_via', None)
@@ -438,7 +543,8 @@ def call_actual_dummies(call: Any, callee_signatures: Optional[Dict[str, Any]],
     for i, a in enumerate(getattr(call, 'args', None) or []):
         if via is not None:
             out.append(binding_dummy_lists(via, i, callee_signatures or {},
-                                           struct_bindings or {}))
+                                           struct_bindings or {},
+                                           iface_param_types))
         else:
             out.append([dummy_at(callee_signatures, callee, i)])
     return out

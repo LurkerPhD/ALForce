@@ -727,6 +727,18 @@ class CppDefinedIoWriteStmt(CppStatement):
     unit expression otherwise.
     """
     proc_symbol: str = ""
+    #: The BINDING NAME to dispatch on instead of a static ``proc_symbol``
+    #: (F2018 12.6.4.8.2 with 15.5.2.4): the generic's specific is DEFERRED,
+    #: so which procedure performs the transfer is the DTV's DYNAMIC type's
+    #: answer.  The address comes from the runtime's own binding table —
+    #: ``poly_binding_addr``, published beside the struct — exactly as every
+    #: other deferred reference does.  Empty when the specific names a
+    #: procedure of this code, which is then called directly.
+    dispatch_binding: str = ""
+    #: The DTV expression the dispatch looks the binding up on: the
+    #: polymorphic descriptor the item declares, which is what carries the
+    #: dynamic-type tag.  Ignored when ``dispatch_binding`` is empty.
+    dispatch_expr: Optional['CppExpression'] = None
     object_expr: Optional['CppExpression'] = None
     #: The object expression is a POINTER/ALLOCATABLE descriptor
     #: (``f2c::scalar_ptr``): the passed-object dummy is the plain type, so
@@ -744,6 +756,18 @@ class CppDefinedIoWriteStmt(CppStatement):
     iotype: str = "DT"
     iostat_var: Union[str, 'CppExpression', None] = None
     int_width: int = 4
+    #: The record this call's transfers belong to continues past it
+    #: (``ADVANCE='NO'`` semantics).  A defined-I/O procedure writes through
+    #: the unit ITSELF, so whether its transfers end the record is a property
+    #: of the CALL SITE's statement, not of the procedure — see
+    #: ``terminate``.
+    advance: str = ""
+    #: The call ENDS its record.  False for a piece of a larger list-directed
+    #: statement: the runtime's frame is opened with advance="NO" and closed
+    #: WITHOUT a terminator, so the next piece continues the same record
+    #: (measured: gap_dg_pr106731's ``print *, 'n=',n,automatic`` is ONE line
+    #: on both reference compilers).
+    terminate: bool = True
 
 
 @dataclass

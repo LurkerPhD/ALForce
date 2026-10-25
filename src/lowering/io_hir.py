@@ -24,15 +24,16 @@ from src.cpp_ir.cpp_types import (
     is_scalar_descriptor_type,
 )
 from src.cpp_ir.expressions import (
-    CppAsLogical, CppFunctionCall, CppLiteral, CppExpression, CppVariableRef,
-    CppLambdaExpr, CppMemberAccess,
+    CppAsLogical, CppF2CArg, CppFunctionCall, CppLiteral, CppExpression,
+    CppVariableRef, CppLambdaExpr, CppMemberAccess, CppMethodCall,
+    CppBinaryOp,
 )
 from src.hir.nodes import (
     HirMemberAccess, HirVariable, HirArrayRef, HirFunctionCall, HirExpr,
     HirIoStmt, HirStmt, HirSubstringRef, HirLiteral,
 )
 from src.hir.bindings import (DEFINED_IO_WRITE_FORMATTED,
-                              defined_io_specific)
+                              defined_io_binding, defined_io_specific)
 from src.hir.owning import descriptor_element_type as _descriptor_element_type
 from src.hir.proc_owner import module_proc_owner as _module_proc_owner
 from src.pipeline_utils import try_int as _try_int
@@ -778,6 +779,22 @@ def _derived_type_components(expr: HirExpr, ctx: LowerContext
     ``aa`` where gfortran printed ``i`` and ``aa``).
     """
     t = getattr(expr, 'cpp_type', None)
+    # A POINTER/ALLOCATABLE derived-type entity is a DESCRIPTOR whose
+    # ``element_type`` is the declared type — the object it designates.  The
+    # components a derived-type I/O item contributes are the DECLARED type's
+    # (F2018 12.6.4.8, which says nothing about the attribute), so the
+    # descriptor is unwrapped with the one predicate that says where a
+    # wrapper's member chain continues (``hir.owning.descriptor_element_type``)
+    # rather than being left whole.
+    #
+    # Leaving it whole made the member a single ``add("g", g)`` of a
+    # ``class_desc<t>`` / ``ptr_array<t>``, which the runtime's builders
+    # cannot take at all — the namelist group of
+    # ``type(t), pointer :: i`` or ``type(t), allocatable :: g`` failed to
+    # compile ("no matching function for call to add(const char*, const
+    # f2c::class_desc<t>&)"), where an intrinsic-typed wrapper is merely
+    # written whole (measured: gap_dg_namelist_69).
+    t = _descriptor_element_type(t) if t is not None else None
     if not isinstance(t, CppNamedType) or not t.name:
         return None
     return _components_of_type(t.name, ctx)
@@ -825,6 +842,94 @@ def _components_of_type(type_name: str, ctx: LowerContext
                 continue
             comps.append(((mname,), info[0], list(info[1]) if info[1] else []))
     return comps or None
+
+
+def _derived_array_bundle(ref: HirExpr, name: str,
+                          ctx: LowerContext) -> Optional[CppExpression]:
+    """``f2c::nml_rows(<array>, f2c::nml_member_of("<c>", <accessor>), ...)``
+    — an ARRAY of a derived type as one namelist object, or ``None``.
+
+    A group member of that shape contributes every element's components under
+    each element's own designator (F2018 12.6.4.8), and the ELEMENT COUNT is
+    the array's fact: an ALLOCATABLE's, a POINTER's, a dummy's.  Enumerating
+    the elements here required a constant shape, so every other shape reached
+    the builder as a whole object — a value the builder cannot represent and
+    refuses (measured: gap_dg_namelist_69).  Handing over the array plus one
+    named accessor per LEAF component lets the container enumerate; the
+    component names, which are the declaration's fact, stay here.
+
+    ``None`` when the member is not an array of a derived type, so the caller
+    keeps its ordinary path.
+    """
+    t = getattr(ref, 'cpp_type', None)
+    if t is None:
+        return None
+    # A POINTER/ALLOCATABLE array is a CONTAINER of the derived type, not a
+    # descriptor around one object: its elements are the declared type's.
+    elem = None
+    if isinstance(t, CppArrayType):
+        elem = t.element_type
+    elif getattr(t, 'kind', '') == 'ptr_array':
+        elem = getattr(t, 'element_type', None)
+    if not isinstance(elem, CppNamedType) or not _is_struct_cpp_type(elem, ctx):
+        return None
+    leaves = _derived_leaf_components(elem.name, ctx)
+    if not leaves:
+        return None
+    base = lower_expr(ref, ctx)
+    if base is None:
+        return None
+    args: List[CppExpression] = [base]
+    for path, _leaf_type in leaves:
+        # The designator continues with the WHOLE path below the element
+        # (``x%parent%i``), and the accessor is that same chain, so the two
+        # cannot spell different members.
+        member = CppFunctionCall(
+            name=_rn("NML_MEMBER_OF"),
+            args=[CppLiteral(value=f'"{'%'.join(path)}"'),
+                  _part_accessor(path)],
+            is_intrinsic=True)
+        args.append(member)
+    return CppFunctionCall(name=_rn("NML_ROWS"), args=args,
+                           is_intrinsic=True)
+
+
+def _derived_leaf_components(type_name: str, ctx: LowerContext
+                             ) -> List[Tuple[Tuple[str, ...], CppType]]:
+    """Every LEAF component of a derived type, as ``(path, type)``.
+
+    A leaf is a component that is not itself a derived type: an intrinsic-typed
+    or intrinsic-element one, which the namelist builder has an ``add`` for.
+    A derived-type component is not a value a namelist can state (F2018
+    12.6.4.8 expands it into ITS components), so it is replaced by its own
+    leaves, one path deeper — the same recursion ``_expand_derived_type_item``
+    performs, stated over paths because the runtime walks the elements and
+    can only be handed ready-made accessors.
+    """
+    comps = _components_of_type(type_name, ctx)
+    if not comps:
+        return []
+    out: List[Tuple[Tuple[str, ...], CppType]] = []
+    for path, mtype, _ext in comps:
+        _elem_type = (mtype.element_type
+                      if isinstance(mtype, CppArrayType) else mtype)
+        if (isinstance(_elem_type, CppNamedType)
+                and _is_struct_cpp_type(_elem_type, ctx)):
+            if isinstance(mtype, CppArrayType):
+                # An ARRAY of a derived type is a component in its own right:
+                # its elements' components are stated per element, which is a
+                # deeper expansion than a namelist group's member list models
+                # here.  Keeping it whole is the honest answer — the builder
+                # has no ``add`` for it and the group fails to build rather
+                # than silently dropping the member.
+                out.append((path, mtype))
+                continue
+            for sub_path, sub_type in _derived_leaf_components(
+                    _elem_type.name, ctx):
+                out.append((path + sub_path, sub_type))
+            continue
+        out.append((path, mtype))
+    return out
 
 
 def _derived_array_component_paths(item: HirExpr, ctx: LowerContext
@@ -899,12 +1004,39 @@ def _part_accessor(path: Tuple[str, ...]) -> CppExpression:
 
 def _component_access(item: HirExpr, path: Tuple[str, ...],
                       cpp_type: CppType) -> HirMemberAccess:
-    """The member access *path* names, rooted at *item*."""
+    """The member access *path* names, rooted at *item*.
+
+    A base that is a DESCRIPTOR (``class_desc<t>`` / ``scalar_ptr<t>`` /
+    ``ptr_array<t>`` / the native mirror) reaches its components THROUGH the
+    descriptor, on the object it designates — so the FIRST link carries
+    ``via_pointer``.  That is the same fact ``ExprTypeResolutionPass``
+    records for a reference it types (``_note_descriptor_reach``), stated
+    here for the links this module SYNTHESIZES: the HIR it builds was never
+    walked by the typer, and without the flag the emitted spelling was
+    ``g.c1`` against a ``scalar_ptr<t>``, which has no such member
+    (measured: gap_dg_namelist_69's ``type(t), pointer :: i``).  C++ looks a
+    member up in the wrapper's own type before any conversion, so the
+    ``->`` is not optional.
+    """
+    from src.cpp_ir.cpp_types import is_scalar_ptr_like, \
+        is_ptr_array_descriptor_type, is_native_array_descriptor_type
+    _base = getattr(item, 'cpp_type', None)
+    # A ``ptr_array<t>`` is an ARRAY of the derived type, not a pointer to one
+    # value: reaching a component of it means reaching an ELEMENT first, which
+    # its own ``operator()`` spells and its ``operator->`` does not exist for
+    # (measured: gap_dg_namelist_69's ``type(t), pointer :: x11(:)``, whose
+    # group member emitted ``x11->c1`` — "base operand of '->' has non-pointer
+    # type 'f2c::ptr_array<t>'").  The per-element expansion is the caller's
+    # job (``_lower_namelist_items``); a component access built OVER an
+    # element is the plain case, so the flag is not set for this container.
+    _through = (is_scalar_ptr_like(_base)
+                or is_native_array_descriptor_type(_base))
     node: HirExpr = item
     last = len(path) - 1
     for i, mname in enumerate(path):
         node = HirMemberAccess(target=node, member=mname,
-                               cpp_type=cpp_type if i == last else None)
+                               cpp_type=cpp_type if i == last else None,
+                               via_pointer=bool(_through and i == 0))
     assert isinstance(node, HirMemberAccess)
     return node
 
@@ -1075,26 +1207,31 @@ def _lower_namelist_items(names: List[str], ctx: LowerContext
         # A group member that is an ARRAY of a derived type is the same rule
         # one element down: each element is a derived-type object and
         # contributes its components under its own designator
-        # (``tracer(1)%sname`` — F2018 12.6.4.8).  ``_expand_derived_type_item``
-        # itself only sees the object it is handed, and an array's own type is
-        # a container, so the enumeration happens here.
-        _ct = ref.cpp_type
-        _elem = _ct.element_type if isinstance(_ct, CppArrayType) else None
-        if _is_struct_cpp_type(_elem, ctx):
-            _dims = _const_extent_ints(getattr(_ct, 'extents', []))
-            if _dims is not None:
-                for _idx in sorted(_iter_extent_indices(_dims),
-                                   key=lambda ix: tuple(ix)):
-                    elem = HirArrayRef(
-                        name=name,
-                        indices=[HirLiteral(value=i, lit_type="INTEGER")
-                                 for i in _idx])
-                    elem.cpp_type = _elem
-                    for sub in _expand_derived_type_item(elem, ctx, True):
-                        expr = lower_expr(sub, ctx)
-                        if expr is not None:
-                            out.append((_namelist_designator(sub), expr))
-                continue
+        # (``tracer(1)%sname`` — F2018 12.6.4.8).
+        #
+        # WHICH elements there are, though, is the container's fact, not this
+        # lowerer's.  Enumerating here only worked for a shape written as
+        # integer literals; an ALLOCATABLE, a POINTER, an assumed-shape dummy
+        # and an explicit-shape dummy whose bound is a variable all state
+        # their extent at run time, and for those this function fell through
+        # to the object form — one ``add(name, <container>)``, which the
+        # builders refuse because a namelist knows only intrinsic values
+        # (measured: gap_dg_namelist_69, whose ``type(t), pointer :: j(:)``
+        # and ``type(t), allocatable :: h(:)`` failed to build, as did the
+        # assumed-shape ``x9`` and the variable-bound ``x12``).
+        #
+        # So the member is handed to the builder as ONE bundled object
+        # (``f2c::nml_rows``): the array plus one named accessor per leaf
+        # component.  The builder walks the elements with the container's own
+        # ``size()``/``extent()``/``lbound()``, so every shape form takes the
+        # same path, and the designators come out exactly as the constant
+        # case used to spell them.  The COMPONENT list stays here: component
+        # names are the declaration's fact and the runtime does not speak
+        # about Fortran declarations.
+        _bundle = _derived_array_bundle(ref, name, ctx)
+        if _bundle is not None:
+            out.append((name, _bundle))
+            continue
         for sub in _expand_derived_type_item(ref, ctx, True):
             expr = lower_expr(sub, ctx)
             if expr is not None:
@@ -1503,6 +1640,29 @@ def lower_io(stmt: HirIoStmt, ctx: LowerContext,
                                  internal_file_str)
         if dtio is not None:
             return dtio
+        # ── A LIST-DIRECTED list that MIXES defined-I/O items with ordinary
+        # ones ──
+        #
+        # F2018 12.6.4.8.2 transfers each defined-I/O data item as if its
+        # edit descriptor had been reached, so in a list-directed statement
+        # every item transfers in list order and the defined-I/O ones call
+        # their procedure where they stand.  The scalar path above refuses
+        # anything but a one-item list, so such a statement fell to the
+        # component expansion — which is not the transfer representation of a
+        # defined-I/O type at all (measured: gap_dg_pr106731's
+        # ``print *, 'n=',n,automatic`` over ``type(t) :: automatic(n)``,
+        # where the reference prints the procedure's own text and we printed
+        # the expanded component).
+        #
+        # Splitting is equivalent only for LIST-DIRECTED output: a FORMATTED
+        # statement's edit descriptors cycle across the whole list, so
+        # dividing it would change which descriptor each item takes.  Every
+        # other shape keeps the path it has always had.
+        _split = _split_list_directed_defined_io(
+            stmt, ctx, fmt, fmt_expr, unit, internal_file_str,
+            format_labels=format_labels)
+        if _split is not None:
+            return _split
     item_exprs = _lower_io_items(io_type, io_items, ctx,
                                  is_formatted=is_formatted,
                                  logical_tag=logical_tag)
@@ -1561,9 +1721,119 @@ def _dt_iotype(fmt_literal: str) -> Optional[str]:
     return "DT"
 
 
+def _split_list_directed_defined_io(
+        stmt: HirIoStmt, ctx: LowerContext, fmt: str,
+        fmt_expr: Optional[CppExpression], unit: str,
+        internal_file: str,
+        format_labels: Optional[Dict[int, str]] = None
+        ) -> Optional[List[CppStatement]]:
+    """Split a LIST-DIRECTED io-list that mixes defined-I/O items.
+
+    ``None`` unless that is exactly this statement: list-directed output, a
+    list of two or more items, at least one of them an object whose type
+    declares ``generic :: write(formatted)``.
+
+    The split is a statement per maximal RUN of items, so a run of ordinary
+    items transfers through the ordinary writer it always did (the same
+    lowered statement, with that run as its list) and each defined-I/O item
+    transfers through its own procedure call.  List-directed output
+    concatenates its items with value separators, so dividing the list
+    leaves each item's transfer — and their order — unchanged; that is what
+    makes this a rewrite rather than a change of meaning (F2018 12.6.4.8.2
+    applies its descriptor where the item stands).
+
+    A FORMATTED statement is deliberately refused: its edit descriptors
+    cycle across the whole list, so dividing it would change which
+    descriptor each item takes.
+    """
+    if (getattr(stmt, 'fmt', '') or '') != "*" or stmt.fmt_label \
+            or fmt_expr is not None or internal_file:
+        return None
+    if getattr(stmt, 'err_label', 0) or getattr(stmt, 'end_label', 0) \
+            or getattr(stmt, 'rec', None) or getattr(stmt, 'pos', None) \
+            or (getattr(stmt, 'advance', '') or ''):
+        return None
+    live = [i for i in (stmt.io_list or []) if i is not None]
+    if len(live) < 2:
+        return None
+    kinds = [_is_defined_io_object(it, ctx) for it in live]
+    if not any(kinds):
+        return None
+    out: List[CppStatement] = []
+    start = 0
+    for idx in range(len(live) + 1):
+        at_end = idx == len(live)
+        # ``at_end`` has no item, so there is nothing for it to be "the same
+        # as": only an in-range index can continue a run, and the sentinel
+        # always CLOSES it.  Reading ``kinds[idx]`` unconditionally indexed one
+        # past the end and, worse, the run it closed was recorded as the last
+        # one — so the middle piece of a list-directed statement advanced its
+        # record and the pieces landed on separate lines.
+        same = (not at_end) and kinds[idx] == kinds[start]
+        if at_end or not same:
+            run = live[start:idx]
+            # A LIST-DIRECTED record is ONE record: the pieces of this
+            # statement continue it, so every run but the last must not
+            # advance the record.  The defined-I/O procedure's own transfers
+            # continue it for the same reason — it writes through the same
+            # unit, and the reference compilers emit the whole statement as
+            # one record (measured: gap_dg_pr106731's ``print *, 'n=',n,
+            # automatic`` printed ``n= 1 dummy  42.34675`` on ONE line).
+            _last = at_end
+            adv = "" if _last else "NO"
+            if kinds[start]:
+                for one in run:
+                    piece = _io_stmt_with_list(stmt, [one])
+                    got = _defined_io_write(piece, ctx, fmt, fmt_expr, unit,
+                                            internal_file,
+                                            advance=adv,
+                                            terminate=(one is run[-1] and _last))
+                    if got is None:
+                        return None
+                    out.extend(got)
+            else:
+                sub = _io_stmt_with_list(stmt, run, advance=adv)
+                got = lower_io(sub, ctx, format_labels=format_labels)
+                if got is None:
+                    return None
+                out.extend(got)
+            start = idx
+    return out or None
+
+
+def _io_stmt_with_list(stmt: HirIoStmt, items: List[Any],
+                       advance: str = "") -> HirIoStmt:
+    """A copy of *stmt* whose io-list is *items* — every other specifier kept.
+
+    The list is the only thing a split run changes; rebuilding the statement
+    from scratch would drop the specifiers (IOSTAT=, an internal file, ...)
+    that this function's callers have already resolved.
+    """
+    from dataclasses import replace as _replace
+    return _replace(stmt, io_list=list(items),
+                    advance=advance or getattr(stmt, 'advance', ''))
+
+
+def _is_defined_io_object(item: Any, ctx: LowerContext) -> bool:
+    """Whether *item* is an object whose type declares defined-I/O WRITE.
+
+    An ARRAY of such a type is one too: F2018 12.6.4.8.2 applies the rule to
+    each element, and the array's element type is what declares the generic.
+    """
+    t = getattr(item, 'cpp_type', None)
+    if isinstance(t, CppArrayType):
+        t = t.element_type
+    if not isinstance(t, CppNamedType) or not t.name:
+        return False
+    return bool(defined_io_specific(ctx.struct_bindings, t.name.lower(),
+                                    DEFINED_IO_WRITE_FORMATTED))
+
+
 def _defined_io_write(stmt: HirIoStmt, ctx: LowerContext, fmt: str,
                       fmt_expr: Optional[CppExpression], unit: str,
-                      internal_file: Optional[str]) -> Optional[List[CppStatement]]:
+                      internal_file: Optional[str],
+                      advance: str = "",
+                      terminate: bool = True) -> Optional[List[CppStatement]]:
     """Lower a WRITE of a defined-I/O object to a call of its procedure.
 
     F2018 12.6.4.8.2: a formatted or list-directed WRITE of an object whose
@@ -1581,7 +1851,17 @@ def _defined_io_write(stmt: HirIoStmt, ctx: LowerContext, fmt: str,
     from a name.
     """
     live = [i for i in (stmt.io_list or []) if i is not None]
-    if len(live) != 1 or fmt_expr is not None:
+    if len(live) != 1:
+        return None
+    # A DT edit descriptor is written in a LITERAL format; a list-directed
+    # transfer is the other defined-I/O case.  ``fmt_expr`` (a run-time
+    # format) could hold a DT this translation cannot see, so it keeps the
+    # ordinary path — but an ARRAY item is handled below and a run-time
+    # format is not what decides that, so the format test is only a refusal
+    # for the scalar form.
+    _is_array_item = isinstance(
+        getattr(live[0], 'cpp_type', None), CppArrayType)
+    if fmt_expr is not None:
         return None
     # Every control specifier this node does not carry would be silently
     # dropped, which is worse than leaving the statement to the path that
@@ -1604,16 +1884,54 @@ def _defined_io_write(stmt: HirIoStmt, ctx: LowerContext, fmt: str,
             return None
     item = live[0]
     t = getattr(item, 'cpp_type', None)
+    if _is_array_item:
+        # The ELEMENT's type decides which procedure is called, because the
+        # rule is applied to each element (F2018 12.6.4.8.2).  An array
+        # whose element is not a derived type declares no such generic, so
+        # the ordinary item path keeps it.
+        t = getattr(t, 'element_type', None)
+    # A POLYMORPHIC item (``class(object) :: a``) is spelled as the
+    # tag-carrying descriptor, whose ``element_type`` is the DECLARED type —
+    # and the declared type is the one that declares the generic (F2018
+    # 12.6.4.8.2 asks about the object's type, and a polymorphic entity's
+    # declared type is what its declaration wrote).  Read through the one
+    # predicate that says where a wrapper's element type is, rather than
+    # testing for a descriptor here: ``class(object)`` is the shape whose
+    # generic may be DEFERRED, so without this the item never reached the
+    # dispatch below at all (measured: gap_dg_dtio_19's
+    # ``write(buffer,'(DT)') a`` inside ``subroutine assert(a)`` with
+    # ``class(object) :: a``).
+    t = _descriptor_element_type(t) if t is not None else None
     if not isinstance(t, CppNamedType) or not t.name:
         return None
     type_name = t.name.lower()
     specific = defined_io_specific(ctx.struct_bindings, type_name,
                                    DEFINED_IO_WRITE_FORMATTED)
+    _binding = None
     if not specific:
-        return None
-    module = _module_proc_owner(
-        specific, ctx,
-        declaring_module=(ctx.struct_modules or {}).get(type_name, ''))
+        # The generic's specific may be DEFERRED (F2018 R446): it names an
+        # INTERFACE, so no procedure of this code performs the transfer and
+        # the DTV's DYNAMIC type decides which one does (15.5.2.4).  That is
+        # not a reason to refuse — a polymorphic item carries the tag the
+        # runtime's table is keyed by, and the binding table published beside
+        # the struct states every implementor's address.  The ITEM's type is
+        # the one that declares the generic; the dynamic type is a run-time
+        # fact this lowering only names.
+        _binding = defined_io_binding(ctx.struct_bindings, type_name,
+                                      DEFINED_IO_WRITE_FORMATTED)
+        if _binding is None or not getattr(_binding, 'deferred', False):
+            return None
+        _iface = (getattr(_binding, 'iface', '') or '').lower()
+        if not _iface or not (ctx.iface_param_types or {}).get(_iface):
+            # No interface in scope means no signature to type the indirect
+            # call with, and guessing one would emit a call into a function
+            # of the wrong shape.
+            return None
+    module = ("" if _binding is not None
+              else _module_proc_owner(
+                  specific, ctx,
+                  declaring_module=(ctx.struct_modules or {}).get(type_name,
+                                                                 '')))
     obj = lower_expr(item, ctx)
     if obj is None:
         return None
@@ -1633,10 +1951,55 @@ def _defined_io_write(stmt: HirIoStmt, ctx: LowerContext, fmt: str,
     # a type-bound procedure declared with a non-polymorphic DTV (legal: the
     # standard requires only that it be of the derived type) keeps the plain
     # address.
-    _dtv_poly = _defined_io_dtv_is_polymorphic(specific, module, ctx)
+    _dtv_poly = (_defined_io_iface_dtv_is_polymorphic(
+        (getattr(_binding, 'iface', '') or '').lower(), ctx)
+        if _binding is not None
+        else _defined_io_dtv_is_polymorphic(specific, module, ctx))
+    # A DEFERRED binding's dispatch reads the DTV's dynamic type, so the item
+    # must BE a polymorphic descriptor — the thing that carries a tag.  A
+    # non-polymorphic item of such a type is a program with no implementor at
+    # all (the type is abstract), and refusing it keeps the loud build
+    # failure instead of a lookup that can only answer null.
+    if _binding is not None:
+        # A DEFERRED dispatch reads the DTV's dynamic type, so the item must
+        # BE a polymorphic descriptor — the thing that carries a tag.  The
+        # declared type is the authority, and it is the one this function
+        # already unwrapped above.
+        from src.cpp_ir.cpp_types import (CppTemplateType as _CT2,
+                                          KIND_CLASS_DESC as _KCD2,
+                                          KIND_POLY as _KP2)
+        _decl_t = getattr(item, 'cpp_type', None)
+        if not (isinstance(_decl_t, _CT2)
+                and getattr(_decl_t, 'kind', None) in (_KCD2, _KP2)):
+            return None
     _obj_expr: Optional[CppExpression] = obj
     _obj_is_arg = False
-    if _dtv_poly:
+    # An item whose DECLARED type already IS a finite-polymorphic descriptor
+    # (``class(object) :: a``) carries the very two words the DTV dummy is —
+    # its data pointer and its dynamic type — so it crosses AS ITSELF and the
+    # dispatch lookup can key on that same object.  Rebuilding a descriptor
+    # around its pointee (the branch below) threw the tag away: the callee
+    # then saw a descriptor with no dynamic type and the transfer reached
+    # nothing (measured: gap_dg_dtio_19's ``write(buffer,'(DT)') a``, whose
+    # DTV came out as ``make_class_desc_tagged(target_value(a))``).
+    _declares_poly_desc = False
+    if _binding is not None:
+        from src.cpp_ir.cpp_types import (CppTemplateType as _CT3,
+                                          KIND_CLASS_DESC as _KCD3,
+                                          KIND_POLY as _KP3)
+        _dt3 = getattr(item, 'cpp_type', None)
+        _declares_poly_desc = (isinstance(_dt3, _CT3)
+                               and getattr(_dt3, 'kind', None)
+                               in (_KCD3, _KP3))
+    if _dtv_poly and _declares_poly_desc:
+        # The descriptor is the argument, exactly as ``class_descriptor_arg``
+        # forwards a ``class(t)`` actual it is handed (F2018 15.5.2.4: the
+        # callee denotes the caller's object, so a rebuilt descriptor would
+        # be a copy).
+        _obj_expr = CppF2CArg(inner=obj, int_width=ctx.int_width,
+                              real_width=ctx.real_width)
+        _obj_is_arg = True
+    elif _dtv_poly:
         from src.abi.call_lowering import (class_descriptor_arg,
                                            descriptor_value_expr)
         from src.hir.owning import descriptor_element_type
@@ -1654,8 +2017,17 @@ def _defined_io_write(stmt: HirIoStmt, ctx: LowerContext, fmt: str,
             _obj_expr = class_descriptor_arg(obj, ctx.int_width, ctx.real_width,
                                              tagged=True, actual_cpp_type=t)
         _obj_is_arg = True
-    return [CppDefinedIoWriteStmt(
-        proc_symbol=_module_symbol(module, specific),
+    _dtio = CppDefinedIoWriteStmt(
+        proc_symbol=(_module_symbol(module, specific)
+                     if _binding is None else ""),
+        # The deferred case: the DTV descriptor itself is what the runtime's
+        # table is keyed by, so the SAME object that crosses as the first
+        # argument is the lookup's first argument — one expression, so the
+        # lookup and the call cannot disagree about which object's dynamic
+        # type decides the implementor.
+        dispatch_binding=(_binding.name.lower() if _binding is not None
+                          else ""),
+        dispatch_expr=(obj if _binding is not None else None),
         object_expr=_obj_expr,
         object_is_descriptor=_is_pointer_object(item, ctx),
         object_is_abi_arg=_obj_is_arg,
@@ -1664,7 +2036,95 @@ def _defined_io_write(stmt: HirIoStmt, ctx: LowerContext, fmt: str,
         iotype=iotype,
         iostat_var=_lower_iostat_spec(stmt.iostat_var or "", ctx) or None,
         int_width=ctx.int_width,
-    )]
+        # Whether this call ENDS the record.  A defined-I/O procedure writes
+        # through the unit itself, so the record terminator is a transfer
+        # this call site owns: a piece of a larger list-directed statement
+        # must continue the record instead of ending it (F2018 12.6.4.8.2
+        # applies the item's transfer where it stands).
+        terminate=terminate,
+        advance=advance,
+    )
+    if not _is_array_item:
+        return [_dtio]
+    # ── An ARRAY item: the procedure once PER ELEMENT, in array order ──
+    #
+    # F2018 12.6.4.8.2 states the transfer in terms of the data edit
+    # descriptor applied to the item, and an array of a defined-I/O type is
+    # an array of such items — each element is transferred by its own call,
+    # in array element order.  Emitting the scalar statement once with the
+    # ARRAY as the object is not that: the DTV dummy is a ``class(t)``
+    # descriptor over ONE ``t``, and the array is not one (measured:
+    # gap_dg_pr106731's ``print *, 'n=',n,automatic`` over
+    # ``type(t) :: automatic(n)`` — we expanded the components and printed
+    # ``42.346750000000000`` where the procuedure prints ``dummy   42.34675``).
+    #
+    # The loop walks the object's own element accessors — ``size()`` and
+    # ``flat_elem(i)``, the pair every array representation here states — so
+    # no shape is re-derived, and the INDEX is a runtime counter because the
+    # extent may be one (``automatic(n)`` above).
+    from src.cpp_ir.nodes import CppFor
+    ctx.select_counter += 1
+    _idx = f"_f2c_dtio_i_{ctx.select_counter}"
+    from src.type_mapping import int_type_name as _itn
+    _elem_stmt = CppDefinedIoWriteStmt(
+        proc_symbol=_dtio.proc_symbol,
+        # The element is a plain object, never the array: its address is what
+        # the DTV slot takes when the dummy is non-polymorphic, and a
+        # descriptor over it when it is.
+        object_expr=(
+            class_descriptor_arg(
+                CppMethodCall(target=obj, method="flat_elem", args=[
+                    CppVariableRef(name=_idx)]),
+                ctx.int_width, ctx.real_width, tagged=True,
+                actual_cpp_type=t)
+            if _dtv_poly else
+            CppMethodCall(target=obj, method="flat_elem",
+                          args=[CppVariableRef(name=_idx)])),
+        object_is_descriptor=False,
+        object_is_abi_arg=_dtv_poly,
+        unit=unit,
+        internal_file=internal_file or None,
+        iotype=iotype,
+        iostat_var=_dtio.iostat_var,
+        int_width=ctx.int_width,
+        # The LAST element ends the record; the earlier ones continue it.
+        terminate=terminate,
+        advance=advance,
+    )
+    return [CppFor(
+        init=f"{_itn(ctx.int_width)} {_idx} = 0",
+        cond_obj=CppBinaryOp(
+            left=CppVariableRef(name=_idx), op=" < ",
+            right=CppMethodCall(target=obj, method="size", args=[])),
+        incr=f"++{_idx}",
+        body=[_elem_stmt])]
+
+
+def _defined_io_iface_dtv_is_polymorphic(iface: str,
+                                        ctx: LowerContext) -> bool:
+    """Whether a DEFERRED defined-I/O binding's DTV dummy is polymorphic.
+
+    The same question ``_defined_io_dtv_is_polymorphic`` asks of a named
+    procedure, asked of the INTERFACE a deferred binding names — which, for
+    a binding with no procedure of this code, is the only declaration of the
+    dummy list (F2018 R446, 12.6.4.8.2).  A missing interface answers
+    ``False``; the caller refuses the dispatch before it gets here, so this
+    ``False`` never reaches an emitted call.
+    """
+    from src.hir.iface_dummies import iface_dummy_class_descriptor
+    params = (ctx.iface_param_types or {}).get(iface) or []
+    if not params:
+        return False
+    # The entry is ``(dummy name, declared type TEXT, rank, optional, dims)``
+    # — an interface body's dummies have no ``HirParam`` — so the type is the
+    # body's own spelling, read through the ONE predicate that answers "does
+    # this declaration make the dummy a finite-polymorphic descriptor"
+    # (``iface_dummies.iface_dummy_class_descriptor``).  Re-testing the text
+    # here would be a second statement of the same rule.
+    first = params[0]
+    _text = first[1] if isinstance(first, (tuple, list)) and len(first) > 1 \
+        else ""
+    return iface_dummy_class_descriptor(str(_text))
 
 
 def _defined_io_dtv_is_polymorphic(specific: str, module: str,

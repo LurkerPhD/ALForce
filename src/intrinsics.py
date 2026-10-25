@@ -256,6 +256,28 @@ KEYWORD_DUMMY_ORDER: Dict[str, Tuple[Tuple[str, ...],
     "COUNT":   (("mask", "dim", "kind"), {1: None, 2: None}),
 }
 
+# name -> (dummy name, the C++ wrapper that tags the actual bound to it).
+#
+# A positional C++ call cannot say WHICH dummy an argument belongs to when
+# two dummies are spelled with the same type, and Fortran's own argument list
+# is then the only authority.  EOSHIFT is the case: ``BOUNDARY`` has the
+# array's ELEMENT type and ``DIM`` is INTEGER (F2018 16.9.71), so for an
+# INTEGER array the two are indistinguishable and the runtime's
+# "BOUNDARY is not INTEGER" overload rule cannot see the difference — it
+# read every integer boundary as a dimension (measured: eoshift(a, 4,
+# boundary=42) returned its argument unchanged; eoshift(c, 1, 33, 1) read
+# DIM=33).  The lowering wraps the actual in ``f2c::eoshift_boundary(...)``,
+# whose type is neither INTEGER nor an array, so overload resolution states
+# "this is the boundary" by TYPE and no candidate can confuse the two.
+#
+# The wrapper is emitted for EVERY written boundary, not only the ambiguous
+# ones: a value's C++ type is a property of its DECLARATION (an INTEGER
+# boundary may arrive as a literal, a PARAMETER, or an expression), so
+# deciding per call site would be deciding from the spelling.
+TAGGED_INTRINSIC_ARGS: Dict[str, Tuple[str, str]] = {
+    "EOSHIFT": ("boundary", "f2c::eoshift_boundary"),
+}
+
 # name -> result RANK rule, for the result of an ARRAY TRANSFORM (the
 # element type is the FIRST argument's, unwrapped).  The rule is one of:
 #   ``int``          the standard fixes the result rank: PACK's result is
@@ -1570,6 +1592,15 @@ FORTRAN_INTRINSIC_TO_C = {
     # to an array actual, and the section binder of a pointer assignment).
     "PTR_ARRAY_VIEW": "f2c::ptr_array_view",
     "PTR_ARRAY_BIND_SECTION": "f2c::ptr_array_bind_section",
+    # The same statement where the section is a DESIGNATOR rather than a
+    # value: ``p => a(lo:hi:st)`` associates with the SECTION, not with the
+    # dense temporary its value form materializes (F2018 9.7.1 R927).
+    "PTR_ARRAY_BIND_SEC_DESIGNATOR": "f2c::ptr_array_bind_sec_designator",
+    # A POLYMORPHIC array pointer bound to a SECTION (``class(t), pointer ::
+    # cp(:); cp => ct(4::3)``): the association keeps the section's STEP, the
+    # fact IS_CONTIGUOUS reads (F2018 9.7.1 R927).
+    "POLY_BIND_PTR_SECTION": "f2c::poly_bind_ptr_section",
+    "SEC_ELIDED": "f2c::sec_elided",
     # The same association where the target is the WHOLE array (``p => a``
     # spelled ``p => a(:,:)``): the section denotes every element, its
     # storage IS the array's, and a section's lower bounds are 1 (F2018
@@ -1635,6 +1666,13 @@ FORTRAN_INTRINSIC_TO_C = {
     # CHARACTER array — so the builder needs the target, not a unit number.
     "_WRITE_NAMELIST_INTERNAL": "f2c::write_namelist_internal",
     "_READ_NAMELIST_INTERNAL":  "f2c::read_namelist_internal",
+    # An ARRAY of a derived type as ONE namelist object: the array plus one
+    # named accessor per leaf component, so the CONTAINER enumerates the
+    # elements (its shape is its own fact) while the component names — the
+    # declaration's fact — stay in the lowering.  See ``nml_derived_rows``
+    # in runtime/namelist.h.
+    "NML_ROWS":      "f2c::nml_rows",
+    "NML_MEMBER_OF": "f2c::nml_member_of",
     # A defined-I/O transfer of an INTERNAL file (F2018 12.6.4.8): the
     # procedure's own writes go to the runtime's internal unit, and these
     # two calls install / retire the frame that receives them and stores
@@ -1650,6 +1688,11 @@ FORTRAN_INTRINSIC_TO_C = {
     # IOLENGTH= of an item whose extent is a run-time value (F2018 R1216):
     # the runtime walks the item's own shape (see runtime/write.h).
     "_IO_ITEM_LENGTH":   "f2c::io_item_length",
+    # A defined-I/O call that CONTINUES a list-directed record: writes the
+    # value separator and leaves the record open, so the next piece of the
+    # same statement appends to it (F2018 12.6.4.8.2 applies each item's
+    # transfer where it stands).
+    "_LISTDIRECTED_CONTINUE": "f2c::listdirected_continue",
     "_DEFINED_IO_BEGIN": "f2c::internal_io_begin",
     "_DEFINED_IO_END":   "f2c::internal_io_end",
     "_SPRINTF":        "f2c::sprintf",

@@ -25,6 +25,8 @@
 #include <memory>
 #include <deque>
 #include <string>
+#include <tuple>          // std::tuple / std::apply — see nml_derived_rows
+#include <utility>        // std::forward, std::addressof
 #include <cctype>
 #include <type_traits>
 
@@ -104,9 +106,23 @@ inline constexpr bool _nml_is_array_v = _nml_is_array<A>::value;
 // construction (neither container publishes both), and the `rank` half is
 // gated on it being an integral CONSTANT so a type that happens to have a
 // `rank()` member function cannot match it.
+// A `dims()` whose result is not a tuple-like shape states no rank this
+// trait can read.  ``f2c::ptr_array`` answers `dims()` with a plain `int`
+// (its rank is the constant `_f2c_rank`, which the OTHER half below reads),
+// so a test that only asks "does `dims()` exist, and what is its
+// `tuple_size`" instantiates ``std::tuple_size<int>`` — an incomplete type,
+// which is a HARD error rather than a SFINAE failure and stopped every
+// namelist group that named a pointer array from compiling (measured:
+// gap_dg_namelist_69's ``namelist /nml/ ..., ap, ...`` with
+// ``integer, pointer :: ap(:)``: "incomplete type 'std::tuple_size<int>'
+// used in nested name specifier").  Asking for the `value` member through
+// ``void_t`` keeps the question in the immediate context, so a non-tuple
+// answer falls back to the default instead of failing the build.
 template<typename A, typename = void> struct _nml_rank { static constexpr int value = 1; };
 template<typename A>
-struct _nml_rank<A, std::void_t<decltype(std::declval<const A&>().dims())>> {
+struct _nml_rank<A, std::void_t<decltype(
+    std::tuple_size<
+        std::decay_t<decltype(std::declval<const A&>().dims())>>::value)>> {
     static constexpr int value =
         (int)std::tuple_size<std::decay_t<decltype(std::declval<const A&>().dims())>>::value;
 };
@@ -146,6 +162,107 @@ inline int _nml_slot_of(const A& a, const int* idx, int n) {
         stride *= ext;
     }
     return slot;
+}
+
+// ── An ARRAY of a derived type, as a namelist object ────────────
+//
+// F2018 12.6.4.8: a namelist group member of derived type contributes its
+// COMPONENTS, and an array of a derived type contributes every ELEMENT's
+// components in array element order — each under its own designator
+// (``X9(1)%C1``), because that is the name the group's data lines use.
+//
+// That rule does not depend on the shape being known when the group is
+// built, but ENUMERATING the elements does: the emitter can only write one
+// ``add`` per element when the extents are constants, and an ALLOCATABLE,
+// a POINTER, an assumed-shape dummy and an explicit-shape one whose bound
+// is a variable all state their extent at run time.  Spelled as "expand it
+// when the extent is constant, otherwise hand the whole object to the
+// builder", the two halves disagreed with the rule: the object form is one
+// the builders REFUSE (a namelist knows only intrinsic values), and an
+// allocatable's ``0`` extent placeholder was read as "zero elements", so
+// the member vanished from the group without a diagnostic (measured:
+// gap_dg_namelist_69's ``type(t), allocatable :: h(:)`` in a group, and
+// ``type(t), pointer :: j(:)``, whose designators the emitter had to build
+// from a shape it did not have).
+//
+// So the enumeration moves to where the shape IS: the container.  A group
+// member of this shape is handed to the builder as a bundle — the array
+// plus one named accessor per component — and the builder walks it with the
+// container's own ``size()``/``extent()``/``lbound()``.  The designators it
+// builds are byte-for-byte the ones the constant-extent case used, so
+// ``write`` followed by ``read`` stays symmetric on both paths.
+template<typename Acc>
+struct nml_member {
+    std::string name;   //: the component's Fortran designator part, e.g. "c1"
+    Acc acc;            //: ``[](auto& _e) -> auto& { return _e.c1; }``
+};
+
+// ``nml_member_of("c1", <accessor>)`` — see ``nml_member``.
+template<typename Acc>
+inline nml_member<std::decay_t<Acc>> nml_member_of(const char* name,
+                                                   Acc&& acc) {
+    return nml_member<std::decay_t<Acc>>{std::string(name),
+                                         std::forward<Acc>(acc)};
+}
+
+// The designator of element *slot* of *a*: ``name(1)`` / ``name(1,2)``.
+//
+// Indices are FORTRAN indices, so each is the container's own lower bound
+// plus the offset in that dimension — the same arithmetic ``_nml_slot_of``
+// does in the other direction, read from the same two accessors.  A rank-0
+// answer cannot arise: this is only built for an array member.
+template<typename A>
+inline std::string _nml_element_designator(const A& a, const char* name,
+                                           int slot) {
+    const int rank = _nml_rank_v<A>;
+    std::string d(name);
+    d += '(';
+    int rem = slot;
+    for (int k = 0; k < rank; ++k) {
+        const int ext = _nml_extent(a, k);
+        const int rel = ext > 0 ? rem % ext : 0;
+        if (ext > 0) rem /= ext;
+        if (k) d += ',';
+        d += std::to_string(_nml_lbound(a, k) + rel);
+    }
+    d += ')';
+    return d;
+}
+
+// An array of a derived type as ONE namelist object.  *A* may be const: the
+// write path only reads.
+template<typename A, typename... Ms>
+struct nml_derived_rows {
+    A* arr;
+    std::tuple<Ms...> members;
+
+    int size() const { return (int)arr->size(); }
+
+    // Visit every ELEMENT's every component, in array element order and, per
+    // element, in component order — the order the group's data states them
+    // (F2018 12.6.4.8).  *f* takes ``(const std::string& designator, Ref)``.
+    template<typename F>
+    void each(const char* varname, F&& f) const {
+        const int n = size();
+        for (int i = 0; i < n; ++i) {
+            const std::string base = _nml_element_designator(*arr, varname, i);
+            auto&& e = arr->flat_elem(i);
+            std::apply([&](const Ms&... m) {
+                ((f(base + "%" + m.name, m.acc(e))), ...);
+            }, members);
+        }
+    }
+};
+
+// The array is taken by forwarding reference and its address kept, which is
+// valid for the enclosing full expression — exactly the lifetime
+// ``part_ref_rows_of`` relies on for the same reason (an array-valued
+// expression may be a temporary).
+template<typename A, typename... Ms>
+inline nml_derived_rows<std::remove_reference_t<A>, Ms...> nml_rows(
+        A&& arr, Ms... members) {
+    return nml_derived_rows<std::remove_reference_t<A>, Ms...>{
+        std::addressof(arr), std::tuple<Ms...>(members...)};
 }
 
 // ── NAMELIST Write ──────────────────────────────────────────────
@@ -609,6 +726,28 @@ struct namelist_write_builder {
         return *this;
     }
 
+    // ── ARRAY of a DERIVED TYPE (``nml_derived_rows``) ──────────────
+    // F2018 12.6.4.8: such a member contributes every element's components,
+    // each under its own designator.  The elements are enumerated by the
+    // CONTAINER here, so a shape that only exists at run time (an
+    // ALLOCATABLE, a POINTER, a dummy whose bound is a variable) is served
+    // by the same rule the constant-extent case always was.  See
+    // ``nml_derived_rows`` for why the object form this replaces could not
+    // work.
+    //
+    // Each component is written by the overload for ITS own type, which is
+    // what keeps one spelling of a value: the designator differs, the value
+    // does not.
+    template<typename A, typename... Ms>
+    namelist_write_builder& add(const char* varname,
+                                const nml_derived_rows<A, Ms...>& rows) {
+        if (bad_form) return *this;
+        rows.each(varname, [this](const std::string& d, const auto& v) {
+            add(d.c_str(), v);
+        });
+        return *this;
+    }
+
 private:
     // The one spelling of ONE array element, whichever kind it is.
     template<typename A,
@@ -780,9 +919,24 @@ struct namelist_read_builder {
                 // for `x` (the group was found, the object was not, and the
                 // read reported the "no such object" error).  Whatever is on
                 // this record after the name is therefore kept, not skipped.
+                //
+                // The TERMINATOR on that same record is not value-list text:
+                // the group ends at it (F2018 10.11.3.3), so only the text
+                // BEFORE it is handed on.  Keeping the terminator made the
+                // value list unparseable on the last record — the assignment
+                // before it was then missed and the reader went on to the
+                // NEXT record, i.e. the next group — measured: the one-line
+                // form ``&mynml number=42 /`` read back the following
+                // group's value, and its second read then reported the END
+                // condition (gap_dg_pr17285's third read).
                 _group_found = true;
+                {
+                    std::string _tail(p);
+                    const std::size_t _end = _value_list_end(_tail.c_str());
+                    if (_end != std::string::npos) _tail.resize(_end);
+                    if (!_tail.empty()) _pending.push_back(_tail);
+                }
                 _note_record(p);
-                _pending.push_back(std::string(p));
                 break;
             }
         }
@@ -858,9 +1012,11 @@ struct namelist_read_builder {
         return false;
     }
 
-    // Does this record CLOSE the namelist group?  Only `/` does (F2018
-    // 10.11.3.3): everything a group says is written between its header and
-    // that `/`, and what follows belongs to whatever is read next.
+    // Does this record CLOSE the namelist group?  Only `/` at the START does    // (F2018 10.11.3.3): everything a group says is written between its
+    // header and that `/`, and what follows belongs to whatever is read next.
+    // A `/` that terminates a VALUE LIST on the same record as data
+    // (``&mynml number=42 /``) is the value list's terminator, not a record
+    // that closes the group — the data on that record still has to be read.
     //
     // A comment record is NOT the end of the group and is not an object's
     // record either — it is skipped, wherever it appears.  Treating `!` as
@@ -915,9 +1071,52 @@ struct namelist_read_builder {
         return true;
     }
 
+    // Where this record's VALUE LIST ends: the offset of the group's
+    // terminator, or ``npos`` when the record carries none (the list
+    // continues on the next record).  Quoted runs are skipped — a `/` or
+    // ``&end`` inside a CHARACTER value is the value's own text.
+    //
+    // This is the ONE statement of "the terminator is not datum", read by
+    // the two places that must agree about it: the header record's tail is
+    // truncated at this offset before it is handed on as value-list text,
+    // and ``_record_has_group_end`` answers the same question as a bool.
+    static std::size_t _value_list_end(const char* buf) {
+        for (const char* p = buf; *p && *p != '\n'; ++p) {
+            if (*p == '\'' || *p == '"') {
+                const char q = *p++;
+                while (*p && *p != q && *p != '\n') ++p;
+                if (!*p || *p == '\n') break;
+                continue;
+            }
+            if (*p == '/')
+                return static_cast<std::size_t>(p - buf);
+            if (*p == '&' || *p == '$') {
+                const char* w = p + 1;
+                if ((w[0] == 'e' || w[0] == 'E')
+                        && (w[1] == 'n' || w[1] == 'N')
+                        && (w[2] == 'd' || w[2] == 'D')
+                        && !(std::isalnum(static_cast<unsigned char>(w[3]))
+                             || w[3] == '_'))
+                    return static_cast<std::size_t>(p - buf);
+            }
+        }
+        return std::string::npos;
+    }
+
     // Does this record state the group's terminating `/`?  A `/` inside a
     // quoted CHARACTER value is the value's own character (``'/path'``),
     // never the terminator, so the scan skips quoted runs.
+    //
+    // The group also ends with the ``&END`` / ``$END`` form (F2018
+    // 10.11.3.3 — a namelist group's input is terminated by a slash or by
+    // the namelist group terminator), which may sit on the SAME record as
+    // the data — ``&mynml number=10*42 &end`` is one record in the reference
+    // compiler's model and it reports IOSTAT 0 for it.  Recognising only `/`
+    // left that group unterminated, so the drain ran to end-of-file and the
+    // statement reported the END condition (measured: gap_dg_pr17285's
+    // ``&mynml number(1:10)=10*42 &end`` read back the right values with
+    // IOSTAT = -1).  The header ``&mynml`` is not a terminator: the word
+    // after the sigil must be END, and it must be a whole word.
     static bool _record_has_group_end(const char* buf) {
         for (const char* p = buf; *p && *p != '\n'; ++p) {
             if (*p == '\'' || *p == '"') {
@@ -927,6 +1126,15 @@ struct namelist_read_builder {
                 continue;
             }
             if (*p == '/') return true;
+            if (*p == '&' || *p == '$') {
+                const char* w = p + 1;
+                if ((w[0] == 'e' || w[0] == 'E')
+                        && (w[1] == 'n' || w[1] == 'N')
+                        && (w[2] == 'd' || w[2] == 'D')
+                        && !(std::isalnum(static_cast<unsigned char>(w[3]))
+                             || w[3] == '_'))
+                    return true;
+            }
         }
         return false;
     }
@@ -975,6 +1183,15 @@ struct namelist_read_builder {
             --queued;
             return _next_record(buf, n);
         }
+        // The group's terminator may have been on a record this builder has
+        // ALREADY read — the one-line form ``&g a=1,2,3, /`` states data and
+        // terminator on the same record, and its tail is queued without the
+        // `/` (see the constructor).  Once that has happened the group's
+        // text is entirely behind us, so a stream read here would consume the
+        // NEXT group's records and leave nothing for the next READ: measured,
+        // three one-line groups read in a row gave IOSTAT 0, -1, -1 while
+        // gfortran gives 0, 0, 0 (gap_dg_pr17285).
+        if (_group_ended) return false;
         if (fgets(buf, (int)n, fp) == nullptr) {
             _eof_seen = true;
             return false;
@@ -1382,19 +1599,31 @@ struct namelist_read_builder {
                 run_step = _slot_step(value, more);
                 remaining = _range_count(value, more);
             }
-            if (cursor >= (int)value.size()) break;     // object filled
-            // The run stopped where a value it cannot take starts.  When that
-            // is the NEXT OBJECT's designator, the rest of the RECORD belongs
-            // to that object: one record routinely carries several objects'
+            // The run stopped where a value it cannot take starts, or the
+            // object filled.  Either way, when what follows is the NEXT
+            // OBJECT's designator, the rest of the RECORD belongs to that
+            // object: one record routinely carries several objects'
             // assignments (``&nml str = "a","b","cde", j = 5 /``), and
             // dropping the tail left the later object unread — it kept its
             // previous value (measured: gap_dg_namelist_56's ``j`` stayed
-            // -42).  Kept for the next `add`, exactly like a record that
-            // begins with another object's assignment.
-            if (_begins_designator(p)) {
-                _pending.push_front(std::string(p));
-                break;
-            }
+            // -42).
+            //
+            // The FILLED case used to break before this test, so an object
+            // whose value list ended together with the record's own scope
+            // swallowed every object named after it.  Measured: a group
+            // ``namelist /n/ ap, f`` with ``integer, pointer :: ap(:)`` and
+            // ``type(t) :: f(2)`` written on one record — ``AP=98,99,
+            // F(1)%C1=11, F(2)%C1=12`` — left ``f`` untouched, because the
+            // array add filled on ``99`` and took the rest of the line with
+            // it (gap_dg_namelist_69's nml2 group).
+            //
+            // The test skips the VALUE SEPARATOR first (``_stash_from``): the
+            // run ends just after its last value, so what follows routinely
+            // begins with the comma that separated them, and asking
+            // ``_begins_designator`` on that position answered "no" for every
+            // record that carried a later object at all.
+            if (_stash_from(p)) break;
+            if (cursor >= (int)value.size()) break;     // object filled
             if (!_record_continues(buf)) break;         // list ended here
         }
         // F2018 10.11.3.3: a group may state an object MORE THAN ONCE, and
@@ -1465,6 +1694,31 @@ struct namelist_read_builder {
             later.pop_back();
         }
         if (!any && !_group_found) error_code = 3;
+        return *this;
+    }
+
+    // ── ARRAY of a DERIVED TYPE (``nml_derived_rows``) ──────────────
+    // The READ counterpart of the WRITE overload of the same shape: each
+    // element's each component is assigned through the overload for its own
+    // type, under the designator the element's position states.  A group's
+    // assignments are unordered (F2018 10.11.3.3), and ``_scan_group``
+    // already re-stashes every record another object owns, so visiting the
+    // components in declaration order is enough for the data to be stated in
+    // any order — including the compact ``x = v1, v2, …`` form, which
+    // ``_start_element_stream`` recognises from the designators used here.
+    //
+    // The bundle is taken by CONST reference: it is a HANDLE — the array it
+    // points at is what gets written, and the handle itself is an rvalue at
+    // every call site (``.add("x9", f2c::nml_rows(x9, ...))``).  Binding it
+    // by non-const reference made every such call unbindable ("cannot bind
+    // non-const lvalue reference ... to an rvalue").
+    template<typename A, typename... Ms>
+    namelist_read_builder& add(const char* varname,
+                               const nml_derived_rows<A, Ms...>& rows) {
+        if (error_code) return *this;
+        rows.each(varname, [this](const std::string& d, auto& v) {
+            add(d.c_str(), v);
+        });
         return *this;
     }
 
@@ -2315,13 +2569,16 @@ private:
     // after the first on the record (measured: gap_dg_namelist_internal,
     // whose whole 250-character internal file is one record and whose read
     // recovered only ``i``).
-    void _stash_from(char* p) {
+    // Returns whether a designator was found and stashed, which the callers
+    // that must STOP at one use as their own answer (see the array reader's
+    // run loop).
+    bool _stash_from(char* p) {
         while (*p == ' ' || *p == '\t' || *p == ',' || *p == '\r') ++p;
-        if (*p && _begins_designator_ptr(p)) {
-            char* e = p + std::strlen(p);
-            while (e > p && (unsigned char)e[-1] < 0x21) --e;
-            _pending.push_front(std::string(p, e - p));
-        }
+        if (!*p || !_begins_designator_ptr(p)) return false;
+        char* e = p + std::strlen(p);
+        while (e > p && (unsigned char)e[-1] < 0x21) --e;
+        _pending.push_front(std::string(p, e - p));
+        return true;
     }
 
     // Is a designator beginning at *p*?  ``_begins_designator`` takes the
@@ -2643,8 +2900,14 @@ struct namelist_internal_read_builder {
     namelist_internal_read_builder(const namelist_internal_read_builder&) = delete;
     namelist_internal_read_builder& operator=(const namelist_internal_read_builder&) = delete;
 
+    // A FORWARDING reference, unlike the object overloads behind it: a
+    // namelist item may be a HANDLE — ``f2c::nml_rows(...)`` is an rvalue
+    // that names the array it stands for — and a ``V&`` parameter refused
+    // every such call (measured: gap_dg_namelist_69's internal-file group
+    // with ``type(t), pointer :: j(:)``).  Naming *value* as an lvalue here
+    // keeps every existing call binding exactly as before.
     template<typename V>
-    namelist_internal_read_builder& add(const char* varname, V& value) {
+    namelist_internal_read_builder& add(const char* varname, V&& value) {
         if (_b) _b->add(varname, value);
         return *this;
     }

@@ -56,6 +56,49 @@ def build_struct_bindings(ctx: Any) -> Dict[str, Dict[str, Any]]:
     return result
 
 
+def build_struct_proc_components(struct_defs: Any,
+                                 external_struct_defs: Any = None
+                                 ) -> Dict[str, Dict[str, Dict[str, Any]]]:
+    """``{struct: {member: {iface, nopass, pass_arg}}}`` for procedure-pointer
+    components.
+
+    A component declared ``PROCEDURE(iface) [, POINTER]`` (F2018 R741) holds
+    a CODE ADDRESS, and the interface it names is that address's
+    DECLARATION: its dummies are what a call through the component binds its
+    actuals by (F2018 15.4.3.2), exactly as a ``PROCEDURE(iface) :: f``
+    dummy's are.  Two readers need that fact and they run in different
+    passes:
+
+    * ``passes.call_abi_classifier``, which must give each actual its ABI
+      class from those dummies — without it a ``class(t)`` dummy received the
+      object's address where the callee reads the two-word descriptor
+      (measured: gap_dg_proc_ptr_48's ``res = actual%boog()``);
+    * ``passes.lower_to_cppir``, which needs the same interface to spell the
+      call's all-``void*`` signature.
+
+    Both read this ONE traversal of the type declarations, so the two cannot
+    disagree about which interface a component is declared with.
+
+    Read from the HIR ``HirStructureDef`` members — the declaration itself —
+    never from a name-keyed side table.  A member whose ``var_type`` is not a
+    ``PROCEDURE(...)`` spec contributes nothing.
+    """
+    out: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    for source in (struct_defs or {}, external_struct_defs or {}):
+        for file_defs in (source or {}).values():
+            for sd in file_defs or []:
+                for m in getattr(sd, 'members', None) or []:
+                    vt = (getattr(m, 'var_type', '') or '').strip().upper()
+                    if not vt.startswith("PROCEDURE(") or not vt.endswith(")"):
+                        continue
+                    out.setdefault(sd.name.lower(), {})[m.name.lower()] = {
+                        "iface": vt[len("PROCEDURE("):-1].strip().lower(),
+                        "nopass": bool(getattr(m, 'nopass', False)),
+                        "pass_arg": (getattr(m, 'pass_arg', '') or '').lower(),
+                    }
+    return out
+
+
 def binding_target_names(sdef: Any) -> List[str]:
     """Lowercased procedure names the bindings of derived type *sdef* reach.
 
@@ -79,6 +122,44 @@ def binding_target_names(sdef: Any) -> List[str]:
             if n and n not in names:
                 names.append(n)
     return names
+
+
+def binding_reaching(binding: Any, target: str, table: Any) -> Any:
+    """The binding *target* is DECLARED under, given the one a reference named.
+
+    ``PASS``/``NOPASS`` is a property of the BINDING DECLARATION (F2018 R447),
+    and a GENERIC binding names its specifics rather than a procedure — so
+    its own ``pass_arg``/``nopass`` say nothing about the specific the
+    dispatch selected.  A consumer that has resolved ``target`` must therefore
+    read the spec off the SPECIFIC, never off the generic it was written as:
+    ``generic :: rational_t => construct_rational_t`` where the specific is
+    ``nopass`` injected the object into a NOPASS call (measured:
+    gap_dg_constructor_6's ``sample_rational_t % rational_t("using override")``
+    emitted one actual too many, and the callee's first dummy — a
+    ``CHARACTER(*)`` — received it).
+
+    *table* is the type's own ``{binding_name: binding}`` table, the one the
+    reference resolved through; the specifics are looked up there because
+    that is where their declarations live.
+
+    Falls back to *binding* itself when *target* is not a specific of it — a
+    non-generic binding (whose ``target`` IS the procedure), or a dispatch
+    this conversion could not resolve, where the named binding is the only
+    declaration there is.
+    """
+    if binding is None:
+        return None
+    low = (target or '').lower()
+    if not low:
+        return binding
+    if (getattr(binding, 'target', '') or '').lower() == low:
+        return binding
+    for g in (getattr(binding, 'generics', None) or []):
+        spec = (table or {}).get((g or '').lower())
+        if spec is not None \
+                and (getattr(spec, 'target', '') or '').lower() == low:
+            return spec
+    return binding
 
 
 def bound_target(binding: Any, node: Any) -> str:
@@ -252,6 +333,34 @@ def defined_io_specific(struct_bindings: Dict[str, Dict[str, Any]],
     return None
 
 
+def defined_io_binding(struct_bindings: Dict[str, Any],
+                       type_name: str,
+                       generic_spec: str) -> Optional[Any]:
+    """The DEFINED-I/O generic's SPECIFIC binding, whatever its kind.
+
+    ``defined_io_specific`` answers only the case where that binding names a
+    procedure of this code, because that is the case a static call site can
+    spell.  This one answers the DECLARATION: which binding the generic-spec
+    names (R501, resolved in the same type's table per R450), deferred or
+    not.  A caller that can resolve an implementor at RUN TIME —
+    ``lowering.io_hir``'s defined-I/O statement, through the runtime's
+    ``poly_binding_addr`` — reads it here for that binding's NAME and its
+    INTERFACE, which together are everything such a dispatch needs
+    (F2018 12.6.4.8.2 with 15.5.2.4).
+
+    ``None`` when the type declares no such generic at all.
+    """
+    table = (struct_bindings or {}).get((type_name or '').lower()) or {}
+    generic = table.get((generic_spec or '').lower())
+    if generic is None:
+        return None
+    for name in (getattr(generic, 'generics', None) or []):
+        specific = table.get((name or '').lower())
+        if specific is not None:
+            return specific
+    return None
+
+
 def select_generic_target(binding: Any, struct_bindings: Dict[str, Any],
                           actual_types: List[Optional[Any]],
                           callee_signatures: Dict[str, Any],
@@ -396,7 +505,20 @@ def select_type_bound_generic(generic_name: str,
 
     def _accepts(_spec_binding: Any, sig: Dict[str, Any],
                  _kw: Any, allow_extends: bool = False) -> bool:
+        # ELEMENTAL is the SPECIFIC's own declaration, and it is what makes an
+        # ARRAY actual associate with a SCALAR dummy (F2018 15.5.2.4: "the
+        # dummy argument is scalar and the actual argument is an array" is
+        # legal precisely for an elemental procedure, and the association
+        # compares element types).  ``_params_match`` already implements that
+        # rule but only when it is told the specific is elemental; it was
+        # never told, so a defined operator applied to an array operand
+        # matched no specific at all and the reference fell through to the
+        # INTRINSIC operator — ``x .or. y`` on a derived-type array emitted
+        # ``x || y`` (measured: gap_dg_elemental_subroutine_11, and a minimal
+        # probe whose SCALAR spelling of the same expression resolves
+        # correctly to the binding's target).
         return _params_match(list(sig.get('params') or []), operand_types,
+                             elemental=bool(sig.get('is_elemental', False)),
                              extends=extends, allow_extends=allow_extends)
 
     # The DECLARING type is the type of one of the operands (C456), so a

@@ -44,7 +44,7 @@ of each re-deriving it.
 """
 
 from __future__ import annotations
-from typing import Callable, List, Optional
+from typing import Any, Callable, List, Optional
 
 from src.cpp_ir.cpp_types import (CppType, CppArrayType, CppFundamentalType,
                                   CppPointerType, CppStringType,
@@ -106,15 +106,44 @@ def literal_cpp_type(expr: HirLiteral, int_width: int = 4,
     if lt == "CHARACTER":
         return CppStringType(length=len(_character_literal_payload(expr)))
     if lt == "COMPLEX":
-        return CppFundamentalType(complex_ctor_name(False), real_width * 2)
+        _cw = complex_component_width(getattr(expr, 'value', None), real_width)
+        return CppFundamentalType(complex_ctor_name(_cw), _cw * 2)
     if lt == "DOUBLE_COMPLEX":
-        return CppFundamentalType(complex_ctor_name(True), 16)
+        return CppFundamentalType(complex_ctor_name(8), 16)
     if lt == "HOLLERITH":
         # Hollerith is a typeless integer constant in Fortran: default
         # integer kind.  The target type (REAL*8 etc.) is written by
         # char_to_hollerith / hollerith_resolve_pass AFTER this pass.
         return CppFundamentalType(F2C_INTEGER_CTOR, int_width)
     return None
+
+
+def complex_component_width(parts: Any, real_width: int) -> int:
+    """The COMPONENT width of a COMPLEX literal's parts, in bytes.
+
+    A COMPLEX value is two REALs of one kind (F2018 7.4.4.2), so its type
+    parameter is that REAL kind.  The kind is stated by the WRITTEN
+    component — ``(1.0_4, 2.0_4)`` is COMPLEX(4) whatever the build's default
+    — and otherwise by the build default, which is the same rule
+    ``literal_cpp_type`` already applies to a bare REAL literal.  Reading
+    the components is what makes ``complex(4), parameter :: z1(2) =
+    transfer (i1, (/((1.0_4,2.0_4),k=1,2)/))`` stay 8 bytes per element under
+    a ``-r8`` build (measured: gap_dg_transfer_simplify_2, whose declared
+    ``complex(4)`` array could not be initialised from a COMPLEX*16
+    temporary).
+
+    ``parts`` is the literal's real/imag sequence.  ``real_width`` is used
+    when the components state no kind at all — the historical answer, and
+    the right one for a bare ``(1.0, 2.0)``.
+    """
+    for part in (parts[:2] if isinstance(parts, (list, tuple)) else ()):
+        kw = int(getattr(part, 'kind', 0) or 0)
+        if kw > 0:
+            return kw
+        _sz = int(getattr(getattr(part, 'cpp_type', None), 'size', 0) or 0)
+        if _sz > 0:
+            return _sz
+    return int(real_width or 4)
 
 
 def _character_literal_payload(expr: HirLiteral) -> str:
@@ -165,6 +194,21 @@ def array_value_cpp_type(expr: HirExpr,
     ``None`` when no ac-value's type can be named — "cannot resolve", which a
     caller must never read as "matches" (an empty constructor is the H008
     gate's own documented exemption, not this function's business).
+
+    The rank-1 shape is stated WITHOUT ``is_assumed_shape``: that flag says a
+    declaration is an assumed-shape DUMMY, whose C++ object is the native
+    descriptor (``f2c::array<T,N,f2c::abi>``), and a constructor is a VALUE
+    (a ``f2c::array<T>``, or the ``f2c::ac_values`` result) — never a
+    descriptor.  Marking it set the value's identity to the descriptor's, and
+    every reader of the flag acted on that: ``is_packed_char_array`` called an
+    owning ``arr<fstring_dyn>`` "packed", so the CHARACTER copy-in temporary
+    that a runtime-width element array needs was skipped and the owning
+    strings crossed the flat ABI as their own object bytes (measured:
+    gap_dg_array_constructor_17's ``gee((/g(3)/))``, where the callee read a
+    heap pointer as text — probe: ``f2c_arg`` on such an array yields
+    ``60 a0 6b e3 …``).  ``extents=["0"]`` already says the extent is not a
+    compile-time fact; the rank is what the type identity uses
+    (``cpp_type_identity``), so nothing is lost by dropping the flag.
     """
     if isinstance(expr, HirArrayConstructor):
         items: List[Optional[HirExpr]] = list(expr.elements or [])
@@ -179,15 +223,13 @@ def array_value_cpp_type(expr: HirExpr,
     # before the values are, not as a fallback after them.
     stated = getattr(expr, 'type_spec', None)
     if isinstance(expr, HirArrayConstructor) and stated is not None:
-        return CppArrayType(element_type=stated, extents=["0"],
-                            is_assumed_shape=True)
+        return CppArrayType(element_type=stated, extents=["0"])
     for item in items:
         elem = _ac_value_element_type(item, resolve)
         if elem is None:
             continue
         return CppArrayType(element_type=_value_element_type(elem),
-                            extents=["0"],
-                            is_assumed_shape=True)
+                            extents=["0"])
     return None
 
 
@@ -214,7 +256,26 @@ def _value_element_type(t: CppType) -> CppType:
 
     A ``character(len=0)`` is NOT this case: ``type_mapping`` normalizes a
     genuine zero length to 1, so a zero length here is only ever the marker.
+
+    An ALLOCATABLE/POINTER DEFERRED-length ac-value is the same fact in its
+    other spelling.  ``type_mapping`` renders that shape as
+    ``f2c::fortran_char`` — the native descriptor mirror, which is the object
+    a variable or component of that declaration IS — but a constructor's
+    elements are VALUES: they are read, compared and assigned, and no
+    constructor accepts a descriptor.  So the element type is the owning
+    runtime-length string there too (the third row of the same table
+    ``type_to_string`` keeps: ``allocatable``/``deferred`` →
+    ``fortran_char``, ``deferred`` alone → ``fstring_dyn``).
+
+    Measured: gap_dg_associate_47's ``associate (y => [x%c(:)])`` over
+    ``character(:), allocatable :: c`` named the container
+    ``f2c::array<f2c::fortran_char>`` and initialized it with
+    ``f2c::char_value(...)`` — a ``std::string`` — which no brace list can
+    convert ("could not convert ... to 'f2c::array<f2c::fortran_char>'").
     """
+    if isinstance(t, CppStringType) and t.deferred and t.allocatable:
+        return CppStringType(length=0, deferred=True,
+                             allocatable=False, char_kind=t.char_kind)
     if isinstance(t, CppStringType) and not t.deferred and t.length <= 0:
         return CppStringType(length=0, deferred=True,
                              allocatable=False, char_kind=t.char_kind)

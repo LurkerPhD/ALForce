@@ -437,12 +437,12 @@ def _is_poly_array_type(cpp_type: CppArrayType) -> bool:
     """Whether *cpp_type* renders as the polymorphic ARRAY DESCRIPTOR.
 
     The predicate is the same one ``abi.types.type_to_string`` reads to spell
-    ``f2c::poly_array<N>`` — ``is_poly_cpp_type`` on the ELEMENT type — so the
-    declaration form and the type name cannot disagree about which object is
-    being declared.
+    ``f2c::poly_array<N>`` — ``is_poly_array_element`` on the ELEMENT type —
+    so the declaration form and the type name cannot disagree about which
+    object is being declared.
     """
-    from src.cpp_ir.cpp_types import is_poly_cpp_type
-    return is_poly_cpp_type(cpp_type.element_type)
+    from src.cpp_ir.cpp_types import is_poly_array_element
+    return is_poly_array_element(cpp_type.element_type)
 
 
 def _var_decl_prefix(stmt: CppVarDecl) -> str:
@@ -1008,13 +1008,39 @@ def _emit_defined_io_write(stmt: 'CppDefinedIoWriteStmt', lines: List[str],
         obj = f"{_RN('_TARGET_OBJECT')}({obj})"
     else:
         obj = f"(void*)(&({obj}))"
-    body.append(
-        f"{stmt.proc_symbol}({obj}, (void*)&_f2c_dtio_unit, "
-        f"(void*)_f2c_dtio_iotype, (void*)&_f2c_dtio_vlist, {iostat_arg}, "
-        f"(void*)_f2c_dtio_iomsg.data(), {len(stmt.iotype)}, "
-        f"{DTIO_IOMSG_LEN});")
+    _args = (f"{obj}, (void*)&_f2c_dtio_unit, "
+             f"(void*)_f2c_dtio_iotype, (void*)&_f2c_dtio_vlist, "
+             f"{iostat_arg}, (void*)_f2c_dtio_iomsg.data(), "
+             f"{len(stmt.iotype)}, {DTIO_IOMSG_LEN}")
+    if stmt.dispatch_binding:
+        # The specific is DEFERRED (F2018 R446), so the implementor is the
+        # DTV's DYNAMIC type's answer (12.6.4.8.2 with 15.5.2.4).  The
+        # address comes from the runtime's binding table — the same
+        # ``poly_binding_addr`` every other deferred reference uses, keyed by
+        # the same descriptor object that crosses as the first argument — and
+        # the call is spoken with the all-``void*`` signature every code
+        # address in this build is called with.  The two CHARACTER dummies
+        # each carry their hidden length slot (``f2c_i4``,
+        # ``type_mapping.f2c_len_type_name``).
+        _sig = ", ".join(["void*"] * 6 + [itype, itype])
+        _lookup = stmt.dispatch_expr.render(emit_type) \
+            if stmt.dispatch_expr is not None else obj
+        body.append(
+            f"(*reinterpret_cast<void(*)({_sig})>"
+            f"({_RN('POLY_BINDING_ADDR')}({_lookup}, "
+            f"\"{stmt.dispatch_binding}\")))({_args});")
+    else:
+        body.append(f"{stmt.proc_symbol}({_args});")
     if stmt.internal_file:
         body.append(f"{_RN('_DEFINED_IO_END')}({stmt.internal_file});")
+    elif (not stmt.terminate) or (stmt.advance or "").upper() == "NO":
+        # The call's transfers CONTINUE the enclosing record instead of
+        # ending it.  The procedure writes through the unit itself, so what
+        # this call owes is the record's SEPARATOR and the absence of its
+        # terminator — both stated by the runtime's list-directed
+        # continuation hook, which also settles the separator a previous
+        # non-advancing piece staged (see write_builder's constructor).
+        body.append(f"{_RN('_LISTDIRECTED_CONTINUE')}({stmt.unit or '6'});")
     _emit_io_body(body, [], ind, lines, block=True)
 
 
@@ -2079,6 +2105,35 @@ def _member_shape_is_compile_time(cpp_arr: "CppArrayType") -> bool:
     return True
 
 
+def _member_init_fits_inline_storage(m: Any) -> bool:
+    """Can this member's default initializer fill inline (``farrs``) storage?
+
+    ``farrs`` is an AGGREGATE whose only member is the element buffer, so the
+    one initializer it accepts is an element list (``= {2, 4, 6}``) — a
+    braced list initializes the buffer's elements, which is exactly the DATA
+    initialization Fortran wrote.  Anything else the initializer could be is
+    an ARRAY VALUE, and an aggregate has no constructor to take one:
+    ``character :: c(3) = transfer('abc','z',3)`` produced "could not convert
+    'f2c::arr<f2c::fstring<1>, 1>' to 'f2c::farrs<f2c::fstring<1>, 3, 1>'"
+    (measured: gap_dg_pr83864).
+
+    ``farrs`` deliberately has no constructor — a user-declared one would
+    make it a non-aggregate and the element-list form would stop working,
+    which is why this is answered at the DECLARATION instead: such a member
+    keeps the runtime-extent container, whose ``to_arr`` constructor takes
+    the value (``arr``'s, stated for exactly this assignment).
+
+    The test is on the SPELLED initializer because that is what C++ sees: a
+    braced list either arrives pre-rendered (``= {2, 4, 6}``) or as a literal
+    node holding it.  Anything else — a call, a name — is an array value.
+    """
+    if m.init_expr is not None:
+        v = getattr(m.init_expr, 'value', None)
+        return isinstance(v, str) and v.lstrip().startswith("{")
+    text = m.init or ""
+    return (not text) or text.lstrip().startswith("{")
+
+
 def _member_init_text(m: Any, emit_type: Any) -> str:
     """The ``= <init>`` suffix of one struct member, or ``""``.
 
@@ -2340,7 +2395,8 @@ def _emit_struct_defs(tu: CppTranslationUnit, lines: List[str]) -> None:
             cpp_arr = m.type if isinstance(m.type, CppArrayType) else None
             if (cpp_arr is not None and cpp_arr.extents
                     and not m.array_extents
-                    and _member_shape_is_compile_time(cpp_arr)):
+                    and _member_shape_is_compile_time(cpp_arr)
+                    and _member_init_fits_inline_storage(m)):
                 _lbs = [str(b).strip() for b in (cpp_arr.lower_bounds or [])]
                 _spec = ", ".join(
                     [str(e).strip() for e in cpp_arr.extents]
@@ -2428,15 +2484,24 @@ def _emit_poly_parents(tu: CppTranslationUnit, lines: List[str]) -> None:
             body = "n = sizeof(_t) / sizeof(_t[0]); return _t;"
         else:
             body = "n = 0; return nullptr;"
+        # The type's name is spelled ``::``-qualified because both
+        # specializations live INSIDE ``namespace f2c``, where an unqualified
+        # name resolves to the namespace's own members first.  A Fortran type
+        # named ``ext`` is the ordinary case of that collision: ``f2c::ext``
+        # is the inline-storage shape marker, so ``poly_bindings<ext>`` was a
+        # type/value mismatch ("expected a type, got 'ext'"; measured:
+        # gap_dg_typebound_operator_15).  ``::name`` is the same spelling the
+        # member-declaration site uses for the identical reason (see
+        # ``_qualify_self_named_type``).
         lines.append(
-            f"namespace f2c {{ template<> struct poly_bindings<{sd.name}> {{ "
+            f"namespace f2c {{ template<> struct poly_bindings<::{sd.name}> {{ "
             f"static const poly_binding* table(size_t& n) {{\n"
             f"{entries}{arms}{body} }} }}; }}")
         if not sd.extends:
             continue
         lines.append(
-            f"namespace f2c {{ template<> struct poly_parent<{sd.name}> "
-            f"{{ using type = {sd.extends}; }}; }}")
+            f"namespace f2c {{ template<> struct poly_parent<::{sd.name}> "
+            f"{{ using type = ::{sd.extends}; }}; }}")
     lines.append("")
 
 
@@ -2589,6 +2654,18 @@ def _global_var_name(gv: CppGlobalVar) -> str:
     return DEFAULT_TARGET.global_var_symbol(gv.name, gv.module_name)
 
 
+def _descriptor_element_name(arr_type: CppType) -> str:
+    """The ELEMENT spelling of a native-descriptor array declaration.
+
+    Delegates to ``abi.types.descriptor_element_name`` — the ONE authority
+    the declaration renderer and the ABI's dummy binding also read — so the
+    module symbol's ``extern``, its definition and the callee's parameter
+    cannot name different element types.
+    """
+    from src.abi.types import descriptor_element_name
+    return descriptor_element_name(arr_type)
+
+
 def _module_var_type_text(t: CppType) -> str:
     """C++ spelling of a module-scope variable's type (the ABI authority's).
 
@@ -2650,7 +2727,7 @@ def _emit_header_global_vars(tu: CppTranslationUnit, lines: List[str]) -> None:
                 and gv_type.is_assumed_shape
                 and gv.module_name):
             from src.type_mapping import fortran_descriptor_type_name
-            elem = emit_type(gv_type.element_type)
+            elem = _descriptor_element_name(gv_type)
             rank = len(gv_type.extents)
             lines.append(
                 f"{prefix}{fortran_descriptor_type_name(elem, rank)} "
@@ -2987,7 +3064,7 @@ def _emit_global_var(gv: CppGlobalVar, lines: List[str]) -> None:
     if (isinstance(gv_type, CppArrayType) and gv_type.is_assumed_shape
             and gv.module_name):
         from src.type_mapping import fortran_descriptor_type_name
-        elem = emit_type(gv_type.element_type)
+        elem = _descriptor_element_name(gv_type)
         rank = len(gv_type.extents)
         lines.append(
             f"{prefix}{fortran_descriptor_type_name(elem, rank)} "

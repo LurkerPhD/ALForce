@@ -556,6 +556,15 @@ class HirDeclaration(HirStmt):
     # selector (whose own KIND answers).  KindResolutionPass is the reader
     # that must tell them apart (F2018 7.4.4.2 / 16.9.100).
     kind_inquiry: str = ""
+    # The KIND selector as ONE unresolved expression, when it is an arithmetic
+    # expression over names the parser could not fold (``integer(len(z)+1)``).
+    # The expression analogue of ``length_expr``, and for the same reason:
+    # ``kind_name`` states a SINGLE symbol whose declared kind answers, which
+    # cannot spell ``len(z)+1`` — dropping such a selector made the
+    # declaration silently take the build's default width (measured:
+    # gap_dg_associate_49 under -i8, where ``integer(len(z)+1)`` became
+    # INTEGER*8 and the program stopped on ``kind(a) .ne. 4``).
+    kind_expr: Optional[HirExpr] = None
     length: int = 0                        # e.g. CHARACTER*10 → length=10
     length_name: str = ""                  # unresolved CHARACTER length-specifier
                                            # symbol (USE-imported named constant
@@ -955,6 +964,10 @@ HIR_EXPR_CHILD_ATTRS = (
     'lower_expr', 'upper_expr', 'target_substr_lo', 'target_substr_hi',
     'condition', 'while_condition', 'computed_expr',     # construct heads
     'expression', 'selector', 'mask', 'length_expr', 'char_len', 'init_value',
+    # A KIND selector spelled as an ARITHMETIC expression over names
+    # (``integer(len(z)+1)``) — the expression analogue of ``length_expr``,
+    # so a call or a name inside it reaches every walker the same way.
+    'kind_expr',
     # ALLOCATE's R928 alloc-opt expressions.  They live on the STATEMENT, like
     # ``stat_var`` — the alloc-opt-list is a sibling of the allocation list —
     # so a walker that descends only through ``allocations`` never sees them.

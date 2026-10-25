@@ -919,9 +919,11 @@ class _ExprMixin(_ExprHost):
             # type-spec inside an array constructor may spell
             # ``real(len(s))`` / ``real(kind(x))``, and the two answer
             # different numbers (see ``Declaration.kind_inquiry``).
-            kind, kind_name, kind_inquiry = self._parse_type_kind(base)
+            kind, kind_name, kind_inquiry, kind_expr = \
+                self._parse_type_kind(base)
             decl = Declaration(var_type=base, kind=kind, kind_name=kind_name,
                                kind_inquiry=kind_inquiry,
+                               kind_expr=kind_expr,
                                source_file=self.source_file)
         self.pos = end + 2  # past the '::'
         return decl

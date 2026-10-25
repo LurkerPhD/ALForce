@@ -77,6 +77,12 @@ class FortranASTToHIRPass(Pass):
     def __init__(self) -> None:
         self._dc = DiagnosticCollector()
         self._param_values: Dict[str, Any] = {}
+        # Declared TYPE PARAMETERS per name in the unit being bridged
+        # (``_precollect_param_values``).  The bridge runs before any symbol
+        # table exists, so this is where a declaration's own kind/length is
+        # still readable by name — the same standing ``_param_values`` has for
+        # its values, and filled by the same single traversal.
+        self._decl_type_params: Dict[str, Dict[str, Any]] = {}
         # Active ASSOCIATE alias scopes, innermost last.  Each entry maps an
         # associate name (lowercased) to its selector's AST node; references
         # to the name inside the construct resolve through it (F2003 8.1.3).
@@ -661,6 +667,31 @@ class FortranASTToHIRPass(Pass):
                                     vv = raw_init.get("value")
                                     if isinstance(vv, (int, float)):
                                         self._param_values[vname] = vv
+                # Every declared name of this unit, with the TYPE PARAMETERS
+                # its declaration states.  Needed by ``_assoc_inquiry``: an
+                # ``associate (z => parm)`` binds ``z`` as an ALIAS of
+                # ``parm`` (no temp), and F2018 11.1.3 makes the associate
+                # name's kind and length the SELECTOR's — which for an alias
+                # is ``parm``'s own declaration (measured:
+                # gap_dg_associate_49's ``integer(len(z))`` over a
+                # ``character(4), parameter :: parm``, which answered the
+                # length as 0 and declared INTEGER*1).
+                if var_type not in ("PARAMETER", "COMMON", "NAMELIST",
+                                    "DIMENSION", "IMPLICIT", "EXTERNAL", ""):
+                    for vi in node.get("variables", []):
+                        if not isinstance(vi, dict):
+                            continue
+                        _vn = (vi.get("name") or "").lower()
+                        if not _vn:
+                            continue
+                        self._decl_type_params.setdefault(_vn, {
+                            "var_type": var_type,
+                            "kind": int(vi.get("kind") or node.get("kind")
+                                        or 0),
+                            "length": int(vi.get("char_len")
+                                          or node.get("length") or 0),
+                            "init": vi.get("initial_value"),
+                        })
 
     def _precollect_array_decls(self, body_nodes: List[Any]) -> None:
         """Record array declarations (with element counts) from the body."""
@@ -937,6 +968,9 @@ class FortranASTToHIRPass(Pass):
         self._unit_stmt_funcs: set = set(inherited_stmt_funcs or ())
         body_nodes = unit.get("body", [])
 
+        # Per-unit: a name's declared type parameters belong to the unit that
+        # declares it (a host's declaration is a different object).
+        self._decl_type_params = {}
         self._precollect_param_values(body_nodes)
         self._precollect_array_decls(body_nodes)
         self._precollect_stmt_funcs(body_nodes)
@@ -3120,22 +3154,144 @@ class FortranASTToHIRPass(Pass):
         gap_dg_associate_49: under ``-fdefault-integer-8``,
         ``integer(len(z))`` over a length-4 selector must be kind 4, while
         ``integer(kind(z))`` over a ``1_8`` selector is 8.
+
+        An EXPRESSION selector (``integer(len(z)+1)``) arrives in
+        ``kind_expr`` rather than ``kind_name``, and is folded by the same
+        rule applied to every name in it: each associate-name leaf is
+        replaced by its bound selector's LEN value (for a LEN inquiry) or its
+        kind, then the arithmetic is evaluated.  That is what
+        ``length_expr`` already does for CHARACTER; the kind selector is the
+        same construction applied to a different type parameter, so it reads
+        the same bindings rather than a second copy of them.
         """
         kind = int(node.get("kind", 0) or 0)
+        _raw_kind_expr = node.get("kind_expr")
+        if _raw_kind_expr is not None and self._assoc_scopes:
+            _folded = self._fold_kind_expr(_raw_kind_expr)
+            if _folded is not None:
+                return _folded
         name = (node.get("kind_name", "") or "").lower()
         if kind or not name:
             return kind
         _inquiry = (node.get("kind_inquiry", "") or "").upper()
+        # A BARE name is answered by the same helper the expression form uses
+        # (``_assoc_inquiry``), so a temp-bound and an alias-bound selector
+        # cannot disagree about what an associate name's LEN or KIND is.
+        for scope in reversed(self._assoc_scopes):
+            if isinstance(scope.get(name), dict):
+                _answered = self._assoc_inquiry({"__type__": "Identifier",
+                                                 "name": name}, _inquiry)
+                return _answered if _answered is not None else kind
+            # Not in this scope: keep looking outward (host association).
+        return kind
+
+    def _fold_kind_expr(self, expr: Any) -> Optional[int]:
+        """Evaluate a kind selector over ASSOCIATE-NAME bindings, or ``None``.
+
+        The one rule ``_kind_of_selector`` applies to a bare name, applied to
+        every leaf of the expression: an associate name bound to a
+        materialized selector stands for that selector's VALUE, so a ``LEN``
+        inquiry over it is the selector's length and a bare reference is its
+        kind.  A leaf this bridge cannot answer makes the whole expression
+        unanswered (``None``) — a partial fold is a wrong number, not a
+        partial one.
+
+        *expr* is the declaration's ``kind_expr`` as it reaches this layer:
+        the AST->dict node, not a ``src.ast_nodes`` object (``_convert_declaration``
+        reads the same dict for every other field).  The two are dispatched on
+        ``__type__`` rather than by importing the node classes a second time.
+        """
+        def leaf(n: Any) -> Optional[int]:
+            if not isinstance(n, dict):
+                return None
+            kind_name = n.get("__type__", "")
+            if kind_name == "Literal":
+                if (n.get("lit_type") or "") != "INTEGER":
+                    return None
+                _raw_val = n.get("value")
+                if _raw_val is None:
+                    return None
+                try:
+                    return int(_raw_val)
+                except (TypeError, ValueError):
+                    return None
+            if kind_name == "UnaryOp":
+                v = leaf(n.get("operand"))
+                if v is None:
+                    return None
+                return -v if n.get("op") == '-' else v
+            if kind_name == "BinaryOp":
+                _lhs = leaf(n.get("left"))
+                _rhs = leaf(n.get("right"))
+                if _lhs is None or _rhs is None:
+                    return None
+                op = n.get("op")
+                if op == '+':
+                    return _lhs + _rhs
+                if op == '-':
+                    return _lhs - _rhs
+                if op == '*':
+                    return _lhs * _rhs
+                if op == '/':
+                    return int(_lhs / _rhs) if _rhs else None
+                return None
+            if kind_name == "FunctionCall":
+                _nm = (n.get("name") or '').upper()
+                _args = n.get("args") or []
+                if _nm in ('KIND', 'LEN') and len(_args) == 1:
+                    return self._assoc_inquiry(_args[0], _nm)
+                return None
+            if kind_name == "Identifier":
+                return self._assoc_inquiry(n, '')
+            return None
+
+        return leaf(expr)
+
+    def _assoc_inquiry(self, operand: Any, inquiry: str) -> Optional[int]:
+        """One associate-name leaf: its bound selector's LEN or KIND.
+
+        An ALIAS binding (``associate (z => parm)``, where the selector is a
+        designator the construct can alias rather than a value it must
+        materialize) stands for that designator's own declaration — F2018
+        11.1.3 makes the associate name's type the selector's, and for an
+        alias the selector IS the aliased entity.  Its kind/length therefore
+        come from the declaration table the unit's own declarations filled.
+        """
+        if not isinstance(operand, dict) or operand.get("__type__") != "Identifier":
+            return None
+        name = (operand.get("name") or '').lower()
         for scope in reversed(self._assoc_scopes):
             bound = scope.get(name)
-            if isinstance(bound, dict) and bound.get("is_associate_temp"):
-                if _inquiry == "LEN":
-                    _ln = int(bound.get("length", 0) or 0)
-                    return _ln or kind
+            if not isinstance(bound, dict):
+                continue
+            if bound.get("is_associate_temp"):
+                if inquiry == 'LEN':
+                    return int(bound.get("length", 0) or 0)
                 return int(bound.get("kind", 0) or 0)
-            if isinstance(bound, dict):
-                break
-        return kind
+            # An ALIAS: answer from the aliased entity's own declaration.
+            _alias = (bound.get("name") or '').lower()
+            if not _alias:
+                return None
+            return self._declared_inquiry(_alias, inquiry)
+        return None
+
+    def _declared_inquiry(self, name: str, inquiry: str) -> Optional[int]:
+        """A declared entity's LEN (CHARACTER length) or KIND, or ``None``.
+
+        Read from ``_decl_type_params``, the bridge's own record of what each
+        declaration of the CURRENT unit states.  A CHARACTER selector answers
+        LEN with its length and KIND with its character kind; anything else
+        answers KIND with its declared kind and has no meaningful LEN, which
+        is why the two inquiries are not interchangeable.
+        """
+        entry = self._decl_type_params.get(name)
+        if entry is None:
+            return None
+        if inquiry == 'LEN':
+            if entry.get("var_type") != "CHARACTER":
+                return None
+            return int(entry.get("length") or 0) or None
+        return int(entry.get("kind") or 0) or None
 
     def _convert_declaration(self, node: dict, label: int) -> Optional[HirDeclaration]:
         """Convert a Declaration dict node to HirDeclaration."""
@@ -3156,12 +3312,15 @@ class FortranASTToHIRPass(Pass):
 
         raw_len_expr = node.get("length_expr")
         length_expr = self._convert_expr(raw_len_expr) if raw_len_expr else None
+        raw_kind_expr = node.get("kind_expr")
+        kind_expr = self._convert_expr(raw_kind_expr) if raw_kind_expr else None
 
         decl = HirDeclaration(
             var_type=var_type,
             kind=self._kind_of_selector(node),
             kind_name=node.get("kind_name", ""),
             kind_inquiry=node.get("kind_inquiry", ""),
+            kind_expr=kind_expr,
             length=raw_length,
             length_name=node.get("length_name", ""),
             length_inquiry=bool(node.get("length_inquiry", False)),

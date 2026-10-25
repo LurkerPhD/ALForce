@@ -1847,7 +1847,7 @@ class FortranParser(_ExprMixin):
             # DECLARATION exactly as a symbolic kind on a variable does.
             if char_spec is None and return_kind == 0 \
                     and self.match(TokenKind.DELIMITER, "("):
-                return_kind, return_kind_name, return_kind_inquiry = \
+                return_kind, return_kind_name, return_kind_inquiry, _ = \
                     self._parse_type_kind(return_type)
         # F2018 R1528: a prefix-spec may also FOLLOW the type-spec
         # (``integer pure function f(x)``).  The dispatch reaches this
@@ -3701,7 +3701,7 @@ class FortranParser(_ExprMixin):
             # KIND() inquiry, positional and ``*N`` forms all go through it,
             # so an interface head folds exactly what a variable declaration
             # folds.  It consumes the selector itself.
-            _kind, _kind_name, _kind_inquiry = self._parse_type_kind(base)
+            _kind, _kind_name, _kind_inquiry, _kind_expr = self._parse_type_kind(base)
             if _kind_name:
                 # A SYMBOLIC selector cannot be folded before the unit's
                 # PARAMETER table and USE imports exist; it rides on the
@@ -5518,25 +5518,37 @@ class FortranParser(_ExprMixin):
             return 0, args[0].name, name.upper()
         return 0, "", ""
 
-    def _parse_type_kind(self, var_type: str) -> Tuple[int, str, str]:
+    def _parse_type_kind(self, var_type: str) -> Tuple[int, str, str, Any]:
         """Parse a ``*kind`` / ``type(kind=N)`` / ``type(N)`` suffix.
 
-        Returns ``(kind, kind_name, kind_inquiry)``.  ``kind`` is the resolved
-        integer kind (0 = default); ``kind_name`` is the unresolved
-        kind-selector symbol name (empty when the kind resolved or was
-        absent); ``kind_inquiry`` is the INQUIRY that symbol is the operand
-        of — ``""`` for a bare symbol (the symbol's own KIND answers),
+        Returns ``(kind, kind_name, kind_inquiry, kind_expr)``.  ``kind`` is
+        the resolved integer kind (0 = default); ``kind_name`` is the
+        unresolved kind-selector symbol name (empty when the kind resolved or
+        was absent); ``kind_inquiry`` is the INQUIRY that symbol is the
+        operand of — ``""`` for a bare symbol (the symbol's own KIND answers),
         ``"LEN"`` for ``type(LEN(x))`` (the operand's LENGTH answers).
+
+        ``kind_expr`` carries a selector that is an EXPRESSION over names the
+        parser cannot fold (``integer(len(z)+1)``, ``integer(kind(z)+2)``) —
+        the same contract ``Declaration.length_expr`` states for a CHARACTER
+        length.  ``kind_name`` cannot stand in for it: that field means "the
+        symbol whose declared kind answers this", and an arithmetic
+        expression is not a symbol.
         """
         # Handle *kind: INTEGER*4, REAL*8, etc.
         kind = 0
         kind_name = ""
         kind_inquiry = ""
+        kind_expr: Any = None
         # Handle type(kind=N): REAL(kind=4), INTEGER(kind=8), etc., and the
         # positional shorthand type(N): REAL(8), REAL(DOUBLE).
         # Skip for TYPE(name) — already consumed the (name) part above
         if not var_type.startswith("TYPE(") and self.match(TokenKind.DELIMITER, "("):
             self.advance()  # consume '('
+            # Where the SELECTOR starts, so the whole of it can be re-parsed
+            # as one expression when the piecemeal fold below cannot answer
+            # it (see the ``_skipped`` branch).
+            _sel_start = self.pos
             if self.peek().value.upper() == "KIND":
                 self.advance()  # KIND
                 if self.match(TokenKind.OPERATOR, "="):
@@ -5555,27 +5567,66 @@ class FortranParser(_ExprMixin):
                 kind, kind_name, kind_inquiry = self._parse_kind_selector()
             # Skip to ')'.  Anything this loop walks past is part of the
             # SELECTOR, so a returned symbol no longer spells it: the
-            # reader below folded only the leading sub-expression
-            # (``integer(len(z)+1)`` yields ``z`` and leaves ``+1`` here),
-            # and carrying the symbol forward would answer the whole
-            # selector with a value derived from ``z`` alone — measured on
-            # gap_dg_associate_49, whose second construct declares exactly
-            # that and came out INTEGER*3 where the selector says 4.
+            # reader above folded only the leading sub-expression
+            # (``integer(len(z)+1)`` yields ``z`` and leaves ``+1`` here).
+            #
+            # The WHOLE selector is therefore re-parsed as one expression and
+            # carried forward in ``kind_expr``.  That is the only spelling
+            # that keeps its meaning: ``kind_name``'s contract is "a symbol
+            # whose declared kind answers this", which an arithmetic
+            # expression is not — recording just ``z`` from ``len(z)+1``
+            # answers the selector with a number derived from ``z`` alone
+            # (measured: gap_dg_associate_49's second construct declared
+            # INTEGER*3 where the selector says 4, and dropping it entirely
+            # made the same declaration silently take the build default, so
+            # ``integer(len(z)+1)`` became INTEGER*8 under -i8; both are
+            # wrong and both are on that case).
             _skipped = False
             while not self.match(TokenKind.DELIMITER, ")"):
                 if self.peek().kind in (TokenKind.EOF, TokenKind.EOL):
                     break
                 _skipped = True
                 self.advance()
+            _sel_end = self.pos
             if self.match(TokenKind.DELIMITER, ")"):
                 self.advance()
             if _skipped:
                 kind, kind_name, kind_inquiry = 0, "", ""
+                kind_expr = self._reparse_selector(_sel_start, _sel_end)
         elif self.match(TokenKind.OPERATOR, "*"):
             self.advance()
             if self.peek().kind == TokenKind.INTEGER_LIT:
                 kind = star_suffix_kind(var_type, int(self.advance().value))
-        return kind, kind_name, kind_inquiry
+        return kind, kind_name, kind_inquiry, kind_expr
+
+    def _reparse_selector(self, start: int, end: int) -> Any:
+        """Re-read the token slice ``[start, end)`` as ONE expression.
+
+        *start* and *end* bound the selector inside the type-spec's
+        parentheses, both recorded before the cursor moved on.  The slice is
+        parsed by a PARSER over just those tokens, so nothing after the
+        selector can be consumed and the main cursor is untouched.
+
+        ``None`` when the slice does not parse as a single expression — the
+        declaration then keeps the old behaviour (no kind), rather than
+        carrying a node some later reader would have to guess about.
+        """
+        _slice = self.tokens[start:end]
+        if not _slice:
+            return None
+        try:
+            _p = FortranParser(list(_slice), self.source_file)
+            _expr = _p.parse_expression()
+        except Exception:
+            return None
+        # The whole slice must be the expression: a trailing operator would
+        # otherwise be silently dropped, which is the very loss this method
+        # exists to prevent.
+        _rest = [t for t in _slice[_p.pos:]
+                 if t.kind not in (TokenKind.EOL, TokenKind.EOF)]
+        if _rest or _expr is None:
+            return None
+        return _expr
 
     def _capture_intent_attribute(self) -> str:
         """Capture an INTENT(IN/OUT/INOUT) qualifier string."""
@@ -5827,7 +5878,7 @@ class FortranParser(_ExprMixin):
         else:
             char_kind, char_kind_name = 0, ""
 
-        kind, kind_name, kind_inquiry = self._parse_type_kind(var_type)
+        kind, kind_name, kind_inquiry, kind_expr = self._parse_type_kind(var_type)
         if char_kind_name:
             # CHARACTER's KIND type parameter, spelled by name
             # (``CHARACTER(KIND=ISO_10646)``): it is the SAME kind-selector
@@ -5839,7 +5890,7 @@ class FortranParser(_ExprMixin):
             kind = char_kind
 
         decl = Declaration(var_type=var_type, kind=kind, kind_name=kind_name,
-                           kind_inquiry=kind_inquiry,
+                           kind_inquiry=kind_inquiry, kind_expr=kind_expr,
                            length=length, length_name=length_name,
                            length_inquiry=length_inquiry,
                            length_expr=length_expr,
@@ -6462,7 +6513,7 @@ class FortranParser(_ExprMixin):
             return char_len, len_spec
         # Non-character type: ``(KIND=N)`` / ``(N)`` — the same suffix
         # ``_parse_type_kind`` reads on a declaration.
-        kind, kind_name, _kind_inquiry = self._parse_type_kind(var_type)
+        kind, kind_name, _kind_inquiry, _kind_expr = self._parse_type_kind(var_type)
         if kind_name:
             self._reject_implicit_selector(
                 f"a kind selector that is not a constant at parse time "

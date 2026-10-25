@@ -508,6 +508,13 @@ class Declaration(ASTNode):
     # selector, whose own KIND is the answer.  Without it the two inquiries are
     # indistinguishable, and ``integer(len(z))`` was answered with z's KIND.
     kind_inquiry: str = ""
+    # The KIND selector as ONE unresolved expression, when the selector is an
+    # arithmetic expression over names the parser cannot fold
+    # (``integer(len(z)+1)``).  ``kind_name`` cannot carry it: that field
+    # states "the symbol whose declared kind answers this", and an expression
+    # is not a symbol — recording only the inner name would answer the whole
+    # selector from that name alone (measured: gap_dg_associate_49).
+    kind_expr: Any = None
     length: int = 0          # CHARACTER length
     length_name: str = ""    # CHARACTER length specifier symbol when the length
                              # cannot be folded at parse time (a USE-imported

@@ -27,6 +27,8 @@ from src.cpp_ir.expressions import (
     CppMemberAccess, CppTemplateInstantiation, CppPtrAdd,
     CppF2CCommonBind, CppLambdaExpr, CppF2CAbiCall,
     CppSubstringRef, CppSubstringWrite, CppSliceRef,
+    # The child-expression-slot authority for this layer.
+    rewrite_child_expressions,
 )
 from src.abi.names import F2C_INTEGER_CTOR, F2C_INTEGER_NAME, F2C_PTR_INT
 from src.abi.target import DEFAULT_TARGET
@@ -1026,28 +1028,47 @@ def pointee_extents(gs: ScopedSymbolTable, sym: Any,
 
 def replace_pointee_refs_in_body(gs: ScopedSymbolTable, body: list,
                                  pointee_name: str, safe_ptr: str) -> None:
-    """Replace all CppVariableRef for the pointee with a dereference expr."""
+    """Replace every reference to the Cray pointee with a dereference expr.
+
+    A Cray pointee is not storage: each occurrence of the name denotes the
+    object its Cray pointer addresses, so the rewrite has to reach EVERY
+    occurrence.  Two walks answer "every":
+
+    * the statement tree, through ``cpp_stmt_body_attrs`` — the authority for
+      nested bodies, so an occurrence inside an IF branch or a loop is not
+      skipped;
+    * each statement's expression slots, through
+      ``rewrite_child_expressions`` — driven by the node's own declared
+      fields, so a node class the walk has never heard of still gets visited.
+
+    Both were previously hand-enumerated (top-level statements only; three
+    statement classes; thirteen expression classes).  Measured on
+    gap_dg_cray_pointers_13: a pointee passed as a call actual inside an IF
+    branch kept naming its placeholder declaration, so
+    ``loc(pointee)``-equivalent code took that placeholder's address and a
+    null Cray pointer read as non-null.
+    """
     pointee_lower = pointee_name.lower() if pointee_name else ""
     pointee_type = get_pointee_type_name(gs, pointee_name)
-    for i, s in enumerate(body):
+    _replace_pointee_refs_in_stmts(body, pointee_lower, safe_ptr, pointee_type)
+
+
+def _replace_pointee_refs_in_stmts(stmts: list, pointee_lower: str,
+                                   safe_ptr: str,
+                                   pointee_type: Optional[str]) -> None:
+    """Apply the pointee rewrite through one statement list and its bodies."""
+    for s in stmts:
         if isinstance(s, CppVarDecl) and s.name.lower() == pointee_lower:
+            # The alias's own declaration is not a use of it, and neither is
+            # its initializer: the declaration names the placeholder object.
             continue
-        if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render'):
-            # The statement's expression is a real node (the hasattr guard
-            # skips an unset slot), so the rewrite cannot come back None.
-            _rewritten = replace_var_ref(s.expr_obj, pointee_lower, safe_ptr,
-                                         pointee_type)
-            if _rewritten is not None:
-                s.expr_obj = _rewritten
-        elif isinstance(s, CppWriteStmt):
-            s.items = [
-                _w for _w in (replace_var_ref(item, pointee_lower, safe_ptr,
-                                              pointee_type)
-                              for item in s.items) if _w is not None]
-        elif isinstance(s, CppVarDecl):
-            if hasattr(s, 'init_expr') and s.init_expr:
-                s.init_expr = replace_var_ref(s.init_expr, pointee_lower,
-                                              safe_ptr, pointee_type)
+        rewrite_child_expressions(
+            s, lambda c: replace_var_ref(c, pointee_lower, safe_ptr, pointee_type))
+        for _attr in cpp_stmt_body_attrs(s):
+            _kids = getattr(s, _attr, None)
+            if _kids:
+                _replace_pointee_refs_in_stmts(_kids, pointee_lower, safe_ptr,
+                                               pointee_type)
 
 
 def replace_var_ref(expr: Optional[CppExpression],
@@ -1069,43 +1090,8 @@ def replace_var_ref(expr: Optional[CppExpression],
             return build_scalar_deref_expr(safe_ptr, pointee_type)
         return expr
 
-    if isinstance(expr, CppBinaryOp):
-        expr.left = replace_var_ref(expr.left, pointee_lower, safe_ptr, pointee_type)
-        expr.right = replace_var_ref(expr.right, pointee_lower, safe_ptr, pointee_type)
-    elif isinstance(expr, CppReinterpretCast):
-        expr.inner = replace_var_ref(expr.inner, pointee_lower, safe_ptr, pointee_type)
-    elif isinstance(expr, CppStaticCast):
-        expr.inner = replace_var_ref(expr.inner, pointee_lower, safe_ptr, pointee_type)
-    elif isinstance(expr, CppDataRef):
-        expr.inner = replace_var_ref(expr.inner, pointee_lower, safe_ptr, pointee_type)
-    elif isinstance(expr, CppDeref):
-        expr.inner = replace_var_ref(expr.inner, pointee_lower, safe_ptr, pointee_type)
-    elif isinstance(expr, CppAddrOf):
-        expr.inner = replace_var_ref(expr.inner, pointee_lower, safe_ptr, pointee_type)
-    elif isinstance(expr, CppUnaryOp):
-        expr.operand = replace_var_ref(expr.operand, pointee_lower, safe_ptr, pointee_type)
-    elif isinstance(expr, CppFunctionCall):
-        # ``replace_var_ref`` returns Optional (its operand can be an unset
-        # slot); these fields are non-optional lists, so an unset operand
-        # simply drops out — the same convention ``_expr_children`` uses.
-        expr.args = [
-            _r for _r in (replace_var_ref(a, pointee_lower, safe_ptr, pointee_type)
-                          for a in expr.args) if _r is not None]
-    elif isinstance(expr, CppArrayRef):
-        expr.indices = [
-            _r for _r in (replace_var_ref(i, pointee_lower, safe_ptr, pointee_type)
-                          for i in expr.indices) if _r is not None]
-    elif isinstance(expr, CppTemplateInstantiation):
-        expr.ctor_args = [
-            _r for _r in (replace_var_ref(a, pointee_lower, safe_ptr, pointee_type)
-                          for a in expr.ctor_args) if _r is not None]
-    elif isinstance(expr, CppMemberAccess):
-        expr.target = replace_var_ref(expr.target, pointee_lower, safe_ptr, pointee_type)
-    elif isinstance(expr, CppLambdaExpr):
-        if expr.body is not None:
-            expr.body = replace_var_ref(expr.body, pointee_lower,
-                                        safe_ptr, pointee_type)
-
+    rewrite_child_expressions(
+        expr, lambda c: replace_var_ref(c, pointee_lower, safe_ptr, pointee_type))
     return expr
 
 

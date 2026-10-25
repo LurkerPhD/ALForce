@@ -1497,3 +1497,40 @@ def contains_call(expr: Any) -> bool:
             if any(contains_call(x) for x in v):
                 return True
     return False
+
+
+def rewrite_child_expressions(
+        holder: Any, fn: Callable[['CppExpression'], Any]) -> None:
+    """Replace every child expression of *holder* with ``fn(child)``, in place.
+
+    The slots are *holder*'s own dataclass fields — that declaration is the
+    authority for "which fields hold child expressions".  A hand-written
+    ``isinstance`` chain answers only for the classes it names and silently
+    skips everything added later: measured on gap_dg_cray_pointers_13, where a
+    Cray pointee passed as a call actual survived inside ``CppF2CAbiCall.args``
+    because the chain never named that class, and the emitted code took the
+    address of the pointee's placeholder declaration instead of the pointer's
+    value.
+
+    *holder* may be an expression or a statement: both are dataclass nodes,
+    and a statement's statement-BODY lists contain no expressions, so they
+    pass through untouched — recursing into those bodies is the caller's job
+    (``cpp_stmt_body_attrs`` in ``src/cpp_ir/nodes.py``).
+    """
+    for f in dataclass_fields(holder):
+        value = getattr(holder, f.name, None)
+        if isinstance(value, CppExpression):
+            setattr(holder, f.name, fn(value))
+        elif isinstance(value, list):
+            setattr(holder, f.name, [_rewrite_in_slot(v, fn) for v in value])
+
+
+def _rewrite_in_slot(value: Any, fn: Callable[['CppExpression'], Any]) -> Any:
+    """Apply *fn* to a list element that is (or carries) a child expression."""
+    if isinstance(value, CppExpression):
+        return fn(value)
+    # ``namelist_items`` pairs a member path with the expression it names.
+    if (isinstance(value, tuple) and len(value) == 2
+            and isinstance(value[1], CppExpression)):
+        return (value[0], fn(value[1]))
+    return value

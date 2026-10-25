@@ -215,6 +215,17 @@ class LowerContext:
     # so a result-length specifier naming one of them resolves at the call
     # site instead of falling back to a guessed buffer width.
     callee_local_array_dims: Dict[str, Any] = field(default_factory=dict)
+    # {unit: {local constant: published identifier}} — the companion of
+    # ``callee_local_array_dims`` for a specifier leaf that names one of the
+    # callee's own PARAMETERs.  The caller's scope may hold a DIFFERENT
+    # entity of the same spelling, so rendering the leaf as written silently
+    # sizes the result buffer with the wrong value; the identifier is the
+    # file-scope object both sides read (CharLenPass publishes, emission
+    # places it).
+    callee_local_params: Dict[str, Any] = field(default_factory=dict)
+    # {(unit, constant): published identifier} — what emission reads to place
+    # such a constant at file scope instead of inside its unit's body.
+    hoisted_params: Dict[Any, str] = field(default_factory=dict)
     array_result_functions: Set[str] = field(default_factory=set)
     array_result_shapes: Dict[str, _CAT] = field(default_factory=dict)  # fn → defining-side result CppArrayType
     # fn → the result's DECLARED HIR dims (ArrayResultPass).  A result extent
@@ -2509,8 +2520,49 @@ def _ret_var_name(name: str, ctx: LowerContext) -> Optional[str]:
     return None
 
 
+def _published_param_name(name: str, ctx: LowerContext) -> Optional[str]:
+    """The file-scope identifier a PARAMETER is PUBLISHED under, or ``None``.
+
+    A program-unit constant is normally emitted inside its unit's body (F2018
+    19.3.1), so every reference to it spells the bare declaration name.  The
+    exception is a constant that a CHARACTER result-length SPECIFIER names:
+    that specifier is a specification expression in the callee's scope
+    evaluated at the CALL SITE (F2018 7.5.2 / 8.5.8.2), so one object has to
+    be nameable from both places.  ``CharLenPass`` publishes such a constant
+    at file scope under a unit-qualified identifier and emission places it
+    there once (``_build_param_globals``); this answers with that identifier.
+
+    The UNIT matters: the same spelling may be a constant of two procedures of
+    one file, so the table is keyed by unit and read with THIS unit's name.
+    ``ctx.unit_name`` is set for the unit whose body is being lowered, so the
+    callee's own body resolves its published constant exactly as the call
+    sites do.
+
+    THE single authority: a reference path that resolves a name to an
+    identifier — scalar, array element, section, substring, member — asks
+    here, so a published constant cannot be spelled one way in a body and
+    another in a specifier (that disagreement is the whole defect).
+    """
+    hoisted = (ctx.callee_local_params or {}).get(ctx.unit_name or "")
+    if not hoisted:
+        return None
+    _pub = hoisted.get((name or "").lower())
+    if _pub is None:
+        return None
+    # The rename exists for a PARAMETER; a non-constant of the same spelling
+    # is a different entity (the table is keyed by unit and built only from
+    # constants, but the symbol table is the authority for what the name IS).
+    _sym = ctx.global_symbols.get(name)
+    if _sym is None or not bool(getattr(_sym, 'is_parameter', False)):
+        return None
+    return _pub
+
+
 def _cpp_var_ref(name: str, ctx: LowerContext) -> Optional[CppVariableRef]:
     """Resolve a variable's cpp_name (DeclResolutionPass) as a reference."""
+    _pub = _published_param_name(name, ctx)
+    if _pub is not None:
+        return CppVariableRef(name=_pub)
     sym = ctx.global_symbols.get(name)
     if sym and sym.cpp_name:
         return CppVariableRef(name=sym.cpp_name)
@@ -3461,7 +3513,8 @@ def _lower_array_ref(expr: HirArrayRef, ctx: LowerContext) -> CppExpression:
     # array-valued result's elements write a different identifier from the
     # one its declaration created (measured: gap_dg_array_constructor_9's
     # pointer result ``gen`` → declared ``_ret_gen_``, written ``gen_``).
-    safe_name = (_ret_var_name(name, ctx)
+    safe_name = (_published_param_name(name, ctx)
+                 or _ret_var_name(name, ctx)
                  or (sym.cpp_name if sym and sym.cpp_name
                      else _safe_array_name(name)))
 
@@ -4386,7 +4439,8 @@ def _lower_substring_ref(expr: HirSubstringRef,
         sname = ext_info["name"]
         module_name = ext_info["module"]
     else:
-        sname = (_ret_var_name(name, ctx)
+        sname = (_published_param_name(name, ctx)
+                 or _ret_var_name(name, ctx)
                  or (sym.cpp_name if sym and sym.cpp_name
                      else _safe_array_name(name)))
         module_name = ""
@@ -11138,22 +11192,16 @@ def _names_visible_in_caller(expr: Any, ctx: LowerContext) -> bool:
     the callee's entity and must not be emitted — a dummy of the same
     spelling is a different object, and an unresolved name would not compile.
 
-    KNOWN GAP — a callee-local SHADOW of a caller-visible name.  A leaf the
-    callee declares LOCALLY designates the callee's object, which is a
-    different object whenever the same spelling also resolves here.  This
-    predicate cannot express that: ``CharLenPass`` publishes the callee's
-    declarations per unit and the lowering layer has no callee handle, so the
-    caller's resolution wins.  Measured: gap_dg_char_result_15's ``Get(i)``,
-    whose result length is ``LEN_TRIM(names(i))`` over the function's OWN
-    ``names`` (``Apple``…), while the module — and therefore the caller
-    ``fruity`` — has a PUBLIC ``names`` holding ``Pomme``…; the width comes
-    out 6 instead of 5 and ``buffer`` reads " 6Mango" where gfortran writes
-    " 5Mango" (STOP 2).  Refusing here is NOT the fix: the caller then has no
-    width at all and ``_lower_char_ret_call`` sizes the buffer with
-    ``f2c::retbuf(0)``, which the callee writes past.  Closing this needs the
-    callee's local PARAMETER materialized at the call site (gfortran hoists
-    it to file scope and reads it from the caller — see its own tree dump),
-    which is a mechanism this file does not have yet.
+    NOT covered here: a leaf the callee declares LOCALLY designates the
+    callee's object, which is a different object whenever the same spelling
+    also resolves here.  That case never reaches this predicate — the
+    published-constant rename in ``_rewrite_len_spec`` (see
+    ``_callee_published_name``) answers it first, by naming the one file-scope
+    object both scopes share.  Measured (gap_dg_char_result_15): ``Get``'s
+    result length is ``LEN_TRIM(names(i))`` over the function's OWN ``names``
+    while the module — and therefore the caller ``fruity`` — has a PUBLIC
+    ``names`` with other elements; resolving the leaf here gave width 6
+    instead of 5 (" 6Mango" where gfortran writes " 5Mango", STOP 2).
     """
     from src.hir.nodes import (HirVariable as _HVc, HirArrayRef as _HARc,
                                HirSubstringRef as _HSRc,
@@ -11202,11 +11250,47 @@ def _names_visible_in_caller(expr: Any, ctx: LowerContext) -> bool:
 _UNBOUND_DUMMY = object()
 
 
+def _callee_published_name(callee: str, name: str,
+                           ctx: LowerContext) -> Optional[str]:
+    """The identifier a name denoting one of the CALLEE's own constants has here.
+
+    A result-length specifier is a specification expression in the CALLEE's
+    scope (F2018 7.5.2 / 8.5.8.2) evaluated at the CALL SITE.  Its dummies are
+    bound to actuals and its module entities render as written, but a constant
+    the callee declares ITSELF is neither: this scope may resolve the same
+    spelling to an entirely different object, and did.  Measured on
+    ``gap_dg_char_result_15``: ``MODULE Fruits`` has a PUBLIC ``names`` and its
+    function ``Get`` has a PRIVATE ``names`` PARAMETER with other elements, so
+    ``LEN_TRIM(names(i))`` sized the caller's result buffer 6 instead of 5 and
+    ``buffer`` read " 6Mango" where gfortran writes " 5Mango" (STOP 2).
+
+    ``CharLenPass`` publishes exactly the constants such a specifier names,
+    under one unit-qualified file-scope identifier (``callee_local_params``),
+    and emission places that object at file scope once.  Returning it renames
+    the reference and nothing else — the caller must still rewrite the
+    subscripts and bind the callee's dummies, so this answers a NAME and never
+    a whole expression.
+    """
+    table = (ctx.callee_local_params or {}).get((callee or "").lower())
+    if not table or not name:
+        return None
+    return table.get(name.lower())
+
+
+#: A leaf names a DUMMY of the callee that THIS call does not pass an actual
+#: for (the reference is short of a dummy the specifier mentions).  Distinct
+#: from ``None``, which means "no dummy by this name" and lets the leaf fall
+#: through to the caller-scope fallback below: the two are different facts and
+#: only the binding callback can tell them apart (it owns the dummy list).
+_UNBOUND_DUMMY = object()
+
+
 def _rewrite_len_spec(expr: Optional[HirExpr],
                       bound_actual: Callable[[str], Optional[Any]],
                       ctx: LowerContext,
                       in_progress: Tuple[int, ...] = (),
                       allow_user_calls: bool = False,
+                      callee: str = "",
                       ) -> Optional[HirExpr]:
     """Rewrite a callee-scope length specifier over THIS call's actuals.
 
@@ -11241,7 +11325,8 @@ def _rewrite_len_spec(expr: Optional[HirExpr],
         for _side in (op_expr.left, op_expr.right):
             _sub = _rewrite_len_spec(
                 _HFC(name="LEN", args=[_HCA(expr=_side)], is_intrinsic=True),
-                bound_actual, ctx, in_progress, allow_user_calls)
+                bound_actual, ctx, in_progress, allow_user_calls,
+                callee=callee)
             if _sub is None:
                 return None
             _parts.append(_sub)
@@ -11462,33 +11547,43 @@ def _rewrite_len_spec(expr: Optional[HirExpr],
                 if isinstance(_ix, (list, tuple)):
                     _sub = tuple(
                         _rewrite_len_spec(_e, bound_actual, ctx, in_progress,
-                                          allow_user_calls)
+                                          allow_user_calls, callee=callee)
                         for _e in _ix)
                     if any(_e is None for _e in _sub):
                         return None
                     _new_idx.append(_sub)
                     continue
                 _e = _rewrite_len_spec(_ix, bound_actual, ctx, in_progress,
-                                       allow_user_calls)
+                                       allow_user_calls, callee=callee)
                 if _e is None:
                     return None
                 _new_idx.append(_e)
-            return _HARs(name=expr.name,
+            # The BASE may be a constant the CALLEE declares for itself — a
+            # published file-scope identifier names the same object here as in
+            # the callee's body, while this scope's spelling may denote a
+            # DIFFERENT entity.  Only the NAME changes: the subscripts are
+            # rewritten above by the ordinary rule, so the callee's dummies
+            # are still bound to this call's actuals.
+            _new_name = (_callee_published_name(callee, expr.name, ctx)
+                         or expr.name)
+            return _HARs(name=_new_name,
                          indices=_new_idx,
                          cpp_type=getattr(expr, 'cpp_type', None))
         if isinstance(expr, _HSRs):
             _start = (_rewrite_len_spec(expr.start, bound_actual, ctx,
-                                        in_progress, allow_user_calls)
+                                        in_progress, allow_user_calls,
+                                        callee=callee)
                       if expr.start is not None else None)
             _end = (_rewrite_len_spec(expr.end, bound_actual, ctx,
-                                      in_progress, allow_user_calls)
+                                      in_progress, allow_user_calls,
+                                      callee=callee)
                     if expr.end is not None else None)
             return _HSRs(name=expr.name, start=_start, end=_end,
                          step=expr.step, indices=list(expr.indices or []),
                          target=expr.target, via_pointer=expr.via_pointer,
                          elem_substr_section=expr.elem_substr_section)
         _tgt = (_rewrite_len_spec(expr.target, bound_actual, ctx, in_progress,
-                                  allow_user_calls)
+                                  allow_user_calls, callee=callee)
                 if expr.target is not None else None)
         if expr.target is not None and _tgt is None:
             return None
@@ -11497,15 +11592,16 @@ def _rewrite_len_spec(expr: Optional[HirExpr],
                      cpp_type=getattr(expr, 'cpp_type', None))
     if isinstance(expr, _HBO):
         left = _rewrite_len_spec(expr.left, bound_actual, ctx, in_progress,
-                                 allow_user_calls)
+                                 allow_user_calls, callee=callee)
         right = _rewrite_len_spec(expr.right, bound_actual, ctx, in_progress,
-                                  allow_user_calls)
+                                  allow_user_calls, callee=callee)
         if left is None or right is None:
             return None
         return _HBO(op=expr.op, left=left, right=right)
     if isinstance(expr, _HUO):
         operand = _rewrite_len_spec(expr.operand, bound_actual, ctx,
-                                    in_progress, allow_user_calls)
+                                    in_progress, allow_user_calls,
+                                    callee=callee)
         if operand is None:
             return None
         return _HUO(op=expr.op, operand=operand)
@@ -11558,7 +11654,8 @@ def _rewrite_len_spec(expr: Optional[HirExpr],
                 # left to assemble around it.
                 return _lq
             rewritten = _rewrite_len_spec(inner, bound_actual, ctx,
-                                          in_progress, allow_user_calls)
+                                          in_progress, allow_user_calls,
+                                          callee=callee)
             if rewritten is None:
                 # An argument that needs no rewriting may still be a name of
                 # the CALLEE's scope that this caller also sees (a module
@@ -11834,7 +11931,7 @@ def _nested_char_result_len(inner: HirFunctionCall, ctx: LowerContext,
         return None
 
     return _rewrite_len_spec(spec, _bound_actual, ctx,
-                             in_progress + (id(inner),))
+                             in_progress + (id(inner),), callee=inner_name)
 
 
 def _hir_is_repeatable(expr: Optional[Any],
@@ -13067,7 +13164,7 @@ def _result_len_for_caller(name: str, raw_args: list,
         return _host_visible_callee_name(name, dummy, ctx)
 
     rewritten = _rewrite_len_spec(spec, _bound_actual, ctx,
-                                  allow_user_calls=True)
+                                  allow_user_calls=True, callee=name)
     if rewritten is None:
         return None
     return lower_expr(rewritten, ctx)

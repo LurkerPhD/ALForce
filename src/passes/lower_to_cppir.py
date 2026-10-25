@@ -1262,6 +1262,10 @@ class LowerToCppIRPass(Pass):
             char_dummy_len_specs=ctx_pass.char_dummy_len_specs or {},
             callee_local_array_dims=(
                 getattr(ctx_pass, 'callee_local_array_dims', None) or {}),
+            callee_local_params=(
+                getattr(ctx_pass, 'callee_local_params', None) or {}),
+            hoisted_params=(
+                getattr(ctx_pass, 'hoisted_params', None) or {}),
             array_result_functions=ctx_pass.array_result_functions or set(),
             array_result_shapes=ctx_pass.array_result_shapes or {},
             array_result_dims=ctx_pass.array_result_dims or {},
@@ -2088,18 +2092,35 @@ class LowerToCppIRPass(Pass):
         src_norm = os.path.normpath(source_path)
         for _entry in self._params_by_file(ctx).get(src_norm, ()):
             pname, ptype, pinit, _psrc, pcpp_name = _entry[:5]
-            if not pinit:
-                # A file-scope definition IS its value: an entry the constant
-                # fold could not state (see ``_build_unit_param_decls`` for the
-                # one that can still be declared) has nothing to define here.
-                continue
             _unit_low, is_module = (_entry[5], _entry[6]) \
                 if len(_entry) > 6 else ("", True)
             # A program-unit PARAMETER is scoped to that unit (F2018 19.3.1)
             # and is emitted INSIDE its body by ``_build_unit_param_decls`` —
             # only a MODULE constant belongs at file scope, where the module's
-            # other entities can share it.
-            if not is_module:
+            # other entities can share it.  The exception is a constant a
+            # procedure's RESULT-LENGTH SPECIFIER names: that specifier is
+            # evaluated at the CALL SITE, so the object has to be nameable
+            # from there and from the callee's own body alike — one file-scope
+            # object, published by CharLenPass under a unit-qualified name
+            # (``hoisted_params``), which the reference below carries instead.
+            _hoisted_name = (getattr(ctx, 'hoisted_params', None) or {}).get(
+                (_unit_low, pname.lower()))
+            if not is_module and not _hoisted_name:
+                continue
+            if not pinit:
+                # A file-scope definition IS its value: an entry the constant
+                # fold could not state has nothing to define here — EXCEPT a
+                # PUBLISHED one, which this definition is now the only home
+                # of.  ``_build_unit_param_decls`` skips it too, so its
+                # initializer must be stated from its own declaring
+                # declaration here, exactly as that path would have.
+                if _hoisted_name:
+                    _init_txt = self._hoisted_param_init_text(
+                        ctx, source_path, _unit_low, pname)
+                    if _init_txt:
+                        global_vars.append(CppGlobalVar(
+                            name=_hoisted_name, type=ptype,
+                            is_static=True, init=_init_txt))
                 continue
             # Definition name resolved against the DECLARING unit's scope by
             # ParamCollectPass (intrinsic-name collisions get cpp_name); never
@@ -2107,7 +2128,8 @@ class LowerToCppIRPass(Pass):
             # implementation detail (the last-lowered unit of the file), and
             # following it would pick up a same-named SAVE local's
             # disambiguated cpp_name (gap_param_save_static_same_file).
-            resolved_name = pcpp_name if pcpp_name else pname
+            resolved_name = (_hoisted_name if _hoisted_name
+                             else (pcpp_name if pcpp_name else pname))
             # A PARAMETER array renders as a raw C array (is_c_array) so the
             # initializer list ``{e1, e2, ...}`` attaches directly; the
             # f2c::arr form has no public initializer-list ctor.  Same
@@ -2115,7 +2137,14 @@ class LowerToCppIRPass(Pass):
             # ``void*`` address, one copy per file).
             from src.type_mapping import param_array_storage_type as _pst
             emit_type = _pst(ptype)
-            _ce = self._param_constexpr_ok(emit_type, pinit)
+            # A HOISTED unit constant binds a reference from its own unit's
+            # body (``_build_unit_param_decls``), and a ``constexpr`` object is
+            # const — a ``T&`` cannot bind to it.  It therefore keeps the
+            # object form, which is also what the unit-declaration path already
+            # chooses for every program-unit constant (see the measurement
+            # recorded there).
+            _ce = False if _hoisted_name else self._param_constexpr_ok(
+                emit_type, pinit)
             global_vars.append(CppGlobalVar(
                 name=resolved_name,
                 type=emit_type,
@@ -2259,6 +2288,14 @@ class LowerToCppIRPass(Pass):
                 continue
             if _unit != unit_low:
                 continue  # another unit's constant
+            if (_unit, pname.lower()) in (getattr(ctx, 'hoisted_params', None)
+                                          or {}):
+                # Published at FILE scope instead (see ``_build_param_globals``):
+                # one object serves both this unit's body and every call site
+                # whose result-length specifier names it.  Declaring it here as
+                # well would be a second instance — the very disagreement the
+                # publication exists to remove.
+                continue
             # Same storage form a file-scope PARAMETER array uses, so
             # ``kp[0]`` in a bound and ``kp`` in an actual argument are
             # spelled the same wherever the constant is emitted (the ONE rule
@@ -2358,6 +2395,32 @@ class LowerToCppIRPass(Pass):
                 init_expr=init_expr,
             ))
         return decls
+
+    def _hoisted_param_init_text(self, ctx: PassContext, source_path: str,
+                                 unit_low: str, pname: str) -> Optional[str]:
+        """The TEXT initializer of a PUBLISHED unit constant.
+
+        A published constant has exactly one declaration — the file-scope one
+        this class emits — so when the constant fold could not state its
+        value, the declaring unit's own ``HirDeclaration`` has to state it
+        instead.  That is the same fallback ``_build_unit_param_decls``
+        applies for a program-unit constant (``_param_init_expr_from_decl``),
+        asked here from the unit the entry names, so the two emission sites
+        cannot disagree about how such a constant is stated.
+
+        ``None`` when the declaring unit or its declaration cannot be found —
+        the reference then keeps its loud failure rather than an invented
+        value (Compiler Invariant 8).
+        """
+        from src.hir.params import collect_unit_param_decls
+        _src = os.path.normpath(source_path)
+        units = [hu for hu in (getattr(ctx, 'hir_units', None) or [])
+                 if os.path.normpath(getattr(hu, 'source_file', '') or "")
+                 == _src]
+        decls = collect_unit_param_decls(units).get(unit_low, {})
+        expr = self._param_init_expr_from_decl(
+            decls.get(pname), "", ctx, pname)
+        return None if expr is None else expr.render()
 
     def _param_init_expr_from_decl(self, decl: Any, init_str: str,
                                    ctx: PassContext,

@@ -17,7 +17,7 @@ HIR nodes use type-safe ``@dataclass`` with no dict fallback.
 
 from __future__ import annotations
 from dataclasses import dataclass, field
-from typing import List, Optional, Dict, Any, Tuple
+from typing import List, Optional, Dict, Any, Set, Tuple
 from enum import Enum, auto
 
 from src.cpp_ir.cpp_types import CppType
@@ -1864,3 +1864,44 @@ def proc_init_name(expr: Optional[HirExpr]) -> str:
 # earlier build site silently produced a 6-class map (round-24; the guard in
 # tests/unit/test_hir_expr_position_authority.py pins the class count).
 HIR_EXPR_ATTRS_BY_CLASS = _build_expr_attrs_by_class()
+
+
+def expr_referenced_names(expr: Any) -> Set[str]:
+    """Every VARIABLE name *expr* references (lowercase), as one walk.
+
+    Used where a name must be resolved in a scope that is not the current
+    one — a length specifier is written in the CALLEE's scope but evaluated
+    at the CALL SITE, so "which of the callee's own entities does it name?"
+    is a question about the expression alone.  The walk descends through
+    ``hir_expr_positions`` (the class-keyed authority), so it reaches every
+    position a node owns instead of probing a flat list of attribute names:
+    a name in a subscript, a substring bound or a member chain counts exactly
+    as much as one at the top.
+
+    A CALL's name is NOT a variable reference and is excluded — it denotes a
+    procedure, and resolving it as data is the confusion this function
+    exists to avoid.
+    """
+    out: Set[str] = set()
+    seen: Set[int] = set()
+
+    def _walk(n: Any) -> None:
+        if n is None or id(n) in seen:
+            return
+        if isinstance(n, (str, int, float, bool)):
+            return
+        seen.add(id(n))
+        if isinstance(n, HirVariable) and n.name:
+            out.add(n.name.lower())
+        elif isinstance(n, HirArrayRef) and n.name:
+            out.add(n.name.lower())
+        elif isinstance(n, HirSubstringRef) and n.name:
+            out.add(n.name.lower())
+        for _child in hir_expr_positions(n):
+            _walk(_child)
+        if isinstance(n, HirSymbol):
+            for _child in hir_declaration_exprs(n):
+                _walk(_child)
+
+    _walk(expr)
+    return out

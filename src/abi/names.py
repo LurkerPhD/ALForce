@@ -777,3 +777,30 @@ def recursive_proc_type_name(ret: str, params: str) -> str:
     emitter — the only layer that owns C++ syntax.
     """
     return f"std::function<{ret}({params})>"
+
+
+def hoisted_param_name(unit_name: str, name: str) -> str:
+    """Identifier a program-unit PARAMETER is PUBLISHED under at file scope.
+
+    A named constant declared inside a procedure is scoped to that unit
+    (F2018 19.3.1) and is normally emitted as a function-local ``static``.
+    A CHARACTER function's result LENGTH is a specification expression
+    written in the CALLEE's scope (F2018 7.5.2 / 8.5.8.2) and evaluated at
+    the CALL SITE, so when such a specifier names one of the callee's own
+    constants, exactly one entity must be nameable from both places — and a
+    function-local ``static`` is not.  That constant is published at file
+    scope under this name and emitted ONCE (``_build_param_globals``), so the
+    callee's body and the caller's specifier read the same object instead of
+    two objects that merely share a spelling.
+
+    Both the qualified SCOPE and the constant identify the entity: one file
+    may hold two procedures declaring the same spelling with different values
+    (this is the shape of the defect — gfortran hoists such a constant too,
+    under its own ``__module_MOD__proc_PROC__...`` name), and two modules of
+    one file may each declare a procedure of the same name.  *unit_name* is
+    therefore the qualified scope (``<enclosing-unit>_<unit>``), which the
+    caller supplies from its own host chain.  Internal linkage: Fortran emits
+    no link-time symbol for a named constant, so the spelling must never go
+    through ``F2C_ABI_MODULE``.
+    """
+    return f"_f2c_pconst_{unit_name}_{name}"

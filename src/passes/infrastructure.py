@@ -255,6 +255,16 @@ class PassContext:
     # (``character(lbound(sv2,1)-3) f``), which the caller cannot otherwise
     # evaluate (CharLenPass).
     callee_local_array_dims: Dict[str, Any] = field(default_factory=dict)
+    # {unit: {local constant: the file-scope identifier it is PUBLISHED
+    # under}} — the companion of ``callee_local_array_dims`` for a leaf that
+    # names one of the callee's own PARAMETERs.  Such a constant is scoped to
+    # the callee (F2018 19.3.1) while the specifier is evaluated at the call
+    # site, so it is emitted at file scope under this identifier and both
+    # sides read that one object (CharLenPass).
+    callee_local_params: Dict[str, Any] = field(default_factory=dict)
+    # {(unit, constant): the identifier above}, for emission: a constant in
+    # this table is placed at file scope instead of inside its unit's body.
+    hoisted_params: Dict[Tuple[str, str], str] = field(default_factory=dict)
     array_result_functions: Set[str] = field(default_factory=set)
     array_result_shapes: Dict[str, "CppArrayType"] = field(default_factory=dict)  # fn → defining-side result CppArrayType
     array_result_dims: Dict[str, list] = field(default_factory=dict)  # fn → HIR dims of the result (re-renderable in another scope)

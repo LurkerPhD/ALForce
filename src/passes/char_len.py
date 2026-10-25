@@ -17,7 +17,8 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
-from src.symbol_table import ScopedSymbolTable, unit_scope_key
+from src.symbol_table import (ScopedSymbolTable, qualified_scope_name,
+                              unit_scope_key)
 from src.hir.nodes import (
     HirUnit, HirUnitKind, HirDeclaration, HirExpr, HirParam, HirStmt,
     HirVariable, HirFunctionCall, HirCallArg, HirLiteral,
@@ -56,6 +57,7 @@ class CharLenPass(Pass):
     produces: Set[str] = {"assumed_char_params", "assumed_char_returns",
                           "char_return_len_specs", "char_dummy_len_specs",
                           "callee_local_array_dims",
+                          "callee_local_params", "hoisted_params",
                           "global_symbols", "hir_units"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
@@ -67,12 +69,27 @@ class CharLenPass(Pass):
         # callee's OWN array (an initialisation expression), and the
         # caller can only evaluate that through these dims.
         local_array_dims: Dict[str, Dict[str, Any]] = {}
+        # {unit: {local constant: the file-scope identifier it is PUBLISHED
+        # under}} — a specifier may also name one of the callee's own
+        # PARAMETERs, and the caller cannot evaluate THAT in its own scope
+        # either: the same spelling there denotes a different entity.
+        local_params: Dict[str, Dict[str, str]] = {}
+        # {(unit, constant): published identifier} — what emission reads to
+        # place such a constant at file scope instead of in the body.
+        hoisted: Dict[Tuple[str, str], str] = {}
         # Names withdrawn from ``len_specs`` because two same-named units
         # disagree about the result length (see ``_scan_return``).  ``len_specs``
         # alone cannot express it: a deleted key is indistinguishable from one
         # never seen, so a later unit specifying either length would re-publish
         # the very answer that was withdrawn.
         self._conflicting: Set[str] = set()
+        # A published constant's identifier must be unique in the FILE (the
+        # file-scope namespace is one).  Only published constants can collide
+        # with each other — no Fortran identifier starts with the prefix — so
+        # one set per file settles it, from the same disambiguation a
+        # file-scope PARAMETER already uses.
+        self._hoist_names: Dict[str, Set[str]] = {}
+        self._published_by_unit: Dict[str, Set[str]] = {}
         gs = ctx.global_symbols
 
         for hu in ctx.hir_units:
@@ -80,7 +97,8 @@ class CharLenPass(Pass):
                                 file_id=hu.file_id or "")
             self._scan_units(hu, result, char_returns, len_specs, gs,
                              dummy_len_specs=dummy_len_specs,
-                             local_array_dims=local_array_dims)
+                             local_array_dims=local_array_dims,
+                             local_params=local_params, hoisted=hoisted)
         gs.set_current_unit(None)
 
         ctx.assumed_char_params = result
@@ -88,6 +106,8 @@ class CharLenPass(Pass):
         ctx.char_return_len_specs = len_specs
         ctx.char_dummy_len_specs = dummy_len_specs
         ctx.callee_local_array_dims = local_array_dims
+        ctx.callee_local_params = local_params
+        ctx.hoisted_params = hoisted
 
         # Mark assumed-char return functions on global symbol
         for func_name in char_returns:
@@ -131,7 +151,10 @@ class CharLenPass(Pass):
                     dummy_len_specs: Optional[
                         Dict[str, Dict[str, HirExpr]]] = None,
                     local_array_dims: Optional[
-                        Dict[str, Dict[str, Any]]] = None) -> None:
+                        Dict[str, Dict[str, Any]]] = None,
+                    local_params: Optional[Dict[str, Dict[str, str]]] = None,
+                    hoisted: Optional[Dict[Tuple[str, str], str]] = None
+                    ) -> None:
         """Scan a HirUnit (and its contains) for CHARACTER*(*) params and returns.
 
         Each unit is scanned in its OWN scope — a CONTAINS child's symbols
@@ -144,7 +167,9 @@ class CharLenPass(Pass):
         if hu.kind in (HirUnitKind.SUBROUTINE, HirUnitKind.FUNCTION):
             self._scan_unit(hu, result, gs)
             self._scan_entries(hu, result, gs)
-            self._scan_return(hu, char_returns, len_specs, gs)
+            self._scan_return(hu, char_returns, len_specs, gs,
+                              host_key=host_key, local_params=local_params,
+                              hoisted=hoisted)
             if dummy_len_specs is not None:
                 self._scan_dummy_len_specs(hu, dummy_len_specs, gs)
             if local_array_dims is not None:
@@ -155,11 +180,16 @@ class CharLenPass(Pass):
             self._scan_units(child, result, char_returns, len_specs, gs,
                              host_key=unit_scope_key(hu),
                              dummy_len_specs=dummy_len_specs,
-                             local_array_dims=local_array_dims)
+                             local_array_dims=local_array_dims,
+                             local_params=local_params, hoisted=hoisted)
 
     def _scan_return(self, hu: HirUnit, char_returns: Set[str],
                      len_specs: Dict[str, HirExpr],
-                     gs: ScopedSymbolTable) -> None:
+                     gs: ScopedSymbolTable,
+                     host_key: Optional[Tuple[str, str]] = None,
+                     local_params: Optional[Dict[str, Dict[str, str]]] = None,
+                     hoisted: Optional[Dict[Tuple[str, str], str]] = None
+                     ) -> None:
         """Detect a CHARACTER*(*) SCALAR function return.
 
         The ``return_type`` is the RESULT's element type, so an ARRAY-valued
@@ -237,6 +267,8 @@ class CharLenPass(Pass):
         prev = len_specs.get(key)
         if prev is None:
             len_specs[key] = spec
+            self._publish_local_params(hu, key, spec, host_key, gs,
+                                       local_params, hoisted)
         elif prev != spec:
             # Two DIFFERENT units share this name and state DIFFERENT result
             # lengths (LAPACK's ten same-named ALAERH_64 copies are the
@@ -249,6 +281,74 @@ class CharLenPass(Pass):
             # record the withdrawal, so it stays withdrawn.
             del len_specs[key]
             self._conflicting.add(key)
+            # Any constant this unit had published served the specifier that
+            # is now withdrawn.  Leaving it emitted would be a file-scope
+            # object nothing names.
+            for _pub in self._published_by_unit.pop(key, ()):
+                if hoisted is not None:
+                    hoisted.pop((key, _pub), None)
+                if local_params is not None:
+                    local_params.get(key, {}).pop(_pub, None)
+
+    def _publish_local_params(self, hu: HirUnit, unit_key: str,
+                              spec: HirExpr,
+                              host_key: Optional[Tuple[str, str]],
+                              gs: ScopedSymbolTable,
+                              local_params: Optional[
+                                  Dict[str, Dict[str, str]]],
+                              hoisted: Optional[Dict[Tuple[str, str], str]]
+                              ) -> None:
+        """Publish the callee's OWN constants the result specifier names.
+
+        The specifier is a specification expression written in the CALLEE's
+        scope (F2018 7.5.2 / 8.5.8.2) and evaluated at the CALL SITE, so its
+        leaves have to mean the same object in both places.  A DUMMY leaf is
+        bound to an actual; a leaf that resolves to a module entity renders
+        as written; but a leaf that resolves to a constant the callee
+        declares ITSELF denotes an object that exists only in the callee —
+        and the caller's scope may well hold a DIFFERENT entity of the same
+        spelling, so rendering it as written silently sizes the caller's
+        result buffer with the wrong value.
+
+        Measured: ``MODULE Fruits`` has a PUBLIC ``names`` array and its
+        function ``Get`` has a PRIVATE ``names`` PARAMETER with different
+        elements; ``Get``'s result length is ``LEN_TRIM(names(i))``.  The
+        caller ``fruity`` rendered the MODULE's ``names`` and sized the buffer
+        6 instead of 5 (" 6Mango" where gfortran writes " 5Mango", STOP 2).
+
+        The rule is the one gfortran itself applies (its own tree dump hoists
+        such a constant to file scope and reads it from the caller): the
+        constant is PUBLISHED under a unit-qualified internal-linkage name and
+        emitted ONCE at file scope, so the callee's body and the caller's
+        specifier name the same object.  Nothing is copied or re-evaluated.
+
+        Only the specifier's own leaves are considered — the names it
+        references, from the one class-keyed expression authority — so a
+        constant nothing reads costs nothing.
+        """
+        if hoisted is None:
+            return
+        from src.abi.names import hoisted_param_name
+        from src.abi.mangle import unique_suffix as _unique_suffix
+        from src.hir.nodes import expr_referenced_names
+        # The specifier is in the CALLEE's scope, so its leaves resolve there.
+        # ``_scan_return`` reached here with the unit's scope already current,
+        # so ``lookup_current`` is the declaring scope itself and never a
+        # host's or a module's entity of the same spelling.
+        for leaf in expr_referenced_names(spec):
+            sym = gs.lookup_current(leaf)
+            if sym is None or not getattr(sym, 'is_parameter', False):
+                continue
+            scope = qualified_scope_name(hu, host_key, gs)
+            used = self._hoist_names.setdefault(hu.file_id or "", set())
+            name = hoisted_param_name(scope, leaf)
+            if name in used:
+                name = _unique_suffix(name, used)
+            used.add(name)
+            hoisted[(unit_key, leaf)] = name
+            self._published_by_unit.setdefault(unit_key, set()).add(leaf)
+            if local_params is not None:
+                local_params.setdefault(unit_key, {})[leaf] = name
 
     @staticmethod
     def _local_array_dims(hu: HirUnit) -> Dict[str, Any]:

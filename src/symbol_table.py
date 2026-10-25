@@ -862,3 +862,35 @@ class ScopedSymbolTable:
     def is_save(self, name: str) -> bool:
         sym = self.lookup(name)
         return sym is not None and sym.is_save
+
+
+def qualified_scope_name(unit: object,
+                         host_key: Optional[Tuple[str, str]],
+                         gs: "ScopedSymbolTable") -> str:
+    """A name that identifies ``unit``'s ENTITY namespace, qualified by host.
+
+    A bare unit name is not an identity: one file may declare two modules that
+    each contain a procedure of the same spelling, and a CONTAINS child's name
+    is unique only within its host (F2018 19.4).  Anything that must be
+    globally unique per file — the file-scope identifier a program-unit
+    constant is published under, for one — therefore cannot key on the bare
+    name.
+
+    The qualification is the host CHAIN, outermost first and joined with
+    ``_`` (``fruits_get`` for ``Get`` inside ``MODULE Fruits``).  It reads
+    :meth:`ScopedSymbolTable.host_chain_names`, the name form that exists for
+    a reader building a display or an external identifier — ``host_chain``
+    itself answers KEYS, which is what a scope switch needs and what this does
+    not.  *host_key* is the caller's own record of the enclosing scope, used
+    for the current unit because a name cannot distinguish two same-named
+    children of one file.
+    """
+    parts = [(getattr(unit, 'name', '') or '').lower()]
+    chain = gs.host_chain_names(parts[0]) if parts[0] else []
+    if chain and host_key and host_key[1] not in chain:
+        chain = [host_key[1]] + chain
+    for _n in reversed(chain):
+        if _n and _n not in parts:
+            parts.append(_n)
+    parts.reverse()
+    return "_".join(p for p in parts if p)

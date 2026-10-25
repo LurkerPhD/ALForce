@@ -4609,8 +4609,18 @@ struct read_builder {
                 // ERROR_LIST_DIRECTED_READ (5010) rather than the formatted
                 // read error (5005) — measured: `read(15,*,iostat=ios) i, j`
                 // on "10  1!2" gives 5010, and the fixture asserts it.
+                //
+                // A DIRECT-access failure on a unit with no such record has
+                // a compiler-specific code, the same pair the UNOPENED-unit
+                // branch below already states: gfortran 5001, ifx 37
+                // (measured on gap_dg_read_rec_iostat's `read(11,rec=21,...)`
+                // with no fort.11 — gfortran 5001, ifx 37).  A unit reaches
+                // THIS branch because it auto-connected to a `fort.<n>`
+                // stream on first transfer (F2018 12.5.6.10), so the same
+                // condition must not report a different number depending on
+                // which side of that connection it is observed from.
 #ifdef F2C_COMPILER_IFORT
-                iostat_ptr.assign((rec_num != 0) ? 5001 : 5005);
+                iostat_ptr.assign((rec_num != 0) ? 37 : 5005);
 #else
                 iostat_ptr.assign((rec_num != 0) ? 5001
                                                 : (fmt ? 5005 : 5010));

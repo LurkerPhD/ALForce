@@ -281,7 +281,16 @@ class ExprTypeResolutionPass(Pass):
                           # ``f(...)%c`` is typed as a part reference over an
                           # array (F2018 9.7.2) rather than a member lookup on
                           # a value.
-                          "array_result_functions"}
+                          "array_result_functions",
+                          # A ``TYPE(name)`` reference resolves to the struct
+                          # its spelling is EMITTED under, and in a file that
+                          # declares the same type name in several scoping
+                          # units that is the unit's own renamed definition
+                          # (F2018 19.1), not the surviving one.  TypeDeclPass
+                          # publishes the map; this pass only reads it, so it
+                          # belongs in ``requires``.
+                          "local_type_renames", "module_rename_owner",
+                          "module_scope_keys"}
     # ``implicit_types`` is also WRITTEN: a name this pass proves to be a
     # procedure designator is retracted from the bucket ImplicitResolverPass
     # minted it in (in-place mutation IS writing — AGENTS.md pass metadata).
@@ -869,6 +878,52 @@ class ExprTypeResolutionPass(Pass):
 
         for br in node.branches:
             gt = br.guard_cpp_type if br.dynamic else None
+            if br.kind == "rank":
+                # F2018 11.1.10: in a SELECT RANK case the associate name
+                # takes the RANK OF ITS CASE, not the selector's.  ``RANK(0)``
+                # makes it a SCALAR; ``RANK(n)`` makes it an array of n
+                # dimensions.  The type is otherwise the selector's, so the
+                # binding restates its ELEMENT type at the case's rank.
+                #
+                # Both halves matter and neither is derivable downstream:
+                # the body's member references read the associate name's
+                # type to decide whether ``x%c`` is a whole-array part
+                # reference (F2018 9.7.2) or an ordinary member access.
+                # Left unbound, the name kept the selector's rank-erased
+                # ARRAY type, so ``self%component_`` in a ``RANK(0)`` case
+                # was emitted as ``f2c::part_ref(<a SCALAR struct>, ...)``
+                # and the view's own ``flat_elem`` machinery was instantiated
+                # over the struct (measured: gap_dg_finalize_51's
+                # ``rank 0 value =`` — "'struct finalizable_t' has no member
+                # named 'flat_elem'", and the same shape stops
+                # gap_dg_select_rank_1).
+                _elem = sel_type
+                if isinstance(sel_type, CppArrayType):
+                    _elem = sel_type.element_type
+                if _elem is None:
+                    _walk_body(br.body)
+                    continue
+                if br.rank is None or int(br.rank) == 0:
+                    # ``RANK(0)`` (and ``RANK(*)``, whose guard the
+                    # declaration already decided) — one element.
+                    _gt = _elem
+                else:
+                    _gt = CppArrayType(
+                        element_type=_elem,
+                        extents=[':'] * int(br.rank),
+                        is_assumed_shape=True)
+                if not sel_name:
+                    _walk_body(br.body)
+                    continue
+                self._select_bindings.append((sel_name, _gt))
+                self._dynamic_bind_depth[sel_name] = \
+                    self._dynamic_bind_depth.get(sel_name, 0) + 1
+                try:
+                    _walk_body(br.body)
+                finally:
+                    self._dynamic_bind_depth[sel_name] -= 1
+                    self._select_bindings.pop()
+                continue
             if (gt is None and br.decided is None
                     and br.kind in ("type_is", "class_is") and br.spec):
                 # F2018 11.1.3: within a selected block the associate name
@@ -1251,7 +1306,15 @@ class ExprTypeResolutionPass(Pass):
             init = sym.init_value
             if init is None:
                 continue
-            if getattr(init, 'cpp_type', None) is None:
+            # An ARRAY-VALUE temp is answered EVERY time this runs, not only
+            # while its initializer is still untyped.  The declaration is a
+            # synthetic one this pass's caller minted for a single statement,
+            # and a run in which the operand's rank was not yet known would
+            # otherwise fix it to the operand's own type (a ``ptr_array``
+            # VIEW, which aliases) for the rest of the compilation.
+            _is_value_arr = (getattr(decl, 'value_temp', False)
+                             and (self._array_expr_rank(init) or 0) > 0)
+            if _is_value_arr or getattr(init, 'cpp_type', None) is None:
                 # A SECTION selector (``associate (d => b(:,2:))``) denotes an
                 # ARRAY of its own rank (F2018 9.5.3.2), but ``_resolve_expr``
                 # answers an array reference with its ELEMENT type — the right
@@ -1263,7 +1326,9 @@ class ExprTypeResolutionPass(Pass):
                 # its extents are the run-time ones every ALLOCATABLE-backed
                 # container is declared with.
                 _rank = self._array_expr_rank(init) or 0
-                _as_arr = self.array_expr_type(init) if _rank else None
+                _as_arr = (self._value_temp_array_type(init, _rank)
+                           if getattr(decl, 'value_temp', False)
+                           else (self.array_expr_type(init) if _rank else None))
                 if isinstance(_as_arr, CppArrayType) and _rank > 0:
                     # The associate name is a LOCAL OBJECT (the lowering
                     # copies the selector into it), so it is declared as the
@@ -1272,6 +1337,15 @@ class ExprTypeResolutionPass(Pass):
                     # descriptor an assumed-shape dummy binds.  Only the RANK
                     # is read from this type; the extents are the run-time
                     # ones the container records for itself.
+                    #
+                    # This is also the rule for an assignment's VALUE temp
+                    # (``value_temp``): F2018 10.2.1.3 assigns ``expr``'s
+                    # VALUE, so the temp is an object, never an association.
+                    # Typing it as the SOURCE's descriptor made it a
+                    # ``ptr_array`` view of the variable being defined, and
+                    # the component-wise expansion then read back the element
+                    # it had just overwritten (measured:
+                    # gap_dg_defined_assignment_12's ``j = j_ptr()``).
                     init.cpp_type = CppArrayType(
                         element_type=_as_arr.element_type,
                         extents=["0"] * _rank,
@@ -1284,6 +1358,32 @@ class ExprTypeResolutionPass(Pass):
             cur = gs.lookup_current(sym.name.lower()) if gs else None
             if cur is not None:
                 cur.cpp_type = init.cpp_type
+    def _value_temp_array_type(self, init: Any, rank: int) -> Optional[CppType]:
+        """The OWNING array type an assignment's VALUE temp is declared with.
+
+        F2018 10.2.1.3 assigns ``expr``'s VALUE, so the temp that holds it is
+        an OBJECT — it must not alias the variable being defined.  The
+        operand's own type can be an association: a pointer-valued function
+        reference answers ``f2c::ptr_array<T>``, a VIEW of whatever it points
+        at, and ``j = j_ptr()`` (where ``j_ptr`` returns ``res => j``) then
+        read back each element of ``j`` after the expansion had overwritten
+        it (measured: gap_dg_defined_assignment_12, ``STOP 4``).
+
+        Answered from ``array_expr_type`` when that already speaks for an
+        array, else from the operand's own descriptor type — the one
+        ``_resolve`` returns — read for its ELEMENT and its RANK.  Both are
+        facts the container states; the answer adds nothing.
+        """
+        _t = self.array_expr_type(init)
+        if isinstance(_t, CppArrayType):
+            return _t
+        _res = self._resolve(init)
+        if isinstance(_res, CppTemplateType) and getattr(_res, 'rank', 0) > 0 \
+                and getattr(_res, 'element_type', None) is not None:
+            return CppArrayType(element_type=_res.element_type,
+                                extents=["0"] * int(_res.rank),
+                                lower_bounds=["1"] * int(_res.rank))
+        return _t
 
     def _resolve_designator(self, call: HirCall) -> None:
         """Type the procedure designator of a type-bound CALL.
@@ -1366,8 +1466,26 @@ class ExprTypeResolutionPass(Pass):
         recorded HERE, where the HIR target and the symbol table are both
         available, on the HIR node (source round-trip, invariant 7: the flag
         rides with the node that carries the originating span).
+
+        THREE node classes carry a member chain, not two.  ``x%d(2:4)`` — a
+        member SECTION of a component reached through a scalar descriptor —
+        arrives as a ``HirArrayRef`` whose ``name`` is the MEMBER and whose
+        ``target`` is the descriptor object (the bridge's spelling for a
+        component array reference, the same one ``_convert_array_ref_expr``
+        builds).  Leaving that class out meant the flag was never recorded,
+        so the section rendered ``x.d(2,4)`` against a ``f2c::scalar_ptr<t>``
+        — C++ resolves the member in the object's own type before any
+        conversion, and there is no ``d`` on the descriptor (measured:
+        gap_dg_associate_47's ``x%d(:)(2:4)``).
         """
-        if not isinstance(node, (HirMemberAccess, HirSubstringRef)):
+        if isinstance(node, HirArrayRef):
+            # A component-array reference: the SAME question, asked of the
+            # same ``target`` slot — ``HirArrayRef`` carries both fields
+            # (``target`` = the member chain, ``via_pointer`` = this flag), so
+            # the body below needs no third spelling.
+            if getattr(node, 'target', None) is None:
+                return
+        elif not isinstance(node, (HirMemberAccess, HirSubstringRef)):
             return
         target = node.target
         if isinstance(target, HirVariable) and target.name:
@@ -1685,16 +1803,34 @@ class ExprTypeResolutionPass(Pass):
             # is a FLAT rank-1 handle, so it can carry one subscript, and a
             # rank-N base needs the flat index the view does not compute.
             # A RANGE subscript is a section, not this shape.
-            if len(t.extents) != 1 or len(node.indices) != 1:
-                return
-            if isinstance(node.indices[0], (list, tuple)):
+            if len(t.extents) != 1:
                 return
             # Which axis the subscript walks (F2018 9.7.2: the component's
             # dimensions come first) — from the component's DECLARED type,
             # the same table the membership test above just consulted.
-            node.part_ref_subscript_in_component = isinstance(
-                self._struct_member_types.get(struct_name, {}).get(member),
-                CppArrayType)
+            _comp_t = self._struct_member_types.get(struct_name, {}).get(member)
+            _comp_rank = (len(_comp_t.extents)
+                          if isinstance(_comp_t, CppArrayType)
+                          and _comp_t.extents else 0)
+            if _comp_rank > 1 and len(node.indices) == _comp_rank:
+                # ONE subscript per DIMENSION of the component: a rank-2
+                # component takes two, and the reference is still the whole
+                # view — ``tar%r(1,2)`` is the array ``[tar(1)%r(1,2),
+                # tar(2)%r(1,2)]``, which is what a POINTER binds to.  Left
+                # unclassified, the pointer assignment fell back to taking
+                # the ADDRESS of the view (measured:
+                # gap_dg_subref_array_pointer_2's ``ptr3 => tar5%r(1,2)``,
+                # "taking address of rvalue").
+                if any(isinstance(_ix, (list, tuple))
+                       for _ix in node.indices):
+                    return
+                node.part_ref_subscript_in_component = True
+            elif len(node.indices) == 1:
+                if isinstance(node.indices[0], (list, tuple)):
+                    return
+                node.part_ref_subscript_in_component = _comp_rank > 0
+            else:
+                return
         node.part_ref_of_array = True
 
     # ── Per-kind semantic resolution ─────────────────────────────
@@ -1784,6 +1920,40 @@ class ExprTypeResolutionPass(Pass):
                 if lo_lit is not None and hi_lit is not None:
                     length = max(0, hi_lit - lo_lit + 1)
                 return CppStringType(length=length)
+            # A substring of a COMPONENT whose BASE designates an ARRAY —
+            # ``tar3%t(:)%chr(2:3)``, ``a%c(:)%m(1:2)``.  F2018 9.7.2 makes
+            # ``%name`` over an array base a WHOLE-ARRAY part reference, so a
+            # range applied to it is applied to EACH element: the result is an
+            # ARRAY of CHARACTER, never one element's substring.  The lowering
+            # already reads it that way (``_lower_substring_ref``: a designator
+            # base goes through ``_part_ref_view`` and then ``elem_substr``),
+            # so answering the scalar member type here put the two layers in
+            # disagreement: ``ptr2 => tar3%t(:)%chr(2:3)`` typed the reference
+            # as one ``fstring<3>``, and the pointer association then had no
+            # array to bind (measured: gap_dg_subref_array_pointer_2).
+            #
+            # ``expr.name`` is required: the same shape with no name is a
+            # substring of an array VALUE, which the branch above answers.
+            if expr.target is not None and expr.name \
+                    and self._is_array_designator_expr(expr.target):
+                _pref_t = self._part_ref_member_type(expr)
+                if _pref_t is None:
+                    return None
+                # A component ARRAY's part reference selects its ELEMENTS, so
+                # an array-typed member answers with its element — the same
+                # answer the range-in-``indices`` spelling below gives.
+                if isinstance(_pref_t, CppArrayType):
+                    _pref_t = _pref_t.element_type
+                # Every element's width may differ once a run-time bound is
+                # involved (and the runtime's ``elem_substr`` produces the
+                # owning string either way), so the element is the same
+                # runtime-length marker that spelling uses.
+                if isinstance(_pref_t, CppStringType):
+                    _pref_t = CppStringType(
+                        length=0, deferred=True,
+                        char_kind=_pref_t.char_kind)
+                return CppArrayType(element_type=_pref_t,
+                                    extents=["1"], lower_bounds=["1"])
             # Member-chain slice ``o%items(1:3)`` — the sliced name is a
             # member of the target's struct, not a variable.  A target that
             # is itself a DESIGNATOR (``a(:)(1:1)`` — an ArrayRef, and the
@@ -2263,10 +2433,52 @@ class ExprTypeResolutionPass(Pass):
         if isinstance(e, HirSubstringRef):
             if not e.name:
                 return False
-            return (e.start is not None or e.end is not None
+            if (e.start is not None or e.end is not None
                     or any(isinstance(_i, (list, tuple))
                            for _i in (e.indices or []))
-                    or self._symbol_is_array(e.name))
+                    or self._symbol_is_array(e.name)):
+                return True
+            # A whole-array SECTION of a COMPONENT (``t(:)`` of a pointer
+            # component ``t(:)``) is this same node with no bound, and its
+            # name is a component of the base object — not a unit symbol.
+            # The component's own declaration is the authority; asking only
+            # the symbol table left the reference untyped as an array and the
+            # component access was spelled on the CONTAINER (mirror of
+            # ``lowering.expr_hir._is_array_designator``).
+            if e.target is not None:
+                _sname = self._resolve_struct_name(e.target)
+                if _sname is not None:
+                    _info = (self._struct_member_types or {}).get(
+                        _sname, {}).get(e.name.lower())
+                    if _info is not None:
+                        from src.cpp_ir.cpp_types import (
+                            CppTemplateType as _CTs, KIND_PTR_ARRAY as _KPAs)
+                        return (isinstance(_info, CppArrayType)
+                                or (isinstance(_info, _CTs)
+                                    and _info.kind == _KPAs))
+            return False
+        if isinstance(e, HirMemberAccess):
+            # A MEMBER whose declared type IS an array denotes that array, and
+            # a RANGED subscript selects a SECTION of it — still an array base
+            # for the component reference (``t%p(:)%c`` where ``p`` is a
+            # pointer array).  Same rule, same two container shapes, as the
+            # lowering's mirror of this predicate.
+            _sname = self._resolve_struct_name(e.target)
+            if _sname is None:
+                return False
+            _info = (self._struct_member_types or {}).get(_sname, {}).get(
+                (e.member or "").lower())
+            if _info is None:
+                return False
+            from src.cpp_ir.cpp_types import (CppTemplateType as _CTp,
+                                              KIND_PTR_ARRAY as _KPAp)
+            _is_arr = isinstance(_info, CppArrayType) or (
+                isinstance(_info, _CTp) and _info.kind == _KPAp)
+            if not _is_arr:
+                return False
+            if not e.indices:
+                return True
+            return all(isinstance(_i, (list, tuple)) for _i in e.indices)
         from src.hir.nodes import HirVariable
         if isinstance(e, HirVariable):
             # A bare ARRAY NAME is an array designator (F2018 9.7.2): with
@@ -2348,6 +2560,42 @@ class ExprTypeResolutionPass(Pass):
                 lt = rt
             return rt or lt
         if expr.op == "//":
+            # ``//`` is ELEMENTAL (F2018 10.1.5), exactly like the
+            # arithmetic operators below: an array operand makes the RESULT
+            # an array of that operand's shape, each element the
+            # concatenation of the corresponding elements.  Answering a
+            # scalar for that case left the actual untyped as an array, so
+            # every consumer asked "is this a CHARACTER array?" and got no:
+            # the call site then passed the array of OWNING strings'
+            # ``data()`` — string objects read as text — plus the element
+            # COUNT where the ABI's hidden element-length slot belongs
+            # (measured: gap_dg_nested_array_constructor_3's
+            # ``sub((/TRIM(x),'a'/) // 'c')``, blank output and STOP 1
+            # against the reference's ``acac``).
+            #
+            # The result ELEMENT is a CHARACTER whose length is the sum of
+            # the operands' — a RUNTIME fact (``TRIM``'s result length is not
+            # a type parameter), and the runtime's array concatenation spells
+            # it as the owning dynamic string ``f2c::fstring_dyn``.  That is
+            # ``deferred=True``, the type's own way of saying "the length is
+            # not a compile-time fact".
+            #
+            # The result is a MATERIALIZED array VALUE, not a descriptor over
+            # someone else's storage: it states its element type (owning
+            # dynamic strings) and carries no assumed-shape / owning-descriptor
+            # marker.  Those markers are what ``is_packed_char_array`` reads to
+            # decide an array is one contiguous character buffer, and this
+            # result is not — its characters live in one ``std::string`` per
+            # element.
+            _lt = self._resolve(expr.left)
+            _rt = self._resolve(expr.right)
+            _arr = _lt if isinstance(_lt, CppArrayType) else \
+                (_rt if isinstance(_rt, CppArrayType) else None)
+            if _arr is not None:
+                return CppArrayType(
+                    element_type=CppStringType(length=0, deferred=True),
+                    extents=list(_arr.extents),
+                )
             return CppStringType(length=0)
         if expr.op in ("+", "-", "*", "/", "**"):
             lt = self._resolve(expr.left)
@@ -2690,8 +2938,7 @@ class ExprTypeResolutionPass(Pass):
                 return t.element_type
             return t
         if self._is_struct_name(expr.name.lower()):
-            from src.abi.mangle import derived_type_name
-            return CppNamedType(name=derived_type_name(expr.name.lower()))
+            return CppNamedType(name=self._emitted_type_name(expr.name.lower()))
         if t is not None:
             # A SCALAR type the symbol table already gave us (CppFundamentalType,
             # CppStringType, ...) is the answer, exactly like the two branches
@@ -3278,8 +3525,8 @@ class ExprTypeResolutionPass(Pass):
             # the pair of spellings the ABI authority states, never by
             # slicing the name.
             if isinstance(_elem, CppFundamentalType) \
-                    and _elem.name in (complex_ctor_name(False),
-                                       complex_ctor_name(True)):
+                    and _elem.name in (complex_ctor_name(4),
+                                       complex_ctor_name(8)):
                 _w = _w // 2
             return CppFundamentalType(F2C_REAL_CTOR, _w or self._ctx.real_width)
         return None
@@ -3636,6 +3883,30 @@ class ExprTypeResolutionPass(Pass):
                     return _prod
         return None
 
+    def _emitted_type_name(self, name: str) -> str:
+        """The C++ struct name a Fortran type spelling denotes IN THIS UNIT.
+
+        Two renames may sit between the spelling the source wrote and the
+        name the struct is emitted under, and both are per scoping unit:
+        a USE-rename alias (F2018 11.2.2 — the alias IS the declared
+        entity), and a LOCAL-COLLISION rename (F2018 19.1 — a derived type's
+        scope is its scoping unit, so a file may declare one spelling in
+        several units and mean several types, and every definition but the
+        survivor is emitted under a unit-derived name).
+
+        ``ctx.local_type_renames`` is the same map ``TypeDeclPass`` builds the
+        structs from and ``DeclResolutionPass`` spells a symbol's type with,
+        so a constructor's value and the variable it initializes name ONE
+        struct (gap_dg_transfer_simplify_2's ``mytype(i1, r1)`` in the unit
+        whose ``mytype`` was renamed).
+        """
+        from src.abi.mangle import derived_type_name
+        from src.hir.type_renames import rename_table
+        low = (name or "").lower()
+        key = (self._current_key[0], self._current_unit)
+        emitted = rename_table(self._ctx, key).get(low, low)
+        return derived_type_name(emitted)
+
     def _is_struct_name(self, name: str) -> bool:
         """Whether *name* is a derived type defined in this conversion.
 
@@ -3934,8 +4205,19 @@ class ExprTypeResolutionPass(Pass):
         # reference's ABI slots needs it: the lowering reads ``nopass`` from
         # the binding, so a consumer that only has the node must be given the
         # answer rather than assuming the object is always there.
-        expr.bound_nopass = bool(getattr(binding, 'nopass', False))
-        return self._binding_result_type(target, binding)
+        #
+        # It is the SPECIFIC's answer, never a GENERIC's: a generic binding
+        # names its specifics and states no ``PASS``/``NOPASS`` of its own, so
+        # reading it said "the object is passed" for a ``nopass`` specific and
+        # every consumer counted one slot too many (measured:
+        # gap_dg_constructor_6's ``o % rational_t(x)``).  ``binding_reaching``
+        # is the shared resolution — the lowering reads the same one, so the
+        # two cannot disagree about this reference.
+        from src.hir.bindings import binding_reaching as _br
+        _spec = _br(binding, target,
+                    (self._struct_bindings or {}).get(_binding_type, {}))
+        expr.bound_nopass = bool(getattr(_spec, 'nopass', False))
+        return self._binding_result_type(target, _spec)
 
     def _binding_result_type(self, target: str,
                              binding: Any = None) -> Optional[CppType]:
@@ -4018,11 +4300,24 @@ class ExprTypeResolutionPass(Pass):
         member reference stayed untyped, which the H008 gate then rejected.
         """
         def _struct_of(t: Optional[CppType]) -> Optional[str]:
-            t = _descriptor_element_type(t)
+            # Unwrap BOTH wrappers, in whichever order they nest: an ARRAY of
+            # a polymorphic element is ``CppArrayType`` around the
+            # tag-carrying descriptor (``f2c::poly_array<class_desc<t>>``),
+            # and its components are the DECLARED type's (F2018 7.5.1), so
+            # ``p%i`` on a ``class(t) :: p(:)`` reaches ``t`` through both.
+            # Stopping after one unwrap left the struct name unanswerable and
+            # the whole member reference untyped, which the H008 gate then
+            # rejected (measured: gap_dg_PR100103's ``bar_p%i``).
+            while t is not None:
+                if isinstance(t, CppArrayType):
+                    t = t.element_type
+                    continue
+                _inner = _descriptor_element_type(t)
+                if _inner is t:
+                    break
+                t = _inner
             if isinstance(t, CppNamedType):
                 return t.name
-            if isinstance(t, CppArrayType) and isinstance(t.element_type, CppNamedType):
-                return t.element_type.name
             return None
 
         if isinstance(target, (HirVariable, HirArrayRef)):

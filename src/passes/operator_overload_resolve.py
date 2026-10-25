@@ -660,24 +660,26 @@ class OperatorOverloadResolvePass(Pass):
         # about is the ELEMENT's — and each plan statement below is spoken
         # over the whole designator, which is what makes the call elemental.
         #
-        # Only a VARIABLE right-hand side is expanded here.  An array
-        # EXPRESSION needs the value materialized first, and the temporary
-        # this fold mints for an expression (``_mint_value_temp``) is
-        # declared from the RHS's own type — for an array constructor that is
-        # the ABI descriptor, which a braced initializer does not construct
-        # (measured: gap_dg_defined_assignment_12's
-        # ``j = [lc(rm(2)), lc(rm(3))]`` → "cannot convert 'lc' to 'void*'").
-        # Refusing keeps that statement's existing behaviour instead of
-        # trading a wrong answer for a build failure.
+        # The element types are read for EVERY right-hand side, variable or
+        # expression alike.  This fold used to do so only for a VARIABLE,
+        # because the temporary it mints for an expression was declared from
+        # the RHS's own type and an array constructor's braced initializer
+        # did not construct that type ("cannot convert 'lc' to 'void*'").
+        # ``_resolve_associate_temp`` now types an array SELECTOR as the
+        # owning container its rank calls for, so the array-constructor form
+        # is expressible, and refusing it left the statement as a whole-object
+        # C++ struct copy — which copies a POINTER component's pointee where
+        # the component's defined assignment inverts it (measured:
+        # gap_dg_defined_assignment_12's ``j = [lc(rm(2)), lc(rm(3))]`` then
+        # ``if (any (j%lm%c .ne. [-2,-3])) stop 3``).
         value = stmt.value
-        if isinstance(value, HirVariable):
-            _t_el = _operand_element_type(tgt_cpp)
-            _v_el = _operand_element_type(val_type)
-            if isinstance(_t_el, CppNamedType) or isinstance(_v_el, CppNamedType):
-                tgt_cpp, val_type = (_t_el if isinstance(_t_el, CppNamedType)
-                                     else tgt_cpp,
-                                     _v_el if isinstance(_v_el, CppNamedType)
-                                     else val_type)
+        _t_el = _operand_element_type(tgt_cpp)
+        _v_el = _operand_element_type(val_type)
+        if isinstance(_t_el, CppNamedType) or isinstance(_v_el, CppNamedType):
+            tgt_cpp, val_type = (_t_el if isinstance(_t_el, CppNamedType)
+                                 else tgt_cpp,
+                                 _v_el if isinstance(_v_el, CppNamedType)
+                                 else val_type)
         if not (isinstance(tgt_cpp, CppNamedType)
                 and isinstance(val_type, CppNamedType)
                 and tgt_cpp.name == val_type.name):
@@ -784,6 +786,13 @@ class OperatorOverloadResolvePass(Pass):
         initializer, so the lowering emits an ordinary typed local for it.
         Registered in the CURRENT unit's scope — this pass runs after the
         symbol collector, and a name no scope holds would not resolve.
+
+        ``value_temp`` marks it as a VALUE, not an association: F2018
+        10.2.1.3 states the statement over ``expr``'s value, so the temp must
+        not alias the variable being defined.  A ``ptr_array`` temp assigned
+        from a pointer-valued function aliased it, and the component-wise
+        expansion then read back the element it had just overwritten
+        (measured: gap_dg_defined_assignment_12's ``j = j_ptr()``).
         """
         from src.hir.nodes import HirDeclaration, HirSymbol
         self._comp_temp_counter += 1
@@ -791,7 +800,8 @@ class OperatorOverloadResolvePass(Pass):
         sym = HirSymbol(name=name, cpp_name=name, init_value=value)
         self._ctx.global_symbols.declare_current(name, sym)
         return HirDeclaration(var_type="ASSOCIATE_TEMP",
-                              variables=[sym], is_meta=True), name
+                              variables=[sym], is_meta=True,
+                              value_temp=True), name
 
     def _defined_component_calls(self, tgt: Any, val: Any,
                                  type_name: str, depth: int = 0

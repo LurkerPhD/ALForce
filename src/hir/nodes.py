@@ -33,6 +33,12 @@ class HirUnitKind(Enum):
     FUNCTION = auto()
     BLOCK_DATA = auto()
     MODULE = auto()
+    # A SUBMODULE (F2018 R1416) is a scope of its own and is lowered with the
+    # module machinery, but no USE statement may name it.  It is a distinct
+    # kind rather than a flagged MODULE because the two answer the
+    # "can this be USE-associated?" question differently, and every pass that
+    # walks the USE graph must not find one.
+    SUBMODULE = auto()
 
 
 @dataclass
@@ -64,10 +70,39 @@ class HirUnit:
     contains: List[HirUnit] = field(default_factory=list)
     # ── ENTRY points (expanded later) ──
     entries: List[HirEntry] = field(default_factory=list)
+    # The MODULE / SUBMODULE scope whose linker symbol this procedure is
+    # emitted under, when that is NOT the unit that contains it.  A separate
+    # module procedure implemented in a SUBMODULE is declared by an interface
+    # block in an ANCESTOR scope (F2018 15.4.3.2 / 15.6.2.5), and the
+    # declaring scope is what the compiler mangles the symbol with (measured
+    # with ``nm``: interface in module ``a`` + body in ``submodule(a) a_b``
+    # gives ``__a_MOD_b``, not a symbol naming ``a_b``).  Empty means "the
+    # containing unit".
+    module_scope: str = ""
+    # ── Scope parents (SUBMODULE units only) ──
+    # F2018 R1418: ``parent-identifier`` is ``ancestor-module-name
+    # [: parent-submodule-name]``.  The chain these two spell is the set of
+    # scopes a submodule's specification part extends — which is where an
+    # interface body declaring one of its ``module procedure`` bodies may
+    # live (15.4.3.2 / 15.6.2.5).
+    ancestor_module: str = ""
+    parent_submodule: str = ""
 
     @property
     def is_function(self) -> bool:
         return self.kind == HirUnitKind.FUNCTION
+
+    @property
+    def is_module_scope(self) -> bool:
+        """Whether this unit OPENS a module-like scope (MODULE / SUBMODULE).
+
+        The property the module machinery asks: which units have a
+        specification part of module entities emitted under a scope-mangled
+        linker symbol, and whose CONTAINS children are MODULE PROCEDURES
+        rather than internal closures.  It is NOT the question "can a USE
+        statement name this unit" — only ``kind == MODULE`` answers that.
+        """
+        return self.kind in (HirUnitKind.MODULE, HirUnitKind.SUBMODULE)
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -219,6 +254,24 @@ class HirParam:
     # compiler passes ``T (**p)()`` (verified with gfortran dump-tree:
     # ``void s_out (real(kind=4) (*<T685>) () * p)``).
     is_proc_pointer: bool = False
+    # ── Presence semantics (F2018 15.5.2.12) ──
+    # "A dummy argument ... is not present if it ... does not have the
+    # ALLOCATABLE or POINTER attribute, and corresponds to an actual argument
+    # that has the ALLOCATABLE attribute and is not allocated, or has the
+    # POINTER attribute and is disassociated."
+    #
+    # The leading clause is the DUMMY's own attribute, so a call site that
+    # decides presence from the ACTUAL's allocation state alone answers for
+    # the wrong side of the rule: an unallocated ALLOCATABLE actual bound to
+    # an ALLOCATABLE dummy IS present (measured on gfortran 15: the same
+    # unallocated actual reports PRESENT = T through ``allocatable, optional
+    # :: x(:)`` and F through ``optional :: x(:)``).  These two flags are
+    # that clause, recorded where the declaration is resolved rather than
+    # re-derived from the C++ type — an assumed-shape ALLOCATABLE dummy and a
+    # plain assumed-shape one have the SAME ``f2c::array<T,N,f2c::abi>``
+    # representation, so no type-shaped question can tell them apart.
+    is_allocatable: bool = False        # dummy has the ALLOCATABLE attribute
+    is_f90_pointer: bool = False        # dummy has the POINTER attribute
 
 
 @dataclass
@@ -324,6 +377,15 @@ class HirCallArg:
     expr: Optional[HirExpr] = None
     arg_abi: str = ""   # ABI classification (set by CallABIClassifierPass)
     char_len: int = 0   # hidden CHARACTER length (for CHARACTER*(*) args)
+    # The descriptor an actual bound to a POLYMORPHIC array dummy crosses as:
+    # the DUMMY's declared rank (0 when the dummy states none — an
+    # assumed-rank one) and whether that rank is erased at run time.  Declared
+    # here because ``as_written_call_arg`` rebuilds the slot from these very
+    # facts for the expression spelling; an undeclared one raised
+    # ``HirCallArg.__init__() got an unexpected keyword argument``
+    # (measured: gap_dg_allocate_with_source_16).
+    poly_rank: int = 0
+    poly_assumed_rank: bool = False
     # The actual was written as a PARENTHESIZED GROUP (``foo((x), x)``).  The
     # parentheses make it an expression rather than a designator (F2018
     # R1520), so it has no definable storage: its value is copied to a
@@ -489,6 +551,11 @@ class HirDeclaration(HirStmt):
     kind: int = 0                          # e.g. INTEGER*8 → kind=8
     kind_name: str = ""                    # unresolved kind-selector symbol name
                                            # (USE-imported PARAMETER constant)
+    # The INQUIRY ``kind_name`` is the operand of: "KIND" for
+    # ``type(KIND(x))``, "LEN" for ``type(LEN(x))``, "" for a bare symbolic
+    # selector (whose own KIND answers).  KindResolutionPass is the reader
+    # that must tell them apart (F2018 7.4.4.2 / 16.9.100).
+    kind_inquiry: str = ""
     length: int = 0                        # e.g. CHARACTER*10 → length=10
     length_name: str = ""                  # unresolved CHARACTER length-specifier
                                            # symbol (USE-imported named constant
@@ -519,6 +586,15 @@ class HirDeclaration(HirStmt):
     # place the parentheses still exist) and carried here so the declaration
     # states the right shape.
     selector_parenthesized: bool = False
+    # For a synthetic temp that holds the EVALUATED VALUE of an assignment's
+    # right-hand side: the temp is an object, never an association.  F2018
+    # 10.2.1.3 states the statement over ``expr``'s VALUE, which is why the
+    # temp must not alias the variable being defined — a temp that aliases it
+    # makes the expansion read back the element it just overwrote (measured:
+    # gap_dg_defined_assignment_12's ``j = j_ptr()``, where ``j_ptr`` returns
+    # a pointer to ``j`` itself).  An ASSOCIATE selector's temp is the
+    # opposite case and legitimately aliases (F2018 11.1.3).
+    value_temp: bool = False
     variables: List[HirSymbol] = field(default_factory=list)
     common_name: str = ""                  # for COMMON blocks
     implicit_rules: dict = field(default_factory=dict)  # first_letter → (type, kind)
@@ -620,6 +696,14 @@ class HirStructureDef(HirStmt):
     # so every parent component is a component of the child — the fact the
     # member lookup walks up the chain for.
     extends: str = ""
+    #: The type statement's own access-spec — ``"public"`` / ``"private"`` /
+    #: ``""`` (absent).  F2018 8.4.1.2 makes an ``access-spec`` in the type
+    #: declaration the entity's access attribute; for a type in a module whose
+    #: bare ``private`` sets the default it is the ONLY statement of that
+    #: fact, because the name never enters the module's ``public ::`` list.
+    #: A visibility reader that consulted only that list hid a public type,
+    #: and with it the generic INTERFACE carrying the type's name.
+    access: str = ""
     #: The MODULE whose scoping unit declares this type, lowercased; empty
     #: when the type is declared outside a module (a subroutine's local
     #: type).  A type-bound procedure's ``procedure-name`` is the name of an
@@ -684,6 +768,36 @@ class HirUseStmt(HirStmt):
     module_name: str = ""                # lowercased module name
     only_flag: bool = False              # True if ONLY: clause present
     rename_pairs: List[tuple] = field(default_factory=list)  # [(local_name, original_name), ...]
+
+
+@dataclass
+class HirBlockEnd(HirStmt):
+    """The termination point of a BLOCK construct (F2018 R807 END BLOCK).
+
+    ALForce has no block scoping, so the bridge FLATTENS a BLOCK's body into
+    its enclosing body (``ast_to_hir._convert_body``).  Flattening erases
+    the one fact the standard still attaches to the construct: 9.7.3.2(3)
+    finalizes a nonpointer nonallocatable local variable of a BLOCK
+    construct immediately before it would become undefined due to the
+    construct's termination.  Without this marker that finalization could
+    only happen at the nearest scope the lowering still had — the unit's
+    end — which is a different point in the program (measured:
+    gap_dg_finalize_50's ``block_end`` read its tally before the object was
+    finalized, and its single failing assertion is that tally).
+
+    ``variables`` are the construct's OWN declared entities, in declaration
+    order: exactly the entities whose scope this statement ends.  A name the
+    construct does not declare (a host-associated one) is not here — its
+    scope does not end at this point.  A nested construct states its own
+    entities on its own marker, so the two lists are disjoint.
+
+    The entities are the DECLARATIONS' own ``HirSymbol`` snapshots — the
+    same objects the declaration statements in the flattened body hold —
+    not names to be looked up again.  Which of them the standard finalizes,
+    and how, is then decided by ``final_hir`` from that declaration, on the
+    same rule the unit-exit case uses, so the two scopes cannot disagree.
+    """
+    variables: List[HirSymbol] = field(default_factory=list)
 
 
 @dataclass
@@ -1461,8 +1575,22 @@ class HirLiteral(HirExpr):
 
 @dataclass
 class HirVariable(HirExpr):
-    """Reference to a named variable."""
+    """Reference to a named variable.
+
+    ``via_assoc`` names the ASSOCIATE construct's associate name this
+    reference was written through, when it was (empty for every ordinary
+    reference).  F2018 11.1.3.2: the associate name is associated with the
+    selector and does NOT have the ALLOCATABLE attribute, whatever the
+    selector has — so a statement whose TARGET is reached this way is a
+    CONFORMING assignment, not the re-establishing one 10.2.1.3 describes
+    for an allocatable variable.  The fact is recorded here because this
+    bridge is the only layer that still knows it: it flattens the construct
+    by rewriting the name to the selector, after which the reference and the
+    selector are the same ``HirVariable`` and the symbol table answers with
+    the SELECTOR's (allocatable) attributes.
+    """
     name: str = ""
+    via_assoc: str = ""
 
 
 @dataclass

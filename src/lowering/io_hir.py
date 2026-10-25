@@ -2092,17 +2092,33 @@ def _defined_io_write(stmt: HirIoStmt, ctx: LowerContext, fmt: str,
         iotype=iotype,
         iostat_var=_dtio.iostat_var,
         int_width=ctx.int_width,
-        # The LAST element ends the record; the earlier ones continue it.
-        terminate=terminate,
+        # EVERY element continues the record; the loop ends it afterwards.
+        #
+        # Which element is the LAST one is a run-time fact (``size(item)``),
+        # so the call sites cannot decide it.  Passing the item's own flags to
+        # all of them meant the whole loop either advanced the record on every
+        # element — putting them on separate lines and skipping the separator
+        # this item owed, so ``print *, 'n=',n,automatic`` emitted
+        # ``n= 1dummy`` where both reference compilers write ``n= 1 dummy``
+        # (measured: gap_dg_pr106731) — or left the record unterminated.
+        terminate=False,
         advance=advance,
     )
-    return [CppFor(
+    # ...and the record is closed ONCE, after the run, by the statement's own
+    # terminator.  ``advance='NO'`` means the enclosing statement continues,
+    # so there is nothing to close.
+    body: List[CppStatement] = [CppFor(
         init=f"{_itn(ctx.int_width)} {_idx} = 0",
         cond_obj=CppBinaryOp(
             left=CppVariableRef(name=_idx), op=" < ",
             right=CppMethodCall(target=obj, method="size", args=[])),
         incr=f"++{_idx}",
         body=[_elem_stmt])]
+    if terminate and (advance or "").upper() != "NO" and not internal_file:
+        body.append(CppExprStmt(expr_obj=CppFunctionCall(
+            name=_rn("_LISTDIRECTED_END"),
+            args=[CppVariableRef(name=unit or "6")])))
+    return body
 
 
 def _defined_io_iface_dtv_is_polymorphic(iface: str,

@@ -982,6 +982,22 @@ def _emit_defined_io_write(stmt: 'CppDefinedIoWriteStmt', lines: List[str],
     obj = stmt.object_expr.render(emit_type) if stmt.object_expr else ""
     iotype = stmt.iotype.replace('\\', '\\\\').replace('"', '\\"')
     body: List[str] = []
+    # CONTINUE THE RECORD FIRST.  A list-directed item owes a SEPARATOR BEFORE
+    # its value, and the value here is produced by the callee writing through
+    # the unit itself — so the hook has to run before the call, not after it.
+    # Emitted after, it wrote a TRAILING space and the value still ran into
+    # the preceding item's text (measured: gap_dg_pr106731's
+    # ``print *, 'n=',n,automatic`` → ``n= 1dummy`` where the reference writes
+    # ``n= 1 dummy``).
+    #
+    # Stated only for a call that does NOT end its record: a terminating call
+    # closes the record, and a list-directed record has no separator after its
+    # last value.  An INTERNAL file has its own frame (no unit number to stage
+    # the separator on).
+    _continues = (not stmt.internal_file) and (
+        (not stmt.terminate) or (stmt.advance or "").upper() == "NO")
+    if _continues:
+        body.append(f"{_RN('_LISTDIRECTED_CONTINUE')}({stmt.unit or '6'});")
     if stmt.internal_file:
         body.append(f"{_RN('_DEFINED_IO_BEGIN')}();")
         unit_init = _RN('_INTERNAL_UNIT_NUMBER')
@@ -1033,14 +1049,6 @@ def _emit_defined_io_write(stmt: 'CppDefinedIoWriteStmt', lines: List[str],
         body.append(f"{stmt.proc_symbol}({_args});")
     if stmt.internal_file:
         body.append(f"{_RN('_DEFINED_IO_END')}({stmt.internal_file});")
-    elif (not stmt.terminate) or (stmt.advance or "").upper() == "NO":
-        # The call's transfers CONTINUE the enclosing record instead of
-        # ending it.  The procedure writes through the unit itself, so what
-        # this call owes is the record's SEPARATOR and the absence of its
-        # terminator — both stated by the runtime's list-directed
-        # continuation hook, which also settles the separator a previous
-        # non-advancing piece staged (see write_builder's constructor).
-        body.append(f"{_RN('_LISTDIRECTED_CONTINUE')}({stmt.unit or '6'});")
     _emit_io_body(body, [], ind, lines, block=True)
 
 

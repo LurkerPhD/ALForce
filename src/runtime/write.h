@@ -8227,6 +8227,31 @@ inline void listdirected_continue(int unit) {
     info.record_open = true;
 }
 
+// END a LIST-DIRECTED record that a run of defined-I/O items left OPEN.
+//
+// The companion of ``listdirected_continue``.  A defined-I/O ARRAY item is
+// one call PER ELEMENT (F2018 12.6.4.8.2 in array element order), and which
+// element is the last one is a RUN-TIME fact (``size(item)``), so the call
+// sites cannot decide it: each element continues the record, and the loop
+// ends it once afterwards.  Without this the last element either advanced
+// the record itself (putting the earlier elements on their own lines) or
+// left it unterminated.
+inline void listdirected_end(int unit) {
+    if (unit <= 0) return;
+    UnitManager& U = units();
+    UnitInfo& info = U.get_info(unit);
+    // The callee's own transfer may ALREADY have terminated the record (a
+    // defined-I/O procedure writing with an advancing WRITE does exactly
+    // that), and a list-directed record owes exactly ONE terminator.  Emitting
+    // a second one produced a blank line after every such statement
+    // (measured: gap_dg_pr106731 printed ``n= 1 dummy  42.34675`` followed by
+    // an empty line).  ``record_open`` is the unit's own statement of "the
+    // record is still unterminated", which is this hook's whole question.
+    if (info.record_open && info.fp) fputc('\n', info.fp);
+    info.record_open = false;
+    info.sep_pending = false;
+}
+
 // Push a frame for one defined-I/O transfer of an INTERNAL file.  The
 // generated statement calls this immediately before the procedure and
 // ``internal_io_end`` immediately after it.

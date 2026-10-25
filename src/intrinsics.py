@@ -1693,6 +1693,10 @@ FORTRAN_INTRINSIC_TO_C = {
     # same statement appends to it (F2018 12.6.4.8.2 applies each item's
     # transfer where it stands).
     "_LISTDIRECTED_CONTINUE": "f2c::listdirected_continue",
+    # The companion: end a record a run of defined-I/O items left open.  Which
+    # element is the last is a run-time fact, so the call sites cannot state
+    # it and the loop closes the record itself.
+    "_LISTDIRECTED_END": "f2c::listdirected_end",
     "_DEFINED_IO_BEGIN": "f2c::internal_io_begin",
     "_DEFINED_IO_END":   "f2c::internal_io_end",
     "_SPRINTF":        "f2c::sprintf",

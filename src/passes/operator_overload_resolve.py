@@ -837,20 +837,14 @@ class OperatorOverloadResolvePass(Pass):
             nested_key = _member_type_key(mtype)
             own = {nested_key: self._struct_bindings[nested_key]} \
                 if nested_key in self._struct_bindings else {}
-            # F2018 10.2.1.3(13) names "a type that has a type-bound defined
-            # assignment consistent with the component".  A type that EXTENDS
-            # the declaring type HAS that binding: 7.5.1 makes a type-bound
-            # procedure of the parent an inherited binding of the child, so
-            # "has" is satisfied by inheritance and the parent's
-            # ``assignment(=)`` applies to the child component.
-            #
-            # gfortran reads it the other way (resolve.cc: "it must be this
-            # derived type that has the defined assignment and not a parent
-            # type"), and its answer for gap_dg_defined_assignment_8's
-            # ``type, extends(component) :: comp2`` is the component's default
-            # 42 where the standard's is the bound subroutine's 20.  ifort
-            # agrees with the standard.  The standard is the authority, so the
-            # inheritance chain is consulted.
+            # The binding must be the COMPONENT'S OWN.  Inheritance needs no
+            # help from here: F2018 7.5.7.2(2) makes an extended type hold a
+            # parent COMPONENT of the parent type, and the recursion below
+            # reaches it as a component in its own right — so a binding
+            # declared by ``component`` applies to ``comp2``'s parent part by
+            # the ordinary per-component rule, not by asking the child's
+            # table (which holds nothing: measured, ``struct_bindings`` is
+            # keyed 'component' only for gap_dg_defined_assignment_8).
             spec = (select_type_bound_generic(
                         ASSIGNMENT_GENERIC, [mtype, mtype],
                         own, self._ctx.callee_signatures)

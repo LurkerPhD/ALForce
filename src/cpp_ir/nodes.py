@@ -51,6 +51,15 @@ class CppStructDef:
     # The defining module of ``scalar_final``, for ABI mangling; "" when the
     # final is not module-contained.
     scalar_final_module: str = ""
+    # The finals that take the WHOLE ARRAY — one per RANK the type declares
+    # (F2018 7.5.6.2(1)(1): rank match comes before the elemental fallback,
+    # and a type may declare one final per rank).  Recorded beside
+    # ``scalar_final`` for the same reason: the dynamic-type finalizer must
+    # select the same subroutine the declared-type path would, and only the
+    # declaration says which that is.  ``(emitted ABI symbol, rank)``;
+    # empty when the type declares no array-shaped final.
+    array_finals: List['tuple'] = field(default_factory=list)
+    array_finals_module: str = ""
     # EXTENDS(parent): the C++ struct name of the parent type, empty when the
     # Fortran type is not an extension.  The emitter spells the containment
     # the standard defines (F2018 7.5.1): a child object CONTAINS the parent

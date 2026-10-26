@@ -406,7 +406,20 @@ class TypeDeclPass(Pass):
         """
         from src.hir.finalize import scalar_final_of
         return scalar_final_of(self._ctx, getattr(stmt, 'name', '') or '',
-                               getattr(stmt, 'finals', None))
+                               getattr(stmt, 'finals', None),
+                               module=(getattr(stmt, 'module', '') or ''))
+
+    def _array_finals_of(self, stmt: Any) -> List[Tuple[str, int]]:
+        """The final subroutine of *stmt* that takes the WHOLE ARRAY.
+
+        Delegated to ``src.hir.finalize.array_final_of`` — the rank-first half
+        of F2018 7.5.6.2(1), which the dynamic-type finalizer must apply
+        before its element-by-element fallback.
+        """
+        from src.hir.finalize import array_finals_of
+        return array_finals_of(self._ctx, getattr(stmt, 'name', '') or '',
+                               getattr(stmt, 'finals', None),
+                               module=(getattr(stmt, 'module', '') or ''))
 
     def _emitted_struct_name(self, hu: Any, name: str) -> str:
         """The name *hu*'s definition of *name* is emitted under."""
@@ -921,6 +934,10 @@ class TypeDeclPass(Pass):
                     for m in stmt.members)
                 if cpp_member is not None
             ]
+            #: The WHOLE-ARRAY final, and its rank — F2018 7.5.6.2(1)(1)
+            #: selects by rank BEFORE the elemental fallback, so the
+            #: dynamic-type finalizer needs both halves recorded.
+            _array_fins = self._array_finals_of(stmt)
             cpp_struct = CppStructDef(
                 name=self._emitted_struct_name(hu, stmt.name),
                 members=members,
@@ -936,6 +953,8 @@ class TypeDeclPass(Pass):
                 # finalizes one element at a time.
                 scalar_final=self._scalar_final_of(stmt),
                 scalar_final_module=(getattr(stmt, 'module', '') or ''),
+                array_finals=list(_array_fins),
+                array_finals_module=(getattr(stmt, 'module', '') or ''),
                 bindings=[CppStructBinding(
                     name=b.name, target=b.target, nopass=b.nopass,
                     pass_arg=getattr(b, 'pass_arg', ''),

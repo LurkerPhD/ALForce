@@ -278,6 +278,22 @@ struct poly_type {
     // that declares only rank-N finals records nullptr here and the caller
     // keeps the declared-type sequence it has always emitted.
     void (*finalize_scalar)(void*);
+    // The WHOLE-ARRAY final subroutines of this type, as ONE hook that takes
+    // the entity's rank and returns whether it ran anything (F2018
+    // 7.5.6.2(1)(1) — a type may declare one final per rank, so which one
+    // applies is the ENTITY's rank, a run-time fact).  ``nullptr`` when the
+    // type declares no array-shaped final.
+    //
+    // It takes precedence over ``finalize_scalar`` for an ARRAY entity,
+    // because the standard selects the final subroutine by RANK FIRST and
+    // only falls back to an elemental/scalar one when no rank-matching final
+    // exists.
+    // ``span`` is the BYTE step between elements of the array being
+    // finalized — the PARENT chain must keep it, or a parent component's
+    // descriptor walk would step by ``sizeof(parent)`` through an array of
+    // larger extensions (F2018 7.3.2.2).
+    bool (*finalize_array)(void*, const ptrdiff_t*, const ptrdiff_t*, int,
+                           size_t);
 };
 
 // A value's storage: the element type is the TAG's declared one, so an
@@ -409,6 +425,16 @@ template<typename T>
 struct poly_final {
     static void scalar(void*) {}
     static constexpr bool has = false;
+    // The whole-array finals.  ``array`` takes the entity's rank and returns
+    // whether a rank-matching final ran, which is how one pointer serves a
+    // type that declares one final per rank.  A rank-N final takes a
+    // descriptor for the WHOLE entity, so it cannot be driven by the
+    // per-element walk the scalar hook serves.
+    static bool array(void*, const ptrdiff_t*, const ptrdiff_t*, int,
+                      size_t) {
+        return false;
+    }
+    static constexpr bool has_array = false;
 };
 
 // The final subroutine to record in the token: the type's own, unless it
@@ -423,6 +449,18 @@ struct poly_final {
 template<typename T>
 inline void (*poly_final_scalar())(void*) {
     if constexpr (poly_final<T>::has) return &poly_final<T>::scalar;
+    else return nullptr;
+}
+
+// The WHOLE-ARRAY final subroutine hook a type's declaration owes
+// (F2018 7.5.6.2(1)(1)).  Separated from ``poly_final_scalar`` because the
+// standard selects a final subroutine by RANK FIRST, and the two are
+// consulted in that order: a rank-N entity takes its rank's hook, and the
+// elemental fallback runs only when that hook declined.
+template<typename T>
+inline bool (*poly_final_array())(void*, const ptrdiff_t*,
+                                  const ptrdiff_t*, int, size_t) {
+    if constexpr (poly_final<T>::has_array) return &poly_final<T>::array;
     else return nullptr;
 }
 
@@ -453,6 +491,7 @@ inline const poly_type* poly_tag_derived() {
         &poly_create_scalar<T>,
         bt, nb,
         poly_final_scalar<T>(),
+        poly_final_array<T>(),
     };
     return &tag;
 }
@@ -1555,12 +1594,42 @@ struct poly_array {
     bool finalize_by_tag() {
         const poly_type* tag = type;   // the OBJECT's dynamic type
         if (_data == nullptr || !owns || tag == nullptr
-                || tag->category != poly_derived
-                || tag->finalize_scalar == nullptr) {
+                || tag->category != poly_derived) {
             return false;
         }
-        char* base = static_cast<char*>(_data);
+        // RANK FIRST (F2018 7.5.6.2(1)(1)): "If the dynamic type of the
+        // entity has a final subroutine whose dummy argument has the same
+        // kind type parameters and rank as the entity being finalized, it is
+        // called ... Otherwise, if there is an elemental final subroutine ...,
+        // it is called".  An array entity therefore takes its type's rank-N
+        // final when it has one, and only falls back to the per-element walk
+        // when it does not.  Running the element walk first fired a SCALAR
+        // final once per element where the declared-type sequence would have
+        // called the rank-1 one once (measured: gap_dg_finalize_38's
+        // ``deallocate (MyClassArray)``, whose ``destructor2`` never ran and
+        // ``destructor1`` ran twice, so ``final_count`` read 2 where the case
+        // expects 1 — STOP 141).
+        //
+        // A strided association is NOT offered to the whole-array final: it
+        // takes a contiguous descriptor, and handing it base/extents while
+        // the elements sit a step apart would finalize the gaps.
+        // The BYTE step between elements: the tag's own storage size, scaled
+        // by the association's step.  The hook hands it to the PARENT chain
+        // unchanged, so a parent component's descriptor walk steps through
+        // the extension's objects rather than through its own size.
         const size_t st = stride() * static_cast<size_t>(_stride);
+        if (tag->finalize_array != nullptr && _stride == 1) {
+            const int nd = _nd();
+            ptrdiff_t ext[f2c_max_rank] = {};
+            ptrdiff_t lbs[f2c_max_rank] = {};
+            for (int d = 0; d < nd && d < f2c_max_rank; ++d) {
+                ext[d] = _ext[d];
+                lbs[d] = _lb[d];
+            }
+            if (tag->finalize_array(_data, ext, lbs, nd, st)) return true;
+        }
+        if (tag->finalize_scalar == nullptr) return false;
+        char* base = static_cast<char*>(_data);
         const size_t n = count_of_shape();
         for (size_t i = 0; i < n; ++i) tag->finalize_scalar(base + i * st);
         return true;
@@ -2114,6 +2183,47 @@ struct poly_array {
             static_cast<char*>(_data)
             + static_cast<size_t>(i) * stride()
               * static_cast<size_t>(_stride));
+    }
+
+    // The i-th element as a POLYMORPHIC DESCRIPTOR, tagged with THIS ARRAY's
+    // dynamic type.
+    //
+    // F2018 7.3.2.2: a polymorphic array has ONE dynamic type for all of its
+    // elements, and it is the type the whole array was allocated with — not
+    // the DECLARED type of any one element.  ``flat_elem`` hands out the
+    // element at the declared type, so a caller that then builds a
+    // ``class_desc`` from it (``make_class_desc_tagged``, whose T&& overload
+    // tags by the object's own static type) labels every element with the
+    // DECLARED type.  A ``class(person), allocatable :: committee(:)``
+    // filled with ``officer`` objects then dispatched every element to
+    // ``class default`` — the guard asked for ``officer`` and the tag said
+    // ``person`` (measured: gap_dg_dtio_7, whose defined-I/O read fell into
+    // ``prf``'s ``class default`` and executed its ``STOP 1``).
+    //
+    // ``element_as`` states the same rule for a subscripted reference; this
+    // is its FLAT-index twin, for the walkers that count elements without
+    // knowing the shape (an array item's per-element transfer).
+    template<typename U = T, std::enable_if_t<!std::is_void_v<U>, int> = 0>
+    class_desc<U> flat_elem_desc(int i) const {
+        return class_desc<U>(static_cast<U*>(
+            static_cast<void*>(static_cast<char*>(_data)
+                + static_cast<size_t>(i) * stride()
+                  * static_cast<size_t>(_stride))), type);
+    }
+
+    // The unlimited form (``class(*)``) has no declared type to name, so its
+    // element descriptor is the ``poly`` the whole array already is — built
+    // the same way ``scalar()`` builds its rank-0 answer.
+    template<typename U = T, std::enable_if_t<std::is_void_v<U>, int> = 0>
+    poly flat_elem_desc(int i) const {
+        poly r;
+        r.data = static_cast<char*>(_data)
+                 + static_cast<size_t>(i) * stride()
+                   * static_cast<size_t>(_stride);
+        r.type = type;
+        r.len = len;
+        r.owns = false;
+        return r;
     }
 
     // ``v(:) = value_array`` — intrinsic assignment from a TYPED array into

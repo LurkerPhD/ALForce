@@ -259,8 +259,18 @@ def proc_symbol(ctx: Any, proc: str, module: str = "") -> Any:
 def proc_rank(ctx: Any, proc: str, module: str = "") -> int:
     """Rank of a final subroutine's sole dummy (0 when not declared).
 
-    Read from the subROUTINE's declaration in its own module — the same
-    authority a call's actual is classified against.
+    Read from the DECLARATION of that one dummy — ``HirSymbol.dimensions`` in
+    the symbol table, the same authority every other rank question reads.
+
+    Two earlier sources are deliberately NOT used here, and both were measured
+    wrong at the site that needs this answer.  ``callee_signatures`` is
+    published by pass 22 while ``TypeDeclPass`` — which records a type's final
+    subroutines for the dynamic-type finalizer — runs at 14, so its records do
+    not exist yet.  ``HirParam.cpp_type`` is resolved at pass 16, for the same
+    reason.  Reading either made EVERY final look scalar, which is precisely
+    the bug this function's caller must not have (gap_dg_finalize_38: a
+    rank-1 ``destructor2`` read as rank 0, so the array's finalization fell
+    through to the scalar walk).
 
     An ASSUMED-RANK dummy (``x(..)``) is answered with ``ANY_RANK``: F2018
     7.5.6.2 p1 makes such a subroutine applicable to an entity of ANY rank,
@@ -268,15 +278,74 @@ def proc_rank(ctx: Any, proc: str, module: str = "") -> int:
     gap_dg_finalize_51's ``dimension(..)`` finalize, whose rank-0
     ``a = finalizable_type(42)`` never called it).
     """
-    sym = proc_symbol(ctx, proc, module)
+    module = module or struct_module(ctx, '')
+    # The dummy's NAME: a final subroutine has exactly one (F2018 R454), so
+    # the first dummy of the unit's head is the entity this answers for.
+    def _find(units: Any) -> Any:
+        for _u in (units or []):
+            if (getattr(_u, 'name', '') or '').lower() == proc:
+                return _u
+            _hit = _find(getattr(_u, 'contains', None))
+            if _hit is not None:
+                return _hit
+        return None
+    hu = _find(getattr(ctx, 'hir_units', None))
+    dummy_name = ""
+    if hu is not None:
+        _params = getattr(hu, 'params', None) or []
+        if _params:
+            dummy_name = (getattr(_params[0], 'name', '') or '').lower()
+    if not dummy_name:
+        # LOWERING has no ``hir_units`` — the AST is purged and the HIR is
+        # published only as derived tables (AGENTS.md): ``ctx.hir_units`` is
+        # EMPTY there, so a walk of it answers "no such unit" for every final
+        # subroutine.  The declaration the question needs is the dummy's
+        # ``HirSymbol``, so fall back to the signature table, which every
+        # phase has, and read the dummy's rank off its resolved type.
+        return _proc_rank_from_signature(ctx, proc, module)
+    if not dummy_name:
+        return 0
+    symtab = getattr(ctx, 'global_symbols', None)
+    if symtab is None:
+        return 0
+    # The dummy is declared in the FINAL SUBROUTINE's own scope, not in the
+    # module that contains it — a dummy of a contained unit is a local of
+    # that unit.  So the unit that declares it is the one to look in, and the
+    # module is only the fallback for a subroutine whose scope is not
+    # registered separately.
+    sym = symtab.lookup_in_unit((getattr(hu, 'name', '') or '').lower(),
+                                dummy_name)
+    if sym is None and module:
+        sym = symtab.lookup_in_unit(module, dummy_name)
+    if sym is None:
+        sym = symtab.get(dummy_name)
+    if sym is None:
+        return 0
+    dims = getattr(sym, 'dimensions', None) or []
+    if not dims:
+        return 0
+    if any(getattr(d, 'assumed_rank', False) for d in dims):
+        return ANY_RANK
+    return len(dims)
+
+
+def _proc_rank_from_signature(ctx: Any, proc: str, module: str = "") -> int:
+    """Rank of a final subroutine's dummy, from the SIGNATURE table.
+
+    The lowering cannot reach the HIR unit a final subroutine is declared in
+    (``ctx.hir_units`` is empty after the AST purge), so it answers from the
+    one table every phase publishes: ``callee_signatures``, whose record for
+    each procedure holds its params with their resolved ``cpp_type``.
+
+    Same rule as ``proc_rank``: an assumed-rank dummy is ``ANY_RANK``, an
+    array's dimension count is its rank, and a scalar answers 0.
+    """
     sig = (getattr(ctx, 'callee_signatures', None) or {}).get(proc, {})
     if module:
         sig = ((getattr(ctx, 'callee_signatures_by_module', None) or {})
                .get((module, proc), sig))
     params = (sig or {}).get('params', [])
     dummy = getattr(params[0], 'cpp_type', None) if params else None
-    if dummy is None and sym is not None:
-        dummy = getattr(sym, 'cpp_type', None)
     if isinstance(dummy, CppArrayType):
         if getattr(dummy, 'is_assumed_rank', False):
             return ANY_RANK
@@ -289,7 +358,8 @@ def proc_is_elemental(ctx: Any, proc: str, module: str = "") -> bool:
     return bool(getattr(proc_symbol(ctx, proc, module), 'is_elemental', False))
 
 
-def scalar_final_of(ctx: Any, type_name: str, finals: Any) -> str:
+def scalar_final_of(ctx: Any, type_name: str, finals: Any,
+                    module: str = "") -> str:
     """The declared final of *type_name* that applies ELEMENT BY ELEMENT.
 
     F2018 7.5.3.2: an ELEMENTAL final, or one whose sole dummy is a SCALAR,
@@ -304,11 +374,16 @@ def scalar_final_of(ctx: Any, type_name: str, finals: Any) -> str:
     ``is_elemental`` attribute answer the rest, in the module that declares
     the type (F2018 R454).
 
+    *module* states the scope the type is declared in, when the caller
+    already knows it — ``ctx.struct_modules`` is published by a LATER pass,
+    so a caller running before that one must pass it or every final reads as
+    a scalar of an unknown module.
+
     ``""`` when the type declares no final of that shape, so the emitter's
     dynamic-type hook states ``has = false`` and every declared-type call site
     keeps the sequence it has always emitted.
     """
-    module = struct_module(ctx, type_name)
+    module = module or struct_module(ctx, type_name)
     for name in (finals or []):
         low = str(name).lower()
         if not low:
@@ -322,3 +397,33 @@ def scalar_final_of(ctx: Any, type_name: str, finals: Any) -> str:
         if proc_rank(ctx, low, module) == 0:
             return low
     return ""
+
+
+def array_finals_of(ctx: Any, type_name: str, finals: Any,
+                    module: str = "") -> List[Tuple[str, int]]:
+    """The declared finals of *type_name* that take the WHOLE ARRAY, by rank.
+
+    F2018 7.5.6.2(1)(1) selects a final by RANK FIRST: "If the dynamic type
+    of the entity has a final subroutine whose dummy argument has the same
+    kind type parameters and rank as the entity being finalized, it is
+    called ... Otherwise, if there is an elemental final subroutine ...".
+    So an array entity whose type declares a rank-N final takes THAT one, and
+    the elemental fallback never runs.  ``scalar_final_of`` above states only
+    the fallback half, which is what a per-element walk can drive.
+
+    A type may declare ONE FINAL PER RANK (the same standard paragraph), so
+    this answers the whole list — a single answer would force one rank's
+    shape onto every entity of the type.  Ranks are 1..15; an ASSUMED-RANK
+    dummy (``ANY_RANK``) is left out, because the descriptor this drives is
+    built for a stated rank and an assumed-rank slot is the rank-erased form.
+    """
+    module = module or struct_module(ctx, type_name)
+    out: List[Tuple[str, int]] = []
+    for name in (finals or []):
+        low = str(name).lower()
+        if not low or proc_is_elemental(ctx, low, module):
+            continue
+        r = proc_rank(ctx, low, module)
+        if r > 0:
+            out.append((low, r))
+    return out

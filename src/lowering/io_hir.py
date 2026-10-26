@@ -1917,7 +1917,17 @@ def _defined_io_write(stmt: HirIoStmt, ctx: LowerContext, fmt: str,
         if iotype is None:
             return None
     item = live[0]
-    t = getattr(item, 'cpp_type', None)
+    _item_t = getattr(item, 'cpp_type', None)
+    #: Whether the ITEM ITSELF is a polymorphic array (``class(t) :: v(:)``
+    #: → ``f2c::poly_array<N>``).  Its elements share ONE dynamic type — the
+    #: array's (F2018 7.3.2.2) — so their per-element DTV descriptors must
+    #: take that tag from the array, not from the element's declared type.
+    #: Read before ``t`` is narrowed to the element, and through the one
+    #: predicate that says what the object is.
+    from src.cpp_ir.cpp_types import is_poly_array_cpp_type as _is_poly_arr
+    _item_is_poly_array = bool(_is_array_item
+                               and _is_poly_arr(_item_t))
+    t = _item_t
     if _is_array_item:
         # The ELEMENT's type decides which procedure is called, because the
         # rule is applied to each element (F2018 12.6.4.8.2).  An array
@@ -2130,7 +2140,22 @@ def _defined_io_write(stmt: HirIoStmt, ctx: LowerContext, fmt: str,
         # The element is a plain object, never the array: its address is what
         # the DTV slot takes when the dummy is non-polymorphic, and a
         # descriptor over it when it is.
+        #
+        # POLYMORPHIC item: the descriptor must carry the ARRAY's dynamic
+        # type, not the element's DECLARED one (F2018 7.3.2.2 — a polymorphic
+        # array has ONE dynamic type, the one it was allocated with).  So it
+        # is built by ``flat_elem_desc``, the accessor that pairs the flat
+        # element address with the array's own tag.  Wrapping ``flat_elem``
+        # instead tagged every element ``tag_of<declared>()``, and a
+        # ``class(person) :: committee(:)`` holding ``officer`` objects sent
+        # every element to the defined-I/O procedure's ``class default``
+        # (measured: gap_dg_dtio_7's ``STOP 1`` on the read-back).
         object_expr=(
+            CppF2CArg(
+                inner=CppMethodCall(target=obj, method="flat_elem_desc", args=[
+                    CppVariableRef(name=_idx)]),
+                int_width=ctx.int_width, real_width=ctx.real_width)
+            if (_dtv_poly and _item_is_poly_array) else
             class_descriptor_arg(
                 CppMethodCall(target=obj, method="flat_elem", args=[
                     CppVariableRef(name=_idx)]),

@@ -2552,7 +2552,8 @@ def _emit_poly_parents(tu: CppTranslationUnit, lines: List[str]) -> None:
             f"static void scalar(void* p) "
             f"{{ {_poly_final_body(sd, by_name)} }} "
             f"static constexpr bool has = "
-            f"{'true' if _poly_final_has(sd, by_name) else 'false'}; }}; }}")
+            f"{'true' if _poly_final_has(sd, by_name) else 'false'}; "
+            f"{_poly_final_array_member(sd, by_name)} }}; }}")
         if not sd.extends:
             continue
         lines.append(
@@ -2590,6 +2591,83 @@ def _poly_final_body(sd: CppStructDef, by_name: Dict[str, "CppStructDef"]
         calls.append(f"::f2c::poly_final<::{parent.name}>::scalar("
                      f"static_cast<void*>(static_cast<::{parent.name}*>(p)));")
     return " ".join(calls) if calls else "(void)p;"
+
+
+def _poly_final_array_member(sd: CppStructDef,
+                             by_name: Dict[str, "CppStructDef"]) -> str:
+    """The ``array`` half of the type's ``poly_final`` specialization.
+
+    F2018 7.5.6.2(1)(1) selects a final subroutine by RANK FIRST: an array
+    entity takes the rank-matching one when its type declares one, and only
+    falls back to an elemental/scalar final otherwise.  A type may declare ONE
+    FINAL PER RANK, so the hook takes the entity's rank and dispatches — the
+    rank is the entity's own, a run-time fact this static table cannot know.
+
+    Returns "ran something" so the runtime knows whether to fall back.
+
+    ``has_array = false`` and no dispatch when neither this type nor any
+    ancestor declares an array-shaped final, which is every type whose finals
+    are all scalar or elemental.
+    """
+    if not _poly_final_array_has(sd, by_name):
+        return ("static bool array(void*, const ptrdiff_t*, const ptrdiff_t*, "
+                "int) { return false; } "
+                "static constexpr bool has_array = false;")
+    from src.abi.target import DEFAULT_TARGET
+    # The final subroutine takes ONE dummy (F2018 R454), and that dummy is
+    # the rank-``r`` entity — so the array-shaped actual is described by the
+    # (data, rank, extents, lbs) the hook was handed.  Spelled through the
+    # runtime's descriptor builder, the same one a declared-type call site
+    # emits, so the dynamic path cannot pass a differently-shaped object.
+    # A rank-N final takes the entity as ONE dummy of rank N, and the ABI for
+    # an assumed-shape array dummy is a DESCRIPTOR — so each arm builds the
+    # descriptor for that rank from the (data, extents, lbs) it was handed,
+    # exactly as a declared-type call site builds it (``from_span``, which
+    # also states the polymorphic element's byte step).
+    #
+    # The arm does NOT return: F2018 7.5.6.2(2)(3) runs the entity's own
+    # final and THEN the parent component's, so the two are SEQUENTIAL, not
+    # alternatives.  Returning from the rank arm skipped the parent's final
+    # (measured: gap_dg_finalize_38's ``deallocate (MyClassArray)`` over
+    # ``complicated`` elements ran destructor4 and never destructor2 —
+    # final_count 1 where the case expects 2).
+    arms = " ".join(
+        f"if (r == {rank}) {{ "
+        f"auto _d = f2c::array<::{sd.name}, {rank}, f2c::abi>::from_span("
+        f"static_cast<::{sd.name}*>(p), "
+        f"*reinterpret_cast<const ptrdiff_t(*)[{rank}]>(e), "
+        f"*reinterpret_cast<const ptrdiff_t(*)[{rank}]>(l), "
+        f"static_cast<ptrdiff_t>(span)); "
+        f"{DEFAULT_TARGET.call_symbol(proc, sd.array_finals_module or '')}"
+        f"(&_d); _ran = true; }}"
+        for proc, rank in (sd.array_finals or []) if rank > 0)
+    parent = by_name.get((sd.extends or '').lower())
+    parent_arm = ""
+    if parent is not None and _poly_final_array_has(parent, by_name):
+        parent_arm = (
+            f"if (::f2c::poly_final<::{parent.name}>::array("
+            f"static_cast<void*>(static_cast<::{parent.name}*>(p)), e, l, r, "
+            f"span)) {{ _ran = true; }} ")
+    return (f"static bool array(void* p, const ptrdiff_t* e, "
+            f"const ptrdiff_t* l, int r, size_t span) "
+            f"{{ bool _ran = false; {arms}"
+            f" {parent_arm} return _ran; }} "
+            f"static constexpr bool has_array = true;")
+
+
+def _poly_final_array_has(sd: CppStructDef,
+                          by_name: Dict[str, "CppStructDef"]) -> bool:
+    """Whether the array-final chain through *sd* runs anything at all."""
+    if sd.array_finals:
+        return True
+    seen: set = set()
+    cur: Optional[CppStructDef] = sd
+    while cur is not None and cur.name.lower() not in seen:
+        seen.add(cur.name.lower())
+        cur = by_name.get((cur.extends or '').lower())
+        if cur is not None and cur.array_finals:
+            return True
+    return False
 
 
 def _poly_final_has(sd: CppStructDef, by_name: Dict[str, "CppStructDef"]

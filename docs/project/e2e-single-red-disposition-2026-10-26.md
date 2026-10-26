@@ -196,14 +196,10 @@ ifort 参考: rc=0
 ```
 **判定**：gfortran 参考在 i8 下自身运行时错误。
 
-### D2. `gap_dg_namelist_69` — i8_ifort
+### D2. `gap_dg_namelist_69` — 见 E3
 
-```
-ifort 参考: 15 秒内未完成，被 timeout -s KILL 强制终止（rc=124）
-我们       : 正常完成
-i4 配置三方都通过
-```
-**判定**：ifort 参考在该配置下挂死。
+这条早先被归为「ifort 参考挂死、无判据」，是错的；逐配置实测后发现 **i8 下
+我们自己就失败**。完整证据与条款见 **E3**（程序本身不合标准）。
 
 ### D3. `gap_dg_array_constructor_22` — i8_gfortran
 
@@ -233,7 +229,7 @@ ifort    参考: 15 秒未完成，被 SIGKILL（rc=124），已输出 98B
 
 ---
 
-## E. 程序本身不符合标准（2 个 stem / 6 条）
+## E. 程序本身不符合标准（3 个 stem / 8 条）
 
 ### E1. `gap_dg_whole_file_14` — 全 4 配置
 
@@ -260,6 +256,57 @@ ifort    参考: 15 秒未完成，被 SIGKILL（rc=124），已输出 98B
 gfortran: [111]     ifort: [111]     （两者一致）
 ```
 **判定**：用例本身不合标准。我们按「第一个 ac-value 定长度」处理，与 gfortran 一致。
+
+### E3. `gap_dg_namelist_69` — i8_gfortran, i8_ifort
+
+**条款** F2018 **12.3.2.2**：
+> "A record of an internal file becomes defined by writing the record. If the
+> number of characters written in a record is less than the length of the record,
+> the remaining portion of the record is filled with blanks. **The number of
+> characters to be written shall not exceed the length of the record.**"
+
+**用例** `character(len=1000) :: str` 是**单记录内部文件**，然后用
+`write(str, nml=nml)` 写入整个 namelist 组。
+
+**实测**（我们修复后报出的实际长度）
+```
+i8_gfortran 配置: 组长 1162 字符 > 1000
+i8_ifort    配置: 组长 1204 字符 > 1000
+```
+两个宽度下都超出，只是超出的量不同（ifort 的 INTEGER 字段是 20 列宽的右对齐，
+gfortran 是 11/20 列左对齐）。
+
+**证据：参考也这么认为。** gfortran 参考在 i8 下 rc=2、
+`Fortran runtime error: End of record` —— 它同样认定这是错误并终止。
+
+**判定**：用例违反了「写入字符数不得超过记录长度」。i4 下组更短、装得下，
+所以 i4 两个配置 PASS。
+
+**与 `gap_dg_namelist_53` 的冲突（这是关键，也是最需要你裁定的一条）。**
+
+我曾按 12.3.2.2 把 `place()` 从静默截断改成报错。实测结果：**它救不了
+`namelist_69`，却弄坏了 `namelist_53`。**
+
+```
+                    溢出量         gfortran        ifort          我们（截断）
+namelist_53 i8_ifort  32 → 30     rc=2 End of rec  rc=0 输出正确   PASS
+namelist_69 i8        1204 → 1000 rc=2 End of rec  挂死 >870s     STOP 21/22
+```
+
+两个用例对同一行为有**相反的需求**：
+
+- `namelist_53` 的 PASS 恰好建立在「静默截断」上 —— 它截断后剩下的文本正是用例
+  期望的，且与 ifort 参考逐字节相同。
+- `namelist_69` 的 i8 只有在「报错」时才与 gfortran 一致，但它同时会让
+  `namelist_53` 变红（gate 实测 1154 → 1152，多出的两条正是
+  `namelist_53 [i8_ifort]` 与 `namelist_69 [i8_gfortran]`）。
+
+标准在这里**有**明文（12.3.2.2），所以严格按「与权威对齐」应当报错；代价是
+`namelist_53` 的一个 PASS。而那个 PASS 本身来自与 ifort 的一致，不是我们从
+标准推出的。
+
+**当前状态**：改动已**撤回**（`src/runtime/namelist.h` 与已提交版本一致），
+gate 回到 1154 PASS。这条留给作者在两条用例之间取舍。
 
 ---
 
@@ -303,7 +350,7 @@ gfortran: 42   ← 未调用，保留组件默认值
 | B 参考违反标准 | 4 | 8 | 无（我们已对齐标准） |
 | C 参考自身失败 | 8 | 16 | 无（无 golden） |
 | D 参考无输出/挂死 | 4 | 4 | D4 需黑名单条目 |
-| E 程序不合标准 | 2 | 6 | 无 |
+| E 程序不合标准 | 3 | 8 | E3 需改用例的 buffer 长度 |
 | F 需作者决定 | 1 | 2 | 见 F1 三选项 |
 
 **剩余 19 个 stem 里，没有一条是转译器可以修复的缺陷。**

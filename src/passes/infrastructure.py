@@ -365,6 +365,14 @@ class PassContext:
     # declared; a call through that dummy reads the descriptor decision from
     # here (``hir.iface_dummies`` owns the walk and the predicate).
     iface_descriptor_dummies: Dict[str, list] = field(default_factory=dict)
+    #: ``"write(formatted)"`` / ``"read(formatted)"`` → the specific a
+    #: module-level INTERFACE block names.  Defined I/O has two declaration
+    #: forms: a type-bound ``generic`` (in ``struct_bindings``) and a
+    #: module-level ``interface write(formatted) / module procedure s``,
+    #: which is this table.  Produced by ``hir.iface_result_shape.
+    #: defined_io_interface_specifics`` — one traversal, both consumers
+    #: (declaration resolution and lowering) read it.
+    defined_io_interface: Dict[str, str] = field(default_factory=dict)
     # interface procedure name → its RESULT type text.  Same authority and
     # same walk (``hir.iface_dummies.interface_return_types``): a call through
     # a ``PROCEDURE(iface)`` dummy reads its result type here.

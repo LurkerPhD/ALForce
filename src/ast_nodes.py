@@ -789,7 +789,14 @@ class Return(ASTNode):
 
 @dataclass
 class Stop(ASTNode):
-    message: str = ""  # stop code or message
+    #: A LITERAL stop-code, when the source wrote one (``stop 3``, ``stop 'x'``).
+    message: str = ""
+    #: The stop-code as a PARSED EXPRESSION.  F2018 R1162 admits a
+    #: scalar-int-expr or a scalar-default-char-expr, so ``stop 1 + off`` is as
+    #: valid as ``stop 8`` — keeping only a literal silently dropped the
+    #: arithmetic and emitted ``STOP 1`` (measured: gap_dg_finalize_38's
+    #: ``stop 1 + off``, whose exit code must distinguish six assertion sites).
+    code_expr: Any = None
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.STOP

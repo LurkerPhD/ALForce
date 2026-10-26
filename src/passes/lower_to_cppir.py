@@ -885,6 +885,22 @@ def _build_struct_proc_components(ctx_pass: PassContext
     return result
 
 
+def _build_struct_extends(ctx_pass: PassContext) -> Dict[str, str]:
+    """``{struct_name: parent_struct_name}`` — the EXTENDS chain.
+
+    Delegates to ``hir.bindings.build_struct_extends``: the fold already
+    exists and every consumer reads it from there (AGENTS.md §8).  Lowering
+    needs it because a type INHERITS its parent's type-bound procedures
+    (F2018 7.5.1), so a defined-I/O lookup that only reads the type's own
+    table misses the generic entirely — ``type, extends(udt) :: more`` has
+    no ``read(formatted)`` of its own (measured: gap_dg_dtio_4's
+    ``read (10, '(dt)', iostat=ios, iomsg=iomsg) more1``, which fell back to
+    transferring ``more1``'s components).
+    """
+    from src.hir.bindings import build_struct_extends as _bse
+    return _bse(ctx_pass)
+
+
 def _build_struct_modules(ctx_pass: PassContext) -> Dict[str, str]:
     """``{struct_name: owning module}`` from the same ``ctx.struct_defs``.
 
@@ -1234,6 +1250,8 @@ class LowerToCppIRPass(Pass):
             struct_ptr_defaults=_build_struct_ptr_defaults(ctx_pass),
             struct_members=_build_struct_members(ctx_pass),
             struct_modules=_build_struct_modules(ctx_pass),
+            struct_extends=_build_struct_extends(ctx_pass),
+            defined_io_interface=dict(getattr(ctx_pass, 'defined_io_interface', {}) or {}),
             struct_bindings=_build_struct_bindings(ctx_pass),
             struct_finals=_struct_finals(ctx_pass),
             struct_proc_components=_build_struct_proc_components(ctx_pass),

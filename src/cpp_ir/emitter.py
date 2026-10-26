@@ -996,6 +996,11 @@ def _emit_defined_io_write(stmt: 'CppDefinedIoWriteStmt', lines: List[str],
     # the separator on).
     _continues = (not stmt.internal_file) and (
         (not stmt.terminate) or (stmt.advance or "").upper() == "NO")
+    # ...and NOT for a READ: the hook writes a separator, which is an output
+    # device.  Before a read it would consume a character the procedure's own
+    # transfer needs.
+    if getattr(stmt, 'is_read', False):
+        _continues = False
     if _continues:
         body.append(f"{_RN('_LISTDIRECTED_CONTINUE')}({stmt.unit or '6'});")
     if stmt.internal_file:
@@ -1012,7 +1017,25 @@ def _emit_defined_io_write(stmt: 'CppDefinedIoWriteStmt', lines: List[str],
         body.append(f"{itype} _f2c_dtio_iostat = 0;")
         iostat_arg = "&_f2c_dtio_iostat"
     from src.type_mapping import fstring_type_name as _fst
-    body.append(f'{_fst(DTIO_IOMSG_LEN)} _f2c_dtio_iomsg = "";')
+    # The IOMSG buffer is the CALLER's variable when the statement declares
+    # one: the procedure writes its message there and the Fortran code reads
+    # it back after the statement (measured: gap_dg_dtio_4's
+    # ``if (iomsg.ne.'SUCCESS') STOP 1``, which could never see the
+    # procedure's message while the buffer was an emitter temporary).
+    _iomsg_call_arg = "(void*)_f2c_dtio_iomsg.data()"
+    _iomsg_len: Optional[Any] = DTIO_IOMSG_LEN
+    if getattr(stmt, 'iomsg_var', None):
+        _iomsg_call_arg = "((void*)(%s).data())" % stmt.iomsg_var
+        # The LENGTH slot must be the CALLER's object's length, not the
+        # emitter's buffer size: the procedure writes ``iomsg`` as a
+        # ``character(*)`` and would run past a shorter caller object — it
+        # carries its own blank padding.  (Measured: gap_dg_dtio_4's
+        # ``character(25) :: iomsg`` got 256 bytes written into it and
+        # clobbered the neighbour, so a later comparison read garbage even
+        # though the value itself was right.)
+        _iomsg_len = None
+    else:
+        body.append(f'{_fst(DTIO_IOMSG_LEN)} _f2c_dtio_iomsg = "";')
     body.append(f'char _f2c_dtio_iotype[] = "{iotype}";')
     if getattr(stmt, 'object_is_abi_arg', False):
         # The lowering already built the ABI slot expression — the callee's
@@ -1024,10 +1047,16 @@ def _emit_defined_io_write(stmt: 'CppDefinedIoWriteStmt', lines: List[str],
         obj = f"{_RN('_TARGET_OBJECT')}({obj})"
     else:
         obj = f"(void*)(&({obj}))"
+    if _iomsg_len is None:
+        # ``.size()`` of the caller's own object — the length the procedure
+        # is told it may write, and the one the object actually has.
+        _iomsg_len_expr = f"static_cast<{itype}>(({stmt.iomsg_var}).size())"
+    else:
+        _iomsg_len_expr = str(_iomsg_len)
     _args = (f"{obj}, (void*)&_f2c_dtio_unit, "
              f"(void*)_f2c_dtio_iotype, (void*)&_f2c_dtio_vlist, "
-             f"{iostat_arg}, (void*)_f2c_dtio_iomsg.data(), "
-             f"{len(stmt.iotype)}, {DTIO_IOMSG_LEN}")
+             f"{iostat_arg}, {_iomsg_call_arg}, "
+             f"{len(stmt.iotype)}, {_iomsg_len_expr}")
     if stmt.dispatch_binding:
         # The specific is DEFERRED (F2018 R446), so the implementor is the
         # DTV's DYNAMIC type's answer (12.6.4.8.2 with 15.5.2.4).  The

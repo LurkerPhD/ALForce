@@ -2769,7 +2769,9 @@ class FortranASTToHIRPass(Pass):
         """Convert STOP / CONTINUE / CYCLE / EXIT / ASTNode nodes into HIR."""
         tt = node.get("__type__", "")
         if tt == "Stop":
-            return HirStop(message=str(node.get("message", "")), label=label)
+            return HirStop(message=str(node.get("message", "")),
+                           code_expr=self._convert_expr(node.get("code_expr")),
+                           label=label)
 
         if tt in ("Continue", "CONTINUE"):
             return HirContinue(label=label)

@@ -5456,8 +5456,23 @@ def _lower_hir_return(stmt: HirReturn, hu: HirUnit, ctx: LowerContext) -> List[C
         return [CppReturn(value="0")]
     return [CppReturn(value="")]
 
-def _lower_hir_stop(stmt: HirStop) -> List[CppStatement]:
-    """Lower HirStop to CppFunctionCall."""
+def _lower_hir_stop(stmt: HirStop,
+                    ctx: Optional[Any] = None) -> List[CppStatement]:
+    """Lower HirStop to CppFunctionCall.
+
+    ``stop 3`` and ``stop 'msg'`` are literals the parser already reduced to
+    ``message``; every other stop-code is an EXPRESSION (F2018 R1162 — a
+    scalar-int-expr or scalar-default-char-expr), and it has to be EVALUATED
+    at the site: ``stop 1 + off`` reports a different code per assertion.
+    Lowering it through the ordinary expression authority keeps the arithmetic
+    meaning what it means anywhere else.
+    """
+    if stmt.code_expr is not None and ctx is not None:
+        from src.lowering.expr_hir import lower_expr as _lower_expr
+        _code = _lower_expr(stmt.code_expr, ctx)
+        if _code is not None:
+            return [CppExprStmt(expr_obj=CppFunctionCall(
+                name=_rn("stop"), args=[_code]))]
     if stmt.message:
         try:
             code = int(stmt.message)
@@ -6706,7 +6721,8 @@ def _deallocate_finalization(tgt: Any, name: str, obj_type: Optional[Any],
     would need the walk over its elements, which the caller skips (the
     statement's own ``targets`` entry is not a variable).
     """
-    from src.lowering.final_hir import finalize_object, is_finalizable_type
+    from src.lowering.final_hir import (finalize_object, is_finalizable_type,
+                                        _dynamic_finalization)
     from src.hir.owning import descriptor_element_type
     from src.cpp_ir.cpp_types import CppNamedType
     from src.hir.nodes import HirVariable as _HV
@@ -6727,10 +6743,6 @@ def _deallocate_finalization(tgt: Any, name: str, obj_type: Optional[Any],
     else:
         rank = 0
         elem = descriptor_element_type(obj_type)
-    if not isinstance(elem, CppNamedType):
-        return []
-    if not is_finalizable_type(ctx, elem.name):
-        return []
     # The designator, when there is one; otherwise the statement's own NAME
     # (the parser leaves ``targets`` unset for a bare identifier).
     if isinstance(tgt, _HV) and tgt.name:
@@ -6738,6 +6750,29 @@ def _deallocate_finalization(tgt: Any, name: str, obj_type: Optional[Any],
     elif not tgt and name and '%' not in name and '(' not in name:
         base = name
     else:
+        return []
+    # A POLYMORPHIC entity is finalized by each element's DYNAMIC type
+    # (F2018 7.5.6.2(1)), which is what F2018 9.7.3.2(1) hands to this
+    # statement too: "the entity is finalized" is the SAME event whether the
+    # entity is being deallocated or going out of scope.  A declared-type
+    # sequence answers the wrong question whenever an element was allocated
+    # with a type-spec naming an extension — the declared type's final runs
+    # and the dynamic type's does not (measured: gap_dg_finalize_38's
+    # ``deallocate (MyClassArray)`` on a ``class(simple), allocatable`` array
+    # holding ``complicated`` elements ran ``destructor2`` alone; gfortran runs
+    # ``destructor4`` and then the parent's ``destructor2``).
+    #
+    # Asked BEFORE the declared-type test, because that test rejects exactly
+    # the case where the declared type is abstract or carries no final while
+    # the allocated one does.  The scope-exit path states the same rule for
+    # the same reason (``final_hir._finalize_entries``); one predicate, two
+    # events.
+    _dyn = _dynamic_finalization(base, obj_type, ctx)
+    if _dyn:
+        return _dyn
+    if not isinstance(elem, CppNamedType):
+        return []
+    if not is_finalizable_type(ctx, elem.name):
         return []
     calls = finalize_object(base, obj_type, rank, ctx, _lower_call,
                             sequence_type=elem)
@@ -10870,7 +10905,7 @@ _LOWER_DISPATCH.update({
     HirDoLoop: lambda s, hu, ctx, d, cl, fi: _lower_hir_do(s, hu, ctx, d, cl, fi),
     HirGoto: lambda s, hu, ctx, d, cl, fi: _lower_hir_goto(s, ctx),
     HirReturn: lambda s, hu, ctx, d, cl, fi: _lower_hir_return(s, hu, ctx),
-    HirStop: lambda s, hu, ctx, d, cl, fi: _lower_hir_stop(s),
+    HirStop: lambda s, hu, ctx, d, cl, fi: _lower_hir_stop(s, ctx),
     HirContinue: lambda s, hu, ctx, d, cl, fi: None,
     HirCppDirective: lambda s, hu, ctx, d, cl, fi:
         [CppPreprocDirective(text=s.text)],

@@ -306,7 +306,9 @@ DEFINED_IO_READ_FORMATTED = "read(formatted)"
 
 def defined_io_specific(struct_bindings: Dict[str, Dict[str, Any]],
                         type_name: str,
-                        generic_spec: str) -> Optional[str]:
+                        generic_spec: str,
+                        extends: Optional[Dict[str, str]] = None
+                        ) -> Optional[str]:
     """The procedure a derived type's DEFINED-I/O generic calls, or ``None``.
 
     F2018 12.6.4.8: a type that declares ``generic :: write(formatted) => s``
@@ -319,7 +321,23 @@ def defined_io_specific(struct_bindings: Dict[str, Dict[str, Any]],
     have to choose the procedure.  The DECLARATION is the authority: no
     consumer may guess from a name or from the presence of a procedure.
     """
-    table = (struct_bindings or {}).get((type_name or '').lower()) or {}
+    # A type INHERITS its parent's type-bound procedures (F2018 7.5.1), so a
+    # generic the type does not declare itself may be its parent's — and that
+    # is the ordinary case for an extending type, which usually declares no
+    # defined-I/O of its own.  ``extends`` is
+    # ``hir.bindings.build_struct_extends``; walking it is the same rule every
+    # other binding lookup follows, not a second one.  A cycle cannot
+    # terminate a lookup on a well-formed chain, and ``seen`` stops a
+    # malformed one from looping.
+    seen: set = set()
+    _cur = (type_name or '').lower()
+    table: Dict[str, Any] = {}
+    while _cur and _cur not in seen:
+        seen.add(_cur)
+        table = (struct_bindings or {}).get(_cur) or {}
+        if table.get((generic_spec or '').lower()) is not None:
+            break
+        _cur = (extends or {}).get(_cur, '') or ''
     generic = table.get((generic_spec or '').lower())
     if generic is None:
         return None
@@ -370,7 +388,9 @@ def type_bound_binding_name(struct_bindings: Dict[str, Any],
 
 def defined_io_binding(struct_bindings: Dict[str, Any],
                        type_name: str,
-                       generic_spec: str) -> Optional[Any]:
+                       generic_spec: str,
+                       extends: Optional[Dict[str, str]] = None
+                       ) -> Optional[Any]:
     """The DEFINED-I/O generic's SPECIFIC binding, whatever its kind.
 
     ``defined_io_specific`` answers only the case where that binding names a
@@ -385,7 +405,19 @@ def defined_io_binding(struct_bindings: Dict[str, Any],
 
     ``None`` when the type declares no such generic at all.
     """
-    table = (struct_bindings or {}).get((type_name or '').lower()) or {}
+    # Same inheritance walk as ``defined_io_specific``: an extending type
+    # inherits the generic (F2018 7.5.1), so the declaring type is found by
+    # following the chain, and the SPECIFIC is then read from the table the
+    # generic was found in.
+    seen: set = set()
+    _cur = (type_name or '').lower()
+    table: Dict[str, Any] = {}
+    while _cur and _cur not in seen:
+        seen.add(_cur)
+        table = (struct_bindings or {}).get(_cur) or {}
+        if table.get((generic_spec or '').lower()) is not None:
+            break
+        _cur = (extends or {}).get(_cur, '') or ''
     generic = table.get((generic_spec or '').lower())
     if generic is None:
         return None

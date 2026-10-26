@@ -33,6 +33,7 @@ from src.hir.nodes import (
     HirIoStmt, HirStmt, HirSubstringRef, HirLiteral,
 )
 from src.hir.bindings import (DEFINED_IO_WRITE_FORMATTED,
+                              DEFINED_IO_READ_FORMATTED,
                               defined_io_binding, defined_io_specific)
 from src.hir.owning import descriptor_element_type as _descriptor_element_type
 from src.hir.proc_owner import module_proc_owner as _module_proc_owner
@@ -1553,6 +1554,27 @@ def _dispatch_io_statement(io_type: str, stmt: HirIoStmt, ctx: LowerContext,
                            fmt_expr=fmt_expr,
                            internal_file_is_array=internal_file_is_array)
     elif io_type == "READ":
+        # DEFINED DERIVED-TYPE I/O, the READING direction (F2018 12.6.4.8).
+        # A formatted or list-directed READ of an object whose type declares
+        # ``generic :: read(formatted) => p`` transfers it by CALLING ``p``
+        # with the same dummy list the write direction uses — never by
+        # reading its components.  Checked before the item expansion for the
+        # same reason as the write arm: a defined-I/O type's components are
+        # not its transfer representation.
+        #
+        # Measured cost of not having this arm: gap_dg_dtio_4 generated
+        # ``f2c::read(10, "(dt)").iomsg(iomsg).advance("NO"), udt1.myarray``
+        # — it read the COMPONENTS and never called ``user_defined_read``,
+        # which was emitted but unreferenced; ``iomsg`` therefore stayed
+        # unset and the program's own ``if (iomsg.ne.'SUCCESS') STOP 1``
+        # fired, while the reference (which does call the procedure) exits 0.
+        _dtio_read = _defined_io_write(
+            stmt, ctx, fmt, fmt_expr, unit, internal_file_str,
+            advance=getattr(stmt, 'advance', '') or '',
+            terminate=(getattr(stmt, 'advance', '') or '').upper() != "NO",
+            is_read=True)
+        if _dtio_read is not None:
+            return _dtio_read
         return _lower_read(stmt, ctx, unit, fmt, item_exprs,
                           iostat_var, err_label, end_label,
                           rec_str, internal_file_str,
@@ -1833,8 +1855,9 @@ def _defined_io_write(stmt: HirIoStmt, ctx: LowerContext, fmt: str,
                       fmt_expr: Optional[CppExpression], unit: str,
                       internal_file: Optional[str],
                       advance: str = "",
-                      terminate: bool = True) -> Optional[List[CppStatement]]:
-    """Lower a WRITE of a defined-I/O object to a call of its procedure.
+                      terminate: bool = True,
+                      is_read: bool = False) -> Optional[List[CppStatement]]:
+    """Lower a WRITE (or READ) of a defined-I/O object to a call of its procedure.
 
     F2018 12.6.4.8.2: a formatted or list-directed WRITE of an object whose
     type declares ``generic :: write(formatted) => p`` transfers it by calling
@@ -1851,6 +1874,12 @@ def _defined_io_write(stmt: HirIoStmt, ctx: LowerContext, fmt: str,
     from a name.
     """
     live = [i for i in (stmt.io_list or []) if i is not None]
+    # An ITEM that is a WHOLE derived-type object is one transfer, however many
+    # COMPONENTS its expansion would produce: the DT edit descriptor applies to
+    # it, and its components are not its transfer representation (F2018
+    # 12.6.4.8).  ``write(10,'(dt)') more1`` reaches here as ONE item; the
+    # component expansion happens later, downstream of this decision, so the
+    # count that matters is of OBJECTS that are defined-I/O types.
     if len(live) != 1:
         return None
     # A DT edit descriptor is written in a LITERAL format; a list-directed
@@ -1867,9 +1896,14 @@ def _defined_io_write(stmt: HirIoStmt, ctx: LowerContext, fmt: str,
     # dropped, which is worse than leaving the statement to the path that
     # fails loudly.  (None of them changes what the procedure is called
     # with; they change what the statement does around it.)
+    # ADVANCE= is NOT in this list any more: the node carries it (``advance``
+    # / ``terminate``, and the emitter opens the runtime frame with it), so
+    # refusing it dropped a whole class of statements on the floor —
+    # ``read (10, fmt='(dt)', advance='no', iomsg=iomsg) udt1`` among them,
+    # which then read its COMPONENTS instead of calling the procedure
+    # (measured: gap_dg_dtio_4).
     if (getattr(stmt, 'err_label', 0) or getattr(stmt, 'end_label', 0)
-            or getattr(stmt, 'rec', None) or getattr(stmt, 'pos', None)
-            or (getattr(stmt, 'advance', '') or '')):
+            or getattr(stmt, 'rec', None) or getattr(stmt, 'pos', None)):
         return None
     # A list-directed transfer is the other defined-I/O case (F2018
     # 12.6.4.8.2); iotype is LISTDIRECTED.  Anything else must carry a DT
@@ -1905,8 +1939,23 @@ def _defined_io_write(stmt: HirIoStmt, ctx: LowerContext, fmt: str,
     if not isinstance(t, CppNamedType) or not t.name:
         return None
     type_name = t.name.lower()
-    specific = defined_io_specific(ctx.struct_bindings, type_name,
-                                   DEFINED_IO_WRITE_FORMATTED)
+    _generic = (DEFINED_IO_READ_FORMATTED if is_read
+                else DEFINED_IO_WRITE_FORMATTED)
+    # The chain is needed on BOTH lookups: a type that EXTENDS the declaring
+    # type inherits the generic (F2018 7.5.1) and declares none of its own.
+    _extends = getattr(ctx, 'struct_extends', None) or {}
+    specific = defined_io_specific(ctx.struct_bindings, type_name, _generic,
+                                   _extends)
+    # The MODULE-LEVEL form: ``interface write(formatted) / module procedure
+    # s / end interface`` declares the generic for the whole module, not in
+    # any type definition, so ``struct_bindings`` cannot answer it.  It is
+    # consulted only when the type-bound lookup found nothing — a type's own
+    # generic is more specific than a module-wide one.
+    if not specific:
+        specific = ((getattr(ctx, 'defined_io_interface', None) or {})
+                    .get(_generic))
+        if specific:
+            _extends = {}   # a module procedure names its own owner
     _binding = None
     if not specific:
         # The generic's specific may be DEFERRED (F2018 R446): it names an
@@ -1918,7 +1967,7 @@ def _defined_io_write(stmt: HirIoStmt, ctx: LowerContext, fmt: str,
         # the one that declares the generic; the dynamic type is a run-time
         # fact this lowering only names.
         _binding = defined_io_binding(ctx.struct_bindings, type_name,
-                                      DEFINED_IO_WRITE_FORMATTED)
+                                      _generic, _extends)
         if _binding is None or not getattr(_binding, 'deferred', False):
             return None
         _iface = (getattr(_binding, 'iface', '') or '').lower()
@@ -2040,6 +2089,10 @@ def _defined_io_write(stmt: HirIoStmt, ctx: LowerContext, fmt: str,
         internal_file=internal_file or None,
         iotype=iotype,
         iostat_var=_lower_iostat_spec(stmt.iostat_var or "", ctx) or None,
+        # IOMSG= names the object the procedure's message must land in; the
+        # caller reads that same variable after the statement.
+        iomsg_var=_lower_iomsg_spec(
+            getattr(stmt, 'iomsg_var', '') or "", ctx) or None,
         int_width=ctx.int_width,
         # Whether this call ENDS the record.  A defined-I/O procedure writes
         # through the unit itself, so the record terminator is a transfer
@@ -2048,6 +2101,7 @@ def _defined_io_write(stmt: HirIoStmt, ctx: LowerContext, fmt: str,
         # applies the item's transfer where it stands).
         terminate=terminate,
         advance=advance,
+        is_read=is_read,
     )
     if not _is_array_item:
         return [_dtio]
@@ -2103,6 +2157,7 @@ def _defined_io_write(stmt: HirIoStmt, ctx: LowerContext, fmt: str,
         # (measured: gap_dg_pr106731) — or left the record unterminated.
         terminate=False,
         advance=advance,
+        is_read=is_read,
     )
     # ...and the record is closed ONCE, after the run, by the statement's own
     # terminator.  ``advance='NO'`` means the enclosing statement continues,

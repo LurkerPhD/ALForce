@@ -85,7 +85,7 @@ class SymbolCollectorPass(Pass):
     requires: Set[str] = {"hir_units"}
     produces: Set[str] = {"global_symbols", "_cray_pointer_map",
                           "iface_descriptor_dummies", "iface_return_types",
-                          "iface_param_types"}
+                          "iface_param_types", "defined_io_interface"}
 
     def __init__(self) -> None:
         # The table every helper below reads.  Declared, not initialised: it
@@ -201,6 +201,13 @@ class SymbolCollectorPass(Pass):
             getattr(ctx, 'hir_units', None) or [])
         ctx.iface_descriptor_dummies = interface_descriptor_dummies(
             ctx.hir_units)
+        # Defined I/O also has a MODULE-LEVEL interface form
+        # (``interface write(formatted) / module procedure s``), which no
+        # type-bound table can answer.  Same one traversal every consumer
+        # imports (``hir.iface_result_shape``).
+        from src.hir.iface_result_shape import (
+            defined_io_interface_specifics as _dio)
+        ctx.defined_io_interface = _dio(ctx.hir_units)
 
         return PassResult.success(input_data, diagnostics=self._dc)
 

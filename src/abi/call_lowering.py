@@ -119,6 +119,48 @@ def class_descriptor_arg(arg_expr: CppExpression, int_width: int,
         int_width=int_width, real_width=real_width)
 
 
+def _stated_extents(dummy_extents: Optional[List[str]]) -> List[str]:
+    """The extents a dummy's declaration actually STATES.
+
+    An assumed-size dummy's last extent is the placeholder ``"*"`` and an
+    assumed-shape one states none; neither is an expression the descriptor
+    slot can take, and both mean "bounded by the ACTUAL".  Reading the raw
+    list as "the dummy states a shape" is what makes a declared extent and a
+    placeholder look alike, so the filter lives here rather than at each of
+    the three sites that ask.
+    """
+    return [e for e in (dummy_extents or [])
+            if str(e).strip() not in ("", "*", "0")]
+
+
+def _is_whole_array_designator(arg_expr: CppExpression) -> bool:
+    """Whether a rendered ACTUAL denotes the caller's own array storage.
+
+    ``poly_descriptor_arg`` has to decide between a NON-OWNING view (a
+    designator: the callee's writes must reach the caller's elements,
+    F2018 15.5.2.4) and a COPY-IN (a value: an array constructor or a
+    function result, 15.5.5.2).  Reading the FORTRAN type is not enough for
+    that: an ``HirArrayRef`` is typed as its ELEMENT, so a whole-array
+    designator and a scalar element look the same there, and asking the C++
+    ``CppArrayType`` missed every section whose spelling produced a
+    ``slice_view``.
+
+    The rendered C++ object answers it directly: a container or a section
+    VIEW is an lvalue over the storage, while an expression the lowering
+    materialized is a temporary.  ``CppVariableRef`` covers both the plain
+    container and the copy-in temporary the caller declared — which is why
+    the caller's own temporary is handed here as a NAME and reaches the view
+    path, where the section's ``to_arr()`` / ``slice_view`` still denotes the
+    storage it was built from.
+    """
+    from src.cpp_ir.expressions import (CppVariableRef as _VR,
+                                        CppMemberAccess as _MA,
+                                        CppArrayRef as _AR,
+                                        CppFortranArrayRef as _FAR,
+                                        CppDeref as _DR)
+    return isinstance(arg_expr, (_VR, _MA, _AR, _FAR, _DR))
+
+
 def poly_descriptor_arg(arg_expr: CppExpression,
                         actual_cpp_type: Optional[CppType],
                         int_width: int, real_width: int,
@@ -143,12 +185,23 @@ def poly_descriptor_arg(arg_expr: CppExpression,
     from src.cpp_ir.cpp_types import CppArrayType
     from src.type_mapping import poly_tag_for_cpp_type
     if isinstance(actual_cpp_type, CppArrayType) \
-            and _is_poly_descriptor(actual_cpp_type):
+            and _is_poly_descriptor(actual_cpp_type) \
+            and not _stated_extents(dummy_extents):
         # An ARRAY actual that IS the descriptor already (a ``class(*)`` or
         # ``class(t)`` array being forwarded, a polymorphic function result,
         # a section of one): it crosses as itself — its own tag and shape
         # travel with it, and a wrapper around it would be a descriptor of a
         # descriptor.
+        #
+        # This is only the right answer when the DUMMY states no shape of its
+        # own.  An EXPLICIT-shape dummy associates only as many elements as
+        # its declaration names (F2018 15.5.2.4), so forwarding the actual's
+        # descriptor hands the callee the CALLER's extent — its ``x(n)`` then
+        # walks the wrong number of elements (measured: gap_dg_class_dummy_11,
+        # whose ``d4`` forwards its ``a(*)`` to ``d3``'s ``x(n)``: the caller
+        # had 7 elements, the bound is 6, and all 7 were negated).  With an
+        # extent to state, the descriptor is rebuilt below over the actual's
+        # storage, exactly as it is for a non-descriptor actual.
         return CppF2CArg(inner=arg_expr, int_width=int_width,
                          real_width=real_width)
     if _is_poly_descriptor(actual_cpp_type) and not poly_rank:
@@ -213,8 +266,7 @@ def poly_descriptor_arg(arg_expr: CppExpression,
         # an assumed-shape one states no extent at all), and neither is an
         # expression this slot can take: such a dummy is bounded by the
         # ACTUAL, which is exactly what the descriptor already says.
-        dummy_extents = [e for e in (dummy_extents or [])
-                         if str(e).strip() not in ("", "*", "0")]
+        dummy_extents = _stated_extents(dummy_extents)
         if dummy_extents:
             if not dummy_bounds:
                 _tail.append(CppLiteral(value="{}"))
@@ -225,17 +277,31 @@ def poly_descriptor_arg(arg_expr: CppExpression,
             # full form's order is (lbs, elen, extents), and a lowering site
             # may not spell a runtime constant (铁律 2).
             _tail.append(CppLiteral(value="true"))
-        if isinstance(actual_cpp_type, CppArrayType):
+        if isinstance(actual_cpp_type, CppArrayType) or _is_whole_array_designator(arg_expr):
             # A WHOLE array: a NON-OWNING descriptor over the actual's own
             # storage — an assumed-shape dummy denotes the actual's elements,
             # so a write through the branch must land on them (F2018 15.5.2.4).
+            #
+            # The ARRAY-ness is not always in ``actual_cpp_type``: an
+            # ``HirArrayRef`` is typed as its ELEMENT (the program is about
+            # element extent, which is why ``size(a,1)`` needs the container
+            # not the element type).  Reading only the C++ type therefore
+            # asked for a COPY-IN of a whole array section, and the callee's
+            # writes landed in the discarded temporary — the caller's section
+            # came back unchanged (measured: gap_dg_class_dummy_11's
+            # ``call d1(td(3:1:-1,9:1:-1), np3)``, whose 27 elements were
+            # never assigned while the 1-D sections beside it worked).  The
+            # RENDERED form settles it: a whole-array designator is the
+            # container or a ``slice_view`` over it, and both are lvalues
+            # denoting the caller's storage; anything else is a value.
             call = CppFunctionCall(
                 name=f"{poly_array_view_fn_name()}<{rank}>",
                 args=[arg_expr, CppLiteral(value=tag_expr)] + _tail)
         else:
-            # A SECTION (or other array-valued expression): Fortran associates
-            # it through a copy-in temporary (F2018 15.5.5.2), which is what
-            # the materializing builder produces.
+            # A VALUE (an array constructor, a function result, an
+            # expression): Fortran associates it through a copy-in temporary
+            # (F2018 15.5.5.2), which is what the materializing builder
+            # produces.
             from src.abi.names import poly_array_pack_fn_name
             call = CppFunctionCall(
                 name=f"{poly_array_pack_fn_name()}<{rank}>",
@@ -299,13 +365,31 @@ def poly_array_view_arg(arg_expr: CppExpression, rank: int,
 
     A descriptor actual crosses as itself; a concrete array crosses as a
     NON-OWNING descriptor over its storage, tagged with its declared type.
+
+    "Crosses as itself" holds only when the DUMMY states no shape.  An
+    EXPLICIT-shape dummy associates just the elements its declaration names
+    (F2018 15.5.2.4), so forwarding the actual's descriptor hands the callee
+    the CALLER's extent and it walks the wrong number of elements (measured:
+    gap_dg_class_dummy_11, whose ``d4`` forwards its ``a(*)`` into ``d3``'s
+    ``x(n)``: 7 elements over a bound of 6, and all 7 were negated).  With an
+    extent to state, the descriptor is rebuilt over the actual's storage —
+    the same builder a concrete array takes, which is what makes the dummy's
+    shape the one the callee binds.
     """
     from src.abi.names import poly_array_view_fn_name
     from src.type_mapping import poly_tag_for_cpp_type
-    if _is_poly_descriptor(actual_cpp_type):
+    if _is_poly_descriptor(actual_cpp_type) \
+            and not _stated_extents(dummy_extents):
         return CppF2CArg(inner=arg_expr, int_width=int_width,
                          real_width=real_width)
     parsed = poly_tag_for_cpp_type(actual_cpp_type)
+    if parsed is None:
+        # The actual IS a descriptor (the branch above declined it for having
+        # an extent to state), and a descriptor's own element type is what
+        # the tag comes from — it is a ``poly_array<N, t>``, whose ``t`` is
+        # the declared element type its tag records.
+        _el = getattr(actual_cpp_type, 'element_type', None)
+        parsed = poly_tag_for_cpp_type(_el) if _el is not None else None
     if parsed is None:
         raise PipelineError(
             "cannot build a polymorphic array descriptor for an actual "
@@ -324,8 +408,14 @@ def poly_array_view_arg(arg_expr: CppExpression, rank: int,
         # (``class(t) :: x(2)``), so the callee's descriptor states the
         # DUMMY's shape over the actual's storage (measured:
         # gap_dg_select_type_48's ``s(c)``, whose size(x) must be 2).
+        #
+        # The trailing ``true`` selects the EXTENT-ONLY overload: the full
+        # form's third slot is the ELEMENT LENGTH, so a bare extent there
+        # would be read as one — the same rule, and the same reason, as the
+        # sibling ``poly_descriptor_arg`` states above.
         _args.append(CppLiteral(value="{" + ", ".join(
             f"static_cast<ptrdiff_t>({e})" for e in dummy_extents) + "}"))
+        _args.append(CppLiteral(value="true"))
     return CppF2CArg(
         inner=CppFunctionCall(
             name=f"{poly_array_view_fn_name()}<{rank}>", args=_args),

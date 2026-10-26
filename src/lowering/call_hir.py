@@ -496,6 +496,15 @@ def _extent_names_are_caller_scope(extent: Any, ctx: Any) -> bool:
     The question is answered on the tokens: every IDENTIFIER in the extent
     text must resolve in the caller's symbol table.  Numeric literals,
     operators and the bare ``*`` placeholder have no name and pass.
+
+    A SPELLING THE CALLER HAPPENS TO DECLARE IS NOT THE SAME OBJECT, though,
+    and this predicate alone cannot tell them apart: ``class(foo) :: x(n)``
+    whose ``n`` is the CALLEE's second dummy, called as ``d1(f, np3)`` from a
+    program that also has a variable ``n``, resolves here and emits the
+    caller's ``n`` — a wrong extent, silently (measured: gap_dg_class_dummy_11,
+    whose ``d1`` filled 3 of 27 elements).  ``_render_dummy_extents`` is the
+    authority for that case; this predicate is the fallback for an extent with
+    no binding to state.
     """
     import re as _re
     _txt = str(extent or "")
@@ -508,6 +517,100 @@ def _extent_names_are_caller_scope(extent: Any, ctx: Any) -> bool:
         if _gs.get(_tok.lower()) is None:
             return False
     return True
+
+
+def _render_dummy_extents(extents: Any, callee_params: List[HirParam],
+                          stmt: HirCall, ctx: LowerContext,
+                          ) -> Optional[List[str]]:
+    """An explicit-shape dummy's extents, re-rendered in the CALLER's scope.
+
+    The extent text is written over the callee's DUMMIES (F2018 7.5.2), and
+    this call binds each of them to an ACTUAL (15.5.2.4).  The value the
+    callee's descriptor must carry is therefore the extent with every dummy
+    replaced by what THIS call passes for it — exactly the rule
+    ``_result_len_for_caller`` states for a CHARACTER result width, and for
+    the same reason: emitting the source spelling asks the caller's scope a
+    question it may answer with a different object.
+
+    Only an actual that is PURE — a name, a literal, or arithmetic/
+    comparison over those — is rendered here.  Anything else (a user call, a
+    function result) would be EVALUATED a second time by this rendering, and
+    the argument list has already lowered it once; that is the same refusal
+    ``_render_bound_actual`` states for the array-result extents, and it is
+    decided by the SAME question (``_hir_is_repeatable``).
+
+    ``None`` also for an extent naming something that is NEITHER one of the
+    callee's dummies NOR a name this unit declares — the undeclared-reference
+    refusal ``_extent_names_are_caller_scope`` already makes.
+    """
+    import re as _re
+    from src.hir.nodes import (HirVariable as _HVx, HirLiteral as _HLx,
+                               HirBinaryOp as _HBOx, HirUnaryOp as _HUOx,
+                               HirArrayRef as _HARx, HirMemberAccess as _HMAx,
+                               HirSubstringRef as _HSRx)
+
+    def _pure(e: Any) -> bool:
+        if isinstance(e, (_HVx, _HLx)):
+            return True
+        if isinstance(e, (_HBOx, _HUOx)):
+            _kids = ((e.left, e.right) if isinstance(e, _HBOx) else (e.operand,))
+            return all(_pure(k) for k in _kids)
+        if isinstance(e, _HMAx):
+            return _pure(e.target)
+        if isinstance(e, _HARx):
+            return all(not isinstance(i, list) and _pure(i) for i in e.indices)
+        if isinstance(e, _HSRx):
+            if e.target is not None:
+                return _pure(e.target)
+            return all(_pure(k) for k in (e.start, e.end, e.step)
+                       if k is not None) and \
+                all(not isinstance(i, list) and _pure(i) for i in e.indices)
+        return False
+
+    def _spell(e: Any) -> Optional[str]:
+        if isinstance(e, _HVx):
+            _sym = _gs.get(e.name.lower()) if _gs is not None else None
+            return (_sym.cpp_name if _sym is not None and _sym.cpp_name
+                    else e.name)
+        try:
+            return _lower_call_arg_expr(e, ctx).render()
+        except Exception:
+            return None
+
+    _gs = getattr(ctx, 'global_symbols', None)
+    _names = [(getattr(p, 'name', '') or '').lower() for p in callee_params or []]
+    _args = [a.expr if isinstance(a, HirCallArg) else a for a in (stmt.args or [])]
+    _INTRINSICS = ("int", "real", "size", "len", "max", "min", "abs")
+    out: List[str] = []
+    for _ext in (extents or []):
+        _txt = str(_ext or "")
+        if not _re.search(r"[A-Za-z_]", _txt):
+            out.append(_txt)          # a literal extent states itself
+            continue
+        _toks = _re.findall(r"[A-Za-z_][A-Za-z_0-9]*", _txt)
+        _repl: dict = {}
+        for _tok in _toks:
+            _low = _tok.lower()
+            if _low in _INTRINSICS:
+                continue              # the emitted expression spells it
+            if _low in _names:
+                _idx = _names.index(_low)
+                if _idx >= len(_args):
+                    return None
+                _act = _args[_idx]
+                if not _pure(_act):
+                    return None       # evaluating it again would re-run it
+                _sp = _spell(_act)
+                if _sp is None:
+                    return None
+                _repl[_tok] = _sp
+                continue
+            if _gs is None or _gs.get(_low) is None:
+                return None           # undeclared here: the old refusal
+            # A name the callee's MODULE declares reads the same here.
+        out.append(_re.sub(r"[A-Za-z_][A-Za-z_0-9]*",
+                           lambda m: _repl.get(m.group(0), m.group(0)), _txt))
+    return out
 
 
 def _section_rank_of(ea: Optional[HirExpr]) -> int:
@@ -1617,11 +1720,17 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
                 and not getattr(_cp_es, 'is_assumed_rank', False) \
                 and _cp_es.extents:
             from src.abi.call_lowering import poly_array_view_arg
+            # The extent text is written over the CALLEE's dummies, so each
+            # one is bound to this call's actual before it is emitted — a
+            # spelling the caller happens to share is a DIFFERENT object
+            # (measured: gap_dg_class_dummy_11's ``d1(f, np3)``, whose
+            # ``x(n)`` took the program's own ``n`` = 3 instead of ``np3``).
             call_args.append(poly_array_view_arg(
                 arg_expr, len(_cp_es.extents), _act_poly_t,
                 ctx.int_width, ctx.real_width,
                 dummy_bounds=_cp_es.lower_bounds or [],
-                dummy_extents=list(_cp_es.extents)))
+                dummy_extents=_render_dummy_extents(
+                    _cp_es.extents, callee_params, stmt, ctx)))
             n_present_visible += 1
             continue
         # A PARENTHESIZED actual is an EXPRESSION, not a designator (F2018
@@ -2356,25 +2465,19 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
             dummy_bounds=(list(getattr(
                 getattr(_hp, 'cpp_type', None), 'lower_bounds', None)
                 or []) or None),
-            # ONLY when the extent is spelled with names the CALLER can
-            # resolve.  A dummy ``class(*) :: vec(n)`` whose ``n`` is one of
-            # its OWN dummies states a shape the call site cannot see: the
-            # identifier is not in the caller's scope, so emitting it is
-            # undeclared C++ (measured: gap_dg_unlimited_polymorphic_18's
-            # ``MAIN__`` calling ``checktextvector``, where ``n`` belongs to
-            # the callee).  The declaration is split into its identifier
-            # tokens; every one of them must be a name the CALLER declares.
-            dummy_extents=(list(_hp.cpp_type.extents)
-                           if _hp is not None
-                           and isinstance(getattr(_hp, 'cpp_type', None),
-                                          _CppArrType)
-                           and getattr(_hp.cpp_type, 'extents', None)
-                           and not getattr(_hp.cpp_type,
-                                           'is_assumed_shape', False)
-                           and all(
-                               _extent_names_are_caller_scope(e, ctx)
-                               for e in _hp.cpp_type.extents)
-                           else None),
+            # The extents are written over the CALLEE's dummies, so each one
+            # is bound to this call's actual before it is emitted — a spelling
+            # the caller happens to share is a DIFFERENT object, and reading
+            # it here emitted the caller's value (measured: the same case's
+            # ``d1(f, np3)``, whose ``x(n)`` took the program's own ``n`` = 3
+            # instead of the bound ``np3`` = 27 and filled 3 of 27 elements).
+            dummy_extents=_render_dummy_extents(
+                _hp.cpp_type.extents, callee_params, stmt, ctx)
+            if _hp is not None
+            and isinstance(getattr(_hp, 'cpp_type', None), _CppArrType)
+            and getattr(_hp.cpp_type, 'extents', None)
+            and not getattr(_hp.cpp_type, 'is_assumed_shape', False)
+            else None,
             int_width=ctx.int_width, real_width=ctx.real_width,
             post_stmts=post_stmts,
             # A passed object that was PROJECTED to its parent part carries

@@ -9,7 +9,7 @@ After this pass, _lower_hir_decl becomes a trivial CppVarDecl emitter.
 """
 
 from __future__ import annotations
-from typing import Any, Dict, Iterator, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, Optional, Set, Tuple
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.symbol_table import ScopedSymbolTable
@@ -61,6 +61,86 @@ def _resolve_dim_expr(dim_expr: str, gs: ScopedSymbolTable) -> str:
         return dim_expr
     sym = gs.get(dim_expr.lower())
     return sym.cpp_name if (sym and sym.cpp_name) else dim_expr
+
+
+def _bound_call_resolver(iface_dims: Dict[str, list], iface_alias: Dict[str, str],
+                         ctx: PassContext) -> Callable[[Any], Optional[str]]:
+    """Render a USER function call that appears inside a DIMENSION BOUND.
+
+    A specification expression may call a pure procedure (F2018 7.5.2 /
+    8.5.8.2), and the value it computes is evaluated in the scope DECLARING
+    the array: ``logical :: la(size(yoagly(size(ia_ik1))))``.  The procedure's
+    own result extent is written in ITS scope over its dummies, so the answer
+    is built the way every other cross-scope extent is — bind the actuals to
+    the dummies and re-render the declared dims through the shared
+    ``array_layout``.
+
+    ``dim_bound_to_str`` holds no call authority and answers ``None`` for an
+    unknown call; ``array_layout`` turns that into the literal extent ``0``,
+    i.e. a ZERO-LENGTH array — silently wrong, and its size then propagates
+    into every extent written from it (measured: gap_dg_mapping_1, whose
+    ``character(tricky_helper(...))`` result came out one byte wide).
+
+    ``iface_dims`` is the shared interface traversal
+    (``src/hir/iface_result_shape.py``); a name it does not carry, or whose
+    result is not rank 1, keeps the previous refusal rather than guessing.
+    """
+    from typing import Any as _A, Optional as _O
+
+    def _lookup(n: str) -> Optional[str]:
+        sym = ctx.global_symbols.get((n or '').lower()) if ctx.global_symbols else None
+        return (sym.cpp_name or None) if sym is not None else None
+
+    def resolve(call: _A) -> _O[str]:
+        from src.hir.nodes import HirFunctionCall as _HFC
+        if not isinstance(call, _HFC):
+            return None
+        name = (getattr(call, 'name', '') or '').lower()
+        dims = iface_dims.get(name) if name else None
+        if not dims or len(dims) != 1:
+            return None
+        # The caller's actuals, positionally bound to the body's dummies.
+        # EVERY table here is keyed by the SPECIFIC, and the call site spells
+        # the GENERIC, so the hop through ``generic_alias`` is what makes the
+        # dummies reachable at all (``interface_param_types`` holds ``ugly``'s
+        # and nothing for ``yoagly``).
+        specific = iface_alias.get(name, name)
+        from src.hir.iface_dummies import interface_param_types as _ipt
+        entries = _ipt(getattr(ctx, 'hir_units', None) or []).get(specific)
+        if not entries:
+            return None
+        # ``interface_param_types`` publishes TUPLES ``(dummy, type, rank,
+        # optional, dims)`` in dummy order; the actuals bind positionally
+        # (F2018 15.5.2.4), so the substitution is a positional zip.  This is
+        # done here rather than through lowering's ``_callee_dummy_binding``
+        # because that helper needs a LowerContext (it renders already-lowered
+        # arguments), and a pass has none — the caller-scope rendering of an
+        # actual is ``dim_bound_to_str``'s, the same function that renders
+        # every other bound.
+        raw_args = [a.expr if hasattr(a, 'expr') else a
+                    for a in (getattr(call, 'args', None) or [])]
+        bound: Dict[str, str] = {}
+        for i, ent in enumerate(entries):
+            dummy = str(ent[0] or '').lower()
+            if not dummy or i >= len(raw_args):
+                continue
+            text = dim_bound_to_str(raw_args[i], _lookup,
+                                    lambda n: is_param_array(ctx.global_symbols, n))
+            if text:
+                bound[dummy] = text
+
+        def binder(n: str) -> Optional[str]:
+            return bound.get((n or '').lower())
+
+        from src.hir.dim_expr import array_layout as _al
+        _ext, _lbs, _asum, _ashp = _al(dims, ctx.global_symbols,
+                                       name_resolver=binder)
+        if _asum or _ashp or not _ext or getattr(binder, 'declined', None):
+            return None
+        text = str(_ext[0]).strip()
+        return text or None
+
+    return resolve
 
 
 class DeclResolutionPass(Pass):
@@ -286,6 +366,7 @@ class DeclResolutionPass(Pass):
             try:
                 extents, lower_bounds, is_assumed, is_assumed_shape_flag = \
                     array_layout(sym.dimensions, gs,
+                                 call_resolver=self._bc_resolver,
                                  struct_members=_ETR_SM(ctx))
             finally:
                 gs.set_current_unit(None)
@@ -362,6 +443,13 @@ class DeclResolutionPass(Pass):
         _module_var_names = {
             _m: {_e.get("name") for _e in _entries}
             for _m, _entries in (getattr(ctx, 'module_vars', None) or {}).items()}
+        # A DIMENSION BOUND may call a pure procedure (F2018 7.5.2 / 8.5.8.2):
+        # ``logical :: la(size(yoagly(size(ia_ik1))))`` states its extent as a
+        # call whose result extent belongs to the CALLEE's declaration.  The
+        # answer comes from the one shared traversal of interface bodies
+        # (``src/hir/iface_result_shape.py``), which ArrayResultPass also
+        # imports — this pass runs EARLIER (15 vs 21), so it cannot read that
+        # pass's output.
         # ── Array type wrapping (if is_array + dimensions but cpp_type is not CppArrayType) ──
         # Iterate each scope separately: a name declared as an array in several
         # program units has a distinct HirSymbol per scope, and the merged
@@ -383,6 +471,7 @@ class DeclResolutionPass(Pass):
                     # boundaries)`` with ``numbering`` a pointer component).
                     extents, lower_bounds, is_assumed, is_assumed_shape_flag = \
                         array_layout(sym.dimensions, gs,
+                                     call_resolver=self._bc_resolver,
                                      struct_members=_ETR_SM(ctx))
                     sym.cpp_type = CppArrayType(element_type=sym.cpp_type, extents=extents,
                                                 lower_bounds=lower_bounds,
@@ -457,6 +546,7 @@ class DeclResolutionPass(Pass):
                     if has_expr_bounds:
                         extents, lower_bounds, is_assumed, is_assumed_shape_flag = \
                             array_layout(sym.dimensions, gs,
+                                         call_resolver=self._bc_resolver,
                                          struct_members=_ETR_SM(ctx))
                         sym.cpp_type.extents = extents
                         sym.cpp_type.lower_bounds = lower_bounds
@@ -601,6 +691,7 @@ class DeclResolutionPass(Pass):
                                 file_id=hu.file_id or "")
             extents, lower_bounds, is_assumed, is_assumed_shape_flag = \
                 array_layout(dims, gs, extends_map=extends,
+                             call_resolver=self._bc_resolver,
                              struct_members=members)
             ct = getattr(sym, 'cpp_type', None)
             if isinstance(ct, CppArrayType):
@@ -1321,6 +1412,22 @@ class DeclResolutionPass(Pass):
         gs = ctx.global_symbols
         if not gs:
             return PassResult.success(input_data)
+
+        # A DIMENSION BOUND may call a pure procedure (F2018 7.5.2 / 8.5.8.2),
+        # so every ``array_layout`` call below needs the one resolver that can
+        # state such a call's result extent.  Built ONCE here: it is the same
+        # answer at every site, and three independent constructions could
+        # drift.  The interface traversal it reads is shared with
+        # ArrayResultPass (``src/hir/iface_result_shape.py`` — AGENTS.md §8);
+        # this pass runs at phase 2 step 15, that one at step 21, so neither
+        # can read the other's published table.
+        from src.hir.iface_result_shape import (
+            interface_result_dims as _iface_result_dims)
+        from src.hir.iface_result_shape import (
+            interface_generic_alias as _iface_alias)
+        self._bc_resolver = _bound_call_resolver(
+            _iface_result_dims(getattr(ctx, 'hir_units', None) or []),
+            _iface_alias(getattr(ctx, 'hir_units', None) or []), ctx)
 
         type_decls = ctx.type_decls or {}
         implicit_types = ctx.implicit_types or {}

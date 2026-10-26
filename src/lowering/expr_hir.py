@@ -386,6 +386,20 @@ class LowerContext:
     # the authority for a component's declared default.
     struct_ptr_defaults: Dict[str, List[tuple]] = field(default_factory=dict)
 
+    # ── The EXTENDS chain: ``{struct: parent_struct}`` ──
+    # A binding a type does NOT declare itself may be INHERITED (F2018
+    # 7.5.1: an extending type inherits its parent's type-bound procedures),
+    # so every binding lookup has to be able to walk up.  Published from
+    # ``hir.bindings.build_struct_extends`` — one fold, read here rather than
+    # re-derived.
+    struct_extends: Dict[str, str] = field(default_factory=dict)
+
+    # ── Module-level DEFINED I/O: ``interface write(formatted) => s`` ──
+    # The second declaration form (the first is a type-bound generic, which
+    # ``struct_bindings`` answers).  Published by SymbolCollectorPass from
+    # ``hir.iface_result_shape.defined_io_interface_specifics``.
+    defined_io_interface: Dict[str, str] = field(default_factory=dict)
+
     # ── Derived type member types (from PassContext struct_defs) ──
     # struct_name → member_name → (CppType, C-array extents).  Distinguishes
     # plain C array members (``T member[N]``, 0-based ``[]`` subscripts) from
@@ -11769,23 +11783,111 @@ def _rewrite_len_spec(expr: Optional[HirExpr],
         # what the source already states, not a property re-derived here.
         if not expr.is_intrinsic and not allow_user_calls:
             return None
+        # ``SIZE(<array-valued user call>)`` — the element count of the call's
+        # own result.  ``_local_array_inquiry`` answers this only for a
+        # VARIABLE (it reads that array's declared dims), so a call operand
+        # fell through to the "is every name visible here" test, which fails
+        # for a call whose arguments name the CALLEE's locals — the exact
+        # shape ``la(size(yoagly(size(ia_ik1))))`` reaches through
+        # ``character(tricky_helper(...))``.  A rank-1 result's extent IS its
+        # element count, and that extent is rendered by the same declaration
+        # branch below, so the two are one answer.
+        if expr.is_intrinsic and (expr.name or '').upper() == "SIZE" \
+                and len(getattr(expr, 'args', None) or []) == 1:
+            _inner0 = getattr(expr.args[0], 'expr', expr.args[0])
+            if isinstance(_inner0, _HFC):
+                _sized = _rewrite_len_spec(
+                    _inner0, bound_actual, ctx, in_progress,
+                    allow_user_calls, callee=callee)
+                if _sized is not None:
+                    return _sized
         if not expr.is_intrinsic:
             # A user call is renderable at the CALL SITE only if this scope
-            # can name the procedure: a specification expression may call a
+            # can NAME the procedure — a specification expression may call a
             # PURE procedure of the host scope (F2018 7.5.2 / 8.5.8.2), and
-            # that procedure is visible here.  A call to something this
-            # translation does not know at this site — a generic INTERFACE
-            # name declared inside the callee's own body, reached through
-            # the callee's LOCAL array's extent (``la(size(yoagly(...)))``)
-            # — has no caller-scope spelling at all, and emitting it produced
-            # ``F2C_ABI_PROC(ugly)`` in a unit that never declared ``ugly``
-            # ("'ugly_' was not declared in this scope", measured:
-            # gap_dg_mapping_1).  Refusing keeps the loud E030 the path had
-            # before the extent became traversable.
+            # that procedure is visible here.  Emitting a name this unit never
+            # declared produced ``F2C_ABI_PROC(ugly)`` and "'ugly_' was not
+            # declared in this scope" (measured: gap_dg_mapping_1).
+            #
+            # But a name is not the only way to answer the call: an
+            # interface body DECLARES the procedure's result extent
+            # (F2018 15.4.3), and when that extent is renderable over this
+            # call's own actuals, the VALUE is what the bound needs — there is
+            # nothing to name.  That is the case for a generic interface
+            # declared inside the callee's own body
+            # (``la(size(yoagly(size(ia_ik1))))``), whose ``yoagly`` has no
+            # caller-scope spelling at all but whose result extent
+            # ``3*n+2`` reads straight off the actual.
+            #
+            # The two answers are tried in this order because they are not
+            # alternatives to each other: a callable name keeps its call
+            # (re-rendering a user procedure would run it), and only a name
+            # the caller does not have falls through to the declaration.
             _cname = (expr.name or '').lower()
             if ctx.global_symbols is None \
                     or ctx.global_symbols.get(_cname) is None:
-                return None
+                # The DECLARATION authority is the table the passes PUBLISH,
+                # never a fresh walk of ``ctx.hir_units``: lowering runs after
+                # the AST purge and ``hir_units`` is EMPTY here, so rebuilding
+                # the traversal at this point silently answers nothing and the
+                # call is refused exactly as before (measured: this fix was
+                # inert until it read the published table).
+                #
+                # ``array_result_dims`` is keyed by the SPECIFIC and — for a
+                # block with one specific — by the generic too, which is the
+                # spelling the call site writes.
+                _dims = (getattr(ctx, 'array_result_dims', None)
+                         or {}).get(_cname)
+                if not _dims or len(_dims) != 1:
+                    return None
+                # The extent is stated over the body's dummies
+                # (``complex(dp) :: ugly(3*n+2)``).  Bind each dummy to the
+                # actual THIS call writes for it, positionally (F2018
+                # 15.5.2.4), and rewrite the extent by the same rule that
+                # binds every other specifier leaf — the answer stays HIR, so
+                # the enclosing expression is built around a value, never
+                # around the callee's own identifier.
+                _entries = ((getattr(ctx, 'iface_param_types', None) or {})
+                            .get(_cname))
+                if not _entries:
+                    return None
+                _raw = [getattr(a, 'expr', a)
+                        for a in (getattr(expr, 'args', None) or [])]
+                _by_dummy: Dict[str, Any] = {}
+                for _i, _ent in enumerate(_entries):
+                    _dn = str(_ent[0] or '').lower()
+                    if not _dn or _i >= len(_raw) or _raw[_i] is None:
+                        continue
+                    # An actual binds a dummy only if the CALLER can render
+                    # it.  `yoagly(size(ia_ik1))` written inside `tricky`
+                    # passes `tricky`'s OWN local, so substituting it emitted
+                    # ``size<...>(ia_ik1)`` into a scope that has no
+                    # ``ia_ik1`` — "'ia_ik1' was not declared in this scope",
+                    # a build failure where the previous refusal had left a
+                    # clean DIFF (measured: gap_dg_mapping_1 on both ifort
+                    # configurations).
+                    #
+                    # But a name of the CALLEE's own scope is not necessarily
+                    # unanswerable: an inquiry over one of the callee's local
+                    # arrays is answered by that array's DECLARED extent
+                    # (``_local_array_inquiry``, the same path a specifier
+                    # leaf takes).  So the actual is first REWRITTEN by that
+                    # rule, and only an actual that survives neither route is
+                    # a refusal.
+                    _bound = _rewrite_len_spec(
+                        _raw[_i], bound_actual, ctx, in_progress,
+                        allow_user_calls, callee=callee)
+                    if _bound is None:
+                        if not _names_visible_in_caller(_raw[_i], ctx, callee):
+                            return None
+                        _bound = _raw[_i]
+                    _by_dummy.setdefault(_dn, _bound)
+                _up = getattr(_dims[0], 'upper_expr', None)
+                if _up is None:
+                    return None
+                return _rewrite_len_spec(
+                    _up, lambda _n: _by_dummy.get((_n or '').lower()),
+                    ctx, in_progress, allow_user_calls, callee=callee)
         new_args = []
         for a in expr.args:
             inner = a.expr if isinstance(a, _HCA) else a
@@ -11804,7 +11906,8 @@ def _rewrite_len_spec(expr: Optional[HirExpr],
             # ``_decl_len_spec`` reads — so no second model of the bound is
             # introduced here.
             _lq = _local_array_inquiry(expr, inner, ctx, bound_actual,
-                                       in_progress, allow_user_calls)
+                                       in_progress, allow_user_calls,
+                                       callee=callee)
             if _lq is not None:
                 # The callee's own declaration ANSWERS this inquiry, so the
                 # answer REPLACES the call — ``lbound(sv1, 1)`` is the value
@@ -11919,7 +12022,8 @@ def _rewrite_len_spec(expr: Optional[HirExpr],
 def _local_array_inquiry(call: Any, arg: Any, ctx: LowerContext,
                          bound_actual: Optional[Callable[[str], Optional[Any]]] = None,
                          in_progress: Tuple[int, ...] = (),
-                         allow_user_calls: bool = False) -> Optional[Any]:
+                         allow_user_calls: bool = False,
+                         callee: str = "") -> Optional[Any]:
     """``LBOUND/UBOUND/SIZE(<callee-local array>[, d])`` in CALLER terms.
 
     A result-length specifier is written in the CALLEE's scope (F2018 7.5.2),
@@ -12035,9 +12139,15 @@ def _local_array_inquiry(call: Any, arg: Any, ctx: LowerContext,
             return None
     # The bound names the callee's dummies (and possibly further callee
     # locals), so it is rewritten by the same rule that binds every other
-    # specifier leaf — never re-implemented here.
+    # specifier leaf — never re-implemented here.  ``callee`` MUST travel
+    # with it: the bound is still text of the CALLEE's scope, so a leaf
+    # inside it may name another of that scope's declarations
+    # (``size(la)``'s extent is ``size(yoagly(size(ia_ik1)))``, whose own
+    # extent comes from an interface body in the same unit).  Dropping it
+    # made every such leaf resolve against no unit at all.
     return _rewrite_len_spec(answer, bound_actual, ctx,
-                             in_progress + (id(dims),), allow_user_calls)
+                             in_progress + (id(dims),), allow_user_calls,
+                             callee=callee)
 
 
 def _callee_local_dims_for(arr_name: str,
@@ -12227,6 +12337,26 @@ def _hir_is_repeatable(expr: Optional[Any],
         # question and the width question can never drift apart.
         if _is_char_intrinsic_value(expr, ctx):
             return True
+        if getattr(expr, 'is_intrinsic', False):
+            # ANY OTHER intrinsic is answered by the question its own reason
+            # for being refused poses: re-emitting the call re-runs its
+            # OPERANDS, and nothing else.  An intrinsic's own body has no
+            # side effect — the runtime helpers are pure arithmetic — so an
+            # intrinsic whose arguments are all repeatable is repeatable, and
+            # one holding a user call is not.  Grouping by NAME answered this
+            # for the CHARACTER family above (whose width IS the inquiry) and
+            # refused the rest wholesale; that blanket refusal also rejected
+            # ``MAX(7-1+1, 0)``, an extent computed from literals alone, which
+            # left ``la``'s own answer unrenderable and the caller's buffer at
+            # the fallback width (measured: gap_dg_mapping_1's
+            # ``character(tricky_helper(...))`` stayed one byte wide while its
+            # specifier was a constant).
+            #
+            # The measurement that motivated the blanket rule still holds:
+            # ``strs(size([bump(1), bump(2)]))`` is refused, because ``bump``
+            # is a user call and this arm recurses into it.
+            return all(_hir_is_repeatable(getattr(a, 'expr', a), ctx)
+                       for a in (expr.args or []))
         # A CHARACTER*(*) USER call: the fact that decides it is the same one
         # ``_is_char_call_actual`` reads (the callee's assumed-length return,
         # CharLenPass), and it is what makes re-lowering the node emit
@@ -13486,6 +13616,8 @@ def _result_var_inquiry_resolver(name: str, raw_args: list,
         return "1"
 
     return resolve
+
+
 
 
 def _array_value_size_text(ea: Any, ctx: LowerContext) -> Optional[str]:

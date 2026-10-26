@@ -4458,6 +4458,25 @@ class FortranParser(_ExprMixin):
             # ``f2c::len<T>(...)`` against a derived-type argument:
             # gap_dg_allocate_with_source_24).
             name = self.advance().value
+            # A DEFINED-I/O generic-spec (F2018 R501) written as an INTERFACE
+            # BLOCK: ``interface write(formatted)`` / ``interface read(..)``.
+            # The parenthesised mode is part of the generic-spec itself, so
+            # the name has to carry it — dropping it made the block
+            # indistinguishable from an ordinary generic named ``write``, and
+            # the defined-I/O lookup (which keys on the full spelling, the
+            # same way ``generic :: write(formatted)`` records it) found
+            # nothing: ``write (10,'(dt)') more1`` then transferred the
+            # object's COMPONENTS instead of calling its procedure
+            # (measured: gap_dg_dtio_4).
+            if (str(name).lower() in ("read", "write")
+                    and self.peek().kind == TokenKind.DELIMITER
+                    and self.peek().value == "("):
+                self.advance()  # '('
+                if self.peek().kind in (TokenKind.IDENTIFIER,
+                                        TokenKind.KEYWORD):
+                    name = (f"{str(name).lower()}("
+                            f"{str(self.advance().value).lower()})")
+                self.expect(TokenKind.DELIMITER, ")")
         self.skip_to_eol()
         return name
 
@@ -9864,18 +9883,32 @@ class FortranParser(_ExprMixin):
         """Parse STOP statement.
 
         The stop-code (F2018 R1162) is a scalar-default-char-expr or a
-        scalar-int-expr.  A character literal's stop-code is its VALUE —
-        ``stop '"'`` carries the one-character message ``"`` and
-        ``stop 'don''t'`` carries ``don't`` (see :func:`char_token_value`) —
-        so the token is converted by that rule, never by ``strip``.
+        scalar-int-expr — an EXPRESSION, not a literal.  ``stop 1 + off`` picks
+        a different exit code per assertion site, which is exactly how a test
+        reports WHICH check failed, so keeping only a literal threw the
+        distinction away and emitted ``STOP 1`` at every site.
+
+        A character literal's stop-code is its VALUE — ``stop '"'`` carries
+        the one-character message ``"`` and ``stop 'don''t'`` carries ``don't``
+        (see :func:`char_token_value`) — so the token is converted by that
+        rule, never by ``strip``.  Such a literal stays ``message``: the
+        lowering emits it as a C string, not as an arithmetic operand.
+
+        The two forms are separated by what the expression PARSES to, not by
+        lookahead: a plain integer or character literal is a code a lowering
+        can print directly, and anything else (arithmetic, a reference) is a
+        value the caller has to evaluate.
         """
         self.advance()
-        msg = ""
-        if self.peek().kind == TokenKind.STRING_LIT:
-            msg = char_token_value(self.advance().value)
-        elif self.peek().kind == TokenKind.INTEGER_LIT:
-            msg = self.advance().value
-        return Stop(message=msg)
+        if self.peek().kind in (TokenKind.EOL, TokenKind.EOF):
+            return Stop()
+        code_expr = self.parse_expression()
+        if isinstance(code_expr, Literal):
+            _lt = (code_expr.lit_type or "").upper()
+            if _lt in ("INTEGER", "CHARACTER", "STRING"):
+                return Stop(message=char_token_value(code_expr.value)
+                            if _lt != "INTEGER" else str(code_expr.value))
+        return Stop(code_expr=code_expr)
 
     def parse_pause(self) -> ASTNode:
         """Parse PAUSE statement."""

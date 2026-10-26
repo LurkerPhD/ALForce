@@ -94,15 +94,15 @@ class ArrayResultPass(Pass):
         for stmt in getattr(hu, 'body', None) or []:
             if not isinstance(stmt, HirInterfaceBlock):
                 continue
-            for proc, entities in (stmt.proc_result_dims or {}).items():
-                low = (proc or '').lower()
+            # The traversal itself lives in ``src/hir/iface_result_shape.py``:
+            # DeclResolutionPass needs the same fact while rendering a
+            # DIMENSION BOUND that calls the procedure, and it runs in an
+            # earlier phase, so neither pass can read the other's output
+            # (AGENTS.md §8 — one walk, every consumer imports it).
+            from src.hir.iface_result_shape import (
+                interface_result_dims as _iface_result_dims)
+            for low, res_dims in _iface_result_dims([hu]).items():
                 if not low or low in result:
-                    continue
-                dummies = {str(n).lower()
-                           for n, _attrs in (stmt.proc_params or {})
-                           .get(low, [])}
-                res_dims = (entities or {}).get(low)
-                if not res_dims or low in dummies:
                     continue
                 result.add(low)
                 dims[low] = list(res_dims)

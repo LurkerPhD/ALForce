@@ -505,8 +505,16 @@ class HirReturn(HirStmt):
 
 @dataclass
 class HirStop(HirStmt):
-    """STOP [message]."""
+    """STOP [stop-code]."""
+    #: A LITERAL stop-code (``stop 3``, ``stop 'msg'``): the message a lowering
+    #: can emit directly.
     message: str = ""
+    #: The stop-code as an EXPRESSION, for every form the literal does not
+    #: cover.  F2018 R1162 admits a scalar-int-expr or a
+    #: scalar-default-char-expr, so ``stop 1 + off`` selects an exit code at
+    #: run time — the whole point of writing it, since a test reports WHICH
+    #: assertion failed through that value (measured: gap_dg_finalize_38).
+    code_expr: Optional[HirExpr] = None
 
 
 @dataclass
@@ -1005,6 +1013,11 @@ HIR_EXPR_CHILD_ATTRS = (
     # name (``data a%p / i /``, F2018 R765): an expression tree whose names
     # and calls must reach every walker exactly like the two above.
     'target_designator',
+    # STOP's stop-code when it is not a literal (F2018 R1162 admits a
+    # scalar-int-expr or scalar-default-char-expr): ``stop 1 + off`` names
+    # ``off`` and could name a call, so it is a child expression like any
+    # other and every walker must descend through it.
+    'code_expr',
     *HIR_IO_CHAR_EXPR_ATTRS,
 )
 

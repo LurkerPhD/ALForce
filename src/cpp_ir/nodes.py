@@ -781,6 +781,21 @@ class CppDefinedIoWriteStmt(CppStatement):
     #: (measured: gap_dg_pr106731's ``print *, 'n=',n,automatic`` is ONE line
     #: on both reference compilers).
     terminate: bool = True
+    #: This is a **READ**, not a WRITE.  The CALL is the same — F2018
+    #: 12.6.4.8.2 gives the defined-I/O procedure one dummy list either way,
+    #: and the procedure itself does the transferring through ``unit`` — so
+    #: the two share this node and its emitter.  What differs is what the
+    #: call site must NOT do around it: the list-directed SEPARATOR hook is an
+    #: output device (it writes a space before the item's value), and running
+    #: it before a read would consume input the procedure needs.
+    is_read: bool = False
+    #: The statement's ``IOMSG=`` variable.  The procedure writes its message
+    #: into the CALL SITE's own buffer (the ``iomsg`` dummy), and Fortran
+    #: code READS that variable after the statement — so the buffer has to be
+    #: the caller's object, not a temporary the emitter discards (measured:
+    #: gap_dg_dtio_4's ``read (10, fmt='(dt)', advance='no', iomsg=iomsg)
+    #: udt1`` followed by ``if (iomsg.ne.'SUCCESS') STOP 1``).
+    iomsg_var: Optional[str] = None
 
 
 @dataclass

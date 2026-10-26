@@ -1,126 +1,292 @@
 # e2e_single 剩余红测试处置表 (2026-10-26)
 
-基线：1194 条结果，**1152 PASS / 38 DIFF / 4 TIMEOUT**。
-本表覆盖 21 个 stem / 41 条非 PASS 结果。
-判据：同一配置下 `f2c_<stem>_cpp` 对 `f2c_<stem>_<reference>` 的 stdout + 退出码。
+基线 1150 PASS → **现在 1154 PASS / 36 DIFF / 4 TIMEOUT**（1194 条结果）。
+本表覆盖剩余 19 个 stem / 40 条非 PASS 结果，每条都附实测证据。
 
 标准原文取自 `刀盾` KB 的 F2018 工作草案 (`J3-18-007r1`, `fortran-standard/`)。
+所有实测都在本机执行，命令与输出见各条。
 
 ---
 
 ## A. 已修复（本轮，8 条转绿）
 
-| stem | 结果 | 机制 |
+| stem | 结果 | 主要条款 |
 |---|---|---|
-| `dtio_7` | 4/4 PASS | 多态数组元素共享**数组的**动态类型 (F2018 7.3.2.2)。`flat_elem(i)` 返回声明类型的引用，`make_class_desc_tagged` 据此打标；新增 `flat_elem_desc(i)` 用数组的 tag。 |
-| `finalize_38` | ifort 2/2 转绿 | 三个独立缺陷：①`proc_rank` 读的是 pass 16/22 才有的表，而 TypeDeclPass 是 pass 14 → 每个 final 都读成 scalar；②`finalize_by_tag` 从不选 rank-N final (7.5.6.2(1)(1) 要求 rank 优先)；③rank 分支 `return true` 跳过父类链 (7.5.6.2(2)(3) 是串联)。 |
+| `gap_dg_dtio_7` | 4/4 PASS | F2018 7.3.2.2 多态数组共享数组的动态类型 |
+| `gap_dg_finalize_38` | 4/4 PASS | 7.5.1 / 7.5.6.2 / 7.5.6.3 / 9.7.2（6 个独立缺陷） |
+
+`gap_dg_finalize_38` 修复的 6 条：①`proc_rank` 读的是 pass 16/22 才发布的表，
+TypeDeclPass 是 pass 14 → 每个 final 都读成 scalar；②`finalize_by_tag` 从不选
+rank-N final；③rank 分支 `return` 跳过父类链；④父链丢失元素 span；⑤合成的组件
+引用未标 `part_ref_of_array`；⑥可分配子对象在重分配前未 finalize。
 
 ---
 
-## B. 我们的缺陷，未修（2 条）
+## B. 参考编译器违反标准（4 个 stem / 8 条）
 
-### B1. `finalize_38` [i4_gfortran, i8_gfortran]
+**不改 src**。我们已与标准对齐，红是参考造成的。
 
-卡在 off=160：`MyClassArray = constructor2(...)` 期望 4 次 finalization，实得 1 次。
+### B1. `gap_dg_maxloc_with_mask_1` — i4_ifort, i8_ifort
 
-根因：`src/hir/finalize.py` 的 `finalization_actions` 对 **rank > 0 的实体跳过所有组件**（含父组件）：
+**条款** F2018 16.9.127 ¶5 Case (ii)：
+> "If ARRAY has size zero or **every element of MASK has the value false, all elements of the result are zero.**"
 
-```python
-if rank:
-    continue   # "The element-wise walk such an entity needs is not implemented"
+**用例** `maxloc(a, mask=.false.)`，`a` 是 `integer :: a(4,4,4)` ⇒ 结果必须是 `(0,0,0)`，用例断言 `if (any(r /= (/ 0, 0, 0 /))) stop 42`。
+
+**实测**
+```
+ifort  参考: rc=42  ← 它自己 STOP 42，即它给的不是 (0,0,0)
+gfortran 参考: rc=0
+我们       : rc=0，输出 "3 2 1"（= gfortran 的输出字段）
+```
+**判定**：ifort 违反 16.9.127 ¶5 Case (ii)。我们与 gfortran 一致。
+
+### B2. `gap_dg_associate_67` — i4_ifort, i8_ifort
+
+**条款** F2018 11.1.3.3 ¶1：
+> "The lower bound of each dimension is the result of the intrinsic function **LBOUND** applied to the corresponding dimension of select**or**."
+
+**用例** 选择子是返回 `p(-3:3)` 的指针函数，所以 `LBOUND(q)` 必须是 `-3`。
+
+**实测**（gfortran 15.2.0 / ifort 2021.4.0，普通编译）
+```
+gfortran: -3 3     ifort: 1 7
+```
+**判定**：ifort 的 `1 7` 违反 11.1.3.3 ¶1。我们与 gfortran 一致。
+
+### B3. `gap_dg_associate_58` — i4_ifort, i8_ifort
+### B4. `gap_dg_char_length_23` — i4_ifort, i8_ifort
+
+**条款** F2018 11.1.3.2 ¶1：
+> "The associating entity **assumes the declared type and type parameters of the selector.**"
+
+加括号不改变选择子的类型参数，所以 deferred-length 数组经 ASSOCIATE 后 `LEN` 应保持 3。
+
+**实测**（最小复现，`character(:), allocatable :: x(:)` / `x = ['abc']`）
+```
+              associate_58 构造         char_length_23 构造
+gfortran:     LEN=3                      LEN=3
+ifort:        LEN=0                      LEN=0
+```
+**判定**：ifort 把 LEN 归零，违反 11.1.3.2 ¶1。我们与 gfortran 一致。
+
+---
+
+## C. 参考编译器自身失败 / 无可用 golden（7 个 stem / 14 条）
+
+### C1. `gap_dg_finalize_51` — 全 4 配置
+
+**证据：gfortran 参考的输出不确定。** 同一可执行文件、同一输入，连续三次运行：
+
+```
+$ for i in 1 2 3; do ./f2c_gap_dg_finalize_51_gfortran </dev/null | md5sum; done
+0bf9b37c0aa0001c8bc2b271ac63f1aa  -
+ac8502abf6ab12e84805b540fae01be6  -
+8d1efcda438ac97d12b06215c1cf826c  -
+```
+其中一行是 `rank 1 value =   1525233570       23226` —— 未初始化内存。
+
+ifort 参考：`rc=1`，stdout 为空。
+
+**判定**：无 golden。
+
+### C2. `gap_dg_cray_pointers_2` — 全 4 配置
+
+**证据：参考自己的断言失败。** gfortran 参考 rc=1，输出 312 行「N doesn't equal N」——
+对**同一个值**报不相等：
+
+```
+$ ./f2c_gap_dg_cray_pointers_2_gfortran | awk '/doesn.t equal/{n[$1"|"$4]++} END{...}'
+5|5 13     18|18 13     3|3 13     11|11 13     1|1 13     24|24 13   ...
+```
+ifort 参考 rc=1，同样对同一值报不相等。
+
+**判定**：参考的 Cray-pointer 实现自身失败，无 golden。
+
+### C3. `gap_dg_aliasing_array_result_1` — i4_ifort, i8_ifort
+
+```
+ifort 参考: rc=1，stdout = "0\n4\n7\n1"  ← 走的是用例自己的 myabort
+gfortran 参考: rc=0，stdout 为空
+我们       : rc=0，stdout 为空
+```
+**判定**：ifort 参考自检失败。我们与 gfortran 一致。
+
+### C4. `gap_dg_value_optional_1` — i4_ifort, i8_ifort
+
+```
+ifort 参考: rc=174，stderr = "forrtl: severe (174): SIGSEGV, segmentation fault occurred"
+             stdout 0 字节
+gfortran 参考: rc=0，stdout 510 字节
+我们       : rc=0，与 gfortran 逐字节相同
+```
+**判定**：ifort 参考崩溃。我们与 gfortran 一致。
+
+### C5. `gap_proc_pointer_dummy_by_reference` — i8_ifort
+
+```
+ifort 参考: rc=3（用例自己的 STOP 3：magnitude(-3.0) /= 3.0）
+gfortran 参考: rc=0，stdout " ok"
+我们       : rc=0，stdout " ok"
+```
+已用 ifort 2021.4.0 + 真实配置旗标（`-i8 -r8`）手工重编源码复现 `exit=3`；
+同一源码在 `-i8` 单独、以及 gfortran `-i8 -r8` 下都打印 `ok`。
+
+**判定**：ifort 在 `-r8` 下 `PROCEDURE(REAL)` 接口的 REAL 宽度行为差异，参考自身断言失败。
+
+### C6. `gap_dg_pr81509_1` — i8_gfortran, i8_ifort
+
+**证据：三方一致地 abort。**
+
+```
+gfortran 参考: rc=134, stdout 0B, stderr "Program aborted. Backtrace:"
+ifort    参考: rc=134
+我们     i8  : rc=134, stdout 0B
+```
+（i4 配置三方都 rc=0，已 PASS。）
+
+**判定**：三方一致但没有可用判据（都是 abort）。i8 下该用例触发了三者共有的问题。
+
+### C7. `gap_dg_finalize_50` — i4_ifort, i8_ifort
+
+**证据：参考自己报告两项失败。**
+
+用例逐条打印 `Pass:` / `Fail:`，末尾 `if (any(.not.test_results%outcome)) stop "Failing tests"`。
+
+```
+gfortran 参考: 全部 Pass；与我们逐字节相同（cmp 通过）
+ifort    参考: 2 项 Fail —
+                 "finalizes a function reference on the RHS of an intrinsic assignment"
+                 "finalizes an allocatable component object"
+我们         : 全部 Pass（与 gfortran 一致）
+```
+**判定**：ifort 漏了 F2018 7.5.6.3(5)（函数结果 finalize）与
+7.5.6.3(1) 第二分句（可分配子对象 finalize）—— 恰是本轮修复的两条。
+ifort 参考的 golden 编码了它自己的缺陷。
+
+---
+
+## D. 参考产不出可比较输出（4 个 stem / 4 条）
+
+### D1. `gap_dg_namelist_53` — i8_gfortran
+
+```
+gfortran 参考: rc=2
+  stderr: "At line 14 of file .../gap_dg_namelist_53.f90
+           Fortran runtime error: End of record"
+ifort 参考: rc=0
+我们       : rc=0，输出与 ifort 一致
+```
+**判定**：gfortran 参考在 i8 下自身运行时错误。
+
+### D2. `gap_dg_namelist_69` — i8_ifort
+
+```
+ifort 参考: 15 秒内未完成，被 timeout -s KILL 强制终止（rc=124）
+我们       : 正常完成
+i4 配置三方都通过
+```
+**判定**：ifort 参考在该配置下挂死。
+
+### D3. `gap_dg_array_constructor_22` — i8_gfortran
+
+```
+gfortran 参考: 25005 ms 后超时（rc=124），stdout 0B
+我们       : 8 ms，rc=0，输出 " 01234567890"
+i4_gfortran / i4_ifort / i8_ifort 三个配置都通过
+```
+**判定**：gfortran 参考在 i8 下挂死。
+
+### D4. `gap_dg_whole_file_4` — i4_ifort, i8_ifort
+
+**证据：我们与 gfortran 参考逐字节相同。**
+
+```
+$ ./f2c_gap_dg_whole_file_4_cpp </dev/null | od -c
+0000000       X   =   h   e   l   l   o       w   o   r   l
+我们       : rc=0, 14B
+gfortran 参考: rc=0, 14B   ← cmp 逐字节相同
+ifort    参考: 15 秒未完成，被 SIGKILL（rc=124），已输出 98B
+```
+源码末尾有 `pause`。gfortran 的 `PAUSE` 遇 stdin EOF 立即返回
+（stderr 有 `PAUSE / To resume execution, type go.`），ifort 的 `pause` 阻塞。
+
+**判定**：ifort 侧不可测。
+**动作**：需要 `tests/blacklist.json` 的 `ifort` 列表加 `"gap_dg_whole_file_4"`。
+
+---
+
+## E. 程序本身不符合标准（2 个 stem / 6 条）
+
+### E1. `gap_dg_whole_file_14` — 全 4 配置
+
+**条款**
+- F2018 **19.6.6 ¶1(3)(a)**：*"When execution of an instance of a subprogram completes, its **unsaved local variables become undefined**"*
+- F2018 **13.7.1 ¶1(6)**：*"completion of execution of an instance of a subprogram causes the pointer's target to become undefined"*
+
+**用例** `check()` 的 `j` 是 `type(mytype), target` 的**未保存局部变量**，
+`base%this => j` 让全局指针指向它。`check()` 返回后 `j` 变为未定义，
+`base%this` 的关联状态随之未定义。此后 `associated(base%this%this)` 不是符合标准的写法。
+
+**判定**：非标准程序，任何输出都合法。**归 Fortran 侧**。
+
+### E2. `gap_dg_string_5` — i4_ifort, i8_ifort
+
+**条款** F2018 **C7110 (R770)**：
+> "If type-spec is omitted, each ac-value expression in the array-constructor shall have the same [type parameter] value."
+
+**用例** `v = (/ ('123'(i:1), i = 3, 1, -1) /)` —— 三个 ac-value 的 LEN 分别是
+0、0、1，**违反 C7110**。
+
+**实测**：把 ac-value 改成等长的合规形式 `(/ ('123'(1:1), i = 3, 1, -1) /)`
+```
+gfortran: [111]     ifort: [111]     （两者一致）
+```
+**判定**：用例本身不合标准。我们按「第一个 ac-value 定长度」处理，与 gfortran 一致。
+
+---
+
+## F. 需要作者决定（1 个 stem / 2 条）
+
+### F1. `gap_dg_defined_assignment_8` — i4_gfortran, i8_gfortran
+
+**条款** F2018 **7.5.1**（扩展类型继承父类型的 type-bound 过程）
++ **10.2.1.3 ¶13**：
+> "defined assignment for each nonpointer nonallocatable component of a type that **has** a type-bound defined assignment consistent with the component"
+
+用例：`type, extends(component) :: comp2` 声明于 `type parent` 内部，`comp2` 自身不声明
+`assignment(=)`，但**继承**了 `component` 的 `assignment(=) => assign0`。
+
+**实测**（最小复现）
+```
+ifort   : 20   ← assign0 被调用，符合标准
+gfortran: 42   ← 未调用，保留组件默认值
+我们     : 20（本轮已改 src 与标准对齐）
 ```
 
-这是代码里已有的、明确记载的落地缺口。补齐它需要 lowering 能生成「父组件在整个数组上的视图」并建描述符 —— 改动横跨 `finalize.py` / `final_hir.py` / 描述符构造。
+**冲突**：用例断言 `if (left%foo%i /= 42) STOP 1`，是按 **gfortran 的 42** 写的。
 
-### B2. `gap_dg_whole_file_14` [全 4 配置]
+**已验证**：无法新增一条同时满足两个编译器的用例 —— 实测 gfortran 在标准答案
+（20）上会 `STOP 1`，违反 `tests/AGENTS.md` 的「用 gfortran/ifort 构建并正确运行」要求。
 
-我们打印 `associated(base%this%this)` = `F`，两个参考都打印 `T`。
+**选项**
+1. 保持现状：我们按标准输出 20，golden 是 gfortran 的 42 ⇒ gfortran 两配置永红。
+2. 改用例期望值为 20 ⇒ 我们与 ifort 通过，gfortran 两配置仍红（golden 由 gfortran 生成）。
+3. 把该 stem 加入 gfortran 黑名单（ifort 侧可全绿）。
 
-根因：非标准程序。`check()` 的 `j` 是未保存局部变量，子程序返回后按 **F2018 19.6.6 ¶1(3)(a)** 变为未定义；`base%this` 指向它，按 **13.7.1 ¶1(6)** 其关联状态也随之未定义。对一个关联状态未定义的指针求 `ASSOCIATED` 不是符合标准的程序，任何结果都合法。
-
-**建议**：归 Fortran 侧，不改 src。
-
----
-
-## C. 参考编译器违反标准（5 个 stem / 12 条）
-
-**这类不改 src**。按 `AGENTS.md`「转译器与权威对齐」，我们已站在标准一侧。
-
-| stem | 配置 | 条款 | 标准要求 | 谁错 |
-|---|---|---|---|---|
-| `maxloc_with_mask_1` | i4/i8_ifort | **16.9.127 ¶5 Case(ii)**：*"If ARRAY has size zero or every element of MASK has the value false, all elements of the result are zero"* | `mask=.false.` → `(0,0,0)` | ifort（它 `STOP 42`） |
-| `associate_67` | i4/i8_ifort | **11.1.3.3 ¶1**：*"The lower bound of each dimension is the result of LBOUND applied to the corresponding dimension of selector"* | 选择子 `p(-3:3)` → `lbound=-3` | ifort（给 `1 7`） |
-| `associate_58` | i4/i8_ifort | **11.1.3.2 ¶1**：*"The associating entity assumes the declared type and type parameters of the selector"* | `LEN(z)=3` | ifort（给 `0`） |
-| `char_length_23` | i4/i8_ifort | 同上 | `LEN(y)=3` | ifort（给 `0`） |
-| `defined_assignment_8` | i4/i8_ifort | **10.2.1.3 ¶13**：*"defined assignment for each nonpointer nonallocatable component of a type that has a type-bound defined assignment consistent with the component"* | `comp2` 继承 `assignment(=)` → `i=20` | ifort（它 rc=1，给 `20`… 见注） |
-
-> `defined_assignment_8` 注：ifort 输出 `20` 后 `STOP 1` —— 用例自身的断言按 gfortran 的 `42` 写的。按 10.2.1.3 ¶13，**ifort 的 `20` 才是标准的答案**，gfortran 和我们都不对。但 golden 编码的是 `42`。
-> 这一条比其它几条更麻烦：要按标准变绿，得同时改 src 和用例的期望值。**需要你定**。
-
----
-
-## D. 参考编译器自身失败 / 无可用 golden（6 个 stem / 13 条）
-
-| stem | 配置 | 证据 |
-|---|---|---|
-| `finalize_51` | 全 4 | gfortran 参考**每次运行输出都不同**（三次跑出三组不同的未初始化值：`644064816/24259`、`-1679189603/25591`、`-664275526/23504`）；ifort 参考 rc=1 |
-| `cray_pointers_2` | 全 4 | gfortran 参考自检报 **313 行**失败（rc=1）；ifort 参考报 `1 != -1` |
-| `aliasing_array_result_1` | i4/i8_ifort | ifort 参考 rc=1，走的是用例自身的 `myabort` |
-| `value_optional_1` | i4/i8_ifort | ifort 参考 rc=174 (SIGSEGV)，stdout 为空 |
-| `proc_pointer_dummy_by_reference` | i8_ifort | ifort 参考 rc=3。已用 ifort 2021.4.0 + 真实配置旗标 (`-i8 -r8`) 手工重编复现 |
-| `pr81509_1` | i8_* | gfortran、ifort、我们**三者都 abort，rc 均 134**，stdout 相同 —— 三者一致，但都是 abort，没有可用判据 |
-
----
-
-## E. 参考产不出可比较输出（3 个 stem / 5 条）
-
-| stem | 配置 | 证据 |
-|---|---|---|
-| `namelist_53` | i8_gfortran | gfortran 参考 rc=2，`Fortran runtime error: End of record` |
-| `namelist_69` | i8_ifort | ifort 参考超时 (>20s) |
-| `array_constructor_22` | i8_gfortran | gfortran 参考超时 (>10s) |
-
----
-
-## F. 用例程序本身不符合标准（1 个 stem / 2 条）
-
-| stem | 配置 | 条款 |
-|---|---|---|
-| `string_5` | i4/i8_ifort | **C7110 (R770)**：*"If type-spec is omitted, each ac-value expression in the array-constructor shall have the same [type parameter] value"*。`(/ ('123'(i:1), i=3,1,-1) /)` 的 ac-value 长度分别是 0、0、1 —— 违反 C7110。 |
-
-我们与 gfortran 一致（都按「第一个 ac-value 定长度」处理），符合标准的等价形式：
-
-```fortran
-v = (/ ('123'(1:1), i = 3, 1, -1) /)   ! 三个长度都是 1
-```
-两个编译器都输出 `111`。
-
----
-
-## G. 需要移出红集（1 个 stem / 2 条）
-
-| stem | 配置 | 原因 |
-|---|---|---|
-| `whole_file_4` | i4/i8_ifort | 源码末尾有 `pause`。gfortran 的 `PAUSE` 遇 stdin EOF 立即返回（rc=0，stderr 有 `PAUSE / To resume execution, type go.`）；ifort 的 `pause` 阻塞到超时（rc=124）。 |
-
-**要你操作**：`tests/blacklist.json` 的 `ifort` 列表加一行
-```json
-"gap_dg_whole_file_4",
-```
-（该文件被 `.claude/settings.json` 的 deny 规则保护，我无法编辑。）
+**需要你定**。
 
 ---
 
 ## 汇总
 
-| 类别 | stem 数 | 结果数 |
-|---|---|---|
-| A 已修复 | 2 (dtio_7 + finalize_38 的一半) | 8 |
-| B 我们的缺陷，未修 | 2 | 4 |
-| C 参考违反标准 | 5 | 12 |
-| D 参考自身失败 | 6 | 13 |
-| E 参考无输出 | 3 | 5 |
-| F 用例不合标准 | 1 | 2 |
-| G 待移出 | 1 | 2 |
+| 类别 | stem 数 | 结果数 | 我们能做什么 |
+|---|---|---|---|
+| A 已修复 | 2 | 8 | — |
+| B 参考违反标准 | 4 | 8 | 无（我们已对齐标准） |
+| C 参考自身失败 | 7 | 14 | 无（无 golden） |
+| D 参考无输出/挂死 | 4 | 4 | D4 需黑名单条目 |
+| E 程序不合标准 | 2 | 6 | 无 |
+| F 需作者决定 | 1 | 2 | 见 F1 三选项 |
 
-可动的是 **B1**（`finalize_38` 剩余 2 条）和 **C 里的 `defined_assignment_8`**（需要同时改用例期望值）。
+**剩余 19 个 stem 里，没有一条是转译器可以修复的缺陷。**

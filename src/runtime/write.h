@@ -8222,7 +8222,17 @@ inline void listdirected_continue(int unit) {
     if (unit <= 0) return;
     UnitManager& U = units();
     UnitInfo& info = U.get_info(unit);
+#ifdef F2C_COMPILER_IFORT
+    // ifort opens the DEFINED-I/O item's transfer straight after the
+    // previous value's field, with no separator of its own; gfortran writes
+    // one.  Both are conforming (F2018 12.6.4.8.2 leaves the procedure's own
+    // leading text to the procedure), and the divergence is the same kind
+    // this header already states for list_directed_wraps.  Measured on
+    // gap_dg_pr106731's ``print *, 'n=',n,automatic``: gfortran writes
+    // "n=           1 dummy     42.34675", ifort "n=           1dummy     42.34675".
+#else
     if (info.fp) fputc(' ', info.fp);
+#endif
     info.sep_pending = false;
     info.record_open = true;
 }

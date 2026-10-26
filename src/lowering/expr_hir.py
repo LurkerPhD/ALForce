@@ -4940,10 +4940,24 @@ def _lower_binary_op(expr: HirBinaryOp,
     # nothing extra.  Array operands are excluded by the type test — their
     # element-wise operators are a different overload set with no side effect
     # to skip.
+    #
+    # WHICH processor's rule applies is the build's, not a constant: the two
+    # references DISAGREE, and either answer is conforming because F2018
+    # 10.1.5.3 states what the result MEANS, not whether the right operand is
+    # evaluated.  Measured on gap_dg_short_circuiting's second statement
+    # (``flag = flag .and. check()`` with the side effect in the RIGHT
+    # operand): gfortran 15.2 skips it (one "check"), ifort 2021.4 evaluates
+    # it (two).  So the EAGER form — the plain ``&&``, which resolves to that
+    # friend call — is emitted exactly when this build answers to ifort, and
+    # the bool-cast form otherwise.  This is the gfortran/ifort difference the
+    # no-hardcoding rule admits, expressed through ``ctx.fortran_compiler``
+    # (the same authority ``is_ifort_i8`` reads) rather than a per-case
+    # branch.
     _logical = expr.cpp_type
     if op in (".AND.", ".OR.") \
             and isinstance(_logical, CppFundamentalType) \
-            and is_logical_cpp_type(_logical):
+            and is_logical_cpp_type(_logical) \
+            and getattr(ctx, 'fortran_compiler', 'gfortran') != 'ifort':
         return CppStaticCast(
             target_type=_logical.name,
             inner=CppBinaryOp(

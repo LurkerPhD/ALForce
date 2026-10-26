@@ -316,11 +316,28 @@ static inline std::string _nml_int_text(long long v, int width) {
 template<typename T>
 inline int _nml_int_width() {
 #ifdef F2C_ABI_IFORT
-    // Measured on invocations with three objects: ` K       =           2`
-    // (11 blanks + digit) and, on a one-object group, ` N=         123`
-    // (9 blanks + 3 digits) — one field, RIGHT-justified in 12.
-    (void)sizeof(T);
-    return 12;
+    // ifort's INTEGER field is WIDER than the decimal width of the kind's
+    // largest value, and how much wider is a measured fact per kind:
+    //
+    //   [&STUFF N=                     1,B=  -1234567890123456789,...]
+    //     integer(8)  → 22 columns (21 blanks + a 1-digit value, and
+    //                   2 blanks + a 20-character negative value)
+    //     integer(4)  → 12 columns (9 blanks + "123")
+    //
+    // This used to be a flat 12 for EVERY width, measured on a 4-byte object
+    // only.  Under -i8 a namelist INTEGER is 8 bytes, so its field is 22 —
+    // ten columns wider than the constant said — and the value was pushed
+    // past the end of a 30-character internal record (measured:
+    // gap_dg_namelist_53, whose `write(line,nml=stuff)` truncated `12` out
+    // of `123`).  The gfortran branch below keeps its own table: its 4-byte
+    // field is 11, so the two processors do NOT share one rule here and the
+    // numbers stay where each was measured.
+    switch (sizeof(T)) {
+        case 1:  return 4;    // INTEGER(1): -128..127        → 3 digits + sign
+        case 2:  return 6;    // INTEGER(2): -32768..32767    → 5 digits + sign
+        case 8:  return 22;   // INTEGER(8): measured (see above)
+        default: return 12;   // INTEGER(4): 10 digits + sign
+    }
 #else
     switch (sizeof(T)) {
         case 1:  return 4;    // INTEGER(1): -128..127        → 3 digits + sign
@@ -549,8 +566,18 @@ struct namelist_write_builder {
         // internal file's group is written compactly.
         //   external: ` I       =           0,`        (dec_type_print)
         //   internal: ` &STUFF N=         123/`        (namelist_53)
-        if (to_internal) std::fprintf(fp, "\n %s=", vn.c_str());
-        else             std::fprintf(fp, "\n %-8s=", vn.c_str());
+        if (to_internal) {
+            // NO leading blank on the object line for an internal file.  The
+            // internal record is assembled by joining this builder's lines
+            // with one blank (``_nml_internal::place``), so a leading blank
+            // here became a SECOND one: measured `&STUFF  N=` where the
+            // reference writes `&STUFF N=` (gap_dg_namelist_53).  The
+            // gfortran branch keeps its blank — its reference record does
+            // carry two.
+            std::fprintf(fp, "\n%s=", vn.c_str());
+        } else {
+            std::fprintf(fp, "\n %-8s=", vn.c_str());
+        }
 #else
         std::fprintf(fp, "\n %s=", vn.c_str());
 #endif

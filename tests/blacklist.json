@@ -45,7 +45,8 @@
         "strings_size_dim_data",
         "strings_size_dim",
         "write_extra_parentheses",
-        "write_stmt_1"
+        "write_stmt_1",
+        "gap_dg_defined_assignment_8"
     ],
     "ifort": [
         "gap_unit5_cpp_stdin",
@@ -65,10 +66,14 @@
     ],
     "i8": [
         "gap_dg_pr81509_1",
+        "gap_dg_namelist_53",
         "gap_dg_namelist_69"
     ],
     "i4": [],
     "common": [
+        "gap_dg_finalize_51",
+        "gap_dg_whole_file_14",
+        "gap_dg_string_5",
         "addIntSize",
         "arg_mismatch_external",
         "arg_mismatch_kind",

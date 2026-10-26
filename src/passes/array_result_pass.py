@@ -19,7 +19,8 @@ from __future__ import annotations
 from typing import Dict, List, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
-from src.hir.nodes import HirDim, HirUnit, HirUnitKind
+from src.hir.nodes import (HirDim, HirInterfaceBlock, HirUnit,
+                           HirUnitKind)
 from src.cpp_ir.cpp_types import CppArrayType
 from src.symbol_table import ScopedSymbolTable, unit_scope_key
 
@@ -48,6 +49,7 @@ class ArrayResultPass(Pass):
             gs.set_current_unit(hu.name.lower(),
                 file_id=hu.file_id or "")
             self._scan(hu, array_results, array_shapes, array_dims, gs)
+            self._scan_interfaces(hu, array_results, array_dims)
             for child in getattr(hu, 'contains', []):
                 gs.set_current_unit(child.name.lower(),
                                     host_key=unit_scope_key(hu),
@@ -59,6 +61,53 @@ class ArrayResultPass(Pass):
         ctx.array_result_shapes = array_shapes
         ctx.array_result_dims = array_dims
         return PassResult.success(input_data)
+
+    @staticmethod
+    def _scan_interfaces(hu: HirUnit, result: Set[str],
+                         dims: Dict[str, List[HirDim]]) -> None:
+        """Register the ARRAY results of interface BODIES in this unit.
+
+        An interface body IS the procedure's declaration (F2018 15.4.3), so
+        its FUNCTION result declaration states everything a call through that
+        interface needs — including, here, that the result is an ARRAY.  Such
+        a procedure has no ``HirUnit`` of its own, so ``_scan`` above cannot
+        see it, and the consequence is not a wrong answer but a wrong ABI:
+        the call site cast the address to a SCALAR-returning function and the
+        callee wrote its array through the caller's FIRST ACTUAL
+        (measured: gap_dg_mapping_1, SIGSEGV in ``butt_ugly``, reached
+        through ``interface yoagly``).
+
+        Only the RESULT entity is read (``proc_result_dims`` is keyed by every
+        entity the body declares, and the head's dummy list tells the two
+        apart: R1521 leaves the result OUT of it).  The dims are the
+        converted ``HirDim`` form ``array_result_dims`` already holds, so the
+        call site renders the extents against its own actuals through the
+        same shared ``array_layout`` — ``complex(dp) :: ugly(3*n+2)`` binds
+        the call's ``n``, not the callee's.
+
+        No SHAPE is recorded beside them: the defining side's rendering is
+        the callee-scope one, which names dummies the caller does not have.
+        ``array_result_shapes`` exists to answer when that rendering happens
+        to be caller-safe, and a missing entry just means every call site
+        re-renders — the correct path for a specification expression (7.5.2).
+        """
+        for stmt in getattr(hu, 'body', None) or []:
+            if not isinstance(stmt, HirInterfaceBlock):
+                continue
+            for proc, entities in (stmt.proc_result_dims or {}).items():
+                low = (proc or '').lower()
+                if not low or low in result:
+                    continue
+                dummies = {str(n).lower()
+                           for n, _attrs in (stmt.proc_params or {})
+                           .get(low, [])}
+                res_dims = (entities or {}).get(low)
+                if not res_dims or low in dummies:
+                    continue
+                result.add(low)
+                dims[low] = list(res_dims)
+        for child in getattr(hu, 'contains', None) or []:
+            ArrayResultPass._scan_interfaces(child, result, dims)
 
     @staticmethod
     def _scan(hu: HirUnit, result: Set[str], shapes: Dict[str, CppArrayType],

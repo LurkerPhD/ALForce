@@ -4103,14 +4103,37 @@ class FortranParser(_ExprMixin):
                 and toks[i].value == "(":
             _inner = [t.value for t in toks[i + 1:i + 4]]
             _num = None
+            _sym = ""
             if _inner and _inner[0].upper() in ("KIND", "KIND="):
                 _rest = [v for v in _inner[1:] if v not in ("=", "KIND")]
                 if _rest and str(_rest[0]).isdigit():
                     _num = int(_rest[0])
+                elif _rest and str(_rest[0]).isidentifier():
+                    _sym = str(_rest[0]).upper()
             elif _inner and str(_inner[0]).isdigit():
                 _num = int(_inner[0])
+            elif _inner and str(_inner[0]).isidentifier() \
+                    and str(_inner[0]).upper() not in ("KIND", "LEN"):
+                # A NAMED kind selector — ``complex(dp) :: ugly(n)`` — is the
+                # same kind parameter spelled symbolically (F2018 R705:
+                # ``kind-param`` is a digit-string OR a named constant).  The
+                # numeric spellings above ride on the type TEXT as ``BASE*N``,
+                # the one published statement of what this declaration says
+                # the entity IS; the symbolic one rides on the same text as
+                # ``BASE(NAME)`` so that it is not DROPPED, and the pass that
+                # owns the PARAMETER tables (``KindResolutionPass``) folds it
+                # to ``BASE*N`` once the name means something.  Dropped, the
+                # result declaration of an interface body stated a
+                # default-width COMPLEX and the array result temp the caller
+                # built for it was half the callee's element width — measured
+                # on gap_dg_mapping_1, whose ``complex(dp) :: ugly(3*n+2)``
+                # came out ``f2c::array<f2c_c8>`` against the callee's
+                # ``f2c_c16`` and corrupted the heap.
+                _sym = str(_inner[0]).upper()
             if _num:
                 _decl_type = f"{_decl_type}*{_num}"
+            elif _sym:
+                _decl_type = f"{_decl_type}({_sym})"
         if i < len(toks) and toks[i].kind == TokenKind.DELIMITER \
                 and toks[i].value == "(":
             depth = 0

@@ -3074,6 +3074,15 @@ class FortranASTToHIRPass(Pass):
                                      bind_c_params=bind_c_params,
                                      bind_c_result=bind_c_result,
                                      proc_return_types=proc_ret,
+                                     proc_result_dims={
+                                         k.lower(): {
+                                             str(n).lower():
+                                                 self._convert_decl_dimensions(
+                                                     {"dimension": list(d or [])})
+                                             for n, d in (v or {}).items()}
+                                         for k, v in (node.get(
+                                             "proc_param_dims", {}) or {}
+                                         ).items()},
                                      proc_param_types=proc_ptypes,
                                      proc_param_ranks=proc_pranks,
                                      proc_param_lengths=proc_plens,

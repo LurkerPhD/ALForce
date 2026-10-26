@@ -747,6 +747,20 @@ class HirInterfaceBlock(HirStmt):
     # dummy's result type through this — the prefix is the only place it is
     # written down.
     proc_return_types: Dict[str, str] = field(default_factory=dict)
+    #: interface procedure → {entity name → that entity's declared
+    #: DIMENSIONS, converted}.  An interface body declares its FUNCTION's
+    #: RESULT like any other entity (``complex(dp) :: ugly(3*n+2)``), and
+    #: that declaration is the ONLY place an interface-returned ARRAY says so
+    #: — F2018 15.4.3.2 makes the body the procedure's declaration, and R1521
+    #: leaves the result out of the dummy list.
+    #:
+    #: Converted (``HirDim``) rather than the raw parse, because the extents
+    #: are a specification expression (7.5.2) that a call site must render
+    #: against ITS actuals — ``3*n+2`` over the callee's dummy ``n`` — and
+    #: only the shared ``dim_expr.array_layout`` can do that.  It is the same
+    #: kind of fact, recorded the same way, as ``proc_return_types`` beside
+    #: it; ``proc_param_dims`` keeps the raw form its own reader consumes.
+    proc_result_dims: Dict[str, Dict[str, list]] = field(default_factory=dict)
     #: interface procedure → {dummy name → declared type text}.  What a call
     #: through a ``procedure(iface)`` dummy binds its actuals by.
     proc_param_types: Dict[str, Dict[str, str]] = field(default_factory=dict)

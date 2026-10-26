@@ -13063,10 +13063,38 @@ def _array_ret_result_shape(name: str, raw_args: list, ctx: LowerContext,
     if shape is None and not dims:
         return None, False
     _elem = shape.element_type if isinstance(shape, _ArrT) else None
+    if _elem is None and dims:
+        # The DEFINING side's rendering is absent (an interface body's
+        # result has no ``CppStructDef``-backed shape entry: ``array_result_
+        # shapes`` is filled from a unit's own symbol table, and an interface
+        # body is not a unit).  The ELEMENT type is still stated by the
+        # result declaration, and ``array_result_shapes`` is not the only
+        # place that knows it — the same ``type_mapping`` authority that
+        # renders a declaration's element answers here, so the shape built
+        # below is the one a declared callee's array result would give
+        # (measured: gap_dg_mapping_1's ``complex(dp) :: ugly(3*n+2)``, which
+        # otherwise kept the scalar function-pointer signature and wrote its
+        # array through the caller's first actual).
+        _elem = _iface_result_element_type(name, ctx)
     if dims and _elem is not None:
         from src.hir.dim_expr import array_layout as _array_layout
+        # WHO the extents are written against.  A declared callee states its
+        # dummies in ``callee_signatures``; a procedure declared only by an
+        # INTERFACE BODY has no signature at all — the body IS its
+        # declaration (F2018 15.4.3), so the interface's own dummy list is
+        # the authority.  Reading only the signature left ``n`` unrendered
+        # and the extent came out as the CALLEE's identifier, which is
+        # undeclared in the caller (measured: gap_dg_mapping_1's
+        # ``complex(dp) :: ugly(3*n+2)``, "'n' was not declared in this
+        # scope").
+        _sig_params = (_sig_of(ctx, name) or {}).get("params", [])
+        if not _sig_params:
+            _isig = ((getattr(ctx, 'iface_param_types', None) or {})
+                     .get(name))
+            if _isig:
+                _sig_params = _iface_shape_params(_isig)
         _resolver = _callee_dummy_binding(
-            (_sig_of(ctx, name) or {}).get("params", []),
+            _sig_params,
             raw_args, ctx, lowered_args,
             callee_result_name=((_sig_of(ctx, name) or {})
                                 .get('result_name') or ''))
@@ -13091,6 +13119,70 @@ def _array_ret_result_shape(name: str, raw_args: list, ctx: LowerContext,
                          lower_bounds=_lbs,
                          owning_descriptor=_owning), True
     return (shape if isinstance(shape, _ArrT) else None), False
+
+
+def _iface_shape_params(entries: Any) -> list:
+    """Interface dummy entries as the ``HirParam``-shaped objects a resolver reads.
+
+    ``hir.iface_dummies.interface_param_types`` publishes
+    ``[(dummy, type text, rank, optional, dims)]`` — the interface body's own
+    declaration of each dummy (F2018 15.4.3.2).  ``_callee_dummy_binding``
+    reads ``.name`` / ``.cpp_type`` off what it is handed, which is what a
+    declared callee's ``HirParam`` offers, so the interface entries are
+    wrapped into the same shape here: the ONE adapter, used by the extents'
+    resolver rather than a second binding rule.
+    """
+    from src.cpp_ir.cpp_types import CppArrayType, CppFundamentalType as _F
+    from src.type_mapping import (FortranType, fortran_to_cpp_type,
+                                  TypeMappingFlags)
+    out = []
+    for ent in entries or []:
+        name = str(ent[0] or '').lower()
+        text = str(ent[1] or '')
+        rank = int(ent[2]) if len(ent) > 2 and ent[2] else 0
+        t: Any = _F("void", 0)
+        try:
+            t = fortran_to_cpp_type(FortranType.from_decl(text, 0, 0),
+                                    TypeMappingFlags()) or t
+        except Exception:
+            t = _F("void", 0)
+        if rank:
+            t = CppArrayType(element_type=t, extents=[""] * rank,
+                             is_assumed_shape=True)
+        _p = type("_IfaceShapeParam", (), {})()
+        _p.name = name
+        _p.cpp_type = t
+        out.append(_p)
+    return out
+
+
+def _iface_result_element_type(name: str, ctx: LowerContext) -> Optional[Any]:
+    """The element type an ARRAY result's declaration states, when no shape is recorded.
+
+    ``array_result_shapes`` is the DEFINING side's ``CppArrayType``, built by
+    ``ArrayResultPass`` from a unit's symbol table.  A procedure declared only
+    by an INTERFACE BODY has no unit, so there is no symbol to read a shape
+    from — but F2018 15.4.3.2 makes the body the procedure's declaration, and
+    the result entity's declared TYPE is the same statement of the element.
+    It is mapped through the one declaration→C++ mapping every other
+    declared dummy takes, with THIS BUILD's flags, so the element width is the
+    one the rest of the translation unit uses (``-r8``).
+    """
+    _text = ((getattr(ctx, 'iface_return_types', None) or {})
+             .get((name or '').lower()))
+    if not _text:
+        return None
+    try:
+        from src.type_mapping import (FortranType, fortran_to_cpp_type,
+                                      TypeMappingFlags)
+        return fortran_to_cpp_type(
+            FortranType.from_decl(_text, 0, 0),
+            TypeMappingFlags(int_width=ctx.int_width,
+                             real_width=ctx.real_width,
+                             compiler=getattr(ctx, 'fortran_compiler',
+                                              'gfortran')))
+    except Exception:
+        return None
 
 
 def _result_var_inquiry_resolver(name: str, raw_args: list,

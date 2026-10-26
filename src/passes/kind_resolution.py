@@ -31,8 +31,8 @@ from src.symbol_table import ScopedSymbolTable, unit_scope_key
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.cpp_ir.cpp_types import is_void_cpp_type
 from src.hir.nodes import (
-    HirDeclaration, HirLiteral, HirSymbol, HirVariable, HirUseStmt,
-    HirUnit, HirUnitKind, HirStructureDef,
+    HirDeclaration, HirInterfaceBlock, HirLiteral, HirSymbol, HirVariable,
+    HirUseStmt, HirUnit, HirUnitKind, HirStructureDef,
 )
 from src.hir.const_expr import eval_kind_constant as _eval_kind_constant
 from src.hir import branch_scope
@@ -93,7 +93,8 @@ class KindResolutionPass(Pass):
     requires: Set[str] = {"hir_units", "global_symbols", "module_vars",
                           "external_module_use"}
     produces: Set[str] = {"hir_units", "global_symbols", "module_vars",
-                           "external_module_use"}
+                           "external_module_use", "iface_return_types",
+                           "iface_param_types"}
     # module name → {PARAMETER name: its declaration}, and the PUBLIC subset
     # of that table (built by ``_build_module_param_table`` in ``run``).
     _module_params: Dict[str, Dict[str, HirSymbol]] = {}
@@ -501,6 +502,71 @@ class KindResolutionPass(Pass):
         # i8-gfortran).
         for stmt in hu.body:
             _resolve_literal_kinds(stmt, _resolve_kind)
+
+        # An INTERFACE BODY's published type texts are the same kind-selector
+        # question one level out: ``complex(dp) :: ugly(3*n+2)`` inside
+        # ``interface yoagly`` states the RESULT's element width, and nothing
+        # in the body's own declaration path could fold ``dp`` (it is
+        # USE-imported, which the parser deliberately refuses to guess at —
+        # ``_param_value``).  The parser therefore keeps the selector in the
+        # text as ``BASE(NAME)``, the same way a variable declaration keeps it
+        # in ``kind_name``, and this pass — the owner of that marker's
+        # meaning — folds it to the ``BASE*N`` spelling every reader of the
+        # text already understands (``FortranType.from_decl``).
+        for stmt in hu.body:
+            if isinstance(stmt, HirInterfaceBlock):
+                self._resolve_iface_kinds(stmt, _resolve_kind)
+
+        # The interface maps a call site reads are published SNAPSHOTS of the
+        # HIR blocks (``hir.iface_dummies``' one traversal, taken by
+        # SymbolCollectorPass).  Folding above rewrites the blocks, so the
+        # snapshots are stale from here on and are re-taken through the same
+        # traversal — never a second walk of its own.
+        from src.hir.iface_dummies import (interface_param_types,
+                                           interface_return_types)
+        ctx.iface_return_types = interface_return_types(
+            getattr(ctx, 'hir_units', None) or [])
+        ctx.iface_param_types = interface_param_types(
+            getattr(ctx, 'hir_units', None) or [])
+
+    @classmethod
+    def _resolve_iface_kinds(cls, blk: HirInterfaceBlock,
+                             resolve: Callable[[str], Optional[int]]) -> None:
+        """Fold ``BASE(NAME)`` type texts of an interface body to ``BASE*N``.
+
+        ONE rule for both published maps (the result type and every dummy's
+        type), because both are the same declaration channel: the parser
+        writes the selector into the text and has no symbol table, so the
+        number can only be substituted here.
+
+        A selector this pass cannot answer leaves the text with a bare BASE —
+        the answer it had before the parser started keeping the marker, and
+        therefore no NEW failure.  It is deliberately not a hard error: the
+        width is unstateable only when the constant itself is out of the
+        importing unit's reach, which is a property of the program, not of
+        this pass.
+        """
+        bases = ("INTEGER", "REAL", "COMPLEX", "LOGICAL", "BYTE",
+                 "DOUBLE PRECISION", "DOUBLE COMPLEX")
+        texts = [blk.proc_return_types]
+        texts.extend(v for v in (blk.proc_param_types or {}).values()
+                     if isinstance(v, dict))
+        for mapping in texts:
+            for key, text in list((mapping or {}).items()):
+                raw = str(text or "").upper()
+                if not raw.endswith(")"):
+                    continue
+                base, _, name = raw.rpartition("(")
+                name = name[:-1].strip()
+                if not base or not name or base not in bases:
+                    continue
+                if not name.replace("_", "").isalnum():
+                    continue
+                kind = resolve(name)
+                mapping[key] = (f"{base}*{kind}" if kind
+                                else base)
+        for nested in getattr(blk, 'nested', None) or []:
+            cls._resolve_iface_kinds(nested, resolve)
 
     def _retype_declaration(self, stmt: HirDeclaration, kind: int, gs: ScopedSymbolTable,
                             flags: TypeMappingFlags, ctx: PassContext,

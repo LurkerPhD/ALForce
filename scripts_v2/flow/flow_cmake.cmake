@@ -318,9 +318,28 @@ function(flow_add_e2e NAME FORT_SRCS CPP_SRCS)
     # Per-file flags declared by markers in the source (same vocabulary the
     # original alforce_add_single honored).
     foreach(s ${FORT_SRCS} ${CPP_SRCS})
-        file(STRINGS "${s}" _tags REGEX "NEEDS_(FNO_AUTOMATIC|NO_PREPROCESS|FIXED_FORMAT|NO_IMPLICIT_SAVE)")
+        file(STRINGS "${s}" _tags REGEX "NEEDS_(FNO_AUTOMATIC|NO_PREPROCESS|FIXED_FORMAT|NO_IMPLICIT_SAVE|NO_INIT_ZERO)")
         foreach(_tag ${_tags})
-            if(_tag MATCHES "NO_PREPROCESS")
+            if(_tag MATCHES "NO_INIT_ZERO")
+                # The configuration's FORT_BASE initialises every local
+                # variable and every CHARACTER (-finit-local-zero,
+                # -finit-character=32).  That is per-ELEMENT work, so a
+                # declaration whose extent is a compile-time HUGE() makes it
+                # unbounded: `character(0) :: h4(1:minval([(1,i=1,0)],1))` is
+                # an array of HUGE(1) zero-byte elements (F2018 16.9.134
+                # Case (iii)), and initialising them one by one never
+                # finishes at -i8 (measured on the REFERENCE build:
+                # gap_dg_array_constructor_22, 25 s then SIGKILL with the
+                # init flags, 5 ms without).
+                #
+                # The marker turns them back off for THIS source only.  It
+                # does not weaken anything the case asserts: the extent and
+                # the result length are the same either way.
+                if(FC_COMPILER MATCHES "gfortran")
+                    set_source_files_properties("${s}" PROPERTIES COMPILE_FLAGS
+                        "-finit-character=0 -fno-init-local-zero")
+                endif()
+            elseif(_tag MATCHES "NO_PREPROCESS")
                 set_source_files_properties("${s}" PROPERTIES Fortran_PREPROCESS OFF)
             elseif(_tag MATCHES "FNO_AUTOMATIC")
                 if(FC_COMPILER MATCHES "gfortran")

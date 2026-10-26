@@ -24,7 +24,7 @@ between them.
 """
 
 from __future__ import annotations
-from typing import List, Mapping, Optional, Protocol, Tuple
+from typing import Any, List, Mapping, Optional, Protocol, Tuple
 
 from src.hir.nodes import (
     HirLiteral, HirSymbol, HirVariable, HirUnaryOp, HirBinaryOp, HirExpr,
@@ -297,6 +297,65 @@ def _is_default_char_code(code: int) -> bool:
     return 0 <= code <= 127
 
 
+def _reduction_over_zero_size(expr: HirFunctionCall, gs: ConstantScope,
+                              seen: Any, renames: Any,
+                              maximum: bool) -> Optional[int]:
+    """``MINVAL``/``MAXVAL`` over an array of size ZERO, or None.
+
+    F2018 16.9.134 Case (iii) (MINVAL) and 16.9.128 Case (iii) (MAXVAL) state
+    the value for a zero-size ARRAY — the positive / negative number of the
+    largest magnitude the type supports.  Those are ``HUGE(X)`` and
+    ``-HUGE(X)-1`` for an INTEGER, which the model table already holds.
+
+    Only a size that is PROVABLY zero answers.  A non-empty constructor, a
+    named array with a non-zero extent, or anything this fold cannot
+    enumerate returns None and leaves the caller's previous behaviour.
+    """
+    from src.hir.nodes import (HirArrayConstructor as _HAC,
+                               HirImpliedDo as _HID, HirLiteral as _HL)
+    from src.param_expr import _MODEL_BY_TYPE, _element_type_name_of_constructor
+
+    arg = getattr(expr.args[0], 'expr', None)
+    if not isinstance(arg, _HAC):
+        return None
+    # Every element must either be an implied-DO with a provably EMPTY range,
+    # or the constructor must have no elements at all.
+    for e in (arg.elements or []):
+        if isinstance(e, _HID):
+            if not _implied_do_is_empty(e, gs, seen, renames):
+                return None
+            continue
+        return None            # a real element: the array has size >= 1
+    _tname = _element_type_name_of_constructor(
+        arg, getattr(gs, 'type_flags', None))
+    model = _MODEL_BY_TYPE.get(_tname)
+    if model is None or 'HUGE' not in model:
+        return None
+    if not (_tname.startswith('f2c_i') or _tname.startswith('f2c_r')):
+        return None            # CHARACTER / LOGICAL have their own rules
+    huge = model['HUGE']
+    return int(-huge - 1) if maximum else int(huge)
+
+
+def _implied_do_is_empty(e: Any, gs: ConstantScope, seen: Any,
+                         renames: Any) -> bool:
+    """Whether an implied-DO's trip count is a compile-time ZERO.
+
+    F2018 9.5.2.4: the body runs once per value of the do-variable in the
+    range, so an empty range contributes nothing — which is what makes
+    ``[(1,i=1,0)]`` a ZERO-LENGTH array.
+    """
+    start = eval_kind_constant(getattr(e, 'start', None), gs, seen, renames)
+    end = eval_kind_constant(getattr(e, 'end', None), gs, seen, renames)
+    if start is None or end is None:
+        return False
+    step = (eval_kind_constant(getattr(e, 'step', None), gs, seen, renames)
+            if getattr(e, 'step', None) is not None else 1)
+    if step is None or step == 0:
+        return False
+    return start > end if step > 0 else start < end
+
+
 def eval_kind_constant(expr: Optional[HirExpr],
                        gs: ConstantScope,
                        seen: Optional[set] = None,
@@ -391,6 +450,27 @@ def eval_kind_constant(expr: Optional[HirExpr],
             _ints = [v for v in _vals if v is not None]
             return (min(_ints) if (expr.name or "").upper() == "MIN"
                     else max(_ints))
+        # ``MINVAL`` / ``MAXVAL`` over an array of size ZERO.  F2018 16.9.134
+        # Case (iii) fixes MINVAL's answer at "the positive number of the
+        # largest magnitude supported by the processor for numbers of the
+        # type and kind type parameter of ARRAY", and 16.9.128 Case (iii)
+        # fixes MAXVAL's at the negative counterpart.  For an INTEGER that is
+        # ``HUGE(1)`` and ``-HUGE(1)-1``; the model table already states both
+        # (``kind_defaults``/``param_expr`` read the same numbers), so they
+        # are not restated here.
+        #
+        # Without this the call stayed unfolded and a DECLARATION it bounded
+        # fell through to the "deferred extent" placeholder ``"0"``:
+        # ``character(0) :: h4(1:minval([(1,i=1,0)],1))`` became a length-0
+        # array where the standard makes it one of HUGE(1) ZERO-BYTE
+        # elements.  gfortran answers the standard's value (measured on 15.2
+        # at both widths: 2147483647 and 9223372036854775807).
+        if (expr.name or "").upper() in ("MINVAL", "MAXVAL") and expr.args:
+            _red = _reduction_over_zero_size(
+                expr, gs, seen, renames,
+                maximum=(expr.name or "").upper() == "MAXVAL")
+            if _red is not None:
+                return _red
         if (expr.name or "").lower() == "size" and len(expr.args) == 1:
             _arg = getattr(expr.args[0], "expr", None)
             if isinstance(_arg, HirVariable):

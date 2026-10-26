@@ -6,6 +6,14 @@
 ! ------------------------------------------------------------------------
 
 ! { dg-do compile }
+! NEEDS_NO_INIT_ZERO — `h4` below is an array of HUGE(1) zero-byte
+! CHARACTER(0) elements (F2018 16.9.134 Case (iii) makes
+! `minval` of a zero-size array the largest magnitude the type
+! supports).  The configuration's -finit-local-zero /
+! -finit-character=32 initialise EVERY element, so the reference
+! build never finishes at -i8 (25 s, then SIGKILL; 5 ms without).
+! The marker turns those two flags off for this source alone; the
+! extent and the result length are identical either way.
 ! { dg-options "-Wzerotrip" }
 ! PR34990 ICE in gfc_typenode_for_spec, at fortran/trans-types.c:842
 ! Test case that of the reporters.

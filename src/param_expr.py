@@ -639,6 +639,24 @@ def _call_value(expr: HirFunctionCall,
     name = (expr.name or "").upper()
     if name in _MODEL_INQUIRIES:
         return _model_inquiry_value(name, expr, target_cpp_type, flags)
+    # MINVAL / MAXVAL over an array of size ZERO.  F2018 16.9.134 Case (iii)
+    # fixes MINVAL's answer at "the positive number of the largest magnitude
+    # supported by the processor" and 16.9.128 Case (iii) fixes MAXVAL's at
+    # the negative one — the same two values ``HUGE`` and ``-HUGE-1`` name for
+    # an integer, which is why the fold reads them from the model table
+    # instead of spelling them again.
+    #
+    # Without this the call stayed unfolded and the DECLARATION it bounded
+    # fell to the "deferred extent" placeholder ``"0"``: ``character(0) ::
+    # h4(1:minval([(1,i=1,0)],1))`` became a length-0 array, where the
+    # standard makes it an array of HUGE(1) elements (each 0 bytes, so the
+    # storage is still empty).  gfortran answers exactly the standard's value
+    # (measured on 15.2 at both widths).
+    if name in ("MINVAL", "MAXVAL"):
+        _r = _reduction_over_empty(expr, param_values, renames, flags,
+                                   maximum=name == "MAXVAL")
+        if _r is not None:
+            return _r
     # An ISO_FORTRAN_ENV kind ARRAY's element / length — a VALUE like any
     # other, so an operator above it (``min(3, size(logical_kinds))`` is
     # exactly that) can fold through it.
@@ -974,6 +992,135 @@ def _substring_of_constant_array(expr: HirExpr,
     return out
 
 
+def _implied_do_is_empty(e: HirImpliedDo,
+                         param_values: Optional[Dict[str, str]],
+                         renames: Optional[Mapping[str, str]]) -> bool:
+    """Whether an implied-DO's trip count is a compile-time ZERO.
+
+    F2018 9.5.2.4: the body is executed once per value of the do-variable in
+    ``start, start+step, ...`` up to ``end``.  An empty range therefore
+    contributes nothing, which is what makes ``[(1,i=1,0)]`` a zero-length
+    array rather than an unreadable expression.
+
+    Only a count that folds to exactly zero answers True.  Anything else —
+    a non-constant bound, a negative count (zero iterations too, but reaching
+    that answer needs the same fold), an unknown step — is False, so the
+    caller keeps its historical ``None`` refusal rather than guessing.
+    """
+    def _int_of(x: Optional[HirExpr]) -> Optional[int]:
+        v = _value_of(x, param_values, None, renames)
+        return int(v) if isinstance(v, (int, float)) else None
+
+    start = _int_of(e.start)
+    end = _int_of(e.end)
+    if start is None or end is None:
+        return False
+    step = _int_of(e.step) if e.step is not None else 1
+    if step is None:
+        return False
+    if step == 0:
+        return False
+    if step > 0:
+        return start > end
+    return start < end
+
+
+def _element_type_name_of_constructor(arr: Any,
+                                      flags: Optional[TypeMappingFlags],
+                                      ) -> str:
+    """The C++ type name of a constructor's ELEMENTS, or ``""``.
+
+    The elements of a constant array constructor share one type (F2018
+    R770 C7110 requires the ac-values to agree when no type-spec is given),
+    so the first element that carries a declared type answers for the array.
+    ``flags`` is the build's mapping, so ``-i8`` moves a default INTEGER to
+    ``f2c_i8`` exactly as the declaration would.
+    """
+    from src.ast_nodes import ScalarType
+    from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
+    # An implied-DO states the type on its BODY (the ac-value it repeats), so
+    # a constructor whose only ac-value is an implied-DO — which is exactly
+    # the ``[(1,i=1,0)]`` shape — carries it there and nowhere else.
+    def _first_literal(node: Any, depth: int = 0) -> Any:
+        if node is None or depth > 8:
+            return None
+        if isinstance(node, HirImpliedDo):
+            for b in (getattr(node, 'body', None) or []):
+                hit = _first_literal(b, depth + 1)
+                if hit is not None:
+                    return hit
+            return None
+        return node
+
+    elems = getattr(arr, 'elements', None) or []
+    for e in elems:
+        e = _first_literal(e)
+        if e is None:
+            continue
+        lt = (getattr(e, 'lit_type', '') or '').upper()
+        if not lt:
+            continue
+        try:
+            mapped = fortran_to_cpp_type(ScalarType(base=lt, kind=0),
+                                         flags or TypeMappingFlags())
+        except Exception:
+            return ""
+        return getattr(mapped, 'name', '') or ''
+    return ""
+
+
+def _reduction_over_empty(expr: HirFunctionCall,
+                          param_values: Optional[Dict[str, str]],
+                          renames: Optional[Mapping[str, str]],
+                          flags: Optional[TypeMappingFlags],
+                          maximum: bool) -> Optional[Union[int, float]]:
+    """``MINVAL``/``MAXVAL`` over an array of size zero, or None.
+
+    F2018 16.9.134 Case (iii) (MINVAL) and 16.9.128 Case (iii) (MAXVAL) state
+    the answer for a zero-size ARRAY:
+
+    * MINVAL — *"the positive number of the largest magnitude supported by the
+      processor for numbers of the type and kind"*;
+    * MAXVAL — the negative counterpart.
+
+    Integer and REAL are the types those clauses name, and the model table
+    already holds both values for them, so they are read from there rather
+    than restated (``HUGE`` for MINVAL, ``-HUGE-1`` for MAXVAL, which is the
+    lowest INTEGER rather than ``-HUGE``).
+
+    Only a SIZE that is provably zero answers.  A non-empty array, or one
+    whose elements this fold cannot enumerate, returns None and keeps whatever
+    the caller did before.
+    """
+    if not expr.args:
+        return None
+    first = expr.args[0]
+    arr = first.expr if isinstance(first, HirCallArg) else first
+    elements = _array_element_exprs(arr, None, param_values, renames,
+                                   None, None, None, flags)
+    if elements is None or elements:
+        return None          # unknown size, or a non-empty array
+    # The result's type is the ELEMENT's (F2018 16.9.134 Result
+    # Characteristics).  Only INTEGER and REAL are answered: CHARACTER's rule
+    # is a character STRING with every character CHAR(n-1), which is a value
+    # this numeric channel cannot carry, and LOGICAL has no minimum at all.
+    # The ELEMENT's type.  ``cpp_type`` is not resolved yet at every point
+    # this fold runs (module exports are folded before expression type
+    # resolution), so the element LITERAL's own declared type is the fallback
+    # — the same evidence ``_literal_model_type`` reads for a MODEL inquiry.
+    _et = getattr(arr, 'cpp_type', None)
+    _tname = getattr(_et, 'name', '') or ''
+    if not _tname:
+        _tname = _element_type_name_of_constructor(arr, flags)
+    model = _MODEL_BY_TYPE.get(_tname)
+    if model is None or 'HUGE' not in model:
+        return None
+    if not (_tname.startswith('f2c_i') or _tname.startswith('f2c_r')):
+        return None
+    huge = model['HUGE']
+    return (-huge - 1) if maximum else huge
+
+
 def _array_element_exprs(expr: Optional[HirExpr],
                          const_exprs: Optional[Mapping[str, HirExpr]] = None,
                          param_values: Optional[Dict[str, str]] = None,
@@ -1028,7 +1175,19 @@ def _array_element_exprs(expr: Optional[HirExpr],
     if isinstance(expr, HirArrayConstructor):
         elements: List[HirExpr] = []
         for e in expr.elements:
-            if e is None or isinstance(e, HirImpliedDo):
+            if e is None:
+                return None
+            if isinstance(e, HirImpliedDo):
+                # An implied-DO whose trip count is a compile-time ZERO
+                # contributes NO elements (F2018 9.5.2.4: the loop body is
+                # executed for each value of the do-variable in the range,
+                # and an empty range executes it zero times).  Answering
+                # ``None`` for every implied-DO made a constructor that is
+                # provably EMPTY indistinguishable from one this fold cannot
+                # read — and the empty case is exactly what a reduction over
+                # it needs (``minval([(1,i=1,0)],1)``).
+                if _implied_do_is_empty(e, param_values, renames):
+                    continue
                 return None
             elements.append(e)
         return elements

@@ -51,7 +51,8 @@
         "gap_unit5_cpp_stdin",
         "gap_dg_findloc_3",
         "gap_dg_do_1",
-        "gap_dg_assumed_rank_21"
+        "gap_dg_assumed_rank_21",
+        "gap_dg_aliasing_array_result_1"
     ],
     "common": [
         "addIntSize",

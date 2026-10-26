@@ -1378,11 +1378,12 @@ class ExprTypeResolutionPass(Pass):
         if isinstance(_t, CppArrayType):
             return _t
         _res = self._resolve(init)
-        if isinstance(_res, CppTemplateType) and getattr(_res, 'rank', 0) > 0 \
-                and getattr(_res, 'element_type', None) is not None:
-            return CppArrayType(element_type=_res.element_type,
-                                extents=["0"] * int(_res.rank),
-                                lower_bounds=["1"] * int(_res.rank))
+        if isinstance(_res, CppTemplateType) and getattr(_res, 'rank', 0) > 0:
+            _elem = _res.element_type
+            if _elem is not None:
+                return CppArrayType(element_type=_elem,
+                                    extents=["0"] * int(_res.rank),
+                                    lower_bounds=["1"] * int(_res.rank))
         return _t
 
     def _resolve_designator(self, call: HirCall) -> None:
@@ -1467,25 +1468,20 @@ class ExprTypeResolutionPass(Pass):
         available, on the HIR node (source round-trip, invariant 7: the flag
         rides with the node that carries the originating span).
 
-        THREE node classes carry a member chain, not two.  ``x%d(2:4)`` — a
-        member SECTION of a component reached through a scalar descriptor —
-        arrives as a ``HirArrayRef`` whose ``name`` is the MEMBER and whose
-        ``target`` is the descriptor object (the bridge's spelling for a
-        component array reference, the same one ``_convert_array_ref_expr``
-        builds).  Leaving that class out meant the flag was never recorded,
-        so the section rendered ``x.d(2,4)`` against a ``f2c::scalar_ptr<t>``
-        — C++ resolves the member in the object's own type before any
-        conversion, and there is no ``d`` on the descriptor (measured:
-        gap_dg_associate_47's ``x%d(:)(2:4)``).
+        TWО node classes carry a member chain: ``HirMemberAccess`` (``a%b``)
+        and ``HirSubstringRef`` (``x%d(2:4)``, whose ``name`` is the MEMBER
+        and whose ``target`` is the descriptor object).  Missing the second
+        meant the flag was never recorded, so the section rendered
+        ``x.d(2,4)`` against a ``f2c::scalar_ptr<t>`` — C++ resolves the
+        member in the object's own type before any conversion, and there is
+        no ``d`` on the descriptor (measured: gap_dg_associate_47's
+        ``x%d(:)(2:4)``).
+
+        ``HirArrayRef`` is deliberately NOT one of them: it declares no
+        ``target`` and no ``via_pointer`` at all (``hir.nodes``), because the
+        bridge builds it from ``name`` + ``indices`` only.
         """
-        if isinstance(node, HirArrayRef):
-            # A component-array reference: the SAME question, asked of the
-            # same ``target`` slot — ``HirArrayRef`` carries both fields
-            # (``target`` = the member chain, ``via_pointer`` = this flag), so
-            # the body below needs no third spelling.
-            if getattr(node, 'target', None) is None:
-                return
-        elif not isinstance(node, (HirMemberAccess, HirSubstringRef)):
+        if not isinstance(node, (HirMemberAccess, HirSubstringRef)):
             return
         target = node.target
         if isinstance(target, HirVariable) and target.name:
@@ -3866,7 +3862,7 @@ class ExprTypeResolutionPass(Pass):
         #
         # An ALLOCATABLE/POINTER shape has no declared extent and stays
         # unmeasured — the honest ``None`` rather than a guessed rank.
-        if arg is not None and getattr(arg, 'name', ''):
+        if arg is not None and getattr(arg, 'name', None):
             _sym = (self._ctx.global_symbols.get((arg.name or '').lower())
                     if self._ctx.global_symbols is not None else None)
             _t = getattr(_sym, 'cpp_type', None) if _sym is not None else None
@@ -3875,11 +3871,11 @@ class ExprTypeResolutionPass(Pass):
                 _ext = _t.extents
                 # Only a shape whose length is NOT deferred states its rank;
                 # a deferred extent is spelled "0" by the declaration layer.
-                if all(str(e).strip().isdigit() and str(e).strip() != "0"
-                       for e in _ext):
+                if all(str(_d).strip().isdigit() and str(_d).strip() != "0"
+                       for _d in _ext):
                     _prod = 1
-                    for e in _ext:
-                        _prod *= int(str(e).strip())
+                    for _d in _ext:
+                        _prod *= int(str(_d).strip())
                     return _prod
         return None
 

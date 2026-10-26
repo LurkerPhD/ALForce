@@ -8,7 +8,7 @@ using compiler flags (``-i8``, ``-r8``) as parameters.
 
 from __future__ import annotations
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Set, Type
+from typing import Any, Dict, List, Optional, Set, Type, TypeGuard
 
 
 # ── Base ────────────────────────────────────────────────────────────
@@ -404,7 +404,7 @@ def char_kind_of(cpp_type: Optional[CppType]) -> int:
     return 0
 
 
-def is_poly_cpp_type(t: Optional[CppType]) -> bool:
+def is_poly_cpp_type(t: Optional[CppType]) -> TypeGuard[CppTemplateType]:
     """True when *t* is the UNLIMITED POLYMORPHIC (``CLASS(*)``) descriptor.
 
     ``KIND_POLY`` rather than a name test: the type is a descriptor whose
@@ -415,7 +415,7 @@ def is_poly_cpp_type(t: Optional[CppType]) -> bool:
     return isinstance(t, CppTemplateType) and t.kind == KIND_POLY
 
 
-def is_poly_array_element(t: Optional[CppType]) -> bool:
+def is_poly_array_element(t: Optional[CppType]) -> TypeGuard[CppTemplateType]:
     """True when *t* is the ELEMENT of a POLYMORPHIC array.
 
     Both polymorphic forms are ONE C++ object, ``f2c::poly_array<N>``
@@ -501,7 +501,8 @@ def is_ptr_array_descriptor_type(t: Optional[CppType]) -> bool:
     return isinstance(t, CppTemplateType) and t.kind == KIND_PTR_ARRAY
 
 
-def is_native_array_descriptor_type(t: Optional[CppType]) -> bool:
+def is_native_array_descriptor_type(
+        t: Optional[CppType]) -> TypeGuard[CppArrayType]:
     """True when *t*'s C++ object IS the native-Fortran array descriptor.
 
     ``abi.types.type_to_string`` renders ``f2c::array<T, N, f2c::abi>`` for

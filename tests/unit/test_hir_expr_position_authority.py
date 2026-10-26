@@ -57,6 +57,9 @@ _NON_EXPRESSION_FIELDS = {
 _ANY_TYPED_EXPRESSION_FIELDS = {
     ("HirArrayRef", "indices"),
     ("HirMemberAccess", "indices"),
+    # The same shape as HirArrayRef.indices: element subscripts where a
+    # RANGE entry is a nested list/tuple, never a HirExpr.
+    ("HirSubstringRef", "indices"),
     ("HirIoStmt", "unit"),
     ("HirIoStmt", "internal_file"),
     ("HirIoStmt", "rec"),

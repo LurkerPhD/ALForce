@@ -784,8 +784,7 @@ def _emit_array_derefs(void_params: Iterable[CppParam],
         # element view instead made ``a(1:n)`` a container of descriptor
         # OBJECTS whose slice carried no tag, so the guard could not be
         # tested at all (measured: gap_dg_class_dummy_7).
-        from src.cpp_ir.cpp_types import is_poly_array_element, \
-            is_poly_cpp_type
+        from src.cpp_ir.cpp_types import is_poly_array_element
         if is_poly_array_element(p.type.element_type):
             # An ASSUMED-RANK dummy states no rank (F2018 8.5.8.7): it binds
             # the RANK-ERASED form, whose rank comes from the object's
@@ -799,7 +798,12 @@ def _emit_array_derefs(void_params: Iterable[CppParam],
             # hand a ``class(*)`` descriptor to a ``class(t)`` body.
             from src.abi.types import type_to_string as _tts
             _decl = p.type.element_type
-            _suffix = ("" if is_poly_cpp_type(_decl)
+            # ``element_type`` is ``None`` for an UNLIMITED polymorphic
+            # element (``class(*)`` states no type at all) and for a
+            # template whose element is not modelled here.  ``CPPTemplateType``
+            # documents that every consumer reads that ``None`` as "unknown"
+            # rather than guessing, so no suffix is spelled in either case.
+            _suffix = ("" if _decl.element_type is None
                        else ", " + _tts(_decl.element_type))
             desc_type = f"f2c::poly_array<{n}{_suffix}>"
             # An EXPLICIT-SHAPE polymorphic dummy (``class(t) :: x(2)``)

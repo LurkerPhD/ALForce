@@ -25,7 +25,7 @@ emit ABI args for the host unit's callees and must be counted.
 """
 
 from __future__ import annotations
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from src.hir.nodes import (HirCall, HirFunctionCall, HirMemberAccess, HirStmt,
                            HirUnit, HirExpr, hir_expr_positions,
@@ -198,7 +198,7 @@ def collect_call_arg_counts(
     return totals, visibles, hiddens
 
 
-def _unit_bodies_keyed(hu: HirUnit):
+def _unit_bodies_keyed(hu: HirUnit) -> Iterator[Tuple[Any, List[Any]]]:
     """``(unit, body)`` for *hu* and every CONTAINS child, recursively."""
     yield hu, hu.body
     for child in (getattr(hu, 'contains', None) or []):

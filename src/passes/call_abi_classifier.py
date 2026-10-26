@@ -364,7 +364,7 @@ class CallABIClassifierPass(Pass):
             return base
 
         class _WithParent:
-            def __getattr__(self, item: str):
+            def __getattr__(self, item: str) -> Any:
                 return getattr(base, item)
 
             parent_unit_name = parent

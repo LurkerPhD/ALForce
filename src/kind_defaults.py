@@ -14,7 +14,7 @@ can import — instead of being duplicated in the parser.
 ``type_mapping``'s width logic applies ``-i8``/``-r8`` on top.
 """
 
-from typing import Optional
+from typing import Optional, Tuple
 
 KIND_CHARACTER = 1        # default character kind
 KIND_INT1 = 1             # one-byte INTEGER (SELECTED_INT_KIND(1..2))
@@ -97,6 +97,10 @@ def select_kind_from_precision(name: str, p: int,
     ``None`` only for a name that is neither inquiry.
     """
     n = (name or "").upper()
+    # The two tier tables differ in LENGTH, so the annotation has to be the
+    # general tuple-of-triples rather than a 2-element tuple: mypy inferred
+    # the narrow type from the first branch and rejected the INTEGER table.
+    tiers: Tuple[Tuple[int, int, int], ...]
     if n == "SELECTED_REAL_KIND":
         tiers = ((REAL_KIND_4_MAX_PREC, REAL_KIND_4_MAX_EXP, KIND_SINGLE_REAL),
                  (REAL_KIND_8_MAX_PREC, REAL_KIND_8_MAX_EXP, KIND_DOUBLE))

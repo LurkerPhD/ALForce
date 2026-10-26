@@ -38,6 +38,7 @@ from src.lowering.expr_hir import (lower_expr, LowerContext, resolve_rename,
                                    module_proc_owner, bind_c_symbol,
                                    call_symbol_override,
                                    contained_ident,
+                                   _IfaceDummyShape,
                                    _type_bound_binding,
                                    _declaring_module,
                                    _resolve_struct_name,
@@ -56,7 +57,8 @@ from src.abi.calling import needs_hidden_char_len, param_void_ptr_name
 from src.abi.names import F2C_INTEGER_CTOR, default_int_type_name
 
 
-def _calsig(ctx, name, module: str = ""):
+def _calsig(ctx: LowerContext, name: str,
+            module: str = "") -> Optional[dict]:
     """The callee's signature record through the ONE owner-aware reader.
 
     ``src/hir/callee_sig`` resolves the module the CALLER reaches (the same
@@ -985,9 +987,9 @@ def _poly_actual_to_mono_dummy(act_poly_t: Any, callee_params: Any,
     from src.cpp_ir.cpp_types import (
         CppArrayType as _CApd, is_poly_array_element as _ipaed)
     dt = getattr(callee_params[i], 'cpp_type', None)
-    return (isinstance(dt, _CApd)
-            and not _ipaed(dt.element_type)
-            and not dt.is_assumed_shape)
+    if not isinstance(dt, _CApd):
+        return False
+    return not _ipaed(dt.element_type) and not dt.is_assumed_shape
 
 
 def _finite_poly_declared_view(arg_expr: CppExpression,
@@ -1044,6 +1046,13 @@ def _finite_poly_declared_view(arg_expr: CppExpression,
         # an extension.  Stated so the gap is visible rather than papered
         # over with a view that compiles and is wrong.
         return arg_expr
+    # The dummy states no array shape at all — UNLIMITED polymorphic
+    # (``class(*)``) or a declaration this conversion does not have.  It
+    # keeps the actual as it is: the crossing belongs to whoever knows that
+    # slot's ABI, and answering anything here would be a guess.  Reaching
+    # this point used to fall off the end of the function and return
+    # ``None``, which the caller assigns straight into ``arg_expr``.
+    return arg_expr
 
 
 def _call_arg_declared_type(ea: Optional[HirExpr],
@@ -1522,6 +1531,12 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
         # by address when it already IS a descriptor view (a USE-imported
         # deferred-shape module array).
         callee_dummy_assumed_shape = False
+        # ``_hp`` holds a DECLARATION of this dummy from whichever authority
+        # states it: the callee's own ``HirParam``, or the interface body's
+        # ``_IfaceDummyShape`` when this conversion has no signature for the
+        # callee.  Both are read below through the same attribute names, so
+        # the annotation names both instead of pinning the first assignment.
+        _hp: Union[HirParam, _IfaceDummyShape, None]
         if callee_params and i < len(callee_params) and _arg_is_named_var(ea):
             _hp = callee_params[i]
             callee_dummy_assumed_shape = (
@@ -1600,6 +1615,11 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
                             else '')
             _idshape.cpp_type = _idat(iface_decl[i], _flags_tm)
             _hp = _idshape
+        #: The DECLARED type of that dummy, read AFTER the interface-only
+        #: reassignment above — the ``dummy_bounds`` / ``dummy_extents``
+        #: arguments further down ask it, and they must see whichever
+        #: authority ended up stating the declaration.
+        _hp_type: Optional[CppType] = getattr(_hp, 'cpp_type', None)
         _hp_dims = (_hp.cpp_type if callee_dummy_assumed_shape
                     and _hp is not None
                     and isinstance(_hp.cpp_type, _CppArrType) else None)
@@ -1887,6 +1907,11 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
             n_present_visible += 1
             continue
         if callee_dummy_assumed_shape and _array_value:
+            # The actual's DECLARED C++ object, read once: the descriptor
+            # question below asks it two things (is it an array, does it OWN
+            # its storage) and ``ea`` is Optional, so neither may be spelled
+            # ``ea.cpp_type``.
+            _ea_cpp_t = getattr(ea, 'cpp_type', None)
             _mat = _array_value_descriptor(ea, _section_value_expr(arg_expr),
                                            _hp_dims, ctx, extra_stmts,
                                            actual_is_descriptor=(
@@ -1902,11 +1927,8 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
                                                and isinstance(
                                                    arg_expr, CppVariableRef)
                                                and isinstance(
-                                                   getattr(ea, 'cpp_type',
-                                                           None), _CppArrType)
-                                               and getattr(
-                                                   ea.cpp_type,
-                                                   'owning_descriptor', False)))
+                                                   _ea_cpp_t, _CppArrType)
+                                               and _ea_cpp_t.owning_descriptor))
             if _mat is not None:
                 _vdesc, _vlen, _vtemp = _mat
                 call_args.append(_vdesc)
@@ -2463,7 +2485,7 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
             # ``class(foo) :: x(n)`` over a 7-element section with n = 6
             # negated seven elements, where gfortran negates six.
             dummy_bounds=(list(getattr(
-                getattr(_hp, 'cpp_type', None), 'lower_bounds', None)
+                _hp_type, 'lower_bounds', None)
                 or []) or None),
             # The extents are written over the CALLEE's dummies, so each one
             # is bound to this call's actual before it is emitted — a spelling
@@ -2472,11 +2494,10 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
             # ``d1(f, np3)``, whose ``x(n)`` took the program's own ``n`` = 3
             # instead of the bound ``np3`` = 27 and filled 3 of 27 elements).
             dummy_extents=_render_dummy_extents(
-                _hp.cpp_type.extents, callee_params, stmt, ctx)
-            if _hp is not None
-            and isinstance(getattr(_hp, 'cpp_type', None), _CppArrType)
-            and getattr(_hp.cpp_type, 'extents', None)
-            and not getattr(_hp.cpp_type, 'is_assumed_shape', False)
+                _hp_type.extents, callee_params, stmt, ctx)
+            if isinstance(_hp_type, _CppArrType)
+            and _hp_type.extents
+            and not _hp_type.is_assumed_shape
             else None,
             int_width=ctx.int_width, real_width=ctx.real_width,
             post_stmts=post_stmts,
@@ -2546,10 +2567,9 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
             from src.abi.types import type_to_string as _tts_null
             from src.abi.names import (null_descriptor_slot_fn_name
                                        as _ndsn)
-            _dst_t = (_tts_null(callee_params[i].cpp_type)
-                      if callee_params and i < len(callee_params)
-                      and getattr(callee_params[i], 'cpp_type', None)
-                      is not None else "void*")
+            _dst_cpp = (getattr(callee_params[i], 'cpp_type', None)
+                        if callee_params and i < len(callee_params) else None)
+            _dst_t = _tts_null(_dst_cpp) if _dst_cpp is not None else "void*"
             wrapped = CppFunctionCall(
                 name=_ndsn() + "<" + _dst_t + ">",
                 args=[])
@@ -2642,7 +2662,7 @@ def _pad_call_args(call_args: List[CppExpression], n_present_visible: int,
         from src.hir.callee_sig import qualified_key as _qk4, _owner as _own4
         _om = _own4(ctx, name)
         _qn = _qk4(_om, name) if _om else ''
-        def _mx(_m, _d):
+        def _mx(_m: Dict[str, int], _d: int) -> int:
             if _qn and _qn in _m:
                 return _m[_qn]
             return _m.get(name, _d)
@@ -3007,9 +3027,10 @@ def _lower_bound_dispatch(binding: Any, obj: Any, actuals: List[Any],
             host_stmts.extend(extra)
         else:
             from src.cpp_ir.nodes import CppVarDecl as _CVDecl
-            if not all(isinstance(s, _CVDecl) for s in extra):
+            _decls = [s for s in extra if isinstance(s, _CVDecl)]
+            if len(_decls) != len(extra):
                 return None
-            for _decl in extra:
+            for _decl in _decls:
                 ctx.pending_char_ret.append(
                     (_decl.name, _decl.type, None, _decl.init_expr))
     addr = _deferred_bound_address(obj_expr, getattr(binding, 'name', ''))

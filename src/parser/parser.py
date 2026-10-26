@@ -5,8 +5,8 @@ Takes a token stream from the lexer and produces an AST
 using the node types defined in ast_nodes.py.
 """
 
-from typing import (Any, Callable, Dict, List, Optional, Tuple, TypeVar,
-                    Union, TYPE_CHECKING)
+from typing import (Any, Callable, Dict, Iterator, List, Optional, Tuple,
+                    TypeVar, Union, TYPE_CHECKING)
 
 if TYPE_CHECKING:
     from src.diagnostics import DiagnosticCollector, SourceLocation
@@ -44,8 +44,10 @@ _T = TypeVar("_T", bound="ASTNode")
 _PrefixFlags = Union[Subroutine, Function]
 
 # The node types that can host a CONTAINS section (and therefore carry a
-# `contains` list): a PROGRAM and the two subprogram units.
-_HasContains = Union[Program, Module, Subroutine, Function]
+# `contains` list): a PROGRAM, a MODULE — and a SUBMODULE, which hosts the
+# ``MODULE PROCEDURE`` bodies of the procedures its ancestor declared
+# (F2018 15.6.2.5).
+_HasContains = Union[Program, Module, Submodule, Subroutine, Function]
 
 
 # Block-END keywords: `END IF` / `END DO` / ... close a CONSTRUCT, not the
@@ -2306,7 +2308,7 @@ class FortranParser(_ExprMixin):
             self.advance()
         return True
 
-    def _parse_module_contains(self, mod: Module) -> None:
+    def _parse_module_contains(self, mod: Union[Module, Submodule]) -> None:
         """Parse a MODULE's CONTAINS section into *mod*.
 
         Each subprogram is recognized by ``_parse_one_contained`` — the SAME
@@ -2544,7 +2546,9 @@ class FortranParser(_ExprMixin):
         self._extract_entries(unit)
         return unit
 
-    def _module_procedure_interfaces(self, host: ASTNode, proc: str):
+    def _module_procedure_interfaces(
+            self, host: ASTNode, proc: str
+    ) -> Iterator[Tuple[ASTNode, InterfaceBlock]]:
         """Yield ``(owning unit, INTERFACE block)`` for *proc*'s declaration.
 
         F2018 15.4.3.2 declares a separate module procedure through an
@@ -2668,7 +2672,7 @@ class FortranParser(_ExprMixin):
             return True
         return False
 
-    def _parse_module_visibility(self, mod: Module) -> bool:
+    def _parse_module_visibility(self, mod: Union[Module, Submodule]) -> bool:
         """Parse a PRIVATE/PUBLIC visibility statement; True when consumed.
 
         Handles ``private`` (default), ``private :: a, b``, and the same for
@@ -2792,7 +2796,7 @@ class FortranParser(_ExprMixin):
             break
         return "".join(parts)
 
-    def _parse_module_scope_body(self, unit) -> None:
+    def _parse_module_scope_body(self, unit: Union[Module, Submodule]) -> None:
         """Parse the specification part and CONTAINS of a MODULE-like unit.
 
         One loop for MODULE and SUBMODULE: both spell a specification part of
@@ -3434,12 +3438,11 @@ class FortranParser(_ExprMixin):
         self.skip_to_eol()
         return result
 
-    def parse_interface(self) -> ASTNode:
+    def parse_interface(self) -> InterfaceBlock:
         """Parse INTERFACE [name] ... END INTERFACE block."""
         self.advance()  # consume INTERFACE
         name = self._parse_interface_header()
 
-        from src.ast_nodes import InterfaceBlock
         iface = InterfaceBlock(name=name, source_file=self.source_file)
 
         # Parse body until END INTERFACE
@@ -5549,7 +5552,7 @@ class FortranParser(_ExprMixin):
         # (measured on the same case, whose second construct spells exactly
         # that, so the declared kind came out 3 where the selector says 4).
         if not extra and len(args) == 1 and isinstance(args[0], Identifier) \
-                and getattr(args[0], 'name', ''):
+                and args[0].name:
             # WHICH inquiry it was is part of the answer: ``type(KIND(x))``
             # takes x's declared KIND, ``type(LEN(x))`` takes x's LENGTH, and
             # the two are different numbers for the same x (measured:

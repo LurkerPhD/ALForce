@@ -76,7 +76,8 @@ from src.abi.names import (
 # Main dispatcher
 # ═══════════════════════════════════════════════════════════════════
 
-def _calsig(ctx, name, module: str = ""):
+def _calsig(ctx: LowerContext, name: str,
+            module: str = "") -> Optional[dict]:
     """The callee's signature record through the ONE owner-aware reader.
 
     ``src/hir/callee_sig`` resolves the module the CALLER reaches (the same
@@ -469,8 +470,7 @@ def _lower_hir_assign(stmt: HirAssignment, ctx: LowerContext) -> Optional[List[C
     # ``associate (y => x); y = ['abcd']`` over a len-3 ``x`` leaves LEN(x) 3
     # and the value 'abc'; we re-lengthed it to 4 (gap_dg_deferred_character_21,
     # exit 0 with the one integer wrong).
-    if isinstance(stmt.target, HirVariable) \
-            and getattr(stmt.target, 'via_assoc', ''):
+    if isinstance(stmt.target, HirVariable) and stmt.target.via_assoc:
         _assoc_sym = ctx.global_symbols.get(stmt.target.name.lower())
         from src.cpp_ir.cpp_types import (CppArrayType as _CATc,
                                           CppStringType as _CSc)
@@ -8090,17 +8090,17 @@ def _lower_hir_pointer_assign(stmt: HirPointerAssignment, ctx: LowerContext) -> 
             # ``a = "aa"`` must show up in ``b``).  ``elem_substr_view`` is
             # the runtime's DESIGNATOR form of the very same (section, range)
             # pair, so both spellings address the same characters.
-            if getattr(stmt.target, 'elem_substr_section', False):
+            if isinstance(stmt.target, HirSubstringRef) \
+                    and stmt.target.elem_substr_section:
                 from src.lowering.expr_hir import (
                     _elem_substr_section_expr as _essv)
                 _sub_sec = _essv(stmt.target, ctx)
                 if _sub_sec is not None:
                     _sub_lo = (lower_expr(stmt.target.start, ctx)
-                               if getattr(stmt.target, 'start', None)
-                               is not None else None)
+                               if stmt.target.start is not None
+                               else None)
                     _sub_hi = (lower_expr(stmt.target.end, ctx)
-                               if getattr(stmt.target, 'end', None)
-                               is not None else None)
+                               if stmt.target.end is not None else None)
                     return [CppExprStmt(expr_obj=CppMethodCall(
                         target=p_ref, method="bind_to",
                         args=[CppFunctionCall(
@@ -8460,17 +8460,16 @@ def _lower_member_ptr_assign(stmt: HirPointerAssignment,
         # section, whose pointee is one CHARACTER WINDOW inside each element.
         # Same rule as the named-pointer path above: bind the DESIGNATOR, not
         # the materialized copy.
-        if getattr(stmt.target, 'elem_substr_section', False):
+        if isinstance(stmt.target, HirSubstringRef) \
+                and stmt.target.elem_substr_section:
             from src.lowering.expr_hir import (
                 _elem_substr_section_expr as _essvm)
             _msec = _essvm(stmt.target, ctx)
             if _msec is not None:
                 _mlo = (lower_expr(stmt.target.start, ctx)
-                        if getattr(stmt.target, 'start', None) is not None
-                        else None)
+                        if stmt.target.start is not None else None)
                 _mhi = (lower_expr(stmt.target.end, ctx)
-                        if getattr(stmt.target, 'end', None) is not None
-                        else None)
+                        if stmt.target.end is not None else None)
                 return [CppExprStmt(expr_obj=CppMethodCall(
                     target=lhs, method="bind_to",
                     args=[CppFunctionCall(
@@ -9458,17 +9457,16 @@ def _lower_array_ptr_bind(stmt: HirPointerAssignment, ctx: LowerContext, p_ref: 
     # ``a => b(:)(2:3)``, whose ``a = "aa"`` must show up in ``b``).
     # ``elem_substr_view`` is the runtime's designator form of the very same
     # (section, range) pair, so both spellings address the same elements.
-    if getattr(stmt.target, 'elem_substr_section', False):
+    if isinstance(stmt.target, HirSubstringRef) \
+            and stmt.target.elem_substr_section:
         from src.lowering.expr_hir import (
             _elem_substr_section_expr as _essv)
         _sec = _essv(stmt.target, ctx)
         if _sec is not None:
             _lo = (lower_expr(stmt.target.start, ctx)
-                   if getattr(stmt.target, 'start', None) is not None
-                   else None)
+                   if stmt.target.start is not None else None)
             _hi = (lower_expr(stmt.target.end, ctx)
-                   if getattr(stmt.target, 'end', None) is not None
-                   else None)
+                   if stmt.target.end is not None else None)
             if _lo is None:
                 _lo = CppLiteral(value="1", lit_type="INTEGER")
             _view = CppFunctionCall(
@@ -9577,12 +9575,15 @@ def _lower_array_ptr_bind(stmt: HirPointerAssignment, ctx: LowerContext, p_ref: 
                       (_pbound(1) if len(stmt.array_bounds) > 1
                        else CppLiteral(value=_rn("SEC_ELIDED"))),
                       _pst]))])
-        _sec = HirSubstringRef(name=_tgt_name.lower(),
-                               start=stmt.array_bounds[0],
-                               end=stmt.array_bounds[1],
-                               step=(stmt.array_bounds[2]
-                                     if len(stmt.array_bounds) > 2 else None))
-        _sec_expr = lower_expr(_sec, ctx)
+        # A fresh name: ``_sec`` already holds the lowered section from the
+        # element-substring arm further up in this same function.
+        _sec_hir = HirSubstringRef(name=_tgt_name.lower(),
+                                   start=stmt.array_bounds[0],
+                                   end=stmt.array_bounds[1],
+                                   step=(stmt.array_bounds[2]
+                                         if len(stmt.array_bounds) > 2
+                                         else None))
+        _sec_expr = lower_expr(_sec_hir, ctx)
         if _sec_expr is not None:
             return _with_bound([CppExprStmt(expr_obj=CppFunctionCall(
                 name=_rn("PTR_ARRAY_BIND_SECTION"),
@@ -9693,6 +9694,13 @@ def _lower_hir_block_end(
     rather than a no-op.
     """
     from src.lowering.final_hir import block_end_finalization
+    if call_lowerer is None:
+        # Every FINAL subroutine is a CALL, and a CALL is lowered by the
+        # injected lowerer — with none there is no statement to emit.  This
+        # is the same precondition ``_dispatch_call`` states for the
+        # statements it forwards, and every caller in this tree passes one
+        # (``passes.lower_to_cppir``), so it is named rather than defaulted.
+        return None
     calls = block_end_finalization(stmt, ctx, call_lowerer)
     return calls or None
 

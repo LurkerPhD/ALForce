@@ -1766,7 +1766,11 @@ def abi_descriptor_actual_ref(name: str,
         if (isinstance(_elem_t, _CStrT) and _elem_t.deferred
                 and not _is_packed_cat(cat)):
             return None
-        if is_assumed_shape_char_array(cat):
+        # The predicate is a plain ``bool`` (``abi.calling`` cannot import the
+        # Cpp type classes at module scope without a cycle), so the ARRAY half
+        # of its answer is stated here as a narrowing — the body below reads
+        # ``cat.extents``, and ``cat`` is ``Any``.
+        if is_assumed_shape_char_array(cat) and isinstance(cat, _CAT):
             if (getattr(sym, 'is_allocatable', False)
                     and name in (ctx.unit_param_names or set())):
                 # An ALLOCATABLE assumed-length CHARACTER array dummy owns the
@@ -3616,7 +3620,8 @@ def _lower_array_ref(expr: HirArrayRef, ctx: LowerContext) -> CppExpression:
             CppArrayType as _CPPArrayType, KIND_CLASS_DESC as _KCD)
         _at = getattr(sym, 'cpp_type', None)
         _el = _at.element_type if isinstance(_at, _CPPArrayType) else None
-        if isinstance(_el, CppTemplateType) and _el.kind == _KCD:
+        if isinstance(_el, CppTemplateType) and _el.kind == _KCD \
+                and _el.element_type is not None:
             from src.abi.types import type_to_string as _tts
             _decl = _tts(_el.element_type)
             return CppMethodCall(target=_poly_ref,
@@ -5811,6 +5816,10 @@ def _elemental_call_args(raw_args: List[Optional[HirExpr]], ctx: LowerContext,
                     and _idx < len(abi_classes) else "")
         if _abi_cls in ("class_descriptor", "class_descriptor_tagged"):
             from src.abi.call_lowering import class_descriptor_arg
+            # Each arm names a DIFFERENT C++ object (a hand-built element
+            # reference or a lowered expression), so the variable is
+            # declared at the general type the arms share.
+            _elem: Optional[CppExpression]
             if isinstance(a, _HirVar) and a.name:
                 _sym = gs.get(a.name.lower())
                 if _sym is not None and _sym.is_array:
@@ -6482,9 +6491,9 @@ def _elementalize_expr(expr: Optional[HirExpr], ctx: LowerContext,
                 # section's element count replaced by the substring width
                 # (measured: gap_dg_deferred_character_8's
                 # ``b(:)(i:i) = char(ichar(a(:)(i:i)) + 4)``).
-                _el = _elem_substr_section_element(expr, ctx, loop_var)
-                if _el is not None:
-                    return _el
+                _elsec = _elem_substr_section_element(expr, ctx, loop_var)
+                if _elsec is not None:
+                    return _elsec
                 # Shapes whose element selection is not a subscript list on
                 # this node (a member chain, a vector subscript): the element
                 # is the section VALUE's k-th element — the same ``flat_elem``
@@ -7659,6 +7668,12 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
     _tag_order = (KEYWORD_DUMMY_ORDER.get(expr.name.upper()) or ((), {}))[0]
     _tag_slot = (_tag_order.index(_tagged[0])
                  if _tagged is not None and _tagged[0] in _tag_order else -1)
+    #: The wrapping helper's C++ NAME, beside the slot it applies to.  Both
+    #: consumers below are gated on ``_tag_slot >= 0``, which already implies
+    #: ``_tagged is not None`` (that is how the slot is computed), so the name
+    #: is resolved here once instead of unpacking a possibly-absent table
+    #: entry at each site.
+    _tag_fn = _tagged[1] if _tag_slot >= 0 and _tagged is not None else ""
     _tag_done = False
     _lowered_of_raw = {
         _i: _j for _j, _i in enumerate(
@@ -7717,11 +7732,12 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
                             or _by_slot[_s] in _kind_selector_idx:
                         continue                   # KIND: a type selector
                     _j = _lowered_of_raw[_by_slot[_s]]
-                    _a = args_exprs[_j]
+                    _slot_a = args_exprs[_j]
                     if _s == _tag_slot:
-                        _a = CppFunctionCall(name=_tagged[1], args=[_a],
-                                             is_intrinsic=True)
-                    _e.append(_a)
+                        _slot_a = CppFunctionCall(name=_tag_fn,
+                                                  args=[_slot_a],
+                                                  is_intrinsic=True)
+                    _e.append(_slot_a)
                     _r.append(raw_args[_by_slot[_s]])
                     _h.append(arg_hir[_j])
                 else:
@@ -7746,7 +7762,7 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
         # three-argument overload took the third as DIM.
         _tj = _lowered_of_raw[_tag_slot]
         args_exprs = list(args_exprs)
-        args_exprs[_tj] = CppFunctionCall(name=_tagged[1],
+        args_exprs[_tj] = CppFunctionCall(name=_tag_fn,
                                           args=[args_exprs[_tj]],
                                           is_intrinsic=True)
     # A builtin runtime helper's argument ABI is registered once
@@ -8579,6 +8595,12 @@ class _IfaceDummyShape:
     """
 
     __slots__ = ("name", "cpp_type", "is_assumed_char", "intent")
+
+    #: ``None`` for a NON-assumed-shape dummy: its slot is the elements, so
+    #: there is no descriptor type to state.  Every consumer already asks
+    #: ``isinstance(cpp_type, CppArrayType)``, which that ``None`` answers the
+    #: same way as an absent attribute would.
+    cpp_type: Optional[CppType]
 
     def __init__(self, name: str, assumed_shape: bool,
                  type_text: str = "") -> None:
@@ -12020,7 +12042,7 @@ def _rewrite_len_spec(expr: Optional[HirExpr],
 
 
 def _local_array_inquiry(call: Any, arg: Any, ctx: LowerContext,
-                         bound_actual: Optional[Callable[[str], Optional[Any]]] = None,
+                         bound_actual: Callable[[str], Optional[Any]],
                          in_progress: Tuple[int, ...] = (),
                          allow_user_calls: bool = False,
                          callee: str = "") -> Optional[Any]:
@@ -15546,8 +15568,9 @@ def _proc_component_call(expr: HirMemberAccess,
         iface_descriptor_flags=(ctx.iface_descriptor_dummies
                                 or {}).get(iface_name),
         iface_decl=_idecl)
-    if all(isinstance(_s, _CVD) for _s in _extra4):
-        for _d4 in _extra4:
+    _decls4 = [_s for _s in _extra4 if isinstance(_s, _CVD)]
+    if len(_decls4) == len(_extra4):
+        for _d4 in _decls4:
             ctx.pending_char_ret.append(
                 (_d4.name, _d4.type, None, _d4.init_expr))
         return _CFPC(

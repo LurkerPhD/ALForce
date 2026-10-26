@@ -22,7 +22,7 @@ declaration from the HIR body.
 """
 
 from __future__ import annotations
-from typing import Any, Dict, Iterable, List, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from src.hir.nodes import HirInterfaceBlock, HirUnit
 
@@ -156,9 +156,10 @@ def iface_dummy_array_type(entry: Any, flags: Any = None) -> Any:
     declaration uses — an interface dummy must not describe its elements at a
     width the rest of the translation unit does not use.
     """
-    from src.cpp_ir.cpp_types import (CppArrayType, CppFundamentalType)
+    from src.cpp_ir.cpp_types import (CppArrayType, CppFundamentalType,
+                                      CppType)
     type_text = str((entry[1] if len(entry) > 1 else '') or '').strip()
-    elem = CppFundamentalType("void", 0)
+    elem: CppType = CppFundamentalType("void", 0)
     if type_text and type_text.upper() != "CHARACTER":
         try:
             from src.ast_nodes import ScalarType
@@ -332,7 +333,7 @@ class InterfaceDummy:
         self.is_assumed_char = False
 
 
-def interface_dummy_list(iface_param_types: Dict[str, Any],
+def interface_dummy_list(iface_param_types: Optional[Dict[str, Any]],
                          iface_name: str) -> List[Any]:
     """The dummies of interface *iface_name*, in declaration order.
 

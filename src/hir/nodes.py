@@ -1075,6 +1075,14 @@ _EXPR_FIELDS_ANNOTATED_ANY = {
     # List[Any]: each item is a HirExpr, or a bare [lo, hi] pair for a range
     # subscript (``a(1:2)`` -> ``indices=[[lo, hi]]``), or None.
     'HirArrayRef': ('indices',),
+    # The SAME shape, for the same reason: ``arr(i)(s:e)`` and the
+    # element-substring section ``w(:,:)(1:2)`` carry the element subscripts
+    # here, and a range subscript is a nested list/tuple rather than a
+    # HirExpr.  ``HirSubstringRef.indices`` used to be annotated
+    # ``List[HirExpr]``, which was enough to be reflected — and was a lie
+    # about what it holds.  Correcting the annotation therefore has to
+    # declare the position here, or it silently leaves every walker.
+    'HirSubstringRef': ('indices',),
     'HirMemberAccess': ('indices',),
     # Any: assigned the converted expression by ast_to_hir (unit and
     # internal_file are normally plain values — the accessor below tests the
@@ -1655,7 +1663,11 @@ class HirSubstringRef(HirExpr):
     start: Optional[HirExpr] = None
     end: Optional[HirExpr] = None
     step: Optional[HirExpr] = None   # stride for array section slices
-    indices: List[HirExpr] = field(default_factory=list)  # array indices for arr(i)(start:end)
+    # Array indices for ``arr(i)(start:end)``.  ``Any``, exactly as
+    # ``HirArrayRef.indices``: a RANGE subscript is a nested ``list``/``tuple``
+    # of bounds, not a ``HirExpr``, and the section paths read it as such
+    # (``isinstance(ix, (list, tuple))``).
+    indices: List[Any] = field(default_factory=list)
     target: Optional[HirExpr] = None  # member chain for arr(i)%member(start:end)
     # True when ``target`` is a scalar POINTER/ALLOCATABLE descriptor, so the
     # member this section slices is reached THROUGH the descriptor

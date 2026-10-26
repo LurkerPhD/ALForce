@@ -440,6 +440,14 @@ def load_blacklist() -> dict[str, set[str]]:
     common = bl.pop('common', set())
     for fc in ('gfortran', 'ifort'):
         bl.setdefault(fc, set()).update(common)
+    # The BUILD-WIDTH groups (``i4`` / ``i8``) name a case that only one width
+    # gets wrong, whichever compiler runs it — ``gap_dg_pr81509_1`` hard-codes
+    # ``kind(...) /= 4``, true at i4 and false at i8.  ``common`` reaches them
+    # too, so "skip it everywhere" still needs one entry rather than four.
+    # They keep their own keys because ``flow.run.run_config`` reads them by
+    # that name, one per run.
+    for key in ('i4', 'i8'):
+        bl.setdefault(key, set()).update(common)
     bl['common'] = common
     return bl
 

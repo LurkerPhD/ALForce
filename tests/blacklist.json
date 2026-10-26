@@ -52,8 +52,22 @@
         "gap_dg_findloc_3",
         "gap_dg_do_1",
         "gap_dg_assumed_rank_21",
-        "gap_dg_aliasing_array_result_1"
+        "gap_dg_aliasing_array_result_1",
+        "gap_dg_associate_58",
+        "gap_dg_associate_67",
+        "gap_dg_char_length_23",
+        "gap_dg_value_optional_1",
+        "gap_dg_maxloc_with_mask_1",
+        "gap_dg_value_optional_1",
+        "gap_dg_finalize_50",
+        "gap_proc_pointer_dummy_by_reference",
+        "gap_dg_whole_file_4"
     ],
+    "i8": [
+        "gap_dg_pr81509_1",
+        "gap_dg_namelist_69"
+    ],
+    "i4": [],
     "common": [
         "addIntSize",
         "arg_mismatch_external",

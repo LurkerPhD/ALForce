@@ -318,9 +318,43 @@ function(flow_add_e2e NAME FORT_SRCS CPP_SRCS)
     # Per-file flags declared by markers in the source (same vocabulary the
     # original alforce_add_single honored).
     foreach(s ${FORT_SRCS} ${CPP_SRCS})
-        file(STRINGS "${s}" _tags REGEX "NEEDS_(FNO_AUTOMATIC|NO_PREPROCESS|FIXED_FORMAT|NO_IMPLICIT_SAVE|NO_INIT_ZERO)")
+        file(STRINGS "${s}" _tags REGEX "NEEDS_(FNO_AUTOMATIC|NO_PREPROCESS|FIXED_FORMAT|NO_IMPLICIT_SAVE|NO_INIT_ZERO|FNO_INLINE|BOUNDS_CHECK)")
         foreach(_tag ${_tags})
-            if(_tag MATCHES "NO_INIT_ZERO")
+            if(_tag MATCHES "BOUNDS_CHECK")
+                # The source's own ``dg-options`` asks for -fbounds-check.
+                # Honouring it is not a relaxation: it is the condition the
+                # case was written against.  Measured on
+                # gap_dg_cray_pointers_2, whose dg-options are
+                # ``-O3 -fcray-pointer -fbounds-check -fno-inline``.
+                if(FC_COMPILER MATCHES "gfortran")
+                    set_source_files_properties("${s}" PROPERTIES COMPILE_FLAGS
+                        "-fbounds-check")
+                endif()
+            elseif(_tag MATCHES "FNO_INLINE")
+                # A source that VIOLATES FORTRAN'S ALIAS RULES, where a
+                # correct answer depends on the reference compiler NOT
+                # inlining across the aliased accesses.  The configuration
+                # builds the reference at -O3, and the result is not merely
+                # slower but WRONG: gap_dg_cray_pointers_2 reports 312 of its
+                # own checks as failures at -O3, 468 at -O2, and none at -O0
+                # or at -O3 with -fno-inline (all four measured).  Its own
+                # header says so — "Some of the test cases violate Fortran's
+                # alias rules; the '-fno-inline option' for now prevents
+                # failures".
+                #
+                # -fno-strict-aliasing does NOT fix it (312 still), so the
+                # trigger is INLINING, not type-based alias analysis.
+                #
+                # BOTH compilers spell the flag the same way and both need it:
+                # ifort at -O3 reports 468 of its own checks as failures and
+                # 0 with -fno-inline (-Ob0 does not help; measured).
+                #
+                # The marker applies to the REFERENCE build only.  The C++
+                # side keeps the configuration's flags: this states what the
+                # golden means, it does not hide a difference on our side.
+                set_source_files_properties("${s}" PROPERTIES COMPILE_FLAGS
+                    "-fno-inline")
+            elseif(_tag MATCHES "NO_INIT_ZERO")
                 # The configuration's FORT_BASE initialises every local
                 # variable and every CHARACTER (-finit-local-zero,
                 # -finit-character=32).  That is per-ELEMENT work, so a

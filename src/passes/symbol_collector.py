@@ -526,7 +526,28 @@ class SymbolCollectorPass(Pass):
                         sym.dimensions = hdims
                     elem_type = sym.cpp_type
                     if elem_type and not isinstance(elem_type, CppArrayType) and hdims:
-                        extents = [str(d.upper) if d.upper else "0" for d in hdims]
+                        # An extent is the DECLARED upper bound when the
+                        # statement states one as a constant, and the SYMBOL
+                        # it names otherwise — ``pointer (ip, pte(o,m,n))``
+                        # with ``integer, parameter :: o = 4`` is a rank-3
+                        # pointee whose extents ARE ``o``, ``m`` and ``n``.
+                        # Writing "0" for a symbolic bound left the pointee a
+                        # rank-3 array of extent (0,0,0), so every subscript
+                        # folded to offset 0 and the aliasing looked broken
+                        # (measured: gap_dg_cray_pointers_2's ``ptr2`` recomputes
+                        # the same index for every element; gfortran answers 0
+                        # mismatches, we answered 20 on the minimal shape).
+                        # ``"0"`` stays for the bound that really is
+                        # unrepresentable (an assumed-size ``*``).
+                        def _extent_text(d: Any) -> str:
+                            if d.upper is not None:
+                                return str(d.upper)
+                            if getattr(d, 'dim_expr', ''):
+                                return str(d.dim_expr)
+                            if d.lower is not None:
+                                return str(d.lower)
+                            return "0"
+                        extents = [_extent_text(d) for d in hdims]
                         sym.cpp_type = CppArrayType(element_type=elem_type, extents=extents)
 
     def _scope_name_for(self, hu: HirUnit) -> str:

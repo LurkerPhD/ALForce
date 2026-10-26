@@ -255,7 +255,19 @@ def run_config(fc: str, int8: bool, selected: list[str] | None,
     bd = build_dir(fc, int8, root)
     bd.mkdir(parents=True, exist_ok=True)
     bl = _blacklist()
-    skip = sorted(set(bl.get(fc, [])) | set(bl.get('common', [])))
+    # The blacklist is keyed by COMPILER (``gfortran`` / ``ifort``), by BUILD
+    # WIDTH (``i4`` / ``i8``), and by ``common`` for every configuration.
+    #
+    # The width axis is SEPARATE from the compiler one, not a qualifier on it:
+    # a case that hard-codes a default width is wrong at that width whichever
+    # compiler runs it — ``gap_dg_pr81509_1`` asserts ``kind(...) /= 4``,
+    # which F2018 16.9.72 makes true at i4 and false at i8 for BOTH
+    # compilers.  Spelling it ``gfortran_i8`` + ``ifort_i8`` would state one
+    # fact twice and leave a third compiler unhandled.
+    _width_key = 'i8' if int8 else 'i4'
+    skip = sorted(set(bl.get(fc, []))
+                  | set(bl.get(_width_key, []))
+                  | set(bl.get('common', [])))
     # An 8-byte configuration promotes REAL as well as INTEGER — the original
     # runner turned REAL8 and GFORTRAN_DP8 on for every i8 run, so REAL(DOUBLE)
     # stays 8 bytes under gfortran's -fdefault-real-8.  Without it the

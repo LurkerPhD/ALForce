@@ -72,7 +72,7 @@ ifort:        LEN=0                      LEN=0
 
 ---
 
-## C. 参考编译器自身失败 / 无可用 golden（7 个 stem / 14 条）
+## C. 参考编译器自身失败 / 无可用 golden（8 个 stem / 16 条）
 
 ### C1. `gap_dg_finalize_51` — 全 4 配置
 
@@ -163,6 +163,23 @@ ifort    参考: 2 项 Fail —
 **判定**：ifort 漏了 F2018 7.5.6.3(5)（函数结果 finalize）与
 7.5.6.3(1) 第二分句（可分配子对象 finalize）—— 恰是本轮修复的两条。
 ifort 参考的 golden 编码了它自己的缺陷。
+
+### C8. `gap_dg_repeat_7` — i4_ifort, i8_ifort
+
+**证据：两个参考都产不出可用输出。**
+
+用例是 `print *, repeat(z, huge(1_4))` —— `huge(1_4)` = 2147483647，所以结果是
+2 GiB 的字符串。
+
+```
+gfortran 参考: rc=0, stdout = 2147483649 字节 (2 GiB)
+ifort    参考: rc=174, stderr "forrtl: severe (174): SIGSEGV, segmentation fault occurred",
+               stdout 0 字节
+```
+gfortran 的输出大到不能逐字节比较（golden 本身 2 GiB），ifort 直接崩溃。
+两者都不构成可用的判据。
+
+**判定**：无可用 golden。
 
 ---
 
@@ -284,7 +301,7 @@ gfortran: 42   ← 未调用，保留组件默认值
 |---|---|---|---|
 | A 已修复 | 2 | 8 | — |
 | B 参考违反标准 | 4 | 8 | 无（我们已对齐标准） |
-| C 参考自身失败 | 7 | 14 | 无（无 golden） |
+| C 参考自身失败 | 8 | 16 | 无（无 golden） |
 | D 参考无输出/挂死 | 4 | 4 | D4 需黑名单条目 |
 | E 程序不合标准 | 2 | 6 | 无 |
 | F 需作者决定 | 1 | 2 | 见 F1 三选项 |

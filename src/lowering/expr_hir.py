@@ -11250,10 +11250,11 @@ def _char_ret_result_len_arg(name: str, raw_args: list,
     return _result_len_for_caller(name, raw_args, ctx)
 
 
-def _names_visible_in_caller(expr: Any, ctx: LowerContext) -> bool:
+def _names_visible_in_caller(expr: Any, ctx: LowerContext,
+                             callee: str = "") -> bool:
     """True when every NAME in *expr* is a non-dummy entity of this scope.
 
-    A CHARACTER length specifier is written in the CALLEE's scope, and its
+    A specification expression is written in the CALLEE's scope, and its
     leaves are normally the callee's dummies — which this caller must bind.
     A leaf may also be a module variable or a constant the callee's own
     module declares; the caller resolves the SAME spelling to a non-dummy
@@ -11263,30 +11264,46 @@ def _names_visible_in_caller(expr: Any, ctx: LowerContext) -> bool:
     the callee's entity and must not be emitted — a dummy of the same
     spelling is a different object, and an unresolved name would not compile.
 
-    NOT covered here: a leaf the callee declares LOCALLY designates the
-    callee's object, which is a different object whenever the same spelling
-    also resolves here.  That case never reaches this predicate — the
-    published-constant rename in ``_rewrite_len_spec`` (see
-    ``_callee_published_name``) answers it first, by naming the one file-scope
-    object both scopes share.  Measured (gap_dg_char_result_15): ``Get``'s
-    result length is ``LEN_TRIM(names(i))`` over the function's OWN ``names``
-    while the module — and therefore the caller ``fruity`` — has a PUBLIC
-    ``names`` with other elements; resolving the leaf here gave width 6
-    instead of 5 (" 6Mango" where gfortran writes " 5Mango", STOP 2).
+    *callee* names the procedure whose scope the expression was written in.
+    It is what makes the LOCALLY-declared case answerable: the symbol table
+    is name-keyed, so a name the callee declares for ITSELF still resolves
+    here (from the unit that declared it) even though no such object exists
+    at this call site.  Refusing it keeps the loud E030 rather than emitting
+    ``f2c::size<f2c_i4>(la)`` into a caller with no ``la``.
+
+    A callee-local that IS renderable here is the published PARAMETER: a
+    constant ``CharLenPass`` places at file scope under one identifier, so
+    both scopes denote the same object.  ``_callee_published_name`` answers
+    that rename, and it is asked BEFORE this test — a name it can rename is
+    visible, one it cannot is not (measured both ways: gap_dg_char_result_15's
+    ``LEN_TRIM(names(i))`` over the function's own PARAMETER ``names`` must
+    stay renderable, gap_dg_mapping_1's automatic ``la`` must not).
+
+    An ARRAY CONSTRUCTOR and its implied-DO are traversed, not skipped: their
+    elements and bounds are names like any other (``(/ (.TRUE., i=1,
+    size(la)) /)`` carries ``la`` two levels down).
     """
     from src.hir.nodes import (HirVariable as _HVc, HirArrayRef as _HARc,
                                HirSubstringRef as _HSRc,
                                HirMemberAccess as _HMAc,
                                HirFunctionCall as _HFCc,
                                HirBinaryOp as _HBOc, HirUnaryOp as _HUOc,
-                               HirCallArg as _HCAc)
+                               HirCallArg as _HCAc,
+                               HirArrayConstructor as _HACc,
+                               HirImpliedDo as _HIDc)
     gs = ctx.global_symbols
+    _callee_locals = set(
+        ((getattr(ctx, 'callee_local_array_dims', None) or {})
+         .get((callee or '').lower()) or {}).keys())
 
     def _ok(e: Any) -> bool:
         if e is None:
             return True
         if isinstance(e, _HVc):
             _nm = (e.name or "").lower()
+            if callee and _nm in _callee_locals \
+                    and _callee_published_name(callee, _nm, ctx) is None:
+                return False
             _s = gs.get(_nm)
             if _s is None or gs.is_dummy_param(_nm):
                 return False
@@ -11308,6 +11325,11 @@ def _names_visible_in_caller(expr: Any, ctx: LowerContext) -> bool:
             return _ok(e.left) and _ok(e.right)
         if isinstance(e, _HUOc):
             return _ok(e.operand)
+        if isinstance(e, _HACc):
+            return all(_ok(x) for x in (e.elements or []))
+        if isinstance(e, _HIDc):
+            return (all(_ok(x) for x in (e.body or []))
+                    and _ok(e.start) and _ok(e.end) and _ok(e.step))
         return True          # literals carry no names
 
     return _ok(expr)
@@ -11356,6 +11378,39 @@ def _callee_published_name(callee: str, name: str,
 _UNBOUND_DUMMY = object()
 
 
+def _rewrite_constructor_value(expr: Optional[HirExpr],
+                               bound_actual: Callable[[str], Optional[Any]],
+                               ctx: LowerContext,
+                               in_progress: Tuple[int, ...],
+                               allow_user_calls: bool,
+                               callee: str) -> Optional[HirExpr]:
+    """Rewrite one ARRAY-CONSTRUCTOR element — a VALUE, not a length term.
+
+    ``_rewrite_len_spec`` states the subset a LENGTH is built from, and that
+    subset is integer-valued: its literal arm admits only an INTEGER/REAL/
+    DOUBLE literal because a length is a number.  A constructor inside a
+    specifier is not a length — it is the array OPERAND of an inquiry over
+    the specifier's dummies (``character(f((/(.TRUE., i=1, size(la))/)))``)
+    — so its elements are ordinary values of any type, and the
+    length-oriented literal rule does not apply to them.
+
+    What an element DOES need is the one thing a caller-scope rendering owes
+    the callee: every reference to the callee's own names bound or refused.
+    That is ``_rewrite_len_spec``'s rule, right for every element whose
+    meaning does not depend on being a length (a name, arithmetic, a nested
+    inquiry); a form the length subset does not admit at all is kept AS
+    WRITTEN when every name in it resolves at this call site — the same
+    fallback the length path applies to an argument it cannot rewrite.
+    """
+    rewritten = _rewrite_len_spec(expr, bound_actual, ctx, in_progress,
+                                  allow_user_calls, callee=callee)
+    if rewritten is not None:
+        return rewritten
+    if _names_visible_in_caller(expr, ctx, callee):
+        return expr
+    return None
+
+
 def _rewrite_len_spec(expr: Optional[HirExpr],
                       bound_actual: Callable[[str], Optional[Any]],
                       ctx: LowerContext,
@@ -11388,7 +11443,9 @@ def _rewrite_len_spec(expr: Optional[HirExpr],
     """
     from src.hir.nodes import (HirFunctionCall as _HFC, HirCallArg as _HCA,
                                HirVariable as _HV, HirBinaryOp as _HBO,
-                               HirUnaryOp as _HUO, HirLiteral as _HLit)
+                               HirUnaryOp as _HUO, HirLiteral as _HLit,
+                               HirArrayConstructor as _HAC,
+                               HirImpliedDo as _HID)
 
     def _concat_len(op_expr: Any) -> Optional[HirExpr]:
         """``LEN(a//b)`` → ``LEN(a) + LEN(b)`` (F2018 16.9.60)."""
@@ -11601,7 +11658,7 @@ def _rewrite_len_spec(expr: Optional[HirExpr],
                              indices=[],
                              via_pointer=_vp,
                              cpp_type=getattr(expr, 'cpp_type', None))
-            if not _names_visible_in_caller(_bound_base, ctx):
+            if not _names_visible_in_caller(_bound_base, ctx, callee):
                 # A caller expression that is not a plain name (a call, a
                 # section) cannot head an ARRAYREF/SUBSTRING spelling here.
                 return None
@@ -11610,7 +11667,8 @@ def _rewrite_len_spec(expr: Optional[HirExpr],
                              indices=list(expr.indices or []),
                              cpp_type=getattr(expr, 'cpp_type', None))
             return None
-        if _base is None or not _names_visible_in_caller(_base, ctx):
+        if _base is None or not _names_visible_in_caller(_base, ctx,
+                                                        callee):
             return None
         if isinstance(expr, _HARs):
             _new_idx: List[Any] = []
@@ -11697,6 +11755,23 @@ def _rewrite_len_spec(expr: Optional[HirExpr],
         # what the source already states, not a property re-derived here.
         if not expr.is_intrinsic and not allow_user_calls:
             return None
+        if not expr.is_intrinsic:
+            # A user call is renderable at the CALL SITE only if this scope
+            # can name the procedure: a specification expression may call a
+            # PURE procedure of the host scope (F2018 7.5.2 / 8.5.8.2), and
+            # that procedure is visible here.  A call to something this
+            # translation does not know at this site — a generic INTERFACE
+            # name declared inside the callee's own body, reached through
+            # the callee's LOCAL array's extent (``la(size(yoagly(...)))``)
+            # — has no caller-scope spelling at all, and emitting it produced
+            # ``F2C_ABI_PROC(ugly)`` in a unit that never declared ``ugly``
+            # ("'ugly_' was not declared in this scope", measured:
+            # gap_dg_mapping_1).  Refusing keeps the loud E030 the path had
+            # before the extent became traversable.
+            _cname = (expr.name or '').lower()
+            if ctx.global_symbols is None \
+                    or ctx.global_symbols.get(_cname) is None:
+                return None
         new_args = []
         for a in expr.args:
             inner = a.expr if isinstance(a, _HCA) else a
@@ -11735,7 +11810,7 @@ def _rewrite_len_spec(expr: Optional[HirExpr],
                 # when every name in it resolves here and none of them is one
                 # of the callee's dummies; a name the caller does not have
                 # stays a loud refusal.
-                if not _names_visible_in_caller(inner, ctx):
+                if not _names_visible_in_caller(inner, ctx, callee):
                     return None
                 new_args.append(_HCA(expr=inner))
                 continue
@@ -11750,11 +11825,80 @@ def _rewrite_len_spec(expr: Optional[HirExpr],
         # expression is what the buffer is sized from.
         actual = bound_actual((expr.name or "").lower())
         if actual is None:
-            return None
+            # NOT one of the callee's dummies: a name of the callee's own
+            # scope used directly as a length term — the module variable in
+            # ``character(f(x) + c_size)``.  The rule is the one the LEN
+            # operand path already applies: kept AS WRITTEN when this call
+            # site resolves the spelling to an entity of its own.  That test
+            # is what makes the difference safe — a name the CALLEE declares
+            # locally resolves here too (the symbol table is name-keyed) and
+            # is refused by ``_names_visible_in_caller``, so this fallback
+            # cannot emit an object the caller does not have (measured:
+            # ``'la' was not declared in this scope``).  Without it the arm
+            # declined the whole specifier and the buffer kept the width-1
+            # default (measured: gap_dg_mapping_1).
+            if not _names_visible_in_caller(expr, ctx, callee):
+                return None
+            _nm = (expr.name or "").lower()
+            # RENAMED, not merely accepted: a name the callee declares for
+            # itself and that IS renderable here is the published PARAMETER,
+            # and the published identifier is the one object both scopes
+            # share.  Returning the node unchanged emitted the caller's
+            # same-spelled PUBLIC entity instead (measured:
+            # gap_dg_char_result_15's ``names``).
+            return _HV(name=(_callee_published_name(callee, _nm, ctx)
+                             or expr.name))
         if not (_hir_is_repeatable(actual, ctx)
                 or _is_pure_inquiry(actual, ctx)):
             return None
         return actual
+    if isinstance(expr, _HAC):
+        # An ARRAY CONSTRUCTOR standing in a specifier — the ordinary way one
+        # hands a scratch array to a pure inquiry, as in
+        # ``character(f((/(.TRUE., i=1, size(la))/)) + c_size)``.  Its
+        # elements are VALUES, not length terms, so each is rewritten by the
+        # value rule below; its implied-DO bounds still name the callee's
+        # locals and reach ``_local_array_inquiry`` through the ordinary
+        # argument path.  Not traversed, the constructor answered "visible"
+        # as a whole and ``size(la)`` was emitted into a caller with no
+        # ``la`` (measured: gap_dg_mapping_1, "'la' was not declared in this
+        # scope").
+        _elems: List[Optional[HirExpr]] = [
+            _rewrite_constructor_value(x, bound_actual, ctx, in_progress,
+                                       allow_user_calls, callee)
+            for x in (expr.elements or [])]
+        if any(x is None and y is not None
+               for x, y in zip(_elems, expr.elements or [])):
+            return None
+        return _HAC(elements=_elems, type_spec=expr.type_spec,
+                    type_spec_len=expr.type_spec_len)
+    if isinstance(expr, _HID):
+        # The implied-DO inside such a constructor: its BODY is a value list
+        # and its bounds are integer expressions.  Both are rewritten by the
+        # rule that fits them — the bounds by this one (they are lengths, and
+        # ``size(<callee local>)`` is exactly the inquiry
+        # ``_local_array_inquiry`` answers), the body by the value rule.
+        _body = [_rewrite_constructor_value(x, bound_actual, ctx, in_progress,
+                                            allow_user_calls, callee)
+                 for x in (expr.body or [])]
+        if any(x is None and y is not None
+               for x, y in zip(_body, expr.body or [])):
+            return None
+        _start = (_rewrite_len_spec(expr.start, bound_actual, ctx, in_progress,
+                                    allow_user_calls, callee=callee)
+                  if expr.start is not None else None)
+        _end = (_rewrite_len_spec(expr.end, bound_actual, ctx, in_progress,
+                                  allow_user_calls, callee=callee)
+                if expr.end is not None else None)
+        _step = (_rewrite_len_spec(expr.step, bound_actual, ctx, in_progress,
+                                   allow_user_calls, callee=callee)
+                 if expr.step is not None else None)
+        if (expr.start is not None and _start is None) \
+                or (expr.end is not None and _end is None) \
+                or (expr.step is not None and _step is None):
+            return None
+        return _HID(body=_body, var=expr.var, start=_start, end=_end,
+                    step=_step)
     return None
 
 
@@ -12985,6 +13129,65 @@ def _render_lowered_bound_actual(e: Optional[CppExpression]) -> Optional[str]:
     return e.name if isinstance(e, _Var) else None
 
 
+def _is_effect_free(ea: Any, ctx: LowerContext,
+                    callee: str = "") -> bool:
+    """True when re-emitting *ea* at the call site evaluates no USER call.
+
+    A result extent may be written over the callee's dummies
+    (``dimension r(size(v))``), and answering that extent needs the ACTUAL
+    this call binds to each dummy — an expression the argument list has
+    already lowered once.  Re-emitting it is free exactly when it holds no
+    user call: an intrinsic (``SIZE``, ``MAX``), arithmetic and references
+    read values and combine them.  ``_hir_is_repeatable`` asks a NARROWER
+    question — it also refuses every intrinsic outside the CHARACTER family,
+    because re-emitting one could re-run the user calls its operands hold;
+    ``_is_pure_inquiry`` covers the inquiry family alone.  A bound built from
+    a local array's own extent (``1 * MAX(7-1+1, 0)``) is neither, yet
+    evaluating it has no effect at all.
+
+    Every NAME must still resolve at this call site: the symbol table is
+    name-keyed, so a name the CALLEE declares for itself resolves here too
+    and must not be emitted (the same rule, and the same refusal, as
+    ``_names_visible_in_caller``).
+    """
+    from src.hir.nodes import (HirFunctionCall as _F, HirCallArg as _CA,
+                               HirVariable as _V, HirLiteral as _L,
+                               HirBinaryOp as _B, HirUnaryOp as _U,
+                               HirArrayRef as _AR, HirMemberAccess as _MA,
+                               HirArrayConstructor as _AC,
+                               HirImpliedDo as _ID)
+    if isinstance(ea, (_V, _L)):
+        return _names_visible_in_caller(ea, ctx, callee)
+    if isinstance(ea, (_B, _U)):
+        parts = ((ea.left, ea.right) if isinstance(ea, _B) else (ea.operand,))
+        return all(_is_effect_free(x, ctx, callee) for x in parts)
+    if isinstance(ea, (_AR, _MA)):
+        base = getattr(ea, 'target', None)
+        if base is None:
+            base = _V(name=getattr(ea, 'name', '') or '')
+        subs = [i for i in (getattr(ea, 'indices', None) or [])
+                if not isinstance(i, (list, tuple))]
+        return (_is_effect_free(base, ctx, callee)
+                and all(_is_effect_free(i, ctx, callee) for i in subs))
+    if isinstance(ea, _AC):
+        return all(_is_effect_free(x, ctx, callee)
+                   for x in (ea.elements or []) if x is not None)
+    if isinstance(ea, _ID):
+        return (all(_is_effect_free(x, ctx, callee)
+                    for x in (ea.body or []) if x is not None)
+                and all(_is_effect_free(b, ctx, callee)
+                        for b in (ea.start, ea.end, ea.step)
+                        if b is not None))
+    if isinstance(ea, _F):
+        if not getattr(ea, 'is_intrinsic', False):
+            return False              # a USER call may have any effect
+        return all(_is_effect_free(a.expr if isinstance(a, _CA) else a,
+                                   ctx, callee)
+                   for a in (ea.args or [])
+                   if (a.expr if isinstance(a, _CA) else a) is not None)
+    return False
+
+
 def _render_bound_actual(ea: Any, ctx: LowerContext,
                          callee_result_name: str = "") -> Optional[str]:
     """Render the actual bound to a callee dummy as a C++ expression string.
@@ -13022,7 +13225,17 @@ def _render_bound_actual(ea: Any, ctx: LowerContext,
         sym = ctx.global_symbols.get(name)
         return sym.cpp_name if (sym is not None and sym.cpp_name) \
             else name
-    if _hir_is_repeatable(ea, ctx):
+    # ``_is_pure_inquiry`` is the second half of the same question, and the
+    # length path already consults both (see the actual-binding arm of
+    # ``_rewrite_len_spec``): an INQUIRY over references computes a property
+    # of its operand and has no effect, so re-emitting one costs a register
+    # read.  Without it an extent written ``size(ugly(size(ia_ik1)))`` — the
+    # shape of an interface-declared result, asked through the very dummy it
+    # is bound to — was refused as "not repeatable" because SIZE is outside
+    # the CHARACTER family ``_hir_is_repeatable`` admits, and the caller kept
+    # its E030 refusal (measured: gap_dg_mapping_1).
+    if _hir_is_repeatable(ea, ctx) or _is_pure_inquiry(ea, ctx) \
+            or _is_effect_free(ea, ctx, callee_result_name):
         return _render_for_lvalue(lower_expr(ea, ctx))
     return None
 

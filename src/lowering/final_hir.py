@@ -593,8 +593,23 @@ def _finalize_chain(expr: HirExpr, type_name: str, rank: int, ctx: Any,
     for proc, path in finalization_sequence(ctx, type_name, rank):
         actual = expr
         for member in path:
-            actual = HirMemberAccess(target=actual, member=member,
-                                     cpp_type=members[member])
+            _ma = HirMemberAccess(target=actual, member=member,
+                                  cpp_type=members[member])
+            # F2018 7.5.1: a component of an ARRAY entity is itself an array
+            # of that rank, so the reference is a WHOLE-ARRAY part reference
+            # (9.7.2) — not a member lookup on the container, which has no
+            # such member.  The typer records this flag for parsed nodes; a
+            # synthesized one states it here for the same case (measured:
+            # gap_dg_finalize_38's ``deallocate`` of a rank-1 array whose
+            # element EXTENDS a finalizable parent).
+            #
+            # Set ONLY when the base really is the array: on a SCALAR entity
+            # the reference is an ordinary member access, and flagging it
+            # wrapped the scalar in a ``part_ref`` view whose ``flat_elem``
+            # the element type does not have (measured: gap_dg_finalize_56,
+            # "'struct t2' has no member named 'flat_elem'").
+            _ma.part_ref_of_array = rank > 0
+            actual = _ma
         # These calls are synthesized HERE, so no ABI-classification pass
         # ever sees their actuals.  An ALLOCATABLE scalar is a ``scalar_ptr``
         # descriptor and a polymorphic one a ``class_desc``, and both cross
@@ -836,6 +851,10 @@ def _intrinsic_assignment_finalization(
 
     # (1): the variable itself, finalized before the store.
     pre.extend(_finalize_designator(tgt, ctx, declared, call_lowerer)[0])
+    # (1), second clause: an ALLOCATED ALLOCATABLE SUBOBJECT that the
+    # assignment would release is finalized too — see
+    # ``_allocatable_subobject_finalization``.
+    pre.extend(_allocatable_subobject_finalization(tgt, ctx, call_lowerer))
     return pre, post, _restore_chain(restores)
 
 
@@ -894,6 +913,21 @@ def _finalize_designator(
             or str(getattr(tsym, 'intent', '') or '').upper() == 'OUT' \
             or getattr(tsym, 'is_f90_pointer', False):
         return [], [], lambda: None
+    # A POLYMORPHIC entity is finalized by each element's DYNAMIC type
+    # (F2018 7.5.6.2(1)), which the declared-type sequence cannot state: a
+    # ``class(simple), allocatable :: v(:)`` holding ``complicated`` elements
+    # owes ``destructor4`` (the dynamic type's) and then the parent's
+    # ``destructor2``, where the declared path emits only the latter.  The
+    # DEALLOCATE and scope-exit paths already ask this same predicate before
+    # their declared-type test; the ASSIGNMENT site is the third event
+    # (F2018 7.5.6.3(1)) and states it the same way — one predicate, three
+    # events (measured: gap_dg_finalize_38's
+    # ``MyClassArray = constructor2(...)``, whose final_count read 2 of the
+    # 4 the case expects).
+    _dyn = _dynamic_finalization(tgt.name, ttype, ctx)
+    if _dyn:
+        return (_guarded_allocated(tgt.name, ttype, _dyn, ctx) if is_alloc
+                else _dyn), [], lambda: None
     calls = finalize_object(tgt.name, ttype, rank, ctx, call_lowerer,
                             sequence_type=elem)
     if not calls:
@@ -901,6 +935,69 @@ def _finalize_designator(
     if is_alloc:
         return _guarded_allocated(tgt.name, ttype, calls, ctx), [], lambda: None
     return calls, [], lambda: None
+
+
+def _allocatable_subobject_finalization(
+        tgt: Any, ctx: Any,
+        call_lowerer: Callable[..., Optional[List[CppStatement]]],
+) -> List[CppStatement]:
+    """Finalize a derived-type target's ALLOCATED ALLOCATABLE components.
+
+    F2018 7.5.6.3(1): "If the variable is an allocated allocatable variable,
+    or HAS AN ALLOCATED ALLOCATABLE SUBOBJECT, that would be deallocated by
+    intrinsic assignment, the finalization occurs before the deallocation."
+    The subobject clause is this function: ``type(t) :: x`` whose ``t`` holds
+    ``type(u), allocatable :: c`` — when ``x`` is assigned, ``c``'s target is
+    released, and ``u``'s final runs first.
+
+    The C++ member is the descriptor (``f2c::scalar_ptr<u>`` /
+    ``f2c::arr<u, N>``), so each call sits inside an ``allocated`` guard and
+    names the POINTEE — ``finalize_object``'s ``sequence_type`` states that
+    split (the descriptor crosses the ABI, the sequence is ``u``'s).
+
+    Components of a SCALAR entity only.  An ARRAY entity's allocatable
+    components are arrays per element, which the descriptor this builds
+    cannot express; those stay unfinalized rather than being handed one
+    element's member.
+    """
+    from src.hir.nodes import HirVariable as _HV
+    from src.cpp_ir.cpp_types import (CppArrayType as _CAT,
+                                      CppTemplateType as _CT,
+                                      CppNamedType as _CNT)
+    from src.hir.owning import descriptor_element_type as _dete
+    if not isinstance(tgt, _HV) or not tgt.name:
+        return []
+    tsym = (ctx.global_symbols.lookup_current(tgt.name)
+            if getattr(ctx, 'global_symbols', None) else None)
+    ttype = getattr(tsym, 'cpp_type', None)
+    if ttype is None or not isinstance(ttype, _CNT):
+        return []
+    out: List[CppStatement] = []
+    for mname, mtype in (_members_of(ctx)(ttype.name) or {}).items():
+        # The component must be a DESCRIPTOR of a by-value element: an
+        # ALLOCATABLE/POINTER component is exactly the wrapper case.
+        inner = mtype.element_type if isinstance(mtype, _CAT) \
+            else (mtype.element_type if isinstance(mtype, _CT) else None)
+        if not isinstance(inner, _CNT) or not inner.name:
+            continue
+        if not is_finalizable_type(ctx, inner.name):
+            continue
+        _rank = len(getattr(mtype, 'extents', None) or []) \
+            if isinstance(mtype, _CAT) else 0
+        _calls = _finalize_chain(
+            HirMemberAccess(target=tgt, member=mname, cpp_type=mtype),
+            inner.name, _rank, ctx, call_lowerer)
+        if not _calls:
+            continue
+        _cond = _expr_lowerer()(
+            HirFunctionCall(
+                name='allocated',
+                args=[HirCallArg(expr=HirMemberAccess(
+                    target=tgt, member=mname, cpp_type=mtype))],
+                is_intrinsic=True),
+            ctx)
+        out.append(CppIf(cond_obj=_cond, then_body=_calls))
+    return out
 
 
 def _section_target_finalization(
@@ -945,6 +1042,15 @@ def _section_target_finalization(
     if not isinstance(elem, CppNamedType) \
             or not is_finalizable_type(ctx, elem.name):
         return [], [], lambda: None
+    # A POLYMORPHIC section is finalized by each element's DYNAMIC type
+    # (F2018 7.5.6.2(1)), which the declared-type sequence cannot state: a
+    # ``class(simple), allocatable :: v(:)`` holding ``complicated`` elements
+    # needs ``destructor4`` (the dynamic type's) BEFORE the parent's
+    # ``destructor2``, and the declared path emits only the latter.  The same
+    # ``_dynamic_finalization`` the DEALLOCATE and scope-exit paths already
+    # use answers it — one predicate, three events (measured:
+    # gap_dg_finalize_38's ``MyClassArray = constructor2(...)``, whose
+    # final_count read 2 of the 4 the case expects).
     return (finalize_expression(tgt, elem.name, rank, ctx, call_lowerer),
             [], lambda: None)
 

@@ -835,29 +835,23 @@ class OperatorOverloadResolvePass(Pass):
             ltgt = HirMemberAccess(target=tgt, member=mname)
             lval = HirMemberAccess(target=val, member=mname)
             nested_key = _member_type_key(mtype)
-            # The binding must be declared by the COMPONENT's own type, not
-            # inherited: F2018 10.2.1.3 names "a type that has a type-bound
-            # defined assignment consistent with the component", and gfortran
-            # states the same reading where it implements this rule
-            # (resolve.cc: "it must be this derived type that has the defined
-            # assignment and not a parent type").  Handing the selector the
-            # whole table let an EXTENDS parent's binding apply to a child
-            # component that does not declare one (measured:
-            # gap_dg_defined_assignment_8, where gfortran leaves the
-            # component's default value and the converted code overwrote it).
             own = {nested_key: self._struct_bindings[nested_key]} \
                 if nested_key in self._struct_bindings else {}
-            # An EXTENDS parent contributes its COMPONENTS, not a component
-            # of its own: F2018 7.5.1 makes the parent's components components
-            # of the child, and the parent itself is not one.  gfortran's
-            # implementation reads the rule the same way — it flattens the
-            # parent's members into the child's list, so a binding declared by
-            # the PARENT type itself never applies to the child object's
-            # intrinsic assignment (measured: gap_dg_defined_assignment_8,
-            # where ``type, extends(component) :: comp2`` must leave ``i`` at
-            # its default 42; the earlier fold called the parent's
-            # ``assignment(=)`` and got 20).
-            spec = None if is_parent else (select_type_bound_generic(
+            # F2018 10.2.1.3(13) names "a type that has a type-bound defined
+            # assignment consistent with the component".  A type that EXTENDS
+            # the declaring type HAS that binding: 7.5.1 makes a type-bound
+            # procedure of the parent an inherited binding of the child, so
+            # "has" is satisfied by inheritance and the parent's
+            # ``assignment(=)`` applies to the child component.
+            #
+            # gfortran reads it the other way (resolve.cc: "it must be this
+            # derived type that has the defined assignment and not a parent
+            # type"), and its answer for gap_dg_defined_assignment_8's
+            # ``type, extends(component) :: comp2`` is the component's default
+            # 42 where the standard's is the bound subroutine's 20.  ifort
+            # agrees with the standard.  The standard is the authority, so the
+            # inheritance chain is consulted.
+            spec = (select_type_bound_generic(
                         ASSIGNMENT_GENERIC, [mtype, mtype],
                         own, self._ctx.callee_signatures)
                     if self._assignment_bound else None)

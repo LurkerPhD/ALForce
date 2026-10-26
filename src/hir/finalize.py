@@ -140,16 +140,25 @@ def finalization_actions(
         comp_name, comp_rank = by_value_component(mtype)
         if comp_rank < 0:
             continue       # allocatable / pointer / array component: deferred
-        # A component of an ARRAY entity is itself an array of that rank
-        # (F2018 7.5.1), but its C++ member is one per ELEMENT — the array
-        # finalizer this rank would select expects a container of them.  The
-        # element-wise walk such an entity needs is not implemented, so the
-        # components of an array entity are left unfinalized rather than
-        # handed a pointer to the first element's member as if it were one.
-        if rank:
+        # F2018 7.5.1: a component of an ARRAY entity is itself an array of
+        # that rank.  So a by-value SCALAR component of a rank-N entity is a
+        # rank-N array of the component type, and the final that applies to
+        # it is the component type's rank-N final — not its scalar one.  That
+        # is the parent component's rule (7.5.6.2(2)(3)) for an array entity:
+        # ``deallocate`` of a rank-1 ``complicated`` runs ``destructor4`` and
+        # then the parent's rank-1 ``destructor2`` (measured:
+        # gap_dg_finalize_38, whose final_count read 1 where the case expects
+        # 2 — STOP 161).
+        #
+        # A component that is ITSELF an array (``comp_rank > 0``) would be a
+        # rank ``rank + comp_rank`` view inside each element, which the
+        # descriptor this walks cannot express; those stay unfinalized rather
+        # than being handed a pointer to one element's member.
+        if rank and comp_rank > 0:
             continue
+        comp_entity_rank = rank if rank else comp_rank
         for proc, path in finalization_actions(
-                comp_name, comp_rank, finals_of, members_of, proc_rank,
+                comp_name, comp_entity_rank, finals_of, members_of, proc_rank,
                 proc_is_elemental, _seen + (name,)):
             actions.append((proc, (member,) + path))
     return actions

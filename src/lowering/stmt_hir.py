@@ -1007,10 +1007,23 @@ def _lower_func_ret_call(stmt: HirAssignment, ctx: LowerContext) -> Optional[Lis
         # with Fortran's whole-array value-conversion semantics.
         # The LHS is the TARGET's own rendered reference (``tgt``), which
         # carries the module qualification a bare Fortran name loses.
-        return [CppExprStmt(expr_obj=CppBinaryOp(
+        _stmts: List[CppStatement] = [CppExprStmt(expr_obj=CppBinaryOp(
             left=(tgt if isinstance(tgt, CppExpression)
                   else CppVariableRef(name=target_name)),
             op=" = ", right=call_expr))]
+        # F2018 7.5.6.3(5): a nonpointer FUNCTION RESULT is finalized after
+        # execution of the innermost executable construct containing the
+        # reference — here, after the store that consumed it.  The temporary
+        # buffer IS that result, so it owes the same finalization every other
+        # result temporary does (``_finalize_result_temporaries`` states the
+        # same rule for the value path).
+        from src.lowering.final_hir import _dynamic_finalization
+        _buf_t = getattr(stmt.value, 'cpp_type', None)
+        if _buf_t is not None:
+            _fin = _dynamic_finalization(call_expr.name, _buf_t, ctx)
+            if _fin:
+                _stmts.extend(_fin)
+        return _stmts
     return [CppExprStmt(expr_obj=call_expr)]
 
 def _rename_ret_target(stmt: HirAssignment, tgt: CppExpression, ctx: LowerContext) -> CppExpression:

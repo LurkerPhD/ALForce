@@ -25,6 +25,7 @@
         "equivalence_14",
         "format_pe",
         "function_no_arg",
+        "gap_dg_pr107680",
         "hollerith",
         "intrinsics_extra",
         "intrinsics_iargc_getarg",
@@ -48,7 +49,9 @@
     ],
     "ifort": [
         "gap_unit5_cpp_stdin",
-        "gap_dg_findloc_3"
+        "gap_dg_findloc_3",
+        "gap_dg_do_1",
+        "gap_dg_assumed_rank_21"
     ],
     "common": [
         "addIntSize",

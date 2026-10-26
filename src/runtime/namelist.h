@@ -2899,6 +2899,26 @@ inline void place(Target& target, const char* p, size_t n) {
         start = i + 1;
     }
     const size_t cap = target.capacity();
+    // F2018 12.3.2.2: "The number of characters to be written shall not
+    // exceed the length of the record."  A namelist group larger than the
+    // character variable it is written into is therefore an ERROR, not a
+    // silent truncation.
+    //
+    // The truncation made the failure surface far from its cause: the caller
+    // READS the group back from a half-written record, so the damage appears
+    // at an unrelated assertion (measured: gap_dg_namelist_69 at -i8, whose
+    // 1204-character group went into a 1000-character record and failed at
+    // `if (j(1)%c1 /= 36001) STOP 21`).
+    //
+    // ``runtime_error`` is the runtime's own diagnostic, not a STOP
+    // statement, and it exits with the NATIVE compiler's status for this
+    // shape (gfortran 2, ifort 24 — see its own comment).  gfortran reports
+    // "Fortran runtime error: End of record" for exactly this case, so the
+    // two agree in kind and in status.
+    if (rec.size() > cap) {
+        f2c::runtime_error("End of record (a NAMELIST group was written into "
+                           "a character variable shorter than the group)");
+    }
     std::memset(target.data(), ' ', cap);
     if (rec.size() < cap) rec.append(cap - rec.size(), ' ');
     std::memcpy(target.data(), rec.data(), cap);

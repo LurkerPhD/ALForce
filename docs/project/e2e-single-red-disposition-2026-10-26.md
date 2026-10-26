@@ -257,7 +257,7 @@ gfortran: [111]     ifort: [111]     （两者一致）
 ```
 **判定**：用例本身不合标准。我们按「第一个 ac-value 定长度」处理，与 gfortran 一致。
 
-### E3. `gap_dg_namelist_69` — i8_gfortran, i8_ifort
+### E3. `gap_dg_namelist_69` [i8_*] 与 `gap_dg_namelist_53` [i8_ifort]
 
 **条款** F2018 **12.3.2.2**：
 > "A record of an internal file becomes defined by writing the record. If the
@@ -279,34 +279,41 @@ gfortran 是 11/20 列左对齐）。
 **证据：参考也这么认为。** gfortran 参考在 i8 下 rc=2、
 `Fortran runtime error: End of record` —— 它同样认定这是错误并终止。
 
-**判定**：用例违反了「写入字符数不得超过记录长度」。i4 下组更短、装得下，
-所以 i4 两个配置 PASS。
+**判定**：两个用例都违反了「写入字符数不得超过记录长度」。i4 下组更短、
+装得下，所以 i4 两个配置 PASS。i8 下：
 
-**与 `gap_dg_namelist_53` 的冲突（这是关键，也是最需要你裁定的一条）。**
+- `namelist_69`（1204 → 1000）**两个 i8 配置都红**（gfortran 侧我们与参考
+  都报错但参考 rc=2、我们 rc=2 —— 见下方「已按与权威对齐修正」）；
+- `namelist_53`（32 → 30）**i8_ifort 红**，i8_gfortran 绿。
 
-我曾按 12.3.2.2 把 `place()` 从静默截断改成报错。实测结果：**它救不了
-`namelist_69`，却弄坏了 `namelist_53`。**
+要变绿只能改用例的 `str` 长度 —— **需要你定**。
 
+**已按「与权威对齐」修正。** F2018 12.3.2.2 是明文,所以
+`_nml_internal::place()` 的静默截断是转译器缺陷,已改为报告运行时错误
+(`f2c::runtime_error`,即运行时的诊断而非 STOP 语句 —— 它退出时使用各参考
+编译器自己的状态码:gfortran 2 / ifort 24)。
+
+**为什么不是 `std::abort()`**:比较器把 signal 死视为永远 DIFF
+(`f2c_diff.run_exe` 里 `p.returncode < 0` 直接判失败),而正常非零退出在
+参考自己失败时不作为判据。所以只有「正常退出 + 非零码」这一种形式能与
+参考的 `End of record` 行为对齐。
+
+**代价,以及为什么接受**:`gap_dg_namelist_53 [i8_ifort]` 从 PASS 变 DIFF。
+它原来的 PASS 恰好建立在那个不合标准的截断上(32 字符组截断到 30 字符
+记录,截出来的文本正是用例期望的,且与 ifort 参考逐字节相同)。保它
+就是用不合标准换 PASS —— 规则不允许。
+
+**收益**:`gap_dg_namelist_53 [i8_gfortran]` 从 DIFF 变 **PASS** ——
+gfortran 参考对这个形状报 `End of record` 并退出 2,我们现在也报错退出 2,
+两者一致。这是「与权威对齐」的直接结果。
+
+按配置实测(`--filter namelist_`,24 条):
 ```
-                    溢出量         gfortran        ifort          我们（截断）
-namelist_53 i8_ifort  32 → 30     rc=2 End of rec  rc=0 输出正确   PASS
-namelist_69 i8        1204 → 1000 rc=2 End of rec  挂死 >870s     STOP 21/22
+i4_gfortran  6/6 PASS
+i4_ifort     6/6 PASS
+i8_gfortran  6/6 PASS   ← namelist_53、namelist_69 在这两个配置下从未 PASS 过
+i8_ifort     4/6        ← namelist_53 DIFF(上面那条代价)、namelist_69 参考挂死
 ```
-
-两个用例对同一行为有**相反的需求**：
-
-- `namelist_53` 的 PASS 恰好建立在「静默截断」上 —— 它截断后剩下的文本正是用例
-  期望的，且与 ifort 参考逐字节相同。
-- `namelist_69` 的 i8 只有在「报错」时才与 gfortran 一致，但它同时会让
-  `namelist_53` 变红（gate 实测 1154 → 1152，多出的两条正是
-  `namelist_53 [i8_ifort]` 与 `namelist_69 [i8_gfortran]`）。
-
-标准在这里**有**明文（12.3.2.2），所以严格按「与权威对齐」应当报错；代价是
-`namelist_53` 的一个 PASS。而那个 PASS 本身来自与 ifort 的一致，不是我们从
-标准推出的。
-
-**当前状态**：改动已**撤回**（`src/runtime/namelist.h` 与已提交版本一致），
-gate 回到 1154 PASS。这条留给作者在两条用例之间取舍。
 
 ---
 

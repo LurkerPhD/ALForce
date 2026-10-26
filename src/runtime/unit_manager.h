@@ -1641,6 +1641,19 @@ public:
         if (unit == internal_unit_number) return internal_io_transfer_fp(unit);
         FILE* fp = get_fp(unit);
         if (fp) return fp;
+#ifdef F2C_COMPILER_IFORT
+        // A NEGATIVE unit that is not the defined-I/O frame is not a
+        // connection, and ifort's transfer to one goes to the preconnected
+        // OUTPUT rather than being refused — `write(unit=-1,fmt=*,iostat=j)
+        // "Hello"` prints " Hello" and sets j=0 (asked of ifort 2021.4
+        // directly; no `fort.-1` file is created either).  The same unit is
+        // still not a valid OPEN target (ifort answers 32 for
+        // `open(unit=-11,...)`) and INQUIRE(UNIT=-42) is false, so this is a
+        // property of the TRANSFER path only, which is why it lives here.
+        // gfortran rejects the statement at COMPILE time ("UNIT number in
+        // statement must be non-negative"), so its branch keeps the refusal.
+        if (unit < 0) return stdout;
+#endif
         // Unit 0 is the preconnected error unit and is not implicitly
         // renamable; every other preconnected unit already answered above.
         if (unit <= 0) return nullptr;

@@ -3336,7 +3336,15 @@ struct write_builder {
         // leaves behind, so the next BACKSPACE returns THIS record rather
         // than stepping back onto the (now stale) end-of-file record.
         if (unit_num > 0) U.get_info(unit_num).eof_read_pending = false;
-        if (fp && unit_num > 0 && !U.can_write(unit_num))
+        // Ask about the unit the TRANSFER resolved to.  A negative unit is
+        // not a connection of its own under ifort (``get_transfer_fp`` sends
+        // it to the preconnected output — see the note there), and the old
+        // ``unit_num > 0`` guard skipped the access check for exactly the
+        // units that never got one, leaving gap_dg_negative_unit's
+        // ``write(unit=-1)`` refused later with 47.
+        if (fp && unit_num != internal_unit_number
+                && !U.can_write(unit_num)
+                && !(unit_num < 0 && U.can_write(6)))
             write_error = true;
         if (_suppressed && active_batched_write && active_batched_write != this)
             active_batched_write->_flush_batched();
@@ -5209,8 +5217,18 @@ struct write_builder {
             return;
         }
         if (!fp) { write_error = true; iostat_ptr.assign(5007); return; }
-        // Check write access
-        if (!U.can_write(unit_num)) {
+        // Check write access.  Asked of the unit the TRANSFER resolved to,
+        // not of the spelling: a negative unit is not a connection of its
+        // own on this compiler (``get_transfer_fp`` sends it to the
+        // preconnected output, see the note there), so ``can_write(unit_num)``
+        // found no such open unit and refused a transfer the reference
+        // performs — measured: gap_dg_negative_unit's ``write(unit=-1)``,
+        // which printed nothing and reported 47 where ifort prints " Hello"
+        // and reports 0.  A unit that IS a connection keeps its own answer;
+        // only the unresolved case falls back to the stream's.
+        if (unit_num != internal_unit_number
+                && !U.can_write(unit_num)
+                && !(unit_num < 0 && U.can_write(6))) {
             write_error = true;
             // Compiler-specific iostat values: gfortran uses 5007, ifort uses 47
 #ifdef F2C_COMPILER_IFORT
@@ -5891,8 +5909,19 @@ template<typename U, std::enable_if_t<std::is_integral_v<U>
 inline write_builder write(U unit) {
     if (unit == internal_unit_number)
         return write(static_cast<int>(internal_unit_number));
+    // A NEGATIVE unit is not "too large" — it is a unit number the transfer
+    // path answers differently than the range test assumes.  Under ifort such
+    // a transfer reaches the preconnected output (see ``get_transfer_fp``),
+    // so it must be forwarded to the int path instead of refused with 5005;
+    // the reference test's own UNIT is an INTEGER(8) under -i8, which is how
+    // this overload came to be the one that ran (measured:
+    // gap_dg_negative_unit i8, where the i4 config already passed).
     if (unit >= 0 && (long long)unit <= 0x7fffffffLL)
         return write(static_cast<int>(unit));
+#ifdef F2C_COMPILER_IFORT
+    if (unit < 0)
+        return write(static_cast<int>(unit));
+#endif
     write_builder b(nullptr, -1);
     b._rejected = true;
     b._reject_code = 5005;

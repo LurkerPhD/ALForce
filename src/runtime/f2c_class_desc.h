@@ -1449,6 +1449,33 @@ inline size_t poly_first_elem_len(const A& a) {
 //     Only that declared-type surface is conditional on ``T``: the layout,
 //     every shape accessor and every tag operation are identical, so a
 //     rank-erased ``class(*)`` descriptor still binds either form.
+// The DYNAMIC type a value's elements have, as the array descriptor states
+// it — what an UNLIMITED polymorphic (``class(*)``) array takes from its
+// source (F2018 10.2.1.3 with 7.3.2.2: the allocatable takes expr's bounds,
+// and every element of an unlimited polymorphic array is expr's dynamic
+// type).
+//
+// A POLYMORPHIC source states it on its own descriptor, and that is the only
+// answer that survives a dynamic type the C++ type does not name (an
+// extension stored in a ``class(t)`` array).  Every other array states it
+// through its element type, because a value only ever has the type it was
+// declared with — the same rule ``class_desc::operator=(const T&)`` follows.
+template<typename A, typename = void>
+struct poly_states_tag : std::false_type {};
+template<typename A>
+struct poly_states_tag<A, std::void_t<decltype(
+    std::declval<const A&>().type)>> : std::true_type {};
+
+template<typename A>
+inline const poly_type* poly_source_tag(const A& src) {
+    if constexpr (poly_states_tag<std::decay_t<A>>::value) {
+        if (src.type != nullptr) return src.type;
+    }
+    using E = std::remove_cv_t<std::remove_reference_t<
+        decltype(poly_first_ref(poly_arr_of(src)))>>;
+    return tag_of<E>();
+}
+
 template<int N, typename T = void>
 struct poly_array {
     void* _data = nullptr;
@@ -2285,6 +2312,35 @@ struct poly_array {
         r.len = len;
         r.owns = false;
         return r;
+    }
+
+    // ``v(:) = value_array`` on an UNLIMITED polymorphic (``class(*)``)
+    // array.  The target has no declared element type to say what its
+    // elements are, so the DYNAMIC type comes from the SOURCE — which is
+    // exactly F2018 10.2.1.3: an allocatable variable is allocated with
+    // expr's bounds and, being unlimited polymorphic, takes expr's dynamic
+    // type as well (7.3.2.2 makes every element that type).
+    //
+    // A source that is ITSELF a polymorphic array states its tag on the
+    // descriptor; anything else states it by its C++ element type, which is
+    // that value's type.  Both answers are read here rather than assumed, so
+    // a ``class(*)`` target takes an extension's storage whole instead of
+    // slicing it to a guessed declared type.
+    //
+    // Without this arm the call had no candidate at all — the arm below is
+    // gated on a NON-void element, and the nullary ``poly_array`` copy
+    // assignment takes only a same-typed source (measured:
+    // gap_dg_pr84869's ``allocate(z, source=f())`` with
+    // ``class(*), allocatable :: z(:)`` and an array-valued
+    // ``class(t), allocatable`` result, "no match for 'operator='
+    // (f2c::poly_array<1, void> and f2c::poly_array<1, t>)").
+    template<typename A, typename U = T,
+             std::enable_if_t<std::is_void_v<U>, int> = 0,
+             std::enable_if_t<!std::is_same_v<std::decay_t<A>,
+                                              poly_array>, int> = 0>
+    poly_array& operator=(const A& src) {
+        assign_from(src, poly_source_tag(src));
+        return *this;
     }
 
     // ``v(:) = value_array`` — intrinsic assignment from a TYPED array into

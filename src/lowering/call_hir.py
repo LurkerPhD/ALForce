@@ -1667,8 +1667,25 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
             # overload takes the ADDRESS of its argument, which for a
             # ``T*`` value is the address of a temporary pointer (measured:
             # the callee read the stack slot as its first element).
-            call_args.append(CppMethodCall(target=arg_expr, method="data",
-                                           args=[]))
+            #
+            # The ELEMENTS, not just the base pointer: a dummy that binds a
+            # bare pointer can only be associated with a SIMPLY CONTIGUOUS
+            # actual (F2018 15.5.5.2), and whether a pointer's target is
+            # contiguous is a RUN-TIME fact — ``p => tgt(::2,::2)`` records
+            # per-dimension steps no declaration states.  ``pointer_actual_elems``
+            # owns that decision and yields a rank-1 value in array element
+            # order; taking ``.data()`` of it gives the same pointer as the
+            # association's own for a contiguous one and the packed
+            # temporary's otherwise.  Handing over ``p.data()`` made the
+            # callee walk the dense run from the association's first element
+            # (measured: gap_dg_internal_pack_13's ``call bar(p)`` with
+            # ``type(t) :: x(*)``, which printed 1 5 9 13 where the
+            # reference's internal pack gives 1 9 3 11).
+            call_args.append(CppMethodCall(
+                target=CppFunctionCall(name=_rn("PTR_ARRAY_ACTUAL_ELEMS"),
+                                       args=[arg_expr]),
+                method="data",
+                args=[]))
             n_present_visible += 1
             continue
         # A POINTER dummy bound to a POINTER actual: both denote a

@@ -1592,6 +1592,13 @@ FORTRAN_INTRINSIC_TO_C = {
     # to an array actual, and the section binder of a pointer assignment).
     "PTR_ARRAY_VIEW": "f2c::ptr_array_view",
     "PTR_ARRAY_BIND_SECTION": "f2c::ptr_array_bind_section",
+    # A POINTER association handed to a dummy that binds its ELEMENTS (an
+    # assumed-size or explicit-shape array): the elements in array element
+    # order, through the association's own storage when it is contiguous and
+    # a dense copy when it is not (F2018 15.5.5.2 — a non-simply-contiguous
+    # actual is associated through a temporary, and a pointer's contiguous-
+    # ness is a run-time fact).
+    "PTR_ARRAY_ACTUAL_ELEMS": "f2c::pointer_actual_elems",
     # The same statement where the section is a DESIGNATOR rather than a
     # value: ``p => a(lo:hi:st)`` associates with the SECTION, not with the
     # dense temporary its value form materializes (F2018 9.7.1 R927).

@@ -5581,6 +5581,18 @@ public:
             if (_step[d] != 0 && --k == 0) return _cnt[d];
         return 0;
     }
+    // The k-th (1-based) KEPT dimension's ELEMENT STEP, in the parent's
+    // elements — the companion of ``section_extent`` and the same walk, so a
+    // reader that needs the section's SHAPE and its ASSOCIATION reads one
+    // convention.  A consumer that records the section as a pointer's
+    // association needs both: the extents alone describe a DENSE run, and a
+    // strided section is not one (``tgt(::2,::2)`` visits every other column
+    // and every other row, two parent elements and eight apart).
+    int section_step(int k) const {
+        for (int d = 0; d < R; ++d)
+            if (_step[d] != 0 && --k == 0) return _step[d];
+        return 0;
+    }
 
     // ── Lazy-expression protocol ──────────────────────────────────────
     // What the lazy nodes above call, and what a fused operator= walks.
@@ -6406,6 +6418,18 @@ inline void ptr_array_bind_sec_designator(ptr_array<T>& p,
     p.lb_ = 1;
     for (int k = 0; k < 7; ++k) p.lbs_[k] = 1;
     p.set_shape(rank, _e);
+    // The PER-DIMENSION steps are part of the association (F2018 9.7.1
+    // R927: the pointer walks the section, it does not gather it).  The flat
+    // ``stride_`` above answers only for a rank-1 association — it is the
+    // distance between the FIRST two elements — and a rank-N section's
+    // dimensions are not one run: ``tgt(::2,::2)`` visits every other
+    // element of a column and then skips two columns, so its dimension 1
+    // step is the parent's stride TIMES the section's.  Recording just the
+    // flat step made every element walk read a dense run at that step
+    // (measured: gap_dg_internal_pack_13's ``p => tgt(::2,::2)``, whose
+    // ``p%i`` printed 1 9 2 10 where the reference prints 1 9 3 11).
+    for (int k = 0; k < rank && k < 7; ++k)
+        p.steps_[k] = target.section_step(k + 1);
 }
 
 // The same association written as a BRACE SECTION: ``p => a(lo:hi)`` lowers
@@ -6434,6 +6458,38 @@ inline void ptr_array_bind_section(
     // A section's own bounds default to 1 (F2018 9.7.1.1).
     p.lb_ = 1;
     p.set_shape(1, &target._count);
+}
+
+// ── A POINTER association handed to a dummy that binds its ELEMENTS ──────
+//
+// An assumed-size or explicit-shape array dummy is associated with the
+// actual's elements DIRECTLY only when the actual is simply contiguous
+// (F2018 15.5.5.2); otherwise the processor associates it through a
+// contiguous temporary.  A POINTER's target is exactly such an actual, and
+// whether it is contiguous is a RUN-TIME fact (``p => tgt(::2,::2)`` records
+// per-dimension steps no declaration states), so the decision belongs here
+// rather than at the call site.
+//
+// ONE return type, because the call site cannot branch on it: the elements
+// in array element order are a rank-1 ``arr`` either way — a NON-OWNING view
+// over the association's own storage when it is contiguous, an owning dense
+// copy when it is not.  The value is a prvalue at the call site, so it lives
+// for exactly the full call expression, which is the lifetime the temporary
+// needs.
+//
+// Measured: gap_dg_internal_pack_13's ``call bar(p)`` with
+// ``type(t) :: x(*)`` — the callee read the dense run from the association's
+// first element (1 5 9 13) where gfortran's internal pack gives
+// 1 9 3 11.
+template<typename T>
+inline arr<T, 1> pointer_actual_elems(const ptr_array<T>& p) {
+    if (p.size() == 0) return arr<T, 1>();
+    if (p.contiguous()) {
+        arr<T, 1> v(const_cast<T*>(p.data()),
+                    std::array<int, 1>{static_cast<int>(p.size())});
+        return v;
+    }
+    return p.to_arr();
 }
 
 // Fortran array pointer to a WHOLE section of every dimension

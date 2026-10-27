@@ -177,17 +177,33 @@ struct is_array_descriptor : std::false_type {};
 // ``character(len=*) :: a(:)`` dummy — the walk read TWO CHARACTERS of
 // ``a`` as two one-character elements, so ``res`` came back as
 // ``[' ', ' ', 'e', 'g']`` where gfortran makes ``['ab','cd','ef','gh']``.
-template <typename T>
+template <typename T, typename...>
 struct ac_materializes_first : std::false_type {};
-template <>
-struct ac_materializes_first<fstrs_view> : std::true_type {};
+template <typename... Rest>
+struct ac_materializes_first<fstrs_view, Rest...> : std::true_type {};
+
+//: Does *T* declare the section marker ``_f2c_is_array_section``?  Such an
+//: operand is an array VALUE whose ``data()`` is only the flat buffer when
+//: the section is UNIT-STRIDE — the container asserts exactly that, because a
+//: strided section's elements are not one contiguous run.  A REVERSED section
+//: (``c(3:2:-1,:)``, negative step) therefore aborted inside ``data()``:
+//: measured on gap_dg_array_initializer_2's
+//: ``d = reshape((/c(3:2:-1,:)/),(/2,3/))``.  It must go through
+//: ``to_arr()``, the runtime's one element-materialization hook, so it is
+//: excluded below exactly as ``ac_materializes_first`` excludes its members.
+template <typename T, typename = void>
+struct ac_is_section_shape : std::false_type {};
+template <typename T>
+struct ac_is_section_shape<T, std::void_t<decltype(
+    std::decay_t<T>::_f2c_is_array_section)>> : std::true_type {};
 
 template <typename V>
 inline constexpr bool is_ac_array_value_v =
     (is_array_like<std::decay_t<V>>::value
      || is_array_descriptor<std::decay_t<V>>::value) &&
     !is_ac_char_scalar<std::decay_t<V>>::value &&
-    !ac_materializes_first<std::decay_t<V>>::value;
+    !ac_materializes_first<std::decay_t<V>>::value &&
+    !ac_is_section_shape<std::decay_t<V>>::value;
 
 // ``ac_value_data`` / ``ac_value_count`` are declared in f2c_implied_do.h —
 // the header whose dispatcher asks the question — so that a container knows

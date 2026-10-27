@@ -45,11 +45,24 @@ template<typename... Ts> struct is_tuple<std::tuple<Ts...>> : std::true_type {};
 // its characters.
 template<typename T, typename = void>
 struct is_ac_array_value : std::false_type {};
+//: Does *T* declare the section marker?  A section's ``data()`` is its flat
+//: buffer only when the section is UNIT-STRIDE (the container asserts exactly
+//: that); a REVERSED section (``c(3:2:-1,:)``) has no contiguous run and
+//: aborted there (measured: gap_dg_array_initializer_2's
+//: ``reshape((/c(3:2:-1,:)/),(/2,3/))``).  It must materialize through
+//: ``to_arr()``, so it is excluded from this walk.
+template<typename T, typename = void>
+struct _ac_is_section : std::false_type {};
+template<typename T>
+struct _ac_is_section<T, std::void_t<decltype(
+    std::decay_t<T>::_f2c_is_array_section)>> : std::true_type {};
+
 template<typename T>
 struct is_ac_array_value<T, std::void_t<
     decltype(std::integral_constant<int, std::decay_t<T>::_f2c_rank>{}),
     decltype(std::declval<const T&>().data()),
-    decltype(std::declval<const T&>().capacity())>> : std::true_type {};
+    decltype(std::declval<const T&>().capacity())>>
+    : std::bool_constant<!_ac_is_section<T>::value> {};
 
 //: The TYPED element pointer and element count of an array-shaped ac-value.
 //:

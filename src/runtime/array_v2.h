@@ -5450,6 +5450,14 @@ inline bool _sec_overlaps(T* ap, const int* aoff, const int* astep,
 template<typename T, int R>
 class arrs_section {
 public:
+    //: This operand IS a section (F2018 9.5.3.2: a section is an array of its
+    //: own rank), which the runtime's one section predicate reads.  It matters
+    //: to ``ac_values``: an array-constructor ac-value that is a section must
+    //: go through ``to_arr()`` rather than ``data()``, because ``data()`` is
+    //: only the flat buffer for a UNIT-STRIDE section — a reversed one
+    //: (``c(3:2:-1,:)``) has no contiguous run and ``data()`` asserts exactly
+    //: that (measured: gap_dg_array_initializer_2 aborted there).
+    static constexpr bool _f2c_is_array_section = true;
     arrs_section(T* base, const int* off, const int* step, const int* cnt,
                  const int* ext)
         : _p(base) {
@@ -5937,7 +5945,6 @@ private:
     T* _p;
     int _off[R], _step[R], _cnt[R], _ext[R];
 };
-
 // A LAZY section expression (``sec / 2``, ``sec * a / b``), carried so the
 // assignment that consumes it can do one fused read-modify-write pass.
 //

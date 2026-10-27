@@ -32,6 +32,8 @@ from src.hir.nodes import (
     HirVariable, HirVariable as _HirVar,
 )
 from src.hir.bindings import bound_target
+from src.hir.bound_dummies import (IfaceDummy,
+                                   bound_call_params as _bound_call_params)
 from src.hir.dim_expr import cpp_name_of
 from src.hir.keyword_args import associate_actuals
 from src.lowering.expr_hir import (lower_expr, LowerContext, resolve_rename,
@@ -3335,54 +3337,20 @@ def _lower_component_call(stmt: HirCall,
     return [call_stmt]
 
 
-class _IfaceDummy:
-    """One dummy of an INTERFACE procedure, as the call rules read it.
-
-    ``passed_object_dummy`` matches a ``PASS(arg-name)`` spec against the
-    dummy NAMES of the reached procedure, and the keyword reorder asks which
-    dummies are OPTIONAL — a named actual may skip one, and its slot must
-    still be passed as null (F2018 15.5.2.12).  A callee this conversion has
-    no signature for — every DEFERRED binding, and every procedure POINTER
-    variable, which no unit defines — states its dummies only in the
-    interface (F2018 15.4.3.2), which is what ``ctx.iface_param_types``
-    records.
-    """
-
-    __slots__ = ("name", "is_optional", "is_assumed_char")
-
-    def __init__(self, name: str, is_optional: bool = False,
-                 is_assumed_char: bool = False) -> None:
-        self.name = name
-        self.is_optional = is_optional
-        #: The ABI question ``_build_call_args`` asks every dummy whose
-        #: actual is a CHARACTER: an assumed-length (``LEN=*``) dummy owes a
-        #: hidden length slot.  An interface states it like any declaration,
-        #: so a delegated dummy answers from the interface rather than
-        #: defaulting to "no length", which would pass none and let the
-        #: callee read the next slot as a length.
-        self.is_assumed_char = is_assumed_char
+#: The dummy record of an INTERFACE procedure, and the reached procedure's
+#: dummy list, are ``hir.bound_dummies``': the passed-object rule is asked by
+#: two layers (this one, which splices the object in, and
+#: ``operator_overload_resolve``, which decides WHICH operand a type-bound
+#: defined assignment's reference goes through), and passes may not import
+#: lowering.  Aliased here because the two names are read throughout this
+#: module.
+_IfaceDummy = IfaceDummy
 
 
 def bound_call_params(target: str, binding: Any,
                       ctx: LowerContext) -> List[Any]:
-    """The reached procedure's dummy list, for the passed-object rule.
-
-    The callee's own signature is the answer when this conversion has one.
-    A DEFERRED binding (``procedure (iface) :: name``) has no target
-    procedure at all — the implementor is chosen at run time — so its
-    interface's dummy list is the only declaration of the dummies, and
-    without it no passed-object slot was injected at all (measured:
-    ``this%square(x)`` emitted ``square_(x)``, one argument short).
-    """
-    params = list((_calsig(ctx, target) or {})
-                  .get("params") or [])
-    if params:
-        return params
-    iface = (getattr(binding, 'iface', '') or '') if binding is not None else ''
-    if not iface:
-        return params
-    decl = (ctx.iface_param_types or {}).get(iface) or []
-    return [_IfaceDummy(name, opt) for (name, _type, _rank, opt, _d) in decl]
+    """The reached procedure's dummy list — see ``hir.bound_dummies``."""
+    return _bound_call_params(ctx, target, binding)
 
 
 def _bound_call_stmt(stmt: HirCall, target: str,

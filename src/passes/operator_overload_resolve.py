@@ -581,16 +581,26 @@ class OperatorOverloadResolvePass(Pass):
         # gap_dg_typebound_assignment_7, where ``item2 = item1`` on
         # ``class(itemType), allocatable`` objects allocated as ``myItem``
         # must reach ``myItem``'s override, and a direct call to the parent's
-        # procedure left ``item2%name`` unassigned.  The object is the
-        # reference's TARGET and the value is its one actual, exactly as
-        # ``item2%the_assignment(item1)`` writes it; for a non-polymorphic
+        # procedure left ``item2%name`` unassigned.  For a non-polymorphic
         # variable the same path reaches the same static procedure it always
         # did.
+        #
+        # WHICH operand the reference goes through is the BINDING's answer,
+        # not the statement's: the passed object is the dummy the binding's
+        # ``PASS(arg-name)`` spec names (F2018 R447), and ``assignment(=)``'s
+        # two actuals are the target and the value in DUMMY order — so
+        # ``assign_json_file_to_string(str, me)`` with ``pass(me)`` takes the
+        # VALUE as the object and the target as its one written actual.
+        # Always using the target made the reference ``s%gen_box_to_char(gb)``
+        # on a CHARACTER ``s``, which names no binding at all
+        # (measured: gap_type_bound_defined_assign_to_char's ``s = gb``, whose
+        # ``HirMemberAccess`` stayed untyped and failed the H008 gate).
         if _via_binding:
+            _obj, _other = self._defined_assignment_object(
+                _via_binding, matched, stmt.target, _value)
             return HirCall(
-                called_via=HirMemberAccess(target=stmt.target,
-                                           member=_via_binding),
-                args=[HirCallArg(expr=_value)],
+                called_via=HirMemberAccess(target=_obj, member=_via_binding),
+                args=[HirCallArg(expr=_other)],
                 is_defined_assignment=True,
             )
         return HirCall(
@@ -606,6 +616,44 @@ class OperatorOverloadResolvePass(Pass):
             # F2018 7.5.6.3(3)) — a plain CALL has no such temporary.
             is_defined_assignment=True,
         )
+
+    def _defined_assignment_object(self, binding_name: str, specific: str,
+                                   target: Any, value: Any
+                                   ) -> Tuple[Any, Any]:
+        """``(object, other actual)`` for a TYPE-BOUND defined assignment.
+
+        ``assignment(=)`` has exactly two dummies — the target and the value,
+        in that order (F2018 R453) — and a type-bound binding associates ONE
+        of them with the passed object (R447 ``PASS(arg-name)``).  Which one
+        is the BINDING DECLARATION's answer, so the reference a caller spells
+        must go through THAT operand: ``subroutine assign(str, me)`` with
+        ``pass(me)`` makes ``s = gb`` the reference ``gb%assign(s)``, and
+        writing ``s%assign(gb)`` instead names no binding on a CHARACTER.
+
+        The position is read from the same two authorities the object-
+        inserting lowering reads (``bound_call_params`` + the one
+        ``passed_object_dummy`` rule), so the operand chosen here and the
+        slot the lowering inserts it at cannot disagree.  A binding whose
+        procedure this conversion has no declaration for answers ``None``,
+        which ``passed_object_dummy`` documents as the default (the first
+        dummy) — the identity this function returns.
+        """
+        from src.hir.call_args import passed_object_dummy
+        binding = None
+        for table in (self._struct_bindings or {}).values():
+            cand = table.get((binding_name or '').lower())
+            if cand is not None and (
+                    (getattr(cand, 'target', '') or '').lower()
+                    == (specific or '').lower()):
+                binding = cand
+                break
+            if cand is not None and binding is None:
+                binding = cand
+        from src.hir.bound_dummies import bound_call_params
+        params = bound_call_params(self._ctx, specific, binding)
+        if passed_object_dummy(binding, params) == 1:
+            return value, target
+        return target, value
 
     def _component_defined_assignment(self, stmt: HirAssignment,
                                       tgt_cpp: Optional[Any],

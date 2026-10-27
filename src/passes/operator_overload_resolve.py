@@ -870,12 +870,30 @@ class OperatorOverloadResolvePass(Pass):
                     args=[HirCallArg(expr=ltgt), HirCallArg(expr=lval)]))
                 continue
             # A component that is an ARRAY and declares no binding of its own
-            # has no element-wise call this fold can spell, and the components
-            # BELOW it would need the same expansion; leaving the statement
-            # untouched is honest, whereas a HALF expansion silently changes
-            # the program.
+            # is assigned by the ordinary intrinsic array assignment
+            # (F2018 10.2.1.3) — ``l = rhs%l`` over the whole component IS
+            # that statement, element by element — PROVIDED nothing below its
+            # ELEMENT type declares a binding.  When one does, the assignment
+            # becomes element-by-element with component calls this fold cannot
+            # spell over the whole array, and leaving the statement untouched
+            # is honest where a HALF expansion silently changes the program.
+            #
+            # Refusing EVERY unbound array component was the earlier rule, and
+            # it dropped the whole expansion for a type that merely HAS one:
+            # gap_dg_defined_assignment_2's ``child`` holds an unbound
+            # ``integer, allocatable :: l(:)`` beside the bound ``component``
+            # components, so the pair of defined assignments its second
+            # ``infant0 = new_child()`` must perform was never planned and
+            # the statement became a plain struct copy (STOP 7).
             if is_array:
-                return None
+                if nested_key and self._struct_components().get(nested_key):
+                    inner = self._defined_component_calls(
+                        ltgt, lval, nested_key, depth + 1)
+                    if inner is None or any(
+                            isinstance(n, HirCall) for n in inner):
+                        return None
+                plan.append(HirAssignment(target=ltgt, value=lval))
+                continue
             if nested_key and self._struct_components().get(nested_key):
                 inner = self._defined_component_calls(ltgt, lval, nested_key,
                                                       depth + 1)

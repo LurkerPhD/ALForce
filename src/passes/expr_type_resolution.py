@@ -30,7 +30,8 @@ from __future__ import annotations
 import dataclasses
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.passes.infrastructure import (
+    Pass, PassContext, PassResult, flags_for_file)
 from src.symbol_table import unit_scope_key
 from src.lexer.lexer import is_defined_operator
 from src.hir.nodes import (
@@ -331,7 +332,11 @@ class ExprTypeResolutionPass(Pass):
     def prepare(self, ctx: PassContext) -> None:
         """Bind this typer to *ctx*, without walking any unit yet."""
         self._ctx = ctx
-        self._flags = TypeMappingFlags(
+        # The SESSION-wide width pair, as this pass's fallback.  A unit's own
+        # width is resolved in ``enter_unit`` from its compile line
+        # (``flags_for_file``); this is what applies before any unit is
+        # entered — and what ``enter_unit`` restores on the way out.
+        self._base_flags = TypeMappingFlags(
             int_width=ctx.int_width,
             real_width=ctx.real_width,
             # A consumer that asks this pass for ONE type answer (the generic
@@ -339,6 +344,7 @@ class ExprTypeResolutionPass(Pass):
             # the fields the rule reads; an absent compiler is the mapping
             # layer's own default, never a second opinion.
             compiler=getattr(ctx, 'fortran_compiler', 'gfortran'))
+        self._flags = self._base_flags
         self._struct_member_types = self._build_struct_member_types(ctx)
         self._struct_bindings = self._build_struct_bindings(ctx)
         # The EXTENDS(x) record, read from the same declarations the member
@@ -397,6 +403,43 @@ class ExprTypeResolutionPass(Pass):
         """
         self._current_unit = hu.name.lower()
         self._current_key = (hu.file_id, hu.name.lower())
+        # ── The DEFAULT KIND is the FILE's, not the session's ──
+        # A bare ``INTEGER`` / ``REAL`` / ``LOGICAL`` (and therefore a literal
+        # constant's type, an implicit type, and every default-kind result
+        # this pass answers) takes the width of the compilation that builds
+        # THIS unit.  When a corpus states its flags per file — the protocol
+        # IS a compile-database superset, and ``--compile-commands`` is how
+        # that reaches the pipeline — two sources of one conversion can
+        # disagree: ``-fdefault-integer-8`` makes ``KIND(0)`` 8 in
+        # ``int_i8.f90`` while ``int_i4.f90`` beside it stays 4.
+        #
+        # Reading ``ctx.int_width`` here answered the SESSION default for
+        # both, so the per-file flag reached declarations (``ast_to_hir``
+        # already asks ``flags_for_file``) but not one expression:
+        # ``integer :: i`` became ``f2c_i8`` while ``kind(0)`` beside it
+        # folded to 4 (measured: gap_compile_commands_per_file printed
+        # int_i8=4 against the reference's 8).
+        #
+        # ``flags_for_file`` is the ONE resolver of a file's effective flags
+        # (it fills anything the compile line did not state from the same
+        # session defaults used above), so with no per-file entry — every
+        # harness configuration, which passes no ``--compile-commands`` —
+        # this assignment is a no-op and the baseline stands.
+        #
+        # ``file_flags`` is asked through ``getattr`` for the same reason
+        # ``global_symbols`` is below: a consumer that asks this pass for ONE
+        # type answer may carry a partial context (the generic / defined-
+        # operator matchers' unit fixtures are a bare namespace), and an
+        # absent per-file table means the same thing an empty one does —
+        # nothing stated, the session default applies.
+        if getattr(self._ctx, 'file_flags', None):
+            _file_flags = flags_for_file(self._ctx, hu.file_id or "")
+            self._flags = dataclasses.replace(
+                self._base_flags,
+                int_width=_file_flags.int_width,
+                real_width=_file_flags.real_width)
+        else:
+            self._flags = self._base_flags
         # A consumer that asks this pass for ONE type answer may carry a
         # partial context whose ``global_symbols`` is a plain name→symbol
         # mapping rather than the pipeline's scoped table (the generic /
@@ -411,6 +454,10 @@ class ExprTypeResolutionPass(Pass):
 
     def leave_unit(self) -> None:
         """Undo ``enter_unit`` — no unit is current again."""
+        # The unit's own widths go with its scope: a caller that asks for one
+        # type answer after this (the matchers do) must get the session
+        # fallback, not whichever file was entered last.
+        self._flags = self._base_flags
         syms = self._ctx.global_symbols
         if hasattr(syms, 'set_current_unit'):
             syms.set_current_unit(None)
@@ -700,9 +747,9 @@ class ExprTypeResolutionPass(Pass):
             _ido_var = (node.var or "").lower() or None
             if _ido_var:
                 _t: CppType = self._symbol_type(_ido_var) \
-                    or CppFundamentalType(F2C_INTEGER_CTOR, self._ctx.int_width)
+                    or CppFundamentalType(F2C_INTEGER_CTOR, self._flags.int_width)
                 if not is_integer_cpp_type(_t):
-                    _t = CppFundamentalType(F2C_INTEGER_CTOR, self._ctx.int_width)
+                    _t = CppFundamentalType(F2C_INTEGER_CTOR, self._flags.int_width)
                 self._ido_bindings.append((_ido_var, _t))
         try:
             if isinstance(node, HirCall):
@@ -2127,10 +2174,10 @@ class ExprTypeResolutionPass(Pass):
             _var = (node.var or "").lower()
             if _var:
                 _t: CppType = self._symbol_type(_var) or \
-                    CppFundamentalType(F2C_INTEGER_CTOR, self._ctx.int_width)
+                    CppFundamentalType(F2C_INTEGER_CTOR, self._flags.int_width)
                 if not is_integer_cpp_type(_t):
                     _t = CppFundamentalType(F2C_INTEGER_CTOR,
-                                            self._ctx.int_width)
+                                            self._flags.int_width)
                 self._ido_bindings.append((_var, _t))
                 pushed.append(_var)
             for item in node.body or []:
@@ -2280,7 +2327,7 @@ class ExprTypeResolutionPass(Pass):
                 if _cv[0] == "CHARACTER":
                     return CppStringType(length=1)
                 return CppFundamentalType(F2C_INTEGER_CTOR,
-                                          self._ctx.int_width)
+                                          self._flags.int_width)
             from src.intrinsics import intrinsic_module_kind_array
             _ka = intrinsic_module_kind_array(name)
             if _ka is not None:
@@ -2289,11 +2336,11 @@ class ExprTypeResolutionPass(Pass):
                 # name is a whole-array REFERENCE (``size(logical_kinds)``).
                 return CppArrayType(
                     element_type=CppFundamentalType(F2C_INTEGER_CTOR,
-                                                    self._ctx.int_width),
+                                                    self._flags.int_width),
                     extents=[str(len(_ka))])
             if intrinsic_module_constant_ref(name):
                 return CppFundamentalType(F2C_REAL_CTOR,
-                                          self._ctx.real_width)
+                                          self._flags.real_width)
             kind = intrinsic_module_kind(name)
             if kind is not None:
                 # An intrinsic-module kind selector (ISO_C_BINDING C_INT=4,
@@ -2301,12 +2348,12 @@ class ExprTypeResolutionPass(Pass):
                 # expression (e.g. ``INT(x, c_long)``) is an integer
                 # constant whose value is its KIND number.
                 return CppFundamentalType(F2C_INTEGER_CTOR,
-                                          self._ctx.int_width)
+                                          self._flags.int_width)
             if _is_numeric_literal(low):
                 # A numeric token modeled as a name (DATA repeat counts,
                 # complex-part literals) is an integer constant.
                 return CppFundamentalType(F2C_INTEGER_CTOR,
-                                          self._ctx.int_width)
+                                          self._flags.int_width)
             return None
         t = getattr(sym, 'cpp_type', None)
         if t is not None:
@@ -2336,11 +2383,11 @@ class ExprTypeResolutionPass(Pass):
                     return ret
             from src.hir.implicit import default_implicit_cpp_type
             return default_implicit_cpp_type(
-                low, self._ctx.int_width, self._ctx.real_width)
+                low, self._flags.int_width, self._flags.real_width)
         if _is_numeric_literal(low):
             # A numeric token modeled as a name (DATA repeat counts etc.) is
             # an integer constant, never a variable.
-            return CppFundamentalType(F2C_INTEGER_CTOR, self._ctx.int_width)
+            return CppFundamentalType(F2C_INTEGER_CTOR, self._flags.int_width)
         return None
 
     def _lookup_in_hosts(self, low: str) -> Optional[HirSymbol]:
@@ -2372,14 +2419,14 @@ class ExprTypeResolutionPass(Pass):
             t = self._literal_kind(sym.init_value)
             if t is not None:
                 return t
-        return CppFundamentalType(F2C_INTEGER_CTOR, self._ctx.int_width)
+        return CppFundamentalType(F2C_INTEGER_CTOR, self._flags.int_width)
 
     def _literal_kind(self, expr: Optional[HirExpr]) -> Optional[CppType]:
         """Integer/real kind of a PARAMETER initializer expression."""
         from src.hir.nodes import HirLiteral, HirBinaryOp, HirUnaryOp
         if isinstance(expr, HirLiteral):
             lt = (expr.lit_type or "").upper()
-            iw, rw = self._ctx.int_width, self._ctx.real_width
+            iw, rw = self._flags.int_width, self._flags.real_width
             if lt == "INTEGER":
                 return CppFundamentalType(F2C_INTEGER_CTOR, iw)
             if lt in ("REAL", "DOUBLE"):
@@ -2408,7 +2455,7 @@ class ExprTypeResolutionPass(Pass):
         here drifted from theirs — a CHARACTER literal typed ``f2c_i4`` on one
         side and a string on the other.
         """
-        return literal_cpp_type(expr, self._ctx.int_width, self._ctx.real_width)
+        return literal_cpp_type(expr, self._flags.int_width, self._flags.real_width)
 
     def _string_type(self, name: str) -> Optional[CppType]:
         return self._symbol_type(name)
@@ -2678,7 +2725,7 @@ class ExprTypeResolutionPass(Pass):
         # every consumer that asks "is this expression an array?" said no and
         # the whole mask went into a one-element container (measured:
         # gap_dg_maxloc_4's mask ``[c < "iii"]``).
-        _logical = CppFundamentalType(F2C_LOGICAL_CTOR, self._ctx.int_width)
+        _logical = CppFundamentalType(F2C_LOGICAL_CTOR, self._flags.int_width)
         lt = self._resolve(expr.left)
         rt = self._resolve(expr.right)
         _arr = lt if isinstance(lt, CppArrayType) else \
@@ -2699,7 +2746,7 @@ class ExprTypeResolutionPass(Pass):
         if expr.op in ("-", "+"):
             return self._resolve(expr.operand)
         if expr.op == ".NOT.":
-            return CppFundamentalType(F2C_LOGICAL_CTOR, self._ctx.int_width)
+            return CppFundamentalType(F2C_LOGICAL_CTOR, self._flags.int_width)
         return None
 
     def _call_type(self, expr: HirFunctionCall) -> Optional[CppType]:
@@ -2911,7 +2958,7 @@ class ExprTypeResolutionPass(Pass):
                     return None
             else:
                 return CppFundamentalType(F2C_INTEGER_CTOR,
-                                          self._ctx.int_width)
+                                          self._flags.int_width)
         # A derived-type constructor call (``type(point) :: p = point(1,2)``)
         # has no callee signature; struct_defs is the authority.
         t = self._symbol_type(expr.name)
@@ -2964,7 +3011,7 @@ class ExprTypeResolutionPass(Pass):
         # (gap_generic_interface_module_proc).
         from src.hir.implicit import default_implicit_cpp_type
         return default_implicit_cpp_type(
-            expr.name.lower(), self._ctx.int_width, self._ctx.real_width)
+            expr.name.lower(), self._flags.int_width, self._flags.real_width)
 
     def _null_intrinsic_type(self, expr: HirFunctionCall) -> Optional[CppType]:
         """Result type of the ``NULL([mold])`` intrinsic, or ``None``.
@@ -3067,10 +3114,10 @@ class ExprTypeResolutionPass(Pass):
             _t0 = getattr(_a0, 'cpp_type', None)
             _sz = getattr(_t0, 'size', None)
             width = _sz if isinstance(_sz, int) and _sz > 0 \
-                else self._ctx.real_width
+                else self._flags.real_width
         else:
-            width = (self._ctx.int_width if family == "INTEGER"
-                     else self._ctx.real_width)
+            width = (self._flags.int_width if family == "INTEGER"
+                     else self._flags.real_width)
         if family == "COMPLEX":
             from src.type_mapping import fortran_to_cpp_type
             from src.ast_nodes import FortranType
@@ -3279,7 +3326,7 @@ class ExprTypeResolutionPass(Pass):
             # INTEGER (F2018 16.9.157).  It has one dummy and no KIND
             # selector, and its result type is a property of the OPERAND, so
             # the scalar answer here is exact.
-            return (CppFundamentalType(F2C_INTEGER_CTOR, self._ctx.int_width)
+            return (CppFundamentalType(F2C_INTEGER_CTOR, self._flags.int_width)
                     if len(expr.args) == 1 else None)
         if name in MOLD_TYPED_TRANSFORM_INTRINSICS:
             return self._mold_typed_transform_type(
@@ -3300,7 +3347,7 @@ class ExprTypeResolutionPass(Pass):
                 return None
             if any(str(n).lower() == "kind" for (n, _i) in keyword_pairs):
                 return None
-            return CppFundamentalType(F2C_INTEGER_CTOR, self._ctx.int_width)
+            return CppFundamentalType(F2C_INTEGER_CTOR, self._flags.int_width)
         rule = ARRAY_TRANSFORM_INTRINSICS.get(name)
         if rule is None:
             return None
@@ -3427,9 +3474,9 @@ class ExprTypeResolutionPass(Pass):
                 and self._actual_is_dim(expr.args[1])) \
             or (kind == "dim" and len(expr.args) >= 2)
         if kind == "dim" and dim_present:
-            return CppFundamentalType(F2C_INTEGER_CTOR, self._ctx.int_width)
+            return CppFundamentalType(F2C_INTEGER_CTOR, self._flags.int_width)
         if kind == "dim_reduce" and dim_present and rank <= 1:
-            return CppFundamentalType(F2C_INTEGER_CTOR, self._ctx.int_width)
+            return CppFundamentalType(F2C_INTEGER_CTOR, self._flags.int_width)
         out_rank = fixed
         if kind == "dim_reduce" and dim_present:
             # The DIM reduction of a rank-N ARRAY keeps N-1 dimensions
@@ -3440,7 +3487,7 @@ class ExprTypeResolutionPass(Pass):
             # convert arr<int,2> to arr<int,1>).
             out_rank = rank - 1
         return CppArrayType(element_type=CppFundamentalType(
-                                F2C_INTEGER_CTOR, self._ctx.int_width),
+                                F2C_INTEGER_CTOR, self._flags.int_width),
                             extents=["0"] * out_rank,
                             is_assumed_shape=True)
 
@@ -3531,18 +3578,18 @@ class ExprTypeResolutionPass(Pass):
         if rule == "source":
             return source.element_type
         _elem = source.element_type
-        _w = getattr(_elem, 'size', 0) or self._ctx.int_width
+        _w = getattr(_elem, 'size', 0) or self._flags.int_width
         if rule == "logical":
             # ALL/ANY's result is of type LOGICAL of the ARRAY's kind
             # (16.9.21/16.9.23).
             return CppFundamentalType(F2C_LOGICAL_CTOR,
-                                      _w or self._ctx.int_width)
+                                      _w or self._flags.int_width)
         if rule == "integer":
             # COUNT's result is an INTEGER whose KIND the call may STATE
             # (F2018 16.9.45's KIND is the result's kind type parameter).
             # Without one it is the processor default INTEGER (16.9.45).
             return CppFundamentalType(F2C_INTEGER_CTOR,
-                                      stated_kind or self._ctx.int_width)
+                                      stated_kind or self._flags.int_width)
         if rule == "real":
             # NORM2's result is REAL of the ARRAY's kind (16.9.129), so a
             # COMPLEX array answers the REAL of the same component width
@@ -3555,7 +3602,7 @@ class ExprTypeResolutionPass(Pass):
                     and _elem.name in (complex_ctor_name(4),
                                        complex_ctor_name(8)):
                 _w = _w // 2
-            return CppFundamentalType(F2C_REAL_CTOR, _w or self._ctx.real_width)
+            return CppFundamentalType(F2C_REAL_CTOR, _w or self._flags.real_width)
         return None
 
     def _actual_is_dim(self, arg: Any) -> bool:
@@ -4047,13 +4094,13 @@ class ExprTypeResolutionPass(Pass):
         if isinstance(elem, CppStringType):
             if member == "len" and elem.deferred:
                 return None
-            return CppFundamentalType(F2C_INTEGER_CTOR, self._ctx.int_width)
+            return CppFundamentalType(F2C_INTEGER_CTOR, self._flags.int_width)
         if member != "kind":
             return None
         if is_complex_cpp_type(elem):
-            return CppFundamentalType(F2C_INTEGER_CTOR, self._ctx.int_width)
+            return CppFundamentalType(F2C_INTEGER_CTOR, self._flags.int_width)
         if is_integer_cpp_type(elem) or is_float_cpp_type(elem):
-            return CppFundamentalType(F2C_INTEGER_CTOR, self._ctx.int_width)
+            return CppFundamentalType(F2C_INTEGER_CTOR, self._flags.int_width)
         return None
 
     def _member_value_type(self, expr: HirMemberAccess,

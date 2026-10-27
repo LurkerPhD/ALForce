@@ -1640,6 +1640,40 @@ public:
             if (n <= 0 || _empty()) return;
             const ptrdiff_t m = size();
             const int cnt = static_cast<int>(n < m ? n : m);
+            // A CHARACTER element whose LEN is a RUNTIME value is spelled
+            // ``fstring<0>`` — the zero-width MARKER — so neither its length
+            // nor its assignment operator carries the width: ``*p = src[i]``
+            // stores nothing and the destination keeps the blanks it was
+            // sized to.  Measured: gap_dg_deferred_character_28's
+            // ``temp(:n_elements) = this%keywords_`` — the copy MOVE_ALLOC is
+            // built from — left every element empty at width 255, and the
+            // following ``trim(keywords_(1)) .ne. 'Hello World'`` failed.
+            //
+            // The source is the materialized array ``to_arr()`` built, whose
+            // elements DO state their width; the destination's is the
+            // PARENT's recorded span (F2018 9.5.3.2: a section denotes a set
+            // of the parent's elements).  Both are characters, so the store
+            // is the character ASSIGN — the same operation the I/O list's
+            // element arm performs — rather than an object assignment.
+            if constexpr (_is_char_marker) {
+                const std::size_t w =
+                    static_cast<std::size_t>(_arr->_elem_span());
+                std::vector<std::string> tmp;
+                tmp.reserve(static_cast<std::size_t>(cnt));
+                for (int i = 0; i < cnt; ++i) tmp.emplace_back(src[i].data(),
+                                                               _slen(src[i]));
+                int i = 0;
+                _each([&](T* p) {
+                    if (i >= cnt) { ++i; return; }
+                    const std::string& s = tmp[static_cast<std::size_t>(i)];
+                    const std::size_t len = s.size() < w ? s.size() : w;
+                    if (len) std::memcpy(p->data(), s.data(), len);
+                    if (len < w)
+                        std::memset(p->data() + len, ' ', w - len);
+                    ++i;
+                });
+                return;
+            }
             uintptr_t lo, hi;
             _byte_span(lo, hi);
             if (!_run_hits(lo, hi, src, cnt)) {

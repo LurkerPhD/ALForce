@@ -1420,8 +1420,7 @@ def intrinsic_procedure_address(name: str, int_width: int = 4,
     sig = _SIG.get((name or "").upper())
     if sig is None:
         return None
-    from src.cpp_ir.expressions import (CppLambdaExpr, CppStaticCast,
-                                        CppUnaryOp)
+    from src.cpp_ir.expressions import (CppLambdaExpr, CppUnaryOp)
 
     _INT = default_int_type_name(int_width)
     _types = {
@@ -1644,12 +1643,26 @@ def wrap_proc_pointer_target(name: str, is_param: bool,
     if is_param:
         if is_proc_pointer:
             return CppVariableRef(name=safe_ident(name))
+        # A plain procedure dummy carries the CODE ADDRESS in its own slot:
+        # the caller hands the procedure over directly (F2018 15.5.2.4 —
+        # the dummy is associated with the procedure, and this ABI models a
+        # code address as the opaque ``void*``), so the value here IS the
+        # slot.  Dereferencing it read the first bytes of the target
+        # function's machine code as though they were an address — measured:
+        # gap_dg_proc_ptr_result_3's ``psub => x``, which stored
+        # 0xe5894855fa1e0ff3 in ``psub`` and then called it (SIGSEGV), while
+        # spelling the slot directly runs the reference's own result.
+        #
+        # Contrast the POINTER case above: ``procedure(iface), POINTER :: p``
+        # is a POINTER OBJECT, so the ABI hands over the OBJECT's address and
+        # the prologue binds the name to its value (``void*& p = *_p_p``).
+        # The two declarations therefore differ by exactly the level of
+        # indirection their slot has, which is the fact ``is_proc_pointer``
+        # states.
         from src.abi.calling import param_void_ptr_name as _pvpn2
-        return CppDeref(inner=CppStaticCast(
-            target_type="void**",
-            inner=CppVariableRef(name=_pvpn2(CppParam(
-                name=safe_ident(name), type=CppFundamentalType("void", 0),
-                is_void_ptr=True)))))
+        return CppVariableRef(name=_pvpn2(CppParam(
+            name=safe_ident(name), type=CppFundamentalType("void", 0),
+            is_void_ptr=True)))
     from src.abi.target import DEFAULT_TARGET
     # ``declared_symbol`` is the authority the DEFINITION and its forward
     # declaration are emitted from, so a reference to a named procedure can

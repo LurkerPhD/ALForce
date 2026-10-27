@@ -3149,7 +3149,9 @@ def _lower_bound_dispatch(binding: Any, obj: Any, actuals: List[Any],
                 lower_bounds=list(shape.lower_bounds) if _lbs else [],
                 owning_descriptor=shape.owning_descriptor)
             if shape.owning_descriptor:
-                _tinit = "f2c::array<" + _elem + ", " + str(_rank) + ">{}"
+                # The spelling comes from the ONE authority for a container's
+                # name, never a literal here (src/AGENTS.md rule 3).
+                _tinit = _atn(_elem, _rank) + "{}"
             else:
                 _tinit = "{" + ", ".join(
                     str(e) for e in shape.extents) + "}"

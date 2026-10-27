@@ -1378,9 +1378,17 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
         # copied back into an expression either, hence ``_paren_actual`` at
         # every copy-out site below.
         _paren_actual = bool(getattr(ea, 'parenthesized', False))
+        # The parenthesized actual's VALUE is an ARRAY when the designator it
+        # encloses is one — the same two shapes ``_parenthesized_actual_value``
+        # materializes as containers below.  Recorded before the rewrite
+        # because the rewrite replaces the designator with its materialized
+        # value, and the array-ness question is about the designator.
+        _paren_value_is_array = False
         if _paren_actual:
             from src.lowering.expr_hir import (
                 _parenthesized_actual_value as _pav)
+            _paren_value_is_array = (_is_array_section_actual(ea, ctx)
+                                     or _is_part_ref_value(arg_expr))
             arg_expr = _pav(ea, arg_expr, ctx)
         from src.lowering.expr_hir import (
             _parenthesized_actual_abi as _paa)
@@ -1571,7 +1579,18 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
         # ``call fubar (x%z %re, x%z %im)``).
         _array_value = (_is_array_value_expr(ea, ctx)
                         or _is_array_section_actual(ea, ctx)
-                        or _is_part_ref_value(arg_expr))
+                        or _is_part_ref_value(arg_expr)
+                        # A PARENTHESIZED array designator is an array VALUE
+                        # too: ``(x%z %re)`` denotes the whole-array part
+                        # reference's value, and the temporary the call site
+                        # declares for it holds an array.  Without this the
+                        # dummy's assumed-shape gate never fired and the slot
+                        # crossed as ``f2c_arg(<arr>)`` — the temporary's DATA
+                        # pointer where the callee binds a descriptor, so it
+                        # read the first elements' bytes as descriptor fields
+                        # (measured: gap_dg_actual_array_subref's
+                        # ``call fubar ((x%z %re), (x%z %im))``, SIGSEGV).
+                        or _paren_value_is_array)
         if _array_value and callee_params and i < len(callee_params):
             _hp = callee_params[i]
             callee_dummy_assumed_shape = (

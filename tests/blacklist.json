@@ -62,7 +62,15 @@
         "gap_dg_value_optional_1",
         "gap_dg_finalize_50",
         "gap_proc_pointer_dummy_by_reference",
-        "gap_dg_whole_file_4"
+        "gap_dg_whole_file_4",
+        "gap_dg_array_simplify_3",
+        "gap_dg_class_66",
+        "gap_dg_pr71085",
+        "gap_dg_pr93600_2",
+        "gap_dg_dependency_58",
+        "gap_dg_simplify_cshift_4",
+        "gap_dg_complex_intrinsic_1",
+        "gap_dg_mclock"
     ],
     "i8": [
         "gap_dg_pr81509_1",

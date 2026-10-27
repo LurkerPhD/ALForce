@@ -652,7 +652,14 @@ class TypeDeclPass(Pass):
             # left the variable typed by a struct no header defines).
             from src.abi.mangle import derived_type_name
             _tname = ft[5:-1].strip().lower()
-            _tname = (self._unit_renames or {}).get(_tname, _tname)
+            # The rename table's key space is the emitted IDENTIFIER (see
+            # ``hir.type_renames.rename_table``), so the spelling the source
+            # wrote is translated before the lookup.  Without it a type whose
+            # name takes the C++ escape (``struct`` -> ``struct_``) never
+            # matched its own collision entry, and the declaration kept the
+            # SURVIVOR's struct (measured: gap_dg_alloc_comp_bounds_1).
+            _tname = (self._unit_renames or {}).get(derived_type_name(_tname),
+                                                    _tname)
             # An alias may denote one of ISO_C_BINDING's pointer types
             # (``C_string_ptr => C_ptr``), which are TYPE(...) in the source
             # but the opaque C pointer in C++ — the same mapping this pass

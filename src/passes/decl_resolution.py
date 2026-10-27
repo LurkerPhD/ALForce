@@ -298,7 +298,11 @@ class DeclResolutionPass(Pass):
                     t.element_type = new_elem
                 return t
             if isinstance(t, CppNamedType):
-                orig = table.get((t.name or "").lower())
+                # The table's key space is the emitted identifier (see
+                # ``hir.type_renames.rename_table``): an alias spelling
+                # written here translates into it, and a name that is
+                # already an identifier passes through unchanged.
+                orig = table.get(derived_type_name((t.name or "").lower()))
                 if not orig:
                     return t
                 if orig.upper() in _ISO_C:

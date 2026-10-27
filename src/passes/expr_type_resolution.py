@@ -3929,10 +3929,13 @@ class ExprTypeResolutionPass(Pass):
         """
         from src.abi.mangle import derived_type_name
         from src.hir.type_renames import rename_table
-        low = (name or "").lower()
+        cpp = derived_type_name((name or "").lower())
         key = (self._current_key[0], self._current_unit)
-        emitted = rename_table(self._ctx, key).get(low, low)
-        return derived_type_name(emitted)
+        # The table's key space is the emitted identifier (see
+        # ``rename_table``), so the SOURCE spelling this caller holds is
+        # translated once, here, and the answer is that identifier — the
+        # values are already emitted names.
+        return rename_table(self._ctx, key).get(cpp, cpp)
 
     def _is_struct_name(self, name: str) -> bool:
         """Whether *name* is a derived type defined in this conversion.

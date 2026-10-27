@@ -68,13 +68,32 @@ def module_scope_keys(hir_units: Any) -> Dict[str, ScopeKey]:
 
 
 def rename_table(ctx: Any, key: ScopeKey) -> Dict[str, str]:
-    """``{spelling as written: struct name emitted}`` in the unit at *key*.
+    """``{type identifier: struct name emitted}`` in the unit at *key*.
 
     Both directions of the composition are expressed here, in the one order
     they hold: an alias resolves to its declaring spelling, that spelling
     resolves to the emitted name in the module it came from, and a name this
     unit declares resolves to its own emitted name.
+
+    The KEY SPACE of the answer is the emitted C++ IDENTIFIER
+    (``abi.mangle.derived_type_name``), not the source spelling, because the
+    collision half of the composition has no other space to live in: a
+    structure definition reaches the HIR already mangled (``ast_to_hir``
+    stores ``derived_type_name(...)`` as ``HirStructureDef.name``), so
+    ``local_type_renames`` is keyed by the identifier and the source spelling
+    is not recoverable from it.  The USE half is keyed by the spelling the
+    source wrote, so it is converted here — otherwise the two halves are
+    joined across a mismatch and a lookup answers the identity for exactly
+    the names that needed escaping.
+
+    Measured: ``gap_dg_alloc_comp_bounds_1`` declares ``type struct``
+    (``struct_`` after the C++-keyword escape) in two internal procedures.
+    The non-survivor's struct was emitted as ``struct__foo`` and its
+    declaration took that name, but its structure constructor still named
+    ``struct_`` — the survivor's type — so the constructor's component
+    ``assign_component`` was instantiated with the wrong struct (CPP_BUILD_FAIL).
     """
+    from src.abi.mangle import derived_type_name
     use = (getattr(ctx, 'module_rename_map', None) or {}).get(key) or {}
     local = (getattr(ctx, 'local_type_renames', None) or {}).get(key) or {}
     if not use:
@@ -89,6 +108,10 @@ def rename_table(ctx: Any, key: ScopeKey) -> Dict[str, str]:
         owner = owners.get((alias, declared))
         owner_key = keys.get(owner) if owner else None
         owner_map = (local_all.get(owner_key) or {}) if owner_key else {}
-        out[alias] = owner_map.get(declared) or local.get(declared, declared)
+        # The DECLARED spelling is what the local maps key, and they key it
+        # as the emitted identifier — the same translation the alias gets.
+        _decl = derived_type_name(declared)
+        out[derived_type_name(alias)] = (owner_map.get(_decl)
+                                         or local.get(_decl, _decl))
     out.update(local)
     return out

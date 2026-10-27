@@ -33,6 +33,7 @@ from src.cpp_ir.cpp_types import (
     is_integer_cpp_type, is_float_cpp_type,
     is_zero_fillable_local_element_type, is_fortran_character_cpp_type,
     is_scalar_descriptor_type, is_ptr_array_descriptor_type,
+    is_native_array_descriptor_type,
 )
 from src.type_mapping import ARR_TEMPLATE, TypeMappingFlags, arr_type_name
 from src.hir.owning import (owning_descriptor_type,
@@ -55,7 +56,7 @@ from src.lowering.expr_hir import (
     external_module_var_info, external_module_var_ref, ExternalModuleVarInfo,
     mangle_external_module_extents, _member_array_info,
     _member_is_scalar_string, _is_assumed_char_elem_array,
-    is_descriptor_view, is_bare_array_view,
+    is_bare_array_view,
     _char_ret_prelude, _wrap_bare_array_view,
     _arr_extents_constant_nonzero, _elem_is_numeric,
 )
@@ -1994,7 +1995,16 @@ def _lower_substring_assign(stmt: HirAssignment, tgt: HirExpr, ctx: LowerContext
         ext_info = external_module_var_info(
             raw_name, ctx.external_module_use, ctx.file_id, ctx.unit_name,
             ctx.parent_unit_name, ctx.global_symbols)
-        if ext_info is not None and is_descriptor_view(ext_info.get("cpp_type")):
+        # The reference must name the mangled module symbol whenever the
+        # symbol's C++ object IS the descriptor — the DESCRIPTOR SHAPE gate
+        # the four section-write sites and this element-substring one share,
+        # never the narrower ``is_descriptor_view`` (see the note at
+        # ``_lower_module_array_whole_assign``).  A USE-imported module
+        # ALLOCATABLE array carries ``owning_descriptor``, so the narrow test
+        # left ``mod`` empty and the write would have named an undeclared
+        # bare identifier.
+        if ext_info is not None and is_native_array_descriptor_type(
+                ext_info.get("cpp_type")):
             mod = ext_info["module"]
         # NOTE: a USE-imported explicit-shape array is no longer flattened
         # here.  Every module array is declared ``f2c::array`` with a 1-based
@@ -2109,7 +2119,26 @@ def _lower_external_array_slice_assign(
         base = CppMethodCall(target=base, method="data")
     lo_s = lo.render() if hasattr(lo, 'render') else str(lo)
     hi_s = hi.render() if hasattr(hi, 'render') else str(hi)
-    if is_descriptor_view(cat):
+    # The question is "does this symbol's C++ object have the descriptor
+    # SHAPE" — a ``data`` field, ``base()``, and the descriptor's own
+    # ``.slice()``/brace subscript — not the narrower "was it declared
+    # ASSUMED-shape".  ``is_native_array_descriptor_type`` is the ONE
+    # statement of it (``cpp_types`` holds it because the declaration
+    # renderer and every call-lowering site need it and may not import each
+    # other): ``is_assumed_shape`` OR ``owning_descriptor``.
+    #
+    # A USE-imported module ALLOCATABLE array reaches here as the SECOND
+    # case.  ``DeclResolutionPass`` re-reads its declaration from the owning
+    # module's scope (so the two snapshots agree on the folded extents), and
+    # that declaration is an OWNING descriptor — the module's object — which
+    # makes ``owning_descriptor`` true and ``is_assumed_shape`` false.
+    # Reading only the assumed-shape flag then classified the import as a
+    # bare C array and emitted ``f2c::raw_array_slice_write(kv, ...)`` over
+    # the descriptor OBJECT: the runtime's ``T* base`` overload does not
+    # accept it (measured: gap_slice_view_arr_add_variant's rank-1
+    # ``kv(1:6*elgp) = kv(1:6*elgp) + v1(1:6*elgp)`` — "no matching function
+    # for call to raw_array_slice_write(f2c::fortran_array<double, 1>&, ...)").
+    if is_native_array_descriptor_type(cat):
         # ALLOCATABLE/POINTER (deferred-shape) array: the symbol is a native
         # Fortran descriptor (f2c::fortran_array) whose extents / lower
         # bounds exist only at runtime.  Its section write lowers to the
@@ -2628,14 +2657,20 @@ def _lower_array_slice_loops(tgt: HirArrayRef, range_indices: List[Any], stmt: H
         ctx.parent_unit_name, ctx.global_symbols)
     ext_cat = ext_info.get("cpp_type") if ext_info is not None else None
     is_bare = is_bare_array_view(ext_cat)
-    if is_descriptor_view(ext_cat):
+    # The DESCRIPTOR SHAPE, not the narrower "declared assumed-shape" — see
+    # the note at ``_lower_external_array_slice_assign``'s own branch.  A
+    # USE-imported module ALLOCATABLE array carries ``owning_descriptor``
+    # (DeclResolutionPass re-reads the module's own declaration), so asking
+    # only ``is_descriptor_view`` let it fall through to the flat-loop path
+    # below, which walks compile-time extents that do not exist for it.
+    if is_native_array_descriptor_type(ext_cat):
         # ALLOCATABLE/POINTER (deferred-shape) external-module array: the
         # symbol is a native-Fortran descriptor whose extents/lower bounds
         # exist only at runtime — a compile-time loop over per-unit symbol
         # dims is impossible (and those dims may be polluted by a same-named
         # COMMON member of another unit, gap_common_var_pollutes_module_
         # array).  Delegate to the descriptor's own runtime section write.
-        assert ext_info is not None     # is_descriptor_view(ext_cat) implies it
+        assert ext_info is not None     # a descriptor shape implies a record
         return _lower_descriptor_array_slice_assign(tgt, stmt, ctx, ext_info)
 
     # ── Array-constructor RHS over a SINGLE ranged dim (strided line) ──
@@ -3535,7 +3570,7 @@ def _lower_row_col_slice(tgt: HirArrayRef, tgt_name: str, range_indices: List[An
         assert ext_info is not None     # is_bare_array_view(ext_cat) implies it
         return _lower_external_row_col_slice(
             tgt, tgt_name, range_indices, stmt, ctx, ext_info, ext_cat)
-    if is_descriptor_view(ext_cat):
+    if is_native_array_descriptor_type(ext_cat):
         # A USE-imported external-module ALLOCATABLE/POINTER array is a
         # native-Fortran descriptor (``f2c::fortran_array``) — it has no
         # ``.row()``/``.col()`` members.  A single-range section write
@@ -3545,7 +3580,7 @@ def _lower_row_col_slice(tgt: HirArrayRef, tgt_name: str, range_indices: List[An
         # with 0-bound full-range markers, the exact mirror of the read path
         # ``_lower_array_slice``), so the single-range and multi-range
         # sections can never diverge.
-        assert ext_info is not None     # is_descriptor_view(ext_cat) implies it
+        assert ext_info is not None     # a descriptor shape implies a record
         return _lower_descriptor_array_slice_assign(tgt, stmt, ctx, ext_info)
     # Own-module PUBLIC array written by its own module's CONTAINS child: the
     # storage is DEFINED under the Fortran-mangled symbol (see

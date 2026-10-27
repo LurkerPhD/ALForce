@@ -1920,6 +1920,66 @@ inline auto minval(const A& a) {
     T m = a.data()[0]; for (int i = 1; i < (int)a.capacity(); i++) if (reduce_lt(a.data()[i], m)) m = a.data()[i]; return m;
 }
 
+// ── MAXVAL / MINVAL of a PACKED CHARACTER array ──────────────────
+//
+// A runtime-length CHARACTER array's element is not a stored object: its
+// descriptor's element type is the zero-width marker ``fstring<0>``, which
+// says "a CHARACTER of the length the container records" and carries no
+// length of its own.  Every descriptor reduction above is typed by that
+// element type, so on this one array they accumulate ZERO-WIDTH values and
+// the answer is an empty string (measured: gap_dg_deferred_character_37's
+// ``res = minval(array)``, which answered LEN 0 where the reference answers
+// ``aa``).
+//
+// The value form of such an array is ``to_arr()`` — the owning dynamic
+// strings, which is the ONE element-materialization hook this runtime has
+// for a packed CHARACTER array (``_value_elem_t``) — and the arr forms above
+// already reduce CHARACTER values correctly.  Each overload below therefore
+// states the materialization and delegates; none of them re-implements a
+// fold, so the mask, tie and empty-array rules stay the arr forms'.
+//
+// They are keyed on the ELEMENT TYPE, not on a name or a call site: any
+// descriptor whose element is the CHARACTER marker is this array, and no
+// other array is.
+// The result element type is a DEFAULTED template parameter rather than a
+// spelled ``fstring_dyn``: this header is included before
+// ``fortran_string.h``, where that class is only forward-declared, so naming
+// it in a signature would require it complete here.  A defaulted parameter
+// makes the type dependent, and the body is instantiated at the call site,
+// where everything is complete — the same device ``ac_char_len`` above uses.
+#define F2C_CHAR_DESC_REDUCTION(NAME)                                          \
+    template<int Rank, typename D = fstring_dyn>                               \
+    inline D NAME(const fortran_array<fstring<0>, Rank>& a)                    \
+        { return f2c::NAME(a.to_arr()); }                                      \
+    template<int Rank, typename M, typename = mask_like<M>,                    \
+             typename D = fstring_dyn>                                         \
+    inline D NAME(const fortran_array<fstring<0>, Rank>& a, const M& m)        \
+        { return f2c::NAME(a.to_arr(), m); }                                   \
+    template<int Rank, typename M,                                             \
+             typename std::enable_if_t<is_scalar_mask<M>::value, int> = 0,     \
+             typename D = fstring_dyn>                                         \
+    inline D NAME(const fortran_array<fstring<0>, Rank>& a, M m)               \
+        { return f2c::NAME(a.to_arr(), m); }                                   \
+    template<int Rank, typename D = fstring_dyn>                               \
+    inline typename reduce_shape<D, Rank>::type NAME(                          \
+            const fortran_array<fstring<0>, Rank>& a, int dim)                 \
+        { return f2c::NAME(a.to_arr(), dim); }                                 \
+    template<int Rank, typename M, typename = mask_like<M>,                    \
+             typename D = fstring_dyn>                                         \
+    inline typename reduce_shape<D, Rank>::type NAME(                          \
+            const fortran_array<fstring<0>, Rank>& a, int dim, const M& m)     \
+        { return f2c::NAME(a.to_arr(), dim, m); }                              \
+    template<int Rank, typename M,                                             \
+             typename std::enable_if_t<is_scalar_mask<M>::value, int> = 0,     \
+             typename D = fstring_dyn>                                         \
+    inline typename reduce_shape<D, Rank>::type NAME(                          \
+            const fortran_array<fstring<0>, Rank>& a, int dim, M m)            \
+        { return f2c::NAME(a.to_arr(), dim, m); }
+
+F2C_CHAR_DESC_REDUCTION(maxval)
+F2C_CHAR_DESC_REDUCTION(minval)
+#undef F2C_CHAR_DESC_REDUCTION
+
 // ── MAXLOC / MINLOC (Fortran: 1-based) ──────────────────────────
 // DIM is a SELECTOR with two very different results (F2018 16.9.123):
 //   * DIM ABSENT  -> the SUBSCRIPT vector, rank one;
@@ -3431,6 +3491,29 @@ template<typename T> inline T eoshift_default_boundary() {
     return eoshift_boundary_for(T{});
 }
 
+// The default BOUNDARY as a value CONFORMABLE with *a*'s elements.
+//
+// EOSHIFT's result "has the same type and type parameters as ARRAY"
+// (F2018 16.9.71), and the default BOUNDARY is a blank CHARACTER — so for a
+// runtime-length CHARACTER element the blank is as WIDE as the array's
+// elements.  That width is not in the element type: ``fstring_dyn`` states
+// "a CHARACTER" and nothing about its length, so the array is what says how
+// wide the blank must be (``char_array_elem_len``).
+//
+// Hence this takes the ARRAY.  For every element type whose width its C++
+// type states, the answer is the type's own (the primary template); the
+// runtime-length CHARACTER form is defined beside ``fstring_dyn`` in
+// fortran_string.h, where both the class and the element-length reader are
+// complete.  Measured: gap_dg_deferred_character_37's
+// ``res2 = eoshift(res1, -1)`` produced a ZERO-WIDTH first element where the
+// reference produces ``'  '``, and the packed result then recorded element
+// length 0 for the whole array (STOP 14).
+template<typename T, int N>
+inline T eoshift_default_boundary_of(const arr<T, N>& a) {
+    static_cast<void>(a);
+    return eoshift_default_boundary<T>();
+}
+
 // ── "BOUNDARY was not written" as a VALUE ────────────────────────────────
 //
 // EOSHIFT's optional arguments are ``[BOUNDARY] [, DIM]`` (F2018 16.9.71), so
@@ -3532,7 +3615,7 @@ inline arr<T, N> _eoshift_dispatch(const arr<T, N>& a, f2c_i4 shift, int dim,
 // No-DIM form (Fortran default DIM=1): legal for any rank.
 template<typename T, int N>
 inline arr<T, N> eoshift(const arr<T, N>& a, f2c_i4 shift) {
-    return eoshift(a, shift, 1, eoshift_default_boundary<T>());
+    return eoshift(a, shift, 1, eoshift_default_boundary_of(a));
 }
 
 // A SHIFT of any other INTEGER width is the same value.  SHIFT is a scalar
@@ -3548,7 +3631,7 @@ template<typename T, int N, typename S,
                                  !std::is_same<S, f2c_i4>::value, int>::type = 0>
 inline arr<T, N> eoshift(const arr<T, N>& a, S shift) {
     return eoshift(a, static_cast<f2c_i4>(shift), 1,
-                   eoshift_default_boundary<T>());
+                   eoshift_default_boundary_of(a));
 }
 
 // Multi-dimensional EOSHIFT along ``dim``: out(i) = in(i + shift) with the
@@ -3699,7 +3782,7 @@ inline arr<T, N> eoshift(const arr<T, N>& a, f2c_i4 shift, int dim,
 
 template<typename T, int N>
 inline arr<T, N> eoshift(const arr<T, N>& a, f2c_i4 shift, int dim) {
-    return eoshift(a, shift, dim, eoshift_default_boundary<T>());
+    return eoshift(a, shift, dim, eoshift_default_boundary_of(a));
 }
 
 // ── A TAGGED BOUNDARY (see ``eoshift_boundary_t``) ──────────────────────
@@ -3781,7 +3864,7 @@ inline arr<T, N> eoshift(const arr<T, N>& a, S shift, int dim) {
     // ``eoshift_default_boundary``): zero for a number, .FALSE. for a
     // LOGICAL, blank for CHARACTER.
     return eoshift(a, static_cast<f2c_i4>(shift), dim,
-                   eoshift_default_boundary<T>());
+                   eoshift_default_boundary_of(a));
 }
 
 template<typename T, int N, typename S, typename B,
@@ -3796,12 +3879,12 @@ inline arr<T, N> eoshift(const arr<T, N>& a, S shift, int dim, B boundary) {
 // candidate (gap_dg_simplify_eoshift_1's ``eoshift(c, shift=[-1,-1,-1])``).
 template<typename T, int N, int M>
 inline arr<T, N> eoshift(const arr<T, N>& a, const arr<f2c_i4, M>& shift) {
-    return eoshift(a, shift, 1, eoshift_default_boundary<T>());
+    return eoshift(a, shift, 1, eoshift_default_boundary_of(a));
 }
 template<typename T, int N, int M, typename I,
          typename std::enable_if<!std::is_same<I, f2c_i4>::value, int>::type = 0>
 inline arr<T, N> eoshift(const arr<T, N>& a, const arr<I, M>& shift) {
-    return eoshift(a, shift, 1, eoshift_default_boundary<T>());
+    return eoshift(a, shift, 1, eoshift_default_boundary_of(a));
 }
 
 // EOSHIFT with a per-slice shift array (same column-index convention as
@@ -3927,7 +4010,7 @@ inline arr<T, N> eoshift(const arr<T, N>& a, const arr<I, M>& shift,
 template<typename T, int N, int M>
 inline arr<T, N> eoshift(const arr<T, N>& a, const arr<f2c_i4, M>& shift,
                          int dim) {
-    return eoshift(a, shift, dim, eoshift_default_boundary<T>());
+    return eoshift(a, shift, dim, eoshift_default_boundary_of(a));
 }
 
 // A per-slice SHIFT array of any other INTEGER width — same widening as the
@@ -3947,7 +4030,7 @@ inline arr<T, N> eoshift(const arr<T, N>& a, const arr<I, M>& shift, int dim) {
     s4._data.resize((int)shift.capacity()); s4._p = s4._data.data();
     for (long long i = 0; i < (long long)shift.capacity(); ++i)
         s4._data.data()[i] = static_cast<f2c_i4>(shift.data()[i]);
-    return eoshift(a, s4, dim, eoshift_default_boundary<T>());
+    return eoshift(a, s4, dim, eoshift_default_boundary_of(a));
 }
 
 template<typename T, int N, int M, typename I, typename B,

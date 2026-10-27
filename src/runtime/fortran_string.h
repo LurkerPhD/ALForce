@@ -2458,6 +2458,24 @@ inline size_t char_array_elem_len(const T& a) {
     return char_array_elem_len(av);
 }
 
+// EOSHIFT's default BOUNDARY for a runtime-length CHARACTER element — the
+// blank of the ARRAY's element width (F2018 16.9.71: the result "has the
+// same type and type parameters as ARRAY", and the default BOUNDARY is a
+// blank CHARACTER).  ``fstring_dyn`` carries no width of its own, so the
+// array is what says how wide the blank must be — the same
+// ``char_array_elem_len`` every other width question here goes through.
+//
+// The primary template (the element type's own zero/blank) is in
+// array_intrinsics_v2.h, which cannot name ``fstring_dyn``; this overload is
+// reached through ADL from the EOSHIFT bodies there.  Measured:
+// gap_dg_deferred_character_37's ``eoshift(res1, -1)`` over a
+// ``character(len=:), allocatable`` array left a ZERO-WIDTH vacated element,
+// and the packed result then recorded element length 0 for the whole array.
+template <int N>
+inline fstring_dyn eoshift_default_boundary_of(const arr<fstring_dyn, N>& a) {
+    return fstring_dyn(std::string(char_array_elem_len(a), ' '));
+}
+
 // ── SIZEOF / STORAGE_SIZE of a CHARACTER-array DESCRIPTOR ─────────────
 // ``array_intrinsics_v2.h`` owns both questions for the array-like shapes,
 // and its descriptor overloads read the element's BYTE SPAN — correct for

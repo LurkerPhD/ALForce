@@ -1738,6 +1738,22 @@ def abi_descriptor_actual_ref(name: str,
         return external_module_var_ref(name, ctx)
     sym = ctx.global_symbols.get(name)
     cat = getattr(sym, 'cpp_type', None) if sym is not None else None
+    #: Set when *cat* came from the CONSTRUCT rather than from a declaration.
+    _from_binding = cat is None
+    if cat is None:
+        # A name the SYMBOL TABLE does not model — a SELECT RANK / SELECT
+        # TYPE associate name, whose declaration is the CONSTRUCT's and whose
+        # object is the SELECTOR (F2018 11.1.10, 11.1.3).  ``assoc_binding_type``
+        # is the one reader of that record (the same place the symbol table
+        # would have answered from had the name been declared).
+        #
+        # Without it an assumed-rank descriptor actual crossed a ``SELECT
+        # RANK`` branch untyped, so it reached a non-descriptor array dummy
+        # through ``f2c_arg`` — the DESCRIPTOR OBJECT's address where the
+        # callee binds a data pointer, and its first words were read as
+        # elements (measured: gap_dg_assumed_rank_18's
+        # ``rank (1) / call h(x)`` with ``real :: x(*)``, STOP 1).
+        cat = assoc_binding_type(ctx, name)
     from src.abi.calling import is_assumed_shape_char_array
     from src.cpp_ir.cpp_types import is_native_array_descriptor_type
     # The gate is the ONE statement of "this C++ object IS the descriptor"
@@ -1809,12 +1825,15 @@ def abi_descriptor_actual_ref(name: str,
                         args=[CppVariableRef(
                             name=cpp_name_of(ctx.global_symbols, name))])))
             return None
-        if name in (ctx.unit_param_names or set()):
+        if name in (ctx.unit_param_names or set()) or _from_binding:
             # Named as the BODY binds it: the prologue's ``cpp_name`` (a
             # dummy colliding with a C++ keyword or a Fortran intrinsic is
             # escaped there — ``default`` -> ``default_``, ``size`` ->
             # ``size_``), so this reference and the ABI deref block cannot
-            # disagree on the identifier.
+            # disagree on the identifier.  A construct BINDING names itself
+            # (the synthesize/associate declaration the construct emitted),
+            # which is also what every reference inside its branches lowers
+            # to — so ``cpp_name_of`` fallback to the raw name is exact there.
             return CppVariableRef(name=cpp_name_of(ctx.global_symbols, name))
     return None
 

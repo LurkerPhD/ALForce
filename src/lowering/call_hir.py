@@ -2428,9 +2428,40 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
             if isinstance(_act_t, _CppArrType) and _elem_t is not None:
                 ctx.char_ret_temp_counter += 1
                 _sec_tmp = f"_f2c_sec_{ctx.char_ret_temp_counter}"
+                # The temporary's RANK is the rank of what ``to_arr()``
+                # returns — and that is the DECLARATION's to state, because
+                # the two array representations materialize a section
+                # differently:
+                #
+                #   * a native-Fortran DESCRIPTOR (``f2c::array<T,N,f2c::abi>``)
+                #     is rank-preserving — ``slice_view<T,R>::to_arr()``
+                #     returns ``arr<T,R>`` with R the number of RANGE dims
+                #     (F2018 9.5.3.2: a section is an array of its own rank);
+                #   * an owning ``f2c::arr`` section is the FLAT element
+                #     order — its variadic all-range ``slice`` states
+                #     ``arr<T,1>`` by design.
+                #
+                # Declaring the flat rank unconditionally made the descriptor
+                # case a rank mismatch on the initializer: ``f2c::array<f2c_r8>
+                # _f2c_sec_1 = xel({1,4}, {elided, elided}).to_arr()`` —
+                # "conversion from 'arr<...,2>' to non-scalar type
+                # 'arr<...,1>' requested" (measured:
+                # gap_module_alloc_section_arg's ``CALL COPY_SLICE(XEL(1:4,:),
+                # 4, 3, C)``).  The count comes from the section's own slice
+                # list, which is where the ranged dimensions ARE.
+                _sec_rank = 1
+                from src.cpp_ir.cpp_types import (
+                    is_native_array_descriptor_type as _is_native_desc)
+                if (_is_native_desc(_act_t)
+                        and isinstance(arg_expr, CppSliceRef)
+                        and arg_expr.slices):
+                    _sec_rank = max(1, sum(
+                        1 for _r in arg_expr.slices
+                        if getattr(_r, 'kind', 'range') == "range"))
                 extra_stmts.append(CppVarDecl(
                     name=_sec_tmp,
-                    type=_CppArrType(element_type=_elem_t, extents=["*"]),
+                    type=_CppArrType(element_type=_elem_t,
+                                     extents=["*"] * _sec_rank),
                     init_expr=CppMethodCall(target=arg_expr,
                                             method="to_arr", args=[])))
                 _sec_lhs = arg_expr

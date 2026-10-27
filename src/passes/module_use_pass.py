@@ -2105,6 +2105,24 @@ class ModuleUsePass(Pass):
         # authority for a well-formed module.
         from src.passes.symbol_collector import SymbolCollectorPass
         from src.passes.param_resolution import ParamTypeResolutionPass
+        # ``TypeDeclPass`` asks ``hir.proc_owner.module_proc_owner`` which
+        # module owns each type-bound binding's TARGET, and that lookup's two
+        # per-module tables are built by THIS pass — which the chain above
+        # never runs.  They were therefore empty, and every binding of a type
+        # declared in a native module resolved to "no module", so the emitted
+        # ``poly_bindings<T>`` table took the bare ``F2C_ABI_PROC`` spelling
+        # of a name that only exists at its module's mangled symbol
+        # ('put_real_' / 'add_amount_' / 'take_arr_' was not declared in this
+        # scope — measured: gap_absent_module_derived_type_member,
+        # gap_generic_binding_absent_module_type and its splitdim variant).
+        #
+        # They are filled from the SAME two builders the pass itself uses, on
+        # the derived HIR — not re-derived here — because a module's CONTAINS
+        # list is exactly what they read, and this context holds those units.
+        # Set BEFORE ``TypeDeclPass`` runs: that is the consumer.
+        sub.module_proc_members = self._build_module_proc_members(
+            sub.hir_units)
+        sub.module_proc_map = self._build_module_proc_map(sub.hir_units)
         for _p in (SymbolCollectorPass(), KindResolutionPass(),
                    CharLenResolutionPass(), TypeDeclPass(),
                    ParamTypeResolutionPass()):

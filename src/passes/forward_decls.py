@@ -77,7 +77,14 @@ class ForwardDeclPass(Pass):
                           "array_result_functions", "bind_c_interface_names",
                           "bind_c_interface_params", "bind_c_results", "callee_signatures",
                           "entry_names", "module_proc_map",
-                          "module_rename_owner", "external_module_proc_sigs"}
+                          "module_rename_owner", "external_module_proc_sigs",
+                          # A type-bound binding's target is address-taken by
+                          # the emitted ``poly_bindings<T>`` table, so the
+                          # struct set the lowering emits per file — its own
+                          # ``struct_defs`` plus the native modules'
+                          # ``external_struct_defs`` — is what says which
+                          # targets must be declared here.
+                          "external_struct_defs"}
     produces: Set[str] = {"_external_fwd_decls"}
 
     def _emit_file_fwd_decls(self, source_path: str, file_id_map: Dict[str, str], file_call_targets: Dict[str, Set[str]],
@@ -687,6 +694,37 @@ class ForwardDeclPass(Pass):
             self._collect_stmt_func_callee_types(h_units, gs)
 
         # ── Build decls per source file ──
+        # A type-bound binding's target is ADDRESS-TAKEN by the
+        # ``poly_bindings<T>`` table the emitter publishes beside the struct,
+        # so that procedure must be DECLARED in the same header even when this
+        # file never CALLS it: a generic binding names several specifics and a
+        # given call site dispatches to exactly one of them, while the table
+        # still lists every non-deferred one (F2018 15.5.2.4).  Feeds the same
+        # target set the call sites do, so one rendering path declares both —
+        # and the mangling stays ``module_proc_map``'s answer, which is what
+        # the table itself renders.
+        #
+        # Without it the table referenced a symbol nothing declared
+        # ("'take_arr' was not declared in this scope; did you mean
+        # 'take_scalar'" — measured:
+        # gap_generic_binding_absent_module_type_splitdim_variant, whose
+        # generic ``feed`` has two specifics and whose call reaches only
+        # ``take_scalar``).
+        #
+        # The struct set is the one the lowering emits per file
+        # (``lower_to_cppir`` extends a file's ``struct_defs`` with its
+        # ``external_struct_defs``), read through ``file_id_map`` — the same
+        # source→file identity every other per-file decision here uses.
+        for _path, _fid in file_id_map.items():
+            _sd_list = (list((ctx.struct_defs or {}).get(_fid, []) or [])
+                        + list((ctx.external_struct_defs or {})
+                               .get(_fid, []) or []))
+            for _sd in _sd_list:
+                for _b in (getattr(_sd, 'bindings', None) or []):
+                    _tgt = (getattr(_b, 'target', '') or '').lower()
+                    if _tgt and getattr(_b, 'name', '') \
+                            and not getattr(_b, 'deferred', False):
+                        file_call_targets.setdefault(_path, set()).add(_tgt)
         func_def_file: Dict[str, Set[DefSite]] = ctx.func_def_file or {}
         result = self._emit_all_file_fwd_decls(
             h_units, file_id_map, file_call_targets,

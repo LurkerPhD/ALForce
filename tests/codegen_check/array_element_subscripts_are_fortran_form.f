@@ -27,7 +27,8 @@ C     The constructor is MATERIALISED, not left as a brace list: a braced
 C     list is not a C++ expression, so on an assignment RHS it must carry
 C     the container's type (see expr_hir._lower_array_constructor).  The
 C     assertion pins the assignment happening, not the old spelling.
-C CHECK: HAS v.flags = f2c::array<f2c_i4, 1>({1, 2, 3})
+C CHECK[I4]: HAS v.flags = f2c::array<f2c_i4, 1>({1, 2, 3})
+C CHECK[I8]: HAS v.flags = f2c::array<f2c_i8, 1>({1, 2, 3})
 C CHECK: HAS v.flags;
 C CHECK: NOT [
 C

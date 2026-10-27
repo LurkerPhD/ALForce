@@ -13,7 +13,8 @@
 ! expression" rejection is what the case is about), so the emitted form must
 ! carry the generator and the structure constructor it produces.
 ! CHECK: HAS f2c::ac_values<dd>(
-! CHECK: HAS f2c::ido(1, 2, [=](f2c_i4 i){ return dd{i}; })
+! CHECK[I4]: HAS f2c::ido(1, 2, [=](f2c_i4 i){ return dd{i}; })
+! CHECK[I8]: HAS f2c::ido(1, 2, [=](f2c_i8 i){ return dd{i}; })
 !
 ! PR42999  bogus error: Parameter 'i' at (1) has not been declared
 ! or is a variable, which does not reduce to a constant expression

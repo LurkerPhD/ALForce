@@ -323,6 +323,8 @@ inline auto array_operand_count(const A& a) {
         return a.size();          // descriptor: its own element count
     else if constexpr (is_array_section<A>::value)
         return a.size();          // descriptor SECTION: its own triplet count
+    else if constexpr (std::is_same_v<std::decay_t<A>, fstrs_view>)
+        return a.count();         // CHARACTER view: its own element count
     else if constexpr (is_array_like<std::decay_t<A>>::value)
         return a.capacity();      // container/view
     else
@@ -335,6 +337,24 @@ inline decltype(auto) array_operand_at(const A& a, int i) {
         return a.flat_elem(i);    // descriptor: its own flat walk
     else if constexpr (is_array_section<A>::value)
         return a.flat_elem(i);    // descriptor SECTION: same flat walk
+    else if constexpr (std::is_same_v<std::decay_t<A>, fstrs_view>) {
+        // The element of a runtime-length CHARACTER array is a CHARACTER
+        // VALUE, not the ``char`` at that offset.  ``data()`` is the flat
+        // CHARACTER buffer and ``capacity()`` is the element LENGTH, so the
+        // generic container arm below answered this operand with ``char``
+        // elements and ``count()``-worth of them was replaced by the element
+        // length: ``res = reshape(ans, [4])`` then built four one-character
+        // values out of the buffer's first four CHARACTERS (measured:
+        // gap_dg_pr117797, STOP 1).  ``mold_elem<fstrs_view>`` already
+        // states the element type and ``fstrs_view::to_arr()`` already
+        // materializes it, so the answer is that element — by VALUE, since
+        // ``fstring_view``'s assignment is Fortran CHARACTER assignment
+        // (it writes THROUGH the view) and so cannot be an array's stored
+        // element.
+        fstring_dyn d(a.size());
+        d = a.flat_elem(i);
+        return d;
+    }
     else if constexpr (is_array_like<std::decay_t<A>>::value)
         return a.data()[i];       // container/view: 0-based
     else

@@ -2252,9 +2252,20 @@ def _lower_variable(expr: HirVariable, ctx: LowerContext) -> CppExpression:
     _declared_proc = (_pcur is not None
                       and bool(getattr(_pcur, 'proc_interface', ''))
                       and not bool(getattr(_pcur, 'is_proc_pointer', False)))
+    # A third declaration keeps the ordinary reference: this unit's own scope
+    # resolving the name to DATA.  ``is_procedure`` below answers a
+    # PROJECT-WIDE question, so a module procedure of that spelling anywhere
+    # in the project answers YES even when the name in THIS unit is a
+    # USE-imported module variable — which ModuleUsePass installs into the
+    # unit's scope, and which Fortran's own resolution binds (F2018 11.2.2).
+    # Measured: gap_proc_name_shadows_module_array's ``CALL mysort(n, grid)``
+    # named mdata's ``INTEGER, ALLOCATABLE :: grid(:,:)`` but emitted
+    # ``&F2C_ABI_MODULE(bandit_mod, grid)`` — bandit_mod's unrelated
+    # ``SUBROUTINE GRID``.
     _shadowed = _pcur is not None and not _declared_proc and (
         bool(getattr(_pcur, 'is_dummy', False))
-        or bool(getattr(_pcur, 'used_as_variable', False)))
+        or bool(getattr(_pcur, 'used_as_variable', False))
+        or _pcur.declares_data)
     if not _shadowed and ctx.global_symbols.is_procedure(name):
         from src.abi.call_lowering import wrap_proc_pointer_target as _wppt2
         return _wppt2(name, is_param=False,

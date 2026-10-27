@@ -232,6 +232,32 @@ class HirSymbol:
     init_value: Optional[HirExpr] = None
     init_value_str: str = ""            # pre-formatted C++ initializer string
 
+    @property
+    def declares_data(self) -> bool:
+        """Whether this entry DECLARES the name as data, rather than meaning code.
+
+        The question a name resolution asks when a spelling denotes both a
+        variable somewhere and a procedure somewhere else (F2018 19.3: a
+        declaration in the scoping unit that resolves the reference decides).
+        It is deliberately NOT "does an entry exist": ``SymbolCollectorPass``
+        mints a TYPELESS placeholder for a call-shaped name it cannot resolve
+        yet (``_annotate_unit_usage``), and a placeholder is the ABSENCE of a
+        declaration — treating it as one made a USE-imported module procedure
+        answer as an external (measured:
+        ``gap_char_dummy_shadow_module_array``'s ``callee`` was mangled
+        ``F2C_ABI_PROC`` instead of the module's symbol).
+
+        Data means: something with a declared type, that is not a procedure
+        entity.  ``is_procedure`` covers a program unit / ENTRY point in the
+        global scope, ``is_external`` an EXTERNAL or PROCEDURE-pointer
+        declaration (both hold a code address), and ``is_stmt_func`` a
+        statement function — which is code as well.
+        """
+        if (self.is_procedure or self.is_external or self.is_stmt_func
+                or self.is_proc_pointer):
+            return False
+        return self.cpp_type is not None or bool(self.fortran_type)
+
 
 @dataclass
 class HirParam:

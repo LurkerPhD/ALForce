@@ -86,7 +86,15 @@ def module_proc_owner(name: str, ctx: Any, declaring_module: str = "") -> str:
     # symbol that is none of those" is exactly a local data declaration.
     # Measured: gap_dg_contained_3 — nxtstg2's ``i = setbd()`` answered the
     # module's 99 instead of the external 42.
-    if _caller is not None and not (
+    #
+    # ``declares_data`` and not merely "an entry exists": the annotator mints
+    # a TYPELESS placeholder for a call-shaped name, so a USE-imported module
+    # procedure this unit's host association reaches (``callee``) looked
+    # exactly like a local INTEGER declaration and was answered as an
+    # external — the call was emitted at ``F2C_ABI_PROC(callee)``, a symbol
+    # nothing defines (measured: gap_char_dummy_shadow_module_array).  A
+    # genuine local declaration carries a type; a placeholder carries none.
+    if _caller is not None and _caller.declares_data and not (
             getattr(_caller, 'is_procedure', False)
             or getattr(_caller, 'is_array', False)
             or getattr(_caller, 'is_dummy', False)
@@ -112,6 +120,7 @@ def module_proc_owner(name: str, ctx: Any, declaring_module: str = "") -> str:
     # the unit's OWN name / ENTRY name / RESULT variable (a recursive call
     # names a procedure, not this local).
     if (_caller is not None
+            and _caller.declares_data
             and getattr(_caller, 'used_as_function', False)
             and not (_caller.is_dummy or _caller.is_procedure
                      or _caller.is_stmt_func)

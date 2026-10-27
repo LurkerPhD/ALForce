@@ -10,7 +10,8 @@ from typing import (Any, Callable, Dict, Iterator, List, Optional, Tuple,
 
 if TYPE_CHECKING:
     from src.diagnostics import DiagnosticCollector, SourceLocation
-from src.lexer.lexer import Token, TokenKind, FORTRAN_KEYWORDS
+from src.lexer.lexer import (Token, TokenKind, FORTRAN_KEYWORDS,
+                             ends_statement as _ends_statement)
 from src.ast_nodes import (
     Program, Subroutine, Function, BlockData, Module, Submodule,
     Declaration, VariableInfo, Assignment, PointerAssignment, Call, IfBlock,
@@ -902,7 +903,7 @@ class FortranParser(_ExprMixin):
             j = i
             while j < len(toks):
                 t = toks[j]
-                if t.kind in (TokenKind.EOF, TokenKind.EOL):
+                if _ends_statement(t):
                     return False
                 if t.kind == TokenKind.DELIMITER and t.value == "::":
                     return True
@@ -918,7 +919,7 @@ class FortranParser(_ExprMixin):
             depth = 0
             while j < len(toks):
                 t = toks[j]
-                if t.kind in (TokenKind.EOF, TokenKind.EOL):
+                if _ends_statement(t):
                     return False
                 if t.kind == TokenKind.DELIMITER and t.value == "(":
                     depth += 1
@@ -930,11 +931,17 @@ class FortranParser(_ExprMixin):
                 j += 1
         if j >= len(toks):
             return True
-        t = toks[j]
-        if t.kind in (TokenKind.EOF, TokenKind.EOL):
-            return True
-        # A ``!`` comment ends the statement as surely as the line does.
-        return False
+        # A statement ends at the newline OR at ``;`` (F2018 6.3.3.1), so a
+        # header written on one line — ``TYPE odbase ; INTEGER :: value ;
+        # END TYPE`` — is complete at its name.  Reading only the newline as an
+        # end made this predicate answer FALSE, so the whole definition fell
+        # through to ``parse_statement``, which read ``TYPE`` as a *type spec*
+        # and ``odbase`` as a variable name: the block vanished, the module
+        # carried a variable whose base type was the literal string ``TYPE``
+        # (type_mapping E013), and the module's procedures were never emitted
+        # (measured: gap_dg_generic_15's ``TYPE odbase ; INTEGER :: value ;
+        # END TYPE``).
+        return _ends_statement(toks[j])
 
     def _parse_type_keyword(self, units: List[ASTNode]) -> None:
         """Parse a TYPE keyword: TYPE :: name ... END TYPE vs TYPE(name) :: v."""
@@ -8186,6 +8193,10 @@ class FortranParser(_ExprMixin):
             return None
         self.advance()  # (
         length_expr = None
+        #: True when the selector spelled ``LEN=*``.  That states NO length —
+        #: the dummy's own is kept — so it must not be replaced by the
+        #: "unspecified length is 1" default below.
+        length_is_assumed = False
         while not self.match(TokenKind.DELIMITER, ")"):
             if self.peek().kind in (TokenKind.EOF, TokenKind.EOL):
                 self.pos = save
@@ -8207,7 +8218,29 @@ class FortranParser(_ExprMixin):
                 self.advance()  # LEN
                 if self.match(TokenKind.OPERATOR, "="):
                     self.advance()  # =
-                    length_expr = self.parse_expression()
+                    if self.match(TokenKind.OPERATOR, "*"):
+                        # ``CHARACTER(LEN=*)`` — the length an ALLOCATABLE
+                        # dummy already declares (F2018 9.7.1.2 with 7.4.4.2:
+                        # an assumed-length dummy's LEN is its actual
+                        # argument's, and ALLOCATE states no new one).  The
+                        # ``*`` is not an expression, so parsing it as one
+                        # returned None, rolled the whole type-spec back, and
+                        # the statement fell into the allocation-item path —
+                        # where ``character`` became a plain variable name and
+                        # the entire ALLOCATE vanished, leaving two empty
+                        # declarations (measured: gap_dg_allocate_assumed_
+                        # charlen_1's ``allocate(character(len=*) :: bar,
+                        # barbar)``).
+                        #
+                        # ``None`` is the sentinel for "no length stated", and
+                        # every consumer already treats it as "keep the
+                        # dummy's own length" — the same value an ABSENT
+                        # selector produces at the end of this function.
+                        self.advance()  # *
+                        length_expr = None
+                        length_is_assumed = True
+                    else:
+                        length_expr = self.parse_expression()
                 elif self.match(TokenKind.DELIMITER, "("):
                     # LEN(sym) — the CHARACTER length of sym.
                     self.advance()  # (
@@ -8222,7 +8255,7 @@ class FortranParser(_ExprMixin):
                 else:
                     self.pos = save
                     return None
-                if length_expr is None:
+                if length_expr is None and not length_is_assumed:
                     self.pos = save
                     return None
             else:
@@ -8250,7 +8283,11 @@ class FortranParser(_ExprMixin):
         self.advance()
         self.advance()
         if length_expr is None:
-            length_expr = Literal(value=1, lit_type="INTEGER")
+            # ``LEN=*`` deliberately does NOT take the unspecified-length
+            # default of 1: it states "the length this object already has",
+            # and lowering reads a literal 0 as exactly that.
+            length_expr = Literal(value=(0 if length_is_assumed else 1),
+                                  lit_type="INTEGER")
         return length_expr
 
     def _parens_followed_by_member(self) -> bool:

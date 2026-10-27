@@ -117,6 +117,22 @@ class CppStructBinding:
     #: run-time lookup.  It is the one attribute that suppresses the dispatch
     #: F2018 15.5.2.4 otherwise requires of a polymorphic object.
     non_overridable: bool = False
+    #: The module whose mangled symbol ``target`` lives at, decided by
+    #: ``hir.proc_owner.module_proc_owner`` in the pass that builds the struct
+    #: — ``""`` when the target is a TOP-LEVEL external procedure.
+    #:
+    #: It is NOT the struct's own module.  F2018 C774 lets a ``procedure``
+    #: binding name either a module procedure of the declaring module OR an
+    #: external procedure with an explicit interface — and for the second the
+    #: module owns no symbol at all; the definition (if any) is elsewhere and
+    #: the address is the bare ``F2C_ABI_PROC(name)``.  Assuming the struct's
+    #: module for both emitted ``&F2C_ABI_MODULE(mod, proc)`` for a procedure
+    #: the module never defines (measured: gap_dg_whole_file_27, whose
+    #: ``base_allocate_mnnz`` is declared in an INTERFACE block only —
+    #: ``'__base_mat_mod_MOD_base_allocate_mnnz' was not declared in this
+    #: scope``).  Carried as data for the same reason ``scalar_final_module``
+    #: is: the emitter states the answer, it does not look one up.
+    target_module: str = ""
 
 
 @dataclass

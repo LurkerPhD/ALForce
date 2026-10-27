@@ -43,8 +43,8 @@ from typing import Any, Dict, Iterable, List
 
 from src.hir.nodes import (
     HirAllocate, HirAllocation, HirArrayRef, HirBlockEnd, HirCrayPointerPair,
-    HirDeclaration, HirDeallocate, HirDoLoop, HirForallIndex, HirImpliedDo,
-    HirPointerAssignment, HirSubstringRef, HirVariable,
+    HirDataPair, HirDeclaration, HirDeallocate, HirDoLoop, HirForallIndex,
+    HirImpliedDo, HirPointerAssignment, HirSubstringRef, HirVariable,
 )
 
 #: Node classes whose ``name`` denotes a VARIABLE designator's base.  A
@@ -65,6 +65,17 @@ _DESIGNATOR_NODES = (HirVariable, HirArrayRef, HirSubstringRef)
 #: ``HirAllocation.target`` / ``HirDeallocate.targets`` are designator nodes
 #: and need no entry here; the string forms are the fallback lowering uses
 #: when no target expression was built.
+#: Statements that name a variable through a NESTED node's string field —
+#: ``DATA`` is the one construct whose targets are plain text rather than
+#: designator nodes: each ``HirDataPair`` carries ``target`` as a string (a
+#: structure component gets its own designator, handled above).  A BLOCK that
+#: declares ``type(t) :: x`` and then writes ``data x /t()/`` renamed the
+#: DECLARATION and left the DATA target at the source spelling, so the
+#: initializer lowered against an entirely different symbol — one the implicit
+#: rule typed as REAL, emitting ``static f2c_r4 x = t{};`` beside the correct
+#: ``t _f2c_blk1_x;`` (measured: gap_dg_pr67616).  ``_walk`` reaches the pairs
+#: through the dataclass-field walk below, so naming the pair class here is
+#: the whole fix.
 _STRING_REF_FIELDS = {
     HirAllocation: ('name',),
     HirAllocate: ('stat_var',),
@@ -73,6 +84,7 @@ _STRING_REF_FIELDS = {
     HirPointerAssignment: ('pointer_name',),
     HirCrayPointerPair: ('pointer_name', 'pointee_name'),
     HirForallIndex: ('var',),
+    HirDataPair: ('target',),
 }
 
 

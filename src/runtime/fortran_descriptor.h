@@ -189,10 +189,10 @@ inline constexpr bool is_ac_array_value_v =
     !is_ac_char_scalar<std::decay_t<V>>::value &&
     !ac_materializes_first<std::decay_t<V>>::value;
 
-template <typename V>
-inline auto ac_value_data(const V& v) { return v.data(); }
-template <typename V>
-inline auto ac_value_count(const V& v) { return v.capacity(); }
+// ``ac_value_data`` / ``ac_value_count`` are declared in f2c_implied_do.h —
+// the header whose dispatcher asks the question — so that a container knows
+// only one place to specialize.  The ``fortran_array`` form is below, beside
+// the class it reads (``base()`` is the typed pointer; ``data()`` is not).
 // ``fortran_array`` is declared below, so its two accessors are stated where
 // it is complete (beside ``ac_values``).
 

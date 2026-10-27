@@ -1084,6 +1084,24 @@ inline f2c_l4 allocated(const f2c::scalar_ptr<T>& p) {
 // Kept here beside ``allocated`` because they read the same descriptor state,
 // and spelled as templates over the ARGUMENT so no call site names a runtime
 // type.
+// ``class_desc<T>`` is defined much later (f2c_class_desc.h, included after
+// this file), and it owns its OWN SAME_TYPE_AS — one that compares the two
+// dynamic-type TAGS, which is what F2018 16.9.165 asks for when an operand is
+// polymorphic.  The two catch-alls below must therefore not be candidates for
+// a descriptor pair: with three viable overloads and no most-specialized one
+// the call is AMBIGUOUS and does not compile (measured: a four-line probe, and
+// gap_dg_class_array_14 / gap_dg_finalize_59).  Only the TEMPLATE needs to be
+// seen here; the definition can come later.
+template<typename T> struct class_desc;
+
+//: Is the decayed type a ``class_desc``?  Used only to keep the two
+//: declared-type catch-alls out of a descriptor call's overload set.
+template<typename T> struct is_class_desc : std::false_type {};
+template<typename T> struct is_class_desc<class_desc<T>> : std::true_type {};
+template<typename T>
+inline constexpr bool is_class_desc_v = is_class_desc<std::remove_cv_t<
+    std::remove_reference_t<T>>>::value;
+
 template<typename T>
 inline f2c_l4 same_type_as(const f2c::scalar_ptr<T>& /*a*/,
                            const f2c::scalar_ptr<T>& /*b*/) {
@@ -1099,11 +1117,12 @@ inline f2c_l4 same_type_as(const f2c::scalar_ptr<T>& /*a*/,
 }
 template<typename A, typename B,
          typename = std::enable_if_t<!std::is_same_v<
-             std::decay_t<A>, std::decay_t<B>>>>
+             std::decay_t<A>, std::decay_t<B>> && !is_class_desc_v<A>
+             && !is_class_desc_v<B>>>
 inline f2c_l4 same_type_as(const A&, const B&) {
     return f2c_l4(0);
 }
-template<typename T>
+template<typename T, typename = std::enable_if_t<!is_class_desc_v<T>>>
 inline f2c_l4 same_type_as(const T&, const T&) {
     return f2c_l4(F2C_LOGICAL_TRUE_4);
 }

@@ -72,6 +72,25 @@ _END_COMPOUND_WORDS = {
 }
 
 
+def ends_statement(tok: "Token") -> bool:
+    """Does ``tok`` END a statement?
+
+    The complement of :func:`_at_statement_start`: a statement ends at the end
+    of the line or at a ``;`` separator, and at end of file (F2018 6.3.3.1
+    "the end of a line or a semicolon ends a statement").  Both spellings are
+    ordinary — ``type t; integer :: x; end type`` is one line holding three
+    statements.
+
+    Callers that decide a construct's SHAPE from what ends its header must ask
+    this, not "is it EOL": asking only about the newline made a one-line
+    ``TYPE name ; ...`` read as a ``TYPE`` output statement, which deleted the
+    whole definition.
+    """
+    if tok.kind in (TokenKind.EOL, TokenKind.EOF):
+        return True
+    return tok.kind == TokenKind.DELIMITER and tok.value == ";"
+
+
 def _at_statement_start(toks: List["Token"], idx: int) -> bool:
     """Is ``toks[idx]`` the first token of its statement?
 

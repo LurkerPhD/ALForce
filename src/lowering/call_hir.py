@@ -21,7 +21,7 @@ from src.cpp_ir.expressions import (
     CppLiteral, CppFunctionCall, CppFunctionPtrCall, CppStringLen,
     CppBinaryOp, CppF2CArg, CppFortranArrayRef, CppMethodCall,
     CppTemplateInstantiation,
-    CppSubstringRef, CppSliceRef,
+    CppSubstringRef, CppSliceRef, CppCommaExpr,
 )
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppArrayType as _CppArrType,
                                   CppTemplateType, KIND_PTR_ARRAY as _KPA,
@@ -3038,7 +3038,137 @@ def _lower_bound_dispatch(binding: Any, obj: Any, actuals: List[Any],
     # the procedure's declaration), read through the one helper every
     # indirect call uses — otherwise the cast said ``void`` and the value of
     # a FUNCTION reference was thrown away.
-    from src.lowering.expr_hir import _proc_result_type_name as _prtn
+    from src.lowering.expr_hir import (
+        _proc_result_type_name as _prtn,
+        is_deferred_char_return as _is_def_char,
+        _ret_var_name as _retv,
+        _char_ret_temp_name as _ctemp)
+    _target_name = ((getattr(binding, 'target', '') or '')
+                    or (iface or ''))
+    if _is_def_char(_target_name, ctx):
+        # A DEFERRED-length CHARACTER result is not RETURNED — the caller
+        # hands over its own ``f2c::fortran_char`` DESCRIPTOR as a HIDDEN
+        # first argument, with that object's LEN() in the slot beside it
+        # (F2018 15.4.3.2 with 18.5.2).  A direct call already spells that
+        # (``_build_char_ret_call``); a DISPATCHED one did not, so it cast the
+        # binding table's address to a by-value function and called it with
+        # the actuals only — the callee wrote its result through whatever the
+        # first actual happened to be, and the call mangled: SIGABRT
+        # (measured: gap_dg_deferred_character_13's
+        # ``this%abc_function() .ne. "hello"``).
+        #
+        # The result object is the enclosing assignment's target when that IS
+        # a descriptor (``ret_target_name``, the reference authority's
+        # spelling) and a statement-scope temporary otherwise — the same two
+        # arms, and the same ``pending_char_ret`` handoff, the direct path
+        # uses, so a dispatched result inside a WRITE list or a nested
+        # expression is still filled.
+        from src.abi.names import descriptor_object_fn_name as _dobj
+        from src.cpp_ir.expressions import CppStaticCast as _CppStaticCast
+        from src.cpp_ir.nodes import CppVarDecl as _CVDecl
+        from src.type_mapping import f2c_len_type_name as _len_ty
+        from src.cpp_ir.cpp_types import (
+            is_scalar_descriptor_type as _is_sc_desc,
+            CppStringType as _CStrRet)
+        _tgt: Optional[str] = _retv(_target_name, ctx)
+        _tgt_sym = (ctx.global_symbols.get(_tgt)
+                    if _tgt else None)
+        _tgt_is_desc = _tgt is not None and bool(_is_sc_desc(
+            getattr(_tgt_sym, 'cpp_type', None)))
+        if _tgt_is_desc:
+            assert _tgt is not None      # narrowed by the predicate
+            _obj_name: str = _tgt
+        else:
+            _obj_name = _ctemp(_target_name, ctx)
+        _obj_ref = CppVariableRef(name=_obj_name)
+        _slot_args = [
+            CppFunctionCall(name=_dobj(), args=[_obj_ref]),
+            _CppStaticCast(
+                inner=CppFunctionCall(name=f"{_obj_name}.size", args=[]),
+                target_type=_len_ty()),
+        ] + list(call_args)
+        _call = CppFunctionPtrCall(
+            ptr_expr=addr, return_type="void",
+            arg_types=["void*", str(_len_ty())]
+                      + ["void*"] * len(call_args),
+            call_args=_slot_args)
+        if _tgt_is_desc:
+            # The target IS the result object: the call fills it in place, so
+            # the expression's value is a call statement, not a value.
+            if host_stmts is not None:
+                from src.cpp_ir.nodes import CppExprStmt as _CES
+                host_stmts.append(_CES(expr_obj=_call))
+                return CppVariableRef(name=_obj_name)
+            return _call
+        _decl = _CVDecl(name=_obj_name, type=_CStrRet(
+            length=0, deferred=True, allocatable=True), init="{0}")
+        if host_stmts is not None:
+            host_stmts.append(_decl)
+        else:
+            ctx.pending_char_ret.append((_obj_name, _decl.type, None,
+                                         _decl.init_expr))
+        return CppCommaExpr(left=_call,
+                           right=CppVariableRef(name=_obj_name))
+    if _target_name.lower() in (ctx.array_result_functions or set()):
+        # An ARRAY-VALUED result crosses the ABI the same way a CHARACTER one
+        # does: the caller supplies the result object as a hidden FIRST
+        # argument (F2018 15.4.3.2 with 18.5.2).  A direct call states that
+        # (``_lower_array_ret_call``); a DISPATCHED one cast the binding
+        # table's address to a by-value SCALAR function and the callee then
+        # wrote its elements through whatever the first actual happened to
+        # be — measured: gap_dg_associate_74's
+        # ``identity(a%arr_function())``, emitted as
+        # ``f2c_i4(*)(void*)(...)``, whose array result was never delivered.
+        #
+        # The shape is the defining side's record re-rendered in the CALLER's
+        # scope (``_array_ret_result_shape``) — the ONE authority the direct
+        # path uses, so the two cannot disagree about a callee's result.
+        from src.lowering.expr_hir import (
+            _array_ret_result_shape as _arshape,
+            _array_ret_temp_name as _atemp,
+            _array_result_slot_expr as _aslot,
+            _array_result_static_shape_check as _acheck)
+        from src.cpp_ir.cpp_types import CppArrayType as _ArrT
+        from src.type_mapping import arr_type_name as _atn
+        from src.abi.types import type_to_string as _et
+        _raw = [getattr(a, 'expr', a) for a in (actuals or [])]
+        shape, _caller_rendered = _arshape(_target_name, _raw, ctx,
+                                           list(call_args))
+        if isinstance(shape, _ArrT):
+            if not _caller_rendered:
+                _acheck(shape.extents, "extent", _target_name)
+                _acheck(shape.lower_bounds or ["1"] * len(shape.extents),
+                        "lower bound", _target_name)
+            _tname = _atemp(_target_name, ctx)
+            _elem = _et(shape.element_type)
+            _rank = len(shape.extents)
+            _lbs = shape.lower_bounds or ["1"] * _rank
+            _ttype = _ArrT(
+                element_type=shape.element_type,
+                extents=list(shape.extents),
+                lower_bounds=list(shape.lower_bounds) if _lbs else [],
+                owning_descriptor=shape.owning_descriptor)
+            if shape.owning_descriptor:
+                _tinit = "f2c::array<" + _elem + ", " + str(_rank) + ">{}"
+            else:
+                _tinit = "{" + ", ".join(
+                    str(e) for e in shape.extents) + "}"
+            _slot = _aslot(
+                CppDataRef(inner=CppVariableRef(name=_tname)),
+                _ttype, shape)
+            _acall = CppFunctionPtrCall(
+                ptr_expr=addr, return_type="void",
+                arg_types=["void*"] + ["void*"] * len(call_args),
+                call_args=[_slot] + list(call_args))
+            from src.cpp_ir.nodes import CppVarDecl as _CVDecl2
+            _adecl = _CVDecl2(name=_tname, type=_ttype, init=_tinit)
+            if host_stmts is not None:
+                host_stmts.append(_adecl)
+            else:
+                ctx.pending_char_ret.append((_tname, _ttype, _acall, None))
+            if host_stmts is not None:
+                return CppVariableRef(name=_tname)
+            return CppVariableRef(name=_tname)
     return CppFunctionPtrCall(
         ptr_expr=addr,
         return_type=(_prtn(iface, ctx) if iface

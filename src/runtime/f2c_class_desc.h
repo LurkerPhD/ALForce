@@ -2040,9 +2040,65 @@ struct poly_array {
         return class_desc<E>(p, type);
     }
 
-    // A SECTION of a rank-1 polymorphic array — ``a(lo:hi[:st])``.
+    // A SECTION whose result is RANK ONE while the base has more dimensions:
+    // ``v(i, :)`` / ``v(:, j)`` on a rank-2 polymorphic array (F2018 9.5.3.3:
+    // a subscript that is a triple or an elided bound selects a RANGE, and
+    // the result's rank is the number of those; the subscripted dimensions
+    // drop out).  ``slice`` below is the rank-1 BASE's own section, where
+    // every dimension is a range — this overload is the mixed case, and it
+    // exists because lowering emits the same ``v(k, sec)`` spelling for both.
+    //
+    // Rank 2 only, stated as a partial specialization below: a rank-N mixed
+    // section needs the remaining dimensions walked at run time, and nothing
+    // in this runtime states that yet.  Declining (no candidate) is the right
+    // failure — an emitted call with no overload is a compile error naming
+    // the shape, where a wrong-but-viable overload would silently index the
+    // wrong elements.
+    //
+    // The result SHARES storage (a section is not a value) and carries the
+    // base's element type, the runtime element length, and the stride that
+    // makes consecutive result elements the selected ones.
+    poly_array<1, T> operator()(int i1, all_bound) const;
+    poly_array<1, T> operator()(all_bound, int i2) const;
+
+    // A SECTION of a polymorphic array.  Two shapes, and the RESULT's rank is
+    // what distinguishes them (F2018 9.5.3.3):
+    //
+    //   * ``il`` names ONE dimension's range — the rank-1 base's own section
+    //     (``a(lo:hi[:st])``).  Only a rank-1 base can spell this, because
+    //     there is only one dimension for the range to belong to.
+    //   * ``il`` is EMPTY — every dimension elided, ``a(:,:)``.  That is not
+    //     a rank-1 section of a higher-rank array: it selects the whole array
+    //     and the result has the BASE's rank.  Lowering emits ``slice({})``
+    //     for ``y(:,:)``, and reading it as the rank-1 form made the
+    //     ``static_assert`` below fire on every rank-2 ``y(:,:)``
+    //     (measured: gap_dg_class_allocate_22's ``reshape(y(:,:)%i, [12])``).
+    //
+    // The whole-array view: every dimension elided, ``a(:)`` / ``a(:,:)``.
+    // Not a section — the result has the BASE's rank and shape.
+    poly_array<N, T> whole() const {
+        poly_array<N, T> r;
+        r.type = type;
+        r.len = len;
+        r._data = _data;
+        r._rank = _rank;
+        r._stride = _stride;
+        r.has_lower = has_lower;
+        r.owns = false;
+        for (int d = 0; d < N; ++d) {
+            r._ext[d] = _ext[d];
+            r._lb[d] = _lb[d];
+        }
+        return r;
+    }
+    // The one-range form exists only for a rank-1 base (see the note above).
+    // An EMPTY list is the whole-array view at any rank; a non-empty list at
+    // rank > 1 is not spellable here (the mixed form goes through the call
+    // operator), so it falls back to the whole-array view rather than walk a
+    // dimension this overload cannot name.
+    template<int M = N, std::enable_if_t<M == 1, int> = 0>
     poly_array<1, T> slice(std::initializer_list<int> il) const {
-        static_assert(N == 1, "poly_array::slice is rank-1 only");
+        if (il.size() == 0) return whole();
         auto it = il.begin();
         int lo = il.size() >= 1 ? it[0] : 1;
         int hi = il.size() >= 2 ? it[1] : lo;
@@ -2072,6 +2128,11 @@ struct poly_array {
         r._stride = out_st;
         r.owns = false;
         return r;
+    }
+
+    template<int M = N, std::enable_if_t<(M > 1), int> = 0>
+    poly_array<N, T> slice(std::initializer_list<int>) const {
+        return whole();
     }
 
     // Fortran SUBSCRIPT notation, the protocol every array container in this
@@ -2379,6 +2440,50 @@ inline void ptr_array_bind_section(ptr_array<T>& p, const poly_array<N, P>& s) {
 template <int N, typename T>
 struct is_array_descriptor<poly_array<N, T>> : std::true_type {};
 
+//: ``target_value`` for a ``class(t)`` descriptor — the POINTEE's value, the
+//: same inquiry ``common.h``'s ``scalar_ptr`` overload answers.
+//:
+//: That overload is the only one, because a ``class_desc`` is not a
+//: ``scalar_ptr`` (it carries a dynamic-type tag where ``scalar_ptr`` carries
+//: none, and the two have deliberately different layouts — see the note on
+//: ``class_desc``).  Passing a polymorphic object where the declared-type
+//: wrapper was expected therefore found no candidate at all: "no matching
+//: function for call to 'target_value(f2c::class_desc<base>&)'"
+//: (measured: gap_dg_class_76's ``f2c::make_poly(target_value(thing), ...)``).
+//:
+//: The answer is the object the descriptor designates, read the one way this
+//: container states it.  A descriptor holding nothing has no value to hand
+//: over; that is the same condition ``ALLOCATED`` reports, so the caller's own
+//: guard is the authority and this returns a default-constructed ``T`` rather
+//: than inventing storage.
+template<typename T>
+inline T target_value(const class_desc<T>& d) {
+    return d.data ? *d.data : T{};
+}
+
+//: The ac-value accessors for a polymorphic array, stated HERE because
+//: ``poly_array`` is defined in this header and the generic forms in
+//: ``fortran_descriptor.h`` ask only ``data()``/``capacity()``.  Those two are
+//: right for a container whose elements ARE its storage, but a ``poly_array``
+//: stores EACH ELEMENT behind the array's own dynamic-type tag, and its
+//: ``data()`` is a ``void*`` — so the generic pair put a ``void*`` through
+//: ``push_elems``, which does ``v.data()[i]`` on it: "'void*' is not a
+//: pointer-to-object type" (measured: gap_dg_dependency_60, whose
+//: ``z%a = [t(1),t(2),t(3)]`` builds the constructor from a
+//: ``poly_array<1, t>``).
+//:
+//: The typed view is the one the struct ALREADY states for this purpose —
+//: ``base()`` returns ``T*`` over the same storage, exactly like the
+//: ``fortran_array`` specialization above.  The COUNT is the element count,
+//: which is ``size()``; ``capacity()`` answers the same number for this
+//: container but ``size()`` is the accessor Fortran asks the question with.
+template <typename T, int N>
+inline const T* ac_value_data(const poly_array<N, T>& v) { return v.base(); }
+template <typename T, int N>
+inline ptrdiff_t ac_value_count(const poly_array<N, T>& v) {
+    return static_cast<ptrdiff_t>(v.size());
+}
+
 // A NON-OWNING descriptor with the same storage and tag as *src* but the
 // EXTENTS of the DUMMY's own declaration (F2018 15.5.2.4: an explicit-shape
 // dummy is associated with exactly its own element count).  Used at the
@@ -2408,6 +2513,54 @@ inline poly_array<N, T> poly_array_shaped(const poly_array<N, T>& src,
     return p;
 }
 
+// ``v(i, :)`` / ``v(:, j)`` on a RANK-2 polymorphic array: the mixed section
+// whose result is rank one because exactly one subscript is a range
+// (F2018 9.5.3.3 — the result's rank is the number of range subscripts, and a
+// subscripted dimension drops out).  The result SHARES the base's storage,
+// states the base's element type and length, and carries the stride that
+// makes consecutive result elements the selected ones.
+//
+// Rank 2 only.  A rank-N mixed section would have to walk the remaining
+// dimensions at run time, and nothing here states that yet — declining means
+// an emitted ``v(i, sec)`` on a rank-3 descriptor is a compile error naming
+// the shape rather than a silent walk of the wrong elements.
+template<int N, typename T>
+inline poly_array<1, T> poly_array<N, T>::operator()(int i1, all_bound) const {
+    static_assert(N == 2, "mixed section operator() is stated for rank 2 only");
+    poly_array<1, T> r;
+    r.type = type;
+    r.len = len;
+    r.has_lower = false;
+    r.owns = false;
+    r._lb[0] = 1;
+    // Column ``i1``: the leading dimension, so consecutive elements are
+    // ``_ext[0]`` apart in the base's array.
+    r._data = static_cast<char*>(_data)
+            + static_cast<size_t>(i1 - _lb[0]) * stride()
+              * static_cast<size_t>(_stride);
+    r._ext[0] = _ext[1];
+    r._stride = static_cast<int>(_stride) * static_cast<int>(_ext[0]);
+    return r;
+}
+
+template<int N, typename T>
+inline poly_array<1, T> poly_array<N, T>::operator()(all_bound, int i2) const {
+    static_assert(N == 2, "mixed section operator() is stated for rank 2 only");
+    poly_array<1, T> r;
+    r.type = type;
+    r.len = len;
+    r.has_lower = false;
+    r.owns = false;
+    r._lb[0] = 1;
+    // Row ``i2``: a contiguous run along the leading dimension.
+    r._data = static_cast<char*>(_data)
+            + static_cast<size_t>(i2 - _lb[1]) * stride()
+              * static_cast<size_t>(_stride) * static_cast<size_t>(_ext[0]);
+    r._ext[0] = _ext[0];
+    r._stride = static_cast<int>(_stride);
+    return r;
+}
+
 // ``p => t(lo:hi:st)`` — a POINTER association with a SECTION of a
 // polymorphic array (F2018 9.7.1 R927).  The pointer shares the section's
 // own elements and keeps its STEP, which is what IS_CONTIGUOUS reads (a
@@ -2424,6 +2577,34 @@ inline void poly_bind_ptr_section(poly_array<N, T>& p,
     int b = (hi == sec_elided) ? ub : hi;
     int d = (st == sec_elided || st == 0) ? 1 : st;
     p.bind_from(t.slice({a, b, d}));
+}
+
+//: The same POINTER association where the POINTER is a TYPED (non-polymorphic)
+//: array — ``p => v(lo:hi:st)`` with ``v`` polymorphic and ``p`` a
+//: ``ptr_array``/``arr`` of the branch's declared type.
+//:
+//: A SELECT TYPE branch rebinds a typed pointer to a slice of the polymorphic
+//: object it selected (F2018 11.1.3: inside the branch the associate name has
+//: the guard's type).  Lowering emits ONE spelling for both sides — the
+//: address is the same array — so the typed-target form has to exist beside
+//: the polymorphic one: without it the emitted call had no candidate at all
+//: ("no matching function for call to poly_bind_ptr_section(ptr_array<float>&,
+//: poly_array<1, void>&, ...)", measured: gap_dg_pointer_array_4).
+//:
+//: The slice is taken with the POLYMORPHIC descriptor's own bounds (the elided
+//: sentinels resolve against ITS span), then bound with the typed binder,
+//: which is the rule the two-sided spellings already use.
+template<int N, typename T, typename P>
+inline void poly_bind_ptr_section(ptr_array<T>& p, const poly_array<N, P>& t,
+                                  int lo, int hi, int st) {
+    const int lb = static_cast<int>(t.lbound(0));
+    const int ub = static_cast<int>(t.lbound(0) + t.extent(0) - 1);
+    const int a = (lo == sec_elided) ? lb : lo;
+    const int b = (hi == sec_elided) ? ub : hi;
+    const int d = (st == sec_elided || st == 0) ? 1 : st;
+    // ``slice`` is the rank-1 section (this association is stated over the
+    // LEADING dimension, which is the only one ``lo/hi/st`` describe).
+    ptr_array_bind_section(p, t.slice({a, b, d}));
 }
 
 // MOVE_ALLOC between two unlimited-polymorphic ARRAY descriptors: the tag
@@ -3072,5 +3253,13 @@ inline f2c_l4 same_type_as(const class_desc<T>& a, const U& b) {
     }
     return f2c_l4(ta == tb ? F2C_LOGICAL_TRUE_4 : 0);
 }
+
+//: SAME_TYPE_AS with BOTH operands ``class(t)`` descriptors needs no overload
+//: of its own here: the two ``intrinsics.h`` catch-alls are constrained to
+//: EXCLUDE ``class_desc``, so this one is the only viable candidate for a
+//: descriptor pair.  (An extra ``(const class_desc<T>&, const class_desc<U>&)``
+//: does NOT resolve the ambiguity: partial ordering deduces ``(T&, T&)``'s
+//: single ``T`` from two DIFFERENT ``class_desc`` arguments and fails, so
+//: neither candidate is more specialized.  Measured on a four-line probe.)
 
 } // namespace f2c

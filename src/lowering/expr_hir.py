@@ -453,6 +453,21 @@ class LowerContext:
     struct_pointer_members: Dict[str, Dict[str, bool]] = field(
         default_factory=dict)
 
+    # ── ALLOCATABLE components, per derived type ──
+    # ``{type name: {member name: is_allocatable}}``.  Same reason as
+    # ``struct_pointer_members`` beside it: an ALLOCATABLE component and a
+    # plain array/scalar component are BOTH an ``f2c::arr<T,N>`` or a
+    # ``f2c::scalar_ptr<T>`` in the emitted struct, so the representation
+    # cannot answer "is this subobject allocatable?" — which is exactly what
+    # F2018 7.5.6.3(1)'s second clause asks ("or has an allocated allocatable
+    # subobject").  Reading allocatability off the member's C++ TYPE made every
+    # derived-type component look allocatable, so an intrinsic assignment
+    # finalized a plain ``type(stuff_type) :: things(3)`` component under an
+    # ``allocated()`` guard that does not compile for a non-descriptor
+    # (measured: gap_dg_finalize_41).
+    struct_alloc_members: Dict[str, Dict[str, bool]] = field(
+        default_factory=dict)
+
     # ── The type DEFINITIONS themselves (from PassContext struct_defs) ──
     # The same two file-keyed tables ``hir.finalize.struct_finals`` reads, for
     # the questions no derived table above answers — e.g. whether a type

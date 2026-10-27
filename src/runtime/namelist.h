@@ -595,15 +595,29 @@ struct namelist_write_builder {
     // to be distinguishable from the value's own padding.  Both halves are
     // gfortran's `nml_write_obj` verbatim, down to the second comma it writes
     // when DELIM='NONE' (measured: `i=1,...,5          ,,` under DELIM='NONE').
-    void _end_item(bool character) {
+    void _end_item(bool character, bool more_in_object = true) {
 #ifdef F2C_ABI_IFORT
         // ifort separates namelist values but writes NO trailing separator:
         // ` I       =           0,` / ` J       =           1,` / ` K       =           2`
         // for a three-object group, and ` Y       = 10*42.00000       ` for a
         // one-object group (both measured).  Emitting it AFTER each value
-        // cannot express that, so the separator is written BEFORE each value
-        // but the first (see ``_begin_object``).
+        // cannot express that, so for the LAST value of an object the
+        // separator is written BEFORE the next object instead (see
+        // ``_begin_object``).
+        //
+        // WITHIN one object, however, the elements ARE separated by commas —
+        // measured on ifort 2021.4, one array per group:
+        //   ` V       =           1,           2,           3,`
+        //   ` W       = (5.0…,6.0…), (7.0…,8.0…)`
+        // The first is a trailing comma (the object is not last), the second
+        // has one between its two elements and none after the second.
+        //
+        // Omitting them all wrote `W=(5,6)(7,8)`: the reader splits on
+        // commas, so the second element was absorbed into the first and
+        // reading the group back lost it (measured: gap_dg_namelist_16/17/95,
+        // where the C++ round trip answered `(8,0)` for `(7,8)`).
         (void)character;
+        if (more_in_object) std::fputc(',', fp);
 #else
         if (!character || _delimiter() != '\0') std::fputc(',', fp);
 #endif
@@ -648,7 +662,7 @@ struct namelist_write_builder {
         _put_value(_nml_int_text((long long)value, _nml_int_width<T>()), 1,
                    false);
         ++num;
-        _end_item(false);
+        _end_item(false, false);
         return *this;
     }
 
@@ -665,7 +679,7 @@ struct namelist_write_builder {
         _put_value(_nml_real_text((double)value,
                                   sizeof(T) >= 8 ? 17 : 9), 1, false);
         ++num;
-        _end_item(false);
+        _end_item(false, false);
         return *this;
     }
 
@@ -710,7 +724,7 @@ struct namelist_write_builder {
         _begin_object(varname);
         _put_value(_delimited(value.data(), N), 1, true);
         ++num;
-        _end_item(true);
+        _end_item(true, false);
         return *this;
     }
 
@@ -720,7 +734,7 @@ struct namelist_write_builder {
         _begin_object(varname);
         _put_value(value, 1, true);
         ++num;
-        _end_item(true);
+        _end_item(true, false);
         return *this;
     }
 
@@ -756,7 +770,7 @@ struct namelist_write_builder {
         std::fputc(' ', fp);          // the first value of a logical list
         _put_value(static_cast<bool>(value) ? "T" : "F", 1, false);
         ++num;
-        _end_item(false);
+        _end_item(false, false);
         return *this;
     }
 
@@ -773,7 +787,7 @@ struct namelist_write_builder {
         _put_value(_nml_complex_text((double)value.r, (double)value.i, 7), 1,
                    false);
         num += 2;
-        _end_item(false);
+        _end_item(false, false);
         return *this;
     }
 
@@ -812,7 +826,10 @@ struct namelist_write_builder {
             const int last = i + run - 1;
             _put_value(_element_text(value, last), run, is_char);
             ++num;
-            _end_item(is_char);
+            // ``more_in_object``: whether another ELEMENT of this same object
+            // follows.  The ifort arm states its separator from that fact —
+            // see ``_end_item``.
+            _end_item(is_char, i + run < n);
             i += run;
         }
         return *this;

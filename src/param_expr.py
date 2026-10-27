@@ -2953,6 +2953,31 @@ def _resolve_call(expr: HirFunctionCall, param_values: Optional[Dict[str, str]],
                         _k = int(_m.group(1)) if _m else None
                     if _k:
                         return str(_k)
+            elif isinstance(node, HirFunctionCall):
+                # ``KIND(<inquiry>(..., KIND=k))`` — an inquiry's KIND= IS its
+                # result's kind type parameter (F2018 16.9.45 for COUNT,
+                # 16.9.109 for SIZE), so the selector answers the question and
+                # no default applies.  Without this the whole expression stayed
+                # unfolded and the constant took the build's DEFAULT width —
+                # ``kind(count(z>0, kind=1))`` answered 4
+                # (measured: gap_dg_zero_sized_8).
+                _kw = {str(n).lower(): _i
+                       for (n, _i) in (getattr(node, 'keyword_args', None)
+                                       or ())}
+                if "kind" in _kw:
+                    _nargs = list(getattr(node, 'args', None) or [])
+                    if 0 <= _kw["kind"] < len(_nargs):
+                        _ksel: Any = _nargs[_kw["kind"]]
+                        _ksel = (_ksel.expr if isinstance(_ksel, HirCallArg)
+                                 else _ksel)
+                        # No scope is threaded here; a KIND= is an integer
+                        # SELECTOR, and the literal form (``kind=1``) is what
+                        # the standard's own examples use.  A selector written
+                        # as a named constant resolves to None and the
+                        # expression stays unfolded rather than guessing.
+                        _sel_val = getattr(_ksel, 'value', None)
+                        if isinstance(_sel_val, int):
+                            return str(_sel_val)
         return None
     # SELECTED_CHAR_KIND('DEFAULT'): the character half of the same family,
     # answered by character-set NAME rather than by precision (F2018
@@ -3071,7 +3096,7 @@ def _resolve_call(expr: HirFunctionCall, param_values: Optional[Dict[str, str]],
     from src.intrinsics import (BOZ_CONVERSION_VALUE_ARITY as _BVA,
                                 CAST_KIND_INTRINSICS as _CKI)
     _boz_width: Optional[int] = None
-    _ksel: Optional[int] = None
+    _kndsel: Optional[int] = None
     if name in _CKI or name in _BVA:
         _arity = _BVA.get(name, 1)
         _named_kind = any(

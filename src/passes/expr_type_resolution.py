@@ -3466,8 +3466,35 @@ class ExprTypeResolutionPass(Pass):
             return None
         written = [str(n).lower()
                    for (n, _i) in (getattr(expr, 'keyword_args', None) or ())]
-        if "kind" in dummies and "kind" in written:
-            return None
+        #: The KIND= actual, when the call states one.  It FIXES the result's
+        #: width (F2018 16.9.109/16.9.189: COUNT/SIZE "of the kind type
+        #: parameter KIND if it appears").  This used to return None here —
+        #: "a call carrying one stays untyped rather than defaulting" — and an
+        #: untyped call makes ``KIND(count(m, kind=1))`` fold to the FILE
+        #: DEFAULT (4), so the assertion ``kind(...) /= 1`` failed
+        #: (measured: gap_dg_zero_sized_8's ``kind(count(z>0, kind=1))``).
+        #: Naming the kind is exactly what the standard says the result
+        #: carries, so no default is being guessed.
+        _stated_kind: Optional[int] = None
+        # ``dummies`` holds the standard's dummy names in their FORTRAN
+        # SPELLING (``("MASK", "DIM", "KIND")``), while ``written`` is
+        # lowercased — so the membership test must compare the same way or it
+        # is never true and a stated KIND silently keeps the default width.
+        if any(str(d).lower() == "kind" for d in dummies) \
+                and "kind" in written:
+            _kw = {str(n).lower(): getattr(ordered, 'args', [])[i]
+                   for (n, i) in (getattr(expr, 'keyword_args', None) or ())
+                   if i < len(getattr(ordered, 'args', []) or [])}
+            _kexpr = getattr(_kw.get("kind"), 'expr', None)
+            _kval = None
+            if _kexpr is not None:
+                from src.hir.const_expr import eval_kind_constant as _ekc
+                _kval = _ekc(_kexpr, self._ctx.global_symbols)
+            if _kval not in (1, 2, 4, 8):
+                # A kind this build has no INTEGER width for: stay untyped
+                # rather than name a type that does not exist.
+                return None
+            _stated_kind = int(_kval)
         _args = list(getattr(ordered, 'args', None) or [])
         src = getattr(_args[0], 'expr', None) if _args else None
         t = self._resolve(src) if src is not None else None
@@ -3480,7 +3507,8 @@ class ExprTypeResolutionPass(Pass):
         # rank-one array with DIM is a SCALAR, and so is a DIM-less one over
         # any rank.
         out_rank = 0 if (not has_dim or rank <= 1) else rank - 1
-        element = self._reduction_element_type(element_rule, t)
+        element = self._reduction_element_type(element_rule, t,
+                                              _stated_kind)
         if element is None:
             return None
         if out_rank == 0:
@@ -3489,7 +3517,9 @@ class ExprTypeResolutionPass(Pass):
                             is_assumed_shape=True)
 
     def _reduction_element_type(self, rule: str,
-                                source: CppArrayType) -> Optional[CppType]:
+                                source: CppArrayType,
+                                stated_kind: Optional[int] = None
+                                ) -> Optional[CppType]:
         """The ELEMENT type a reduction's result carries, per its table rule.
 
         ``"source"`` keeps the ARRAY argument's own element (IALL/IANY/
@@ -3508,10 +3538,11 @@ class ExprTypeResolutionPass(Pass):
             return CppFundamentalType(F2C_LOGICAL_CTOR,
                                       _w or self._ctx.int_width)
         if rule == "integer":
-            # COUNT's result is a default INTEGER (16.9.45 leaves the kind to
-            # the processor's default when no KIND= is written, and a call
-            # that writes one stays untyped above).
-            return CppFundamentalType(F2C_INTEGER_CTOR, self._ctx.int_width)
+            # COUNT's result is an INTEGER whose KIND the call may STATE
+            # (F2018 16.9.45's KIND is the result's kind type parameter).
+            # Without one it is the processor default INTEGER (16.9.45).
+            return CppFundamentalType(F2C_INTEGER_CTOR,
+                                      stated_kind or self._ctx.int_width)
         if rule == "real":
             # NORM2's result is REAL of the ARRAY's kind (16.9.129), so a
             # COMPLEX array answers the REAL of the same component width

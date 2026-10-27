@@ -972,8 +972,21 @@ def _allocatable_subobject_finalization(
     ttype = getattr(tsym, 'cpp_type', None)
     if ttype is None or not isinstance(ttype, _CNT):
         return []
+    #: Which of the type's components are ALLOCATABLE, from the DECLARATION
+    #: (``struct_alloc_members``) rather than from the mapped C++ type.  The
+    #: representation cannot answer it: a plain ``type(u) :: c(3)`` component
+    #: and an ALLOCATABLE one are both ``f2c::arr<u,1,...>``, so testing the
+    #: type made every derived-type component "allocatable" and emitted
+    #: ``allocated(member)`` for a member that is not a descriptor — which
+    #: does not compile (measured: gap_dg_finalize_41's
+    #: ``type(stuff_type) :: things(3)``).  F2018 7.5.6.3(1) asks about an
+    #: ALLOCATED ALLOCATABLE SUBOBJECT, so the attribute is the question.
+    _alloc_members = (getattr(ctx, 'struct_alloc_members', None) or {}
+                      ).get(ttype.name, {})
     out: List[CppStatement] = []
     for mname, mtype in (_members_of(ctx)(ttype.name) or {}).items():
+        if not _alloc_members.get(mname.lower()):
+            continue
         # The component must be a DESCRIPTOR of a by-value element: an
         # ALLOCATABLE/POINTER component is exactly the wrapper case.
         inner = mtype.element_type if isinstance(mtype, _CAT) \

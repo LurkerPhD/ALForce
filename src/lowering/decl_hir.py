@@ -207,6 +207,48 @@ def _cray_extra_ptr_decls(cray_ptr_names: set, ctx: LowerContext,
                 init="{0}"))
 
 
+def _cray_extra_pointee_decls(ctx: LowerContext,
+                              body_var_names: set,
+                              pointee_decls: List[CppStatement]) -> None:
+    """Declare this unit's Cray POINTEES that no other path declares.
+
+    A pointee introduced ONLY by its POINTER statement (``pointer (p, x(3))``
+    with no type declaration for ``x``) is not an implicit variable: it never
+    appears in ``unit_implicit``, so the loop above never visits it.  The
+    symbol has everything the declaration needs by now — the resolver
+    annotated it and ``DeclResolutionPass`` wrapped it as the array view the
+    ``set_ptr`` fixup binds — so it is emitted here from the declaration
+    itself.
+
+    Only the DECLARING unit emits it.  ``pointer (p, x)`` introduces ``x``
+    into the unit that wrote the statement (F2018 R853-854, 19.4); another
+    unit sees the pointee through its own POINTER statement (which this
+    function then handles there) or through USE association (where the
+    module's declaration is the one that applies).
+    """
+    from src.cpp_ir.cpp_types import is_void_cpp_type
+    gs = ctx.global_symbols
+    by_unit: Dict[tuple, set] = (getattr(ctx, 'cray_ptr_to_pointees_by_unit',
+                                         None) or {})
+    unit_key = (ctx.unit_name or "").lower()
+    out: List[CppStatement] = []
+    for (_u, _ptr), ptees in sorted(by_unit.items()):
+        if _u != unit_key:
+            continue
+        for pname in sorted(ptees):
+            sym = gs.lookup_current(pname) or gs.get(pname)
+            if sym is None or not getattr(sym, 'is_cray_pointee', False):
+                continue
+            ctype = getattr(sym, 'cpp_type', None)
+            if ctype is None or is_void_cpp_type(ctype):
+                continue
+            safe_name = _safe_ident(pname)
+            if safe_name in body_var_names or pname in body_var_names:
+                continue
+            out.append(CppVarDecl(name=safe_name, type=ctype, init="{0}"))
+    pointee_decls.extend(out)
+
+
 def build_implicit_decls(unit_implicit: set,
                          body: List[CppStatement], ctx: LowerContext) -> List[CppStatement]:
     """Build CppVarDecls for implicit variables not yet declared.
@@ -241,5 +283,6 @@ def build_implicit_decls(unit_implicit: set,
          "other": other_decls}[bucket].append(decl)
 
     _cray_extra_ptr_decls(cray_ptr_names, ctx, body_var_names, cray_ptr_decls)
+    _cray_extra_pointee_decls(ctx, body_var_names, pointee_decls)
 
     return cray_ptr_decls + pointee_decls + other_decls

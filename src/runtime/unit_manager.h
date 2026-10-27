@@ -1249,10 +1249,26 @@ public:
         // answers the same program with a private ``/tmp/gfortrantmp*``
         // opened O_EXCL and unlinked at once (traced), never ``fort.10``.
         const bool _is_scratch = status && strcasecmp(status, "SCRATCH") == 0;
-        if (!_is_scratch && (!filename || !*filename)) {
+        if (_is_scratch) {
+            // The name is chosen HERE, before the mode selection below, and not
+            // inside its STATUS branch.  F2018 12.5.6.10: with STATUS='SCRATCH'
+            // the FILE= specifier shall not appear, so the processor picks the
+            // name — and that is independent of ACTION=, which is what the mode
+            // chain switches on.  Naming it inside the STATUS branch left
+            // ``filename`` null whenever ACTION= was present (the ACTION branch
+            // was taken first), so fopen(nullptr) failed and every
+            // ``open(unit, status='scratch', action='readwrite')`` reported
+            // iostat 5001 while gfortran connects it.
+            static int _scratch_counter = 0;
+            _scratch_counter++;
+            info.filename = std::string("/tmp/f2c_scratch_")
+                          + std::to_string(getpid()) + "_"
+                          + std::to_string(_scratch_counter);
+            filename = info.filename.c_str();
+        } else if (!filename || !*filename) {
             info.filename = std::string("fort.") + std::to_string(unit);
             filename = info.filename.c_str();
-        } else if (filename) {
+        } else {
             info.filename = filename;
         }
         info.set_access(access);
@@ -1321,13 +1337,11 @@ public:
             }
             mode = "w+";
         } else if (strcasecmp(status, "SCRATCH") == 0) {
-            // SCRATCH: auto-generated temp file name if none provided
-            if (!filename || !*filename) {
-                static int _scratch_counter = 0;
-                _scratch_counter++;
-                info.filename = std::string("/tmp/f2c_scratch_") + std::to_string(getpid()) + "_" + std::to_string(_scratch_counter);
-                filename = info.filename.c_str();
-            }
+            // The temporary name is assigned above, beside the fort.<unit>
+            // default — NOT here.  This branch only decides the mode, and it is
+            // reachable only when ACTION= is absent (the ACTION branches are
+            // taken first), so naming the file here made every
+            // ACTION='READ'/'WRITE'/'READWRITE' scratch connection fail.
             info.status = "SCRATCH";
             mode = "w+";
         } else if (strcasecmp(status, "REPLACE") == 0) {

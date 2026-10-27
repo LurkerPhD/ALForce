@@ -2352,6 +2352,40 @@ struct has_size_and_bracket<T, std::void_t<
      || ws_has_shape<std::decay_t<T>>::value)
   > {};
 
+//: The element *i* of an array-shaped I/O operand, at the width the
+//: CONTAINER states when the element TYPE does not.
+//:
+//: A CHARACTER array whose LEN is a runtime value carries ``fstring<0>`` as
+//: its element type, so ``flat_elem(i)`` answers ``len() == 0`` while pointing
+//: at the right bytes.  A consumer that FORMATS the view — an edit descriptor
+//: reads the length — then emits a zero-width field, and the statement
+//: produces nothing: measured on gap_dg_deferred_character_19's
+//: ``write(buffer,'(3A5)') ca(1:3)``, whose buffer came out twenty blanks
+//: while the same three elements written one by one were correct.
+//:
+//: The width such a container states is ``elem_len_bytes()`` — the
+//: descriptor's own recorded span, the same accessor ``f2c_ptr_array.h``
+//: reads for the identical reason.  It is asked only when the element type
+//: carries no width of its own, so every fixed-width container returns its
+//: element unchanged and this cannot change a shape it was not measured on.
+template<typename A, typename = void>
+struct _io_has_elem_len : std::false_type {};
+template<typename A>
+struct _io_has_elem_len<A, std::void_t<
+    decltype(std::declval<const A&>().elem_len_bytes())>> : std::true_type {};
+
+template<typename A>
+inline decltype(auto) _io_list_elem(const A& arr, int i) {
+    using E = std::decay_t<decltype(arr.flat_elem(i))>;
+    if constexpr (_io_has_elem_len<A>::value && is_fstring<E>::value
+                  && _ptr_runtime_char<E>::value) {
+        return fstring_view(arr.flat_elem(i).data(),
+                            static_cast<std::size_t>(arr.elem_len_bytes()));
+    } else {
+        return arr.flat_elem(i);
+    }
+}
+
 // ── The G descriptor's field for a NON-REAL item ────────────────
 // A G edit descriptor is not real-only: F2018 13.10.5.3 edits a CHARACTER
 // item as an A field, an INTEGER item as an I field and a LOGICAL item as an
@@ -7290,7 +7324,22 @@ struct sprintf_builder {
     sprintf_builder& operator,(const T& arr) {
         const int n = static_cast<int>(arr.size());
         for (int _i = 0; _i < n; ++_i) {
-            (*this), arr.flat_elem(_i);
+            // A CHARACTER array whose LEN is a RUNTIME value carries the
+            // zero-width marker ``fstring<0>`` as its element type, so the
+            // view ``flat_elem`` hands back answers ``len() == 0`` for every
+            // element even though the storage and the descriptor are correct.
+            // The edit descriptor then emits a zero-width field (``A5`` wrote
+            // five blanks), and the whole WRITE produced nothing: measured on
+            // gap_dg_deferred_character_19's ``write(buffer,'(3A5)') ca(1:3)``,
+            // whose buffer came out twenty blanks.
+            //
+            // The WIDTH such a container states is ``elem_len_bytes()`` — the
+            // descriptor's own recorded span, the same accessor
+            // ``f2c_ptr_array.h`` reads for exactly this reason.  Where it
+            // exists it is authoritative over the type parameter; where it
+            // does not (every fixed-width container) the element is emitted
+            // as-is, so this arm changes nothing for them.
+            (*this), _io_list_elem(arr, _i);
         }
         return *this;
     }

@@ -415,12 +415,26 @@ template<typename T> struct reduce_best { T value; int pos; };
 // is judged by the NaN-aware order above, and the identity survives only for
 // an EMPTY selection (16.9.122/16.9.124's -HUGE/+HUGE for zero size — the
 // same answer an all-false MASK gets).
-template<typename T> inline reduce_best<T> reduce_step_max(reduce_best<T> b, T v, int) {
-    if (b.pos == 0 || reduce_gt(v, b.value)) { b.value = v; b.pos = 1; }
+//: The element type a reduction ACCUMULATES is ``T``, but the element a
+//: container HANDS OUT may be a view of it: a ``fortran_array<fstring<0>,N>``
+//: answers ``flat_elem(i)`` with an ``fstring_view`` (the element's bytes live
+//: at a computed offset, so what denotes one is a view the descriptor builds).
+//: Spelling the step's parameter as exactly ``T`` rejected every such call —
+//: "no matching function for call to reduce_step_max(reduce_best<fstring<0>>&,
+//: fstring_view, int)" (measured: gap_dg_deferred_character_37).  The
+//: parameter is therefore "anything that CONVERTS to T", and the conversion
+//: happens on assignment into the accumulator, which is where Fortran's own
+//: value semantics put it.
+template<typename T, typename V>
+inline reduce_best<T> reduce_step_max(reduce_best<T> b, const V& v, int) {
+    const T cv = static_cast<T>(v);
+    if (b.pos == 0 || reduce_gt(cv, b.value)) { b.value = cv; b.pos = 1; }
     return b;
 }
-template<typename T> inline reduce_best<T> reduce_step_min(reduce_best<T> b, T v, int) {
-    if (b.pos == 0 || reduce_lt(v, b.value)) { b.value = v; b.pos = 1; }
+template<typename T, typename V>
+inline reduce_best<T> reduce_step_min(reduce_best<T> b, const V& v, int) {
+    const T cv = static_cast<T>(v);
+    if (b.pos == 0 || reduce_lt(cv, b.value)) { b.value = cv; b.pos = 1; }
     return b;
 }
 template<typename T> inline T reduce_finish_max(reduce_best<T> b) {

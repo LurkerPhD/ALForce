@@ -483,9 +483,22 @@ def _lower_hir_assign(stmt: HirAssignment, ctx: LowerContext) -> Optional[List[C
         # packed-CHARACTER descriptor.  Any other element type keeps the
         # ordinary assignment this branch has always emitted, so the change
         # cannot reach a shape this round did not measure.
-        if isinstance(_elem, _CSc) or (
+        #
+        # ``assign_conforming`` exists ONLY on ``fortran_array`` — the
+        # descriptor form (``owning_descriptor``).  An associate name bound to
+        # an owning ``f2c::arr<T,N>`` or to an ``fstrs_view`` has no such
+        # member, and the statement then did not compile at all (measured:
+        # gap_dg_associate_23's ``char_var_dim`` is ``f2c::arr<fstring<15>,1>``;
+        # gap_dg_select_type_44's ``_f2c_selsel_point_3`` is an
+        # ``fstrs_view``).  The behaviour this branch exists for — keep the
+        # TARGET's length, truncate the value — is exactly what
+        # ``arr::operator=`` / the container's own assignment already state,
+        # so those shapes keep the ordinary form; only the descriptor needs
+        # the method that names the rule.
+        _is_descriptor = bool(getattr(_assoc_t, 'owning_descriptor', False))
+        if _is_descriptor and (isinstance(_elem, _CSc) or (
                 isinstance(_elem, CppNamedType)
-                and 'fstring' in (getattr(_elem, 'name', '') or '')):
+                and 'fstring' in (getattr(_elem, 'name', '') or ''))):
             return [CppExprStmt(expr_obj=CppMethodCall(
                 target=tgt, method="assign_conforming", args=[val]))]
 
@@ -6311,10 +6324,18 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
             # tag to fall back on and keeps the plain resize.
             _own_tag = None
             if opt_type_spec:
-                from src.abi.names import (
-                    class_descriptor_tag_of_fn_name as _tag_of_fn)
-                _own_tag = "%s<%s>()" % (_tag_of_fn(),
-                                         _derived_name(opt_type_spec))
+                # Intrinsic or derived — see the note on the finite-polymorphic
+                # arm below.  One spelling chokepoint for both.
+                from src.type_mapping import (
+                    poly_tag_for_guard_spec as _tag_for_spec)
+                _parsed = _tag_for_spec(opt_type_spec)
+                if _parsed is not None:
+                    _own_tag = _parsed[0]
+                else:
+                    from src.abi.names import (
+                        class_descriptor_tag_of_fn_name as _tag_of_fn)
+                    _own_tag = "%s<%s>()" % (_tag_of_fn(),
+                                             _derived_name(opt_type_spec))
             else:
                 _own_tag = _declared_dynamic_tag(obj_type)
             if _own_tag is not None and own_bounds:
@@ -6337,6 +6358,25 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
                 # ALLOCATE(t :: x): the type-spec IS the dynamic type, and the
                 # storage must be the spec's own type — an extension may be
                 # larger than the declared one.
+                #
+                # The spec may name an INTRINSIC type: F2018 9.7.2 says the
+                # type-spec of an ALLOCATE "shall be ... a derived-type-spec",
+                # but under ``class(*)`` a scalar intrinsic spec is what states
+                # the dynamic type in practice, and ``allocate(real :: i1(n))``
+                # is the shape that reaches here.  Reading it as a DERIVED name
+                # emitted ``tag_of<real>()`` — ``real`` is a Fortran keyword, not
+                # a C++ type, so the whole statement failed to compile
+                # (measured: gap_dg_unlimited_polymorphic_5).  The tag table
+                # already answers both cases: ``poly_tag_for_guard_spec`` is the
+                # ONE spelling chokepoint, and it returns the intrinsic tag or
+                # the derived-type tag from the same text.
+                from src.type_mapping import (
+                    poly_tag_for_guard_spec as _tag_for_spec)
+                _parsed = _tag_for_spec(opt_type_spec)
+                if _parsed is not None:
+                    return CppMethodCall(
+                        target=target, method="resize_as",
+                        args=[CppLiteral(value=_parsed[0])])
                 from src.abi.names import (
                     class_descriptor_tag_of_fn_name as _tag_of_fn)
                 return CppMethodCall(
@@ -6582,6 +6622,34 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
         # resize argument, exactly as the array shape is for arrays.
         if alloc.char_len is not None:
             len_expr = lower_expr(alloc.char_len, ctx) or CppLiteral(value="0")
+            # ``CHARACTER(LEN=*)`` — the length selector was an ASTERISK.  An
+            # assumed-length dummy's LEN IS its actual argument's (F2018
+            # 7.4.4.2), and ALLOCATE states no NEW length: the object takes
+            # the length it already denotes — which for this dummy is the
+            # hidden length slot the ABI passes (``_f2c_len_<name>``, the same
+            # value every CHARACTER reference off this dummy uses).  The
+            # parser records the ``*`` as the literal 0, which no real
+            # CHARACTER has (``character(len=0)`` is a zero-width string and
+            # is parsed with that value from an explicit ``0``).
+            _assumed_len = (isinstance(alloc.char_len, HirLiteral)
+                            and str(getattr(alloc.char_len, 'value', '')).strip()
+                            == '0'
+                            and (getattr(alloc.char_len, 'lit_type', '')
+                                 or '').upper() == 'INTEGER')
+            if _assumed_len:
+                # The dummy's own length: the hidden slot the ABI passed for
+                # this name.  A name that is not an assumed-length dummy (a
+                # local) keeps its declaration's length, which is what "the
+                # length it already has" means there — nothing to emit.
+                from src.abi.calling import (
+                    hidden_len_param_name as _hlen)
+                _sym = (ctx.global_symbols.get(alloc.name.lower())
+                        if getattr(ctx, 'global_symbols', None) else None)
+                if _sym is not None and getattr(_sym, 'is_dummy', False):
+                    _safe = (getattr(_sym, 'cpp_name', '')
+                             or alloc.name.lower())
+                    len_expr = CppLiteral(
+                        value=f"{_hlen(_safe)}_safe")
             # The target keeps its DECLARATION's spelling, through the same
             # authority the array path below uses (_alloc_target_ref): a
             # deferred-length CHARACTER named DIGITS is declared `digits_`,
@@ -10134,6 +10202,26 @@ def _lower_associate_temp_decl(stmt: HirDeclaration, ctx: LowerContext,
         cpp_type = sym.cpp_type
         if cpp_type is None:
             continue
+        # An ARRAY result materializes through the ONE constructor spelling
+        # (``_constructor_container``), which already knows when a braced
+        # list cannot build the container — a run-time-width CHARACTER
+        # element (``fstring_dyn``) has no converting constructor at all, so
+        # the list must be walked by ``ac_values`` instead.  Taking the text
+        # form first (``expr_to_init_str``) lost that decision: the braced
+        # list was then used as the initializer of a declaration whose type
+        # the caller supplied, and ``f2c::arr<fstring_dyn> x = {c}`` does not
+        # compile (measured: gap_dg_associate_35 / gap_dg_deferred_character_36,
+        # ``associate (y => [x])``).
+        from src.cpp_ir.cpp_types import CppArrayType as _CATa
+        if isinstance(cpp_type, _CATa):
+            right = lower_expr(sym.init_value, ctx)
+            if right is not None:
+                declared[sym.name.lower()] = cpp_type
+                stmts.append(CppVarDecl(
+                    name=_decl_safe_name(sym.name.lower(), ctx),
+                    type=CppFundamentalType("auto", 0),
+                    init_expr=right))
+                continue
         init_str = expr_to_init_str(sym.init_value, ctx)
         if init_str is None:
             continue

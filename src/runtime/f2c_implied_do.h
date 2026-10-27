@@ -51,6 +51,27 @@ struct is_ac_array_value<T, std::void_t<
     decltype(std::declval<const T&>().data()),
     decltype(std::declval<const T&>().capacity())>> : std::true_type {};
 
+//: The TYPED element pointer and element count of an array-shaped ac-value.
+//:
+//: ``data()`` alone is enough only when the container's storage IS its
+//: elements.  A ``poly_array`` keeps each element behind the array's own
+//: dynamic-type tag and answers ``data()`` with a ``void*``, so walking
+//: ``val.data()[i]`` was pointer arithmetic on ``void*`` — "'void*' is not a
+//: pointer-to-object type" (measured: gap_dg_dependency_60's
+//: ``z%a = [t(1),t(2),t(3)]``).
+//:
+//: These primary templates are the generic answer; headers that know a
+//: representative's own typed view specialize them (``fortran_descriptor.h``
+//: for ``fortran_array``, ``f2c_class_desc.h`` for ``poly_array``).  The
+//: specializations are what ``visit_implied_value`` below actually reaches —
+//: instantiation happens at the END of the translation unit, where every
+//: header has been seen — so declaring them here costs nothing and keeps the
+//: dispatcher independent of which header happens to be included first.
+template<typename V>
+inline auto ac_value_data(const V& v) { return v.data(); }
+template<typename V>
+inline auto ac_value_count(const V& v) { return v.capacity(); }
+
 // The LEAF type of a (possibly nested) generator — declared here and defined
 // after ``implied_do`` (its specializations name the generator's own
 // ``value_type``).  ``implied_do`` materializes at this type, not at
@@ -76,8 +97,20 @@ inline void visit_implied_value(T&& val, Visitor&& visit) {
         // constructor an array of arrays — ``(/ abs((/ ((/ i, i, -i*2 /),
         // i = 1, n /)) /)`` produced ``arr<arr<int,1>>`` against a plain
         // integer array (measured: gap_dg_array_constructor_10).
-        const int _n = static_cast<int>(val.capacity());
-        for (int _i = 0; _i < _n; ++_i) visit(val.data()[_i]);
+        //
+        // The elements are read through ``d[i]`` where *d* is ``data()``.
+        // That is only a typed pointer when the container's storage IS its
+        // elements: a ``poly_array`` keeps each element behind the array's
+        // dynamic-type tag and its ``data()`` is a ``void*``, so the direct
+        // spelling was pointer arithmetic on ``void*`` — "'void*' is not a
+        // pointer-to-object type" (measured: gap_dg_dependency_60's
+        // ``z%a = [t(1),t(2),t(3)]``).  ``ac_value_data`` is the ONE place
+        // that answers "the typed element pointer of an array value" (it
+        // already specialises ``fortran_array`` and ``poly_array``), so the
+        // walk asks it instead of reaching for ``data()`` itself.
+        const int _n = static_cast<int>(ac_value_count(val));
+        const auto* _d = ac_value_data(val);
+        for (int _i = 0; _i < _n; ++_i) visit(_d[_i]);
     } else {
         visit(std::forward<T>(val));
     }

@@ -521,6 +521,24 @@ def eval_kind_constant(expr: Optional[HirExpr],
             if isinstance(arg, HirLiteral):
                 from src.kind_defaults import kind_of_literal
                 return kind_of_literal(str(arg.lit_type), int(arg.kind or 0))
+            # ``KIND(<intrinsic call that STATES its result kind>)`` — the
+            # KIND= of an inquiry IS its result's kind type parameter
+            # (F2018 16.9.109 for SIZE, 16.9.45 for COUNT), so the question
+            # is answered by that selector rather than by any default.  The
+            # literal branch above cannot see it: the argument is a CALL, and
+            # this evaluator works on syntax alone (it has no cpp_type to
+            # read).  Reading the selector here keeps the answer where the
+            # syntax is — measured: gap_dg_zero_sized_8's
+            # ``kind(count(z>0, kind=1))`` folded to 4, the file default.
+            if isinstance(arg, HirFunctionCall):
+                _kw = {str(n).lower(): _i
+                       for (n, _i) in (getattr(arg, 'keyword_args', None) or ())}
+                if "kind" in _kw:
+                    _kargs = list(getattr(arg, 'args', None) or [])
+                    if 0 <= _kw["kind"] < len(_kargs):
+                        return eval_kind_constant(
+                            getattr(_kargs[_kw["kind"]], 'expr', None),
+                            gs, seen, renames)
         # ``SELECTED_REAL_KIND(P[,R])`` / ``SELECTED_INT_KIND(R)`` — the other
         # way the standard spells a kind parameter (``sp =
         # SELECTED_REAL_KIND(6)``).  The selection rule is kind_defaults', next

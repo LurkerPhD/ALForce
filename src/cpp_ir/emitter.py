@@ -2506,7 +2506,15 @@ def _emit_poly_parents(tu: CppTranslationUnit, lines: List[str]) -> None:
             addr = None
             try:
                 from src.abi.call_lowering import named_procedure_address
-                addr = named_procedure_address(b.target, sd.module)
+                # The module the binding's TARGET lives at, decided in the
+                # pass that built the struct (``module_proc_owner`` there) —
+                # NOT ``sd.module``, the module that declares the TYPE.  F2018
+                # C774 lets a binding name an external procedure with an
+                # explicit interface, and for that one the declaring module
+                # owns no symbol: mangling it with ``sd.module`` referenced a
+                # module procedure the module never defines.
+                addr = named_procedure_address(
+                    b.target, getattr(b, 'target_module', '') or '')
             except Exception:
                 addr = None
             if addr is None:

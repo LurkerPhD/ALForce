@@ -109,6 +109,35 @@ def member_is_procedure_pointer(defs: Dict[str, HirStructureDef],
         getattr(decl, 'is_pointer', False))
 
 
+def allocatable_member_table(units: Any) -> Dict[str, Dict[str, bool]]:
+    """``{type name: {member name: is_allocatable}}`` — the ALLOCATABLE
+    components.
+
+    Read from the HIR declarations for the same reason
+    :func:`pointer_member_table` is: the mapped C++ type states the
+    REPRESENTATION, and an ALLOCATABLE component and a plain
+    array/scalar component of one declared type can share it
+    (``f2c::arr<T,N>`` is both, and a deferred-length ``character`` is an
+    ``f2c::fstring_dyn`` either way).  A consumer asking whether the OWNER
+    object "has an allocated allocatable subobject" (F2018 7.5.6.3(1), the
+    clause that decides whether intrinsic assignment finalizes first) cannot
+    recover the attribute from the type, and assuming it from the type made
+    every derived-type component look allocatable.
+
+    Types this run has no declaration for are absent, and an absent type is
+    NOT known to be allocatable — a caller must treat "no entry" as unknown,
+    never as True.
+    """
+    out: Dict[str, Dict[str, bool]] = {}
+    for name, sd in structure_defs(units).items():
+        for m in getattr(sd, 'members', None) or []:
+            mname = (getattr(m, 'name', '') or '').lower()
+            if mname:
+                out.setdefault(name, {})[mname] = bool(
+                    getattr(m, 'is_allocatable', False))
+    return out
+
+
 def pointer_member_table(units: Any) -> Dict[str, Dict[str, bool]]:
     """``{type name: {member name: is_pointer}}`` — the DATA-pointer components.
 

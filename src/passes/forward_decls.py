@@ -377,6 +377,33 @@ class ForwardDeclPass(Pass):
                     collect_func_calls(s, tset, include_names=external_lower,
                                        call_stmt_result=cst, gs=gs)
                     ForwardDeclPass._collect_external_arg_targets(s, tset, cst, gs)
+            # A CRAY POINTEE is DATA, not a call target.  ``write(6,*) x(1)``
+            # is a SUBSCRIPT, but ``collect_func_calls`` cannot tell it from a
+            # reference to a procedure — it sees ``name(expr)`` and the
+            # pointee's array-ness is only stated by the POINTER statement.
+            # Emitting a forward declaration for it declared a PROCEDURE the
+            # body then subscripted: "'arr2' was not declared in this scope"
+            # once the declaration walk (correctly) no longer made it a
+            # function (measured: cray_pointer_basic's ``pointer (parr2,
+            # arr2(3))``).  The symbol table is the authority here, exactly as
+            # it is for every other call target this pass classifies.
+            #
+            # The lookup is made IN THIS UNIT's scope: the pointee is annotated
+            # per scope, and ``lookup_current`` with no scope set answers for
+            # whichever unit was entered last — which is how this filter
+            # silently did nothing on the first attempt.
+            _saved_unit = gs.current_unit_context()
+            gs.set_current_unit(hu.name.lower() if hu.name else None,
+                                file_id=hu.file_id or "")
+            try:
+                _pointees = {
+                    n for n in tset
+                    if getattr(gs.lookup_current(n), 'is_cray_pointee', False)
+                    or getattr(gs.lookup_current(n), 'cray_pointer_name', '')}
+            finally:
+                gs.set_current_unit_context(_saved_unit)
+            tset -= _pointees
+            cst -= _pointees
         # Remove non-BIND(C) interface names — they are not real callable
         # functions (abstract interface bodies only describe signatures).
         # BIND(C, NAME='sym') interface procedures ARE real C functions: the

@@ -6643,6 +6643,29 @@ inline void _assign_elem(D& d, const S& s) {
     }
 }
 
+// The same store where the DESTINATION element is a VALUE, not an lvalue.
+// ``ptr_array<T>`` hands out an ``fstring_view`` by value for a run-time-width
+// CHARACTER element (``_elem_at``'s packed arm: the element's bytes live at a
+// byte offset inside the pointer's storage, so what denotes it is a view the
+// accessor builds).  Binding that to ``D&`` in ``_assign_elem`` above is
+// ill-formed — a non-const lvalue reference cannot bind an rvalue — so every
+// ``ptr_array<fstring<0>>::assign_elements`` failed to compile, and with it
+// consecutive assignment to a deferred-length CHARACTER pointer array
+// (measured: gap_dg_deferred_character_32's ``z.assign_elements(z)``).
+//
+// The distinction is not cosmetic: the value arm can only ASSIGN THROUGH the
+// view (a local view object cannot be rebound by ``bind_to``), which is what
+// writing an element means anyway.  A view's assignment reaches the storage it
+// designates — see ``fstring_view::operator=``.
+template<typename D, typename S,
+         typename = std::enable_if_t<!std::is_lvalue_reference_v<D>>>
+inline void _assign_elem(D&& d, const S& s) {
+    if constexpr (_elem_takes_src_len<D, S>::value) {
+        d.resize(static_cast<std::size_t>(s.capacity()));
+    }
+    d = s;
+}
+
 // The pointer array's materialization (declared in f2c_ptr_array.h): a copy
 // of its elements as the ordinary array value, which is what every consumer
 // of ``to_arr()`` — whole-array assignment, element-wise operators, the

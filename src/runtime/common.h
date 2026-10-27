@@ -348,6 +348,17 @@ struct f2c_c8  {
     // `f2c_r4`, so `f2c_c8(long)` is AMBIGUOUS without this.
     template<typename I, typename = std::enable_if_t<std::is_integral<I>::value>>
     f2c_c8(I v) : r(static_cast<f2c_r4>(v)), i(0) {}
+    // A COMPLEX*16 VALUE into a COMPLEX*8 object — the narrowing Fortran
+    // permits (7.4.4.2: the kinds need not match; the value converts).  The
+    // ASSIGNMENT below has always existed; the CONSTRUCTOR did not, so every
+    // INITIALIZER failed while every assignment worked: ``complex*8 :: x =
+    // (3,4)`` is copy-initialization, and a ``f2c_c16`` literal has no
+    // converting constructor to reach it.  Measured under ``-fdefault-real-8``
+    // (the i8 configuration), where a bare ``(3,4)`` IS complex(8) and the
+    // target ``complex*8`` is 8 bytes: "conversion from 'f2c_c16' to
+    // non-scalar type 'f2c_c8' requested" (data_17's DATA constants).
+    f2c_c8(const f2c_c16& o) : r(static_cast<f2c_r4>(o.r)),
+                               i(static_cast<f2c_r4>(o.i)) {}
     f2c_c8& operator=(f2c_r4 v) { r = v; i = 0; return *this; }
     f2c_c8& operator=(f2c_r8 v) { r = static_cast<f2c_r4>(v); i = 0; return *this; }
     f2c_c8& operator=(int v) { r = static_cast<f2c_r4>(v); i = 0; return *this; }

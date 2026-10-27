@@ -5660,7 +5660,14 @@ inline void elem_substr_write_flat(Sec&& sec, int lo, int hi,
                                    const fstring_dyn& buf, size_t elem) {
     const int n = static_cast<int>(sec.size());
     for (int i = 0; i < n; ++i) {
-        auto& e = sec.flat_elem(i);
+        // ``decltype(auto)``, not ``auto&``: a container whose element accessor
+        // returns BY VALUE for a run-time-width CHARACTER (``ptr_array``'s
+        // packed arm hands back an ``fstring_view`` built at a byte offset —
+        // see ``_elem_at``) cannot bind an ``auto&``, and the whole
+        // ``elem_substr_write_flat`` instantiation then failed to compile
+        // (measured: gap_dg_actual_array_subref).  Both arms write through the
+        // object they name, so the store below is unchanged.
+        decltype(auto) e = sec.flat_elem(i);
         const int end = hi < 0 ? static_cast<int>(e.len()) : hi;
         e.write_substr(static_cast<std::size_t>(lo),
                        static_cast<std::size_t>(end),

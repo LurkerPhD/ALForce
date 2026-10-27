@@ -962,7 +962,17 @@ class TypeDeclPass(Pass):
                     deferred=bool(getattr(b, 'deferred', False)),
                     non_overridable=bool(
                         getattr(b, 'non_overridable', False)),
-                    generics=list(getattr(b, 'generics', []) or []))
+                    generics=list(getattr(b, 'generics', []) or []),
+                    # WHICH symbol the binding's target lives at.  F2018 C774
+                    # allows a ``procedure`` binding to name either a module
+                    # procedure of the DECLARING module or an external
+                    # procedure with an explicit interface; only the first is
+                    # the module's own symbol.  Asking the one owner lookup
+                    # every call site uses (rather than assuming the struct's
+                    # module) is what keeps a binding to an interface-block
+                    # procedure at its bare ``F2C_ABI_PROC`` spelling.
+                    target_module=(resolve_proc_init(b.target) or ''
+                                   if resolve_proc_init is not None else ''))
                     for b in getattr(stmt, 'bindings', [])])
             result.append(cpp_struct)
             if into is not None:

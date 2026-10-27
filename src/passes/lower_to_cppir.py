@@ -853,6 +853,20 @@ def _pointer_member_table(ctx_pass: PassContext) -> Dict[str, Dict[str, bool]]:
     return pointer_member_table(ctx_pass.hir_units)
 
 
+def _alloc_member_table(ctx_pass: PassContext) -> Dict[str, Dict[str, bool]]:
+    """``{struct_name: {member_name: is_allocatable}}`` — ALLOCATABLE components.
+
+    Same shape and same reason as ``_pointer_member_table`` above: the emitted
+    ``CppStructMember`` states the REPRESENTATION, and an ALLOCATABLE
+    component of a derived type is spelled the same ``f2c::arr<T,N>`` /
+    ``f2c::fstring_dyn`` as a plain one, so the attribute is not recoverable
+    from it.  F2018 7.5.6.3(1)'s "has an allocated allocatable subobject"
+    clause needs the attribute.
+    """
+    from src.hir.struct_members import allocatable_member_table
+    return allocatable_member_table(ctx_pass.hir_units)
+
+
 def _build_struct_proc_components(ctx_pass: PassContext
                                   ) -> Dict[str, Dict[str, tuple]]:
     """``{struct_name: {member_name: (nopass, init_target, iface, pass_arg)}}``.
@@ -1256,6 +1270,7 @@ class LowerToCppIRPass(Pass):
             struct_finals=_struct_finals(ctx_pass),
             struct_proc_components=_build_struct_proc_components(ctx_pass),
             struct_pointer_members=_pointer_member_table(ctx_pass),
+            struct_alloc_members=_alloc_member_table(ctx_pass),
             struct_defs=ctx_pass.struct_defs or {},
             external_struct_defs=ctx_pass.external_struct_defs or {},
             format_labels=fmt_labels,

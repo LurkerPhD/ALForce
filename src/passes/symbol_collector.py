@@ -463,7 +463,44 @@ class SymbolCollectorPass(Pass):
                     if _local is not None:
                         _local.is_external = True
 
-    def _collect_cray_pointers(self, hu: HirUnit, uname: str) -> None:
+    def _implicit_base_of(self, name: str) -> str:
+        """The IMPLICIT rule's base type name for *name* (F2018 7.8.2).
+
+        Only the BASE — the width/kind follows from ``flags`` and is resolved
+        by ``_implicit_cpp_type_of``.  ``""`` when the unit's rules give none
+        (an IMPLICIT NONE unit, where the name really is undeclared).
+        """
+        if not name:
+            return ""
+        rule = self._implicit_rules.get(name[0].lower())
+        if rule is None:
+            return ""
+        rule = rule if isinstance(rule, (tuple, list)) else (rule, 0)
+        return str(rule[0] or "")
+
+    def _implicit_cpp_type_of(self, name: str, hdims: List[HirDim],
+                              flags: TypeMappingFlags) -> Optional[CppType]:
+        """The C++ type the implicit rule gives an undeclared name.
+
+        Delegates to ``type_mapping`` for the same reason
+        ``_common_member_type`` does — the width, the kind default and the
+        ``-i8``/``-r8`` flags are that layer's, and a second spelling of them
+        here would drift.
+        """
+        base = self._implicit_base_of(name)
+        if not base:
+            return None
+        _rule: Any = self._implicit_rules.get(name[0].lower())
+        _pair = _rule if isinstance(_rule, (tuple, list)) else (_rule, 0)
+        kind = _pair[1] if len(_pair) > 1 else 0
+        try:
+            return fortran_to_cpp_type(
+                FortranType.from_decl(base, kind or 0, 0), flags)
+        except Exception:
+            return None
+
+    def _collect_cray_pointers(self, hu: HirUnit, uname: str,
+                               flags: TypeMappingFlags) -> None:
         """Register Cray pointer/pointee symbols from this unit's statements."""
         # ── Cray pointer statements ──
         for stmt in hu.body:
@@ -510,12 +547,38 @@ class SymbolCollectorPass(Pass):
                     # SUBSCRIPT of a declared scalar: ``fnpte(7)`` emitted
                     # ``f2c_i4 fnpte = {0}; tmp = fnpte(7);`` — "'fnpte' cannot
                     # be used as a function" (gap_dg_cray_pointers_7).
+                    #
+                    # The TYPE comes from the IMPLICIT rule when no declaration
+                    # states one, exactly as it does for any other undeclared
+                    # name: ``pointer (parr2, arr2(3))`` with no ``real arr2``
+                    # in sight is REAL because ``a`` implies REAL (F2018 7.8.2).
+                    # Left untyped the pointee had ``cpp_type = None``, so
+                    # ``DeclResolutionPass`` never wrapped it as the array view
+                    # the ``set_ptr`` fixup binds — the declaration vanished and
+                    # the body subscripted a name nothing declared
+                    # (measured: cray_pointer_basic's ``arr2``).
                     self._symbols[pname] = HirSymbol(
                         name=pname, cpp_name=pname,
                         is_array=bool(hdims), dimensions=hdims,
+                        fortran_type=self._implicit_base_of(pname),
+                        cpp_type=self._implicit_cpp_type_of(pname, hdims, flags),
                     )
                 elif pname:
                     sym = self._symbols[pname]
+                    # A POINTEE is DATA.  ``pointer (p, x)`` with no type
+                    # declaration for ``x`` leaves it to the implicit rule, and
+                    # by the time this collector runs the DECLARATION walk has
+                    # already read the uses — ``write(6,*) x(1)`` makes ``x``
+                    # look like a function reference, so the symbol carries
+                    # ``is_procedure`` / ``used_as_function`` and the header
+                    # declared a PROCEDURE ``F2C_ABI_PROC(x)(void*)`` while the
+                    # body subscripted it (measured: cray_pointer_basic's
+                    # ``pointer (parr2, arr2(3))`` → "'arr2' was not declared
+                    # in this scope").  Being the pointee of a Cray POINTER
+                    # statement IS the declaration that it denotes storage:
+                    # the statement names a variable, not a procedure.
+                    sym.is_procedure = False
+                    sym.used_as_function = False
                     # Same rule on the already-declared path: the statement's
                     # dims decide, and with none the DECLARATION's own answer
                     # stands (``pointer (p, a)`` + ``real a(10)`` is an array
@@ -680,7 +743,7 @@ class SymbolCollectorPass(Pass):
         self._collect_external_flags(hu)
 
         # ── Cray pointer statements ──
-        self._collect_cray_pointers(hu, uname)
+        self._collect_cray_pointers(hu, uname, flags)
 
         # ── Annotate usage of this unit's scope symbols ──
         # (Moved to a post-collection phase in run(); see _annotate_unit_usage.)
@@ -739,6 +802,22 @@ class SymbolCollectorPass(Pass):
             collect_func_calls(s, call_names, gs=self._symbols)
         for cname in sorted(call_names):
             sym = self._symbols.lookup_current(cname)
+            # A CRAY POINTEE is DATA even when a use looks like a call: the
+            # ``name(expr)`` in ``write(6,*) x(1)`` is a SUBSCRIPT, and
+            # ``collect_func_calls`` cannot tell that from a reference to a
+            # procedure because the symbol's array-ness is only established by
+            # the POINTER statement itself (collected in
+            # ``_collect_cray_pointers``, also by this pass).  Marking it a
+            # function made the header declare ``F2C_ABI_PROC(x)(void*)`` and
+            # the body subscript it — "'arr2' was not declared in this scope"
+            # (measured: cray_pointer_basic's ``pointer (parr2, arr2(3))``).
+            #
+            # The test is the POINTER statement's own record — the per-unit,
+            # per-pointee map this pass already built — because
+            # ``cray_pointer_name`` is written by a LATER pass
+            # (``CrayPointerResolverPass``) and is still empty here.
+            if self._cray_pointer_map.get((hu.name.lower(), cname)):
+                continue
             if sym is None:
                 # Do NOT mint an is_external scope symbol for a name that is
                 # already defined anywhere (host variable, global procedure,

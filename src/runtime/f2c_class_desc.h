@@ -2299,22 +2299,58 @@ struct poly_array {
     poly_array& operator=(const A& src) {
         const auto& a = poly_arr_of(src);
         const size_t n = poly_count_of(a);
+        // The target takes the SOURCE's SHAPE.  F2018 10.2.1.3 (1): for an
+        // allocated allocatable variable, "if expr is an array of different
+        // shape ... the variable is deallocated, then allocated with the
+        // same bounds as expr" — bounds, not element count.  A variable that
+        // is not allocated is allocated with expr's bounds too.
+        //
+        // Writing the count into dimension 1 and 1 into the rest is not that
+        // shape: it is a rank-1 run of the right length, and every extent,
+        // UBOUND, SHAPE and element offset after it reads the wrong geometry.
+        // Measured: gap_dg_class_allocate_22's
+        // ``allocate(y, source=transpose(x))`` gave ``ubound(y)`` = (12,1)
+        // where the source is (6,2), STOP 1.
+        //
+        // The shape readers are the SOURCE's own (``extent``/``lbound``) —
+        // the same pair ``assign_from`` takes, so a rank-erased target and
+        // this fixed-rank one cannot describe the source differently.
+        const int nd = N > 0 ? N : static_cast<int>(_f2c_array_rank(a));
+        bool _shape_differs = (_data == nullptr);
+        if (!_shape_differs) {
+            _shape_differs = (count_of_shape() != n);
+            for (int d = 0; d < nd && !_shape_differs; ++d)
+                _shape_differs =
+                    (_ext[d] != static_cast<ptrdiff_t>(a.extent(d))
+                     || _lb[d] != static_cast<ptrdiff_t>(a.lbound(d)));
+        }
         // A TYPED value carries its own declared type, and that IS the
         // dynamic type (a value only ever has the type it was declared
         // with) — the same rule ``class_desc::operator=(const T&)`` states.
         // Stating it here is what makes ``u([t(1), t(3)])`` allocate the
         // component; without it the copy wrote into a shape of zero
         // elements and left the object unallocated.
-        if (_data == nullptr || count_of_shape() != n) {
+        if (_shape_differs) {
             if (_data != nullptr && type != nullptr && owns) {
                 type->destroy_array(_data);
             }
             _data = nullptr;
             type = tag_of<std::decay_t<T>>();
-            _ext[0] = static_cast<ptrdiff_t>(n);
-            _lb[0] = 1;
-            for (int d = 1; d < _nd(); ++d) { _ext[d] = 1; _lb[d] = 1; }
-            has_lower = false;
+            if (N == 0) _rank = nd;
+            for (int d = 0; d < nd; ++d) {
+                _ext[d] = static_cast<ptrdiff_t>(a.extent(d));
+                _lb[d] = static_cast<ptrdiff_t>(a.lbound(d));
+            }
+            // A rank-erased target may be assigned a LOWER-rank array than
+            // the one it last held, so the entries past the new rank are
+            // cleared (a fixed-rank target's arrays hold exactly N).
+            if constexpr (N == 0) {
+                for (int d = nd; d < f2c_max_rank; ++d) {
+                    _ext[d] = 0;
+                    _lb[d] = 1;
+                }
+            }
+            has_lower = true;
             _stride = 1;
             _data = type->alloc_array(bytes());
             owns = true;

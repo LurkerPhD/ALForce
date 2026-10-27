@@ -1273,6 +1273,17 @@ struct ptr_array {
         assoc_ = target.assoc_;
         owns_ = false;
         stride_ = target.stride_;
+        // The ELEMENT WIDTH is part of the association for a runtime-length
+        // CHARACTER array, exactly as the descriptor and container overloads
+        // above state: a DEFERRED ``len`` takes the target's, while a
+        // declared one keeps its own (F2018 7.4.4.2).  This overload used to
+        // copy only the buffer and the shape, so ``b => a`` left ``b`` at
+        // width 0 and ``ASSOCIATED(b, a)`` answered FALSE for a target that
+        // was present — the zero-size test in ``intrinsics.h`` reads the
+        // width (measured: gap_dg_associated_2's ``test3``, STOP 7 at n=1).
+        if constexpr (_ptr_runtime_char_v<T>) {
+            if (!len_bound_) elem_ = target.elem_len();
+        }
         // F2018 9.7.1.2: the pointer's bounds ARE the target's — a target
         // allocated ``t(-1:5)`` gives ``p`` the lower bound -1, so ``p(1)``
         // designates the same element ``t(1)`` does.  Copying only the

@@ -915,6 +915,17 @@ inline f2c_l4 associated(const f2c::ptr_array<T>& p) {
 //
 // An element type with no runtime length answers 1, so only the containers
 // whose length is a run-time property (the CHARACTER ones) can report zero.
+//: The ELEMENT WIDTH a pointer array's target has, for the zero-size test
+//: above.  A run-time-length CHARACTER array spells its elements
+//: ``fstring<0>`` — the zero-width marker — so asking an ELEMENT for its
+//: ``len()`` answered 0 for a perfectly ordinary ``character(len=1)`` array
+//: and made ``ASSOCIATED(b, a)`` false whenever the target was present
+//: (measured: gap_dg_associated_2's ``test3``, STOP 7 at n=1).
+//:
+//: The container records the width itself (``elem_len()`` — set once from the
+//: declaration's length expression, F2018 7.4.4.2), and that is what this
+//: reads; a container without one answers 1, so only a CHARACTER array whose
+//: recorded width really is zero reports zero-sized.
 template<typename T, typename = void>
 struct _ptr_elem_len {
     static std::size_t get(const T&) { return 1; }
@@ -926,9 +937,22 @@ struct _ptr_elem_len<T, std::void_t<decltype(std::declval<const T&>().len())>> {
     }
 };
 
+//: Does the pointer array *P* itself state a runtime element width?  Read
+//: through ``void_t`` so a non-CHARACTER ``ptr_array`` (no ``elem_len``)
+//: keeps the generic answer instead of failing to compile.
+template<typename P, typename = void>
+struct _ptr_states_elem_len : std::false_type {};
+template<typename P>
+struct _ptr_states_elem_len<P, std::void_t<decltype(
+    std::declval<const P&>().elem_len())>> : std::true_type {};
+
 template<typename T>
 inline bool _ptr_zero_sized(const f2c::ptr_array<T>& p) {
     if (p.size() == 0) return true;
+    if constexpr (_ptr_states_elem_len<f2c::ptr_array<T>>::value) {
+        // The CONTAINER's recorded width is the authority where it states one.
+        return p.elem_len() == 0;
+    }
     return _ptr_elem_len<T>::get(p.flat_elem(0)) == 0;
 }
 

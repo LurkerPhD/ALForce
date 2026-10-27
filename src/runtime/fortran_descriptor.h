@@ -3679,6 +3679,25 @@ inline arr<T, 1> ac_values(const std::tuple<Pieces...>& pieces) {
     return r;
 }
 
+// The CHARACTER width an ac-value ELEMENT states, for the stated-type-parameter
+// walk below.  Every owning CHARACTER form reports ``len()``; the zero-width
+// ``fstring<0>`` marker reports 0 because it carries no width of its own (its
+// operand materializes through ``to_arr()`` first, so it does not reach here).
+template <typename S, typename = void>
+struct _ac_has_len : std::false_type {};
+template <typename S>
+struct _ac_has_len<S, std::void_t<decltype(
+    std::declval<const S&>().len())>> : std::true_type {};
+
+template <typename S>
+inline std::size_t _ac_elem_width(const S& s) {
+    if constexpr (_ac_has_len<S>::value) {
+        return static_cast<std::size_t>(s.len());
+    } else {
+        return 0;
+    }
+}
+
 // The same walk with the constructor's STATED width (F2018 R770 type-spec).
 // A stated type-spec's parameters govern every ac-value — the values are
 // converted to the declared type and length, padding/truncating exactly as a
@@ -3693,8 +3712,31 @@ inline arr<T, 1> ac_values_len(std::ptrdiff_t len,
     auto push_elems = [&](const auto* d, std::ptrdiff_t n) {
         for (std::ptrdiff_t i = 0; i < n; ++i) {
             T elem{};
-            if constexpr (kDynamicChar) elem.resize(static_cast<size_t>(w));
-            elem = static_cast<T>(d[i]);
+            if constexpr (kDynamicChar) {
+                // The STATED width governs every ac-value (F2018 R770): the
+                // element is resized to it BEFORE the characters are copied,
+                // so the copy pads or truncates exactly as a CHARACTER
+                // assignment to a declared-length target does (7.4.4.2).
+                //
+                // The SOURCE element states its own width only when it is not
+                // the zero-width marker — an array whose LEN is a runtime
+                // value spells its elements ``fstring<0>``, and assigning one
+                // of those copies nothing (measured: gap_dg_dependency_51's
+                // ``[character(len=n) :: words, 'three']``, whose copied
+                // ``words`` elements kept width 3 instead of taking n=5).
+                elem.resize(static_cast<size_t>(w));
+                // The source element states its own width unless it is the
+                // zero-width marker, which says only "CHARACTER" (an array
+                // whose LEN is a runtime value spells its elements that way;
+                // such an operand materializes through ``to_arr()`` first —
+                // ``ac_materializes_first`` — so a marker cannot reach here).
+                const std::size_t srclen = _ac_elem_width(d[i]);
+                const std::size_t len = srclen < static_cast<std::size_t>(w)
+                    ? srclen : static_cast<std::size_t>(w);
+                if (len) std::memcpy(elem.data(), d[i].data(), len);
+            } else {
+                elem = static_cast<T>(d[i]);
+            }
             buf.push_back(elem);
         }
     };

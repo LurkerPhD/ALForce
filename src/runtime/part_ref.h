@@ -64,6 +64,21 @@ struct _part_rank<B, std::void_t<decltype(B::_f2c_rank)>>
 
 template<typename Base, typename Acc>
 struct part_ref_view {
+    // A part reference IS a SECTION of its base (F2018 9.7.2 / 10.1.6, and
+    // this file's own opening comment: "It is a SECTION, not a member").  It
+    // states that here so every shape-keyed consumer takes the section route
+    // — materialize through ``to_arr()``, the ONE element hook — instead of
+    // reading ``data()[i]`` as element i.
+    //
+    // ``data()`` below is the FIRST element the accessor projects, and the
+    // elements after it sit ``elem_stride()`` apart inside the BASE's
+    // elements, so a flat run over ``data()`` reads the base's raw storage as
+    // the component type.  An array CONSTRUCTOR did exactly that:
+    // ``[x%z %re]`` over a ``complex`` array came back as ``[1, -1, 2, -2]``
+    // — reals and imaginaries interleaved — where gfortran builds
+    // ``[1, 2, 3, 4]`` (measured: gap_dg_actual_array_subref's
+    // ``call fubar ([x%z %re], [x%z %im])``, STOP 31).
+    static constexpr bool _f2c_is_array_section = true;
     Base* _base;
     // Set only when the base was handed over as an RVALUE (a SECTION
     // expression such as ``a(2:n,:)``, which is a temporary descriptor over

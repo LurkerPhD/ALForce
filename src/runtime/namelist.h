@@ -191,18 +191,28 @@ inline int _nml_slot_of(const A& a, const int* idx, int n) {
 // container's own ``size()``/``extent()``/``lbound()``.  The designators it
 // builds are byte-for-byte the ones the constant-extent case used, so
 // ``write`` followed by ``read`` stays symmetric on both paths.
-template<typename Acc>
+template<typename Acc, typename... Subs>
 struct nml_member {
     std::string name;   //: the component's Fortran designator part, e.g. "c1"
     Acc acc;            //: ``[](auto& _e) -> auto& { return _e.c1; }``
+    //: The member list of a component that is ITSELF of a derived type, and
+    //: empty for a leaf.  A derived-type component is not a value a namelist
+    //: can state (F2018 12.6.4.8 expands it into ITS components), and when
+    //: it is an ARRAY the expansion is a LOOP over that container's own
+    //: extent — so the structure has to travel with the member rather than
+    //: being flattened into the designator here.
+    std::tuple<Subs...> subs;
 };
 
-// ``nml_member_of("c1", <accessor>)`` — see ``nml_member``.
-template<typename Acc>
-inline nml_member<std::decay_t<Acc>> nml_member_of(const char* name,
-                                                   Acc&& acc) {
-    return nml_member<std::decay_t<Acc>>{std::string(name),
-                                         std::forward<Acc>(acc)};
+// ``nml_member_of("c1", <accessor>)`` — see ``nml_member``.  The trailing
+// sub-members make the same spelling state a derived-type component: the
+// accessor reads it, the subs describe what is below it.
+template<typename Acc, typename... Subs>
+inline nml_member<std::decay_t<Acc>, Subs...> nml_member_of(
+        const char* name, Acc&& acc, Subs... subs) {
+    return nml_member<std::decay_t<Acc>, Subs...>{
+        std::string(name), std::forward<Acc>(acc),
+        std::tuple<Subs...>(subs...)};
 }
 
 // The designator of element *slot* of *a*: ``name(1)`` / ``name(1,2)``.
@@ -212,11 +222,9 @@ inline nml_member<std::decay_t<Acc>> nml_member_of(const char* name,
 // does in the other direction, read from the same two accessors.  A rank-0
 // answer cannot arise: this is only built for an array member.
 template<typename A>
-inline std::string _nml_element_designator(const A& a, const char* name,
-                                           int slot) {
+inline std::string _nml_element_designator_suffix(const A& a, int slot) {
     const int rank = _nml_rank_v<A>;
-    std::string d(name);
-    d += '(';
+    std::string d("(");
     int rem = slot;
     for (int k = 0; k < rank; ++k) {
         const int ext = _nml_extent(a, k);
@@ -227,6 +235,50 @@ inline std::string _nml_element_designator(const A& a, const char* name,
     }
     d += ')';
     return d;
+}
+
+// The designator of element *slot* of *a*: ``name(1)`` / ``name(1,2)``.
+// The subscript list is ``_nml_element_designator_suffix``'s — one rule, so a
+// nested walk (which joins the member path and the suffix itself) cannot
+// spell the subscripts differently from the top-level one.
+template<typename A>
+inline std::string _nml_element_designator(const A& a, const char* name,
+                                           int slot) {
+    return std::string(name) + _nml_element_designator_suffix(a, slot);
+}
+
+// ── The MEMBER walk: leaves now, derived components one level down ──────
+//
+// F2018 12.6.4.8 states the expansion recursively: a derived-type component
+// contributes ITS components, and an array component contributes every
+// element's, each under that element's own designator.  A member that carries
+// sub-members is one such component; a member with none is a leaf the builder
+// has an ``add`` for, and that is the only kind that reaches ``f``.
+//
+// The SUB-MEMBERS are a compile-time tuple, so which of the two a member is
+// is a compile-time fact — a leaf's empty tuple is not something to test at
+// run time.
+template<typename E, typename M, typename F>
+inline void _nml_visit_member(const std::string& base, E&& e, const M& m,
+                              F&& f) {
+    if constexpr (std::tuple_size_v<decltype(m.subs)> == 0) {
+        f(base + "%" + m.name, m.acc(e));
+    } else {
+        auto&& v = m.acc(e);
+        const std::string d = base + "%" + m.name;
+        const int n = static_cast<int>(v.size());
+        for (int i = 0; i < n; ++i) {
+            // Each element is named by ITS OWN subscripts, from the
+            // container's lower bounds — the same arithmetic, and the same
+            // helper, the enclosing walk uses for its own elements.
+            const std::string el =
+                d + _nml_element_designator_suffix(v, i);
+            auto&& ei = v.flat_elem(i);
+            std::apply([&](const auto&... s) {
+                (_nml_visit_member(el, ei, s, f), ...);
+            }, m.subs);
+        }
+    }
 }
 
 // An array of a derived type as ONE namelist object.  *A* may be const: the
@@ -248,7 +300,7 @@ struct nml_derived_rows {
             const std::string base = _nml_element_designator(*arr, varname, i);
             auto&& e = arr->flat_elem(i);
             std::apply([&](const Ms&... m) {
-                ((f(base + "%" + m.name, m.acc(e))), ...);
+                (_nml_visit_member(base, e, m, f), ...);
             }, members);
         }
     }

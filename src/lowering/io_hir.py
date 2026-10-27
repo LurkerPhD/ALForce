@@ -874,62 +874,72 @@ def _derived_array_bundle(ref: HirExpr, name: str,
         elem = getattr(t, 'element_type', None)
     if not isinstance(elem, CppNamedType) or not _is_struct_cpp_type(elem, ctx):
         return None
-    leaves = _derived_leaf_components(elem.name, ctx)
-    if not leaves:
+    members = _nml_member_tree(elem.name, ctx)
+    if not members:
         return None
     base = lower_expr(ref, ctx)
     if base is None:
         return None
-    args: List[CppExpression] = [base]
-    for path, _leaf_type in leaves:
-        # The designator continues with the WHOLE path below the element
-        # (``x%parent%i``), and the accessor is that same chain, so the two
-        # cannot spell different members.
-        member = CppFunctionCall(
-            name=_rn("NML_MEMBER_OF"),
-            args=[CppLiteral(value=f'"{'%'.join(path)}"'),
-                  _part_accessor(path)],
-            is_intrinsic=True)
-        args.append(member)
-    return CppFunctionCall(name=_rn("NML_ROWS"), args=args,
+    return CppFunctionCall(name=_rn("NML_ROWS"),
+                           args=[base] + [_nml_member_node(n)
+                                          for n in members],
                            is_intrinsic=True)
 
 
-def _derived_leaf_components(type_name: str, ctx: LowerContext
-                             ) -> List[Tuple[Tuple[str, ...], CppType]]:
-    """Every LEAF component of a derived type, as ``(path, type)``.
+def _nml_member_node(node: Any) -> CppExpression:
+    """One entry of ``_nml_member_tree`` as the runtime's member node."""
+    path, _mtype, subs = node
+    args: List[CppExpression] = [
+        CppLiteral(value=f'"{'%'.join(path)}"'), _part_accessor(path)]
+    args.extend(_nml_member_node(sub) for sub in subs)
+    return CppFunctionCall(name=_rn("NML_MEMBER_OF"), args=args,
+                           is_intrinsic=True)
 
-    A leaf is a component that is not itself a derived type: an intrinsic-typed
-    or intrinsic-element one, which the namelist builder has an ``add`` for.
-    A derived-type component is not a value a namelist can state (F2018
-    12.6.4.8 expands it into ITS components), so it is replaced by its own
-    leaves, one path deeper — the same recursion ``_expand_derived_type_item``
-    performs, stated over paths because the runtime walks the elements and
-    can only be handed ready-made accessors.
+
+# One entry of a member tree: ``(path, type, subs)``.  *subs* is empty for a
+# LEAF — a component the namelist builder has an ``add`` for — and the nested
+# member list for a component that is itself a derived type.
+NmlMemberNode = Tuple[Tuple[str, ...], Any, List[Any]]
+
+
+def _nml_member_tree(type_name: str, ctx: LowerContext
+                     ) -> List[NmlMemberNode]:
+    """The component tree of a derived type, for a namelist group member.
+
+    F2018 12.6.4.8: a derived-type group member contributes its COMPONENTS,
+    recursively, and an array component contributes every element's
+    components under that element's own designator (``x(2)%m(1)%ch(2)``).
+    The tree states exactly that shape, so the runtime can walk it with the
+    containers' own extents.
+
+    A component that is a SCALAR derived type is folded into its children's
+    paths (``parent%i``) — its designator part is just the member name, and
+    the accessor chain reaches the leaf in one expression.
+
+    An ARRAY of a derived type is a NODE of its own, because its walk is a
+    loop the lowering cannot unroll: the extent belongs to the container.
+    Stating it as a leaf was the earlier answer and it is not a value a
+    namelist builder has an ``add`` for, so the group failed to build
+    (measured: gap_dg_namelist_15's ``type(mt) :: m(2)`` inside ``type(bt)``).
     """
     comps = _components_of_type(type_name, ctx)
     if not comps:
         return []
-    out: List[Tuple[Tuple[str, ...], CppType]] = []
+    out: List[NmlMemberNode] = []
     for path, mtype, _ext in comps:
         _elem_type = (mtype.element_type
                       if isinstance(mtype, CppArrayType) else mtype)
         if (isinstance(_elem_type, CppNamedType)
                 and _is_struct_cpp_type(_elem_type, ctx)):
             if isinstance(mtype, CppArrayType):
-                # An ARRAY of a derived type is a component in its own right:
-                # its elements' components are stated per element, which is a
-                # deeper expansion than a namelist group's member list models
-                # here.  Keeping it whole is the honest answer — the builder
-                # has no ``add`` for it and the group fails to build rather
-                # than silently dropping the member.
-                out.append((path, mtype))
+                out.append((path, mtype,
+                            _nml_member_tree(_elem_type.name, ctx)))
                 continue
-            for sub_path, sub_type in _derived_leaf_components(
+            for sub_path, sub_type, sub_subs in _nml_member_tree(
                     _elem_type.name, ctx):
-                out.append((path + sub_path, sub_type))
+                out.append((path + sub_path, sub_type, sub_subs))
             continue
-        out.append((path, mtype))
+        out.append((path, mtype, []))
     return out
 
 

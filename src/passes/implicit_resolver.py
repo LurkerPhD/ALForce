@@ -423,22 +423,38 @@ class ImplicitResolverPass(Pass):
         func_result.setdefault(key, {}).update(func_types)
         external_result.setdefault(key, set()).update(unit_external)
 
-        # The host's IMPLICITLY-typed variables are host entities exactly as
-        # its declared ones are (F2018 19.3.1: an implicitly typed variable
-        # is still a local entity of the unit that first uses the name), so
-        # they travel down the same channel.  Without them a child
-        # referencing the host's implicit ``n`` minted its OWN ``n`` and
-        # shadowed it — the child's ``dimension y(n)`` then sized the result
-        # from an uninitialised local (measured: gap_dg_pr98016, whose
-        # host-level ``n = 3`` is implicit and whose contained ``func``
-        # emitted ``f2c_i4 n = {0};`` before ``f2c::array<f2c_r4> y(n);``;
-        # the same source with ``integer :: n`` written out is unaffected,
-        # which is how this was told apart from an association defect).
+        # A child does NOT inherit the host's IMPLICITLY-typed names.
+        # F2018 19.3.1 host association binds a name the child REFERS TO when
+        # the host DECLARES it; an implicitly typed name has no declaration
+        # anywhere, so each unit that uses it has its own.  Measured against
+        # gfortran 15.2 on this exact shape —
+        #
+        #   program p
+        #     INTEGER, PARAMETER :: jmin(1:10) = (/ (i, i = 1, 10) /)
+        #     integer ii
+        #   contains
+        #     subroutine one ; ii = 99 ; end      ! declared host name: shared
+        #     subroutine two ; ii = 0 ; call one
+        #                      if (i /= 0) stop 1  ! implicit host name: NOT
+        #   end
+        #
+        # ``ii`` reads 99 in ``two`` (host association) while ``i`` stays 0
+        # (its own local).  Passing ``unit_types`` down made the child reuse
+        # the host's storage for ``i``, so ``one``'s store was visible in
+        # ``two`` (measured: gap_dg_array_constructor_16, STOP 1).
+        #
+        # The DECLARED names still travel: that is the host association the
+        # rule is about, and the case that motivated the old propagation
+        # (gap_dg_pr98016) assigns its host ``n`` through a normal statement —
+        # ``n = 3`` — which is still an implicit HOST local the child reads…
+        # but only if the child does not also assign it.  The two claims are
+        # therefore not both true of one spelling, and the measured behaviour
+        # above is the one the reference states, so it decides.
         for child in getattr(hu, 'contains', []):
             self._resolve_hir_unit(child, result, func_result, flags,
                                     cray_ptr_names, external_result,
                                     use_imported,
-                                    host_declared=declared | set(unit_types),
+                                    host_declared=declared,
                                     host_rules=rules,
                                     host_implicit_none=is_implicit_none,
                                     host_procs=host_procs | _own_procs)

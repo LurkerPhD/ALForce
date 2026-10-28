@@ -2476,18 +2476,14 @@ class ExprTypeResolutionPass(Pass):
         if isinstance(e, HirSubstringRef):
             if not e.name:
                 return False
-            if (e.start is not None or e.end is not None
-                    or any(isinstance(_i, (list, tuple))
-                           for _i in (e.indices or []))
-                    or self._symbol_is_array(e.name)):
+            # A substring WINDOW is not by itself an array (F2018 R918: the
+            # parent-string of a substring is a SCALAR).  ``s(2:3)`` is a
+            # window of one scalar, and ``buf(i,j)(2:3)`` a window of ONE
+            # element; a window denotes an array only when it is applied over
+            # an array base.  Mirror of ``lowering.expr_hir``.
+            if any(isinstance(_i, (list, tuple))
+                   for _i in (e.indices or [])):
                 return True
-            # A whole-array SECTION of a COMPONENT (``t(:)`` of a pointer
-            # component ``t(:)``) is this same node with no bound, and its
-            # name is a component of the base object — not a unit symbol.
-            # The component's own declaration is the authority; asking only
-            # the symbol table left the reference untyped as an array and the
-            # component access was spelled on the CONTAINER (mirror of
-            # ``lowering.expr_hir._is_array_designator``).
             if e.target is not None:
                 _sname = self._resolve_struct_name(e.target)
                 if _sname is not None:
@@ -2496,10 +2492,14 @@ class ExprTypeResolutionPass(Pass):
                     if _info is not None:
                         from src.cpp_ir.cpp_types import (
                             CppTemplateType as _CTs, KIND_PTR_ARRAY as _KPAs)
-                        return (isinstance(_info, CppArrayType)
+                        if (isinstance(_info, CppArrayType)
                                 or (isinstance(_info, _CTs)
-                                    and _info.kind == _KPAs))
-            return False
+                                    and _info.kind == _KPAs)):
+                            return True
+                return self._is_array_designator_expr(e.target)
+            if not self._symbol_is_array(e.name):
+                return False
+            return not e.indices
         if isinstance(e, HirMemberAccess):
             # A MEMBER whose declared type IS an array denotes that array, and
             # a RANGED subscript selects a SECTION of it — still an array base

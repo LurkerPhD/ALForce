@@ -3967,33 +3967,36 @@ def _is_array_designator(e: Any, ctx: LowerContext) -> bool:
     if isinstance(e, _HSRd):
         if not e.name:
             return False
-        if (e.start is not None or e.end is not None
-                or any(isinstance(_i, (list, tuple))
-                       for _i in (e.indices or []))):
+        # A substring WINDOW is not by itself an array.  F2018 R918 makes the
+        # parent-string of a substring a SCALAR: ``s(2:3)`` is a window of the
+        # one record ``s``, and ``buf(i,j)(2:3)`` is a window of the ONE
+        # element ``buf(i,j)``.  The window denotes an array only when it is
+        # applied over an ARRAY base (the ``cdate(:)(1:4)`` extension, 9.7.2).
+        # Returning True for any window made both of those look like sections,
+        # which routed a single-record internal WRITE through the array
+        # builder (measured: write_1's ``WRITE (buf(i,j)(2:3), ...)`` asked a
+        # ``substr_proxy`` for ``flat_elem``).
+        if any(isinstance(_i, (list, tuple)) for _i in (e.indices or [])):
             return True
-        # A whole-array SECTION of a COMPONENT — ``t(:)`` of
-        # ``type(t), pointer :: t(:)`` — is folded by the parser into this
-        # same named-section node (no bound at all), so the name is a
-        # COMPONENT of the base object rather than a unit symbol.  The
-        # component's own declaration is the authority that says it is an
-        # array; asking only the symbol table left ``tar3.t(:)%chr(2:3)`` on
-        # the member-slice path, which asked the SECTION for the component
-        # (measured: gap_dg_subref_array_pointer_2, "'struct f2c::arr<t, 1>'
-        # has no member named 'chr'").
         if e.target is not None:
+            # A part reference: the component's OWN declaration decides, and
+            # failing that the base's shape does (``d%date(1:4)`` over an
+            # array ``d`` is the element-wise substring of an array).
             _sname = _resolve_struct_name(ctx, e.target)
             if _sname:
                 _info = (ctx.struct_members or {}).get(_sname, {}).get(
                     e.name.lower())
                 if _info is not None and _member_states_array(_info[0]):
                     return True
-        # The WHOLE-ARRAY section spelling ``t(:)`` carries no bound at all
-        # (the parser folds a 1-D range with both ends elided into an
-        # unbounded HirSubstringRef), so the base's OWN declared shape is
-        # what says there is an array here — and distinguishes it from the
-        # scalar substring ``s(1:3)`` that shares the node.
+            return _is_array_designator(e.target, ctx)
+        # A substring of a plain NAME is an array only when that name IS an
+        # array and the designator selects more than one element.  A scalar
+        # subscript selects one element, so this is a SCALAR even though the
+        # parent name is declared an array.
         _s = ctx.global_symbols.get(e.name.lower())
-        return bool(_s is not None and getattr(_s, 'is_array', False))
+        if _s is None or not getattr(_s, 'is_array', False):
+            return False
+        return not e.indices
     if isinstance(e, _HVd):
         # A bare ARRAY NAME is an array designator too, and the most common
         # one: ``d%date`` with ``type(date_t) :: d(3)`` denotes the ARRAY

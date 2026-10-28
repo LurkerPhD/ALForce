@@ -470,28 +470,38 @@ def _char_internal_file_is_array(internal_file: Any, iname: str,
                                  ctx: LowerContext) -> bool:
     """True when the internal-file reference denotes MORE THAN ONE element.
 
-    F2018 12.6.2.2: a character-array internal file's records are its
-    elements.  Whether the reference is the whole array, a SECTION, or ONE
-    element is a property of the reference, not of the name: ``bufs(i)`` is a
-    single record even though ``bufs`` is declared an array, and
-    ``r(3:9,1)`` is a section even though the expression-type pass types an
-    ``HirArrayRef`` by its ELEMENT (so its resolved cpp_type is the scalar
-    element type, not the section's array type).  The two facts the lowering
-    itself uses to tell them apart are consulted here: the declared type of
-    the name (the symbol table) and the reference's own subscripts — a
-    triplet (``[lo, hi]`` pair) makes it a section, all-scalar subscripts
-    make it an element.
+    F2018 12.4: a character-array internal file is a sequence of its
+    elements — each element is a record — and a subscripted designator
+    selects ONE of them, so that one element is the whole file.
+
+    TWO questions, asked of two different authorities, in this order:
+
+    1. Is the OBJECT a character array at all?  A scalar character
+       variable is ONE record even when it is substring-designated:
+       ``s(2:5)`` names a window of the single record, NOT a section.  The
+       declaration answers this (``_char_kind_of`` for a unit symbol, the
+       expression's resolved type for a function result), and a scalar
+       answer is final.
+    2. Given an array object, does THIS designator select more than one
+       element?  That is exactly ``_is_array_designator``'s question, and
+       the answer must not depend on how the reference was spelled: the
+       parser cannot see a cross-unit module symbol, so ``rec(k)`` over a
+       module array arrives as an ``HirFunctionCall`` carrying the
+       subscript in its ARGUMENT list.  Reading ``indices`` alone answered
+       "no subscripts" — i.e. the whole array — for a single element; the
+       cost was a build failure in the element's own type (the array
+       builder asked a ``char`` for ``capacity()``/``data()``) and, where
+       it did compile, a record written into element 1 instead of the one
+       named.  Measured on MYSTRAN's ``WRITE (TXT_ACCE(IROW_FILE), ...)``.
     """
+    from src.lowering.expr_hir import _is_array_designator
     kind = _char_kind_of(iname, ctx)
     if kind != "array":
-        # Not an array name (or unknown): the expression's resolved type is
-        # the only remaining authority — a FUNCTION RESULT variable has no
-        # symbol-table entry of its own.
+        # A SCALAR object is one record, whatever the substring; an
+        # unknown name falls back to the expression's own resolved type,
+        # which is the only authority a function result has.
         return _char_kind_of_expr(internal_file) == "array"
-    indices = getattr(internal_file, 'indices', None)
-    if not indices:
-        return True   # whole array
-    return any(isinstance(i, (list, tuple)) for i in indices)
+    return _is_array_designator(internal_file, ctx)
 
 
 def _char_kind_of(name: str, ctx: LowerContext) -> str:
@@ -1314,29 +1324,62 @@ def _resolve_internal_file_indexed(iname: str, internal_file: HirExpr,
             else:
                 internal_file_str = _io_object_name(iname, ctx)
     elif indices and len(indices) > 0:
-        # Array element access: build expression with indices.  Each index
-        # is lowered through ``lower_expr`` — the same expression authority
-        # as every other HIR expression — so arithmetic subscripts
-        # (ICARD(I,J+3)) render correctly instead of leaking the HIR repr.
-        idx_strs = []
-        for idx in indices:
-            idx_expr = lower_expr(idx, ctx)
-            if idx_expr is None:
-                from src.pipeline_utils import PipelineError
-                raise PipelineError(
-                    f"cannot lower internal-file array index: {idx!r}")
-            idx_strs.append(idx_expr.render())
-        internal_file_str = f"{_io_object_name(iname, ctx)}({', '.join(idx_strs)})"
+        # Array element access.  The target comes from the EXPRESSION
+        # authority, which is what knows how the element is spelled: a local
+        # array is ``loc_(k)``, while a USE-imported module array's element is
+        # ``F2C_ABI_MODULE(m, rec)(k)`` — the mangled symbol its declaration
+        # made.  Re-deriving the name here from the subscripts produced the
+        # right local spelling and, for a cross-unit symbol, either the
+        # unmangled name or — when the subscripts were recorded in the call
+        # node's argument list rather than in ``indices`` — a lost subscript.
+        # Only a SUBSTRING-designated element keeps the hand-built form: its
+        # target must stay the plain object while ``lo``/``hi`` travel
+        # separately to ``sprintf``, which owns the window.
         if substring_lo is not None:
+            idx_strs = []
+            for idx in indices:
+                idx_expr = lower_expr(idx, ctx)
+                if idx_expr is None:
+                    from src.pipeline_utils import PipelineError
+                    raise PipelineError(
+                        f"cannot lower internal-file array index: {idx!r}")
+                idx_strs.append(idx_expr.render())
+            internal_file_str = \
+                f"{_io_object_name(iname, ctx)}({', '.join(idx_strs)})"
             internal_file_lo = substring_lo
             internal_file_hi = substring_hi
+        else:
+            elem_expr = lower_expr(internal_file, ctx)
+            if elem_expr is None:
+                from src.pipeline_utils import PipelineError
+                raise PipelineError(
+                    f"cannot lower internal-file array element {iname!r}")
+            internal_file_str = elem_expr.render()
     elif substring_lo is not None:
         # Simple variable with substring range
         internal_file_str = _io_object_name(iname, ctx)
         internal_file_lo = substring_lo
         internal_file_hi = substring_hi
     elif _char_kind_of(iname, ctx) == "array":
-        internal_file_str = f"{_io_object_name(iname, ctx)}(1)"
+        # A declared ARRAY that the predicate judged NOT to denote more than
+        # one element, so this is ONE element — selected by a spelling whose
+        # subscripts are not in ``indices`` (the parser records a cross-unit
+        # module array's subscript in the CALL node's argument list, so
+        # ``rec(k)`` over a module array lands here with ``indices`` empty).
+        # A WHOLE array never reaches this branch: it is an array designator,
+        # so ``_resolve_internal_file`` routes it to the array builder where
+        # its records are its elements.  The element is spelled by the
+        # expression authority, which is what knows a local is ``loc_(k)``
+        # and a USE-imported one is ``F2C_ABI_MODULE(m, rec)(k)``.  Writing
+        # element ``1`` here put the record in the wrong storage and still
+        # compiled — a silent wrong answer, measured on MYSTRAN's
+        # ``WRITE (TXT_ACCE(IROW_FILE), ...)``.
+        elem_expr = lower_expr(internal_file, ctx)
+        if elem_expr is None:
+            from src.pipeline_utils import PipelineError
+            raise PipelineError(
+                f"cannot lower internal-file array element {iname!r}")
+        internal_file_str = elem_expr.render()
     else:
         internal_file_str = _io_object_name(iname, ctx)
     return internal_file_str, internal_file_lo, internal_file_hi

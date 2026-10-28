@@ -29,7 +29,7 @@ _here = pathlib.Path(__file__).resolve()
 sys.path.insert(0, str(_here.parents[2] / 'ALCorpora'))
 sys.path.insert(0, str(_here.parents[1] / 'util'))
 from alcorpora.verify.compare import lockstep            # noqa: E402
-from f2c_diff import declared_exit, run_exe              # noqa: E402
+from f2c_diff import declared_exit, isolated_run_dir, run_exe              # noqa: E402
 
 name, cpp = sys.argv[1], sys.argv[2]
 ref, verdict, ref_status = (pathlib.Path(sys.argv[3]), pathlib.Path(sys.argv[4]),
@@ -62,27 +62,10 @@ if _expect is None:
 _ref_exit = int(_record[1]) if len(_record) > 1 else 0
 _ref_failed = _ref_exit > 0 and _expect == 0
 
-# Run the C++ side in a directory of its OWN, never in the build root and
-# never in the reference's.  Both halves of a test used to share the build
-# root as cwd, so a file one created was visible to the other -- and to every
-# other test of the same configuration.  gfortran CREATES `fort.12` when a
-# READ touches an unconnected unit (measured), so the reference's own run
-# could flip the very case the test is about.  See emit_out.py's `ref/`.
-#
-# Anchored on the EXECUTABLE's own directory, not on `verdict.parent`: the
-# paths here arrive from ninja as given on the command line, which for this
-# edge is relative (`gen/<t>/verdict.txt`), so a relative anchor put cpp/
-# under whatever directory ninja was started in -- and the emptied directory
-# never matched the one the run used.  f2c_diff._isolated anchors the same
-# way, so the two agree on one directory per harness.
-#
-# The name carries a `.cwd_` prefix because a test may place its executable in
-# the same parent under a plain name: `test_verify_compares_exit_to_the_
-# reference` builds one called `cpp`, and a directory of that name made the
-# clean-up delete the program it was about to run.
-_cpp_cwd = pathlib.Path(os.path.abspath(cpp)).parent / ".cwd_cpp"
-shutil.rmtree(_cpp_cwd, ignore_errors=True)
-_cpp_cwd.mkdir(parents=True, exist_ok=True)
+# The C++ side runs in its own directory, emptied and restocked by the same
+# helper the reference's directory uses -- so the two agree on what a test can
+# see, and neither sees the other's artifacts.
+_cpp_cwd = isolated_run_dir(cpp)
 
 ok, out = run_exe(cpp, expect=_expect, reference_failed=_ref_failed,
                   cwd=str(_cpp_cwd))

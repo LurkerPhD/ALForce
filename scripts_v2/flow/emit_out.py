@@ -39,10 +39,17 @@ usage: emit_out.py <exe> <capture-out> <status-out>
 """
 import os
 import pathlib
-import shutil
 import signal
 import subprocess
 import sys
+
+# The run directory a test's two halves get: emptied and restocked the same
+# way, so the reference and the C++ side see the same read-only inputs and
+# neither sees the other's artifacts.  One helper, because getting it wrong in
+# either place produced a different class of red (`f90_open_pad` lost the
+# sample it reads; the unit-5 cases lost the build-root-relative `data/`).
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'util'))
+from f2c_diff import isolated_run_dir                    # noqa: E402
 
 # The same bound ``run_exe`` gives the C++ side: both halves of one e2e test
 # get the same amount of time to produce their record.
@@ -74,12 +81,9 @@ out.parent.mkdir(parents=True, exist_ok=True)
 # The reference gets `ref/` under its capture directory and the C++ side gets
 # `cpp/` (see verify.py), so neither can see the other's artifacts and no
 # earlier test can see either's.
-_ref_cwd = out.parent / "ref"
-# EMPTIED, not just created: a directory that survives between builds carries
-# the previous run's `fort.N` files, which is exactly what makes a fixed
-# runtime look broken (see f2c_diff._isolated for the measured case).
-shutil.rmtree(_ref_cwd, ignore_errors=True)
-_ref_cwd.mkdir(parents=True, exist_ok=True)
+_ref_cwd = pathlib.Path(isolated_run_dir(str(exe)))
+# The helper anchors on the EXECUTABLE, which is where `gen/<test>/` is; the
+# capture directory is that same directory, so nothing else changes.
 # Its own session, so a timed-out program can be stopped TOGETHER WITH whatever
 # it started: killing the direct child alone would leave a forked grandchild
 # running (the wedge this replaces orphaned the programs themselves).

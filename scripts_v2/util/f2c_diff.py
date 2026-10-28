@@ -14,6 +14,7 @@ import sys
 import re
 import os
 import shutil
+import pathlib
 
 _DEFAULT_BUILD_DIR = os.path.normpath(os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "..", "build_test"))
@@ -100,6 +101,57 @@ def save_diff(name: str, diffs: list, fort_exe: str, cpp_exe: str, fc: str):
             # Only copy if different (avoid unnecessary writes)
             if not os.path.isfile(dst) or os.path.getsize(src) != os.path.getsize(dst):
                 shutil.copy2(src, dst)
+
+def isolated_run_dir(exe: str) -> str:
+    """A directory a test executable runs in, emptied and restocked.
+
+    Every test used to inherit the build root as its cwd, so a file one
+    program created was visible to every other program of the configuration --
+    including the other half of the same test.  Measured with a five-line
+    program: gfortran CREATES `fort.12` when a READ touches an unconnected
+    unit, so whichever half ran first decided what the other observed.
+
+    Three things have to be true of the replacement directory:
+
+    * EMPTIED first.  One that survives between runs carries the previous
+      build's `fort.N`, and a fixed runtime then reproduces the old answer --
+      which is exactly what happened while this was being written.
+    * RESTOCKED with what the test READS.  A mixed-build test opens
+      `data/<test>/cards.txt`, a path relative to the build root that its
+      CMakeLists populates; isolating the run broke it and the reference
+      produced no capture at all.  `data/` is linked (nothing writes to it),
+      and the bare `input.txt` samples are copied.
+    * Anchored on the EXECUTABLE's directory, so the caller's cwd cannot change
+      which directory is meant.  `verify.py` receives its paths from ninja as
+      given on the command line, i.e. relative.
+
+    The executable path is also made ABSOLUTE for the caller's benefit: `cwd=`
+    changes what a relative program path resolves against.
+    """
+    d = os.path.join(os.path.dirname(os.path.abspath(exe)),
+                     f".cwd_{os.path.basename(exe)}")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d, exist_ok=True)
+    # The build root is three levels up from `gen/<test>/<exe-dir>`; fall back
+    # to walking up looking for `data/`, so a differently-shaped tree still
+    # works rather than silently restocking nothing.
+    _p = pathlib.Path(os.path.abspath(exe)).parent
+    for _cand in (_p.parent.parent, _p.parent, _p):
+        _data = _cand / "data"
+        if _data.is_dir():
+            try:
+                (pathlib.Path(d) / "data").symlink_to(_data)
+            except OSError:
+                pass                     # a host that forbids links
+            break
+    _samples = pathlib.Path(__file__).resolve().parents[2] / "tests" \
+        / "input_file_sample"
+    if _samples.is_dir():
+        for _f in _samples.iterdir():
+            if _f.is_file():
+                shutil.copy2(_f, os.path.join(d, _f.name))
+    return d
+
 
 def run_exe(path: str, timeout: int = 60, expect: int = 0,
             reference_failed: bool = False,
@@ -372,18 +424,7 @@ def main():
     # when a READ touches an unconnected unit (measured with a 5-line program),
     # so whichever half ran first decided what the other one observed.  This
     # is the same isolation emit_out.py/verify.py apply on the e2e path.
-    def _isolated(exe: str) -> str:
-        # EMPTIED first, not just created.  A directory that survives between
-        # runs carries whatever the PREVIOUS build left there, and this case is
-        # the proof: the fix stopped the runtime creating fort.12 on an
-        # unconnected READ, but the stale fort.12 from the pre-fix run was
-        # still sitting in cpp/, so the next run read it and reproduced the old
-        # end-of-file answer — the fixed binary judged by the old run's litter.
-        d = os.path.join(os.path.dirname(os.path.abspath(exe)),
-                         f".cwd_{os.path.basename(exe)}")
-        shutil.rmtree(d, ignore_errors=True)
-        os.makedirs(d, exist_ok=True)
-        return d
+    _isolated = isolated_run_dir
 
     def _fresh_reference():
         """Run the reference executable; None when there is none to run."""

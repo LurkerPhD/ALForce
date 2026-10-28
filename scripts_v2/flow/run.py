@@ -363,6 +363,54 @@ def run_config(fc: str, int8: bool, selected: list[str] | None,
     # failures so one broken test does not hide the rest.
     nj = _run(['ninja', '-C', str(bd), '-k', '0'], env=env)
     failed = _failed_stages(nj.stdout + nj.stderr, tests, fc)
+    # A NON-ZERO ninja exit that no test accounts for is the BUILD being
+    # broken, not the tests failing, and the two must not be reported the same
+    # way.  Ninja can abort the whole configuration on its own state — e.g.
+    #
+    #   ninja: src/build.cc:435: bool Plan::RefreshDyndepDependents(...):
+    #          Assertion `edge && !edge->outputs_ready()' failed.
+    #
+    # which names no test, so every test then fell through to "no verdict" and
+    # was reported as a DIFF: a red for a build that never ran, in a tree the
+    # flow had made itself.  The build dir is DERIVED state owned by this
+    # driver (that is why it configures it at all, with
+    # CMAKE_SUPPRESS_REGENERATION=ON), so the self-consistent answer is to
+    # regenerate it and try once more rather than report its wreckage as test
+    # results.  Whatever the directory is left in — a partial delete, an
+    # interrupted build, a narrower `ONLY` from an earlier filtered run — the
+    # next run recovers instead of inheriting the damage.
+    if nj.returncode != 0 and not failed:
+        log.action(f"[config] {label} — the build failed without any test "
+                   f"accounting for it; regenerating the build dir",
+                   action=Action.INFO)
+        stale = bd.with_name(f'{bd.name}.stale-{os.getpid()}')
+        try:
+            os.rename(bd, stale)
+            shutil.rmtree(stale, ignore_errors=True)
+        except OSError:
+            shutil.rmtree(bd, ignore_errors=True)
+        bd.mkdir(parents=True, exist_ok=True)
+        cfg = _run(['cmake', '-GNinja', '-S', str(HERE), '-B', str(bd),
+                    *cfg_args], env=env)
+        if cfg.returncode != 0:
+            log.action(f"cmake configure failed ({label})", action=Action.FAIL)
+            log.action(f"[config] {label} — end (configure failed)",
+                       action=Action.FAIL)
+            return []
+        fp_file.write_text(args_fp)
+        tests = _registered(bd)
+        reg_file.write_text('\n'.join(tests))
+        if selected:
+            tests = [t for t in tests if t in set(selected)]
+        nj = _run(['ninja', '-C', str(bd), '-k', '0'], env=env)
+        failed = _failed_stages(nj.stdout + nj.stderr, tests, fc)
+        if nj.returncode != 0 and not failed:
+            # Still broken after a clean regeneration: that is an
+            # infrastructure failure and must be reported as one, never as
+            # tests that happened to produce no verdict.
+            log.action(f"[config] {label} — end (build failed after a fresh "
+                       f"configure; not a test result)", action=Action.FAIL)
+            return []
     verdicts = _verdicts(bd, tests)
     residue = [t for t in tests if t not in failed and t not in verdicts]
     ctest_st = _ctest_names(bd, residue, env=env)

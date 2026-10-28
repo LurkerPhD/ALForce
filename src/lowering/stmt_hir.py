@@ -10252,9 +10252,23 @@ def _lower_associate_temp_decl(stmt: HirDeclaration, ctx: LowerContext,
             right = lower_expr(sym.init_value, ctx)
             if right is not None:
                 declared[sym.name.lower()] = cpp_type
+                # The DECLARED type, not `auto`, when the declaration states
+                # an OWNING container.  `auto` takes the initializer's own
+                # type, and an initializer that is a pointer array or a
+                # descriptor VALUE carries the SOURCE's type -- a view that
+                # ALIASES the variable being assigned.  F2018 10.2.1.3 assigns
+                # expr's VALUE, so the temp must be an object of its own;
+                # typing it `auto` made `j = j_ptr()` a view of `j`, and the
+                # component-wise expansion then read back the element it had
+                # just overwritten (STOP 4 on gap_dg_defined_assignment_12).
+                # ExprTypeResolutionPass already answers the owning type for a
+                # `value_temp` (see its comment there); this consumer has to
+                # READ it rather than re-deduce it.
+                _auto_ok = not getattr(stmt, 'value_temp', False)
                 stmts.append(CppVarDecl(
                     name=_decl_safe_name(sym.name.lower(), ctx),
-                    type=CppFundamentalType("auto", 0),
+                    type=(CppFundamentalType("auto", 0) if _auto_ok
+                          else cpp_type),
                     init_expr=right))
                 continue
         init_str = expr_to_init_str(sym.init_value, ctx)

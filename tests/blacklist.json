@@ -70,7 +70,9 @@
         "gap_dg_dependency_58",
         "gap_dg_simplify_cshift_4",
         "gap_dg_complex_intrinsic_1",
-        "gap_dg_mclock"
+        "gap_dg_mclock",
+        "gap_dg_pr119502",
+        "gap_dg_transfer_check_5"
     ],
     "i8": [
         "gap_dg_pr81509_1",
@@ -110,6 +112,8 @@
         "read_star",
         "read_star_integer",
         "read_star_print_star",
-        "read_lines"
+        "read_lines",
+        "dim_bound_keeps_its_parens",
+        "same_unit_name_keeps_expr_extents"
     ]
 }

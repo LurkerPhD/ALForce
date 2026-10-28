@@ -39,6 +39,7 @@ usage: emit_out.py <exe> <capture-out> <status-out>
 """
 import os
 import pathlib
+import shutil
 import signal
 import subprocess
 import sys
@@ -59,11 +60,32 @@ if os.path.isfile(ivar):
             k, v = line.split('=', 1)
             env[k] = v
 out.parent.mkdir(parents=True, exist_ok=True)
+# Run the reference in a directory of its OWN, never in the build root.
+#
+# Every test used to inherit the build root as its cwd, so the files one
+# program created were visible to every other program of the same
+# configuration — including the C++ side of the same test.  That is not a
+# hypothetical: gfortran CREATES `fort.12` when a READ touches an unconnected
+# unit (measured: a program with `read(12,...)` leaves fort.12 behind), so the
+# gfortran reference's own run turned a "unit not connected" case into a
+# "unit connected to an empty file" case for whatever ran next.  The result
+# depended on execution order, which is not reproducible.
+#
+# The reference gets `ref/` under its capture directory and the C++ side gets
+# `cpp/` (see verify.py), so neither can see the other's artifacts and no
+# earlier test can see either's.
+_ref_cwd = out.parent / "ref"
+# EMPTIED, not just created: a directory that survives between builds carries
+# the previous run's `fort.N` files, which is exactly what makes a fixed
+# runtime look broken (see f2c_diff._isolated for the measured case).
+shutil.rmtree(_ref_cwd, ignore_errors=True)
+_ref_cwd.mkdir(parents=True, exist_ok=True)
 # Its own session, so a timed-out program can be stopped TOGETHER WITH whatever
 # it started: killing the direct child alone would leave a forked grandchild
 # running (the wedge this replaces orphaned the programs themselves).
 p = subprocess.Popen([exe], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                     stdin=subprocess.DEVNULL, env=env, start_new_session=True)
+                     stdin=subprocess.DEVNULL, env=env, start_new_session=True,
+                     cwd=str(_ref_cwd))
 try:
     stdout, _ = p.communicate(timeout=TIMEOUT)
 except subprocess.TimeoutExpired:

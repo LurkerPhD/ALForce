@@ -13,6 +13,7 @@ import subprocess
 import sys
 import re
 import os
+import shutil
 
 _DEFAULT_BUILD_DIR = os.path.normpath(os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "..", "build_test"))
@@ -101,7 +102,8 @@ def save_diff(name: str, diffs: list, fort_exe: str, cpp_exe: str, fc: str):
                 shutil.copy2(src, dst)
 
 def run_exe(path: str, timeout: int = 60, expect: int = 0,
-            reference_failed: bool = False) -> tuple[bool, str]:
+            reference_failed: bool = False,
+            cwd: "str | None" = None) -> tuple[bool, str]:
     """Run an executable; (ok, stdout).
 
     WHAT A TEST'S EXIT STATUS MEANS.  The status a test ends with is part of
@@ -154,8 +156,13 @@ def run_exe(path: str, timeout: int = 60, expect: int = 0,
             if k in ("LD_LIBRARY_PATH", "PATH", "LIBRARY_PATH"):
                 env[k] = v
     try:
-        p = subprocess.run([path], capture_output=True,
-                           timeout=timeout, stdin=subprocess.DEVNULL, env=env)
+        # ABSOLUTE, because cwd= changes what a relative path resolves against.
+        # A caller that passed `gen/<t>/prog` got FileNotFoundError once the
+        # process was moved into gen/<t>/cpp/ (measured: verify.py's verdict
+        # came back DIFF on a case whose outputs were byte-identical).
+        p = subprocess.run([os.path.abspath(path)], capture_output=True,
+                           timeout=timeout, stdin=subprocess.DEVNULL, env=env,
+                           cwd=cwd)
         out = p.stdout.decode('utf-8', errors='replace')
         err = ''
         if p.stderr:
@@ -359,11 +366,31 @@ def main():
         if _cache_looks_bad(out_f):
             out_f = None
 
+    # Each half runs in a directory of its OWN under the executable's own gen
+    # dir, never in the shared build root.  Two programs sharing a cwd see each
+    # other's files, and that is not theoretical: gfortran CREATES `fort.12`
+    # when a READ touches an unconnected unit (measured with a 5-line program),
+    # so whichever half ran first decided what the other one observed.  This
+    # is the same isolation emit_out.py/verify.py apply on the e2e path.
+    def _isolated(exe: str) -> str:
+        # EMPTIED first, not just created.  A directory that survives between
+        # runs carries whatever the PREVIOUS build left there, and this case is
+        # the proof: the fix stopped the runtime creating fort.12 on an
+        # unconnected READ, but the stale fort.12 from the pre-fix run was
+        # still sitting in cpp/, so the next run read it and reproduced the old
+        # end-of-file answer — the fixed binary judged by the old run's litter.
+        d = os.path.join(os.path.dirname(os.path.abspath(exe)),
+                         f".cwd_{os.path.basename(exe)}")
+        shutil.rmtree(d, ignore_errors=True)
+        os.makedirs(d, exist_ok=True)
+        return d
+
     def _fresh_reference():
         """Run the reference executable; None when there is none to run."""
         if not os.path.isfile(fort_exe):
             return None
-        ok, out = run_exe(fort_exe, expect=expected_exit)
+        ok, out = run_exe(fort_exe, expect=expected_exit,
+                          cwd=_isolated(fort_exe))
         if not ok:
             print(f"FAIL: Fortran runtime error: {out[:120]}", file=sys.stderr)
             sys.exit(1)
@@ -381,7 +408,7 @@ def main():
         print(f"FAIL: C++ executable not found: {cpp_exe}", file=sys.stderr)
         sys.exit(1)
 
-    ok_c, out_c = run_exe(cpp_exe,  expect=expected_exit)
+    ok_c, out_c = run_exe(cpp_exe,  expect=expected_exit, cwd=_isolated(cpp_exe))
     if not ok_c:
         print(f"FAIL: C++ runtime error: {out_c[:120]}", file=sys.stderr)
         sys.exit(1)

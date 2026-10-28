@@ -73,8 +73,15 @@ file(MAKE_DIRECTORY ${GEN} ${WORK})
 # samples into the build directory so the process finds them at its CWD.
 # Guarded: file(COPY) on a missing source is a hard configure error, and an
 # alternative test tree (--dir) need not carry this convenience directory.
+#
+# Each program now runs in an ISOLATED cwd (gen/<name>/ref and gen/<name>/cpp,
+# see emit_out.py / verify.py), so the samples are handed to those two
+# directories per test instead of to the shared build root.  Copying only to
+# the root would have left a bare-name read finding nothing at all.
 if(IS_DIRECTORY "${TESTS}/input_file_sample")
-    file(COPY "${TESTS}/input_file_sample/" DESTINATION "${CMAKE_BINARY_DIR}")
+    set(F2C_INPUT_SAMPLES "${TESTS}/input_file_sample/")
+else()
+    set(F2C_INPUT_SAMPLES "")
 endif()
 
 # Configuration axes, set from the driver (mirrors the 4 configs).
@@ -278,6 +285,15 @@ endfunction()
 function(flow_add_e2e NAME FORT_SRCS CPP_SRCS)
     set(G ${GEN}/${NAME})
     file(MAKE_DIRECTORY ${G})
+    # Sample inputs for a bare-name read.  `input.txt` is opened as
+    # `file='input.txt'`, so it must be found in the process's CWD — and the
+    # two halves of this test run in ISOLATED directories (ref/ and cpp/, see
+    # emit_out.py and verify.py), not in the shared build root.  Both get a
+    # copy; a configure-time copy is enough because the tests only read it.
+    if(F2C_INPUT_SAMPLES)
+        file(COPY "${F2C_INPUT_SAMPLES}" DESTINATION "${G}/ref")
+        file(COPY "${F2C_INPUT_SAMPLES}" DESTINATION "${G}/cpp")
+    endif()
     # A CODEGEN_CHECK source is converted and asserted structurally — it has no
     # runnable main program, so linking an executable would fail on `main`.
     # The original alforce_add_single dispatched on this marker the same way,

@@ -3104,22 +3104,22 @@ def _resolve_call(expr: HirFunctionCall, param_values: Optional[Dict[str, str]],
             for (n, _j) in (getattr(expr, 'keyword_args', None) or []))
         if name == "CMPLX":
             # The block above already dropped the selector and recorded it.
-            _ksel = _kind_val
+            _kndsel = _kind_val
         elif _named_kind or len(_arg_nodes) > _arity:
             from src.hir.const_expr import eval_kind_constant as _ekc2
-            _ksel = _ekc2(_arg_nodes[-1],
+            _kndsel = _ekc2(_arg_nodes[-1],
                           _dict_scope(param_values, renames), set(), renames)
-            if _ksel is not None and name in _CKI:
+            if _kndsel is not None and name in _CKI:
                 from src.abi.names import (int_cast_type_name as _ictn,
                                            real_cast_type_name as _rctn)
-                c_name = (_ictn(_ksel) if name in ("INT", "IFIX", "IDINT")
-                          else _rctn(_ksel))
+                c_name = (_ictn(_kndsel) if name in ("INT", "IFIX", "IDINT")
+                          else _rctn(_kndsel))
                 _arg_nodes = _arg_nodes[:_arity]
         if name in _BVA:
             from src.intrinsics import BOZ_FIXED_RESULT_WIDTH as _BFW
             _boz_width = _BFW.get(name)
             if _boz_width is None:
-                _boz_width = (_ksel if _ksel is not None
+                _boz_width = (_kndsel if _kndsel is not None
                               else (getattr(flags, 'real_width', 4) or 4))
             if _boz_width not in (4, 8):
                 _boz_width = None      # a width this build has no real type for

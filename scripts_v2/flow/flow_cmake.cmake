@@ -157,10 +157,28 @@ else()
     set(F2C_BLAS_DEFS "F2C_NO_BLAS")
 endif()
 
-# The converter's true inputs: pipeline sources + runtime headers.  Re-globbed
-# at build time, so adding a pass needs no reconfigure.
+# The converter's true inputs: the pipeline sources under `src/` plus the
+# runtime headers it includes.  Re-globbed at configure time, so adding a pass
+# needs no reconfigure.
+#
+# NOT `${PROJ}/scripts_v2/*.py`.  That glob was here, and it made every `.cpp`
+# in every corpus stale whenever anything under `scripts_v2/` was touched —
+# including the EDD DRIVER (`edd/f2c.py`, the verdict and state logic) and
+# `test.py`.  Neither is on the convert edge at all: the edge runs
+# `helpers/convert.py`, which `subprocess`-invokes `run_pipeline.py`, and that
+# file imports exactly one thing — `src.pipeline`.  Nothing under `src/`
+# imports `scripts_v2` back.  Measured after editing `scripts_v2/edd/f2c.py`:
+# `ninja -n` reported 13001 dirty edges for a change that cannot alter a
+# single emitted byte, and a full run paid for a cache-cold reconversion.
+#
+# `run_pipeline.py` itself stays: it is the entry point the edge names.
 file(GLOB_RECURSE PIPELINE_DEPS CONFIGURE_DEPENDS
-     ${PROJ}/src/*.py ${PROJ}/src/runtime/*.h ${PROJ}/scripts_v2/*.py)
+     ${PROJ}/src/*.py ${PROJ}/src/runtime/*.h
+     ${PROJ}/scripts_v2/run_pipeline.py)
+# The helper the edge actually executes — a change to IT does invalidate the
+# output, and it was not covered by the glob above (it lives in flow/, not at
+# scripts_v2's root).
+list(APPEND PIPELINE_DEPS ${PROJ}/scripts_v2/flow/convert.py)
 
 # The variables an e2e_multi CMakeLists reads before it includes the compat
 # file (it spells ${F2C_PROJ_ROOT} in its own add_custom_command, which comes
@@ -748,8 +766,30 @@ endfunction()
 # guessing at f2c_diff --name when a directory registered its own checker, so
 # judging through ctest asks the test exactly what the directory meant.
 function(_flow_wrap_tests)
-    get_property(_tests DIRECTORY PROPERTY TESTS)
-    foreach(_t ${_tests})
+    # A directory's OWN `add_test` is what needs wrapping, and those live in
+    # the e2e_multi SUBDIRECTORIES, not in this one.  `DEFER DIRECTORY` runs
+    # this at the end of the root tests directory, by which point every
+    # `add_subdirectory` has executed — but `get_property(DIRECTORY PROPERTY
+    # TESTS)` answers for ONE directory, so reading only the root found 0 and
+    # every self-registered test was left without a verdict.  ctest then had
+    # to judge them on every run: 5 tests, 20.8s of the 22.2s a warm config
+    # took, all of it re-running tests whose inputs had not changed.
+    #
+    # Walking the subdirectories is what the predicate always meant.  Verified
+    # that a parent CAN read a child's TESTS property (`get_property(DIRECTORY
+    # "<path>" PROPERTY TESTS)` answers with that child's tests).
+    set(_all_tests "")
+    get_property(_own DIRECTORY PROPERTY TESTS)
+    list(APPEND _all_tests ${_own})
+    get_property(_subdirs DIRECTORY PROPERTY SUBDIRECTORIES)
+    foreach(_sd ${_subdirs})
+        get_property(_st DIRECTORY "${_sd}" PROPERTY TESTS)
+        list(APPEND _all_tests ${_st})
+    endforeach()
+    if(_all_tests)
+        list(REMOVE_DUPLICATES _all_tests)
+    endif()
+    foreach(_t ${_all_tests})
         if(TARGET f2c_${_t}_flow_verdict)
             continue()
         endif()
@@ -772,6 +812,20 @@ function(_flow_wrap_tests)
         endif()
         if(TARGET f2c_${_t}_convert)
             list(APPEND _deps f2c_${_t}_convert)
+        endif()
+        # WHAT THE VERDICT READS must be a dependency, or the verdict is a
+        # cache of an answer about a file that has since changed -- a stale
+        # PASS/DIFF that reports nothing.  A directory that registers its own
+        # test also owns the SCRIPT it runs (`test_compile_commands.py`,
+        # `test_empty_module.py`, `test_alloc_count.py`), plus whatever
+        # fixtures sit beside it; those are exactly the inputs the target
+        # list above cannot see.  Globbing the test's own source directory
+        # covers all of them without naming each one, so a fixture added
+        # later is picked up instead of silently ignored.
+        set(_t_dir "${TESTS}/e2e_multi/${_t}")
+        if(IS_DIRECTORY "${_t_dir}")
+            file(GLOB_RECURSE _t_files CONFIGURE_DEPENDS "${_t_dir}/*")
+            list(APPEND _deps ${_t_files})
         endif()
         add_custom_command(
             OUTPUT "${_g}/verdict.txt"

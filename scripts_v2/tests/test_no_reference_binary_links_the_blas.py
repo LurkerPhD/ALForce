@@ -159,11 +159,22 @@ def test_the_probe_finds_link_targets():
                 refs += 1
             else:
                 cpps += 1
-    if refs == 0 and cpps == 0:
-        pytest.skip("build trees have no gen/ link targets yet")
-    assert refs > 0 and cpps > 0, (
-        f"参考 {refs} 个 / 生成码 {cpps} 个 —— 命名约定已变,"
-        f"下面的断言会基于空集通过")
+    # A build tree is NARROWED by `test.py run --kind X` (it spells
+    # `-DONLY=<that kind's tests>`), so after a filtered run the trees hold
+    # only that kind's targets.  `--kind custom` in particular registers
+    # Python-script tests that link nothing, so `cpps` is legitimately 0.
+    #
+    # That is "no input for this check", NOT "the naming convention changed",
+    # and the two must not be reported the same way.  The guard exists to
+    # prove the classifier separates the two kinds; a sample holding only one
+    # of them cannot prove it, so a one-sided sample is a SKIP.  Asserting
+    # there instead made a full sweep the only state this suite could pass
+    # in — any per-kind run poisoned the next `pytest scripts_v2/tests`.
+    if refs == 0 or cpps == 0:
+        pytest.skip(
+            f"build trees hold one kind only (reference {refs} / generated "
+            f"{cpps}); `test.py run --kind` narrows the trees, so this check "
+            f"needs a full configuration")
 
 
 def test_no_reference_link_line_carries_the_blas():
@@ -274,6 +285,16 @@ def test_the_two_configurations_disagree_on_the_blas():
 
     g_defs = {d for b in g for s in _compile_defines(b).values() for d in s}
     i_defs = {d for b in i for s in _compile_defines(b).values() for d in s}
+    # Same one-sided-sample condition the probe guard states: `--kind custom`
+    # registers Python-script tests that compile no C++ at all, so BOTH sets
+    # are empty and "ifort carries F2C_NO_BLAS" has nothing to look at.  That
+    # is absent input, not a broken invariant — asserting here made a full
+    # sweep the only state this suite could pass in.
+    if not g_defs and not i_defs:
+        pytest.skip(
+            "no C++ compile definitions in the build trees; `test.py run "
+            "--kind` narrows the trees, so this check needs a full "
+            "configuration")
     assert "F2C_NO_BLAS" in i_defs, "ifort 树上没有任何目标带 F2C_NO_BLAS"
     assert "F2C_NO_BLAS" not in g_defs, (
         "gfortran 树上出现了 F2C_NO_BLAS —— BLAS 会被静默降级成可移植内核,"

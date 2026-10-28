@@ -99,7 +99,16 @@ def translated(cpp_candidates: Path, key: str) -> bool:
     conversion, and the repair loop decides which stems to cycle from the
     same call.  One implementation, so the two can never disagree.
     """
-    sub, name = key.split('/', 1)
+    # The key's DIRECTORY may be several levels deep (`Source/EMG/EMG1/x.f90`),
+    # so the split is at the LAST separator, not the first: `split('/', 1)`
+    # left `name` carrying the remaining path and looked for
+    # `<cand>/Source/x.cpp`, where the emitter wrote
+    # `<cand>/Source/EMG/EMG1/x.cpp`.  On a flat corpus (every directory one
+    # level) the two readings agree, which is why only the nested ones ever
+    # showed it -- 018-arpack-ng and 016-json-fortran pass either way, while
+    # 019-mystran reported 1964 of 1964 stems untranslated and 014-lapack
+    # 4847, both after a conversion that had written every `.cpp`.
+    sub, name = key.rsplit('/', 1) if '/' in key else ('', key)
     return (cpp_candidates / sub / f'{Path(name).stem}.cpp').exists()
 
 
@@ -259,9 +268,15 @@ def run(ctx, reset: bool = False, force: bool = False,
         state = json.loads(state_path.read_text())
         status = state.get('stem_status', {})
         for src in all_sources:
-            key = f'{stem_to_subdir[src]}/{src.name}'
+            # The STATE key is `stem_key`'s -- one spelling shared with the
+            # dependency index and the bisect flow -- while the ARTIFACT is
+            # looked for under `placed`, the rule the mover was given.  The
+            # two differ only for a source at its tree's root, and mixing them
+            # would split the state table from every other reader of it.
+            key = convert_project.stem_key(src, stem_to_subdir)
             sub = placed.get(src, stem_to_subdir[src])
-            if translated(cpp_candidates, f'{sub}/{src.name}'):
+            artifact = f'{sub}/{src.name}' if sub else src.name
+            if translated(cpp_candidates, artifact):
                 status[key] = st.STATE_TODO
             else:
                 status[key] = st.STATE_F2C_FAIL

@@ -2897,7 +2897,7 @@ inline namelist_write_builder write_namelist(int unit, const char* group_name) {
 }
 
 inline namelist_read_builder read_namelist(int unit, const char* group_name) {
-    FILE* fp = f2c::units().get_transfer_fp(unit);
+    FILE* fp = f2c::units().get_transfer_fp(unit, /*for_read=*/true);
     return namelist_read_builder(fp, group_name);
 }
 

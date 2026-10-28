@@ -4755,7 +4755,7 @@ inline read_builder read(int unit, const char* fmt) {
     // below and the C++-write-side f2c_sync_position_from_fortran() in
     // write.h (weak symbol: pure-C++ programs skip the pull).
     f2c::f2c_sync_position_from_fortran(unit);
-    return read_builder(units().get_transfer_fp(unit), fmt, unit);
+    return read_builder(units().get_transfer_fp(unit, true), fmt, unit);
 }
 
 inline read_builder read(int unit) {
@@ -4772,7 +4772,7 @@ inline read_builder read(int unit) {
     // C++-write-side f2c_sync_position_from_fortran() in write.h.  Weak
     // symbol: pure-C++ programs (no gfortran runtime) skip the flush.
     f2c::f2c_sync_position_from_fortran(unit);
-    auto r = read_builder(units().get_transfer_fp(unit), unit);
+    auto r = read_builder(units().get_transfer_fp(unit, true), unit);
     // Auto-detect unformatted mode from unit info
     try {
         if (units().get_info(unit).is_unformatted)
@@ -4805,7 +4805,7 @@ inline read_builder read(int unit, const f2c::arr<f2c_i4, N>& fmt_arr) {
     // Mixed build: pull the Fortran runtime's logical position before
     // reading (see read(int, const char*) above).
     f2c::f2c_sync_position_from_fortran(unit);
-    return read_builder(units().get_transfer_fp(unit), _fmt_buf.c_str(), unit);
+    return read_builder(units().get_transfer_fp(unit, true), _fmt_buf.c_str(), unit);
 }
 
 // A Hollerith format array whose element type is the file's DEFAULT INTEGER
@@ -4863,7 +4863,7 @@ inline read_builder read(int unit, const f2c::fixed_arr<f2c_i4, N>& fmt_arr) {
     // Mixed build: pull the Fortran runtime's logical position before
     // reading (see read(int, const char*) above).
     f2c::f2c_sync_position_from_fortran(unit);
-    return read_builder(units().get_transfer_fp(unit), _fmt_buf.c_str(), unit);
+    return read_builder(units().get_transfer_fp(unit, true), _fmt_buf.c_str(), unit);
 }
 
 // ── Hollerith format from REAL array ──
@@ -4890,7 +4890,7 @@ inline read_builder read(int unit, const f2c::arr<f2c_r4, N>& fmt_arr) {
     // Mixed build: pull the Fortran runtime's logical position before
     // reading (see read(int, const char*) above).
     f2c::f2c_sync_position_from_fortran(unit);
-    return read_builder(units().get_transfer_fp(unit), _fmt_buf.c_str(), unit);
+    return read_builder(units().get_transfer_fp(unit, true), _fmt_buf.c_str(), unit);
 }
 
 // ── Hollerith format from fixed_arr<f2c_r4> (SAVE-local REAL format arr) ──
@@ -4914,7 +4914,7 @@ inline read_builder read(int unit, const f2c::fixed_arr<f2c_r4, N>& fmt_arr) {
     // Mixed build: pull the Fortran runtime's logical position before
     // reading (see read(int, const char*) above).
     f2c::f2c_sync_position_from_fortran(unit);
-    return read_builder(units().get_transfer_fp(unit), _fmt_buf.c_str(), unit);
+    return read_builder(units().get_transfer_fp(unit, true), _fmt_buf.c_str(), unit);
 }
 
 // ── Character array format ──
@@ -4949,7 +4949,7 @@ inline read_builder read(int unit, const FmtArr& fmt_arr) {
     // Mixed build: pull the Fortran runtime's logical position before
     // reading (see read(int, const char*) above).
     f2c::f2c_sync_position_from_fortran(unit);
-    return read_builder(units().get_transfer_fp(unit), _fmt_buf.c_str(), unit);
+    return read_builder(units().get_transfer_fp(unit, true), _fmt_buf.c_str(), unit);
 }
 
 // Read from internal file (CHARACTER variable)

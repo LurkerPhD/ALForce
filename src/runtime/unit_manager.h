@@ -1647,7 +1647,7 @@ public:
     // BACKSPACE and FLUSH read, and connecting a unit on those would turn an
     // error into a no-op on a freshly created empty file.  Only a transfer
     // makes the connection, which is exactly what the standard says.
-    FILE* get_transfer_fp(int unit) {
+    FILE* get_transfer_fp(int unit, bool for_read = false) {
         // The DEFINED-I/O internal unit has no connection in this registry:
         // its stream belongs to the active thread-local frame (see the
         // internal_io_frame block above), and a transfer to it must reach
@@ -1677,8 +1677,31 @@ public:
         // and a missing one is created.  open_unit also registers the
         // connection with the native runtime in a mixed build, so a
         // subsequent native access reaches the same stream.
+        //
+        // A READ-ONLY transfer is the exception, and only under ifort.
+        // Measured on a 5-line program (`read(12,iostat=ios,err=25,end=20)`)
+        // in a clean directory:
+        //
+        //   gfortran  creates fort.12, takes END=, iostat = -1
+        //   ifort     creates NO file,   takes ERR=, iostat = 29
+        //
+        // A WRITE to the same unconnected unit creates the file under BOTH
+        // compilers, so the difference is the read's, not the implicit
+        // connection's.  Implicit-opening READWRITE here made the C++ the
+        // third behaviour: it CREATED the file and then read it back empty,
+        // reporting a bogus end-of-file where ifort reports an error
+        // (measured: read_rec_iostat, red on both ifort configs only).
+        // ACTION='READ' is what separates the two: fopen("r") on a missing
+        // file fails, so the connection is never made and the transfer
+        // reports its error.  F2018 12.11.1 makes "the unit is not connected"
+        // an error condition, which is what ifort answers.
+#if defined(F2C_COMPILER_IFORT)
+        const char* _imp_action = for_read ? "READ" : "READWRITE";
+#else
+        const char* _imp_action = "READWRITE";
+#endif
         open_unit(unit, nullptr, "SEQUENTIAL", "FORMATTED", "UNKNOWN",
-                  "READWRITE");
+                  _imp_action);
         UnitInfo* _inf = _find_info_ptr(unit);
         return (_inf && _inf->is_open) ? _inf->fp : nullptr;
     }

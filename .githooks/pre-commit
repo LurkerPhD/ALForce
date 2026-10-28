@@ -120,7 +120,24 @@ if echo "$staged" | grep -q '^scripts_v2/'; then
     # project through the real CMake/ninja path, so running twice doubled a
     # cost that is tens of seconds even idle and minutes under load.
     echo "[pre-commit] scripts_v2/ changed — running scripts_v2 test suite..."
-    if ! python3 -m pytest scripts_v2/tests/ -q -p no:cacheprovider --no-cov; then
+    # `env -u GIT_*`: git EXPORTS GIT_INDEX_FILE / GIT_DIR / GIT_WORK_TREE to a
+    # hook, pointing at the COMMIT'S OWN scratch index.  Inheriting them made
+    # any test that shells out to git write into this repository's real index
+    # instead of its own fixture repo, and the commit then died with
+    #
+    #     error: invalid object 100644 c48bf8a... for
+    #            '.github/skills/repair-test-case/SKILL.md'
+    #     error: Error building trees
+    #
+    # after the tests had themselves passed.  The object named there never
+    # existed: it was the fixture repo's blob, registered into this index by a
+    # leaked variable.  One test (test_et_verify_a_head_guard) already guards
+    # its own calls; scrubbing here is what covers every other one, because
+    # the leak is the RUNNER's, not any single test's.
+    if ! env -u GIT_INDEX_FILE -u GIT_DIR -u GIT_WORK_TREE \
+            -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES \
+            python3 -m pytest scripts_v2/tests/ -q -p no:cacheprovider \
+            --no-cov; then
         echo "[pre-commit] FAILED: scripts_v2 tests must pass."
         echo "[pre-commit] (override with: git commit --no-verify)"
         exit 1

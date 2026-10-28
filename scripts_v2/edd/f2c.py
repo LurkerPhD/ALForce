@@ -239,13 +239,29 @@ def run(ctx, reset: bool = False, force: bool = False,
     # its ``.cpp`` in this conversion is marked like any other, and a stem
     # that failed for the first time needs no special case.
     pipeline_failed = convert_project.parse_pipeline_failures(pipeline_log)
+    # WHERE the .cpp actually is, asked of the same rule the mover above was
+    # handed.  `stem_to_subdir` is `final_dirs`, which differs from
+    # `placement_dirs` for exactly one shape: a source at the ROOT of its
+    # tree.  For those the emitter writes `<out>/u.cpp` while `final_dirs`
+    # names `<out>/<rootname>/`, so judging by the latter looked in a
+    # directory the mover had correctly left empty and marked the stem
+    # F2C_FAIL -- a conversion failure reported for a conversion that
+    # succeeded (measured: 018-arpack-ng's dbgini.f and staini.f, both
+    # written to cpp_candidates/ and both marked F2C_FAIL, which aborted the
+    # run before the build).
+    # Keyed on ALL_SOURCES, not on `sources`: the latter is narrowed by
+    # `target_stems` below, and a map missing a key would silently fall back
+    # to `stem_to_subdir` -- the very answer this replaces.
+    placed = convert_project.placement_dirs(all_sources,
+                                           cfg.get('tree_roots'))
     n_fail = 0
     if state_path.exists():
         state = json.loads(state_path.read_text())
         status = state.get('stem_status', {})
         for src in all_sources:
             key = f'{stem_to_subdir[src]}/{src.name}'
-            if translated(cpp_candidates, key):
+            sub = placed.get(src, stem_to_subdir[src])
+            if translated(cpp_candidates, f'{sub}/{src.name}'):
                 status[key] = st.STATE_TODO
             else:
                 status[key] = st.STATE_F2C_FAIL
@@ -260,7 +276,7 @@ def run(ctx, reset: bool = False, force: bool = False,
     # Summary
     categorize = []
     for src in sources:
-        sub = stem_to_subdir[src]
+        sub = placed.get(src, stem_to_subdir[src])
         if convert_project.stem_key(src, stem_to_subdir).rsplit(
                 '.', 1)[0] in pipeline_failed:
             categorize.append(src)

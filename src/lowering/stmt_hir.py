@@ -10214,6 +10214,40 @@ def _lower_hir_decl(stmt: HirDeclaration, ctx: LowerContext, declared: Dict[str,
 
     return stmts if stmts else None
 
+def _rebase_parenthesized_array(stmt: HirDeclaration, cpp_type: Any,
+                                safe_name: str,
+                                stmts: List[CppStatement]) -> None:
+    """Give a parenthesized ASSOCIATE array selector 1-based bounds.
+
+    F2018 11.1.3 + 9.7.1.1: ``associate (q => (p))`` makes the name a VALUE,
+    and an array value's lower bound is 1 in every dimension -- unlike
+    ``associate (q => p)``, which aliases the designator and keeps its bounds.
+    The parser records the parentheses (the expression parser drops them), and
+    this applies the fact to whichever type the temp was declared with.
+
+    Both declaration paths call it: the ARRAY branch (a designator selector
+    like ``(p)``) and the scalar/string branch (a function reference like
+    ``(set_ptr())``).  Only the second used to rebase, so ``(p)`` kept LBOUND
+    -3 (measured: gap_dg_associate_67).
+    """
+    if not getattr(stmt, 'selector_parenthesized', False):
+        return
+    from src.cpp_ir.cpp_types import (
+        CppArrayType as _CATp, CppTemplateType as _CTPp,
+        KIND_PTR_ARRAY as _KPAp)
+    _rank = 0
+    if isinstance(cpp_type, _CATp):
+        _rank = len(cpp_type.extents or [])
+    elif isinstance(cpp_type, _CTPp) and cpp_type.kind == _KPAp:
+        _rank = int(getattr(cpp_type, 'rank', 0) or 0)
+    for _d in range(_rank):
+        stmts.append(CppExprStmt(expr_obj=CppMethodCall(
+            target=CppVariableRef(name=safe_name),
+            method="set_lbound",
+            args=[CppLiteral(value=str(_d)),
+                  CppLiteral(value="1")])))
+
+
 def _lower_associate_temp_decl(stmt: HirDeclaration, ctx: LowerContext,
                                declared: Dict[str, Any]
                                ) -> Optional[List[CppStatement]]:
@@ -10265,11 +10299,22 @@ def _lower_associate_temp_decl(stmt: HirDeclaration, ctx: LowerContext,
                 # `value_temp` (see its comment there); this consumer has to
                 # READ it rather than re-deduce it.
                 _auto_ok = not getattr(stmt, 'value_temp', False)
+                _arr_name = _decl_safe_name(sym.name.lower(), ctx)
                 stmts.append(CppVarDecl(
-                    name=_decl_safe_name(sym.name.lower(), ctx),
+                    name=_arr_name,
                     type=(CppFundamentalType("auto", 0) if _auto_ok
                           else cpp_type),
                     init_expr=right))
+                # A PARENTHESIZED selector makes the associate name a VALUE,
+                # so its bounds are the construct's own (1-based), and THIS
+                # branch is where an array-typed name is built -- the block
+                # after the chain below only runs for the scalar/string
+                # shapes.  Skipping it here is why ``associate (q => (p))``
+                # still answered LBOUND -3 while ``(set_ptr())`` answered 1:
+                # the function-reference selector took the SCALAR branch and
+                # got its rebase, and the designator selector took this one
+                # and did not (measured: gap_dg_associate_67).
+                _rebase_parenthesized_array(stmt, cpp_type, _arr_name, stmts)
                 continue
         init_str = expr_to_init_str(sym.init_value, ctx)
         if init_str is None:
@@ -10341,21 +10386,7 @@ def _lower_associate_temp_decl(stmt: HirDeclaration, ctx: LowerContext,
         # inferred from "this temp exists" (measured: gap_dg_associate_67
         # needs LBOUND 1 only for ``(p)`` and ``(set_ptr())``, while the bare
         # ``set_ptr()`` must keep the target's).
-        if getattr(stmt, 'selector_parenthesized', False):
-            from src.cpp_ir.cpp_types import (
-                CppArrayType as _CATp, CppTemplateType as _CTPp,
-                KIND_PTR_ARRAY as _KPAp)
-            _rank = 0
-            if isinstance(cpp_type, _CATp):
-                _rank = len(cpp_type.extents or [])
-            elif isinstance(cpp_type, _CTPp) and cpp_type.kind == _KPAp:
-                _rank = int(getattr(cpp_type, 'rank', 0) or 0)
-            for _d in range(_rank):
-                stmts.append(CppExprStmt(expr_obj=CppMethodCall(
-                    target=CppVariableRef(name=safe_name),
-                    method="set_lbound",
-                    args=[CppLiteral(value=str(_d)),
-                          CppLiteral(value="1")])))
+        _rebase_parenthesized_array(stmt, cpp_type, safe_name, stmts)
         declared[sym.name.lower()] = cpp_type
     return stmts if stmts else None
 

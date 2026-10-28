@@ -307,8 +307,20 @@ class ImplicitResolverPass(Pass):
                            host_declared: Optional[Set[str]] = None,
                            host_rules: Optional[Dict[str, Tuple[str, int]]] = None,
                            host_implicit_none: bool = False,
-                           host_procs: Optional[Set[str]] = None) -> None:
-        """Resolve implicit types for a single HIR unit."""
+                           host_procs: Optional[Set[str]] = None,
+                           host_implicit_candidates: Optional[Set[str]] = None
+                           ) -> None:
+        """Resolve implicit types for a single HIR unit.
+
+        ``host_implicit_candidates`` names the implicitly typed entities the
+        HOST's own body uses.  They become host associated for THIS unit only
+        if this unit does not assign them: gfortran answers `dimension y(n)`
+        inside a contained function with the host's `n` when the child only
+        READS it, and with the child's own when the child writes it (both
+        measured — see the caller's comment).  Without this a child that only
+        reads the host's implicit extent minted its own zero-initialised one
+        and the array came out zero-length (gap_dg_pr98016).
+        """
         key = (hu.file_id, hu.name.lower())
         if cray_ptr_names is None:
             cray_ptr_names = set()
@@ -318,6 +330,8 @@ class ImplicitResolverPass(Pass):
             host_declared = set()
         if host_procs is None:
             host_procs = set()
+        if host_implicit_candidates is None:
+            host_implicit_candidates = set()
 
         # IMPLICIT typing is HOST ASSOCIATED (F2018 19.3.1): a CONTAINS
         # child is typed by its host's rules for letters it does not itself
@@ -359,6 +373,23 @@ class ImplicitResolverPass(Pass):
             # child naming one at a procedure dummy is host associated, not
             # an implicitly typed variable (see the sibling note below).
             _none_procs = self._collect_defined_procs(hu) | host_procs
+            # NAMES THIS UNIT ITSELF USES, even implicitly typed, are host
+            # associated to its children: F2018 19.3.1 binds a name the child
+            # refers to when the HOST's scope has the entity, and an implicit
+            # name the host assigns IS such an entity.  Measured on gfortran:
+            #
+            #   program p ; n = 3 ; print *, func(1.0)
+            #   contains
+            #     function func(x) result (y) ; dimension y(n)
+            #
+            # `n` is implicitly typed in the program and `func`'s result
+            # shape reads it; minting a child-local `n = 0` made the result
+            # zero-length (gap_dg_pr98016).
+            #
+            # Only names THIS unit's own body USES travel: an implicit name
+            # mentioned solely inside a SIBLING child belongs to that child,
+            # and propagating it made two children share one object
+            # (gap_dg_array_constructor_16, see e3ee555cf).
             for child in getattr(hu, 'contains', []):
                 self._resolve_hir_unit(child, result, func_result, flags,
                                        cray_ptr_names, external_result,
@@ -393,6 +424,16 @@ class ImplicitResolverPass(Pass):
         func_call_names: Set[str] = set()
         self._collect_var_refs_from_body(hu.body, all_refs, func_call_names,
                                          first_locs)
+
+        # The host's implicitly typed names bind here ONLY where this unit
+        # does not assign them.  Measured on gfortran 15.2: a contained
+        # function reading the host's `n` in `dimension y(n)` gets extent 3,
+        # while one that assigns `n` first gets its own.  So a name this unit
+        # WRITES is dropped from the candidates and minted as its own local,
+        # and a name it only reads stays host associated.
+        if host_implicit_candidates:
+            declared |= (host_implicit_candidates
+                         - self._assigned_names_in_body(hu.body))
 
         unit_types = self._type_undeclared_vars(
             all_refs, declared, func_call_names, unit_external,
@@ -450,6 +491,20 @@ class ImplicitResolverPass(Pass):
         # but only if the child does not also assign it.  The two claims are
         # therefore not both true of one spelling, and the measured behaviour
         # above is the one the reference states, so it decides.
+        # A name the HOST's own body uses, typed implicitly, is a CANDIDATE
+        # for host association: gfortran answers the two shapes differently,
+        # and the difference is whether the CHILD writes it (measured on
+        # gfortran 15.2):
+        #
+        #   host `n = 3`; child `dimension y(n)`          -> y has extent 3
+        #   host `n = 3`; child `n = 7; print *, n`       -> prints 7
+        #
+        # A read-only child sees the host's entity (F2018 19.3.1: the host's
+        # scope has it); a child that assigns it has its own.  So the
+        # candidates travel and the CHILD drops the ones it writes — see
+        # `_host_implicit_candidates` below.
+        _host_used: Set[str] = set()
+        self._collect_var_refs_from_body(hu.body, _host_used)
         for child in getattr(hu, 'contains', []):
             self._resolve_hir_unit(child, result, func_result, flags,
                                     cray_ptr_names, external_result,
@@ -457,7 +512,10 @@ class ImplicitResolverPass(Pass):
                                     host_declared=declared,
                                     host_rules=rules,
                                     host_implicit_none=is_implicit_none,
-                                    host_procs=host_procs | _own_procs)
+                                    host_procs=host_procs | _own_procs,
+                                    host_implicit_candidates=(
+                                        (host_implicit_candidates or set())
+                                        | (_host_used - declared)))
 
     @staticmethod
     def _collect_implicit_rules(hu: HirUnit) -> Tuple[Dict[str, Tuple[str, int]], bool]:
@@ -846,6 +904,37 @@ class ImplicitResolverPass(Pass):
         loc = getattr(stmt, 'source_loc', None) if stmt is not None else None
         if loc is not None and loc.line:
             first_locs[low] = loc
+
+    @staticmethod
+    def _assigned_names_in_body(body: list) -> Set[str]:
+        """Names THIS unit's own body ASSIGNS (a plain ``=`` target).
+
+        An implicitly typed name the host uses is host associated into a
+        child that only READS it, and is the child's own local once the child
+        writes it (measured on gfortran 15.2, both directions).  The
+        assignment target is the whole question, so this collects exactly
+        that: a bare variable on the left of an assignment, plus the DO
+        variable and an ALLOCATE/DEALLOCATE object, which define their name
+        the same way for this purpose.
+        """
+        from src.hir.nodes import HirAssignment, HirDoLoop, HirVariable
+        out: Set[str] = set()
+
+        def _bare(e: Any) -> None:
+            if isinstance(e, HirVariable) and e.name:
+                out.add(e.name.lower())
+
+        def _walk(stmts: Any) -> None:
+            for st in stmts or []:
+                if isinstance(st, HirAssignment):
+                    _bare(st.target)
+                elif isinstance(st, HirDoLoop) and st.var_name:
+                    out.add(str(st.var_name).lower())
+                for attr in ('body', 'then_body', 'else_body', 'elseif_body'):
+                    _walk(getattr(st, attr, None))
+
+        _walk(body)
+        return out
 
     @staticmethod
     def _collect_var_refs_from_body(body: list, result: Set[str],

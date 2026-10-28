@@ -407,13 +407,28 @@ def _lower_hir_assign(stmt: HirAssignment, ctx: LowerContext) -> Optional[List[C
     # layer that could still tell the two spellings apart.
     if getattr(stmt, 'via_associate_alias', False) \
             and isinstance(tgt, CppVariableRef):
-        from src.cpp_ir.cpp_types import CppArrayType as _CATk
+        from src.cpp_ir.cpp_types import (
+            CppArrayType as _CATk, KIND_CLASS_DESC as _KCDk)
         _ksym = (ctx.global_symbols.lookup_current(stmt.target.name.lower())
                  if isinstance(stmt.target, HirVariable)
                  and ctx.global_symbols is not None else None)
-        if _ksym is not None and isinstance(_ksym.cpp_type, _CATk):
-            return [CppExprStmt(expr_obj=CppMethodCall(
-                target=tgt, method="assign_conforming", args=[val]))]
+        # A DESCRIPTOR target (`fortran_array`, the shape a module array or an
+        # associate-name selector has) has `assign_conforming`; an OWNING
+        # `f2c::arr` does not, and asking for it there is a build error
+        # (measured: gap_dg_associate_23, whose target is `arr<fstring<15>>`).
+        # The descriptor kinds are the only ones with the entry point, so the
+        # call is made against exactly those.
+        if _ksym is not None and _ksym.cpp_type is not None:
+            _kt = _ksym.cpp_type
+            from src.cpp_ir.cpp_types import CppTemplateType as _CTPk
+            if isinstance(_kt, _CTPk) and _kt.kind == _KCDk:
+                return [CppExprStmt(expr_obj=CppMethodCall(
+                    target=tgt, method="assign_conforming", args=[val]))]
+            if isinstance(_kt, _CATk) and _kt.element_type is not None \
+                    and isinstance(_kt.element_type, _CTPk) \
+                    and _kt.element_type.kind == _KCDk:
+                return [CppExprStmt(expr_obj=CppMethodCall(
+                    target=tgt, method="assign_conforming", args=[val]))]
 
     # Whole-array self-accumulate ``A = A <op> <expr>`` → ``A <op>= <expr>``.
     #

@@ -8,6 +8,7 @@ import hashlib
 import shutil
 
 from pathlib import Path
+from typing import Optional
 
 import convert_project  # from .github/skills/convert/scripts (see context)
 
@@ -90,26 +91,114 @@ def failure_key(key: str) -> str:
     return Path(key).with_suffix('').as_posix()
 
 
-def translated(cpp_candidates: Path, key: str) -> bool:
-    """Whether *key*'s stem has a conversion product.
+def _pipeline_failed(cpp_candidates: Path) -> Optional[set]:
+    """The keys the generator itself recorded as ``[FAIL]``, or None if no log.
 
-    The conversion phase keeps no state of its own, so this artifact fact —
-    does ``<cpp_candidates>/<sub>/<stem>.cpp`` exist — is the phase's only
-    judgment: :func:`run` marks the whole corpus from it after the
-    conversion, and the repair loop decides which stems to cycle from the
-    same call.  One implementation, so the two can never disagree.
+    THE FIRST-HAND STATEMENT of which stems failed.  ``parse_pipeline_failures``
+    reads the ``[FAIL] <key>.cpp — generator error, no .cpp produced`` lines the
+    emitter writes when it cannot translate a source, so this is what the
+    conversion SAID, not an inference from what happens to be on disk.
+
+    Measured on the three corpora whose state tables disagreed:
+
+        f2c_state.json        lapack 4847   mystran 1964   nastran 2
+        pipeline.log [FAIL]   lapack    0   mystran    0   nastran 2 (+16 lines)
+
+    The tables were wrong about two corpora whose conversion had completed with
+    every ``.cpp`` written; the log was right about all three.  A judgment
+    derived from the log therefore cannot drift from the conversion that made
+    it, which the ``.cpp``-existence test can (it silently depends on "the
+    failure branch writes no .cpp" — an implementation detail, not a contract).
+
+    Memoised on (path, mtime, size): :func:`translated` is called once per
+    source, and re-reading a 1 MB log per call would be quadratic.
     """
-    # The key's DIRECTORY may be several levels deep (`Source/EMG/EMG1/x.f90`),
-    # so the split is at the LAST separator, not the first: `split('/', 1)`
-    # left `name` carrying the remaining path and looked for
-    # `<cand>/Source/x.cpp`, where the emitter wrote
-    # `<cand>/Source/EMG/EMG1/x.cpp`.  On a flat corpus (every directory one
-    # level) the two readings agree, which is why only the nested ones ever
-    # showed it -- 018-arpack-ng and 016-json-fortran pass either way, while
-    # 019-mystran reported 1964 of 1964 stems untranslated and 014-lapack
-    # 4847, both after a conversion that had written every `.cpp`.
+    log_path = pipeline_log_path(cpp_candidates)
+    try:
+        st = log_path.stat()
+    except OSError:
+        return None
+    stamp = (str(log_path), st.st_mtime_ns, st.st_size)
+    cached = _PIPELINE_FAILED_CACHE.get('stamp')
+    if cached == stamp:
+        return _PIPELINE_FAILED_CACHE['failed']
+    failed = convert_project.parse_pipeline_failures(log_path)
+    _PIPELINE_FAILED_CACHE['stamp'] = stamp
+    _PIPELINE_FAILED_CACHE['failed'] = failed
+    return failed
+
+
+#: One-entry memo for :func:`_pipeline_failed`; the key is the log's identity.
+_PIPELINE_FAILED_CACHE: dict = {}
+
+
+def translated(cpp_candidates: Path, key: str) -> bool:
+    """Whether *key*'s stem has a conversion product ON DISK right now.
+
+    This is the ARTIFACT question, and it stays the artifact question: the
+    repair loop (``edd_fix_f2c_failures``) asks it after every fix round to
+    decide which stems are still unfinished, so a stem that now has a
+    ``.cpp`` — whether this conversion wrote it or a repair did — must answer
+    True.  Reading the log here instead skipped exactly those stems
+    (measured: a stem recorded [FAIL] whose repair then produced the file).
+    The caller that wants "did THIS conversion fail this stem" asks
+    :func:`conversion_failed`, which is a different question about a
+    different authority.
+
+    The key's DIRECTORY may be several levels deep (`Source/EMG/EMG1/x.f90`),
+    so it is split at the LAST separator: `split('/', 1)` left `name` carrying
+    the remaining path and looked for `<cand>/Source/x.cpp`, where the emitter
+    wrote `<cand>/Source/EMG/EMG1/x.cpp`.  On a flat corpus (every directory
+    one level) the two readings agree, which is why only the nested ones showed
+    it — 019-mystran reported 1964 of 1964 stems untranslated and 014-lapack
+    4847, both after a conversion that had written every `.cpp`.
+    """
     sub, name = key.rsplit('/', 1) if '/' in key else ('', key)
     return (cpp_candidates / sub / f'{Path(name).stem}.cpp').exists()
+
+
+def conversion_failed(cpp_candidates: Path, key: str) -> bool:
+    """Whether THIS conversion reported *key* as a generator failure.
+
+    The other question.  ``run`` asks it once, over the whole corpus, right
+    after the conversion, because what it writes is the state table's record
+    of what the conversion DID — and for that the generator's own statement
+    is the authority.  It cannot drift from the conversion that produced it,
+    which the artifact test can: that one silently depends on "the failure
+    branch writes no .cpp", an implementation detail of the emitter and not a
+    contract.
+
+    Measured on the three corpora whose state tables disagreed:
+
+        f2c_state.json        lapack 4847   mystran 1964   nastran 2
+        pipeline.log [FAIL]   lapack    0   mystran    0   nastran 2
+
+    The tables were wrong about two corpora whose conversion had completed
+    with every ``.cpp`` written; the log was right about all three.  Both
+    tables were produced by the artifact test reading a stale tree, which is
+    the drift this answers.
+
+    Absent log (None) answers False: with no record, the artifact decides —
+    see :func:`converted`, which is what a caller normally wants.
+    """
+    stem = Path(key).with_suffix('').as_posix()
+    failed = _pipeline_failed(cpp_candidates)
+    return failed is not None and stem in failed
+
+
+def converted(cpp_candidates: Path, key: str) -> bool:
+    """Did the conversion SUCCEED for *key*: the log's verdict, then the file.
+
+    The judgment ``run`` marks the corpus from.  The LOG is primary because
+    it is the generator's own statement about what it could not translate, so
+    it cannot drift from the conversion that produced it; the FILE is
+    secondary, asked only when the log does not name the stem, and it catches
+    a log recorded by a different run or a product that was removed — so
+    "no [FAIL] for this key" cannot claim a success whose ``.cpp`` is not
+    there.
+    """
+    return not conversion_failed(cpp_candidates, key) and translated(
+        cpp_candidates, key)
 
 
 def parse_pipeline_errors(pipeline_log: Path) -> dict[str, str]:
@@ -276,7 +365,7 @@ def run(ctx, reset: bool = False, force: bool = False,
             key = convert_project.stem_key(src, stem_to_subdir)
             sub = placed.get(src, stem_to_subdir[src])
             artifact = f'{sub}/{src.name}' if sub else src.name
-            if translated(cpp_candidates, artifact):
+            if converted(cpp_candidates, artifact):
                 status[key] = st.STATE_TODO
             else:
                 status[key] = st.STATE_F2C_FAIL

@@ -83,6 +83,12 @@ _END_COMPOUND_WORDS = {
     "ENDCRITICAL": ("CRITICAL",),
     "ENDTEAM": ("TEAM",),
     "ENDENUM": ("ENUM",),
+    # DEC STRUCTURE extensions (not standard Fortran, so not in Table 6.2).
+    # Their block statements are keywords of this lexer, so the same
+    # mechanism closes them; ``ENDUNION`` / ``ENDMAP`` need no entry because
+    # UNION and MAP lex as identifiers and their parsers match on the
+    # spelling.
+    "ENDSTRUCTURE": ("STRUCTURE",),
 }
 
 

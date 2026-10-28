@@ -15,7 +15,13 @@
 ! ``capacity()``/``data()`` members of its own type.
 module ifile_mod
   implicit none
-  character(len=8) :: rec(3)
+  ! INITIALIZED, because what the case asserts about the elements the
+  ! statement does NOT write must be their defined value.  An uninitialized
+  ! module array lives in static storage and holds whatever the processor
+  ! left there (gfortran leaves NULs), so a comparison against it would be
+  ! comparing undefined content and could not tell a correct write from an
+  ! incorrect one.
+  character(len=8) :: rec(3) = '        '
 end module
 
 program ifile_elem

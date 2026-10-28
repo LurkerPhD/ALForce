@@ -60,6 +60,32 @@ _BLOCK_END_KEYWORDS = frozenset({
     "CRITICAL", "INTERFACE", "TYPE", "ENUM", "TEAM", "PROCEDURE",
 })
 
+# The SECOND words an END statement is allowed to carry (F2018 3.67 — "END
+# statement" — with the R-grammar of every ``end-*-stmt``).
+#
+# This is a CLOSED list because Fortran has no reserved words (F2018 5.5.2:
+# "A statement keyword is not a reserved word"): a name with any other
+# spelling after END is NOT an END statement, and treating it as one
+# terminates the program unit in the middle of its body.  ``END FILE (10)``
+# is the sharpest case — FILE is in this list and the statement is an I/O
+# data transfer statement (F2018 12.5.6.4, R1213), so it must leave the unit
+# open.  A bare "the next token is a KEYWORD" test instead ended the unit
+# there, and everything after the statement leaked out as a synthetic
+# ``implied_program`` (measured: ``n = 7`` and its PRINT never ran).
+#
+# ``CHANGE`` is here for ``END CHANGE TEAM``; the TEAM statement's own third
+# word is consumed by the caller that recognises the construct.
+_END_STMT_WORDS = frozenset({
+    # Program units (F2018 5.1 R502/R504/R1404/R1416/R1420/R1421).
+    "PROGRAM", "SUBROUTINE", "FUNCTION", "PROCEDURE", "MODULE",
+    "SUBMODULE", "BLOCK",
+    # Constructs closed by an END statement (R1103 and the construct Rs).
+    "IF", "DO", "SELECT", "WHERE", "FORALL", "ASSOCIATE", "CRITICAL",
+    "TEAM", "CHANGE", "TYPE", "ENUM", "INTERFACE",
+    # Data transfer — ``END FILE`` writes an endfile record (12.5.6.4).
+    "FILE",
+})
+
 
 def star_suffix_kind(var_type: str, size: int) -> int:
     """The ``kind`` a ``*N`` suffix denotes, given the type it is attached to.
@@ -1288,16 +1314,27 @@ class FortranParser(_ExprMixin):
         if is_assignment:
             return False  # fall through to parse_statement
         self.advance()  # consume END
-        if self.peek().kind == TokenKind.KEYWORD:
+        # WHAT WORD, IF ANY, FOLLOWS END?  Read the SPELLING, not the token
+        # kind: Fortran has no reserved words (F2018 5.5.2), so ``CRITICAL``,
+        # ``TEAM`` and ``ENUM`` lex as IDENTIFIERs while ``FILE`` and
+        # ``PROGRAM`` lex as KEYWORDs — yet all four are members of the same
+        # closed END-statement vocabulary (F2018 3.67).  Deciding from the
+        # token kind is what made ``END CRITICAL`` end the unit while
+        # ``ENDCRITICAL`` did not.
+        _nxt = self.peek()
+        _word = (_nxt.value.upper()
+                 if _nxt.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
+                 else "")
+        if _word in _END_STMT_WORDS:
             # ``END BLOCK DATA`` closes a BLOCK DATA program unit — it is not
-            # the generic ``END BLOCK`` (which is a BLOCK construct's terminator
-            # inside a unit).  Read as the construct form, the block data unit
-            # never ended: every following top-level statement was appended to
-            # ITS body, so the file's implied main program vanished and the
-            # translation unit had no entry point at all (measured:
-            # gap_dg_equiv_7, whose 8 units came out with no MAIN__).
-            if self.peek().value.upper() == "BLOCK" \
-                    and self.pos + 1 < len(self.tokens) \
+            # the generic ``END BLOCK`` (which is a BLOCK construct's
+            # terminator inside a unit).  Read as the construct form, the
+            # block data unit never ended: every following top-level statement
+            # was appended to ITS body, so the file's implied main program
+            # vanished and the translation unit had no entry point at all
+            # (measured: gap_dg_equiv_7, whose 8 units came out with no
+            # MAIN__).
+            if _word == "BLOCK" and self.pos + 1 < len(self.tokens) \
                     and self.tokens[self.pos + 1].kind == TokenKind.KEYWORD \
                     and self.tokens[self.pos + 1].value.upper() == "DATA":
                 self.advance()   # BLOCK
@@ -1306,27 +1343,27 @@ class FortranParser(_ExprMixin):
                     self.advance()  # optional block-data name
                 self.skip_to_eol()
                 return True
-            # `END IF` / `END DO` / `END SELECT` close a CONSTRUCT inside this
-            # unit, not the unit.  Without this check the keyword was swallowed
-            # as if it were the unit type and the function ended right there:
-            # zblat1.f's CONTAINS child DXVALS holds an IF block, so its
-            # `END IF` ended DXVALS, and the statements after it (DXVALS = X,
-            # RETURN) leaked out as a NEW top-level unit that the emitter named
-            # MAIN__ —
-            #   zblat1.cpp:1385: error: redefinition of 'void MAIN__()'
-            # — 12 lines across zblat1/dblat1 (x2 for ILP64).
-            if self.peek().value.upper() in _BLOCK_END_KEYWORDS:
-                if self.peek().value.upper() in ("IF", "DO", "SELECT",
-                                                 "WHERE", "FORALL"):
-                    self.advance()  # END IF — this unit continues
-                # END INTERFACE / END TYPE / END ENUM belong to a declaration
-                # block opened inside the unit, which its own parser consumed
-                # already; treat them the same way and stay in the unit.
-                else:
-                    self.advance()
+            # The words that close something INSIDE the unit.  `END IF` /
+            # `END DO` / `END SELECT` close a CONSTRUCT: without this the
+            # keyword was swallowed as if it were the unit type and the
+            # function ended right there — zblat1.f's CONTAINS child DXVALS
+            # holds an IF block, so its `END IF` ended DXVALS, and the
+            # statements after it leaked out as a NEW top-level unit that the
+            # emitter named MAIN__ ("redefinition of 'void MAIN__()'").
+            #
+            # ``FILE`` is here for a different reason: ``END FILE (unit)`` is
+            # a DATA TRANSFER statement (F2018 12.5.6.4, R1213) that writes an
+            # endfile record.  It is in the END vocabulary and it does NOT end
+            # the unit, so the statements after it must stay in the body.
+            if _word in _BLOCK_END_KEYWORDS or _word in ("FILE", "CHANGE"):
+                self.advance()   # the construct/IO word
+                if _word == "CHANGE" and self.peek().kind == TokenKind.KEYWORD \
+                        and self.peek().value.upper() == "TEAM":
+                    self.advance()   # END CHANGE TEAM
                 self.skip_to_eol()
                 return False
-            self.advance()  # END PROGRAM / END SUBROUTINE ...
+            # END PROGRAM / END SUBROUTINE / END MODULE / ...
+            self.advance()
         if self.peek().kind == TokenKind.IDENTIFIER:
             self.advance()  # optional program name
         self.skip_to_eol()

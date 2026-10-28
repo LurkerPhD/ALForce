@@ -50,16 +50,26 @@ class Token:
 
 # ── Blank-omitted END statements ───────────────────────────────────
 #
-# The constructs whose END statement Fortran may spell WITHOUT the blank:
-# ``ENDTYPE`` ≡ ``END TYPE`` (likewise ENDMODULE, ENDSUBROUTINE, ...).  Each
-# maps to the keyword sequence the two-word spelling produces, and every one
-# of those words is already a KEYWORD of this lexer — that is the criterion
-# for membership: a head whose second word lexes as nothing the parser knows
-# (``ENDSUBMODULE``, ``ENDBLOCKDATA``) could not be closed by any block
-# parser even after the split, so it is not listed here.  The unspaced
-# endings that already ARE single keywords (ENDIF, ENDDO, ENDSELECT,
-# ENDWHERE, ENDFORALL, ENDASSOCIATE) need no entry.
+# F2018 6.3.2.2 ¶3: "One or more blanks shall be used to separate adjacent
+# keywords except in the following cases, where blanks are optional", and
+# Table 6.2 lists exactly where.  That table is CLOSED — it is the whole
+# authority for when two adjacent keywords may be written as one word, and
+# this dict is its END-row subset, a row here only when the unspaced form
+# is not already a single keyword of this lexer (ENDFILE, ENDIF, ENDDO,
+# ENDSELECT, ENDWHERE, ENDFORALL, ENDASSOCIATE are).
+#
+# The table is also why a "does it start with END" test is wrong: ``endrec``,
+# ``endfil``, ``enderr`` and ``endfile_`` are ordinary identifiers (F2018
+# 5.5.2 — a statement keyword is not a reserved word), and ``REC``/``ERR``/
+# ``FILE``/``UNIT``/``FMT``/``IOSTAT`` happen to be keywords, so a suffix
+# test split ``ENDREC = 1`` into ``END`` + ``REC`` and ended the enclosing
+# SUBROUTINE mid-body (measured: NASTRAN-95's mis/outmsc.f).
+#
+# ``ENDBLOCKDATA`` yields TWO words: Table 6.2 permits blanks to be omitted
+# in ``END BLOCK DATA`` as well as in ``BLOCK DATA``, so the unspaced form
+# splits into the same three tokens the spaced form produces.
 _END_COMPOUND_WORDS = {
+    # Table 6.2 row -> the keyword sequence the spaced form lexes as.
     "ENDTYPE": ("TYPE",),
     "ENDMODULE": ("MODULE",),
     "ENDSUBMODULE": ("SUBMODULE",),
@@ -69,6 +79,10 @@ _END_COMPOUND_WORDS = {
     "ENDINTERFACE": ("INTERFACE",),
     "ENDPROCEDURE": ("PROCEDURE",),
     "ENDBLOCK": ("BLOCK",),
+    "ENDBLOCKDATA": ("BLOCK", "DATA"),
+    "ENDCRITICAL": ("CRITICAL",),
+    "ENDTEAM": ("TEAM",),
+    "ENDENUM": ("ENUM",),
 }
 
 
@@ -940,25 +954,21 @@ class FortranLexer:
         if split_i >= 0:
             return split_i
 
-        # ``END MODULE`` written without the blank: Fortran's end statement
-        # is ``END`` followed by an optional unit/block keyword, and the
-        # no-space spelling (``ENDMODULE name``) is the same statement
-        # (F2018 11.1.6 / R602).  The two words are emitted separately so
-        # every END consumer reads the ONE spelling it already handles —
-        # matching ENDMODULE as a keyword of its own would leave each of them
-        # (module, program, subroutine, function, type, interface, block
-        # data) to spell the compound form again.  Measured: a module closed
-        # with ``endmodule m1`` left the unit unterminated, so the program
-        # that followed was never parsed and the emitted .cpp had no ``main``
-        # at all (gap_dg_allocate_with_source_16).
-        if upper.startswith("END") and len(upper) > 3 \
-                and upper not in FORTRAN_KEYWORDS \
-                and upper[3:] in FORTRAN_KEYWORDS:
-            self.tokens.append(Token(TokenKind.KEYWORD, "END", line, col,
-                                     self.source_file))
-            self.tokens.append(Token(TokenKind.KEYWORD, upper[3:],
-                                     line, col + 3, self.source_file))
-            return j
+        # NOTE: there is deliberately NO "split anything starting with END"
+        # rule here.  Fortran has no reserved words (F2018 6.3.3), so
+        # ``endrec``, ``endfil``, ``enderr`` and ``endfile_`` are ordinary
+        # identifiers — and ``REC``/``ERR``/``FILE``/``UNIT``/``FMT``/
+        # ``IOSTAT`` are all I/O specifier keywords, so a suffix test split
+        # ``ENDREC = 1`` into ``END`` + ``REC`` and ended the enclosing
+        # SUBROUTINE in the middle of its body (measured: NASTRAN-95's
+        # mis/outmsc.f, whose remaining 240 lines leaked out as six
+        # synthetic ``implied_program`` units).
+        #
+        # The unspaced END statement (``ENDMODULE m``, ``ENDTYPE t``) is
+        # recognised by ``_split_compound_end_statements``, which asks the
+        # shape of the whole statement against the construct whitelist
+        # ``_END_COMPOUND_WORDS`` — the one authority for this decision, and
+        # the reason a construct keyword alone is not sufficient evidence.
 
         self.tokens.append(Token(TokenKind.IDENTIFIER, word, line, col, self.source_file))
         return j

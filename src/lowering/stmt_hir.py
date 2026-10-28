@@ -395,6 +395,26 @@ def _lower_hir_assign(stmt: HirAssignment, ctx: LowerContext) -> Optional[List[C
 
     val = _char_literal_single_quote(stmt, val, ctx)
 
+    # An assignment written THROUGH an ASSOCIATE name must not re-establish a
+    # deferred CHARACTER length: F2018 19.5.1.6 gives an associate name no
+    # ALLOCATABLE attribute even when its selector has one, so 10.2.1.3's
+    # re-allocation does not apply to it.  Measured against gfortran:
+    # `associate (y => x); y = ['abc']` keeps LEN(x)=4, while the same
+    # statement spelled `x = ['abc']` makes it 3.
+    #
+    # The alias itself was resolved away in the AST bridge, and the fact rides
+    # on the statement (``via_associate_alias``) because that is the last
+    # layer that could still tell the two spellings apart.
+    if getattr(stmt, 'via_associate_alias', False) \
+            and isinstance(tgt, CppVariableRef):
+        from src.cpp_ir.cpp_types import CppArrayType as _CATk
+        _ksym = (ctx.global_symbols.lookup_current(stmt.target.name.lower())
+                 if isinstance(stmt.target, HirVariable)
+                 and ctx.global_symbols is not None else None)
+        if _ksym is not None and isinstance(_ksym.cpp_type, _CATk):
+            return [CppExprStmt(expr_obj=CppMethodCall(
+                target=tgt, method="assign_conforming", args=[val]))]
+
     # Whole-array self-accumulate ``A = A <op> <expr>`` → ``A <op>= <expr>``.
     #
     # The plain form builds the RHS into a FRESH heap array and then assigns

@@ -87,6 +87,11 @@ class FortranASTToHIRPass(Pass):
         # associate name (lowercased) to its selector's AST node; references
         # to the name inside the construct resolve through it (F2003 8.1.3).
         self._assoc_scopes: List[Dict[str, Any]] = []
+        # Associate names bound as ALIASES by a construct currently being
+        # converted (F2018 19.5.1.6: not allocatable, so an assignment through
+        # one must not re-establish a deferred length).  Published for the
+        # duration of that construct's body and read by _convert_assign_stmt.
+        self._assoc_alias_names: set = set()
         # Monotonic counter for the temporaries an expression SELECTOR needs
         # (see ``_convert_associate``).  Per bridge instance, like the
         # lowering side's ``select_counter``: a name reused across two
@@ -1365,6 +1370,22 @@ class FortranASTToHIRPass(Pass):
                 "label": 0,
             }
         self._assoc_scopes.append(scope)
+        # Names this construct binds as ALIASES (a designator selector), as
+        # opposed to names that got a value temp.  F2018 19.5.1.6 makes such
+        # a name non-allocatable, so an assignment written THROUGH it must
+        # not re-establish a deferred length.  The alias is resolved away
+        # while its body converts, so the set is published for the duration:
+        # `_convert_assignment` reads it when it converts the LHS.
+        _alias_names = {
+            (a.get("name") or "").lower()
+            for a in (node.get("associations") or [])
+            if isinstance(a, dict) and a.get("name")
+            and isinstance(a.get("target"), dict)
+            and self._is_alias_designator(a["target"])
+            and not a.get("selector_parenthesized", False)}
+        _saved_alias = set(self._assoc_alias_names)
+        if _alias_names:
+            self._assoc_alias_names.update(_alias_names)
         try:
             body = prelude + self._convert_body(node.get("body", []))
             # A LABEL on END ASSOCIATE is a GOTO target denoting the
@@ -1378,6 +1399,7 @@ class FortranASTToHIRPass(Pass):
             return body
         finally:
             self._assoc_scopes.pop()
+            self._assoc_alias_names = _saved_alias
 
     def _is_alias_designator(self, node: Any) -> bool:
         """Whether an ASSOCIATE selector names a variable the name can alias.
@@ -2648,11 +2670,24 @@ class FortranASTToHIRPass(Pass):
         """Convert an Assignment or CALL statement node into HIR."""
         tt = node.get("__type__", "")
         if tt == "Assignment":
+            # F2018 19.5.1.6: an ASSOCIATE name has no ALLOCATABLE attribute,
+            # so an assignment written THROUGH it must not re-establish a
+            # deferred CHARACTER length the way 10.2.1.3 lets the selector's
+            # own name do (measured on gfortran: `associate (y => x);
+            # y = ['abc']` keeps LEN(x)=4, while `x = ['abc']` makes it 3).
+            # The target is still the AST here, so the spelling that names the
+            # alias is readable; after this conversion it reads the selector.
+            _tgt_ast = node.get("target")
+            _via_alias = bool(
+                isinstance(_tgt_ast, dict)
+                and (_tgt_ast.get("name") or "").lower()
+                in getattr(self, '_assoc_alias_names', ()))
             return HirAssignment(
-                target=self._convert_expr(node.get("target")),
+                target=self._convert_expr(_tgt_ast),
                 value=self._convert_expr(node.get("value")),
                 label=label,
                 is_assign_stmt=node.get("is_assign_stmt", False),
+                via_associate_alias=_via_alias,
             )
 
         if tt == "Call":

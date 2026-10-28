@@ -386,6 +386,14 @@ class HirAssignment(HirStmt):
     value: Optional[HirExpr] = None
     is_stmt_func: bool = False  # set by StatementFunctionPass
     is_assign_stmt: bool = False  # True for ASSIGN label TO var
+    # The target was WRITTEN as an ASSOCIATE name that aliases a designator,
+    # not as the designator itself.  F2018 19.5.1.6 makes such a name
+    # non-allocatable even when its selector is, so an assignment through it
+    # does NOT re-establish a deferred CHARACTER length the way 10.2.1.3
+    # allows the selector's own name to.  The AST bridge resolves the alias
+    # away (the target reads the SELECTOR's name by the time lowering sees
+    # it), so the fact has to ride on the statement.
+    via_associate_alias: bool = False
 
 
 @dataclass

@@ -930,7 +930,7 @@ class ImplicitResolverPass(Pass):
                     _bare(st.target)
                 elif isinstance(st, HirDoLoop) and st.var_name:
                     out.add(str(st.var_name).lower())
-                for attr in ('body', 'then_body', 'else_body', 'elseif_body'):
+                for attr in CONSTRUCT_BODY_ATTRS:
                     _walk(getattr(st, attr, None))
 
         _walk(body)

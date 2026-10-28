@@ -408,25 +408,59 @@ def _lower_hir_assign(stmt: HirAssignment, ctx: LowerContext) -> Optional[List[C
     if getattr(stmt, 'via_associate_alias', False) \
             and isinstance(tgt, CppVariableRef):
         from src.cpp_ir.cpp_types import (
-            CppArrayType as _CATk, KIND_CLASS_DESC as _KCDk)
+            CppArrayType as _CATk, CppTemplateType as _CTPk,
+            KIND_DESC_ARRAY as _KDAk)
         _ksym = (ctx.global_symbols.lookup_current(stmt.target.name.lower())
                  if isinstance(stmt.target, HirVariable)
                  and ctx.global_symbols is not None else None)
-        # A DESCRIPTOR target (`fortran_array`, the shape a module array or an
-        # associate-name selector has) has `assign_conforming`; an OWNING
-        # `f2c::arr` does not, and asking for it there is a build error
-        # (measured: gap_dg_associate_23, whose target is `arr<fstring<15>>`).
-        # The descriptor kinds are the only ones with the entry point, so the
-        # call is made against exactly those.
+        # `assign_conforming` is a member of `fortran_array` and of NOTHING
+        # else (runtime/fortran_descriptor.h).  F2018 19.5.1.6 makes an
+        # associate name non-allocatable even when its selector is, so an
+        # assignment through it must not re-establish a deferred CHARACTER
+        # length the way 10.2.1.3 lets the selector's own name do; that rule
+        # is what this entry point implements.
+        #
+        # Which types ARE `fortran_array` is decided in ONE place,
+        # `abi.types.type_to_string`'s CppArrayType arm, and it states exactly
+        # two ways a declared array reaches the `f2c::array<T,N,f2c::abi>`
+        # spelling:
+        #
+        #   * `owning_descriptor` -- a local ALLOCATABLE/POINTER;
+        #   * `is_assumed_shape`  -- a dummy the ABI binds to the compiler's
+        #                            descriptor.
+        #
+        # Anything else renders as `f2c::arr`, which has no such member, and
+        # asking for it there fails the C++ build (measured:
+        # gap_dg_associate_23, whose target is `arr<fstring<15>>`).
+        #
+        # `KIND_CLASS_DESC` is deliberately NOT in this set: it renders as
+        # `f2c::class_desc<T>` (type_mapping.class_desc_type_name), which has
+        # no `assign_conforming` either.  A polymorphic target never reaches
+        # here today -- `_lower_poly_assignment` above returns first -- but
+        # that is an accident of two rules not meeting, not a guard, so the
+        # kind is left out rather than relied upon.
         if _ksym is not None and _ksym.cpp_type is not None:
             _kt = _ksym.cpp_type
-            from src.cpp_ir.cpp_types import CppTemplateType as _CTPk
-            if isinstance(_kt, _CTPk) and _kt.kind == _KCDk:
+            if isinstance(_kt, _CTPk) and _kt.kind == _KDAk:
                 return [CppExprStmt(expr_obj=CppMethodCall(
                     target=tgt, method="assign_conforming", args=[val]))]
-            if isinstance(_kt, _CATk) and _kt.element_type is not None \
-                    and isinstance(_kt.element_type, _CTPk) \
-                    and _kt.element_type.kind == _KCDk:
+            # `is_assumed_shape` is qualified by `is_dummy` on purpose.  The
+            # flag is ALSO set on expression-result types (a vector-subscript
+            # result, an array-arithmetic result -- see
+            # expr_type_resolution's three sites), which are `f2c::arr`
+            # values, not descriptors; only a DUMMY's assumed-shape array is
+            # bound by the ABI to the compiler's descriptor, which
+            # `abi.calling.is_assumed_shape_char_array` states as a verified
+            # ABI fact ("verified against gfortran -fdump-tree-original:
+            # `void f (struct array01_character(kind=1) &`").
+            if isinstance(_kt, _CATk) and (
+                    _kt.owning_descriptor
+                    or (_kt.is_assumed_shape
+                        and getattr(_ksym, 'is_dummy', False))):
+                return [CppExprStmt(expr_obj=CppMethodCall(
+                    target=tgt, method="assign_conforming", args=[val]))]
+            if isinstance(_kt, _CATk) and isinstance(_kt.element_type, _CTPk) \
+                    and _kt.element_type.kind == _KDAk:
                 return [CppExprStmt(expr_obj=CppMethodCall(
                     target=tgt, method="assign_conforming", args=[val]))]
 

@@ -2016,6 +2016,11 @@ struct read_builder {
     // which is NOT an end-of-file condition even though the physical read
     // runs into EOF.
     bool _unf_corrupt = false;
+    // This statement already advanced past one unformatted record — see
+    // ``_consume_record``'s unformatted branch.  The record-boundary fixup
+    // in ``_finish_body`` runs for every statement on an unformatted
+    // sequential connection and would otherwise skip a SECOND record.
+    bool _unf_record_advanced = false;
     // Non-advancing READ state (F2018 12.6.4.5).  ``_advance`` is the
     // statement's ADVANCE= spelling; ``eor_label`` is its EOR= target and
     // ``size_out`` the SIZE= sink.  ``_nonadv_active`` (per builder) means
@@ -2790,6 +2795,37 @@ struct read_builder {
             } else {
                 clearerr(fp);
             }
+        } else if (is_unformatted) {
+            // An UNFORMATTED record has no newline: its extent comes from
+            // its own header marker (F2018 12.5.3.4.1, 19.5.3.3), so the
+            // FORMATTED reader in the branches below cannot find its end —
+            // in a binary file its "line" runs to the next 0x0A byte
+            // anywhere, or, with none in the buffer, to the whole file.
+            // Measured on MYSTRAN's UTIL/READ_L5A_UG_FOR_SUBCASE.f90, which
+            // skips ``(ISUB-1)*NDOFG`` records with a bare
+            // ``READ(L5A,IOSTAT=IOCHK)`` to reach a later subcase's
+            // displacement vector: the first skip consumed the entire .L5A
+            // file and every READ after it reported
+            //
+            //   *ERROR 904: EOF/EOR WITH IOSTAT = -1 ... READING FROM THE
+            //   FOLLOWING FILE ON RECORD NUMBER 1
+            //
+            // A data transfer statement with no I/O list still performs a
+            // record advance (F2018 12.6.4.2); on a sequential unformatted
+            // connection that advance is one whole record.
+            //
+            // STREAM access has no record markers, so there is no record
+            // for an empty read to advance past — it is a no-op there.
+            if (_is_stream()) {
+                _unformatted_rec_marker_read = true;
+                clearerr(fp);
+            } else {
+                _unformatted_read_marker();
+                if (!end_of_file) {
+                    _skip_unformatted_record_body();
+                    _unf_record_advanced = true;
+                }
+            }
         } else if (_src) {
             _record_len = _read_sequential_record();
             if (_record_len == 0 && end_of_file) {
@@ -2923,6 +2959,55 @@ struct read_builder {
         return std::move(*this); 
     }
     read_builder&& unformatted() { is_unformatted = true; return std::move(*this); }
+
+    // ── Advance past the rest of the CURRENT sequential unformatted record ──
+    // One statement of the rule, read by both sites that need it: the
+    // statement finalizer (which closes a record a transfer under-consumed)
+    // and ``_consume_record`` (where the whole statement IS the advance).
+    // The two used to say it once, in the finalizer, and the empty READ
+    // therefore did the wrong thing entirely — see ``_consume_record``.
+    //
+    // The record's extent comes from its own header marker; the trailer
+    // marker that follows the data is consumed here too, which is what
+    // leaves the connection at the start of the NEXT record.
+    void _skip_unformatted_record_body() {
+        if (!fp || rec_num != 0) return;
+        if (_unf_pread()) {
+            // Adopted Fortran-runtime stream: do the boundary fixup on the
+            // tracked offset via pread (skip remaining data + end marker) so
+            // the shared kernel offset is never moved, then publish the
+            // offset back to the unit — a later Fortran READ on this
+            // descriptor resumes at the physical next record.
+            if (_unformatted_rec_data_size > 0) {
+                long _consumed = _pread_base - _unformatted_rec_start_pos;
+                if (_consumed < _unformatted_rec_data_size)
+                    _pread_base = _unformatted_rec_start_pos + _unformatted_rec_data_size;
+            }
+            int32_t _end_marker = 0;
+            _unf_pread_bytes(&_end_marker, sizeof(int32_t));
+            // _end_marker should equal _unformatted_rec_data_size; ignore mismatch silently
+            try { units().get_info(unit_num).unformatted_rec_end = _pread_base; } catch (...) {}
+            units().set_adopted_read_offset(unit_num, _pread_base);
+        } else {
+            long _cur = ftell(fp);
+            if (_cur >= 0 && _unformatted_rec_data_size > 0) {
+                long _consumed = _cur - _unformatted_rec_start_pos;
+                if (_consumed < _unformatted_rec_data_size) {
+                    // Under-consumed: skip remaining bytes of the record
+                    fseeko(fp, _unformatted_rec_start_pos + _unformatted_rec_data_size, SEEK_SET);
+                }
+                // Read and verify end marker
+                int32_t _end_marker = 0;
+                auto _ = fread(&_end_marker, sizeof(int32_t), 1, fp);
+                // _end_marker should equal _unformatted_rec_data_size; ignore mismatch silently
+            }
+            // Record position for boundary tracking
+            long _pos = ftell(fp);
+            if (_pos >= 0) {
+                try { units().get_info(unit_num).unformatted_rec_end = _pos; } catch (...) {}
+            }
+        }
+    }
 
     // ── Before reading unformatted data: read the header marker (4-byte data size) ──
     // STREAM access has no record markers — skip entirely.
@@ -4507,44 +4592,11 @@ struct read_builder {
             // trailer marker); consume the marker here so the fixup below
             // advances past data + trailer.  STREAM access has no record
             // markers — an empty read is a no-op there.
-            if (is_unformatted && rec_num == 0 && (_unformatted_rec_marker_read || !_is_stream())) {
+            if (is_unformatted && rec_num == 0 && !_unf_record_advanced
+                    && (_unformatted_rec_marker_read || !_is_stream())) {
                 if (!_unformatted_rec_marker_read)
                     _unformatted_read_marker();
-                if (_unf_pread()) {
-                    // Adopted stream: do the boundary fixup on the tracked
-                    // offset via pread (skip remaining data + end marker) so
-                    // the shared kernel offset is never moved, then publish
-                    // the offset back to the unit — a later Fortran READ on
-                    // this descriptor resumes at the physical next record.
-                    if (_unformatted_rec_data_size > 0) {
-                        long _consumed = _pread_base - _unformatted_rec_start_pos;
-                        if (_consumed < _unformatted_rec_data_size)
-                            _pread_base = _unformatted_rec_start_pos + _unformatted_rec_data_size;
-                    }
-                    int32_t _end_marker = 0;
-                    _unf_pread_bytes(&_end_marker, sizeof(int32_t));
-                    // _end_marker should equal _unformatted_rec_data_size; ignore mismatch silently
-                    try { units().get_info(unit_num).unformatted_rec_end = _pread_base; } catch (...) {}
-                    units().set_adopted_read_offset(unit_num, _pread_base);
-                } else {
-                    long _cur = ftell(fp);
-                    if (_cur >= 0 && _unformatted_rec_data_size > 0) {
-                        long _consumed = _cur - _unformatted_rec_start_pos;
-                        if (_consumed < _unformatted_rec_data_size) {
-                            // Under-consumed: skip remaining bytes of the record
-                            fseeko(fp, _unformatted_rec_start_pos + _unformatted_rec_data_size, SEEK_SET);
-                        }
-                        // Read and verify end marker
-                        int32_t _end_marker = 0;
-                        auto _ = fread(&_end_marker, sizeof(int32_t), 1, fp);
-                        // _end_marker should equal _unformatted_rec_data_size; ignore mismatch silently
-                    }
-                    // Record position for boundary tracking
-                    long _pos = ftell(fp);
-                    if (_pos >= 0) {
-                        try { units().get_info(unit_num).unformatted_rec_end = _pos; } catch (...) {}
-                    }
-                }
+                _skip_unformatted_record_body();
             }
 
             if (_rejected) {

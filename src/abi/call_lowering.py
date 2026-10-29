@@ -853,10 +853,31 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
         # program ("*** buffer overflow detected ***", gap_dg_whole_file_4).
         # The pair of temporaries is the association the standard defines —
         # copy-in before the call, copy-back (truncating) after it.
+        #
+        # That is the SCALAR association.  For an ARRAY actual 15.5.2.4 ¶4
+        # states the opposite rule, and it is not a detail of the same one:
+        # "The length of an array element in the dummy argument array may be
+        # different from the length of an array element in the associated
+        # actual argument array, but the dummy argument array shall not
+        # extend beyond the end of the actual argument array" — the length
+        # that must fit is the ENTIRE ARRAY's, not each element's.  So an
+        # array actual whose elements are SHORTER than the dummy's is
+        # associated directly, through the one contiguous character buffer
+        # the flat ABI passes, and the element width the callee indexes with
+        # is the DUMMY's.
+        #
+        # Copying it element-wise into ``fstring<char_len>`` was measured on
+        # NASTRAN-95's ``mds/ff.f``, which declares ``CHARACTER*4 CARD(20)``
+        # and calls ``FFREAD (*,CARD)`` whose dummy is ``CHARACTER*8
+        # CARD(10)`` — the same 80 characters:
+        #
+        #   error: no matching function for call to
+        #     'f2c::fstring<8>::fstring(f2c::array<f2c::fstring<4>>)'
         _actual_len = _declared_char_len(actual_cpp_type, declared_cpp_type)
         if char_len > 0 and _actual_len and _actual_len < char_len \
                 and isinstance(arg_expr, CppVariableRef) \
-                and not is_const_lvalue:
+                and not is_const_lvalue \
+                and not _is_char_array_actual(ea, char_len):
             from src.type_mapping import fstring_type_name as _fstn
             tc += 1
             _tname = f"_f2c_chararg_{tc}"

@@ -24,6 +24,30 @@
 
 namespace f2c {
 
+// ── The SCALAR type an intrinsic's operand really carries ───────
+//
+// An operand may arrive as a REFERENCE WRAPPER rather than a plain value: a
+// COMMON-block member is a ``common_ref<T>``, which is how the generated C++
+// names storage the block shares.  Templates that ask a TYPE question about
+// an operand ("what unsigned counterpart does this integer have?") must look
+// through the wrapper, exactly as the arithmetic operations do implicitly
+// through its ``operator T&``.
+//
+// This is not ``std::decay_t``: decay strips references and cv-qualifiers,
+// which this already receives by value, but it keeps the wrapper.  A trait
+// keyed on ``value_type`` is what states "the value this wrapper denotes".
+// A plain scalar has no ``value_type`` and passes through unchanged.
+template<typename T, typename = void>
+struct intrinsic_scalar { using type = T; };
+
+template<typename T>
+struct intrinsic_scalar<T, std::void_t<typename T::value_type>> {
+    using type = typename T::value_type;
+};
+
+template<typename T>
+using intrinsic_scalar_t = typename intrinsic_scalar<T>::type;
+
 // ── SIGN(a, b) — magnitude of a with sign of b ─────────────────
 // Fortran: SIGN(-3.0, 2.0) = 3.0
 //
@@ -2099,10 +2123,24 @@ inline T etime(T* array) {
 // counterpart: a signed right shift would sign-extend FROM's field, and
 // shifting a set bit up into the sign position of a signed integer is
 // undefined.
+//
+// F and T are reduced through ``intrinsic_scalar_t`` first.  An operand may
+// arrive as a REFERENCE WRAPPER — a COMMON-block member is a
+// ``common_ref<T>`` — and ``std::make_unsigned`` only accepts an integer
+// type, so the wrapper made the whole template ill-formed:
+//
+//     error: invalid use of incomplete type
+//            'class std::__make_unsigned_selector<f2c::common_ref<int>, ...>'
+//
+// NASTRAN-95's mis/ifp1.f, ifp1c.f, ifp1e.f, ifp1xy.f and ifp1pc.f call
+// ``MVBITS ( ..., K, L, JW(1), ...)`` with the FROM operand in COMMON, and
+// each of those translation units failed to compile.
 template <typename F, typename P, typename L, typename T, typename TP>
 inline void mvbits(F from, P frompos, L len, T& to, TP topos) {
-    using UF = typename std::make_unsigned<F>::type;
-    using UT = typename std::make_unsigned<T>::type;
+    using FS = intrinsic_scalar_t<F>;
+    using TS = intrinsic_scalar_t<T>;
+    using UF = typename std::make_unsigned<FS>::type;
+    using UT = typename std::make_unsigned<TS>::type;
     const UF uf = static_cast<UF>(from);
     UT ut = static_cast<UT>(to);
     const int fp = static_cast<int>(frompos);
@@ -2113,7 +2151,7 @@ inline void mvbits(F from, P frompos, L len, T& to, TP topos) {
         const UT bit = static_cast<UT>((uf >> static_cast<unsigned>(fp + i)) & UF(1));
         ut = static_cast<UT>((ut & ~(UT(1) << sh)) | (bit << sh));
     }
-    to = static_cast<T>(ut);
+    to = static_cast<TS>(ut);
 }
 
 // SYSTEM_CLOCK([COUNT, COUNT_RATE, COUNT_MAX]) — F2018 16.9.189, an intrinsic

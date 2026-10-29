@@ -7328,6 +7328,21 @@ class FortranParser(_ExprMixin):
 
         Returns ``(re_val, im_val, is_double)`` or None when the parenthesized
         group is not a complex literal (caller skips the paren block).
+
+        A NUMERIC part is returned as the ``Literal`` node the lexer produced,
+        not as its text: the node carries the literal's KIND (``0.7D0`` is
+        DOUBLE_LIT, ``0.7E0`` is REAL_LIT), and every consumer needs it.  A
+        SIGN in front of a literal node is applied to that node's ``value``,
+        keeping its ``lit_type`` — the kind survives the sign.
+
+        Returning bare text lost the kind at exactly this point: a
+        COMPLEX(8) DATA initializer written ``(0.7D0,-0.8D0)`` was classified
+        DOUBLE_COMPLEX correctly, but each component then reached lowering as
+        the string ``"0.7E0"`` — re-read as a DEFAULT REAL — so the
+        constructor took a single-precision literal
+        (``f2c_c16(0.7E0f, -0.8E0f)``) and the value was rounded to float
+        before being widened.  Measured on LAPACK's zblat1, whose CX1/CY1/CT8
+        DATA decks use ``D0``: 229 numerical errors in the suite summary.
         """
         re_val, im_val = None, None
         re_sign = ""
@@ -7338,7 +7353,7 @@ class FortranParser(_ExprMixin):
                                  TokenKind.DOUBLE_LIT):
             re_is_double = (self.peek().kind == TokenKind.DOUBLE_LIT)
             re_lit = self.parse_literal()
-            re_val = (re_sign + str(re_lit.value)) if re_sign else re_lit.value
+            re_val = self._signed_literal(re_lit, re_sign)
         elif self.peek().kind == TokenKind.IDENTIFIER:
             re_val = self.advance().value
         if re_val is None or not self.match(TokenKind.DELIMITER, ","):
@@ -7352,13 +7367,58 @@ class FortranParser(_ExprMixin):
                                  TokenKind.DOUBLE_LIT):
             im_is_double = (self.peek().kind == TokenKind.DOUBLE_LIT)
             im_lit = self.parse_literal()
-            im_val = (im_sign + str(im_lit.value)) if im_sign else im_lit.value
+            im_val = self._signed_literal(im_lit, im_sign)
         elif self.peek().kind == TokenKind.IDENTIFIER:
             im_val = self.advance().value
         if im_val is None or not self.match(TokenKind.DELIMITER, ")"):
             return None
         self.advance()  # consume )
         return re_val, im_val, (re_is_double or im_is_double)
+
+    @staticmethod
+    def _negated_part(part: Any) -> Any:
+        """Negate one complex-literal part, preserving what it is.
+
+        A part is either a NAME (a bare string, a PARAMETER reference whose
+        sign is part of its text) or a literal NODE.  Both are handled here so
+        the caller never has to pattern-match: the node keeps its ``lit_type``
+        and ``kind``, and only ``value`` flips.
+        """
+        if isinstance(part, str):
+            if part.startswith("-"):
+                return part[1:]
+            if part.startswith("+"):
+                return "-" + part[1:]
+            return "-" + part
+        v = getattr(part, 'value', None)
+        if isinstance(v, str):
+            part.value = v[1:] if v[:1] in "+-" else v
+            part.value = "-" + part.value
+        elif isinstance(v, (int, float)):
+            part.value = -v
+        return part
+
+    @staticmethod
+    def _signed_literal(lit: Any, sign: str) -> Any:
+        """Apply *sign* to a literal node's VALUE, keeping its kind fields.
+
+        The sign belongs to the expression, the KIND belongs to the literal
+        (F2018 7.4.4.2), so they are carried on the same node rather than
+        folded into its text — which is what dropped the kind.
+        """
+        if not sign:
+            return lit
+        v = getattr(lit, 'value', None)
+        if isinstance(v, str):
+            # A text value may already be signed (``-0.7E0`` from the lexer).
+            lit.value = v[1:] if v[:1] in "+-" else v
+            if sign == "-":
+                lit.value = "-" + lit.value
+        elif isinstance(v, (int, float)):
+            lit.value = -v if sign == "-" else v
+        else:
+            return lit
+        return lit
 
     def _parse_negated_data_value(self, ds: DataStmt, repeat_count: int,
                                   repeat_count_param: Optional[str]) -> None:
@@ -7381,25 +7441,13 @@ class FortranParser(_ExprMixin):
                 self._skip_paren_block()
                 return
             re_val, im_val, is_double = parts
-            # Negate both real and imaginary parts
-            if isinstance(re_val, str):
-                if re_val.startswith("-"):
-                    re_val = re_val[1:]
-                elif re_val.startswith("+"):
-                    re_val = "-" + re_val[1:]
-                else:
-                    re_val = "-" + re_val
-            else:
-                re_val = -re_val
-            if isinstance(im_val, str):
-                if im_val.startswith("-"):
-                    im_val = im_val[1:]
-                elif im_val.startswith("+"):
-                    im_val = "-" + im_val[1:]
-                else:
-                    im_val = "-" + im_val
-            else:
-                im_val = -im_val
+            # Negate both real and imaginary parts.  Each part may be a
+            # literal NODE (which keeps its own kind) or a bare name (a
+            # PARAMETER reference), so the sign is applied through the same
+            # helper the parts themselves were built with — pattern-matching
+            # on ``str`` alone crashed with "bad operand type for unary -".
+            re_val = self._negated_part(re_val)
+            im_val = self._negated_part(im_val)
             lit_type = "DOUBLE_COMPLEX" if is_double else "COMPLEX"
             for _ in range(repeat_count):
                 ds.values.append(Literal(

@@ -15,6 +15,7 @@ REFUSED here, loudly, rather than falling back to a module that cannot exist.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from alcorpora.private_protocol import Protocol, expand_tree
@@ -91,9 +92,58 @@ def openmp_sources(cfg: dict) -> list[str]:
             text = Path(resolved).read_text(errors='replace')
         except OSError:
             continue
-        if any(is_omp_directive(line) for line in text.splitlines()):
+        if _states_an_unconditional_sentinel(text, is_omp_directive):
             hits.append(spelled)
     return sorted(hits)
+
+
+def _states_an_unconditional_sentinel(text: str, is_omp_directive) -> bool:
+    """Does *text* state an OpenMP requirement, or only offer one?
+
+    The rule above is about a directive the source STATES: outside an
+    OpenMP build a sentinel is a comment, so a corpus that means it must be
+    built with the flags.  A directive the source puts behind
+    ``#if defined(_OPENMP)`` is a different statement — the source itself
+    says "when OpenMP is on", and the corpus's own compile commands are
+    what answer that question.  Counting it as a requirement overrides the
+    author's choice twice over.
+
+    Measured on the LAPACK corpus, which is why this distinction exists:
+    all ten of its sentinel-bearing sources guard them this way and NONE of
+    its 6794 recorded compile commands carries an OpenMP switch.  Turning
+    the flag on therefore ran the product in a parallel mode the reference
+    never had — ``iparam2stage`` read ``omp_get_num_threads()`` as 24 where
+    the reference read 1 — and the resulting ``ssg`` driver deadlocked in
+    libgomp's barrier (11.7 s for 2000 trivial parallel regions, 0.05 s
+    with the spin-wait off) until ctest's 60 s budget expired.  The
+    reference stayed serial because ITS compiler is the one left without
+    ``-fopenmp``, so its own ``#if`` deleted the block.
+
+    A sentinel OUTSIDE any ``_OPENMP`` conditional still counts, and so
+    does one inside an ``#ifdef _OPENMP`` branch of a file that also has an
+    unguarded directive: the guard governs only its own region.
+    """
+    depth_openmp = 0   # conditional nesting depth inside an _OPENMP region
+    cond_depth = 0     # total conditional nesting depth
+    for line in text.splitlines():
+        head = line.lstrip()
+        if head.startswith('#'):
+            lowered = re.sub(r'\s+', '', head[1:]).lower()
+            if lowered.startswith(('if', 'ifdef', 'ifndef')):
+                cond_depth += 1
+                if '_openmp' in lowered:
+                    depth_openmp = cond_depth
+            elif lowered.startswith(('endif', 'else', 'elif')):
+                if depth_openmp and cond_depth == depth_openmp:
+                    depth_openmp = 0
+                if lowered.startswith('endif'):
+                    cond_depth = max(0, cond_depth - 1)
+            continue
+        if depth_openmp:
+            continue
+        if is_omp_directive(line):
+            return True
+    return False
 
 
 def layout_from_config(cfg: dict, *, target_dir: Path,

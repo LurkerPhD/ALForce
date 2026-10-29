@@ -300,3 +300,100 @@ def test_the_derived_cpp_protocol_carries_the_flag(tmp_path):
     b = GenericBuilder(lay)
     out = b._with_openmp(b._derive_cpp(tmp_path, _protocol()))
     assert '-fopenmp' in _entry(out, 'a').command_line()
+
+
+# ── a sentinel the source itself makes CONDITIONAL ────────────────
+
+_GUARDED_OMP_SOURCE = """program p
+  integer :: i, acc, nth
+  acc = 0
+  nth = 1
+#if defined(_OPENMP)
+  !$omp parallel
+  nth = omp_get_num_threads()
+  !$omp end parallel
+#endif
+  !$omp parallel do reduction(+:acc)
+  do i = 1, 10
+    acc = acc + i
+  end do
+  print *, acc
+end program
+"""
+
+
+def _write_source(tmp_path: Path, name: str, text: str) -> dict:
+    """A one-source corpus whose compiled file holds exactly *text*."""
+    root = tmp_path / name
+    tree = root / 'tree'
+    src = tree / 'src'
+    src.mkdir(parents=True)
+    (src / 'c.f90').write_text(text)
+    proto = {
+        'protocol_version': 1,
+        'comment': 'fixture',
+        'compile_commands': [
+            {'directory': f'{TREE}/src',
+             'command': f'gfortran -O2 -c {TREE}/src/c.f90 -o c.o',
+             'file': f'{TREE}/src/c.f90', 'output': 'c.o',
+             'stem': 'src/c', 'variant': 'fortran'},
+        ],
+        'products': [
+            {'output': f'{TREE}/bin/app', 'kind': 'exe', 'driver': 'gfortran',
+             'members': ['src/c']},
+        ],
+        'generated_inputs': [],
+    }
+    p = root / 'protocol.json'
+    p.write_text(json.dumps(proto))
+    return {'protocol': {'fortran': str(p)}, 'tree_root': str(tree),
+            'target_dir': str(root / 'build'), 'corpus_root': str(root),
+            '_config_dir': str(root)}
+
+
+def test_a_sentinel_inside_an_OPENMP_GUARD_is_not_unconditional(tmp_path):
+    """A directive the SOURCE makes conditional is not a requirement.
+
+    The user's rule is about a directive the source STATES: without the
+    flags it silently becomes a comment, so the corpus must be built with
+    them.  That reasoning does not extend to a directive the source puts
+    behind ``#if defined(_OPENMP)`` — there the source itself says "only
+    when OpenMP is on", and the corpus's own build answers that question
+    with its compile commands.
+
+    Measured on the LAPACK corpus, which is why this matters: all ten of
+    its sentinel-bearing sources guard them this way, and NONE of its 6794
+    recorded compile commands carries an OpenMP switch.  Enabling the flag
+    therefore ran the converted product in a parallel mode the reference
+    never had — ``iparam2stage`` read ``omp_get_num_threads()`` as 24 where
+    the reference read 1, and the resulting ``ssg`` run deadlocked in
+    libgomp's barrier (11.7 s for 2000 trivial parallel regions against
+    0.05 s with the spin-wait off) until ctest's 60 s budget expired.
+
+    So the predicate asks the preprocessor: a sentinel still counts when NO
+    enclosing conditional tests ``_OPENMP``.
+    """
+    from scripts_v2.edd.builder_seam import openmp_sources
+    cfg = _write_source(tmp_path, 'guarded', _GUARDED_OMP_SOURCE)
+    # The second, UNGUARDED ``!$omp parallel do`` in the same file is a
+    # stated requirement, so this fixture alone is not enough to prove the
+    # exclusion — it pins that the guard does not swallow its siblings.
+    assert openmp_sources(cfg) == [f'{TREE}/src/c.f90']
+
+
+def test_a_file_whose_every_sentinel_is_guarded_does_not_trigger(tmp_path):
+    """The LAPACK/MYSTRAN shape: every directive behind the guard."""
+    from scripts_v2.edd.builder_seam import openmp_sources
+    only_guarded = """program p
+  integer :: nth
+  nth = 1
+#if defined(_OPENMP)
+  !$omp parallel
+  nth = omp_get_num_threads()
+  !$omp end parallel
+#endif
+  print *, nth
+end program
+"""
+    cfg = _write_source(tmp_path, 'allguarded', only_guarded)
+    assert openmp_sources(cfg) == []

@@ -350,6 +350,21 @@ class PassContext:
     # file_id → [CppStructDef] derived-type struct bodies a using unit must
     # re-emit in its own .h because the defining module stays native Fortran.
     external_struct_defs: Dict[str, list] = field(default_factory=dict)
+    # ── Memoised derived-type member tables (see lower_to_cppir) ──
+    #
+    # ``_pointer_member_table`` / ``_alloc_member_table`` fold
+    # ``{type: {member: bool}}`` from ``hir_units`` by walking every unit
+    # body.  Both are consulted while building a LowerContext, and that
+    # context is rebuilt at every unit / ENTRY / label-copy boundary — so
+    # without a memo their walk ran once per rebuilt context over the whole
+    # corpus.  Measured on NASTRAN-95: 1232 walks, 19.3M nodes visited, 83%
+    # of the lowering pass, and the conversion's whole superlinear growth.
+    #
+    # They live HERE rather than on the pass because this is the object whose
+    # lifetime IS one conversion.  Declared (not set from elsewhere) so the
+    # attribute's existence is checkable; None means "not computed yet".
+    _struct_pointer_members_cache: Optional[Dict[str, Dict[str, bool]]] = None
+    _struct_alloc_members_cache: Optional[Dict[str, Dict[str, bool]]] = None
     # proc_name_lower → {"params": [HirParam], "return_type": CppType} for the
     # PUBLIC procedures of NATIVE (unconverted) modules.  ModuleUsePass derives
     # them (the modules are not in ``hir_units``, so nothing else can);

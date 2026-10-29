@@ -848,9 +848,23 @@ def _pointer_member_table(ctx_pass: PassContext) -> Dict[str, Dict[str, bool]]:
     attribute, so a consumer asking a semantic question about the owner
     object (F2018 19.5.1.6 — what a construct's associate name is associated
     with when the selector is a pointer) has no entry to read.
+
+    CACHED ON THE PassContext, not recomputed per unit.  The table is a
+    function of ``hir_units`` alone, which does not change anywhere inside
+    this pass, while the LowerContext that consumes it is rebuilt at every
+    unit / ENTRY / label-copy boundary.  Recomputing it there meant one full
+    walk of EVERY unit body per rebuilt context: measured on NASTRAN-95,
+    ``structure_defs`` ran 1232 times over ~15.6k nodes each — 19.3M
+    ``_walk`` calls and 82.6s of a 99.7s pass, which is the conversion's
+    whole superlinear growth (250→500→1000 files: 33→113→472s).
     """
+    cached = getattr(ctx_pass, '_struct_pointer_members_cache', None)
+    if cached is not None:
+        return cached
     from src.hir.struct_members import pointer_member_table
-    return pointer_member_table(ctx_pass.hir_units)
+    table = pointer_member_table(ctx_pass.hir_units)
+    ctx_pass._struct_pointer_members_cache = table
+    return table
 
 
 def _alloc_member_table(ctx_pass: PassContext) -> Dict[str, Dict[str, bool]]:
@@ -862,9 +876,16 @@ def _alloc_member_table(ctx_pass: PassContext) -> Dict[str, Dict[str, bool]]:
     ``f2c::fstring_dyn`` as a plain one, so the attribute is not recoverable
     from it.  F2018 7.5.6.3(1)'s "has an allocated allocatable subobject"
     clause needs the attribute.
+
+    Same cache as ``_pointer_member_table`` above, for the same reason.
     """
+    cached = getattr(ctx_pass, '_struct_alloc_members_cache', None)
+    if cached is not None:
+        return cached
     from src.hir.struct_members import allocatable_member_table
-    return allocatable_member_table(ctx_pass.hir_units)
+    table = allocatable_member_table(ctx_pass.hir_units)
+    ctx_pass._struct_alloc_members_cache = table
+    return table
 
 
 def _build_struct_proc_components(ctx_pass: PassContext

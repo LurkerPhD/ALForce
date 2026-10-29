@@ -184,17 +184,34 @@ def test_no_reference_link_line_carries_the_blas():
         pytest.skip("no configured test build tree; run `test.py run` first")
 
     offenders = []
-    checked = 0
+    checked = cpps = 0
     for b in builds:
         cmds = _link_targets(b)
         for t in cmds:
             if not _is_reference(t):
+                cpps += 1
                 continue
             checked += 1
             if "openblas" in cmds.get(t, ""):
                 offenders.append(f"{b.name}:{t}")
 
-    assert checked, "没有任何参考目标被检查到"
+    # `test.py run --kind X` narrows every tree to that kind's targets, and
+    # `--kind runtime` registers C++ probes only — so after such a run there
+    # are legitimately NO reference targets to inspect.  That is "no input
+    # for this check", which is a SKIP, not a failure: asserting here made a
+    # full sweep the only state this file could pass in, and every per-kind
+    # run poisoned the next `pytest scripts_v2/tests`.  The sibling test
+    # above states exactly this rule and applies it; this one stated it and
+    # then asserted anyway.
+    #
+    # A sample holding BOTH kinds is what proves the classifier separates
+    # them, and it is also the state this check is actually about (the
+    # reference line must be clean while the generated one carries BLAS).
+    if checked == 0 or cpps == 0:
+        pytest.skip(
+            f"build trees hold one kind only (reference {checked} / generated "
+            f"{cpps}); `test.py run --kind` narrows the trees, so this check "
+            f"needs a full configuration")
     assert not offenders, (
         "参考可执行文件的链接行带上了 OpenBLAS —— 它同时导出 dgemm_,"
         "可能顶替语料自带的 BLAS,而参考是 golden 的来源。"

@@ -2448,6 +2448,7 @@ def _resolve_reshape(expr: HirFunctionCall,
                      renames: Optional[Mapping[str, str]],
                      flags: Optional[TypeMappingFlags],
                      array_shape: Optional[Callable[[str], Optional[list]]],
+                     target_cpp_type: Optional[Any] = None,
                      ) -> Optional[str]:
     """``RESHAPE(SOURCE, SHAPE[, PAD])`` as an element list, or ``None``.
 
@@ -2455,6 +2456,16 @@ def _resolve_reshape(expr: HirFunctionCall,
     array-element order, truncated or padded to ``PRODUCT(SHAPE)``.  ORDER is
     not modelled — a permuted result is a different value this fold cannot
     state, so such a call keeps the loud fallback rather than guessing.
+
+    *target_cpp_type* is the DECLARATION's type.  When it names an array of a
+    different type than the source's elements, every element is converted —
+    F2018 7.8 ¶3 makes an array constructor's ac-values take the declared
+    type, and a declaration's initializer is that same conversion (10.2.1.3).
+    Leaving them at their written types emitted REAL literals into an INTEGER
+    array: ``integer :: a(4) = reshape((/(rz,i=1,4)/), (/4/))`` with a REAL
+    named constant ``rz`` produced ``= {0.0e0, ...}``, which C++ REFUSES — a
+    braced initializer list may not narrow.  MYSTRAN's MODEL_STUF.cpp failed
+    to compile on exactly that line (EMG_IFE / EMG_IWE).
     """
     if not expr.args or len(expr.args) > 3:
         return None
@@ -2505,7 +2516,60 @@ def _resolve_reshape(expr: HirFunctionCall,
         if pad is None:
             return None
         out.extend([pad] * (total - len(out)))
+    out = _convert_elements_to(out, target_cpp_type, flags)
     return "{" + ", ".join(out) + "}"
+
+
+def _convert_elements_to(elems: List[str],
+                         target_cpp_type: Optional[Any],
+                         flags: Optional[TypeMappingFlags]) -> List[str]:
+    """Convert rendered element text to the DECLARED element type.
+
+    F2018 7.8 ¶3: an array constructor's ac-values are converted to the
+    declared type by intrinsic assignment (10.2.1.3).  A declaration whose
+    initializer is such a constructor performs the same conversion, and the
+    generated C++ must carry it explicitly: a braced initializer list refuses
+    a narrowing conversion, so an INTEGER array initialized from REAL values
+    cannot compile at all (``{0.0e0, ...}`` into ``f2c_i4``).
+
+    Only an ARITHMETIC conversion is spelled here — a cast to the target's C++
+    type.  Elements whose text is not a plain numeric literal (a brace list, a
+    runtime call, a string) are left alone: they are not one scalar value this
+    expression-level rewrite can restate, and inventing a cast for them would
+    change a shape rather than convert a value.
+    ``None`` target (a caller with no declaration type in hand) converts
+    nothing, which is the behaviour before this rule existed.
+    """
+    elem_type = _const_elem_type(target_cpp_type)
+    if elem_type is None:
+        return elems
+    from src.cpp_ir.cpp_types import is_numeric_fundamental_cpp_type
+    if not is_numeric_fundamental_cpp_type(elem_type):
+        return elems
+    import re as _re
+    # A plain C++ numeric literal, optionally signed and suffixed.  Anything
+    # else (``{...}``, ``f2c::call(...)``, a quoted string) is not one scalar
+    # literal and keeps its text.
+    _NUM = _re.compile(r'^[+-]?(?:\d+\.?\d*(?:[eE][+-]?\d+)?'
+                       r'|\.\d+(?:[eE][+-]?\d+)?)[fFlLuU]*$')
+    type_name = getattr(elem_type, 'name', '') or ''
+    if not type_name:
+        return elems
+    target_is_int = type_name.startswith(('f2c_i', 'int'))
+    out: List[str] = []
+    for e in elems:
+        t = e.strip()
+        if not _NUM.match(t):
+            out.append(e)
+            continue
+        # An alreadymatching spelling needs no cast: an INTEGER literal stays
+        # an INTEGER literal, and only a REAL literal can narrow into one.
+        has_point = '.' in t or 'e' in t.lower()
+        if has_point != target_is_int:
+            out.append(e)
+            continue
+        out.append(f"static_cast<{type_name}>({t})")
+    return out
 
 
 def _brace_int_list(text: str) -> Optional[List[int]]:
@@ -2752,7 +2816,8 @@ def _resolve_call(expr: HirFunctionCall, param_values: Optional[Dict[str, str]],
         # unresolvable SHAPE still answers None, which is the same loud
         # fallback as before.
         return _resolve_reshape(expr, param_values, struct_types, renames,
-                                flags, array_shape)
+                                flags, array_shape,
+                                target_cpp_type=target_cpp_type)
     # ── TRANSFER onto a CHARACTER result (F2018 16.9.109) ──
     # A transformational intrinsic whose value is fully determined by its
     # operands, so ``character(3) :: c = transfer('abcde', s)`` is a legal

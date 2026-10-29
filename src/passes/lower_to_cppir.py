@@ -3560,7 +3560,14 @@ class LowerToCppIRPass(Pass):
         # named constants at all.  A module variable initializer that still
         # cannot fold is not a valid Fortran initialization expression; the
         # zero-initializer fallback below stays as the historical loud failure.
+        # The DECLARATION's type (`cpp_type`) travels with the fold: an array
+        # initializer's ac-values are converted to the declared type (F2018
+        # 7.8 ¶3 with 10.2.1.3), and the fold must state that conversion
+        # instead of leaving REAL literals in an INTEGER array's brace list —
+        # which C++ refuses to compile (a braced initializer list may not
+        # narrow).  MYSTRAN's MODEL_STUF.cpp failed on exactly that.
         folded = resolve_hir_param_expr(init_val, param_values,
+                                        target_cpp_type=cpp_type,
                                         struct_types=struct_types,
                                         renames=renames)
         if folded is not None:

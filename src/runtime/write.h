@@ -52,6 +52,26 @@ constexpr int F2C_SIGD_R8 = 15;
 constexpr f2c_i4 iostat_end = -1;
 constexpr f2c_i4 iostat_eor = -2;
 
+// ── The positioning-marker encoding ──
+//
+// ``fortran_format_to_printf`` encodes ``nX`` / ``Tn`` / ``TLn`` / ``TRn`` as
+// a marker embedded in the format text: 0x08, the op letter, then the column
+// as decimal digits.  The column is resolved at OUTPUT time, so the marker
+// has to travel through the format string rather than become literal spaces.
+//
+// The digits need an explicit END: the character that follows the marker in
+// the format text is whatever the source wrote next, and a FORMAT literal may
+// begin with a digit.  ``(29X,'6x6 Rigid')`` therefore produced the byte run
+// ``R29`` + ``6x6`` with no boundary, which every reader parsed as column 296
+// and then lost the literal's first character — the line printed
+// ``x6 Rigid``.  Measured on MYSTRAN, where GPWG's
+// ``(29X,'6x6 Rigid body mass matrix ...')`` failed 151 benchmark cases.
+//
+// 0x09 (TAB) is the terminator: it cannot occur in format text (a FORMAT is
+// printable source), it is not one of the group/record markers in
+// 0x02..0x07, and it is not the 0x01 data-descriptor introducer.
+constexpr char _FMT_MARK_END = '\x09';
+
 // Define the IOSTAT= variable of an INTERNAL WRITE (F2018 12.11.4: the
 // statement assigns it — 0 when no error condition occurred).
 //
@@ -2012,6 +2032,12 @@ inline std::string fortran_format_to_printf(const char* fmt,
                             result += '\x08';
                             result += 'R';
                             result += std::to_string(n);
+                            // TERMINATOR: the column's digits are adjacent to
+                            // whatever comes next in the format text, and a
+                            // literal may begin with a digit — `(29X,'6x6')`
+                            // otherwise read the column as 296 and ate the
+                            // literal's first character.  See _FMT_MARK_END.
+                            result += _FMT_MARK_END;
                         }
                         p++;
                         break;
@@ -2036,6 +2062,10 @@ inline std::string fortran_format_to_printf(const char* fmt,
                             result += '\x08';
                             result += tab_op;
                             result += std::to_string(tab_col);
+                            // TERMINATOR — same reason as the X arm above: a
+                            // digit-leading literal after `Tn` / `TRn` / `TLn`
+                            // would otherwise extend the column number.
+                            result += _FMT_MARK_END;
                         }
                         break;
                     }
@@ -3124,6 +3154,40 @@ inline std::string no_data_literal_bytes(const char* fmt) {
     std::string clean;
     for (size_t _i = 0; _i < pf_full.size(); ) {
         char c = pf_full[_i];
+        // A POSITIONING marker (0x08 + op + digits) is one unit and is copied
+        // WHOLE.  It must survive this strip: the marker is resolved at output
+        // time against the current column, so dropping it silently loses the
+        // blanks (and `literal_bytes_are_pure` below is what tells a caller
+        // this byte string still needs the per-char emit path).
+        //
+        // Copying the INTRODUCER while letting the digit loop fall through to
+        // the `%`-stripping arm is what broke `(29X,'6x6 Rigid')`: the marker's
+        // own digits ran into the literal's leading `6`, so `R29` + `6x6`
+        // became `R296x6` — column 296 and the literal's first character
+        // eaten.  Measured on MYSTRAN, where GPWG's
+        // `(29X,'6x6 Rigid body mass matrix ...')` printed `x6 Rigid ...` and
+        // failed 151 benchmark cases on that one line.
+        if (static_cast<unsigned char>(c) == 0x08) {
+            clean += c;            // the marker's introducer
+            _i++;
+            if (_i < pf_full.size()) {
+                clean += pf_full[_i];   // op: T / L / R
+                _i++;
+            }
+            while (_i < pf_full.size() && pf_full[_i] >= '0'
+                   && pf_full[_i] <= '9') {
+                clean += pf_full[_i];
+                _i++;
+            }
+            // Keep the terminator with the marker so the reader can tell where
+            // the column ends — see _FMT_MARK_END.
+            if (_i < pf_full.size()
+                    && static_cast<unsigned char>(pf_full[_i]) == 0x09) {
+                clean += pf_full[_i];
+                _i++;
+            }
+            continue;
+        }
         if (c == '\x02' || c == '\x03' || c == '\x04' || c == '\x05' ||
             c == '\x06' || c == '\x07') {
             _i++;
@@ -3878,6 +3942,10 @@ struct write_builder {
                 char op = *s++;
                 int col = 0;
                 while (*s >= '0' && *s <= '9') { col = col * 10 + (*s - '0'); s++; }
+                // The marker's digits end at an explicit terminator, never at
+                // the first non-digit: a FORMAT literal may start with a
+                // digit and must not extend the column.  See _FMT_MARK_END.
+                if (static_cast<unsigned char>(*s) == 0x09) s++;
                 if (op == 'T') {
                     _fmt_tab_col = col - 1;               // absolute column (1-based → 0-based)
                 } else if (op == 'L') {
@@ -6621,6 +6689,8 @@ struct sprintf_builder {
                 char op = *s++;
                 int col = 0;
                 while (*s >= '0' && *s <= '9') { col = col * 10 + (*s - '0'); s++; }
+                // Explicit terminator — see _FMT_MARK_END.
+                if (static_cast<unsigned char>(*s) == 0x09) s++;
                 _tab_op = op;
                 if (op == 'T') {
                     // Tn is column n OF THIS RECORD (see _sf_resolve_tab).

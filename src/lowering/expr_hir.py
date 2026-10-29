@@ -8845,7 +8845,7 @@ def _collect_call_arg_exprs(name: str, raw_args: list,
                 arg_expr = descriptor_value_expr(arg_expr)
                 abi = "scalar"
             ctx.pending_char_ret.append(
-                (_tname, CppFundamentalType("auto", 0), None, arg_expr))
+                (_tname, _paren_temp_type(ea, arg_expr, ctx), None, arg_expr))
             _texpr = CppVariableRef(name=_tname)
             _cp_paren = _get_callee_param(i)
             if (_cp_paren is not None
@@ -12498,13 +12498,40 @@ def _char_ret_prelude(pending: List[_PendingCharRet]) -> List[CppStatement]:
         temp_name, temp_type, call_expr = pending_item[0], pending_item[1], pending_item[2]
         init_expr = pending_item[3] if len(pending_item) > 3 else None
         pre_stmts = pending_item[4] if len(pending_item) > 4 else None
-        stmts.append(CppVarDecl(name=temp_name, type=temp_type,
-                                init_expr=init_expr))
+        # A DECLARATION WITH AN INITIALIZER is what a forward ``GO TO`` is
+        # forbidden to jump over, so a temporary whose type is KNOWN is
+        # emitted as a declaration and a separate assignment.  Fortran may
+        # jump past the statement that carries it (the skipped statement just
+        # does not run), and the generated C++ must keep that legal — the
+        # initializer form made NASTRAN-95's mis/alg04.f and mis/alg08.f
+        # uncompilable ("jump to label crosses initialization of
+        # '_f2c_paren_N'").
+        #
+        # ``auto`` cannot be declared without one, so a type the caller left
+        # deduced keeps the initializer; that residue is the pre-existing
+        # behaviour and is the reason ``_paren_temp_type`` states a real type
+        # wherever the actual has one.
+        if init_expr is not None and not _is_auto_type(temp_type):
+            stmts.append(CppVarDecl(name=temp_name, type=temp_type))
+            stmts.append(CppExprStmt(expr_obj=CppBinaryOp(
+                left=CppVariableRef(name=temp_name), op=" = ",
+                right=init_expr)))
+        else:
+            stmts.append(CppVarDecl(name=temp_name, type=temp_type,
+                                    init_expr=init_expr))
         if pre_stmts:
             stmts.extend(pre_stmts)
         if call_expr is not None:
             stmts.append(CppExprStmt(expr_obj=call_expr))
     return stmts
+
+
+def _is_auto_type(t: Optional[CppType]) -> bool:
+    """Whether *t* is the deduced ``auto`` spelling (or absent)."""
+    if t is None:
+        return True
+    return (isinstance(t, CppFundamentalType)
+            and getattr(t, 'name', '') == 'auto')
 
 
 def _literal_int_value(e: Optional[CppExpression]) -> Optional[int]:
@@ -13290,6 +13317,36 @@ def _parenthesized_actual_abi(abi: str, ea: Any) -> str:
     if getattr(ea, 'parenthesized', False) and abi == "descriptor":
         return "scalar"
     return abi
+
+
+def _paren_temp_type(ea: Any, arg_expr: CppExpression,
+                     ctx: "LowerContext") -> CppType:
+    """The declared type of the temporary that carries a parenthesized actual.
+
+    ``auto`` was the historical spelling, and it forced the temporary to be a
+    DECLARATION WITH AN INITIALIZER.  That is what a forward ``GO TO`` cannot
+    jump over ("jump to label crosses initialization of ..."), so a Fortran
+    subroutine that jumped past the statement carrying such a call could not
+    be compiled at all (measured: NASTRAN-95's mis/alg04.f and mis/alg08.f,
+    which stopped the corpus build at BUILD).
+
+    State the temporary's real type instead: the actual's own resolved type
+    when it has one, else the lowered expression's.  A declaration with a
+    DEDUCED-but-written type is still initialized here, so this alone would
+    not lift the restriction — the prelude pairs it with a plain assignment
+    (see ``_char_ret_prelude``), and a type that can be written without an
+    initializer is what makes that possible.
+    """
+    for cand in (getattr(ea, 'cpp_type', None),
+                 getattr(arg_expr, 'cpp_type', None)):
+        if cand is not None and not (
+                isinstance(cand, CppFundamentalType)
+                and getattr(cand, 'name', '') == 'auto'):
+            return cand
+    # No stated type: keep the deduced spelling.  The prelude then has to
+    # keep the initializer with it (a bare ``auto x;`` is ill-formed), which
+    # is the pre-existing behaviour for this residue.
+    return CppFundamentalType("auto", 0)
 
 
 def _parenthesized_actual_value(ea: Any, arg_expr: CppExpression,

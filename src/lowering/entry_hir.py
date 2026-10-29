@@ -1120,7 +1120,28 @@ def _lower_entry_body(pass_inst: Any, hu: HirUnit, ctx: PassContext,
     pass_inst._invalidate_lctx()  # entry context differs from parent unit
     for i in range(body_index, end_idx):
         stmt = hu.body[i]
+        # The context this statement is lowered with, captured BEFORE it runs:
+        # ``_lower_hir_stmt`` may switch unit context inside the statement
+        # (``_invalidate_lctx``), after which ``_build_lower_ctx()`` answers a
+        # different object and the materialization registered on this one is
+        # unreachable.
+        lctx = pass_inst._build_lower_ctx()
         result = pass_inst._lower_hir_stmt(stmt, hu, ctx, entry_declared)
+        # Emit the call-argument temporaries THIS statement registered.
+        #
+        # Every other statement loop in the lowering flushes these
+        # (``passes.lower_to_cppir._lower_hir_body``,
+        # ``lowering.stmt_hir._lower_body``); this one did not, so an ENTRY
+        # body that materialized a parenthesized actual emitted the call
+        # naming the temporary and never declared it.  Measured on
+        # NASTRAN-95's mis/xrecps.f, whose ``ENTRY INITCO`` produced
+        # ``f2c_arg(_f2c_paren_1)`` with no ``_f2c_paren_1`` anywhere in the
+        # file — the temporary was registered and then dropped.
+        from src.lowering.expr_hir import _char_ret_prelude as _crp_e
+        if lctx.pending_char_ret:
+            entry_body.extend(_crp_e(lctx.pending_char_ret))
+            lctx.pending_char_ret = []
+            lctx.char_ret_call_memo.clear()
         if result:
             if isinstance(result, list):
                 entry_body.extend(result)

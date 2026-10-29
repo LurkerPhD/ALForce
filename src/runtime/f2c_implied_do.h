@@ -328,17 +328,44 @@ struct implied_leaf<std::tuple<Ts...>> {
 };
 
 // ── Helper to deduce template args ─────────────────────────────
+//
+// A loop BOUND may arrive as a reference wrapper rather than a plain value:
+// a COMMON-block member is a ``common_ref<T>``, so ``(i, i = n1, n2)`` with
+// ``COMMON /C/ N1, N2`` passes two ``common_ref<int>`` values.  The
+// control variable is an ordinary scalar (F2018 19.5.3.2 — an implied-DO's
+// control is the loop variable's own type), so the deduction must look
+// THROUGH the wrapper: ``std::common_type_t`` answers the wrapper itself,
+// and constructing it from a bare ``int`` has no matching constructor.
+//
+// ``implied_leaf``/``value_type`` is not the right answer either — for an
+// array-valued bound it names the ELEMENT, which is a different question
+// from "what scalar type is this bound".  So this states its own unwrap:
+// anything with a ``value_type`` that is not itself (a reference wrapper)
+// is reduced to it, and a plain scalar is returned unchanged.
+template<typename T, typename = void>
+struct ido_scalar { using type = std::decay_t<T>; };
+
+template<typename T>
+struct ido_scalar<T, std::void_t<typename std::decay_t<T>::value_type>> {
+    using type = typename std::decay_t<T>::value_type;
+};
+
+template<typename T>
+using ido_scalar_t = typename ido_scalar<T>::type;
 
 template<typename S, typename E, typename Func>
-inline implied_do<Func, std::common_type_t<S, E>> ido(S start, E end, Func func) {
-    using T = std::common_type_t<S, E>;
+inline implied_do<Func, std::common_type_t<ido_scalar_t<S>, ido_scalar_t<E>>>
+ido(S start, E end, Func func) {
+    using T = std::common_type_t<ido_scalar_t<S>, ido_scalar_t<E>>;
     return implied_do<Func, T>(T(start), T(end), T(1), func);
 }
 
 template<typename S, typename E, typename St, typename Func>
-inline implied_do<Func, std::common_type_t<S, E, St>>
+inline implied_do<Func, std::common_type_t<ido_scalar_t<S>, ido_scalar_t<E>,
+                                          ido_scalar_t<St>>>
 ido(S start, E end, St step, Func func) {
-    using T = std::common_type_t<S, E, St>;
+    using T = std::common_type_t<ido_scalar_t<S>, ido_scalar_t<E>,
+                                 ido_scalar_t<St>>;
     return implied_do<Func, T>(T(start), T(end), T(step), func);
 }
 

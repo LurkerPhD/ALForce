@@ -183,7 +183,7 @@ def test_all_public_contract_types_are_frozen_dataclasses_or_value_types():
         "src.hir.source_model": {"SourceProgram", "SourceNode", "SourceEvent", "SourceChoice"},
         "src.hir.semantic_values": {
             "GuardedValue", "CoverageEvidence", "EntityID", "BoundReference", "NoPlan",
-            "Role",
+            "Role", "AssumedTypeExpr", "UnlimitedPolymorphicTypeExpr",
         },
         "src.hir.semantic_plans": {
             "AccessPlan", "ProcedurePlan", "CallPlan", "TypeLayout",
@@ -232,7 +232,14 @@ def test_public_contracts_use_ids_and_guarded_typed_alternatives():
         ReferenceID,
         ScopeID,
     )
-    from src.hir.semantic_plans import BoundDeclaration, DimensionPlan, NoBoundExpression, NoShape, ShapeSpec
+    from src.hir.semantic_plans import (
+        BoundDeclaration,
+        DimensionPlan,
+        NoBoundExpression,
+        NoShape,
+        ShapeForm,
+        ShapeSpec,
+    )
     from src.hir.source_model import (
         SourceEvent,
         SourceField,
@@ -276,8 +283,10 @@ def test_public_contracts_use_ids_and_guarded_typed_alternatives():
     assert NoShape.__dataclass_params__.frozen
     assert getattr(NoShape, "__slots__", None) is not None
     shape_hints = typing.get_type_hints(ShapeSpec)
-    for field_name in ("rank", "assumed_rank"):
+    for field_name in ("rank",):
         assert typing.get_origin(shape_hints[field_name]).__name__ == "GuardedValue"
+    assert typing.get_origin(shape_hints["form"]).__name__ == "GuardedValue"
+    assert typing.get_args(shape_hints["form"]) == (ShapeForm,)
     for field_name in ("dimensions", "codimensions"):
         assert typing.get_args(shape_hints[field_name]) == (DimensionPlan, Ellipsis)
     dimension_hints = typing.get_type_hints(DimensionPlan)
@@ -286,8 +295,10 @@ def test_public_contracts_use_ids_and_guarded_typed_alternatives():
     for field_name in ("lower_value", "upper_value"):
         assert typing.get_origin(dimension_hints[field_name]).__name__ == "GuardedValue"
         assert typing.get_args(dimension_hints[field_name]) == (int,)
-    assert typing.get_origin(dimension_hints["assumed_rank"]).__name__ == "GuardedValue"
-    assert typing.get_args(dimension_hints["assumed_rank"]) == (bool,)
+    assert set(ShapeForm) == {
+        ShapeForm.EXPLICIT_SHAPE, ShapeForm.ASSUMED_SHAPE, ShapeForm.ASSUMED_SIZE,
+        ShapeForm.DEFERRED_SHAPE, ShapeForm.ASSUMED_RANK,
+    }
 
     evidence = typing.get_type_hints(GuardedValue)["evidence"]
     assert typing.get_origin(evidence) is tuple
@@ -311,6 +322,7 @@ def test_semantic_type_role_contracts_are_symbolic_and_closed():
         ArrayConstructor,
         ArrayImpliedDo,
         AssumedCharacterLength,
+        AssumedTypeExpr,
         AssumedTypeParameter,
         BinaryConstExpr,
         BinaryConstOperator,
@@ -342,6 +354,7 @@ def test_semantic_type_role_contracts_are_symbolic_and_closed():
         StructureComponentValue,
         StructureConstructor,
         TypeExpr,
+        UnlimitedPolymorphicTypeExpr,
         TypeParameterKind,
         TypeParameterActual,
         TypeParameterValue,
@@ -354,12 +367,16 @@ def test_semantic_type_role_contracts_are_symbolic_and_closed():
         FormalSlot,
         HiddenSlot,
         ResultProtocol,
+        ShapeForm,
         StorageMember,
         TypeComponent,
     )
     from src.hir.semantic_values import BoundReference, EntityID
 
-    assert set(typing.get_args(TypeExpr)) == {IntrinsicTypeExpr, DerivedTypeExpr}
+    assert set(typing.get_args(TypeExpr)) == {
+        IntrinsicTypeExpr, DerivedTypeExpr, AssumedTypeExpr,
+        UnlimitedPolymorphicTypeExpr,
+    }
     assert typing.get_origin(TypeExpr) is types.UnionType
     assert set(typing.get_args(ConstExpr)) == {
         IntegerLiteral, RealLiteral, CharacterLiteral, LogicalLiteral, ComplexLiteral,
@@ -371,6 +388,12 @@ def test_semantic_type_role_contracts_are_symbolic_and_closed():
         assert dataclasses.is_dataclass(variant)
         assert variant.__dataclass_params__.frozen
         assert getattr(variant, "__slots__", None) is not None
+    assert dataclasses.fields(AssumedTypeExpr) == ()
+    assert dataclasses.fields(UnlimitedPolymorphicTypeExpr) == ()
+    assert set(ShapeForm) == {
+        ShapeForm.EXPLICIT_SHAPE, ShapeForm.ASSUMED_SHAPE, ShapeForm.ASSUMED_SIZE,
+        ShapeForm.DEFERRED_SHAPE, ShapeForm.ASSUMED_RANK,
+    }
     assert typing.get_origin(KindSelector) is types.UnionType
     assert DefaultKind in typing.get_args(KindSelector)
     assert ExplicitKind in typing.get_args(KindSelector)
@@ -490,6 +513,14 @@ def test_semantic_type_role_contracts_are_symbolic_and_closed():
     assert derived_type.parameters[0].value.entity is parameter_id
     assert isinstance(AssumedTypeParameter(), TypeParameterValue)
     assert isinstance(DeferredTypeParameter(), TypeParameterValue)
+    named_polymorphic = DerivedTypeExpr(type_id, True, ())
+    assumed_type = AssumedTypeExpr()
+    unlimited_polymorphic = UnlimitedPolymorphicTypeExpr()
+    assert isinstance(named_polymorphic, TypeExpr) and named_polymorphic.type_id is type_id
+    assert isinstance(assumed_type, TypeExpr) and not hasattr(assumed_type, "type_id")
+    assert isinstance(unlimited_polymorphic, TypeExpr) and not hasattr(unlimited_polymorphic, "type_id")
+    assert not isinstance(assumed_type, UnlimitedPolymorphicTypeExpr)
+    assert not isinstance(unlimited_polymorphic, DerivedTypeExpr)
 
 def test_core_record_payload_fields_cover_the_specification():
     from src.hir.semantic_plans import (
@@ -526,7 +557,7 @@ def test_core_record_payload_fields_cover_the_specification():
         IOPlan: {"direction", "controls", "items", "format_source", "namelist_entities", "operation_plans"},
         NamePlan: {"entity", "guard", "emitted_name", "namespace_scope", "visibility", "name_kind"},
         ExportPlan: {"owner", "declarations", "prototypes", "definitions", "header_dependencies", "source_event_slice"},
-        ShapeSpec: {"rank", "dimensions", "codimensions", "assumed_rank"},
+        ShapeSpec: {"form", "rank", "dimensions", "codimensions"},
     }
     for record_type, required in required_fields.items():
         actual = {field.name for field in dataclasses.fields(record_type)}

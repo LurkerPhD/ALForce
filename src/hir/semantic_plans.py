@@ -10,28 +10,18 @@ from src.hir.semantic_values import (
     EntityID,
     GuardID,
     GuardedValue,
+    IntentMode,
     NodeID,
     NoPlan,
     OriginID,
     PlanID,
     ReferenceID,
+    Role,
     ScopeID,
     StorageID,
     TypeID,
+    TypeExpr,
 )
-
-
-class EntityRole(Enum):
-    VARIABLE = "variable"
-    PARAMETER = "parameter"
-    PROCEDURE = "procedure"
-    RESULT = "result"
-    DUMMY = "dummy"
-    COMPONENT = "component"
-    TYPE = "type"
-    LABEL = "label"
-    SYNTHETIC = "synthetic"
-
 
 class AccessKind(Enum):
     SCALAR = "scalar"
@@ -40,13 +30,6 @@ class AccessKind(Enum):
     SUBSTRING = "substring"
     MEMBER = "member"
     PROCEDURE = "procedure"
-
-
-class IntentMode(Enum):
-    IN = "in"
-    OUT = "out"
-    INOUT = "inout"
-    UNSPECIFIED = "unspecified"
 
 
 class PassingKind(Enum):
@@ -195,9 +178,9 @@ class NameKind(Enum):
 class BoundDeclaration:
     entity: EntityID
     guard: GuardID
-    type_id: GuardedValue[TypeID]
+    type: GuardedValue[TypeExpr]
     shape: GuardedValue[ShapeState]
-    role: GuardedValue[EntityRole]
+    role: GuardedValue[Role]
     owner: ScopeID
     initializer: GuardedValue[InitializerState]
     storage: GuardedValue[StorageBinding]
@@ -283,7 +266,7 @@ class FormalSlot:
     optional: bool
     value_mode: bool
     presence_rule: PresenceRule
-    type_id: GuardedValue[TypeID]
+    type: GuardedValue[TypeExpr]
     entry_restore: tuple[PlanID, ...]
 
 
@@ -291,7 +274,7 @@ class FormalSlot:
 class ResultProtocol:
     kind: ResultKind
     entity: EntityID
-    type_id: GuardedValue[TypeID]
+    type: GuardedValue[TypeExpr]
     hidden_slots: tuple[HiddenSlot, ...]
 
 
@@ -356,7 +339,7 @@ PassedObjectState = PassedObject | NoPassedObject
 class HiddenSlot:
     kind: HiddenSlotKind
     position: int
-    type_id: GuardedValue[TypeID]
+    type: GuardedValue[TypeExpr]
     source: ReferenceID | NodeID | NoHiddenSource
 
 
@@ -419,16 +402,16 @@ class TypeLayout:
 class TypeComponent:
     entity: EntityID
     source_order: int
-    type_id: GuardedValue[TypeID]
-    shape: GuardedValue[ShapeSpec]
+    type: GuardedValue[TypeExpr]
+    shape: GuardedValue[ShapeState]
 
 
 @dataclass(frozen=True, slots=True)
 class StorageMember:
     entity: EntityID
     guard: GuardID
-    type_id: GuardedValue[TypeID]
-    shape: GuardedValue[ShapeSpec]
+    type: GuardedValue[TypeExpr]
+    shape: GuardedValue[ShapeState]
     byte_size: GuardedValue[int]
     byte_offset: GuardedValue[int]
     alignment: GuardedValue[int]

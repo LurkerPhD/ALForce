@@ -16,6 +16,36 @@ class EntityKind(Enum):
     SYNTHETIC = "synthetic"
 
 
+class IntentMode(Enum):
+    IN = "in"
+    OUT = "out"
+    INOUT = "inout"
+    UNSPECIFIED = "unspecified"
+
+
+@dataclass(frozen=True, slots=True)
+class Role:
+    entity_kind: EntityKind
+    parameter: bool
+    statement_function: bool
+    dummy: bool
+    result: bool
+    component: bool
+    optional: bool
+    value: bool
+    intent: IntentMode
+    allocatable: bool
+    pointer: bool
+    target: bool
+    polymorphic: bool
+    save: bool
+    external: bool
+    intrinsic: bool
+    contiguous: bool
+    volatile: bool
+    asynchronous: bool
+
+
 class ScopeKind(Enum):
     FILE = "file"
     MODULE = "module"
@@ -142,6 +172,247 @@ class TypeID:
     declaration_node: NodeID
 
 
+class IntrinsicCategory(Enum):
+    INTEGER = "integer"
+    REAL = "real"
+    COMPLEX = "complex"
+    CHARACTER = "character"
+    LOGICAL = "logical"
+
+
+class UnaryConstOperator(Enum):
+    PLUS = "plus"
+    MINUS = "minus"
+    NOT = "not"
+
+
+class BinaryConstOperator(Enum):
+    ADD = "add"
+    SUBTRACT = "subtract"
+    MULTIPLY = "multiply"
+    DIVIDE = "divide"
+    POWER = "power"
+    CONCATENATE = "concatenate"
+    EQUAL = "equal"
+    NOT_EQUAL = "not_equal"
+    LESS = "less"
+    LESS_EQUAL = "less_equal"
+    GREATER = "greater"
+    GREATER_EQUAL = "greater_equal"
+    AND = "and"
+    OR = "or"
+    EQUIVALENT = "equivalent"
+    NOT_EQUIVALENT = "not_equivalent"
+
+
+class BozBase(Enum):
+    BINARY = "binary"
+    OCTAL = "octal"
+    HEXADECIMAL = "hexadecimal"
+
+
+@dataclass(frozen=True, slots=True)
+class DefaultKind:
+    """Selects the processor default kind for an intrinsic type or literal."""
+
+
+@dataclass(frozen=True, slots=True)
+class ExplicitKind:
+    expression: ConstExpr
+
+
+KindSelector = DefaultKind | ExplicitKind
+
+
+@dataclass(frozen=True, slots=True)
+class IntegerLiteral:
+    value: int
+    kind: KindSelector
+
+
+@dataclass(frozen=True, slots=True)
+class RealLiteral:
+    spelling: str
+    kind: KindSelector
+
+
+@dataclass(frozen=True, slots=True)
+class CharacterLiteral:
+    value: str
+    kind: KindSelector
+
+
+@dataclass(frozen=True, slots=True)
+class LogicalLiteral:
+    value: bool
+    kind: KindSelector
+
+
+@dataclass(frozen=True, slots=True)
+class ComplexLiteral:
+    real_part: ConstExpr
+    imaginary_part: ConstExpr
+    kind: KindSelector
+
+
+@dataclass(frozen=True, slots=True)
+class BozLiteral:
+    base: BozBase
+    digits: str
+
+
+@dataclass(frozen=True, slots=True)
+class ParameterReference:
+    entity: EntityID
+
+
+@dataclass(frozen=True, slots=True)
+class ConstantComponentReference:
+    entity: EntityID
+    component_path: tuple[EntityID, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class UnaryConstExpr:
+    operator: UnaryConstOperator
+    operand: ConstExpr
+
+
+@dataclass(frozen=True, slots=True)
+class BinaryConstExpr:
+    operator: BinaryConstOperator
+    left: ConstExpr
+    right: ConstExpr
+
+
+@dataclass(frozen=True, slots=True)
+class IntrinsicConstExpr:
+    intrinsic: EntityID
+    arguments: tuple[ConstExpr, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class NoImpliedDoStep:
+    """Explicitly denotes the default increment in a constant implied-do."""
+
+
+@dataclass(frozen=True, slots=True)
+class ArrayImpliedDo:
+    index: EntityID
+    objects: tuple[ConstExpr, ...]
+    lower: ConstExpr
+    upper: ConstExpr
+    step: ConstExpr | NoImpliedDoStep
+
+
+@dataclass(frozen=True, slots=True)
+class ArrayConstructor:
+    elements: tuple[ConstExpr | ArrayImpliedDo, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class NullPointerConstant:
+    """Represents the permitted NULL() initializer for a structure component."""
+
+
+@dataclass(frozen=True, slots=True)
+class StructureComponentValue:
+    component: EntityID
+    value: ConstExpr | NullPointerConstant
+
+
+@dataclass(frozen=True, slots=True)
+class StructureConstructor:
+    type_id: TypeID
+    components: tuple[StructureComponentValue, ...]
+
+
+ConstExpr = (
+    IntegerLiteral | RealLiteral | CharacterLiteral | LogicalLiteral | ComplexLiteral
+    | BozLiteral | ParameterReference | ConstantComponentReference | UnaryConstExpr
+    | BinaryConstExpr | IntrinsicConstExpr | ArrayConstructor | ArrayImpliedDo
+    | StructureConstructor
+)
+
+
+@dataclass(frozen=True, slots=True)
+class DefaultCharacterLength:
+    """Selects the default character length (one character)."""
+
+
+@dataclass(frozen=True, slots=True)
+class ExplicitCharacterLength:
+    expression: ConstExpr
+
+
+@dataclass(frozen=True, slots=True)
+class AssumedCharacterLength:
+    """Represents an assumed character length in a dummy declaration."""
+
+
+@dataclass(frozen=True, slots=True)
+class DeferredCharacterLength:
+    """Represents deferred character length for an allocatable or pointer."""
+
+
+@dataclass(frozen=True, slots=True)
+class NoCharacterLength:
+    """Marks the non-character intrinsic type branch."""
+
+
+CharacterLength = (
+    DefaultCharacterLength | ExplicitCharacterLength
+    | AssumedCharacterLength | DeferredCharacterLength | NoCharacterLength
+)
+
+
+@dataclass(frozen=True, slots=True)
+class IntrinsicTypeExpr:
+    category: IntrinsicCategory
+    kind: KindSelector
+    character_length: CharacterLength
+
+    def __post_init__(self) -> None:
+        is_character_length = not isinstance(self.character_length, NoCharacterLength)
+        if (self.category is IntrinsicCategory.CHARACTER) != is_character_length:
+            raise ValueError("character length selector must match intrinsic category")
+
+
+class TypeParameterKind(Enum):
+    KIND = "kind"
+    LENGTH = "length"
+
+
+@dataclass(frozen=True, slots=True)
+class AssumedTypeParameter:
+    """An assumed type-parameter actual in a permitted dummy context."""
+
+
+@dataclass(frozen=True, slots=True)
+class DeferredTypeParameter:
+    """A deferred type-parameter actual in a permitted allocatable/pointer context."""
+
+
+TypeParameterValue = ConstExpr | AssumedTypeParameter | DeferredTypeParameter
+
+
+@dataclass(frozen=True, slots=True)
+class TypeParameterActual:
+    parameter: EntityID
+    kind: TypeParameterKind
+    value: TypeParameterValue
+
+
+@dataclass(frozen=True, slots=True)
+class DerivedTypeExpr:
+    type_id: TypeID
+    polymorphic: bool
+    parameters: tuple[TypeParameterActual, ...]
+
+
+TypeExpr = IntrinsicTypeExpr | DerivedTypeExpr
+
+
 @dataclass(frozen=True, slots=True)
 class StorageID:
     owner: ScopeID
@@ -226,5 +497,5 @@ class BoundReference:
     targets: GuardedValue[EntityID]
     association_path: tuple[EntityID, ...]
     access_plan_id: PlanID | NoPlan
-    value_type: GuardedValue[TypeID]
-    object_type: GuardedValue[TypeID]
+    value_type: GuardedValue[TypeExpr]
+    object_type: GuardedValue[TypeExpr]

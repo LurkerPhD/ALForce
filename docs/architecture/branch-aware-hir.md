@@ -176,7 +176,7 @@ construct scope 包括 BLOCK、ASSOCIATE、SELECT TYPE/RANK、隐含 DO、statem
 
 声明类型与表达式使用不可变 `TypeExpr`、`ConstExpr`、`ShapeSpec`。表达式依赖 EntityID，输出名字后期由 NamePlan 投影。常量求值保存 symbolic 表达与必要的 guarded 数值结果，不把所有具名 kind 强制折成 4/8。
 
-`TypeExpr` 的封闭分支包括内建类型、具名派生类型、`TYPE(*)` assumed-type 和 `CLASS(*)` unlimited-polymorphic type。后两者没有 declared `TypeID` 或 declared type parameters，不能伪装成派生类型；`CLASS(t)` 则是带 `polymorphic=True` 的具名派生类型。`TYPE(*)` 与 `CLASS(*)` 分属不同分支：前者从 effective argument 取得动态类型及 type parameters，并且只能用于满足标准约束的 dummy data object，禁止 ALLOCATABLE、CODIMENSION、INTENT(OUT)、POINTER、VALUE 和 explicit-shape；后者保留由对象携带的动态类型身份。`ShapeSpec.form` 区分 explicit-shape、assumed-shape、assumed-size、deferred-shape 与 assumed-rank，`NoShape` 表示 scalar；codimension 仍由独立字段表达。封存时将 type、shape、role 的同域 guarded cases 一起校验，以此检查 `TYPE(*)` 的 dummy 属性、形状及 codimension 限制。
+`TypeExpr` 的封闭分支包括内建类型、具名派生类型、`TYPE(*)` assumed-type 和 `CLASS(*)` unlimited-polymorphic type。后两者没有 declared `TypeID` 或 declared type parameters，不能伪装成派生类型；`CLASS(t)` 则是带 `polymorphic=True` 的具名派生类型。`TYPE(*)` 与 `CLASS(*)` 分属不同分支：前者从 effective argument 取得动态类型及 type parameters，并且只能用于满足标准约束的 dummy data object，禁止 ALLOCATABLE、CODIMENSION、INTENT(OUT)、POINTER、VALUE 和 explicit-shape；后者保留由对象携带的动态类型身份。`ShapeSpec.form` 区分 explicit-shape、assumed-shape、assumed-size、deferred-shape 与 assumed-rank；`NoShape` 只表示已求解的 scalar；codimension 仍由独立字段表达。缺失、冲突或尚未求解的形状不是 `NoShape`，必须由外围 `GuardedValue` 的 missing/conflict/unknown 域表达，封存时不得将其当作 scalar。封存时将 type、shape、role 的同域 guarded cases 一起校验，以此检查 `TYPE(*)` 的 dummy 属性、形状及 codimension 限制。
 
 数据/过程、数组/substring、statement function、constructor/generic/operator/assignment 消歧在该层完成；lowering 不重做这些选择。
 
@@ -189,8 +189,8 @@ construct scope 包括 BLOCK、ASSOCIATE、SELECT TYPE/RANK、隐含 DO、statem
 | BoundDeclaration | EntityID、guard、Type/Shape、role、初始化、StorageID、NamePlanID、owner |
 | BoundReference | ReferenceID、源域、GuardedValue[EntityID]、关联路径、AccessPlanID、结果/对象类型 |
 | AccessPlan | 变量/array/section/substring/member/procedure 分类、组件 ID 路径、rank、bounds、descriptor、可写目标/别名 |
-| ProcedurePlan | 过程身份、owner/ENTRY、固定 ABI target、dummy source names/顺序、guarded formal slots、result、hidden slots、入口恢复 |
-| CallPlan | target/ProcedurePlanID、written actual→dummy、每个实际槽及转换、passed-object 有无/位置、hidden/result、native/pointer/dispatch 类别 |
+| ProcedurePlan | 过程身份、owner/ENTRY、固定 ABI target、dummy source names/顺序、guarded formal slots、result type/shape、hidden slots、入口恢复 |
+| CallPlan | target/ProcedurePlanID、written actual→dummy、每个实际槽及转换、passed-object 有无/位置、hidden/result type/shape、native/pointer/dispatch 类别 |
 | TypeLayout | TypeID、guard、parent alternatives、成员身份/源顺序/Type/Shape、bindings/generics/finals、size/alignment 状态 |
 | StoragePlan | owner、storage identity、生命周期、SAVE/DATA/BLOCK DATA、COMMON/EQUIV offset/alignment/别名、初始化动作 |
 | LifecyclePlan | 创建/入口/赋值/退出/RETURN/DEALLOCATE 的动作、对象路径、rank/循环、已定 final 调用及默认初始化 |
@@ -211,11 +211,17 @@ FormalSlot = (dummy_entity, source_position, representation,
               intent, optional, value_mode, presence_rule, entry_restore)
 ProcedurePlan = (procedure_entity, guard, tuple[GuardedValue[FormalSlot]],
                  result_protocol, hidden_bundles, abi_linkage, dependencies)
+ResultProtocolCore = (kind, entity, type: GuardedValue[TypeExpr], hidden_slots)
+ResultProtocol = (core: ResultProtocolCore,
+                  shape: GuardedValue[ShapeState])
 CallPlan = (operation_id, guard, GuardedValue[CorrelatedCallVariant])
 CorrelatedCallVariant = (target_identity, procedure_plan_id|ExternalContract,
                         tuple[ActualBinding], tuple[GuardedValue[ArgumentPlan]],
                         PassedObject|NoPassedObject, hidden_bundles,
-                        result_protocol, dependencies)
+                        CallResultProtocol, dependencies)
+CallResultProtocol = NoResult | CallValueResultProtocol
+CallValueResultProtocol = (core: ResultProtocolCore,
+                           shape: GuardedValue[ShapeState], dependencies)
 ActualBinding = (written_actual_id|SyntheticSiteID|AbsentActual,
                  dummy_entity, dummy_position)
 ArgumentPlan = (representation, adaptation_steps, prefix_actions,
@@ -225,7 +231,42 @@ LifecycleAction = (SyntheticSiteID, event, object_access_path, rank_loop,
                    GuardedValue[CallPlanID|DefaultInitAction|NoAction])
 ```
 
-`ExternalContract` 记录原有未定义接口策略或固定原生接口，不是空 ProcedurePlanID 后允许重新推断。隐藏 bundle 中的槽顺序、长度/descriptor 来源、存在域必须完整。`adaptation_steps` 为 ABI 层定义的枚举动作，不是供 lowering 任意解释的字符串脚本；copy-in/out、optional 转发和 descriptor 对象类别均在计划中决定。
+`ExternalContract` 记录原有未定义接口策略或固定原生接口，不是空 ProcedurePlanID 后允许重新推断；它必须显式携带 `result: ResultProtocol|NoResult`，结果类型、shape、hidden slots 与固定接口事实一致。隐藏 bundle 中的槽顺序、长度/descriptor 来源、存在域必须完整。`adaptation_steps` 为 ABI 层定义的枚举动作，不是供 lowering 任意解释的字符串脚本；copy-in/out、optional 转发和 descriptor 对象类别均在计划中决定。
+
+过程结果的 `shape` 不得由 `TypeExpr` 或 C++ array type 推断。`ProcedurePlan.result_protocol.shape` 保存定义侧声明的 guarded `ShapeState`；调用点的 result protocol 保存已按 `ActualBinding` 投影到调用域的 guarded shape。其 dimension bounds 仍引用 `ReferenceID`/`NodeID`，dummy 依赖通过同一 `CallPlan` 的 actual-to-dummy 绑定闭合；计划必须登记这些引用与依赖。这样 array result temporary 的 rank、bounds、descriptor form 与 ABI hidden result 来源在封存前确定，lowering 不读取 `array_result_shapes`、`array_result_dims` 或 callee HIR dimensions，也不把 callee dummy 名称渲染进 caller scope。
+
+Shape 的封闭值结构如下。guard 由外层 `GuardedValue[ShapeState]` 表示；每一个已知 case 都是完整且自洽的 `NoShape` 或 `ShapeSpec`。`NoShape` 是 resolved scalar。`ShapeSpec` 表示 array：`form` 是单一 shape class，`rank` 是 `KnownRank(n)` 或 `RuntimeRank(descriptor_entity)`；`dimensions` 在已知 rank 时恰有 `n` 项，assumed-rank 时为空，实际维度由 descriptor 在运行时携带。每个维度的上下界均是 tagged value，而不是 `None`、空字符串或依赖 C++ type 推断：
+
+```text
+ShapeState = NoShape | ShapeSpec
+RankValue = KnownRank(int) | RuntimeRank(EntityID)
+BoundExpression = (source: ReferenceID|NodeID,
+                   dependencies: tuple[EntityID|ReferenceID|PlanID, ...])
+FoldedBound = FoldedBoundValue(int) | NoFoldedBoundValue
+ExpressionBound = (expression: BoundExpression,
+                   folded: GuardedValue[FoldedBound])
+DefaultLowerBound = (value: 1)
+DescriptorBound = (entity: EntityID, dimension_position: int,
+                    side: LOWER|UPPER,
+                    source: ASSUMED_SHAPE|DEFERRED_SHAPE|ALLOCATABLE|POINTER)
+AssumedSizeUpperBound = (dimension_position: int)
+LowerBound = ExpressionBound | DefaultLowerBound | DescriptorBound
+UpperBound = ExpressionBound | DescriptorBound | AssumedSizeUpperBound
+DimensionPlan = (position: int, lower: GuardedValue[LowerBound],
+                 upper: GuardedValue[UpperBound],
+                 dependencies: tuple[EntityID|ReferenceID|PlanID, ...])
+ShapeSpec = (form: ShapeForm, rank: RankValue,
+             dimensions: tuple[DimensionPlan, ...],
+             codimensions: tuple[DimensionPlan, ...])
+```
+
+`ExpressionBound` 保留源表达式的 `ReferenceID`/`NodeID` 和完整 EntityID/PlanID 依赖；`folded` 是同一 shape guard 下可用的静态整数，或者显式 `NoFoldedBoundValue`。`DimensionPlan.dependencies` 是 lower/upper 引用依赖的并集，seal 还要核对该并集与表达式中实际引用一致。未折叠但运行期合法的规格表达式仍是有界表达式，不是 unknown。assumed-shape/deferred-shape/allocatable/pointer 的运行期上下界使用 `DescriptorBound`，引用其实体 descriptor 与维度位置；assumed-size 的最后上界必须是 `AssumedSizeUpperBound`，不能伪装成 descriptor 可查询 extent。省略的下界按 Fortran 默认值用 `DefaultLowerBound(1)` 表达。assumed-rank 使用 `RuntimeRank` 且没有静态维度项；它与 unknown rank 不同，前者是已知的语言语义，后者只能出现在 `GuardedValue.unknown` 域。
+
+每个 `DimensionPlan` 的 lower/upper guarded domains 必须覆盖其 containing shape case 的 guard；`ShapeSpec.form`、rank、维度数量与界限 tag 必须相容。outer shape cases 的 guards 在同一 source/compilation domain 中互斥且完整。所有 bound expression 引用及 descriptor EntityID 都必须出现在其所属 ShapeSpec/ResultProtocol 的 dependencies 中，并由 seal 验证存在、同 compilation、归属正确。source guard 上缺失、冲突或未知的声明 shape 维持为外层 GuardedValue 对应的 coverage 域，不能变成 `NoShape` 或空 dimensions。
+
+`ProcedurePlan.result_protocol` 保存定义域的 `ResultProtocolCore` 和 callee-scope shape；shape 表达式继续引用 callee dummy 的 EntityID。调用侧的 `CallValueResultProtocol` 只含一个 shape，且它是唯一被消费的调用域 shape。producer 使用同一 CallPlan 的 `ActualBinding` 将定义侧 shape 每个 bound dependency 中的 dummy EntityID 投影到 actual `ReferenceID`/`NodeID`；其它依赖（如 module PARAMETER）保留其 EntityID。投影后表达式、actual slots、result protocol 和 CallPlan dependencies 的 guards 取交集，结果 shape 覆盖该 call variant 的 guard。Seal 必须验证 CallValueResultProtocol 的 kind、entity、type 与 hidden ABI slots 在相同 guard 上等于目标 ProcedurePlan 或 ExternalContract 的定义侧 `ResultProtocolCore`；不得另存或消费定义域 shape，不得重解析 dummy 名称。对 deferred/assumed/runtime bounds，调用域 shape 保留 descriptor 来源而不是伪造静态 extent。`NoResult`/无结果的 call case 没有 shape 字段，不能用 `NoShape` 代替。
+
+`NoResult` 表示 subroutine/无值过程，没有 result shape。函数 scalar result 则有 `ResultProtocol.shape = NoShape`。`ExternalContract.result` 不因 `known_procedure = NoKnownProcedure` 而免除结果协议：外部 subroutine 明确使用 `NoResult`；外部 scalar function 显式提供 `NoShape`；外部 array function 必须提供其 guarded `ShapeSpec`、bounds 及 dependencies。无法从固定外部接口事实确定结果 shape 时，相关 coverage 留在 `missing`/`unknown` 并使 seal 失败；不得按“没有 shape”解释成 scalar。
 
 ### 6.2 public API
 

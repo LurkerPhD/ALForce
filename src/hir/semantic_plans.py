@@ -196,7 +196,7 @@ class BoundDeclaration:
     entity: EntityID
     guard: GuardID
     type_id: GuardedValue[TypeID]
-    shape: GuardedValue[ShapeSpec]
+    shape: GuardedValue[ShapeState]
     role: GuardedValue[EntityRole]
     owner: ScopeID
     initializer: GuardedValue[InitializerState]
@@ -240,6 +240,14 @@ class ShapeSpec:
     dimensions: tuple[DimensionPlan, ...]
     codimensions: tuple[DimensionPlan, ...]
     assumed_rank: GuardedValue[bool]
+
+
+@dataclass(frozen=True, slots=True)
+class NoShape:
+    """Explicitly records an entity with no array shape."""
+
+
+ShapeState = ShapeSpec | NoShape
 
 
 @dataclass(frozen=True, slots=True)

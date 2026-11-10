@@ -9,38 +9,173 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from enum import Enum
 from types import MappingProxyType
 
-from src.hir.semantic_values import GuardID, NodeID, OriginID, ScopeID
+from src.hir.semantic_values import (
+    FileID,
+    GuardID,
+    NodeID,
+    OriginID,
+    ScopeID,
+    SourceID,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class MacroEpochID:
+    event_origin: OriginID
+    predecessor: MacroEpochID | None
+
+
+@dataclass(frozen=True, slots=True)
+class ArmID:
+    conditional_origin: OriginID
+    source_index: int
+
+
+class SourceEventKind(Enum):
+    TEXT = "text"
+    IF = "if"
+    ELIF = "elif"
+    ELSE = "else"
+    ENDIF = "endif"
+    DEFINE = "define"
+    UNDEF = "undef"
+    INCLUDE = "include"
+
+
+class SourceNodeKind(Enum):
+    HIRUNIT = "HirUnit"
+    HIRSYMBOL = "HirSymbol"
+    HIRPARAM = "HirParam"
+    HIRENTRY = "HirEntry"
+    HIRDIM = "HirDim"
+    HIRSTMT = "HirStmt"
+    HIRASSIGNMENT = "HirAssignment"
+    HIRCALLARG = "HirCallArg"
+    HIRCALL = "HirCall"
+    HIRIF = "HirIf"
+    HIRELSEIF = "HirElseIf"
+    HIRARITHMETICIF = "HirArithmeticIf"
+    HIRDOLOOP = "HirDoLoop"
+    HIRGOTO = "HirGoto"
+    HIRRETURN = "HirReturn"
+    HIRSTOP = "HirStop"
+    HIRCONTINUE = "HirContinue"
+    HIRCPPDIRECTIVE = "HirCppDirective"
+    HIROMPDIRECTIVE = "HirOmpDirective"
+    HIRDECLARATION = "HirDeclaration"
+    HIRSTRUCTUREMEMBER = "HirStructureMember"
+    HIRSTRUCTUREBINDING = "HirStructureBinding"
+    HIRSTRUCTUREDEF = "HirStructureDef"
+    HIRINTERFACEBLOCK = "HirInterfaceBlock"
+    HIRUSESTMT = "HirUseStmt"
+    HIRBLOCKEND = "HirBlockEnd"
+    HIRCYCLE = "HirCycle"
+    HIREXIT = "HirExit"
+    HIRSELECTCASE = "HirSelectCase"
+    HIRCASE = "HirCase"
+    HIRSELECTTYPE = "HirSelectType"
+    HIRTYPEBRANCH = "HirTypeBranch"
+    HIRCASESELECTOR = "HirCaseSelector"
+    HIRIOSTMT = "HirIoStmt"
+    HIRFORMAT = "HirFormat"
+    HIRDATASTMT = "HirDataStmt"
+    HIRDATAPAIR = "HirDataPair"
+    HIRCRAYPOINTERPAIR = "HirCrayPointerPair"
+    HIRCRAYPOINTERSTMT = "HirCrayPointerStmt"
+    HIREQUIVMEMBER = "HirEquivMember"
+    HIREQUIVSTMT = "HirEquivStmt"
+    HIRALLOCATE = "HirAllocate"
+    HIRALLOCATION = "HirAllocation"
+    HIRDEALLOCATE = "HirDeallocate"
+    HIRWHERE = "HirWhere"
+    HIRELSEWHERE = "HirElsewhere"
+    HIRFORALLINDEX = "HirForallIndex"
+    HIRFORALL = "HirForall"
+    HIRPOINTERASSIGNMENT = "HirPointerAssignment"
+    HIRNULLIFY = "HirNullify"
+    HIREXPR = "HirExpr"
+    HIRLITERAL = "HirLiteral"
+    HIRVARIABLE = "HirVariable"
+    HIRARRAYREF = "HirArrayRef"
+    HIRSUBSTRINGREF = "HirSubstringRef"
+    HIRBINARYOP = "HirBinaryOp"
+    HIRUNARYOP = "HirUnaryOp"
+    HIRFUNCTIONCALL = "HirFunctionCall"
+    HIRMEMBERACCESS = "HirMemberAccess"
+    HIRIMPLIEDDO = "HirImpliedDo"
+    HIRARRAYCONSTRUCTOR = "HirArrayConstructor"
+
+
+@dataclass(frozen=True, slots=True)
+class SourceToken:
+    spelling: str
+    origin: OriginID
+    macro_epoch: MacroEpochID
+
+
+@dataclass(frozen=True, slots=True)
+class SourceChild:
+    node_id: NodeID
+
+
+@dataclass(frozen=True, slots=True)
+class SourceAlternative:
+    arm_id: ArmID
+    guard: GuardID
+    items: tuple[SourceItem, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class SourceChoice:
+    alternatives: tuple[SourceAlternative, ...]
+    continuation_key: tuple[str | int, ...]
+
+
+SourceItem = SourceToken | SourceChild | SourceChoice
 
 
 @dataclass(frozen=True, slots=True)
 class SourceField:
+    field_key: tuple[str | int, ...]
     name: str
-    value: str
-    child_ids: tuple[NodeID, ...]
+    items: tuple[SourceItem, ...]
 
 
 @dataclass(frozen=True, slots=True)
 class SourceNode:
     node_id: NodeID
-    kind: str
+    kind: SourceNodeKind
     origin: OriginID
-    scope: ScopeID
+    scope: ScopeID | None
     source_guard: GuardID
     fields: tuple[SourceField, ...]
 
 
 @dataclass(frozen=True, slots=True)
+class SourceEvent:
+    origin: OriginID
+    kind: SourceEventKind
+    guard: GuardID
+    macro_epoch: MacroEpochID
+    tokens: tuple[SourceToken, ...]
+    arm_id: ArmID | None
+    include_file: FileID | None
+
+
+@dataclass(frozen=True, slots=True)
 class SourceFile:
-    file_key: tuple[str | int, ...]
+    file_id: FileID
     origins: tuple[OriginID, ...]
     root_nodes: tuple[NodeID, ...]
+    events: tuple[SourceEvent, ...]
 
 
 @dataclass(frozen=True, slots=True)
 class SourceProgram:
-    compilation_key: tuple[str | int, ...]
+    source_id: SourceID
     files: tuple[SourceFile, ...]
     nodes: tuple[SourceNode, ...]
     root_scopes: tuple[ScopeID, ...]

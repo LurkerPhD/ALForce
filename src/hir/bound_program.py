@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from src.hir.semantic_plans import (
     AccessPlan,
+    BoundDeclaration,
     CallPlan,
     ExportPlan,
     IOPlan,
@@ -17,9 +18,11 @@ from src.hir.semantic_plans import (
 )
 from src.hir.semantic_values import (
     BoundReference,
+    CompilationID,
     EntityID,
     PlanID,
     ReferenceID,
+    StorageID,
     TypeID,
 )
 
@@ -31,22 +34,22 @@ class MissingBoundRecord(KeyError):
 @dataclass(frozen=True, slots=True)
 class BoundEntity:
     entity_id: EntityID
-    facts: tuple[tuple[str, str], ...]
+    declarations: tuple[BoundDeclaration, ...]
 
 
-PlanRecord = (
-    AccessPlan | CallPlan | ExportPlan | IOPlan | LifecyclePlan | NamePlan
-    | ProcedurePlan | StoragePlan | TypeLayout
-)
+PlanRecord = AccessPlan | CallPlan | ExportPlan | IOPlan | LifecyclePlan | ProcedurePlan
 
 
 @dataclass(frozen=True, slots=True)
 class BoundProgram:
-    compilation_key: tuple[str | int, ...]
+    compilation_id: CompilationID
     entities: tuple[BoundEntity, ...]
     references: tuple[tuple[ReferenceID, BoundReference], ...]
     operations: tuple[tuple[PlanID, PlanRecord], ...]
     layouts: tuple[TypeLayout, ...]
+    storage: tuple[StoragePlan, ...]
+    names: tuple[NamePlan, ...]
+    exports: tuple[tuple[PlanID, ExportPlan], ...]
 
     def entity(self, entity_id: EntityID) -> BoundEntity:
         for entity in self.entities:
@@ -71,3 +74,21 @@ class BoundProgram:
             if layout.type_id == type_id:
                 return layout
         raise MissingBoundRecord(type_id)
+
+    def storage_plan(self, storage_id: StorageID) -> StoragePlan:
+        for plan in self.storage:
+            if plan.storage_id == storage_id:
+                return plan
+        raise MissingBoundRecord(storage_id)
+
+    def names_for(self, entity_id: EntityID) -> tuple[NamePlan, ...]:
+        matches = tuple(name for name in self.names if name.entity == entity_id)
+        if not matches:
+            raise MissingBoundRecord(entity_id)
+        return matches
+
+    def export_plan(self, plan_id: PlanID) -> ExportPlan:
+        for key, value in self.exports:
+            if key == plan_id:
+                return value
+        raise MissingBoundRecord(plan_id)

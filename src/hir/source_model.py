@@ -257,6 +257,11 @@ def validate_source_node_schema(node: SourceNode) -> None:
     """Reject missing, extra, or reordered syntax fields for a node kind."""
     expected = SOURCE_NODE_REGISTRY[node.kind]
     actual = tuple(field.name for field in node.fields)
+    if len(expected) != len(set(expected)) or len(actual) != len(set(actual)):
+        raise ValueError(
+            f"source node schema contains duplicate fields for {node.kind.value}: "
+            f"expected={expected}, actual={actual}"
+        )
     if actual != expected:
         raise ValueError(
             f"source node schema mismatch for {node.kind.value}: "
@@ -272,7 +277,12 @@ def validate_source_node_registry(
     """Reject unregistered grammar kinds and omitted or orphaned field names."""
     registered_kinds = set(registry)
     used_fields = {field for fields in registry.values() for field in fields}
-    if registered_kinds != discovered_kinds or used_fields != declared_fields:
+    duplicate_fields = {
+        kind: tuple(field for index, field in enumerate(fields) if field in fields[:index])
+        for kind, fields in registry.items()
+        if len(fields) != len(set(fields))
+    }
+    if registered_kinds != discovered_kinds or used_fields != declared_fields or duplicate_fields:
         def kind_name(kind: SourceNodeKind) -> str:
             return getattr(kind, "value", repr(kind))
 
@@ -283,7 +293,8 @@ def validate_source_node_registry(
             f"unregistered_kinds={sorted(kind_name(k) for k in discovered_kinds - registered_kinds)}, "
             f"stale_kinds={sorted(kind_name(k) for k in registered_kinds - discovered_kinds)}, "
             f"unregistered_fields={sorted(field_name(f) for f in declared_fields - used_fields)}, "
-            f"stale_fields={sorted(field_name(f) for f in used_fields - declared_fields)}"
+            f"stale_fields={sorted(field_name(f) for f in used_fields - declared_fields)}, "
+            f"duplicate_fields={{{', '.join(f'{kind_name(kind)}: {[field_name(f) for f in fields]}' for kind, fields in duplicate_fields.items())}}}"
         )
 
 

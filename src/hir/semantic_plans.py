@@ -303,6 +303,8 @@ class ProcedurePlan:
     guard: GuardID
     entry_entities: tuple[GuardedValue[EntityID], ...]
     formal_slots: tuple[GuardedValue[FormalSlot], ...]
+    hidden_slots: tuple[GuardedValue[HiddenSlot], ...]
+    dependencies: tuple[PlanID, ...]
     result: GuardedValue[ProcedureResult]
     linkage: LinkageKind
     fixed_abi_name: str

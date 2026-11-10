@@ -9,12 +9,14 @@ import importlib
 import pathlib
 import typing
 
+import pytest
+
 SRC = pathlib.Path(__file__).resolve().parents[2] / "src"
 
 
 def test_source_registry_covers_every_legacy_hir_node_and_field():
     from src.hir import nodes
-    from src.hir.source_model import SOURCE_NODE_REGISTRY
+    from src.hir.source_model import SOURCE_NODE_REGISTRY, validate_source_node_registry
 
     actual = {
         name: tuple(field.name for field in dataclasses.fields(value))
@@ -22,7 +24,27 @@ def test_source_registry_covers_every_legacy_hir_node_and_field():
         if isinstance(value, type) and dataclasses.is_dataclass(value)
         and name.startswith("Hir")
     }
-    assert SOURCE_NODE_REGISTRY == actual
+    validate_source_node_registry(SOURCE_NODE_REGISTRY, actual)
+
+
+@pytest.mark.parametrize("omission", ["class", "field"])
+def test_source_registry_gate_rejects_an_unregistered_node_or_field(omission):
+    from src.hir import nodes
+    from src.hir.source_model import SOURCE_NODE_REGISTRY, validate_source_node_registry
+
+    discovered = {
+        name: tuple(field.name for field in dataclasses.fields(value))
+        for name, value in vars(nodes).items()
+        if isinstance(value, type) and dataclasses.is_dataclass(value)
+        and name.startswith("Hir")
+    }
+    if omission == "class":
+        discovered["HirUnregisteredProbe"] = ("node_id", "source_guard")
+    else:
+        name = next(iter(discovered))
+        discovered[name] += ("unregistered_probe_field",)
+    with pytest.raises(ValueError, match="registry mismatch"):
+        validate_source_node_registry(SOURCE_NODE_REGISTRY, discovered)
 
 
 def test_emission_context_has_only_frozen_output_capabilities():

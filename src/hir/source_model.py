@@ -1,0 +1,131 @@
+"""Frozen source structure contracts and a closed legacy-node inventory.
+
+The registry is transitional input to the branch-aware SourceProgram bridge:
+all current typed HIR node classes and their fields must be explicitly listed.
+New source node classes will replace these names as source parsing migrates.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from types import MappingProxyType
+
+from src.hir.semantic_values import GuardID, NodeID, OriginID, ScopeID
+
+
+@dataclass(frozen=True, slots=True)
+class SourceField:
+    name: str
+    value: str
+    child_ids: tuple[NodeID, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class SourceNode:
+    node_id: NodeID
+    kind: str
+    origin: OriginID
+    scope: ScopeID
+    source_guard: GuardID
+    fields: tuple[SourceField, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class SourceFile:
+    file_key: tuple[str | int, ...]
+    origins: tuple[OriginID, ...]
+    root_nodes: tuple[NodeID, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class SourceProgram:
+    compilation_key: tuple[str | int, ...]
+    files: tuple[SourceFile, ...]
+    nodes: tuple[SourceNode, ...]
+    root_scopes: tuple[ScopeID, ...]
+
+
+# Exhaustive schema generated from the master baseline's dataclass declaration
+# order. A new HIR dataclass/field changes the live set and fails the contract.
+SOURCE_NODE_REGISTRY = MappingProxyType({
+    'HirUnit': ('kind', 'name', 'source_file', 'file_id', 'params', 'return_type', 'result_name', 'is_elemental', 'is_pure', 'is_bind_c', 'bind_c_name', 'private_default', 'private_names', 'public_names', 'body', 'contains', 'entries', 'module_scope', 'ancestor_module', 'parent_submodule'),
+    'HirSymbol': ('name', 'cpp_name', 'cpp_type', 'fortran_type', 'storage_class', 'is_parameter', 'is_save', 'is_common', 'common_name', 'common_offset', 'is_equivalence', 'equiv_base', 'equiv_offset', 'is_external', 'is_f90_pointer', 'is_f90_target', 'is_polymorphic', 'is_allocatable', 'intent', 'is_public', 'is_private', 'is_procedure', 'is_cray_pointee', 'cray_pointer_name', 'is_assumed_char', 'is_array', 'dimensions', 'is_dummy', 'is_optional', 'used_as_function', 'used_as_variable', 'is_stmt_func', 'stmt_func_params', 'proc_interface', 'proc_result_type', 'is_proc_pointer', 'is_intrinsic_name', 'is_bind_c', 'bind_c_name', 'is_elemental', 'init_value', 'init_value_str'),
+    'HirParam': ('name', 'cpp_type', 'is_alternate_return', 'is_assumed_char', 'is_optional', 'is_value', 'is_polymorphic', 'is_proc_pointer', 'is_allocatable', 'is_f90_pointer'),
+    'HirEntry': ('name', 'params', 'body_index', 'result_name'),
+    'HirDim': ('lower', 'upper', 'dim_expr', 'lower_expr', 'upper_expr', 'assumed_rank'),
+    'HirStmt': ('label', 'source_loc', 'compiled', 'expansion_of', 'expansion_temp'),
+    'HirAssignment': ('label', 'source_loc', 'compiled', 'expansion_of', 'expansion_temp', 'target', 'value', 'is_stmt_func', 'is_assign_stmt', 'via_associate_alias'),
+    'HirCallArg': ('expr', 'arg_abi', 'char_len', 'poly_rank', 'poly_assumed_rank', 'parenthesized', 'by_val'),
+    'HirCall': ('label', 'source_loc', 'compiled', 'expansion_of', 'expansion_temp', 'name', 'args', 'alt_return_labels', 'keyword_args', 'called_via', 'module_owner', 'binding_module', 'is_defined_assignment'),
+    'HirIf': ('label', 'source_loc', 'compiled', 'expansion_of', 'expansion_temp', 'condition', 'then_body', 'else_if_blocks', 'else_body', 'endif_label'),
+    'HirElseIf': ('label', 'source_loc', 'compiled', 'expansion_of', 'expansion_temp', 'condition', 'body'),
+    'HirArithmeticIf': ('label', 'source_loc', 'compiled', 'expansion_of', 'expansion_temp', 'condition', 'neg_label', 'zero_label', 'pos_label'),
+    'HirDoLoop': ('label', 'source_loc', 'compiled', 'expansion_of', 'expansion_temp', 'var_name', 'start', 'end', 'step', 'body', 'is_do_while', 'while_condition', 'terminal_label', 'construct_name'),
+    'HirGoto': ('label', 'source_loc', 'compiled', 'expansion_of', 'expansion_temp', 'target_label', 'is_computed', 'computed_labels', 'computed_expr', 'is_assigned', 'label_variable'),
+    'HirReturn': ('label', 'source_loc', 'compiled', 'expansion_of', 'expansion_temp', 'alternate_index', 'alternate_var'),
+    'HirStop': ('label', 'source_loc', 'compiled', 'expansion_of', 'expansion_temp', 'message', 'code_expr'),
+    'HirContinue': ('label', 'source_loc', 'compiled', 'expansion_of', 'expansion_temp'),
+    'HirCppDirective': ('label', 'source_loc', 'compiled', 'expansion_of', 'expansion_temp', 'text'),
+    'HirOmpDirective': ('label', 'source_loc', 'compiled', 'expansion_of', 'expansion_temp', 'payload'),
+    'HirDeclaration': ('label', 'source_loc', 'compiled', 'expansion_of', 'expansion_temp', 'var_type', 'kind', 'kind_name', 'kind_inquiry', 'kind_expr', 'length', 'length_name', 'length_inquiry', 'length_expr', 'length_deferred', 'is_meta', 'selector_parenthesized', 'value_temp', 'variables', 'common_name', 'implicit_rules', 'attributes'),
+    'HirStructureMember': ('name', 'var_type', 'kind', 'kind_name', 'char_len', 'length_name', 'length_inquiry', 'length_expr', 'dimension', 'initial_value', 'is_pointer', 'is_allocatable', 'is_polymorphic', 'nopass', 'pass_arg'),
+    'HirStructureBinding': ('name', 'target', 'nopass', 'pass_arg', 'generics', 'iface', 'deferred'),
+    'HirStructureDef': ('label', 'source_loc', 'compiled', 'expansion_of', 'expansion_temp', 'name', 'members', 'bindings', 'finals', 'extends', 'access', 'module'),
+    'HirInterfaceBlock': ('label', 'source_loc', 'compiled', 'expansion_of', 'expansion_temp', 'name', 'procedures', 'module_procedures', 'bind_c_names', 'bind_c_params', 'bind_c_result', 'proc_return_types', 'proc_result_dims', 'proc_param_types', 'proc_param_ranks', 'proc_param_lengths', 'proc_param_dims', 'proc_params'),
+    'HirUseStmt': ('label', 'source_loc', 'compiled', 'expansion_of', 'expansion_temp', 'module_name', 'only_flag', 'rename_pairs'),
+    'HirBlockEnd': ('label', 'source_loc', 'compiled', 'expansion_of', 'expansion_temp', 'variables'),
+    'HirCycle': ('label', 'source_loc', 'compiled', 'expansion_of', 'expansion_temp', 'construct_name'),
+    'HirExit': ('label', 'source_loc', 'compiled', 'expansion_of', 'expansion_temp', 'construct_name'),
+    'HirSelectCase': ('label', 'source_loc', 'compiled', 'expansion_of', 'expansion_temp', 'expression', 'cases', 'default_body', 'end_label'),
+    'HirCase': ('label', 'source_loc', 'compiled', 'expansion_of', 'expansion_temp', 'selectors', 'body'),
+    'HirSelectType': ('label', 'source_loc', 'compiled', 'expansion_of', 'expansion_temp', 'selector', 'name', 'bind_name', 'is_rank', 'branches', 'default_body'),
+    'HirTypeBranch': ('label', 'source_loc', 'compiled', 'expansion_of', 'expansion_temp', 'kind', 'spec', 'rank', 'body', 'decided', 'undecidable', 'dynamic', 'tag_expr', 'tag_kind', 'guard_cpp_type'),
+    'HirCaseSelector': ('is_default', 'low', 'high'),
+    'HirIoStmt': ('label', 'source_loc', 'compiled', 'expansion_of', 'expansion_temp', 'io_type', 'unit', 'fmt', 'fmt_label', 'fmt_expr', 'rec', 'pos', 'io_list', 'internal_file', 'file', 'file_expr', 'status', 'status_expr', 'access', 'access_expr', 'form', 'form_expr', 'recl', 'action', 'action_expr', 'position', 'position_expr', 'delim', 'delim_expr', 'sign', 'sign_expr', 'decimal', 'decimal_expr', 'pad', 'pad_expr', 'blank', 'blank_expr', 'err_label', 'end_label', 'iostat_var', 'iomsg_var', 'exist_var', 'opened_var', 'named_var', 'number_var', 'recl_var', 'nextrec_var', 'name_var', 'sequential_var', 'direct_var', 'access_var', 'blank_var', 'formatted_var', 'form_var', 'pos_var', 'size_var', 'action_var', 'position_var', 'delim_var', 'pad_var', 'unformatted_var', 'stream_var', 'iolength_var', 'newunit', 'advance', 'eor_label', 'size_out_var', 'nml_group', 'namelist_vars'),
+    'HirFormat': ('label', 'source_loc', 'compiled', 'expansion_of', 'expansion_temp', 'format_string', 'runtime_fmt', 'string_lits'),
+    'HirDataStmt': ('label', 'source_loc', 'compiled', 'expansion_of', 'expansion_temp', 'pairs'),
+    'HirDataPair': ('target', 'target_offset', 'target_designator', 'target_substr_lo', 'target_substr_hi', 'target_substr_is_window', 'value', 'array_values'),
+    'HirCrayPointerPair': ('pointer_name', 'pointee_name', 'pointee_dims'),
+    'HirCrayPointerStmt': ('label', 'source_loc', 'compiled', 'expansion_of', 'expansion_temp', 'pairs'),
+    'HirEquivMember': ('name', 'indices', 'offset', 'substr_start', 'substr_end'),
+    'HirEquivStmt': ('label', 'source_loc', 'compiled', 'expansion_of', 'expansion_temp', 'groups'),
+    'HirAllocate': ('label', 'source_loc', 'compiled', 'expansion_of', 'expansion_temp', 'allocations', 'stat_var', 'source', 'mold', 'errmsg'),
+    'HirAllocation': ('name', 'shape', 'target', 'char_len', 'alloc_type'),
+    'HirDeallocate': ('label', 'source_loc', 'compiled', 'expansion_of', 'expansion_temp', 'names', 'targets', 'stat_var', 'errmsg'),
+    'HirWhere': ('label', 'source_loc', 'compiled', 'expansion_of', 'expansion_temp', 'mask', 'body', 'elsewhere'),
+    'HirElsewhere': ('label', 'source_loc', 'compiled', 'expansion_of', 'expansion_temp', 'mask', 'body'),
+    'HirForallIndex': ('var', 'start', 'end', 'step'),
+    'HirForall': ('label', 'source_loc', 'compiled', 'expansion_of', 'expansion_temp', 'indices', 'mask', 'body'),
+    'HirPointerAssignment': ('label', 'source_loc', 'compiled', 'expansion_of', 'expansion_temp', 'pointer_name', 'target', 'is_array', 'array_bounds', 'pointer_lower_bound', 'pointer_target'),
+    'HirNullify': ('label', 'source_loc', 'compiled', 'expansion_of', 'expansion_temp', 'targets'),
+    'HirExpr': ('cpp_type', 'source_loc', 'parenthesized'),
+    'HirLiteral': ('cpp_type', 'source_loc', 'parenthesized', 'value', 'lit_type', 'kind', 'kind_name', 'boz'),
+    'HirVariable': ('cpp_type', 'source_loc', 'parenthesized', 'name', 'via_assoc'),
+    'HirArrayRef': ('cpp_type', 'source_loc', 'parenthesized', 'name', 'indices'),
+    'HirSubstringRef': ('cpp_type', 'source_loc', 'parenthesized', 'name', 'start', 'end', 'step', 'indices', 'target', 'via_pointer', 'elem_substr_section'),
+    'HirBinaryOp': ('cpp_type', 'source_loc', 'parenthesized', 'op', 'left', 'right'),
+    'HirUnaryOp': ('cpp_type', 'source_loc', 'parenthesized', 'op', 'operand'),
+    'HirFunctionCall': ('cpp_type', 'source_loc', 'parenthesized', 'name', 'args', 'is_intrinsic', 'cpp_intrinsic_name', 'keyword_args', 'generic_undetermined', 'module_owner'),
+    'HirMemberAccess': ('cpp_type', 'source_loc', 'parenthesized', 'target', 'member', 'indices', 'via_pointer', 'part_ref_of_array', 'inherited_chain', 'part_ref_subscript_in_component', 'parent_view_tag', 'bound_target', 'bound_nopass', 'keyword_args', 'has_subscript', 'declared_cpp_type'),
+    'HirImpliedDo': ('cpp_type', 'source_loc', 'parenthesized', 'body', 'var', 'start', 'end', 'step'),
+    'HirArrayConstructor': ('cpp_type', 'source_loc', 'parenthesized', 'elements', 'type_spec', 'type_spec_len'),
+})
+
+
+def validate_source_node_registry(
+    registry: Mapping[str, tuple[str, ...]],
+    discovered: Mapping[str, tuple[str, ...]],
+) -> None:
+    """Reject any node class or dataclass field absent from the registry."""
+    if dict(registry) != dict(discovered):
+        missing = sorted(set(discovered) - set(registry))
+        stale = sorted(set(registry) - set(discovered))
+        changed = sorted(
+            name for name in set(registry) & set(discovered)
+            if registry[name] != discovered[name]
+        )
+        raise ValueError(
+            "source node registry mismatch: "
+            f"unregistered={missing}, stale={stale}, field_mismatch={changed}"
+        )

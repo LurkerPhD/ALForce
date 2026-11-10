@@ -330,7 +330,7 @@ def test_core_record_payload_fields_cover_the_specification():
     assert typing.get_args(guarded_hidden_slot) == (HiddenSlot,)
     dependencies = procedure_hints["dependencies"]
     assert typing.get_origin(dependencies) is tuple
-    assert typing.get_args(dependencies) == (PlanID,)
+    assert typing.get_args(dependencies) == (PlanID, Ellipsis)
     result_hidden_slots = typing.get_type_hints(ResultProtocol)["hidden_slots"]
     assert typing.get_origin(result_hidden_slots) is tuple
     assert typing.get_args(result_hidden_slots) == (HiddenSlot,)
@@ -407,3 +407,6 @@ def test_source_program_core_is_ordered_syntax_with_no_semantic_node_payloads():
     validate_source_node_schema(node)
     with pytest.raises(ValueError, match="source node schema mismatch"):
         validate_source_node_schema(SourceNode(None, kind, None, GuardID(()), fields[:-1]))
+    duplicate_fields = fields + (fields[0],)
+    with pytest.raises(ValueError, match="duplicate fields"):
+        validate_source_node_schema(SourceNode(None, kind, None, GuardID(()), duplicate_fields))

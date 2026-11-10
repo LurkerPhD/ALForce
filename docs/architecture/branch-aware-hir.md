@@ -81,8 +81,13 @@
 | EntityID | 实体种类、定义 ScopeID、建立 DeclarationID/头部 anchor |
 | ReferenceID | owner、语法 NodeID、引用字段位置；复制保留源 ID，另有 OutputInstanceID |
 | OperationID | 语法 NodeID、操作种类、源内子操作位置 |
+| SourceLabelID | caller ScopeID、定义该 label 的语句 NodeID、该 scope 内的源 label number；label number 是局部拼写组成，不可单独作 identity |
+| ExternalTargetID | 结构键见 §6.1 的 `ExternalTargetIdentity` tagged cases |
+| FallbackSlotBudgetID | ExternalTargetID、source guard、`FallbackBudgetKind`；不使用裸过程名或输出符号名 |
 | TypeID / StorageID | 定义实体/建立声明和必要结构参数；不含 C++ 拼写 |
 | PlanID | OperationID 或过程实体 ID、计划种类 |
+
+`SourceLabelID` 的结构键为表中所列三元组；§6.1 只规定它如何与 alternate-return actual/continuation 关联，不建立第二种 label identity。`CallSlotOrdinal` 是零起始、满足 `n >= 0` 的 tuple 位置；`PhysicalArgumentPosition` 是一基、满足 `n >= 1` 的 ABI 位置。
 
 CPP 条件组不是 Fortran scope。同显示名的不同文件、host、contained、BLOCK 或 interface body 必须有不同 ScopeID。互斥的整单元定义有不同 UnitVariantID。
 
@@ -207,33 +212,63 @@ Bound node 含 `NodeID`、结构化语法、源 guard 和对应记录 ID。不�
 ```text
 BoundExpr = (NodeID, source_guard, value_type: GuardedValue[TypeID],
              object_type: GuardedValue[TypeID], value_category, AccessPlanID|OperationID)
-FormalSlot = (dummy_entity, source_position, representation,
-              intent, optional, value_mode, presence_rule, entry_restore)
+FormalSlot = DataDummyFormal | ProcedureDummyFormal | AlternateReturnFormal
+DataDummyFormal = (dummy_entity, source_position, representation, intent,
+                   optional, value_mode, presence_rule, entry_restore)
+ProcedureDummyFormal = (dummy_entity, source_position, procedure_interface,
+                        optional, value_mode, presence_rule, entry_restore)
+AlternateReturnFormal = (dummy_entity, source_position,
+                         alternate_return_index: PositiveOrdinal)
 ProcedurePlan = (procedure_entity, guard, tuple[GuardedValue[FormalSlot]],
-                 result_protocol, hidden_bundles, abi_linkage, dependencies)
+                 result_protocol: ResultProtocol|NoResult, hidden_bundles,
+                 fixed_abi_target: FixedABITarget, dependencies)
 ResultProtocolCore = (kind, entity, type: GuardedValue[TypeExpr], hidden_slots)
 ResultProtocol = (core: ResultProtocolCore,
                   shape: GuardedValue[ShapeState])
 CallPlan = (operation_id, guard, GuardedValue[CorrelatedCallVariant])
 CorrelatedCallVariant = (target_identity, procedure_plan_id|ExternalContract,
-                        tuple[ActualBinding], tuple[GuardedValue[ArgumentPlan]],
+                        tuple[GuardedValue[CallArgumentSlot]],
                         PassedObject|NoPassedObject, hidden_bundles,
-                        CallResultProtocol, dependencies)
+                        CallResultProtocol, CallContinuation, dependencies)
 CallResultProtocol = NoResult | CallValueResultProtocol
 CallValueResultProtocol = (core: ResultProtocolCore,
                            shape: GuardedValue[ShapeState], dependencies)
-ActualBinding = (written_actual_id|SyntheticSiteID|AbsentActual,
-                 dummy_entity, dummy_position)
+CallArgumentBinding = DummyActualBinding(actual_id: NodeID|SyntheticSiteID,
+                        dummy_entity, dummy_position)
+                    | AbsentDummyBinding(dummy_entity, dummy_position)
+                    | OpaqueExternalActualBinding(actual_id: NodeID|SyntheticSiteID,
+                        external_target_id, source_position)
+                    | AlternateReturnBinding(source_label_id, dummy_entity,
+                        dummy_position, alternate_return_index: PositiveOrdinal)
+                    | OpaquePaddingBinding(OpaquePaddingSlot)
+CallArgumentSlot = (binding: CallArgumentBinding,
+                    argument_plan: ArgumentPlanPresence)
+ArgumentPlanPresence = PlannedArgument(GuardedValue[ArgumentPlan])
+                     | NoArgumentPlan
+CallContinuation = NormalContinuation
+                  | AlternateReturnDispatch(tuple[AlternateReturnDispatchEntry])
+AlternateReturnDispatchEntry = (call_argument_slot_position: CallSlotOrdinal,
+                                alternate_return_index: PositiveOrdinal,
+                                source_label_id: SourceLabelID)
 ArgumentPlan = (representation, adaptation_steps, prefix_actions,
                 expression_access, suffix_copyback, temporary_lifetime)
-PassedObject = (object_access_id, dummy_position, ArgumentPlan)
+PassedObject = (call_argument_slot_position: CallSlotOrdinal,
+                object_access_id, dummy_position)
 LifecycleAction = (SyntheticSiteID, event, object_access_path, rank_loop,
                    GuardedValue[CallPlanID|DefaultInitAction|NoAction])
 ```
 
 `ExternalContract` 记录原有未定义接口策略或固定原生接口，不是空 ProcedurePlanID 后允许重新推断；它必须显式携带 `result: ResultProtocol|NoResult`，结果类型、shape、hidden slots 与固定接口事实一致。隐藏 bundle 中的槽顺序、长度/descriptor 来源、存在域必须完整。`adaptation_steps` 为 ABI 层定义的枚举动作，不是供 lowering 任意解释的字符串脚本；copy-in/out、optional 转发和 descriptor 对象类别均在计划中决定。
 
-过程结果的 `shape` 不得由 `TypeExpr` 或 C++ array type 推断。`ProcedurePlan.result_protocol.shape` 保存定义侧声明的 guarded `ShapeState`；调用点的 result protocol 保存已按 `ActualBinding` 投影到调用域的 guarded shape。其 dimension bounds 仍引用 `ReferenceID`/`NodeID`，dummy 依赖通过同一 `CallPlan` 的 actual-to-dummy 绑定闭合；计划必须登记这些引用与依赖。这样 array result temporary 的 rank、bounds、descriptor form 与 ABI hidden result 来源在封存前确定，lowering 不读取 `array_result_shapes`、`array_result_dims` 或 callee HIR dimensions，也不把 callee dummy 名称渲染进 caller scope。
+`LinkageDomain` 是封闭值：`FortranExternalLinkage`、`BindCLinkage(bind_c_label: GuardedValue[ConstExpr])`、`NativeModuleLinkage(module_entity: EntityID)`。`ExternalTargetAnchor=ExternalDeclarationAnchor(DeclarationID)|TargetReferenceAnchor(ReferenceID)`。`ExternalTargetIdentity = ResolvedExternalProcedure(EntityID) | BindCExternal(DeclarationID, LinkageDomain) | ScopedExternalSymbol(FileID, ScopeID, ExternalTargetAnchor, LinkageDomain)`，且 `ExternalTargetID=(CompilationID, LinkageDomain, ExternalTargetIdentity)`。最后一种只在关联闭包已证明这些站点指向同一外部链接实体时共享；若两个候选不能唯一判同一 target，必须保留不同 identity/guard 或在 seal 前报冲突，不按同名合并。`FixedABITarget=(CompilationID, LinkageDomain, calling_convention: FortranProcedureABI|BindCABI, return_convention: VoidSubroutine|AlternateReturnIndex|ValueResult|HiddenResultSlot)`；这些 tag 和其 guard 在 ABI configuration 中固定。`FortranProcedureABI` 的 `AlternateReturnIndex` 返还一个整数分支 index；它不同于 `ValueResult` 和 `HiddenResultSlot`，且只适用于带 AlternateReturnFormal 的 subroutine。`NonNegativeSlotCount` 是满足 `n >= 0` 的整数值；`PositiveOrdinal` 是满足 `n >= 1` 的整数值。`FallbackBudgetKind=NoKnownFormalsOpaqueABI|KnownFormalsOpaqueABI`。
+
+`ExternalContract.argument_contract` 将“是否有可用 dummy 接口事实”与“C++ 外部原型如何发射”分开记录。接口事实是 `KnownExternalFormals(tuple[GuardedValue[FormalSlot]])` 或 `NoKnownExternalFormals`；发射协议是 `TypedExternalPrototype` 或 `AllVoidPointerFallback`。因此 native module procedure 可以同时保留完整 known formals，却使用 all-`void*` 的外部 prototype；不能把它误建模为无接口过程。`AllVoidPointerFallback` 记录 `ExternalTargetID`、固定 ABI target、`FallbackSlotBudgetID`、预算与 dependencies，不以裸名称作为聚合身份。`FallbackSlotBudget` 是 frozen typed record：`(id, external_target_id, guard, maxima: GuardedValue[FallbackSlotMaxima], observations, coverage_evidence, dependencies)`；`FallbackSlotMaxima=(max_total_slots: NonNegativeSlotCount, max_visible_slots: NonNegativeSlotCount, max_hidden_length_slots: NonNegativeSlotCount)`，`FallbackBudgetObservation=(CallPlanID, call_guard, visible_count, hidden_count, physical_total)`。每个最大值都由同一 target/guard 下的 call observations 归约并保留覆盖证据；总数不得由另两个最大值相加推导。预算必须覆盖每个站点的 visible actuals、passed-object（若有）及尾随 hidden bundle，且每个调用 guard 的 arity 都可由该预算验证。无 known formal 的隐式接口原型和调用均使用 `max_total_slots`。已知 formal 时，令 `n_visible_decl`/`n_hidden_decl` 为 formal 中声明的可见/隐藏槽数，sealed prototype 与每个调用点必须使用同一物理总槽数 `max(n_visible_decl,max_visible_slots) + max(n_hidden_decl,max_hidden_length_slots)`；callee definition padding 与外部原型发射共享此公式。source guard/target identity 不同的站点不得合并预算。
+
+`OpaquePaddingSlot=(budget_id: FallbackSlotBudgetID, external_target_id: ExternalTargetID, guard, kind: VisibleVoidPointerPadding|HiddenLengthPadding, zero_based_ordinal: CallSlotOrdinal, physical_argument_position: PhysicalArgumentPosition)`，是预算生成的 ABI 槽身份，所有索引在一个 target/guard/slot kind 内稳定。尾随补槽表示为 `OpaquePaddingBinding(OpaquePaddingSlot)`，属于 `CallArgumentBinding` union 的 ABI-only 变体：它不对应 SourceProgram actual、dummy、`ArgumentPlan` 或 Fortran 引用，只可在 `CallArgumentSlot` 中携带 `NoArgumentPlan`。`DummyActualBinding` 和 `OpaqueExternalActualBinding` 必须在同一 `CallArgumentSlot` 携带其 `GuardedValue[ArgumentPlan]`；`AbsentDummyBinding`、`AlternateReturnBinding`、`OpaquePaddingBinding` 必须携带 `NoArgumentPlan`。因此 binding 与 plan 通过同一个 slot 配对，不存在两条独立 tuple 按偶然索引对齐。`PassedObject` 只引用其 `CallArgumentSlot`，对象访问/ dummy identity 必须与对应 binding 相等，不复制第二份 `ArgumentPlan`。`OpaqueExternalActualBinding` 只用于没有 known formals 的隐式接口位置实参；无 dummy identity 的接口不能伪造 dummy `EntityID`，也不能接受未能解决的 keyword 关联。每个调用点的 `CallPlan` 保留源实际的有序 slots，然后按该 variant 的 hidden bundle 追加隐藏槽及必要 padding。known native formals 的 all-void* prototype 仍由 `DummyActualBinding`/`AbsentDummyBinding` 表达语义 dummy 槽，发射适配按 formal visible/hidden layout 执行。sealed lowering 只消费上述 contract/plan，不运行时扫描其它调用、不按名称查最大 arity，也不把未解析 actual list 原样交给旧 lowering。
+
+`AlternateReturnFormal(dummy_entity, source_position, alternate_return_index)` 是独立 formal 变体，不带普通 data representation、INTENT、OPTIONAL 或 VALUE 字段。Fortran `*label` actual 用 `AlternateReturnBinding(source_label_id, dummy_entity, dummy_position, alternate_return_index)` 表示并占一个 `CallArgumentSlot`，但其 plan 必须是 `NoArgumentPlan`，不得伪装为表达式 `NodeID` 或普通 `ArgumentPlan`。index 是按 formal 顺序从 1 开始计数的 alternate-return dummy ordinal，而非普通 C ABI slot index。`SourceLabelID` 是 caller-scope label definition identity（scope、label 定义语句 NodeID、源 label number）；`ControlPlan` 将它解析为唯一控制目标。`AlternateReturnDispatchEntry` 只引用同一个 CallPlan 中的 slot position、alternate-return index 与 `SourceLabelID`，不得重复建立另一份 dummy binding。Seal 校验每一个 AlternateReturnBinding 恰有一个 continuation entry，index、dummy EntityID 与 label identity 一致；ProcedurePlan 含 AlternateReturnFormal 当且仅当其固定 ABI return convention 和所有对应 CallPlan variant 使用 `AlternateReturnIndex`；此时 Fortran semantic result/CallResultProtocol 均为 `NoResult`，continuation 消费返回的整数 index 并按 entry 分支。没有 AlternateReturnFormal 时不得使用该 return convention；无 alternate-return actual 的调用显式使用 `NormalContinuation`，并且没有 dispatch entry。BoundLowering 可将已定返回 index 发射为 CppIR 条件 goto，但不能从裸整数/label 字符串重新绑定。
+
+过程结果的 `shape` 不得由 `TypeExpr` 或 C++ array type 推断。`ProcedurePlan.result_protocol: ResultProtocol|NoResult`；`ResultProtocol.shape` 保存定义侧声明的 guarded `ShapeState`，subroutine 的定义侧明确为 `NoResult`。调用点的 result protocol 保存已按 `DummyActualBinding` 投影到调用域的 guarded shape。其 dimension bounds 仍引用 `ReferenceID`/`NodeID`，dummy 依赖通过同一 `CallPlan` 的 `DummyActualBinding` 集合闭合；计划必须登记这些引用与依赖。这样 array result temporary 的 rank、bounds、descriptor form 与 ABI hidden result 来源在封存前确定，lowering 不读取 `array_result_shapes`、`array_result_dims` 或 callee HIR dimensions，也不把 callee dummy 名称渲染进 caller scope。
 
 Shape 的封闭值结构如下。guard 由外层 `GuardedValue[ShapeState]` 表示；每一个已知 case 都是完整且自洽的 `NoShape` 或 `ShapeSpec`。`NoShape` 是 resolved scalar。`ShapeSpec` 表示 array：`form` 是单一 shape class，`rank` 是 `KnownRank(n)` 或 `RuntimeRank(descriptor_entity)`；`dimensions` 在已知 rank 时恰有 `n` 项，assumed-rank 时为空，实际维度由 descriptor 在运行时携带。每个维度的上下界均是 tagged value，而不是 `None`、空字符串或依赖 C++ type 推断：
 
@@ -264,7 +299,7 @@ ShapeSpec = (form: ShapeForm, rank: RankValue,
 
 每个 `DimensionPlan` 的 lower/upper guarded domains 必须覆盖其 containing shape case 的 guard；`ShapeSpec.form`、rank、维度数量与界限 tag 必须相容。outer shape cases 的 guards 在同一 source/compilation domain 中互斥且完整。所有 bound expression 引用及 descriptor EntityID 都必须出现在其所属 ShapeSpec/ResultProtocol 的 dependencies 中，并由 seal 验证存在、同 compilation、归属正确。source guard 上缺失、冲突或未知的声明 shape 维持为外层 GuardedValue 对应的 coverage 域，不能变成 `NoShape` 或空 dimensions。
 
-`ProcedurePlan.result_protocol` 保存定义域的 `ResultProtocolCore` 和 callee-scope shape；shape 表达式继续引用 callee dummy 的 EntityID。调用侧的 `CallValueResultProtocol` 只含一个 shape，且它是唯一被消费的调用域 shape。producer 使用同一 CallPlan 的 `ActualBinding` 将定义侧 shape 每个 bound dependency 中的 dummy EntityID 投影到 actual `ReferenceID`/`NodeID`；其它依赖（如 module PARAMETER）保留其 EntityID。投影后表达式、actual slots、result protocol 和 CallPlan dependencies 的 guards 取交集，结果 shape 覆盖该 call variant 的 guard。Seal 必须验证 CallValueResultProtocol 的 kind、entity、type 与 hidden ABI slots 在相同 guard 上等于目标 ProcedurePlan 或 ExternalContract 的定义侧 `ResultProtocolCore`；不得另存或消费定义域 shape，不得重解析 dummy 名称。对 deferred/assumed/runtime bounds，调用域 shape 保留 descriptor 来源而不是伪造静态 extent。`NoResult`/无结果的 call case 没有 shape 字段，不能用 `NoShape` 代替。
+`ProcedurePlan.result_protocol` 保存定义域的 `ResultProtocolCore` 和 callee-scope shape；shape 表达式继续引用 callee dummy 的 EntityID。调用侧的 `CallValueResultProtocol` 只含一个 shape，且它是唯一被消费的调用域 shape。producer 使用同一 CallPlan 的 `DummyActualBinding` 集合将定义侧 shape 每个 bound dependency 中的 dummy EntityID 投影到 actual `ReferenceID`/`NodeID`；其它依赖（如 module PARAMETER）保留其 EntityID。投影后表达式、actual slots、result protocol 和 CallPlan dependencies 的 guards 取交集，结果 shape 覆盖该 call variant 的 guard。Seal 必须验证 CallValueResultProtocol 的 kind、entity、type 与 hidden ABI slots 在相同 guard 上等于目标 ProcedurePlan 或 ExternalContract 的定义侧 `ResultProtocolCore`；不得另存或消费定义域 shape，不得重解析 dummy 名称。对 deferred/assumed/runtime bounds，调用域 shape 保留 descriptor 来源而不是伪造静态 extent。`NoResult`/无结果的 call case 没有 shape 字段，不能用 `NoShape` 代替。
 
 `NoResult` 表示 subroutine/无值过程，没有 result shape。函数 scalar result 则有 `ResultProtocol.shape = NoShape`。`ExternalContract.result` 不因 `known_procedure = NoKnownProcedure` 而免除结果协议：外部 subroutine 明确使用 `NoResult`；外部 scalar function 显式提供 `NoShape`；外部 array function 必须提供其 guarded `ShapeSpec`、bounds 及 dependencies。无法从固定外部接口事实确定结果 shape 时，相关 coverage 留在 `missing`/`unknown` 并使 seal 失败；不得按“没有 shape”解释成 scalar。
 
@@ -295,7 +330,7 @@ BoundProgram 没有按名称的 get/lookup/resolve、推断或 classify 方法�
 
 ### 7.1 权威与双端一致
 
-所有 ABI 规则保留在 `src/abi/` 和 `src/type_mapping.py`。分析阶段调用经显式类型/属性输入重构的 classifier，产出不可变 ABI spec；禁止在 semantic 或 lowering 再写一套 VALUE/descriptor/hidden-length 规则。
+所有 ABI 规则保留在 `src/abi/` 和 `src/type_mapping.py`。分析阶段调用经显式类型/属性输入重构的 classifier，产出不可变 ABI spec；禁止在 semantic 或 lowering 再写一套 VALUE/descriptor/hidden-length 规则。`OperationPlanPass` 是 actual-to-dummy/opaque-slot 绑定和调用点 arity budget 的唯一 producer；它消费 `SemanticSolvePass` 发布的 `ProcedurePlan` formal/hidden slots、`ExternalContract` 接口事实、typed source actuals 及 ABI classifier 结果。`BoundLoweringPass` 和 `ForwardDeclPass` 只读封存的 `CallPlan`/`ProcedurePlan`/`ExternalContract`：后者据 ExternalContract 已冻结的 budget 产生外部原型，前者按同一预算排 visible、hidden 和显式 padding slots。旧 `CallArgCountPass`/`collect_call_arg_counts` 对 `HirCallArg` 重新计数、裸/qualified name maxima、`ctx.call_arg_*` sidecars 及各 lowering helper 的跨站点补槽必须删除。封存前须证明本次 CompilationID 下目标 call-site inventory 完整；缺失、冲突或无法解析 target 的预算留在 `GuardedValue` 的非-known coverage，seal 失败而不采用默认槽数。
 
 ProcedurePlan 是 formal、原型、definition、ENTRY/native adapter 的共同输入。CallPlan 引用对应的 ProcedurePlan，并保存 actual 转换。ProcedurePlan 必须有完整 dummy/result/hidden/恢复字段，不能只保存 variants，而由 HirParam 提供基础类型/属性。
 

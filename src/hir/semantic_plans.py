@@ -208,21 +208,28 @@ class NoStorage:
 StorageBinding = StorageID | NoStorage
 
 
+class ShapeForm(Enum):
+    EXPLICIT_SHAPE = "explicit_shape"
+    ASSUMED_SHAPE = "assumed_shape"
+    ASSUMED_SIZE = "assumed_size"
+    DEFERRED_SHAPE = "deferred_shape"
+    ASSUMED_RANK = "assumed_rank"
+
+
 @dataclass(frozen=True, slots=True)
 class DimensionPlan:
     lower_expression: BoundExpression | NoBoundExpression
     upper_expression: BoundExpression | NoBoundExpression
     lower_value: GuardedValue[int]
     upper_value: GuardedValue[int]
-    assumed_rank: GuardedValue[bool]
 
 
 @dataclass(frozen=True, slots=True)
 class ShapeSpec:
+    form: GuardedValue[ShapeForm]
     rank: GuardedValue[int]
     dimensions: tuple[DimensionPlan, ...]
     codimensions: tuple[DimensionPlan, ...]
-    assumed_rank: GuardedValue[bool]
 
 
 @dataclass(frozen=True, slots=True)

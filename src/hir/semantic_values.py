@@ -410,7 +410,20 @@ class DerivedTypeExpr:
     parameters: tuple[TypeParameterActual, ...]
 
 
-TypeExpr = IntrinsicTypeExpr | DerivedTypeExpr
+@dataclass(frozen=True, slots=True)
+class AssumedTypeExpr:
+    """TYPE(*): assumed-type, with no declared type or type parameters."""
+
+
+@dataclass(frozen=True, slots=True)
+class UnlimitedPolymorphicTypeExpr:
+    """CLASS(*): dynamic type is carried by the object, with no TypeID."""
+
+
+TypeExpr = (
+    IntrinsicTypeExpr | DerivedTypeExpr | AssumedTypeExpr
+    | UnlimitedPolymorphicTypeExpr
+)
 
 
 @dataclass(frozen=True, slots=True)

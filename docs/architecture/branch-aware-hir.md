@@ -176,6 +176,8 @@ construct scope 包括 BLOCK、ASSOCIATE、SELECT TYPE/RANK、隐含 DO、statem
 
 声明类型与表达式使用不可变 `TypeExpr`、`ConstExpr`、`ShapeSpec`。表达式依赖 EntityID，输出名字后期由 NamePlan 投影。常量求值保存 symbolic 表达与必要的 guarded 数值结果，不把所有具名 kind 强制折成 4/8。
 
+`TypeExpr` 的封闭分支包括内建类型、具名派生类型、`TYPE(*)` assumed-type 和 `CLASS(*)` unlimited-polymorphic type。后两者没有 declared `TypeID` 或 declared type parameters，不能伪装成派生类型；`CLASS(t)` 则是带 `polymorphic=True` 的具名派生类型。`TYPE(*)` 与 `CLASS(*)` 分属不同分支：前者从 effective argument 取得动态类型及 type parameters，并且只能用于满足标准约束的 dummy data object，禁止 ALLOCATABLE、CODIMENSION、INTENT(OUT)、POINTER、VALUE 和 explicit-shape；后者保留由对象携带的动态类型身份。`ShapeSpec.form` 区分 explicit-shape、assumed-shape、assumed-size、deferred-shape 与 assumed-rank，`NoShape` 表示 scalar；codimension 仍由独立字段表达。封存时将 type、shape、role 的同域 guarded cases 一起校验，以此检查 `TYPE(*)` 的 dummy 属性、形状及 codimension 限制。
+
 数据/过程、数组/substring、statement function、constructor/generic/operator/assignment 消歧在该层完成；lowering 不重做这些选择。
 
 ## 6. BoundProgram 与生成接口

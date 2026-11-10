@@ -333,7 +333,7 @@ def test_core_record_payload_fields_cover_the_specification():
     assert typing.get_args(dependencies) == (PlanID, Ellipsis)
     result_hidden_slots = typing.get_type_hints(ResultProtocol)["hidden_slots"]
     assert typing.get_origin(result_hidden_slots) is tuple
-    assert typing.get_args(result_hidden_slots) == (HiddenSlot,)
+    assert typing.get_args(result_hidden_slots) == (HiddenSlot, Ellipsis)
 
 
 def test_semantic_absence_is_tagged_and_only_root_parent_links_are_optional():

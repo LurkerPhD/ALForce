@@ -181,7 +181,10 @@ def test_import_scanner_resolves_absolute_and_relative_hir_imports(tmp_path):
 def test_all_public_contract_types_are_frozen_dataclasses_or_value_types():
     modules = {
         "src.hir.source_model": {"SourceProgram", "SourceNode", "SourceEvent", "SourceChoice"},
-        "src.hir.semantic_values": {"GuardedValue", "CoverageEvidence", "EntityID", "BoundReference", "NoPlan"},
+        "src.hir.semantic_values": {
+            "GuardedValue", "CoverageEvidence", "EntityID", "BoundReference", "NoPlan",
+            "TypeExpr", "ConstExpr", "Role",
+        },
         "src.hir.semantic_plans": {
             "AccessPlan", "ProcedurePlan", "CallPlan", "TypeLayout",
             "StoragePlan", "LifecyclePlan", "IOPlan", "NamePlan", "ExportPlan",
@@ -303,6 +306,116 @@ def test_public_contracts_use_ids_and_guarded_typed_alternatives():
     assert evidence_fields["result"] is CoverageState
 
 
+def test_semantic_type_role_contracts_are_symbolic_and_closed():
+    from src.hir.semantic_values import (
+        BinaryConstExpr,
+        CharacterLiteral,
+        ConstExpr,
+        ConstIntrinsic,
+        DefaultCharacterLength,
+        DefaultKind,
+        DerivedTypeExpr,
+        EntityKind,
+        ExplicitCharacterLength,
+        ExplicitKind,
+        IntrinsicConstExpr,
+        IntrinsicCategory,
+        IntrinsicTypeExpr,
+        IntegerLiteral,
+        IntentMode,
+        KindSelector,
+        NoCharacterLength,
+        ParameterReference,
+        RealLiteral,
+        Role,
+        TypeExpr,
+        TypeParameterActual,
+        UnaryConstExpr,
+    )
+    from src.hir.semantic_plans import (
+        BoundDeclaration,
+        FormalSlot,
+        HiddenSlot,
+        ResultProtocol,
+        StorageMember,
+        TypeComponent,
+    )
+    from src.hir.semantic_values import EntityID, GuardedValue
+
+    assert set(typing.get_args(TypeExpr)) == {IntrinsicTypeExpr, DerivedTypeExpr}
+    assert typing.get_origin(TypeExpr) is types.UnionType
+    assert set(typing.get_args(ConstExpr)) == {
+        IntegerLiteral, RealLiteral, CharacterLiteral, ParameterReference,
+        UnaryConstExpr, BinaryConstExpr, IntrinsicConstExpr,
+    }
+    assert typing.get_origin(KindSelector) is types.UnionType
+    assert DefaultKind in typing.get_args(KindSelector)
+    assert ExplicitKind in typing.get_args(KindSelector)
+    assert typing.get_type_hints(ExplicitKind)["expression"] is ConstExpr
+    assert typing.get_type_hints(ExplicitCharacterLength)["expression"] is ConstExpr
+    assert DefaultCharacterLength is not None and NoCharacterLength is not None
+    assert typing.get_type_hints(ParameterReference)["entity"] is EntityID
+    assert typing.get_type_hints(TypeParameterActual)["parameter"] is EntityID
+    assert typing.get_type_hints(TypeParameterActual)["value"] is ConstExpr
+    assert ConstIntrinsic
+
+    type_expr = typing.get_type_hints(BoundDeclaration)["type"]
+    assert typing.get_origin(type_expr).__name__ == "GuardedValue"
+    assert typing.get_args(type_expr) == (TypeExpr,)
+    for record, field_name in (
+        (FormalSlot, "type"), (ResultProtocol, "type"),
+        (HiddenSlot, "type"), (TypeComponent, "type"),
+        (StorageMember, "type"),
+    ):
+        field_type = typing.get_type_hints(record)[field_name]
+        assert typing.get_origin(field_type).__name__ == "GuardedValue"
+        assert typing.get_args(field_type) == (TypeExpr,)
+
+    role = typing.get_type_hints(BoundDeclaration)["role"]
+    assert typing.get_origin(role).__name__ == "GuardedValue"
+    assert typing.get_args(role) == (Role,)
+    role_fields = typing.get_type_hints(Role)
+    assert set(role_fields) == {
+        "entity_kind", "parameter", "statement_function", "dummy", "result",
+        "component", "optional", "value", "intent", "allocatable", "pointer",
+        "target", "polymorphic", "save", "external", "intrinsic",
+        "contiguous", "volatile", "asynchronous",
+    }
+    assert role_fields["entity_kind"] is EntityKind
+    assert role_fields["intent"] is IntentMode
+    assert all(role_fields[name] is bool for name in set(role_fields) - {"entity_kind", "intent"})
+
+    from src.hir.semantic_values import (
+        CompilationID,
+        ExpansionID,
+        FileID,
+        NodeID,
+        OriginID,
+        ScopeID,
+        ScopeKind,
+        SourceSpan,
+        TypeID,
+    )
+
+    def entity_id(path, kind):
+        file_id = FileID(("source",))
+        origin = OriginID(file_id, SourceSpan(1, 1, 1, 2), ExpansionID(None, (), 0))
+        node_id = NodeID(origin, path)
+        scope_id = ScopeID(file_id, None, ScopeKind.MODULE, node_id)
+        return EntityID(kind, scope_id, node_id, 0)
+
+    parameter_id = entity_id(("parameter",), EntityKind.DATA)
+    type_entity = entity_id(("derived_type",), EntityKind.DERIVED_TYPE)
+    type_id = TypeID(type_entity, type_entity.declaration_node)
+    named_kind = ParameterReference(parameter_id)
+    real_type = IntrinsicTypeExpr(
+        IntrinsicCategory.REAL, ExplicitKind(named_kind), NoCharacterLength(),
+    )
+    assert real_type.kind.expression.entity is parameter_id
+    derived_type = DerivedTypeExpr(type_id, False, (TypeParameterActual(parameter_id, named_kind),))
+    assert derived_type.parameters[0].parameter is parameter_id
+    assert derived_type.parameters[0].value.entity is parameter_id
+
 def test_core_record_payload_fields_cover_the_specification():
     from src.hir.semantic_plans import (
         AccessPlan,
@@ -321,7 +434,7 @@ def test_core_record_payload_fields_cover_the_specification():
     from src.hir.semantic_values import BoundReference
 
     required_fields = {
-        BoundDeclaration: {"entity", "guard", "type_id", "shape", "role", "initializer", "storage", "name_plan_id", "owner"},
+        BoundDeclaration: {"entity", "guard", "type", "shape", "role", "initializer", "storage", "name_plan_id", "owner"},
         BoundReference: {"reference_id", "source_domain", "targets", "association_path", "access_plan_id", "value_type", "object_type"},
         AccessPlan: {"kind", "component_path", "rank", "dimensions", "descriptor", "writable", "aliases"},
         ProcedurePlan: {
@@ -369,7 +482,15 @@ def test_bound_program_owns_typed_nodes_and_resolves_roots_and_node_ids():
         MissingBoundRecord,
         NoBoundAssociations,
     )
-    from src.hir.semantic_values import ExpansionID, FileID, GuardID, NodeID, OriginID, SourceSpan
+    from src.hir.semantic_values import (
+        CompilationID,
+        ExpansionID,
+        FileID,
+        GuardID,
+        NodeID,
+        OriginID,
+        SourceSpan,
+    )
     from src.hir.source_model import SourceField, SourceNode, SourceNodeKind, SOURCE_NODE_REGISTRY
 
     assert dataclasses.fields(BoundNode)
@@ -395,7 +516,7 @@ def test_bound_program_owns_typed_nodes_and_resolves_roots_and_node_ids():
     bound_node = statement(first_id)
     second_node = statement(second_id)
     program = BoundProgram(
-        compilation_id=None,
+        compilation_id=CompilationID("source-digest", (), (), "semantic-digest"),
         nodes=(bound_node, second_node),
         root_node_ids=(second_id, first_id),
         entities=(),
@@ -412,7 +533,8 @@ def test_bound_program_owns_typed_nodes_and_resolves_roots_and_node_ids():
         program.node(NodeID(origin, ("missing",)))
     with pytest.raises(MissingBoundRecord):
         BoundProgram(
-            compilation_id=None, nodes=(bound_node,), root_node_ids=(second_id,),
+            compilation_id=CompilationID("source-digest", (), (), "semantic-digest"),
+            nodes=(bound_node,), root_node_ids=(second_id,),
             entities=(), references=(), operations=(), layouts=(), storage=(), names=(), exports=(),
         ).root_nodes()
     syntax = typing.get_type_hints(BoundNode)["syntax"]

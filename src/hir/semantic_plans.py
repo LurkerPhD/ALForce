@@ -11,6 +11,7 @@ from src.hir.semantic_values import (
     GuardID,
     GuardedValue,
     NodeID,
+    NoPlan,
     OriginID,
     PlanID,
     ReferenceID,
@@ -91,7 +92,6 @@ class TemporaryLifetime(Enum):
 
 
 class ResultKind(Enum):
-    NONE = "none"
     VALUE = "value"
     CHARACTER_BUFFER = "character_buffer"
     ARRAY_BUFFER = "array_buffer"
@@ -196,6 +196,7 @@ class BoundDeclaration:
     entity: EntityID
     guard: GuardID
     type_id: GuardedValue[TypeID]
+    shape: GuardedValue[ShapeSpec]
     role: GuardedValue[EntityRole]
     owner: ScopeID
     initializer: GuardedValue[InitializerState]
@@ -226,11 +227,29 @@ StorageBinding = StorageID | NoStorage
 
 @dataclass(frozen=True, slots=True)
 class DimensionPlan:
-    lower_expression: ReferenceID | NodeID | None
-    upper_expression: ReferenceID | NodeID | None
+    lower_expression: BoundExpression | NoBoundExpression
+    upper_expression: BoundExpression | NoBoundExpression
     lower_value: GuardedValue[int]
     upper_value: GuardedValue[int]
     assumed_rank: GuardedValue[bool]
+
+
+@dataclass(frozen=True, slots=True)
+class ShapeSpec:
+    rank: GuardedValue[int]
+    dimensions: tuple[DimensionPlan, ...]
+    codimensions: tuple[DimensionPlan, ...]
+    assumed_rank: GuardedValue[bool]
+
+
+@dataclass(frozen=True, slots=True)
+class BoundExpression:
+    source: ReferenceID | NodeID
+
+
+@dataclass(frozen=True, slots=True)
+class NoBoundExpression:
+    """Explicitly marks an absent/assumed bound expression."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -263,9 +282,17 @@ class FormalSlot:
 @dataclass(frozen=True, slots=True)
 class ResultProtocol:
     kind: ResultKind
-    entity: EntityID | None
+    entity: EntityID
     type_id: GuardedValue[TypeID]
     hidden_slots: tuple[HiddenSlot, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class NoResult:
+    """Explicitly represents a procedure without a result value."""
+
+
+ProcedureResult = ResultProtocol | NoResult
 
 
 @dataclass(frozen=True, slots=True)
@@ -276,7 +303,7 @@ class ProcedurePlan:
     guard: GuardID
     entry_entities: tuple[GuardedValue[EntityID], ...]
     formal_slots: tuple[GuardedValue[FormalSlot], ...]
-    result: GuardedValue[ResultProtocol]
+    result: GuardedValue[ProcedureResult]
     linkage: LinkageKind
     fixed_abi_name: str
 
@@ -295,7 +322,7 @@ class ArgumentPlan:
     conversion: ConversionKind
     adaptation_steps: tuple[AdaptationKind, ...]
     prefix_actions: tuple[PlanID, ...]
-    expression_access: PlanID | None
+    expression_access: PlanID | NoPlan
     suffix_copyback: tuple[AdaptationKind, ...]
     temporary_lifetime: TemporaryLifetime
 
@@ -320,22 +347,33 @@ class HiddenSlot:
     kind: HiddenSlotKind
     position: int
     type_id: GuardedValue[TypeID]
-    source: ReferenceID | NodeID | None
+    source: ReferenceID | NodeID | NoHiddenSource
+
+
+@dataclass(frozen=True, slots=True)
+class NoHiddenSource:
+    """Explicitly indicates a hidden ABI slot without a source expression."""
 
 
 @dataclass(frozen=True, slots=True)
 class ExternalContract:
     linkage: LinkageKind
     fixed_abi_name: str
-    known_procedure: PlanID | None
+    known_procedure: PlanID | NoKnownProcedure
+
+
+@dataclass(frozen=True, slots=True)
+class NoKnownProcedure:
+    """Explicitly records that the external contract has no local plan."""
 
 
 @dataclass(frozen=True, slots=True)
 class CallVariant:
     target: BoundProcedureTarget | ExternalContract
     arguments: tuple[ActualBinding, ...]
+    hidden_slots: tuple[GuardedValue[HiddenSlot], ...]
     passed_object: PassedObjectState
-    result: ResultProtocol
+    result: ProcedureResult
     dispatch: DispatchKind
     dependencies: tuple[PlanID, ...]
 
@@ -359,7 +397,7 @@ class TypeLayout:
     type_id: TypeID
     guard: GuardID
     parent_types: tuple[GuardedValue[TypeID], ...]
-    members: tuple[GuardedValue[EntityID], ...]
+    members: tuple[GuardedValue[TypeComponent], ...]
     bindings: tuple[GuardedValue[EntityID], ...]
     generics: tuple[GuardedValue[EntityID], ...]
     finals: tuple[GuardedValue[EntityID], ...]
@@ -368,12 +406,28 @@ class TypeLayout:
 
 
 @dataclass(frozen=True, slots=True)
+class TypeComponent:
+    entity: EntityID
+    source_order: int
+    type_id: GuardedValue[TypeID]
+    shape: GuardedValue[ShapeSpec]
+
+
+@dataclass(frozen=True, slots=True)
 class StorageMember:
     entity: EntityID
     guard: GuardID
+    type_id: GuardedValue[TypeID]
+    shape: GuardedValue[ShapeSpec]
+    byte_size: GuardedValue[int]
     byte_offset: GuardedValue[int]
     alignment: GuardedValue[int]
-    alias_anchor: EntityID | None
+    alias_anchor: EntityID | NoAliasAnchor
+
+
+@dataclass(frozen=True, slots=True)
+class NoAliasAnchor:
+    """Explicitly states that this storage member has no alias anchor."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -409,8 +463,13 @@ class LifecycleAction:
     kind: LifecycleActionKind
     guard: GuardID
     object_path: tuple[EntityID, ...]
-    rank_loop: RankLoop | None
+    rank_loop: RankLoop | NoRankLoop
     operation: GuardedValue[LifecycleOperation]
+
+
+@dataclass(frozen=True, slots=True)
+class NoRankLoop:
+    """Explicitly states that this lifecycle action is not array-looped."""
 
 
 @dataclass(frozen=True, slots=True)

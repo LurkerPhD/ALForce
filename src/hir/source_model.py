@@ -1,9 +1,4 @@
-"""Frozen source structure contracts and a closed legacy-node inventory.
-
-The registry is transitional input to the branch-aware SourceProgram bridge:
-all current typed HIR node classes and their fields must be explicitly listed.
-New source node classes will replace these names as source parsing migrates.
-"""
+"""Frozen source syntax model and separately labeled legacy HIR inventory."""
 
 from __future__ import annotations
 
@@ -17,7 +12,6 @@ from src.hir.semantic_values import (
     GuardID,
     NodeID,
     OriginID,
-    ScopeID,
     SourceID,
 )
 
@@ -34,79 +28,70 @@ class ArmID:
     source_index: int
 
 
-class SourceEventKind(Enum):
-    TEXT = "text"
+class ConditionalArmKind(Enum):
     IF = "if"
     ELIF = "elif"
     ELSE = "else"
-    ENDIF = "endif"
-    DEFINE = "define"
-    UNDEF = "undef"
-    INCLUDE = "include"
+
+
+class MacroForm(Enum):
+    OBJECT = "object"
+    FUNCTION = "function"
 
 
 class SourceNodeKind(Enum):
-    HIRUNIT = "HirUnit"
-    HIRSYMBOL = "HirSymbol"
-    HIRPARAM = "HirParam"
-    HIRENTRY = "HirEntry"
-    HIRDIM = "HirDim"
-    HIRSTMT = "HirStmt"
-    HIRASSIGNMENT = "HirAssignment"
-    HIRCALLARG = "HirCallArg"
-    HIRCALL = "HirCall"
-    HIRIF = "HirIf"
-    HIRELSEIF = "HirElseIf"
-    HIRARITHMETICIF = "HirArithmeticIf"
-    HIRDOLOOP = "HirDoLoop"
-    HIRGOTO = "HirGoto"
-    HIRRETURN = "HirReturn"
-    HIRSTOP = "HirStop"
-    HIRCONTINUE = "HirContinue"
-    HIRCPPDIRECTIVE = "HirCppDirective"
-    HIROMPDIRECTIVE = "HirOmpDirective"
-    HIRDECLARATION = "HirDeclaration"
-    HIRSTRUCTUREMEMBER = "HirStructureMember"
-    HIRSTRUCTUREBINDING = "HirStructureBinding"
-    HIRSTRUCTUREDEF = "HirStructureDef"
-    HIRINTERFACEBLOCK = "HirInterfaceBlock"
-    HIRUSESTMT = "HirUseStmt"
-    HIRBLOCKEND = "HirBlockEnd"
-    HIRCYCLE = "HirCycle"
-    HIREXIT = "HirExit"
-    HIRSELECTCASE = "HirSelectCase"
-    HIRCASE = "HirCase"
-    HIRSELECTTYPE = "HirSelectType"
-    HIRTYPEBRANCH = "HirTypeBranch"
-    HIRCASESELECTOR = "HirCaseSelector"
-    HIRIOSTMT = "HirIoStmt"
-    HIRFORMAT = "HirFormat"
-    HIRDATASTMT = "HirDataStmt"
-    HIRDATAPAIR = "HirDataPair"
-    HIRCRAYPOINTERPAIR = "HirCrayPointerPair"
-    HIRCRAYPOINTERSTMT = "HirCrayPointerStmt"
-    HIREQUIVMEMBER = "HirEquivMember"
-    HIREQUIVSTMT = "HirEquivStmt"
-    HIRALLOCATE = "HirAllocate"
-    HIRALLOCATION = "HirAllocation"
-    HIRDEALLOCATE = "HirDeallocate"
-    HIRWHERE = "HirWhere"
-    HIRELSEWHERE = "HirElsewhere"
-    HIRFORALLINDEX = "HirForallIndex"
-    HIRFORALL = "HirForall"
-    HIRPOINTERASSIGNMENT = "HirPointerAssignment"
-    HIRNULLIFY = "HirNullify"
-    HIREXPR = "HirExpr"
-    HIRLITERAL = "HirLiteral"
-    HIRVARIABLE = "HirVariable"
-    HIRARRAYREF = "HirArrayRef"
-    HIRSUBSTRINGREF = "HirSubstringRef"
-    HIRBINARYOP = "HirBinaryOp"
-    HIRUNARYOP = "HirUnaryOp"
-    HIRFUNCTIONCALL = "HirFunctionCall"
-    HIRMEMBERACCESS = "HirMemberAccess"
-    HIRIMPLIEDDO = "HirImpliedDo"
-    HIRARRAYCONSTRUCTOR = "HirArrayConstructor"
+    PROGRAM_UNIT = "program_unit"
+    DECLARATION = "declaration"
+    STATEMENT = "statement"
+    CONSTRUCT = "construct"
+    EXPRESSION = "expression"
+    DESIGNATOR = "designator"
+    TYPE_SPECIFICATION = "type_specification"
+    INTERFACE_BLOCK = "interface_block"
+    USE_STATEMENT = "use_statement"
+    IO_STATEMENT = "io_statement"
+    DIRECTIVE = "directive"
+
+
+class SourceFieldName(Enum):
+    HEADER = "header"
+    SPECIFICATION = "specification"
+    EXECUTION = "execution"
+    CONTAINED_UNITS = "contained_units"
+    END_STATEMENT = "end_statement"
+    TYPE_SPEC = "type_spec"
+    ATTRIBUTES = "attributes"
+    ENTITIES = "entities"
+    INITIALIZER = "initializer"
+    LABEL = "label"
+    STATEMENT_KIND = "statement_kind"
+    OPERANDS = "operands"
+    CONTROL = "control"
+    CONSTRUCT_KIND = "construct_kind"
+    SELECTOR = "selector"
+    BRANCHES = "branches"
+    EXPRESSION_KIND = "expression_kind"
+    OPERATOR = "operator"
+    LITERAL = "literal"
+    DESIGNATOR = "designator"
+    BASE_NAME = "base_name"
+    COMPONENTS = "components"
+    SUBSCRIPTS = "subscripts"
+    SUBSTRING = "substring"
+    CATEGORY = "category"
+    KIND_SELECTOR = "kind_selector"
+    LENGTH_SELECTOR = "length_selector"
+    DERIVED_NAME = "derived_name"
+    POLYMORPHIC = "polymorphic"
+    PROCEDURES = "procedures"
+    MODULE_NAME = "module_name"
+    ONLY = "only"
+    ITEMS = "items"
+    IO_KIND = "io_kind"
+    CONTROLS = "controls"
+    TOKENS = "tokens"
+    CONDITION = "condition"
+    MACRO_EPOCH = "macro_epoch"
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,7 +125,7 @@ SourceItem = SourceToken | SourceChild | SourceChoice
 @dataclass(frozen=True, slots=True)
 class SourceField:
     field_key: tuple[str | int, ...]
-    name: str
+    name: SourceFieldName
     items: tuple[SourceItem, ...]
 
 
@@ -149,20 +134,57 @@ class SourceNode:
     node_id: NodeID
     kind: SourceNodeKind
     origin: OriginID
-    scope: ScopeID | None
     source_guard: GuardID
     fields: tuple[SourceField, ...]
 
 
 @dataclass(frozen=True, slots=True)
+class SourceTextEvent:
+    tokens: tuple[SourceToken, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class SourceConditionalArmEvent:
+    arm_id: ArmID
+    kind: ConditionalArmKind
+    condition_tokens: tuple[SourceToken, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class SourceConditionalEndEvent:
+    conditional_origin: OriginID
+
+
+@dataclass(frozen=True, slots=True)
+class SourceMacroDefineEvent:
+    name: str
+    form: MacroForm
+    parameters: tuple[SourceToken, ...]
+    replacement: tuple[SourceToken, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class SourceMacroUndefEvent:
+    name: str
+
+
+@dataclass(frozen=True, slots=True)
+class SourceIncludeEvent:
+    included_file: FileID
+
+
+SourceEventPayload = (
+    SourceTextEvent | SourceConditionalArmEvent | SourceConditionalEndEvent
+    | SourceMacroDefineEvent | SourceMacroUndefEvent | SourceIncludeEvent
+)
+
+
+@dataclass(frozen=True, slots=True)
 class SourceEvent:
     origin: OriginID
-    kind: SourceEventKind
     guard: GuardID
     macro_epoch: MacroEpochID
-    tokens: tuple[SourceToken, ...]
-    arm_id: ArmID | None
-    include_file: FileID | None
+    payload: SourceEventPayload
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,12 +200,95 @@ class SourceProgram:
     source_id: SourceID
     files: tuple[SourceFile, ...]
     nodes: tuple[SourceNode, ...]
-    root_scopes: tuple[ScopeID, ...]
 
 
-# Exhaustive schema generated from the master baseline's dataclass declaration
-# order. A new HIR dataclass/field changes the live set and fails the contract.
 SOURCE_NODE_REGISTRY = MappingProxyType({
+    SourceNodeKind.PROGRAM_UNIT: (
+        SourceFieldName.HEADER, SourceFieldName.SPECIFICATION,
+        SourceFieldName.EXECUTION, SourceFieldName.CONTAINED_UNITS,
+        SourceFieldName.END_STATEMENT,
+    ),
+    SourceNodeKind.DECLARATION: (
+        SourceFieldName.TYPE_SPEC, SourceFieldName.ATTRIBUTES,
+        SourceFieldName.ENTITIES, SourceFieldName.INITIALIZER,
+    ),
+    SourceNodeKind.STATEMENT: (
+        SourceFieldName.LABEL, SourceFieldName.STATEMENT_KIND,
+        SourceFieldName.OPERANDS, SourceFieldName.CONTROL,
+    ),
+    SourceNodeKind.CONSTRUCT: (
+        SourceFieldName.CONSTRUCT_KIND, SourceFieldName.SELECTOR,
+        SourceFieldName.BRANCHES, SourceFieldName.END_STATEMENT,
+    ),
+    SourceNodeKind.EXPRESSION: (
+        SourceFieldName.EXPRESSION_KIND, SourceFieldName.OPERATOR,
+        SourceFieldName.OPERANDS, SourceFieldName.LITERAL,
+        SourceFieldName.DESIGNATOR,
+    ),
+    SourceNodeKind.DESIGNATOR: (
+        SourceFieldName.BASE_NAME, SourceFieldName.COMPONENTS,
+        SourceFieldName.SUBSCRIPTS, SourceFieldName.SUBSTRING,
+    ),
+    SourceNodeKind.TYPE_SPECIFICATION: (
+        SourceFieldName.CATEGORY, SourceFieldName.KIND_SELECTOR,
+        SourceFieldName.LENGTH_SELECTOR, SourceFieldName.DERIVED_NAME,
+        SourceFieldName.POLYMORPHIC,
+    ),
+    SourceNodeKind.INTERFACE_BLOCK: (
+        SourceFieldName.HEADER, SourceFieldName.PROCEDURES,
+        SourceFieldName.END_STATEMENT,
+    ),
+    SourceNodeKind.USE_STATEMENT: (
+        SourceFieldName.MODULE_NAME, SourceFieldName.ONLY,
+        SourceFieldName.ITEMS,
+    ),
+    SourceNodeKind.IO_STATEMENT: (
+        SourceFieldName.IO_KIND, SourceFieldName.CONTROLS,
+        SourceFieldName.ITEMS,
+    ),
+    SourceNodeKind.DIRECTIVE: (
+        SourceFieldName.TOKENS, SourceFieldName.CONDITION,
+        SourceFieldName.MACRO_EPOCH,
+    ),
+})
+
+
+def validate_source_node_schema(node: SourceNode) -> None:
+    """Reject missing, extra, or reordered syntax fields for a node kind."""
+    expected = SOURCE_NODE_REGISTRY[node.kind]
+    actual = tuple(field.name for field in node.fields)
+    if actual != expected:
+        raise ValueError(
+            f"source node schema mismatch for {node.kind.value}: "
+            f"expected={expected}, actual={actual}"
+        )
+
+
+def validate_source_node_registry(
+    registry: Mapping[SourceNodeKind, tuple[SourceFieldName, ...]],
+    discovered_kinds: set[SourceNodeKind],
+    declared_fields: set[SourceFieldName],
+) -> None:
+    """Reject unregistered grammar kinds and omitted or orphaned field names."""
+    registered_kinds = set(registry)
+    used_fields = {field for fields in registry.values() for field in fields}
+    if registered_kinds != discovered_kinds or used_fields != declared_fields:
+        def kind_name(kind: SourceNodeKind) -> str:
+            return getattr(kind, "value", repr(kind))
+
+        def field_name(field: SourceFieldName) -> str:
+            return getattr(field, "value", repr(field))
+        raise ValueError(
+            "source syntax registry mismatch: "
+            f"unregistered_kinds={sorted(kind_name(k) for k in discovered_kinds - registered_kinds)}, "
+            f"stale_kinds={sorted(kind_name(k) for k in registered_kinds - discovered_kinds)}, "
+            f"unregistered_fields={sorted(field_name(f) for f in declared_fields - used_fields)}, "
+            f"stale_fields={sorted(field_name(f) for f in used_fields - declared_fields)}"
+        )
+
+
+# Separate legacy inventory. It is not a SourceProgram node schema.
+LEGACY_HIR_FIELD_INVENTORY = MappingProxyType({
     'HirUnit': ('kind', 'name', 'source_file', 'file_id', 'params', 'return_type', 'result_name', 'is_elemental', 'is_pure', 'is_bind_c', 'bind_c_name', 'private_default', 'private_names', 'public_names', 'body', 'contains', 'entries', 'module_scope', 'ancestor_module', 'parent_submodule'),
     'HirSymbol': ('name', 'cpp_name', 'cpp_type', 'fortran_type', 'storage_class', 'is_parameter', 'is_save', 'is_common', 'common_name', 'common_offset', 'is_equivalence', 'equiv_base', 'equiv_offset', 'is_external', 'is_f90_pointer', 'is_f90_target', 'is_polymorphic', 'is_allocatable', 'intent', 'is_public', 'is_private', 'is_procedure', 'is_cray_pointee', 'cray_pointer_name', 'is_assumed_char', 'is_array', 'dimensions', 'is_dummy', 'is_optional', 'used_as_function', 'used_as_variable', 'is_stmt_func', 'stmt_func_params', 'proc_interface', 'proc_result_type', 'is_proc_pointer', 'is_intrinsic_name', 'is_bind_c', 'bind_c_name', 'is_elemental', 'init_value', 'init_value_str'),
     'HirParam': ('name', 'cpp_type', 'is_alternate_return', 'is_assumed_char', 'is_optional', 'is_value', 'is_polymorphic', 'is_proc_pointer', 'is_allocatable', 'is_f90_pointer'),
@@ -248,19 +353,21 @@ SOURCE_NODE_REGISTRY = MappingProxyType({
 })
 
 
-def validate_source_node_registry(
-    registry: Mapping[str, tuple[str, ...]],
+
+
+def validate_legacy_hir_field_inventory(
+    inventory: Mapping[str, tuple[str, ...]],
     discovered: Mapping[str, tuple[str, ...]],
 ) -> None:
-    """Reject any node class or dataclass field absent from the registry."""
-    if dict(registry) != dict(discovered):
-        missing = sorted(set(discovered) - set(registry))
-        stale = sorted(set(registry) - set(discovered))
+    """Check legacy HIR inventory without admitting it into SourceProgram."""
+    if dict(inventory) != dict(discovered):
+        missing = sorted(set(discovered) - set(inventory))
+        stale = sorted(set(inventory) - set(discovered))
         changed = sorted(
-            name for name in set(registry) & set(discovered)
-            if registry[name] != discovered[name]
+            name for name in set(inventory) & set(discovered)
+            if inventory[name] != discovered[name]
         )
         raise ValueError(
-            "source node registry mismatch: "
+            "legacy HIR inventory mismatch: "
             f"unregistered={missing}, stale={stale}, field_mismatch={changed}"
         )

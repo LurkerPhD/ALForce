@@ -175,6 +175,30 @@ class CoverageState(Enum):
     UNKNOWN = "unknown"
 
 
+class CoverageEvidenceKind(Enum):
+    SOURCE_ARM_GROUP = "source_arm_group"
+    SCOPE_RESOLUTION = "scope_resolution"
+    PLAN_CONSTRUCTION = "plan_construction"
+    PROOF = "proof"
+
+
+class CoverageClaim(Enum):
+    DOMAIN_COVERED_BY_CASES = "domain_covered_by_cases"
+
+
+CoverageInput = OriginID | NodeID | ScopeID | EntityID | ReferenceID | PlanID | CompilationID
+
+
+@dataclass(frozen=True, slots=True)
+class CoverageEvidence:
+    kind: CoverageEvidenceKind
+    claim: CoverageClaim
+    domain: GuardID
+    covered_domain: GuardID
+    input_ids: tuple[CoverageInput, ...]
+    result: CoverageState
+
+
 T = TypeVar("T")
 
 
@@ -192,7 +216,7 @@ class GuardedValue(Generic[T]):
     missing: GuardID
     conflict: GuardID
     unknown: GuardID
-    evidence: tuple[OriginID, ...]
+    evidence: tuple[CoverageEvidence, ...]
 
 
 @dataclass(frozen=True, slots=True)

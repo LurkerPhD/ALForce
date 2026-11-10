@@ -7,6 +7,7 @@ import collections.abc
 import dataclasses
 import importlib
 import pathlib
+import types
 import typing
 
 import pytest
@@ -16,7 +17,7 @@ SRC = pathlib.Path(__file__).resolve().parents[2] / "src"
 
 def test_source_registry_covers_every_legacy_hir_node_and_field():
     from src.hir import nodes
-    from src.hir.source_model import SOURCE_NODE_REGISTRY, validate_source_node_registry
+    from src.hir.source_model import SOURCE_NODE_REGISTRY, SourceNodeKind, validate_source_node_registry
 
     actual = {
         name: tuple(field.name for field in dataclasses.fields(value))
@@ -25,6 +26,7 @@ def test_source_registry_covers_every_legacy_hir_node_and_field():
         and name.startswith("Hir")
     }
     validate_source_node_registry(SOURCE_NODE_REGISTRY, actual)
+    assert {kind.value for kind in SourceNodeKind} == set(SOURCE_NODE_REGISTRY)
 
 
 @pytest.mark.parametrize("omission", ["class", "field"])
@@ -112,7 +114,7 @@ def test_all_public_contract_types_are_frozen_dataclasses_or_value_types():
             "AccessPlan", "ProcedurePlan", "CallPlan", "TypeLayout",
             "StoragePlan", "LifecyclePlan", "IOPlan", "NamePlan", "ExportPlan",
         },
-        "src.hir.bound_program": {"BoundProgram"},
+        "src.hir.bound_program": {"BoundEntity", "BoundProgram"},
     }
     for module_name, expected in modules.items():
         module = importlib.import_module(module_name)
@@ -122,3 +124,33 @@ def test_all_public_contract_types_are_frozen_dataclasses_or_value_types():
             params = getattr(value, "__dataclass_params__")
             assert params.frozen, f"{module_name}.{name} must be frozen"
             assert getattr(value, "__slots__", None), f"{module_name}.{name} must use slots"
+
+
+def test_public_contracts_use_ids_and_guarded_typed_alternatives():
+    from src.hir.bound_program import BoundEntity, BoundProgram
+    from src.hir.semantic_plans import (
+        ArgumentPlan,
+        IOControl,
+        IOItem,
+        LifecycleAction,
+        TypeLayout,
+    )
+    from src.hir.source_model import SourceField, SourceNode, SourceNodeKind
+
+    assert typing.get_type_hints(ArgumentPlan)["actual_binding"].__name__ == "ActualBinding"
+    assert typing.get_origin(typing.get_type_hints(IOControl)["value"]) is types.UnionType
+    assert typing.get_type_hints(IOItem)["reference"].__name__ == "ReferenceID"
+    assert typing.get_origin(typing.get_type_hints(LifecycleAction)["operation"]).__name__ == "GuardedValue"
+    member_type = typing.get_type_hints(TypeLayout)["members"]
+    assert typing.get_origin(member_type) is tuple
+    assert typing.get_origin(typing.get_args(member_type)[0]).__name__ == "GuardedValue"
+    source_items = typing.get_type_hints(SourceField)["items"]
+    assert typing.get_origin(source_items) is tuple
+    assert typing.get_origin(typing.get_args(source_items)[0]) is types.UnionType
+    assert typing.get_type_hints(SourceNode)["kind"] is SourceNodeKind
+    entities = typing.get_type_hints(BoundProgram)["entities"]
+    assert typing.get_origin(entities) is tuple
+    assert typing.get_args(entities)[0] is BoundEntity
+    facts = typing.get_type_hints(BoundEntity)["declarations"]
+    assert typing.get_origin(facts) is tuple
+    assert typing.get_args(facts)[0].__name__ == "BoundDeclaration"

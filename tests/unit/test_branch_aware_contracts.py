@@ -67,10 +67,11 @@ def test_source_syntax_registry_excludes_legacy_semantic_nodes_and_covers_kinds_
     validate_source_node_registry(SOURCE_NODE_REGISTRY, set(SourceNodeKind), set(SourceFieldName))
     assert all(not kind.value.startswith("Hir") for kind in SourceNodeKind)
     assert {field for fields in SOURCE_NODE_REGISTRY.values() for field in fields} == set(SourceFieldName)
+    assert all(len(fields) == len(set(fields)) for fields in SOURCE_NODE_REGISTRY.values())
 
 
-@pytest.mark.parametrize("omission", ["node_kind", "field_name"])
-def test_source_syntax_registry_gate_rejects_omissions(omission):
+@pytest.mark.parametrize("omission", ["node_kind", "field_name", "duplicate_field"])
+def test_source_syntax_registry_gate_rejects_omissions_and_duplicates(omission):
     from src.hir.source_model import (
         SOURCE_NODE_REGISTRY,
         SourceFieldName,
@@ -83,8 +84,10 @@ def test_source_syntax_registry_gate_rejects_omissions(omission):
     fields = set(SourceFieldName)
     if omission == "node_kind":
         kinds.add("unregistered_syntax_node")
-    else:
+    elif omission == "field_name":
         fields.add("unregistered_syntax_field")
+    else:
+        registry[SourceNodeKind.DESIGNATOR] += (registry[SourceNodeKind.DESIGNATOR][0],)
     with pytest.raises(ValueError, match="source syntax registry mismatch"):
         validate_source_node_registry(registry, kinds, fields)
 
@@ -209,7 +212,23 @@ def test_public_contracts_use_ids_and_guarded_typed_alternatives():
         ResultKind,
         TypeLayout,
     )
-    from src.hir.semantic_values import CoverageEvidence, GuardedValue, PlanFamily
+    from src.hir.semantic_values import (
+        CompilationID,
+        CoverageClaim,
+        CoverageEvidence,
+        CoverageEvidenceKind,
+        CoverageInput,
+        CoverageState,
+        EntityID,
+        GuardID,
+        GuardedValue,
+        NodeID,
+        OriginID,
+        PlanFamily,
+        PlanID,
+        ReferenceID,
+        ScopeID,
+    )
     from src.hir.source_model import (
         SourceEvent,
         SourceField,
@@ -248,8 +267,17 @@ def test_public_contracts_use_ids_and_guarded_typed_alternatives():
     assert typing.get_origin(evidence) is tuple
     assert typing.get_args(evidence)[0] is CoverageEvidence
     evidence_fields = typing.get_type_hints(CoverageEvidence)
-    assert {"kind", "claim", "domain", "covered_domain", "input_ids", "result"} <= set(evidence_fields)
+    assert {"kind", "claim", "domain", "covered_domain", "input_ids", "result"} == set(evidence_fields)
+    assert evidence_fields["kind"] is CoverageEvidenceKind
+    assert evidence_fields["claim"] is CoverageClaim
+    assert evidence_fields["domain"] is GuardID
+    assert evidence_fields["covered_domain"] is GuardID
     assert typing.get_origin(evidence_fields["input_ids"]) is tuple
+    assert typing.get_args(evidence_fields["input_ids"]) == (CoverageInput, Ellipsis)
+    assert set(typing.get_args(CoverageInput)) == {
+        OriginID, NodeID, ScopeID, EntityID, ReferenceID, PlanID, CompilationID,
+    }
+    assert evidence_fields["result"] is CoverageState
 
 
 def test_core_record_payload_fields_cover_the_specification():
@@ -273,7 +301,10 @@ def test_core_record_payload_fields_cover_the_specification():
         BoundDeclaration: {"entity", "guard", "type_id", "shape", "role", "initializer", "storage", "name_plan_id", "owner"},
         BoundReference: {"reference_id", "source_domain", "targets", "association_path", "access_plan_id", "value_type", "object_type"},
         AccessPlan: {"kind", "component_path", "rank", "dimensions", "descriptor", "writable", "aliases"},
-        ProcedurePlan: {"procedure", "owner", "entry_entities", "formal_slots", "result", "linkage", "fixed_abi_name"},
+        ProcedurePlan: {
+            "procedure", "owner", "entry_entities", "formal_slots", "hidden_slots",
+            "dependencies", "result", "linkage", "fixed_abi_name",
+        },
         CallPlan: {"variant", "argument_slots"},
         TypeLayout: {"type_id", "guard", "parent_types", "members", "bindings", "generics", "finals", "size", "alignment"},
         TypeComponent: {"entity", "source_order", "type_id", "shape"},
@@ -287,6 +318,22 @@ def test_core_record_payload_fields_cover_the_specification():
     for record_type, required in required_fields.items():
         actual = {field.name for field in dataclasses.fields(record_type)}
         assert required <= actual, f"{record_type.__name__} lacks {sorted(required - actual)}"
+
+    from src.hir.semantic_plans import HiddenSlot, ResultProtocol
+    from src.hir.semantic_values import PlanID
+
+    procedure_hints = typing.get_type_hints(ProcedurePlan)
+    hidden_slots = procedure_hints["hidden_slots"]
+    assert typing.get_origin(hidden_slots) is tuple
+    guarded_hidden_slot = typing.get_args(hidden_slots)[0]
+    assert typing.get_origin(guarded_hidden_slot).__name__ == "GuardedValue"
+    assert typing.get_args(guarded_hidden_slot) == (HiddenSlot,)
+    dependencies = procedure_hints["dependencies"]
+    assert typing.get_origin(dependencies) is tuple
+    assert typing.get_args(dependencies) == (PlanID,)
+    result_hidden_slots = typing.get_type_hints(ResultProtocol)["hidden_slots"]
+    assert typing.get_origin(result_hidden_slots) is tuple
+    assert typing.get_args(result_hidden_slots) == (HiddenSlot,)
 
 
 def test_semantic_absence_is_tagged_and_only_root_parent_links_are_optional():

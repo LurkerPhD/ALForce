@@ -187,7 +187,7 @@ def test_all_public_contract_types_are_frozen_dataclasses_or_value_types():
             "StoragePlan", "LifecyclePlan", "IOPlan", "NamePlan", "ExportPlan",
             "NoResult",
         },
-        "src.hir.bound_program": {"BoundEntity", "BoundProgram"},
+        "src.hir.bound_program": {"BoundEntity", "BoundNode", "BoundProgram"},
     }
     for module_name, expected in modules.items():
         module = importlib.import_module(module_name)
@@ -229,6 +229,7 @@ def test_public_contracts_use_ids_and_guarded_typed_alternatives():
         ReferenceID,
         ScopeID,
     )
+    from src.hir.semantic_plans import BoundDeclaration, NoShape, ShapeSpec
     from src.hir.source_model import (
         SourceEvent,
         SourceField,
@@ -262,6 +263,13 @@ def test_public_contracts_use_ids_and_guarded_typed_alternatives():
     assert isinstance(NoPlan(PlanFamily.ACCESS), NoPlan)
     assert isinstance(NoResult(), ProcedureResult)
     assert "NONE" not in ResultKind.__members__
+
+    shape = typing.get_type_hints(BoundDeclaration)["shape"]
+    assert typing.get_origin(shape).__name__ == "GuardedValue"
+    shape_state = typing.get_args(shape)[0]
+    assert typing.get_origin(shape_state) is types.UnionType
+    assert set(typing.get_args(shape_state)) == {ShapeSpec, NoShape}
+    assert NoShape is not type(None)
 
     evidence = typing.get_type_hints(GuardedValue)["evidence"]
     assert typing.get_origin(evidence) is tuple
@@ -334,6 +342,53 @@ def test_core_record_payload_fields_cover_the_specification():
     result_hidden_slots = typing.get_type_hints(ResultProtocol)["hidden_slots"]
     assert typing.get_origin(result_hidden_slots) is tuple
     assert typing.get_args(result_hidden_slots) == (HiddenSlot, Ellipsis)
+
+
+def test_bound_program_owns_typed_nodes_and_resolves_roots_and_node_ids():
+    from src.hir.bound_program import (
+        BoundNode,
+        BoundProgram,
+        BoundStatementSyntax,
+        MissingBoundRecord,
+    )
+    from src.hir.semantic_values import GuardID
+    from src.hir.source_model import SourceField, SourceNode, SourceNodeKind, SOURCE_NODE_REGISTRY
+
+    syntax_node = SourceNode(
+        None,
+        SourceNodeKind.STATEMENT,
+        None,
+        GuardID(("arm", 0)),
+        tuple(SourceField((index,), field, ()) for index, field in enumerate(SOURCE_NODE_REGISTRY[SourceNodeKind.STATEMENT])),
+    )
+    bound_node = BoundNode(
+        node_id=None,
+        syntax=BoundStatementSyntax(syntax_node),
+        source_guard=GuardID(("arm", 0)),
+        records=(),
+    )
+    program = BoundProgram(
+        compilation_id=None,
+        nodes=(bound_node,),
+        root_node_ids=(None,),
+        entities=(),
+        references=(),
+        operations=(),
+        layouts=(),
+        storage=(),
+        names=(),
+        exports=(),
+    )
+    assert program.node(None) is bound_node
+    assert program.root_nodes() == (bound_node,)
+    with pytest.raises(MissingBoundRecord):
+        program.node("missing")
+    syntax = typing.get_type_hints(BoundNode)["syntax"]
+    assert typing.get_origin(syntax) is types.UnionType
+    assert BoundStatementSyntax in typing.get_args(syntax)
+    records = typing.get_type_hints(BoundNode)["records"]
+    assert typing.get_origin(records) is tuple
+    assert typing.get_origin(typing.get_args(records)[0]) is types.UnionType
 
 
 def test_semantic_absence_is_tagged_and_only_root_parent_links_are_optional():

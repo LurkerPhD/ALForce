@@ -183,7 +183,7 @@ def test_all_public_contract_types_are_frozen_dataclasses_or_value_types():
         "src.hir.source_model": {"SourceProgram", "SourceNode", "SourceEvent", "SourceChoice"},
         "src.hir.semantic_values": {
             "GuardedValue", "CoverageEvidence", "EntityID", "BoundReference", "NoPlan",
-            "TypeExpr", "ConstExpr", "Role",
+            "Role",
         },
         "src.hir.semantic_plans": {
             "AccessPlan", "ProcedurePlan", "CallPlan", "TypeLayout",
@@ -308,12 +308,21 @@ def test_public_contracts_use_ids_and_guarded_typed_alternatives():
 
 def test_semantic_type_role_contracts_are_symbolic_and_closed():
     from src.hir.semantic_values import (
+        ArrayConstructor,
+        ArrayImpliedDo,
+        AssumedCharacterLength,
+        AssumedTypeParameter,
         BinaryConstExpr,
+        BinaryConstOperator,
+        BozBase,
+        BozLiteral,
         CharacterLiteral,
+        ComplexLiteral,
+        ConstantComponentReference,
         ConstExpr,
-        ConstIntrinsic,
         DefaultCharacterLength,
         DefaultKind,
+        DeferredTypeParameter,
         DerivedTypeExpr,
         EntityKind,
         ExplicitCharacterLength,
@@ -324,13 +333,21 @@ def test_semantic_type_role_contracts_are_symbolic_and_closed():
         IntegerLiteral,
         IntentMode,
         KindSelector,
+        LogicalLiteral,
         NoCharacterLength,
+        NoImpliedDoStep,
         ParameterReference,
         RealLiteral,
         Role,
+        StructureComponentValue,
+        StructureConstructor,
         TypeExpr,
+        TypeParameterKind,
         TypeParameterActual,
+        TypeParameterValue,
+        UnaryConstOperator,
         UnaryConstExpr,
+        DeferredCharacterLength,
     )
     from src.hir.semantic_plans import (
         BoundDeclaration,
@@ -340,24 +357,47 @@ def test_semantic_type_role_contracts_are_symbolic_and_closed():
         StorageMember,
         TypeComponent,
     )
-    from src.hir.semantic_values import EntityID, GuardedValue
+    from src.hir.semantic_values import BoundReference, EntityID
 
     assert set(typing.get_args(TypeExpr)) == {IntrinsicTypeExpr, DerivedTypeExpr}
     assert typing.get_origin(TypeExpr) is types.UnionType
     assert set(typing.get_args(ConstExpr)) == {
-        IntegerLiteral, RealLiteral, CharacterLiteral, ParameterReference,
-        UnaryConstExpr, BinaryConstExpr, IntrinsicConstExpr,
+        IntegerLiteral, RealLiteral, CharacterLiteral, LogicalLiteral, ComplexLiteral,
+        BozLiteral, ParameterReference, ConstantComponentReference, UnaryConstExpr,
+        BinaryConstExpr, IntrinsicConstExpr, ArrayConstructor, ArrayImpliedDo,
+        StructureConstructor,
     }
+    for variant in (*typing.get_args(TypeExpr), *typing.get_args(ConstExpr)):
+        assert dataclasses.is_dataclass(variant)
+        assert variant.__dataclass_params__.frozen
+        assert getattr(variant, "__slots__", None) is not None
     assert typing.get_origin(KindSelector) is types.UnionType
     assert DefaultKind in typing.get_args(KindSelector)
     assert ExplicitKind in typing.get_args(KindSelector)
     assert typing.get_type_hints(ExplicitKind)["expression"] is ConstExpr
     assert typing.get_type_hints(ExplicitCharacterLength)["expression"] is ConstExpr
-    assert DefaultCharacterLength is not None and NoCharacterLength is not None
+    assert set(typing.get_args(typing.get_type_hints(IntrinsicTypeExpr)["character_length"])) == {
+        DefaultCharacterLength, ExplicitCharacterLength, AssumedCharacterLength,
+        DeferredCharacterLength, NoCharacterLength,
+    }
     assert typing.get_type_hints(ParameterReference)["entity"] is EntityID
+    for literal in (IntegerLiteral, RealLiteral, CharacterLiteral, LogicalLiteral, ComplexLiteral):
+        assert typing.get_type_hints(literal)["kind"] is KindSelector
     assert typing.get_type_hints(TypeParameterActual)["parameter"] is EntityID
-    assert typing.get_type_hints(TypeParameterActual)["value"] is ConstExpr
-    assert ConstIntrinsic
+    assert typing.get_type_hints(TypeParameterActual)["value"] is TypeParameterValue
+    assert typing.get_origin(TypeParameterValue) is types.UnionType
+    assert set(typing.get_args(TypeParameterValue)) == {
+        *typing.get_args(ConstExpr), AssumedTypeParameter, DeferredTypeParameter,
+    }
+    assert typing.get_type_hints(TypeParameterActual)["kind"] is TypeParameterKind
+    assert typing.get_type_hints(IntrinsicConstExpr)["intrinsic"] is EntityID
+    assert typing.get_type_hints(ConstantComponentReference)["component_path"] == tuple[EntityID, ...]
+    assert typing.get_type_hints(StructureComponentValue)["component"] is EntityID
+    assert typing.get_type_hints(StructureConstructor)["type_id"].__name__ == "TypeID"
+    assert typing.get_type_hints(ArrayImpliedDo)["index"] is EntityID
+    assert NoImpliedDoStep in typing.get_args(typing.get_type_hints(ArrayImpliedDo)["step"])
+    assert typing.get_type_hints(UnaryConstExpr)["operator"] is UnaryConstOperator
+    assert typing.get_type_hints(BinaryConstExpr)["operator"] is BinaryConstOperator
 
     type_expr = typing.get_type_hints(BoundDeclaration)["type"]
     assert typing.get_origin(type_expr).__name__ == "GuardedValue"
@@ -368,6 +408,10 @@ def test_semantic_type_role_contracts_are_symbolic_and_closed():
         (StorageMember, "type"),
     ):
         field_type = typing.get_type_hints(record)[field_name]
+        assert typing.get_origin(field_type).__name__ == "GuardedValue"
+        assert typing.get_args(field_type) == (TypeExpr,)
+    for field_name in ("value_type", "object_type"):
+        field_type = typing.get_type_hints(BoundReference)[field_name]
         assert typing.get_origin(field_type).__name__ == "GuardedValue"
         assert typing.get_args(field_type) == (TypeExpr,)
 
@@ -384,9 +428,17 @@ def test_semantic_type_role_contracts_are_symbolic_and_closed():
     assert role_fields["entity_kind"] is EntityKind
     assert role_fields["intent"] is IntentMode
     assert all(role_fields[name] is bool for name in set(role_fields) - {"entity_kind", "intent"})
+    combined_role = Role(
+        entity_kind=EntityKind.DATA, parameter=True, statement_function=False,
+        dummy=True, result=False, component=False, optional=True, value=True,
+        intent=IntentMode.INOUT, allocatable=True, pointer=False, target=True,
+        polymorphic=False, save=True, external=False, intrinsic=False,
+        contiguous=True, volatile=False, asynchronous=False,
+    )
+    assert combined_role.parameter and combined_role.dummy and combined_role.optional
+    assert combined_role.value and combined_role.intent is IntentMode.INOUT
 
     from src.hir.semantic_values import (
-        CompilationID,
         ExpansionID,
         FileID,
         NodeID,
@@ -412,9 +464,32 @@ def test_semantic_type_role_contracts_are_symbolic_and_closed():
         IntrinsicCategory.REAL, ExplicitKind(named_kind), NoCharacterLength(),
     )
     assert real_type.kind.expression.entity is parameter_id
-    derived_type = DerivedTypeExpr(type_id, False, (TypeParameterActual(parameter_id, named_kind),))
+    with pytest.raises(ValueError, match="character length selector"):
+        IntrinsicTypeExpr(
+            IntrinsicCategory.INTEGER, ExplicitKind(IntegerLiteral(4, DefaultKind())),
+            ExplicitCharacterLength(IntegerLiteral(8, DefaultKind())),
+        )
+    character_type = IntrinsicTypeExpr(
+        IntrinsicCategory.CHARACTER, DefaultKind(), ExplicitCharacterLength(named_kind),
+    )
+    assert character_type.character_length.expression.entity is parameter_id
+    intrinsic_call = IntrinsicConstExpr(type_entity, (IntegerLiteral(32, DefaultKind()),))
+    assert intrinsic_call.intrinsic is type_entity
+    assert BozLiteral(BozBase.HEXADECIMAL, "FF").digits == "FF"
+    complex_value = ComplexLiteral(
+        IntegerLiteral(1, DefaultKind()), named_kind, ExplicitKind(named_kind),
+    )
+    assert complex_value.imaginary_part.entity is parameter_id
+    assert complex_value.kind.expression.entity is parameter_id
+    assert ArrayConstructor((IntegerLiteral(1, DefaultKind()), named_kind)).elements[1].entity is parameter_id
+    assert NoImpliedDoStep()
+    derived_type = DerivedTypeExpr(
+        type_id, False, (TypeParameterActual(parameter_id, TypeParameterKind.KIND, named_kind),),
+    )
     assert derived_type.parameters[0].parameter is parameter_id
     assert derived_type.parameters[0].value.entity is parameter_id
+    assert isinstance(AssumedTypeParameter(), TypeParameterValue)
+    assert isinstance(DeferredTypeParameter(), TypeParameterValue)
 
 def test_core_record_payload_fields_cover_the_specification():
     from src.hir.semantic_plans import (
@@ -428,6 +503,7 @@ def test_core_record_payload_fields_cover_the_specification():
         ProcedurePlan,
         ShapeSpec,
         StoragePlan,
+        StorageMember,
         TypeComponent,
         TypeLayout,
     )
@@ -443,7 +519,8 @@ def test_core_record_payload_fields_cover_the_specification():
         },
         CallPlan: {"variant", "argument_slots"},
         TypeLayout: {"type_id", "guard", "parent_types", "members", "bindings", "generics", "finals", "size", "alignment"},
-        TypeComponent: {"entity", "source_order", "type_id", "shape"},
+        TypeComponent: {"entity", "source_order", "type", "shape"},
+        StorageMember: {"entity", "guard", "type", "shape", "byte_size", "byte_offset", "alignment", "alias_anchor"},
         StoragePlan: {"owner", "storage_id", "lifetime", "members", "byte_size", "alignment", "initialization"},
         LifecyclePlan: {"actions", "storage"},
         IOPlan: {"direction", "controls", "items", "format_source", "namelist_entities", "operation_plans"},

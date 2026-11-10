@@ -15,9 +15,12 @@ import pytest
 SRC = pathlib.Path(__file__).resolve().parents[2] / "src"
 
 
-def test_source_registry_covers_every_legacy_hir_node_and_field():
+def test_legacy_hir_inventory_covers_every_legacy_node_and_field():
     from src.hir import nodes
-    from src.hir.source_model import SOURCE_NODE_REGISTRY, SourceNodeKind, validate_source_node_registry
+    from src.hir.source_model import (
+        LEGACY_HIR_FIELD_INVENTORY,
+        validate_legacy_hir_field_inventory,
+    )
 
     actual = {
         name: tuple(field.name for field in dataclasses.fields(value))
@@ -25,14 +28,18 @@ def test_source_registry_covers_every_legacy_hir_node_and_field():
         if isinstance(value, type) and dataclasses.is_dataclass(value)
         and name.startswith("Hir")
     }
-    validate_source_node_registry(SOURCE_NODE_REGISTRY, actual)
-    assert {kind.value for kind in SourceNodeKind} == set(SOURCE_NODE_REGISTRY)
+    validate_legacy_hir_field_inventory(LEGACY_HIR_FIELD_INVENTORY, actual)
+    assert "cpp_type" in LEGACY_HIR_FIELD_INVENTORY["HirExpr"]
+    assert "is_parameter" in LEGACY_HIR_FIELD_INVENTORY["HirSymbol"]
 
 
 @pytest.mark.parametrize("omission", ["class", "field"])
-def test_source_registry_gate_rejects_an_unregistered_node_or_field(omission):
+def test_legacy_inventory_gate_rejects_an_unregistered_node_or_field(omission):
     from src.hir import nodes
-    from src.hir.source_model import SOURCE_NODE_REGISTRY, validate_source_node_registry
+    from src.hir.source_model import (
+        LEGACY_HIR_FIELD_INVENTORY,
+        validate_legacy_hir_field_inventory,
+    )
 
     discovered = {
         name: tuple(field.name for field in dataclasses.fields(value))
@@ -45,8 +52,41 @@ def test_source_registry_gate_rejects_an_unregistered_node_or_field(omission):
     else:
         name = next(iter(discovered))
         discovered[name] += ("unregistered_probe_field",)
-    with pytest.raises(ValueError, match="registry mismatch"):
-        validate_source_node_registry(SOURCE_NODE_REGISTRY, discovered)
+    with pytest.raises(ValueError, match="inventory mismatch"):
+        validate_legacy_hir_field_inventory(LEGACY_HIR_FIELD_INVENTORY, discovered)
+
+
+def test_source_syntax_registry_excludes_legacy_semantic_nodes_and_covers_kinds_fields():
+    from src.hir.source_model import (
+        SOURCE_NODE_REGISTRY,
+        SourceFieldName,
+        SourceNodeKind,
+        validate_source_node_registry,
+    )
+
+    validate_source_node_registry(SOURCE_NODE_REGISTRY, set(SourceNodeKind), set(SourceFieldName))
+    assert all(not kind.value.startswith("Hir") for kind in SourceNodeKind)
+    assert {field for fields in SOURCE_NODE_REGISTRY.values() for field in fields} == set(SourceFieldName)
+
+
+@pytest.mark.parametrize("omission", ["node_kind", "field_name"])
+def test_source_syntax_registry_gate_rejects_omissions(omission):
+    from src.hir.source_model import (
+        SOURCE_NODE_REGISTRY,
+        SourceFieldName,
+        SourceNodeKind,
+        validate_source_node_registry,
+    )
+
+    registry = dict(SOURCE_NODE_REGISTRY)
+    kinds = set(SourceNodeKind)
+    fields = set(SourceFieldName)
+    if omission == "node_kind":
+        kinds.add("unregistered_syntax_node")
+    else:
+        fields.add("unregistered_syntax_field")
+    with pytest.raises(ValueError, match="source syntax registry mismatch"):
+        validate_source_node_registry(registry, kinds, fields)
 
 
 def test_emission_context_has_only_frozen_output_capabilities():
@@ -76,9 +116,20 @@ def test_emission_context_has_only_frozen_output_capabilities():
         assert not contains_forbidden(resolved[name]), f"forbidden annotation on {name}"
 
 
-def _runtime_imports(path: pathlib.Path) -> set[str]:
+def _runtime_imports(path: pathlib.Path, src_root: pathlib.Path = SRC) -> set[str]:
     tree = ast.parse(path.read_text())
     imports: set[str] = set()
+    relative = path.relative_to(src_root)
+    parts = list(relative.with_suffix("").parts)
+    if parts[-1] == "__init__":
+        parts.pop()
+    package = ["src", *parts[:-1]]
+
+    def resolve_relative(level: int, module: str | None) -> str:
+        base = package[:len(package) - level + 1]
+        if module:
+            base.extend(module.split("."))
+        return ".".join(base)
 
     def walk(body):
         for node in body:
@@ -86,8 +137,16 @@ def _runtime_imports(path: pathlib.Path) -> set[str]:
                 continue
             if isinstance(node, ast.Import):
                 imports.update(alias.name for alias in node.names)
-            elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
-                imports.add(node.module)
+            elif isinstance(node, ast.ImportFrom):
+                if node.level:
+                    base = resolve_relative(node.level, node.module)
+                    imports.add(base)
+                    if node.module is None or node.module == "src":
+                        imports.update(f"{base}.{alias.name}" for alias in node.names)
+                elif node.module:
+                    imports.add(node.module)
+                    if node.module == "src":
+                        imports.update(f"src.{alias.name}" for alias in node.names)
             for child in ast.iter_child_nodes(node):
                 if isinstance(child, ast.stmt):
                     walk([child])
@@ -99,20 +158,31 @@ def _runtime_imports(path: pathlib.Path) -> set[str]:
 def test_abi_and_cppir_do_not_import_hir():
     violations = []
     for layer in ("abi", "cpp_ir"):
-        for path in sorted((SRC / layer).glob("*.py")):
+        for path in sorted((SRC / layer).rglob("*.py")):
             for imported in _runtime_imports(path):
                 if imported == "hir" or imported.startswith("src.hir"):
                     violations.append(f"{path.relative_to(SRC)} -> {imported}")
     assert not violations, violations
 
 
+def test_import_scanner_resolves_absolute_and_relative_hir_imports(tmp_path):
+    package = tmp_path / "src" / "abi" / "nested"
+    package.mkdir(parents=True)
+    source = package / "module.py"
+    source.write_text("from ...hir.nodes import HirUnit\nimport src.hir.semantic_values\n")
+    imports = _runtime_imports(source, tmp_path / "src")
+    assert "src.hir.nodes" in imports
+    assert "src.hir.semantic_values" in imports
+
+
 def test_all_public_contract_types_are_frozen_dataclasses_or_value_types():
     modules = {
-        "src.hir.source_model": {"SourceProgram"},
-        "src.hir.semantic_values": {"GuardedValue", "EntityID", "BoundReference"},
+        "src.hir.source_model": {"SourceProgram", "SourceNode", "SourceEvent", "SourceChoice"},
+        "src.hir.semantic_values": {"GuardedValue", "CoverageEvidence", "EntityID", "BoundReference", "NoPlan"},
         "src.hir.semantic_plans": {
             "AccessPlan", "ProcedurePlan", "CallPlan", "TypeLayout",
             "StoragePlan", "LifecyclePlan", "IOPlan", "NamePlan", "ExportPlan",
+            "NoResult",
         },
         "src.hir.bound_program": {"BoundEntity", "BoundProgram"},
     }
@@ -123,7 +193,7 @@ def test_all_public_contract_types_are_frozen_dataclasses_or_value_types():
             assert dataclasses.is_dataclass(value), f"{module_name}.{name} must be a dataclass"
             params = getattr(value, "__dataclass_params__")
             assert params.frozen, f"{module_name}.{name} must be frozen"
-            assert getattr(value, "__slots__", None), f"{module_name}.{name} must use slots"
+            assert getattr(value, "__slots__", None) is not None, f"{module_name}.{name} must use slots"
 
 
 def test_public_contracts_use_ids_and_guarded_typed_alternatives():
@@ -133,9 +203,21 @@ def test_public_contracts_use_ids_and_guarded_typed_alternatives():
         IOControl,
         IOItem,
         LifecycleAction,
+        NoPlan,
+        NoResult,
+        ProcedureResult,
+        ResultKind,
         TypeLayout,
     )
-    from src.hir.source_model import SourceField, SourceNode, SourceNodeKind
+    from src.hir.semantic_values import CoverageEvidence, GuardedValue, PlanFamily
+    from src.hir.source_model import (
+        SourceEvent,
+        SourceField,
+        SourceFile,
+        SourceNode,
+        SourceNodeKind,
+        SourceProgram,
+    )
 
     assert typing.get_type_hints(ArgumentPlan)["actual_binding"].__name__ == "ActualBinding"
     assert typing.get_origin(typing.get_type_hints(IOControl)["value"]) is types.UnionType
@@ -154,3 +236,127 @@ def test_public_contracts_use_ids_and_guarded_typed_alternatives():
     facts = typing.get_type_hints(BoundEntity)["declarations"]
     assert typing.get_origin(facts) is tuple
     assert typing.get_args(facts)[0].__name__ == "BoundDeclaration"
+    expression_access = typing.get_type_hints(ArgumentPlan)["expression_access"]
+    assert NoPlan in typing.get_args(expression_access)
+    assert NoResult in typing.get_args(ProcedureResult)
+    assert NoResult is not type(None)
+    assert isinstance(NoPlan(PlanFamily.ACCESS), NoPlan)
+    assert isinstance(NoResult(), ProcedureResult)
+    assert "NONE" not in ResultKind.__members__
+
+    evidence = typing.get_type_hints(GuardedValue)["evidence"]
+    assert typing.get_origin(evidence) is tuple
+    assert typing.get_args(evidence)[0] is CoverageEvidence
+    evidence_fields = typing.get_type_hints(CoverageEvidence)
+    assert {"kind", "claim", "domain", "covered_domain", "input_ids", "result"} <= set(evidence_fields)
+    assert typing.get_origin(evidence_fields["input_ids"]) is tuple
+
+
+def test_core_record_payload_fields_cover_the_specification():
+    from src.hir.semantic_plans import (
+        AccessPlan,
+        BoundDeclaration,
+        CallPlan,
+        ExportPlan,
+        IOPlan,
+        LifecyclePlan,
+        NamePlan,
+        ProcedurePlan,
+        ShapeSpec,
+        StoragePlan,
+        TypeComponent,
+        TypeLayout,
+    )
+    from src.hir.semantic_values import BoundReference
+
+    required_fields = {
+        BoundDeclaration: {"entity", "guard", "type_id", "shape", "role", "initializer", "storage", "name_plan_id", "owner"},
+        BoundReference: {"reference_id", "source_domain", "targets", "association_path", "access_plan_id", "value_type", "object_type"},
+        AccessPlan: {"kind", "component_path", "rank", "dimensions", "descriptor", "writable", "aliases"},
+        ProcedurePlan: {"procedure", "owner", "entry_entities", "formal_slots", "result", "linkage", "fixed_abi_name"},
+        CallPlan: {"variant", "argument_slots"},
+        TypeLayout: {"type_id", "guard", "parent_types", "members", "bindings", "generics", "finals", "size", "alignment"},
+        TypeComponent: {"entity", "source_order", "type_id", "shape"},
+        StoragePlan: {"owner", "storage_id", "lifetime", "members", "byte_size", "alignment", "initialization"},
+        LifecyclePlan: {"actions", "storage"},
+        IOPlan: {"direction", "controls", "items", "format_source", "namelist_entities", "operation_plans"},
+        NamePlan: {"entity", "guard", "emitted_name", "namespace_scope", "visibility", "name_kind"},
+        ExportPlan: {"owner", "declarations", "prototypes", "definitions", "header_dependencies", "source_event_slice"},
+        ShapeSpec: {"rank", "dimensions", "codimensions", "assumed_rank"},
+    }
+    for record_type, required in required_fields.items():
+        actual = {field.name for field in dataclasses.fields(record_type)}
+        assert required <= actual, f"{record_type.__name__} lacks {sorted(required - actual)}"
+
+
+def test_semantic_absence_is_tagged_and_only_root_parent_links_are_optional():
+    import src.hir.semantic_plans as plans
+    import src.hir.source_model as source_model
+    import src.hir.semantic_values as semantic_values
+    from src.hir.semantic_values import ExpansionID, ScopeID
+    from src.hir.source_model import MacroEpochID
+
+    def contains_none(annotation):
+        return annotation is type(None) or any(contains_none(arg) for arg in typing.get_args(annotation))
+
+    root_links = {
+        (ExpansionID, "caller"),
+        (ScopeID, "parent"),
+        (MacroEpochID, "predecessor"),
+    }
+    for module in (plans, source_model, semantic_values):
+        for value in vars(module).values():
+            if isinstance(value, type) and dataclasses.is_dataclass(value):
+                for field_name, annotation in typing.get_type_hints(value).items():
+                    if (value, field_name) in root_links:
+                        continue
+                    assert not contains_none(annotation), f"{value.__name__}.{field_name} uses None for absence"
+
+    for value, field_name in root_links:
+        annotation = typing.get_type_hints(value)[field_name]
+        assert contains_none(annotation)
+
+
+def test_source_program_core_is_ordered_syntax_with_no_semantic_node_payloads():
+    from src.hir.source_model import (
+        SOURCE_NODE_REGISTRY,
+        SourceEvent,
+        SourceField,
+        SourceFile,
+        SourceItem,
+        SourceNode,
+        SourceNodeKind,
+        SourceProgram,
+        validate_source_node_schema,
+    )
+    from src.hir.semantic_values import GuardID
+
+    assert tuple(field.name for field in dataclasses.fields(SourceProgram)) == (
+        "source_id", "files", "nodes",
+    )
+    assert tuple(field.name for field in dataclasses.fields(SourceFile)) == (
+        "file_id", "origins", "root_nodes", "events",
+    )
+    assert tuple(field.name for field in dataclasses.fields(SourceEvent)) == (
+        "origin", "guard", "macro_epoch", "payload",
+    )
+    events = typing.get_type_hints(SourceFile)["events"]
+    assert typing.get_origin(events) is tuple
+    assert typing.get_args(events)[0] is SourceEvent
+    source_payload = typing.get_type_hints(SourceEvent)["payload"]
+    assert typing.get_origin(source_payload) is types.UnionType
+    source_node_fields = {field.name for field in dataclasses.fields(SourceNode)}
+    assert source_node_fields == {"node_id", "kind", "origin", "source_guard", "fields"}
+    assert "scope" not in source_node_fields
+    assert "cpp_type" not in source_node_fields
+    assert typing.get_args(SourceItem)
+
+    kind = SourceNodeKind.PROGRAM_UNIT
+    fields = tuple(
+        SourceField((index,), name, ())
+        for index, name in enumerate(SOURCE_NODE_REGISTRY[kind])
+    )
+    node = SourceNode(None, kind, None, GuardID(()), fields)
+    validate_source_node_schema(node)
+    with pytest.raises(ValueError, match="source node schema mismatch"):
+        validate_source_node_schema(SourceNode(None, kind, None, GuardID(()), fields[:-1]))

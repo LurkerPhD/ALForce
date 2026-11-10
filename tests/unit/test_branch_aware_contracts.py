@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import collections.abc
 import dataclasses
 import importlib
 import pathlib
@@ -38,9 +39,17 @@ def test_emission_context_has_only_frozen_output_capabilities():
     assert "extras" not in names
     assert "builder" not in names
     assert getattr(EmissionContext, "__slots__", None)
-    for field in fields:
-        assert field.type is not typing.Any
-        assert not callable(field.type)
+    resolved = typing.get_type_hints(EmissionContext)
+
+    def contains_forbidden(annotation):
+        if annotation is typing.Any:
+            return True
+        if annotation in (typing.Callable, collections.abc.Callable):
+            return True
+        return any(contains_forbidden(arg) for arg in typing.get_args(annotation))
+
+    for name in names:
+        assert not contains_forbidden(resolved[name]), f"forbidden annotation on {name}"
 
 
 def _runtime_imports(path: pathlib.Path) -> set[str]:

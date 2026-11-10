@@ -229,7 +229,7 @@ def test_public_contracts_use_ids_and_guarded_typed_alternatives():
         ReferenceID,
         ScopeID,
     )
-    from src.hir.semantic_plans import BoundDeclaration, NoShape, ShapeSpec
+    from src.hir.semantic_plans import BoundDeclaration, DimensionPlan, NoBoundExpression, NoShape, ShapeSpec
     from src.hir.source_model import (
         SourceEvent,
         SourceField,
@@ -270,6 +270,21 @@ def test_public_contracts_use_ids_and_guarded_typed_alternatives():
     assert typing.get_origin(shape_state) is types.UnionType
     assert set(typing.get_args(shape_state)) == {ShapeSpec, NoShape}
     assert NoShape is not type(None)
+    assert NoShape.__dataclass_params__.frozen
+    assert getattr(NoShape, "__slots__", None) is not None
+    shape_hints = typing.get_type_hints(ShapeSpec)
+    for field_name in ("rank", "assumed_rank"):
+        assert typing.get_origin(shape_hints[field_name]).__name__ == "GuardedValue"
+    for field_name in ("dimensions", "codimensions"):
+        assert typing.get_args(shape_hints[field_name]) == (DimensionPlan, Ellipsis)
+    dimension_hints = typing.get_type_hints(DimensionPlan)
+    for field_name in ("lower_expression", "upper_expression"):
+        assert NoBoundExpression in typing.get_args(dimension_hints[field_name])
+    for field_name in ("lower_value", "upper_value"):
+        assert typing.get_origin(dimension_hints[field_name]).__name__ == "GuardedValue"
+        assert typing.get_args(dimension_hints[field_name]) == (int,)
+    assert typing.get_origin(dimension_hints["assumed_rank"]).__name__ == "GuardedValue"
+    assert typing.get_args(dimension_hints["assumed_rank"]) == (bool,)
 
     evidence = typing.get_type_hints(GuardedValue)["evidence"]
     assert typing.get_origin(evidence) is tuple
@@ -346,31 +361,43 @@ def test_core_record_payload_fields_cover_the_specification():
 
 def test_bound_program_owns_typed_nodes_and_resolves_roots_and_node_ids():
     from src.hir.bound_program import (
+        BOUND_SYNTAX_KINDS,
         BoundNode,
         BoundProgram,
+        BoundRecordID,
         BoundStatementSyntax,
         MissingBoundRecord,
+        NoBoundAssociations,
     )
-    from src.hir.semantic_values import GuardID
+    from src.hir.semantic_values import ExpansionID, FileID, GuardID, NodeID, OriginID, SourceSpan
     from src.hir.source_model import SourceField, SourceNode, SourceNodeKind, SOURCE_NODE_REGISTRY
 
-    syntax_node = SourceNode(
-        None,
-        SourceNodeKind.STATEMENT,
-        None,
-        GuardID(("arm", 0)),
-        tuple(SourceField((index,), field, ()) for index, field in enumerate(SOURCE_NODE_REGISTRY[SourceNodeKind.STATEMENT])),
-    )
-    bound_node = BoundNode(
-        node_id=None,
-        syntax=BoundStatementSyntax(syntax_node),
-        source_guard=GuardID(("arm", 0)),
-        records=(),
-    )
+    assert dataclasses.fields(BoundNode)
+    assert BoundNode.__dataclass_params__.frozen
+    origin = OriginID(FileID(("file",)), SourceSpan(1, 1, 1, 2), ExpansionID(None, (), 0))
+    guard = GuardID(("arm", 0))
+
+    def statement(node_id):
+        syntax_node = SourceNode(
+            node_id,
+            SourceNodeKind.STATEMENT,
+            origin,
+            guard,
+            tuple(
+                SourceField((index,), field, ())
+                for index, field in enumerate(SOURCE_NODE_REGISTRY[SourceNodeKind.STATEMENT])
+            ),
+        )
+        return BoundNode(node_id, BoundStatementSyntax(syntax_node), guard, NoBoundAssociations())
+
+    first_id = NodeID(origin, ("statement", 0))
+    second_id = NodeID(origin, ("statement", 1))
+    bound_node = statement(first_id)
+    second_node = statement(second_id)
     program = BoundProgram(
         compilation_id=None,
-        nodes=(bound_node,),
-        root_node_ids=(None,),
+        nodes=(bound_node, second_node),
+        root_node_ids=(second_id, first_id),
         entities=(),
         references=(),
         operations=(),
@@ -379,16 +406,37 @@ def test_bound_program_owns_typed_nodes_and_resolves_roots_and_node_ids():
         names=(),
         exports=(),
     )
-    assert program.node(None) is bound_node
-    assert program.root_nodes() == (bound_node,)
+    assert program.node(first_id) is bound_node
+    assert program.root_nodes() == (second_node, bound_node)
     with pytest.raises(MissingBoundRecord):
-        program.node("missing")
+        program.node(NodeID(origin, ("missing",)))
+    with pytest.raises(MissingBoundRecord):
+        BoundProgram(
+            compilation_id=None, nodes=(bound_node,), root_node_ids=(second_id,),
+            entities=(), references=(), operations=(), layouts=(), storage=(), names=(), exports=(),
+        ).root_nodes()
     syntax = typing.get_type_hints(BoundNode)["syntax"]
     assert typing.get_origin(syntax) is types.UnionType
     assert BoundStatementSyntax in typing.get_args(syntax)
+    assert len(typing.get_args(syntax)) == len(SourceNodeKind)
+    assert set(BOUND_SYNTAX_KINDS.values()) == set(SourceNodeKind)
+    assert all(dataclasses.is_dataclass(kind) and kind.__dataclass_params__.frozen for kind in typing.get_args(syntax))
     records = typing.get_type_hints(BoundNode)["records"]
-    assert typing.get_origin(records) is tuple
-    assert typing.get_origin(typing.get_args(records)[0]) is types.UnionType
+    assert typing.get_origin(records) is types.UnionType
+    record_alternatives = typing.get_args(records)
+    assert record_alternatives[0] == tuple[BoundRecordID, ...]
+    assert record_alternatives[1] is NoBoundAssociations
+    assert BoundNode.__dataclass_params__.frozen
+
+    bad_kind = SourceNode(first_id, SourceNodeKind.EXPRESSION, origin, guard, ())
+    with pytest.raises(ValueError, match="kind mismatch"):
+        BoundNode(first_id, BoundStatementSyntax(bad_kind), guard, NoBoundAssociations())
+    with pytest.raises(ValueError, match="identity/guard mismatch"):
+        BoundNode(second_id, BoundStatementSyntax(bound_node.syntax.source), guard, NoBoundAssociations())
+    with pytest.raises(ValueError, match="identity/guard mismatch"):
+        BoundNode(first_id, BoundStatementSyntax(bound_node.syntax.source), GuardID(("other",)), NoBoundAssociations())
+    with pytest.raises(ValueError, match="NoBoundAssociations"):
+        BoundNode(first_id, BoundStatementSyntax(bound_node.syntax.source), guard, ())
 
 
 def test_semantic_absence_is_tagged_and_only_root_parent_links_are_optional():

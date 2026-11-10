@@ -1,0 +1,93 @@
+"""Structural contracts for the branch-aware semantic/output boundary."""
+
+from __future__ import annotations
+
+import ast
+import dataclasses
+import importlib
+import pathlib
+import typing
+
+SRC = pathlib.Path(__file__).resolve().parents[2] / "src"
+
+
+def test_source_registry_covers_every_legacy_hir_node_and_field():
+    from src.hir import nodes
+    from src.hir.source_model import SOURCE_NODE_REGISTRY
+
+    actual = {
+        name: tuple(field.name for field in dataclasses.fields(value))
+        for name, value in vars(nodes).items()
+        if isinstance(value, type) and dataclasses.is_dataclass(value)
+        and name.startswith("Hir")
+    }
+    assert SOURCE_NODE_REGISTRY == actual
+
+
+def test_emission_context_has_only_frozen_output_capabilities():
+    from src.lowering.bound_context import EmissionContext
+
+    allowed = {
+        "bound_program", "abi_target", "output_file", "node_position",
+        "temporary_allocator", "emitted_nodes",
+    }
+    fields = dataclasses.fields(EmissionContext)
+    names = {field.name for field in fields}
+    assert names == allowed
+    assert "global_symbols" not in names
+    assert "extras" not in names
+    assert "builder" not in names
+    assert getattr(EmissionContext, "__slots__", None)
+    for field in fields:
+        assert field.type is not typing.Any
+        assert not callable(field.type)
+
+
+def _runtime_imports(path: pathlib.Path) -> set[str]:
+    tree = ast.parse(path.read_text())
+    imports: set[str] = set()
+
+    def walk(body):
+        for node in body:
+            if isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING":
+                continue
+            if isinstance(node, ast.Import):
+                imports.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                imports.add(node.module)
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, ast.stmt):
+                    walk([child])
+
+    walk(tree.body)
+    return imports
+
+
+def test_abi_and_cppir_do_not_import_hir():
+    violations = []
+    for layer in ("abi", "cpp_ir"):
+        for path in sorted((SRC / layer).glob("*.py")):
+            for imported in _runtime_imports(path):
+                if imported == "hir" or imported.startswith("src.hir"):
+                    violations.append(f"{path.relative_to(SRC)} -> {imported}")
+    assert not violations, violations
+
+
+def test_all_public_contract_types_are_frozen_dataclasses_or_value_types():
+    modules = {
+        "src.hir.source_model": {"SourceProgram"},
+        "src.hir.semantic_values": {"GuardedValue", "EntityID", "BoundReference"},
+        "src.hir.semantic_plans": {
+            "AccessPlan", "ProcedurePlan", "CallPlan", "TypeLayout",
+            "StoragePlan", "LifecyclePlan", "IOPlan", "NamePlan", "ExportPlan",
+        },
+        "src.hir.bound_program": {"BoundProgram"},
+    }
+    for module_name, expected in modules.items():
+        module = importlib.import_module(module_name)
+        for name in expected:
+            value = getattr(module, name)
+            assert dataclasses.is_dataclass(value), f"{module_name}.{name} must be a dataclass"
+            params = getattr(value, "__dataclass_params__")
+            assert params.frozen, f"{module_name}.{name} must be frozen"
+            assert getattr(value, "__slots__", None), f"{module_name}.{name} must use slots"

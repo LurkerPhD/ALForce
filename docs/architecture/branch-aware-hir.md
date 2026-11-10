@@ -81,11 +81,22 @@
 | EntityID | 实体种类、定义 ScopeID、建立 DeclarationID/头部 anchor |
 | ReferenceID | owner、语法 NodeID、引用字段位置；复制保留源 ID，另有 OutputInstanceID |
 | OperationID | 语法 NodeID、操作种类、源内子操作位置 |
+| IntrinsicID / IntrinsicSpecificID / IntrinsicDummyID | 标准 edition + 封闭 catalog 中的 generic/specific/formal ordinal；不以源拼写、别名或发射名为身份 |
+| IntrinsicRuntimeID / IntrinsicExpansionID / IntrinsicDefaultActionID / IntrinsicSelectorID | 版本化 intrinsic lowering catalog 中的 runtime routine、typed expansion、标准缺省动作及 selector 规则；不保存 C++ 名称或任意脚本 |
+| IntrinsicResultRuleID / IntrinsicArgumentRuleID / IntrinsicOutputRuleID | 版本化 intrinsic catalog 中封闭的结果/实参/输出规则 tag；lookup 返回 frozen typed rule，不是字符串命令或 callback |
+| IntrinsicCatalogVersion / IntrinsicEvaluationRuleID | compiler intrinsic catalog 内容版本及其中的 per-intrinsic 求值规则 tag；与标准 edition 一起锁定 |
+| IntrinsicConversionID / CppIntrinsicPrimitiveID | 封闭转换 catalog 项及 CppIR primitive variant tag；不承载 lowering 脚本 |
+| IntrinsicOperandID / IntrinsicEvaluationEventID | OperationID、源 actual NodeID 和对应的封闭 payload/event kind；不依赖 Python 对象地址或列表遍历序号 |
+| HiddenSlotID | ProcedurePlanID、dummy EntityID、hidden slot kind 与该 dummy 下的 slot ordinal |
+| CppRuntimeRoutineID | CppIR runtime symbol catalog 的版本化 routine identity；C++ 字符串只由 emitter 的闭合投影表产生 |
+| StandardClauseID | Fortran edition 与该版标准中的条款位置 |
+| IntrinsicKeywordLexeme | Catalog 中 dummy keyword 的源拼写匹配元数据，不是实体 identity |
 | SourceLabelID | caller ScopeID、定义该 label 的语句 NodeID、该 scope 内的源 label number；label number 是局部拼写组成，不可单独作 identity |
 | ExternalTargetID | 结构键见 §6.1 的 `ExternalTargetIdentity` tagged cases |
 | FallbackSlotBudgetID | ExternalTargetID、source guard、`FallbackBudgetKind`；不使用裸过程名或输出符号名 |
 | TypeID / StorageID | 定义实体/建立声明和必要结构参数；不含 C++ 拼写 |
 | PlanID | OperationID 或过程实体 ID、计划种类 |
+| CallPlanID | OperationID、target identity 与 target guard；同一次 defined operation 的 ABI 细节用此结构键唯一关联 |
 
 `SourceLabelID` 的结构键为表中所列三元组；§6.1 只规定它如何与 alternate-return actual/continuation 关联，不建立第二种 label identity。`CallSlotOrdinal` 是零起始、满足 `n >= 0` 的 tuple 位置；`PhysicalArgumentPosition` 是一基、满足 `n >= 1` 的 ABI 位置。
 
@@ -196,10 +207,12 @@ construct scope 包括 BLOCK、ASSOCIATE、SELECT TYPE/RANK、隐含 DO、statem
 | AccessPlan | 变量/array/section/substring/member/procedure 分类、组件 ID 路径、rank、bounds、descriptor、可写目标/别名 |
 | ProcedurePlan | 过程身份、owner/ENTRY、固定 ABI target、dummy source names/顺序、guarded formal slots、result type/shape、hidden slots、入口恢复 |
 | CallPlan | target/ProcedurePlanID、written actual→dummy、每个实际槽及转换、passed-object 有无/位置、hidden/result type/shape、native/pointer/dispatch 类别 |
+| OperationPlanIndex | 每个源操作 OperationID 恰有一个顶层 variant：`IntrinsicCallPlan | ProcedureCallOperation | IntrinsicOperatorPlan | DefinedOperatorPlan | IntrinsicAssignmentPlan | DefinedAssignmentPlan`；由 OperationID 唯一查找 |
+| CallPlanStore | 独立的 `CallPlanID → CallPlan` 只读索引；仅保存过程调用的 target/ABI/dummy-slot 事实 |
 | TypeLayout | TypeID、guard、parent alternatives、成员身份/源顺序/Type/Shape、bindings/generics/finals、size/alignment 状态 |
 | StoragePlan | owner、storage identity、生命周期、SAVE/DATA/BLOCK DATA、COMMON/EQUIV offset/alignment/别名、初始化动作 |
 | LifecyclePlan | 创建/入口/赋值/退出/RETURN/DEALLOCATE 的动作、对象路径、rank/循环、已定 final 调用及默认初始化 |
-| IOPlan / ControlPlan | FORMAT/label/NAMELIST 实体、I/O 方向/列表元素表示、intrinsic/operator/assignment 及 construct 绑定 |
+| IOPlan / ControlPlan | FORMAT/label/NAMELIST 实体、I/O 方向与列表元素表示；construct/control binding。运算符和赋值由 OperationPlan 所有，不属于 I/O/control |
 | NamePlan | 实体/存储/过程的实际 C++ 域、固定 ABI 名或分配名、source guard、可见性 |
 | ExportPlan | 模块导出、原型、definition、header/源依赖、支持头及源事件切片 |
 
@@ -225,11 +238,25 @@ ProcedurePlan = (procedure_entity, guard, tuple[GuardedValue[FormalSlot]],
 ResultProtocolCore = (kind, entity, type: GuardedValue[TypeExpr], hidden_slots)
 ResultProtocol = (core: ResultProtocolCore,
                   shape: GuardedValue[ShapeState])
-CallPlan = (operation_id, guard, GuardedValue[CorrelatedCallVariant])
-CorrelatedCallVariant = (target_identity, procedure_plan_id|ExternalContract,
-                        tuple[GuardedValue[CallArgumentSlot]],
-                        PassedObject|NoPassedObject, hidden_bundles,
-                        CallResultProtocol, CallContinuation, dependencies)
+CallPlanTargetIdentity = InternalProcedureIdentity(EntityID)
+                          | ExternalProcedureIdentity(ExternalTargetID)
+CallPlanTarget = InternalProcedureTarget(ProcedurePlanID)
+               | ExternalProcedureTarget(ExternalContract)
+CallPlan = (id: CallPlanID, operation_id: OperationID,
+            target_case_guard: GuardID, target_identity: CallPlanTargetIdentity,
+            target: CallPlanTarget,
+            slots: tuple[GuardedValue[CallArgumentSlot]],
+            passed_object: GuardedValue[PassedObject|NoPassedObject],
+            hidden_bundles, result: CallResultProtocol,
+            continuation: CallContinuation, dependencies)
+ProcedureCallOperation = (operation_id: OperationID, source_node: NodeID,
+                          source_guard: GuardID,
+                          call_plan_ids: tuple[GuardedValue[CallPlanID]],
+                          dependencies)
+OperationPlanIndex = tuple[OperationPlan]  # unique by operation_id
+CallPlanStore = tuple[CallPlan]  # unique by CallPlanID
+BoundProgram.operation(OperationID) -> OperationPlan
+BoundProgram.call_plan(CallPlanID) -> CallPlan
 CallResultProtocol = NoResult | CallValueResultProtocol
 CallValueResultProtocol = (core: ResultProtocolCore,
                            shape: GuardedValue[ShapeState], dependencies)
@@ -256,7 +283,251 @@ PassedObject = (call_argument_slot_position: CallSlotOrdinal,
                 object_access_id, dummy_position)
 LifecycleAction = (SyntheticSiteID, event, object_access_path, rank_loop,
                    GuardedValue[CallPlanID|DefaultInitAction|NoAction])
+OperationPlan = IntrinsicCallPlan | ProcedureCallOperation
+              | IntrinsicOperatorPlan | DefinedOperatorPlan
+              | IntrinsicAssignmentPlan | DefinedAssignmentPlan
+BoundOperationOperand = (source_node: NodeID,
+                         source_reference: ReferenceID|NoReference,
+                         access: GuardedValue[AccessPlanID|NoAccessPlan],
+                         type: GuardedValue[TypeExpr],
+                         shape: GuardedValue[ShapeState],
+                         source_position: PositiveOrdinal)
+BoundOperationResult = (type: TypeExpr, shape: ShapeState)
+IntrinsicOperatorKind = UnaryPlus|UnaryMinus|Add|Subtract|Multiply|Divide|Power
+                      | Concatenate|Equal|NotEqual|Less|LessEqual|Greater|GreaterEqual
+                      | LogicalNot|LogicalAnd|LogicalOr|LogicalEquivalence
+                      | LogicalNonEquivalence
+IntrinsicOperatorPlan = (operation_id: OperationID, source_node: NodeID,
+                         source_guard: GuardID,
+                         operator: GuardedValue[IntrinsicOperatorKind],
+                         operands: tuple[BoundOperationOperand],
+                         result: GuardedValue[BoundOperationResult],
+                         dependencies: tuple[NodeID|ReferenceID|EntityID|TypeID|PlanID|GuardID])
+DefinedOperatorPlan = (operation_id: OperationID, source_node: NodeID,
+                       source_guard: GuardID,
+                       operator_reference: GuardedValue[ReferenceID],
+                       call_plan_ids: tuple[GuardedValue[CallPlanID]],
+                       operand_bindings: tuple[OperatorOperandBinding],
+                       result: GuardedValue[BoundOperationResult],
+                       dependencies: tuple[NodeID|ReferenceID|EntityID|TypeID|PlanID|GuardID])
+OperatorOperandBinding = (operand_node: NodeID, source_position: PositiveOrdinal,
+                          call_plan_slot: CallSlotOrdinal,
+                          dummy_entity: EntityID, dummy_position: PositiveOrdinal)
+IntrinsicAssignmentPlan = (operation_id: OperationID, source_node: NodeID,
+                           source_guard: GuardID,
+                           target: BoundOperationOperand,
+                           value: BoundOperationOperand,
+                           conversion: GuardedValue[IntrinsicConversion],
+                           dependencies: tuple[NodeID|ReferenceID|EntityID|TypeID|PlanID|GuardID])
+DefinedAssignmentPlan = (operation_id: OperationID, source_node: NodeID,
+                         source_guard: GuardID,
+                         target: BoundOperationOperand,
+                         value: BoundOperationOperand,
+                         call_plan_ids: tuple[GuardedValue[CallPlanID]],
+                         assignment_binding: GuardedValue[ReferenceID],
+                         target_binding: OperatorOperandBinding,
+                         value_binding: OperatorOperandBinding,
+                         dependencies: tuple[NodeID|ReferenceID|EntityID|TypeID|PlanID|GuardID])
+IntrinsicCallPlan = (operation_id: OperationID, source_call_node: NodeID,
+                     source_guard: GuardID,
+                     intrinsic: GuardedValue[BoundIntrinsicIdentity],
+                     specific: GuardedValue[IntrinsicSpecificSelection],
+                     actuals: tuple[GuardedValue[IntrinsicActualBinding]],
+                     operands: tuple[IntrinsicOperand],
+                     omissions: tuple[GuardedValue[IntrinsicOmission]],
+                     result: GuardedValue[IntrinsicValueResult],
+                     evaluation: GuardedValue[IntrinsicEvaluationPlan],
+                     output: GuardedValue[IntrinsicOutputAction],
+                     dependencies: tuple[IntrinsicDependencyID])
+BoundIntrinsicIdentity = (reference_id: ReferenceID, intrinsic_id: IntrinsicID)
+IntrinsicSpecificSelection = GenericIntrinsic
+                            | SelectedIntrinsicSpecific(IntrinsicSpecificID)
+IntrinsicActualBinding = IntrinsicValueBinding(actual_node: NodeID,
+                         source_position: PositiveOrdinal,
+                         written_keyword: IntrinsicWrittenKeyword,
+                         dummy_id: IntrinsicDummyID,
+                         operand: IntrinsicOperandID)
+                       | IntrinsicSelectorBinding(actual_node: NodeID,
+                         source_position: PositiveOrdinal,
+                         written_keyword: IntrinsicWrittenKeyword,
+                         dummy_id: IntrinsicDummyID,
+                         selector_id: IntrinsicSelectorID,
+                         value: IntrinsicSelectorValue)
+                       | IntrinsicProcedureBinding(actual_node: NodeID,
+                         source_position: PositiveOrdinal,
+                         written_keyword: IntrinsicWrittenKeyword,
+                         dummy_id: IntrinsicDummyID,
+                         reference_id: ReferenceID,
+                         target: IntrinsicProcedureTarget)
+IntrinsicOperandRole = ValueOperand | RuntimeControlOperand
+                     | TypeControlOperand | ShapeControlOperand
+IntrinsicCatalog = (catalog_version: IntrinsicCatalogVersion,
+                    edition: FortranEdition,
+                    entries: tuple[IntrinsicCatalogEntry],
+                    defaults: tuple[IntrinsicDefaultSpec],
+                    conversions: tuple[IntrinsicConversionSpec],
+                    output_signatures: tuple[IntrinsicOutputSignatureSpec],
+                    runtime_name_projections: tuple[RuntimeIntrinsicNameProjection])
+IntrinsicCatalogEntry = (intrinsic_id: IntrinsicID,
+                         standard_clause: StandardClauseID,
+                         specifics: tuple[IntrinsicSpecificSpec],
+                         dummies: tuple[IntrinsicDummySpec],
+                         selectors: tuple[IntrinsicSelectorRule],
+                         argument_rule: IntrinsicArgumentRuleID,
+                         result_rule: IntrinsicResultRuleID,
+                         evaluation_rule: IntrinsicEvaluationRuleID,
+                         output_rule: IntrinsicOutputRuleID)
+IntrinsicDummySpec = (id: IntrinsicDummyID,
+                      keyword: IntrinsicKeywordLexeme|NoKeyword,
+                      cardinality: RequiredDummy|OptionalDummy|RepeatedDummy,
+                      omission_action: IntrinsicDefaultActionReference)
+IntrinsicSpecificSpec = (id: IntrinsicSpecificID,
+                         dummy_ids: tuple[IntrinsicDummyID])
+IntrinsicSelectorRule = (id: IntrinsicSelectorID,
+                         value_kind: IntegerConstantSelector,
+                         compile_time_only: true)
+IntrinsicSelectorValue = IntegerConstantSelector(GuardedValue[ConstExpr])
+IntrinsicDefaultAction = ConstantDefault(ConstExpr)
+                        | LogicalTrueDefault
+                        | TreatAsOmitted
+                        | PreserveDescriptorAbsence
+                        | EmptyCharacterView
+IntrinsicDefaultActionReference = DefaultAction(IntrinsicDefaultActionID)
+                                | NoDefaultAction
+IntrinsicDefaultSpec = (id: IntrinsicDefaultActionID,
+                        action: IntrinsicDefaultAction)
+IntrinsicConversionSpec = (id: IntrinsicConversionID,
+                           conversion: IntrinsicConversion)
+IntrinsicWrittenKeyword = KeywordToken(NodeID) | NoKeyword
+IntrinsicOperandReference = SourceReference(ReferenceID) | NoReference
+IntrinsicOperandAccess = PlannedAccess(AccessPlanID) | NoAccessPlan
+IntrinsicProcedureTarget = ProcedurePlanID | IntrinsicID | ExternalContract
+IntrinsicOmission = OmittedOptionalIntrinsicDummy(dummy_id: IntrinsicDummyID,
+                     action_id: IntrinsicDefaultActionID)
+IntrinsicOperand = (id: IntrinsicOperandID, actual_node: NodeID,
+                    source_guard: GuardID,
+                    source_reference: IntrinsicOperandReference,
+                    role: GuardedValue[IntrinsicOperandRole],
+                    value_type: GuardedValue[TypeExpr],
+                    shape: GuardedValue[ShapeState],
+                    access: GuardedValue[IntrinsicOperandAccess],
+                    conversion: GuardedValue[IntrinsicConversion],
+                    presence: GuardedValue[IntrinsicActualPresence],
+                    implicit_inputs: tuple[GuardedValue[IntrinsicImplicitInput]],
+                    argument_plan: GuardedValue[ArgumentPlan],
+                    dependencies: tuple[IntrinsicDependencyID])
+IntrinsicImplicitInput = ContainingProcedureHiddenCharacterLength(
+                            owner_procedure_id: ProcedurePlanID,
+                            dummy_entity: EntityID, slot_id: HiddenSlotID)
+                      | DescriptorInput(AccessPlanID)
+                      | OptionalPresenceInput(EntityID)
+IntrinsicActualPresence = AlwaysPresent
+                         | MayBeAbsent(optional_dummy: EntityID,
+                             absent_action: IntrinsicDefaultActionID)
+IntrinsicConversion = NoIntrinsicConversion
+                     | IntrinsicTypeConversion(target_type: TypeExpr,
+                         conversion_id: IntrinsicConversionID)
+IntrinsicValueResult = (type: TypeExpr,
+                        shape: ShapeState,
+                        dependencies: tuple[IntrinsicDependencyID])
+IntrinsicEvaluationPlan = (events: tuple[IntrinsicEvaluationEvent],
+                           required_before: tuple[EvaluationEdge],
+                           selected_runtime_order: tuple[IntrinsicEvaluationEventID],
+                           rule_id: IntrinsicEvaluationRuleID)
+IntrinsicEvaluationEvent = (id: IntrinsicEvaluationEventID,
+                            actual_node: NodeID,
+                            condition: AlwaysEvaluate|IfPresent(EntityID),
+                            action: EvaluateOperandExactlyOnce
+                                  | ResolveSelectorAtAnalysis
+                                  | BindProcedureDesignator)
+EvaluationEdge = (before: IntrinsicEvaluationEventID,
+                  after: IntrinsicEvaluationEventID)
+IntrinsicEmissionPayload = (arguments: tuple[IntrinsicEmissionArgument],
+                            metadata_inputs: tuple[IntrinsicEmissionMetadata],
+                            result_assembly: IntrinsicResultAssembly)
+IntrinsicEmissionArgument = OperandInput(IntrinsicOperandID,
+                             projection: IntrinsicOperandProjection)
+                           | SelectorConstantArgument(actual_node: NodeID,
+                               selector_id: IntrinsicSelectorID)
+                           | OptionalOperandInput(operand_id: IntrinsicOperandID,
+                               optional_dummy: EntityID,
+                               present_projection: IntrinsicOperandProjection,
+                               absent_action: IntrinsicDefaultActionID)
+                           | ProcedureDesignatorInput(ReferenceID)
+                           | OmittedDefaultInput(dummy_id: IntrinsicDummyID,
+                               action_id: IntrinsicDefaultActionID)
+IntrinsicOperandProjection = WholeValue | DescriptorObject | CharacterBuffer
+                            | HiddenCharacterLength(HiddenSlotID)
+                            | OptionalPresence(EntityID)
+IntrinsicEmissionMetadata = SelectorConstantMetadata(actual_node: NodeID,
+                                    selector_id: IntrinsicSelectorID,
+                                    value: GuardedValue[ConstExpr])
+                           | OperandTypeMetadata(IntrinsicOperandID)
+                           | OperandShapeMetadata(IntrinsicOperandID)
+IntrinsicResultAssembly = DirectValueResult
+                         | CastToPlannedResultType
+                         | ArrayFromPlannedResultShape
+                         | ElementalArrayFromPlannedResultShape(PlanID)
+IntrinsicOutputAction = (rule_id: IntrinsicOutputRuleID,
+                         emission: IntrinsicOutputEmission)
+IntrinsicOutputEmission = RuntimeIntrinsicEmission(runtime_id: IntrinsicRuntimeID,
+                     payload: IntrinsicEmissionPayload)
+                 | CompilerIntrinsicEmission(expansion_id: IntrinsicExpansionID,
+                     payload: IntrinsicEmissionPayload)
+                 | CppPrimitiveEmission(primitive_id: CppIntrinsicPrimitiveID,
+                     payload: IntrinsicEmissionPayload)
+                 | FoldedIntrinsicEmission(ConstExpr)
+                 | ForwardedIntrinsicEmission(IntrinsicOperandID)
+IntrinsicOutputSignatureSpec = (rule_id: IntrinsicOutputRuleID,
+                                signature: IntrinsicOutputSignature,
+                                result_assembly: IntrinsicResultAssemblyKind)
+IntrinsicOutputSignature = FixedOutputSignature(tuple[IntrinsicInputKind])
+                         | VariadicOutputSignature(
+                             fixed: tuple[IntrinsicInputKind],
+                             repeated_tail: RepeatedIntrinsicInput)
+RepeatedIntrinsicInput = (kind: IntrinsicInputKind,
+                          minimum_count: NonNegativeSlotCount)
+IntrinsicInputKind = OperandProjectionInput(IntrinsicOperandProjection)
+                   | SelectorConstantInput
+                   | OptionalOperandInputKind
+                   | ProcedureDesignatorInputKind | OmittedDefaultInputKind
+IntrinsicResultAssemblyKind = DirectValueResultKind
+                             | CastToPlannedResultTypeKind
+                             | ArrayFromPlannedResultShapeKind
+                             | ElementalArrayFromPlannedResultShapeKind
+RuntimeIntrinsicNameProjection = (runtime_id: IntrinsicRuntimeID,
+                                  fixed_abi_target: FixedABITarget,
+                                  result_type: TypeExpr,
+                                  cpp_runtime_routine: CppRuntimeRoutineID)
+IntrinsicDependencyID = NodeID|ReferenceID|EntityID|TypeID|PlanID|OperationID|GuardID
+                      | IntrinsicID|IntrinsicSpecificID|IntrinsicDummyID|CallPlanID
+                      | IntrinsicOperandID|IntrinsicEvaluationEventID|IntrinsicSelectorID
+                      | IntrinsicRuntimeID|IntrinsicExpansionID|IntrinsicDefaultActionID
+                      | IntrinsicConversionID|IntrinsicEvaluationRuleID
+                      | IntrinsicResultRuleID|IntrinsicArgumentRuleID|IntrinsicOutputRuleID
+                      | CppIntrinsicPrimitiveID|IntrinsicCatalogVersion
+                      | HiddenSlotID|CppRuntimeRoutineID|StandardClauseID
 ```
+
+`OperationPlanIndex` 与 `CallPlanStore` 是两个独立的 frozen ID 索引。每个源操作 OperationID 在 OperationPlanIndex 中恰有一个顶层 source-operation variant；`CallPlan` 不属于这个 union，而由 `CallPlanStore` 按 CallPlanID 单独查找。`ProcedureCallOperation` 表示普通 procedure call 并引用其一个或多个 guard-disjoint CallPlanID；`DefinedOperatorPlan`/`DefinedAssignmentPlan` 也是唯一顶层操作记录，按 guard 引用其 ABI `CallPlanID` cases。`IntrinsicCallPlan` 表示 intrinsic function；`IntrinsicOperatorPlan`/`IntrinsicAssignmentPlan` 冻结 intrinsic 运算与赋值的 operands、访问、结果或转换。defined variants 冻结 source operation、绑定 reference 与 operand-to-dummy position。`CallPlan` 只表达 Fortran procedure ABI 调用：内部/用户过程通过 `ProcedurePlanID`，external/native target 通过 `ExternalContract`。每个 CallPlanID 的结构键为 `(OperationID,target_case_guard,target_identity)`，在 CallPlanStore 中唯一；其 owner OperationID 必须与唯一引用它的顶层 operation 一致，target case guard 必须包含于该 operation guard；每个 CallPlanID 都必须被且仅被一个顶层 operation 引用，CallPlanStore 不得有悬空或孤立记录。ID 的三个组成部分必须与 CallPlan 记录本身逐项一致。defined wrapper 的 source operand 顺序、call slot、dummy EntityID/position 与 CallPlanStore 对应记录的 guarded slots 双向一致。一个 OperationID 恰有一个顶层 plan；每个 CallPlanID 唯一且不得有悬空/越权 owner。`IntrinsicCallPlan` 不伪造 `ProcedurePlanID`、`ExternalContract` 或 ABI dummy signature。纯访问仍由 `AccessPlan` 表达，由 `BoundExpr` 引用，不是一次调用 operation。当前 intrinsic/operator/assignment variants 的规则细化和 handlers 尚未全部完成；无已闭合规则的 case 必须 Unsupported 并阻止 seal，不能据此声称该语义家族已交付。
+
+`BoundIntrinsicIdentity` 的 `ReferenceID` 指向已封存的绑定引用，`IntrinsicID` 是该引用解析得到的标准 intrinsic catalog identity。对于 `USE` rename，AssociationClosurePass 在 reference inventory 中保留本地源词法位置与目标 intrinsic identity 的关联；OperationPlanPass 只消费这个已绑定结果，不能再用本地拼写或已改写拼写调用 rename resolver（F2018 §15.5.5.2 的 intrinsic-name resolution 及 §15.5.2.1 的 dummy keyword association 都依赖已绑定名称/接口）。若 reference 指向用户/模块 procedure，则建立顶层 `ProcedureCallOperation` 并在 `CallPlanStore` 建立其 ABI `CallPlan`，不能建立 `IntrinsicCallPlan`。一个 conditional reference 可有多个互斥的 intrinsic identity case；无法证明其完整、互斥绑定时以 missing/conflict/unknown 留域，seal 失败。
+
+`IntrinsicCatalog` 是随 compiler version 和所支持的 Fortran edition 固定的 immutable tuple；它是 semantic solver 唯一读取的 intrinsic metadata owner。`IntrinsicCatalogVersion=(compiler semantic-schema revision, intrinsic-data revision, FortranEdition)`。所有 catalog ID 的完整结构键都含其 catalog version 与封闭 ordinal/tag：`IntrinsicID=(edition, generic intrinsic ordinal)`，`IntrinsicSpecificID=(IntrinsicID, specific ordinal)`，`IntrinsicDummyID=(IntrinsicID|IntrinsicSpecificID, formal ordinal)`，`IntrinsicSelectorID=(IntrinsicID, IntrinsicDummyID, selector ordinal)`，`IntrinsicDefaultActionID=(IntrinsicCatalogVersion, IntrinsicID, IntrinsicDummyID, default-action tag)`，`IntrinsicConversionID=(IntrinsicCatalogVersion, conversion tag)`；runtime/expansion/result/argument/evaluation/output/CppIR-primitive ID 分别是对应版本 catalog 中的闭合 variant tag。`IntrinsicOperandID` 与 `IntrinsicEvaluationEventID` 使用前述 OperationID/NodeID 结构键。`IntrinsicID` lookup 必须恰好命中一个 `IntrinsicCatalogEntry`；每项 specific/dummy/selector schema 和 argument/result/evaluation/output rule ID 均是 entry 的字段。每个 default/conversion ID 必须恰好解析到同一 catalog version 的 `IntrinsicDefaultSpec`/`IntrinsicConversionSpec`，每个 `IntrinsicOutputRuleID` 必须恰好命中一个含 fixed/variadic input signature 与 result-assembly kind 的 `IntrinsicOutputSignatureSpec`。runtime-name projection tuple 对 `(IntrinsicRuntimeID, FixedABITarget, result TypeExpr)` 也必须唯一命中一个 `CppRuntimeRoutineID`。rule ID 是封闭 tag，分派到同版本源码内 exhaustively matched 的 typed rule implementation，不可引用运行时注册表、反射 callback、任意 dict 或字符串脚本；rule implementation 只消费 catalog entry 与 typed semantic inputs，并返回本节的 typed payload。所有 catalog/payload record 是 frozen、slots、tuple-backed；静态检查要求每个 variant tag 恰有且仅有一个 record/handler，所有引用 ID 都同版本闭合。`IntrinsicKeywordLexeme` 只作为 catalog 中将 SourceProgram keyword token 匹配到 dummy ID 的语法元数据，绝不作 identity。Catalog 缺项、重复 ID、悬空 rule/default/conversion/output-signature/runtime-name-projection ID、无效 dummy/selector、或 rule handler 未实现时，相关 case 为 Unsupported/unknown 并阻止 seal。
+
+有效 keyword 由 SourceProgram 的 keyword token 对应到 `IntrinsicDummyID`；source spelling 继续只留在语法树/SourceProgram，不作实体 key。`IntrinsicSpecificSelection` 中 `GenericIntrinsic` 仅表示 catalog 证明当前 generic contract 本身已足以确定实参规则、result TypeExpr/ShapeState 与 output action；只要 generic 的语义、结果或 runtime/output 选择依赖具体 specific，就必须发布 `SelectedIntrinsicSpecific(IntrinsicSpecificID)`，不得把待选状态伪装成 generic case。不能证明上述完整性就保留 unknown 并 seal 失败。`IntrinsicSelectorID` 只标识标准明确要求在 analysis 阶段解析、且不作为运行期 value operand 传递的 compile-time selector（当前 contract case 为 integer constant selector，如 KIND）；DIM、MASK、BACK、SHAPE、MOLD 等参与运行值或 result control 的 actual 仍是 `IntrinsicValueBinding`，不能因其影响结果类型/shape 而折成 selector。Catalog 若证明某 selector 实际需运行期传值，则它必须用 value-operand case 表达。`IntrinsicRuntimeID`、`IntrinsicExpansionID`、`IntrinsicDefaultActionID`、`IntrinsicConversionID`、`CppIntrinsicPrimitiveID` 与 `IntrinsicEvaluationRuleID` 分别指向版本化且封闭类型的 lowering/conversion/求值项；它们是稳定 typed ID，不是源码名称、C++ 拼写、脚本或 callback。`IntrinsicOperandID=(OperationID, actual NodeID)`；`IntrinsicEvaluationEventID=(OperationID, actual NodeID, event kind)`，同一 actual 不得由遍历顺序再次分配新身份。
+
+每个实际参数恰有一个 `IntrinsicActualBinding`。`source_position` 是源实际序号；`written_keyword` 是 SourceProgram 中 keyword token 的 `NodeID` 或 `NoKeyword`，keyword binding 解析成 catalog `IntrinsicDummyID`，位置 binding 按对应 formal ordinal 解析。`IntrinsicValueBinding` 指向同一 `IntrinsicCallPlan.operands` tuple 中唯一的 `IntrinsicOperand`；该 tuple 是 operand record 的唯一权威存储，`IntrinsicOperandID` 是该计划内的确定性查找键，不能另建 sidecar。seal 需证明所有 value binding 的 operand ID 均在本 tuple 中恰出现一次、其 actual NodeID/dummy/guard 与 binding 一致，且不存在未引用的 operand record。`IntrinsicOperand.role` 是该 actual role 的唯一语义 owner；binding 不重复存 role，避免两个来源分歧。`IntrinsicSelectorBinding` 仅用于 catalog 标记为 compile-time-only 的 integer constant selector，保留实际 NodeID 和 GuardedValue[ConstExpr]，不会作为运行期 value operand 传给 helper。所有运行时 DIM/MASK/SHAPE 控制及 type/shape 控制 actual 都使用 `IntrinsicValueBinding` 与 `IntrinsicOperandRole`，operand 本身仍保留 TypeExpr/ShapeState/AccessPlan、presence 与运行期求值；若 intrinsic dummy 接收 procedure actual，则使用 `IntrinsicProcedureBinding` 和已绑定 `ReferenceID` 与 target。procedure target 每个 binding case 是一个确定的 ProcedurePlanID、IntrinsicID 或 ExternalContract；该普通字段完全受外层 `GuardedValue[IntrinsicActualBinding]` case 的 guard 约束。如果由条件化关联造成多种 target，则拆成互斥的 GuardedValue cases，而不留裸多目标集合。未支持的 actual 形态不得塞入字符串、None 或通用 value slot。每个源 actual 均有且仅有一个 binding，binding 中的 dummy 必须属于对应 intrinsic identity/specific，不能重复占用非重复 dummy。源码 omitted optional dummy 以 `IntrinsicOmission` 显式表示，并携带 catalog 规定的 default action；`IntrinsicDummySpec.cardinality` 必须与 omission 一致，`OptionalDummy` 必须给出有唯一 ID 的 action，而 `RequiredDummy` 不得有 omission action。省略 required dummy、无效 keyword、重复/不唯一 dummy 绑定、或无法求值的 selector 使相应域缺失/冲突并阻止 seal。
+
+每个值 operand 的 `IntrinsicOperand` 锚定 actual NodeID，可选 source `ReferenceID` 必须用 `NoReference` 显式区分。其 guarded TypeExpr、ShapeState、AccessPlan、转换、optional presence 与 ArgumentPlan 是该 actual 自己的语义域；`implicit_inputs` 是独立的 `GuardedValue[IntrinsicImplicitInput]` tuple，显式关联随声明/ABI 臂变化的 hidden CHARACTER length、descriptor 与 presence 来源；不能以无条件 tuple 假设所有声明臂相同。`ContainingProcedureHiddenCharacterLength` 指向 intrinsic 表达式所在的 containing procedure 的 formal hidden slot（不是 intrinsic 的调用 target）：其 `owner_procedure_id` 必须由 source ScopeID 找到，且该 ProcedurePlan 的 dummy EntityID/hidden bundle 必须包含相同 HiddenSlotID；非 procedure scope 或无此槽时不得构造该 input。不得只保存 lowered CppIR type 或 expression text。通过 optional dummy 传入的 actual，其潜在 absence 由 `MayBeAbsent` 和 intrinsic catalog 的 absent action 表达；其求值 event 以 `IfPresent(optional_dummy)` 限定，而 output 需要该槽时用 `OptionalOperandInput` 将 present projection 与 absent action 一并冻结。源代码中省略 optional dummy 则用 `IntrinsicOmission` 与静态 `OmittedDefaultInput` 表达，两种情形不可混淆。类型/shape/guard/转换依赖不相关的 actual 不得被展开成交叉乘积；仅在结果、selected specific 或输出 action 确实依赖多个 actual 时对这些依赖域求交并保留相关 variant。
+
+`IntrinsicValueResult` 对每个已知域显式给出 Fortran `TypeExpr` 与 `ShapeState`；intrinsic function 的结果不是 procedure ABI `ResultProtocol`，也不通过 `NoResult`/`NoShape` 混淆。TypeExpr 是 Fortran 结果类别/kind 的唯一语义事实。固定 ABI 默认宽度参与 semantic solving 时必须形成该 TypeExpr/ConstExpr 的具名、guarded 结果；后端不能用 `ctx.int_width`/`ctx.real_width` 临时替代或改变结果 kind。`IntrinsicOutputAction` 的 runtime/expansion/CppIR-primitive case 都携带 `IntrinsicEmissionPayload`：有序 `arguments` 明确列出每个输出实参的 operand projection/selector constant/procedure/default 来源；compile-time selector 可依 output signature 作为 C++ literal 参数，也可只进入 `metadata_inputs`，两种均来自同一个已绑定 SelectorID/ConstExpr，不是运行期表达式求值。operand 的 type/shape metadata 通过 `metadata_inputs` 引用 IntrinsicOperandID，不冒充运行时实参，也不丢弃该 operand 的必要求值。runtime call 的物理参数顺序是 tuple 顺序，必须与同一 `IntrinsicOutputRuleID` 唯一对应的 `IntrinsicOutputSignatureSpec.signature` 的 1-based position 和 input kind 逐槽一致；variadic tail 也须满足已冻结的 minimum count。expansion/primitive 同样按照其 closed signature 顺序消费 inputs。每个 selector constant 参数必须由 `SelectorConstantArgument` 指回唯一源实际/SelectorID；optional dummy 运行时可缺席的槽必须用带 EntityID/action 的 `OptionalOperandInput`，不能将静态 omitted optional 与运行时 absent 混同；每个 character buffer/hidden length/descriptor/presence slot 必须由 `OperandInput` 中的显式 projection 指向该 operand 的 `ArgumentPlan`/`implicit_inputs`，不由 lowering 临场拆分。`result_assembly` 只选择 CppIR 形态（direct/cast/array/elemental-array），不重复保存结果 TypeExpr/ShapeState；其 kind 与唯一 `IntrinsicValueResult` 一致，必要的类型或 shape 从该 record 读取。该 payload 由 OperationPlanPass 从已绑定 actual/dummy/operand/result facts 完整生成；不能留给 lowering 再重排、补 optional 默认或选择临时结果策略。`FoldedIntrinsicEmission` 与 `ForwardedIntrinsicEmission` 也携带其完整 typed value/operand ID。`BoundLoweringPass` 仅可将 `IntrinsicRuntimeID`、已封存 result TypeExpr 和 `FixedABITarget` 纯投影为 `CppRuntimeRoutineID`；固定 ABI 宽度只影响 runtime C++ 名称映射，不改变 Fortran 结果类型、argument role/顺序/个数或 conversion。缺少 runtime projection 时 bound validation 失败。其它 output action 同样是已定的；lowering 不再根据 intrinsic 名称、参数数目、HIR cpp_type 或 global symbol 查表。
+
+`IntrinsicEvaluationPlan` 的 event 必须一一对应每个 actual 的语言规定求值/绑定动作；value、runtime-control、type-control、shape-control operands 在其 presence condition 满足时按 typed rule exactly once；optional dummy 缺席时实际表达式不求值，改用已计划 absent action。compile-time-only selector 的 constant resolution 是分析事件而非运行期 actual value，procedure designator 的关联不执行目标过程。Fortran F2018 §15.5.3 规定 function reference 的所有 actual argument expressions 在 argument association/函数执行前求值；该条款不规定这些 actual 间的一般从左到右次序。因此 `required_before` 只记语言/表达式依赖确实要求的先后，`selected_runtime_order` 是实现选择且满足约束的稳定拓扑序；lowering 以临时量明确该序，不能依赖 C++ 参数表达式的偶然求值次序。对具体 intrinsic 的 selector/inquiry actual 是否需要 runtime evaluation，catalog `evaluation_rule` 必须给出确定规则；规则未知或无法证明时留为 unknown 并 seal 失败，不能统一假定评估或省略。所有 runtime events 完成后才执行 result/output action。
+
+Seal 对每个 `IntrinsicCallPlan` 检查：operation/source NodeID 与源 call 一致；intrinsic reference 身份已唯一解析且未二次解析；每个实际/selector/procedure actual 与 SourceProgram 语法一一对应；dummy association、specific selection、optional/default、operand role/type/shape/access/conversion/presence、result type/shape、evaluation schedule、output action 的 guarded domains 完整覆盖其各自依赖域；runtime optional-presence condition 与 `MayBeAbsent` dummy identity/action 必须一致；`IntrinsicCallPlan.operands` 内所有 ID 唯一且与 bindings 双向无孤儿；output payload arguments 仅引用该计划中已绑定的 operand/selector/procedure/default，顺序与 output rule 一致且没有 lowering 时补槽；每个被引用 operand/implicit input 的 guarded domain 覆盖其 output-action case guard，若不同域需要不同 projection/output signature 则拆成互斥的 GuardedValue action cases；result assembly 的类型/shape 与 `IntrinsicValueResult` 一致；dependencies 与细节中引用的 NodeID/ReferenceID/EntityID/TypeID/PlanID/GuardID/catalog ID 精确一致且同 CompilationID；选定求值序列满足依赖并保持 exactly-once；每个结果与输出 variant 在相同 guard 上一致。缺项、冲突、互相矛盾的 guard、未知 catalog 语义或不支持的 intrinsic case 都不能降级为普通 CallPlan 或旧 lowering 回退。
+
+封存后，BoundLoweringPass 先通过 OperationID 取得唯一 `OperationPlan`；intrinsic 按 `IntrinsicCallPlan` 构建 CppIR，普通/defined procedure operation 再以其 `CallPlanID` 从 `CallPlanStore` 取得 ABI slot 事实后发射。不得再读 `HirFunctionCall.name/keyword_args/cpp_type`、`raw_args`、`ctx.global_symbols`、external-module sidecar 或 intrinsic helper 的旧配置表来决定语义。纯 C++ runtime-name 投影只消费 typed runtime ID、result TypeExpr 与 FixedABITarget；源名仅可用于诊断/SourceSpan。CallPlan/ExternalContract 路径继续专门消费 procedure call target、dummy interface 与 opaque ABI contract，不承接 intrinsic 函数语义。
 
 `ExternalContract` 记录原有未定义接口策略或固定原生接口，不是空 ProcedurePlanID 后允许重新推断；它必须显式携带 `result: ResultProtocol|NoResult`，结果类型、shape、hidden slots 与固定接口事实一致。隐藏 bundle 中的槽顺序、长度/descriptor 来源、存在域必须完整。`adaptation_steps` 为 ABI 层定义的枚举动作，不是供 lowering 任意解释的字符串脚本；copy-in/out、optional 转发和 descriptor 对象类别均在计划中决定。
 
@@ -315,7 +586,8 @@ validate_and_seal(planned) -> BoundProgram
 
 BoundProgram.entity(EntityID) -> FrozenEntity
 BoundProgram.reference(ReferenceID) -> BoundReference
-BoundProgram.operation(PlanID) -> FrozenPlan
+BoundProgram.operation(OperationID) -> OperationPlan
+BoundProgram.call_plan(CallPlanID) -> CallPlan
 BoundProgram.type_layout(TypeID) -> TypeLayout
 BoundProgram.restrict(existing_result, source_guard) -> FrozenResultView
 
@@ -442,7 +714,7 @@ semantic 模块可依赖 source HIR 与 ABI 的纯值/规则；不得导入 lowe
 | 6 | ReferenceInventoryPass / reference_inventory.py | source_program、semantic_builder、implicit_entities_collected | reference_inventory |
 | 7 | CollectionValidationPass / collection_validation.py | semantic_builder、reference_inventory | collection_ready |
 | 8 | SemanticSolvePass / semantic_solve.py | semantic_builder、collection_ready、abi_target | solved_program |
-| 9 | OperationPlanPass / operation_plan.py | solved_program、reference_inventory、abi_target | planned_program |
+| 9 | OperationPlanPass / operation_plan.py | solved_program、reference_inventory、abi_target | operation_plan_index、call_plan_store、planned_program |
 | 10 | StorageLifecyclePlanPass / storage_lifecycle_plan.py | planned_program | storage_lifecycle_ready |
 | 11 | NameExportPlanPass / name_export_plan.py | planned_program、storage_lifecycle_ready、abi_target | export_ready |
 | 12 | SemanticSealPass / semantic_seal.py | planned_program、export_ready | bound_program |
@@ -452,7 +724,7 @@ semantic 模块可依赖 source HIR 与 ABI 的纯值/规则；不得导入 lowe
 
 表中的 ready 字段是成功阶段 token，验证其输入身份后才产生；设置 bool=True 不能代替实际检查。metadata 必须另外列出所有实际 ctx 读取和原地修改，例如 collect pass 对 semantic_builder 的写也算 produces。纯函数细分 family handler，不增加绕过主链的 pipeline factory。
 
-SemanticSolvePass 的 family handlers 为 declarations/constants/types/layout/signatures，拥有规范 property 并按依赖/SCC 调度。OperationPlanPass 绑定 source refs 并决定 intrinsic/generic/data access/call；StorageLifecyclePlanPass 消费已定类型/过程，生成 Storage/Lifecycle 及其 synthetic plans，再完成 reference inventory。NameExportPlanPass 一次分配名称并建立产物依赖。SemanticSealPass 检查 source 与 synthetic 两类库存均完整；任何需要晚改上游类型/签名的情形都回到该分析家族修正，不向后移动冻结点。
+SemanticSolvePass 的 family handlers 为 declarations/constants/types/layout/signatures，拥有规范 property 并按依赖/SCC 调度。OperationPlanPass 唯一生产 `OperationPlanIndex` 与 `CallPlanStore`：普通过程调用发布 `ProcedureCallOperation` 并将 ABI 记录单独存入 CallPlanStore；defined wrappers 作为各自 OperationPlan variant 引用 CallPlanID；intrinsic function/operator/assignment 发布相应 OperationPlan variant。SemanticSealPass 验证每个 OperationID 恰有一个顶层 plan、每个 CallPlanID 在 store 唯一、owner/guard/target 一致且无悬空引用。BoundLoweringPass 是这些 operation records 的唯一 CppIR consumer，只读已封存索引与所引用的 CallPlanStore 记录；尚无闭合 payload/handler 的 operator/assignment case 在实现中必须 Unsupported。Intrinsic runtime helper 名称投影是 CppIR 构造映射，不能回写或替代 Fortran type/shape。缺少任意 intrinsic catalog entry、rule handler 或 output signature 时 OperationPlanPass/Seal 失败，不存在 `CallPlan`、ExternalContract 或旧 lowering 的兜底。StorageLifecyclePlanPass 消费已定类型/过程，生成 Storage/Lifecycle 及其 synthetic plans，再完成 reference inventory。NameExportPlanPass 一次分配名称并建立产物依赖。SemanticSealPass 检查 source 与 synthetic 两类库存均完整；任何需要晚改上游类型/签名的情形都回到该分析家族修正，不向后移动冻结点。
 
 不在表中的旧 pass 逐一将语义职责迁入对应 handler；只有已证明不读写 Fortran 语义的 CppIR 变换可以留在 15+。例如原 SAVE/PARAMETER 后置注册必须进入收集/求解，原 COMMON/类型 CppIR 构造必须进入 BoundLowering，而非把旧 pass 原样插回新链。
 

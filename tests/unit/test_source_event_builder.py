@@ -1019,3 +1019,27 @@ def test_source_token_dag_round_trip_preserves_guard_domain_and_choices():
     assert restored == dag
     assert restored.guard_domain == dag.guard_domain
     assert any(isinstance(item, SourceChoice) for item in restored.items)
+
+
+def test_source_token_dag_decoder_rejects_unregistered_or_malformed_records():
+    unknown = {"$record": "ArbitraryRecord", "value": 1}
+    with pytest.raises(ValueError, match="unregistered"):
+        source_token_dag_from_data(unknown)
+
+    malformed = {
+        "$record": "SourceTokenDAG",
+        "source_id": {"$record": "SourceID", "key": []},
+        "items": [],
+        "diagnostics": [],
+        "guard_domain": {
+            "$record": "GuardDomainSnapshot",
+            "max_atoms": 8,
+            "atoms": [],
+            "groups": [],
+            "constraints": [],
+            "unknowns": [],
+            "unexpected": "not allowed",
+        },
+    }
+    with pytest.raises(ValueError, match="extra=.*unexpected"):
+        source_token_dag_from_data(malformed)

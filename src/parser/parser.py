@@ -5,6 +5,8 @@ Takes a token stream from the lexer and produces an AST
 using the node types defined in ast_nodes.py.
 """
 
+from copy import deepcopy
+from dataclasses import dataclass
 from typing import (Any, Callable, Dict, Iterator, List, Optional, Tuple,
                     TypeVar, Union, TYPE_CHECKING)
 
@@ -29,6 +31,7 @@ from src.ast_nodes import (
 
 
 from src.parser._expr_mixin import _ExprMixin
+from src.diagnostics import Diagnostic, DiagnosticCollector
 from src.io_specifiers import CHAR_EXPR_IO_SPECS as _CHAR_EXPR_IO_SPECS
 from src.kind_defaults import (
     KIND_CHARACTER,
@@ -49,6 +52,33 @@ _PrefixFlags = Union[Subroutine, Function]
 # ``MODULE PROCEDURE`` bodies of the procedures its ancestor declared
 # (F2018 15.6.2.5).
 _HasContains = Union[Program, Module, Submodule, Subroutine, Function]
+
+
+@dataclass(frozen=True, slots=True)
+class ParserContinuation:
+    """Grammar context captured at a completed production boundary.
+
+    The token stream is supplied separately when a continuation is restored,
+    allowing guarded alternatives to share one production parser while
+    retaining only the unit-scoped parser facts that affect later grammar.
+    Previously completed scope units are immutable after registration and
+    are shared by identity; all mutable lookup containers are copied.
+    """
+
+    token_position: int
+    param_values: tuple[tuple[str, int], ...]
+    host_param_names: frozenset[str]
+    namelist_groups: frozenset[str]
+    declared_type_names: frozenset[str]
+    output_format_names: frozenset[str]
+    interface_prefix_kind: int
+    interface_prefix_kind_name: str | None
+    interface_result: str
+    pending_decls: tuple[ASTNode, ...] | None
+    pending_directives: tuple[ASTNode, ...]
+    scope_units: tuple[tuple[str, ASTNode], ...]
+    errors: tuple[str, ...]
+    diagnostics: tuple[Diagnostic, ...]
 
 
 # Block-END keywords: `END IF` / `END DO` / ... close a CONSTRUCT, not the
@@ -201,6 +231,66 @@ class FortranParser(_ExprMixin):
         # chain is spelled by the units' own SUBMODULE headers, so no side
         # table of scopes is kept (see ``_submodule_ancestors``).
         self._scope_units: Dict[str, ASTNode] = {}
+
+    def continuation_checkpoint(self) -> ParserContinuation:
+        """Capture parser grammar context at a production boundary.
+
+        Call only after a complete grammar production returns. The token
+        array and lexer configuration are supplied separately when forking.
+        Registered scope-unit ASTs are read-only parser context; mutable
+        lookup containers and diagnostics are copied.
+        """
+        pending_decls = getattr(self, "_pending_decls", None)
+        return ParserContinuation(
+            self.pos,
+            tuple(sorted(self._param_values.items())),
+            frozenset(self._host_param_names),
+            frozenset(self._namelist_groups),
+            frozenset(self._declared_type_names),
+            frozenset(self._output_format_names),
+            int(getattr(self, "_iface_prefix_kind", 0)),
+            getattr(self, "_iface_prefix_kind_name", None),
+            str(getattr(self, "_iface_result", "")),
+            (None if pending_decls is None else tuple(pending_decls)),
+            tuple(self._pending_directives),
+            tuple(sorted(self._scope_units.items())),
+            tuple(self.errors),
+            tuple(deepcopy(self.diagnostics.diagnostics)),
+        )
+
+    def restore_continuation(self, checkpoint: ParserContinuation) -> None:
+        """Restore an explicit grammar checkpoint into this parser."""
+        self.pos = checkpoint.token_position
+        self._param_values = dict(checkpoint.param_values)
+        self._host_param_names = set(checkpoint.host_param_names)
+        self._namelist_groups = set(checkpoint.namelist_groups)
+        self._declared_type_names = set(checkpoint.declared_type_names)
+        self._output_format_names = set(checkpoint.output_format_names)
+        self._iface_prefix_kind = checkpoint.interface_prefix_kind
+        self._iface_prefix_kind_name = checkpoint.interface_prefix_kind_name
+        self._iface_result = checkpoint.interface_result
+        if checkpoint.pending_decls is None:
+            self.__dict__.pop("_pending_decls", None)
+        else:
+            self.__dict__["_pending_decls"] = list(checkpoint.pending_decls)
+        self._pending_directives = list(checkpoint.pending_directives)
+        self._scope_units = dict(checkpoint.scope_units)
+        self.errors = list(checkpoint.errors)
+        self.diagnostics = DiagnosticCollector(
+            list(deepcopy(checkpoint.diagnostics)))
+
+    def fork_at_checkpoint(
+        self, tokens: List[Token], checkpoint: ParserContinuation, *,
+        position: int | None = None, source_file: str | None = None,
+    ) -> "FortranParser":
+        """Create an independent parser for one guarded token alternative."""
+        parser = FortranParser(
+            tokens, self.source_file if source_file is None else source_file)
+        parser.restore_continuation(checkpoint)
+        parser.tokens = tokens
+        if position is not None:
+            parser.pos = position
+        return parser
 
     def _record_param_value(self, name: str, value: int) -> None:
         """Record a named constant DECLARED by the unit being parsed.
@@ -1138,67 +1228,8 @@ class FortranParser(_ExprMixin):
     def parse(self) -> List[ASTNode]:
         """Parse the token stream into a list of top-level program units."""
         units: List[ASTNode] = []
-        while self.peek().kind != TokenKind.EOF:
-            self.skip_eol()
-            if self.peek().kind == TokenKind.EOF:
-                break
-
-            # A top-level cpp directive is buffered, not parsed as a
-            # statement: it belongs to whatever unit follows (see
-            # `_flush_directives`).  Without this branch it fell into the
-            # non-KEYWORD arm below and opened a spurious implied program.
-            if self.peek().kind == TokenKind.CPP_DIRECTIVE:
-                from src.ast_nodes import CppDirective
-                self._pending_directives.append(
-                    CppDirective(text=self.advance().value))
-                continue
-
-            # An OpenMP sentinelled directive is a STATEMENT (F2018 6.2) and
-            # carries no unit-opening power of its own, so it is buffered the
-            # same way — attaching unconditionally would open a spurious
-            # implied program for a file whose first line is a directive.
-            if self.peek().kind == TokenKind.OMP_DIRECTIVE:
-                from src.ast_nodes import OmpDirective
-                self._pending_directives.append(
-                    OmpDirective(payload=self.advance().value))
-                continue
-
-            # Per-unit state reset (audit finding 5 — cross-unit pollution)
-            self._reset_unit_state()
-            stmt_label = self._parse_top_level_label()
-
-            tok = self.peek()
-            if tok.kind != TokenKind.KEYWORD:
-                # Could be an assignment statement or implied program
-                stmt = self.parse_statement()
-                if stmt is not None:
-                    if stmt_label:
-                        stmt.label = stmt_label
-                    # Wrap in implied program
-                    self._append_implied_program(stmt, units)
-                    self._flush_directives(units)
-                else:
-                    self.advance()  # skip
-                continue
-
-            keyword = tok.value.upper()
-
-            # Handle ELEMENTAL/PURE/RECURSIVE/IMPURE prefixes at top level
-            if keyword in ("ELEMENTAL", "PURE", "RECURSIVE", "IMPURE"):
-                self._parse_prefix_unit(units)
-                self._flush_directives(units)
-                continue
-
-            # Type-prefixed FUNCTION header (e.g. CHARACTER*4 FUNCTION)
-            if self._parse_typed_function_header(keyword, units):
-                self._flush_directives(units)
-                continue
-
-            before = len(units)
-            if not self._parse_dispatch_keyword(keyword, units, stmt_label):
-                break
-            if len(units) > before:
-                self._flush_directives(units)
+        while self.parse_next_unit(units):
+            pass
         # Whatever is still buffered here sits after the LAST unit: there is
         # no following unit to hand it to, so it belongs to the end of the
         # last one (see `_flush_trailing_directives`).  The adopted main
@@ -1207,6 +1238,60 @@ class FortranParser(_ExprMixin):
         units = self._adopt_file_scope_type_blocks(units)
         self._flush_trailing_directives(units)
         return units
+
+    def parse_next_unit(self, units: List[ASTNode]) -> bool:
+        """Run one existing top-level grammar production.
+
+        This is the parser's resumable checkpoint boundary: a guarded driver
+        may capture :meth:`continuation_checkpoint` after this returns and
+        fork only the grammar continuation that remains. The same dispatcher
+        remains authoritative for ordinary ``parse()`` calls.
+        """
+        self.skip_eol()
+        if self.peek().kind == TokenKind.EOF:
+            return False
+
+        # Directives are buffered productions and do not open implied units.
+        if self.peek().kind == TokenKind.CPP_DIRECTIVE:
+            from src.ast_nodes import CppDirective
+            self._pending_directives.append(
+                CppDirective(text=self.advance().value))
+            return True
+        if self.peek().kind == TokenKind.OMP_DIRECTIVE:
+            from src.ast_nodes import OmpDirective
+            self._pending_directives.append(
+                OmpDirective(payload=self.advance().value))
+            return True
+
+        self._reset_unit_state()
+        stmt_label = self._parse_top_level_label()
+        tok = self.peek()
+        if tok.kind != TokenKind.KEYWORD:
+            stmt = self.parse_statement()
+            if stmt is not None:
+                if stmt_label:
+                    stmt.label = stmt_label
+                self._append_implied_program(stmt, units)
+                self._flush_directives(units)
+            else:
+                self.advance()
+            return True
+
+        keyword = tok.value.upper()
+        if keyword in ("ELEMENTAL", "PURE", "RECURSIVE", "IMPURE"):
+            self._parse_prefix_unit(units)
+            self._flush_directives(units)
+            return True
+        if self._parse_typed_function_header(keyword, units):
+            self._flush_directives(units)
+            return True
+
+        before = len(units)
+        if not self._parse_dispatch_keyword(keyword, units, stmt_label):
+            return False
+        if len(units) > before:
+            self._flush_directives(units)
+        return True
 
     def _adopt_file_scope_type_blocks(self, units: List[ASTNode]) -> List[ASTNode]:
         """Give a file that declares no program unit the main program it implies.

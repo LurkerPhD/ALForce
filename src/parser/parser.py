@@ -8978,6 +8978,41 @@ class FortranParser(_ExprMixin):
                     "before its shared continuation", self.peek())
             self._parse_if_statement(if_block.else_body)
 
+    def _parse_if_elseif_fragment(self, elseif_block: IfBlock) -> None:
+        """Parse complete statements in an already-entered ELSE IF block."""
+        while self.peek().kind != TokenKind.EOF:
+            self.skip_eol()
+            if self.peek().kind == TokenKind.EOF:
+                break
+            keyword, _label = self._peek_if_end()
+            if keyword is not None:
+                raise ParseError(
+                    "guarded IF ELSEIF alternative may not contain ELSEIF, "
+                    "ELSE, or END IF before its shared continuation", self.peek())
+            self._parse_if_statement(elseif_block.then_body)
+
+    def _continue_if_elseif(self, if_block: IfBlock,
+                             elseif_block: IfBlock) -> None:
+        """Consume the shared tail after an ELSEIF-body continuation."""
+        active_block = elseif_block
+        while self.peek().kind != TokenKind.EOF:
+            self.skip_eol()
+            if self.peek().kind == TokenKind.EOF:
+                return
+            keyword, label = self._peek_if_end()
+            if keyword == "ELSEIF":
+                self._parse_if_elseif_body(if_block)
+                active_block = if_block.else_if_blocks[-1]
+                continue
+            if keyword == "ELSE":
+                self._parse_if_else_body(if_block)
+                return
+            if keyword == "ENDIF":
+                self._consume_end_if(label, if_block)
+                self.skip_to_eol()
+                return
+            self._parse_if_statement(active_block.then_body)
+
     def _parse_if_else_body(self, if_block: IfBlock) -> None:
         """Parse the ELSE branch of a block IF."""
         # Consume ELSE (possibly with label prefix)

@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Set, Tuple, cast
 from src.pipeline_utils import read_json, write_json, setup_logging
 from src.compile_commands import FileCompileFlags
-from src.lexer.lexer import is_omp_directive
+from src.lexer.lexer import FortranLexer, is_omp_directive
 from src.hir import branch_scope
 from src.hir.guards import GuardArena
 from src.hir.semantic_values import GuardID
@@ -769,6 +769,108 @@ class FixedFormNormalizerState:
         return tuple(FixedFormNormalizerState(
             guard, fc, fpp, pending, completed)
                      for (fc, fpp, pending, completed), guard in merged.items())
+
+
+@dataclass(frozen=True, slots=True)
+class MappedFreeLogicalLine:
+    text: str
+    character_sources: Tuple[SourceToken | None, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class FreeFormNormalizationResult:
+    guard: GuardID
+    lines: Tuple[MappedFreeLogicalLine, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class FreeFormNormalizerState:
+    """Immutable free-form continuation state for one guarded source path."""
+
+    guard: GuardID
+    pending_text: str = ""
+    pending_sources: Tuple[SourceToken | None, ...] = ()
+    completed_lines: Tuple[MappedFreeLogicalLine, ...] = ()
+
+    def fork(self, guard: GuardID) -> FreeFormNormalizerState:
+        return FreeFormNormalizerState(
+            guard, self.pending_text, self.pending_sources, self.completed_lines)
+
+    def feed(self, tokens: Tuple[SourceToken, ...]) -> FreeFormNormalizerState:
+        physical_text = "".join(token.spelling for token in tokens)
+        raw_line = physical_text.rstrip("\r\n")
+        physical_map = tuple(token for token in tokens
+                             for _character in token.spelling)
+        source_map = physical_map[:len(raw_line)]
+        line_ending_sources = physical_map[len(raw_line):]
+        stripped = raw_line.strip()
+
+        # Match the free-form lexer: blank and whole-line comment records do
+        # not end an in-flight continuation. Sentinels and CPP directives
+        # remain separate records and likewise leave the statement buffer
+        # untouched.
+        if not stripped or stripped.startswith("!") and not is_omp_directive(raw_line):
+            return self
+        if stripped.startswith("#") or is_omp_directive(raw_line):
+            line = MappedFreeLogicalLine(physical_text, physical_map)
+            return FreeFormNormalizerState(
+                self.guard, self.pending_text, self.pending_sources,
+                (*self.completed_lines, line))
+
+        left = len(raw_line) - len(raw_line.lstrip())
+        right = len(raw_line.rstrip())
+        stripped_sources = source_map[left:right]
+        lexer = FortranLexer("", free_format=True)
+        in_string, quote = lexer._string_state_at_end(self.pending_text)
+        cleaned = lexer._remove_inline_comments(stripped, in_string, quote)
+        cleaned_sources = stripped_sources[:len(cleaned)]
+
+        trailing_ampersand = cleaned.endswith("&")
+        if stripped.startswith("&"):
+            cleaned = cleaned[1:]
+            cleaned_sources = cleaned_sources[1:]
+        if trailing_ampersand:
+            cleaned = cleaned[:-1]
+            cleaned_sources = cleaned_sources[:-1]
+
+        combined_text = self.pending_text + cleaned
+        combined_sources = (*self.pending_sources, *cleaned_sources)
+        if trailing_ampersand:
+            return FreeFormNormalizerState(
+                self.guard, combined_text, combined_sources, self.completed_lines)
+
+        line = MappedFreeLogicalLine(
+            combined_text + "\n",
+            (*combined_sources,
+             line_ending_sources[-1] if line_ending_sources else None))
+        return FreeFormNormalizerState(
+            self.guard, "", (), (*self.completed_lines, line))
+
+    def finish(self) -> FreeFormNormalizationResult:
+        lines = self.completed_lines
+        if self.pending_text:
+            lines = (*lines, MappedFreeLogicalLine(
+                self.pending_text + "\n", (*self.pending_sources, None)))
+        return FreeFormNormalizationResult(self.guard, lines)
+
+    @staticmethod
+    def merge_identical(
+        states: Tuple[FreeFormNormalizerState, ...], arena: GuardArena,
+    ) -> Tuple[FreeFormNormalizerState, ...]:
+        """Merge only arms with equal pending text, origins, and output."""
+        merged: Dict[
+            Tuple[str, Tuple[SourceToken | None, ...],
+                  Tuple[MappedFreeLogicalLine, ...]], GuardID,
+        ] = {}
+        for state in states:
+            key = (state.pending_text, state.pending_sources, state.completed_lines)
+            previous = merged.get(key)
+            merged[key] = (state.guard if previous is None
+                           else arena.or_(previous, state.guard))
+        return tuple(FreeFormNormalizerState(guard, pending_text, pending_sources,
+                                             completed)
+                     for (pending_text, pending_sources, completed), guard
+                     in merged.items())
 
 
 

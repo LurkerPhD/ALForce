@@ -986,6 +986,86 @@ def source_event_bundle_to_data(bundle: SourceEventBundle) -> dict:
     return source_event_file_to_data(bundle)  # type: ignore[arg-type,return-value]
 
 
+def source_token_dag_to_data(dag: SourceTokenDAG) -> dict[str, object]:
+    """Serialize a token DAG without erasing record or enum identities."""
+    def convert(value: object) -> object:
+        if isinstance(value, Enum):
+            return {"$enum": type(value).__name__, "value": value.value}
+        if is_dataclass(value):
+            return {
+                "$record": type(value).__name__,
+                **{field.name: convert(getattr(value, field.name))
+                   for field in fields(value)},
+            }
+        if isinstance(value, tuple):
+            return [convert(item) for item in value]
+        if value is None or isinstance(value, (str, int, float, bool)):
+            return value
+        raise TypeError(f"unsupported source-token-DAG value: {type(value).__name__}")
+
+    encoded = convert(dag)
+    if not isinstance(encoded, dict):
+        raise TypeError("source-token-DAG serializer produced a non-object")
+    return encoded
+
+
+def source_token_dag_from_data(data: dict[str, object]) -> SourceTokenDAG:
+    """Decode the closed source token-DAG record/enum schema."""
+    import src.hir.semantic_values as semantic_values
+    from src.hir.semantic_values import GuardID
+    from src.hir.source_model import (
+        ArmID, GuardAtomRecord, GuardDomainSnapshot, GuardGroupRecord,
+        MacroEpochID, MacroExpansionArmID, SourceAlternative,
+        SourceChoice, SourceMacroCandidateDiagnostic, SourceToken,
+    )
+
+    record_types: dict[str, type] = {
+        cls.__name__: cls for cls in (
+            SourceTokenDAG, SourceToken, SourceChoice, SourceAlternative,
+            MacroEpochID, ArmID, MacroExpansionArmID,
+            SourceMacroCandidateDiagnostic, GuardDomainSnapshot,
+            GuardAtomRecord, GuardGroupRecord, GuardID,
+            semantic_values.SourceID, semantic_values.OriginID,
+            semantic_values.FileID, semantic_values.SourceSpan,
+            semantic_values.ExpansionID,
+        )
+    }
+    enum_types: dict[str, type[Enum]] = {}
+
+    def decode(value: object) -> object:
+        if isinstance(value, list):
+            return tuple(decode(item) for item in value)
+        if not isinstance(value, dict):
+            return value
+        record_name = value.get("$record")
+        if isinstance(record_name, str):
+            record_type = record_types.get(record_name)
+            if record_type is None:
+                raise ValueError(f"unregistered source token-DAG record {record_name}")
+            expected = {field.name for field in fields(record_type)}
+            actual = set(value) - {"$record"}
+            if actual != expected:
+                missing = sorted(expected - actual)
+                extra = sorted(actual - expected)
+                raise ValueError(
+                    f"malformed {record_name}: missing={missing}, extra={extra}")
+            kwargs = {key: decode(item) for key, item in value.items()
+                      if key != "$record"}
+            return record_type(**kwargs)
+        enum_name = value.get("$enum")
+        if isinstance(enum_name, str):
+            enum_type = enum_types.get(enum_name)
+            if enum_type is None:
+                raise ValueError(f"unregistered source token-DAG enum {enum_name}")
+            return enum_type(value.get("value"))
+        return {key: decode(item) for key, item in value.items()}
+
+    result = decode(data)
+    if not isinstance(result, SourceTokenDAG):
+        raise ValueError("serialized source token DAG has the wrong root record")
+    return result
+
+
 def source_text_from_event_file_data(data: dict) -> str:
     """Reconstruct physical source from the authoritative ordered event stream."""
     if data.get("record") != "SourceFile":

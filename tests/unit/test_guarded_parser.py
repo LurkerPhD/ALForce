@@ -1,8 +1,18 @@
 from src.ast_nodes import Program, Subroutine
 from src.hir.source_event_builder import (
+    build_source_event_bundle,
     build_source_event_file,
     source_token_dag_from_data,
+    token_dag_from_source_bundle,
     token_dag_from_source_file,
+)
+from src.hir.source_program_builder import (
+    build_source_program,
+    source_program_from_data,
+    source_program_to_data,
+)
+from src.hir.source_model import (
+    NoSourceDiagnostic, SourceSyntaxDiagnostic, SourceUnitBodySyntax,
 )
 from src.parser.guarded import GuardedSyntaxChoice, parse_token_dag
 from src.parser.guarded import GuardedParseError
@@ -35,27 +45,347 @@ def test_guarded_complete_units_parse_and_common_suffix_is_shared():
     assert shared.name.lower() == "shared"
 
 
-def test_in_unit_choice_is_reported_at_its_guarded_source_boundary():
+def test_in_unit_declaration_choice_keeps_shared_execution_suffix_once():
     source = (
         "program sample\n"
         "#if FEATURE\ninteger :: amount\n"
         "#else\nreal :: amount\n#endif\n"
+        "print *, amount\n"
         "end program sample\n"
     )
     dag = token_dag_from_source_file(
         build_source_event_file(source, "/src/in-unit-choice.F90"))
+    parsed = parse_token_dag(dag, source_path="/src/in-unit-choice.F90",
+                             free_format=True)
+    program = parsed.items[0]
+    assert isinstance(program, Program)
+    assert len(program.body) == 2
+    choice, shared_print = program.body
+    assert isinstance(choice, GuardedSyntaxChoice)
+    assert len(choice.alternatives) == 2
+    assert [len(arm.items) for arm in choice.alternatives] == [1, 1]
+    assert type(choice.alternatives[0].items[0]).__name__ == "Declaration"
+    assert type(choice.alternatives[1].items[0]).__name__ == "Declaration"
+    assert type(shared_print).__name__ == "IoStatement"
 
+
+def test_in_unit_executable_choice_and_common_statement_are_structurally_shared():
+    source = (
+        "program sample\n"
+        "integer :: amount\n"
+        "#if FEATURE\namount = 1\n"
+        "#else\namount = 2\n#endif\n"
+        "print *, amount\n"
+        "end program sample\n"
+    )
+    dag = token_dag_from_source_file(
+        build_source_event_file(source, "/src/exec-choice.F90"))
+    program = parse_token_dag(dag, source_path="/src/exec-choice.F90",
+                              free_format=True).items[0]
+    assert isinstance(program, Program)
+    assert len(program.body) == 3
+    choice = program.body[1]
+    assert isinstance(choice, GuardedSyntaxChoice)
+    assert [type(arm.items[0]).__name__ for arm in choice.alternatives] == [
+        "Assignment", "Assignment"]
+    assert type(program.body[2]).__name__ == "IoStatement"
+
+
+def test_adjacent_unit_choices_remain_separate_guarded_choices():
+    source = (
+        "program sample\n"
+        "#if FEATURE_A\ninteger :: a\n#else\nreal :: a\n#endif\n"
+        "#if FEATURE_B\ninteger :: b\n#else\nreal :: b\n#endif\n"
+        "print *, a, b\nend program sample\n"
+    )
+    dag = token_dag_from_source_file(
+        build_source_event_file(source, "/src/adjacent-choice.F90"))
+    program = parse_token_dag(dag, source_path="/src/adjacent-choice.F90",
+                              free_format=True).items[0]
+    assert isinstance(program, Program)
+    choices = [item for item in program.body if isinstance(item, GuardedSyntaxChoice)]
+    assert len(choices) == 2
+    assert choices[0].continuation_key != choices[1].continuation_key
+    assert len(program.body) == 3
+
+
+def test_divergent_type_contexts_are_retained_while_common_suffix_is_consumed():
+    source = (
+        "program sample\n"
+        "#if FEATURE\n"
+        "type :: item\ninteger :: field\nend type item\n"
+        "#else\ninteger :: item\n#endif\n"
+        "print *, item\n"
+        "end program sample\n"
+        "subroutine following\nend subroutine following\n"
+    )
+    dag = token_dag_from_source_file(
+        build_source_event_file(source, "/src/context-choice.F90"))
+    parsed = parse_token_dag(dag, source_path="/src/context-choice.F90",
+                             free_format=True)
+    program = parsed.items[0]
+    assert isinstance(program, Program)
+    assert len(parsed.items) == 2
+    assert isinstance(parsed.items[1], Subroutine)
+    assert parsed.items[1].name.lower() == "following"
+    choice = program.body[0]
+    assert isinstance(choice, GuardedSyntaxChoice)
+    assert len(choice.alternatives) == 2
+    assert all(arm.items for arm in choice.alternatives)
+    # The physically shared PRINT is represented once even though the two
+    # declaration arms leave different type-name registries.
+    assert sum(type(item).__name__ == "IoStatement" for item in program.body) == 1
+
+
+def test_context_dependent_suffix_is_guarded_at_its_ast_divergence():
+    source = (
+        "program sample\n"
+        "integer :: x\n"
+        "#if NAMELIST_ARM\nnamelist /group/ x\n"
+        "#else\ninteger :: group\n#endif\n"
+        "write (*, group) x\n"
+        "print *, 1\nend program sample\n"
+    )
+    dag = token_dag_from_source_file(
+        build_source_event_file(source, "/src/context-suffix.F90"))
+    program = parse_token_dag(dag, source_path="/src/context-suffix.F90",
+                              free_format=True).items[0]
+    assert isinstance(program, Program)
+    choice = program.body[1]
+    assert isinstance(choice, GuardedSyntaxChoice)
+    assert len(choice.alternatives) == 2
+    guarded_writes = [item for arm in choice.alternatives for item in arm.items
+                      if type(item).__name__ == "IoStatement"]
+    assert len(guarded_writes) == 2
+    assert {bool(getattr(item, "nml_group", "")) for item in guarded_writes} == {
+        False, True}
+    assert type(program.body[-1]).__name__ == "IoStatement"
+    assert program.body[-1] is not guarded_writes[0]
+
+
+def test_nested_and_empty_unit_choices_keep_branch_local_syntax():
+    source = (
+        "program sample\n"
+        "#if OUTER\n"
+        "#if INNER\ninteger :: value\n#else\n#endif\n"
+        "#else\nreal :: value\n#endif\n"
+        "print *, 1\nend program sample\n"
+    )
+    dag = token_dag_from_source_file(
+        build_source_event_file(source, "/src/nested-choice.F90"))
+    program = parse_token_dag(dag, source_path="/src/nested-choice.F90",
+                              free_format=True).items[0]
+    assert isinstance(program, Program)
+    outer = program.body[0]
+    assert isinstance(outer, GuardedSyntaxChoice)
+    assert len(outer.alternatives) == 2
+    nested = outer.alternatives[0].items[0]
+    assert isinstance(nested, GuardedSyntaxChoice)
+    assert len(nested.alternatives) == 2
+    assert nested.alternatives[1].items == ()
+    assert type(program.body[-1]).__name__ == "IoStatement"
+
+
+def test_unit_choice_does_not_drop_following_top_level_unit():
+    source = (
+        "program sample\n#if FEATURE\ninteger :: value\n"
+        "#else\nreal :: value\n#endif\n"
+        "end program sample\n"
+        "subroutine following\nend subroutine following\n"
+    )
+    dag = token_dag_from_source_file(
+        build_source_event_file(source, "/src/unit-following.F90"))
+    parsed = parse_token_dag(dag, source_path="/src/unit-following.F90",
+                             free_format=True)
+    assert len(parsed.items) == 2
+    assert isinstance(parsed.items[0], Program)
+    assert isinstance(parsed.items[0].body[0], GuardedSyntaxChoice)
+    assert isinstance(parsed.items[1], Subroutine)
+    assert parsed.items[1].name.lower() == "following"
+
+
+def test_syntax_error_arm_is_retained_with_its_guard_and_valid_sibling():
+    source = (
+        "program sample\n"
+        "#if BROKEN\nif ( then\n"
+        "#else\nprint *, 1\n#endif\n"
+        "print *, 2\nend program sample\n"
+    )
+    path = "/src/error-arm.F90"
+    bundle = build_source_event_bundle(source, path, lambda _p, _i: None,
+                                       lambda _p: None)
+    dag = token_dag_from_source_bundle(bundle)
+    program = parse_token_dag(dag, source_path="/src/error-arm.F90",
+                              free_format=True).items[0]
+    assert isinstance(program, Program)
+    choice = program.body[0]
+    assert isinstance(choice, GuardedSyntaxChoice)
+    broken = next(arm for arm in choice.alternatives
+                  if isinstance(arm.diagnostic, SourceSyntaxDiagnostic))
+    valid = next(arm for arm in choice.alternatives
+                 if isinstance(arm.diagnostic, NoSourceDiagnostic))
+    assert "Expected DELIMITER" in broken.diagnostic.message
+    assert broken.diagnostic.origin.file_id.key == ("/src/error-arm.F90",)
+    assert broken.diagnostic.origin.source_span.start_line == 3
+    assert broken.diagnostic.origin.source_span.start_column == 1
+    assert broken.items == ()
+    assert len(valid.items) == 1
+    assert type(valid.items[0]).__name__ == "IoStatement"
+    assert broken.guard != valid.guard
+    assert sum(type(item).__name__ == "IoStatement" for item in program.body) == 1
+    source_program = build_source_program(
+        parse_token_dag(dag, source_path=path, free_format=True), bundle, dag)
+    restored = source_program_from_data(source_program_to_data(source_program))
+    unit_node = next(node for node in restored.nodes
+                     if node.syntax_class is not None
+                     and node.syntax_class.value == "Program")
+    choice_item = next(item for field in unit_node.fields for item in field.items
+                       if isinstance(item, SourceUnitBodySyntax))
+    guarded_choice = choice_item.source_order[0].child
+    assert any(isinstance(arm.diagnostic, SourceSyntaxDiagnostic)
+               for arm in guarded_choice.alternatives)
+
+
+def test_choice_inside_open_construct_gets_guarded_unsupported_diagnostic():
+    source = (
+        "program sample\n"
+        "if (.true.) then\n"
+        "#if FEATURE\nprint *, 1\n#else\nprint *, 2\n#endif\n"
+        "end if\nend program sample\n"
+    )
+    dag = token_dag_from_source_file(
+        build_source_event_file(source, "/src/open-construct-choice.F90"))
     try:
-        parse_token_dag(dag, source_path="/src/in-unit-choice.F90",
+        parse_token_dag(dag, source_path="/src/open-construct-choice.F90",
                         free_format=True)
     except GuardedParseError as error:
         message = str(error)
     else:
-        raise AssertionError("an in-unit choice was parsed as a closed unit")
-
-    assert "/src/in-unit-choice.F90:" in message
+        raise AssertionError("choice inside open construct was silently selected")
+    assert "/src/open-construct-choice.F90:" in message
     assert "under guard" in message
-    assert "production is closed" in message
+    assert "open construct" in message
+    assert "IF" in message
+
+
+def test_choice_inside_do_loop_uses_checkpoint_construct_stack():
+    source = (
+        "program sample\n"
+        "do i = 1, 2\n"
+        "#if FEATURE\nprint *, 1\n#else\nprint *, 2\n#endif\n"
+        "end do\nend program sample\n"
+    )
+    dag = token_dag_from_source_file(
+        build_source_event_file(source, "/src/open-do-choice.F90"))
+    try:
+        parse_token_dag(dag, source_path="/src/open-do-choice.F90",
+                        free_format=True)
+    except GuardedParseError as error:
+        message = str(error)
+    else:
+        raise AssertionError("choice inside DO was attached to unit.body")
+    assert "/src/open-do-choice.F90:" in message
+    assert "under guard" in message
+    assert "DO" in message
+
+
+def test_prefix_parser_error_is_not_hidden_by_following_guarded_choice():
+    source = (
+        "program sample\nif (\n"
+        "#if FEATURE\nprint *, 1\n#else\nprint *, 2\n#endif\n"
+        "end program sample\n"
+    )
+    dag = token_dag_from_source_file(
+        build_source_event_file(source, "/src/prefix-error-choice.F90"))
+    try:
+        parse_token_dag(dag, source_path="/src/prefix-error-choice.F90",
+                        free_format=True)
+    except GuardedParseError as error:
+        message = str(error)
+    else:
+        raise AssertionError("prefix parser error was hidden by branch handling")
+    assert "/src/prefix-error-choice.F90:" in message
+    assert "under guard" in message
+    assert "prefix before guarded choice" in message
+
+
+def test_unit_body_choice_projects_and_roundtrips_through_source_program():
+    source = (
+        "program sample\n"
+        "#if FEATURE\ninteger :: value\n#else\nreal :: value\n#endif\n"
+        "print *, value\nend program sample\n"
+    )
+    path = "/src/unit-body-source-program.F90"
+    bundle = build_source_event_bundle(source, path, lambda _p, _i: None,
+                                       lambda _p: None)
+    dag = token_dag_from_source_bundle(bundle)
+    syntax = parse_token_dag(dag, source_path=path, free_format=True)
+    program = build_source_program(syntax, bundle, dag)
+    restored = source_program_from_data(source_program_to_data(program))
+    root = restored.files[0].root_items[0]
+    node_map = {node.node_id: node for node in restored.nodes}
+    unit = node_map[root.node_id]
+    body_field = next(field for field in unit.fields
+                      if field.name.value == "unit_body")
+    body = body_field.items[0]
+    assert len(body.source_order) == 2
+    assert type(body.source_order[0].child).__name__ == "SourceChoice"
+    assert body.source_order[1].phase.value == "execution"
+
+
+def test_unit_body_choice_preserves_per_arm_specification_execution_phase():
+    source = (
+        "program sample\n"
+        "#if SPEC_ARM\ninteger :: value\n"
+        "#else\nvalue = 1\n#endif\n"
+        "print *, value\nend program sample\n"
+    )
+    path = "/src/mixed-phase-choice.F90"
+    bundle = build_source_event_bundle(source, path, lambda _p, _i: None,
+                                       lambda _p: None)
+    dag = token_dag_from_source_bundle(bundle)
+    syntax = parse_token_dag(dag, source_path=path, free_format=True)
+    program = build_source_program(syntax, bundle, dag)
+    restored = source_program_from_data(source_program_to_data(program))
+    node_map = {node.node_id: node for node in restored.nodes}
+    root = restored.files[0].root_items[0]
+    unit = node_map[root.node_id]
+    body = next(field.items[0] for field in unit.fields
+                if field.name.value == "unit_body")
+    guarded = body.source_order[0]
+    assert guarded.phase.value == "guarded"
+    assert [tuple(phase.value for phase in arm.item_phases)
+            for arm in guarded.alternative_phases] == [
+                ("specification",), ("execution",)]
+
+
+def test_sourceprogram_codec_rejects_tampered_guarded_body_phase():
+    source = (
+        "program p\n#if SPEC_ARM\ninteger :: value\n#else\n"
+        "value = 1\n#endif\nend program p\n"
+    )
+    path = "/src/tampered-phase.f90"
+    bundle = build_source_event_bundle(source, path, lambda _p, _i: None,
+                                       lambda _p: None)
+    dag = token_dag_from_source_bundle(bundle)
+    syntax = parse_token_dag(dag, source_path=path, free_format=True)
+    program = build_source_program(syntax, bundle, dag)
+    encoded = source_program_to_data(program)
+    program_node = next(node for node in encoded["nodes"]
+                        if node["syntax_class"]["value"] == "Program")
+    body_field = next(field for field in program_node["fields"]
+                      if field["field_key"] == ["body"])
+    body = body_field["items"][0]
+    alternative_phase = body["source_order"][0]["alternative_phases"][0]
+    assert alternative_phase["item_phases"][0]["value"] == "specification"
+    alternative_phase["item_phases"][0]["value"] = "execution"
+
+    try:
+        source_program_from_data(encoded)
+    except ValueError as error:
+        assert "phase does not match syntax item" in str(error)
+    else:
+        raise AssertionError("codec accepted a phase that contradicts syntax")
 
 
 def test_step2_dag_is_the_step3_parser_input_and_keeps_guarded_syntax(tmp_path):

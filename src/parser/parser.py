@@ -240,6 +240,12 @@ class FortranParser(_ExprMixin):
         # chain is spelled by the units' own SUBMODULE headers, so no side
         # table of scopes is kept (see ``_submodule_ancestors``).
         self._scope_units: Dict[str, ASTNode] = {}
+        # Populated only by the guarded SourceTokenDAG driver. The internal
+        # marker token is consumed by the existing dummy-argument production;
+        # ordinary lexer/parser entry points never create these values.
+        self._guarded_field_values: Dict[str, object] = {}
+        self._guarded_alt_return_counts: Dict[str, int] = {}
+        self._guarded_alt_return_offset = 0
 
     def continuation_checkpoint(self) -> ParserContinuation:
         """Capture parser grammar context at a production boundary.
@@ -1847,12 +1853,19 @@ class FortranParser(_ExprMixin):
         # {"type": "alt_return", "index": N} (the raw parse.json shape that
         # later passes consume, NOT a VariableInfo).
         params: List[Dict[str, Any]] = []
-        alt_returns = 0
+        alt_returns = self._guarded_alt_return_offset
         if not self.match(TokenKind.DELIMITER, "("):
             return params, alt_returns
         self.advance()
         while not self.match(TokenKind.DELIMITER, ")"):
-            if self.match(TokenKind.OPERATOR, "*"):
+            if self.match(TokenKind.GUARDED_FIELD_VALUE):
+                marker = self.advance().value
+                if marker not in self._guarded_field_values:
+                    raise ParseError("Unknown guarded dummy-list field value", self.peek())
+                params.append(self._guarded_field_values[marker])  # type: ignore[arg-type]
+                alt_returns = max(
+                    alt_returns, self._guarded_alt_return_counts.get(marker, alt_returns))
+            elif self.match(TokenKind.OPERATOR, "*"):
                 self.advance()
                 alt_returns += 1
                 params.append({"type": "alt_return", "index": alt_returns})
@@ -2208,7 +2221,12 @@ class FortranParser(_ExprMixin):
         if self.match(TokenKind.DELIMITER, "("):
             self.advance()
             while not self.match(TokenKind.DELIMITER, ")"):
-                if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                if self.match(TokenKind.GUARDED_FIELD_VALUE):
+                    marker = self.advance().value
+                    if marker not in self._guarded_field_values:
+                        raise ParseError("Unknown guarded dummy-list field value", self.peek())
+                    params.append(self._guarded_field_values[marker])
+                elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                     params.append({"type": "variable",
                                    "name": self._read_spaced_name()})
                 elif self.match(TokenKind.DELIMITER, ","):

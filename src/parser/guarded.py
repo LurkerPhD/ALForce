@@ -5,18 +5,22 @@ from __future__ import annotations
 from copy import deepcopy
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from typing import TypeAlias
+from typing import TypeAlias, cast
 
 from src.ast_nodes import (
     ASTNode, BlockData, DoLoop, Function, IfBlock, Module, Program,
     Submodule, Subroutine,
 )
 from src.hir.guards import GuardArena, Proof
-from src.hir.semantic_values import GuardID, OriginID, SourceID
+from src.hir.semantic_values import GuardID, NodeID, OriginID, SourceID
 from src.hir.source_model import (
-    GuardDomainSnapshot, NoSourceDiagnostic, SourceChoice,
-    SourceSyntaxDiagnostic, SourceToken, SourceTokenDAG,
-    SourceUnitBodyPhase,
+    ArmID, GuardDomainSnapshot, MacroExpansionArmID, NoSourceDiagnostic,
+    NoSourceValue, SourceAlternativeID, SourceChoice, SourceDummyArgument,
+    SourceFieldValueAlternative, SourceFieldValueChoice,
+    SourceMappingEntry, SourceMappingValue, SourceScalarValue, SourceSequenceValue,
+    SourceSyntaxDiagnostic, SourceSyntaxValue, SourceToken, SourceTokenDAG,
+    SourceUnitBodyPhase, source_field_value_choice_path,
+    source_dummy_argument_path,
 )
 from src.diagnostics import DiagnosticSeverity
 from src.lexer.lexer import FortranLexer, Token, TokenKind
@@ -40,6 +44,12 @@ GuardedSyntaxItem: TypeAlias = ASTNode | GuardedSyntaxChoice
 
 
 @dataclass(frozen=True, slots=True)
+class _GuardedFieldValueToken:
+    choice: SourceFieldValueChoice
+    marker: str
+
+
+@dataclass(frozen=True, slots=True)
 class GuardedSyntaxProgram:
     source_id: SourceID
     items: tuple[GuardedSyntaxItem, ...]
@@ -47,6 +57,24 @@ class GuardedSyntaxProgram:
 
 
 ParserUnitNode: TypeAlias = Program | Subroutine | Function | BlockData | Module | Submodule
+
+
+def _has_parsed_contained_units(unit: ParserUnitNode) -> bool:
+    """Whether the open prefix has crossed this unit's CONTAINS production."""
+    return bool(getattr(unit, "contains", ()))
+
+
+def _choice_unsupported_message(
+    choice: SourceChoice, arena: GuardArena, reason: str,
+) -> str:
+    origin = _first_origin(choice)
+    guards = tuple(
+        arena.and_(arena.true(), alternative.guard).expression_key
+        for alternative in choice.alternatives)
+    return (
+        f"{reason} at {origin.file_id.key[0]}:"
+        f"{origin.source_span.start_line}:{origin.source_span.start_column} "
+        f"under guards {guards!r}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +100,41 @@ def parse_token_dag(
     once after all alternative continuations prove equivalent.
     """
     arena = GuardArena.from_snapshot(dag.guard_domain)
+    first_choice_index = next((index for index, item in enumerate(dag.items)
+                               if isinstance(item, SourceChoice)), None)
+    dummy_kind = (_choice_dummy_list_kind(
+        dag.items, first_choice_index, source_path, free_format)
+        if first_choice_index is not None else None)
+    if first_choice_index is not None and dummy_kind is not None:
+        end_index = _dummy_list_close_index(
+            dag.items, first_choice_index, source_path, free_format)
+        if end_index is None:
+            choice = dag.items[first_choice_index]
+            assert isinstance(choice, SourceChoice)
+            raise GuardedParseError(_choice_unsupported_message(
+                choice, arena, "unterminated dummy-argument-list choice"))
+        marked: list[object] = list(dag.items)
+        marker_index = 0
+        alt_return_offset = _dummy_alt_return_offset(
+            dag.items, first_choice_index, source_path, free_format)
+        for index in range(first_choice_index, end_index + 1):
+            item = dag.items[index]
+            if isinstance(item, SourceChoice):
+                field_value = _parse_dummy_field_choice(
+                    item, dummy_kind, source_path, True, arena,
+                    alt_return_offset=alt_return_offset)
+                marked[index] = _GuardedFieldValueToken(
+                    field_value, f"source-field-value-{marker_index}")
+                alt_return_offset = max(
+                    alt_return_offset, _max_alt_return_count(field_value))
+                marker_index += 1
+        return parse_token_dag(
+            replace(dag, items=cast(tuple, tuple(marked))),
+            # The source DAG already applied fixed-card columns and joined
+            # continuations. Re-lex its factored token fragments as logical
+            # text so a fragment after a guarded field is not mistaken for
+            # columns 1-6 of a new physical card.
+            source_path=source_path, free_format=True)
     initial = FortranParser(
         [Token(TokenKind.EOF, "", 1, 1, source_path)], source_path)
     initial_checkpoint = initial.continuation_checkpoint()
@@ -83,9 +146,11 @@ def parse_token_dag(
         choice_index = next((index for index, item in enumerate(items)
                              if isinstance(item, SourceChoice)), None)
         if choice_index is None:
-            tokens = _lex_source_tokens(
-                _require_tokens(items), source_path, free_format)
+            tokens, field_values, alt_return_counts = _lex_parser_items(
+                items, source_path, free_format)
             parser = FortranParser(tokens, source_path)
+            parser._guarded_field_values.update(field_values)
+            parser._guarded_alt_return_counts.update(alt_return_counts)
             parser.restore_continuation(replace(checkpoint, token_position=0))
             try:
                 ast_units = tuple(parser.parse())
@@ -154,9 +219,11 @@ def parse_token_dag(
                          if isinstance(item, SourceChoice)), None)
     if first_choice is not None:
         prefix = dag.items[:first_choice]
-        prefix_tokens = _lex_source_tokens(
-            _require_tokens(prefix), source_path, free_format)
+        prefix_tokens, field_values, alt_return_counts = _lex_parser_items(
+            prefix, source_path, free_format)
         prefix_parser = FortranParser(prefix_tokens, source_path)
+        prefix_parser._guarded_field_values.update(field_values)
+        prefix_parser._guarded_alt_return_counts.update(alt_return_counts)
         try:
             prefix_units = prefix_parser.parse()
         except ParseError as error:
@@ -189,6 +256,16 @@ def parse_token_dag(
                             if isinstance(item, (Program, Subroutine, Function,
                                                  BlockData, Module, Submodule))
                             and not checkpoint.production_closed), None)
+        if active_unit is not None and _has_parsed_contained_units(active_unit):
+            # Once CONTAINS has been entered, the prefix parser owns an open
+            # contained-unit production. The external header recognizer
+            # declines these choices; do not reinterpret their tokens as
+            # statements in the host unit body.
+            choice = dag.items[first_choice]
+            assert isinstance(choice, SourceChoice)
+            raise GuardedParseError(_choice_unsupported_message(
+                choice, arena,
+                "guarded choice in a CONTAINS procedure is not supported"))
         if (active_unit is not None
                 and checkpoint.open_construct_stack == ("DO",)
                 and not isinstance(active_unit, (Module, Submodule))
@@ -982,6 +1059,416 @@ def _raise_parser_diagnostics(parser: FortranParser, context: str) -> None:
         if diagnostic.severity is DiagnosticSeverity.ERROR)
     if messages:
         raise GuardedParseError(f"{context}: {'; '.join(messages)}")
+
+
+def _choice_dummy_list_kind(
+    items: tuple[object, ...], choice_index: int,
+    source_path: str, free_format: bool,
+) -> str | None:
+    """Recognize a choice at the existing external dummy-list production.
+
+    This check only selects the grammar entry point. The parser still consumes
+    the internal field-value marker in `_parse_subroutine_params` or
+    `_parse_function_name_params`.
+    """
+    prefix = items[:choice_index]
+    if not all(isinstance(item, SourceToken) for item in prefix):
+        return None
+    tokens = _lex_source_tokens(cast(tuple[SourceToken, ...], prefix),
+                                source_path, free_format)
+    current_kind: str | None = None
+    header_index = -1
+    depth = 0
+    opened = False
+    for token_index, token in enumerate(tokens):
+        if token.kind is TokenKind.EOF:
+            break
+        if token.kind is TokenKind.KEYWORD and token.value.upper() in (
+                "SUBROUTINE", "FUNCTION"):
+            current_kind = token.value.upper()
+            header_index = token_index
+            depth = 0
+            opened = False
+            continue
+        if current_kind is None:
+            continue
+        if token.kind is TokenKind.DELIMITER and token.value == "(":
+            depth += 1
+            opened = True
+        elif token.kind is TokenKind.DELIMITER and token.value == ")" and opened:
+            depth -= 1
+            if depth <= 0:
+                current_kind = None
+                depth = 0
+                opened = False
+        elif token.kind is TokenKind.EOL and opened and depth == 0:
+            current_kind = None
+            opened = False
+    if current_kind is None or not opened or depth != 1:
+        return None
+    preceding = list(tokens[:header_index])
+    if preceding:
+        eof = preceding[-1]
+        prior_parser = FortranParser(
+            [*preceding, Token(TokenKind.EOF, "", eof.line, eof.col,
+                               eof.source_file)], source_path)
+        try:
+            prior_parser.parse()
+        except ParseError:
+            return None
+        if (not prior_parser.continuation_checkpoint().production_closed
+                and prior_parser.pos > 0):
+            # The current SUBROUTINE/FUNCTION is inside a host CONTAINS
+            # region rather than an external program unit.
+            return None
+    return current_kind
+
+
+def _dummy_list_close_index(
+    items: tuple[object, ...], choice_index: int,
+    source_path: str, free_format: bool,
+) -> int | None:
+    prefix = items[:choice_index]
+    tokens = _lex_source_tokens(_require_tokens(prefix), source_path, free_format)
+    depth = 0
+    saw_header = False
+    for token in tokens:
+        if token.kind is TokenKind.KEYWORD and token.value.upper() in (
+                "SUBROUTINE", "FUNCTION"):
+            depth = 0
+            saw_header = True
+        elif saw_header and token.kind is TokenKind.DELIMITER:
+            if token.value == "(":
+                depth += 1
+            elif token.value == ")" and depth:
+                depth -= 1
+    if not saw_header or depth != 1:
+        return None
+    for index in range(choice_index + 1, len(items)):
+        item = items[index]
+        if isinstance(item, SourceChoice):
+            # Dummy arguments themselves cannot open or close the list.
+            for alternative in item.alternatives:
+                alt_tokens = _flatten_source_tokens(alternative.items)
+                if any(token.spelling in ("(", ")") for token in alt_tokens):
+                    return None
+            continue
+        if not isinstance(item, SourceToken):
+            return None
+        if item.spelling == "(":
+            depth += 1
+        elif item.spelling == ")":
+            depth -= 1
+            if depth == 0:
+                return index
+    return None
+
+
+def _dummy_alt_return_offset(
+    items: tuple[object, ...], choice_index: int,
+    source_path: str, free_format: bool,
+) -> int:
+    tokens = _lex_source_tokens(_require_tokens(items[:choice_index]),
+                                source_path, free_format)
+    header_start = -1
+    open_index = -1
+    depth = 0
+    for index, token in enumerate(tokens):
+        if token.kind is TokenKind.KEYWORD and token.value.upper() in (
+                "SUBROUTINE", "FUNCTION"):
+            header_start = index
+            open_index = -1
+            depth = 0
+        elif header_start >= 0 and token.kind is TokenKind.DELIMITER:
+            if token.value == "(":
+                if open_index < 0:
+                    open_index = index
+                depth += 1
+            elif token.value == ")" and depth:
+                depth -= 1
+    if open_index < 0:
+        return 0
+    return sum(
+        1 for token in tokens[open_index + 1:]
+        if token.kind is TokenKind.OPERATOR and token.value == "*")
+
+
+def _parse_dummy_field_choice(
+    choice: SourceChoice, dummy_kind: str, source_path: str, free_format: bool,
+    arena: GuardArena, *, alt_return_offset: int = 0,
+) -> SourceFieldValueChoice:
+    choice_origin = _choice_identity_origin(choice)
+    value_id = NodeID(
+        choice_origin, source_field_value_choice_path(
+            choice.continuation_key, choice.source_guard))
+    alternatives: list[SourceFieldValueAlternative] = []
+    for alternative in choice.alternatives:
+        origin = _first_item_origin(alternative.items) or _arm_identity_origin(
+            alternative.arm_id)
+        source_tokens = tuple(item for item in alternative.items
+                              if isinstance(item, SourceToken))
+        diagnostic: NoSourceDiagnostic | SourceSyntaxDiagnostic = NoSourceDiagnostic()
+        payload: SourceSyntaxValue
+        try:
+            tokens, nested_values, nested_counts = _lex_parser_items(
+                alternative.items, source_path, free_format,
+                dummy_kind=dummy_kind, arena=arena,
+                alt_return_offset=alt_return_offset)
+            tokens = [token for token in tokens if token.kind is not TokenKind.EOF]
+            if dummy_kind == "SUBROUTINE":
+                wrapped = [Token(TokenKind.DELIMITER, "(",
+                                 origin.source_span.start_line,
+                                 origin.source_span.start_column,
+                                 str(origin.file_id.key[0])),
+                           *tokens,
+                           Token(TokenKind.DELIMITER, ")",
+                                 origin.source_span.end_line,
+                                 origin.source_span.end_column,
+                                 str(origin.file_id.key[0])),
+                           Token(TokenKind.EOF, "", origin.source_span.end_line,
+                                 origin.source_span.end_column,
+                                 str(origin.file_id.key[0]))]
+                parser = FortranParser(wrapped, source_path)
+                parser._guarded_alt_return_offset = alt_return_offset
+                parser._guarded_field_values.update(nested_values)
+                parser._guarded_alt_return_counts.update(nested_counts)
+                parsed, _alt_returns = parser._parse_subroutine_params()
+            else:
+                wrapped = [Token(TokenKind.IDENTIFIER, "__guarded",
+                                 origin.source_span.start_line,
+                                 origin.source_span.start_column,
+                                 str(origin.file_id.key[0])),
+                           Token(TokenKind.DELIMITER, "(",
+                                 origin.source_span.start_line,
+                                 origin.source_span.start_column,
+                                 str(origin.file_id.key[0])),
+                           *tokens,
+                           Token(TokenKind.DELIMITER, ")",
+                                 origin.source_span.end_line,
+                                 origin.source_span.end_column,
+                                 str(origin.file_id.key[0])),
+                           Token(TokenKind.EOF, "", origin.source_span.end_line,
+                                 origin.source_span.end_column,
+                                 str(origin.file_id.key[0]))]
+                parser = FortranParser(wrapped, source_path)
+                parser._guarded_field_values.update(nested_values)
+                parser._guarded_alt_return_counts.update(nested_counts)
+                _name, parsed, _result = parser._parse_function_name_params()
+            if parser.peek().kind is not TokenKind.EOF:
+                raise ParseError("unexpected token in dummy argument list", parser.peek())
+            payload = _source_value_from_parser(
+                parsed, source_tokens, alternative.guard)
+        except ParseError as error:
+            diagnostic_origin = _origin_for_parse_error(error, source_tokens, origin)
+            diagnostic = SourceSyntaxDiagnostic(diagnostic_origin, str(error))
+            payload = NoSourceValue()
+        alternatives.append(SourceFieldValueAlternative(
+            alternative.arm_id, alternative.guard, origin,
+            source_tokens, payload, diagnostic))
+    return SourceFieldValueChoice(
+        value_id, choice_origin, choice.continuation_key,
+        choice.source_guard,
+        tuple(alternatives))
+
+
+def _source_value_from_parser(
+    value: object, source_tokens: tuple[SourceToken, ...], source_guard: GuardID,
+) -> SourceSequenceValue:
+    from collections.abc import Mapping
+
+    if not isinstance(value, (list, tuple)):
+        raise TypeError("dummy-list production did not return an ordered value")
+    items: list[SourceSyntaxValue] = []
+    token_cursor = 0
+    for ordinal, item in enumerate(value):
+        if isinstance(item, SourceFieldValueChoice):
+            items.append(item)
+        elif isinstance(item, Mapping):
+            entries: list[SourceMappingEntry] = []
+            for key, child in item.items():
+                if isinstance(child, (str, int, float, bool)):
+                    entries.append(SourceMappingEntry(str(key), SourceScalarValue(child)))
+                else:
+                    raise TypeError("dummy mapping contains an unsupported value")
+            mapping = SourceMappingValue(tuple(entries))
+            slot_tokens, token_cursor = _dummy_slot_tokens(
+                mapping, source_tokens, token_cursor)
+            if not slot_tokens:
+                raise ParseError("dummy argument has no source-token identity")
+            items.append(SourceDummyArgument(
+                NodeID(slot_tokens[0].origin,
+                       source_dummy_argument_path(ordinal, source_guard)),
+                mapping, slot_tokens, source_guard))
+        else:
+            raise TypeError("dummy-list production returned an unsupported slot")
+    return SourceSequenceValue(tuple(items))
+
+
+def _flatten_source_tokens(items: tuple[object, ...]) -> tuple[SourceToken, ...]:
+    result: list[SourceToken] = []
+    for item in items:
+        if isinstance(item, SourceToken):
+            result.append(item)
+        elif isinstance(item, SourceChoice):
+            for alternative in item.alternatives:
+                result.extend(_flatten_source_tokens(alternative.items))
+    return tuple(result)
+
+
+def _arm_identity_origin(arm_id: SourceAlternativeID) -> OriginID:
+    if isinstance(arm_id, ArmID):
+        return arm_id.conditional_origin
+    if isinstance(arm_id, MacroExpansionArmID):
+        return arm_id.invocation_origin
+    raise GuardedParseError("dummy-list alternative has no source identity")
+
+
+def _choice_identity_origin(choice: SourceChoice) -> OriginID:
+    if choice.alternatives:
+        return _arm_identity_origin(choice.alternatives[0].arm_id)
+    raise GuardedParseError("empty source choice has no alternative identity")
+
+
+def _origin_for_parse_error(
+    error: ParseError, tokens: tuple[SourceToken, ...], fallback: OriginID,
+) -> OriginID:
+    token = getattr(error, "token", None)
+    if token is not None:
+        for source_token in tokens:
+            span = source_token.origin.source_span
+            if span.start_line == token.line and span.start_column == token.col:
+                return source_token.origin
+    return fallback
+
+
+def _lex_parser_items(
+    items: tuple[object, ...], source_path: str, free_format: bool,
+    *, dummy_kind: str | None = None, arena: GuardArena | None = None,
+    alt_return_offset: int = 0,
+) -> tuple[list[Token], dict[str, object], dict[str, int]]:
+    tokens: list[Token] = []
+    values: dict[str, object] = {}
+    alt_counts: dict[str, int] = {}
+    run: list[SourceToken] = []
+    current_alt_offset = alt_return_offset
+
+    def flush() -> None:
+        nonlocal current_alt_offset
+        if not run:
+            return
+        lexed = _lex_source_tokens(tuple(run), source_path, free_format)
+        usable = [token for token in lexed if token.kind is not TokenKind.EOF]
+        if dummy_kind == "SUBROUTINE":
+            current_alt_offset += sum(
+                1 for token in usable
+                if token.kind is TokenKind.OPERATOR and token.value == "*")
+        joined = "".join(token.spelling for token in run)
+        # The lexer reports a synthetic EOL at the end of every isolated run.
+        # A run split by a field-choice marker is not a Fortran line boundary.
+        if not joined.endswith("\n") and usable \
+                and usable[-1].kind is TokenKind.EOL:
+            usable.pop()
+        tokens.extend(usable)
+        run.clear()
+
+    for item in items:
+        if isinstance(item, SourceToken):
+            run.append(item)
+            continue
+        flush()
+        if isinstance(item, SourceChoice):
+            if dummy_kind is None or arena is None:
+                raise GuardedParseError(
+                    "a guarded syntax choice is not in a dummy-list production")
+            value = _parse_dummy_field_choice(
+                item, dummy_kind, source_path, free_format, arena,
+                alt_return_offset=current_alt_offset)
+            marker = f"source-field-value-{len(values)}"
+            origin = value.origin
+            tokens.append(Token(TokenKind.GUARDED_FIELD_VALUE, marker,
+                                origin.source_span.start_line,
+                                origin.source_span.start_column,
+                                str(origin.file_id.key[0])))
+            values[marker] = value
+            alt_counts[marker] = _max_alt_return_count(value)
+            current_alt_offset = max(
+                current_alt_offset, _max_alt_return_count(value))
+        elif isinstance(item, _GuardedFieldValueToken):
+            tokens.append(Token(TokenKind.GUARDED_FIELD_VALUE, item.marker,
+                                item.choice.origin.source_span.start_line,
+                                item.choice.origin.source_span.start_column,
+                                str(item.choice.origin.file_id.key[0])))
+            values[item.marker] = item.choice
+            alt_counts[item.marker] = _max_alt_return_count(item.choice)
+            current_alt_offset = max(
+                current_alt_offset, _max_alt_return_count(item.choice))
+        else:
+            raise GuardedParseError("non-token item reached parser token stream")
+    flush()
+    last_origin = next((token.origin for token in reversed(items)
+                        if isinstance(token, SourceToken)), None)
+    if last_origin is None:
+        line, column, file = 1, 1, source_path
+    else:
+        line, column, file = (last_origin.source_span.end_line,
+                              last_origin.source_span.end_column,
+                              str(last_origin.file_id.key[0]))
+    tokens.append(Token(TokenKind.EOF, "", line, column, file))
+    return tokens, values, alt_counts
+
+
+def _max_alt_return_count(choice: SourceFieldValueChoice) -> int:
+    maximum = 0
+    for alternative in choice.alternatives:
+        payload = alternative.value
+        if not isinstance(payload, SourceSequenceValue):
+            continue
+        for item in payload.items:
+            if isinstance(item, SourceFieldValueChoice):
+                maximum = max(maximum, _max_alt_return_count(item))
+            elif isinstance(item, SourceDummyArgument):
+                for entry in item.value.entries:
+                    if entry.key == "type" and isinstance(entry.value, SourceScalarValue) \
+                            and entry.value.value == "alt_return":
+                        for index in item.value.entries:
+                            if index.key == "index" and isinstance(index.value, SourceScalarValue) \
+                                    and isinstance(index.value.value, int):
+                                maximum = max(maximum, index.value.value)
+    return maximum
+
+
+def _dummy_slot_tokens(
+    mapping: SourceMappingValue, source_tokens: tuple[SourceToken, ...],
+    cursor: int,
+) -> tuple[tuple[SourceToken, ...], int]:
+    values = {entry.key: entry.value.value for entry in mapping.entries
+              if isinstance(entry.value, SourceScalarValue)}
+    target = ("*" if values.get("type") == "alt_return"
+              else str(values.get("name", "")).replace(" ", "").upper())
+    for start in range(cursor, len(source_tokens)):
+        spelling = source_tokens[start].spelling
+        if not spelling.strip() or spelling.strip() == ",":
+            continue
+        accumulated = ""
+        selected: list[SourceToken] = []
+        for index in range(start, len(source_tokens)):
+            part = source_tokens[index].spelling
+            stripped = part.strip()
+            if not stripped:
+                if selected:
+                    selected.append(source_tokens[index])
+                continue
+            if stripped == ",":
+                break
+            if target != "*" and stripped == "*":
+                break
+            accumulated += stripped.upper()
+            selected.append(source_tokens[index])
+            if accumulated == target:
+                return tuple(selected), index + 1
+            if not target.startswith(accumulated):
+                break
+    return (), cursor
 
 
 def _first_item_origin(items: tuple[object, ...]) -> OriginID | None:

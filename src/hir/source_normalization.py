@@ -630,6 +630,14 @@ def _join_fixed_format_core(
     lines: List[str], fc: str, fpp: bool,
     origin_maps: List[List[object | None]] | None,
 ) -> Tuple[List[str], List[List[object | None]]]:
+    physical_end_sources: List[object | None] | None = None
+    if origin_maps is not None:
+        physical_end_sources = []
+        for line, origin_map in zip(lines, origin_maps, strict=True):
+            content_end = len(line.rstrip("\n\r"))
+            physical_end_sources.append(
+                origin_map[content_end] if content_end < len(origin_map)
+                else None)
     if origin_maps is None:
         processed = _normalize_fixed_lines(lines, fc)
         processed_maps = None
@@ -638,6 +646,7 @@ def _join_fixed_format_core(
             lines, origin_maps, fc)
     result: List[str] = []
     result_maps: List[List[object | None]] = []
+    result_end_sources: List[object | None] = []
     prev_pad = 0  # padding added to the PREVIOUS physical line (72 - orig_len)
     prev_overflow = 0  # chars past col 72 kept from the PREVIOUS physical line
     for line_index, line in enumerate(processed):
@@ -649,10 +658,14 @@ def _join_fixed_format_core(
         # explicit clear of the pending filler state rather than the
         # None-return the blank/comment path uses (that path SKIPS the line;
         # a directive has to survive).
+        end_source = (physical_end_sources[line_index]
+                      if physical_end_sources is not None
+                      and line_index < len(physical_end_sources) else None)
         if _is_cpp_directive(line):
             result.append(line)
             if line_map is not None:
                 result_maps.append(list(line_map))
+                result_end_sources.append(end_source)
             prev_pad = 0
             prev_overflow = 0
             continue
@@ -662,10 +675,16 @@ def _join_fixed_format_core(
         line, cont_char, prev_in_string, cur_pad, cur_overflow = analyzed
         if line_map is not None:
             line_map = line_map[:len(line)] + [None] * max(0, len(line) - len(line_map))
+        result_count_before = len(result)
         line, result, prev_pad, prev_overflow = _merge_fixed_continuation(
             line, result, cont_char, prev_in_string,
             prev_pad, cur_pad, prev_overflow, cur_overflow, fc, fpp,
             result_maps if line_map is not None else None, line_map)
+        if line_map is not None:
+            if len(result) > result_count_before:
+                result_end_sources.append(end_source)
+            elif result_end_sources:
+                result_end_sources[-1] = end_source
 
     final: List[str] = []
     final_maps: List[List[object | None]] = []
@@ -674,7 +693,8 @@ def _join_fixed_format_core(
         final.append(stripped + '\n')
         if processed_maps is not None:
             mapped = result_maps[index][:len(stripped)]
-            mapped.append(None)
+            mapped.append(result_end_sources[index]
+                          if index < len(result_end_sources) else None)
             final_maps.append(mapped)
     return final, final_maps
 
@@ -700,18 +720,21 @@ class FixedFormNormalizerState:
     fpp: bool = True
     pending_lines: Tuple[Tuple[SourceToken, ...], ...] = ()
     completed_lines: Tuple[MappedFixedLogicalLine, ...] = ()
+    continuation_prefix_emitted: bool = False
 
     def fork(self, guard: GuardID) -> FixedFormNormalizerState:
         """Fork continuation state without sharing a mutable line buffer."""
         return FixedFormNormalizerState(
-            guard, self.fc, self.fpp, self.pending_lines, self.completed_lines)
+            guard, self.fc, self.fpp, self.pending_lines, self.completed_lines,
+            self.continuation_prefix_emitted)
 
     def feed(self, tokens: Tuple[SourceToken, ...]) -> FixedFormNormalizerState:
         text = "".join(token.spelling for token in tokens)
         if not _is_cpp_directive(text.rstrip("\r\n")):
             return FixedFormNormalizerState(
                 self.guard, self.fc, self.fpp,
-                (*self.pending_lines, tokens), self.completed_lines)
+                (*self.pending_lines, tokens), self.completed_lines,
+                self.continuation_prefix_emitted)
         flushed = self._flush_pending()
         source_map = tuple(token for token in tokens
                            for _character in token.spelling)
@@ -733,6 +756,16 @@ class FixedFormNormalizerState:
             [token for token in line for _character in token.spelling]
             for line in self.pending_lines
         ]
+        if self.continuation_prefix_emitted:
+            for index, line in enumerate(physical_text):
+                stripped = line.lstrip()
+                if not stripped or line.startswith(("C", "c", "*", "!", "#")):
+                    continue
+                padded = line.ljust(6)
+                marker = padded[5]
+                if marker not in (" ", "0", "\t"):
+                    physical_text[index] = padded[:5] + " " + padded[6:]
+                break
         normalized, source_maps = _join_fixed_format_mapped(
             physical_text, physical_sources, fc=self.fc, fpp=self.fpp)
         return tuple(MappedFixedLogicalLine(
@@ -747,18 +780,20 @@ class FixedFormNormalizerState:
     ) -> Tuple[FixedFormNormalizerState, ...]:
         """OR guards only when the complete normalization states match."""
         merged: Dict[
-            Tuple[str, bool, Tuple[Tuple[SourceToken, ...], ...],
+            Tuple[str, bool, bool, Tuple[Tuple[SourceToken, ...], ...],
                   Tuple[MappedFixedLogicalLine, ...]], GuardID,
         ] = {}
         for state in states:
             key = (state.fc, state.fpp,
+                   state.continuation_prefix_emitted,
                    state.pending_lines, state.completed_lines)
             previous = merged.get(key)
             merged[key] = (state.guard if previous is None
                            else arena.or_(previous, state.guard))
         return tuple(FixedFormNormalizerState(
-            guard, fc, fpp, pending, completed)
-                     for (fc, fpp, pending, completed), guard in merged.items())
+            guard, fc, fpp, pending, completed, continuation_prefix_emitted)
+                     for (fc, fpp, continuation_prefix_emitted, pending,
+                          completed), guard in merged.items())
 
 
 @dataclass(frozen=True, slots=True)

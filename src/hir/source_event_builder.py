@@ -18,6 +18,7 @@ from src.hir.source_normalization import (
     FixedFormNormalizerState, FreeFormNormalizerState,
     MappedFixedLogicalLine, MappedFreeLogicalLine, _is_fixed_format,
 )
+from src.lexer.lexer import FortranLexer, TokenKind
 from src.hir.source_model import (
     ArmID,
     ConditionalArmKind,
@@ -1388,6 +1389,7 @@ def _normalize_expanded_source_items(
             normalizer = state.normalizer
             return ("fixed", state.physical_line, normalizer.fc, normalizer.fpp,
                     normalizer.pending_lines, normalizer.completed_lines,
+                    normalizer.continuation_prefix_emitted,
                     state.include_stack, state.pending_prefix)
         normalizer = state.normalizer
         return ("free", state.physical_line, normalizer.pending_text,
@@ -1445,7 +1447,8 @@ def _normalize_expanded_source_items(
             return (*prefix, *middles[0], *suffix)
         choice = SourceChoice(tuple(
             SourceAlternative(branch.arm_id, branch.guard, middle)
-            for branch, middle in zip(branches, middles, strict=True)), key)
+            for branch, middle in zip(branches, middles, strict=True)), key,
+            arena.or_(*(branch.guard for branch in branches)))
         return (*prefix, choice, *suffix)
 
     def drain(cursor: _NormalizationCursor
@@ -1633,6 +1636,82 @@ def _normalize_expanded_source_items(
         output.extend(item for line in lines for item in line_items(line))
         return state, tuple(output)
 
+    def can_factor_choice_boundary(state: _NormalizationState) -> bool:
+        if isinstance(state, _ForkedNormalizationCursor):
+            return bool(state.alternatives) and all(
+                can_factor_choice_boundary(branch.state)
+                for branch in state.alternatives)
+        if state.physical_line or state.pending_prefix is not None:
+            return False
+        normalizer = state.normalizer
+        if normalizer.completed_lines:
+            return False
+        if isinstance(normalizer, FreeFormNormalizerState):
+            pending = normalizer.pending_text
+            if not pending:
+                return False
+            free_format = True
+        else:
+            logical_lines = normalizer._flush_pending()
+            if (len(logical_lines) != 1
+                    or not logical_lines[0].text.endswith("\n")):
+                return False
+            pending = logical_lines[0].text[:-1]
+            if not pending:
+                return False
+            free_format = False
+        tokens = FortranLexer(pending + "\n", free_format=free_format).tokenize()
+        significant = [token for token in tokens
+                       if token.kind not in (TokenKind.EOL, TokenKind.EOF)]
+        return bool(significant and significant[-1].kind is TokenKind.DELIMITER
+                    and significant[-1].value == ",")
+
+    def factor_choice_boundary(
+        state: _NormalizationState,
+    ) -> tuple[_NormalizationState, tuple[SourceItem, ...]]:
+        """Emit a complete comma-delimited list prefix before the next choice.
+
+        A trailing comma is a Fortran token boundary, so a CPP choice there
+        cannot change the lexeme on either side. Emitting the guarded prefix
+        lets independent subsequent choices share one normalizer cursor rather
+        than multiplying earlier guard paths.
+        """
+        if not can_factor_choice_boundary(state):
+            return state, ()
+        if isinstance(state, _ForkedNormalizationCursor):
+            branches: list[_NormalizationBranch] = []
+            outputs: list[tuple[SourceItem, ...]] = []
+            for branch in state.alternatives:
+                child_state, child_output = factor_choice_boundary(branch.state)
+                branches.append(_NormalizationBranch(
+                    branch.arm_id, branch.guard, child_state))
+                outputs.append(child_output)
+            emitted = factor_branch_outputs(
+                tuple(branches), tuple(outputs), state.continuation_key)
+            return collapse(state.continuation_key, tuple(branches)), emitted
+
+        normalizer = state.normalizer
+        # This is a token-boundary cut, not a physical/logical line ending.
+        # Keep the unfinished list open so the parser can continue it with
+        # the selected arm and the following shared suffix.
+        if isinstance(normalizer, FreeFormNormalizerState):
+            line = MappedFreeLogicalLine(
+                normalizer.pending_text, normalizer.pending_sources)
+            emitted = line_items(line)
+            reset = replace(normalizer, pending_text="", pending_sources=(),
+                            completed_lines=())
+        else:
+            logical_line, = normalizer._flush_pending()
+            # The fixed-form physical line ends here, but its continuation
+            # belongs to the selected dummy-list arm. Emit the mapped token
+            # prefix without the normalizer's synthetic logical EOL.
+            prefix = MappedFixedLogicalLine(
+                logical_line.text[:-1], logical_line.character_sources[:-1])
+            emitted = line_items(prefix)
+            reset = replace(normalizer, pending_lines=(), completed_lines=(),
+                            continuation_prefix_emitted=True)
+        return replace(state, normalizer=reset), emitted
+
     def normalize_sequence(
         sequence: tuple[_NormalizationInputItem, ...], state: _NormalizationState,
     ) -> tuple[tuple[SourceItem, ...], _NormalizationState]:
@@ -1649,6 +1728,8 @@ def _normalize_expanded_source_items(
             if not isinstance(item, SourceChoice):
                 output.append(item)
                 continue
+            state, boundary_output = factor_choice_boundary(state)
+            output.extend(boundary_output)
             if isinstance(state, _ForkedNormalizationCursor):
                 branch_outputs: list[tuple[SourceItem, ...]] = []
                 branches: list[_NormalizationBranch] = []
@@ -1751,6 +1832,7 @@ def _token_dag_from_events(
                     "alternatives": [],
                     "arm_id": payload.arm_id,
                     "guard": event.guard,
+                    "source_guard": event.guard,
                 }
                 choice_stack.append(frame)
                 output_stack.append([])
@@ -1773,9 +1855,12 @@ def _token_dag_from_events(
             alternatives = frame["alternatives"]
             assert isinstance(alternatives, list)
             origin = frame["origin"]
+            source_guard = arena.or_(*(alternative.guard
+                                       for alternative in alternatives))
             parent_items.append(SourceChoice(
                 tuple(alternatives),
                 ("after-conditional", *_identity_key(origin)),
+                source_guard,
             ))
             continue
         if not isinstance(payload, SourceTextEvent):
@@ -1987,7 +2072,9 @@ def _expand_macro_tokens(
             choice = SourceChoice(
                 completed_alternatives,
                 ("macro-expansion", *_identity_key(token.origin),
-                 token.spelling))
+                 token.spelling),
+                arena.or_(*(alternative.guard
+                            for alternative in completed_alternatives)))
             return (*items[:index], choice, *suffix)
         return items
 

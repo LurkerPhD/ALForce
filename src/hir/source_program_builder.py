@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import fields, is_dataclass
+from dataclasses import fields, is_dataclass, replace
 from enum import Enum
 from typing import Any, Iterable, Mapping, cast
 
@@ -14,10 +14,16 @@ from src.hir.source_model import (
     ArmID, GuardDomainSnapshot, MacroExpansionArmID, PercentValueActual,
     SourceActual, SourceAlternative, SourceAlternativeID, SourceChild, SourceChoice,
     SourceConditionalArmEvent, SourceEventBundle, SourceField, SourceFieldName,
+    SourceDummyArgument, SourceSyntaxDiagnostic,
+    SourceFieldValueAlternative, SourceFieldValueChoice,
     SourceFile, SourceMappingEntry,
     SourceMappingValue, SourceNode, SourceNodeKind, SourceProgram,
-    SourceRootItem, SourceScalarValue, SourceSequenceValue, SourceSyntaxClass,
+    NoSourceDiagnostic, NoSourceValue, SourceRootItem, SourceScalarValue,
+    SourceSequenceValue, SourceSyntaxClass,
+    SourceGuardedOrdinal, SourceGuardedOrdinalTerm,
     SourceActualValue,
+    source_field_value_choice_path,
+    source_dummy_argument_path,
     SourceUnitBodyAlternativePhase, SourceUnitBodyItem,
     SourceUnitBodyPhase, SourceUnitBodySyntax,
     SourceSyntaxValue, SourceToken, SourceTokenDAG, SOURCE_AST_FIELD_REGISTRY,
@@ -155,6 +161,7 @@ def build_source_program(
     all_origins = tuple(origin for source_file in bundle.files for origin in source_file.origins)
     source_tokens = tuple(_tokens(dag.items))
     token_origins = tuple(token.origin for token in source_tokens)
+    proof_arena = GuardArena.from_snapshot(bundle.guard_domain)
     token_cursor = 0
     nodes: dict[NodeID, SourceNode] = {}
     choices = _choice_index(dag.items)
@@ -245,6 +252,8 @@ def build_source_program(
             skip = {"body", "contains"}
         else:
             skip = set()
+        if syntax_class is SourceSyntaxClass.SUBROUTINE:
+            skip.add("alternate_returns")
         if syntax_class in (SourceSyntaxClass.CALL, SourceSyntaxClass.FUNCTIONCALL):
             skip.update({"args", "keyword_args", "paren_args", "by_val_args"})
         for field_name, field_value in raw_fields:
@@ -263,7 +272,14 @@ def build_source_program(
                     source_fields.append(SourceField(("actuals",),
                         SourceFieldName.ACTUALS, (actual_items,)))
                 continue
-            item = syntax_value(field_value, guard, (*structural_path, field_name), origin)
+            if (field_name == "params" and syntax_class in (
+                    SourceSyntaxClass.SUBROUTINE, SourceSyntaxClass.FUNCTION)):
+                item = source_dummy_params(
+                    value, field_value, syntax_class, guard,
+                    (*structural_path, field_name), origin)
+            else:
+                item = syntax_value(field_value, guard,
+                                    (*structural_path, field_name), origin)
             items = item.items if isinstance(item, SourceSequenceValue) else (item,)
             source_fields.append(SourceField((field_name,), _field_name(field_name), items))
         node = SourceNode(node_id, _node_kind(syntax_class), origin, guard,
@@ -273,6 +289,8 @@ def build_source_program(
         return SourceChild(node_id)
 
     def syntax_value(value: object, guard: GuardID, structural_path: tuple[str | int, ...], inherited: OriginID) -> SourceSyntaxValue:
+        if isinstance(value, SourceFieldValueChoice):
+            return value
         if isinstance(value, GuardedSyntaxChoice):
             return item_to_root(value, guard, structural_path, inherited)
         if value is None:
@@ -298,6 +316,81 @@ def build_source_program(
         if isinstance(value, (str, int, float, bool)):
             return SourceScalarValue(value)
         raise TypeError(f"unregistered AST syntax payload {type(value).__name__}")
+
+    def source_dummy_params(
+        unit: object, raw_params: object, syntax_class: SourceSyntaxClass,
+        guard: GuardID, path: tuple[str | int, ...], inherited: OriginID,
+    ) -> SourceSequenceValue:
+        if not isinstance(raw_params, (list, tuple)):
+            raise TypeError("procedure dummy list must be an ordered sequence")
+        keyword = ("subroutine" if syntax_class is SourceSyntaxClass.SUBROUTINE
+                   else "function")
+        header_groups = _dummy_header_groups(dag.items, inherited, keyword)
+        if len(header_groups) != len(raw_params):
+            raise ValueError(
+                "procedure dummy slots do not match the source header groups")
+        records: list[SourceSyntaxValue] = []
+        ordinal_base = 0
+        ordinal_terms: list[SourceGuardedOrdinalTerm] = []
+
+        for ordinal, (raw_param, source_group) in enumerate(
+                zip(raw_params, header_groups)):
+            if isinstance(raw_param, SourceFieldValueChoice):
+                candidates = choices.get(raw_param.continuation_key, ())
+                source_choice = next((candidate for candidate in candidates
+                                      if candidate.source_guard == raw_param.source_guard
+                                      and tuple((arm.arm_id, arm.guard)
+                                                for arm in candidate.alternatives)
+                                      == tuple((arm.arm_id, arm.guard)
+                                               for arm in raw_param.alternatives)), None)
+                if source_choice is None:
+                    raise ValueError(
+                        "field-value choice does not match its source-token choice")
+                if ordinal_terms:
+                    raw_param = _apply_preceding_alt_return_profile(
+                        raw_param, ordinal_base, tuple(ordinal_terms),
+                        proof_arena)
+                count_base, count_terms = _alt_return_count_profile(
+                    raw_param, proof_arena)
+                ordinal_base += count_base
+                ordinal_terms.extend(count_terms)
+                records.append(raw_param)
+                continue
+            if isinstance(raw_param, SourceDummyArgument):
+                records.append(raw_param)
+                count_base, count_terms = _alt_return_count_profile(
+                    raw_param, proof_arena)
+                ordinal_base += count_base
+                ordinal_terms.extend(count_terms)
+                continue
+            tokens = tuple(token for token in source_group
+                           if token.spelling.strip() not in ("", ","))
+            if not tokens:
+                raise ValueError("ordinary dummy slot has no source token")
+            typed = syntax_value(raw_param, guard,
+                                 (*path, ordinal, "value"), tokens[0].origin)
+            if not isinstance(typed, SourceMappingValue):
+                raise TypeError("ordinary dummy syntax must be a typed mapping")
+            fields = list(typed.entries)
+            type_value = next((entry.value for entry in fields
+                               if entry.key == "type"), None)
+            is_alt_return = (isinstance(type_value, SourceScalarValue)
+                             and type_value.value == "alt_return")
+            if is_alt_return and ordinal_terms:
+                fields = [
+                    SourceMappingEntry(
+                        entry.key,
+                        SourceGuardedOrdinal(ordinal_base + 1,
+                                             tuple(ordinal_terms))
+                        if entry.key == "index" else entry.value)
+                    for entry in fields]
+            if is_alt_return:
+                ordinal_base += 1
+            records.append(SourceDummyArgument(
+                NodeID(tokens[0].origin,
+                       source_dummy_argument_path(ordinal, guard)),
+                SourceMappingValue(tuple(fields)), tokens, guard))
+        return SourceSequenceValue(tuple(records))
 
     def root_child(value: object, guard: GuardID,
                    path: tuple[str | int, ...], inherited: OriginID) -> SourceRootItem:
@@ -443,7 +536,8 @@ def build_source_program(
                 alternatives.append(SourceAlternative(
                     raw_alternative.arm_id, alternative.guard,
                     tuple(alternative_items), alternative.diagnostic))
-            return SourceChoice(tuple(alternatives), item.continuation_key)
+            return SourceChoice(tuple(alternatives), item.continuation_key,
+                                source_choice.source_guard)
         if not is_dataclass(item) and not isinstance(item, ASTNode):
             raise TypeError(f"parser root is not registered syntax: {type(item).__name__}")
         return node_for(item, guard, structural_path, inherited)
@@ -534,6 +628,71 @@ def _syntax_fields(value: object, syntax_class: SourceSyntaxClass) -> tuple[tupl
             f"{sorted(unexpected)}")
     return (*tuple((name, getattr(value, name)) for name in expected),
             *tuple(dynamic_values.items()))
+
+
+def _dummy_header_groups(
+    items: tuple[object, ...], header_origin: OriginID, keyword: str,
+) -> tuple[tuple[SourceToken, ...] | SourceChoice, ...]:
+    """Return source-ordered ordinary slots and guarded field slots.
+
+    Header lookup uses the exact OriginID, descending source choices as
+    needed; it never joins repeated include occurrences by physical location.
+    A conditional dummy group remains one item in the returned sequence.
+    """
+    def find_header(sequence: tuple[object, ...]) -> tuple[tuple[object, ...], int] | None:
+        for index, item in enumerate(sequence):
+            if (isinstance(item, SourceToken)
+                    and item.origin == header_origin
+                    and item.spelling.casefold() == keyword):
+                return sequence, index
+            if isinstance(item, SourceChoice):
+                for alternative in item.alternatives:
+                    found = find_header(alternative.items)
+                    if found is not None:
+                        return found
+        return None
+
+    found = find_header(items)
+    if found is None:
+        raise ValueError("procedure header has no exact SourceToken identity")
+    sequence, header_index = found
+    open_index = next((index for index in range(header_index + 1, len(sequence))
+                       if isinstance(sequence[index], SourceToken)
+                       and sequence[index].spelling == "("), None)
+    if open_index is None:
+        return ()
+
+    groups: list[tuple[SourceToken, ...] | SourceChoice] = []
+    current: list[SourceToken] = []
+    depth = 1
+
+    def finish_group() -> None:
+        nonlocal current
+        if any(token.spelling.strip() not in ("", ",") for token in current):
+            groups.append(tuple(current))
+        current = []
+
+    for item in sequence[open_index + 1:]:
+        if isinstance(item, SourceChoice):
+            finish_group()
+            groups.append(item)
+            continue
+        if not isinstance(item, SourceToken):
+            raise ValueError("procedure header contains an untyped source item")
+        if item.spelling == "(":
+            depth += 1
+            current.append(item)
+        elif item.spelling == ")":
+            depth -= 1
+            if depth == 0:
+                finish_group()
+                return tuple(groups)
+            current.append(item)
+        elif item.spelling == "," and depth == 1:
+            finish_group()
+        else:
+            current.append(item)
+    raise ValueError("procedure dummy-list source has no matching close parenthesis")
 
 
 def _tokens(items: tuple[object, ...]) -> Iterable[SourceToken]:
@@ -687,8 +846,16 @@ def validate_source_program(program: SourceProgram, guard_domain: GuardDomainSna
         raise ValueError("SourceProgram has duplicate NodeID")
     node_map = {node.node_id: node for node in program.nodes}
     actual_ids: list[NodeID] = []
+    field_value_ids: list[NodeID] = []
     visited_actual_nodes: set[NodeID] = set()
     arena = GuardArena.from_snapshot(guard_domain)
+    conditional_arms: dict[OriginID, list[tuple[ArmID, GuardID]]] = {}
+    for source_file in program.files:
+        for event in source_file.events:
+            if isinstance(event.payload, SourceConditionalArmEvent):
+                arm_id = event.payload.arm_id
+                conditional_arms.setdefault(
+                    arm_id.conditional_origin, []).append((arm_id, event.guard))
     for node in program.nodes:
         validate_source_node_schema(node)
         if node.node_id.origin != node.origin:
@@ -706,7 +873,15 @@ def validate_source_program(program: SourceProgram, guard_domain: GuardDomainSna
                 if ordinals != tuple(range(len(ordinals))):
                     raise ValueError("call actual source ordinals are not contiguous")
             for item in source_field.items:
-                _validate_syntax_value(item, node_map)
+                _validate_syntax_value(item, node_map, arena)
+                for choice in _field_value_choices(item):
+                    _validate_field_choice_provenance(
+                        choice, conditional_arms, arena)
+                field_value_ids.extend(_source_field_identity_ids(item))
+            if (source_field.field_key == ("params",)
+                    and node.syntax_class in (SourceSyntaxClass.SUBROUTINE,
+                                              SourceSyntaxClass.FUNCTION)):
+                _validate_dummy_ordinal_context(source_field.items, arena)
     for node_id in node_ids:
         if node_id not in visited_actual_nodes:
             actual_ids.extend(_source_actual_ids(
@@ -715,6 +890,12 @@ def validate_source_program(program: SourceProgram, guard_domain: GuardDomainSna
         raise ValueError("SourceProgram has duplicate SourceActual NodeID")
     if set(actual_ids) & set(node_map):
         raise ValueError("SourceActual NodeID collides with SourceNode NodeID")
+    if len(field_value_ids) != len(set(field_value_ids)):
+        raise ValueError("SourceProgram repeats a field-value syntax identity")
+    if set(field_value_ids) & set(node_map):
+        raise ValueError("field-value syntax identity collides with SourceNode NodeID")
+    if set(field_value_ids) & set(actual_ids):
+        raise ValueError("field-value syntax identity collides with SourceActual NodeID")
     arm_owners = _conditional_arm_owners(program.files)
     for source_file in program.files:
         for root_item in source_file.root_items:
@@ -725,6 +906,241 @@ def validate_source_program(program: SourceProgram, guard_domain: GuardDomainSna
             _validate_root_item(root_item, node_map, arena)
 
 
+def _field_value_choices(value: SourceSyntaxValue) -> Iterable[SourceFieldValueChoice]:
+    if isinstance(value, SourceFieldValueChoice):
+        yield value
+        for alternative in value.alternatives:
+            yield from _field_value_choices(alternative.value)
+    elif isinstance(value, SourceDummyArgument):
+        yield from _field_value_choices(value.value)
+    elif isinstance(value, SourceSequenceValue):
+        for item in value.items:
+            yield from _field_value_choices(item)
+    elif isinstance(value, SourceMappingValue):
+        for entry in value.entries:
+            yield from _field_value_choices(entry.value)
+
+
+def _apply_preceding_alt_return_profile(
+    choice: SourceFieldValueChoice, base: int,
+    terms: tuple[SourceGuardedOrdinalTerm, ...],
+    arena: GuardArena,
+) -> SourceFieldValueChoice:
+    """Replace max-offset alt-return indices with guard-derived ordinals."""
+    alternatives: list[SourceFieldValueAlternative] = []
+    for alternative in choice.alternatives:
+        payload = alternative.value
+        if not isinstance(payload, SourceSequenceValue):
+            alternatives.append(alternative)
+            continue
+        local_count = 0
+        local_terms = terms
+        items: list[SourceSyntaxValue] = []
+        for item in payload.items:
+            if isinstance(item, SourceDummyArgument):
+                entries = list(item.value.entries)
+                type_value = next((entry.value for entry in entries
+                                   if entry.key == "type"), None)
+                if (isinstance(type_value, SourceScalarValue)
+                        and type_value.value == "alt_return"):
+                    entries = [
+                        SourceMappingEntry(
+                            entry.key,
+                            SourceGuardedOrdinal(
+                                base + local_count + 1, local_terms)
+                            if entry.key == "index" else entry.value)
+                        for entry in entries]
+                    item = replace(item, value=SourceMappingValue(tuple(entries)))
+                    local_count += 1
+            elif isinstance(item, SourceFieldValueChoice):
+                item = _apply_preceding_alt_return_profile(
+                    item, base + local_count, local_terms, arena)
+                nested_base, nested_terms = _alt_return_count_profile(
+                    item, arena)
+                local_count += nested_base
+                local_terms = (*local_terms, *nested_terms)
+            items.append(item)
+        alternatives.append(replace(
+            alternative, value=SourceSequenceValue(tuple(items))))
+    return replace(choice, alternatives=tuple(alternatives))
+
+
+def _alt_return_count_profile(
+    value: SourceSyntaxValue, arena: GuardArena,
+) -> tuple[int, tuple[SourceGuardedOrdinalTerm, ...]]:
+    """Compute the source-derived alternate-return count profile."""
+    if isinstance(value, SourceDummyArgument):
+        return _alt_return_count_profile(value.value, arena)
+    if isinstance(value, SourceMappingValue):
+        fields = {entry.key: entry.value for entry in value.entries}
+        type_value = fields.get("type")
+        if (isinstance(type_value, SourceScalarValue)
+                and type_value.value == "alt_return"):
+            return 1, ()
+        return 0, ()
+    if isinstance(value, SourceSequenceValue):
+        base = 0
+        increments: list[SourceGuardedOrdinalTerm] = []
+        for item in value.items:
+            item_base, item_terms = _alt_return_count_profile(item, arena)
+            base += item_base
+            increments.extend(item_terms)
+        return base, tuple(increments)
+    if isinstance(value, SourceFieldValueChoice):
+        cases = tuple((alternative.guard,
+                       *_alt_return_count_profile(alternative.value, arena))
+                      for alternative in value.alternatives)
+        if not cases:
+            return 0, ()
+        baseline = min(case[1] for case in cases)
+        increments: list[SourceGuardedOrdinalTerm] = []
+        for guard_case, case_base, case_terms in cases:
+            delta = case_base - baseline
+            if delta:
+                increments.append(SourceGuardedOrdinalTerm(
+                    value.continuation_key, guard_case, delta))
+            for term in case_terms:
+                increments.append(SourceGuardedOrdinalTerm(
+                    term.source_choice_key,
+                    arena.and_(guard_case, term.guard),
+                    term.increment))
+        return baseline, tuple(increments)
+    return 0, ()
+
+
+def _validate_field_choice_provenance(
+    choice: SourceFieldValueChoice,
+    conditional_arms: Mapping[OriginID, list[tuple[ArmID, GuardID]]],
+    arena: GuardArena,
+) -> None:
+    arm_ids = tuple(arm.arm_id for arm in choice.alternatives)
+    if arm_ids and all(isinstance(arm_id, ArmID) for arm_id in arm_ids):
+        owner = arm_ids[0].conditional_origin
+        if choice.origin != owner or any(
+                arm_id.conditional_origin != owner
+                for arm_id in arm_ids if isinstance(arm_id, ArmID)):
+            raise ValueError("field-value choice has inconsistent conditional owner")
+        expected = tuple(conditional_arms.get(owner, []))
+        expected_by_id = dict(expected)
+        actual_ids = tuple(arm_id for arm_id in arm_ids
+                           if isinstance(arm_id, ArmID))
+        if (not expected or len(actual_ids) != len(expected)
+                or set(actual_ids) != set(expected_by_id)):
+            raise ValueError(
+                "field-value choice arms differ from source conditional events")
+        source_domain = arena.or_(*expected_by_id.values())
+        if arena.equivalent(choice.source_guard, source_domain) is not Proof.YES:
+            raise ValueError(
+                "field-value choice domain differs from source conditional events")
+        for alternative in choice.alternatives:
+            assert isinstance(alternative.arm_id, ArmID)
+            if arena.equivalent(
+                    alternative.guard, expected_by_id[alternative.arm_id]
+            ) is not Proof.YES:
+                raise ValueError(
+                    "field-value arm guard differs from its source conditional event")
+        return
+    if arm_ids and all(isinstance(arm_id, MacroExpansionArmID)
+                       for arm_id in arm_ids):
+        if any(arm_id.invocation_origin != choice.origin
+               for arm_id in arm_ids
+               if isinstance(arm_id, MacroExpansionArmID)):
+            raise ValueError("field-value macro arms have a different invocation owner")
+        source_domain = arena.or_(*(alternative.guard
+                                    for alternative in choice.alternatives))
+        if arena.equivalent(choice.source_guard, source_domain) is not Proof.YES:
+            raise ValueError("field-value macro arms do not cover their source domain")
+        return
+    raise ValueError("field-value choice mixes source arm identity kinds")
+
+
+def _validate_dummy_ordinal_context(
+    parameters: tuple[SourceSyntaxValue, ...], arena: GuardArena,
+) -> None:
+    """Tie guarded alternate-return ordinals to earlier source choices."""
+    preceding_choices: dict[
+        tuple[str | int, ...], list[SourceFieldValueChoice]] = {}
+    expected_base = 0
+    expected_terms: tuple[SourceGuardedOrdinalTerm, ...] = ()
+    for parameter in parameters:
+        # Choices nested inside one guarded parameter must be indexed before
+        # validating that parameter's later alternate-return slots.
+        for choice in _field_value_choices(parameter):
+            preceding_choices.setdefault(choice.continuation_key, []).append(choice)
+        for ordinal in _guarded_ordinals(parameter):
+            for term in ordinal.increments:
+                candidates = preceding_choices.get(term.source_choice_key, ())
+                matching = [choice for choice in candidates
+                            if arena.implies(term.guard, choice.source_guard) is Proof.YES
+                            and any(arena.implies(term.guard, alternative.guard)
+                                    is Proof.YES
+                                    for alternative in choice.alternatives)]
+                if not candidates:
+                    raise ValueError(
+                        "SourceGuardedOrdinal term has no unique preceding dummy choice "
+                        f"{term.source_choice_key!r}; known="
+                        f"{tuple(preceding_choices)!r}")
+                if not matching:
+                    raise ValueError(
+                        "SourceGuardedOrdinal term guard is outside its source-choice arm")
+                if len(matching) != 1:
+                    raise ValueError(
+                        "SourceGuardedOrdinal term has no unique preceding dummy choice")
+        _validate_alt_return_values(
+            parameter, expected_base, expected_terms, arena)
+        count_base, count_terms = _alt_return_count_profile(parameter, arena)
+        expected_base += count_base
+        expected_terms = (*expected_terms, *count_terms)
+
+
+def _validate_alt_return_values(
+    value: SourceSyntaxValue, base: int,
+    terms: tuple[SourceGuardedOrdinalTerm, ...], arena: GuardArena,
+) -> tuple[int, tuple[SourceGuardedOrdinalTerm, ...]]:
+    if isinstance(value, SourceDummyArgument):
+        fields = {entry.key: entry.value for entry in value.value.entries}
+        if fields.get("type") == SourceScalarValue("alt_return"):
+            index_value = fields.get("index")
+            expected: SourceScalarValue | SourceGuardedOrdinal
+            expected = (SourceGuardedOrdinal(base + 1, terms) if terms else
+                        SourceScalarValue(base + 1))
+            if index_value != expected:
+                raise ValueError(
+                    "alternate-return index differs from preceding dummy choices")
+            return base + 1, terms
+        return base, terms
+    if isinstance(value, SourceSequenceValue):
+        current_base = base
+        current_terms = terms
+        for item in value.items:
+            current_base, current_terms = _validate_alt_return_values(
+                item, current_base, current_terms, arena)
+        return current_base, current_terms
+    if isinstance(value, SourceFieldValueChoice):
+        for alternative in value.alternatives:
+            _validate_alt_return_values(
+                alternative.value, base, terms, arena)
+        count_base, count_terms = _alt_return_count_profile(value, arena)
+        return base + count_base, (*terms, *count_terms)
+    return base, terms
+
+
+def _guarded_ordinals(value: SourceSyntaxValue) -> Iterable[SourceGuardedOrdinal]:
+    if isinstance(value, SourceGuardedOrdinal):
+        yield value
+    elif isinstance(value, SourceDummyArgument):
+        yield from _guarded_ordinals(value.value)
+    elif isinstance(value, SourceSequenceValue):
+        for item in value.items:
+            yield from _guarded_ordinals(item)
+    elif isinstance(value, SourceMappingValue):
+        for entry in value.entries:
+            yield from _guarded_ordinals(entry.value)
+    elif isinstance(value, SourceFieldValueChoice):
+        for alternative in value.alternatives:
+            yield from _guarded_ordinals(alternative.value)
+
+
 def _validate_root_item(
     item: SourceRootItem, node_map: dict[NodeID, SourceNode], arena: GuardArena,
 ) -> None:
@@ -733,8 +1149,15 @@ def _validate_root_item(
             raise ValueError("SourceProgram root references a missing node")
         return
     guards = tuple(alternative.guard for alternative in item.alternatives)
-    if len(guards) > 1 and arena.disjoint(*guards) is Proof.NO:
-        raise ValueError("SourceFile root choice has overlapping alternatives")
+    if not guards:
+        raise ValueError("SourceFile root choice has no alternatives")
+    if any(arena.disjoint(guards[left], guards[right]) is not Proof.YES
+           for left in range(len(guards))
+           for right in range(left + 1, len(guards))):
+        raise ValueError("SourceFile root choice alternatives are not proven disjoint")
+    coverage = arena.or_(*guards)
+    if arena.equivalent(item.source_guard, coverage) is not Proof.YES:
+        raise ValueError("SourceFile root choice does not cover its source guard")
     for alternative in item.alternatives:
         if arena.satisfiable(alternative.guard) is Proof.NO:
             raise ValueError("SourceFile root choice contains an impossible guard")
@@ -745,23 +1168,131 @@ def _validate_root_item(
                 raise ValueError("SourceFile root choice contains a non-root item")
 
 
-def _validate_syntax_value(value: SourceSyntaxValue, node_map: dict[NodeID, SourceNode]) -> None:
+def _validate_syntax_value(value: SourceSyntaxValue,
+                           node_map: dict[NodeID, SourceNode],
+                           arena: GuardArena) -> None:
     if isinstance(value, SourceChild):
         if value.node_id not in node_map:
             raise ValueError("SourceField references a missing node")
     elif isinstance(value, SourceChoice):
+        guards = tuple(alternative.guard for alternative in value.alternatives)
+        if not guards:
+            raise ValueError("SourceChoice has no alternatives")
+        if any(arena.disjoint(guards[left], guards[right]) is not Proof.YES
+               for left in range(len(guards))
+               for right in range(left + 1, len(guards))):
+            raise ValueError("SourceChoice alternatives are not proven disjoint")
+        if arena.equivalent(value.source_guard, arena.or_(*guards)) is not Proof.YES:
+            raise ValueError("SourceChoice source guard differs from its alternatives")
+        if arena.satisfiable(value.source_guard) is Proof.NO:
+            raise ValueError("SourceChoice source guard is impossible")
         for alternative in value.alternatives:
             for item in alternative.items:
                 if isinstance(item, SourceChild):
-                    _validate_syntax_value(item, node_map)
+                    _validate_syntax_value(item, node_map, arena)
                 elif isinstance(item, SourceChoice):
-                    _validate_syntax_value(item, node_map)
+                    _validate_syntax_value(item, node_map, arena)
     elif isinstance(value, SourceSequenceValue):
         for sequence_item in value.items:
-            _validate_syntax_value(sequence_item, node_map)
+            _validate_syntax_value(sequence_item, node_map, arena)
     elif isinstance(value, SourceMappingValue):
         for entry in value.entries:
-            _validate_syntax_value(entry.value, node_map)
+            _validate_syntax_value(entry.value, node_map, arena)
+    elif isinstance(value, SourceDummyArgument):
+        if value.node_id in node_map:
+            raise ValueError("SourceDummyArgument NodeID collides with a SourceNode")
+        if not value.source_tokens or value.node_id.origin != value.source_tokens[0].origin:
+            raise ValueError("SourceDummyArgument has no matching source token identity")
+        path = value.node_id.structural_path
+        if (len(path) != 4 or path[0] != "dummy-argument"
+                or not isinstance(path[1], int) or path[1] < 0
+                or path != source_dummy_argument_path(path[1], value.source_guard)):
+            raise ValueError("SourceDummyArgument has an invalid slot identity")
+        if arena.satisfiable(value.source_guard) is Proof.NO:
+            raise ValueError("SourceDummyArgument has an impossible source guard")
+        entries = {entry.key: entry.value.value
+                   for entry in value.value.entries
+                   if isinstance(entry.value, SourceScalarValue)}
+        source_spelling = "".join(token.spelling for token in value.source_tokens
+                                  if token.spelling.strip()).replace(" ", "").upper()
+        expected_spelling = ("*" if entries.get("type") == "alt_return"
+                             else str(entries.get("name", "")).replace(" ", "").upper())
+        if source_spelling != expected_spelling:
+            raise ValueError("SourceDummyArgument payload disagrees with its source tokens")
+        _validate_syntax_value(value.value, node_map, arena)
+    elif isinstance(value, SourceFieldValueChoice):
+        if value.node_id in node_map:
+            raise ValueError("SourceFieldValueChoice NodeID collides with a SourceNode")
+        if value.node_id.origin != value.origin:
+            raise ValueError("SourceFieldValueChoice identity disagrees with its origin")
+        if value.node_id.structural_path != source_field_value_choice_path(
+                value.continuation_key, value.source_guard):
+            raise ValueError("SourceFieldValueChoice identity disagrees with its key")
+        arm_ids = tuple(alternative.arm_id for alternative in value.alternatives)
+        if len(arm_ids) != len(set(arm_ids)):
+            raise ValueError("SourceFieldValueChoice repeats an alternative identity")
+        guards = tuple(alternative.guard for alternative in value.alternatives)
+        if not guards:
+            raise ValueError("SourceFieldValueChoice has no source alternatives")
+        pairwise_disjoint = all(
+            arena.disjoint(guards[left], guards[right]) is Proof.YES
+            for left in range(len(guards))
+            for right in range(left + 1, len(guards)))
+        if not pairwise_disjoint:
+            raise ValueError(
+                "SourceFieldValueChoice guards are not proven disjoint")
+        coverage = arena.or_(*guards)
+        if arena.equivalent(value.source_guard, coverage) is not Proof.YES:
+            raise ValueError(
+                "SourceFieldValueChoice arms do not cover its source guard")
+        if any(arena.implies(guard, value.source_guard) is not Proof.YES
+               for guard in guards):
+            raise ValueError(
+                "SourceFieldValueChoice arm escapes its source guard")
+        if arena.satisfiable(value.source_guard) is Proof.NO:
+            raise ValueError("SourceFieldValueChoice source guard is impossible")
+        arm_origins = tuple(
+            arm_id.conditional_origin if isinstance(arm_id, ArmID)
+            else arm_id.invocation_origin
+            if isinstance(arm_id, MacroExpansionArmID) else None
+            for arm_id in arm_ids)
+        if any(origin != arm_origins[0] for origin in arm_origins):
+            raise ValueError("SourceFieldValueChoice arms have mixed source owners")
+        for alternative in value.alternatives:
+            if (alternative.source_tokens
+                    and alternative.origin != alternative.source_tokens[0].origin
+                    and alternative.origin not in
+                    _leading_field_choice_origins(alternative.value)):
+                raise ValueError("field-value arm origin differs from its first token")
+            if arena.satisfiable(alternative.guard) is Proof.NO:
+                raise ValueError("SourceFieldValueChoice contains an impossible guard")
+            if isinstance(alternative.diagnostic, SourceSyntaxDiagnostic):
+                if not isinstance(alternative.value, NoSourceValue):
+                    raise ValueError(
+                        "diagnostic field-choice arm must have NoSourceValue payload")
+            elif isinstance(alternative.diagnostic, NoSourceDiagnostic):
+                if isinstance(alternative.value, NoSourceValue):
+                    raise ValueError(
+                        "NoSourceDiagnostic field-choice arm must have parsed payload")
+            else:
+                raise ValueError("field-choice arm has an invalid diagnostic tag")
+            _validate_syntax_value(alternative.value, node_map, arena)
+    elif isinstance(value, SourceGuardedOrdinal):
+        if value.base < 1:
+            raise ValueError("SourceGuardedOrdinal base must be positive")
+        by_choice: dict[tuple[str | int, ...], list[GuardID]] = {}
+        for term in value.increments:
+            if not term.source_choice_key or term.increment <= 0:
+                raise ValueError("SourceGuardedOrdinal has an invalid increment")
+            if arena.satisfiable(term.guard) is Proof.NO:
+                raise ValueError("SourceGuardedOrdinal term guard is impossible")
+            by_choice.setdefault(term.source_choice_key, []).append(term.guard)
+        for guards in by_choice.values():
+            if any(arena.disjoint(guards[left], guards[right]) is not Proof.YES
+                   for left in range(len(guards))
+                   for right in range(left + 1, len(guards))):
+                raise ValueError(
+                    "SourceGuardedOrdinal terms overlap within a source choice")
     elif isinstance(value, SourceActual):
         if value.value.expression_node not in node_map:
             raise ValueError("SourceActual references a missing expression node")
@@ -824,6 +1355,27 @@ def _validate_syntax_value(value: SourceSyntaxValue, node_map: dict[NodeID, Sour
             _validate_root_syntax_item(ordered.child, node_map)
 
 
+def _leading_field_choice_origins(value: SourceSyntaxValue) -> set[OriginID]:
+    """Return source owners represented by the first nested syntax item."""
+    if isinstance(value, SourceFieldValueChoice):
+        first_arm_origin = (value.alternatives[0].origin
+                            if value.alternatives else value.origin)
+        return {value.origin, first_arm_origin}
+    if isinstance(value, SourceDummyArgument):
+        return _leading_field_choice_origins(value.value)
+    if isinstance(value, SourceSequenceValue):
+        for item in value.items:
+            if isinstance(item, NoSourceValue):
+                continue
+            return _leading_field_choice_origins(item)
+    elif isinstance(value, SourceMappingValue):
+        for entry in value.entries:
+            if isinstance(entry.value, NoSourceValue):
+                continue
+            return _leading_field_choice_origins(entry.value)
+    return set()
+
+
 def _validate_root_syntax_item(item: SourceRootItem,
                                node_map: dict[NodeID, SourceNode]) -> None:
     if isinstance(item, SourceChild):
@@ -862,10 +1414,34 @@ def _source_actual_ids(value: SourceSyntaxValue,
     if isinstance(value, SourceMappingValue):
         return [node_id for entry in value.entries
                 for node_id in _source_actual_ids(entry.value, node_map, visited_nodes)]
+    if isinstance(value, SourceDummyArgument):
+        return _source_actual_ids(value.value, node_map, visited_nodes)
+    if isinstance(value, SourceFieldValueChoice):
+        return [node_id for alternative in value.alternatives
+                for node_id in _source_actual_ids(
+                    alternative.value, node_map, visited_nodes)]
     if isinstance(value, SourceUnitBodySyntax):
         return [node_id for ordered in value.source_order
                 for node_id in _source_actual_ids(
                     ordered.child, node_map, visited_nodes)]
+    return []
+
+
+def _source_field_identity_ids(value: SourceSyntaxValue) -> list[NodeID]:
+    if isinstance(value, (SourceDummyArgument, SourceFieldValueChoice)):
+        identity = value.node_id
+        if isinstance(value, SourceDummyArgument):
+            nested = _source_field_identity_ids(value.value)
+        else:
+            nested = [node_id for alternative in value.alternatives
+                      for node_id in _source_field_identity_ids(alternative.value)]
+        return [identity, *nested]
+    if isinstance(value, SourceSequenceValue):
+        return [node_id for item in value.items
+                for node_id in _source_field_identity_ids(item)]
+    if isinstance(value, SourceMappingValue):
+        return [node_id for entry in value.entries
+                for node_id in _source_field_identity_ids(entry.value)]
     return []
 
 
@@ -903,7 +1479,10 @@ def source_program_from_data(data: dict[str, object]) -> SourceProgram:
         "SourceChild", "SourceChoice", "SourceAlternative", "SourceToken",
         "NoSourceDiagnostic", "SourceSyntaxDiagnostic",
         "SourceScalarValue", "SourceSequenceValue", "SourceMappingEntry",
+        "SourceGuardedOrdinalTerm", "SourceGuardedOrdinal",
         "SourceMappingValue", "NoSourceValue", "SourceActual",
+        "SourceDummyArgument",
+        "SourceFieldValueAlternative", "SourceFieldValueChoice",
         "NoActualKeyword", "ActualKeywordToken", "ExpressionActual",
         "PercentValueActual", "SourceUnitBodyAlternativePhase",
         "SourceUnitBodyItem", "SourceUnitBodySyntax",
@@ -941,6 +1520,22 @@ def source_program_from_data(data: dict[str, object]) -> SourceProgram:
     def decode(value: object, expected: object) -> object:
         origin = get_origin(expected)
         args = get_args(expected)
+        if expected is GuardID:
+            if not isinstance(value, dict) or value.get("record") != "GuardID":
+                raise ValueError("expected tagged GuardID")
+
+            def decode_guard_part(part: object) -> object:
+                if isinstance(part, list):
+                    return tuple(decode_guard_part(item) for item in part)
+                if type(part) in (str, int):
+                    return part
+                raise ValueError("malformed GuardID expression key")
+
+            expression_key = value.get("expression_key")
+            if not isinstance(expression_key, list):
+                raise ValueError("GuardID expression key is not a tuple encoding")
+            return GuardID(tuple(decode_guard_part(part)
+                                 for part in expression_key))
         if origin in (Union, UnionType):
             if value is None and type(None) in args:
                 return None

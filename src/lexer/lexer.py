@@ -32,6 +32,7 @@ class TokenKind(Enum):
     LABEL = auto()
     CPP_DIRECTIVE = auto()  # C preprocessor directive line (#ifdef/#else/#endif/...)
     OMP_DIRECTIVE = auto()  # OpenMP sentinelled directive (!$omp / c$omp / *$omp)
+    GUARDED_FIELD_VALUE = auto()  # Internal SourceTokenDAG field-value arm
     EOL = auto()
     EOF = auto()
 

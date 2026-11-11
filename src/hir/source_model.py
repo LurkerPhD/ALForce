@@ -318,6 +318,11 @@ SOURCE_PROGRAM_NODE_FIELD_REGISTRY = MappingProxyType({
                                  SourceSyntaxClass.MODULE,
                                  SourceSyntaxClass.SUBMODULE)
                 and field_name == "contains")
+        # `alternate_returns` is a parser count derived from the source dummy
+        # list. The list's typed slots (including guarded `*` slots) are the
+        # unique source-syntax authority.
+        and not (syntax_class is SourceSyntaxClass.SUBROUTINE
+                 and field_name == "alternate_returns")
         and not (syntax_class in (SourceSyntaxClass.CALL,
                                   SourceSyntaxClass.FUNCTIONCALL)
                  and field_name in ("keyword_args", "paren_args", "by_val_args"))
@@ -490,6 +495,7 @@ class SourceAlternative:
 class SourceChoice:
     alternatives: tuple[SourceAlternative, ...]
     continuation_key: tuple[str | int, ...]
+    source_guard: GuardID
 
 
 SourceItem = SourceToken | SourceChild | SourceChoice
@@ -506,6 +512,20 @@ class SourceSequenceValue:
 
 
 @dataclass(frozen=True, slots=True)
+class SourceGuardedOrdinalTerm:
+    source_choice_key: tuple[str | int, ...]
+    guard: GuardID
+    increment: int
+
+
+@dataclass(frozen=True, slots=True)
+class SourceGuardedOrdinal:
+    """Additive piecewise ordinal without enumerating independent choices."""
+    base: int
+    increments: tuple[SourceGuardedOrdinalTerm, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class SourceMappingEntry:
     key: str
     value: "SourceSyntaxValue"
@@ -517,6 +537,62 @@ class SourceMappingValue:
 
 
 @dataclass(frozen=True, slots=True)
+class SourceDummyArgument:
+    """A parsed dummy slot with its exact source token identity."""
+    node_id: NodeID
+    value: SourceMappingValue
+    source_tokens: tuple[SourceToken, ...]
+    source_guard: GuardID
+
+
+@dataclass(frozen=True, slots=True)
+class SourceFieldValueAlternative:
+    """One guarded value arm inside a SourceNode field.
+
+    Unlike ``SourceAlternative``, this record owns scalar/mapping/sequence
+    syntax values rather than child syntax nodes.  The source token run is
+    retained so a field value choice does not lose source identity when the
+    parser has already reduced a dummy argument to a mapping value.
+    """
+    arm_id: SourceAlternativeID
+    guard: GuardID
+    origin: OriginID
+    source_tokens: tuple[SourceToken, ...]
+    value: "SourceSyntaxValue"
+    diagnostic: SourceDiagnostic = NoSourceDiagnostic()
+
+
+def source_field_value_choice_path(
+    continuation_key: tuple[str | int, ...], source_guard: GuardID,
+) -> tuple[str | int, ...]:
+    """Return a stable identity path for one guard-local choice projection."""
+    guard_digest = hashlib.sha256(
+        repr(source_guard.expression_key).encode("utf-8")
+    ).hexdigest()
+    return ("source-field-value-choice", *continuation_key,
+            "source-guard", guard_digest)
+
+
+def source_dummy_argument_path(
+    ordinal: int, source_guard: GuardID,
+) -> tuple[str | int, ...]:
+    guard_digest = hashlib.sha256(
+        repr(source_guard.expression_key).encode("utf-8")
+    ).hexdigest()
+    return ("dummy-argument", ordinal, "source-guard", guard_digest)
+
+
+@dataclass(frozen=True, slots=True)
+class SourceFieldValueChoice:
+    """Closed guarded alternative for a non-child SourceNode field value."""
+    node_id: NodeID
+    origin: OriginID
+    continuation_key: tuple[str | int, ...]
+    source_guard: GuardID
+    alternatives: tuple[SourceFieldValueAlternative, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class NoSourceValue:
     """Explicitly absent optional syntax payload."""
 
@@ -524,7 +600,8 @@ class NoSourceValue:
 SourceSyntaxValue = (
     SourceToken | SourceChild | SourceChoice | SourceScalarValue
     | SourceSequenceValue | SourceMappingValue | NoSourceValue
-    | SourceActual | SourceUnitBodySyntax
+    | SourceActual | SourceUnitBodySyntax | SourceFieldValueChoice
+    | SourceDummyArgument | SourceGuardedOrdinal
 )
 
 SourceRootItem = SourceChild | SourceChoice

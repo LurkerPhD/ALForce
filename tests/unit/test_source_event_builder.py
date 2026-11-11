@@ -1,0 +1,477 @@
+from pathlib import Path
+from typing import get_args
+
+import pytest
+
+from src.hir.source_event_builder import (
+    build_source_event_file,
+    build_source_event_bundle,
+    external_macro_candidates_from_operation_sets,
+    external_macro_candidate_sets_from_operation_sets,
+    source_event_file_to_data,
+    source_text_from_event_file_data,
+    token_dag_from_source_file,
+    token_dag_from_source_bundle,
+)
+from src.hir.source_model import (
+    MacroCandidateSourceKind,
+    SourceConditionalArmEvent,
+    SourceConditionalEndEvent,
+    SourceIncludeEvent,
+    SourceMacroDefinitionValue,
+    SourceMacroDefineEvent,
+    SourceMacroEnvironmentEvent,
+    SourceMacroUndefEvent,
+    SourceTextEvent,
+    SourceToken,
+    SourceChoice,
+    SourceEventPayload,
+    SOURCE_EVENT_PAYLOAD_REGISTRY,
+    validate_source_event_registry,
+)
+from src.hir.semantic_values import GuardID, SourceID
+from src.hir.guards import GuardArena
+from src.steps.step3_parse import parse_file
+
+
+def test_macro_define_and_undef_advance_source_epoch():
+    source = "#define VALUE 1\nx = VALUE\n#undef VALUE\nx = VALUE\n"
+
+    result = build_source_event_file(source, "/src/main.F90")
+    define = next(e for e in result.events
+                  if isinstance(e.payload, SourceMacroDefineEvent))
+    undef = next(e for e in result.events
+                 if isinstance(e.payload, SourceMacroUndefEvent))
+    text_events = [e for e in result.events
+                   if isinstance(e.payload, SourceTextEvent)]
+    body_events = [e for e in text_events
+                   if any(token.spelling.strip() == "x"
+                          for token in e.payload.tokens)]
+
+    assert define.payload.name == "VALUE"
+    assert undef.payload.name == "VALUE"
+    assert len(body_events) == 2
+    assert body_events[0].macro_epoch != body_events[1].macro_epoch
+    assert [token.spelling for token in body_events[0].payload.tokens
+            if token.spelling.strip()][0] == "x"
+    assert [token.spelling for token in body_events[1].payload.tokens
+            if token.spelling.strip()][-1] == "VALUE"
+
+
+def test_external_syntax_macro_candidates_are_preserved_as_a_set():
+    source_id = SourceID(("external-source", "hash"))
+    arena = GuardArena()
+    operation_sets = (("-DDECL=integer",), ("-DDECL=real",))
+    candidates = external_macro_candidates_from_operation_sets(
+        source_id, operation_sets, arena)
+    result = build_source_event_file(
+        "DECL\n", "/src/external.F90", guard_arena=arena,
+        external_macro_candidates=candidates)
+    environment = next(event.payload for event in result.events
+                       if isinstance(event.payload, SourceMacroEnvironmentEvent))
+
+    assert environment.candidates == candidates
+    assert {candidate.replacement_tokens for candidate in environment.candidates} == {
+        ("integer",), ("real",)}
+    assert len(environment.candidate_sets) == 2
+    validate_source_event_registry(
+        SOURCE_EVENT_PAYLOAD_REGISTRY,
+        set(get_args(SourceEventPayload)))
+
+
+def test_source_event_registry_rejects_a_new_unregistered_payload():
+    with pytest.raises(ValueError, match="unregistered=.*SourceMacroDefineEvent"):
+        validate_source_event_registry(frozenset(), {SourceMacroDefineEvent})
+
+
+def test_both_conditional_arms_are_retained_with_distinct_guards():
+    source = "#if FLAG\nx = 1\n#else\nx = 2\n#endif\ny = 3\n"
+
+    result = build_source_event_file(source, "/src/arms.F90")
+    arms = [e for e in result.events
+            if isinstance(e.payload, SourceConditionalArmEvent)]
+    ends = [e for e in result.events
+            if isinstance(e.payload, SourceConditionalEndEvent)]
+    texts = [e for e in result.events
+             if isinstance(e.payload, SourceTextEvent)]
+
+    assert [e.payload.kind.value for e in arms] == ["if", "else"]
+    assert arms[0].payload.arm_id.conditional_origin == arms[1].payload.arm_id.conditional_origin
+    assert arms[0].guard != arms[1].guard
+    assert len(ends) == 1
+    assert len(texts) == 6
+    after_end = [e for e in texts
+                 if any(token.spelling.strip() == "y"
+                        for token in e.payload.tokens)]
+    assert after_end[0].guard.expression_key == ("bool", 1)
+
+
+def test_repeated_include_events_keep_callsite_identity():
+    source = '#include "part.inc"\n#include "part.inc"\n'
+    included = "/src/part.inc"
+
+    result = build_source_event_file(
+        source, "/src/main.F90", include_resolver=lambda _name: included)
+    includes = [e for e in result.events
+                if isinstance(e.payload, SourceIncludeEvent)]
+
+    assert len(includes) == 2
+    assert includes[0].payload.included_file == includes[1].payload.included_file
+    assert includes[0].payload.expansion_id != includes[1].payload.expansion_id
+    assert includes[0].origin != includes[1].origin
+
+
+def test_recursive_include_expands_each_call_with_macro_epoch_propagation(tmp_path):
+    root = tmp_path / "main.F90"
+    child = tmp_path / "part.inc"
+    child.write_text("#define VALUE 1\ninteger included\n")
+    root_text = '#include "part.inc"\n#include "part.inc"\nx=VALUE\n'
+
+    def resolve(name: str, including: str) -> str | None:
+        candidate = Path(including).parent / name
+        return str(candidate) if candidate.is_file() else None
+
+    def load(path: str) -> str | None:
+        return Path(path).read_text()
+
+    bundle = build_source_event_bundle(root_text, str(root), resolve, load)
+    root_file, child_file = bundle.files
+    includes = [event.payload for event in root_file.events
+                if isinstance(event.payload, SourceIncludeEvent)]
+    child_defines = [event for event in child_file.events
+                     if isinstance(event.payload, SourceMacroDefineEvent)]
+    child_expansions = {event.origin.expansion_id for event in child_defines}
+    root_use = next(event for event in root_file.events
+                    if isinstance(event.payload, SourceTextEvent)
+                    and any(token.spelling.strip() == "x"
+                            for token in event.payload.tokens))
+    dag = token_dag_from_source_bundle(bundle).items
+    included_tokens = [item.spelling for item in dag
+                       if getattr(item, "spelling", "").strip() == "included"]
+
+    assert len(includes) == 2
+    assert len(child_expansions) == 2
+    assert includes[0].expansion_id != includes[1].expansion_id
+    assert root_use.macro_epoch == bundle.macro_epochs[-1].epoch_id
+    assert root_use.macro_epoch.event_origin.expansion_id == includes[1].expansion_id
+    assert len(included_tokens) == 2
+
+
+def test_macro_replacement_preserves_external_value_identity():
+    arena = GuardArena()
+    source = "#if FEATURE\nfirst\n#endif\n#define F FEATURE\n#if F\nsecond\n#endif\n"
+    bundle = build_source_event_bundle(
+        source, "/src/macro-value.F90", lambda _name, _including: None,
+        lambda _path: None, guard_arena=arena)
+    arms = [event for event in bundle.files[0].events
+            if isinstance(event.payload, SourceConditionalArmEvent)]
+
+    assert arms[0].guard == arms[1].guard
+
+
+def test_token_dag_expands_guarded_macro_definitions_as_local_choices():
+    source = (
+        "#if ABI_A\n#define TYPE integer\n#else\n#define TYPE real\n#endif\n"
+        "TYPE :: value\n"
+    )
+    bundle = build_source_event_bundle(
+        source, "/src/macro-choice.F90", lambda _name, _including: None,
+        lambda _path: None)
+    dag = token_dag_from_source_bundle(bundle).items
+    macro_choices = [item for item in dag if isinstance(item, SourceChoice)
+                     and item.continuation_key[0] == "macro-expansion"]
+
+    assert len(macro_choices) == 1
+    alternative_spellings = [
+        "".join(item.spelling for item in alternative.items
+                if isinstance(item, SourceToken)).strip()
+        for alternative in macro_choices[0].alternatives
+    ]
+    assert alternative_spellings == ["integer", "real"]
+    # The common declaration suffix is shared outside the guarded macro choice.
+    assert sum(isinstance(item, SourceToken) and item.spelling == "::"
+               for item in dag) == 1
+
+
+def test_function_macro_expansion_preserves_actual_tokens():
+    source = "#define ID(x) x\nvalue = ID(FEATURE)\n"
+    bundle = build_source_event_bundle(
+        source, "/src/function-macro.F90", lambda _name, _including: None,
+        lambda _path: None)
+    dag = token_dag_from_source_bundle(bundle).items
+    spellings = [item.spelling for item in dag if isinstance(item, SourceToken)]
+
+    assert "ID" not in spellings
+    assert "FEATURE" in spellings
+    assert spellings.count("value") == 1
+    assert spellings.count("=") == 1
+
+
+def test_function_macro_stringification_and_token_paste_are_single_rescanned_tokens():
+    source = (
+        "#define STR(x) # x\n"
+        "#define CAT(a,b) a ## b\n"
+        "text = STR(alpha + beta)\n"
+        "joined = CAT(fo,o)\n"
+        "left = CAT(,x)\n"
+        "right = CAT(x,)\n"
+    )
+    result = token_dag_from_source_bundle(build_source_event_bundle(
+        source, "/src/stringify-paste.F90", lambda _name, _including: None,
+        lambda _path: None))
+
+    spellings = [item.spelling for item in result.items
+                 if isinstance(item, SourceToken)]
+    assert '"alpha + beta"' in spellings
+    assert "foo" in spellings
+    assert spellings.count("x") == 2
+    assert "STR" not in spellings
+    assert "CAT" not in spellings
+    assert result.diagnostics == ()
+
+
+def test_compile_macro_candidates_remain_incomplete_and_preserve_unknown_domain():
+    arena = GuardArena()
+    source_id = SourceID(("source", "candidate-test"))
+    candidates = external_macro_candidates_from_operation_sets(
+        source_id,
+        (("-DDECL=integer",), ("-DDECL=real",)),
+        arena,
+        source_kind=MacroCandidateSourceKind.COMPILE_COMMANDS,
+        source_path="/build/compile_commands.json",
+        source_digest="compile-db-sha256",
+        candidate_universe_complete=False,
+    )
+    candidate_sets = external_macro_candidate_sets_from_operation_sets(
+        source_id,
+        (("-DDECL=integer",), ("-DDECL=real",), ()),
+        arena,
+        source_kind=MacroCandidateSourceKind.COMPILE_COMMANDS,
+        source_path="/build/compile_commands.json",
+        source_digest="compile-db-sha256",
+        candidate_universe_complete=False,
+    )
+    bundle = build_source_event_bundle(
+        "DECL :: value\n", "/src/external-choice.F90",
+        lambda _name, _including: None, lambda _path: None,
+        candidates, arena,
+        external_macro_candidate_sets=candidate_sets,
+    )
+    dag_result = token_dag_from_source_bundle(bundle)
+    dag = dag_result.items
+    choice = next(item for item in dag if isinstance(item, SourceChoice))
+    spellings = [
+        "".join(token.spelling for token in alternative.items
+                if isinstance(token, SourceToken)).strip()
+        for alternative in choice.alternatives
+    ]
+
+    assert len(candidates) == 2
+    assert all(candidate.source_kind is MacroCandidateSourceKind.COMPILE_COMMANDS
+               and candidate.source_path == "/build/compile_commands.json"
+               and candidate.source_digest == "compile-db-sha256"
+               and not candidate.candidate_universe_complete
+               for candidate in candidates)
+    assert {candidate.candidate_set_operations for candidate in candidates} == {
+        ("-DDECL=integer",), ("-DDECL=real",)}
+    assert all(candidate.candidate_set_id for candidate in candidates)
+    environment = next(
+        event.payload for event in bundle.files[0].events
+        if isinstance(event.payload, SourceMacroEnvironmentEvent))
+    assert len(environment.candidate_sets) == 3
+    assert {candidate_set.operations for candidate_set in environment.candidate_sets} == {
+        ("-DDECL=integer",), ("-DDECL=real",), ()}
+    assert all(candidate_set.source_path == "/build/compile_commands.json"
+               and candidate_set.source_digest == "compile-db-sha256"
+               and not candidate_set.candidate_universe_complete
+               for candidate_set in environment.candidate_sets)
+    candidate_set_by_id = {
+        candidate_set.candidate_set_id: candidate_set
+        for candidate_set in environment.candidate_sets
+    }
+    assert all(
+        candidate.selector_guard
+        == candidate_set_by_id[candidate.candidate_set_id].selector_guard
+        for candidate in candidates)
+    assert len(choice.alternatives) == 3
+    assert "integer" in spellings
+    assert "real" in spellings
+    assert "DECL" in spellings
+    assert [diagnostic.code for diagnostic in dag_result.diagnostics] == [
+        "SOURCE_MACRO_CANDIDATES_INCOMPLETE"]
+
+
+def test_missing_empty_candidate_input_is_diagnosed_only_at_syntax_macro_position():
+    incomplete = build_source_event_bundle(
+        "DECL :: value\nname = DECL\n", "/src/missing-candidates.F90",
+        lambda _name, _including: None, lambda _path: None,
+        external_macro_candidates=(),
+        external_macro_candidate_universe_complete=False,
+    )
+    diagnostics = token_dag_from_source_bundle(incomplete).diagnostics
+
+    assert [(diagnostic.code, diagnostic.macro_name) for diagnostic in diagnostics] == [
+        ("SOURCE_MACRO_CANDIDATE_INPUT_MISSING", "DECL")]
+    assert diagnostics[0].origin.source_span.start_line == 1
+
+
+def test_complete_empty_candidate_universe_is_distinct_from_missing_input():
+    complete_empty = build_source_event_bundle(
+        "DECL :: value\n", "/src/complete-empty-candidates.F90",
+        lambda _name, _including: None, lambda _path: None,
+        external_macro_candidates=(),
+        external_macro_candidate_universe_complete=True,
+    )
+
+    result = token_dag_from_source_bundle(complete_empty)
+    environment = next(
+        event.payload for event in complete_empty.files[0].events
+        if isinstance(event.payload, SourceMacroEnvironmentEvent))
+    assert result.diagnostics == ()
+    assert len(environment.candidate_sets) == 1
+    assert environment.candidate_sets[0].operations == ()
+
+
+def test_complete_candidate_selectors_cover_the_macro_domain_without_unknown_arm():
+    arena = GuardArena()
+    source_id = SourceID(("source", "complete-configurations"))
+    operation_sets = (("-DDECL=integer",), ("-DDECL=real",))
+    candidates = external_macro_candidates_from_operation_sets(
+        source_id, operation_sets, arena, candidate_universe_complete=True)
+    candidate_sets = external_macro_candidate_sets_from_operation_sets(
+        source_id, operation_sets, arena, candidate_universe_complete=True)
+    bundle = build_source_event_bundle(
+        "DECL :: value\n", "/src/complete-configurations.F90",
+        lambda _name, _including: None, lambda _path: None,
+        candidates, arena, True, candidate_sets)
+    result = token_dag_from_source_bundle(bundle)
+
+    choices = [item for item in result.items
+               if isinstance(item, SourceChoice)
+               and item.continuation_key[0] == "macro-expansion"]
+    assert result.diagnostics == ()
+    assert len(choices) == 1
+    assert len(choices[0].alternatives) == 2
+    assert all("DECL" not in [
+        item.spelling for item in alternative.items
+        if isinstance(item, SourceToken)]
+        for alternative in choices[0].alternatives)
+
+
+def test_recursive_include_does_not_pop_parent_conditional(tmp_path):
+    root = tmp_path / "main.F90"
+    child = tmp_path / "part.inc"
+    child.write_text("#endif\ninteger child\n")
+    source = '#if FEATURE\n#include "part.inc"\ninteger parent\n#endif\n'
+
+    bundle = build_source_event_bundle(
+        source, str(root),
+        lambda name, including: str(Path(including).parent / name),
+        lambda path: Path(path).read_text(),
+    )
+    root_file = bundle.files[0]
+    parent_text = next(event for event in root_file.events
+                       if isinstance(event.payload, SourceTextEvent)
+                       and any(token.spelling.strip() == "integer"
+                               for token in event.payload.tokens))
+
+    assert parent_text.guard != GuardArena.true()
+    assert [diag.code for diag in bundle.diagnostics].count(
+        "SOURCE_CONDITIONAL_UNMATCHED_DIRECTIVE") == 1
+
+
+def test_unterminated_include_conditional_restores_parent_stack(tmp_path):
+    root = tmp_path / "main.F90"
+    child = tmp_path / "part.inc"
+    child.write_text("#if INNER\ninteger child\n")
+    source = '#if OUTER\n#include "part.inc"\ninteger parent\n#endif\n'
+
+    bundle = build_source_event_bundle(
+        source, str(root),
+        lambda name, including: str(Path(including).parent / name),
+        lambda path: Path(path).read_text(),
+    )
+    root_file = bundle.files[0]
+    parent_text = next(event for event in root_file.events
+                       if isinstance(event.payload, SourceTextEvent)
+                       and any(token.spelling.strip() == "integer"
+                               for token in event.payload.tokens))
+
+    assert parent_text.guard != GuardArena.true()
+    assert [diag.code for diag in bundle.diagnostics].count(
+        "SOURCE_CONDITIONAL_UNTERMINATED") == 1
+
+
+def test_macro_definitions_in_sibling_arms_remain_guarded_after_merge():
+    bundle = build_source_event_bundle(
+        "#if FEATURE\n#define VALUE 1\n#else\n#define VALUE 2\n#endif\nx=VALUE\n",
+        "/src/macro-arms.F90",
+        lambda _name, _including: None,
+        lambda _path: None,
+    )
+    final = bundle.macro_epochs[-1]
+    value_slot = next(slot for slot in final.slots if slot.name == "VALUE")
+    replacement_values = {
+        binding.value.replacement[0].spelling for binding in value_slot.bindings
+        if isinstance(binding.value, SourceMacroDefinitionValue)
+    }
+
+    assert replacement_values == {"1", "2"}
+    assert len(value_slot.bindings) == 2
+
+
+def test_fixed_format_cpp_directive_is_not_fortran_continuation():
+    source = "      PROGRAM P\n#if FLAG\n      INTEGER X\n#endif\n"
+
+    result = build_source_event_file(source, "/src/fixed.F")
+    arms = [e for e in result.events
+            if isinstance(e.payload, SourceConditionalArmEvent)]
+    texts = [e for e in result.events
+             if isinstance(e.payload, SourceTextEvent)]
+
+    assert len(arms) == 1
+    code_lines = [e for e in texts if e.payload.tokens[0].spelling.startswith("      ")]
+    assert [token.spelling for token in code_lines[0].payload.tokens
+            if token.spelling.strip()][-2:] == ["PROGRAM", "P"]
+    assert [token.spelling for token in code_lines[1].payload.tokens
+            if token.spelling.strip()][-2:] == ["INTEGER", "X"]
+
+
+def test_parser_input_is_reconstructed_only_from_typed_source_events():
+    source = "      PROGRAM P\n      END\n"
+    event_file = build_source_event_file(source, "/src/plain.F")
+
+    assert source_text_from_event_file_data(
+        source_event_file_to_data(event_file)) == source
+
+
+def test_parser_consumes_both_valid_conditional_arms_from_event_stream():
+    original = "program p\n#if FLAG\nx=1\n#else\nx=2\n#endif\nend\n"
+    event_file = build_source_event_file(original, "/src/c.F90")
+    source = source_text_from_event_file_data(source_event_file_to_data(event_file))
+    parsed = parse_file(source, "/src/c.F90", free_format=True)
+
+    assert source == original
+    assert parsed["status"] == "ok"
+    assert "#if FLAG" in repr(parsed["units"])
+    assert "#else" in repr(parsed["units"])
+    assert "#endif" in repr(parsed["units"])
+    assert "1" in repr(parsed["units"])
+    assert "2" in repr(parsed["units"])
+
+
+def test_token_dag_forks_only_inside_condition_and_shares_common_suffix():
+    source = "program p\n#if FLAG\nx=1\n#else\nx=2\n#endif\ny=3\nend\n"
+    event_file = build_source_event_file(source, "/src/merge.F90")
+
+    dag = token_dag_from_source_file(event_file).items
+    choices = [item for item in dag if isinstance(item, SourceChoice)]
+    before = [item.spelling for item in dag[:4]]
+    after = [item.spelling for item in dag[5:]]
+
+    assert len(choices) == 1
+    assert len(choices[0].alternatives) == 2
+    assert "1" in [getattr(item, "spelling", "") for item in choices[0].alternatives[0].items]
+    assert "2" in [getattr(item, "spelling", "") for item in choices[0].alternatives[1].items]
+    assert "program" in "".join(before).lower()
+    assert "y" in "".join(after)

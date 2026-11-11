@@ -2,7 +2,9 @@ from src.hir.guards import GuardArena
 from src.hir.source_event_builder import _file_id, _tokens
 from src.hir.semantic_values import ExpansionID, OriginID, SourceSpan
 from src.hir.source_model import MacroEpochID
+from src.lexer.lexer import FortranLexer
 from src.steps.step2_preproc import (
+    FreeFormNormalizerState,
     FixedFormNormalizerState,
     _join_fixed_format,
     _join_fixed_format_mapped,
@@ -142,4 +144,98 @@ def test_fixed_state_preserves_ifort_and_fpp_configuration():
         FixedFormNormalizerState(guard_default, "gfortran", True),
     ), arena)
     assert len(incompatible) == 2
+
+
+def _free_tokens(source: str, line_offset: int = 1):
+    file_id = _file_id("/src/free-normalization.f90")
+    expansion = ExpansionID(None, ("test", "free-normalization"), 0)
+    environment_origin = OriginID(file_id, SourceSpan(0, 0, 0, 0), expansion)
+    epoch = MacroEpochID(environment_origin, None)
+    return tuple(
+        _tokens(line, file_id, expansion, line_number + line_offset - 1, epoch)
+        for line_number, line in enumerate(source.splitlines(keepends=True), 1)
+    )
+
+
+def _lexical_values(source: str):
+    return [(token.kind, token.value)
+            for token in FortranLexer(source, free_format=True).tokenize()]
+
+
+def test_free_continuation_joins_split_token_like_lexer():
+    source = "X = SOME&\n&NAME\n"
+    state = FreeFormNormalizerState(GuardArena().true())
+    for line in _free_tokens(source):
+        state = state.feed(line)
+    normalized = "".join(line.text for line in state.finish().lines)
+
+    assert normalized == "X = SOMENAME\n"
+    assert _lexical_values(source) == _lexical_values(normalized)
+
+
+def test_free_continuation_keeps_comments_out_and_character_ampersands():
+    source = (
+        "X = 1 & ! inline comment\n"
+        "  ! whole-line comment\n"
+        "  + 2\n"
+        "S = 'left &\n"
+        "  &right!' ! outside literal comment\n"
+    )
+    state = FreeFormNormalizerState(GuardArena().true())
+    for line in _free_tokens(source):
+        state = state.feed(line)
+    result = state.finish()
+    normalized = "".join(line.text for line in result.lines)
+
+    assert _lexical_values(source) == _lexical_values(normalized)
+    assert "inline comment" not in normalized
+    assert "whole-line comment" not in normalized
+    assert "outside literal comment" not in normalized
+    assert "X = 1 + 2\n" in normalized
+    assert "S = 'left right!'\n" in normalized
+    for line in result.lines:
+        assert len(line.text) == len(line.character_sources)
+        assert all(source is not None for source in line.character_sources)
+    x_line = next(line for line in result.lines if line.text.startswith("X ="))
+    s_line = next(line for line in result.lines if line.text.startswith("S ="))
+    x_newline = x_line.character_sources[-1]
+    s_newline = s_line.character_sources[-1]
+    assert x_newline is not None and x_newline.origin.source_span.start_line == 3
+    assert s_newline is not None and s_newline.origin.source_span.start_line == 5
+
+
+def test_free_continuation_forks_keep_guard_and_physical_origins():
+    arena = GuardArena()
+    guard_a = arena.atom(("file", "main.f90"), ("epoch", 0), ("A",))
+    guard_b = arena.not_(guard_a)
+    source_lines = _free_tokens("X = VALUE&\n", line_offset=1)
+    common = FreeFormNormalizerState(arena.true()).feed(source_lines[0])
+    arm_a = common.fork(guard_a).feed(
+        _free_tokens("&ONE\n", line_offset=2)[0]).finish()
+    arm_b = common.fork(guard_b).feed(
+        _free_tokens("&TWO\n", line_offset=3)[0]).finish()
+
+    line_a = next(line for line in arm_a.lines if "VALUEONE" in line.text)
+    line_b = next(line for line in arm_b.lines if "VALUETWO" in line.text)
+    start_a = line_a.text.index("VALUEONE")
+    start_b = line_b.text.index("VALUETWO")
+    origins_a = {
+        token.origin.source_span.start_line
+        for token in line_a.character_sources[start_a:start_a + 9]
+        if token is not None
+    }
+    origins_b = {
+        token.origin.source_span.start_line
+        for token in line_b.character_sources[start_b:start_b + 9]
+        if token is not None
+    }
+
+    assert arm_a.guard == guard_a
+    assert arm_b.guard == guard_b
+    assert origins_a == {1, 2}
+    assert origins_b == {1, 3}
+    assert len(FreeFormNormalizerState.merge_identical((
+        common.fork(guard_a).feed(_free_tokens("&ONE\n", line_offset=2)[0]),
+        common.fork(guard_b).feed(_free_tokens("&TWO\n", line_offset=3)[0]),
+    ), arena)) == 2
 

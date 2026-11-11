@@ -268,25 +268,87 @@ def test_choice_inside_open_construct_gets_guarded_unsupported_diagnostic():
     assert "IF" in message
 
 
-def test_choice_inside_do_loop_uses_checkpoint_construct_stack():
+def test_choice_inside_direct_do_body_keeps_arms_and_shared_continuation():
     source = (
         "program sample\n"
         "do i = 1, 2\n"
         "#if FEATURE\nprint *, 1\n#else\nprint *, 2\n#endif\n"
-        "end do\nend program sample\n"
+        "print *, 3\n"
+        "end do\nprint *, 4\nend program sample\n"
+    )
+    path = "/src/open-do-choice.F90"
+    bundle = build_source_event_bundle(source, path, lambda _p, _i: None,
+                                       lambda _p: None)
+    dag = token_dag_from_source_bundle(bundle)
+    parsed = parse_token_dag(dag, source_path=path, free_format=True)
+    program = parsed.items[0]
+    loop = program.body[0]
+    assert type(loop).__name__ == "DoLoop"
+    assert len(loop.body) == 2
+    choice, shared_statement = loop.body
+    assert isinstance(choice, GuardedSyntaxChoice)
+    assert [type(arm.items[0]).__name__ for arm in choice.alternatives] == [
+        "IoStatement", "IoStatement"]
+    assert type(shared_statement).__name__ == "IoStatement"
+    assert sum(type(statement).__name__ == "IoStatement"
+               for statement in loop.body) == 1
+    assert type(program.body[1]).__name__ == "IoStatement"
+
+    from src.hir.guards import GuardArena, Proof
+    arena = GuardArena.from_snapshot(dag.guard_domain)
+    guards = tuple(arm.guard for arm in choice.alternatives)
+    assert arena.disjoint(*guards) is Proof.YES
+    assert arena.implies(arena.true(), arena.or_(*guards)) is Proof.YES
+
+    source_program = build_source_program(parsed, bundle, dag)
+    assert source_program_from_data(source_program_to_data(source_program)) == source_program
+
+
+def test_nested_and_adjacent_choices_inside_do_keep_single_common_tail():
+    source = (
+        "program sample\ndo i = 1, 2\n"
+        "#if OUTER\n#if INNER\nprint *, 1\n#else\nprint *, 2\n#endif\n"
+        "#else\nprint *, 3\n#endif\n"
+        "#if NEXT\nprint *, 4\n#else\nprint *, 5\n#endif\n"
+        "print *, 6\nend do\nend program sample\n"
     )
     dag = token_dag_from_source_file(
-        build_source_event_file(source, "/src/open-do-choice.F90"))
-    try:
-        parse_token_dag(dag, source_path="/src/open-do-choice.F90",
-                        free_format=True)
-    except GuardedParseError as error:
-        message = str(error)
-    else:
-        raise AssertionError("choice inside DO was attached to unit.body")
-    assert "/src/open-do-choice.F90:" in message
-    assert "under guard" in message
-    assert "DO" in message
+        build_source_event_file(source, "/src/nested-do-choices.F90"))
+    program = parse_token_dag(
+        dag, source_path="/src/nested-do-choices.F90", free_format=True).items[0]
+    loop = program.body[0]
+    assert type(loop).__name__ == "DoLoop"
+    outer, adjacent, common = loop.body
+    assert isinstance(outer, GuardedSyntaxChoice)
+    assert isinstance(outer.alternatives[0].items[0], GuardedSyntaxChoice)
+    assert isinstance(adjacent, GuardedSyntaxChoice)
+    assert type(common).__name__ == "IoStatement"
+    assert sum(type(statement).__name__ == "IoStatement"
+               for statement in loop.body) == 1
+
+
+def test_malformed_do_arm_keeps_guarded_diagnostic_and_valid_sibling():
+    source = (
+        "program sample\ndo i = 1, 2\n"
+        "#if BROKEN\nif ( then\n#else\nprint *, 2\n#endif\n"
+        "print *, 3\nend do\nend program sample\n"
+    )
+    path = "/src/malformed-do-arm.F90"
+    bundle = build_source_event_bundle(source, path, lambda _p, _i: None,
+                                       lambda _p: None)
+    dag = token_dag_from_source_bundle(bundle)
+    parsed = parse_token_dag(dag, source_path=path, free_format=True)
+    loop = parsed.items[0].body[0]
+    choice = loop.body[0]
+    assert isinstance(choice, GuardedSyntaxChoice)
+    broken, valid = choice.alternatives
+    assert isinstance(broken.diagnostic, SourceSyntaxDiagnostic)
+    assert broken.diagnostic.origin.file_id.key == (path,)
+    assert broken.diagnostic.origin.source_span.start_line == 4
+    assert "Expected DELIMITER" in broken.diagnostic.message
+    assert isinstance(valid.diagnostic, NoSourceDiagnostic)
+    assert type(valid.items[0]).__name__ == "IoStatement"
+    assert type(loop.body[1]).__name__ == "IoStatement"
 
 
 def test_prefix_parser_error_is_not_hidden_by_following_guarded_choice():

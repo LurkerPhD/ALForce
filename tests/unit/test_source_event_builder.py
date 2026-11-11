@@ -805,6 +805,42 @@ def test_bundle_include_restores_fixed_parent_form_and_keeps_repeat_identity():
     assert "DIR$" not in emitted
 
 
+def test_fixed_continuation_eol_origin_survives_comment_directive_and_include():
+    child_path = "/src/fixed-continuation.inc"
+    source = (
+        "      X = 1 +\n"
+        "C comment before included continuation\n"
+        '#include "fixed-continuation.inc"\n'
+        "#if AFTER_INCLUDE\n"
+        "      Y = 2\n"
+        "#endif\n"
+    )
+    bundle = build_source_event_bundle(
+        source, "/src/fixed-continuation-parent.F",
+        lambda name, _including: (
+            child_path if name == "fixed-continuation.inc" else None),
+        lambda path: "     1 2\n" if path == child_path else None,
+    )
+    dag = token_dag_from_source_bundle(bundle)
+
+    def source_tokens(items):
+        for item in items:
+            if isinstance(item, SourceToken):
+                yield item
+            elif isinstance(item, SourceChoice):
+                for alternative in item.alternatives:
+                    yield from source_tokens(alternative.items)
+
+    tokens = tuple(source_tokens(dag.items))
+    assert "X = 1 + 2" in "".join(token.spelling for token in tokens)
+    assert "DIR$" not in "".join(token.spelling for token in tokens)
+    logical_eol = next(token for token in tokens if token.spelling == "\n")
+    assert logical_eol.origin.file_id.key == (child_path,)
+    assert logical_eol.origin.source_span.start_line == 1
+    y_token = next(token for token in tokens if token.spelling == "Y")
+    assert y_token.origin.source_span.start_line == 5
+
+
 def test_nested_include_restores_each_enclosing_source_form():
     child_path = "/src/nested-free-child.inc"
     grandchild_path = "/src/nested-fixed-grandchild.inc"

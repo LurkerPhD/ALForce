@@ -1,3 +1,6 @@
+from copy import deepcopy
+from dataclasses import fields, is_dataclass
+
 from src.ast_nodes import Program, Subroutine
 from src.hir.source_event_builder import (
     build_source_event_bundle,
@@ -12,13 +15,18 @@ from src.hir.source_program_builder import (
     source_program_to_data,
 )
 from src.hir.source_model import (
-    NoSourceDiagnostic, SourceChoice, SourceSyntaxDiagnostic,
-    SourceUnitBodySyntax,
+    NoSourceDiagnostic, SourceChoice, SourceDummyArgument,
+    SourceConditionalArmEvent,
+    SourceFieldValueChoice, SourceGuardedOrdinal, SourceMappingValue,
+    SourceScalarValue, SourceSequenceValue, SourceSyntaxDiagnostic,
+    SourceUnitBodySyntax, source_field_value_choice_path,
 )
+from src.hir.semantic_values import GuardID
 from src.parser.guarded import GuardedSyntaxChoice, parse_token_dag
 from src.parser.guarded import GuardedParseError
 from src.steps.step2_preproc import _build_preproc_file_record
 from src.steps.step3_parse import _parse_file_worker
+from src.hir.guards import GuardArena, Proof
 
 
 def test_guarded_complete_units_parse_and_common_suffix_is_shared():
@@ -460,8 +468,8 @@ def test_module_contained_procedure_if_choice_is_explicitly_unsupported():
             "module-contained IF choice bypassed the bounded parser route")
     assert f"{path}:6:" in message
     assert "under guard" in message
-    assert "open construct" in message
-    assert "IF" in message
+    assert "CONTAINS procedure" in message
+    assert "CONTAINS procedure" in message
 
 
 def test_main_program_contained_procedure_if_choice_is_explicitly_unsupported():
@@ -482,8 +490,7 @@ def test_main_program_contained_procedure_if_choice_is_explicitly_unsupported():
             "internal procedure IF choice bypassed the bounded parser route")
     assert f"{path}:6:" in message
     assert "under guard" in message
-    assert "open construct" in message
-    assert "IF" in message
+    assert "CONTAINS procedure" in message
 
 
 def test_choice_inside_direct_if_else_body_keeps_else_and_shared_suffix():
@@ -910,6 +917,859 @@ def test_sourceprogram_codec_rejects_tampered_guarded_body_phase():
         assert "phase does not match syntax item" in str(error)
     else:
         raise AssertionError("codec accepted a phase that contradicts syntax")
+
+
+def test_subroutine_dummy_choice_preserves_slot_tokens_and_alt_return_offset():
+    source = (
+        "subroutine worker(*, &\n"
+        "#if FEATURE\n left, &\n"
+        "#else\n *, &\n"
+        "#endif\n tail)\n"
+        "end subroutine worker\n"
+    )
+    path = "/src/dummy-choice-subroutine.F90"
+    bundle = build_source_event_bundle(source, path, lambda _p, _i: None,
+                                       lambda _p: None)
+    dag = token_dag_from_source_bundle(bundle)
+    parsed = parse_token_dag(dag, source_path=path, free_format=True)
+    subroutine = parsed.items[0]
+    assert isinstance(subroutine, Subroutine)
+    assert len(subroutine.params) == 3
+    assert subroutine.params[0] == {"type": "alt_return", "index": 1}
+    choice = subroutine.params[1]
+    assert isinstance(choice, SourceFieldValueChoice)
+    assert subroutine.params[2] == {"type": "variable", "name": "TAIL"}
+    arena = GuardArena.from_snapshot(dag.guard_domain)
+    guards = tuple(arm.guard for arm in choice.alternatives)
+    assert arena.disjoint(*guards) is Proof.YES
+    assert arena.implies(arena.true(), arena.or_(*guards)) is Proof.YES
+
+    named_arm = choice.alternatives[0]
+    star_arm = choice.alternatives[1]
+    assert isinstance(named_arm.value, SourceSequenceValue)
+    assert isinstance(star_arm.value, SourceSequenceValue)
+    named_dummy = named_arm.value.items[0]
+    star_dummy = star_arm.value.items[0]
+    assert isinstance(named_dummy, SourceDummyArgument)
+    assert isinstance(star_dummy, SourceDummyArgument)
+    assert named_dummy.node_id.origin == named_dummy.source_tokens[0].origin
+    assert tuple(token.spelling for token in named_dummy.source_tokens) == ("left",)
+    assert any(token.spelling == "*" for token in star_dummy.source_tokens)
+    assert dict((entry.key, getattr(entry.value, "value", None))
+                for entry in star_dummy.value.entries)["index"] == 2
+
+    program = build_source_program(parsed, bundle, dag)
+    subroutine_node = next(node for node in program.nodes
+                           if node.syntax_class.value == "Subroutine")
+    assert all(field.field_key != ("alternate_returns",)
+               for field in subroutine_node.fields)
+    params_field = next(field for field in subroutine_node.fields
+                        if field.field_key == ("params",))
+    assert isinstance(params_field.items[0], SourceDummyArgument)
+    assert isinstance(params_field.items[1], SourceFieldValueChoice)
+    assert isinstance(params_field.items[2], SourceDummyArgument)
+    assert tuple(token.spelling for token in params_field.items[0].source_tokens) == ("*",)
+    assert tuple(token.spelling for token in params_field.items[2].source_tokens) == ("tail",)
+    encoded = source_program_to_data(program)
+    decoded = source_program_from_data(encoded)
+    assert decoded == program
+
+
+def test_subroutine_alternate_return_max_is_not_persisted_as_unconditional_fact():
+    source = (
+        "subroutine mixed(before, &\n"
+        "#if FEATURE\n *, &\n"
+        "#else\n ordinary, &\n"
+        "#endif\n tail)\n"
+        "end subroutine mixed\n"
+    )
+    path = "/src/guarded-alternate-return-count.F90"
+    bundle = build_source_event_bundle(source, path, lambda _p, _i: None,
+                                       lambda _p: None)
+    dag = token_dag_from_source_bundle(bundle)
+    parsed = parse_token_dag(dag, source_path=path, free_format=True)
+    subroutine = parsed.items[0]
+    assert isinstance(subroutine, Subroutine)
+    # This legacy parser field is a max-count compatibility projection.
+    assert subroutine.alternate_returns == 1
+
+    program = build_source_program(parsed, bundle, dag)
+    node = next(node for node in program.nodes
+                if node.syntax_class.value == "Subroutine")
+    assert all(field.field_key != ("alternate_returns",)
+               for field in node.fields)
+    params = next(field.items for field in node.fields
+                  if field.field_key == ("params",))
+    choice = next(item for item in params
+                  if isinstance(item, SourceFieldValueChoice))
+
+    def count_alternate_returns(value):
+        if isinstance(value, SourceDummyArgument):
+            return int(any(entry.key == "type"
+                           and entry.value == SourceScalarValue("alt_return")
+                           for entry in value.value.entries))
+        if isinstance(value, SourceSequenceValue):
+            return sum(count_alternate_returns(item) for item in value.items)
+        if isinstance(value, SourceFieldValueChoice):
+            raise AssertionError("count each field-choice arm separately")
+        return 0
+
+    assert sorted(count_alternate_returns(arm.value)
+                  for arm in choice.alternatives) == [0, 1]
+    assert source_program_from_data(source_program_to_data(program)) == program
+
+
+def test_function_dummy_choice_preserves_common_header_slots_and_roundtrips():
+    source = (
+        "function calculate(before, &\n"
+        "#if FEATURE\n left, &\n"
+        "#else\n right, &\n"
+        "#endif\n after)\n"
+        "end function calculate\n"
+    )
+    path = "/src/dummy-choice-function.F90"
+    bundle = build_source_event_bundle(source, path, lambda _p, _i: None,
+                                       lambda _p: None)
+    dag = token_dag_from_source_bundle(bundle)
+    parsed = parse_token_dag(dag, source_path=path, free_format=True)
+    function = parsed.items[0]
+    assert type(function).__name__ == "Function"
+    assert function.params[0] == {"type": "variable", "name": "BEFORE"}
+    assert isinstance(function.params[1], SourceFieldValueChoice)
+    assert function.params[2] == {"type": "variable", "name": "AFTER"}
+    program = build_source_program(parsed, bundle, dag)
+    assert source_program_from_data(source_program_to_data(program)) == program
+
+
+def test_function_dummy_choice_keeps_invalid_alternate_return_arm_local():
+    source = (
+        "function calculate(before, &\n"
+        "#if INVALID\n *, &\n"
+        "#else\n value, &\n"
+        "#endif\n after)\n"
+        "end function calculate\n"
+    )
+    path = "/src/dummy-choice-function-error.F90"
+    bundle = build_source_event_bundle(source, path, lambda _p, _i: None,
+                                       lambda _p: None)
+    dag = token_dag_from_source_bundle(bundle)
+    parsed = parse_token_dag(dag, source_path=path, free_format=True)
+    choice = parsed.items[0].params[1]
+    assert isinstance(choice, SourceFieldValueChoice)
+    malformed = next(arm for arm in choice.alternatives
+                      if isinstance(arm.diagnostic, SourceSyntaxDiagnostic))
+    valid = next(arm for arm in choice.alternatives
+                 if isinstance(arm.diagnostic, NoSourceDiagnostic))
+    assert malformed.guard in {arm.guard for arm in choice.alternatives}
+    assert malformed.diagnostic.origin.file_id.key == (path,)
+    assert malformed.diagnostic.origin.source_span.start_line == 3
+    assert "unexpected token" in malformed.diagnostic.message
+    assert isinstance(valid.value, SourceSequenceValue)
+    assert isinstance(valid.value.items[0], SourceDummyArgument)
+    program = build_source_program(parsed, bundle, dag)
+    assert source_program_from_data(source_program_to_data(program)) == program
+
+
+def test_shared_alternate_return_suffix_has_guarded_configuration_index():
+    source = (
+        "subroutine worker(*, &\n"
+        "#if FEATURE\n *, &\n"
+        "#else\n named, &\n"
+        "#endif\n *)\n"
+        "end subroutine worker\n"
+    )
+    path = "/src/dummy-choice-alt-return-suffix.F90"
+    bundle = build_source_event_bundle(source, path, lambda _p, _i: None,
+                                       lambda _p: None)
+    dag = token_dag_from_source_bundle(bundle)
+    parsed = parse_token_dag(dag, source_path=path, free_format=True)
+    subroutine = parsed.items[0]
+    assert isinstance(subroutine, Subroutine)
+    # The parser's compatibility dict keeps the maximum ordinal; SourceProgram
+    # below carries the authoritative guard-dependent ordinal.
+    assert subroutine.params[-1] == {"type": "alt_return", "index": 3}
+
+    program = build_source_program(parsed, bundle, dag)
+    node = next(node for node in program.nodes
+                if node.syntax_class.value == "Subroutine")
+    params = next(field.items for field in node.fields
+                  if field.field_key == ("params",))
+    suffix = params[-1]
+    assert isinstance(suffix, SourceDummyArgument)
+    index = next(entry.value for entry in suffix.value.entries
+                 if entry.key == "index")
+    assert isinstance(index, SourceGuardedOrdinal)
+    assert index.base == 2
+    assert len(index.increments) == 1
+    term = index.increments[0]
+    assert term.increment == 1
+    choice = params[1]
+    assert isinstance(choice, SourceFieldValueChoice)
+    enabled, disabled = (alternative.guard
+                         for alternative in choice.alternatives)
+    arena = GuardArena.from_snapshot(program.guard_domain)
+
+    def ordinal_under(guard):
+        return index.base + sum(
+            term.increment for term in index.increments
+            if arena.implies(guard, term.guard) is Proof.YES)
+
+    assert ordinal_under(enabled) == 3
+    assert ordinal_under(disabled) == 2
+    assert source_program_from_data(source_program_to_data(program)) == program
+
+    encoded = source_program_to_data(program)
+
+    def record(value, name):
+        if isinstance(value, dict):
+            if value.get("record") == name:
+                return value
+            for child in value.values():
+                found = record(child, name)
+                if found is not None:
+                    return found
+        elif isinstance(value, list):
+            for child in value:
+                found = record(child, name)
+                if found is not None:
+                    return found
+        return None
+
+    def freeze_guard_part(value):
+        if isinstance(value, list):
+            return tuple(freeze_guard_part(item) for item in value)
+        return value
+
+    def thaw_guard_part(value):
+        if isinstance(value, tuple):
+            return [thaw_guard_part(item) for item in value]
+        return value
+
+    bad_key = deepcopy(encoded)
+    guarded_ordinal = record(bad_key, "SourceGuardedOrdinal")
+    assert guarded_ordinal is not None
+    guarded_ordinal["increments"][0]["source_choice_key"] = ["missing-choice"]
+    try:
+        source_program_from_data(bad_key)
+    except ValueError as error:
+        assert "no unique preceding dummy choice" in str(error)
+    else:
+        raise AssertionError("codec accepted a guarded ordinal with no source choice")
+
+    bad_increment = deepcopy(encoded)
+    guarded_ordinal = record(bad_increment, "SourceGuardedOrdinal")
+    assert guarded_ordinal is not None
+    guarded_ordinal["increments"][0]["increment"] = 99
+    try:
+        source_program_from_data(bad_increment)
+    except ValueError as error:
+        assert "differs from preceding dummy choices" in str(error)
+    else:
+        raise AssertionError("codec accepted a tampered guarded ordinal increment")
+
+    missing_increment = deepcopy(encoded)
+    guarded_ordinal = record(missing_increment, "SourceGuardedOrdinal")
+    assert guarded_ordinal is not None
+    guarded_ordinal["increments"] = []
+    try:
+        source_program_from_data(missing_increment)
+    except ValueError as error:
+        assert "differs from preceding dummy choices" in str(error)
+    else:
+        raise AssertionError("codec accepted a missing guarded ordinal increment")
+
+    bad_guard = deepcopy(encoded)
+    guarded_ordinal = record(bad_guard, "SourceGuardedOrdinal")
+    assert guarded_ordinal is not None
+    guarded_ordinal["increments"][0]["guard"]["expression_key"] = ["bool", 1]
+    try:
+        source_program_from_data(bad_guard)
+    except ValueError as error:
+        assert "outside its source-choice arm" in str(error)
+    else:
+        raise AssertionError("codec accepted a guarded ordinal outside its choice arm")
+
+
+def test_nested_dummy_choices_preserve_alternate_return_ordinals_in_source_program():
+    source = (
+        "subroutine worker(*, &\n"
+        "#if FEATURE_A\n *, &\n#else\n name_a, &\n#endif\n"
+        "#if FEATURE_B\n"
+        "#if FEATURE_C\n *, &\n#else\n name_c, &\n#endif\n"
+        " *, &\n#else\n name_b, &\n#endif\n"
+        " *)\nend subroutine worker\n"
+    )
+    path = "/src/nested-dummy-alt-return.F90"
+    bundle = build_source_event_bundle(source, path, lambda _p, _i: None,
+                                       lambda _p: None)
+    dag = token_dag_from_source_bundle(bundle)
+    parsed = parse_token_dag(dag, source_path=path, free_format=True)
+    program = build_source_program(parsed, bundle, dag)
+    restored = source_program_from_data(source_program_to_data(program))
+    assert restored == program
+
+    params = next(field.items for node in program.nodes
+                  if node.syntax_class.value == "Subroutine"
+                  for field in node.fields if field.field_key == ("params",))
+    choices = tuple(value for item in params
+                    for value in _test_field_choices(item))
+    by_line = {choice.origin.source_span.start_line: choice
+               for choice in choices}
+    choice_a, choice_b, choice_c = by_line[2], by_line[7], by_line[8]
+    arena = GuardArena.from_snapshot(program.guard_domain)
+    event_guards = {
+        event.payload.arm_id: event.guard
+        for source_file in program.files for event in source_file.events
+        if isinstance(event.payload, SourceConditionalArmEvent)
+    }
+    for choice in choices:
+        assert all(arm.arm_id in event_guards for arm in choice.alternatives)
+        assert all(arm.guard == event_guards[arm.arm_id]
+                   for arm in choice.alternatives)
+        assert choice.source_guard == arena.or_(
+            *(event_guards[arm.arm_id] for arm in choice.alternatives))
+
+    def arm_for(choice, selected):
+        return next(arm.guard for arm in choice.alternatives
+                    if bool(arm.source_tokens[0].spelling.strip() == "*") is selected)
+
+    def selected_guard(a_on, b_on, c_on):
+        guards = [arm_for(choice_a, a_on), arm_for(choice_b, b_on)]
+        if b_on:
+            guards.append(arm_for(choice_c, c_on))
+        return arena.and_(*guards)
+
+    def collect_dummies(value, guard, output):
+        if isinstance(value, SourceDummyArgument):
+            payload = {entry.key: entry.value for entry in value.value.entries}
+            if payload.get("type") == SourceScalarValue("alt_return"):
+                output.append((guard, payload["index"]))
+        elif isinstance(value, SourceSequenceValue):
+            for child in value.items:
+                collect_dummies(child, guard, output)
+        elif isinstance(value, SourceFieldValueChoice):
+            for arm in value.alternatives:
+                collect_dummies(arm.value, arena.and_(guard, arm.guard), output)
+
+    dummy_indices = []
+    for item in params:
+        collect_dummies(item, arena.true(), dummy_indices)
+
+    def value_under(index, guard):
+        if isinstance(index, SourceScalarValue):
+            return index.value
+        assert isinstance(index, SourceGuardedOrdinal)
+        return index.base + sum(
+            term.increment for term in index.increments
+            if arena.implies(guard, term.guard) is Proof.YES)
+
+    for a_on in (False, True):
+        for b_on in (False, True):
+            for c_on in ((False, True) if b_on else (False,)):
+                guard = selected_guard(a_on, b_on, c_on)
+                active = [value_under(index, guard)
+                          for item_guard, index in dummy_indices
+                          if arena.implies(guard, item_guard) is Proof.YES]
+                assert active == list(range(1, len(active) + 1))
+    a_true_b_true = selected_guard(True, True, True)
+    a_false_b_true = selected_guard(False, True, True)
+    active_nested = [value_under(index, a_true_b_true)
+                     for item_guard, index in dummy_indices
+                     if arena.implies(a_true_b_true, item_guard) is Proof.YES]
+    assert 3 in active_nested
+    active_nested_without_a = [value_under(index, a_false_b_true)
+                               for item_guard, index in dummy_indices
+                               if arena.implies(a_false_b_true, item_guard) is Proof.YES]
+    assert 2 in active_nested_without_a
+
+
+def _test_field_choices(value):
+    if isinstance(value, SourceFieldValueChoice):
+        yield value
+        for alternative in value.alternatives:
+            yield from _test_field_choices(alternative.value)
+    elif isinstance(value, SourceDummyArgument):
+        yield from _test_field_choices(value.value)
+    elif isinstance(value, SourceSequenceValue):
+        for child in value.items:
+            yield from _test_field_choices(child)
+    elif isinstance(value, SourceMappingValue):
+        for entry in value.entries:
+            yield from _test_field_choices(entry.value)
+
+
+def test_nested_source_choice_domain_is_parent_guard_not_first_arm():
+    source = (
+        "#if OUTER\n"
+        "integer :: left\n"
+        "#if INNER\n"
+        "integer :: nested_left\n"
+        "#else\n"
+        "integer :: nested_right\n"
+        "#endif\n"
+        "#else\n"
+        "integer :: right\n"
+        "#endif\n"
+    )
+    path = "/src/nested-source-choice-domain.F90"
+    bundle = build_source_event_bundle(source, path, lambda _p, _i: None,
+                                       lambda _p: None)
+    dag = token_dag_from_source_bundle(bundle)
+
+    def choices(items):
+        for item in items:
+            if isinstance(item, SourceChoice):
+                yield item
+                for alternative in item.alternatives:
+                    yield from choices(alternative.items)
+
+    outer = next(choices(dag.items))
+    inner = next(choice for alternative in outer.alternatives
+                 for choice in choices(alternative.items))
+    arena = GuardArena.from_snapshot(dag.guard_domain)
+    outer_true = outer.alternatives[0]
+    assert arena.equivalent(inner.source_guard, outer_true.guard) is Proof.YES
+    assert arena.equivalent(
+        inner.source_guard,
+        arena.or_(*(alternative.guard for alternative in inner.alternatives)),
+    ) is Proof.YES
+    assert arena.implies(inner.alternatives[0].guard, outer_true.guard) is Proof.YES
+    assert arena.implies(inner.alternatives[1].guard, outer_true.guard) is Proof.YES
+
+
+def test_guarded_ordinal_adds_independent_dummy_choices_without_products():
+    source = (
+        "subroutine worker(*, &\n"
+        "#if FEATURE_A\n *, &\n"
+        "#else\n name_a, &\n"
+        "#endif\n"
+        "#if FEATURE_B\n *, &\n"
+        "#else\n name_b, &\n"
+        "#endif\n *)\n"
+        "end subroutine worker\n"
+    )
+    path = "/src/independent-dummy-ordinal-choices.F90"
+    bundle = build_source_event_bundle(source, path, lambda _p, _i: None,
+                                       lambda _p: None)
+    dag = token_dag_from_source_bundle(bundle)
+    parsed = parse_token_dag(dag, source_path=path, free_format=True)
+    program = build_source_program(parsed, bundle, dag)
+    node = next(node for node in program.nodes
+                if node.syntax_class.value == "Subroutine")
+    params = next(field.items for field in node.fields
+                  if field.field_key == ("params",))
+    suffix = params[-1]
+    assert isinstance(suffix, SourceDummyArgument)
+    index = next(entry.value for entry in suffix.value.entries
+                 if entry.key == "index")
+    assert isinstance(index, SourceGuardedOrdinal)
+    assert index.base == 2
+    assert len(index.increments) == 2
+    assert len({term.source_choice_key for term in index.increments}) == 2
+
+    arena = GuardArena.from_snapshot(program.guard_domain)
+    choice_a, choice_b = (item for item in params
+                          if isinstance(item, SourceFieldValueChoice))
+    b_star = choice_b.alternatives[0].value.items[0]
+    assert isinstance(b_star, SourceDummyArgument)
+    b_index = next(entry.value for entry in b_star.value.entries
+                   if entry.key == "index")
+    assert isinstance(b_index, SourceGuardedOrdinal)
+    assert b_index.base == 2
+    assert len(b_index.increments) == 1
+    for a_arm, expected_index in zip(choice_a.alternatives, (3, 2)):
+        assert arena.implies(
+            arena.and_(a_arm.guard, choice_b.alternatives[0].guard),
+            b_star.source_guard) is Proof.YES
+        assert b_index.base + sum(
+            term.increment for term in b_index.increments
+            if arena.implies(a_arm.guard, term.guard) is Proof.YES
+        ) == expected_index
+    choice_b_on_a, choice_b_off_a = choice_b, choice_b
+    both_enabled = arena.and_(choice_a.alternatives[0].guard,
+                              choice_b_on_a.alternatives[0].guard)
+    only_a = arena.and_(choice_a.alternatives[0].guard,
+                        choice_b_on_a.alternatives[1].guard)
+    only_b = arena.and_(choice_a.alternatives[1].guard,
+                        choice_b_off_a.alternatives[0].guard)
+    neither = arena.and_(choice_a.alternatives[1].guard,
+                         choice_b_off_a.alternatives[1].guard)
+
+    def ordinal_under(guard):
+        return index.base + sum(
+            term.increment for term in index.increments
+            if arena.implies(guard, term.guard) is Proof.YES)
+
+    assert ordinal_under(both_enabled) == 4
+    assert ordinal_under(only_a) == 3
+    assert ordinal_under(only_b) == 3
+    assert ordinal_under(neither) == 2
+    assert source_program_from_data(source_program_to_data(program)) == program
+
+
+def test_independent_dummy_choices_factor_linearly_through_source_program():
+    def instances(value, kind):
+        if isinstance(value, kind):
+            yield value
+        if is_dataclass(value):
+            for field in fields(value):
+                yield from instances(getattr(value, field.name), kind)
+        elif isinstance(value, (tuple, list)):
+            for item in value:
+                yield from instances(item, kind)
+
+    for count in range(1, 7):
+        source = "subroutine worker(before, &\n" + "".join(
+            f"#if FEATURE_{index}\n left_{index}, &\n"
+            f"#else\n right_{index}, &\n#endif\n"
+            for index in range(count)
+        ) + "tail)\nend subroutine worker\n"
+        path = f"/src/linear-dummy-choices-{count}.F90"
+        bundle = build_source_event_bundle(
+            source, path, lambda _path, _including: None,
+            lambda _path: None)
+        dag = token_dag_from_source_bundle(bundle)
+        parsed = parse_token_dag(dag, source_path=path, free_format=True)
+        program = build_source_program(parsed, bundle, dag)
+
+        source_choices = tuple(instances(dag.items, SourceChoice))
+        field_choices = tuple(instances(program, SourceFieldValueChoice))
+        assert len(source_choices) == count
+        assert len(field_choices) == count
+        for choice_index, (source_choice, field_choice) in enumerate(
+                zip(source_choices, field_choices)):
+            assert tuple((arm.arm_id, arm.guard)
+                         for arm in source_choice.alternatives) == tuple(
+                (arm.arm_id, arm.guard) for arm in field_choice.alternatives)
+            expected_names = (
+                f"left_{choice_index},".upper(),
+                f"right_{choice_index},".upper(),
+            )
+            assert tuple("".join(token.spelling for token in arm.items
+                                 if hasattr(token, "spelling")).strip().upper()
+                         for arm in source_choice.alternatives) == expected_names
+        assert source_program_from_data(source_program_to_data(program)) == program
+
+
+def test_fixed_form_dummy_choices_factor_linearly_with_guarded_ordinals():
+    def instances(value, kind):
+        if isinstance(value, kind):
+            yield value
+        if is_dataclass(value):
+            for field in fields(value):
+                yield from instances(getattr(value, field.name), kind)
+        elif isinstance(value, (tuple, list)):
+            for item in value:
+                yield from instances(item, kind)
+
+    for count in range(1, 7):
+        source = "      SUBROUTINE WORKER(*,\n" + "".join(
+            f"#if FEATURE_{index}\n     1 *,\n"
+            f"#else\n     1 NAME_{index},\n#endif\n"
+            for index in range(count)
+        ) + "     1 *)\n      END SUBROUTINE WORKER\n"
+        path = f"/src/linear-fixed-dummy-choices-{count}.F"
+        bundle = build_source_event_bundle(
+            source, path, lambda _path, _including: None,
+            lambda _path: None)
+        dag = token_dag_from_source_bundle(bundle)
+        parsed = parse_token_dag(dag, source_path=path, free_format=False)
+        program = build_source_program(parsed, bundle, dag)
+        source_choices = tuple(instances(dag.items, SourceChoice))
+        field_choices = tuple(instances(program, SourceFieldValueChoice))
+        assert len(source_choices) == count
+        assert len(field_choices) == count
+        for source_choice, field_choice in zip(source_choices, field_choices):
+            assert tuple((arm.arm_id, arm.guard)
+                         for arm in source_choice.alternatives) == tuple(
+                (arm.arm_id, arm.guard) for arm in field_choice.alternatives)
+
+        node = next(node for node in program.nodes
+                    if node.syntax_class.value == "Subroutine")
+        params = next(field.items for field in node.fields
+                      if field.field_key == ("params",))
+        assert len(params) == count + 2
+        arena = GuardArena.from_snapshot(program.guard_domain)
+        for ordinal, choice in enumerate(params[1:-1]):
+            assert isinstance(choice, SourceFieldValueChoice)
+            star = choice.alternatives[0].value.items[0]
+            assert isinstance(star, SourceDummyArgument)
+            index = next(entry.value for entry in star.value.entries
+                         if entry.key == "index")
+            if ordinal == 0:
+                assert index == SourceScalarValue(2)
+            else:
+                assert isinstance(index, SourceGuardedOrdinal)
+                assert index.base == 2
+                assert len(index.increments) == ordinal
+                all_prior = tuple(params[prior].alternatives[0].guard
+                                  for prior in range(1, ordinal + 1))
+                guard = arena.and_(*all_prior)
+                active_count = sum(
+                    term.increment for term in index.increments
+                    if arena.implies(guard, term.guard) is Proof.YES)
+                assert index.base + active_count == ordinal + 2
+        suffix = params[-1]
+        assert isinstance(suffix, SourceDummyArgument)
+        suffix_index = next(entry.value for entry in suffix.value.entries
+                            if entry.key == "index")
+        assert isinstance(suffix_index, SourceGuardedOrdinal)
+        assert len(suffix_index.increments) == count
+        all_enabled = arena.and_(
+            *(choice.alternatives[0].guard for choice in params[1:-1]))
+        all_disabled = arena.and_(
+            *(choice.alternatives[1].guard for choice in params[1:-1]))
+        assert suffix_index.base + sum(
+            term.increment for term in suffix_index.increments
+            if arena.implies(all_enabled, term.guard) is Proof.YES
+        ) == count + 2
+        assert suffix_index.base + sum(
+            term.increment for term in suffix_index.increments
+            if arena.implies(all_disabled, term.guard) is Proof.YES
+        ) == 2
+        for ordinal, choice in enumerate(params[1:-1]):
+            star = choice.alternatives[0].value.items[0]
+            assert isinstance(star, SourceDummyArgument)
+            star_index = next(entry.value for entry in star.value.entries
+                              if entry.key == "index")
+            expected_all = ordinal + 2
+            if ordinal == 0:
+                assert star_index == SourceScalarValue(expected_all)
+                continue
+            assert isinstance(star_index, SourceGuardedOrdinal)
+            active_prefix = arena.and_(
+                *(prior.alternatives[0].guard
+                  for prior in params[1:ordinal + 1]))
+            inactive_prefix = arena.and_(
+                *(prior.alternatives[1].guard
+                  for prior in params[1:ordinal + 1]))
+            assert star_index.base + sum(
+                term.increment for term in star_index.increments
+                if arena.implies(active_prefix, term.guard) is Proof.YES
+            ) == expected_all
+            assert star_index.base + sum(
+                term.increment for term in star_index.increments
+                if arena.implies(inactive_prefix, term.guard) is Proof.YES
+            ) == 2
+        assert source_program_from_data(source_program_to_data(program)) == program
+
+
+def test_dummy_field_choice_matches_if_elif_else_and_macro_source_provenance():
+    sources = (
+        (
+            "subroutine worker( &\n"
+            "#if ABI_A\n left, &\n"
+            "#elif ABI_B\n middle, &\n"
+            "#else\n right, &\n"
+            "#endif\n tail)\n"
+            "end subroutine worker\n"
+        ),
+        (
+            "#if ABI_A\n#define D left\n"
+            "#else\n#define D right\n#endif\n"
+            "subroutine worker(D)\nend subroutine worker\n"
+        ),
+    )
+    for index, source in enumerate(sources):
+        path = f"/src/dummy-source-provenance-{index}.F90"
+        bundle = build_source_event_bundle(source, path, lambda _p, _i: None,
+                                           lambda _p: None)
+        dag = token_dag_from_source_bundle(bundle)
+        parsed = parse_token_dag(dag, source_path=path, free_format=True)
+        program = build_source_program(parsed, bundle, dag)
+        node = next(node for node in program.nodes
+                    if node.syntax_class.value == "Subroutine")
+        params = next(field.items for field in node.fields
+                      if field.field_key == ("params",))
+        field_choice = next(item for item in params
+                            if isinstance(item, SourceFieldValueChoice))
+
+        def dag_choices(items):
+            for item in items:
+                if isinstance(item, SourceChoice):
+                    yield item
+                    for alternative in item.alternatives:
+                        yield from dag_choices(alternative.items)
+
+        source_choice = next(choice for choice in dag_choices(dag.items)
+                             if choice.continuation_key
+                             == field_choice.continuation_key)
+        assert field_choice.source_guard == source_choice.source_guard
+        assert tuple((arm.arm_id, arm.guard) for arm in field_choice.alternatives) == tuple(
+            (arm.arm_id, arm.guard) for arm in source_choice.alternatives)
+        assert source_program_from_data(source_program_to_data(program)) == program
+
+
+def test_contained_subroutine_dummy_choice_is_not_routed_as_external():
+    source = (
+        "program host\n"
+        "contains\n"
+        "subroutine inner(before,\n"
+        "#if FEATURE\n left,\n"
+        "#else\n right,\n"
+        "#endif\n after)\n"
+        "end subroutine inner\n"
+        "end program host\n"
+    )
+    path = "/src/contained-dummy-choice.F90"
+    bundle = build_source_event_bundle(source, path, lambda _p, _i: None,
+                                       lambda _p: None)
+    dag = token_dag_from_source_bundle(bundle)
+
+    try:
+        parse_token_dag(dag, source_path=path, free_format=True)
+    except GuardedParseError as error:
+        message = str(error)
+        assert f"{path}:5:" in message
+        assert "guard" in message
+        assert "contained" in message or "open grammar production" in message
+    else:
+        raise AssertionError(
+            "contained procedure dummy choice was accepted by the external route")
+
+
+def test_sourceprogram_codec_rejects_tampered_dummy_slot_and_choice_identity():
+    source = (
+        "subroutine worker(before, &\n"
+        "#if FEATURE\n left, &\n"
+        "#else\n right, &\n"
+        "#endif\n after)\n"
+        "end subroutine worker\n"
+    )
+    path = "/src/tampered-dummy-choice.F90"
+    bundle = build_source_event_bundle(source, path, lambda _p, _i: None,
+                                       lambda _p: None)
+    dag = token_dag_from_source_bundle(bundle)
+    parsed = parse_token_dag(dag, source_path=path, free_format=True)
+    program = build_source_program(parsed, bundle, dag)
+    encoded = source_program_to_data(program)
+
+    def record(value, name):
+        if isinstance(value, dict):
+            if value.get("record") == name:
+                return value
+            for child in value.values():
+                found = record(child, name)
+                if found is not None:
+                    return found
+        elif isinstance(value, list):
+            for child in value:
+                found = record(child, name)
+                if found is not None:
+                    return found
+        return None
+
+    def freeze_guard_part(value):
+        if isinstance(value, list):
+            return tuple(freeze_guard_part(item) for item in value)
+        return value
+
+    def thaw_guard_part(value):
+        if isinstance(value, tuple):
+            return [thaw_guard_part(item) for item in value]
+        return value
+
+    bad_slot = deepcopy(encoded)
+    slot = record(bad_slot, "SourceDummyArgument")
+    assert slot is not None
+    slot["node_id"]["structural_path"] = ["other-slot", 0]
+    try:
+        source_program_from_data(bad_slot)
+    except ValueError as error:
+        assert "invalid slot identity" in str(error)
+    else:
+        raise AssertionError("codec accepted a tampered dummy slot identity")
+
+    bad_choice = deepcopy(encoded)
+    choice = record(bad_choice, "SourceFieldValueChoice")
+    assert choice is not None
+    choice["node_id"]["structural_path"] = ["other-choice"]
+    try:
+        source_program_from_data(bad_choice)
+    except ValueError as error:
+        assert "identity disagrees with its key" in str(error)
+    else:
+        raise AssertionError("codec accepted a tampered field-choice identity")
+
+    bad_domain = deepcopy(encoded)
+    domain_choice = record(bad_domain, "SourceFieldValueChoice")
+    assert domain_choice is not None
+    domain_choice["source_guard"]["expression_key"] = ["bool", 0]
+    try:
+        source_program_from_data(bad_domain)
+    except ValueError as error:
+        assert "identity disagrees with its key" in str(error)
+    else:
+        raise AssertionError("codec accepted an uncovered field-choice domain")
+
+    narrowed_arm = deepcopy(encoded)
+    choice = record(narrowed_arm, "SourceFieldValueChoice")
+    assert choice is not None
+    arena = GuardArena.from_snapshot(program.guard_domain)
+    original_guards = tuple(
+        GuardID(freeze_guard_part(arm["guard"]["expression_key"]))
+        for arm in choice["alternatives"])
+    unrelated = arena.atom(("codec-tamper", "narrow-arm"), (), ("yes",))
+    shrunk = arena.and_(original_guards[0], unrelated)
+    choice["alternatives"][0]["guard"]["expression_key"] = thaw_guard_part(
+        shrunk.expression_key)
+    narrowed_domain = arena.or_(shrunk, *original_guards[1:])
+    choice["source_guard"]["expression_key"] = thaw_guard_part(
+        narrowed_domain.expression_key)
+    choice["node_id"]["structural_path"] = list(source_field_value_choice_path(
+        tuple(choice["continuation_key"]), narrowed_domain))
+    try:
+        source_program_from_data(narrowed_arm)
+    except ValueError as error:
+        assert "differs from source conditional events" in str(error)
+    else:
+        raise AssertionError(
+            "codec accepted arm guards shrunk together with their source domain")
+
+    bad_missing_arm = deepcopy(encoded)
+    missing_arm_choice = record(bad_missing_arm, "SourceFieldValueChoice")
+    assert missing_arm_choice is not None
+    del missing_arm_choice["alternatives"][-1]
+    remaining_guard = missing_arm_choice["alternatives"][0]["guard"]
+    missing_arm_choice["source_guard"] = deepcopy(remaining_guard)
+    narrowed_guard = GuardID(freeze_guard_part(remaining_guard["expression_key"]))
+    missing_arm_choice["node_id"]["structural_path"] = list(
+        source_field_value_choice_path(
+            tuple(missing_arm_choice["continuation_key"]), narrowed_guard))
+    try:
+        source_program_from_data(bad_missing_arm)
+    except ValueError as error:
+        assert "source conditional events" in str(error)
+    else:
+        raise AssertionError(
+            "codec accepted a field choice missing a source conditional arm")
+
+    diagnostic_with_value = deepcopy(encoded)
+    choice = record(diagnostic_with_value, "SourceFieldValueChoice")
+    assert choice is not None
+    alternative = choice["alternatives"][0]
+    alternative["diagnostic"] = {
+        "record": "SourceSyntaxDiagnostic",
+        "origin": deepcopy(alternative["origin"]),
+        "message": "tampered diagnostic",
+    }
+    try:
+        source_program_from_data(diagnostic_with_value)
+    except ValueError as error:
+        assert "must have NoSourceValue payload" in str(error)
+    else:
+        raise AssertionError("codec accepted a diagnostic arm with parsed payload")
+
+    empty_value_without_diagnostic = deepcopy(encoded)
+    choice = record(empty_value_without_diagnostic, "SourceFieldValueChoice")
+    assert choice is not None
+    choice["alternatives"][0]["value"] = {"record": "NoSourceValue"}
+    try:
+        source_program_from_data(empty_value_without_diagnostic)
+    except ValueError as error:
+        assert "must have parsed payload" in str(error)
+    else:
+        raise AssertionError("codec accepted an empty arm without a diagnostic")
 
 
 def test_step2_dag_is_the_step3_parser_input_and_keeps_guarded_syntax(tmp_path):

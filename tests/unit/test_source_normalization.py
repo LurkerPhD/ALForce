@@ -116,6 +116,52 @@ def test_fixed_quote_hollerith_comments_and_cpp_directives_keep_lineage():
         assert len(line.text) == len(line.character_sources)
 
 
+def test_fixed_logical_eol_origin_tracks_last_continuation_after_comments():
+    arena = GuardArena()
+    file_id = _file_id("/src/fixed-eol-origin.F")
+    expansion = ExpansionID(None, ("test", "fixed-eol-origin"), 0)
+    environment_origin = OriginID(file_id, SourceSpan(0, 0, 0, 0), expansion)
+    epoch = MacroEpochID(environment_origin, None)
+    lines = (
+        "      X = 1 +\n",
+        "C comment between continuation lines\n",
+        "     1 2\n",
+        "      Y = 3\n",
+        "#if FEATURE\n",
+    )
+    state = FixedFormNormalizerState(arena.true())
+    for line_number, line in enumerate(lines, 1):
+        state = state.feed(_tokens(line, file_id, expansion, line_number, epoch))
+    normalized = state.finish().lines
+    x_line = next(line for line in normalized if "X = 1 + 2" in line.text)
+    y_line = next(line for line in normalized if "Y = 3" in line.text)
+    assert x_line.character_sources[-1] is not None
+    assert x_line.character_sources[-1].origin.source_span.start_line == 3
+    assert y_line.character_sources[-1] is not None
+    assert y_line.character_sources[-1].origin.source_span.start_line == 4
+
+
+def test_fixed_finish_does_not_reassign_eol_to_trailing_blank_or_comment():
+    for suffix in (("C trailing comment\n",), ("\n",),
+                   ("C trailing comment\n", "\n")):
+        arena = GuardArena()
+        file_id = _file_id("/src/fixed-trailing-eol.F")
+        expansion = ExpansionID(None, ("test", "fixed-trailing-eol"), 0)
+        environment_origin = OriginID(file_id, SourceSpan(0, 0, 0, 0), expansion)
+        epoch = MacroEpochID(environment_origin, None)
+        lines = ("      X = 1\n", *suffix)
+        state = FixedFormNormalizerState(arena.true())
+        for line_number, line in enumerate(lines, 1):
+            state = state.feed(_tokens(line, file_id, expansion,
+                                       line_number, epoch))
+        result = state.finish().lines
+        assert len(result) == 1
+        assert "X = 1" in result[0].text
+        eol_source = result[0].character_sources[-1]
+        assert eol_source is not None
+        assert eol_source.origin.source_span.start_line == 1
+
+
 def test_fixed_state_preserves_ifort_and_fpp_configuration():
     arena = GuardArena()
     guard_ifort = arena.atom(("file", "ifort"), ("epoch", 0), ("ifort",))

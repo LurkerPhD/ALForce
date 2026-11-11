@@ -1084,6 +1084,7 @@ def test_source_token_dag_decoder_rejects_unregistered_or_malformed_records():
         "source_id": {"$record": "SourceID", "key": []},
         "items": [],
         "diagnostics": [],
+        "macro_invocations": [],
         "guard_domain": {
             "$record": "GuardDomainSnapshot",
             "max_atoms": 8,

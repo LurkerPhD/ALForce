@@ -7,6 +7,7 @@ from src.hir.source_event_builder import (
     _IncludeBoundary,
     build_source_event_file,
     build_source_event_bundle,
+    source_event_bundle_from_data,
     external_macro_candidates_from_operation_sets,
     external_macro_candidate_sets_from_operation_sets,
     source_event_bundle_to_data,
@@ -1007,6 +1008,22 @@ def test_include_event_kind_survives_bundle_serialization():
 
     assert kinds == [SourceIncludeKind.CPP, SourceIncludeKind.FORTRAN]
     assert encoded_kinds == ["cpp-include", "fortran-include"]
+
+
+def test_source_event_bundle_typed_codec_round_trips_recursive_events():
+    included = "/src/codec.inc"
+    bundle = build_source_event_bundle(
+        '#if FEATURE\n#include "codec.inc"\n#endif\n',
+        "/src/codec.F90",
+        lambda name, _including: included if name == "codec.inc" else None,
+        lambda path: "integer included\n" if path == included else None,
+    )
+
+    restored = source_event_bundle_from_data(source_event_bundle_to_data(bundle))
+
+    assert restored == bundle
+    assert len(restored.files) == 2
+    assert restored.guard_domain == bundle.guard_domain
 
 
 def test_source_token_dag_round_trip_preserves_guard_domain_and_choices():

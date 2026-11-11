@@ -712,10 +712,11 @@ def test_source_program_core_is_ordered_syntax_with_no_semantic_node_payloads():
     from src.hir.semantic_values import GuardID
 
     assert tuple(field.name for field in dataclasses.fields(SourceProgram)) == (
-        "source_id", "files", "nodes",
+        "source_id", "files", "nodes", "macro_epochs", "diagnostics",
+        "guard_domain",
     )
     assert tuple(field.name for field in dataclasses.fields(SourceFile)) == (
-        "file_id", "origins", "root_nodes", "events",
+        "file_id", "origins", "root_items", "events", "guard_domain",
     )
     assert tuple(field.name for field in dataclasses.fields(SourceEvent)) == (
         "origin", "guard", "macro_epoch", "payload",
@@ -726,7 +727,9 @@ def test_source_program_core_is_ordered_syntax_with_no_semantic_node_payloads():
     source_payload = typing.get_type_hints(SourceEvent)["payload"]
     assert typing.get_origin(source_payload) is types.UnionType
     source_node_fields = {field.name for field in dataclasses.fields(SourceNode)}
-    assert source_node_fields == {"node_id", "kind", "origin", "source_guard", "fields"}
+    assert source_node_fields == {
+        "node_id", "kind", "origin", "source_guard", "fields", "syntax_class",
+    }
     assert "scope" not in source_node_fields
     assert "cpp_type" not in source_node_fields
     assert typing.get_args(SourceItem)

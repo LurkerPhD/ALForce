@@ -6,7 +6,7 @@ from src.hir.source_event_builder import (
 )
 from src.parser.guarded import GuardedSyntaxChoice, parse_token_dag
 from src.parser.guarded import GuardedParseError
-from src.steps.step2_preproc import _build_source_token_dag_data
+from src.steps.step2_preproc import _build_preproc_file_record
 from src.steps.step3_parse import _parse_file_worker
 
 
@@ -69,9 +69,12 @@ def test_step2_dag_is_the_step3_parser_input_and_keeps_guarded_syntax(tmp_path):
         "subroutine shared\nend subroutine shared\n",
         encoding="utf-8",
     )
-    dag_data = _build_source_token_dag_data(
-        str(source_path), [str(tmp_path)], fc="gfortran",
-        fixed_format=False, candidate_records=[])
+    preproc_file = _build_preproc_file_record(
+        {"id": "test-source", "path": str(source_path), "flags": {
+            "fixed_format": False,
+        }, "external_macro_candidate_sets": []},
+        [str(tmp_path)], "gfortran")
+    dag_data = preproc_file["source_token_dag"]
     dag = source_token_dag_from_data(dag_data)
 
     parsed = _parse_file_worker({
@@ -83,12 +86,14 @@ def test_step2_dag_is_the_step3_parser_input_and_keeps_guarded_syntax(tmp_path):
         # influence the parsed syntax.
         "preprocessed_text": "program wrong\nend program wrong\n",
         "source_token_dag": dag_data,
+        "source_event_bundle": preproc_file["source_event_bundle"],
     })
 
     assert "wrong" not in str(parsed)
     assert parsed["status"] == "error"
     assert "R2 BoundProgram" in parsed["errors"][0]
     assert parsed["source_token_dag"] == dag_data
+    assert parsed["source_program"]["record"] == "SourceProgram"
     syntax = parsed["guarded_syntax"]
     assert syntax["guard_domain"]["max_atoms"] == dag.guard_domain.max_atoms
     assert syntax["items"][0]["record"] == "GuardedSyntaxChoice"

@@ -11,12 +11,15 @@ from src.hir.semantic_values import FileID, GuardID, NodeID, OriginID, SourceID
 from src.hir.guards import GuardArena, Proof
 from src.hir.source_model import (
     ActualKeywordToken, ExpressionActual, NoActualKeyword,
-    ArmID, GuardDomainSnapshot, PercentValueActual, SourceActual, SourceAlternative, SourceChild, SourceChoice,
-    SourceConditionalArmEvent, SourceEventBundle, SourceField, SourceFieldName, SourceFile, SourceMappingEntry,
+    ArmID, GuardDomainSnapshot, MacroExpansionArmID, PercentValueActual,
+    SourceActual, SourceAlternative, SourceAlternativeID, SourceChild, SourceChoice,
+    SourceConditionalArmEvent, SourceEventBundle, SourceField, SourceFieldName,
+    SourceFile, SourceMappingEntry,
     SourceMappingValue, SourceNode, SourceNodeKind, SourceProgram,
     SourceRootItem, SourceScalarValue, SourceSequenceValue, SourceSyntaxClass,
     SourceActualValue,
-    SourceUnitBodyItem, SourceUnitBodyPhase, SourceUnitBodySyntax,
+    SourceUnitBodyAlternativePhase, SourceUnitBodyItem,
+    SourceUnitBodyPhase, SourceUnitBodySyntax,
     SourceSyntaxValue, SourceToken, SourceTokenDAG, SOURCE_AST_FIELD_REGISTRY,
     SOURCE_AST_DYNAMIC_FIELD_REGISTRY, SOURCE_PROGRAM_NODE_FIELD_REGISTRY,
     validate_source_node_schema,
@@ -96,6 +99,39 @@ _FIELD_NAMES: dict[str, SourceFieldName] = {
 
 def _field_name(name: str) -> SourceFieldName:
     return _FIELD_NAMES.get(name, SourceFieldName.TOKENS)
+
+
+def _unit_body_phase_for_class_name(name: str) -> SourceUnitBodyPhase:
+    if name in _SPECIFICATION_CLASSES:
+        return SourceUnitBodyPhase.SPECIFICATION
+    if name in _SOURCE_DIRECTIVE_CLASSES:
+        return SourceUnitBodyPhase.SOURCE_DIRECTIVE
+    if name in _UNIT_CLASSES:
+        return SourceUnitBodyPhase.CONTAINED_UNIT
+    if name in _EXECUTION_CLASSES:
+        return SourceUnitBodyPhase.EXECUTION
+    raise ValueError(f"unit body syntax has no grammar phase: {name}")
+
+
+def _unit_body_phase_for_root(
+    item: SourceRootItem, node_map: Mapping[NodeID, SourceNode],
+) -> SourceUnitBodyPhase:
+    if isinstance(item, SourceChild):
+        node = node_map.get(item.node_id)
+        if node is None:
+            raise ValueError("SourceUnitBody references a missing child node")
+        return _unit_body_phase_for_class_name(node.syntax_class.value)
+    phases = [
+        _unit_body_phase_for_root(child, node_map)
+        for alternative in item.alternatives
+        for child in alternative.items
+        if isinstance(child, (SourceChild, SourceChoice))
+    ]
+    if not phases:
+        return SourceUnitBodyPhase.GUARDED
+    if len(set(phases)) == 1:
+        return phases[0]
+    return SourceUnitBodyPhase.GUARDED
 
 
 def build_source_program(
@@ -263,27 +299,29 @@ def build_source_program(
 
     def root_child(value: object, guard: GuardID,
                    path: tuple[str | int, ...], inherited: OriginID) -> SourceRootItem:
+        if isinstance(value, GuardedSyntaxChoice):
+            return item_to_root(value, guard, path, inherited)
         child = syntax_value(value, guard, path, inherited)
         if not isinstance(child, (SourceChild, SourceChoice)):
             raise TypeError("unit body item must be a syntax node or guarded choice")
         return child
 
     def body_phase(value: object) -> SourceUnitBodyPhase:
-        syntax_class = _syntax_class(value)
-        if syntax_class.value in _SPECIFICATION_CLASSES:
-            return SourceUnitBodyPhase.SPECIFICATION
-        if syntax_class.value in _SOURCE_DIRECTIVE_CLASSES:
-            return SourceUnitBodyPhase.SOURCE_DIRECTIVE
-        if syntax_class in (SourceSyntaxClass.PROGRAM, SourceSyntaxClass.SUBROUTINE,
-                            SourceSyntaxClass.FUNCTION, SourceSyntaxClass.BLOCKDATA,
-                            SourceSyntaxClass.MODULE, SourceSyntaxClass.SUBMODULE):
-            return SourceUnitBodyPhase.CONTAINED_UNIT
+        if isinstance(value, GuardedSyntaxChoice):
+            arm_phases = [
+                body_phase(child)
+                for alternative in value.alternatives
+                for child in alternative.items
+            ]
+            if not arm_phases:
+                return SourceUnitBodyPhase.GUARDED
+            if len(set(arm_phases)) != 1:
+                return SourceUnitBodyPhase.GUARDED
+            return arm_phases[0]
         # ASTNode is the parser's representation for simple executable
-        # statements (CONTINUE, CYCLE, EXIT, etc.). Other executable kinds are
-        # listed by their grammar production; an unlisted class is rejected.
-        if syntax_class.value in _EXECUTION_CLASSES:
-            return SourceUnitBodyPhase.EXECUTION
-        raise ValueError(f"unit body syntax has no grammar phase: {syntax_class.value}")
+        # statements (CONTINUE, CYCLE, EXIT, etc.). The shared class mapping
+        # is also used by strict codec validation below.
+        return _unit_body_phase_for_class_name(_syntax_class(value).value)
 
     def unit_body_syntax(body: object, contains: object, guard: GuardID,
                          path: tuple[str | int, ...], inherited: OriginID) -> SourceUnitBodySyntax:
@@ -297,6 +335,18 @@ def build_source_program(
         for index, child_value in enumerate(body_values):
             phase = body_phase(child_value)
             child = root_child(child_value, guard, (*path, "body", index), inherited)
+            if phase is SourceUnitBodyPhase.GUARDED:
+                if not isinstance(child_value, GuardedSyntaxChoice):
+                    raise ValueError("guarded phase requires a syntax choice")
+                alternatives = tuple(
+                    SourceUnitBodyAlternativePhase(
+                        alternative.guard,
+                        tuple(body_phase(arm_item)
+                              for arm_item in alternative.items))
+                    for alternative in child_value.alternatives)
+                ordered.append(SourceUnitBodyItem(
+                    phase, child, alternatives))
+                continue
             ordered.append(SourceUnitBodyItem(phase, child))
             if phase is SourceUnitBodyPhase.SPECIFICATION:
                 spec_items.append(child)
@@ -390,7 +440,7 @@ def build_source_program(
                     alternative_items.append(root_child)
                 alternatives.append(SourceAlternative(
                     raw_alternative.arm_id, alternative.guard,
-                    tuple(alternative_items)))
+                    tuple(alternative_items), alternative.diagnostic))
             return SourceChoice(tuple(alternatives), item.continuation_key)
         if not is_dataclass(item) and not isinstance(item, ASTNode):
             raise TypeError(f"parser root is not registered syntax: {type(item).__name__}")
@@ -602,7 +652,12 @@ def _root_item_owner(item: SourceRootItem,
                      arm_owners: Mapping[ArmID, FileID]) -> FileID:
     if isinstance(item, SourceChild):
         return node_map[item.node_id].origin.file_id
-    owners = [arm_owners.get(alternative.arm_id)
+    def owner_for_arm(arm_id: SourceAlternativeID) -> FileID | None:
+        if isinstance(arm_id, MacroExpansionArmID):
+            return arm_id.invocation_origin.file_id
+        return arm_owners.get(arm_id)
+
+    owners = [owner_for_arm(alternative.arm_id)
               for alternative in item.alternatives]
     if not owners or any(owner is None for owner in owners):
         raise ValueError(
@@ -721,9 +776,14 @@ def _validate_syntax_value(value: SourceSyntaxValue, node_map: dict[NodeID, Sour
                           + value.contained_units + value.source_directives)
         if len(category_items) != len(set(category_items)):
             raise ValueError("SourceUnitBody child appears in more than one phase")
-        if len(value.source_order) != len(category_items):
+        if len(value.source_order) != len(set(item.child for item in value.source_order)):
+            raise ValueError("SourceUnitBody source order duplicates a child")
+        guarded_items = {item.child for item in value.source_order
+                         if item.phase is SourceUnitBodyPhase.GUARDED}
+        if len(value.source_order) != len(category_items) + len(guarded_items):
             raise ValueError("SourceUnitBody source order does not cover every child")
-        if {item.child for item in value.source_order} != set(category_items):
+        if {item.child for item in value.source_order} != (
+                set(category_items) | guarded_items):
             raise ValueError("SourceUnitBody source order disagrees with phase lists")
         phase_members = {
             SourceUnitBodyPhase.SPECIFICATION: set(value.specification_items),
@@ -732,8 +792,33 @@ def _validate_syntax_value(value: SourceSyntaxValue, node_map: dict[NodeID, Sour
             SourceUnitBodyPhase.SOURCE_DIRECTIVE: set(value.source_directives),
         }
         for ordered in value.source_order:
-            if ordered.child not in phase_members[ordered.phase]:
-                raise ValueError("SourceUnitBody item phase disagrees with its owner list")
+            if ordered.phase is SourceUnitBodyPhase.GUARDED:
+                if not isinstance(ordered.child, SourceChoice):
+                    raise ValueError("guarded body phase requires SourceChoice")
+                if len(ordered.alternative_phases) != len(ordered.child.alternatives):
+                    raise ValueError("guarded body phases do not cover each choice arm")
+                for alternative, phase in zip(
+                        ordered.child.alternatives, ordered.alternative_phases):
+                    if alternative.guard != phase.guard:
+                        raise ValueError("guarded body phase guard differs from choice arm")
+                    if len(alternative.items) != len(phase.item_phases):
+                        raise ValueError("guarded body phase does not cover arm item order")
+                    for arm_item, recorded_phase in zip(
+                            alternative.items, phase.item_phases):
+                        if not isinstance(arm_item, (SourceChild, SourceChoice)):
+                            raise ValueError(
+                                "guarded body alternative contains a non-root item")
+                        actual_phase = _unit_body_phase_for_root(arm_item, node_map)
+                        if recorded_phase is not actual_phase:
+                            raise ValueError(
+                                "guarded body phase does not match syntax item")
+                if ordered.child in category_items:
+                    raise ValueError("guarded SourceChoice duplicated in a phase list")
+            else:
+                if ordered.alternative_phases:
+                    raise ValueError("ordinary body item has guarded phase alternatives")
+                if ordered.child not in phase_members[ordered.phase]:
+                    raise ValueError("SourceUnitBody item phase disagrees with its owner list")
             _validate_root_syntax_item(ordered.child, node_map)
 
 
@@ -814,10 +899,12 @@ def source_program_from_data(data: dict[str, object]) -> SourceProgram:
     record_names = (
         "SourceProgram", "SourceFile", "SourceNode", "SourceField",
         "SourceChild", "SourceChoice", "SourceAlternative", "SourceToken",
+        "NoSourceDiagnostic", "SourceSyntaxDiagnostic",
         "SourceScalarValue", "SourceSequenceValue", "SourceMappingEntry",
         "SourceMappingValue", "NoSourceValue", "SourceActual",
         "NoActualKeyword", "ActualKeywordToken", "ExpressionActual",
-        "PercentValueActual", "SourceUnitBodyItem", "SourceUnitBodySyntax",
+        "PercentValueActual", "SourceUnitBodyAlternativePhase",
+        "SourceUnitBodyItem", "SourceUnitBodySyntax",
         "SourceEvent",
         "SourceEventDiagnostic", "SourceTextEvent", "SourceConditionalArmEvent",
         "SourceConditionalEndEvent", "SourceMacroDefineEvent", "SourceMacroUndefEvent",

@@ -166,27 +166,58 @@ def _parse_file_worker(finfo: dict) -> dict:
 
 
 def _guarded_syntax_program_to_data(program: GuardedSyntaxProgram) -> dict:
+    from dataclasses import fields, is_dataclass
+    from enum import Enum
     from src.ast_nodes import ast_node_to_dict
+
+    def convert_choice(item: GuardedSyntaxChoice) -> dict:
+        return {
+            "record": "GuardedSyntaxChoice",
+            "continuation_key": list(item.continuation_key),
+            "alternatives": [
+                {
+                    "record": "GuardedSyntaxAlternative",
+                    "guard": {
+                        "record": "GuardID",
+                        "expression_key": list(
+                            alternative.guard.expression_key),
+                    },
+                    "diagnostic": alternative.diagnostic,
+                    "items": [convert(child) for child in alternative.items],
+                }
+                for alternative in item.alternatives
+            ],
+        }
+
+    def convert_embedded(value: object) -> object:
+        if isinstance(value, GuardedSyntaxChoice):
+            return convert_choice(value)
+        if isinstance(value, (list, tuple)):
+            return [convert_embedded(child) for child in value]
+        if isinstance(value, dict):
+            return {key: convert_embedded(child) for key, child in value.items()}
+        if isinstance(value, Enum):
+            return value.value
+        if is_dataclass(value) or hasattr(value, "__dict__"):
+            source_fields = ({field.name: getattr(value, field.name)
+                             for field in fields(value)}
+                            if is_dataclass(value) else vars(value))
+            encoded: dict[str, object] = {}
+            if is_dataclass(value):
+                encoded["__type__"] = vars(value).get("__type__", type(value).__name__)
+            for key, child in source_fields.items():
+                if key == "node_type":
+                    if child is not None:
+                        encoded[key] = getattr(child, "value", child)
+                    continue
+                encoded[key] = convert_embedded(child)
+            return encoded
+        return ast_node_to_dict(value)
 
     def convert(item: object) -> object:
         if isinstance(item, GuardedSyntaxChoice):
-            return {
-                "record": "GuardedSyntaxChoice",
-                "continuation_key": list(item.continuation_key),
-                "alternatives": [
-                    {
-                        "record": "GuardedSyntaxAlternative",
-                        "guard": {
-                            "record": "GuardID",
-                            "expression_key": list(
-                                alternative.guard.expression_key),
-                        },
-                        "items": [convert(child) for child in alternative.items],
-                    }
-                    for alternative in item.alternatives
-                ],
-            }
-        return ast_node_to_dict(item)
+            return convert_choice(item)
+        return convert_embedded(item)
 
     return {
         "record": "GuardedSyntaxProgram",

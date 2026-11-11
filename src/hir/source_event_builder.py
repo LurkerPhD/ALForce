@@ -1004,7 +1004,8 @@ def source_event_bundle_from_data(data: dict[str, object]) -> SourceEventBundle:
         "SourceConditionalEndEvent", "SourceMacroDefineEvent",
         "SourceMacroUndefEvent", "SourceIncludeEvent",
         "GuardDomainSnapshot", "GuardAtomRecord", "GuardGroupRecord",
-        "SourceChild", "SourceAlternative", "SourceChoice", "SourceField",
+        "SourceChild", "SourceAlternative", "NoSourceDiagnostic",
+        "SourceSyntaxDiagnostic", "SourceChoice", "SourceField",
         "SourceNode", "SourceScalarValue", "SourceSequenceValue",
         "SourceMappingEntry", "SourceMappingValue", "NoSourceValue",
     )
@@ -1124,13 +1125,15 @@ def source_token_dag_from_data(data: dict[str, object]) -> SourceTokenDAG:
     from src.hir.semantic_values import GuardID
     from src.hir.source_model import (
         ArmID, GuardAtomRecord, GuardDomainSnapshot, GuardGroupRecord,
-        MacroEpochID, MacroExpansionArmID, SourceAlternative,
+        MacroEpochID, MacroExpansionArmID, NoSourceDiagnostic,
+        SourceAlternative, SourceSyntaxDiagnostic,
         SourceChoice, SourceMacroCandidateDiagnostic, SourceToken,
     )
 
     record_types: dict[str, type] = {
         cls.__name__: cls for cls in (
             SourceTokenDAG, SourceToken, SourceChoice, SourceAlternative,
+            NoSourceDiagnostic, SourceSyntaxDiagnostic,
             MacroEpochID, ArmID, MacroExpansionArmID,
             SourceMacroCandidateDiagnostic, GuardDomainSnapshot,
             GuardAtomRecord, GuardGroupRecord, GuardID,

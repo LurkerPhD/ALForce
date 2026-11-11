@@ -425,12 +425,20 @@ class SourceUnitBodyPhase(Enum):
     EXECUTION = "execution"
     CONTAINED_UNIT = "contained_unit"
     SOURCE_DIRECTIVE = "source_directive"
+    GUARDED = "guarded"
+
+
+@dataclass(frozen=True, slots=True)
+class SourceUnitBodyAlternativePhase:
+    guard: GuardID
+    item_phases: tuple[SourceUnitBodyPhase, ...]
 
 
 @dataclass(frozen=True, slots=True)
 class SourceUnitBodyItem:
     phase: SourceUnitBodyPhase
     child: "SourceRootItem"
+    alternative_phases: tuple[SourceUnitBodyAlternativePhase, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -456,10 +464,26 @@ class SourceChild:
 
 
 @dataclass(frozen=True, slots=True)
+class NoSourceDiagnostic:
+    """The source alternative parsed without a diagnostic."""
+
+
+@dataclass(frozen=True, slots=True)
+class SourceSyntaxDiagnostic:
+    """A parser diagnostic retained at its exact source origin."""
+    origin: OriginID
+    message: str
+
+
+SourceDiagnostic = NoSourceDiagnostic | SourceSyntaxDiagnostic
+
+
+@dataclass(frozen=True, slots=True)
 class SourceAlternative:
     arm_id: SourceAlternativeID
     guard: GuardID
     items: tuple[SourceItem, ...]
+    diagnostic: SourceDiagnostic = NoSourceDiagnostic()
 
 
 @dataclass(frozen=True, slots=True)

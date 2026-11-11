@@ -79,6 +79,7 @@ class ParserContinuation:
     scope_units: tuple[tuple[str, ASTNode], ...]
     errors: tuple[str, ...]
     diagnostics: tuple[Diagnostic, ...]
+    open_construct_stack: tuple[str, ...]
     production_closed: bool
 
 
@@ -195,6 +196,7 @@ class FortranParser(_ExprMixin):
         self.source_file = source_file
         self.errors: list = []  # non-fatal parse errors from error recovery
         self._production_closed = False
+        self._open_construct_stack: list[str] = []
         # Lazy import to avoid circular dependency
         if diagnostics is None:
             from src.diagnostics import DiagnosticCollector
@@ -258,6 +260,7 @@ class FortranParser(_ExprMixin):
             tuple(sorted(self._scope_units.items())),
             tuple(self.errors),
             tuple(deepcopy(self.diagnostics.diagnostics)),
+            tuple(self._open_construct_stack),
             self._production_closed,
         )
 
@@ -279,6 +282,7 @@ class FortranParser(_ExprMixin):
         self._pending_directives = list(checkpoint.pending_directives)
         self._scope_units = dict(checkpoint.scope_units)
         self.errors = list(checkpoint.errors)
+        self._open_construct_stack = list(checkpoint.open_construct_stack)
         self._production_closed = checkpoint.production_closed
         self.diagnostics = DiagnosticCollector(
             list(deepcopy(checkpoint.diagnostics)))
@@ -307,6 +311,13 @@ class FortranParser(_ExprMixin):
         low = name.lower()
         self._param_values[low] = value
         self._host_param_names.discard(low)
+
+    def _push_open_construct(self, name: str) -> None:
+        self._open_construct_stack.append(name)
+
+    def _pop_open_construct(self, name: str) -> None:
+        if self._open_construct_stack and self._open_construct_stack[-1] == name:
+            self._open_construct_stack.pop()
 
     def _param_value(self, name: str) -> Optional[int]:
         """The PARAMETER value *name* may be folded to at PARSE time, or None.
@@ -645,6 +656,7 @@ class FortranParser(_ExprMixin):
         self._param_values = {}
         self._host_param_names = set()
         self._namelist_groups = set()
+        self._open_construct_stack = []
         if hasattr(self, '_pending_decls'):
             self._pending_decls: List[ASTNode] = []
 
@@ -1523,6 +1535,7 @@ class FortranParser(_ExprMixin):
 
     def _parse_do_body(self, body: list, end_label: int = 0) -> None:
         """Parse a DO body until ENDDO/END DO or a labeled terminal statement."""
+        self._push_open_construct("DO")
         while self.peek().kind != TokenKind.EOF:
             self.skip_eol()
             if self.peek().kind == TokenKind.EOF:
@@ -1573,6 +1586,7 @@ class FortranParser(_ExprMixin):
                 # matches the outer loop's termination label).
                 stmt_label = getattr(stmt, 'label', 0) or 0
                 if end_label and (label == end_label or stmt_label == end_label):
+                    self._pop_open_construct("DO")
                     break
             else:
                 self.skip_to_eol()
@@ -1582,6 +1596,7 @@ class FortranParser(_ExprMixin):
         if self.match(TokenKind.KEYWORD, "ENDDO"):
             self.advance()
             self.skip_to_eol()
+            self._pop_open_construct("DO")
             return True
         if self.match(TokenKind.KEYWORD, "END"):
             next_val = (self._peek_next_value() or "").upper()
@@ -1589,6 +1604,7 @@ class FortranParser(_ExprMixin):
                 self.advance()
                 self.advance()
                 self.skip_to_eol()
+                self._pop_open_construct("DO")
                 return True
             if next_val == "=":
                 # END = expr — END is a statement keyword, not a reserved
@@ -8880,6 +8896,8 @@ class FortranParser(_ExprMixin):
             self.advance()  # consume IF after END
         if label_val:
             tgt_block.endif_label = label_val
+        if self._open_construct_stack and self._open_construct_stack[-1] == "IF":
+            self._open_construct_stack.pop()
 
     def _parse_if_statement(self, stmt_list: List[ASTNode]) -> None:
         """Parse one statement into ``stmt_list`` with its statement label."""
@@ -9013,6 +9031,7 @@ class FortranParser(_ExprMixin):
                 self.advance()
                 # Block IF: IF (cond) THEN ... [ELSEIF ...] [ELSE ...] ENDIF
                 if_block = IfBlock(condition=condition)
+                self._open_construct_stack.append("IF")
                 self._parse_block_if_body(if_block)
                 return if_block
             else:
@@ -9045,6 +9064,7 @@ class FortranParser(_ExprMixin):
         # separators, mirroring IF/DO construct bodies.
 
         select_node = SelectCase(expression=expr)
+        self._push_open_construct("SELECT")
         self._parse_select_branches(select_node)
         return select_node
 
@@ -9077,6 +9097,7 @@ class FortranParser(_ExprMixin):
         self.expect(TokenKind.DELIMITER, ")")
 
         node = SelectType(selector=selector, name=name, is_rank=is_rank)
+        self._push_open_construct("SELECT")
         self._parse_select_type_branches(node)
         return node
 
@@ -9098,6 +9119,7 @@ class FortranParser(_ExprMixin):
             if kw == "ENDSELECT":
                 self.advance()
                 self.skip_to_eol()
+                self._pop_open_construct("SELECT")
                 break
             if kw == "END":
                 save = self.pos
@@ -9106,6 +9128,7 @@ class FortranParser(_ExprMixin):
                         and self.peek().value.upper() == "SELECT"):
                     self.advance()
                     self.skip_to_eol()
+                    self._pop_open_construct("SELECT")
                     break
                 # A bare END belongs to the enclosing unit.
                 self.pos = save
@@ -9348,6 +9371,7 @@ class FortranParser(_ExprMixin):
                     self.advance()  # END
                     self.expect(TokenKind.KEYWORD, "SELECT")
                 self.skip_to_eol()
+                self._pop_open_construct("SELECT")
                 break
             else:
                 _bl, _cn, stmt = self._parse_body_stmt()
@@ -9382,6 +9406,7 @@ class FortranParser(_ExprMixin):
     def _parse_where_body(self, mask_expr: Any) -> WhereConstruct:
         """Parse a WHERE construct body until ``END WHERE`` (ELSEWHERE-aware)."""
         self.advance()  # consume EOL
+        self._push_open_construct("WHERE")
         node = WhereConstruct(mask_expr=mask_expr)
         in_elsewhere = False  # True when parsing an ELSEWHERE branch
         # Same liveness obligation as SELECT: the fall-through below can leave
@@ -9420,6 +9445,7 @@ class FortranParser(_ExprMixin):
                     # the program's second WHERE nested inside the first's
                     # ELSEWHERE (measured: gap_dg_where_1).
                     self.advance()
+                    self._pop_open_construct("WHERE")
                     break
                 if kw == "END":
                     saved = self.pos
@@ -9427,6 +9453,7 @@ class FortranParser(_ExprMixin):
                     if (self.peek().kind == TokenKind.KEYWORD
                             and self.peek().value.upper() == "WHERE"):
                         self.advance()  # consume WHERE
+                        self._pop_open_construct("WHERE")
                         break
                     self.pos = saved  # not END WHERE, restore
             # Parse a regular statement.
@@ -9524,6 +9551,7 @@ class FortranParser(_ExprMixin):
         self.skip_to_eol()
 
         stmts: List[ASTNode] = []
+        self._push_open_construct("ASSOCIATE")
         end_label = 0
         while self.peek().kind != TokenKind.EOF:
             self.skip_eol()
@@ -9550,6 +9578,7 @@ class FortranParser(_ExprMixin):
                 if kw == "ENDASSOCIATE":
                     self.advance()
                     self.skip_to_eol()
+                    self._pop_open_construct("ASSOCIATE")
                     break
                 if kw == "END":
                     save = self.pos
@@ -9557,6 +9586,7 @@ class FortranParser(_ExprMixin):
                     if self.match(TokenKind.KEYWORD, "ASSOCIATE"):
                         self.advance()
                         self.skip_to_eol()
+                        self._pop_open_construct("ASSOCIATE")
                         break
                     # Bare END — the enclosing unit's; leave it unconsumed.
                     self.pos = save
@@ -9620,6 +9650,7 @@ class FortranParser(_ExprMixin):
         IF/DO bodies (MYSTRAN LK1/L1A/LOADC.f03: EIG_PARAMS(:)%STATSUB_REF).
         """
         self.advance()  # consume BLOCK
+        self._push_open_construct("BLOCK")
         stmts: List[ASTNode] = []
         while self.peek().kind != TokenKind.EOF:
             self.skip_eol()
@@ -9635,6 +9666,7 @@ class FortranParser(_ExprMixin):
                         and self.peek().value.upper() == "BLOCK":
                     self.advance()
                     self.skip_to_eol()
+                    self._pop_open_construct("BLOCK")
                     break
                 self.pos = save
                 # A bare END here is an error in valid Fortran; stop parsing
@@ -9693,6 +9725,7 @@ class FortranParser(_ExprMixin):
     def _parse_forall_body(self, indices: Any, mask: Any) -> ASTNode:
         """Parse a FORALL construct body until ``END FORALL``."""
         self.advance()  # consume EOL
+        self._push_open_construct("FORALL")
         node = ForallConstruct(indices=indices, mask=mask)
 
         # Same liveness obligation as SELECT: the fall-through below can leave
@@ -9714,6 +9747,7 @@ class FortranParser(_ExprMixin):
                     if (self.peek().kind == TokenKind.KEYWORD
                             and self.peek().value.upper() == "FORALL"):
                         self.advance()  # consume FORALL
+                        self._pop_open_construct("FORALL")
                         break
                     else:
                         self.pos = saved  # not END FORALL, restore

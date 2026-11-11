@@ -1,23 +1,23 @@
-"""Consume normalized source-token DAGs with the existing Fortran grammar.
-
-The current resumable grammar boundary is a complete top-level production.
-Choices at that boundary are parsed as guarded alternatives, then their parser
-contexts must agree before the shared continuation is parsed once. Choices
-inside an active recursive production are diagnosed instead of being reduced
-to an active-build text selection.
-"""
+"""Consume normalized source-token DAGs with the existing Fortran grammar."""
 
 from __future__ import annotations
 
+from copy import deepcopy
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import TypeAlias
 
-from src.ast_nodes import ASTNode
+from src.ast_nodes import (
+    ASTNode, BlockData, Function, Module, Program, Submodule, Subroutine,
+)
 from src.hir.guards import GuardArena, Proof
 from src.hir.semantic_values import GuardID, OriginID, SourceID
 from src.hir.source_model import (
-    GuardDomainSnapshot, SourceChoice, SourceToken, SourceTokenDAG,
+    GuardDomainSnapshot, NoSourceDiagnostic, SourceChoice,
+    SourceSyntaxDiagnostic, SourceToken, SourceTokenDAG,
+    SourceUnitBodyPhase,
 )
+from src.diagnostics import DiagnosticSeverity
 from src.lexer.lexer import FortranLexer, Token, TokenKind
 from src.parser.parser import FortranParser, ParserContinuation, ParseError
 
@@ -26,6 +26,7 @@ from src.parser.parser import FortranParser, ParserContinuation, ParseError
 class GuardedSyntaxAlternative:
     guard: GuardID
     items: tuple["GuardedSyntaxItem", ...]
+    diagnostic: NoSourceDiagnostic | SourceSyntaxDiagnostic = NoSourceDiagnostic()
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +43,18 @@ class GuardedSyntaxProgram:
     source_id: SourceID
     items: tuple[GuardedSyntaxItem, ...]
     guard_domain: GuardDomainSnapshot
+
+
+ParserUnitNode: TypeAlias = Program | Subroutine | Function | BlockData | Module | Submodule
+
+
+@dataclass(frozen=True, slots=True)
+class _UnitParserWorkItem:
+    guard: GuardID
+    continuation: ParserContinuation
+    active_unit: ParserUnitNode
+    body_phase: SourceUnitBodyPhase
+    open_construct_stack: tuple[str, ...]
 
 
 class GuardedParseError(ValueError):
@@ -131,9 +144,299 @@ def parse_token_dag(
             suffix, end_checkpoints[0], inherited_guard)
         return (*prefix_ast, choice_node, *suffix_ast), final_checkpoint
 
+    # Unit-body choices use the existing unit and statement productions. The
+    # outer parser first consumes the common prefix, then the guarded driver
+    # resumes `_parse_remaining_into_body` from its exact parser checkpoint.
+    # This is deliberately separate from complete-unit choices below: an
+    # active unit is part of the continuation and is copied per guard.
+    first_choice = next((index for index, item in enumerate(dag.items)
+                         if isinstance(item, SourceChoice)), None)
+    if first_choice is not None:
+        prefix = dag.items[:first_choice]
+        prefix_tokens = _lex_source_tokens(
+            _require_tokens(prefix), source_path, free_format)
+        prefix_parser = FortranParser(prefix_tokens, source_path)
+        try:
+            prefix_units = prefix_parser.parse()
+        except ParseError as error:
+            choice = dag.items[first_choice]
+            assert isinstance(choice, SourceChoice)
+            origin = _first_origin(choice)
+            guard = choice.alternatives[0].guard
+            raise GuardedParseError(
+                "unsupported guarded choice inside an open grammar production "
+                f"at {origin.file_id.key[0]}:{origin.source_span.start_line}:"
+                f"{origin.source_span.start_column} under guard "
+                f"{guard.expression_key!r}: {error}") from error
+        checkpoint = prefix_parser.continuation_checkpoint()
+        prefix_errors = list(prefix_parser.errors)
+        prefix_errors.extend(
+            diagnostic.message for diagnostic in
+            prefix_parser.diagnostics.diagnostics
+            if diagnostic.severity is DiagnosticSeverity.ERROR)
+        if prefix_errors:
+            choice = dag.items[first_choice]
+            assert isinstance(choice, SourceChoice)
+            origin = _first_origin(choice)
+            guard = choice.alternatives[0].guard
+            raise GuardedParseError(
+                "parser prefix before guarded choice has diagnostics at "
+                f"{origin.file_id.key[0]}:{origin.source_span.start_line}:"
+                f"{origin.source_span.start_column} under guard "
+                f"{guard.expression_key!r}: {'; '.join(prefix_errors)}")
+        if checkpoint.open_construct_stack:
+            choice = dag.items[first_choice]
+            assert isinstance(choice, SourceChoice)
+            origin = _first_origin(choice)
+            guard = choice.alternatives[0].guard
+            raise GuardedParseError(
+                "unsupported guarded choice inside open construct "
+                f"{checkpoint.open_construct_stack!r} at "
+                f"{origin.file_id.key[0]}:{origin.source_span.start_line}:"
+                f"{origin.source_span.start_column} under guard "
+                f"{guard.expression_key!r}")
+        active_unit = next((item for item in reversed(prefix_units)
+                            if isinstance(item, (Program, Subroutine, Function,
+                                                 BlockData, Module, Submodule))
+                            and not checkpoint.production_closed), None)
+        if active_unit is not None:
+            parsed_unit, _checkpoint, trailing_units = _parse_unit_body_dag(
+                dag.items[first_choice:],
+                _make_unit_work_item(arena.true(), active_unit, checkpoint),
+                arena, source_path, free_format)
+            # The unit-body parser consumes through its END statement. Any
+            # remaining units must have been included in the same token
+            # segment, where the normal parser remains authoritative.
+            prefix_units = [item for item in prefix_units if item is not active_unit]
+            prefix_units.extend((parsed_unit, *trailing_units))
+            return GuardedSyntaxProgram(
+                dag.source_id, tuple(prefix_units), dag.guard_domain)
+
     parsed_items, _final_checkpoint = parse_items(
         dag.items, initial_checkpoint, arena.true())
     return GuardedSyntaxProgram(dag.source_id, parsed_items, dag.guard_domain)
+
+
+def _parse_unit_body_dag(
+    items: tuple[object, ...], work_item: _UnitParserWorkItem,
+    arena: GuardArena, source_path: str, free_format: bool,
+) -> tuple[ParserUnitNode, ParserContinuation, tuple[ASTNode, ...]]:
+    """Resume a unit body at statement boundaries and preserve guarded arms.
+
+    The parser continuation owns all grammar registries; `unit` owns the
+    mutable syntax accumulated so far. A choice forks both. Equal parser
+    contexts share the following source suffix, while different contexts
+    retain their guarded cursors and are compared for common syntax nodes.
+    """
+    unit = work_item.active_unit
+    checkpoint = work_item.continuation
+    inherited_guard = work_item.guard
+    if work_item.open_construct_stack != checkpoint.open_construct_stack:
+        raise GuardedParseError("parser work item construct stack is inconsistent")
+    choice_index = next((index for index, item in enumerate(items)
+                         if isinstance(item, SourceChoice)), None)
+    prefix = items if choice_index is None else items[:choice_index]
+    active = deepcopy(unit)
+    parser = FortranParser([], source_path)
+    parser.restore_continuation(replace(checkpoint, token_position=0))
+    if prefix:
+        parser.tokens = _lex_source_tokens(
+            _require_tokens(prefix), source_path, free_format)
+        parser.pos = 0
+        try:
+            if isinstance(active, (Module, Submodule)):
+                parser._parse_module_scope_body(active)
+            else:
+                parser._parse_remaining_into_body(_unit_body(active))
+        except ParseError as error:
+            raise GuardedParseError(str(error)) from error
+        if parser.errors:
+            raise GuardedParseError("; ".join(parser.errors))
+        trailing_units: tuple[ASTNode, ...] = ()
+        if parser._production_closed and parser.peek().kind is not TokenKind.EOF:
+            trailing_units = tuple(parser.parse())
+    else:
+        trailing_units = ()
+    current_checkpoint = parser.continuation_checkpoint()
+    if choice_index is None:
+        return active, current_checkpoint, trailing_units
+    if current_checkpoint.open_construct_stack:
+        choice = items[choice_index]
+        assert isinstance(choice, SourceChoice)
+        origin = _first_origin(choice)
+        raise GuardedParseError(
+            "unsupported guarded choice inside open construct "
+            f"{current_checkpoint.open_construct_stack!r} at "
+            f"{origin.file_id.key[0]}:{origin.source_span.start_line}:"
+            f"{origin.source_span.start_column} under guard "
+            f"{choice.alternatives[0].guard.expression_key!r}")
+
+    choice = items[choice_index]
+    assert isinstance(choice, SourceChoice)
+    suffix = items[choice_index + 1:]
+    base_body = list(_unit_body(active))
+    base_count = len(base_body)
+    branch_units: list[ParserUnitNode] = []
+    branch_checkpoints: list[ParserContinuation] = []
+    branch_guards: list[GuardID] = []
+    branch_diagnostics: list[NoSourceDiagnostic | SourceSyntaxDiagnostic] = []
+
+    for alternative in choice.alternatives:
+        branch_guard = arena.and_(inherited_guard, alternative.guard)
+        if arena.satisfiable(branch_guard) is Proof.NO:
+            continue
+        diagnostic: NoSourceDiagnostic | SourceSyntaxDiagnostic = NoSourceDiagnostic()
+        try:
+            branch_unit, branch_checkpoint, branch_trailing = _parse_unit_body_dag(
+                alternative.items,
+                _make_unit_work_item(branch_guard, active, current_checkpoint),
+                arena, source_path, free_format)
+            if branch_trailing:
+                raise GuardedParseError(
+                    "guarded unit-body arm closes its unit before the choice "
+                    "continuation; top-level alternatives must start at the "
+                    "unit boundary")
+        except GuardedParseError as error:
+            branch_unit = deepcopy(active)
+            branch_checkpoint = current_checkpoint
+            diagnostic = _arm_diagnostic(
+                error, alternative.items, choice, branch_guard)
+        branch_units.append(branch_unit)
+        branch_checkpoints.append(branch_checkpoint)
+        branch_guards.append(branch_guard)
+        branch_diagnostics.append(diagnostic)
+    if not branch_units:
+        raise GuardedParseError("source choice has no satisfiable alternative")
+
+    suffix_items: list[tuple[ASTNode, ...]] = []
+    divergent_trailing: list[tuple[ASTNode, ...]] = []
+    if suffix:
+        contexts_equal = all(
+            _checkpoint_context(item) == _checkpoint_context(branch_checkpoints[0])
+            for item in branch_checkpoints[1:])
+        if contexts_equal:
+            suffix_base = deepcopy(active)
+            suffix_base.body = list(base_body)
+            common_unit, common_checkpoint, common_trailing = _parse_unit_body_dag(
+                suffix, _make_unit_work_item(
+                    inherited_guard, suffix_base, branch_checkpoints[0]),
+                arena, source_path, free_format)
+            added = tuple(_unit_body(common_unit)[base_count:])
+            syntax_choice = GuardedSyntaxChoice(
+                choice.continuation_key,
+                tuple(GuardedSyntaxAlternative(
+                    guard,
+                    tuple(_unit_body(branch)[base_count:]), diagnostic)
+                    for guard, branch, diagnostic in zip(
+                        branch_guards, branch_units, branch_diagnostics)))
+            final_unit = deepcopy(active)
+            final_unit.body = [*base_body, syntax_choice, *added]
+            return final_unit, common_checkpoint, common_trailing
+        for branch, branch_checkpoint, branch_guard in zip(
+                branch_units, branch_checkpoints, branch_guards):
+            completed, _completed_checkpoint, completed_trailing = _parse_unit_body_dag(
+                suffix, _make_unit_work_item(
+                    branch_guard, branch, branch_checkpoint),
+                arena, source_path, free_format)
+            suffix_items.append(tuple(_unit_body(completed)[base_count:]))
+            divergent_trailing.append(completed_trailing)
+    else:
+        suffix_items = [() for _ in branch_units]
+
+    branch_deltas = [tuple(_unit_body(branch)[base_count:])
+                     for branch in branch_units]
+    if suffix:
+        branch_deltas = [(*delta, *tail)
+                         for delta, tail in zip(branch_deltas, suffix_items)]
+    common_suffix = _common_ast_suffix(branch_deltas)
+    alternatives = tuple(
+        GuardedSyntaxAlternative(guard, delta[:len(delta) - len(common_suffix)]
+                                 if common_suffix else delta, diagnostic)
+        for guard, delta, diagnostic in zip(
+            branch_guards, branch_deltas, branch_diagnostics))
+    syntax_choice = GuardedSyntaxChoice(choice.continuation_key, alternatives)
+    final_unit = deepcopy(active)
+    final_unit.body = [*base_body, syntax_choice, *common_suffix]
+    # The syntax retains all divergent guard contexts. After the containing
+    # unit closes, the next unit parser resets unit-local registries; retain a
+    # branch checkpoint only as the local continuation token.
+    if divergent_trailing:
+        canonical_trailing = divergent_trailing[0]
+        if any(not _ast_sequences_equal(canonical_trailing, other)
+               for other in divergent_trailing[1:]):
+            raise GuardedParseError(
+                "context-divergent unit arms leave different top-level syntax "
+                "after the shared unit boundary")
+    else:
+        canonical_trailing = trailing_units
+    return final_unit, branch_checkpoints[0], canonical_trailing
+
+
+def _common_ast_suffix(branches: Sequence[Sequence[object]]) -> tuple[object, ...]:
+    if not branches:
+        return ()
+    from src.ast_nodes import ast_node_to_dict
+
+    count = 0
+    shortest = min(len(branch) for branch in branches)
+    while count < shortest:
+        candidate = ast_node_to_dict(branches[0][-count - 1])
+        if any(ast_node_to_dict(branch[-count - 1]) != candidate
+               for branch in branches[1:]):
+            break
+        count += 1
+    return tuple(branches[0][len(branches[0]) - count:]) if count else ()
+
+
+def _ast_sequences_equal(left: tuple[object, ...], right: tuple[object, ...]) -> bool:
+    from src.ast_nodes import ast_node_to_dict
+    return tuple(ast_node_to_dict(item) for item in left) == tuple(
+        ast_node_to_dict(item) for item in right)
+
+
+def _make_unit_work_item(guard: GuardID, unit: ParserUnitNode,
+                         continuation: ParserContinuation) -> _UnitParserWorkItem:
+    body = getattr(unit, "body", ())
+    last = body[-1] if isinstance(body, list) and body else None
+    if isinstance(last, GuardedSyntaxChoice):
+        phase = SourceUnitBodyPhase.GUARDED
+    elif type(last).__name__ in {
+            "Declaration", "UseStmt", "DataStmt", "TypeDeclaration",
+            "StructureDeclaration", "InterfaceBlock"}:
+        phase = SourceUnitBodyPhase.SPECIFICATION
+    elif type(last).__name__ in {"CppDirective", "OmpDirective"}:
+        phase = SourceUnitBodyPhase.SOURCE_DIRECTIVE
+    elif last is None:
+        phase = SourceUnitBodyPhase.SPECIFICATION
+    else:
+        phase = SourceUnitBodyPhase.EXECUTION
+    return _UnitParserWorkItem(guard, continuation, unit, phase,
+                               continuation.open_construct_stack)
+
+
+def _arm_diagnostic(error: GuardedParseError, items: tuple[object, ...],
+                    choice: SourceChoice, guard: GuardID) -> SourceSyntaxDiagnostic:
+    origin = _first_item_origin(items) or _first_origin(choice)
+    del guard  # Guard identity is the enclosing alternative's typed field.
+    return SourceSyntaxDiagnostic(origin, str(error))
+
+
+def _unit_body(unit: ParserUnitNode) -> list[ASTNode]:
+    if isinstance(unit, (Program, Subroutine, Function, BlockData, Module, Submodule)):
+        return unit.body
+    raise GuardedParseError(f"{type(unit).__name__} has no resumable unit body")
+
+
+def _first_item_origin(items: tuple[object, ...]) -> OriginID | None:
+    for item in items:
+        if isinstance(item, SourceToken):
+            return item.origin
+        if isinstance(item, SourceChoice):
+            for alternative in item.alternatives:
+                origin = _first_item_origin(alternative.items)
+                if origin is not None:
+                    return origin
+    return None
 
 
 def _checkpoint_context(checkpoint: ParserContinuation) -> ParserContinuation:

@@ -335,10 +335,16 @@ class SourceMacroEnvironmentEvent:
                 raise ValueError("macro candidate disagrees with its candidate-set record")
 
 
+class SourceIncludeKind(Enum):
+    FORTRAN = "fortran-include"
+    CPP = "cpp-include"
+
+
 @dataclass(frozen=True, slots=True)
 class SourceIncludeEvent:
     included_file: FileID
     expansion_id: ExpansionID
+    kind: SourceIncludeKind
 
 
 SourceEventPayload = (

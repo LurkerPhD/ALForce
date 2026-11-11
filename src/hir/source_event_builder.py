@@ -7,7 +7,7 @@ import re
 import hashlib
 from dataclasses import dataclass, fields, is_dataclass, replace
 from enum import Enum
-from typing import Callable
+from typing import Callable, cast
 
 from src.hir.semantic_values import (
     ExpansionID, FileID, GuardID, OriginID, SourceID, SourceSpan,
@@ -45,6 +45,7 @@ from src.hir.source_model import (
     SourceMacroCandidateDiagnostic,
     SourceFile,
     SourceIncludeEvent,
+    SourceIncludeKind,
     SourceMacroDefineEvent,
     SourceMacroEnvironmentEvent,
     SourceMacroDefinitionValue,
@@ -382,14 +383,17 @@ def build_source_event_file(
             continue
 
         include_name: str | None = None
+        include_kind: SourceIncludeKind | None = None
         if body.lstrip().startswith("#"):
             include_match = re.match(r"^\s*#\s*include\s*[<\"]([^>\"]+)[>\"]", body, re.I)
             if include_match:
                 include_name = include_match.group(1)
+                include_kind = SourceIncludeKind.CPP
         elif body.lstrip().upper().startswith("INCLUDE "):
             include_match = re.search(r"['\"]([^'\"]+)['\"]", body, re.I)
             if include_match:
                 include_name = include_match.group(1)
+                include_kind = SourceIncludeKind.FORTRAN
         if include_name is not None and include_resolver is not None:
             resolved = include_resolver(include_name)
             if resolved is not None:
@@ -399,7 +403,9 @@ def build_source_event_file(
                 include_ordinals[include_key] = ordinal + 1
                 included_expansion = ExpansionID(
                     expansion, _identity_key(origin), ordinal)
-                payload = SourceIncludeEvent(included_file, included_expansion)
+                assert include_kind is not None
+                payload = SourceIncludeEvent(
+                    included_file, included_expansion, include_kind)
                 events.append(SourceEvent(origin, active_guard(), epoch, payload))
                 append_source_text(line, line_number, active_guard())
                 continue
@@ -632,14 +638,17 @@ class _RecursiveEventScan:
                 continue
 
             include_name: str | None = None
+            include_kind: SourceIncludeKind | None = None
             if body.lstrip().startswith("#"):
                 match = re.match(r"^\s*#\s*include\s*[<\"]([^>\"]+)[>\"]", body, re.I)
                 if match:
                     include_name = match.group(1)
+                    include_kind = SourceIncludeKind.CPP
             elif body.lstrip().upper().startswith("INCLUDE "):
                 match = re.search(r"['\"]([^'\"]+)['\"]", body, re.I)
                 if match:
                     include_name = match.group(1)
+                    include_kind = SourceIncludeKind.FORTRAN
             if include_name is not None:
                 resolved = self.include_resolver(include_name, canonical_path)
                 target = _file_id(resolved) if resolved is not None else FileID(
@@ -649,9 +658,10 @@ class _RecursiveEventScan:
                 self.include_ordinals[include_key] = ordinal + 1
                 child_expansion = ExpansionID(
                     expansion, _identity_key(origin), ordinal)
+                assert include_kind is not None
                 record.events.append(SourceEvent(
                     origin, active_guard(), self.epoch,
-                    SourceIncludeEvent(target, child_expansion),
+                    SourceIncludeEvent(target, child_expansion, include_kind),
                 ))
                 append_text(line, line_number, origin)
                 if resolved is None:
@@ -1019,7 +1029,7 @@ def token_dag_from_source_bundle(
         return SourceTokenDAG(bundle.source_id, (), (), bundle.guard_domain)
     arena = GuardArena.from_snapshot(bundle.guard_domain)
     files = {source_file.file_id: source_file for source_file in bundle.files}
-    flattened: list[SourceEvent] = []
+    flattened: list[SourceEvent | _IncludeBoundary] = []
 
     def visit(file_id: FileID, expansion: ExpansionID | None = None) -> None:
         source_file = files.get(file_id)
@@ -1035,7 +1045,15 @@ def token_dag_from_source_bundle(
                 continue
             if isinstance(event.payload, SourceIncludeEvent):
                 skipped_origins.add(event.origin)
+                boundary = _IncludeBoundary(
+                    True, event.origin, event.payload.included_file,
+                        event.payload.expansion_id, event.payload.kind,
+                        event.guard)
+                if event.payload.included_file in files:
+                    flattened.append(boundary)
                 visit(event.payload.included_file, event.payload.expansion_id)
+                if event.payload.included_file in files:
+                    flattened.append(replace(boundary, entering=False))
                 continue
             flattened.append(event)
 
@@ -1076,6 +1094,8 @@ class _NormalizationCursor:
     guard: GuardID
     normalizer: FixedFormNormalizerState | FreeFormNormalizerState
     physical_line: tuple[SourceToken, ...] = ()
+    include_stack: tuple[_IncludeNormalizationFrame, ...] = ()
+    pending_prefix: MappedFreeLogicalLine | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1094,8 +1114,31 @@ class _ForkedNormalizationCursor:
 _NormalizationState = _NormalizationCursor | _ForkedNormalizationCursor
 
 
+@dataclass(frozen=True, slots=True)
+class _IncludeBoundary:
+    entering: bool
+    include_origin: OriginID
+    included_file: FileID
+    expansion_id: ExpansionID
+    kind: SourceIncludeKind
+    guard: GuardID
+
+
+@dataclass(frozen=True, slots=True)
+class _IncludeNormalizationFrame:
+    include_origin: OriginID
+    included_file: FileID
+    expansion_id: ExpansionID
+    kind: SourceIncludeKind
+    guard: GuardID
+    caller_fixed_form: bool
+
+
+_NormalizationInputItem = SourceItem | _IncludeBoundary
+
+
 def _normalize_expanded_source_items(
-    items: tuple[SourceItem, ...], arena: GuardArena, *, fixed_form: bool,
+    items: tuple[_NormalizationInputItem, ...], arena: GuardArena, *, fixed_form: bool,
     fc: str, fpp: bool,
 ) -> tuple[SourceItem, ...]:
     """Normalize macro-expanded tokens while preserving guarded continuations."""
@@ -1139,7 +1182,8 @@ def _normalize_expanded_source_items(
             branch_guard = arena.and_(state.guard, guard)
             return _NormalizationCursor(
                 branch_guard, state.normalizer.fork(branch_guard),
-                state.physical_line)
+                state.physical_line, state.include_stack,
+                state.pending_prefix)
         return _ForkedNormalizationCursor(
             state.continuation_key,
             tuple(_NormalizationBranch(
@@ -1151,10 +1195,12 @@ def _normalize_expanded_source_items(
         if isinstance(state.normalizer, FixedFormNormalizerState):
             normalizer = state.normalizer
             return ("fixed", state.physical_line, normalizer.fc, normalizer.fpp,
-                    normalizer.pending_lines, normalizer.completed_lines)
+                    normalizer.pending_lines, normalizer.completed_lines,
+                    state.include_stack, state.pending_prefix)
         normalizer = state.normalizer
         return ("free", state.physical_line, normalizer.pending_text,
-                normalizer.pending_sources, normalizer.completed_lines)
+                normalizer.pending_sources, normalizer.completed_lines,
+                state.include_stack, state.pending_prefix)
 
     def collapse(
         key: tuple[str | int, ...], branches: tuple[_NormalizationBranch, ...],
@@ -1169,7 +1215,8 @@ def _normalize_expanded_source_items(
             cursor = concrete[0]
             return _NormalizationCursor(
                 guard, replace(cursor.normalizer, guard=guard),
-                cursor.physical_line)
+                cursor.physical_line, cursor.include_stack,
+                cursor.pending_prefix)
         return _ForkedNormalizationCursor(key, branches)
 
     def factor_branch_outputs(
@@ -1211,17 +1258,31 @@ def _normalize_expanded_source_items(
 
     def drain(cursor: _NormalizationCursor
               ) -> tuple[_NormalizationCursor, tuple[SourceItem, ...]]:
+        def render(lines):
+            prefix = cursor.pending_prefix
+            rendered: list[SourceItem] = []
+            for line in lines:
+                if prefix is not None:
+                    line = MappedFreeLogicalLine(
+                        prefix.text + line.text,
+                        (*prefix.character_sources, *line.character_sources))
+                    prefix = None
+                rendered.extend(line_items(line))
+            return prefix, tuple(rendered)
+
         if isinstance(cursor.normalizer, FixedFormNormalizerState):
             state = cursor.normalizer
             lines = state.completed_lines
+            prefix, items = render(lines)
             return replace(
-                cursor, normalizer=replace(state, completed_lines=())), tuple(
-                    item for line in lines for item in line_items(line))
+                cursor, normalizer=replace(state, completed_lines=()),
+                pending_prefix=prefix), items
         free_state = cursor.normalizer
         lines = free_state.completed_lines
+        prefix, items = render(lines)
         return replace(
-            cursor, normalizer=replace(free_state, completed_lines=())), tuple(
-                item for line in lines for item in line_items(line))
+            cursor, normalizer=replace(free_state, completed_lines=()),
+            pending_prefix=prefix), items
 
     def feed_line(
         cursor: _NormalizationCursor, line: tuple[SourceToken, ...],
@@ -1239,6 +1300,80 @@ def _normalize_expanded_source_items(
                 item for completed in flushed.lines for item in line_items(completed))
         cursor = replace(cursor, normalizer=cursor.normalizer.feed(line))
         return drain(cursor)
+
+    def apply_include_boundary(
+        state: _NormalizationState, boundary: _IncludeBoundary,
+    ) -> tuple[_NormalizationState, tuple[SourceItem, ...]]:
+        if isinstance(state, _ForkedNormalizationCursor):
+            branches: list[_NormalizationBranch] = []
+            outputs: list[tuple[SourceItem, ...]] = []
+            for branch in state.alternatives:
+                child_state, child_output = apply_include_boundary(
+                    branch.state, boundary)
+                branches.append(_NormalizationBranch(
+                    branch.arm_id, branch.guard, child_state))
+                outputs.append(child_output)
+            emitted = factor_branch_outputs(
+                tuple(branches), tuple(outputs), state.continuation_key)
+            return collapse(state.continuation_key, tuple(branches)), emitted
+
+        if boundary.entering:
+            frame = _IncludeNormalizationFrame(
+                boundary.include_origin, boundary.included_file,
+                boundary.expansion_id, boundary.kind, boundary.guard,
+                isinstance(state.normalizer, FixedFormNormalizerState))
+            return replace(state, include_stack=(*state.include_stack, frame)), ()
+
+        if not state.include_stack:
+            raise ValueError("include exit has no matching entry")
+        frame = state.include_stack[-1]
+        expected = (frame.include_origin, frame.included_file,
+                    frame.expansion_id, frame.kind, frame.guard)
+        actual = (boundary.include_origin, boundary.included_file,
+                  boundary.expansion_id, boundary.kind, boundary.guard)
+        if expected != actual:
+            raise ValueError("include exit does not match its entry identity")
+
+        output: list[SourceItem] = []
+        if state.physical_line:
+            state, emitted = feed_line(state, state.physical_line)
+            output.extend(emitted)
+            state = replace(state, physical_line=())
+
+        # Both include spellings are textual in the configured Flang-compatible
+        # path: the child inherits the caller's form, and source-form changes
+        # made inside it end at this file. SourceIncludeKind remains provenance.
+        child_is_fixed = isinstance(state.normalizer, FixedFormNormalizerState)
+        if child_is_fixed == frame.caller_fixed_form:
+            # Keep pending characters across a textual include. Flang's
+            # prescanner explicitly carries free-form continuation at both
+            # the INCLUDE line and the final included line.
+            return replace(
+                state, include_stack=state.include_stack[:-1]), tuple(output)
+
+        if (isinstance(state.normalizer, FreeFormNormalizerState)
+                and state.normalizer.pending_text):
+            # Flang carries an end-of-file free-form continuation across an
+            # include boundary, then restores the caller's source form. Keep
+            # the pending characters mapped and prefix the next logical line
+            # after it has been normalized in the caller's form.
+            pending = MappedFreeLogicalLine(
+                state.normalizer.pending_text,
+                state.normalizer.pending_sources)
+            restored = normalizer_for_form(
+                "fixed" if frame.caller_fixed_form else "free", state.guard)
+            return replace(
+                state, normalizer=restored,
+                include_stack=state.include_stack[:-1], pending_prefix=pending), tuple(output)
+        flushed = state.normalizer.finish()
+        restored = normalizer_for_form(
+            "fixed" if frame.caller_fixed_form else "free", state.guard)
+        next_state = replace(
+            state, normalizer=restored,
+            include_stack=state.include_stack[:-1])
+        output.extend(item for completed in flushed.lines
+                      for item in line_items(completed))
+        return next_state, tuple(output)
 
     def feed_token(
         state: _NormalizationState, token: SourceToken,
@@ -1289,16 +1424,33 @@ def _normalize_expanded_source_items(
             output.extend(emitted)
             state = replace(state, physical_line=())
         result = state.normalizer.finish()
-        output.extend(item for line in result.lines for item in line_items(line))
+        lines = result.lines
+        if state.pending_prefix is not None:
+            prefix = state.pending_prefix
+            if lines:
+                first, *remaining = lines
+                lines = (MappedFreeLogicalLine(
+                    prefix.text + first.text,
+                    (*prefix.character_sources, *first.character_sources)),
+                    *remaining)
+            else:
+                lines = (MappedFreeLogicalLine(
+                    prefix.text + "\n", (*prefix.character_sources, None)),)
+            state = replace(state, pending_prefix=None)
+        output.extend(item for line in lines for item in line_items(line))
         return state, tuple(output)
 
     def normalize_sequence(
-        sequence: tuple[SourceItem, ...], state: _NormalizationState,
+        sequence: tuple[_NormalizationInputItem, ...], state: _NormalizationState,
     ) -> tuple[tuple[SourceItem, ...], _NormalizationState]:
         output: list[SourceItem] = []
         for item in sequence:
             if isinstance(item, SourceToken):
                 state, emitted = feed_token(state, item)
+                output.extend(emitted)
+                continue
+            if isinstance(item, _IncludeBoundary):
+                state, emitted = apply_include_boundary(state, item)
                 output.extend(emitted)
                 continue
             if not isinstance(item, SourceChoice):
@@ -1324,7 +1476,8 @@ def _normalize_expanded_source_items(
                 branch_guard = arena.and_(state.guard, alternative.guard)
                 branch_state = fork(state, alternative.guard)
                 branch_items, branch_state = normalize_sequence(
-                    alternative.items, branch_state)
+                    cast(tuple[_NormalizationInputItem, ...],
+                         alternative.items), branch_state)
                 alternatives.append(SourceAlternative(
                     alternative.arm_id, branch_guard, branch_items))
                 branches.append(_NormalizationBranch(
@@ -1340,23 +1493,40 @@ def _normalize_expanded_source_items(
 
     output, state = normalize_sequence(items, initial_state(arena.true()))
     state, final_output = finish_state(state)
+    def validate_state(value: _NormalizationState) -> None:
+        if isinstance(value, _ForkedNormalizationCursor):
+            for branch in value.alternatives:
+                validate_state(branch.state)
+        elif value.include_stack:
+            raise ValueError("source normalization ended inside an include")
+
+    def validate_items(values: tuple[SourceItem, ...]) -> None:
+        for value in values:
+            if isinstance(value, _IncludeBoundary):
+                raise ValueError("internal include boundary escaped normalization")
+            if isinstance(value, SourceChoice):
+                for alternative in value.alternatives:
+                    validate_items(alternative.items)
+
+    validate_state(state)
+    validate_items((*output, *final_output))
     return (*output, *final_output)
 
 def _token_dag_from_events(
-    events: tuple[SourceEvent, ...],
+    events: tuple[SourceEvent | _IncludeBoundary, ...],
     snapshots: dict[MacroEpochID, MacroEpochSnapshot] | None = None,
     diagnostics: list[SourceMacroCandidateDiagnostic] | None = None,
     candidate_names: set[str] | None = None,
     candidate_universe_complete: bool = False,
     arena: GuardArena | None = None,
-) -> tuple[SourceItem, ...]:
+) -> tuple[_NormalizationInputItem, ...]:
     if arena is None:
         raise ValueError("token-DAG construction requires an authoritative GuardArena")
-    output: list[SourceItem] = []
-    output_stack: list[list[SourceItem]] = [output]
+    output: list[_NormalizationInputItem] = []
+    output_stack: list[list[_NormalizationInputItem]] = [output]
     choice_stack: list[dict[str, object]] = []
     directive_origins = {
-        event.origin for event in events
+        event.origin for event in events if isinstance(event, SourceEvent)
         if isinstance(event.payload, (SourceMacroDefineEvent,
                                       SourceMacroUndefEvent,
                                       SourceIncludeEvent))
@@ -1372,10 +1542,14 @@ def _token_dag_from_events(
         guard = frame["guard"]
         if not isinstance(guard, GuardID):
             raise TypeError("conditional alternative is missing a GuardID")
-        alternatives.append(SourceAlternative(arm_id, guard, tuple(items)))
+        alternatives.append(SourceAlternative(
+            arm_id, guard, cast(tuple[SourceItem, ...], tuple(items))))
         items.clear()
 
     for event in events:
+        if isinstance(event, _IncludeBoundary):
+            output_stack[-1].append(event)
+            continue
         payload = event.payload
         if isinstance(payload, SourceConditionalArmEvent):
             if payload.kind is ConditionalArmKind.IF:

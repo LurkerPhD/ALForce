@@ -706,25 +706,29 @@ class FixedFormNormalizerState:
     """Immutable pending fixed-form lines for one guarded source path."""
 
     guard: GuardID
+    fc: str = "gfortran"
+    fpp: bool = True
     pending_lines: Tuple[Tuple[SourceToken, ...], ...] = ()
     completed_lines: Tuple[MappedFixedLogicalLine, ...] = ()
 
     def fork(self, guard: GuardID) -> FixedFormNormalizerState:
         """Fork continuation state without sharing a mutable line buffer."""
         return FixedFormNormalizerState(
-            guard, self.pending_lines, self.completed_lines)
+            guard, self.fc, self.fpp, self.pending_lines, self.completed_lines)
 
     def feed(self, tokens: Tuple[SourceToken, ...]) -> FixedFormNormalizerState:
         text = "".join(token.spelling for token in tokens)
         if not _is_cpp_directive(text.rstrip("\r\n")):
             return FixedFormNormalizerState(
-                self.guard, (*self.pending_lines, tokens), self.completed_lines)
+                self.guard, self.fc, self.fpp,
+                (*self.pending_lines, tokens), self.completed_lines)
         flushed = self._flush_pending()
         source_map = tuple(token for token in tokens
                            for _character in token.spelling)
         directive = MappedFixedLogicalLine(text, source_map)
         return FixedFormNormalizerState(
-            self.guard, (), (*self.completed_lines, *flushed, directive))
+            self.guard, self.fc, self.fpp, (),
+            (*self.completed_lines, *flushed, directive))
 
     def finish(self) -> FixedFormNormalizationResult:
         return FixedFormNormalizationResult(
@@ -740,7 +744,7 @@ class FixedFormNormalizerState:
             for line in self.pending_lines
         ]
         normalized, source_maps = _join_fixed_format_mapped(
-            physical_text, physical_sources)
+            physical_text, physical_sources, fc=self.fc, fpp=self.fpp)
         return tuple(MappedFixedLogicalLine(
             text, tuple(cast(SourceToken | None, source)
                         for source in source_map))
@@ -753,16 +757,18 @@ class FixedFormNormalizerState:
     ) -> Tuple[FixedFormNormalizerState, ...]:
         """OR guards only when the complete normalization states match."""
         merged: Dict[
-            Tuple[Tuple[Tuple[SourceToken, ...], ...],
+            Tuple[str, bool, Tuple[Tuple[SourceToken, ...], ...],
                   Tuple[MappedFixedLogicalLine, ...]], GuardID,
         ] = {}
         for state in states:
-            key = (state.pending_lines, state.completed_lines)
+            key = (state.fc, state.fpp,
+                   state.pending_lines, state.completed_lines)
             previous = merged.get(key)
             merged[key] = (state.guard if previous is None
                            else arena.or_(previous, state.guard))
-        return tuple(FixedFormNormalizerState(guard, pending, completed)
-                     for (pending, completed), guard in merged.items())
+        return tuple(FixedFormNormalizerState(
+            guard, fc, fpp, pending, completed)
+                     for (fc, fpp, pending, completed), guard in merged.items())
 
 
 

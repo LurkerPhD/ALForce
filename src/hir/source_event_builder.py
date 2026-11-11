@@ -65,6 +65,7 @@ _LEXEME = re.compile(
     r"|(?:##|&&|\|\||<<|>>|<=|>=|==|!=|->|::)|.",
     re.DOTALL,
 )
+_SOURCE_FORM_DIRECTIVE = re.compile(r"^\s*!\s*dir\$\s*(fixed|free)\s*$", re.I)
 _DEFINE = re.compile(r"^\s*#\s*define\s+([A-Za-z_]\w*)(\(([^)]*)\))?(.*)$")
 _UNDEF = re.compile(r"^\s*#\s*undef\s+([A-Za-z_]\w*)\b")
 _CONDITIONAL = re.compile(r"^\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)$", re.I)
@@ -1104,6 +1105,13 @@ def _normalize_expanded_source_items(
             if fixed_form
             else FreeFormNormalizerState(guard))
 
+    def normalizer_for_form(
+        form: str, guard: GuardID,
+    ) -> FixedFormNormalizerState | FreeFormNormalizerState:
+        if form == "fixed":
+            return FixedFormNormalizerState(guard, fc=fc, fpp=fpp)
+        return FreeFormNormalizerState(guard)
+
     def line_items(line: MappedFixedLogicalLine | MappedFreeLogicalLine
                     ) -> tuple[SourceItem, ...]:
         mapped = line.character_sources
@@ -1218,6 +1226,17 @@ def _normalize_expanded_source_items(
     def feed_line(
         cursor: _NormalizationCursor, line: tuple[SourceToken, ...],
     ) -> tuple[_NormalizationCursor, tuple[SourceItem, ...]]:
+        line_text = "".join(token.spelling for token in line).rstrip("\r\n")
+        directive = _SOURCE_FORM_DIRECTIVE.fullmatch(line_text)
+        if directive is not None:
+            # A source-form directive controls the following physical lines;
+            # the directive itself is a compiler control, not Fortran input.
+            flushed = cursor.normalizer.finish()
+            next_state = replace(
+                cursor, normalizer=normalizer_for_form(
+                    directive.group(1).lower(), cursor.guard))
+            return next_state, tuple(
+                item for completed in flushed.lines for item in line_items(completed))
         cursor = replace(cursor, normalizer=cursor.normalizer.feed(line))
         return drain(cursor)
 

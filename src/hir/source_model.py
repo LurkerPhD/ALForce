@@ -5,9 +5,11 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
+import hashlib
 from types import MappingProxyType
 
 from src.hir.semantic_values import (
+    ExpansionID,
     FileID,
     GuardID,
     NodeID,
@@ -28,6 +30,17 @@ class ArmID:
     source_index: int
 
 
+@dataclass(frozen=True, slots=True)
+class MacroExpansionArmID:
+    invocation_origin: OriginID
+    macro_epoch: MacroEpochID
+    macro_name: str
+    alternative_ordinal: int
+
+
+SourceAlternativeID = ArmID | MacroExpansionArmID
+
+
 class ConditionalArmKind(Enum):
     IF = "if"
     ELIF = "elif"
@@ -37,6 +50,130 @@ class ConditionalArmKind(Enum):
 class MacroForm(Enum):
     OBJECT = "object"
     FUNCTION = "function"
+
+
+class MacroCandidateSourceKind(Enum):
+    COMPILE_COMMANDS = "compile_commands"
+    EXPLICIT_INPUT = "explicit_input"
+    UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True, slots=True)
+class MacroCandidateID:
+    source_id: SourceID
+    name: str
+    candidate_ordinal: int
+
+
+@dataclass(frozen=True, slots=True)
+class MacroCandidateSetID:
+    source_id: SourceID
+    candidate_set_ordinal: int
+    operations_digest: str
+
+
+@dataclass(frozen=True, slots=True)
+class ExternalMacroCandidateSet:
+    """Reversible identity for one external configuration selector arm."""
+
+    source_id: SourceID
+    candidate_set_id: MacroCandidateSetID
+    selector_guard: GuardID
+    operations: tuple[str, ...]
+    source_kind: MacroCandidateSourceKind
+    source_path: str
+    source_digest: str
+    candidate_universe_complete: bool
+
+    def __post_init__(self) -> None:
+        expected = hashlib.sha256(repr(self.operations).encode("utf-8")).hexdigest()
+        if self.candidate_set_id.source_id != self.source_id:
+            raise ValueError("candidate-set identity has a different SourceID")
+        if self.candidate_set_id.operations_digest != expected:
+            raise ValueError("candidate-set identity does not match its operations")
+
+
+@dataclass(frozen=True, slots=True)
+class ExternalMacroCandidate:
+    candidate_id: MacroCandidateID
+    name: str
+    form: MacroForm
+    parameter_names: tuple[str, ...]
+    replacement_tokens: tuple[str, ...]
+    candidate_set_id: MacroCandidateSetID
+    selector_guard: GuardID
+    defined: bool = True
+    source_kind: MacroCandidateSourceKind = MacroCandidateSourceKind.UNKNOWN
+    source_path: str = ""
+    source_digest: str = ""
+    candidate_universe_complete: bool = False
+    candidate_set_operations: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.candidate_id.source_id != self.candidate_set_id.source_id:
+            raise ValueError("macro candidate and candidate set have different SourceID")
+        expected = hashlib.sha256(
+            repr(self.candidate_set_operations).encode("utf-8")
+        ).hexdigest()
+        if self.candidate_set_id.operations_digest != expected:
+            raise ValueError("macro candidate operations differ from its set identity")
+
+
+@dataclass(frozen=True, slots=True)
+class SourceMacroDefinitionValue:
+    origin: OriginID
+    form: MacroForm
+    parameters: tuple[SourceToken, ...]
+    replacement: tuple[SourceToken, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ExternalMacroDefinitionValue:
+    candidate_id: MacroCandidateID
+    form: MacroForm
+    parameter_names: tuple[str, ...]
+    replacement_tokens: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ExternalMacroUndefinedValue:
+    candidate_id: MacroCandidateID
+
+
+@dataclass(frozen=True, slots=True)
+class UndefinedMacroValue:
+    origin: OriginID
+
+
+@dataclass(frozen=True, slots=True)
+class UnknownMacroValue:
+    environment_origin: OriginID
+    name: str
+
+
+MacroBindingValue = (
+    SourceMacroDefinitionValue | ExternalMacroDefinitionValue
+    | ExternalMacroUndefinedValue
+    | UndefinedMacroValue | UnknownMacroValue
+)
+
+
+@dataclass(frozen=True, slots=True)
+class GuardedMacroBinding:
+    guard: GuardID
+    value: MacroBindingValue
+
+
+@dataclass(frozen=True, slots=True)
+class GuardedMacroSlot:
+    name: str
+    bindings: tuple[GuardedMacroBinding, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class MacroEpochSnapshot:
+    epoch_id: MacroEpochID
+    slots: tuple[GuardedMacroSlot, ...]
 
 
 class SourceNodeKind(Enum):
@@ -108,7 +245,7 @@ class SourceChild:
 
 @dataclass(frozen=True, slots=True)
 class SourceAlternative:
-    arm_id: ArmID
+    arm_id: SourceAlternativeID
     guard: GuardID
     items: tuple[SourceItem, ...]
 
@@ -169,13 +306,44 @@ class SourceMacroUndefEvent:
 
 
 @dataclass(frozen=True, slots=True)
+class SourceMacroEnvironmentEvent:
+    candidates: tuple[ExternalMacroCandidate, ...]
+    candidate_universe_complete: bool = False
+    candidate_sets: tuple[ExternalMacroCandidateSet, ...] = ()
+
+    def __post_init__(self) -> None:
+        sets = {candidate_set.candidate_set_id: candidate_set
+                for candidate_set in self.candidate_sets}
+        if len(sets) != len(self.candidate_sets):
+            raise ValueError("duplicate external macro candidate-set identity")
+        if any(candidate_set.candidate_universe_complete
+               != self.candidate_universe_complete
+               for candidate_set in self.candidate_sets):
+            raise ValueError("candidate-set completeness disagrees with its environment")
+        for candidate in self.candidates:
+            candidate_set = sets.get(candidate.candidate_set_id)
+            if candidate_set is None:
+                raise ValueError("macro candidate has no candidate-set record")
+            if (candidate.selector_guard != candidate_set.selector_guard
+                    or candidate.candidate_set_operations != candidate_set.operations
+                    or candidate.source_kind is not candidate_set.source_kind
+                    or candidate.source_path != candidate_set.source_path
+                    or candidate.source_digest != candidate_set.source_digest
+                    or candidate.candidate_universe_complete
+                    != candidate_set.candidate_universe_complete):
+                raise ValueError("macro candidate disagrees with its candidate-set record")
+
+
+@dataclass(frozen=True, slots=True)
 class SourceIncludeEvent:
     included_file: FileID
+    expansion_id: ExpansionID
 
 
 SourceEventPayload = (
     SourceTextEvent | SourceConditionalArmEvent | SourceConditionalEndEvent
-    | SourceMacroDefineEvent | SourceMacroUndefEvent | SourceIncludeEvent
+    | SourceMacroDefineEvent | SourceMacroUndefEvent
+    | SourceMacroEnvironmentEvent | SourceIncludeEvent
 )
 
 
@@ -200,6 +368,37 @@ class SourceProgram:
     source_id: SourceID
     files: tuple[SourceFile, ...]
     nodes: tuple[SourceNode, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class SourceEventDiagnostic:
+    origin: OriginID
+    code: str
+    message: str
+
+
+@dataclass(frozen=True, slots=True)
+class SourceEventBundle:
+    source_id: SourceID
+    files: tuple[SourceFile, ...]
+    macro_epochs: tuple[MacroEpochSnapshot, ...]
+    diagnostics: tuple[SourceEventDiagnostic, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class SourceMacroCandidateDiagnostic:
+    origin: OriginID
+    guard: GuardID
+    macro_name: str
+    code: str
+    message: str
+
+
+@dataclass(frozen=True, slots=True)
+class SourceTokenDAG:
+    source_id: SourceID
+    items: tuple[SourceItem, ...]
+    diagnostics: tuple[SourceMacroCandidateDiagnostic, ...]
 
 
 SOURCE_NODE_REGISTRY = MappingProxyType({
@@ -252,6 +451,16 @@ SOURCE_NODE_REGISTRY = MappingProxyType({
     ),
 })
 
+SOURCE_EVENT_PAYLOAD_REGISTRY = frozenset({
+    SourceTextEvent,
+    SourceConditionalArmEvent,
+    SourceConditionalEndEvent,
+    SourceMacroDefineEvent,
+    SourceMacroUndefEvent,
+    SourceMacroEnvironmentEvent,
+    SourceIncludeEvent,
+})
+
 
 def validate_source_node_schema(node: SourceNode) -> None:
     """Reject missing, extra, or reordered syntax fields for a node kind."""
@@ -269,6 +478,22 @@ def validate_source_node_schema(node: SourceNode) -> None:
         )
 
 
+def validate_source_event_schema(event: SourceEvent) -> None:
+    if type(event.payload) not in SOURCE_EVENT_PAYLOAD_REGISTRY:
+        raise ValueError(
+            f"unregistered source event payload: {type(event.payload).__name__}"
+        )
+
+
+def validate_source_event_registry(
+    registry: frozenset[type], discovered_payloads: set[type],
+) -> None:
+    if registry != discovered_payloads:
+        missing = sorted(t.__name__ for t in discovered_payloads - registry)
+        stale = sorted(t.__name__ for t in registry - discovered_payloads)
+        raise ValueError(
+            f"source event registry mismatch: unregistered={missing}, stale={stale}"
+        )
 def validate_source_node_registry(
     registry: Mapping[SourceNodeKind, tuple[SourceFieldName, ...]],
     discovered_kinds: set[SourceNodeKind],

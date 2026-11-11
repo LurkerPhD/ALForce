@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Generic, TypeVar
+from typing import Generic, TypeAlias, TypeVar
+
+
+GuardExpressionPart: TypeAlias = str | int | tuple["GuardExpressionPart", ...]
 
 
 class EntityKind(Enum):
@@ -163,7 +166,7 @@ class ReferenceID:
 
 @dataclass(frozen=True, slots=True)
 class GuardID:
-    expression_key: tuple[str | int, ...]
+    expression_key: tuple[GuardExpressionPart, ...]
 
 
 @dataclass(frozen=True, slots=True)

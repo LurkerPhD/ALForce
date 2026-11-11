@@ -14,7 +14,7 @@ from src.pipeline_utils import (
     collect_fortran_files, is_free_format, file_sha256,
     ConfigError,
 )
-from src.compile_commands import FileCompileFlags, compile_command_map
+from src.compile_commands import FileCompileFlags, compile_command_maps
 
 
 def main() -> None:
@@ -98,11 +98,15 @@ def _build_manifest(paths: list, args: argparse.Namespace,
     # ``${TREE}``/``${CORPUS}`` mean": a protocol keeps them as placeholders
     # so it stays replayable, and the reader must be told or it refuses
     # rather than resolving one as a relative path.
-    cc_map: Dict[str, FileCompileFlags] = (
-        compile_command_map(Path(args.compile_commands),
-                            tree_root=getattr(args, 'compile_commands_tree_root', None),
-                            corpus_root=getattr(args, 'compile_commands_corpus_root', None))
-        if args.compile_commands else {})
+    cc_map: Dict[str, FileCompileFlags]
+    macro_candidates: Dict[str, tuple[dict[str, object], ...]]
+    if args.compile_commands:
+        cc_map, macro_candidates = compile_command_maps(
+            Path(args.compile_commands),
+            tree_root=getattr(args, 'compile_commands_tree_root', None),
+            corpus_root=getattr(args, 'compile_commands_corpus_root', None))
+    else:
+        cc_map, macro_candidates = {}, {}
     for i, fpath in enumerate(files):
         # The map's values are FileCompileFlags objects, but an entry may be
         # missing ({} from the .get default) — and `.as_dict()` is what turns
@@ -126,6 +130,18 @@ def _build_manifest(paths: list, args: argparse.Namespace,
         }
         if flags_dict:
             entry["flags"] = flags_dict
+        candidate_sets = macro_candidates.get(os.path.abspath(fpath), ())
+        if candidate_sets:
+            serialized_candidates: list[dict[str, object]] = []
+            for candidate in candidate_sets:
+                operations = candidate["operations"]
+                if (not isinstance(operations, tuple)
+                        or any(not isinstance(operation, str)
+                               for operation in operations)):
+                    raise ValueError("malformed compile-command macro candidate set")
+                serialized_candidates.append({
+                    **candidate, "operations": list(operations)})
+            entry["external_macro_candidate_sets"] = serialized_candidates
         manifest["files"].append(entry)
     return manifest
 

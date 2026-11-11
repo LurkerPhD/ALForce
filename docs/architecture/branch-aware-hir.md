@@ -73,6 +73,7 @@
 | ExpansionID | 调用者 expansion、include 源位置、该位置的源内序号 |
 | NodeID | OriginID、语法结构路径、同 span 内的字段/元素位置 |
 | MacroEpochID | 源事件身份及前驱宏环境；guarded 宏写操作均入事件链 |
+| MacroCandidateSetID | SourceID、候选配置源序号、完整宏操作集合摘要；一个 ID 只标识一个不可变候选配置集 |
 | ArmID | 条件组 OriginID 和源 arm 序号 |
 | GuardID | 条件 arena 中的规范表达式身份，关联 epoch/来源 |
 | ScopeID | FileID、父 ScopeID、scope 种类、建立节点 NodeID |
@@ -138,6 +139,10 @@ BoundProgram 的字段仅含 frozen/slots value、tuple、受控只读 ID 索引
 物理行先识别完整 CPP directive，directive 不受 Fortran 固定格式列裁剪。非 directive 的续行/引号/Hollerith normalization 状态沿各 guard 边传播，仅在状态相同处合流；不能先把互斥臂的物理行拼成一个 Fortran 逻辑行。该状态是源 normalization continuation，不是全局宏配置。规范化逻辑 token 带回原始 span/expansion，进入 Fortran production 时再使用原有 fixed/free 语法规则。
 
 每个宏槽保存 `(存在 guard, 对象/函数形式, 替换 token, epoch, Origin)`。define/undef 仅覆盖其活动域，兄弟域保留；条件合流产生 guarded 宏绑定。函数宏、token pasting、stringification 仅在受影响 token 区域展开；支持范围以已有源宏语法为下限，缺定义报告 Origin 和所缺输入。
+
+外部宏输入由 `ExternalMacroCandidateSet` 封存：每个配置臂都有稳定 `MacroCandidateSetID`、selector GuardID、完整有序 `-D/-U` 操作、来源种类/路径/摘要及 `candidate_universe_complete`。ID 由 source identity、配置序号和操作集合摘要组成。每个 `ExternalMacroCandidate` 引用该 ID，并保留其名字、形式、替换 token 和同一 selector；R1-B 可从 selector 反查唯一候选配置及来源，不能只留下合成布尔 atom。selector 两两互斥。只有调用方声明候选全集完整时，selector 才可被约束为覆盖配置域；完整全集允许且必须显式表示一个空操作集臂。全集不完整时，未覆盖域仍是 UnknownMacroValue，不能解释为未定义。`compile_commands.json` 仅证明文件中观察到的宏操作集合，不自动证明外部配置全集完整。
+
+若候选全集缺失/不完整，源层只对已识别的 syntax-macro 位置发 `InputMissing` 诊断；当前闭合的位置为声明前缀 `identifier :: ...`。其诊断携带 Origin、Guard、宏名和缺少的 candidate-set 输入。其它普通 Fortran 标识符不因全大写或未出现在候选表而被判为缺宏；后续 guarded parser 在其它 grammar 位置发现不能判定的语法宏时须按相同身份契约诊断。完整空候选全集表示唯一的空操作配置，不能与缺失输入合并。
 
 `defined(M)`、未定义、定义为 0、数值条件必须区分。宏数值运算采用固定目标的 CPP 整数宽度、signed/unsigned 和短路语义。不得把数值关系当互相独立的布尔名字。
 

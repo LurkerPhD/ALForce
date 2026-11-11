@@ -1,0 +1,1447 @@
+"""Build the lossless, typed source-event slice used by branch-aware R1."""
+
+from __future__ import annotations
+
+import os
+import re
+import hashlib
+from dataclasses import fields, is_dataclass
+from enum import Enum
+from typing import Callable
+
+from src.hir.semantic_values import (
+    ExpansionID, FileID, GuardID, OriginID, SourceID, SourceSpan,
+)
+from src.hir.guards import GuardArena, Proof
+from src.hir.source_model import (
+    ArmID,
+    ConditionalArmKind,
+    ExternalMacroCandidate,
+    ExternalMacroCandidateSet,
+    ExternalMacroDefinitionValue,
+    ExternalMacroUndefinedValue,
+    GuardedMacroBinding,
+    GuardedMacroSlot,
+    MacroCandidateID,
+    MacroCandidateSetID,
+    MacroCandidateSourceKind,
+    MacroEpochSnapshot,
+    MacroBindingValue,
+    MacroEpochID,
+    MacroExpansionArmID,
+    MacroForm,
+    SourceConditionalArmEvent,
+    SourceConditionalEndEvent,
+    SourceAlternative,
+    SourceChoice,
+    SourceEvent,
+    SourceEventBundle,
+    SourceEventDiagnostic,
+    SourceEventPayload,
+    SourceMacroCandidateDiagnostic,
+    SourceFile,
+    SourceIncludeEvent,
+    SourceMacroDefineEvent,
+    SourceMacroEnvironmentEvent,
+    SourceMacroDefinitionValue,
+    SourceMacroUndefEvent,
+    SourceTextEvent,
+    SourceToken,
+    SourceTokenDAG,
+    SourceItem,
+    UndefinedMacroValue,
+    UnknownMacroValue,
+)
+
+
+_LEXEME = re.compile(
+    r"\s+|(?:[A-Za-z_]\w*)|(?:\d+(?:\.\d*)?(?:[EeDd][+-]?\d+)?)"
+    r"|(?:'(?:(?:'')|[^'])*'|\"(?:(?:\"\")|[^\"])*\")"
+    r"|(?:##|&&|\|\||<<|>>|<=|>=|==|!=|->|::)|.",
+    re.DOTALL,
+)
+_DEFINE = re.compile(r"^\s*#\s*define\s+([A-Za-z_]\w*)(\(([^)]*)\))?(.*)$")
+_UNDEF = re.compile(r"^\s*#\s*undef\s+([A-Za-z_]\w*)\b")
+_CONDITIONAL = re.compile(r"^\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)$", re.I)
+
+
+class _MacroReplacementError(ValueError):
+    pass
+
+
+def _file_id(path: str) -> FileID:
+    # The source path identifies a file; generated/output paths never enter IDs.
+    return FileID((os.path.normcase(os.path.realpath(path)),))
+
+
+def _identity_key(value: object) -> tuple[str | int, ...]:
+    return (repr(value),)
+
+
+def _origin(file_id: FileID, expansion: ExpansionID, line: int,
+            start: int, end: int) -> OriginID:
+    return OriginID(file_id, SourceSpan(line, start, line, end), expansion)
+
+
+def external_macro_candidates_from_operation_sets(
+    source_id: SourceID,
+    operation_sets: tuple[tuple[str, ...], ...],
+    guard_arena: GuardArena,
+    *,
+    source_kind: MacroCandidateSourceKind = MacroCandidateSourceKind.UNKNOWN,
+    source_path: str = "",
+    source_digest: str = "",
+    candidate_universe_complete: bool = False,
+) -> tuple[ExternalMacroCandidate, ...]:
+    """Convert all observed build-command macro sets into guarded candidates.
+
+    Candidate guards are mutually exclusive, but they do not claim that the
+    observed compile database is a complete universe. Uncovered guard space
+    remains an explicit UnknownMacroValue when the environment is built.
+    """
+    candidate_sets = external_macro_candidate_sets_from_operation_sets(
+        source_id, operation_sets, guard_arena, source_kind=source_kind,
+        source_path=source_path, source_digest=source_digest,
+        candidate_universe_complete=candidate_universe_complete)
+    candidates: list[ExternalMacroCandidate] = []
+    operation_re = re.compile(
+        r"^-([DU])([A-Za-z_]\w*)(?:\(([^)]*)\))?(?:=(.*))?$", re.DOTALL)
+    for set_index, candidate_set in enumerate(candidate_sets):
+        operations = candidate_set.operations
+        selector = candidate_set.selector_guard
+        final: dict[str, tuple[bool, MacroForm, tuple[str, ...], tuple[str, ...]]] = {}
+        for operation in operations:
+            match = operation_re.fullmatch(operation)
+            if match is None:
+                continue
+            kind, name, parameter_text, replacement_text = match.groups()
+            if kind == "U":
+                final[name] = (False, MacroForm.OBJECT, (), ())
+                continue
+            form = MacroForm.FUNCTION if parameter_text is not None else MacroForm.OBJECT
+            parameters = tuple(
+                part.strip() for part in (parameter_text or "").split(",")
+                if part.strip()) if form is MacroForm.FUNCTION else ()
+            replacement = replacement_text if replacement_text is not None else "1"
+            replacement_tokens = tuple(spelling for spelling, _start, _end
+                                       in _lexemes(replacement))
+            final[name] = (True, form, parameters, replacement_tokens)
+        for name in sorted(final):
+            defined, form, parameters, replacement_tokens = final[name]
+            candidates.append(ExternalMacroCandidate(
+                MacroCandidateID(source_id, name, set_index), name, form,
+                parameters, replacement_tokens, candidate_set.candidate_set_id,
+                selector, defined,
+                source_kind, source_path, source_digest,
+                candidate_universe_complete, operations))
+    return tuple(candidates)
+
+
+def external_macro_candidate_sets_from_operation_sets(
+    source_id: SourceID,
+    operation_sets: tuple[tuple[str, ...], ...],
+    guard_arena: GuardArena,
+    *,
+    source_kind: MacroCandidateSourceKind = MacroCandidateSourceKind.UNKNOWN,
+    source_path: str = "",
+    source_digest: str = "",
+    candidate_universe_complete: bool = False,
+) -> tuple[ExternalMacroCandidateSet, ...]:
+    """Retain every selector arm, including an empty operation set."""
+    if candidate_universe_complete and not operation_sets:
+        # An explicitly complete empty definition universe still has one
+        # configuration: the configuration with no macro operations.
+        operation_sets = ((),)
+    labels = tuple(hashlib.sha256(repr(operations).encode("utf-8")).hexdigest()
+                   for operations in operation_sets)
+    set_ids = tuple(MacroCandidateSetID(source_id, index, labels[index])
+                    for index in range(len(operation_sets)))
+    selector_labels = tuple(
+        f"{set_id.candidate_set_ordinal}:{set_id.operations_digest}"
+        for set_id in set_ids)
+    selectors = guard_arena.exclusive_selectors(
+        _identity_key(source_id), _identity_key(source_id), selector_labels,
+        require_cover=candidate_universe_complete)
+    return tuple(
+        ExternalMacroCandidateSet(
+            source_id, set_ids[index], selector, operations, source_kind,
+            source_path, source_digest, candidate_universe_complete)
+        for index, (operations, selector) in enumerate(
+            zip(operation_sets, selectors, strict=True))
+    )
+
+
+def _candidate_sets_from_candidates(
+    candidates: tuple[ExternalMacroCandidate, ...],
+) -> tuple[ExternalMacroCandidateSet, ...]:
+    """Recover configuration selectors from candidate rows when supplied."""
+    by_selector: dict[GuardID, list[ExternalMacroCandidate]] = {}
+    for candidate in candidates:
+        by_selector.setdefault(candidate.selector_guard, []).append(candidate)
+    result: list[ExternalMacroCandidateSet] = []
+    for selector, rows in by_selector.items():
+        first = rows[0]
+        if any(
+            row.candidate_id.source_id != first.candidate_id.source_id
+            or row.candidate_set_operations != first.candidate_set_operations
+            or row.candidate_set_id != first.candidate_set_id
+            or row.source_kind is not first.source_kind
+            or row.source_path != first.source_path
+            or row.source_digest != first.source_digest
+            or row.candidate_universe_complete
+            != first.candidate_universe_complete
+            for row in rows[1:]
+        ):
+            raise ValueError("candidate rows disagree about their selector configuration")
+        result.append(ExternalMacroCandidateSet(
+            first.candidate_id.source_id, first.candidate_set_id, selector,
+            first.candidate_set_operations, first.source_kind,
+            first.source_path, first.source_digest,
+            first.candidate_universe_complete))
+    return tuple(result)
+
+
+def _resolve_candidate_sets(
+    candidates: tuple[ExternalMacroCandidate, ...],
+    candidate_sets: tuple[ExternalMacroCandidateSet, ...],
+    candidate_universe_complete: bool,
+    file_id: FileID,
+    arena: GuardArena,
+) -> tuple[ExternalMacroCandidateSet, ...]:
+    if candidate_sets:
+        return candidate_sets
+    if candidates:
+        return _candidate_sets_from_candidates(candidates)
+    if candidate_universe_complete:
+        return external_macro_candidate_sets_from_operation_sets(
+            SourceID(("source-file", *file_id.key)), ((),), arena,
+            candidate_universe_complete=True)
+    return ()
+
+
+def _lexemes(text: str) -> tuple[tuple[str, int, int], ...]:
+    return tuple((m.group(0), m.start() + 1, m.end() + 1)
+                 for m in _LEXEME.finditer(text))
+
+
+def _tokens(text: str, file_id: FileID, expansion: ExpansionID,
+            line: int, epoch: MacroEpochID) -> tuple[SourceToken, ...]:
+    return tuple(
+        SourceToken(spelling, _origin(file_id, expansion, line, start, end), epoch)
+        for spelling, start, end in _lexemes(text)
+    )
+
+
+class _ConditionalFrame:
+    __slots__ = ("origin", "source_index", "previous", "current")
+
+    def __init__(self, origin: OriginID, condition: GuardID):
+        self.origin = origin
+        self.source_index = 0
+        self.previous = [condition]
+        self.current = condition
+
+
+def build_source_event_file(
+    source_text: str,
+    source_path: str,
+    include_resolver: Callable[[str], str | None] | None = None,
+    guard_arena: GuardArena | None = None,
+    external_macro_candidates: tuple[ExternalMacroCandidate, ...] = (),
+    external_macro_candidate_universe_complete: bool = False,
+    external_macro_candidate_sets: tuple[ExternalMacroCandidateSet, ...] = (),
+) -> SourceFile:
+    """Retain raw source events before the legacy preprocessor transforms it.
+
+    This slice intentionally records all conditional arms and macro events.
+    It does not decide macro truth or expand tokens; those are later R1 stages.
+    """
+    arena = guard_arena or GuardArena()
+    file_id = _file_id(source_path)
+    candidate_sets = _resolve_candidate_sets(
+        external_macro_candidates, external_macro_candidate_sets,
+        external_macro_candidate_universe_complete, file_id, arena)
+    expansion = ExpansionID(None, ("root", *file_id.key), 0)
+    lines = source_text.splitlines(keepends=True)
+    if not lines:
+        lines = [""]
+    environment_origin = _origin(file_id, expansion, 0, 0, 0)
+    epoch = MacroEpochID(environment_origin, None)
+    frames: list[_ConditionalFrame] = []
+    events: list[SourceEvent] = [SourceEvent(
+        environment_origin, arena.true(), epoch,
+        SourceMacroEnvironmentEvent(
+            external_macro_candidates,
+            external_macro_candidate_universe_complete,
+            candidate_sets),
+    )]
+    origins: list[OriginID] = [environment_origin]
+    include_ordinals: dict[tuple[OriginID, FileID], int] = {}
+
+    def active_guard() -> GuardID:
+        if not frames:
+            return arena.true()
+        return arena.and_(*(frame.current for frame in frames))
+
+    def append_source_text(line_text: str, line_number: int,
+                           guard: GuardID) -> None:
+        tokens = _tokens(line_text, file_id, expansion, line_number, epoch)
+        events.append(SourceEvent(origin_for(line_number, line_text), guard,
+                                  epoch, SourceTextEvent(tokens)))
+
+    def origin_for(line_number: int, line_text: str) -> OriginID:
+        return _origin(file_id, expansion, line_number, 1,
+                       max(1, len(line_text.rstrip("\r\n")) + 1))
+
+    for line_number, line in enumerate(lines, 1):
+        payload: SourceEventPayload
+        body = line.rstrip("\r\n")
+        directive_match = _CONDITIONAL.match(body) if body.lstrip().startswith("#") else None
+        origin = _origin(file_id, expansion, line_number, 1, max(1, len(body) + 1))
+        origins.append(origin)
+        if directive_match:
+            directive = directive_match.group(1).lower()
+            tail = directive_match.group(2).strip()
+            if directive in {"if", "ifdef", "ifndef"}:
+                condition_tokens = _tokens(tail, file_id, expansion,
+                                           line_number, epoch)
+                if directive in {"ifdef", "ifndef"}:
+                    condition = arena.defined(
+                        _identity_key(origin), _identity_key(epoch),
+                        tail.split()[0] if tail.split() else "", None)
+                else:
+                    condition = arena.condition(
+                        _identity_key(origin), _identity_key(epoch),
+                        tuple(token.spelling for token in condition_tokens))
+                if directive == "ifndef":
+                    condition = arena.not_(condition)
+                frame = _ConditionalFrame(origin, condition)
+                frames.append(frame)
+                arm_id = ArmID(origin, 0)
+                payload = SourceConditionalArmEvent(
+                    arm_id, ConditionalArmKind.IF, condition_tokens)
+                events.append(SourceEvent(origin, active_guard(), epoch, payload))
+                append_source_text(line, line_number, active_guard())
+                continue
+            if directive in {"elif", "else"} and frames:
+                frame = frames[-1]
+                frame.source_index += 1
+                if directive == "elif":
+                    condition_tokens = _tokens(tail, file_id, expansion,
+                                               line_number, epoch)
+                    condition = arena.condition(
+                        _identity_key(origin), _identity_key(epoch),
+                        tuple(token.spelling for token in condition_tokens))
+                    frame.current = arena.and_(
+                        arena.not_(arena.or_(*frame.previous)), condition)
+                    frame.previous.append(condition)
+                    kind = ConditionalArmKind.ELIF
+                    cond_tokens = condition_tokens
+                else:
+                    frame.current = arena.not_(arena.or_(*frame.previous))
+                    kind = ConditionalArmKind.ELSE
+                    cond_tokens = ()
+                payload = SourceConditionalArmEvent(
+                    ArmID(frame.origin, frame.source_index), kind, cond_tokens)
+                events.append(SourceEvent(origin, active_guard(), epoch, payload))
+                append_source_text(line, line_number, active_guard())
+                continue
+            if directive == "endif" and frames:
+                frame = frames.pop()
+                payload = SourceConditionalEndEvent(frame.origin)
+                events.append(SourceEvent(origin, active_guard(), epoch, payload))
+                append_source_text(line, line_number, active_guard())
+                continue
+
+        define_match = _DEFINE.match(body)
+        if define_match:
+            name, function_form, parameter_text, replacement = define_match.groups()
+            form = MacroForm.FUNCTION if function_form is not None else MacroForm.OBJECT
+            parameters = _tokens(parameter_text or "", file_id, expansion,
+                                 line_number, epoch) if function_form else ()
+            repl = _tokens((replacement or "").lstrip(), file_id, expansion,
+                           line_number, epoch)
+            payload = SourceMacroDefineEvent(name, form, parameters, repl)
+            events.append(SourceEvent(origin, active_guard(), epoch, payload))
+            append_source_text(line, line_number, active_guard())
+            epoch = MacroEpochID(origin, epoch)
+            continue
+
+        undef_match = _UNDEF.match(body)
+        if undef_match:
+            payload = SourceMacroUndefEvent(undef_match.group(1))
+            events.append(SourceEvent(origin, active_guard(), epoch, payload))
+            append_source_text(line, line_number, active_guard())
+            epoch = MacroEpochID(origin, epoch)
+            continue
+
+        include_name: str | None = None
+        if body.lstrip().startswith("#"):
+            include_match = re.match(r"^\s*#\s*include\s*[<\"]([^>\"]+)[>\"]", body, re.I)
+            if include_match:
+                include_name = include_match.group(1)
+        elif body.lstrip().upper().startswith("INCLUDE "):
+            include_match = re.search(r"['\"]([^'\"]+)['\"]", body, re.I)
+            if include_match:
+                include_name = include_match.group(1)
+        if include_name is not None and include_resolver is not None:
+            resolved = include_resolver(include_name)
+            if resolved is not None:
+                included_file = _file_id(resolved)
+                include_key = (origin, included_file)
+                ordinal = include_ordinals.get(include_key, 0)
+                include_ordinals[include_key] = ordinal + 1
+                included_expansion = ExpansionID(
+                    expansion, _identity_key(origin), ordinal)
+                payload = SourceIncludeEvent(included_file, included_expansion)
+                events.append(SourceEvent(origin, active_guard(), epoch, payload))
+                append_source_text(line, line_number, active_guard())
+                continue
+
+        # Unknown directives stay as exact source text. Whitespace is retained
+        # as lexemes so later stages can reproduce fixed/free source spelling.
+        tokens = _tokens(line, file_id, expansion, line_number, epoch)
+        events.append(SourceEvent(origin, active_guard(), epoch,
+                                  SourceTextEvent(tokens)))
+
+    return SourceFile(file_id, tuple(origins), (), tuple(events))
+
+
+class _MutableSourceFile:
+    __slots__ = ("file_id", "origins", "events")
+
+    def __init__(self, file_id: FileID) -> None:
+        self.file_id = file_id
+        self.origins: list[OriginID] = []
+        self.events: list[SourceEvent] = []
+
+
+class _RecursiveEventScan:
+    _MAX_MACRO_EXPANSIONS = 128
+    def __init__(
+        self,
+        include_resolver: Callable[[str, str], str | None],
+        source_loader: Callable[[str], str | None],
+        external_macro_candidates: tuple[ExternalMacroCandidate, ...],
+        candidate_universe_complete: bool,
+        candidate_sets: tuple[ExternalMacroCandidateSet, ...],
+        arena: GuardArena,
+    ) -> None:
+        self.include_resolver = include_resolver
+        self.source_loader = source_loader
+        self.candidates = external_macro_candidates
+        self.candidate_universe_complete = candidate_universe_complete
+        self.candidate_sets = candidate_sets
+        self.arena = arena
+        self.epoch: MacroEpochID | None = None
+        self.environment_origin: OriginID | None = None
+        self.macro_slots: dict[str, tuple[GuardedMacroBinding, ...]] = {}
+        self.macro_epochs: list[MacroEpochSnapshot] = []
+        self.frames: list[_ConditionalFrame] = []
+        self.files: dict[FileID, _MutableSourceFile] = {}
+        self.file_order: list[FileID] = []
+        self.active_paths: set[str] = set()
+        self.include_ordinals: dict[tuple[ExpansionID, OriginID, FileID], int] = {}
+        self.diagnostics: list[SourceEventDiagnostic] = []
+        self.content_hashes: dict[FileID, str] = {}
+
+    def scan(self, text: str, path: str, expansion: ExpansionID,
+             root: bool = False) -> None:
+        canonical_path = os.path.realpath(path)
+        file_id = _file_id(path)
+        record = self.files.get(file_id)
+        if record is None:
+            record = _MutableSourceFile(file_id)
+            self.files[file_id] = record
+            self.file_order.append(file_id)
+        self.content_hashes[file_id] = hashlib.sha256(
+            text.encode("utf-8", errors="surrogateescape")).hexdigest()
+        if canonical_path in self.active_paths:
+            return
+        self.active_paths.add(canonical_path)
+        lines = text.splitlines(keepends=True) or [""]
+
+        if root:
+            environment_origin = _origin(file_id, expansion, 0, 0, 0)
+            self.environment_origin = environment_origin
+            self.epoch = MacroEpochID(environment_origin, None)
+            record.origins.append(environment_origin)
+            record.events.append(SourceEvent(
+                environment_origin, self.arena.true(), self.epoch,
+                SourceMacroEnvironmentEvent(
+                    self.candidates, self.candidate_universe_complete,
+                    self.candidate_sets),
+            ))
+            external_slots: dict[str, list[GuardedMacroBinding]] = {}
+            for candidate in self.candidates:
+                value: MacroBindingValue = (
+                    ExternalMacroDefinitionValue(
+                        candidate.candidate_id, candidate.form,
+                        candidate.parameter_names, candidate.replacement_tokens)
+                    if candidate.defined else
+                    ExternalMacroUndefinedValue(candidate.candidate_id)
+                )
+                external_slots.setdefault(candidate.name, []).append(
+                    GuardedMacroBinding(candidate.selector_guard, value))
+            self.macro_slots = {}
+            for name, bindings in external_slots.items():
+                covered = self.arena.or_(*(binding.guard for binding in bindings))
+                missing = self.arena.not_(covered)
+                slot_bindings = list(bindings)
+                if self.arena.satisfiable(missing) is not Proof.NO:
+                    slot_bindings.append(GuardedMacroBinding(
+                        missing, UnknownMacroValue(environment_origin, name)))
+                self.macro_slots[name] = tuple(slot_bindings)
+            self.macro_epochs.append(self._snapshot())
+        if self.epoch is None:
+            self.active_paths.remove(canonical_path)
+            raise ValueError("included source was scanned before the root macro epoch")
+
+        # An included file has its own directive-stack boundary. It may be
+        # expanded while the including file is inside a conditional, but its
+        # #endif directives cannot close the caller's group.
+        conditional_entry_depth = len(self.frames)
+
+        def active_guard() -> GuardID:
+            if not self.frames:
+                return self.arena.true()
+            return self.arena.and_(*(frame.current for frame in self.frames))
+
+        def append_text(line_text: str, line_number: int, origin: OriginID) -> None:
+            assert self.epoch is not None
+            record.events.append(SourceEvent(
+                origin, active_guard(), self.epoch,
+                SourceTextEvent(_tokens(line_text, file_id, expansion,
+                                         line_number, self.epoch)),
+            ))
+
+        for line_number, line in enumerate(lines, 1):
+            body = line.rstrip("\r\n")
+            origin = _origin(file_id, expansion, line_number, 1,
+                             max(1, len(body) + 1))
+            record.origins.append(origin)
+            directive_match = (_CONDITIONAL.match(body)
+                               if body.lstrip().startswith("#") else None)
+            if directive_match:
+                directive = directive_match.group(1).lower()
+                tail = directive_match.group(2).strip()
+                if directive in {"if", "ifdef", "ifndef"}:
+                    assert self.epoch is not None
+                    condition_tokens = _tokens(tail, file_id, expansion,
+                                               line_number, self.epoch)
+                    if directive in {"ifdef", "ifndef"}:
+                        condition = self._macro_defined_guard(
+                            tail.split()[0] if tail.split() else "", origin)
+                    else:
+                        condition = self._condition_guard(
+                            tuple(token.spelling for token in condition_tokens),
+                            origin)
+                    if directive == "ifndef":
+                        condition = self.arena.not_(condition)
+                    frame = _ConditionalFrame(origin, condition)
+                    self.frames.append(frame)
+                    record.events.append(SourceEvent(
+                        origin, active_guard(), self.epoch,
+                        SourceConditionalArmEvent(
+                            ArmID(origin, 0), ConditionalArmKind.IF,
+                            condition_tokens),
+                    ))
+                    append_text(line, line_number, origin)
+                    continue
+                if (directive in {"elif", "else"}
+                        and len(self.frames) > conditional_entry_depth):
+                    assert self.epoch is not None
+                    frame = self.frames[-1]
+                    frame.source_index += 1
+                    if directive == "elif":
+                        condition_tokens = _tokens(tail, file_id, expansion,
+                                                   line_number, self.epoch)
+                        condition = self._condition_guard(
+                            tuple(token.spelling for token in condition_tokens),
+                            origin)
+                        frame.current = self.arena.and_(
+                            self.arena.not_(self.arena.or_(*frame.previous)),
+                            condition)
+                        frame.previous.append(condition)
+                        arm_kind = ConditionalArmKind.ELIF
+                    else:
+                        frame.current = self.arena.not_(
+                            self.arena.or_(*frame.previous))
+                        condition_tokens = ()
+                        arm_kind = ConditionalArmKind.ELSE
+                    record.events.append(SourceEvent(
+                        origin, active_guard(), self.epoch,
+                        SourceConditionalArmEvent(
+                            ArmID(frame.origin, frame.source_index), arm_kind,
+                            condition_tokens),
+                    ))
+                    append_text(line, line_number, origin)
+                    continue
+                if directive == "endif" and len(self.frames) > conditional_entry_depth:
+                    frame = self.frames.pop()
+                    assert self.epoch is not None
+                    record.events.append(SourceEvent(
+                        origin, active_guard(), self.epoch,
+                        SourceConditionalEndEvent(frame.origin),
+                    ))
+                    append_text(line, line_number, origin)
+                    continue
+                if directive in {"elif", "else", "endif"}:
+                    self.diagnostics.append(SourceEventDiagnostic(
+                        origin, "SOURCE_CONDITIONAL_UNMATCHED_DIRECTIVE",
+                        f"#{directive} has no matching conditional group in this file"))
+
+            assert self.epoch is not None
+            define_match = _DEFINE.match(body)
+            if define_match:
+                name, function_form, parameter_text, replacement = define_match.groups()
+                payload = SourceMacroDefineEvent(
+                    name,
+                    MacroForm.FUNCTION if function_form is not None else MacroForm.OBJECT,
+                    _tokens(parameter_text or "", file_id, expansion,
+                            line_number, self.epoch) if function_form else (),
+                    _tokens((replacement or "").lstrip(), file_id, expansion,
+                            line_number, self.epoch),
+                )
+                record.events.append(SourceEvent(
+                    origin, active_guard(), self.epoch, payload))
+                append_text(line, line_number, origin)
+                self._advance_macro(
+                    origin, name, active_guard(),
+                    SourceMacroDefinitionValue(
+                        origin, payload.form, payload.parameters,
+                        payload.replacement))
+                continue
+
+            undef_match = _UNDEF.match(body)
+            if undef_match:
+                record.events.append(SourceEvent(
+                    origin, active_guard(), self.epoch,
+                    SourceMacroUndefEvent(undef_match.group(1)),
+                ))
+                append_text(line, line_number, origin)
+                self._advance_macro(
+                    origin, undef_match.group(1), active_guard(),
+                    UndefinedMacroValue(origin))
+                continue
+
+            include_name: str | None = None
+            if body.lstrip().startswith("#"):
+                match = re.match(r"^\s*#\s*include\s*[<\"]([^>\"]+)[>\"]", body, re.I)
+                if match:
+                    include_name = match.group(1)
+            elif body.lstrip().upper().startswith("INCLUDE "):
+                match = re.search(r"['\"]([^'\"]+)['\"]", body, re.I)
+                if match:
+                    include_name = match.group(1)
+            if include_name is not None:
+                resolved = self.include_resolver(include_name, canonical_path)
+                target = _file_id(resolved) if resolved is not None else FileID(
+                    ("unresolved-include", canonical_path, include_name))
+                include_key = (expansion, origin, target)
+                ordinal = self.include_ordinals.get(include_key, 0)
+                self.include_ordinals[include_key] = ordinal + 1
+                child_expansion = ExpansionID(
+                    expansion, _identity_key(origin), ordinal)
+                record.events.append(SourceEvent(
+                    origin, active_guard(), self.epoch,
+                    SourceIncludeEvent(target, child_expansion),
+                ))
+                append_text(line, line_number, origin)
+                if resolved is None:
+                    self.diagnostics.append(SourceEventDiagnostic(
+                        origin, "SOURCE_INCLUDE_NOT_FOUND",
+                        f"include file not found: {include_name}"))
+                    continue
+                child_text = self.source_loader(resolved)
+                if child_text is None:
+                    self.diagnostics.append(SourceEventDiagnostic(
+                        origin, "SOURCE_INCLUDE_UNREADABLE",
+                        f"include file could not be read: {resolved}"))
+                    continue
+                if os.path.realpath(resolved) in self.active_paths:
+                    self.diagnostics.append(SourceEventDiagnostic(
+                        origin, "SOURCE_INCLUDE_CYCLE",
+                        f"include cycle reaches: {resolved}"))
+                    continue
+                self.scan(child_text, resolved, child_expansion)
+                continue
+
+            record.events.append(SourceEvent(
+                origin, active_guard(), self.epoch,
+                SourceTextEvent(_tokens(line, file_id, expansion,
+                                         line_number, self.epoch)),
+            ))
+
+        if len(self.frames) > conditional_entry_depth:
+            for frame in self.frames[conditional_entry_depth:]:
+                self.diagnostics.append(SourceEventDiagnostic(
+                    frame.origin, "SOURCE_CONDITIONAL_UNTERMINATED",
+                    "conditional group has no matching #endif before file end"))
+            del self.frames[conditional_entry_depth:]
+        self.active_paths.remove(canonical_path)
+
+    def _snapshot(self) -> MacroEpochSnapshot:
+        assert self.epoch is not None
+        slots = tuple(GuardedMacroSlot(name, self.macro_slots[name])
+                      for name in sorted(self.macro_slots))
+        return MacroEpochSnapshot(self.epoch, slots)
+
+    def _environment_key(self) -> tuple[str | int, ...]:
+        if self.environment_origin is None:
+            raise ValueError("macro condition precedes the environment event")
+        return _identity_key(self.environment_origin)
+
+    def _macro_defined_guard(self, name: str, origin: OriginID) -> GuardID:
+        bindings = self.macro_slots.get(name)
+        if bindings is None:
+            return self.arena.macro_defined(self._environment_key(), name)
+        alternatives: list[GuardID] = []
+        for binding in bindings:
+            value = binding.value
+            if isinstance(value, UndefinedMacroValue):
+                continue
+            if isinstance(value, ExternalMacroUndefinedValue):
+                continue
+            if isinstance(value, UnknownMacroValue):
+                definition = self.arena.macro_defined(
+                    _identity_key(value.environment_origin), value.name)
+            else:
+                definition = self.arena.true()
+            alternatives.append(self.arena.and_(binding.guard, definition))
+        return self.arena.or_(*alternatives)
+
+    def _macro_truth_guard(self, name: str, origin: OriginID) -> GuardID:
+        bindings = self.macro_slots.get(name)
+        if bindings is None:
+            return self.arena.macro_truth(self._environment_key(), name)
+        alternatives: list[GuardID] = []
+        for binding in bindings:
+            value = binding.value
+            if isinstance(value, (UndefinedMacroValue, ExternalMacroUndefinedValue)):
+                continue
+            if isinstance(value, UnknownMacroValue):
+                truth = self.arena.macro_truth(
+                    _identity_key(value.environment_origin), value.name)
+            else:
+                if isinstance(value, SourceMacroDefinitionValue):
+                    token_spellings = tuple(
+                        source_token.spelling for source_token in value.replacement)
+                else:
+                    token_spellings = value.replacement_tokens
+                truth = self._replacement_truth(token_spellings, origin)
+            alternatives.append(self.arena.and_(binding.guard, truth))
+        return self.arena.or_(*alternatives)
+
+    def _replacement_truth(self, tokens: tuple[str, ...],
+                           origin: OriginID) -> GuardID:
+        return self._condition_guard(tokens, origin)
+
+    def _condition_guard(self, tokens: tuple[str, ...],
+                         origin: OriginID) -> GuardID:
+        text = "".join(tokens).strip()
+        defined = re.fullmatch(
+            r"defined\s*(?:\(\s*([A-Za-z_]\w*)\s*\)|([A-Za-z_]\w*))",
+            text)
+        if defined:
+            return self._macro_defined_guard(
+                defined.group(1) or defined.group(2), origin)
+        if re.fullmatch(r"[A-Za-z_]\w*", text):
+            return self._macro_truth_guard(text, origin)
+        comparison = re.fullmatch(
+            r"\(?\s*([A-Za-z_]\w*)\s*\)?\s*(==|!=)\s*0", text)
+        if comparison:
+            truth = self._macro_truth_guard(comparison.group(1), origin)
+            return truth if comparison.group(2) == "!=" else self.arena.not_(truth)
+        comparison = re.fullmatch(
+            r"0\s*(==|!=)\s*\(?\s*([A-Za-z_]\w*)\s*\)?", text)
+        if comparison:
+            truth = self._macro_truth_guard(comparison.group(2), origin)
+            return truth if comparison.group(1) == "!=" else self.arena.not_(truth)
+        if not re.search(r"\b[A-Za-z_]\w*\b", text):
+            return self.arena.condition(
+                _identity_key(origin), self._environment_key(), tokens, {})
+        # Expand source/external macro definitions against the current guarded
+        # epoch. Residual identifiers remain symbolic macro values in the
+        # arena, so `#define F FEATURE; #if F` is equivalent to `#if FEATURE`.
+        return self._expanded_condition(tokens, origin, (), 0)
+
+    @staticmethod
+    def _next_nonspace(tokens: tuple[str, ...], start: int) -> int:
+        while start < len(tokens) and tokens[start].isspace():
+            start += 1
+        return start
+
+    def _function_invocation(
+        self, tokens: tuple[str, ...], after_name: int,
+    ) -> tuple[int, tuple[tuple[str, ...], ...]] | None:
+        opening = self._next_nonspace(tokens, after_name)
+        if opening >= len(tokens) or tokens[opening] != "(":
+            return None
+        args: list[list[str]] = [[]]
+        depth = 0
+        for index in range(opening, len(tokens)):
+            token = tokens[index]
+            if token == "(":
+                depth += 1
+                if depth > 1:
+                    args[-1].append(token)
+            elif token == ")":
+                depth -= 1
+                if depth == 0:
+                    if len(args) == 1 and not "".join(args[0]).strip():
+                        args.clear()
+                    return index + 1, tuple(tuple(arg) for arg in args)
+                args[-1].append(token)
+            elif token == "," and depth == 1:
+                args.append([])
+            else:
+                args[-1].append(token)
+        return None
+
+    def _expanded_condition(
+        self, tokens: tuple[str, ...], origin: OriginID,
+        expansion_stack: tuple[str, ...], fuel: int,
+    ) -> GuardID:
+        if fuel > self._MAX_MACRO_EXPANSIONS:
+            return self.arena.unknown(
+                _identity_key(origin), self._environment_key(), tokens)
+        if "#" in tokens or "##" in tokens:
+            return self.arena.unknown(
+                _identity_key(origin), self._environment_key(), tokens)
+        for index, token in enumerate(tokens):
+            if not re.fullmatch(r"[A-Za-z_]\w*", token):
+                continue
+            preceding_nonspace = index - 1
+            while preceding_nonspace >= 0 and tokens[preceding_nonspace].isspace():
+                preceding_nonspace -= 1
+            if preceding_nonspace >= 0 and tokens[preceding_nonspace] == "defined":
+                continue
+            bindings = self.macro_slots.get(token)
+            if bindings is None:
+                continue
+            if token in expansion_stack:
+                return self.arena.unknown(
+                    _identity_key(origin), self._environment_key(), tokens)
+            branch_guards: list[GuardID] = []
+            for binding in bindings:
+                value = binding.value
+                if isinstance(value, UnknownMacroValue):
+                    replacement: tuple[str, ...] = (token,)
+                    consumed = index + 1
+                elif isinstance(value, (UndefinedMacroValue,
+                                        ExternalMacroUndefinedValue)):
+                    replacement = ("0",)
+                    consumed = index + 1
+                else:
+                    function_like = value.form is MacroForm.FUNCTION
+                    invocation = self._function_invocation(tokens, index + 1)
+                    if function_like and invocation is None:
+                        continue
+                    parameters = (
+                        tuple(p.spelling for p in value.parameters)
+                        if isinstance(value, SourceMacroDefinitionValue)
+                        else value.parameter_names
+                    )
+                    replacement_tokens = (
+                        tuple(p.spelling for p in value.replacement)
+                        if isinstance(value, SourceMacroDefinitionValue)
+                        else value.replacement_tokens
+                    )
+                    if function_like:
+                        assert invocation is not None
+                        consumed, arguments = invocation
+                        if len(arguments) != len(parameters):
+                            branch_guards.append(self.arena.and_(
+                                binding.guard,
+                                self.arena.unknown(
+                                    _identity_key(origin), self._environment_key(),
+                                    (token, "argument-count"))))
+                            continue
+                        substitutions = dict(zip(parameters, arguments, strict=True))
+                        replacement_parts: list[str] = []
+                        for part in replacement_tokens:
+                            if part in substitutions:
+                                replacement_parts.extend(substitutions[part])
+                            else:
+                                replacement_parts.append(part)
+                        replacement = tuple(replacement_parts)
+                    else:
+                        replacement = replacement_tokens
+                        consumed = index + 1
+                expanded = (*tokens[:index], *replacement, *tokens[consumed:])
+                condition = self._expanded_condition(
+                    tuple(expanded), origin, (*expansion_stack, token), fuel + 1)
+                branch_guards.append(self.arena.and_(binding.guard, condition))
+            if not branch_guards:
+                return self.arena.unknown(
+                    _identity_key(origin), self._environment_key(), tokens)
+            return self.arena.or_(*branch_guards)
+        return self.arena.condition(
+            _identity_key(origin), self._environment_key(), tokens, None)
+
+    def _advance_macro(self, origin: OriginID, name: str, guard: GuardID,
+                       value: MacroBindingValue) -> None:
+        assert self.epoch is not None
+        old_bindings = self.macro_slots.get(name)
+        if old_bindings is None:
+            if self.environment_origin is None:
+                raise ValueError("macro update precedes the source environment event")
+            old_bindings = (GuardedMacroBinding(
+                self.arena.true(), UnknownMacroValue(self.environment_origin, name)),)
+        remaining: list[GuardedMacroBinding] = []
+        outside_guard = self.arena.not_(guard)
+        for binding in old_bindings:
+            residual = self.arena.and_(binding.guard, outside_guard)
+            if self.arena.satisfiable(residual) is not Proof.NO:
+                remaining.append(GuardedMacroBinding(residual, binding.value))
+        if self.arena.satisfiable(guard) is not Proof.NO:
+            remaining.append(GuardedMacroBinding(guard, value))
+        self.macro_slots[name] = tuple(remaining)
+        predecessor = self.epoch
+        self.epoch = MacroEpochID(origin, predecessor)
+        self.macro_epochs.append(self._snapshot())
+
+
+def build_source_event_bundle(
+    source_text: str,
+    source_path: str,
+    include_resolver: Callable[[str, str], str | None],
+    source_loader: Callable[[str], str | None],
+    external_macro_candidates: tuple[ExternalMacroCandidate, ...] = (),
+    guard_arena: GuardArena | None = None,
+    external_macro_candidate_universe_complete: bool = False,
+    external_macro_candidate_sets: tuple[ExternalMacroCandidateSet, ...] = (),
+) -> SourceEventBundle:
+    arena = guard_arena or GuardArena()
+    root_file_id = _file_id(source_path)
+    candidate_sets = _resolve_candidate_sets(
+        external_macro_candidates, external_macro_candidate_sets,
+        external_macro_candidate_universe_complete, root_file_id, arena)
+    state = _RecursiveEventScan(
+        include_resolver, source_loader, external_macro_candidates,
+        external_macro_candidate_universe_complete,
+        candidate_sets, arena)
+    root_expansion = ExpansionID(None, ("root", *root_file_id.key), 0)
+    state.scan(source_text, source_path, root_expansion, root=True)
+    if state.frames:
+        frame = state.frames[-1]
+        state.diagnostics.append(SourceEventDiagnostic(
+            frame.origin, "SOURCE_CONDITIONAL_UNTERMINATED",
+            "conditional group has no matching #endif"))
+    files = tuple(
+        SourceFile(file_id, tuple(state.files[file_id].origins), (),
+                   tuple(state.files[file_id].events))
+        for file_id in state.file_order
+    )
+    identity = hashlib.sha256(repr((
+        root_file_id.key,
+        tuple((file_id.key, state.content_hashes[file_id])
+              for file_id in state.file_order),
+    )).encode("utf-8")).hexdigest()
+    return SourceEventBundle(
+        SourceID((identity,)), files, tuple(state.macro_epochs),
+        tuple(state.diagnostics))
+
+
+def source_event_file_to_data(source_file: SourceFile) -> dict:
+    """Serialize the typed source-event slice into pipeline JSON primitives."""
+    def convert(value: object) -> object:
+        if isinstance(value, Enum):
+            return value.value
+        if is_dataclass(value):
+            return {
+                "record": type(value).__name__,
+                **{field.name: convert(getattr(value, field.name))
+                   for field in fields(value)},
+            }
+        if isinstance(value, tuple):
+            return [convert(item) for item in value]
+        if value is None or isinstance(value, (str, int, float, bool)):
+            return value
+        raise TypeError(f"unsupported source-event value: {type(value).__name__}")
+
+    return convert(source_file)  # type: ignore[return-value]
+
+
+def source_event_bundle_to_data(bundle: SourceEventBundle) -> dict:
+    """Serialize a complete recursive include/event bundle for checkpoints."""
+    return source_event_file_to_data(bundle)  # type: ignore[arg-type,return-value]
+
+
+def source_text_from_event_file_data(data: dict) -> str:
+    """Reconstruct physical source from the authoritative ordered event stream."""
+    if data.get("record") != "SourceFile":
+        raise ValueError("parse input is not a SourceFile event record")
+    pieces: list[str] = []
+    for event in data.get("events", ()):
+        if event.get("record") != "SourceEvent":
+            raise ValueError("malformed source event record")
+        payload = event.get("payload", {})
+        if payload.get("record") != "SourceTextEvent":
+            continue
+        for token in payload.get("tokens", ()):
+            if token.get("record") != "SourceToken":
+                raise ValueError("malformed source token record")
+            pieces.append(token["spelling"])
+    return "".join(pieces)
+
+
+def token_dag_from_source_file(source_file: SourceFile) -> SourceTokenDAG:
+    """Turn conditional source events into a shared-suffix token DAG."""
+    return SourceTokenDAG(
+        SourceID(("source-file", *source_file.file_id.key)),
+        _token_dag_from_events(source_file.events), ())
+
+
+def token_dag_from_source_bundle(bundle: SourceEventBundle) -> SourceTokenDAG:
+    """Expand include edges into one guarded token DAG in source order."""
+    if not bundle.files:
+        return SourceTokenDAG(bundle.source_id, (), ())
+    files = {source_file.file_id: source_file for source_file in bundle.files}
+    flattened: list[SourceEvent] = []
+
+    def visit(file_id: FileID, expansion: ExpansionID | None = None) -> None:
+        source_file = files.get(file_id)
+        if source_file is None:
+            return
+        events = source_file.events
+        skipped_origins: set[OriginID] = set()
+        for event in events:
+            if expansion is not None and event.origin.expansion_id != expansion:
+                continue
+            if event.origin in skipped_origins:
+                skipped_origins.discard(event.origin)
+                continue
+            if isinstance(event.payload, SourceIncludeEvent):
+                skipped_origins.add(event.origin)
+                visit(event.payload.included_file, event.payload.expansion_id)
+                continue
+            flattened.append(event)
+
+    visit(bundle.files[0].file_id)
+    snapshots = {snapshot.epoch_id: snapshot for snapshot in bundle.macro_epochs}
+    environment = next((event.payload for event in bundle.files[0].events
+                        if isinstance(event.payload, SourceMacroEnvironmentEvent)), None)
+    candidates = environment.candidates if environment is not None else ()
+    candidate_names = {candidate.name for candidate in candidates}
+    candidate_universe_complete = (
+        environment.candidate_universe_complete
+        if environment is not None else False)
+    diagnostics: list[SourceMacroCandidateDiagnostic] = []
+    items = _token_dag_from_events(
+        tuple(flattened), snapshots, diagnostics, candidate_names,
+        candidate_universe_complete)
+    return SourceTokenDAG(bundle.source_id, items, tuple(diagnostics))
+
+
+def _token_dag_from_events(
+    events: tuple[SourceEvent, ...],
+    snapshots: dict[MacroEpochID, MacroEpochSnapshot] | None = None,
+    diagnostics: list[SourceMacroCandidateDiagnostic] | None = None,
+    candidate_names: set[str] | None = None,
+    candidate_universe_complete: bool = False,
+) -> tuple[SourceItem, ...]:
+    output: list[SourceItem] = []
+    output_stack: list[list[SourceItem]] = [output]
+    choice_stack: list[dict[str, object]] = []
+    directive_origins = {
+        event.origin for event in events
+        if isinstance(event.payload, (SourceMacroDefineEvent,
+                                      SourceMacroUndefEvent,
+                                      SourceIncludeEvent))
+    }
+
+    def finish_arm(frame: dict[str, object]) -> None:
+        arm_id = frame.get("arm_id")
+        if not isinstance(arm_id, ArmID):
+            return
+        alternatives = frame["alternatives"]
+        assert isinstance(alternatives, list)
+        items = output_stack[-1]
+        guard = frame["guard"]
+        if not isinstance(guard, GuardID):
+            raise TypeError("conditional alternative is missing a GuardID")
+        alternatives.append(SourceAlternative(arm_id, guard, tuple(items)))
+        items.clear()
+
+    for event in events:
+        payload = event.payload
+        if isinstance(payload, SourceConditionalArmEvent):
+            if payload.kind is ConditionalArmKind.IF:
+                frame: dict[str, object] = {
+                    "origin": payload.arm_id.conditional_origin,
+                    "alternatives": [],
+                    "arm_id": payload.arm_id,
+                    "guard": event.guard,
+                }
+                choice_stack.append(frame)
+                output_stack.append([])
+            else:
+                if not choice_stack:
+                    raise ValueError("conditional arm has no opening #if")
+                frame = choice_stack[-1]
+                finish_arm(frame)
+                frame["arm_id"] = payload.arm_id
+                frame["guard"] = event.guard
+            continue
+        if isinstance(payload, SourceConditionalEndEvent):
+            if not choice_stack:
+                raise ValueError("conditional end has no opening #if")
+            frame = choice_stack.pop()
+            finish_arm(frame)
+            branch_items = output_stack.pop()
+            assert not branch_items
+            parent_items = output_stack[-1]
+            alternatives = frame["alternatives"]
+            assert isinstance(alternatives, list)
+            origin = frame["origin"]
+            parent_items.append(SourceChoice(
+                tuple(alternatives),
+                ("after-conditional", *_identity_key(origin)),
+            ))
+            continue
+        if not isinstance(payload, SourceTextEvent):
+            continue
+        if event.origin in directive_origins:
+            continue
+        tokens = payload.tokens
+        first = next((token.spelling.strip() for token in tokens
+                      if token.spelling.strip()), "")
+        if first.startswith("#"):
+            continue
+        if snapshots is None:
+            output_stack[-1].extend(tokens)
+        else:
+            output_stack[-1].extend(_expand_macro_tokens(
+                tokens, event.guard, snapshots.get(event.macro_epoch),
+                diagnostics, candidate_names,
+                candidate_universe_complete))
+
+    if choice_stack:
+        raise ValueError("unterminated conditional source group")
+    return tuple(output)
+
+
+def _expand_macro_tokens(
+    tokens: tuple[SourceToken, ...], guard: GuardID,
+    snapshot: MacroEpochSnapshot | None,
+    diagnostics: list[SourceMacroCandidateDiagnostic] | None = None,
+    candidate_names: set[str] | None = None,
+    candidate_universe_complete: bool = False,
+) -> tuple[SourceItem, ...]:
+    """Expand guarded macro definitions without selecting a build variant."""
+    if snapshot is None:
+        return tokens
+    slots = {slot.name: slot.bindings for slot in snapshot.slots}
+    candidate_names = candidate_names or set()
+    guard_arena = GuardArena()
+
+    def invoke(tokens_to_scan: tuple[SourceToken, ...], start: int
+               ) -> tuple[int, tuple[tuple[SourceToken, ...], ...]] | None:
+        opening = start
+        while opening < len(tokens_to_scan) and tokens_to_scan[opening].spelling.isspace():
+            opening += 1
+        if opening >= len(tokens_to_scan) or tokens_to_scan[opening].spelling != "(":
+            return None
+        arguments: list[list[SourceToken]] = [[]]
+        depth = 0
+        for position in range(opening, len(tokens_to_scan)):
+            token = tokens_to_scan[position]
+            spelling = token.spelling
+            if spelling == "(":
+                depth += 1
+                if depth > 1:
+                    arguments[-1].append(token)
+            elif spelling == ")":
+                depth -= 1
+                if depth == 0:
+                    if (len(arguments) == 1
+                            and not "".join(t.spelling for t in arguments[0]).strip()):
+                        arguments.clear()
+                    return position + 1, tuple(tuple(arg) for arg in arguments)
+                arguments[-1].append(token)
+            elif spelling == "," and depth == 1:
+                arguments.append([])
+            else:
+                arguments[-1].append(token)
+        return None
+
+    def expand(items: tuple[SourceToken, ...], stack: tuple[str, ...],
+               active_guard: GuardID, depth: int) -> tuple[SourceItem, ...]:
+        if depth > 128:
+            if diagnostics is not None and items:
+                diagnostics.append(SourceMacroCandidateDiagnostic(
+                    items[0].origin, active_guard, stack[-1] if stack else "",
+                    "SOURCE_MACRO_EXPANSION_DEPTH",
+                    "macro rescan exceeded the bounded expansion depth"))
+            return items
+        for index, token in enumerate(items):
+            if not re.fullmatch(r"[A-Za-z_]\w*", token.spelling):
+                continue
+            bindings = slots.get(token.spelling)
+            if not bindings:
+                if (not candidate_universe_complete
+                        and _is_declaration_prefix_macro(items, index)
+                        and diagnostics is not None):
+                    diagnostic = SourceMacroCandidateDiagnostic(
+                        token.origin, active_guard, token.spelling,
+                        "SOURCE_MACRO_CANDIDATE_INPUT_MISSING",
+                        "an identifier occupies a declaration-prefix macro position, but the external macro candidate universe is absent or incomplete",
+                    )
+                    if diagnostic not in diagnostics:
+                        diagnostics.append(diagnostic)
+                continue
+            if token.spelling in stack:
+                if diagnostics is not None:
+                    diagnostics.append(SourceMacroCandidateDiagnostic(
+                        token.origin, active_guard, token.spelling,
+                        "SOURCE_MACRO_RECURSIVE_EXPANSION",
+                        "recursive macro token is disabled by the expansion stack and remains unexpanded"))
+                continue
+            alternatives: list[tuple[SourceAlternative, int]] = []
+            for ordinal, binding in enumerate(bindings):
+                branch_guard = guard_arena.and_(active_guard, binding.guard)
+                value = binding.value
+                replacement: tuple[SourceToken, ...]
+                if isinstance(value, (
+                        UndefinedMacroValue, ExternalMacroUndefinedValue,
+                        UnknownMacroValue)):
+                    replacement = (token,)
+                    consumed = index + 1
+                    if (isinstance(value, UnknownMacroValue)
+                            and token.spelling in candidate_names
+                            and not candidate_universe_complete
+                            and diagnostics is not None):
+                        diagnostic = SourceMacroCandidateDiagnostic(
+                            token.origin, branch_guard, token.spelling,
+                            "SOURCE_MACRO_CANDIDATES_INCOMPLETE",
+                            "compile metadata lists candidate definitions but does not declare a complete macro universe")
+                        if diagnostic not in diagnostics:
+                            diagnostics.append(diagnostic)
+                else:
+                    form = value.form
+                    if form is MacroForm.FUNCTION:
+                        call = invoke(items, index + 1)
+                        if call is None:
+                            continue
+                        consumed, actuals = call
+                        parameters = (
+                            tuple(parameter.spelling for parameter in value.parameters
+                                  if re.fullmatch(r"[A-Za-z_]\w*", parameter.spelling))
+                            if isinstance(value, SourceMacroDefinitionValue)
+                            else value.parameter_names
+                        )
+                        if len(parameters) != len(actuals):
+                            replacement = (token,)
+                            if diagnostics is not None:
+                                diagnostics.append(SourceMacroCandidateDiagnostic(
+                                    token.origin, branch_guard, token.spelling,
+                                    "SOURCE_MACRO_ARGUMENT_MISMATCH",
+                                    "function-like macro candidate and invocation have different arity"))
+                        else:
+                            replacement_parts = (
+                                value.replacement if isinstance(
+                                    value, SourceMacroDefinitionValue)
+                                else tuple(SourceToken(part, token.origin,
+                                                      token.macro_epoch)
+                                           for part in value.replacement_tokens)
+                            )
+                            actual_by_name = dict(zip(parameters, actuals, strict=True))
+                            try:
+                                replacement = _substitute_function_macro(
+                                    replacement_parts, actual_by_name, token)
+                            except _MacroReplacementError as exc:
+                                replacement = (token,)
+                                if diagnostics is not None:
+                                    diagnostics.append(SourceMacroCandidateDiagnostic(
+                                        token.origin, branch_guard, token.spelling,
+                                        "SOURCE_MACRO_REPLACEMENT_INVALID", str(exc)))
+                    else:
+                        replacement = (
+                            value.replacement if isinstance(
+                                value, SourceMacroDefinitionValue)
+                            else tuple(SourceToken(part, token.origin,
+                                                  token.macro_epoch)
+                                       for part in value.replacement_tokens)
+                        )
+                        consumed = index + 1
+                    expansion_key = (
+                        _identity_key(value.origin)
+                        if isinstance(value, SourceMacroDefinitionValue)
+                        else _identity_key(value.candidate_id)
+                        if isinstance(value, ExternalMacroDefinitionValue)
+                        else _identity_key(token.origin)
+                    )
+                    replacement = tuple(_macro_expansion_token(
+                        part, token, token.spelling, ordinal, expansion_key)
+                        for part in replacement)
+                if isinstance(value, (
+                        UndefinedMacroValue, ExternalMacroUndefinedValue,
+                        UnknownMacroValue)):
+                    nested_replacement: tuple[SourceItem, ...] = replacement
+                else:
+                    nested_replacement = expand(
+                        replacement, (*stack, token.spelling), branch_guard,
+                        depth + 1)
+                alternatives.append((SourceAlternative(
+                    MacroExpansionArmID(
+                        token.origin, token.macro_epoch, token.spelling, ordinal),
+                    branch_guard, nested_replacement), consumed))
+            if not alternatives:
+                continue
+            continuation_position = max(consumed for _alternative, consumed in alternatives)
+            completed_alternatives = tuple(
+                SourceAlternative(
+                    alternative.arm_id,
+                    alternative.guard,
+                    (*alternative.items,
+                     *items[consumed:continuation_position]),
+                )
+                for alternative, consumed in alternatives
+            )
+            suffix = expand(tuple(items[continuation_position:]), stack,
+                            active_guard, depth + 1)
+            if (len(completed_alternatives) == 1
+                    and completed_alternatives[0].guard == active_guard):
+                return (*items[:index], *completed_alternatives[0].items, *suffix)
+            choice = SourceChoice(
+                completed_alternatives,
+                ("macro-expansion", *_identity_key(token.origin),
+                 token.spelling))
+            return (*items[:index], choice, *suffix)
+        return items
+
+    return expand(tokens, (), guard, 0)
+
+
+_NON_MACRO_DECLARATION_PREFIXES = frozenset({
+    "integer", "real", "logical", "character", "complex", "type",
+    "class", "procedure", "double",
+})
+
+
+def _is_declaration_prefix_macro(tokens: tuple[SourceToken, ...], index: int) -> bool:
+    """Recognize the bounded `DECL :: name` syntax-macro position.
+
+    This deliberately does not classify arbitrary uppercase identifiers as
+    missing macros. Other grammar positions are owned by the parser-stage
+    syntax-macro diagnostic once the guarded parser consumes the token DAG.
+    """
+    token = tokens[index]
+    if token.spelling.lower() in _NON_MACRO_DECLARATION_PREFIXES:
+        return False
+    before = index - 1
+    while before >= 0 and tokens[before].spelling.isspace():
+        before -= 1
+    if before >= 0 and tokens[before].origin.source_span.start_line == token.origin.source_span.start_line:
+        return False
+    after = index + 1
+    while after < len(tokens) and tokens[after].spelling.isspace():
+        after += 1
+    return after < len(tokens) and tokens[after].spelling == "::"
+
+
+def _macro_expansion_token(
+    token: SourceToken, invocation: SourceToken, macro_name: str,
+    alternative_ordinal: int, definition_key: tuple[str | int, ...],
+) -> SourceToken:
+    invocation_origin = invocation.origin
+    expansion = ExpansionID(
+        invocation_origin.expansion_id,
+        ("macro", *definition_key, macro_name,
+         *_identity_key(invocation_origin)),
+        alternative_ordinal,
+    )
+    origin = OriginID(token.origin.file_id, token.origin.source_span, expansion)
+    return SourceToken(token.spelling, origin, invocation.macro_epoch)
+
+
+def _substitute_function_macro(
+    replacement: tuple[SourceToken, ...],
+    arguments: dict[str, tuple[SourceToken, ...]],
+    invocation: SourceToken,
+) -> tuple[SourceToken, ...]:
+    """Apply # and ## before the ordinary recursive macro rescan."""
+    placemarker = "\x00macro-placemarker"
+    substituted: list[SourceToken] = []
+    index = 0
+    while index < len(replacement):
+        token = replacement[index]
+        if token.spelling == "#":
+            parameter_index = index + 1
+            while (parameter_index < len(replacement)
+                   and replacement[parameter_index].spelling.isspace()):
+                parameter_index += 1
+            if parameter_index >= len(replacement):
+                raise _MacroReplacementError("# has no following macro parameter")
+            parameter = replacement[parameter_index].spelling
+            actual = arguments.get(parameter)
+            if actual is None:
+                raise _MacroReplacementError(
+                    "# operand is not a parameter of this function-like macro")
+            raw = "".join(part.spelling for part in actual).strip()
+            raw = re.sub(r"\s+", " ", raw)
+            escaped = raw.replace("\\", "\\\\").replace('"', '\\"')
+            substituted.append(SourceToken(
+                f'"{escaped}"', token.origin, invocation.macro_epoch))
+            index = parameter_index + 1
+            continue
+        if token.spelling in arguments:
+            actual = arguments[token.spelling]
+            previous = index - 1
+            while previous >= 0 and replacement[previous].spelling.isspace():
+                previous -= 1
+            following = index + 1
+            while (following < len(replacement)
+                   and replacement[following].spelling.isspace()):
+                following += 1
+            adjacent_to_paste = (
+                previous >= 0 and replacement[previous].spelling == "##"
+            ) or (
+                following < len(replacement)
+                and replacement[following].spelling == "##"
+            )
+            if not actual and adjacent_to_paste:
+                substituted.append(SourceToken(
+                    placemarker, token.origin, invocation.macro_epoch))
+            else:
+                substituted.extend(actual)
+        else:
+            substituted.append(token)
+        index += 1
+
+    paste_positions = [i for i, token in enumerate(substituted)
+                       if token.spelling == "##"]
+    while paste_positions:
+        paste = paste_positions[0]
+        left = paste - 1
+        while left >= 0 and substituted[left].spelling.isspace():
+            left -= 1
+        right = paste + 1
+        while right < len(substituted) and substituted[right].spelling.isspace():
+            right += 1
+        if left < 0 or right >= len(substituted):
+            raise _MacroReplacementError("## must have a token on both sides")
+        left_spelling = substituted[left].spelling
+        right_spelling = substituted[right].spelling
+        if left_spelling == placemarker and right_spelling == placemarker:
+            spelling = placemarker
+        elif left_spelling == placemarker:
+            spelling = right_spelling
+        elif right_spelling == placemarker:
+            spelling = left_spelling
+        else:
+            spelling = left_spelling + right_spelling
+        pasted_tokens = tuple(part for part, _start, _end in _lexemes(spelling)
+                              if not part.isspace())
+        if (spelling != placemarker
+                and (len(pasted_tokens) != 1 or pasted_tokens[0] != spelling)):
+            raise _MacroReplacementError(
+                f"## does not form exactly one preprocessing token: {spelling!r}")
+        pasted = SourceToken(spelling, substituted[left].origin,
+                             invocation.macro_epoch)
+        substituted[left:right + 1] = [pasted]
+        paste_positions = [i for i, token in enumerate(substituted)
+                           if token.spelling == "##"]
+    return tuple(token for token in substituted if token.spelling != placemarker)

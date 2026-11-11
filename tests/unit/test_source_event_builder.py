@@ -11,6 +11,8 @@ from src.hir.source_event_builder import (
     external_macro_candidate_sets_from_operation_sets,
     source_event_bundle_to_data,
     source_event_file_to_data,
+    source_token_dag_from_data,
+    source_token_dag_to_data,
     source_text_from_event_file_data,
     token_dag_from_source_file,
     token_dag_from_source_bundle,
@@ -1005,3 +1007,15 @@ def test_include_event_kind_survives_bundle_serialization():
 
     assert kinds == [SourceIncludeKind.CPP, SourceIncludeKind.FORTRAN]
     assert encoded_kinds == ["cpp-include", "fortran-include"]
+
+
+def test_source_token_dag_round_trip_preserves_guard_domain_and_choices():
+    source = "#if FEATURE\ninteger left\n#else\nreal right\n#endif\n"
+    source_file = build_source_event_file(source, "/src/dag-roundtrip.F90")
+    dag = token_dag_from_source_file(source_file)
+
+    restored = source_token_dag_from_data(source_token_dag_to_data(dag))
+
+    assert restored == dag
+    assert restored.guard_domain == dag.guard_domain
+    assert any(isinstance(item, SourceChoice) for item in restored.items)

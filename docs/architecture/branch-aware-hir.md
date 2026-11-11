@@ -72,7 +72,7 @@
 | OriginID | FileID、源 span、include 调用链；重复展开有不同 ExpansionID |
 | ExpansionID | 调用者 expansion、include 源位置、该位置的源内序号 |
 | NodeID | OriginID、语法结构路径、同 span 内的字段/元素位置 |
-| MacroEpochID | 源事件身份及前驱宏环境；guarded 宏写操作均入事件链 |
+| MacroEpochID | 完整 event OriginID 与平坦 predecessor anchor；epoch owner 内按源序证明 root/ordinal/前驱关系 |
 | MacroCandidateSetID | SourceID、候选配置源序号、完整宏操作集合摘要；一个 ID 只标识一个不可变候选配置集 |
 | ArmID | 条件组 OriginID 和源 arm 序号 |
 | GuardID | 条件 arena 中的规范表达式身份，关联 epoch/来源 |
@@ -168,6 +168,22 @@ GuardArena 的 public 操作：`and/or/not/restrict/implies/disjoint/equivalent/
 
 相同拼写的宏条件跨 epoch 不自动等价。selector 来源绑定 SourceEvent/ArmID/epoch。新 selector 用项目私有前缀，经整个输入与外部宏域查重；编码以结构身份确定，碰撞确定性换名。生成物不得使用 C++ 实现保留标识符。
 
+### 4.1.1 R1-C3d：epoch DAG 与闭合 checkpoint
+
+`MacroEpochAnchor(root_origin: OriginID, ordinal: NonNegativeOrdinal)` is a source-owner-local reference to an ordered epoch. `MacroEpochID(event_origin: OriginID, predecessor: MacroEpochAnchor|None)` retains the complete event identity; its own anchor is derived as root/0 for the environment event, or predecessor.root/(predecessor.ordinal+1). The predecessor is no longer a recursively embedded MacroEpochID. Ordinal alone is not an identity: the full root/event OriginIDs, source-owner scope and ordered predecessor relation are checked against the canonical epoch registry. Hashing or printing a token's epoch must not traverse the history. No truncated digest replaces the retained structural identity.
+
+`MacroEpochSnapshot(epoch_id, updates: tuple[GuardedMacroSlot,...])` is the canonical **delta** record, despite its historical class name. The initial environment lists its initial slots; each subsequent define/undef event records its touched slot after the shared guard-local update algorithm. It is not a complete `slots` map, and no consumer may interpret it as one. `SourceMacroEnvironmentIndex` derives a per-name index of update ordinals and bindings; lookup validates the full epoch identity and selects the latest applicable source update by ordinal. It does not recursively walk or rebuild historical whole environments per token. The scanner's live current environment remains its producer state, not another persisted authority. Unknown external-candidate domains and binding order remain explicit. Real guard-dependent updates may change all prior residual bindings; their actual edge growth must be counted, not misreported as linear merely because epoch IDs are flat.
+
+`SourceFile` now retains `source_id`, the owner's complete ordered `epoch_ids` registry, and `expansion_entries: tuple[SourceExpansionEntry(expansion_id, entry_epoch),...]`. Both source scanners record entries at actual expansion entry. Independent file decoding checks every event, paired raw directive text, definition token and text token against the local define/undef/include timeline from each entry. Include intervals are derived from the canonical epoch origins/expansion ancestry. An included file may lack the caller's events: its local entry is input context, not a proof of its global include position. Bundle/SourceProgram validation additionally attests every entry against the actual ordered owner/include traversal, rejecting a child whose entry and all local events/tokens were consistently retimed to another registered epoch. File identity/epoch registries must equal the owner registry; no second per-file history authority exists.
+
+`SourceTokenDAG` retains that same immutable `source_bundle: SourceEventBundle` as its provenance owner, plus its canonical `epoch_ids`. A file-only DAG derives the bundle's epoch deltas from the already typed events using the same initial/update algorithms; it does not read or parse the source again. Independent DAG decode validates owner scope, event/include epoch order and delta contents, then reconstructs origin-to-epoch evidence from physical events and canonical single-binding macro replacements. Every normalized token must have the epoch of its actual source/expansion provenance; being a member of the registry is insufficient. The SourceProgram builder requires its input bundle and DAG owner to be exactly equal. Bundle and SourceProgram scopes are independently recomputed from the retained physical source contents, including repeated include instances; a standalone file owner is verified from its own contents in the file namespace, while a projected included file's global owner is attested at the bundle boundary.
+
+All independently exposed SourceFile, SourceEventBundle, SourceTokenDAG and SourceProgram checkpoints use one closed source-specific codec. The root remains its tagged record; `checkpoint` contains `version`, full `source` scope, ordered epoch references and a topologically ordered `records` table. Each shared FileID/OriginID/SourceSpan/ExpansionID/MacroEpochID/MacroEpochAnchor, SourceToken, guarded slot/binding/definition value and GuardDomainSnapshot is represented once by its complete fields. A use is a typed `SourceRef(source, kind, index)`; file/DAG epoch views use `SourceEpochRegistryRef` into the same owner registry. Source syntax payloads retain their closed typed schema. The table is canonical by complete structural content, not by a shortened hash, and decoding returns the same frozen object for each reference.
+
+Strict decode rejects missing, forward/cyclic, negative or boolean indices; incorrect kinds/field types; foreign scopes; duplicate canonical rows; conflicting/repeated epoch anchors; noncanonical predecessors; unreachable records; unknown fields/records; forged deltas; and inline encodings where a canonical reference is required. It validates each root's source/epoch authority before returning. There is no legacy inline-format fallback. The complete source structures and ordered macro semantics remain available after decoding.
+
+The step3 `guarded_syntax` diagnostic view is an explicit reference to its `source_program`. The legacy AST `units` shell remains only for the R2 migration boundary; its embedded SourceFieldValueChoice values are scoped SourceProgramFieldRef records naming the canonical source NodeID. Embedded GuardedSyntaxChoice values at any AST depth are SourceProgramChoiceRef records carrying the canonical continuation key, source guard and complete ordered arm IDs/guards. The latter refer to the source choice provenance site and are distinct from field-node references; neither contains the AST arm payload. Both are emitted through the existing AST serializer's generic record callback. It must not recursively serialize another copy of tokens, epoch IDs or source payloads. This does not make the legacy AST a semantic authority and does not close R2 or later consumers.
+
 ### 4.2 解析算法
 
 token DAG 的边是普通顺序、guarded arm 和 endif 合流。parser 工作项键为 `(continuation, token_position, open_construct_stack)`，guard 作为工作项值；不得把所有已见独立条件塞进键而复制后续全程序。
@@ -196,7 +212,7 @@ R1-C3c extends that sharing rule to independent macro choices within one unfinis
 
 For fixed form, discarding the consumed physical prefix is legal only after proving that all remaining paths of that physical line fit the existing column limit. A memoized suffix-width summary over DAG edges supplies a conservative upper bound; it does not enumerate macro configurations. The full current prefix uses the existing compiler-specific tab expansion. Remaining code-column tabs occupy one column in both supported modes. Once column clipping is proven irrelevant, suffix fragments are framed in the statement field for that same physical line, and the cursor still carries the existing `fc`, `fpp` and logical-continuation state. A real physical EOL clears the fragment marker; subsequent column-6 continuations are consumed by the existing fixed normalizer. When clipping may distinguish the arms, the original physical records and guarded cursors remain intact. This is a retained source dependency, not permission to ignore a column boundary or reject the input. The same rule retains unresolved lexical context until the existing normalizer can determine it. The prior complete-physical-line comma factoring remains available for actual source continuations.
 
-The parser's existing normalized dummy-list route continues to consume the resulting logical token fragments and common unit suffix once. No second parser, macro-configuration enumeration, new unsupported exemption or source-provenance fallback is introduced. Independent same-line slots must retain N original DAG/field choices, exact arm identities/guards and a single common suffix; the guarded alternate-return profile is still reconstructed from those typed slots. This establishes structural sharing of those source choices, not linear total checkpoint size: recursive epoch identity serialization remains a separate R1 requirement.
+The parser's existing normalized dummy-list route continues to consume the resulting logical token fragments and common unit suffix once. No second parser, macro-configuration enumeration, new unsupported exemption or source-provenance fallback is introduced. Independent same-line slots must retain N original DAG/field choices, exact arm identities/guards and a single common suffix; the guarded alternate-return profile is still reconstructed from those typed slots. This establishes structural sharing of those source choices. R1-C3d supplies the flat epoch/delta/reference checkpoint contract above; total representation size must still be measured against its actual canonical graph, including genuinely dependent binding edges.
 
 AST→HIR 是唯一读取原 dict AST 的位置。SourceProgram 中区分有序 specification、execution、contained units、source directive/event；声明不通过执行 body 的偶然位置推断归属。AST 按既有 purge 边界销毁。
 
@@ -206,7 +222,7 @@ program-unit 的 AST `body` 在 SourceProgram 中投影为 frozen `SourceUnitBod
 
 SourceProgram 由既有 parser productions 生成，不把 AST dict 当成 payload 存入节点。每个 parser AST dataclass 有独立的封闭 `SourceSyntaxClass` tag，并在 registry 中逐字段登记；`SourceNode` 的 `syntax_class` 与其有序 `SourceField.field_key` 必须和该 AST class 的声明字段逐项一致。parser 当前两个动态语法扩展也需显式登记：`ASTNode.loop_name` 是可选的 construct-name token，`IoStatement.dynamic_specifiers` 是已解析但没有 dataclass 专属槽的有序 specifier map；其它未登记动态属性使 bridge 失败。结构子节点使用 `SourceChild(NodeID)`，语法条件的可选臂使用 `SourceChoice(SourceAlternative(...))`，标量/序列/映射及显式缺值分别使用封闭的 `SourceScalarValue`、`SourceSequenceValue`、`SourceMappingValue`、`NoSourceValue`；不得把任意 AST/dict 塞入字符串或无类型字段。AST 位置字段由 `OriginID` 承载，节点 ID 为 `NodeID(origin, structural_path)`。registry 与 parser AST dataclass 的类/字段集和上述动态字段集有静态一致性检查；新增/漏登记节点或字段立即失败。
 
-每个 `SourceFile` 以有序 `root_items: tuple[SourceChild|SourceChoice,...]` 引用其语法源起始于该物理文件的根节点；include 展开产生的顶层语法根归属其节点 OriginID 所属的被包含文件，重复 include 在同一文件的根列表中分别保存不同 `ExpansionID`/`NodeID`。根级条件选择保持为一个 `SourceChoice`，每个 arm 按源序保存子节点；其 alternatives 跨文件时，choice 归属由对应条件事件的 source file 决定；找不到唯一事件 owner 必须显式失败，不得任意塞入主文件。各文件中的局部 root 顺序加 ordered include events 保留展开顺序；不得压平成若干带 guard 的 root ID，也不得丢弃共同后缀的有序位置。SourceProgram 唯一持有源文件记录、宏 epoch snapshots、typed macro invocation 来源证据、源诊断和一份共享 `GuardDomainSnapshot`；每个 SourceFile 持有 ordered events、Origin 库、root items 和同一 proof snapshot 的只读副本，用于独立文件 codec 边界。seal/codec 验证所有 file snapshot 与 SourceProgram snapshot 完全相等，因此没有第二份 proof authority。strict codec 必须递归校验所有 NodeID 引用、字段 registry、root choice 和 GuardDomainSnapshot。源位置到 AST 节点的映射按展开后的 token 顺序消费 `OriginID`，因此重复 include 中相同 path/line/column 的两次访问仍保留不同 `ExpansionID`，禁止仅用物理坐标反查并折叠身份。
+每个 `SourceFile` 以有序 `root_items: tuple[SourceChild|SourceChoice,...]` 引用其语法源起始于该物理文件的根节点；include 展开产生的顶层语法根归属其节点 OriginID 所属的被包含文件，重复 include 在同一文件的根列表中分别保存不同 `ExpansionID`/`NodeID`。根级条件选择保持为一个 `SourceChoice`，每个 arm 按源序保存子节点；其 alternatives 跨文件时，choice 归属由对应条件事件的 source file 决定；找不到唯一事件 owner 必须显式失败，不得任意塞入主文件。各文件中的局部 root 顺序加 ordered include events 保留展开顺序；不得压平成若干带 guard 的 root ID，也不得丢弃共同后缀的有序位置。SourceProgram 是解析后源语法及其语义绑定入口的唯一规范投影，拥有源文件记录、规范宏 epoch deltas、typed macro invocation 来源证据、源诊断和共享 `GuardDomainSnapshot` 的完整视图；独立的 SourceTokenDAG checkpoint 为闭合来源校验同时携带原始不可变 `source_bundle` owner。这个 owner 是同一源输入的 provenance 载体，必须与传入 bundle 及 SourceProgram 的对应事件、epoch registry、guard domain 和 source scope 逐值一致，不能独立变更后形成第二份语义权威。各独立 checkpoint 会重复承载这份闭合输入；共享表只保证单个 checkpoint 内的规范记录去重，不宣称跨 checkpoint 的全局零复制。每个 SourceFile 持有 ordered events、Origin 库、root items 和同一 proof snapshot 的只读副本，用于独立文件 codec 边界。seal/codec 验证所有 file snapshot 与 SourceProgram snapshot 完全相等，因此没有第二份 proof authority。strict codec 必须递归校验所有 NodeID 引用、字段 registry、root choice 和 GuardDomainSnapshot。源位置到 AST 节点的映射按展开后的 token 顺序消费 `OriginID`，因此重复 include 中相同 path/line/column 的两次访问仍保留不同 `ExpansionID`，禁止仅用物理坐标反查并折叠身份。
 
 ## 5. 声明、作用域和批量求解
 
@@ -475,7 +491,7 @@ choice, because nested calls may depend on that parent.
 Strict decode and production `validate_source_program` first validate the
 ordered typed source events, including repeated/conditional include expansion
 order. The initial external environment and every guard-local define/undef
-transition must exactly reproduce the ordered epoch snapshots, including
+transition must exactly reproduce the ordered epoch delta updates, including
 unknown external-candidate domains; each event/token must carry the epoch at
 its actual source position. Producer and validator share the same pure
 initial-environment and guarded slot-update functions. Paired raw directive
@@ -518,10 +534,9 @@ requirements reject UNKNOWN. These checks establish source provenance only;
 they do not close the remaining R1 grammar or normalization coverage gaps.
 Independent same-physical-line dummy choices are subject to the R1-C3c
 normalization contract above; their DAG/field sharing must be validated through
-the actual parser and SourceProgram, not inferred from invocation-evidence
-size. Recursive epoch-identity serialization remains a separate R1 size
-boundary; structural choice sharing does not waive the full representation
-size requirement.
+the actual parser and SourceProgram. Epoch/checkpoint sharing follows R1-C3d
+below; no overall linearity follows when the canonical guard/binding graph
+itself has more than linear edge growth.
 SourceChoice = (alternatives: tuple[SourceAlternative, ...],
                continuation_key: tuple[str|int, ...], source_guard: GuardID)
 SourceAlternative = (arm_id: SourceAlternativeID, guard: GuardID,

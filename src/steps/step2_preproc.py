@@ -4,17 +4,23 @@ Step 2: PREPROCESS — Fortran source preprocessing.
 
 PYTHONPATH is inherited from the pipeline runner (run_pipeline.py).
 """
+from __future__ import annotations
+
 import sys
 import os
 import re
 import subprocess
 
 import argparse
-from typing import Any, Dict, List, Optional, Set, Tuple
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Set, Tuple, cast
 from src.pipeline_utils import read_json, write_json, setup_logging
 from src.compile_commands import FileCompileFlags
 from src.lexer.lexer import is_omp_directive
 from src.hir import branch_scope
+from src.hir.guards import GuardArena
+from src.hir.semantic_values import GuardID
+from src.hir.source_model import SourceToken
 
 
 _FIXED_FORM_COL_WIDTH = 72  # F77 fixed-format code field width (columns 1-72)
@@ -331,6 +337,53 @@ def _expand_fixed_form_tabs(line: str, fc: str, truncate_at: int = 0) -> str:
     return ''.join(out)
 
 
+def _expand_fixed_form_tabs_mapped(
+    line: str, origin_map: List[object | None], fc: str,
+    truncate_at: int = 0,
+) -> Tuple[str, List[object | None]]:
+    """Apply the exact tab/column transform while preserving source origins."""
+    if len(line) != len(origin_map):
+        raise ValueError("fixed-form origin map must have one entry per character")
+    if '\t' not in line:
+        if truncate_at and len(line) > truncate_at:
+            return line[:truncate_at], origin_map[:truncate_at]
+        return line, list(origin_map)
+    out: List[str] = []
+    mapped: List[object | None] = []
+    col = 1
+    i = 0
+    in_str = False
+    str_q = ''
+    while i < len(line):
+        if truncate_at and col > truncate_at:
+            break
+        ch = line[i]
+        source = origin_map[i]
+        if ch == '\t':
+            before = len(out)
+            col = _expand_fixed_tab(col, fc, in_str, out)
+            mapped.extend([source] * (len(out) - before))
+            i += 1
+        elif in_str:
+            old_i = i
+            i, col, in_str = _append_fixed_string_char(
+                ch, line, i, str_q, out, col)
+            mapped.extend(origin_map[old_i:i])
+        elif ch in "'\"":
+            in_str = True
+            str_q = ch
+            out.append(ch)
+            mapped.append(source)
+            col += 1
+            i += 1
+        else:
+            out.append(ch)
+            mapped.append(source)
+            col += 1
+            i += 1
+    return ''.join(out), mapped
+
+
 def _expand_fixed_tab(col: int, fc: str, in_str: bool, out: List[str]) -> int:
     """Expand one tab per the compiler's column rules; returns the new col."""
     if in_str:
@@ -363,7 +416,10 @@ def _append_fixed_string_char(ch: str, line: str, i: int, str_q: str,
 def _merge_fixed_continuation(line: str, result: List[str], cont_char: str,
                              prev_in_string: bool, prev_pad: int, cur_pad: int,
                              prev_overflow: int, cur_overflow: int,
-                             fc: str, fpp: bool) -> Tuple[str, List[str], int, int]:
+                             fc: str, fpp: bool,
+                             result_origin_maps: List[List[object | None]] | None = None,
+                             line_origin_map: List[object | None] | None = None,
+                             ) -> Tuple[str, List[str], int, int]:
     """Merge one fixed-format continuation into the logical line.
 
     Returns ``(line, result, prev_pad, prev_overflow)`` with the
@@ -378,13 +434,26 @@ def _merge_fixed_continuation(line: str, result: List[str], cont_char: str,
         inside_string = _is_inside_string(result[-1])
         inside_hollerith = _is_inside_hollerith(result[-1], prev_pad)
         stmt = line[6:]
+        stmt_origins = (line_origin_map[6:]
+                        if line_origin_map is not None else None)
         if not inside_string and not inside_hollerith:
             stmt = _strip_inline_comment(stmt)
+            if stmt_origins is not None:
+                stmt_origins = stmt_origins[:len(stmt)]
         else:
+            old_previous_length = len(result[-1])
             stmt, cur_pad = _strip_cont_filler(
                 result, stmt, prev_pad, cur_pad, prev_overflow,
                 fc, fpp, inside_string)
+            if result_origin_maps is not None:
+                trimmed = old_previous_length - len(result[-1])
+                if trimmed > 0:
+                    del result_origin_maps[-1][-trimmed:]
+            if stmt_origins is not None:
+                stmt_origins = stmt_origins[:len(stmt)]
         result[-1] = result[-1] + stmt
+        if result_origin_maps is not None and stmt_origins is not None:
+            result_origin_maps[-1].extend(stmt_origins)
     else:
         # New logical line: strip inline comment to keep code clean — EXCEPT
         # for a sentinelled directive, whose leading `!` IS the sentinel and
@@ -393,7 +462,12 @@ def _merge_fixed_continuation(line: str, result: List[str], cont_char: str,
         # silent deletion this path exists to stop.
         if not is_omp_directive(line):
             line = _strip_inline_comment(line)
+            if line_origin_map is not None:
+                line_origin_map = line_origin_map[:len(line)]
         result.append(line)
+        if result_origin_maps is not None:
+            result_origin_maps.append(
+                list(line_origin_map or [None] * len(line)))
         prev_pad = 0  # reset for new logical line
         prev_overflow = 0
 
@@ -516,11 +590,69 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran",
     open literal forces the next non-blank/comment line to continue.
     Blank and comment lines are skipped without breaking the chain.
     """
-    processed = _normalize_fixed_lines(lines, fc)
+    return _join_fixed_format_core(lines, fc, fpp, None)[0]
+
+
+def _join_fixed_format_mapped(
+    lines: List[str], origin_maps: List[List[object | None]],
+    fc: str = "gfortran", fpp: bool = True,
+) -> Tuple[List[str], List[List[object | None]]]:
+    """Run the legacy fixed-form normalizer with character provenance."""
+    if len(lines) != len(origin_maps):
+        raise ValueError("fixed-form text and origin-map line counts differ")
+    for line, origin_map in zip(lines, origin_maps, strict=True):
+        if len(line) != len(origin_map):
+            raise ValueError("fixed-form origin map must match physical line width")
+    return _join_fixed_format_core(lines, fc, fpp, origin_maps)
+
+
+def _normalize_fixed_lines_mapped(
+    lines: List[str], origin_maps: List[List[object | None]], fc: str,
+) -> Tuple[List[str], List[List[object | None]]]:
+    processed: List[str] = []
+    processed_maps: List[List[object | None]] = []
+    for line, origin_map in zip(lines, origin_maps, strict=True):
+        stripped = line.rstrip('\n\r')
+        map_end = len(stripped)
+        source_map = origin_map[:map_end]
+        if _is_cpp_directive(stripped):
+            processed.append(stripped)
+            processed_maps.append(source_map)
+            continue
+        had_dollar = stripped.endswith('$')
+        if had_dollar:
+            stripped = stripped.rstrip('$')
+            source_map = source_map[:len(stripped)]
+            normalized, mapped = _expand_fixed_form_tabs_mapped(
+                stripped, source_map, fc)
+        else:
+            normalized, mapped = _expand_fixed_form_tabs_mapped(
+                stripped, source_map, fc, _FIXED_FORM_COL_WIDTH)
+        processed.append(normalized)
+        processed_maps.append(mapped)
+    while processed and processed[-1] == '':
+        processed.pop()
+        processed_maps.pop()
+    return processed, processed_maps
+
+
+def _join_fixed_format_core(
+    lines: List[str], fc: str, fpp: bool,
+    origin_maps: List[List[object | None]] | None,
+) -> Tuple[List[str], List[List[object | None]]]:
+    if origin_maps is None:
+        processed = _normalize_fixed_lines(lines, fc)
+        processed_maps = None
+    else:
+        processed, processed_maps = _normalize_fixed_lines_mapped(
+            lines, origin_maps, fc)
     result: List[str] = []
+    result_maps: List[List[object | None]] = []
     prev_pad = 0  # padding added to the PREVIOUS physical line (72 - orig_len)
     prev_overflow = 0  # chars past col 72 kept from the PREVIOUS physical line
-    for line in processed:
+    for line_index, line in enumerate(processed):
+        line_map = (processed_maps[line_index]
+                    if processed_maps is not None else None)
         # A cpp directive stands on its own and terminates the continuation
         # chain (see _is_cpp_directive).  It is emitted verbatim, and it must
         # not become the merge target for the line that follows — hence the
@@ -529,6 +661,8 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran",
         # a directive has to survive).
         if _is_cpp_directive(line):
             result.append(line)
+            if line_map is not None:
+                result_maps.append(list(line_map))
             prev_pad = 0
             prev_overflow = 0
             continue
@@ -536,12 +670,99 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran",
         if analyzed is None:
             continue
         line, cont_char, prev_in_string, cur_pad, cur_overflow = analyzed
+        if line_map is not None:
+            line_map = line_map[:len(line)] + [None] * max(0, len(line) - len(line_map))
         line, result, prev_pad, prev_overflow = _merge_fixed_continuation(
             line, result, cont_char, prev_in_string,
-            prev_pad, cur_pad, prev_overflow, cur_overflow, fc, fpp)
+            prev_pad, cur_pad, prev_overflow, cur_overflow, fc, fpp,
+            result_maps if line_map is not None else None, line_map)
 
-    result = [ln.rstrip(chr(36)) for ln in result]
-    return [ln + '\n' for ln in result]
+    final: List[str] = []
+    final_maps: List[List[object | None]] = []
+    for index, line in enumerate(result):
+        stripped = line.rstrip(chr(36))
+        final.append(stripped + '\n')
+        if processed_maps is not None:
+            mapped = result_maps[index][:len(stripped)]
+            mapped.append(None)
+            final_maps.append(mapped)
+    return final, final_maps
+
+
+@dataclass(frozen=True, slots=True)
+class MappedFixedLogicalLine:
+    text: str
+    character_sources: Tuple[SourceToken | None, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class FixedFormNormalizationResult:
+    guard: GuardID
+    lines: Tuple[MappedFixedLogicalLine, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class FixedFormNormalizerState:
+    """Immutable pending fixed-form lines for one guarded source path."""
+
+    guard: GuardID
+    pending_lines: Tuple[Tuple[SourceToken, ...], ...] = ()
+    completed_lines: Tuple[MappedFixedLogicalLine, ...] = ()
+
+    def fork(self, guard: GuardID) -> FixedFormNormalizerState:
+        """Fork continuation state without sharing a mutable line buffer."""
+        return FixedFormNormalizerState(
+            guard, self.pending_lines, self.completed_lines)
+
+    def feed(self, tokens: Tuple[SourceToken, ...]) -> FixedFormNormalizerState:
+        text = "".join(token.spelling for token in tokens)
+        if not _is_cpp_directive(text.rstrip("\r\n")):
+            return FixedFormNormalizerState(
+                self.guard, (*self.pending_lines, tokens), self.completed_lines)
+        flushed = self._flush_pending()
+        source_map = tuple(token for token in tokens
+                           for _character in token.spelling)
+        directive = MappedFixedLogicalLine(text, source_map)
+        return FixedFormNormalizerState(
+            self.guard, (), (*self.completed_lines, *flushed, directive))
+
+    def finish(self) -> FixedFormNormalizationResult:
+        return FixedFormNormalizationResult(
+            self.guard, (*self.completed_lines, *self._flush_pending()))
+
+    def _flush_pending(self) -> Tuple[MappedFixedLogicalLine, ...]:
+        if not self.pending_lines:
+            return ()
+        physical_text = ["".join(token.spelling for token in line)
+                         for line in self.pending_lines]
+        physical_sources: List[List[object | None]] = [
+            [token for token in line for _character in token.spelling]
+            for line in self.pending_lines
+        ]
+        normalized, source_maps = _join_fixed_format_mapped(
+            physical_text, physical_sources)
+        return tuple(MappedFixedLogicalLine(
+            text, tuple(cast(SourceToken | None, source)
+                        for source in source_map))
+                     for text, source_map in zip(
+                         normalized, source_maps, strict=True))
+
+    @staticmethod
+    def merge_identical(
+        states: Tuple[FixedFormNormalizerState, ...], arena: GuardArena,
+    ) -> Tuple[FixedFormNormalizerState, ...]:
+        """OR guards only when the complete normalization states match."""
+        merged: Dict[
+            Tuple[Tuple[Tuple[SourceToken, ...], ...],
+                  Tuple[MappedFixedLogicalLine, ...]], GuardID,
+        ] = {}
+        for state in states:
+            key = (state.pending_lines, state.completed_lines)
+            previous = merged.get(key)
+            merged[key] = (state.guard if previous is None
+                           else arena.or_(previous, state.guard))
+        return tuple(FixedFormNormalizerState(guard, pending, completed)
+                     for (pending, completed), guard in merged.items())
 
 
 

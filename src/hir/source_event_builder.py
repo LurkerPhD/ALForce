@@ -1160,6 +1160,43 @@ def _normalize_expanded_source_items(
                 cursor.physical_line)
         return _ForkedNormalizationCursor(key, branches)
 
+    def factor_branch_outputs(
+        branches: tuple[_NormalizationBranch, ...],
+        outputs: tuple[tuple[SourceItem, ...], ...],
+        key: tuple[str | int, ...],
+    ) -> tuple[SourceItem, ...]:
+        """Hoist identical token prefixes/suffixes outside a guarded choice."""
+        if not outputs:
+            return ()
+        prefix_count = 0
+        prefix_limit = min(map(len, outputs))
+        while (prefix_count < prefix_limit
+               and all(output[prefix_count] == outputs[0][prefix_count]
+                       for output in outputs[1:])):
+            prefix_count += 1
+
+        suffix_count = 0
+        suffix_limit = min(len(output) - prefix_count for output in outputs)
+        while (suffix_count < suffix_limit
+               and all(output[len(output) - suffix_count - 1]
+                       == outputs[0][len(outputs[0]) - suffix_count - 1]
+                       for output in outputs[1:])):
+            suffix_count += 1
+
+        prefix = outputs[0][:prefix_count]
+        suffix = (outputs[0][len(outputs[0]) - suffix_count:]
+                  if suffix_count else ())
+        middles = tuple(
+            output[prefix_count:len(output) - suffix_count
+                   if suffix_count else len(output)]
+            for output in outputs)
+        if all(middle == middles[0] for middle in middles[1:]):
+            return (*prefix, *middles[0], *suffix)
+        choice = SourceChoice(tuple(
+            SourceAlternative(branch.arm_id, branch.guard, middle)
+            for branch, middle in zip(branches, middles, strict=True)), key)
+        return (*prefix, choice, *suffix)
+
     def drain(cursor: _NormalizationCursor
               ) -> tuple[_NormalizationCursor, tuple[SourceItem, ...]]:
         if isinstance(cursor.normalizer, FixedFormNormalizerState):
@@ -1191,13 +1228,8 @@ def _normalize_expanded_source_items(
                 branches.append(_NormalizationBranch(
                     branch.arm_id, branch.guard, child_state))
                 outputs.append(child_output)
-            if all(output == outputs[0] for output in outputs[1:]):
-                emitted = outputs[0]
-            else:
-                emitted = (SourceChoice(tuple(
-                    SourceAlternative(branch.arm_id, branch.guard, output)
-                    for branch, output in zip(branches, outputs, strict=True)),
-                    state.continuation_key),)
+            emitted = factor_branch_outputs(
+                tuple(branches), tuple(outputs), state.continuation_key)
             return collapse(state.continuation_key, tuple(branches)), emitted
 
         output: list[SourceItem] = []
@@ -1224,12 +1256,8 @@ def _normalize_expanded_source_items(
                 branches.append(_NormalizationBranch(
                     branch.arm_id, branch.guard, child_state))
                 outputs.append(child_output)
-            emitted = (outputs[0] if all(output == outputs[0]
-                                        for output in outputs[1:]) else
-                       (SourceChoice(tuple(
-                           SourceAlternative(branch.arm_id, branch.guard, output)
-                           for branch, output in zip(branches, outputs, strict=True)),
-                           state.continuation_key),))
+            emitted = factor_branch_outputs(
+                tuple(branches), tuple(outputs), state.continuation_key)
             return collapse(state.continuation_key, tuple(branches)), emitted
 
         output: list[SourceItem] = []
@@ -1261,10 +1289,8 @@ def _normalize_expanded_source_items(
                     branch_outputs.append(child_items)
                     branches.append(_NormalizationBranch(
                         branch.arm_id, branch.guard, child_state))
-                output.append(SourceChoice(tuple(
-                    SourceAlternative(branch.arm_id, branch.guard, child_output)
-                    for branch, child_output in zip(
-                        branches, branch_outputs, strict=True)),
+                output.extend(factor_branch_outputs(
+                    tuple(branches), tuple(branch_outputs),
                     state.continuation_key))
                 state = collapse(state.continuation_key, tuple(branches))
                 continue
@@ -1283,8 +1309,10 @@ def _normalize_expanded_source_items(
             state = collapse(item.continuation_key, tuple(branches))
             if (not isinstance(state, _ForkedNormalizationCursor)
                     or any(alternative.items for alternative in alternatives)):
-                output.append(SourceChoice(tuple(alternatives),
-                                           item.continuation_key))
+                output.extend(factor_branch_outputs(
+                    tuple(branches),
+                    tuple(alternative.items for alternative in alternatives),
+                    item.continuation_key))
         return tuple(output), state
 
     output, state = normalize_sequence(items, initial_state(arena.true()))

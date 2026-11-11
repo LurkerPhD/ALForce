@@ -54,3 +54,21 @@ def test_parser_continuation_restore_preserves_position_and_pending_records():
     assert restored._pending_decls == parser._pending_decls
     assert restored._pending_decls is not parser._pending_decls
     assert isinstance(restored.diagnostics, DiagnosticCollector)
+
+
+def test_top_level_parser_checkpoint_resumes_at_shared_next_unit():
+    tokens = _tokens(
+        "program first\nend program first\n"
+        "program shared\nend program shared\n")
+    parser = FortranParser(tokens)
+    parsed = []
+
+    assert parser.parse_next_unit(parsed)
+    assert [unit.name for unit in parsed] == ["first"]
+    checkpoint = parser.continuation_checkpoint()
+
+    branch = parser.fork_at_checkpoint(tokens, checkpoint)
+    suffix_units = []
+    assert branch.parse_next_unit(suffix_units)
+    assert [unit.name for unit in suffix_units] == ["shared"]
+    assert not branch.parse_next_unit(suffix_units)

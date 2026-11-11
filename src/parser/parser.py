@@ -8,10 +8,11 @@ using the node types defined in ast_nodes.py.
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import (Any, Callable, Dict, Iterator, List, Optional, Tuple,
-                    TypeVar, Union, TYPE_CHECKING)
+                    TypeVar, Union, TYPE_CHECKING, Literal as TypingLiteral)
 
 if TYPE_CHECKING:
     from src.diagnostics import DiagnosticCollector, SourceLocation
+
 from src.lexer.lexer import (Token, TokenKind, FORTRAN_KEYWORDS,
                              ends_statement as _ends_statement)
 from src.ast_nodes import (
@@ -37,6 +38,8 @@ from src.kind_defaults import (
     KIND_CHARACTER,
     kind_of_literal as _kind_of_literal,
 )
+
+IfBranchPhase = TypingLiteral["THEN", "ELSEIF", "ELSE"]
 
 
 # Bound to ASTNode at the parser class below: a parse method's node type.
@@ -80,6 +83,7 @@ class ParserContinuation:
     errors: tuple[str, ...]
     diagnostics: tuple[Diagnostic, ...]
     open_construct_stack: tuple[str, ...]
+    if_branch_stack: tuple[IfBranchPhase, ...]
     production_closed: bool
 
 
@@ -197,6 +201,7 @@ class FortranParser(_ExprMixin):
         self.errors: list = []  # non-fatal parse errors from error recovery
         self._production_closed = False
         self._open_construct_stack: list[str] = []
+        self._if_branch_stack: list[IfBranchPhase] = []
         # Lazy import to avoid circular dependency
         if diagnostics is None:
             from src.diagnostics import DiagnosticCollector
@@ -261,6 +266,7 @@ class FortranParser(_ExprMixin):
             tuple(self.errors),
             tuple(deepcopy(self.diagnostics.diagnostics)),
             tuple(self._open_construct_stack),
+            tuple(self._if_branch_stack),
             self._production_closed,
         )
 
@@ -283,6 +289,7 @@ class FortranParser(_ExprMixin):
         self._scope_units = dict(checkpoint.scope_units)
         self.errors = list(checkpoint.errors)
         self._open_construct_stack = list(checkpoint.open_construct_stack)
+        self._if_branch_stack = list(checkpoint.if_branch_stack)
         self._production_closed = checkpoint.production_closed
         self.diagnostics = DiagnosticCollector(
             list(deepcopy(checkpoint.diagnostics)))
@@ -318,6 +325,18 @@ class FortranParser(_ExprMixin):
     def _pop_open_construct(self, name: str) -> None:
         if self._open_construct_stack and self._open_construct_stack[-1] == name:
             self._open_construct_stack.pop()
+
+    def _push_if_branch(self, branch: IfBranchPhase) -> None:
+        self._if_branch_stack.append(branch)
+
+    def _set_if_branch(self, branch: IfBranchPhase) -> None:
+        if not self._if_branch_stack:
+            raise ParseError("IF branch state is missing", self.peek())
+        self._if_branch_stack[-1] = branch
+
+    def _pop_if_branch(self) -> None:
+        if self._if_branch_stack:
+            self._if_branch_stack.pop()
 
     def _param_value(self, name: str) -> Optional[int]:
         """The PARAMETER value *name* may be folded to at PARSE time, or None.
@@ -657,6 +676,7 @@ class FortranParser(_ExprMixin):
         self._host_param_names = set()
         self._namelist_groups = set()
         self._open_construct_stack = []
+        self._if_branch_stack = []
         if hasattr(self, '_pending_decls'):
             self._pending_decls: List[ASTNode] = []
 
@@ -8900,6 +8920,7 @@ class FortranParser(_ExprMixin):
             tgt_block.endif_label = label_val
         if self._open_construct_stack and self._open_construct_stack[-1] == "IF":
             self._open_construct_stack.pop()
+            self._pop_if_branch()
 
     def _parse_if_statement(self, stmt_list: List[ASTNode]) -> None:
         """Parse one statement into ``stmt_list`` with its statement label."""
@@ -8917,12 +8938,31 @@ class FortranParser(_ExprMixin):
             # parser on the same token forever.
             self.skip_to_eol()
 
+    def _parse_if_then_fragment(self, stmt_list: List[ASTNode]) -> None:
+        """Parse complete statements while a guarded fork owns a THEN body.
+
+        A SourceChoice alternative is only a fragment of the surrounding IF
+        construct.  Its ELSE/ELSEIF/END IF delimiters belong to the shared
+        continuation and therefore cannot be consumed by an alternative.
+        """
+        while self.peek().kind != TokenKind.EOF:
+            self.skip_eol()
+            if self.peek().kind == TokenKind.EOF:
+                break
+            keyword, _label = self._peek_if_end()
+            if keyword is not None:
+                raise ParseError(
+                    "guarded IF THEN alternative may not contain ELSE, ELSEIF, "
+                    "or END IF before its shared continuation", self.peek())
+            self._parse_if_statement(stmt_list)
+
     def _parse_if_else_body(self, if_block: IfBlock) -> None:
         """Parse the ELSE branch of a block IF."""
         # Consume ELSE (possibly with label prefix)
         if self.peek().kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT):
             self.advance()  # consume label
         self.advance()  # consume ELSE
+        self._set_if_branch("ELSE")
         # Parse ELSE body
         while self.peek().kind != TokenKind.EOF:
             self.skip_eol()
@@ -8938,6 +8978,7 @@ class FortranParser(_ExprMixin):
 
     def _parse_if_elseif_body(self, if_block: IfBlock) -> None:
         """Parse an ELSEIF branch (condition + body) of a block IF."""
+        self._set_if_branch("ELSEIF")
         # Consume ELSEIF keyword (possibly with label prefix, possibly "ELSE IF")
         if self.peek().kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT):
             self.advance()  # consume label
@@ -9034,6 +9075,7 @@ class FortranParser(_ExprMixin):
                 # Block IF: IF (cond) THEN ... [ELSEIF ...] [ELSE ...] ENDIF
                 if_block = IfBlock(condition=condition)
                 self._open_construct_stack.append("IF")
+                self._push_if_branch("THEN")
                 self._parse_block_if_body(if_block)
                 return if_block
             else:

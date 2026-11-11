@@ -8,8 +8,8 @@ from dataclasses import dataclass, replace
 from typing import TypeAlias
 
 from src.ast_nodes import (
-    ASTNode, BlockData, DoLoop, Function, Module, Program, Submodule,
-    Subroutine,
+    ASTNode, BlockData, DoLoop, Function, IfBlock, Module, Program,
+    Submodule, Subroutine,
 )
 from src.hir.guards import GuardArena, Proof
 from src.hir.semantic_values import GuardID, OriginID, SourceID
@@ -194,6 +194,18 @@ def parse_token_dag(
                 and not isinstance(active_unit, (Module, Submodule))
                 and _last_unit_do_loop(active_unit) is not None):
             parsed_unit, _do_checkpoint, trailing_units = _parse_open_do_choice(
+                dag.items[first_choice:], active_unit, checkpoint,
+                arena, source_path, free_format, arena.true())
+            prefix_units = [item for item in prefix_units if item is not active_unit]
+            prefix_units.extend((parsed_unit, *trailing_units))
+            return GuardedSyntaxProgram(
+                dag.source_id, tuple(prefix_units), dag.guard_domain)
+        if (active_unit is not None
+                and checkpoint.open_construct_stack == ("IF",)
+                and checkpoint.if_branch_stack == ("THEN",)
+                and not isinstance(active_unit, (Module, Submodule))
+                and _last_unit_then_if(active_unit) is not None):
+            parsed_unit, _if_checkpoint, trailing_units = _parse_open_if_choice(
                 dag.items[first_choice:], active_unit, checkpoint,
                 arena, source_path, free_format, arena.true())
             prefix_units = [item for item in prefix_units if item is not active_unit]
@@ -442,6 +454,125 @@ def _unit_body(unit: ParserUnitNode) -> list[ASTNode]:
 def _last_unit_do_loop(unit: ParserUnitNode) -> DoLoop | None:
     body = _unit_body(unit)
     return body[-1] if body and isinstance(body[-1], DoLoop) else None
+
+
+def _last_unit_then_if(unit: ParserUnitNode) -> IfBlock | None:
+    body = _unit_body(unit)
+    if not body or not isinstance(body[-1], IfBlock):
+        return None
+    active = body[-1]
+    if active.else_if_blocks or active.else_body:
+        return None
+    return active
+
+
+def _parse_open_if_choice(
+    items: tuple[object, ...], unit: ParserUnitNode,
+    checkpoint: ParserContinuation, arena: GuardArena,
+    source_path: str, free_format: bool, inherited_guard: GuardID,
+    *, allow_open_end: bool = False,
+) -> tuple[ParserUnitNode, ParserContinuation, tuple[ASTNode, ...]]:
+    """Fork a direct unit-body IF's THEN block and rejoin its END IF tail."""
+    choice_index = next((index for index, item in enumerate(items)
+                         if isinstance(item, SourceChoice)), None)
+    common_unit = deepcopy(unit)
+    if_block = _last_unit_then_if(common_unit)
+    if if_block is None:
+        raise GuardedParseError("open IF choice has no owning direct THEN block")
+    then_body = if_block.then_body
+    prefix = items if choice_index is None else items[:choice_index]
+    parser = FortranParser([], source_path)
+    parser.restore_continuation(replace(checkpoint, token_position=0))
+    if prefix:
+        parser.tokens = _lex_source_tokens(
+            _require_tokens(prefix), source_path, free_format)
+        parser.pos = 0
+        try:
+            if allow_open_end:
+                parser._parse_if_then_fragment(then_body)
+            else:
+                parser._parse_block_if_body(if_block)
+        except ParseError as error:
+            raise GuardedParseError(str(error)) from error
+        _raise_parser_diagnostics(parser, "common IF prefix")
+    current = parser.continuation_checkpoint()
+    if choice_index is None:
+        if "IF" in current.open_construct_stack:
+            if not allow_open_end:
+                raise GuardedParseError(
+                    "source ended before the open IF construct closed")
+            return common_unit, current, ()
+        parser._parse_remaining_into_body(_unit_body(common_unit))
+        _raise_parser_diagnostics(parser, "statements following IF")
+        trailing = tuple(parser.parse()) if parser.peek().kind is not TokenKind.EOF else ()
+        return common_unit, parser.continuation_checkpoint(), trailing
+
+    if (current.open_construct_stack != ("IF",)
+            or current.if_branch_stack != ("THEN",)):
+        raise GuardedParseError(
+            "IF continuation prefix leaves the direct THEN body before its choice")
+    choice = items[choice_index]
+    assert isinstance(choice, SourceChoice)
+    suffix = items[choice_index + 1:]
+    alternatives: list[GuardedSyntaxAlternative] = []
+    branch_checkpoints: list[ParserContinuation] = []
+    for alternative in choice.alternatives:
+        branch_guard = arena.and_(inherited_guard, alternative.guard)
+        if arena.satisfiable(branch_guard) is Proof.NO:
+            continue
+        branch_unit = deepcopy(common_unit)
+        branch_if = _last_unit_then_if(branch_unit)
+        if branch_if is None:
+            raise GuardedParseError("forked IF arm lost its owning THEN block")
+        branch_before = len(branch_if.then_body)
+        diagnostic: NoSourceDiagnostic | SourceSyntaxDiagnostic = NoSourceDiagnostic()
+        try:
+            branch_unit, branch_checkpoint, branch_trailing = _parse_open_if_choice(
+                alternative.items, branch_unit, current, arena,
+                source_path, free_format, branch_guard, allow_open_end=True)
+            branch_if = _last_unit_then_if(branch_unit)
+            if branch_if is None:
+                raise GuardedParseError("forked IF arm lost its owning THEN block")
+            if branch_trailing:
+                raise GuardedParseError(
+                    "IF arm closed its unit before the shared continuation")
+        except GuardedParseError as error:
+            diagnostic = _arm_diagnostic(
+                error, alternative.items, choice, branch_guard)
+            branch_unit = deepcopy(common_unit)
+            branch_if = _last_unit_then_if(branch_unit)
+            assert branch_if is not None
+            branch_checkpoint = current
+        if (branch_checkpoint.open_construct_stack != ("IF",)
+                or branch_checkpoint.if_branch_stack != ("THEN",)):
+            diagnostic = _arm_diagnostic(
+                GuardedParseError(
+                    "this IF arm leaves the THEN body before its shared continuation"),
+                alternative.items, choice, branch_guard)
+            branch_unit = deepcopy(common_unit)
+            branch_if = _last_unit_then_if(branch_unit)
+            assert branch_if is not None
+            branch_checkpoint = current
+        alternatives.append(GuardedSyntaxAlternative(
+            branch_guard, tuple(branch_if.then_body[branch_before:]), diagnostic))
+        branch_checkpoints.append(branch_checkpoint)
+    if not branch_checkpoints:
+        raise GuardedParseError("IF choice has no satisfiable alternative")
+    if any(_checkpoint_context(branch) != _checkpoint_context(branch_checkpoints[0])
+           for branch in branch_checkpoints[1:]):
+        origin = _first_origin(choice)
+        arm_guards = tuple(alternative.guard.expression_key
+                           for alternative in alternatives)
+        raise GuardedParseError(
+            "unsupported context-divergent IF THEN arms at "
+            f"{origin.file_id.key[0]}:{origin.source_span.start_line}:"
+            f"{origin.source_span.start_column} under guards {arm_guards!r}; "
+            "this bounded THEN-body fork supports context-preserving statements")
+    if_block.then_body.append(GuardedSyntaxChoice(
+        choice.continuation_key, tuple(alternatives)))
+    return _parse_open_if_choice(
+        suffix, common_unit, branch_checkpoints[0], arena,
+        source_path, free_format, inherited_guard, allow_open_end=allow_open_end)
 
 
 def _parse_open_do_choice(

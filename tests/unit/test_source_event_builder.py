@@ -685,3 +685,62 @@ def test_source_dag_preserves_fixed_compiler_preprocessor_mode():
     assert bundle_text == expected
     assert "      H = 6HABCDEF\n" in file_text
     assert file_text != default
+
+
+def test_source_dag_source_form_directives_switch_subsequent_lines():
+    source = (
+        "!DIR$ FREE\n"
+        "VALUE = &\n"
+        "  1\n"
+        "!DIR$ FIXED\n"
+        "      OTHER = 1 +\n"
+        "     1 2\n"
+    )
+    source_file = build_source_event_file(source, "/src/form-switch.F")
+    dag = token_dag_from_source_file(source_file)
+    normalized = "".join(item.spelling for item in dag.items
+                         if isinstance(item, SourceToken))
+
+    assert "VALUE = 1" in normalized
+    assert "OTHER = 1 + 2" in normalized
+    assert "DIR$" not in normalized
+
+
+def test_guarded_source_form_switch_does_not_leak_to_other_arm():
+    source = (
+        "#if SWITCH\n"
+        "!DIR$ FREE\n"
+        "VALUE = &\n"
+        "  1\n"
+        "#else\n"
+        "      OTHER = 1 +\n"
+        "     1 2\n"
+        "#endif\n"
+    )
+    source_file = build_source_event_file(source, "/src/guarded-form-switch.F")
+    dag = token_dag_from_source_file(source_file)
+    choice = next(item for item in dag.items if isinstance(item, SourceChoice))
+    alternatives = ["".join(item.spelling for item in arm.items
+                             if isinstance(item, SourceToken))
+                    for arm in choice.alternatives]
+
+    assert len(alternatives) == 2
+    assert "VALUE = 1" in alternatives[0]
+    assert "OTHER = 1 + 2" in alternatives[1]
+    assert "OTHER = 1 + 2" not in alternatives[0]
+    assert "VALUE = 1" not in alternatives[1]
+
+
+def test_non_source_form_dir_control_does_not_switch_normalizer():
+    source = (
+        "!DIR$ IGNORE_TKR\n"
+        "      VALUE = 1 +\n"
+        "     1 2\n"
+    )
+    source_file = build_source_event_file(source, "/src/non-form-control.F")
+    dag = token_dag_from_source_file(source_file)
+    normalized = "".join(item.spelling for item in dag.items
+                         if isinstance(item, SourceToken))
+
+    assert "VALUE = 1 + 2" in normalized
+    assert "IGNORE_TKR" not in normalized

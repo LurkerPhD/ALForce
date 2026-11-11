@@ -12,7 +12,8 @@ from src.hir.source_program_builder import (
     source_program_to_data,
 )
 from src.hir.source_model import (
-    NoSourceDiagnostic, SourceSyntaxDiagnostic, SourceUnitBodySyntax,
+    NoSourceDiagnostic, SourceChoice, SourceSyntaxDiagnostic,
+    SourceUnitBodySyntax,
 )
 from src.parser.guarded import GuardedSyntaxChoice, parse_token_dag
 from src.parser.guarded import GuardedParseError
@@ -572,24 +573,197 @@ def test_malformed_direct_if_else_arm_keeps_diagnostic_and_valid_sibling():
     assert type(if_block.else_body[1]).__name__ == "IoStatement"
 
 
-def test_choice_inside_direct_if_elseif_body_remains_explicitly_unsupported():
+def test_choice_inside_direct_if_elseif_body_resumes_shared_if_tail():
     source = (
         "program sample\nif (.true.) then\nprint *, 0\n"
         "else if (.false.) then\n"
         "#if FEATURE\nprint *, 1\n#else\nprint *, 2\n#endif\n"
-        "end if\nend program sample\n"
+        "print *, 3\n"
+        "else if (.true.) then\nprint *, 4\n"
+        "else\nprint *, 5\nend if\n"
+        "print *, 6\nend program sample\n"
     )
     path = "/src/open-if-elseif-choice.F90"
+    bundle = build_source_event_bundle(source, path, lambda _p, _i: None,
+                                       lambda _p: None)
+    dag = token_dag_from_source_bundle(bundle)
+    syntax = parse_token_dag(dag, source_path=path, free_format=True)
+    program = syntax.items[0]
+    assert isinstance(program, Program)
+    if_block = program.body[0]
+    assert type(if_block).__name__ == "IfBlock"
+    assert len(if_block.else_if_blocks) == 2
+    first_elseif, second_elseif = if_block.else_if_blocks
+    assert first_elseif.condition is not None
+    assert len(first_elseif.then_body) == 2
+    choice, shared = first_elseif.then_body
+    assert isinstance(choice, GuardedSyntaxChoice)
+    assert type(shared).__name__ == "IoStatement"
+    assert len(second_elseif.then_body) == 1
+    assert type(second_elseif.then_body[0]).__name__ == "IoStatement"
+    assert len(if_block.else_body) == 1
+    assert type(if_block.else_body[0]).__name__ == "IoStatement"
+    assert len(program.body) == 2
+    assert type(program.body[1]).__name__ == "IoStatement"
+
+    from src.hir.guards import GuardArena, Proof
+    arena = GuardArena.from_snapshot(dag.guard_domain)
+    guards = tuple(arm.guard for arm in choice.alternatives)
+    assert arena.disjoint(*guards) is Proof.YES
+    assert arena.implies(arena.true(), arena.or_(*guards)) is Proof.YES
+    source_program = build_source_program(syntax, bundle, dag)
+    assert source_program_from_data(source_program_to_data(source_program)) == source_program
+
+
+def test_nested_and_adjacent_choices_inside_direct_if_elseif_body():
+    source = (
+        "program sample\nif (.true.) then\nprint *, 0\n"
+        "else if (.false.) then\n"
+        "#if OUTER\n#if INNER\nprint *, 1\n#else\nprint *, 2\n#endif\n"
+        "#else\nprint *, 3\n#endif\n"
+        "#if SECOND\nprint *, 4\n#else\nprint *, 5\n#endif\n"
+        "print *, 6\nelse\nprint *, 7\nend if\nend program sample\n"
+    )
+    path = "/src/nested-open-if-elseif-choice.F90"
+    parsed = parse_token_dag(
+        token_dag_from_source_file(build_source_event_file(source, path)),
+        source_path=path, free_format=True)
+    program = parsed.items[0]
+    assert isinstance(program, Program)
+    first_elseif = program.body[0].else_if_blocks[0]
+    assert len(first_elseif.then_body) == 3
+    outer, adjacent, shared = first_elseif.then_body
+    assert isinstance(outer, GuardedSyntaxChoice)
+    assert isinstance(adjacent, GuardedSyntaxChoice)
+    assert isinstance(outer.alternatives[0].items[0], GuardedSyntaxChoice)
+    assert type(shared).__name__ == "IoStatement"
+
+
+def test_malformed_direct_if_elseif_arm_keeps_diagnostic_and_valid_sibling():
+    source = (
+        "program sample\nif (.true.) then\nprint *, 0\n"
+        "else if (.false.) then\n"
+        "#if BROKEN\nif ( then\n#else\nprint *, 2\n#endif\n"
+        "print *, 3\nend if\nend program sample\n"
+    )
+    path = "/src/malformed-open-if-elseif-choice.F90"
     dag = token_dag_from_source_file(build_source_event_file(source, path))
+    parsed = parse_token_dag(dag, source_path=path, free_format=True)
+    program = parsed.items[0]
+    assert isinstance(program, Program)
+    first_elseif = program.body[0].else_if_blocks[0]
+    choice = first_elseif.then_body[0]
+    assert isinstance(choice, GuardedSyntaxChoice)
+    broken = next(arm for arm in choice.alternatives
+                  if isinstance(arm.diagnostic, SourceSyntaxDiagnostic))
+    valid = next(arm for arm in choice.alternatives
+                 if isinstance(arm.diagnostic, NoSourceDiagnostic))
+    assert broken.diagnostic.origin.file_id.key == (path,)
+    assert broken.diagnostic.origin.source_span.start_line == 6
+    assert broken.items == ()
+    assert len(valid.items) == 1
+    assert type(valid.items[0]).__name__ == "IoStatement"
+    assert len(first_elseif.then_body) == 2
+    assert type(first_elseif.then_body[1]).__name__ == "IoStatement"
+
+
+def test_elseif_context_divergence_reports_choice_location_and_guards(monkeypatch):
+    source = (
+        "program sample\nif (.true.) then\nprint *, 0\n"
+        "else if (.false.) then\n"
+        "#if LEFT\nprint *, 1\n#else\nprint *, 2\n#endif\n"
+        "end if\nend program sample\n"
+    )
+    path = "/src/divergent-if-elseif-context.F90"
+    dag = token_dag_from_source_file(build_source_event_file(source, path))
+    from src.parser.parser import FortranParser
+    parse_if_statement = FortranParser._parse_if_statement
+
+    def diverge_arm_context(parser, statements):
+        parse_if_statement(parser, statements)
+        if statements and type(statements[-1]).__name__ == "IoStatement":
+            parser._param_values["test_branch_context"] = statements[-1].line
+
+    monkeypatch.setattr(FortranParser, "_parse_if_statement", diverge_arm_context)
     try:
         parse_token_dag(dag, source_path=path, free_format=True)
     except GuardedParseError as error:
         message = str(error)
     else:
-        raise AssertionError("ELSEIF choice bypassed the bounded ELSE route")
+        raise AssertionError("context-divergent ELSEIF arms were merged")
     assert f"{path}:6:" in message
-    assert "under guard" in message
-    assert "open construct" in message
+    assert "under guards" in message
+    assert "context-preserving statements" in message
+
+
+def test_nested_elseif_phase_error_reports_effective_inherited_guard():
+    source = (
+        "program sample\nif (.true.) then\nprint *, 0\n"
+        "else if (.false.) then\n"
+        "#if OUTER\nif (.true.) then\n"
+        "#if INNER\nprint *, 1\n#else\nprint *, 2\n#endif\n"
+        "end if\n#else\nprint *, 3\n#endif\n"
+        "end if\nend program sample\n"
+    )
+    path = "/src/nested-elseif-phase-error.F90"
+    dag = token_dag_from_source_file(build_source_event_file(source, path))
+
+    def nested_choices(items):
+        for item in items:
+            if isinstance(item, SourceChoice):
+                yield item
+                for alternative in item.alternatives:
+                    yield from nested_choices(alternative.items)
+
+    choices = tuple(nested_choices(dag.items))
+    outer, inner = choices[:2]
+    from src.hir.guards import GuardArena
+    arena = GuardArena.from_snapshot(dag.guard_domain)
+    expected = arena.and_(outer.alternatives[0].guard,
+                          inner.alternatives[0].guard).expression_key
+    parsed = parse_token_dag(dag, source_path=path, free_format=True)
+    program = parsed.items[0]
+    outer_syntax_choice = program.body[0].else_if_blocks[0].then_body[0]
+    assert isinstance(outer_syntax_choice, GuardedSyntaxChoice)
+    rejected_arm = outer_syntax_choice.alternatives[0]
+    assert isinstance(rejected_arm.diagnostic, SourceSyntaxDiagnostic)
+    assert "unsupported choice after the active ELSEIF body" in rejected_arm.diagnostic.message
+    assert repr(expected) in rejected_arm.diagnostic.message
+
+
+def test_nested_elseif_prefix_error_reports_effective_inherited_guard():
+    source = (
+        "program sample\nif (.true.) then\nprint *, 0\n"
+        "else if (.false.) then\n"
+        "#if OUTER\nelse if (.true.) then\n"
+        "#if INNER\nprint *, 1\n#else\nprint *, 2\n#endif\n"
+        "#else\nprint *, 3\n#endif\n"
+        "end if\nend program sample\n"
+    )
+    path = "/src/nested-elseif-prefix-error.F90"
+    dag = token_dag_from_source_file(build_source_event_file(source, path))
+
+    def nested_choices(items):
+        for item in items:
+            if isinstance(item, SourceChoice):
+                yield item
+                for alternative in item.alternatives:
+                    yield from nested_choices(alternative.items)
+
+    choices = tuple(nested_choices(dag.items))
+    outer, inner = choices[:2]
+    from src.hir.guards import GuardArena
+    arena = GuardArena.from_snapshot(dag.guard_domain)
+    expected = arena.and_(outer.alternatives[0].guard,
+                          inner.alternatives[0].guard).expression_key
+    parsed = parse_token_dag(dag, source_path=path, free_format=True)
+    program = parsed.items[0]
+    outer_syntax_choice = program.body[0].else_if_blocks[0].then_body[0]
+    assert isinstance(outer_syntax_choice, GuardedSyntaxChoice)
+    rejected_arm = outer_syntax_choice.alternatives[0]
+    assert isinstance(rejected_arm.diagnostic, SourceSyntaxDiagnostic)
+    assert "unsupported choice outside the active ELSEIF body" in rejected_arm.diagnostic.message
+    assert repr(expected) in rejected_arm.diagnostic.message
 
 
 def test_nested_and_adjacent_choices_inside_do_keep_single_common_tail():

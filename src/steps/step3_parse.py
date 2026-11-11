@@ -11,8 +11,14 @@ from typing import Any, Dict
 from src.pipeline_utils import read_json, write_json, setup_logging
 from src.lexer.lexer import FortranLexer
 from src.parser.parser import FortranParser, ParseError
-from src.hir.source_event_builder import source_token_dag_from_data
+from src.hir.source_event_builder import (
+    source_event_bundle_from_data,
+    source_token_dag_from_data,
+)
 from src.parser.guarded import GuardedSyntaxChoice, GuardedSyntaxProgram, parse_token_dag
+from src.hir.source_program_builder import (
+    build_source_program, source_program_to_data,
+)
 
 
 def ast_to_dict(node: Any) -> Any:
@@ -82,6 +88,16 @@ def _parse_file_worker(finfo: dict) -> dict:
         }
 
     dag = source_token_dag_from_data(dag_data)
+    bundle_data = finfo.get("source_event_bundle")
+    if not isinstance(bundle_data, dict):
+        return {
+            "id": finfo["id"],
+            "source_path": source_path,
+            "status": "error",
+            "errors": ["preprocess result is missing the authoritative SourceEventBundle"],
+            "source_token_dag": dag_data,
+        }
+    bundle = source_event_bundle_from_data(bundle_data)
     if dag.diagnostics:
         diagnostics = [
             f"{diagnostic.code}: {diagnostic.message}"
@@ -106,6 +122,7 @@ def _parse_file_worker(finfo: dict) -> dict:
     try:
         syntax_program = parse_token_dag(
             dag, source_path=source_path, free_format=is_free)
+        source_program = build_source_program(syntax_program, bundle, dag)
     except (ParseError, ValueError) as error:
         return {
             "id": finfo["id"],
@@ -141,6 +158,8 @@ def _parse_file_worker(finfo: dict) -> dict:
     result["source_path"] = source_path
     result["flags"] = finfo.get("flags", {})
     result["guarded_syntax"] = _guarded_syntax_program_to_data(syntax_program)
+    result["source_program"] = source_program_to_data(source_program)
+    result["source_event_bundle"] = bundle_data
     result["source_token_dag"] = dag_data
     result["source_model_required"] = True
     return result

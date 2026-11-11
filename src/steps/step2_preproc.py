@@ -29,6 +29,7 @@ from src.hir.source_model import SourceToken
 from src.hir.source_event_builder import (
     build_source_event_bundle,
     external_macro_candidates_from_operation_sets,
+    source_event_bundle_to_data,
     source_token_dag_to_data,
     token_dag_from_source_bundle,
 )
@@ -686,34 +687,38 @@ def main() -> None:
             print(f"WARNING: File not found: {filepath}", file=sys.stderr)
             continue
 
-        flags = FileCompileFlags.from_dict(finfo.get("flags", {}))
-        include_dirs = list(args.include_dir)
-        for d in flags.include_dirs:
-            if d not in include_dirs:
-                include_dirs.append(d)
-        # Per-file compile_commands flags win when present; otherwise the
-        # global --fc compiler identity applies (mirrors flags_for_file).
-        fc = flags.compiler if finfo.get("flags") else args.fc
-        result = preprocess_file(filepath, include_dirs=include_dirs,
-                                 fc=fc, fixed_format=flags.fixed_format,
-                                 defines=flags.defines)
-        result["source_token_dag"] = _build_source_token_dag_data(
-            filepath, include_dirs, fc=fc,
-            fixed_format=flags.fixed_format,
-            candidate_records=finfo.get("external_macro_candidate_sets", []))
-        # The production step-3 contract has one authoritative source input.
-        # Keep `preprocess_file()`'s legacy return for its focused unit tests,
-        # but never publish the active-build text/line-selection side channel
-        # to the pipeline consumer.
-        result.pop("preprocessed_text", None)
-        result.pop("compiled_lines", None)
-        result["id"] = finfo["id"]
-        result["source_path"] = filepath
-        result["flags"] = finfo.get("flags", {})
-        preproc["files"].append(result)
+        preproc["files"].append(_build_preproc_file_record(
+            finfo, list(args.include_dir), args.fc))
 
     write_json(args.work_dir, "preproc.json", preproc)
     print(f"Preprocessed {len(preproc['files'])} file(s)")
+
+
+def _build_preproc_file_record(
+    finfo: Dict[str, Any], include_dirs: List[str], default_fc: str,
+) -> Dict[str, Any]:
+    """Construct the default step-2 record only from raw source inputs."""
+    filepath = str(finfo["path"])
+    flags = FileCompileFlags.from_dict(finfo.get("flags", {}))
+    resolved_include_dirs = list(include_dirs)
+    for directory in flags.include_dirs:
+        if directory not in resolved_include_dirs:
+            resolved_include_dirs.append(directory)
+    fc = flags.compiler if finfo.get("flags") else default_fc
+    event_bundle, dag = _build_source_models_data(
+        filepath, resolved_include_dirs, fc=fc,
+        fixed_format=flags.fixed_format,
+        candidate_records=finfo.get("external_macro_candidate_sets", []))
+    fixed = (flags.fixed_format if flags.fixed_format is not None
+             else _is_fixed_format(filepath))
+    return {
+        "id": finfo["id"],
+        "source_path": filepath,
+        "flags": finfo.get("flags", {}),
+        "format": "fixed" if fixed else "free",
+        "source_event_bundle": event_bundle,
+        "source_token_dag": dag,
+    }
 
 
 def _build_source_token_dag_data(
@@ -724,6 +729,21 @@ def _build_source_token_dag_data(
     fixed_format: Optional[bool],
     candidate_records: object,
 ) -> Dict[str, object]:
+    """Build just the token DAG for callers that need the narrow artifact."""
+    _bundle, dag = _build_source_models_data(
+        filepath, include_dirs, fc=fc, fixed_format=fixed_format,
+        candidate_records=candidate_records)
+    return dag
+
+
+def _build_source_models_data(
+    filepath: str,
+    include_dirs: List[str],
+    *,
+    fc: str,
+    fixed_format: Optional[bool],
+    candidate_records: object,
+) -> Tuple[Dict[str, object], Dict[str, object]]:
     """Build the guarded source token DAG from raw source and manifest inputs."""
     with open(filepath, "r", encoding="utf-8", errors="surrogateescape") as stream:
         raw_text = stream.read()
@@ -781,7 +801,7 @@ def _build_source_token_dag_data(
     )
     dag = token_dag_from_source_bundle(
         bundle, fixed_form=fixed_format, fc=fc, fpp=_detect_fpp(raw_text))
-    return source_token_dag_to_data(dag)
+    return source_event_bundle_to_data(bundle), source_token_dag_to_data(dag)
 
 
 if __name__ == "__main__":

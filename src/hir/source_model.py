@@ -176,6 +176,155 @@ class MacroEpochSnapshot:
     slots: tuple[GuardedMacroSlot, ...]
 
 
+class SourceSyntaxClass(Enum):
+    """Closed syntax node classes copied from the parser AST schema."""
+    GENERIC = "generic"
+    ASTNODE = "ASTNode"
+    PROGRAM = "Program"
+    SUBROUTINE = "Subroutine"
+    FUNCTION = "Function"
+    BLOCKDATA = "BlockData"
+    MODULE = "Module"
+    SUBMODULE = "Submodule"
+    FORTRANTYPE = "FortranType"
+    SCALARTYPE = "ScalarType"
+    CHARACTERTYPE = "CharacterType"
+    ARRAYTYPE = "ArrayType"
+    DERIVEDTYPE = "DerivedType"
+    DECLARATION = "Declaration"
+    VARIABLEINFO = "VariableInfo"
+    ASSIGNMENT = "Assignment"
+    CPPDIRECTIVE = "CppDirective"
+    OMPDIRECTIVE = "OmpDirective"
+    POINTERASSIGNMENT = "PointerAssignment"
+    CALL = "Call"
+    IFBLOCK = "IfBlock"
+    BLOCKCONSTRUCT = "BlockConstruct"
+    ASSOCIATION = "Association"
+    ASSOCIATECONSTRUCT = "AssociateConstruct"
+    DOLOOP = "DoLoop"
+    GOTO = "Goto"
+    COMPUTEDGOTO = "ComputedGoto"
+    ARITHMETICIF = "ArithmeticIf"
+    RETURN = "Return"
+    STOP = "Stop"
+    IOSTATEMENT = "IoStatement"
+    FORMAT = "Format"
+    DATASTMT = "DataStmt"
+    SELECTCASE = "SelectCase"
+    SELECTTYPE = "SelectType"
+    WHERECONSTRUCT = "WhereConstruct"
+    FORALLCONSTRUCT = "ForallConstruct"
+    ALLOCATE = "Allocate"
+    DEALLOCATE = "Deallocate"
+    NULLIFYSTMT = "NullifyStmt"
+    ARRAYCONSTRUCTOR = "ArrayConstructor"
+    IMPLIEDDO = "ImpliedDo"
+    USESTMT = "UseStmt"
+    BINARYOP = "BinaryOp"
+    UNARYOP = "UnaryOp"
+    LITERAL = "Literal"
+    IDENTIFIER = "Identifier"
+    ARRAYREF = "ArrayRef"
+    SUBSTRINGREF = "SubstringRef"
+    MEMBERACCESS = "MemberAccess"
+    FUNCTIONCALL = "FunctionCall"
+    TYPEMEMBER = "TypeMember"
+    TYPEBOUNDPROCEDURE = "TypeBoundProcedure"
+    TYPEDECLARATION = "TypeDeclaration"
+    STRUCTUREDECLARATION = "StructureDeclaration"
+    INTERFACEBLOCK = "InterfaceBlock"
+
+SOURCE_AST_FIELD_REGISTRY = MappingProxyType({
+    SourceSyntaxClass.ASTNODE: ('node_type', 'line', 'col', 'source_file', 'label'),
+    SourceSyntaxClass.PROGRAM: ('node_type', 'line', 'col', 'source_file', 'label', 'name', 'body', 'contains'),
+    SourceSyntaxClass.SUBROUTINE: ('node_type', 'line', 'col', 'source_file', 'label', 'name', 'params', 'body', 'contains', 'entries', 'alternate_returns', 'is_entry', 'result_name', 'is_elemental', 'is_pure', 'is_bind_c', 'bind_c_name', 'module_scope', 'body_pos'),
+    SourceSyntaxClass.FUNCTION: ('node_type', 'line', 'col', 'source_file', 'label', 'name', 'params', 'body', 'contains', 'entries', 'return_type', 'return_kind', 'is_elemental', 'is_pure', 'is_bind_c', 'bind_c_name', 'result_name', 'module_scope'),
+    SourceSyntaxClass.BLOCKDATA: ('node_type', 'line', 'col', 'source_file', 'label', 'name', 'body'),
+    SourceSyntaxClass.MODULE: ('node_type', 'line', 'col', 'source_file', 'label', 'name', 'body', 'contains', 'private_default', 'private_names', 'public_names'),
+    SourceSyntaxClass.SUBMODULE: ('node_type', 'line', 'col', 'source_file', 'label', 'name', 'ancestor_module', 'parent_submodule', 'body', 'contains', 'private_default', 'private_names', 'public_names'),
+    SourceSyntaxClass.FORTRANTYPE: ('base', 'kind', 'length', 'length_specified', 'deferred', 'is_array', 'dimensions'),
+    SourceSyntaxClass.SCALARTYPE: ('base', 'kind', 'length', 'length_specified', 'deferred', 'is_array', 'dimensions'),
+    SourceSyntaxClass.CHARACTERTYPE: ('base', 'kind', 'length', 'length_specified', 'deferred', 'is_array', 'dimensions'),
+    SourceSyntaxClass.ARRAYTYPE: ('base', 'kind', 'length', 'length_specified', 'deferred', 'is_array', 'dimensions', 'element_type'),
+    SourceSyntaxClass.DERIVEDTYPE: ('base', 'kind', 'length', 'length_specified', 'deferred', 'is_array', 'dimensions', 'members'),
+    SourceSyntaxClass.DECLARATION: ('node_type', 'line', 'col', 'source_file', 'label', 'var_type', 'kind', 'kind_name', 'kind_inquiry', 'kind_expr', 'length', 'length_name', 'length_inquiry', 'length_expr', 'length_deferred', 'length_specified', 'is_polymorphic', 'variables', 'attributes', 'common_name', 'dimension', 'implicit_rules', 'fortran_type'),
+    SourceSyntaxClass.VARIABLEINFO: ('name', 'dimension', 'initial_value', 'char_len', 'fortran_type'),
+    SourceSyntaxClass.ASSIGNMENT: ('node_type', 'line', 'col', 'source_file', 'label', 'target', 'value', 'is_assign_stmt'),
+    SourceSyntaxClass.CPPDIRECTIVE: ('node_type', 'line', 'col', 'source_file', 'label', 'text'),
+    SourceSyntaxClass.OMPDIRECTIVE: ('node_type', 'line', 'col', 'source_file', 'label', 'payload'),
+    SourceSyntaxClass.POINTERASSIGNMENT: ('node_type', 'line', 'col', 'source_file', 'label', 'target', 'value'),
+    SourceSyntaxClass.CALL: ('node_type', 'line', 'col', 'source_file', 'label', 'name', 'args', 'alternate_return_labels', 'is_intrinsic', 'keyword_args', 'called_via', 'paren_args', 'by_val_args'),
+    SourceSyntaxClass.IFBLOCK: ('node_type', 'line', 'col', 'source_file', 'label', 'condition', 'then_body', 'else_if_blocks', 'else_body', 'endif_label'),
+    SourceSyntaxClass.BLOCKCONSTRUCT: ('node_type', 'line', 'col', 'source_file', 'label', 'name', 'body'),
+    SourceSyntaxClass.ASSOCIATION: ('name', 'target', 'selector_parenthesized'),
+    SourceSyntaxClass.ASSOCIATECONSTRUCT: ('node_type', 'line', 'col', 'source_file', 'label', 'name', 'associations', 'body', 'end_label'),
+    SourceSyntaxClass.DOLOOP: ('node_type', 'line', 'col', 'source_file', 'label', 'var_name', 'start', 'end', 'step', 'body', 'stmt_label', 'is_do_while', 'while_condition', 'construct_name'),
+    SourceSyntaxClass.GOTO: ('node_type', 'line', 'col', 'source_file', 'label', 'target_label', 'is_assigned', 'label_variable', 'allowed_labels'),
+    SourceSyntaxClass.COMPUTEDGOTO: ('node_type', 'line', 'col', 'source_file', 'label', 'labels', 'expression'),
+    SourceSyntaxClass.ARITHMETICIF: ('node_type', 'line', 'col', 'source_file', 'label', 'expression', 'neg_label', 'zero_label', 'pos_label'),
+    SourceSyntaxClass.RETURN: ('node_type', 'line', 'col', 'source_file', 'label', 'alternate_index', 'alternate_var'),
+    SourceSyntaxClass.STOP: ('node_type', 'line', 'col', 'source_file', 'label', 'message', 'code_expr'),
+    SourceSyntaxClass.IOSTATEMENT: ('node_type', 'line', 'col', 'source_file', 'label', 'io_type', 'unit', 'fmt', 'fmt_label', 'fmt_expr', 'io_list', 'internal_file', 'end_label', 'err_label', 'iostat_var', 'iomsg_var', 'eor_label', 'size_out_var', 'rec', 'pos', 'file', 'status', 'access', 'form', 'recl', 'blank', 'position', 'action', 'delim', 'sign', 'decimal', 'pad', 'advance', 'nml_group', 'exist_var', 'opened_var', 'name_var', 'named_var', 'sequential_var', 'direct_var', 'number_var', 'access_var', 'blank_var', 'recl_var', 'nextrec_var', 'formatted_var', 'form_var', 'pos_var', 'size_var', 'action_var', 'position_var', 'delim_var', 'pad_var', 'unformatted_var', 'stream_var', 'iolength_expr'),
+    SourceSyntaxClass.FORMAT: ('node_type', 'line', 'col', 'source_file', 'label', 'format_string', 'items', '_string_lits'),
+    SourceSyntaxClass.DATASTMT: ('node_type', 'line', 'col', 'source_file', 'label', 'targets', 'values', 'groups', 'target_groups', 'value_groups'),
+    SourceSyntaxClass.SELECTCASE: ('node_type', 'line', 'col', 'source_file', 'label', 'expression', 'cases', 'default_body', 'end_label'),
+    SourceSyntaxClass.SELECTTYPE: ('node_type', 'line', 'col', 'source_file', 'label', 'selector', 'name', 'branches', 'default_body', 'is_rank'),
+    SourceSyntaxClass.WHERECONSTRUCT: ('node_type', 'line', 'col', 'source_file', 'label', 'mask_expr', 'body', 'elsewhere_body'),
+    SourceSyntaxClass.FORALLCONSTRUCT: ('node_type', 'line', 'col', 'source_file', 'label', 'indices', 'mask', 'body'),
+    SourceSyntaxClass.ALLOCATE: ('node_type', 'line', 'col', 'source_file', 'label', 'allocations', 'stat_var', 'source', 'mold', 'errmsg'),
+    SourceSyntaxClass.DEALLOCATE: ('node_type', 'line', 'col', 'source_file', 'label', 'allocations', 'stat_var', 'errmsg'),
+    SourceSyntaxClass.NULLIFYSTMT: ('node_type', 'line', 'col', 'source_file', 'label', 'targets'),
+    SourceSyntaxClass.ARRAYCONSTRUCTOR: ('node_type', 'line', 'col', 'source_file', 'label', 'values', 'type_spec'),
+    SourceSyntaxClass.IMPLIEDDO: ('node_type', 'line', 'col', 'source_file', 'label', 'body', 'var', 'start', 'end', 'step'),
+    SourceSyntaxClass.USESTMT: ('node_type', 'line', 'col', 'source_file', 'label', 'module_name', 'only_flag', 'rename_pairs'),
+    SourceSyntaxClass.BINARYOP: ('node_type', 'line', 'col', 'source_file', 'label', 'op', 'left', 'right'),
+    SourceSyntaxClass.UNARYOP: ('node_type', 'line', 'col', 'source_file', 'label', 'op', 'operand'),
+    SourceSyntaxClass.LITERAL: ('node_type', 'line', 'col', 'source_file', 'label', 'value', 'lit_type', 'raw', 'kind', 'kind_name'),
+    SourceSyntaxClass.IDENTIFIER: ('node_type', 'line', 'col', 'source_file', 'label', 'name'),
+    SourceSyntaxClass.ARRAYREF: ('node_type', 'line', 'col', 'source_file', 'label', 'name', 'indices'),
+    SourceSyntaxClass.SUBSTRINGREF: ('node_type', 'line', 'col', 'source_file', 'label', 'target', 'start', 'end'),
+    SourceSyntaxClass.MEMBERACCESS: ('node_type', 'line', 'col', 'source_file', 'label', 'target', 'member'),
+    SourceSyntaxClass.FUNCTIONCALL: ('node_type', 'line', 'col', 'source_file', 'label', 'name', 'args', 'is_intrinsic', 'keyword_args', 'paren_args'),
+    SourceSyntaxClass.TYPEMEMBER: ('name', 'var_type', 'kind', 'kind_name', 'char_len', 'length_name', 'length_inquiry', 'length_expr', 'dimension', 'initial_value', 'is_pointer', 'is_allocatable', 'is_polymorphic', 'nopass', 'pass_arg'),
+    SourceSyntaxClass.TYPEBOUNDPROCEDURE: ('name', 'target', 'nopass', 'pass_arg', 'generics', 'deferred', 'non_overridable', 'iface'),
+    SourceSyntaxClass.TYPEDECLARATION: ('node_type', 'line', 'col', 'source_file', 'label', 'name', 'members', 'is_sequence', 'bindings', 'finals', 'extends', 'access'),
+    SourceSyntaxClass.STRUCTUREDECLARATION: ('node_type', 'line', 'col', 'source_file', 'label', 'name', 'members'),
+    SourceSyntaxClass.INTERFACEBLOCK: ('node_type', 'line', 'col', 'source_file', 'label', 'name', 'procedures', 'module_procedures', 'bind_c_names', 'proc_return_types', 'proc_result_names', 'proc_param_types', 'proc_param_ranks', 'proc_param_lengths', 'proc_param_dims', 'bind_c_params', 'bind_c_result', 'uses', 'proc_params', 'nested'),
+})
+
+# The parser currently publishes two syntax-bearing dynamic payloads: a
+# construct name on EXIT/CYCLE base nodes, and unmodeled I/O specifiers kept
+# as an ordered source-keyed map. Every other dynamic AST attribute is an
+# unregistered schema error.
+SOURCE_AST_DYNAMIC_FIELD_REGISTRY = MappingProxyType({
+    SourceSyntaxClass.ASTNODE: ("loop_name",),
+    SourceSyntaxClass.IOSTATEMENT: ("dynamic_specifiers",),
+})
+
+# SourceProgram is a syntax projection of the parser AST, not a second copy of
+# the parser's position-index sidecars.  The raw AST registry above remains the
+# mechanical inventory; these schemas describe the closed source graph.
+SOURCE_PROGRAM_NODE_FIELD_REGISTRY = MappingProxyType({
+    syntax_class: tuple(
+        "actuals" if syntax_class in (SourceSyntaxClass.CALL,
+                                      SourceSyntaxClass.FUNCTIONCALL)
+        and field_name == "args" else field_name
+        for field_name in field_names
+        if not (syntax_class in (SourceSyntaxClass.PROGRAM,
+                                 SourceSyntaxClass.SUBROUTINE,
+                                 SourceSyntaxClass.FUNCTION,
+                                 SourceSyntaxClass.BLOCKDATA,
+                                 SourceSyntaxClass.MODULE,
+                                 SourceSyntaxClass.SUBMODULE)
+                and field_name == "contains")
+        and not (syntax_class in (SourceSyntaxClass.CALL,
+                                  SourceSyntaxClass.FUNCTIONCALL)
+                 and field_name in ("keyword_args", "paren_args", "by_val_args"))
+    )
+    for syntax_class, field_names in SOURCE_AST_FIELD_REGISTRY.items()
+})
+
 class SourceNodeKind(Enum):
     PROGRAM_UNIT = "program_unit"
     DECLARATION = "declaration"
@@ -229,6 +378,68 @@ class SourceFieldName(Enum):
     TOKENS = "tokens"
     CONDITION = "condition"
     MACRO_EPOCH = "macro_epoch"
+    ACTUALS = "actuals"
+    UNIT_BODY = "unit_body"
+
+
+@dataclass(frozen=True, slots=True)
+class NoActualKeyword:
+    """An actual argument written without a keyword."""
+
+
+@dataclass(frozen=True, slots=True)
+class ActualKeywordToken:
+    spelling: str
+    origin: OriginID
+
+
+ActualKeyword = NoActualKeyword | ActualKeywordToken
+
+
+@dataclass(frozen=True, slots=True)
+class ExpressionActual:
+    expression_node: NodeID
+
+
+@dataclass(frozen=True, slots=True)
+class PercentValueActual:
+    """Legacy %VAL wrapper; its expression remains a separate child node."""
+    expression_node: NodeID
+    introducer_origin: OriginID
+
+
+SourceActualValue = ExpressionActual | PercentValueActual
+
+
+@dataclass(frozen=True, slots=True)
+class SourceActual:
+    actual_id: NodeID
+    source_ordinal: int
+    keyword: ActualKeyword
+    value: SourceActualValue
+    parenthesized: bool
+
+
+class SourceUnitBodyPhase(Enum):
+    SPECIFICATION = "specification"
+    EXECUTION = "execution"
+    CONTAINED_UNIT = "contained_unit"
+    SOURCE_DIRECTIVE = "source_directive"
+
+
+@dataclass(frozen=True, slots=True)
+class SourceUnitBodyItem:
+    phase: SourceUnitBodyPhase
+    child: "SourceRootItem"
+
+
+@dataclass(frozen=True, slots=True)
+class SourceUnitBodySyntax:
+    specification_items: tuple["SourceRootItem", ...]
+    execution_items: tuple["SourceRootItem", ...]
+    contained_units: tuple["SourceRootItem", ...]
+    source_directives: tuple["SourceRootItem", ...]
+    source_order: tuple[SourceUnitBodyItem, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -261,10 +472,45 @@ SourceItem = SourceToken | SourceChild | SourceChoice
 
 
 @dataclass(frozen=True, slots=True)
+class SourceScalarValue:
+    value: str | int | float | bool
+
+
+@dataclass(frozen=True, slots=True)
+class SourceSequenceValue:
+    items: tuple["SourceSyntaxValue", ...]
+
+
+@dataclass(frozen=True, slots=True)
+class SourceMappingEntry:
+    key: str
+    value: "SourceSyntaxValue"
+
+
+@dataclass(frozen=True, slots=True)
+class SourceMappingValue:
+    entries: tuple[SourceMappingEntry, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class NoSourceValue:
+    """Explicitly absent optional syntax payload."""
+
+
+SourceSyntaxValue = (
+    SourceToken | SourceChild | SourceChoice | SourceScalarValue
+    | SourceSequenceValue | SourceMappingValue | NoSourceValue
+    | SourceActual | SourceUnitBodySyntax
+)
+
+SourceRootItem = SourceChild | SourceChoice
+
+
+@dataclass(frozen=True, slots=True)
 class SourceField:
     field_key: tuple[str | int, ...]
     name: SourceFieldName
-    items: tuple[SourceItem, ...]
+    items: tuple[SourceSyntaxValue, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -274,6 +520,7 @@ class SourceNode:
     origin: OriginID
     source_guard: GuardID
     fields: tuple[SourceField, ...]
+    syntax_class: SourceSyntaxClass = SourceSyntaxClass.GENERIC
 
 
 @dataclass(frozen=True, slots=True)
@@ -366,7 +613,7 @@ class SourceEvent:
 class SourceFile:
     file_id: FileID
     origins: tuple[OriginID, ...]
-    root_nodes: tuple[NodeID, ...]
+    root_items: tuple[SourceRootItem, ...]
     events: tuple[SourceEvent, ...]
     guard_domain: GuardDomainSnapshot
 
@@ -376,6 +623,9 @@ class SourceProgram:
     source_id: SourceID
     files: tuple[SourceFile, ...]
     nodes: tuple[SourceNode, ...]
+    macro_epochs: tuple[MacroEpochSnapshot, ...]
+    diagnostics: tuple[SourceEventDiagnostic, ...]
+    guard_domain: GuardDomainSnapshot
 
 
 @dataclass(frozen=True, slots=True)
@@ -439,7 +689,8 @@ class SourceTokenDAG:
 
 SOURCE_NODE_REGISTRY = MappingProxyType({
     SourceNodeKind.PROGRAM_UNIT: (
-        SourceFieldName.HEADER, SourceFieldName.SPECIFICATION,
+        SourceFieldName.HEADER, SourceFieldName.UNIT_BODY,
+        SourceFieldName.SPECIFICATION,
         SourceFieldName.EXECUTION, SourceFieldName.CONTAINED_UNITS,
         SourceFieldName.END_STATEMENT,
     ),
@@ -450,6 +701,7 @@ SOURCE_NODE_REGISTRY = MappingProxyType({
     SourceNodeKind.STATEMENT: (
         SourceFieldName.LABEL, SourceFieldName.STATEMENT_KIND,
         SourceFieldName.OPERANDS, SourceFieldName.CONTROL,
+        SourceFieldName.ACTUALS,
     ),
     SourceNodeKind.CONSTRUCT: (
         SourceFieldName.CONSTRUCT_KIND, SourceFieldName.SELECTOR,
@@ -499,17 +751,36 @@ SOURCE_EVENT_PAYLOAD_REGISTRY = frozenset({
 
 
 def validate_source_node_schema(node: SourceNode) -> None:
-    """Reject missing, extra, or reordered syntax fields for a node kind."""
-    expected = SOURCE_NODE_REGISTRY[node.kind]
-    actual = tuple(field.name for field in node.fields)
+    """Reject missing, extra, or reordered syntax fields for a node class."""
+    if node.syntax_class is SourceSyntaxClass.GENERIC:
+        expected_generic = SOURCE_NODE_REGISTRY[node.kind]
+        actual_generic = tuple(field.name for field in node.fields)
+        if (len(expected_generic) != len(set(expected_generic))
+                or len(actual_generic) != len(set(actual_generic))):
+            raise ValueError(
+                f"source node schema contains duplicate fields for {node.kind.value}: "
+                f"expected={expected_generic}, actual={actual_generic}"
+            )
+        if actual_generic != expected_generic:
+            raise ValueError(
+                f"source node schema mismatch for {node.kind.value}: "
+                f"expected={expected_generic}, actual={actual_generic}"
+            )
+        return
+    expected = (*SOURCE_PROGRAM_NODE_FIELD_REGISTRY[node.syntax_class],
+                *SOURCE_AST_DYNAMIC_FIELD_REGISTRY.get(node.syntax_class, ()))
+    actual = tuple(
+            field.field_key[0] if len(field.field_key) == 1 else None
+        for field in node.fields
+    )
     if len(expected) != len(set(expected)) or len(actual) != len(set(actual)):
         raise ValueError(
-            f"source node schema contains duplicate fields for {node.kind.value}: "
+            f"source node schema contains duplicate fields for {node.syntax_class.value}: "
             f"expected={expected}, actual={actual}"
         )
     if actual != expected:
         raise ValueError(
-            f"source node schema mismatch for {node.kind.value}: "
+            f"source node schema mismatch for {node.syntax_class.value}: "
             f"expected={expected}, actual={actual}"
         )
 

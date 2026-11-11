@@ -7,7 +7,8 @@ import re
 import hashlib
 from dataclasses import dataclass, fields, is_dataclass, replace
 from enum import Enum
-from typing import Callable, cast
+from types import UnionType
+from typing import Callable, Union, cast, get_args, get_origin, get_type_hints
 
 from src.hir.semantic_values import (
     ExpansionID, FileID, GuardID, OriginID, SourceID, SourceSpan,
@@ -986,6 +987,114 @@ def source_event_bundle_to_data(bundle: SourceEventBundle) -> dict:
     return source_event_file_to_data(bundle)  # type: ignore[arg-type,return-value]
 
 
+def source_event_bundle_from_data(data: dict[str, object]) -> SourceEventBundle:
+    """Decode the closed SourceEventBundle record graph from pipeline JSON."""
+    import src.hir.semantic_values as semantic_values
+    import src.hir.source_model as source_model
+
+    record_names = (
+        "SourceEventBundle", "SourceFile", "SourceEvent",
+        "SourceEventDiagnostic", "MacroEpochSnapshot", "GuardedMacroSlot",
+        "GuardedMacroBinding", "SourceMacroDefinitionValue",
+        "ExternalMacroDefinitionValue", "ExternalMacroUndefinedValue",
+        "UndefinedMacroValue", "UnknownMacroValue", "SourceToken",
+        "SourceMacroEnvironmentEvent", "ExternalMacroCandidate",
+        "ExternalMacroCandidateSet", "MacroCandidateID",
+        "MacroCandidateSetID", "SourceConditionalArmEvent", "ArmID",
+        "SourceConditionalEndEvent", "SourceMacroDefineEvent",
+        "SourceMacroUndefEvent", "SourceIncludeEvent",
+        "GuardDomainSnapshot", "GuardAtomRecord", "GuardGroupRecord",
+        "SourceChild", "SourceAlternative", "SourceChoice", "SourceField",
+        "SourceNode", "SourceScalarValue", "SourceSequenceValue",
+        "SourceMappingEntry", "SourceMappingValue", "NoSourceValue",
+    )
+    record_types: dict[str, type] = {}
+    for name in record_names:
+        value = getattr(source_model, name, None)
+        if not isinstance(value, type) or not is_dataclass(value):
+            raise RuntimeError(f"invalid source-event codec registry entry {name}")
+        record_types[name] = value
+    for name in ("SourceID", "FileID", "OriginID", "SourceSpan", "ExpansionID", "GuardID"):
+        value = getattr(semantic_values, name, None)
+        if not isinstance(value, type) or not is_dataclass(value):
+            raise RuntimeError(f"invalid semantic identity codec entry {name}")
+        record_types[name] = value
+
+    def decode(value: object, expected: object) -> object:
+        origin = get_origin(expected)
+        args = get_args(expected)
+        if origin in (Union, UnionType):
+            if value is None and type(None) in args:
+                return None
+            # Primitive tagged unions (currently str | int) are serialized as
+            # JSON scalars and must be resolved by value type. Record unions
+            # remain closed and are resolved only by their explicit tag.
+            record_candidates = [candidate for candidate in args
+                                 if isinstance(candidate, type)
+                                 and is_dataclass(candidate)]
+            if not isinstance(value, dict):
+                matching = [candidate for candidate in args
+                            if isinstance(candidate, type)
+                            and candidate in (str, int, bool, float)
+                            and type(value) is candidate]
+                if len(matching) == 1:
+                    return value
+                if not matching:
+                    failures: list[str] = []
+                    for candidate in args:
+                        if candidate in (str, int, bool, float, type(None)):
+                            continue
+                        try:
+                            return decode(value, candidate)
+                        except (TypeError, ValueError) as error:
+                            failures.append(str(error))
+                    if failures:
+                        raise ValueError(
+                            "source-event union value matches no variant: "
+                            + "; ".join(failures))
+                raise ValueError("invalid primitive source-event union value")
+            record_name = value.get("record") if isinstance(value, dict) else None
+            candidates = [candidate for candidate in record_candidates
+                          if candidate.__name__ == record_name]
+            if len(candidates) != 1:
+                raise ValueError(f"unregistered or ambiguous union record {record_name!r}")
+            return decode(value, candidates[0])
+        if expected is type(None):
+            if value is not None:
+                raise ValueError("expected explicit null source-event field")
+            return None
+        if isinstance(expected, type) and issubclass(expected, Enum):
+            return expected(value)
+        if origin is tuple:
+            if not isinstance(value, list):
+                raise ValueError("source-event tuple field is not a JSON list")
+            item_type = args[0] if args else object
+            return tuple(decode(item, item_type) for item in value)
+        if isinstance(expected, type) and is_dataclass(expected):
+            if not isinstance(value, dict) or value.get("record") != expected.__name__:
+                raise ValueError(f"expected source-event record {expected.__name__}")
+            expected_fields = {field.name for field in fields(expected)}
+            actual_fields = set(value) - {"record"}
+            if expected_fields != actual_fields:
+                raise ValueError(
+                    f"malformed {expected.__name__}: "
+                    f"missing={sorted(expected_fields - actual_fields)}, "
+                    f"extra={sorted(actual_fields - expected_fields)}")
+            hints = get_type_hints(expected)
+            kwargs = {field.name: decode(value[field.name], hints[field.name])
+                      for field in fields(expected)}
+            return expected(**kwargs)
+        if expected in (str, int, bool):
+            if not isinstance(value, expected):
+                raise ValueError(f"expected {expected.__name__} in source-event field")
+        return value
+
+    result = decode(data, record_types["SourceEventBundle"])
+    if not isinstance(result, SourceEventBundle):
+        raise ValueError("source-event decoder returned the wrong root type")
+    return result
+
+
 def source_token_dag_to_data(dag: SourceTokenDAG) -> dict[str, object]:
     """Serialize a token DAG without erasing record or enum identities."""
     def convert(value: object) -> object:
@@ -1338,7 +1447,8 @@ def _normalize_expanded_source_items(
 
     def drain(cursor: _NormalizationCursor
               ) -> tuple[_NormalizationCursor, tuple[SourceItem, ...]]:
-        def render(lines):
+        def render(lines: tuple[MappedFreeLogicalLine, ...]
+                   ) -> tuple[MappedFreeLogicalLine | None, tuple[SourceItem, ...]]:
             prefix = cursor.pending_prefix
             rendered: list[SourceItem] = []
             for line in lines:

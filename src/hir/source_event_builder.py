@@ -995,6 +995,7 @@ def source_text_from_event_file_data(data: dict) -> str:
 
 def token_dag_from_source_file(
     source_file: SourceFile, *, fixed_form: bool | None = None,
+    fc: str = "gfortran", fpp: bool = True,
 ) -> SourceTokenDAG:
     """Turn conditional source events into a shared-suffix token DAG."""
     arena = GuardArena.from_snapshot(source_file.guard_domain)
@@ -1002,7 +1003,7 @@ def token_dag_from_source_file(
     items = _normalize_expanded_source_items(
         items, arena, fixed_form=(
             _source_file_uses_fixed_form(source_file)
-            if fixed_form is None else fixed_form))
+            if fixed_form is None else fixed_form), fc=fc, fpp=fpp)
     return SourceTokenDAG(
         SourceID(("source-file", *source_file.file_id.key)),
         items, (), arena.snapshot())
@@ -1010,6 +1011,7 @@ def token_dag_from_source_file(
 
 def token_dag_from_source_bundle(
     bundle: SourceEventBundle, *, fixed_form: bool | None = None,
+    fc: str = "gfortran", fpp: bool = True,
 ) -> SourceTokenDAG:
     """Expand include edges into one guarded token DAG in source order."""
     if not bundle.files:
@@ -1052,7 +1054,7 @@ def token_dag_from_source_bundle(
     items = _normalize_expanded_source_items(
         items, arena, fixed_form=(
             _source_file_uses_fixed_form(bundle.files[0])
-            if fixed_form is None else fixed_form))
+            if fixed_form is None else fixed_form), fc=fc, fpp=fpp)
     return SourceTokenDAG(bundle.source_id, items, tuple(diagnostics),
                           arena.snapshot())
 
@@ -1093,11 +1095,13 @@ _NormalizationState = _NormalizationCursor | _ForkedNormalizationCursor
 
 def _normalize_expanded_source_items(
     items: tuple[SourceItem, ...], arena: GuardArena, *, fixed_form: bool,
+    fc: str, fpp: bool,
 ) -> tuple[SourceItem, ...]:
     """Normalize macro-expanded tokens while preserving guarded continuations."""
     def initial_state(guard: GuardID) -> _NormalizationCursor:
         return _NormalizationCursor(
-            guard, FixedFormNormalizerState(guard) if fixed_form
+            guard, FixedFormNormalizerState(guard, fc=fc, fpp=fpp)
+            if fixed_form
             else FreeFormNormalizerState(guard))
 
     def line_items(line: MappedFixedLogicalLine | MappedFreeLogicalLine

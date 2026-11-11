@@ -8956,6 +8956,28 @@ class FortranParser(_ExprMixin):
                     "or END IF before its shared continuation", self.peek())
             self._parse_if_statement(stmt_list)
 
+    def _parse_if_else_fragment(self, if_block: IfBlock, *,
+                                close_if: bool) -> None:
+        """Resume an already-entered ELSE body at a guarded choice boundary."""
+        while self.peek().kind != TokenKind.EOF:
+            self.skip_eol()
+            if self.peek().kind == TokenKind.EOF:
+                break
+            keyword, label = self._peek_if_end()
+            if keyword == "ENDIF":
+                if not close_if:
+                    raise ParseError(
+                        "guarded IF ELSE alternative may not contain END IF "
+                        "before its shared continuation", self.peek())
+                self._consume_end_if(label, if_block)
+                self.skip_to_eol()
+                break
+            if keyword is not None:
+                raise ParseError(
+                    "guarded IF ELSE body cannot switch to another ELSE/ELSEIF "
+                    "before its shared continuation", self.peek())
+            self._parse_if_statement(if_block.else_body)
+
     def _parse_if_else_body(self, if_block: IfBlock) -> None:
         """Parse the ELSE branch of a block IF."""
         # Consume ELSE (possibly with label prefix)

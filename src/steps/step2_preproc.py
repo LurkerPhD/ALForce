@@ -26,6 +26,14 @@ from src.hir import branch_scope
 from src.hir.guards import GuardArena
 from src.hir.semantic_values import GuardID
 from src.hir.source_model import SourceToken
+from src.hir.source_event_builder import (
+    build_source_event_bundle,
+    external_macro_candidates_from_operation_sets,
+    source_token_dag_to_data,
+    token_dag_from_source_bundle,
+)
+from src.hir.semantic_values import FileID, SourceID
+from src.hir.source_model import MacroCandidateSourceKind
 
 
 #: How many macro-expansion passes to run before giving up.  A body that
@@ -689,6 +697,16 @@ def main() -> None:
         result = preprocess_file(filepath, include_dirs=include_dirs,
                                  fc=fc, fixed_format=flags.fixed_format,
                                  defines=flags.defines)
+        result["source_token_dag"] = _build_source_token_dag_data(
+            filepath, include_dirs, fc=fc,
+            fixed_format=flags.fixed_format,
+            candidate_records=finfo.get("external_macro_candidate_sets", []))
+        # The production step-3 contract has one authoritative source input.
+        # Keep `preprocess_file()`'s legacy return for its focused unit tests,
+        # but never publish the active-build text/line-selection side channel
+        # to the pipeline consumer.
+        result.pop("preprocessed_text", None)
+        result.pop("compiled_lines", None)
         result["id"] = finfo["id"]
         result["source_path"] = filepath
         result["flags"] = finfo.get("flags", {})
@@ -696,6 +714,74 @@ def main() -> None:
 
     write_json(args.work_dir, "preproc.json", preproc)
     print(f"Preprocessed {len(preproc['files'])} file(s)")
+
+
+def _build_source_token_dag_data(
+    filepath: str,
+    include_dirs: List[str],
+    *,
+    fc: str,
+    fixed_format: Optional[bool],
+    candidate_records: object,
+) -> Dict[str, object]:
+    """Build the guarded source token DAG from raw source and manifest inputs."""
+    with open(filepath, "r", encoding="utf-8", errors="surrogateescape") as stream:
+        raw_text = stream.read()
+    records = candidate_records if isinstance(candidate_records, list) else []
+    operation_sets: List[Tuple[str, ...]] = []
+    for record in records:
+        if not isinstance(record, dict):
+            raise ValueError("malformed external macro candidate record")
+        operations = record.get("operations", [])
+        if not isinstance(operations, list) or any(
+                not isinstance(operation, str) for operation in operations):
+            raise ValueError("malformed external macro operation set")
+        operation_sets.append(tuple(operations))
+
+    arena = GuardArena()
+    source_file_id = FileID((os.path.normcase(os.path.realpath(filepath)),))
+    source_id = SourceID(("source-file", *source_file_id.key))
+    source_kind = MacroCandidateSourceKind.COMPILE_COMMANDS
+    source_path = ""
+    source_digest = ""
+    complete = bool(records) and all(
+        record.get("candidate_universe_complete") is True
+        for record in records if isinstance(record, dict))
+    if records and isinstance(records[0], dict):
+        first_record = records[0]
+        candidate_source_kind = first_record.get("candidate_source_kind")
+        if candidate_source_kind == "explicit_input":
+            source_kind = MacroCandidateSourceKind.EXPLICIT_INPUT
+        elif candidate_source_kind == "unknown":
+            source_kind = MacroCandidateSourceKind.UNKNOWN
+        source_path = str(first_record.get("candidate_source_path", ""))
+        source_digest = str(first_record.get("candidate_source_digest", ""))
+    candidates = external_macro_candidates_from_operation_sets(
+        source_id, tuple(operation_sets), arena,
+        source_kind=source_kind, source_path=source_path,
+        source_digest=source_digest,
+        candidate_universe_complete=complete,
+    )
+
+    def resolve_include(name: str, including_path: str) -> Optional[str]:
+        return _resolve_include_line(
+            f'#include "{name}"', os.path.dirname(including_path), include_dirs)
+
+    def load_source(path: str) -> Optional[str]:
+        try:
+            with open(path, "r", encoding="utf-8", errors="surrogateescape") as stream:
+                return stream.read()
+        except OSError:
+            return None
+
+    bundle = build_source_event_bundle(
+        raw_text, filepath, resolve_include, load_source,
+        external_macro_candidates=candidates, guard_arena=arena,
+        external_macro_candidate_universe_complete=complete,
+    )
+    dag = token_dag_from_source_bundle(
+        bundle, fixed_form=fixed_format, fc=fc, fpp=_detect_fpp(raw_text))
+    return source_token_dag_to_data(dag)
 
 
 if __name__ == "__main__":

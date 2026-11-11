@@ -409,6 +409,13 @@ class FortranASTToHIRPass(Pass):
             if finfo.get("status") != "ok":
                 continue
             source_path = finfo.get("source_path", "")
+            if finfo.get("source_model_required"):
+                self._dc.error(
+                    "E013",
+                    f"{source_path}: parser output is authoritative source syntax; "
+                    "legacy AST-to-HIR lowering is disabled until the R2 BoundProgram consumer exists",
+                )
+                continue
             file_id = finfo.get("id", "")
             units = finfo.get("units", [])
             # This file's build's conditional-compilation branch scope, in the

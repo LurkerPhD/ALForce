@@ -11,6 +11,8 @@ from typing import Any, Dict
 from src.pipeline_utils import read_json, write_json, setup_logging
 from src.lexer.lexer import FortranLexer
 from src.parser.parser import FortranParser, ParseError
+from src.hir.source_event_builder import source_token_dag_from_data
+from src.parser.guarded import GuardedSyntaxChoice, GuardedSyntaxProgram, parse_token_dag
 
 
 def ast_to_dict(node: Any) -> Any:
@@ -70,21 +72,28 @@ def _parse_file_worker(finfo: dict) -> dict:
     Returns the same per-file result dict run_parse assembles.
     """
     source_path = finfo["source_path"]
-    # A preprocess-stage error (unresolvable cpp #include) is a conversion
-    # failure: the original Fortran build's -I resolves the include, so
-    # alforce is missing an include dir.  Do not parse a broken
-    # preprocessed text — mark the file F2C_FAIL so the caller never emits
-    # a .cpp that calls undefined symbols (MYSTRAN PRINT_BUILD_INFO).
-    if finfo.get("status") == "error":
+    dag_data = finfo.get("source_token_dag")
+    if not isinstance(dag_data, dict):
         return {
             "id": finfo["id"],
             "source_path": source_path,
             "status": "error",
-            "errors": [f"unresolved #include: {d}"
-                       for d in finfo.get("unresolved_includes", [])],
+            "errors": ["preprocess result is missing the authoritative SourceTokenDAG"],
         }
 
-    text = finfo["preprocessed_text"]
+    dag = source_token_dag_from_data(dag_data)
+    if dag.diagnostics:
+        diagnostics = [
+            f"{diagnostic.code}: {diagnostic.message}"
+            for diagnostic in dag.diagnostics
+        ]
+        return {
+            "id": finfo["id"],
+            "source_path": source_path,
+            "status": "error",
+            "errors": diagnostics,
+            "source_token_dag": dag_data,
+        }
 
     fmt = finfo.get("format", "")
     if fmt == "fixed":
@@ -94,19 +103,101 @@ def _parse_file_worker(finfo: dict) -> dict:
     else:
         is_free = source_path.endswith((".f90", ".F90", ".f95", ".F95", ".f03", ".F03", ".f08", ".F08"))
 
-    result = parse_file(text, source_path, is_free)
+    try:
+        syntax_program = parse_token_dag(
+            dag, source_path=source_path, free_format=is_free)
+    except (ParseError, ValueError) as error:
+        return {
+            "id": finfo["id"],
+            "source_path": source_path,
+            "status": "error",
+            "errors": [str(error)],
+            "source_token_dag": dag_data,
+        }
+    has_guarded_choices = any(
+        isinstance(item, GuardedSyntaxChoice) for item in syntax_program.items)
+    result: dict[str, Any]
+    if has_guarded_choices:
+        result = {
+            "units": [],
+            "errors": [
+                "guarded grammar alternatives were preserved; semantic lowering "
+                "requires the R2 BoundProgram consumer",
+            ],
+            "diagnostics": [],
+            "warnings": [],
+            "status": "error",
+        }
+    else:
+        from src.ast_nodes import ast_node_to_dict
+        result = {
+            "units": [ast_node_to_dict(item) for item in syntax_program.items],
+            "errors": [],
+            "diagnostics": [],
+            "warnings": [],
+            "status": "ok",
+        }
     result["id"] = finfo["id"]
     result["source_path"] = source_path
     result["flags"] = finfo.get("flags", {})
-    # The build's conditional-compilation branch scope, as line numbers of the
-    # text just parsed (``None`` = the file has no conditional group).  Carried
-    # on the FILE, because the question it answers — "does the build compile
-    # this source line?" — is a property of the file, and the units parsed out
-    # of it are the only place a HIR statement is born.  See
-    # ``src/hir/branch_scope.py`` for what consumes it and why the analysis,
-    # and not the emission, has to know.
-    result["compiled_lines"] = finfo.get("compiled_lines")
+    result["guarded_syntax"] = _guarded_syntax_program_to_data(syntax_program)
+    result["source_token_dag"] = dag_data
+    result["source_model_required"] = True
     return result
+
+
+def _guarded_syntax_program_to_data(program: GuardedSyntaxProgram) -> dict:
+    from src.ast_nodes import ast_node_to_dict
+
+    def convert(item: object) -> object:
+        if isinstance(item, GuardedSyntaxChoice):
+            return {
+                "record": "GuardedSyntaxChoice",
+                "continuation_key": list(item.continuation_key),
+                "alternatives": [
+                    {
+                        "record": "GuardedSyntaxAlternative",
+                        "guard": {
+                            "record": "GuardID",
+                            "expression_key": list(
+                                alternative.guard.expression_key),
+                        },
+                        "items": [convert(child) for child in alternative.items],
+                    }
+                    for alternative in item.alternatives
+                ],
+            }
+        return ast_node_to_dict(item)
+
+    return {
+        "record": "GuardedSyntaxProgram",
+        "source_id": {"record": "SourceID", "key": list(program.source_id.key)},
+        "items": [convert(item) for item in program.items],
+        "guard_domain": {
+            "max_atoms": program.guard_domain.max_atoms,
+            "atoms": [
+                {"key": atom.key, "source_key": list(atom.source_key),
+                 "epoch_key": list(atom.epoch_key), "tokens": list(atom.tokens)}
+                for atom in program.guard_domain.atoms
+            ],
+            "groups": [
+                {"key": group.key,
+                 "arm_guards": [{
+                     "record": "GuardID",
+                     "expression_key": list(guard.expression_key),
+                 }
+                                for guard in group.arm_guards],
+                 "complete": group.complete}
+                for group in program.guard_domain.groups
+            ],
+            "constraints": [{
+                "record": "GuardID",
+                "expression_key": list(guard.expression_key),
+            }
+                            for guard in program.guard_domain.constraints],
+            "unknowns": list(program.guard_domain.unknowns),
+        },
+    }
 
 
 def run_parse(work_dir: str, force: bool = False, jobs: int = 0) -> dict:

@@ -79,6 +79,7 @@ class ParserContinuation:
     scope_units: tuple[tuple[str, ASTNode], ...]
     errors: tuple[str, ...]
     diagnostics: tuple[Diagnostic, ...]
+    production_closed: bool
 
 
 # Block-END keywords: `END IF` / `END DO` / ... close a CONSTRUCT, not the
@@ -193,6 +194,7 @@ class FortranParser(_ExprMixin):
         self.pos = 0
         self.source_file = source_file
         self.errors: list = []  # non-fatal parse errors from error recovery
+        self._production_closed = False
         # Lazy import to avoid circular dependency
         if diagnostics is None:
             from src.diagnostics import DiagnosticCollector
@@ -256,6 +258,7 @@ class FortranParser(_ExprMixin):
             tuple(sorted(self._scope_units.items())),
             tuple(self.errors),
             tuple(deepcopy(self.diagnostics.diagnostics)),
+            self._production_closed,
         )
 
     def restore_continuation(self, checkpoint: ParserContinuation) -> None:
@@ -276,6 +279,7 @@ class FortranParser(_ExprMixin):
         self._pending_directives = list(checkpoint.pending_directives)
         self._scope_units = dict(checkpoint.scope_units)
         self.errors = list(checkpoint.errors)
+        self._production_closed = checkpoint.production_closed
         self.diagnostics = DiagnosticCollector(
             list(deepcopy(checkpoint.diagnostics)))
 
@@ -1250,17 +1254,20 @@ class FortranParser(_ExprMixin):
         self.skip_eol()
         if self.peek().kind == TokenKind.EOF:
             return False
+        self._production_closed = False
 
         # Directives are buffered productions and do not open implied units.
         if self.peek().kind == TokenKind.CPP_DIRECTIVE:
             from src.ast_nodes import CppDirective
             self._pending_directives.append(
                 CppDirective(text=self.advance().value))
+            self._production_closed = True
             return True
         if self.peek().kind == TokenKind.OMP_DIRECTIVE:
             from src.ast_nodes import OmpDirective
             self._pending_directives.append(
                 OmpDirective(payload=self.advance().value))
+            self._production_closed = True
             return True
 
         self._reset_unit_state()
@@ -1458,6 +1465,7 @@ class FortranParser(_ExprMixin):
         if hasattr(self, '_pending_decls') and self._pending_decls:
             body.extend(self._pending_decls)
             self._pending_decls = []
+        self._production_closed = True
         return True
 
     def _is_unit_boundary(self) -> bool:
@@ -2435,6 +2443,7 @@ class FortranParser(_ExprMixin):
         self.skip_to_eol()
         while self.peek().kind == TokenKind.IDENTIFIER:
             self.advance()
+        self._production_closed = True
         return True
 
     def _parse_module_contains(self, mod: Union[Module, Submodule]) -> None:

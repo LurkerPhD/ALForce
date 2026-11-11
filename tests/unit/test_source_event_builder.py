@@ -8,6 +8,7 @@ from src.hir.source_event_builder import (
     build_source_event_bundle,
     external_macro_candidates_from_operation_sets,
     external_macro_candidate_sets_from_operation_sets,
+    source_event_bundle_to_data,
     source_event_file_to_data,
     source_text_from_event_file_data,
     token_dag_from_source_file,
@@ -30,7 +31,8 @@ from src.hir.source_model import (
     validate_source_event_registry,
 )
 from src.hir.semantic_values import GuardID, SourceID
-from src.hir.guards import GuardArena
+from src.hir.guards import GuardArena, Proof
+from src.hir.guards import guard_domain_from_data
 from src.steps.step3_parse import parse_file
 
 
@@ -356,6 +358,49 @@ def test_complete_candidate_selectors_cover_the_macro_domain_without_unknown_arm
         item.spelling for item in alternative.items
         if isinstance(item, SourceToken)]
         for alternative in choices[0].alternatives)
+    dag_arena = GuardArena.from_snapshot(result.guard_domain)
+    selector_guards = tuple(candidate_set.selector_guard
+                            for candidate_set in candidate_sets)
+    assert dag_arena.disjoint(*selector_guards) is Proof.YES
+    assert dag_arena.implies(
+        dag_arena.true(), dag_arena.or_(*selector_guards)) is Proof.YES
+
+
+def test_guard_domain_survives_bundle_handoff_and_serialization_roundtrip():
+    arena = GuardArena()
+    source_id = SourceID(("source", "guard-domain-roundtrip"))
+    operation_sets = (("-DDECL=integer",), ("-DDECL=real",))
+    candidates = external_macro_candidates_from_operation_sets(
+        source_id, operation_sets, arena, candidate_universe_complete=False)
+    candidate_sets = external_macro_candidate_sets_from_operation_sets(
+        source_id, operation_sets, arena, candidate_universe_complete=False)
+    unknown = arena.unknown(("source", "external-value"),
+                            ("epoch", "root"), "FEATURE")
+    bundle = build_source_event_bundle(
+        "#if FEATURE\nDECL :: value\n#endif\n", "/src/guard-roundtrip.F90",
+        lambda _name, _including: None, lambda _path: None,
+        candidates, arena, False, candidate_sets)
+    dag = token_dag_from_source_bundle(bundle)
+    data = source_event_bundle_to_data(bundle)
+    restored_snapshot = guard_domain_from_data(data["guard_domain"])
+    restored_arena = GuardArena.from_snapshot(restored_snapshot)
+    selector_guards = tuple(candidate_set.selector_guard
+                            for candidate_set in candidate_sets)
+
+    assert restored_snapshot == bundle.guard_domain
+    assert restored_arena.disjoint(*selector_guards) is Proof.YES
+    root_environment_origin = bundle.files[0].events[0].origin
+    macro_epoch_key = (repr(root_environment_origin),)
+    assert restored_arena.implies(
+        restored_arena.macro_nonzero(macro_epoch_key, "FEATURE"),
+        restored_arena.macro_defined(macro_epoch_key, "FEATURE")) is Proof.YES
+    dag_arena = GuardArena.from_snapshot(dag.guard_domain)
+    assert dag_arena.disjoint(*selector_guards) is Proof.YES
+    assert dag_arena.implies(
+        dag_arena.macro_nonzero(macro_epoch_key, "FEATURE"),
+        dag_arena.macro_defined(macro_epoch_key, "FEATURE")) is Proof.YES
+    assert unknown.expression_key[1] in bundle.guard_domain.unknowns
+    assert restored_arena.satisfiable(unknown) is Proof.UNKNOWN
 
 
 def test_recursive_include_does_not_pop_parent_conditional(tmp_path):

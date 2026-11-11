@@ -273,6 +273,8 @@ def build_source_program(
         return SourceChild(node_id)
 
     def syntax_value(value: object, guard: GuardID, structural_path: tuple[str | int, ...], inherited: OriginID) -> SourceSyntaxValue:
+        if isinstance(value, GuardedSyntaxChoice):
+            return item_to_root(value, guard, structural_path, inherited)
         if value is None:
             from src.hir.source_model import NoSourceValue
             return NoSourceValue()

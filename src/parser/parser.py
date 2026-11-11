@@ -1533,9 +1533,11 @@ class FortranParser(_ExprMixin):
         if construct_name and isinstance(stmt, DoLoop):
             stmt.construct_name = construct_name
 
-    def _parse_do_body(self, body: list, end_label: int = 0) -> None:
+    def _parse_do_body(self, body: list, end_label: int = 0, *,
+                       already_open: bool = False) -> None:
         """Parse a DO body until ENDDO/END DO or a labeled terminal statement."""
-        self._push_open_construct("DO")
+        if not already_open:
+            self._push_open_construct("DO")
         while self.peek().kind != TokenKind.EOF:
             self.skip_eol()
             if self.peek().kind == TokenKind.EOF:

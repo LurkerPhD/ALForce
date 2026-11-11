@@ -8,7 +8,8 @@ from dataclasses import dataclass, replace
 from typing import TypeAlias
 
 from src.ast_nodes import (
-    ASTNode, BlockData, Function, Module, Program, Submodule, Subroutine,
+    ASTNode, BlockData, DoLoop, Function, Module, Program, Submodule,
+    Subroutine,
 )
 from src.hir.guards import GuardArena, Proof
 from src.hir.semantic_values import GuardID, OriginID, SourceID
@@ -184,6 +185,21 @@ def parse_token_dag(
                 f"{origin.file_id.key[0]}:{origin.source_span.start_line}:"
                 f"{origin.source_span.start_column} under guard "
                 f"{guard.expression_key!r}: {'; '.join(prefix_errors)}")
+        active_unit = next((item for item in reversed(prefix_units)
+                            if isinstance(item, (Program, Subroutine, Function,
+                                                 BlockData, Module, Submodule))
+                            and not checkpoint.production_closed), None)
+        if (active_unit is not None
+                and checkpoint.open_construct_stack == ("DO",)
+                and not isinstance(active_unit, (Module, Submodule))
+                and _last_unit_do_loop(active_unit) is not None):
+            parsed_unit, _do_checkpoint, trailing_units = _parse_open_do_choice(
+                dag.items[first_choice:], active_unit, checkpoint,
+                arena, source_path, free_format, arena.true())
+            prefix_units = [item for item in prefix_units if item is not active_unit]
+            prefix_units.extend((parsed_unit, *trailing_units))
+            return GuardedSyntaxProgram(
+                dag.source_id, tuple(prefix_units), dag.guard_domain)
         if checkpoint.open_construct_stack:
             choice = dag.items[first_choice]
             assert isinstance(choice, SourceChoice)
@@ -195,10 +211,6 @@ def parse_token_dag(
                 f"{origin.file_id.key[0]}:{origin.source_span.start_line}:"
                 f"{origin.source_span.start_column} under guard "
                 f"{guard.expression_key!r}")
-        active_unit = next((item for item in reversed(prefix_units)
-                            if isinstance(item, (Program, Subroutine, Function,
-                                                 BlockData, Module, Submodule))
-                            and not checkpoint.production_closed), None)
         if active_unit is not None:
             parsed_unit, _checkpoint, trailing_units = _parse_unit_body_dag(
                 dag.items[first_choice:],
@@ -425,6 +437,125 @@ def _unit_body(unit: ParserUnitNode) -> list[ASTNode]:
     if isinstance(unit, (Program, Subroutine, Function, BlockData, Module, Submodule)):
         return unit.body
     raise GuardedParseError(f"{type(unit).__name__} has no resumable unit body")
+
+
+def _last_unit_do_loop(unit: ParserUnitNode) -> DoLoop | None:
+    body = _unit_body(unit)
+    return body[-1] if body and isinstance(body[-1], DoLoop) else None
+
+
+def _parse_open_do_choice(
+    items: tuple[object, ...], unit: ParserUnitNode,
+    checkpoint: ParserContinuation, arena: GuardArena,
+    source_path: str, free_format: bool, inherited_guard: GuardID,
+    *, allow_open_end: bool = False,
+) -> tuple[ParserUnitNode, ParserContinuation, tuple[ASTNode, ...]]:
+    """Fork a direct unit-body DO at statement boundaries and rejoin its tail.
+
+    The bounded form requires the alternatives to leave the DO active; a
+    shared END DO in the continuation closes it through the existing parser.
+    Nested and adjacent choices recurse through this same helper.
+    """
+    choice_index = next((index for index, item in enumerate(items)
+                         if isinstance(item, SourceChoice)), None)
+    common_unit = deepcopy(unit)
+    loop = _last_unit_do_loop(common_unit)
+    if loop is None:
+        raise GuardedParseError("open DO choice has no owning unit-body loop")
+    loop_body = loop.body
+    prefix = items if choice_index is None else items[:choice_index]
+    parser = FortranParser([], source_path)
+    parser.restore_continuation(replace(checkpoint, token_position=0))
+    if prefix:
+        parser.tokens = _lex_source_tokens(
+            _require_tokens(prefix), source_path, free_format)
+        parser.pos = 0
+        try:
+            parser._parse_do_body(loop_body, loop.label, already_open=True)
+        except ParseError as error:
+            raise GuardedParseError(str(error)) from error
+        _raise_parser_diagnostics(parser, "common DO prefix")
+    current = parser.continuation_checkpoint()
+    if choice_index is None:
+        if "DO" in current.open_construct_stack:
+            if not allow_open_end:
+                raise GuardedParseError(
+                    "source ended before the open DO construct closed")
+            return common_unit, current, ()
+        parser._parse_remaining_into_body(_unit_body(common_unit))
+        _raise_parser_diagnostics(parser, "statements following DO")
+        trailing = tuple(parser.parse()) if parser.peek().kind is not TokenKind.EOF else ()
+        return common_unit, parser.continuation_checkpoint(), trailing
+
+    if current.open_construct_stack != ("DO",):
+        raise GuardedParseError(
+            "DO continuation prefix closes or changes the active construct "
+            "before its guarded choice")
+    choice = items[choice_index]
+    assert isinstance(choice, SourceChoice)
+    suffix = items[choice_index + 1:]
+    alternative_nodes: list[GuardedSyntaxAlternative] = []
+    branch_checkpoints: list[ParserContinuation] = []
+    for alternative in choice.alternatives:
+        branch_guard = arena.and_(inherited_guard, alternative.guard)
+        if arena.satisfiable(branch_guard) is Proof.NO:
+            continue
+        branch_unit = deepcopy(common_unit)
+        branch_loop = _last_unit_do_loop(branch_unit)
+        if branch_loop is None:
+            raise GuardedParseError("forked DO arm lost its owning loop")
+        branch_before = len(branch_loop.body)
+        diagnostic: NoSourceDiagnostic | SourceSyntaxDiagnostic = NoSourceDiagnostic()
+        try:
+            branch_unit, branch_checkpoint, branch_trailing = _parse_open_do_choice(
+                alternative.items, branch_unit, current, arena,
+                source_path, free_format, branch_guard, allow_open_end=True)
+            branch_loop = _last_unit_do_loop(branch_unit)
+            if branch_loop is None:
+                raise GuardedParseError("forked DO arm lost its owning loop")
+            if branch_trailing:
+                raise GuardedParseError(
+                    "DO arm closed its unit before the shared continuation")
+        except GuardedParseError as error:
+            diagnostic = _arm_diagnostic(
+                error, alternative.items, choice, branch_guard)
+            branch_unit = deepcopy(common_unit)
+            branch_loop = _last_unit_do_loop(branch_unit)
+            assert branch_loop is not None
+            branch_checkpoint = current
+        if branch_checkpoint.open_construct_stack != ("DO",):
+            diagnostic = _arm_diagnostic(
+                GuardedParseError(
+                    "this DO arm closes the loop before its shared continuation"),
+                alternative.items, choice, branch_guard)
+            branch_unit = deepcopy(common_unit)
+            branch_loop = _last_unit_do_loop(branch_unit)
+            assert branch_loop is not None
+            branch_checkpoint = current
+        alternative_nodes.append(GuardedSyntaxAlternative(
+            branch_guard, tuple(branch_loop.body[branch_before:]), diagnostic))
+        branch_checkpoints.append(branch_checkpoint)
+    if not branch_checkpoints:
+        raise GuardedParseError("DO choice has no satisfiable alternative")
+    if any(_checkpoint_context(branch) != _checkpoint_context(branch_checkpoints[0])
+           for branch in branch_checkpoints[1:]):
+        raise GuardedParseError(
+            "DO statement arms leave different parser contexts; this bounded "
+            "DO-body fork supports context-preserving statements")
+    loop.body.append(GuardedSyntaxChoice(
+        choice.continuation_key, tuple(alternative_nodes)))
+    return _parse_open_do_choice(
+        suffix, common_unit, branch_checkpoints[0], arena,
+        source_path, free_format, inherited_guard, allow_open_end=allow_open_end)
+
+
+def _raise_parser_diagnostics(parser: FortranParser, context: str) -> None:
+    messages = list(parser.errors)
+    messages.extend(
+        diagnostic.message for diagnostic in parser.diagnostics.diagnostics
+        if diagnostic.severity is DiagnosticSeverity.ERROR)
+    if messages:
+        raise GuardedParseError(f"{context}: {'; '.join(messages)}")
 
 
 def _first_item_origin(items: tuple[object, ...]) -> OriginID | None:

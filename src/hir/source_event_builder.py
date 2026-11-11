@@ -17,6 +17,7 @@ from src.hir.guards import GuardArena, Proof
 from src.hir.source_normalization import (
     FixedFormNormalizerState, FreeFormNormalizerState,
     MappedFixedLogicalLine, MappedFreeLogicalLine, _is_fixed_format,
+    _expand_fixed_form_tabs, _strip_inline_comment,
 )
 from src.lexer.lexer import FortranLexer, TokenKind
 from src.hir.source_model import (
@@ -1314,6 +1315,7 @@ class _NormalizationCursor:
     physical_line: tuple[SourceToken, ...] = ()
     include_stack: tuple[_IncludeNormalizationFrame, ...] = ()
     pending_prefix: MappedFreeLogicalLine | None = None
+    physical_fragment: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1401,7 +1403,7 @@ def _normalize_expanded_source_items(
             return _NormalizationCursor(
                 branch_guard, state.normalizer.fork(branch_guard),
                 state.physical_line, state.include_stack,
-                state.pending_prefix)
+                state.pending_prefix, state.physical_fragment)
         return _ForkedNormalizationCursor(
             state.continuation_key,
             tuple(_NormalizationBranch(
@@ -1415,11 +1417,11 @@ def _normalize_expanded_source_items(
             return ("fixed", state.physical_line, normalizer.fc, normalizer.fpp,
                     normalizer.pending_lines, normalizer.completed_lines,
                     normalizer.continuation_prefix_emitted,
-                    state.include_stack, state.pending_prefix)
+                    state.include_stack, state.pending_prefix, state.physical_fragment)
         normalizer = state.normalizer
         return ("free", state.physical_line, normalizer.pending_text,
                 normalizer.pending_sources, normalizer.completed_lines,
-                state.include_stack, state.pending_prefix)
+                state.include_stack, state.pending_prefix, state.physical_fragment)
 
     def collapse(
         key: tuple[str | int, ...], branches: tuple[_NormalizationBranch, ...],
@@ -1435,7 +1437,7 @@ def _normalize_expanded_source_items(
             return _NormalizationCursor(
                 guard, replace(cursor.normalizer, guard=guard),
                 cursor.physical_line, cursor.include_stack,
-                cursor.pending_prefix)
+                cursor.pending_prefix, cursor.physical_fragment)
         return _ForkedNormalizationCursor(key, branches)
 
     def factor_branch_outputs(
@@ -1508,6 +1510,9 @@ def _normalize_expanded_source_items(
     def feed_line(
         cursor: _NormalizationCursor, line: tuple[SourceToken, ...],
     ) -> tuple[_NormalizationCursor, tuple[SourceItem, ...]]:
+        if cursor.physical_fragment and isinstance(cursor.normalizer, FixedFormNormalizerState):
+            anchor = line[0]
+            line = (SourceToken("      ", anchor.origin, anchor.macro_epoch), *line)
         line_text = "".join(token.spelling for token in line).rstrip("\r\n")
         directive = _SOURCE_FORM_DIRECTIVE.fullmatch(line_text)
         if directive is not None:
@@ -1621,7 +1626,7 @@ def _normalize_expanded_source_items(
             if fragment.endswith(("\n", "\r")):
                 state, emitted = feed_line(state, state.physical_line)
                 output.extend(emitted)
-                state = replace(state, physical_line=())
+                state = replace(state, physical_line=(), physical_fragment=False)
         return state, tuple(output)
 
     def finish_state(
@@ -1660,6 +1665,117 @@ def _normalize_expanded_source_items(
             state = replace(state, pending_prefix=None)
         output.extend(item for line in lines for item in line_items(line))
         return state, tuple(output)
+
+    width_cache: dict[tuple[int, int], tuple[int, ...]] = {}
+    width_sequences: dict[int, tuple[_NormalizationInputItem, ...]] = {}
+
+    def remaining_physical_widths(
+        sequence: tuple[_NormalizationInputItem, ...], following: int,
+    ) -> tuple[int, ...]:
+        """Memoized suffix bounds over DAG edges, never configuration paths."""
+        key = (id(sequence), following)
+        cached = width_cache.get(key)
+        if cached is not None:
+            return cached
+        width_sequences[id(sequence)] = sequence
+        bounds = [following]
+        width = following
+        for item in reversed(sequence):
+            if isinstance(item, SourceToken):
+                prefix = item.spelling.split("\n", 1)[0].split("\r", 1)[0]
+                if len(prefix) != len(item.spelling):
+                    width = 0
+                # This suffix bound is consumed only after a proven code
+                # comma (column >= 7). Tabs there occupy one column under
+                # both existing compiler modes; the initial field is handled
+                # by _expand_fixed_form_tabs on the complete physical prefix.
+                width += len(prefix)
+            elif isinstance(item, SourceChoice):
+                width = max((remaining_physical_widths(
+                    cast(tuple[_NormalizationInputItem, ...], alternative.items), width)[0]
+                             for alternative in item.alternatives), default=width)
+            else:
+                width = 73
+            width = min(width, 73)
+            bounds.append(width)
+        result = tuple(reversed(bounds))
+        width_cache[key] = result
+        return result
+
+    def partial_boundary_lines(
+        cursor: _NormalizationCursor, remaining_width: int,
+    ) -> tuple[MappedFixedLogicalLine | MappedFreeLogicalLine, ...]:
+        if not cursor.physical_line or cursor.pending_prefix is not None:
+            return ()
+        raw = "".join(token.spelling for token in cursor.physical_line)
+        normalizer = cursor.normalizer
+        fixed = isinstance(normalizer, FixedFormNormalizerState)
+        if (raw.lstrip().startswith(("!", "#"))
+                or fixed and not cursor.physical_fragment and raw.startswith(("C", "c", "*"))
+                or _strip_inline_comment(raw) != raw):
+            return ()
+        if fixed and not cursor.physical_fragment:
+            columns = len(_expand_fixed_form_tabs(raw, normalizer.fc))
+            if columns + remaining_width > 72:
+                return ()
+        physical = cursor.physical_line
+        if cursor.physical_fragment and fixed:
+            anchor = physical[0]
+            physical = (SourceToken("      ", anchor.origin, anchor.macro_epoch), *physical)
+        if isinstance(normalizer, FixedFormNormalizerState):
+            lines = normalizer.feed(physical)._flush_pending()
+        else:
+            # This is not a physical EOL. A synthetic continuation suffix
+            # uses the existing feeder without misreading a leading '&' as
+            # the end-of-line continuation marker at this partial position.
+            anchor = physical[-1]
+            preview = normalizer.feed((*physical, SourceToken(
+                " &", anchor.origin, anchor.macro_epoch)))
+            lines = (*preview.completed_lines, MappedFreeLogicalLine(
+                preview.pending_text + "\n", (*preview.pending_sources, None)))
+        if not lines or not lines[-1].text.endswith("\n"):
+            return ()
+        tokens = FortranLexer(lines[-1].text, free_format=not fixed).tokenize()
+        significant = [token for token in tokens
+                       if token.kind not in (TokenKind.EOL, TokenKind.EOF)]
+        if (not significant or significant[-1].kind is not TokenKind.DELIMITER
+                or significant[-1].value != ","):
+            return ()
+        return lines
+
+    def factor_partial_boundary(
+        state: _NormalizationState, remaining_width: int,
+    ) -> tuple[_NormalizationState, tuple[SourceItem, ...]]:
+        if isinstance(state, _ForkedNormalizationCursor):
+            # Every arm must establish the same safe lexical/physical state.
+            def safe(value: _NormalizationState) -> bool:
+                if isinstance(value, _ForkedNormalizationCursor):
+                    return bool(value.alternatives) and all(safe(branch.state)
+                                                            for branch in value.alternatives)
+                return bool(partial_boundary_lines(value, remaining_width))
+            if not safe(state):
+                return state, ()
+            branches: list[_NormalizationBranch] = []
+            outputs: list[tuple[SourceItem, ...]] = []
+            for branch in state.alternatives:
+                child, emitted = factor_partial_boundary(branch.state, remaining_width)
+                branches.append(_NormalizationBranch(branch.arm_id, branch.guard, child))
+                outputs.append(emitted)
+            return collapse(state.continuation_key, tuple(branches)), factor_branch_outputs(
+                tuple(branches), tuple(outputs), state.continuation_key)
+        lines = partial_boundary_lines(state, remaining_width)
+        if not lines:
+            return state, ()
+        last = lines[-1]
+        prefix = MappedFreeLogicalLine(last.text[:-1], last.character_sources[:-1])
+        emitted = tuple(item for line in (*lines[:-1], prefix) for item in line_items(line))
+        normalizer = state.normalizer
+        if isinstance(normalizer, FixedFormNormalizerState):
+            reset = replace(normalizer, pending_lines=(), completed_lines=(),
+                            continuation_prefix_emitted=True)
+        else:
+            reset = replace(normalizer, pending_text="", pending_sources=(), completed_lines=())
+        return replace(state, normalizer=reset, physical_line=(), physical_fragment=True), emitted
 
     def can_factor_choice_boundary(state: _NormalizationState) -> bool:
         if isinstance(state, _ForkedNormalizationCursor):
@@ -1739,9 +1855,11 @@ def _normalize_expanded_source_items(
 
     def normalize_sequence(
         sequence: tuple[_NormalizationInputItem, ...], state: _NormalizationState,
+        following_width: int = 0,
     ) -> tuple[tuple[SourceItem, ...], _NormalizationState]:
         output: list[SourceItem] = []
-        for item in sequence:
+        widths = remaining_physical_widths(sequence, following_width)
+        for position, item in enumerate(sequence):
             if isinstance(item, SourceToken):
                 state, emitted = feed_token(state, item)
                 output.extend(emitted)
@@ -1753,13 +1871,17 @@ def _normalize_expanded_source_items(
             if not isinstance(item, SourceChoice):
                 output.append(item)
                 continue
+            remaining_width = widths[position]
+            state, partial_output = factor_partial_boundary(state, remaining_width)
+            output.extend(partial_output)
             state, boundary_output = factor_choice_boundary(state)
             output.extend(boundary_output)
             if isinstance(state, _ForkedNormalizationCursor):
                 branch_outputs: list[tuple[SourceItem, ...]] = []
                 branches: list[_NormalizationBranch] = []
                 for branch in state.alternatives:
-                    child_items, child_state = normalize_sequence((item,), branch.state)
+                    child_items, child_state = normalize_sequence(
+                        (item,), branch.state, widths[position + 1])
                     branch_outputs.append(child_items)
                     branches.append(_NormalizationBranch(
                         branch.arm_id, branch.guard, child_state))
@@ -1776,7 +1898,7 @@ def _normalize_expanded_source_items(
                 branch_state = fork(state, alternative.guard)
                 branch_items, branch_state = normalize_sequence(
                     cast(tuple[_NormalizationInputItem, ...],
-                         alternative.items), branch_state)
+                         alternative.items), branch_state, widths[position + 1])
                 alternatives.append(SourceAlternative(
                     alternative.arm_id, branch_guard, branch_items))
                 branches.append(_NormalizationBranch(

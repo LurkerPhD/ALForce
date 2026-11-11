@@ -178,9 +178,11 @@ token DAG 的边是普通顺序、guarded arm 和 endif 合流。parser 工作�
 4. 无法在当前 production 合流时提升到最小完整祖先；包括 header、dummy 列表、表达式、成员、END/CONTAINS 边界。
 5. 语法错误保留在其域。合法但 production/宏输入尚未支持标 Unsupported；不得归为无效 Fortran 以绕过实现。
 
+单位内部的 statement-boundary choice 不构成完整单位边界。parser work item 必须持有 `ParserContinuation`、正在构造的 unit node/body、当前 body grammar phase、开放 construct stack 和 GuardID；`ParserContinuation` 包含参数/类型/namelist/name classification、pending declaration/directive 与 scope-unit registry。每个 SourceChoice arm 从该 work item 的独立快照进入同一既有 `specification-stmt` / `execution-part-construct` productions，不重新按宏配置解析全文件。不同 parser context 的 cursor 可以并存；不得选择一个 arm 的 registries 作为其他 arm 的代表。相同 continuation/context 的 arm 可在其语法 delta 被 `GuardedSyntaxChoice` 保存后合流，共同后缀只解析、存储一次。上下文不同的 cursor 对同一后缀分别使用既有 grammar；结构相同的后缀节点按同一 source token identity 提取并共享，只有 AST interpretation 不同的最小后缀才保留 guard choice。若后续 grammar 仍无法消费某臂，诊断必须关联该 arm 的 GuardID 与源位置，兄弟臂照常保留。
+
 AST→HIR 是唯一读取原 dict AST 的位置。SourceProgram 中区分有序 specification、execution、contained units、source directive/event；声明不通过执行 body 的偶然位置推断归属。AST 按既有 purge 边界销毁。
 
-program-unit 的 AST `body` 在 SourceProgram 中投影为 frozen `SourceUnitBodySyntax(specification_items, execution_items, contained_units, source_directives, source_order)`。每个 source-order 项是带 `SourceUnitBodyPhase` tag 的 `SourceUnitBodyItem`，引用对应 `SourceChild` 或 `SourceChoice`；各 phase 列表与 `source_order` 必须逐 ID 一一相等且不得重复。specification 分类来自 parser AST 的声明/use/data/type/interface production；可执行 statement/construct 来自 executable productions；CPP/OpenMP source directive 独立保留，不伪装成任一 phase。每个 child 自身持有 source guard，choice 的每个 arm 持有自己的 guard。`contains` 只由 `contained_units` 表达，不复制成第二个 AST field payload。此投影使用 parser production 的节点类别，不按 AST body 中的偶然位置切分。`SOURCE_AST_FIELD_REGISTRY` 仍与所有 parser dataclass 的原始声明字段完全一致；独立的 `SOURCE_PROGRAM_NODE_FIELD_REGISTRY` 只定义这个投影，单元的 `body/contains` 合成一个 typed body，不能把 raw list 当执行区。
+program-unit 的 AST `body` 在 SourceProgram 中投影为 frozen `SourceUnitBodySyntax(specification_items, execution_items, contained_units, source_directives, source_order)`。每个 source-order 项是带 `SourceUnitBodyPhase` tag 的 `SourceUnitBodyItem`，引用对应 `SourceChild` 或 `SourceChoice`；普通 phase 列表与 `source_order` 必须逐 ID 一一相等且不得重复。若一个 guarded choice 的不同 arms 跨 specification/execution phase，choice 只在 `source_order` 保存一次，标记 `phase=Guarded`，并由 `SourceUnitBodyAlternativePhase(guard, item_phases)` 按每 arm 的源序记录 phase；不得把同一 choice 重复放进 specification 和 execution 两个列表。每个 arm 的 `item_phases` 必须根据对应 SourceNode 的注册语法类重新计算并与 codec 输入一致；嵌套选择递归合并相同 phase，混合或空 choice 保留 Guarded。`SourceAlternative.diagnostic` 必须是 `NoSourceDiagnostic` 或含 OriginID 与 parser message 的 `SourceSyntaxDiagnostic`，不能以 `None` 表示无诊断；错误 arm 与其 GuardID、位置一同保存，不能丢臂或把 sibling 报错。specification 分类来自 parser AST 的声明/use/data/type/interface production；可执行 statement/construct 来自 executable productions；CPP/OpenMP source directive 独立保留，不伪装成任一 phase。每个 child 自身持有 source guard，choice 的每个 arm 持有自己的 guard。`contains` 只由 `contained_units` 表达，不复制成第二个 AST field payload。此投影使用 parser production 的节点类别，不按 AST body 中的偶然位置切分。`SOURCE_AST_FIELD_REGISTRY` 仍与所有 parser dataclass 的原始声明字段完全一致；独立的 `SOURCE_PROGRAM_NODE_FIELD_REGISTRY` 只定义这个投影，单元的 `body/contains` 合成一个 typed body，不能把 raw list 当执行区。
 
 每个 `CALL` 或函数引用 actual 在 SourceProgram 中是 frozen `SourceActual(actual_id: NodeID, source_ordinal, keyword, value, parenthesized)`，保留 0-based 源序号、显式 `NoActualKeyword|ActualKeywordToken(spelling, origin)` 和括号语法。普通 actual 是 `ExpressionActual(expression_node: NodeID)`；仓库支持的 legacy `%VAL(expr)` 扩展是 `PercentValueActual(expression_node: NodeID, introducer_origin)`，其中 SourceActual 的 NodeID 身份属于 `%VAL` 包装语法，内层 expression 保留自己的 NodeID。`Call`/`FunctionCall` 的 SourceProgram projection 将 `args` 投影为 `actuals`，不复制 parser 的 `keyword_args`、`paren_args` 或 `by_val_args` 位置索引 sidecar；原 AST dataclass registry 仍逐项完整记录这些 parser fields，独立的 SourceProgram projection registry 显式规定替换关系。关键词保留源码拼写和其 keyword-token OriginID，不使用 parser 可能规范化的小写 sidecar 名。Seal 验证每个 expression NodeID 存在、actual ID 唯一且不与语法节点 ID 冲突、ordinal 非负且在每个 call 内连续、普通 actual ID 的 OriginID 等于表达式节点 OriginID、`%VAL` actual ID 的 OriginID 等于 introducer OriginID。该记录只表达源语法，不含解析后的实体、ABI 类或 cpp_type。parser 已证明 `%VAL` 标记由 `CALL` actual 语法识别；不得由 lowering 再解析 token，也不得用位置索引 sidecar 代替 NodeID 关联。
 
@@ -383,8 +385,18 @@ SourceActualValue = ExpressionActual(expression_node: NodeID)
                    | PercentValueActual(expression_node: NodeID,
                                         introducer_origin: OriginID)
 SourceRootItem = SourceChild(NodeID)|SourceChoice
-SourceUnitBodyPhase = Specification|Execution|ContainedUnit|SourceDirective
-SourceUnitBodyItem = (phase: SourceUnitBodyPhase, child: SourceRootItem)
+SourceUnitBodyPhase = Specification|Execution|ContainedUnit|SourceDirective|Guarded
+SourceUnitBodyAlternativePhase = (guard: GuardID,
+                                  item_phases: tuple[SourceUnitBodyPhase, ...])
+SourceUnitBodyItem = (phase: SourceUnitBodyPhase, child: SourceRootItem,
+                      alternative_phases: tuple[SourceUnitBodyAlternativePhase, ...])
+ParserSyntaxNode = one registered parser AST dataclass instance
+GuardedSyntaxItem = ParserSyntaxNode|GuardedSyntaxChoice
+SourceDiagnostic = NoSourceDiagnostic | SourceSyntaxDiagnostic(origin: OriginID,
+                                                                  message: str)
+NoSourceDiagnostic = NoSourceDiagnosticCase
+GuardedSyntaxAlternative = (guard: GuardID, items: tuple[GuardedSyntaxItem, ...],
+                            diagnostic: SourceDiagnostic)
 SourceUnitBodySyntax = (specification_items: tuple[SourceRootItem],
                         execution_items: tuple[SourceRootItem],
                         contained_units: tuple[SourceRootItem],
@@ -395,6 +407,8 @@ SourceProgramProjection(Call|FunctionCall) = replace AST `args` by `actuals`
   the raw parser-AST registry still includes its declared fields.
 SourceProgramProjection(Program|Subroutine|Function|BlockData|Module|Submodule)
   = replace AST body/contains payloads by the `body: SourceUnitBodySyntax` field.
+SourceAlternative = (arm_id: SourceAlternativeID, guard: GuardID,
+                     items: tuple[SourceRootItem, ...], diagnostic: SourceDiagnostic)
 CallPlan = (id: CallPlanID, operation_id: OperationID,
             target_case_guard: GuardID, target_identity: CallPlanTargetIdentity,
             target: CallPlanTarget,

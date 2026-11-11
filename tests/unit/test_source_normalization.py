@@ -113,3 +113,33 @@ def test_fixed_quote_hollerith_comments_and_cpp_directives_keep_lineage():
     for line in result.lines:
         assert len(line.text) == len(line.character_sources)
 
+
+def test_fixed_state_preserves_ifort_and_fpp_configuration():
+    arena = GuardArena()
+    guard_ifort = arena.atom(("file", "ifort"), ("epoch", 0), ("ifort",))
+    guard_default = arena.not_(guard_ifort)
+    file_id = _file_id("/src/ifort-fixed.F")
+    expansion = ExpansionID(None, ("test", "ifort-fpp"), 0)
+    environment_origin = OriginID(file_id, SourceSpan(0, 0, 0, 0), expansion)
+    epoch = MacroEpochID(environment_origin, None)
+    lines = ("      S = 'AB\n", "     1CD'\n",
+             "      H = 6HABC\n", "     1DEF\n")
+
+    state = FixedFormNormalizerState(
+        arena.true(), fc="ifort", fpp=False)
+    for line_number, line in enumerate(lines, 1):
+        state = state.feed(_tokens(line, file_id, expansion, line_number, epoch))
+    mapped = [line.text for line in state.finish().lines]
+    expected = _join_fixed_format(list(lines), fc="ifort", fpp=False)
+
+    assert mapped == expected
+    assert any("S = 'ABCD'" in line for line in mapped)
+    assert any("H = 6HABCDEF" in line for line in mapped)
+    assert _join_fixed_format(list(lines), fc="gfortran", fpp=True) != expected
+
+    incompatible = FixedFormNormalizerState.merge_identical((
+        FixedFormNormalizerState(guard_ifort, "ifort", False),
+        FixedFormNormalizerState(guard_default, "gfortran", True),
+    ), arena)
+    assert len(incompatible) == 2
+

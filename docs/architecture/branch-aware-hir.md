@@ -81,7 +81,11 @@
 | DeclarationID | owner ScopeID、声明 NodeID、声明项位置 |
 | EntityID | 实体种类、定义 ScopeID、建立 DeclarationID/头部 anchor |
 | ReferenceID | owner、语法 NodeID、引用字段位置；复制保留源 ID，另有 OutputInstanceID |
+| AccessPlanID | ReferenceID 与该引用的互斥语义 GuardID；同一引用/guard 只允许一个 access path，冲突 path 不分配第二个 ID |
+| TypeFinalProcedureID | TypeID、final procedure EntityID 与 procedure fact 的 GuardID；这是 TypeLayout 中 final procedure 关联的唯一身份，不复制 ProcedurePlan 特征 |
 | OperationID | 语法 NodeID、操作种类、源内子操作位置 |
+| WriteTransferPlanID | WRITE statement NodeID、计划种类与 source guard |
+| WriteValueTemporaryID | WriteTransferPlanID、output-item NodeID 与 guard；只在对应 WRITE item 内稳定 |
 | IntrinsicID / IntrinsicSpecificID / IntrinsicDummyID | 标准 edition + 封闭 catalog 中的 generic/specific/formal ordinal；不以源拼写、别名或发射名为身份 |
 | IntrinsicRuntimeID / IntrinsicExpansionID / IntrinsicDefaultActionID / IntrinsicSelectorID | 版本化 intrinsic lowering catalog 中的 runtime routine、typed expansion、标准缺省动作及 selector 规则；不保存 C++ 名称或任意脚本 |
 | IntrinsicResultRuleID / IntrinsicArgumentRuleID / IntrinsicOutputRuleID | 版本化 intrinsic catalog 中封闭的结果/实参/输出规则 tag；lookup 返回 frozen typed rule，不是字符串命令或 callback |
@@ -89,15 +93,29 @@
 | IntrinsicConversionID / CppIntrinsicPrimitiveID | 封闭转换 catalog 项及 CppIR primitive variant tag；不承载 lowering 脚本 |
 | IntrinsicOperandID / IntrinsicEvaluationEventID | OperationID、源 actual NodeID 和对应的封闭 payload/event kind；不依赖 Python 对象地址或列表遍历序号 |
 | HiddenSlotID | ProcedurePlanID、dummy EntityID、hidden slot kind 与该 dummy 下的 slot ordinal |
+| CommonBlockID | CompilationID + named Fortran common-block identifier key，或该 compilation 的 blank common；不使用 C++ emitted name |
+| EquivalenceSetID | ScopeID、EQUIVALENCE statement NodeID、该 statement 内 set ordinal |
+| EquivalenceRegionID | ScopeID 与连通 component 的 canonical-sorted EquivalenceSetID 集合；跨语句传递关联后的单一本地 storage owner |
+| StorageID | CompilationID + 唯一 StorageOwner variant（EntityID、EquivalenceRegionID 或 CommonBlockID） |
+| StorageLocationID | StorageID、EntityID、storage-case GuardID；同一实体的条件布局臂身份不同 |
+| StorageInitializationActionID | StorageID、Data/Block-Data source NodeID、动作序号与 source guard |
+| StorageLayoutConfigID | CompilationID、FixedABITarget、StorageLayoutRuleVersionID 及 guard；不保存 C++ 类型名 |
+| StorageLayoutRuleVersionID | 适用于 storage-size/alignment 计算的版本化 ABI/type-mapping 规则 catalog 项 |
+| InitializationOnceDomainID | CompilationID、StorageID、该 storage 初始化动作 guard 的互斥 coverage cell、BeforeMainProgramEntry |
+| DefaultInitializationPlanID | TypeID、目标 EntityID/组件路径、目标 guard 与默认值计划 case |
+| DeallocationPlanID | SyntheticSiteID、目标 AccessPlanID 与 guard 下已选定的隐式 deallocation action |
 | CppRuntimeRoutineID | CppIR runtime symbol catalog 的版本化 routine identity；C++ 字符串只由 emitter 的闭合投影表产生 |
 | StandardClauseID | Fortran edition 与该版标准中的条款位置 |
 | IntrinsicKeywordLexeme | Catalog 中 dummy keyword 的源拼写匹配元数据，不是实体 identity |
 | SourceLabelID | caller ScopeID、定义该 label 的语句 NodeID、该 scope 内的源 label number；label number 是局部拼写组成，不可单独作 identity |
 | ExternalTargetID | 结构键见 §6.1 的 `ExternalTargetIdentity` tagged cases |
+| ExternalContractID | ExternalTargetID 与互斥 target-case GuardID；同一目标的不同接口/ABI guard 有不同 ID |
 | FallbackSlotBudgetID | ExternalTargetID、source guard、`FallbackBudgetKind`；不使用裸过程名或输出符号名 |
 | TypeID / StorageID | 定义实体/建立声明和必要结构参数；不含 C++ 拼写 |
 | PlanID | OperationID 或过程实体 ID、计划种类 |
 | CallPlanID | OperationID、target identity 与 target guard；同一次 defined operation 的 ABI 细节用此结构键唯一关联 |
+| CallHiddenSlotID | CallPlanID、visible CallSlotOrdinal、HiddenSlotKind、同类槽序号与 guard；同一 actual 可有不同 kind 的多个 hidden slot |
+| ArgumentTemporaryID | CallPlanID、CallSlotOrdinal、guard 与 slot 内临时序号；只在一个 ArgumentPlan 内稳定 |
 
 `SourceLabelID` 的结构键为表中所列三元组；§6.1 只规定它如何与 alternate-return actual/continuation 关联，不建立第二种 label identity。`CallSlotOrdinal` 是零起始、满足 `n >= 0` 的 tuple 位置；`PhysicalArgumentPosition` 是一基、满足 `n >= 1` 的 ABI 位置。
 
@@ -162,7 +180,13 @@ token DAG 的边是普通顺序、guarded arm 和 endif 合流。parser 工作�
 
 AST→HIR 是唯一读取原 dict AST 的位置。SourceProgram 中区分有序 specification、execution、contained units、source directive/event；声明不通过执行 body 的偶然位置推断归属。AST 按既有 purge 边界销毁。
 
-SourceProgram 有封闭的 child-field registry：每个现存节点类的结构字段、引用字段、scope 字段和条件容器均登记。registry 与 dataclass 字段集有静态一致性检查；新增节点未登记立即失败。
+program-unit 的 AST `body` 在 SourceProgram 中投影为 frozen `SourceUnitBodySyntax(specification_items, execution_items, contained_units, source_directives, source_order)`。每个 source-order 项是带 `SourceUnitBodyPhase` tag 的 `SourceUnitBodyItem`，引用对应 `SourceChild` 或 `SourceChoice`；各 phase 列表与 `source_order` 必须逐 ID 一一相等且不得重复。specification 分类来自 parser AST 的声明/use/data/type/interface production；可执行 statement/construct 来自 executable productions；CPP/OpenMP source directive 独立保留，不伪装成任一 phase。每个 child 自身持有 source guard，choice 的每个 arm 持有自己的 guard。`contains` 只由 `contained_units` 表达，不复制成第二个 AST field payload。此投影使用 parser production 的节点类别，不按 AST body 中的偶然位置切分。`SOURCE_AST_FIELD_REGISTRY` 仍与所有 parser dataclass 的原始声明字段完全一致；独立的 `SOURCE_PROGRAM_NODE_FIELD_REGISTRY` 只定义这个投影，单元的 `body/contains` 合成一个 typed body，不能把 raw list 当执行区。
+
+每个 `CALL` 或函数引用 actual 在 SourceProgram 中是 frozen `SourceActual(actual_id: NodeID, source_ordinal, keyword, value, parenthesized)`，保留 0-based 源序号、显式 `NoActualKeyword|ActualKeywordToken(spelling, origin)` 和括号语法。普通 actual 是 `ExpressionActual(expression_node: NodeID)`；仓库支持的 legacy `%VAL(expr)` 扩展是 `PercentValueActual(expression_node: NodeID, introducer_origin)`，其中 SourceActual 的 NodeID 身份属于 `%VAL` 包装语法，内层 expression 保留自己的 NodeID。`Call`/`FunctionCall` 的 SourceProgram projection 将 `args` 投影为 `actuals`，不复制 parser 的 `keyword_args`、`paren_args` 或 `by_val_args` 位置索引 sidecar；原 AST dataclass registry 仍逐项完整记录这些 parser fields，独立的 SourceProgram projection registry 显式规定替换关系。关键词保留源码拼写和其 keyword-token OriginID，不使用 parser 可能规范化的小写 sidecar 名。Seal 验证每个 expression NodeID 存在、actual ID 唯一且不与语法节点 ID 冲突、ordinal 非负且在每个 call 内连续、普通 actual ID 的 OriginID 等于表达式节点 OriginID、`%VAL` actual ID 的 OriginID 等于 introducer OriginID。该记录只表达源语法，不含解析后的实体、ABI 类或 cpp_type。parser 已证明 `%VAL` 标记由 `CALL` actual 语法识别；不得由 lowering 再解析 token，也不得用位置索引 sidecar 代替 NodeID 关联。
+
+SourceProgram 由既有 parser productions 生成，不把 AST dict 当成 payload 存入节点。每个 parser AST dataclass 有独立的封闭 `SourceSyntaxClass` tag，并在 registry 中逐字段登记；`SourceNode` 的 `syntax_class` 与其有序 `SourceField.field_key` 必须和该 AST class 的声明字段逐项一致。parser 当前两个动态语法扩展也需显式登记：`ASTNode.loop_name` 是可选的 construct-name token，`IoStatement.dynamic_specifiers` 是已解析但没有 dataclass 专属槽的有序 specifier map；其它未登记动态属性使 bridge 失败。结构子节点使用 `SourceChild(NodeID)`，语法条件的可选臂使用 `SourceChoice(SourceAlternative(...))`，标量/序列/映射及显式缺值分别使用封闭的 `SourceScalarValue`、`SourceSequenceValue`、`SourceMappingValue`、`NoSourceValue`；不得把任意 AST/dict 塞入字符串或无类型字段。AST 位置字段由 `OriginID` 承载，节点 ID 为 `NodeID(origin, structural_path)`。registry 与 parser AST dataclass 的类/字段集和上述动态字段集有静态一致性检查；新增/漏登记节点或字段立即失败。
+
+每个 `SourceFile` 以有序 `root_items: tuple[SourceChild|SourceChoice,...]` 引用其语法源起始于该物理文件的根节点；include 展开产生的顶层语法根归属其节点 OriginID 所属的被包含文件，重复 include 在同一文件的根列表中分别保存不同 `ExpansionID`/`NodeID`。根级条件选择保持为一个 `SourceChoice`，每个 arm 按源序保存子节点；其 alternatives 跨文件时，choice 归属由对应条件事件的 source file 决定；找不到唯一事件 owner 必须显式失败，不得任意塞入主文件。各文件中的局部 root 顺序加 ordered include events 保留展开顺序；不得压平成若干带 guard 的 root ID，也不得丢弃共同后缀的有序位置。SourceProgram 唯一持有源文件记录、宏 epoch snapshots、源诊断和一份共享 `GuardDomainSnapshot`；每个 SourceFile 持有 ordered events、Origin 库、root items 和同一 proof snapshot 的只读副本，用于独立文件 codec 边界。seal/codec 验证所有 file snapshot 与 SourceProgram snapshot 完全相等，因此没有第二份 proof authority。strict codec 必须递归校验所有 NodeID 引用、字段 registry、root choice 和 GuardDomainSnapshot。源位置到 AST 节点的映射按展开后的 token 顺序消费 `OriginID`，因此重复 include 中相同 path/line/column 的两次访问仍保留不同 `ExpansionID`，禁止仅用物理坐标反查并折叠身份。
 
 ## 5. 声明、作用域和批量求解
 
@@ -208,15 +232,16 @@ construct scope 包括 BLOCK、ASSOCIATE、SELECT TYPE/RANK、隐含 DO、statem
 | 记录 | 必需内容 |
 |---|---|
 | BoundDeclaration | EntityID、guard、Type/Shape、role、初始化、StorageID、NamePlanID、owner |
-| BoundReference | ReferenceID、源域、GuardedValue[EntityID]、关联路径、AccessPlanID、结果/对象类型 |
-| AccessPlan | 变量/array/section/substring/member/procedure 分类、组件 ID 路径、rank、bounds、descriptor、可写目标/别名 |
-| ProcedurePlan | 过程身份、owner/ENTRY、固定 ABI target、dummy source names/顺序、guarded formal slots、result type/shape、hidden slots、入口恢复 |
-| CallPlan | target/ProcedurePlanID、written actual→dummy、每个实际槽及转换、passed-object 有无/位置、hidden/result type/shape、native/pointer/dispatch 类别 |
-| OperationPlanIndex | 每个源操作 OperationID 恰有一个顶层 variant：`IntrinsicCallPlan | ProcedureCallOperation | IntrinsicOperatorPlan | DefinedOperatorPlan | IntrinsicAssignmentPlan | DefinedAssignmentPlan`；由 OperationID 唯一查找 |
+| BoundReference | ReferenceID、NodeID/source guard、GuardedValue[EntityID]、typed association path、GuardedValue[AccessPlanID] |
+| AccessPlan | reference/guard identity、封闭 access-path、object/result TypeExpr 与 ShapeState、descriptor/storage access mode、definability、guarded selector plan 和 dependencies |
+| ProcedurePlan | 过程身份、owner/ENTRY、elemental/pure 特征、固定 ABI target、dummy source names/顺序、guarded formal slots、result type/shape、hidden slots、入口恢复 |
+| CallPlan | target identity/interface ProcedurePlanID、written actual→dummy、typed ArgumentPlan、passed-object 有无/位置、hidden slot payload、result 与 continuation |
+| OperationPlanIndex | 每个源操作 OperationID 恰有一个顶层 variant：`IntrinsicCallPlan | ProcedureCallOperation | UserElementalApplicationPlan | IntrinsicOperatorPlan | DefinedOperatorPlan | IntrinsicAssignmentPlan | DefinedAssignmentPlan`；由 OperationID 唯一查找 |
 | CallPlanStore | 独立的 `CallPlanID → CallPlan` 只读索引；仅保存过程调用的 target/ABI/dummy-slot 事实 |
-| TypeLayout | TypeID、guard、parent alternatives、成员身份/源顺序/Type/Shape、bindings/generics/finals、size/alignment 状态 |
-| StoragePlan | owner、storage identity、生命周期、SAVE/DATA/BLOCK DATA、COMMON/EQUIV offset/alignment/别名、初始化动作 |
-| LifecyclePlan | 创建/入口/赋值/退出/RETURN/DEALLOCATE 的动作、对象路径、rank/循环、已定 final 调用及默认初始化 |
+| WritePlanIndex | 按源 WRITE statement NodeID 查找的 `WriteTransferPlan`；这是广义 IOPlan family 的一个 typed record，不缩小其它 I/O record 的职责 |
+| TypeLayout | TypeID、guard、parent alternatives、成员身份/源顺序/Type/Shape、procedure-pointer component interface/PASS facts、bindings/generics、typed final-procedure links、size/alignment 状态 |
+| StoragePlan | 唯一 storage-region owner；guarded lifetime、COMMON/EQUIVALENCE 布局与 StorageLocation views、SAVE 来源、静态 DATA 初值动作 |
+| LifecyclePlan | guarded object lifecycle actions（创建/入口/赋值/退出/RETURN/DEALLOCATE/final/default-init）及 StorageInitializationActionID 的程序启动 site/once 域；storage schedule 不复制 StoragePlan 的事实 |
 | IOPlan / ControlPlan | FORMAT/label/NAMELIST 实体、I/O 方向与列表元素表示；construct/control binding。运算符和赋值由 OperationPlan 所有，不属于 I/O/control |
 | NamePlan | 实体/存储/过程的实际 C++ 域、固定 ABI 名或分配名、source guard、可见性 |
 | ExportPlan | 模块导出、原型、definition、header/源依赖、支持头及源事件切片 |
@@ -228,32 +253,190 @@ Bound node 含 `NodeID`、结构化语法、源 guard 和对应记录 ID。不�
 记录的核心组合关系固定如下，均为 tagged/frozen value；方括号表示 ID 引用，不表示延迟名称查询：
 
 ```text
-BoundExpr = (NodeID, source_guard, value_type: GuardedValue[TypeID],
-             object_type: GuardedValue[TypeID], value_category, AccessPlanID|OperationID)
+BoundExpressionID = NodeID
+BoundExprValue = BoundAccessValue(ReferenceID, AccessPlanID)
+               | BoundOperationValue(OperationID)
+               | BoundConstantValue(ConstExpr)
+BoundExpr = (id: BoundExpressionID, source_guard: GuardID,
+             value: GuardedValue[BoundExprValue],
+             type: GuardedValue[TypeExpr], shape: GuardedValue[ShapeState],
+             dependencies: tuple[ReferenceID|AccessPlanID|OperationID|EntityID|PlanID|GuardID, ...])
+BoundExpressionIndex = tuple[BoundExpr]  # unique by NodeID
+AssociationKind = LocalBinding|UseAssociation|HostAssociation|ImportAssociation
+                | IntrinsicAssociation|ExternalAssociation
+AssociationStepID = (reference_id: ReferenceID, source_scope: ScopeID,
+                     target_entity: EntityID, kind: AssociationKind)
+BoundReference = (id: ReferenceID, source_node: NodeID,
+                  source_guard: GuardID,
+                  targets: GuardedValue[EntityID],
+                  association_path: GuardedValue[tuple[AssociationStepID, ...]],
+                  access_plan: GuardedValue[AccessPlanID], dependencies)
+AccessPlanID = (reference_id: ReferenceID, case_guard: GuardID)
+AccessPlan = (id: AccessPlanID, reference_id: ReferenceID,
+              case_guard: GuardID, path: tuple[GuardedValue[AccessPathStep], ...],
+              result: GuardedValue[AccessResult], dependencies)
+AccessResult = DataObjectAccessResult(terminal: AccessTerminal,
+                    type: GuardedValue[TypeExpr],
+                    shape: GuardedValue[ShapeState],
+                    storage_mode: GuardedValue[AccessStorageMode],
+                    definability: GuardedValue[AccessDefinability])
+             | ProcedureDesignatorAccessResult(entity: EntityID)
+AccessPathStep = ComponentStep(component_entity: EntityID, owner_type: TypeID)
+                | ScalarSubscriptStep(selector_node: NodeID,
+                                      expression: BoundExpressionID)
+                | TripletSubscriptStep(selector_node: NodeID,
+                    dimension_position: PositiveOrdinal,
+                    lower: ResolvedSelectorBound, upper: ResolvedSelectorBound,
+                    stride: ResolvedSelectorBound)
+                | VectorSubscriptStep(selector_node: NodeID,
+                                      expression: BoundExpressionID)
+                | CharacterSubstringStep(selector_node: NodeID,
+                    lower: ResolvedSelectorBound, upper: ResolvedSelectorBound)
+ResolvedSelectorBound = ExplicitSelectorBound(BoundExpressionID)
+                       | DefaultArrayLowerBound
+                       | DefaultArrayUpperBound
+                       | AssumedSizeFinalDimension
+                       | DefaultSubstringLowerBound
+                       | DefaultSubstringUpperBound
+                       | DefaultUnitStride
+AccessTerminal = WholeObject | ArrayElement | ArraySection
+               | Substring | StructureComponent
+AccessStorageMode = InlineScalarObject | RawArrayObject
+                  | ExplicitShapeArrayObject | PointerDescriptorObject
+                  | AllocatableDescriptorObject | AssumedShapeDescriptorObject
+                  | AssumedSizeArrayObject | AssumedRankDescriptorObject
+                  | PointerComponentTarget(component_entity: EntityID)
+                  | AllocatableComponentObject(component_entity: EntityID)
+AccessDefinability = DefinableAccess | ReadOnlyAccess
+                    | NondefinableVectorSubscript | NondefinableExpression
+AccessPlanStore = tuple[AccessPlan]  # unique by AccessPlanID
+BoundProgram.access_plan(AccessPlanID) -> AccessPlan
+NoAccessPlan = NoAccessPlanCase
+TypeLayoutFinalProcedure = (id: TypeFinalProcedureID,
+                            procedure_plan_id: ProcedurePlanID)
+TypeLayout.final_procedures: tuple[GuardedValue[TypeLayoutFinalProcedure]]
 FormalSlot = DataDummyFormal | ProcedureDummyFormal | AlternateReturnFormal
-DataDummyFormal = (dummy_entity, source_position, representation, intent,
+Intent = NoIntent|IntentIn|IntentOut|IntentInOut
+DataDummyFormal = (dummy_entity, source_position, representation, intent: Intent,
                    optional, value_mode, presence_rule, entry_restore)
 ProcedureDummyFormal = (dummy_entity, source_position, procedure_interface,
                         optional, value_mode, presence_rule, entry_restore)
 AlternateReturnFormal = (dummy_entity, source_position,
                          alternate_return_index: PositiveOrdinal)
 ProcedurePlan = (procedure_entity, guard, tuple[GuardedValue[FormalSlot]],
-                 result_protocol: ResultProtocol|NoResult, hidden_bundles,
-                 fixed_abi_target: FixedABITarget, dependencies)
+                 result_protocol: ResultProtocol|NoResult,
+                 hidden_bundles: tuple[GuardedValue[ProcedureHiddenBundle]],
+                 fixed_abi_target: FixedABITarget,
+                 characteristics: GuardedValue[ProcedureCharacteristics],
+                 dependencies)
+ProcedureHiddenBundle = (dummy_entity: EntityID,
+                         slots: tuple[GuardedValue[HiddenSlotID]],
+                         dependencies: tuple[EntityID|PlanID|GuardID, ...])
+ProcedureCharacteristics = (elementality: ElementalProcedure|NonElementalProcedure,
+                            purity: PureProcedure|ImpureProcedure)
+Elementality = ElementalProcedure|NonElementalProcedure
+Purity = PureProcedure|ImpureProcedure
 ResultProtocolCore = (kind, entity, type: GuardedValue[TypeExpr], hidden_slots)
 ResultProtocol = (core: ResultProtocolCore,
                   shape: GuardedValue[ShapeState])
 CallPlanTargetIdentity = InternalProcedureIdentity(EntityID)
                           | ExternalProcedureIdentity(ExternalTargetID)
+                          | ProcedurePointerComponentIdentity(
+                                component_entity: EntityID,
+                                component_access: AccessPlanID)
 CallPlanTarget = InternalProcedureTarget(ProcedurePlanID)
-               | ExternalProcedureTarget(ExternalContract)
+               | ExternalProcedureTarget(ExternalContractID)
+               | ProcedurePointerComponentTarget(
+                     interface_procedure_plan_id: ProcedurePlanID,
+                     component_access: AccessPlanID)
+ProcedurePointerComponentSpec = (component_entity: EntityID,
+    owner_type: TypeID, interface_procedure_plan_id: ProcedurePlanID,
+    pass: ProcedureComponentPass, declaration: DeclarationID,
+    source_guard: GuardID)
+ProcedureComponentPass = NoComponentPass
+                       | DefaultPassedObject(EntityID)
+                       | NamedPassedObject(EntityID)
+ExternalContract = (id: ExternalContractID, external_target_id: ExternalTargetID,
+                    guard: GuardID, fixed_abi_target: FixedABITarget,
+                    interface_link: GuardedValue[ExternalProcedureInterfaceLink],
+                    argument_contract: ExternalArgumentContract,
+                    result: ResultProtocol|NoResult, dependencies)
+ExternalArgumentContract = (formal_facts: GuardedValue[ExternalFormalFacts],
+                            prototype: GuardedValue[ExternalPrototypePolicy])
+ExternalFormalFacts = KnownExternalFormals(interface_procedure_plan_id: ProcedurePlanID)
+                    | NoKnownExternalFormals
+ExternalPrototypePolicy = TypedExternalPrototype
+                         | AllVoidPointerFallback(FallbackSlotBudgetID)
+ExternalProcedureInterfaceLink = ExplicitFortranProcedureInterface(
+                                    procedure_plan_id: ProcedurePlanID,
+                                    source: ExplicitInterfaceSource)
+                                | NoExplicitProcedureInterface
+ExplicitInterfaceSource = InterfaceBodySource(NodeID)
+                         | ExplicitProcedureDeclarationSource(DeclarationID)
+NonNegativeOrdinal = integer n where n >= 0
+SourceActual = (actual_id: NodeID, source_ordinal: NonNegativeOrdinal,
+                keyword: NoActualKeyword|ActualKeywordToken,
+                value: SourceActualValue, parenthesized: bool)
+ActualKeywordToken = (spelling: source token text, origin: OriginID)
+NoActualKeyword = NoActualKeywordCase
+SourceActualValue = ExpressionActual(expression_node: NodeID)
+                   | PercentValueActual(expression_node: NodeID,
+                                        introducer_origin: OriginID)
+SourceRootItem = SourceChild(NodeID)|SourceChoice
+SourceUnitBodyPhase = Specification|Execution|ContainedUnit|SourceDirective
+SourceUnitBodyItem = (phase: SourceUnitBodyPhase, child: SourceRootItem)
+SourceUnitBodySyntax = (specification_items: tuple[SourceRootItem],
+                        execution_items: tuple[SourceRootItem],
+                        contained_units: tuple[SourceRootItem],
+                        source_directives: tuple[SourceRootItem],
+                        source_order: tuple[SourceUnitBodyItem])
+SourceProgramProjection(Call|FunctionCall) = replace AST `args` by `actuals`
+  and omit keyword_args/paren_args/by_val_args position-index sidecars;
+  the raw parser-AST registry still includes its declared fields.
+SourceProgramProjection(Program|Subroutine|Function|BlockData|Module|Submodule)
+  = replace AST body/contains payloads by the `body: SourceUnitBodySyntax` field.
 CallPlan = (id: CallPlanID, operation_id: OperationID,
             target_case_guard: GuardID, target_identity: CallPlanTargetIdentity,
             target: CallPlanTarget,
             slots: tuple[GuardedValue[CallArgumentSlot]],
             passed_object: GuardedValue[PassedObject|NoPassedObject],
-            hidden_bundles, result: CallResultProtocol,
+            hidden_bundles: tuple[GuardedValue[CallHiddenBundle]],
+            result: CallResultProtocol,
             continuation: CallContinuation, dependencies)
+CallHiddenBundle = (dummy_entity: EntityID|NoDummyEntity,
+                    slots: tuple[GuardedValue[CallHiddenSlotReference]],
+                    dependencies: tuple[CallSlotOrdinal|CallHiddenSlotID|HiddenSlotID|NodeID|ReferenceID|EntityID|AccessPlanID|PlanID|GuardID, ...])
+CallHiddenSlotID = (CallPlanID, call_slot_position: CallSlotOrdinal,
+                    kind: HiddenSlotKind, positive_ordinal: PositiveOrdinal,
+                    guard: GuardID)
+CallHiddenSlotReference = (id: CallHiddenSlotID,
+                           call_slot_position: CallSlotOrdinal,
+                           kind: HiddenSlotKind,
+                           formal_hidden_slot: HiddenSlotID|NoFormalHiddenSlot,
+                           payload: CallHiddenSlotPayload,
+                           physical_position: PhysicalArgumentPosition)
+HiddenSlotKind = CharacterLengthSlot|DescriptorSlot|OptionalPresenceSlot|ResultSlot
+PhysicalArgumentPosition = PositiveOrdinal
+CallHiddenSlotPayload = CharacterLengthPayload(CharacterLengthValue)
+                      | DescriptorPayload(AccessPlanID)
+                      | OptionalPresencePayload(EntityID,
+                          OptionalPresent|OptionalAbsent|RuntimeOptionalPresence)
+                      | ResultPayload(ArgumentTemporaryID)
+OptionalPresent = OptionalPresentCase
+OptionalAbsent = OptionalAbsentCase
+RuntimeOptionalPresence = RuntimeOptionalPresenceCase(EntityID)
+CharacterLengthValue = DummyDeclaredCharacterLength(EntityID)
+                      | ActualCharacterLength(NodeID)
+                      | ZeroLengthForNoncharacterActual(NodeID)
+CharacterLength = ExplicitCharacterLength(ConstExpr)
+                 | AssumedCharacterLength(EntityID)
+                 | DeferredCharacterLength(EntityID)
+                 | RuntimeCharacterLength(CharacterLengthRuntimeSource)
+CharacterLengthRuntimeSource = DummyHiddenCharacterLength(HiddenSlotID)
+                              | DescriptorCharacterLength(AccessPlanID)
+                              | CharacterExpressionResultLength(NodeID)
+NoDummyEntity = NoDummyEntityCase
+NoFormalHiddenSlot = NoFormalHiddenSlotCase
 ProcedureCallOperation = (operation_id: OperationID, source_node: NodeID,
                           source_guard: GuardID,
                           call_plan_ids: tuple[GuardedValue[CallPlanID]],
@@ -262,6 +445,13 @@ OperationPlanIndex = tuple[OperationPlan]  # unique by operation_id
 CallPlanStore = tuple[CallPlan]  # unique by CallPlanID
 BoundProgram.operation(OperationID) -> OperationPlan
 BoundProgram.call_plan(CallPlanID) -> CallPlan
+BoundProgram.expression(BoundExpressionID) -> BoundExpr
+BoundProgram.write_plan(NodeID) -> tuple[GuardedValue[WriteTransferPlan]]
+BoundProgram.procedure_plan(ProcedurePlanID) -> ProcedurePlan
+BoundProgram.storage(StorageID) -> tuple[GuardedValue[StoragePlan]]
+BoundProgram.storage_location(StorageID, EntityID, GuardID) -> StorageLocation
+BoundProgram.storage_initialization(StorageInitializationActionID) -> StorageInitializationAction
+BoundProgram.lifecycle_plan(CompilationID) -> LifecyclePlan
 CallResultProtocol = NoResult | CallValueResultProtocol
 CallValueResultProtocol = (core: ResultProtocolCore,
                            shape: GuardedValue[ShapeState], dependencies)
@@ -282,13 +472,181 @@ CallContinuation = NormalContinuation
 AlternateReturnDispatchEntry = (call_argument_slot_position: CallSlotOrdinal,
                                 alternate_return_index: PositiveOrdinal,
                                 source_label_id: SourceLabelID)
-ArgumentPlan = (representation, adaptation_steps, prefix_actions,
-                expression_access, suffix_copyback, temporary_lifetime)
+ArgumentPlan = (representation: GuardedValue[ArgumentRepresentation],
+                adaptation_steps: tuple[GuardedValue[ArgumentAdaptation]],
+                prefix_actions: tuple[GuardedValue[ArgumentAction]],
+                expression_access: GuardedValue[AccessPlanID|NoAccessPlan],
+                suffix_copyback: tuple[GuardedValue[ArgumentAction]],
+                hidden_slots: GuardedValue[ArgumentHiddenSlotSet],
+                temporary_lifetime: tuple[GuardedValue[ArgumentTemporary]])
+ArgumentHiddenSlotSet = (character_length:
+                             NoCharacterLengthSlot
+                             | CharacterLengthSlotID(CallHiddenSlotID),
+                         other_slots: tuple[CallHiddenSlotID])
+NoCharacterLengthSlot = NoCharacterLengthSlotCase
+ArgumentRepresentation = ScalarObjectAddress
+                        | ArrayDataAddress
+                        | CharacterDataAddress
+                        | NullCharacterDataAddress
+                        | NativeClassDescriptorAddress(ClassDescriptorSource)
+                        | TaggedClassDescriptorAddress(ClassDescriptorSource)
+                        | ContainedProcedureCodeAddress(ProcedurePlanID)
+                        | PointerOrAllocatableDescriptorAddress(AccessPlanID)
+                        | ProcedureDummyValue(ReferenceID)
+                        | ExternalFunctionCodeAddress(ReferenceID)
+                        | MaterializedValueAddress(ArgumentTemporaryID)
+                        | UnlimitedPolymorphicDescriptorAddress(
+                            UnlimitedDescriptorProjection)
+                        | ProcedurePointerObjectAddress(AccessPlanID)
+ArgumentAdaptation = MaterializeValue(ArgumentTemporaryID)
+                    | PackNoncontiguousSection(AccessPlanID, ArgumentTemporaryID)
+                    | CharacterDummyAssociationCopy(ArgumentTemporaryID,
+                        dummy_entity: EntityID)
+                    | PercentValueCopy(ArgumentTemporaryID)
+DynamicTypeSource = DeclaredDynamicType(TypeID)
+                   | RuntimeDynamicType(AccessPlanID)
+ClassDescriptorABIForm = NativeNullTagDescriptor|ConvertedDynamicTagDescriptor
+ClassDescriptorSource = ForwardExistingClassDescriptor(
+                            AccessPlanID, ClassDescriptorABIForm)
+                      | BuildClassDescriptorFromObject(
+                            AccessPlanID, DynamicTypeSource)
+                      | BuildParentPartDescriptor(
+                            parent_access: AccessPlanID,
+                            whole_object_dynamic_type: DynamicTypeSource)
+UnlimitedDescriptorProjection = ForwardExistingUnlimitedDescriptor(AccessPlanID)
+                               | BuildUnlimitedScalarDescriptor(
+                                     AccessPlanID, DynamicTypeSource)
+                               | BuildAssumedRankScalarArrayDescriptor(
+                                     AccessPlanID, DynamicTypeSource)
+                               | BuildUnlimitedArrayView(
+                                     AccessPlanID, DynamicTypeSource,
+                                     FormalDescriptorShape)
+                               | PackUnlimitedArrayValue(
+                                     AccessPlanID, DynamicTypeSource,
+                                     FormalDescriptorShape)
+FormalDescriptorShape = NoStatedShape
+                       | DummyDescriptorShape(ProcedurePlanID,
+                           dummy_entity: EntityID, shape: ShapeSpec)
+NoStatedShape = NoStatedShapeCase
+ArgumentAction = EvaluateArgumentOnce(NodeID)
+                | InitializeTemporary(ArgumentTemporaryID)
+                | CopyBackTemporary(ArgumentTemporaryID, AccessPlanID)
+ArgumentTemporaryID = (CallPlanID, CallSlotOrdinal, GuardID, PositiveOrdinal)
+ArgumentTemporary = (id: ArgumentTemporaryID, source_node: NodeID,
+                     type: TypeExpr, initialized_from: NodeID,
+                     lifetime: CallScopedTemporary(CallPlanID)
+                             | ThroughPostCallActions(CallPlanID))
+CallScopedTemporary = CallScopedTemporaryCase(CallPlanID)
+ThroughPostCallActions = ThroughPostCallActionsCase(CallPlanID)
+UnsupportedArgumentCase = UnsupportedLegacyPercentValueArray(
+                              source_actual: NodeID,
+                              actual_shape: ShapeSpec)
 PassedObject = (call_argument_slot_position: CallSlotOrdinal,
                 object_access_id, dummy_position)
-LifecycleAction = (SyntheticSiteID, event, object_access_path, rank_loop,
-                   GuardedValue[CallPlanID|DefaultInitAction|NoAction])
+StorageOwner = EntityStorage(EntityID)
+              | LocalEquivalenceStorage(EquivalenceRegionID)
+              | CommonBlockStorage(CommonBlockID)
+StorageID = (CompilationID, StorageOwner)
+CommonBlockID = (CompilationID, CommonBlockIdentity)
+EquivalenceRegionID = (ScopeID, canonical_sorted tuple[EquivalenceSetID])
+StorageLocationID = (StorageID, EntityID, GuardID)
+StorageInitializationActionID = (StorageID, NodeID, PositiveOrdinal, GuardID)
+StorageLayoutConfigID = (CompilationID, FixedABITarget,
+                         StorageLayoutRuleVersionID, GuardID)
+StoragePlan = (id: StorageID,
+               lifetime: GuardedValue[StorageLifetime],
+               layout: GuardedValue[StorageLayout],
+               initializations: tuple[GuardedValue[StorageInitializationAction]],
+               dependencies: tuple[NodeID|ReferenceID|EntityID|DeclarationID|TypeID|PlanID|GuardID|StorageID|CommonBlockID|EquivalenceSetID|EquivalenceRegionID|StorageLayoutConfigID, ...])
+StorageLifetime = AutomaticStorage
+                | SavedStorage(SaveEvidence)
+                | NamedCommonLifetime(CommonBlockID, SavedCommon|MayBecomeUndefinedOnReturn)
+                | BlankCommonLifetime(CommonBlockID)
+SaveEvidence = ExplicitSave(DeclarationID)
+             | SaveAll(DeclarationID)
+             | InitializationImpliesSave(NodeID)
+             | EquivalencePropagatedSave(EquivalenceSetID)
+             | SavedCommonDeclaration(DeclarationID)
+StorageLayout = (extent: GuardedValue[NonNegativeByteCount],
+                 alignment: GuardedValue[PositiveByteCount],
+                 layout_config_id: StorageLayoutConfigID,
+                 locations: tuple[GuardedValue[StorageLocation]],
+                 common_declarations: tuple[GuardedValue[CommonDeclarationLayout]],
+                 equivalence_sets: tuple[GuardedValue[EquivalenceAliasSet]])
+StorageLocation = (id: StorageLocationID, entity_id: EntityID,
+                   byte_offset: GuardedValue[NonNegativeByteCount],
+                   byte_extent: GuardedValue[NonNegativeByteCount],
+                   alignment: GuardedValue[PositiveByteCount],
+                   representation_dependencies: tuple[TypeID|PlanID|EntityID, ...])
+CommonBlockIdentity = NamedCommonBlock(FortranIdentifierKey)|BlankCommonBlock
+CommonDeclarationLayout = (common_block_id: CommonBlockID,
+                           unit_variant_id: UnitVariantID, scope_id: ScopeID,
+                           declaration_ids: tuple[DeclarationID, ...],
+                           source_guard: GuardID,
+                           ordered_members: tuple[StorageLocationID, ...],
+                           declared_extent: NonNegativeByteCount)
+EquivalenceAliasSet = (id: EquivalenceSetID, scope_id: ScopeID,
+                       source_guard: GuardID, anchor: StorageLocationID,
+                       members: tuple[StorageLocationID, ...],
+                       common_block_id: CommonBlockID|NoCommonBlock)
+StorageInitializationSource = DataStatementSource(UnitVariantID, NodeID)
+                             | BlockDataStatementSource(UnitVariantID, NodeID)
+StorageInitializationAction = (id: StorageInitializationActionID,
+                               source: StorageInitializationSource,
+                               source_guard: GuardID,
+                               writes: tuple[StorageInitializationWrite, ...],
+                               dependencies: tuple[StorageLocationID|EntityID|TypeID|PlanID|GuardID, ...])
+StorageInitializationWrite = (target: StorageLocationID,
+                              byte_offset: GuardedValue[NonNegativeByteCount],
+                              value: ConstExpr,
+                              expanded_source_ordinal: PositiveOrdinal)
+StorageLifecycleSite = (id: SyntheticSiteID, storage_id: StorageID,
+                        guard: GuardID, phase: BeforeMainProgramEntry,
+                        initialization_ids: tuple[StorageInitializationActionID, ...],
+                        execution: InitializeOnceBeforeMain,
+                        once_domain: InitializationOnceDomainID)
+InitializationOnceDomainID = (CompilationID, StorageID, InitializationGuardCellID, BeforeMainProgramEntry)
+InitializationGuardCellID = GuardID
+LifecyclePlan = (compilation_id: CompilationID,
+                 object_actions: tuple[GuardedValue[LifecycleAction]],
+                 storage_initialization_sites: tuple[GuardedValue[StorageLifecycleSite]],
+                 dependencies: tuple[PlanID|AccessPlanID|CallPlanID|TypeFinalProcedureID|DefaultInitializationPlanID|DeallocationPlanID|StorageID|StorageInitializationActionID|GuardID|InitializationOnceDomainID, ...])
+StorageLayoutConfiguration = (id: StorageLayoutConfigID,
+                              guard: GuardID,
+                              fixed_abi_target: FixedABITarget,
+                              rule_version: StorageLayoutRuleVersionID,
+                              scalar_representations: tuple[GuardedValue[ScalarStorageRepresentation]],
+                              dependencies: tuple[TypeID|PlanID|GuardID, ...])
+ScalarStorageRepresentation = (key: FortranStorageTypeKey,
+                              byte_size: PositiveByteCount,
+                              byte_alignment: PositiveByteCount)
+FortranStorageTypeKey = IntrinsicStorageTypeKey(IntrinsicTypeCategory, KindSelector)
+                       | CrayPointerStorageTypeKey
+                       | DerivedStorageTypeKey(TypeID)
+FortranIdentifierKey = CaseFoldedFortranIdentifier
+NonNegativeByteCount = int where n >= 0
+PositiveByteCount = int where n >= 1
+BeforeMainProgramEntry = BeforeMainProgramEntryCase
+InitializeOnceBeforeMain = InitializeOnceBeforeMainCase
+NoCommonBlock = NoCommonBlockCase
+SavedCommon = SavedCommonCase
+MayBecomeUndefinedOnReturn = MayBecomeUndefinedOnReturnCase
+LifecycleAction = (id: SyntheticSiteID, event: LifecycleEvent,
+                   guard: GuardID, object_access_path: AccessPlanID,
+                   rank_loop: GuardedValue[ShapeState|NoRankLoop],
+                   action: GuardedValue[LifecycleActionPayload],
+                   dependencies: tuple[AccessPlanID|CallPlanID|TypeFinalProcedureID|DefaultInitializationPlanID|DeallocationPlanID|PlanID|GuardID, ...])
+LifecycleActionPayload = LifecycleCall(CallPlanID)
+                       | FinalizationCall(CallPlanID, TypeFinalProcedureID)
+                       | DefaultInitializationAction(DefaultInitializationPlanID)
+                       | DeallocationAction(DeallocationPlanID)
+                       | NoFinalizerCall | NoAction
+LifecycleEvent = CreateObject|ProcedureEntry|ProcedureExit|AssignmentEvent|ScopeExit|ReturnEvent
+               | DeallocateEvent|FinalizeEvent|DefaultInitializeEvent
+NoRankLoop = NoRankLoopCase
+NoAction = NoActionCase
 OperationPlan = IntrinsicCallPlan | ProcedureCallOperation
+              | UserElementalApplicationPlan
               | IntrinsicOperatorPlan | DefinedOperatorPlan
               | IntrinsicAssignmentPlan | DefinedAssignmentPlan
 BoundOperationOperand = (source_node: NodeID,
@@ -298,6 +656,26 @@ BoundOperationOperand = (source_node: NodeID,
                          shape: GuardedValue[ShapeState],
                          source_position: PositiveOrdinal)
 BoundOperationResult = (type: TypeExpr, shape: ShapeState)
+WritePlanIndex = tuple[WriteTransferPlan]  # unique by source_node/guard
+WriteTransferPlan = (id: WriteTransferPlanID, source_node: NodeID,
+                     source_guard: GuardID,
+                     internal_file: AccessPlanID|NoInternalFile,
+                     items: tuple[GuardedValue[WriteOutputItemPlan]],
+                     dependencies: tuple[NodeID|OperationID|CallPlanID|ReferenceID|AccessPlanID|WriteValueTemporaryID|PlanID|GuardID, ...])
+WriteOutputItemPlan = (source_node: NodeID, source_position: PositiveOrdinal,
+                       value_source: BoundExpressionID,
+                       evaluation: GuardedValue[WriteItemEvaluation])
+WriteItemEvaluation = EvaluateDuringItemProcessing
+                    | PreEvaluateUserFunctionBeforeWrite(
+                          call_operation: OperationID,
+                          temporary: WriteValueTemporaryID)
+WriteValueTemporaryID = (WriteTransferPlanID,
+                         output_item_node: NodeID, guard: GuardID)
+WriteValueTemporary = (id: WriteValueTemporaryID, type: TypeExpr,
+                    source_node: NodeID, call_operation: OperationID,
+                    lifetime: ThroughWriteTransferCompletion)
+NoInternalFile = NoInternalFileCase
+ThroughWriteTransferCompletion = ThroughWriteTransferCompletionCase
 IntrinsicOperatorKind = UnaryPlus|UnaryMinus|Add|Subtract|Multiply|Divide|Power
                       | Concatenate|Equal|NotEqual|Less|LessEqual|Greater|GreaterEqual
                       | LogicalNot|LogicalAnd|LogicalOr|LogicalEquivalence
@@ -307,6 +685,8 @@ IntrinsicOperatorPlan = (operation_id: OperationID, source_node: NodeID,
                          operator: GuardedValue[IntrinsicOperatorKind],
                          operands: tuple[BoundOperationOperand],
                          result: GuardedValue[BoundOperationResult],
+                         evaluation: GuardedValue[IntrinsicOperatorEvaluationPlan],
+                         output_projection: GuardedValue[IntrinsicOperatorOutputProjection],
                          dependencies: tuple[NodeID|ReferenceID|EntityID|TypeID|PlanID|GuardID])
 DefinedOperatorPlan = (operation_id: OperationID, source_node: NodeID,
                        source_guard: GuardID,
@@ -328,11 +708,92 @@ DefinedAssignmentPlan = (operation_id: OperationID, source_node: NodeID,
                          source_guard: GuardID,
                          target: BoundOperationOperand,
                          value: BoundOperationOperand,
-                         call_plan_ids: tuple[GuardedValue[CallPlanID]],
                          assignment_binding: GuardedValue[ReferenceID],
                          target_binding: OperatorOperandBinding,
                          value_binding: OperatorOperandBinding,
+                         execution: GuardedValue[DefinedAssignmentExecution],
+                         target_lifecycle: GuardedValue[DefinedAssignmentTargetLifecycle],
                          dependencies: tuple[NodeID|ReferenceID|EntityID|TypeID|PlanID|GuardID])
+UserElementalApplicationPlan = (operation_id: OperationID, source_node: NodeID,
+                                form: ElementalApplicationForm,
+                                source_guard: GuardID,
+                                target: GuardedValue[ElementalApplicationTarget],
+                                per_element_call_plan_ids: tuple[GuardedValue[CallPlanID]],
+                                actuals: tuple[GuardedValue[ElementalActualBinding]],
+                                iteration_space: GuardedValue[ElementalIterationSpace],
+                                result: GuardedValue[ElementalApplicationResult],
+                                evaluation: GuardedValue[ElementalEvaluationPlan],
+                                dependencies: tuple[NodeID|ReferenceID|EntityID|TypeID|PlanID|GuardID])
+ElementalApplicationForm = ElementalFunctionExpression|ElementalSubroutineStatement
+                         | ElementalDefinedOperatorExpression
+ElementalApplicationTarget = ElementalProcedureTarget(ElementalSpecificProcedure)
+                            | ElementalDefinedOperatorTarget(
+                                operator_reference: ReferenceID,
+                                scalar_specific: ElementalSpecificProcedure)
+ElementalSpecificProcedure = (target_identity: CallPlanTargetIdentity,
+                              interface_procedure_plan_id: ProcedurePlanID)
+ElementalApplicationResult = ElementalFunctionResultCase|ElementalSubroutineNoResult
+ElementalFunctionResultCase = (type: TypeExpr, shape: ShapeState)
+ElementalActualBinding = (actual_node: NodeID, actual_reference: ReferenceID|NoReference,
+                          dummy_entity: EntityID, dummy_position: PositiveOrdinal,
+                          call_slot_position: CallSlotOrdinal,
+                          projection: GuardedValue[ElementalActualProjection])
+ElementalActualProjection = ArrayElementProjection(AccessPlanID|NoAccessPlan,
+                           FortranArrayElementOrdinal)
+                          | ScalarBroadcastProjection(NodeID)
+ElementalIterationSpace = ScalarInvocation
+                         | ArrayIteration(shape: ShapeState,
+                           conformance: ElementalConformanceProof,
+                           element_order: FortranArrayElementOrder)
+ElementalConformanceProof = (array_actual_shapes: tuple[(NodeID, ShapeSpec)],
+                             common_shape: ShapeSpec,
+                             evidence: CoverageEvidence)
+ElementalEvaluationPlan = (actual_events: tuple[GuardedValue[ElementalActualEvaluation]],
+                           temporary_lifetimes: tuple[GuardedValue[ElementalTemporaryLifetime]],
+                           element_order: FortranArrayElementOrder)
+ElementalActualEvaluation = (actual_node: NodeID, event_position: PositiveOrdinal,
+                             mode: MaterializeOnce|ProjectOncePerElement|BroadcastOnce)
+ElementalTemporaryLifetime = (actual_node: NodeID,
+                              lifetime: WholeApplication|OneElementCall)
+DefinedAssignmentExecution = DirectDefinedAssignmentCall(CallPlanID)
+                           | ElementalDefinedAssignment(CallPlanID,
+                             ElementalIterationSpace,
+                             GuardedValue[ElementalActualProjection],
+                             GuardedValue[ElementalActualProjection],
+                             DefinedAssignmentElementSchedule)
+DefinedAssignmentElementSchedule = FortranArrayElementOrder
+                                 | AnyOrderPureElemental
+                                 | SimultaneousPureElemental
+DefinedAssignmentTargetLifecycle = NoCompilerGeneratedResize
+                                  | AllocatableTargetLifecycleDelegatedToCallee(
+                                      target_dummy_entity: EntityID)
+IntrinsicOperatorEvaluationPlan = (execution: ScalarIntrinsicOperation
+                                    | ElementalIntrinsicOperation,
+                                  operand_schedule: IntrinsicOperandSchedule)
+ScalarIntrinsicOperation = ScalarOperatorExecution
+ElementalIntrinsicOperation = (iteration_shape: ShapeState,
+                               conformance: ElementalConformanceProof,
+                               element_order: FortranArrayElementOrder)
+ScalarOperatorExecution = ScalarOperatorCase
+IntrinsicOperandSchedule = EvaluateOperandsInSourceOrderOnce
+                         | LogicalResultDeterminateElision(LeftOperandFirstOperand)
+LeftOperandFirstOperand = LeftOperand
+IntrinsicOperatorOutputProjection = CppUnaryOperatorProjection(CppUnaryOperatorTag)
+                                  | CppBinaryOperatorProjection(CppBinaryOperatorTag)
+                                  | ElementalCppOperatorProjection(CppBinaryOperatorTag,
+                                      FortranArrayElementOrder)
+                                  | RuntimeOperatorProjection(OperatorRuntimeID)
+OperatorRuntimeID = (OperationID, operator_case_guard: GuardID,
+                     operator: IntrinsicOperatorKind,
+                     operand_types: tuple[TypeExpr, ...],
+                     abi_target: FixedABITarget)
+CppUnaryOperatorTag = UnaryPlus|UnaryMinus|LogicalNot
+CppBinaryOperatorTag = Add|Subtract|Multiply|Divide|Equal|NotEqual|Less|LessEqual
+                     | Greater|GreaterEqual|LogicalAndShortCircuit
+                     | LogicalOrShortCircuit|LogicalEquivalence|LogicalNonEquivalence
+FortranArrayElementOrdinal = PositiveOrdinal
+FortranArrayElementOrder = ColumnMajorArrayElementOrder
+ScalarInvocation = SingleScalarApplication
 IntrinsicCallPlan = (operation_id: OperationID, source_call_node: NodeID,
                      source_guard: GuardID,
                      intrinsic: GuardedValue[BoundIntrinsicIdentity],
@@ -406,7 +867,7 @@ IntrinsicConversionSpec = (id: IntrinsicConversionID,
 IntrinsicWrittenKeyword = KeywordToken(NodeID) | NoKeyword
 IntrinsicOperandReference = SourceReference(ReferenceID) | NoReference
 IntrinsicOperandAccess = PlannedAccess(AccessPlanID) | NoAccessPlan
-IntrinsicProcedureTarget = ProcedurePlanID | IntrinsicID | ExternalContract
+IntrinsicProcedureTarget = ProcedurePlanID | IntrinsicID | ExternalContractID
 IntrinsicOmission = OmittedOptionalIntrinsicDummy(dummy_id: IntrinsicDummyID,
                      action_id: IntrinsicDefaultActionID)
 IntrinsicOperand = (id: IntrinsicOperandID, actual_node: NodeID,
@@ -514,7 +975,81 @@ IntrinsicDependencyID = NodeID|ReferenceID|EntityID|TypeID|PlanID|OperationID|Gu
                       | HiddenSlotID|CppRuntimeRoutineID|StandardClauseID
 ```
 
-`OperationPlanIndex` 与 `CallPlanStore` 是两个独立的 frozen ID 索引。每个源操作 OperationID 在 OperationPlanIndex 中恰有一个顶层 source-operation variant；`CallPlan` 不属于这个 union，而由 `CallPlanStore` 按 CallPlanID 单独查找。`ProcedureCallOperation` 表示普通 procedure call 并引用其一个或多个 guard-disjoint CallPlanID；`DefinedOperatorPlan`/`DefinedAssignmentPlan` 也是唯一顶层操作记录，按 guard 引用其 ABI `CallPlanID` cases。`IntrinsicCallPlan` 表示 intrinsic function；`IntrinsicOperatorPlan`/`IntrinsicAssignmentPlan` 冻结 intrinsic 运算与赋值的 operands、访问、结果或转换。defined variants 冻结 source operation、绑定 reference 与 operand-to-dummy position。`CallPlan` 只表达 Fortran procedure ABI 调用：内部/用户过程通过 `ProcedurePlanID`，external/native target 通过 `ExternalContract`。每个 CallPlanID 的结构键为 `(OperationID,target_case_guard,target_identity)`，在 CallPlanStore 中唯一；其 owner OperationID 必须与唯一引用它的顶层 operation 一致，target case guard 必须包含于该 operation guard；每个 CallPlanID 都必须被且仅被一个顶层 operation 引用，CallPlanStore 不得有悬空或孤立记录。ID 的三个组成部分必须与 CallPlan 记录本身逐项一致。defined wrapper 的 source operand 顺序、call slot、dummy EntityID/position 与 CallPlanStore 对应记录的 guarded slots 双向一致。一个 OperationID 恰有一个顶层 plan；每个 CallPlanID 唯一且不得有悬空/越权 owner。`IntrinsicCallPlan` 不伪造 `ProcedurePlanID`、`ExternalContract` 或 ABI dummy signature。纯访问仍由 `AccessPlan` 表达，由 `BoundExpr` 引用，不是一次调用 operation。当前 intrinsic/operator/assignment variants 的规则细化和 handlers 尚未全部完成；无已闭合规则的 case 必须 Unsupported 并阻止 seal，不能据此声称该语义家族已交付。
+`DataDummyFormal.intent` 使用闭合的 `Intent` tag；`NoIntent` 表示该 data dummy 已知没有声明 INTENT 属性，不表示缺失或未知。FormalSlot 的语义 case 缺失、冲突或未求解仍由外围 GuardedValue coverage 表达。`ProcedureDummyFormal` 保持独立的 procedure-interface 结构，不隐含或借用 `DataDummyFormal.intent` 字段。
+
+`AccessPlan` 的唯一语义 producer 是 `OperationPlanPass`；它消费 AssociationClosurePass 的 BoundReference targets/association path 与 SemanticSolvePass 的 BoundDeclaration/TypeLayout TypeExpr、ShapeSpec 和 component identity。每个 BoundReference target 的每个 guard 恰有一个 AccessPlanID=`(ReferenceID, case GuardID)`，其 target/guard 必须与 BoundReference 对应 case 完全相同；缺少记录抛 `MissingBoundRecord`，不得由 `NoAccessPlan`、空 selectors 或 CppType 解释为“无访问”。`BoundProgram.access_plan(AccessPlanID)` 是唯一封存查找接口；`AccessPlanStore` 与 BoundReference 索引按 ID 一一闭合。BoundLoweringPass 是 CppIR 唯一 consumer；SemanticSealPass 和 BoundValidationPass 可读取但不得重做选择。CallPlan.ArgumentPlan 的 `expression_access` 只有对非-designator 的 constant/operation-result actual 才能取 `NoAccessPlan`；有 ReferenceID 的 source designator 必须引用 AccessPlanID。
+
+AccessPlan path tuple 按源 part-reference/selector 次序保存 ComponentStep、scalar subscript、triplet、vector subscript、substring steps；每个 selector NodeID 与 SourceProgram 语法唯一对应，显示名从 NamePlan 取得而不参与实体/成员身份。ComponentStep.component_entity 必须在同 guard 的 TypeLayout.members 中属于 owner_type；其声明 TypeExpr/ShapeSpec 仍由 TypeLayout/BoundDeclaration 唯一持有。DataObjectAccessResult 的 `type`/`shape` 是该路径结果，不复制基础声明 shape：whole-object 与 component case 从 BoundDeclaration/TypeLayout 投影，section shape 按 selector 规则得到，substring 结果只用于 CHARACTER 且保留其前序 array section 的 rank。ArrayElement 必须所有维度均为 scalar selector 且结果 NoShape；ArraySection 的 rank 是 triplet 与 vector selector 数，vector selector 必须是 rank-one integer expression 并在 `definability` 中标为 NondefinableVectorSubscript。语义明示的 `AssumedSizeFinalDimension` 只用于 assumed-size 最后一维省略 upper bound，并与 ShapeSpec 的 AssumedSizeUpperBound 同维度匹配；不得降格成 DefaultArrayUpperBound 或 DescriptorBound。assumed-shape/deferred/pointer/allocatable/assumed-rank descriptor 来源与 BoundDeclaration role/shape 和同一 EntityID guard 一致。AccessStorageMode 不决定 CallPlan 参数传递；descriptor 构造/forward/pack、VALUE/reference、copy-in/out 仍唯一由 ArgumentPlan 冻结。
+
+F2018 §9.5.3.3.3(2) 规定带 vector subscript 的 array section 不得由 nonelemental final subroutine finalization。`TypeLayout.final_procedures` 以 `TypeFinalProcedureID=(TypeID, procedure EntityID, fact GuardID)` 保存唯一 final-procedure 关联，并仅引用其 canonical `ProcedurePlanID`；elementality、dummy rank/type、guard 和 ABI 仍由 ProcedurePlan 唯一拥有，不复制到 TypeLayout 或 LifecyclePlan。`LifecycleActionPayload.FinalizationCall(CallPlanID, TypeFinalProcedureID)` 把一次封存的 finalizer 调用连接到 TypeLayout 选出的绑定；相应 CallPlan target 必须解析到该绑定的 ProcedurePlan，且 guard 覆盖该 LifecycleAction。`StorageLifecyclePlanPass` 是 `FinalizationCall` 与 `NoFinalizerCall` 的唯一 producer，使用 AccessPlan path、TypeLayout final-procedure links 和 ProcedurePlan characteristics 在 seal 前冻结选择；SemanticSealPass 只验证引用、coverage 与本条 vector-subscript exclusion，不重新挑选 finalizer。对 `FinalizeEvent`，SemanticSealPass 沿 `object_access_path` 读取 AccessPlan：若 path 含 `VectorSubscriptStep`，关联的 FinalizationCall 所引用 ProcedurePlan 必须在同一 guard 明确为 `ElementalProcedure`；若是 `NonElementalProcedure`，拒绝封存。`NoFinalizerCall` 只表示分析阶段已按 TypeLayout/ProcedurePlan facts 确定本臂没有适用的 final subroutine，不能用来掩盖一个已选中的冲突绑定。final procedure 的身份/选择仍只在 TypeLayout；LifecyclePlan 只引用 TypeFinalProcedureID 与 CallPlanID，不另存 finalizer 名称或特征。此规则在封存前完成，BoundLoweringPass 不扫描 CppIR、HIR 或运行时类型来选择/替换 finalizer。
+
+StoragePlan 是 COMMON/EQUIVALENCE byte layout 与 alias view 的唯一 owner；BoundReference target 通过 BoundDeclaration.storage_id 和 `BoundProgram.storage_location(StorageID,EntityID,GuardID)` 定位基址，AccessPlan 不保存 alias、StorageLocation 或 byte offset。USE/host association 则只在 BoundReference.association_path；pointer/allocatable component 的 access mode 引用 TypeLayout 中的 component EntityID，不复制 `via_pointer` snapshot。函数结果及 inquiry 的 rank/shape 不属于 AccessPlan：普通 procedure function result 由 ProcedurePlan.result_protocol 与 CallPlan 的调用域 CallValueResultProtocol.shape 承载，intrinsic result 由 IntrinsicCallPlan.IntrinsicValueResult 承载。若 fixed source 需要对 operation result 再做 member access，必须先定义带 OperationID 的显式 AccessRoot variant；当前 family evidence 未证明这种链路，因此不能把该结果伪装成 EntityID designator 或回退 HIR 查找。
+
+`OperationPlanIndex` 与 `CallPlanStore` 是两个独立的 frozen ID 索引。每个源操作 OperationID 在 OperationPlanIndex 中恰有一个顶层 source-operation variant；`CallPlan` 不属于这个 union，而由 `CallPlanStore` 按 CallPlanID 单独查找。`ProcedureCallOperation` 表示普通 procedure call；`UserElementalApplicationPlan` 表示带数组 actual 的 elemental procedure function expression 或 subroutine statement；`DefinedOperatorPlan`/`DefinedAssignmentPlan` 是各自独立的 source-operation record；它们按 guard 引用 ABI `CallPlanID` cases。`IntrinsicCallPlan` 表示 intrinsic function；`IntrinsicOperatorPlan`/`IntrinsicAssignmentPlan` 冻结 intrinsic 运算与赋值的 operands、访问、结果或转换。`CallPlan` 只表达 Fortran procedure ABI 调用：直接内部/用户过程通过 `ProcedurePlanID`，external/native target 通过 `ExternalProcedureTarget(ExternalContractID)`；procedure-pointer component 通过 `ProcedurePointerComponentTarget` 保存其绑定 component access 和 canonical interface ProcedurePlanID，而不声称静态知道 pointer 当前指向哪个过程。每个 CallPlanID 的结构键为 `(OperationID,target_case_guard,target_identity)`，在 CallPlanStore 中唯一；其 owner OperationID 必须与唯一引用它的顶层 operation 一致，target case guard 必须包含于该 operation guard；每个 CallPlanID 都必须被且仅被一个顶层 operation 引用，CallPlanStore 不得有悬空或孤立记录。ID 的三个组成部分必须与 CallPlan 记录本身逐项一致。defined wrapper 的 source operand 顺序、call slot、dummy EntityID/position 与 CallPlanStore 对应记录的 guarded slots 双向一致。一个 OperationID 恰有一个顶层 plan；每个 CallPlanID 唯一且不得有悬空/越权 owner。`IntrinsicCallPlan` 不伪造 `ProcedurePlanID`、`ExternalContract` 或 ABI dummy signature。纯访问仍由 `AccessPlan` 表达，由 `BoundExpr` 引用，不是一次调用 operation。每个 `OperationPlanIndex` 顶层 plan 都由 `OperationPlanPass` 唯一生产，`BoundLoweringPass` 通过 OperationID 读取并且只能消费封存记录；嵌套/关联的 CallPlanID 仍只从 CallPlanStore 读取。独立 actual 的 guard 保持独立，只有具体 shape、target 或 slot 约束相互依赖时才相交，禁止形成无关形参的完整签名笛卡尔积。缺失、冲突、未知或无 handler 的 case 不能由旧 lowerer/当前 CppIR fallback 补值。
+
+`ArgumentRepresentation` 与 `ArgumentAdaptation` 是封闭的、不可变的实际槽输出约定，不保存旧 `arg_abi` 字符串。为保持迁移可审计，旧 classifier 的 14 类到目标合同逐项对应如下：
+
+| 旧分类（仅迁移证据） | 唯一计划表示 | 规则 |
+|---|---|---|
+| `scalar` | `ScalarObjectAddress` | 对已绑定标量对象取地址；实际值转换或临时对象另由 typed adaptation 表达。 |
+| `array` | `ArrayDataAddress` | 按已封存的 AccessPlan/descriptor adaptation 取得数组数据地址；非连续 section 必须引用 `PackNoncontiguousSection` 临时。若 actual 的字符元素需要 ABI 长度，CallHiddenBundle 另存其唯一长度 payload。 |
+| `char_star` | `CharacterDataAddress` | 传字符数据并必须在同 guard 关联一个 `CharacterLengthSlot`；长度来源只能是 dummy 声明的 Character TypeExpr 或 actual 的 Character TypeExpr。 |
+| `char_star_null` | `NullCharacterDataAddress` | 非 CHARACTER actual 对 CHARACTER assumed-length dummy 的旧兼容 case；同一 actual 必须关联 `ZeroLengthForNoncharacterActual` 隐藏槽，不把零与没有槽混淆。 |
+| `class_descriptor` | `NativeClassDescriptorAddress(ClassDescriptorSource)` | native descriptor tag mode；source 必为 `ForwardExistingClassDescriptor`、`BuildClassDescriptorFromObject` 或 `BuildParentPartDescriptor` 中已封存的一臂。 |
+| `class_descriptor_tagged` | `TaggedClassDescriptorAddress(ClassDescriptorSource)` | converted callee tagged mode；descriptor source 同样由 TypeExpr/AccessPlan facts 在 seal 前选定。 |
+| `contained_proc` | `ContainedProcedureCodeAddress(ProcedurePlanID)` | 过程身份由绑定的 procedure designator/ProcedurePlan 决定；若该目标所需 closure 环境无法由已封存 procedure/name 记录完整表达，则此 case Unsupported，不得把显示名当目标。 |
+| `descriptor` | `PointerOrAllocatableDescriptorAddress(AccessPlanID)` | 取 pointer/allocatable descriptor object 的地址；若 CHARACTER descriptor 需要 ABI 长度，单独链接 typed 字符隐藏槽。 |
+| `external_dummy` | `ProcedureDummyValue(ReferenceID)` | 将已绑定的 external procedure dummy 值转发，不取 dummy 存储本身的地址。 |
+| `external_func` | `ExternalFunctionCodeAddress(ReferenceID)` | 由绑定的 ReferenceID/ExternalTarget identity 和 NamePlan 发射函数地址；不按源名查表。 |
+| `literal` | `MaterializedValueAddress(ArgumentTemporaryID)` | 表示无可寻址存储的表达式值，先在计划记录的临时对象中求值一次再传地址。 |
+| `omitted` | `AbsentDummyBinding + NoArgumentPlan` | 不是 ArgumentRepresentation；保留 dummy 槽位置和 absence 事实，不构造假 actual。 |
+| `poly_descriptor` | `UnlimitedPolymorphicDescriptorAddress(UnlimitedDescriptorProjection)` | 显式冻结 existing-descriptor forwarding、scalar box、assumed-rank scalar box、array view 或 array-value pack；tag 来自 actual 的 declared/runtime dynamic-type source。 |
+| `proc_pointer_ref` | `ProcedurePointerObjectAddress(AccessPlanID)` | 取 procedure-pointer 对象自身地址，使 dummy 可关联该对象；不把其当前目标地址误作对象引用。 |
+
+`ClassDescriptorSource` 的三臂是 ABI 输出所需的封闭投影，不是降低阶段的推断提示。`ClassDescriptorABIForm` 描述 actual 现有 descriptor 的 sealed tag convention。`OperationPlanPass` 依次按以下规则选择：actual 的 sealed AccessPlan 表示一个已有且可直接传递的 polymorphic descriptor 时，只有其 `ClassDescriptorABIForm` 与目标 `FixedABITarget` 对应的 tag convention 一致，才选 `ForwardExistingClassDescriptor`；若 tag mode 不一致，必须从底层对象及其 `DynamicTypeSource` 重建，不能直接转发，也不能在 lowering 中 retag。目标 ABI 为 native 时 `NativeClassDescriptorAddress` 的构造分支生成 native null-tag descriptor；目标 ABI 为 converted 时 `TaggedClassDescriptorAddress` 的构造分支生成 converted dynamic-tag descriptor。若 actual access path 是父类型 subobject/component address，且其对象身份关联到一个具有独立 dynamic-type fact 的完整对象时，选 `BuildParentPartDescriptor`；其它已证明为对象 actual 的情况选 `BuildClassDescriptorFromObject`。后两种的 `dynamic_type` 必须是由绑定 actual `TypeExpr` 得出的 `DeclaredDynamicType(TypeID)`，或由同一 actual 完整对象 access fact 得出的 `RuntimeDynamicType(AccessPlanID)`；parent case 的地址 AccessPlan 和 dynamic-type AccessPlan 必须分别指向父 subobject 与完整对象。seal 必须在同一 guard 下验证 AccessPlan 的对象/descriptor kind、组件路径、actual descriptor ABI/tag mode、TypeExpr 与 dynamic-type source 均符合目标 `FixedABITarget`；转换不可能或来源不全时拒绝封存。`BoundLoweringPass` 只按已选的一臂构造或转发 descriptor，不检查 CppType，也不重新判断 parent projection。
+
+`UnlimitedDescriptorProjection` 同样由 `OperationPlanPass` 在封存前确定，选择只依赖 actual/formal 的 TypeExpr、ShapeSpec 与 AccessPlan：actual access 已是兼容的 unlimited descriptor，且 scalar dummy 不要求数组 extent，或 array dummy 未声明需重设的显式 extent时，选 `ForwardExistingUnlimitedDescriptor`；scalar actual 对 assumed-rank dummy 选 `BuildAssumedRankScalarArrayDescriptor`，对 scalar dummy 选 `BuildUnlimitedScalarDescriptor`；array actual 对 assumed-rank dummy 用带 rank-erased header 的 `BuildUnlimitedArrayView`；已知 rank array actual 按 AccessPlan 为保留实际 storage 的 array designator 时选 `BuildUnlimitedArrayView`，按 value expression/function result 且需 copy-in materialization 时选 `PackUnlimitedArrayValue`。两个 known-rank array arm 都携带 `DummyDescriptorShape(procedure_plan_id, dummy_entity, shape)`：它是 canonical FormalSlot `ShapeSpec` 在 call guard 上的冻结投影，含已求解的 lower-bound/extent facts 与其 EntityID/PlanID dependencies，不是另一份可独立求解的声明事实。若 dummy 为 assumed-rank 且没有静态维度，使用 `NoStatedShape`；该 tag 不表示 unknown。`BuildUnlimitedArrayView`/`PackUnlimitedArrayValue` 的 lowerer 只从该 projection 渲染 dummy lower bounds/extents，不再按名字或 HIR signature 查 ProcedurePlan。assumed-shape/assumed-size 的 descriptor/runtime bounds 仍通过 ShapeSpec 对应 typed runtime-bound variants 表达，不能伪装成显式 extent。兼容 descriptor 转发的判定必须核对 actual descriptor 的 ShapeSpec 与 dummy ShapeSpec：若 dummy 的显式 extent会改变 callee 可见范围，就重建 descriptor，不转发 caller extent。每个 projection guard 必须蕴含其 ProcedurePlan、FormalSlot 与 actual access guard；各 bound dependencies 必须纳入 ArgumentPlan/CallPlan dependencies 且与 canonical FormalSlot 一致，否则 seal failure。每一 arm 的 dynamic tag 必须由 actual TypeExpr 或 runtime dynamic-type AccessPlan 提供并覆盖同一 guard。rank、view/pack 决定缺失或有冲突时 seal failure，不得由 CppType、运行时偶然值或 CppIR shape 重新分类。
+
+`ProcedurePointerComponentSpec` 由 `SemanticSolvePass` 唯一产生并存于拥有该 component 的 `TypeLayout`；其 component EntityID、owner TypeID、显式接口 ProcedurePlanID、declaration identity、source guard 和 `ProcedureComponentPass` 是冻结事实。`CallPlan` 的 `ProcedurePointerComponentTarget` 必须引用同一 component 的 AccessPlan 与该 canonical interface ProcedurePlanID；`passed_object` 与 `NoComponentPass`/默认 PASS/命名 PASS 在该 guard 下吻合。缺失或冲突的 interface/PASS facts 使该调用不可封存，不能由 `_slot_of_iface` 在 lowering 时回查 HIR 声明或修改 ARG_ABI。
+
+表中旧分类只作为一次性迁移检查； sealed records 中禁止保留分类字符串、任意 wrapper name 或可执行脚本。`ArgumentPlan.representation` 的 GuardedValue domain 必须与该 CallArgumentSlot 的 binding guard 相符。`adaptation_steps`、prefix/suffix actions 和 temporary lifetime 都是上述封闭类型的有序 guarded tuple；未知 ABI case 不得落到默认 scalar/wrapper。每个 `MaterializedValueAddress` 必须引用本 ArgumentPlan 中唯一临时对象；临时对象具 TypeExpr、源 NodeID、exactly-once 初始化事件及 `CallScopedTemporary` 或 `ThroughCopyBack` 生命周期。不能由 lowering 根据 CppType、HirCallArg、callee 名或运行时值挑选 representation。
+
+每个 `CallArgumentSlot` 仍唯一持有其 `ArgumentPlan`；actual syntax identity 通过 `DummyActualBinding.actual_id` 指向 SourceProgram `SourceActual.actual_id`。`ArgumentPlan.hidden_slots` 的 `character_length` 明确取 `NoCharacterLengthSlot|CharacterLengthSlotID(CallHiddenSlotID)`；该 ID 必须解析到本 CallPlan/guard 下唯一的 `CallHiddenSlotReference`，且其 `kind == CharacterLengthSlot`、`payload` 为 `CharacterLengthPayload(...)`。`other_slots` 是其它 hidden kind 的 ordered ID tuple；每个 ID 必须解析到同一 CallPlan/guard 的 payload record，kind 不得为 `CharacterLengthSlot`，空 tuple 表示没有其它 hidden slot。CallHiddenBundle 是所有 hidden slot payload 的唯一存储 owner。CallHiddenSlotID 结构键含 CallPlanID、对应 visible CallSlotOrdinal、HiddenSlotKind、该 actual 同类槽序号和 guard，所以一个 actual 可合法贡献不同 hidden kind，或同 kind 的多个槽。`ArgumentPlan` 只引用这些 ID，不复制 hidden 值；无任何 hidden slot 表示 `NoCharacterLengthSlot` 且 `other_slots=()`，不使用 `None`/零哨兵。
+
+`CharacterLengthPayload` 只允许三种来源：`DummyDeclaredCharacterLength(EntityID)` 从该 guard 下所绑定 dummy 的 ProcedurePlan/ExternalContract interface formal TypeExpr 读取其 CHARACTER 长度；`ActualCharacterLength(NodeID)` 从 SourceActual 内层表达式对应已求解 TypeExpr 读取；`ZeroLengthForNoncharacterActual(NodeID)` 仅用于 `char_star_null`。常量或符号长度由所引用 TypeExpr 的既有 CharacterLength/ConstExpr facts 投影，运行时长度由该 actual TypeExpr 指向的 descriptor/access 读取；CallHiddenBundle 不重复存数值、源表达式或 cpp_type。若 TypeExpr 无法提供可投影的常量、符号或运行时长度来源，该 guard 为 unknown 并使 seal 失败。`CallHiddenSlotReference` 必须指向同一 CallPlan、同一 visible slot、同一 guard 下唯一的 CharacterLengthPayload；其 ID 必须被该 slot 的 `ArgumentHiddenSlotSet` 精确引用。非 CHARACTER 槽必须有 `NoCharacterLengthSlot`；`char_star` 必须引用一个长度 slot，`char_star_null` 必须引用携带零长度的 slot。`DummyDeclaredCharacterLength` 只能在 formal TypeExpr 为 `ExplicitCharacterLength` 时使用；assumed/deferred length 必须从 actual 的 typed CharacterLength source 投影。缺 slot、重复 slot、值源与 actual/dummy 不匹配，或无接口 opaque budget 被误作长度来源均拒绝封存。`OpaquePaddingSlot` 是物理 arity filler，沿 `OpaquePaddingBinding` 的 CallArgumentSlot 路径表达，不属于 CallHiddenBundle，也不伪装成 CHARACTER/descriptor/presence/result hidden value。
+
+`TypeExpr` 的 CHARACTER intrinsic case 必须具有 `GuardedValue[CharacterLength]`。`ExplicitCharacterLength(ConstExpr)` 保存具名/符号依赖及必要的 folded value；`AssumedCharacterLength`、`DeferredCharacterLength` 表示声明形式，不是假定数值或缺失值；运行时长度必须指向 ProcedurePlan 的 dummy hidden length、typed descriptor AccessPlan，或已封存字符表达式结果 NodeID。actual/dummy 存在不同的 length 参数时，`CharacterLengthPayload` 只选择以上唯一来源 ID，不再复制其数值表达。运行时来源找不到唯一 record 或不覆盖该 guard 时 seal failure。
+
+多态 descriptor 的 rank 不保存为 `poly_rank`/`poly_assumed_rank` 副本。`DummyActualBinding` 给出唯一 dummy EntityID，CallPlan target 指向该 guard 下唯一 ProcedurePlanID（外部显式接口时经 ExternalContract.interface_link），`BoundProgram.procedure_plan(id)` 读取 canonical FormalSlot，BoundDeclaration.ShapeSpec 是其 shape 的唯一事实来源。`CLASS(*)` descriptor adaptation 必须在每个相关 guard 下按该 FormalSlot 的 ShapeSpec.rank 处理 `KnownRank` 与 `RuntimeRank`；rank 缺失/冲突/未知就 seal failure。`OperationPlanPass` 在封存前选择 `NativeClassDescriptorAddress`、`TaggedClassDescriptorAddress`、`UnlimitedPolymorphicDescriptorAddress`、descriptor-object 或普通 data representation。BoundLowering 不读取 HIR snapshot，也不调用 `_slot_of_iface` 一类迟到 classifier。
+
+SourceProgram 的 `PercentValueActual` 是源码 extension marker，不是 F2018 Fortran 构造。F2018 §15.5.2.4/.12 规定普通 actual/dummy association 和 OPTIONAL 缺席，不定义 `%VAL`；仓库 `parser.py` 与 `call_hir.py` 明确把它记录/解释为 legacy DEC/Intel extension。对 scalar `%VAL(expr)`，OperationPlanPass 产生 `PercentValueCopy(ArgumentTemporaryID)`，临时值以 SourceActual 的 expression NodeID exactly once 初始化，生命周期至少覆盖其 CallPlan，`MaterializedValueAddress` 将临时值地址放入普通 procedure ABI visible slot；不对 caller object copy-back。source marker、argument temporary、representation 和 call slot 必须在相同 guard 上封存，不能当成 Fortran `VALUE` dummy，也不能把它转换成普通按引用 actual。parser 接受任何 expression 形态，现有 lowerer 只对非数组值执行 `%VAL` 临时分支；数组形态不能据此被推断为已支持的 by-value array ABI。`%VAL` 数组 actual 必须保留 NodeID 与 ShapeSpec 并产生显式 `UnsupportedLegacyPercentValueArray` 诊断，不能静默降为 ordinary by-reference array。除 parser/lowerer 实测的 scalar domain 外，平台扩展的其它类型/目标组合若无明确 typed ABI action 同样 Unsupported。
+
+procedure-pointer component actual 的 interface 分类同样由 OperationPlanPass 在封存前决定。CallPlan 使用 `ProcedurePointerComponentTarget(interface_procedure_plan_id, component_access)`；target identity 由声明组件 EntityID 与绑定 receiver AccessPlanID 构成，不以 pointer 当前运行时指向的 procedure 名称作 identity。该 interface ProcedurePlan 的 FormalSlot TypeExpr/ShapeSpec 决定 passed-object 与每个 actual 的 representation；CallPlan 和它的 `target_case_guard` 必须覆盖相同的 interface/receiver 域。CallHiddenBundle/ArgumentPlan 对每个 slot 也已按同一 interface case 固定。`expr_hir._proc_component_call._slot_of_iface` 的 `arg_abi` 写入以及为取得 ABI 类而复制 `HirCallArg` 的路径都删除；source actual 的 NodeID 经 BoundReference/AccessPlan 直接关联到已封存 slot。
+
+`OperationPlanPass` 是上述 CallPlan、每个 actual slot 的 ArgumentPlan 和 CallHiddenBundle 的唯一 producer。它读取 SourceActual 的语法 tag/keyword/source position、ReferenceID 与 AccessPlan、SemanticSolvePass 的 ProcedurePlan/formal TypeExpr/ShapeSpec、ExternalContract 和 FixedABITarget；在绑定完成后调用纯 ABI 规则投影为这些 typed records。旧 `CallABIClassifierPass` 不再向 HirCallArg/HirExpr 写 `arg_abi`、`char_len`、`poly_rank`、`poly_assumed_rank`；callee formal 的 RANK/assumed-rank 只由上述 ProcedurePlan ShapeSpec 提供。所有 hidden slot payload、物理位置和每个 argument 的 hidden-slot ID tuple 必须在同一 CallPlan/guard 下双向闭合，依赖清单包含其 actual/dummy/type/shape/access/HiddenSlotID/GuardID；record/detail 引用与 dependencies 不一致时 seal 拒绝。
+
+`SemanticSealPass` 逐项验证 legacy 14 类的闭合迁移表、CallArgumentBinding 到 SourceActual/dummy formal 的唯一映射、representation/adaptation/tag guard 覆盖、CHARACTER hidden-slot 来源与 `TypeExpr.character_length` 同域一致、poly descriptor formal ShapeSpec 来源、temporary/evaluation/copyback 的 source order 与寿命，以及 procedure-component target/interface/receiver identity 相同。`ArgumentHiddenSlotSet` 所列每个 CallHiddenSlotID 恰在 CallHiddenBundle 中有同 ID/同 guard/同 payload owner 的一个记录；`character_length` 的 slot 只在该位置引用一次，`other_slots` 不得重复或包含 CharacterLengthSlot；每个 actual 的 physical_position 唯一无冲突。若某个 old class 没有以上明确对应、source actual/target/dummy/guard 无法唯一决定、隐藏长度来源未知、或 fixed ABI target 没有对应 representation handler，seal 记录 typed unsupported/conflict/unknown 并阻止发布，不以字符串 fallback 或当前 CppIR 类型补足。
+
+`BoundLoweringPass` 是唯一消费方：只读取 CallPlanStore 中的 CallPlan、SourceActual/BoundReference/AccessPlan/ProcedurePlan/NamePlan 被 plan 引用的 typed facts 和 hidden payload；按 prefix actions、实际参数、CallHiddenBundle 的物理序号、call、suffix copyback 发射 CppIR。它不得调用旧 `_callee_param_is_char`、`_slot_of_iface`、`_collect_hidden_char_len`、`wrap_call_arg` 的 Fortran 分类入口，不读 CallABIClassifier 生成的 HIR属性，也不通过 `HirCallArg` 重建 slot。`stmt_hir.py` 中 2410-2411、7307、7741-7750 的 wrapper copy 和 `hir/call_args.py::_ARG_ABI_FACTS` 重打包协议一并删除；计划以源 NodeID/SyntheticSiteID 引用同一 actual，故语义属性无复制/丢失路径。`CallArgCountPass`、`collect_call_arg_counts`、`call_arg_*` sidecars 和 ForwardDeclPass 的 HIR 最大值重算改由 ExternalContract/FallbackSlotBudget/CallPlan 发射事实取代。`lower_to_cppir._contained_address_refs` 对 `contained_proc` 的扫描转为对 sealed procedure-designator identities/NamePlan 依赖的读取；`hollerith_resolve_pass` 的 `arg_abi == char_star` 分类也必须在 SourceActual/TypeExpr solve 阶段完成，不让后分析 pass 再写或判 ABI 类。
+
+以下为目标架构的封闭合同，不表示当前 legacy path 已实现或通过这些 seal checks；未具备完整 producer/handler/consumer 的合法 case 必须保持 Unsupported，不能由旧 lowering 补值。
+
+`UserElementalApplicationPlan` 的 target identity 与每个 guard-disjoint 的 scalar-per-element CallPlan 必须一致。internal target 的 `ElementalSpecificProcedure.interface_procedure_plan_id` 必须等于 CallPlan 的 `InternalProcedureTarget(ProcedurePlanID)`；external target 的 `interface_procedure_plan_id` 必须等于对应 `ExternalContract.interface_link` 中的 `ExplicitFortranProcedureInterface.procedure_plan_id`，且其 source anchor 必须验证为该接口。外部身份通过 `ExternalProcedureIdentity(ExternalTargetID)` 与 `ExternalContractID.external_target_id` 精确相等；CallPlan 的 target-case guard 必须蕴含 contract guard，ABI target 与 contract 的 fixed ABI target 一致。该 ProcedurePlan 必须是完整显式接口，其 `ProcedureCharacteristics.elementality=ElementalProcedure`，formal slots、result protocol、guarded types/shapes 与 per-element scalar CallPlan 的 interface facts 完整一致；显式接口必须对应 `KnownExternalFormals` 对同一 ProcedurePlanID 的 canonical link；FormalSlot tuple 只由该 ProcedurePlan 持有，不在 ExternalContract 复制。`ElementalDefinedOperatorTarget` 另外保留已绑定 operator generic `ReferenceID`；其每个 scalar-specific target 必须由该 guard 下唯一选出的 elemental specific procedure 支持，关联 CallPlan 的 procedure identity/definition facts 必须与它一致。`NoExplicitProcedureInterface` 只允许适用已有 opaque external ABI policy 的普通调用；它不能证明 elemental 特征，故不能用于 `ElementalProcedureTarget` 或 `ElementalDefinedOperatorTarget`。interface link 为 missing/conflict/unknown、指向非 elemental interface、或接口/contract/CallPlan identity 与 guard 不相符时，seal 拒绝该 elemental case，不以 opaque slot budget 推导语义 interface。缺失这些事实时 application domain 是 unknown 并阻止 seal。每个 actual binding 的 `(NodeID, dummy EntityID, dummy position, CallSlotOrdinal)` 与相同 CallPlanID 的 slot 双向相符；每个非省略 dummy 恰好绑定一次，省略 optional 保留 `AbsentDummyBinding`，不压缩参数槽。seal 还必须按同一 guard 读取该 dummy 的 FormalSlot intent：intent tag 为 `IntentOut` 或 `IntentInOut` 时，present actual 必须是 array，且 projection 必须为 `ArrayElementProjection`；scalar actual 的 `ScalarBroadcastProjection` 在这些分支一律拒绝。`IntentIn` 或 `NoIntent` 仍须按对应 role 与其它语言约束验证，不能把 `NoIntent` 当作未知 intent。`ScalarBroadcastProjection` 仅在 interface intent/role facts 允许 scalar actual 的 guarded case 使用；intent/role 缺失、冲突或未知时拒绝该 case。该规则按 F2018 §15.8.1 施加于普通 elemental procedure application 和 `ElementalDefinedOperatorExpression`，二者共享同一 seal handler。
+array actual 使用 `ArrayElementProjection`；array-valued 非 designator 需要时先由计划声明整值 materialization。所有 array actual shapes 在相关 guard 上必须经 `ElementalConformanceProof` 证明相同 shape，scalar 不参与该证明。`ArrayIteration` 的 shape 是函数结果 shape（标准 elemental function 的最大秩 actual shape）或 subroutine 的迭代 shape；全 scalar actual 是 `ScalarInvocation`。函数结果 TypeExpr 必须与 procedure 的 scalar ResultProtocol type 相同，结果 shape 必须与 iteration shape 一致；subroutine 使用 `ElementalSubroutineNoResult`。
+
+唯一 producer 是 `OperationPlanPass`；`ProcedureCharacteristics` 由 `SemanticSolvePass` 按 procedure definition/interface 的 guarded facts 发布，`OperationPlanPass` 只消费它。唯一消费者是 `BoundLoweringPass`，先按 OperationID 取该 plan，再按其中的 CallPlanID 取 scalar ABI 调用；不得重新分辨 elemental target、actual 是数组还是标量、shape/conformance、数组结果 rank、optional presence、descriptor 或 hidden CHARACTER length。`FortranArrayElementOrder` 指 Fortran 数组元素顺序；source actual 表达式在生成代码中按 plan 规定的事件物化/投影一次，属于该编译器的确定性 lowering policy，不声称标准要求所有表达式以 source order 求值。F2018 §15.8.1–§15.8.3 规定 elemental scalar dummy/数组 actual、逐元素对应及结果 shape；§10.1.10 的 elemental operator scalar expansion 仅用于 operator conformability，不替代这里 procedure call 的 actual binding。
+
+每个 per-element CallPlan 表示 scalar dummy ABI 调用。其 `ArgumentPlan` 是 optional presence、descriptor/representation 和 hidden CHARACTER length 的唯一 owner；actual projection 与调用槽逐 guard 配对，lowering 不得重新读取 HirParam、计算 hidden length、选择 descriptor 或从数组 actual 传整数组 ABI。`ElementalEvaluationPlan` 按 NodeID 声明 actual 评估事件、事件顺序、是否整值 materialize/broadcast/每元素投影及临时量寿命。重复使用一个 actual 时先 materialize，不能在 loop body 中重复执行该表达式；每元素表达式 event 和每次 scalar call 的投影都由同一计划说明。数组结果/OUT/INOUT 对应元素按 Fortran array element order 组合；异 guard 的 actual/ABI slot 只在相关域求交。seal 检查来源 NodeID、ReferenceID、AccessPlanID、dummy ID/位置、CallSlotOrdinal、target、guards、coverage、conformance、result shape/type、evaluation event exactly-once/寿命以及所有依赖 ID；任一数组 shape 未证、目标非 elemental、CallPlan 不为 scalar call、隐藏槽不完整或临时值可能提前销毁时拒绝封存。
+
+`DefinedAssignmentPlan` 不通过普通 `ProcedureCallOperation` 或 `UserElementalApplicationPlan` 表达。它冻结 assignment generic/binding reference、左侧可写 AccessPlan、右侧 source NodeID 与左右 dummy binding；`execution` 是 CallPlanID 的唯一存储处，按 guard 选择一次普通调用、整数组 dummy 调用或 elemental 逐元素调用，并保存对应 shape/conformance 与 RHS scalar broadcast。所选接口必须满足 F2018 defined assignment 的两 dummy、intent、nonoptional 与类型/秩约束。目标访问表达式和 RHS 的求值事件必须在第一次定义任何目标部分之前完成，CallPlan 后的写入不能重读或重新降低旧 HIR。Elemental defined assignment 按数组元素序对应位置执行；只有当接口证明是 PURE ELEMENTAL 时，计划才可选 simultaneous 或 any-order schedule。`target_lifecycle` 只记录是否有 allocatable target 被传给 allocatable dummy，以及其 `target_dummy_entity`；所适用的 CallPlan 唯一由 execution 的同一 guard case 取得，不再重复存 CallPlanID。defined assignment 不自动继承 intrinsic assignment 的 allocatable reallocation 规则。没有明确的 callee allocatable dummy/linkage 时固定为 `NoCompilerGeneratedResize`；lowering 不可擅自改变 target allocation/shape。seal 验证 assignment generic 唯一解析、左右目标/实际引用和 call slot 一一对齐、rhs/target shape 与所选普通或 elemental interface 相符、execution 中的 CallPlanID 均归当前 OperationID 且其 target/guard 与 assignment binding 相符、defined-assignment 调用前计算屏障和生命周期 guard 完整。intrinsic assignment 仍由 `IntrinsicAssignmentPlan` 负责，不得交给该记录。
+
+`OperationPlanPass` 是此记录唯一 producer；它从已绑定的 defined-assignment generic、左右 `BoundOperationOperand`、`AccessPlan`、`ProcedurePlan` 与 `CallPlanStore` 构造该 plan，并只在 `execution` 中保存 guard-disjoint 的 CallPlanID cases。每个引用必须归属于同一 OperationID、target/guard 与 assignment binding 对齐，且每个 CallPlanID 恰由唯一顶层 operation 引用。`BoundLoweringPass` 是唯一 consumer，只从 `OperationPlanIndex.execution` 和所引用的 CallPlanStore entries 读取调用/逐元素执行安排。F2018 §10.2.1.4 与 §15.4.3.4.3 约束 defined assignment 的 subroutine/generic 与 dummy 形态；§10.2.1.5 规定 elemental defined assignment 的逐元素效果，并说明 pure elemental 可按标准允许方式并行/重排。这里的“先完整求值 RHS 与 target access，再开始任何 target 写入”是封存执行安排，不能被解释成标准规定的 RHS 与 target access 两者之间固定求值先后。allocatable lifecycle 仅记录实际 dummy association 与 callee 动作；intrinsic assignment 的 §10.2.1.2 自动重分配规则不迁移到 defined assignment。
+
+`IntrinsicOperatorPlan` 除冻结 operator identity、source-ordered operand NodeID/TypeExpr/ShapeState/AccessPlan 与结果 TypeExpr/ShapeState 外，还必须含 `evaluation` 和 `output_projection`。intrinsic binary array operation 的 operand shapes 必须在相关 guard 上 conformable；标量 operand 按 §10.1.10 视作同 shape 的常量扩展。output projection 是 closed typed tag/ID，不是运算符源拼写或 lowering 回调；direct Cpp scalar/elemental operator 及 runtime projection 都需和 operand/result type、shape、FixedABITarget 唯一匹配。不存在 projection 的 operator case 为 Unsupported 并阻止 seal。`DefinedOperatorPlan` 代表 scalar resolved user operator；它的 CallPlan 与每个 operator operand/dummy slot 必须一一对应。若 selected defined operator function 是 ELEMENTAL 且任一 operand 为 array，则该源 operation 的唯一顶层记录是 `UserElementalApplicationPlan(form=ElementalDefinedOperatorExpression, target=ElementalDefinedOperatorTarget(...))`，而不是同一 OperationID 的第二个 `DefinedOperatorPlan`。它通过已绑定 operator `ReferenceID`、逐 guard 的 scalar-specific target 与 per-element CallPlanID 闭合 overload selection、dummy binding、array projection/conformance、结果 shape 和输出。该复用的是 elemental application 记录形状及 CallPlanStore，不把 `DefinedOperatorPlan` 偷换成普通 procedure call；缺少 generic reference、specific target、elemental 特征或 scalar CallPlan 任一环时仍为 Unsupported/unknown 并阻止 seal。标准依据是 F2018 §10.1.10 对由 elemental function 定义的 defined operation 的 conformability 规则，以及 §15.8 的 elemental procedure 语义。
+
+`OperationPlanPass` 是 intrinsic operator 唯一 producer，必须对 operator tag、operand/result type 与 shape、evaluation case、output projection 的 guarded domains 做覆盖/互斥检查；`BoundLoweringPass` 只按已封存的 output projection 构造 CppIR。`ScalarOperatorExecution` 与 `ElementalIntrinsicOperation` 是封闭执行形态，后者的 iteration shape 与每个 array operand shape/conformance proof 必须一致；每个 operand 的 AccessPlan/NoAccessPlan、guard、source position 及 evaluation event 必须能回溯同一 NodeID。`LogicalResultDeterminateElision` 仅允许用于 `.AND.`/`.OR.`，且省略右 operand 前必须从已封存的左 operand 值证明结果已确定；其它 operator 不得省略 operand evaluation。source-order exactly-once 是本 compiler 输出策略，不是语言对所有 operand 顺序的要求。F2018 §10.1.7 不保证逻辑短路；本规格选定 typed 的左先行、结果确定时可省略右侧策略。若实现不能忠实实现该策略，seal/handler 必须 Unsupported，不能临场改为 C++ 短路表达式。
+
+F2018 §10.1.7 允许 processor 在结果已确定时不评估表达式的某个 operand；逻辑 `.AND.`/`.OR.` 是典型场景，但标准不要求 short-circuit，也不要求 eager evaluation。operation plan 不把“短路”写成 Fortran 语义要求，也不读取目前按 compiler 分支的 legacy policy。当前后端合同选择左 operand 先行、仅在左值已确定结果时省略右 operand 的 typed `LogicalResultDeterminateElision(LeftOperandFirstOperand)` 策略；这是该编译器固定的一个标准许可策略，不是编译器配置项。若未来允许不同策略，必须新增显式 typed build input 并将选择封存，不能让 LoweringContext 即时决定。其余 intrinsic operator 使用计划列出的 source-order exactly-once operand events。定义 operation 不因此采用同一规则：其解释与函数体、已绑定 `DefinedOperatorPlan`/CallPlan 有关。
 
 `BoundIntrinsicIdentity` 的 `ReferenceID` 指向已封存的绑定引用，`IntrinsicID` 是该引用解析得到的标准 intrinsic catalog identity。对于 `USE` rename，AssociationClosurePass 在 reference inventory 中保留本地源词法位置与目标 intrinsic identity 的关联；OperationPlanPass 只消费这个已绑定结果，不能再用本地拼写或已改写拼写调用 rename resolver（F2018 §15.5.5.2 的 intrinsic-name resolution 及 §15.5.2.1 的 dummy keyword association 都依赖已绑定名称/接口）。若 reference 指向用户/模块 procedure，则建立顶层 `ProcedureCallOperation` 并在 `CallPlanStore` 建立其 ABI `CallPlan`，不能建立 `IntrinsicCallPlan`。一个 conditional reference 可有多个互斥的 intrinsic identity case；无法证明其完整、互斥绑定时以 missing/conflict/unknown 留域，seal 失败。
 
@@ -522,7 +1057,7 @@ IntrinsicDependencyID = NodeID|ReferenceID|EntityID|TypeID|PlanID|OperationID|Gu
 
 有效 keyword 由 SourceProgram 的 keyword token 对应到 `IntrinsicDummyID`；source spelling 继续只留在语法树/SourceProgram，不作实体 key。`IntrinsicSpecificSelection` 中 `GenericIntrinsic` 仅表示 catalog 证明当前 generic contract 本身已足以确定实参规则、result TypeExpr/ShapeState 与 output action；只要 generic 的语义、结果或 runtime/output 选择依赖具体 specific，就必须发布 `SelectedIntrinsicSpecific(IntrinsicSpecificID)`，不得把待选状态伪装成 generic case。不能证明上述完整性就保留 unknown 并 seal 失败。`IntrinsicSelectorID` 只标识标准明确要求在 analysis 阶段解析、且不作为运行期 value operand 传递的 compile-time selector（当前 contract case 为 integer constant selector，如 KIND）；DIM、MASK、BACK、SHAPE、MOLD 等参与运行值或 result control 的 actual 仍是 `IntrinsicValueBinding`，不能因其影响结果类型/shape 而折成 selector。Catalog 若证明某 selector 实际需运行期传值，则它必须用 value-operand case 表达。`IntrinsicRuntimeID`、`IntrinsicExpansionID`、`IntrinsicDefaultActionID`、`IntrinsicConversionID`、`CppIntrinsicPrimitiveID` 与 `IntrinsicEvaluationRuleID` 分别指向版本化且封闭类型的 lowering/conversion/求值项；它们是稳定 typed ID，不是源码名称、C++ 拼写、脚本或 callback。`IntrinsicOperandID=(OperationID, actual NodeID)`；`IntrinsicEvaluationEventID=(OperationID, actual NodeID, event kind)`，同一 actual 不得由遍历顺序再次分配新身份。
 
-每个实际参数恰有一个 `IntrinsicActualBinding`。`source_position` 是源实际序号；`written_keyword` 是 SourceProgram 中 keyword token 的 `NodeID` 或 `NoKeyword`，keyword binding 解析成 catalog `IntrinsicDummyID`，位置 binding 按对应 formal ordinal 解析。`IntrinsicValueBinding` 指向同一 `IntrinsicCallPlan.operands` tuple 中唯一的 `IntrinsicOperand`；该 tuple 是 operand record 的唯一权威存储，`IntrinsicOperandID` 是该计划内的确定性查找键，不能另建 sidecar。seal 需证明所有 value binding 的 operand ID 均在本 tuple 中恰出现一次、其 actual NodeID/dummy/guard 与 binding 一致，且不存在未引用的 operand record。`IntrinsicOperand.role` 是该 actual role 的唯一语义 owner；binding 不重复存 role，避免两个来源分歧。`IntrinsicSelectorBinding` 仅用于 catalog 标记为 compile-time-only 的 integer constant selector，保留实际 NodeID 和 GuardedValue[ConstExpr]，不会作为运行期 value operand 传给 helper。所有运行时 DIM/MASK/SHAPE 控制及 type/shape 控制 actual 都使用 `IntrinsicValueBinding` 与 `IntrinsicOperandRole`，operand 本身仍保留 TypeExpr/ShapeState/AccessPlan、presence 与运行期求值；若 intrinsic dummy 接收 procedure actual，则使用 `IntrinsicProcedureBinding` 和已绑定 `ReferenceID` 与 target。procedure target 每个 binding case 是一个确定的 ProcedurePlanID、IntrinsicID 或 ExternalContract；该普通字段完全受外层 `GuardedValue[IntrinsicActualBinding]` case 的 guard 约束。如果由条件化关联造成多种 target，则拆成互斥的 GuardedValue cases，而不留裸多目标集合。未支持的 actual 形态不得塞入字符串、None 或通用 value slot。每个源 actual 均有且仅有一个 binding，binding 中的 dummy 必须属于对应 intrinsic identity/specific，不能重复占用非重复 dummy。源码 omitted optional dummy 以 `IntrinsicOmission` 显式表示，并携带 catalog 规定的 default action；`IntrinsicDummySpec.cardinality` 必须与 omission 一致，`OptionalDummy` 必须给出有唯一 ID 的 action，而 `RequiredDummy` 不得有 omission action。省略 required dummy、无效 keyword、重复/不唯一 dummy 绑定、或无法求值的 selector 使相应域缺失/冲突并阻止 seal。
+每个实际参数恰有一个 `IntrinsicActualBinding`。`source_position` 是源实际序号；`written_keyword` 是 SourceProgram 中 keyword token 的 `NodeID` 或 `NoKeyword`，keyword binding 解析成 catalog `IntrinsicDummyID`，位置 binding 按对应 formal ordinal 解析。`IntrinsicValueBinding` 指向同一 `IntrinsicCallPlan.operands` tuple 中唯一的 `IntrinsicOperand`；该 tuple 是 operand record 的唯一权威存储，`IntrinsicOperandID` 是该计划内的确定性查找键，不能另建 sidecar。seal 需证明所有 value binding 的 operand ID 均在本 tuple 中恰出现一次、其 actual NodeID/dummy/guard 与 binding 一致，且不存在未引用的 operand record。`IntrinsicOperand.role` 是该 actual role 的唯一语义 owner；binding 不重复存 role，避免两个来源分歧。`IntrinsicSelectorBinding` 仅用于 catalog 标记为 compile-time-only 的 integer constant selector，保留实际 NodeID 和 GuardedValue[ConstExpr]，不会作为运行期 value operand 传给 helper。所有运行时 DIM/MASK/SHAPE 控制及 type/shape 控制 actual 都使用 `IntrinsicValueBinding` 与 `IntrinsicOperandRole`，operand 本身仍保留 TypeExpr/ShapeState/AccessPlan、presence 与运行期求值；若 intrinsic dummy 接收 procedure actual，则使用 `IntrinsicProcedureBinding` 和已绑定 `ReferenceID` 与 target。procedure target 每个 binding case 是一个确定的 ProcedurePlanID、IntrinsicID 或 ExternalContractID；该普通字段完全受外层 `GuardedValue[IntrinsicActualBinding]` case 的 guard 约束。如果由条件化关联造成多种 target，则拆成互斥的 GuardedValue cases，而不留裸多目标集合。未支持的 actual 形态不得塞入字符串、None 或通用 value slot。每个源 actual 均有且仅有一个 binding，binding 中的 dummy 必须属于对应 intrinsic identity/specific，不能重复占用非重复 dummy。源码 omitted optional dummy 以 `IntrinsicOmission` 显式表示，并携带 catalog 规定的 default action；`IntrinsicDummySpec.cardinality` 必须与 omission 一致，`OptionalDummy` 必须给出有唯一 ID 的 action，而 `RequiredDummy` 不得有 omission action。省略 required dummy、无效 keyword、重复/不唯一 dummy 绑定、或无法求值的 selector 使相应域缺失/冲突并阻止 seal。
 
 每个值 operand 的 `IntrinsicOperand` 锚定 actual NodeID，可选 source `ReferenceID` 必须用 `NoReference` 显式区分。其 guarded TypeExpr、ShapeState、AccessPlan、转换、optional presence 与 ArgumentPlan 是该 actual 自己的语义域；`implicit_inputs` 是独立的 `GuardedValue[IntrinsicImplicitInput]` tuple，显式关联随声明/ABI 臂变化的 hidden CHARACTER length、descriptor 与 presence 来源；不能以无条件 tuple 假设所有声明臂相同。`ContainingProcedureHiddenCharacterLength` 指向 intrinsic 表达式所在的 containing procedure 的 formal hidden slot（不是 intrinsic 的调用 target）：其 `owner_procedure_id` 必须由 source ScopeID 找到，且该 ProcedurePlan 的 dummy EntityID/hidden bundle 必须包含相同 HiddenSlotID；非 procedure scope 或无此槽时不得构造该 input。不得只保存 lowered CppIR type 或 expression text。通过 optional dummy 传入的 actual，其潜在 absence 由 `MayBeAbsent` 和 intrinsic catalog 的 absent action 表达；其求值 event 以 `IfPresent(optional_dummy)` 限定，而 output 需要该槽时用 `OptionalOperandInput` 将 present projection 与 absent action 一并冻结。源代码中省略 optional dummy 则用 `IntrinsicOmission` 与静态 `OmittedDefaultInput` 表达，两种情形不可混淆。类型/shape/guard/转换依赖不相关的 actual 不得被展开成交叉乘积；仅在结果、selected specific 或输出 action 确实依赖多个 actual 时对这些依赖域求交并保留相关 variant。
 
@@ -534,11 +1069,15 @@ Seal 对每个 `IntrinsicCallPlan` 检查：operation/source NodeID 与源 call 
 
 封存后，BoundLoweringPass 先通过 OperationID 取得唯一 `OperationPlan`；intrinsic 按 `IntrinsicCallPlan` 构建 CppIR，普通/defined procedure operation 再以其 `CallPlanID` 从 `CallPlanStore` 取得 ABI slot 事实后发射。不得再读 `HirFunctionCall.name/keyword_args/cpp_type`、`raw_args`、`ctx.global_symbols`、external-module sidecar 或 intrinsic helper 的旧配置表来决定语义。纯 C++ runtime-name 投影只消费 typed runtime ID、result TypeExpr 与 FixedABITarget；源名仅可用于诊断/SourceSpan。CallPlan/ExternalContract 路径继续专门消费 procedure call target、dummy interface 与 opaque ABI contract，不承接 intrinsic 函数语义。
 
-`ExternalContract` 记录原有未定义接口策略或固定原生接口，不是空 ProcedurePlanID 后允许重新推断；它必须显式携带 `result: ResultProtocol|NoResult`，结果类型、shape、hidden slots 与固定接口事实一致。隐藏 bundle 中的槽顺序、长度/descriptor 来源、存在域必须完整。`adaptation_steps` 为 ABI 层定义的枚举动作，不是供 lowering 任意解释的字符串脚本；copy-in/out、optional 转发和 descriptor 对象类别均在计划中决定。
+`ExternalContract` 记录原有未定义接口策略或固定原生接口，不是空 ProcedurePlanID 后允许重新推断；它必须显式携带 `result: ResultProtocol|NoResult`，结果类型、shape 与固定接口事实一致。dummy hidden slots 由 ProcedurePlan/CallPlan 的 typed hidden bundles 唯一承载，不在 ExternalContract 重复存储。bundle 的槽顺序、长度/descriptor 来源、存在域必须完整。`adaptation_steps` 为 ABI 层定义的枚举动作，不是供 lowering 任意解释的字符串脚本；copy-in/out、optional 转发和 descriptor 对象类别均在计划中决定。
 
 `LinkageDomain` 是封闭值：`FortranExternalLinkage`、`BindCLinkage(bind_c_label: GuardedValue[ConstExpr])`、`NativeModuleLinkage(module_entity: EntityID)`。`ExternalTargetAnchor=ExternalDeclarationAnchor(DeclarationID)|TargetReferenceAnchor(ReferenceID)`。`ExternalTargetIdentity = ResolvedExternalProcedure(EntityID) | BindCExternal(DeclarationID, LinkageDomain) | ScopedExternalSymbol(FileID, ScopeID, ExternalTargetAnchor, LinkageDomain)`，且 `ExternalTargetID=(CompilationID, LinkageDomain, ExternalTargetIdentity)`。最后一种只在关联闭包已证明这些站点指向同一外部链接实体时共享；若两个候选不能唯一判同一 target，必须保留不同 identity/guard 或在 seal 前报冲突，不按同名合并。`FixedABITarget=(CompilationID, LinkageDomain, calling_convention: FortranProcedureABI|BindCABI, return_convention: VoidSubroutine|AlternateReturnIndex|ValueResult|HiddenResultSlot)`；这些 tag 和其 guard 在 ABI configuration 中固定。`FortranProcedureABI` 的 `AlternateReturnIndex` 返还一个整数分支 index；它不同于 `ValueResult` 和 `HiddenResultSlot`，且只适用于带 AlternateReturnFormal 的 subroutine。`NonNegativeSlotCount` 是满足 `n >= 0` 的整数值；`PositiveOrdinal` 是满足 `n >= 1` 的整数值。`FallbackBudgetKind=NoKnownFormalsOpaqueABI|KnownFormalsOpaqueABI`。
 
-`ExternalContract.argument_contract` 将“是否有可用 dummy 接口事实”与“C++ 外部原型如何发射”分开记录。接口事实是 `KnownExternalFormals(tuple[GuardedValue[FormalSlot]])` 或 `NoKnownExternalFormals`；发射协议是 `TypedExternalPrototype` 或 `AllVoidPointerFallback`。因此 native module procedure 可以同时保留完整 known formals，却使用 all-`void*` 的外部 prototype；不能把它误建模为无接口过程。`AllVoidPointerFallback` 记录 `ExternalTargetID`、固定 ABI target、`FallbackSlotBudgetID`、预算与 dependencies，不以裸名称作为聚合身份。`FallbackSlotBudget` 是 frozen typed record：`(id, external_target_id, guard, maxima: GuardedValue[FallbackSlotMaxima], observations, coverage_evidence, dependencies)`；`FallbackSlotMaxima=(max_total_slots: NonNegativeSlotCount, max_visible_slots: NonNegativeSlotCount, max_hidden_length_slots: NonNegativeSlotCount)`，`FallbackBudgetObservation=(CallPlanID, call_guard, visible_count, hidden_count, physical_total)`。每个最大值都由同一 target/guard 下的 call observations 归约并保留覆盖证据；总数不得由另两个最大值相加推导。预算必须覆盖每个站点的 visible actuals、passed-object（若有）及尾随 hidden bundle，且每个调用 guard 的 arity 都可由该预算验证。无 known formal 的隐式接口原型和调用均使用 `max_total_slots`。已知 formal 时，令 `n_visible_decl`/`n_hidden_decl` 为 formal 中声明的可见/隐藏槽数，sealed prototype 与每个调用点必须使用同一物理总槽数 `max(n_visible_decl,max_visible_slots) + max(n_hidden_decl,max_hidden_length_slots)`；callee definition padding 与外部原型发射共享此公式。source guard/target identity 不同的站点不得合并预算。
+`ExternalContractID=(ExternalTargetID, contract_case_guard)`；每个 guard case 唯一对应一个不可变 `ExternalContract`，同一目标/guard 恰有一个 ABI/interface contract，否则必须拆分互斥 guard 或作为 conflict 拒绝。`ExternalContract.external_target_id` 与其 ID 中的目标相等，`ExternalContract.guard` 与 contract-case guard 相等；`CallPlan.target=ExternalProcedureTarget(ExternalContractID)`、`CallPlan.target_identity=ExternalProcedureIdentity(ExternalTargetID)` 必须引用同一个 contract/目标，且其 `target_case_guard` 必须蕴含 contract guard。`interface_link` 表达 Fortran 显式接口来源：`ExplicitFortranProcedureInterface(procedure_plan_id, source)` 将完整 ProcedurePlanID 与 SourceProgram 中的 `InterfaceBodySource(NodeID)` 或 `ExplicitProcedureDeclarationSource(DeclarationID)` 一起冻结；seal 验证 source anchor 是该 ProcedurePlan 的接口来源；`NoExplicitProcedureInterface` 表示没有可消费的 Fortran dummy/interface facts。它与后续的 opaque ABI 发射策略正交，不能仅因 ABI prototype 使用 all-void* 就丢弃已知接口，也不能从 opaque budget 反造接口。`OperationPlanPass` 是调用侧 ExternalContract 的唯一 producer，消费 SemanticSolvePass 发布的显式接口 ProcedurePlan（若存在）及 ABI classification；ProcedurePlan/接口 source facts 由 SemanticSolvePass 提供。contract/CallPlan 目标、guard、fixed ABI target、result 与相应 ProcedurePlan 的 interface facts 必须 seal 对齐。普通的无显式接口调用可按既有 ExternalContract policy 表达；任何声明需要 elemental 特征的外部 target 都必须具有完整 explicit-interface link 和 `ProcedureCharacteristics.elementality=ElementalProcedure`，opaque/no-interface 外部 target 不得进入 elemental application。
+
+`ExternalContract` 不重复存储 hidden argument bundle。定义侧 hidden slots 的唯一 owner 是 `ProcedurePlan.hidden_bundles: tuple[GuardedValue[ProcedureHiddenBundle]]`；每个 bundle 按 dummy EntityID 分组该 dummy 的 HiddenSlotID。调用侧语义 hidden slots 的唯一 owner 是 `CallPlan.hidden_bundles: tuple[GuardedValue[CallHiddenBundle]]`；每个 `CallHiddenSlotReference.call_slot_position` 必须唯一解析到同 CallPlan 的 CallArgumentSlot，kind、payload 与其 ArgumentPlan 链接和 formal HiddenSlotID 相符。显式 interface 下，ProcedurePlan 的定义侧 hidden slots 与 ExternalContract 的 `result.hidden_slots` 必须完整，CallPlan bundle 逐 guard 投影这些定义事实并与对应 ArgumentPlan/actual 一致；无显式接口时不得伪造 formal HiddenSlotID，只能以 `NoFormalHiddenSlot` 标记逐 call 隐含实参。opaque slot budget 只决定 emitted prototype/call 需要多少物理 ABI padding，不是 hidden semantic bundle 的来源；padding 只由 `OpaquePaddingBinding`/`OpaquePaddingSlot` 与 budget 验证。
+
+`ExternalArgumentContract` 是两个独立但各自 guarded 的事实维度的 product：`formal_facts` 取 `KnownExternalFormals(ProcedurePlanID)|NoKnownExternalFormals`，`prototype` 取 `TypedExternalPrototype|AllVoidPointerFallback(FallbackSlotBudgetID)`。合法组合为 explicit interface + 指向同一个 ProcedurePlanID 的 known formals + typed prototype、explicit interface + 同一 canonical ProcedurePlanID + all-void* fallback，或 no explicit interface + no-known-formals + all-void* fallback；其它组合均为 conflict/unsupported。typed prototype 在没有 explicit Fortran interface 时不合法。接口 ProcedurePlan 是 FormalSlot、result 与 hidden definition facts 的唯一 owner，ExternalContract 只存 ID 引用，不复制 tuple。若将来要描述不等于 Fortran interface 的已知 ABI prototype，必须新增独立 non-semantic typed prototype metadata；当前 schema 没有该 metadata record，该 target case 暂为 Unsupported。`AllVoidPointerFallback(FallbackSlotBudgetID)` 只引用一个 `FallbackSlotBudget`；budget 仅决定外部 prototype/call 的物理补槽，不创建或覆盖 `FormalSlot`、ProcedurePlan、dummy identity 或 elemental characteristic。`FallbackSlotBudget` 是 frozen typed record：`(id, external_target_id, guard, maxima: GuardedValue[FallbackSlotMaxima], observations, coverage_evidence, dependencies)`；`FallbackSlotMaxima=(max_total_slots: NonNegativeSlotCount, max_visible_slots: NonNegativeSlotCount, max_hidden_length_slots: NonNegativeSlotCount)`，`FallbackBudgetObservation=(CallPlanID, call_guard, visible_count, hidden_count, physical_total)`。每个最大值都由同一 target/guard 下的 call observations 归约并保留覆盖证据；总数不得由另两个最大值相加推导。预算必须覆盖每个站点的 visible actuals、passed-object（若有）及尾随 hidden bundle，且每个调用 guard 的 arity 都可由该预算验证。无 known formal 的隐式接口原型和调用均使用 `max_total_slots`。已知 formal 时，令 `n_visible_decl`/`n_hidden_decl` 为 formal 中声明的可见/隐藏槽数，sealed prototype 与每个调用点必须使用同一物理总槽数 `max(n_visible_decl,max_visible_slots) + max(n_hidden_decl,max_hidden_length_slots)`；callee definition padding 与外部原型发射共享此公式。source guard/target identity 不同的站点不得合并预算。
 
 `OpaquePaddingSlot=(budget_id: FallbackSlotBudgetID, external_target_id: ExternalTargetID, guard, kind: VisibleVoidPointerPadding|HiddenLengthPadding, zero_based_ordinal: CallSlotOrdinal, physical_argument_position: PhysicalArgumentPosition)`，是预算生成的 ABI 槽身份，所有索引在一个 target/guard/slot kind 内稳定。尾随补槽表示为 `OpaquePaddingBinding(OpaquePaddingSlot)`，属于 `CallArgumentBinding` union 的 ABI-only 变体：它不对应 SourceProgram actual、dummy、`ArgumentPlan` 或 Fortran 引用，只可在 `CallArgumentSlot` 中携带 `NoArgumentPlan`。`DummyActualBinding` 和 `OpaqueExternalActualBinding` 必须在同一 `CallArgumentSlot` 携带其 `GuardedValue[ArgumentPlan]`；`AbsentDummyBinding`、`AlternateReturnBinding`、`OpaquePaddingBinding` 必须携带 `NoArgumentPlan`。因此 binding 与 plan 通过同一个 slot 配对，不存在两条独立 tuple 按偶然索引对齐。`PassedObject` 只引用其 `CallArgumentSlot`，对象访问/ dummy identity 必须与对应 binding 相等，不复制第二份 `ArgumentPlan`。`OpaqueExternalActualBinding` 只用于没有 known formals 的隐式接口位置实参；无 dummy identity 的接口不能伪造 dummy `EntityID`，也不能接受未能解决的 keyword 关联。每个调用点的 `CallPlan` 保留源实际的有序 slots，然后按该 variant 的 hidden bundle 追加隐藏槽及必要 padding。known native formals 的 all-void* prototype 仍由 `DummyActualBinding`/`AbsentDummyBinding` 表达语义 dummy 槽，发射适配按 formal visible/hidden layout 执行。sealed lowering 只消费上述 contract/plan，不运行时扫描其它调用、不按名称查最大 arity，也不把未解析 actual list 原样交给旧 lowering。
 
@@ -590,7 +1129,9 @@ allocate_and_export(planned) -> PlannedProgram
 validate_and_seal(planned) -> BoundProgram
 
 BoundProgram.entity(EntityID) -> FrozenEntity
+BoundProgram.declaration(EntityID) -> BoundDeclaration
 BoundProgram.reference(ReferenceID) -> BoundReference
+BoundProgram.access_plan(AccessPlanID) -> AccessPlan
 BoundProgram.operation(OperationID) -> OperationPlan
 BoundProgram.call_plan(CallPlanID) -> CallPlan
 BoundProgram.type_layout(TypeID) -> TypeLayout
@@ -607,7 +1148,7 @@ BoundProgram 没有按名称的 get/lookup/resolve、推断或 classify 方法�
 
 ### 7.1 权威与双端一致
 
-所有 ABI 规则保留在 `src/abi/` 和 `src/type_mapping.py`。分析阶段调用经显式类型/属性输入重构的 classifier，产出不可变 ABI spec；禁止在 semantic 或 lowering 再写一套 VALUE/descriptor/hidden-length 规则。`OperationPlanPass` 是 actual-to-dummy/opaque-slot 绑定和调用点 arity budget 的唯一 producer；它消费 `SemanticSolvePass` 发布的 `ProcedurePlan` formal/hidden slots、`ExternalContract` 接口事实、typed source actuals 及 ABI classifier 结果。`BoundLoweringPass` 和 `ForwardDeclPass` 只读封存的 `CallPlan`/`ProcedurePlan`/`ExternalContract`：后者据 ExternalContract 已冻结的 budget 产生外部原型，前者按同一预算排 visible、hidden 和显式 padding slots。旧 `CallArgCountPass`/`collect_call_arg_counts` 对 `HirCallArg` 重新计数、裸/qualified name maxima、`ctx.call_arg_*` sidecars 及各 lowering helper 的跨站点补槽必须删除。封存前须证明本次 CompilationID 下目标 call-site inventory 完整；缺失、冲突或无法解析 target 的预算留在 `GuardedValue` 的非-known coverage，seal 失败而不采用默认槽数。
+所有 ABI 规则保留在 `src/abi/` 和 `src/type_mapping.py`。分析期的纯 classifier 只将显式 TypeExpr/ShapeSpec、ProcedurePlan formal、AccessPlan 和 FixedABITarget 映射为已定义的 ArgumentRepresentation/ArgumentAdaptation 候选；它不创建 HirCallArg 字符串快照。`OperationPlanPass` 是 actual-to-dummy/opaque-slot 绑定、typed ArgumentPlan/CallHiddenBundle 和调用点 arity budget 的唯一 producer；它消费 `SemanticSolvePass` 发布的 ProcedurePlan formal/hidden slots、ExternalContract 接口事实及 typed SourceActual/BoundReference。`BoundLoweringPass` 和 `ForwardDeclPass` 只读封存的 `CallPlan`/`ProcedurePlan`/`ExternalContract`：后者据 ExternalContract 已冻结的 budget 产生外部原型，前者按同一 CallPlan 的 ArgumentPlan 与 CallHiddenBundle 发射 visible/semantic-hidden slots，并按 `OpaquePaddingBinding` 发射显式物理 padding。旧 `CallABIClassifierPass` 对 HIR 的原地标注、`CallArgCountPass`/`collect_call_arg_counts` 对 `HirCallArg` 重新计数、裸/qualified name maxima、`ctx.call_arg_*` sidecars 及各 lowering helper 的跨站点补槽必须删除。封存前须证明本次 CompilationID 下目标 call-site inventory 完整；缺失、冲突或无法解析 target 的预算留在 `GuardedValue` 的非-known coverage，seal 失败而不采用默认槽数。
 
 ProcedurePlan 是 formal、原型、definition、ENTRY/native adapter 的共同输入。CallPlan 引用对应的 ProcedurePlan，并保存 actual 转换。ProcedurePlan 必须有完整 dummy/result/hidden/恢复字段，不能只保存 variants，而由 HirParam 提供基础类型/属性。
 
@@ -631,6 +1172,16 @@ CppIR 的 choice 节点保存纯 C++ 条件、各分支 CppExpression/CppStateme
 
 `SyntheticSiteID=(源/容器 NodeID, 合成种类, 结构路径)` 在 inventory 中分配。运行时数组元素数量不要求生成逐元素语义实体：预先冻结一个带对象访问路径和 rank/循环参数的动作模板。lowering 可实例化 CppIR 临时量、循环与访问表达式，不构造未绑定 HirCall 再送给旧 lowerer。
 
+### 7.4 WRITE item evaluation
+
+`OperationPlanPass` 是 `WritePlanIndex` 的唯一 producer，按 WRITE statement NodeID 建立 `WriteTransferPlan`。这只为 WRITE evaluation closure 增加一个 typed record，不把其它 FORMAT、NAMELIST、READ、OPEN/CLOSE 等职责改名或压入该 record；它们仍属于 §6.1 所列的广义 IOPlan family。每个输出 item 保留 NodeID、源序号及其已绑定值来源；`EvaluateDuringItemProcessing` 表示按正常 WRITE item 路径求值，`PreEvaluateUserFunctionBeforeWrite` 则是一个明确的 compiler/runtime compatibility action，保存直接用户函数的 OperationID 和唯一 `WriteValueTemporaryID`。该 action 只适用于 sealed source plan 确认 WRITE 有一个输出 item、不是 internal-file WRITE，且该 item 本身是具有结果的非 intrinsic procedure call 的 guard。不得因生成后 CppIR 恰好是函数调用而反推此语义选择。临时值类型来自该 CallPlan 的 `CallValueResultProtocol`；源表达式恰执行一次，临时生命周期覆盖完整 WRITE transfer。其他 item 数、internal-file 或 intrinsic/复合表达式调用形态均不满足该 action 的条件，保留 `EvaluateDuringItemProcessing`。
+
+每个 output item 的 `value_source` 必须查到唯一 `BoundExpr`，其 `value` 是 `BoundAccessValue`、`BoundOperationValue` 或 `BoundConstantValue` 的完整 typed case；字面/常量值不得留作只有 NodeID 的占位，复合表达式根必须引用其 bound OperationID。`PreEvaluateUserFunctionBeforeWrite` 仅可引用 root `BoundOperationValue(call_operation)`，并且该 OperationID 必须查到带 value result 的 `ProcedureCallOperation`/CallPlan；intrinsic call、operator result、常量、access、嵌套于更大表达式的 procedure call 都不能匹配此 direct-call case。`BoundExpr` 的 type/shape/value guard 与 item/WRITE guard 逐域覆盖，并把实际 access/operation/constant dependencies 纳入 WriteTransferPlan。
+
+此时序选择是显式计划事实，不宣称是 Fortran 标准要求的通用函数调用重排。F2018 §12.6.4.5.1 规定 output-list item 的处理顺序及每项开始处理时确定其所指定实体所需的值；§12.12(2) 将嵌套 I/O 定义为 recursive I/O，并限制其识别外部 unit（含允许的 child transfer 情况）。仓库的 `write.h` 另有 `f2c_write_depth`，会抑制写入过程中调用函数所触发的 nested WRITE；旧 `WriteFuncHoistPass` 因此在特定 WRITE 形态下将函数求值移到 transfer 开始前。该改动改变函数执行时所处的 I/O context，不能归类为仅由 CppIR 节点种类证明等价的纯优化。保留这一行为时，OperationPlanPass 必须将其显式写入 `WriteTransferPlan`；若缺少直接 call identity、结果协议、guard 或临时类型，seal 失败，不做启发式 hoist。
+
+`BoundLoweringPass` 是 `WritePlanIndex` 的唯一语义消费者：它按计划产生临时初始化与 `CppWriteStmt` 的 item 引用，不在 lowering 后根据 `CppFunctionCall`/`CppF2CAbiCall` 重新选择 hoist。旧 `WriteFuncHoistPass` 的 single-item/non-intrinsic/internal-file predicate 和从调用节点合成临时量必须删除。若 CppIR 仍需要把已计划的临时声明与 WRITE 放入避免 goto 跨越初始化的复合语句，那只是按既有 CppIR `CppGoto`/`CppLabel` 结构做词法作用域投影，不得改变或重新判定 `WriteTransferPlan` 的 evaluation action。
+
 ## 8. 类型、存储、命名及语言容器
 
 TypeLayout 的 subject 是 TypeID；parent、component、binding owner 都使用稳定身份。条件 parent 链按 `(TypeID, restricted guard)` 遍历，跨层 guard 取交；不能用 source_name、emitted name 或 last-wins 去重，也不能用 `g or inherited_g` 替代条件相交。
@@ -639,7 +1190,19 @@ parent alternatives 的依赖也必须入 TypeLayout.dependencies；查找绑定
 
 默认初始化和 final 选择由 LifecyclePlan 给出。某臂有默认初始化不能无条件触发其它臂；UNKNOWN 大小不是零。对对象/成员/父对象的 descriptor、rank 和 final 过程已联合确定。
 
-COMMON/EQUIVALENCE/DATA/SAVE/BLOCK DATA 的布局及别名由同一个 StoragePlan 供定义、声明、引用和初始化消费。guard 随真实依赖传播；offset/alignment 与固定 ABI 目标一致。一次性别名绑定引用原存储，行为验证必须写入后检查目标。
+`StoragePlan` 是一个物理 storage region 的唯一所有者；owner 只保存在其 `StorageID` 的 tagged identity 中，不在 plan payload 复制。StorageID 的 owner 按以下互斥规则确定：普通非关联实体使用 `EntityStorage(EntityID)`；不连接 COMMON 的本地 EQUIVALENCE 连通分量使用 `LocalEquivalenceStorage(EquivalenceRegionID)`；含有 COMMON 成员的整个关联分量使用 `CommonBlockStorage(CommonBlockID)`。因此，一个本地实体经一条或多条 EQUIVALENCE 关联到 COMMON 后，归属于该 COMMON 的同一个 StorageID；不再为它另建本地 region。该分量中的每个实体在同一 guard 下恰有一个 `StorageLocationID=(StorageID,EntityID,guard)`，offset 指向同一字节区域。相交的 EQUIVALENCE 语句先按实体关联求传递闭包，形成一个 EquivalenceRegionID；若闭包连接 COMMON，则 StorageOwner 提升为对应 CommonBlockID。跨两个不同 COMMON 块的 EQUIVALENCE 无效并使 seal 失败。
+
+`CommonBlockID` 以 CompilationID 和 Fortran common-block 名称身份键建立，blank common 在该编译单元内单独身份化。所有文件、主机/内部单元和声明变体中的同名 COMMON 声明进入同一 StorageID；`CommonDeclarationLayout` 为每个 UnitVariantID/ScopeID 保留独立 source guard、DeclarationID 顺序、按源次序排列的成员 StorageLocationID 和该声明的 `declared_extent`。它们不是互相覆盖的声明缓存。相交 guard 下具名 COMMON 必须具有标准要求的相同 storage-unit sequence 和总大小；该比较以 ABI storage unit 归一化，不能错误要求不同作用域中的实体声明身份/拼写相同。互斥 guard 下保留各自布局臂。blank common 按标准允许不同作用域大小不同；其声明视图保留各自长度，而共享 StoragePlan 的区域 extent 覆盖最大声明范围和 EQUIVALENCE 扩展范围，所有同名/blank 声明从共同首 storage unit 起始。EQUIVALENCE 扩展只加在相应声明/guard 的 common sequence 末尾；跨作用域共同存储区最终长度按这些扩展后的 range 计算。该区分依据 F2018 §8.10.2.3–§8.10.2.5。blank common 不允许初始定义。输出名只由 NamePlan 统一分配，StoragePlan 不保存 emitted C++ name。
+
+每个 StorageLocation 的 byte_offset、byte_extent、alignment 由同一 guard 下的 TypeExpr/ShapeSpec、TypeLayout 和 `StorageLayoutConfiguration` 得出。配置含固定 ABI target 及由 ABI/type-mapping 输入冻结的 intrinsic/Cray-pointer 表示尺寸和对齐；派生类型布局引用对应 TypeLayout。类型 kind/character length、数组 extent 或 ABI 表示尺寸缺失/冲突/未知时，不能把它当作零、默认宽度或当前编译器偶然值，StorageLayout seal 必须失败。每个被使用的 storage guard 必须恰有一个完整 `StorageLayoutConfiguration` case，配置与 StoragePlan/BoundProgram 的 FixedABITarget 相同；尺寸或对齐覆盖不完整时拒绝 seal。EQUIVALENCE 中每个成员相对锚点的位移必须满足该类型的 storage association 要求；COMMON 只可由 EQUIVALENCE 扩展到末尾之后，不得向首对象之前扩展，也不得连接两个 COMMON 块。各适用标准约束分别按 F2018 §8.10.1.2、§8.10.2.2–§8.10.2.5 校验。引用的物理基址由 `BoundReference` 的 EntityID/guard，经其 `BoundDeclaration.storage_id` 和 `BoundProgram.storage_location(StorageID,EntityID,GuardID)` 唯一取得；`AccessPlan` 再应用 component/index/section/substring 选择。EQUIVALENCE alias view 指向同一个 StorageLocation 和 byte offset，读写都对原字节生效，不复制或同步值，也不属于初始化生命周期。
+
+`StoragePlan.initializations` 唯一持有静态 DATA 语义动作。每个 action 以源 NodeID、动作序号和 guard 稳定身份化，`writes` 按 Fortran 源顺序保存已展开的目标/常量配对；DATA implied-do 按控制变量迭代次序展开，数组对象按 Fortran 元素次序展开，不能在 lowering 中重建顺序。每项写入通过 StorageLocationID 和 guard 下的 byte offset 写入 region；ConstExpr 的转换类型来自 DATA 目标实体自己的 BoundDeclaration/TypeExpr，即使该目标经 EQUIVALENCE 与另一种类型的 COMMON 对象重叠也不改用别名实体的类型。目标/常量、repeat/implied-do、shape、偏移或值转换任何一项未解时 seal 失败，不生成部分初始化。
+
+`SAVE` 和静态存储时长属于 StoragePlan：显式 SAVE、SAVE 全部、声明或 DATA 初始化隐含 SAVE，以及 EQUIVALENCE 关联带来的 SAVE 传播分别由 `SaveEvidence` 表达。named COMMON 未保存时，RETURN/END 可能使其数据对象 undefined；blank COMMON 的非 pointer data object 不因 RETURN/END 变为 undefined，按 F2018 §8.10.2.4–§8.10.2.5。pointer-definedness 仍由相应对象生命周期/定义状态规则处理，不借本 storage-duration tag 推断。初始化本身不被误作 alias 动作。Block DATA 只能为具名 COMMON 提供初始定义，且同一个具名 COMMON 不得由多个 BLOCK DATA program unit 重复拥有；一个 BLOCK DATA unit 可以为多个具名 COMMON 提供有序 action。DATA 与 BLOCK DATA 来源保持不同 Source variant，但写入进入同一受影响 StoragePlan。
+
+`StorageLifecyclePlanPass` 是完整 `LifecyclePlan` 的唯一 producer。它将已求解的对象创建、procedure entry/exit、finalization、默认初始化、隐式 deallocation 及相关 OperationPlan/AccessPlan facts 固定为 `object_actions`；不重做类型、final target、CallPlan 或对象访问解析。`AssignmentEvent` 只记录已确定赋值操作前后需要的对象生命周期副作用，不替代或重新分类其 `OperationPlan`。它同时读取已完成、等待 SemanticSealPass 验证的 StoragePlan actions，对每个 StorageID 仅根据该 region 的初始化动作 guards 划分互斥且覆盖完整的 `InitializationGuardCellID`；不得引入与该 region 无依赖的条件变量。每个 cell 恰产生一个 `(CompilationID,StorageID,cell,BeforeMainProgramEntry)` once domain 和一个 site。该 cell 的 `initialization_ids` 恰含在整个 cell 上生效的所有 DATA/BLOCK DATA action ID，保留其 tuple 次序并各执行一次；guard 不相交的 sites 不会在同一构建臂重复执行，部分重叠的 action guards 在 seal 前被精确划分，而不是各自生成重叠初始化器。若无法建立互斥、完整 coverage 或确定每个 cell 的 active action 集，seal 失败。相同来源按语句/数据对象顺序保持次序；不同来源只有在写入不重叠时才可按稳定 Source ID 次序合并。对同一具名 COMMON，标准限定至多一个 BLOCK DATA owner；该 owner 中多个 DATA 语句仍聚合到该 StorageID/cell 的单一 site 和 once domain。若相交 guards 下 source action 冲突或违反初始化约束，seal 拒绝该 cell。不同 StorageID 可各自初始化，不通过共享 guard 隐式扩大依赖。`LifecyclePlan` 只引用已定 object action dependencies、StorageID、StorageInitializationActionID、guard 和 once domain，不复制 offset、alias、ConstExpr 或 SAVE 事实。BoundLoweringPass 是对象 lifecycle 和 storage schedule 的唯一 CppIR consumer：按 object action 的 guarded event/访问路径/循环和已解析 effect 发射 final/default-init/deallocate 等动作；根据 storage site 引用的 StoragePlan 初始化动作构造 CppIR 全局初始化器/保护。NamePlan 提供生成名称。StoragePlan/StorageLocation 用于声明和读写，LifecyclePlan 只用于按时机执行动作。
+
+Storage seal 的一致性检查是结构性的：StoragePlan 的 StorageID owner 必须与唯一 owner rule 一致；StorageLocationID 的 StorageID/EntityID/guard 必须等于其 payload 和所属布局臂；相同 EntityID/guard 只能解析到一个 StorageID/StorageLocation，EQUIVALENCE 的传递分量不得分裂。CommonBlockID 的 CompilationID/名称身份、declaration guard、ordered members 和 declared extent 必须覆盖每个 SourceProgram COMMON 声明；区域 extent 必须覆盖所有 location 与 EQUIVALENCE extension。StorageInitializationActionID 必须逐项等于 action payload 的 StorageID、source NodeID、ordinal 和 guard；每个 write 的 target 属于同 region，offset 在对应 layout guard 内有效，expanded source ordinal 唯一且保序。StorageLayoutConfigurationID 与配置 payload、StoragePlan 和 FixedABITarget 一致，并对布局依赖的每种 storage representation 有完整 guard coverage。`LifecyclePlan.object_actions` 中每个 event、guard、AccessPlanID、CallPlanID/DefaultInitializationPlanID 和 rank loop 都须存在并满足 coverage；每个合成 action 在每个有效 guard case 恰出现一次，final/default-init/deallocate 不得在封存后重新选择。`storage_initialization_sites` 中每个 action ID 恰在其有效 guard cells 下执行一次，不能缺漏、重复、悬空或在不生效的 guard 下执行。任何 ID/guard 不匹配、布局不全、目标未知、无法证明的 COMMON/EQUIVALENCE 合法性、冲突或未解析值都使 seal 失败；不得由 legacy lookup、默认尺寸、零 offset 或 CppIR 构造补齐。
 
 名字先收集完整实际 C++ 命名域，再统一分配，最后发布一份 NamePlan：TU definitions、固定过程/模块 ABI 名、局部/hoist 名、C 库/关键字与 runtime/helper/temp 名。复用 AbiTarget 和既有 CLIB 规则；不复制清单。固定 ABI 名不改；可改内部名避让全部占用，二次分配幂等、遍历顺序不改变结果。ENTRY 排除按 owner 身份，不按显示名。
 
@@ -719,17 +1282,21 @@ semantic 模块可依赖 source HIR 与 ABI 的纯值/规则；不得导入 lowe
 | 6 | ReferenceInventoryPass / reference_inventory.py | source_program、semantic_builder、implicit_entities_collected | reference_inventory |
 | 7 | CollectionValidationPass / collection_validation.py | semantic_builder、reference_inventory | collection_ready |
 | 8 | SemanticSolvePass / semantic_solve.py | semantic_builder、collection_ready、abi_target | solved_program |
-| 9 | OperationPlanPass / operation_plan.py | solved_program、reference_inventory、abi_target | operation_plan_index、call_plan_store、planned_program |
+| 9 | OperationPlanPass / operation_plan.py | solved_program、reference_inventory、abi_target | operation_plan_index、call_plan_store、write_plan_index、planned_program |
 | 10 | StorageLifecyclePlanPass / storage_lifecycle_plan.py | planned_program | storage_lifecycle_ready |
 | 11 | NameExportPlanPass / name_export_plan.py | planned_program、storage_lifecycle_ready、abi_target | export_ready |
 | 12 | SemanticSealPass / semantic_seal.py | planned_program、export_ready | bound_program |
 | 13 | BoundValidationPass / bound_validation.py | bound_program | bound_validated |
-| 14 | BoundLoweringPass / bound_lowering.py | bound_program、bound_validated、abi_target | cpp_program |
+| 14 | BoundLoweringPass / bound_lowering.py | bound_program、bound_validated、abi_target、WritePlanIndex | cpp_program |
 | 15+ | 纯 CppIR validation/变换与 EmitPass | cpp_program、固定输出选项 | cpp_program / emitted |
 
 表中的 ready 字段是成功阶段 token，验证其输入身份后才产生；设置 bool=True 不能代替实际检查。metadata 必须另外列出所有实际 ctx 读取和原地修改，例如 collect pass 对 semantic_builder 的写也算 produces。纯函数细分 family handler，不增加绕过主链的 pipeline factory。
 
-SemanticSolvePass 的 family handlers 为 declarations/constants/types/layout/signatures，拥有规范 property 并按依赖/SCC 调度。OperationPlanPass 唯一生产 `OperationPlanIndex` 与 `CallPlanStore`：普通过程调用发布 `ProcedureCallOperation` 并将 ABI 记录单独存入 CallPlanStore；defined wrappers 作为各自 OperationPlan variant 引用 CallPlanID；intrinsic function/operator/assignment 发布相应 OperationPlan variant。SemanticSealPass 验证每个 OperationID 恰有一个顶层 plan、每个 CallPlanID 在 store 唯一、owner/guard/target 一致且无悬空引用。BoundLoweringPass 是这些 operation records 的唯一 CppIR consumer，只读已封存索引与所引用的 CallPlanStore 记录；尚无闭合 payload/handler 的 operator/assignment case 在实现中必须 Unsupported。Intrinsic runtime helper 名称投影是 CppIR 构造映射，不能回写或替代 Fortran type/shape。缺少任意 intrinsic catalog entry、rule handler 或 output signature 时 OperationPlanPass/Seal 失败，不存在 `CallPlan`、ExternalContract 或旧 lowering 的兜底。StorageLifecyclePlanPass 消费已定类型/过程，生成 Storage/Lifecycle 及其 synthetic plans，再完成 reference inventory。NameExportPlanPass 一次分配名称并建立产物依赖。SemanticSealPass 检查 source 与 synthetic 两类库存均完整；任何需要晚改上游类型/签名的情形都回到该分析家族修正，不向后移动冻结点。
+SemanticSolvePass 的 family handlers 为 declarations/constants/types/layout/signatures，拥有规范 property 并按依赖/SCC 调度。其中 `StorageLayoutHandler` 是 StoragePlan 的唯一 producer：它消费已收集的 COMMON/EQUIVALENCE/DATA/SAVE/BLOCK DATA 源事实、完成的 TypeExpr/ShapeSpec/TypeLayout/ConstExpr、FixedABITarget 与有完整覆盖的 StorageLayoutConfiguration，发布唯一 storage owner、位置、alias/layout、SAVE lifetime 和静态初始化动作。COMMON 声明、EQUIVALENCE 连通关系、DATA 初始化列表等输入事实可在 builder 中分阶段收集，但不得形成另一份可供 lowering 查询的 layout/offset/initializer sidecar。StorageLifecyclePlanPass 是完整 LifecyclePlan 及 storage initialization synthetic sites 的唯一 producer；它消费已求解的对象生命周期/Final/DefaultInit facts 和已解析的 OperationPlan/AccessPlan call/action IDs，以及已完成、待 seal 的 StoragePlan action IDs，冻结 object action order 与 per-storage once-domain schedule，不重做上游语义选择。它不决定 StoragePlan 的类型、尺寸、位置、别名、值或 SAVE 语义。`SemanticSealPass` 验证每个 StorageID owner 唯一、每个实体/guard 下恰有一个位置、EQUIVALENCE 关联闭包/COMMON 约束成立、布局配置覆盖、LifecyclePlan 两个 payload 的 coverage 完整以及初始化 action 与生命周期 site 恰好关联一次且无悬空引用。`BoundLoweringPass` 是 StoragePlan/LifecyclePlan 的唯一 CppIR consumer：声明、COMMON storage、reference access、object lifecycle actions 和初始化器均只按已封存 plan IDs/StorageLocationID/StorageInitializationActionID 投影，并由 NamePlan 取得 emitted names。
+
+`CommonLayoutPass`、`EquivAnalyzerPass`、`BlockDataPass` 等旧 pass 仅作为 SourceProgram事实入口迁移到收集器/handler，不再拥有可变的二次语义表。旧 `CommonLoweringPass`/`CommonDataInitPass`/`BlockDataGenPass` 和 `src/cpp_ir/blockdata.py` 的分工严格拆开：前者的符号/类型/COMMON membership/size/offset/alignment/EQUIVALENCE 决策移入 StorageLayoutHandler；DATA/BLOCK DATA 值解析和目标存储位置也移入该 handler；原 helper 的 CppIR 节点拼装可保留为 BoundLowering 的纯投影。旧 `ctx.common_layouts`、`global_symbols`、参数侧表、从 HIR 重算 offset/initializer/once guard 的行为在封存后删除。缺少具体编译器 byte-size/alignment、guarded storage association、常量或目标 identity 时不得调用旧 helper 回退，StoragePlan 不可 seal。
+
+OperationPlanPass 唯一生产 `OperationPlanIndex`、`CallPlanStore` 与 `WritePlanIndex`：普通过程调用发布 `ProcedureCallOperation` 并将 ABI 记录单独存入 CallPlanStore；user-elemental application、intrinsic operator/function/assignment、defined operator/assignment 分别发布对应顶层 OperationPlan variant，关联的 procedure ABI 调用只进 CallPlanStore。SemanticSealPass 验证每个 OperationID 恰有一个顶层 plan、每个 CallPlanID 在 store 唯一、owner/guard/target 一致且无悬空引用。BoundLoweringPass 是这些 operation records 的唯一 CppIR consumer，只读已封存索引与所引用的 CallPlanStore 记录；尚无闭合 payload/handler 的 operator/assignment case 在实现中必须 Unsupported。Intrinsic runtime helper 名称投影是 CppIR 构造映射，不能回写或替代 Fortran type/shape。缺少任意 intrinsic catalog entry、rule handler 或 output signature 时 OperationPlanPass/Seal 失败，不存在 `CallPlan`、ExternalContract 或旧 lowering 的兜底。NameExportPlanPass 一次分配名称并建立产物依赖。SemanticSealPass 检查 source 与 synthetic 两类库存均完整；任何需要晚改上游类型/签名的情形都回到该分析家族修正，不向后移动冻结点。
 
 不在表中的旧 pass 逐一将语义职责迁入对应 handler；只有已证明不读写 Fortran 语义的 CppIR 变换可以留在 15+。例如原 SAVE/PARAMETER 后置注册必须进入收集/求解，原 COMMON/类型 CppIR 构造必须进入 BoundLowering，而非把旧 pass 原样插回新链。
 

@@ -236,6 +236,7 @@ class SourceToken:
     spelling: str
     origin: OriginID
     macro_epoch: MacroEpochID
+    contributing_origins: tuple[OriginID, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

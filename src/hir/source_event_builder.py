@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import re
 import hashlib
-from dataclasses import fields, is_dataclass
+from dataclasses import dataclass, fields, is_dataclass, replace
 from enum import Enum
 from typing import Callable
 
@@ -13,6 +13,10 @@ from src.hir.semantic_values import (
     ExpansionID, FileID, GuardID, OriginID, SourceID, SourceSpan,
 )
 from src.hir.guards import GuardArena, Proof
+from src.hir.source_normalization import (
+    FixedFormNormalizerState, FreeFormNormalizerState,
+    MappedFixedLogicalLine, MappedFreeLogicalLine, _is_fixed_format,
+)
 from src.hir.source_model import (
     ArmID,
     ConditionalArmKind,
@@ -46,6 +50,7 @@ from src.hir.source_model import (
     SourceMacroDefinitionValue,
     SourceMacroUndefEvent,
     SourceTextEvent,
+    SourceAlternativeID,
     SourceToken,
     SourceTokenDAG,
     SourceItem,
@@ -988,16 +993,24 @@ def source_text_from_event_file_data(data: dict) -> str:
     return "".join(pieces)
 
 
-def token_dag_from_source_file(source_file: SourceFile) -> SourceTokenDAG:
+def token_dag_from_source_file(
+    source_file: SourceFile, *, fixed_form: bool | None = None,
+) -> SourceTokenDAG:
     """Turn conditional source events into a shared-suffix token DAG."""
     arena = GuardArena.from_snapshot(source_file.guard_domain)
     items = _token_dag_from_events(source_file.events, arena=arena)
+    items = _normalize_expanded_source_items(
+        items, arena, fixed_form=(
+            _source_file_uses_fixed_form(source_file)
+            if fixed_form is None else fixed_form))
     return SourceTokenDAG(
         SourceID(("source-file", *source_file.file_id.key)),
         items, (), arena.snapshot())
 
 
-def token_dag_from_source_bundle(bundle: SourceEventBundle) -> SourceTokenDAG:
+def token_dag_from_source_bundle(
+    bundle: SourceEventBundle, *, fixed_form: bool | None = None,
+) -> SourceTokenDAG:
     """Expand include edges into one guarded token DAG in source order."""
     if not bundle.files:
         return SourceTokenDAG(bundle.source_id, (), (), bundle.guard_domain)
@@ -1036,9 +1049,247 @@ def token_dag_from_source_bundle(bundle: SourceEventBundle) -> SourceTokenDAG:
     items = _token_dag_from_events(
         tuple(flattened), snapshots, diagnostics, candidate_names,
         candidate_universe_complete, arena)
+    items = _normalize_expanded_source_items(
+        items, arena, fixed_form=(
+            _source_file_uses_fixed_form(bundle.files[0])
+            if fixed_form is None else fixed_form))
     return SourceTokenDAG(bundle.source_id, items, tuple(diagnostics),
                           arena.snapshot())
 
+
+def _source_file_uses_fixed_form(source_file: SourceFile) -> bool:
+    path = str(source_file.file_id.key[0]) if source_file.file_id.key else ""
+    source_text = "".join(
+        token.spelling
+        for event in source_file.events
+        if isinstance(event.payload, SourceTextEvent)
+        for token in event.payload.tokens
+    )
+    return _is_fixed_format(path, source_text)
+
+
+@dataclass(frozen=True, slots=True)
+class _NormalizationCursor:
+    guard: GuardID
+    normalizer: FixedFormNormalizerState | FreeFormNormalizerState
+    physical_line: tuple[SourceToken, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _NormalizationBranch:
+    arm_id: SourceAlternativeID
+    guard: GuardID
+    state: _NormalizationState
+
+
+@dataclass(frozen=True, slots=True)
+class _ForkedNormalizationCursor:
+    continuation_key: tuple[str | int, ...]
+    alternatives: tuple[_NormalizationBranch, ...]
+
+
+_NormalizationState = _NormalizationCursor | _ForkedNormalizationCursor
+
+
+def _normalize_expanded_source_items(
+    items: tuple[SourceItem, ...], arena: GuardArena, *, fixed_form: bool,
+) -> tuple[SourceItem, ...]:
+    """Normalize macro-expanded tokens while preserving guarded continuations."""
+    def initial_state(guard: GuardID) -> _NormalizationCursor:
+        return _NormalizationCursor(
+            guard, FixedFormNormalizerState(guard) if fixed_form
+            else FreeFormNormalizerState(guard))
+
+    def line_items(line: MappedFixedLogicalLine | MappedFreeLogicalLine
+                    ) -> tuple[SourceItem, ...]:
+        mapped = line.character_sources
+        fallback = next((source for source in mapped if source is not None), None)
+        result: list[SourceItem] = []
+        for spelling, start, end in _lexemes(line.text):
+            contributors: list[SourceToken] = []
+            for source in mapped[start - 1:end - 1]:
+                source = source or fallback
+                if source is not None and all(
+                    source.origin != previous.origin
+                    or source.macro_epoch != previous.macro_epoch
+                    for previous in contributors
+                ):
+                    contributors.append(source)
+            if not contributors:
+                continue
+            result.append(SourceToken(
+                spelling, contributors[0].origin, contributors[0].macro_epoch,
+                tuple(source.origin for source in contributors)))
+        return tuple(result)
+
+    def fork(state: _NormalizationState, guard: GuardID) -> _NormalizationState:
+        if isinstance(state, _NormalizationCursor):
+            branch_guard = arena.and_(state.guard, guard)
+            return _NormalizationCursor(
+                branch_guard, state.normalizer.fork(branch_guard),
+                state.physical_line)
+        return _ForkedNormalizationCursor(
+            state.continuation_key,
+            tuple(_NormalizationBranch(
+                branch.arm_id, arena.and_(branch.guard, guard),
+                fork(branch.state, guard))
+                  for branch in state.alternatives))
+
+    def state_signature(state: _NormalizationCursor) -> tuple[object, ...]:
+        if isinstance(state.normalizer, FixedFormNormalizerState):
+            normalizer = state.normalizer
+            return ("fixed", state.physical_line, normalizer.fc, normalizer.fpp,
+                    normalizer.pending_lines, normalizer.completed_lines)
+        normalizer = state.normalizer
+        return ("free", state.physical_line, normalizer.pending_text,
+                normalizer.pending_sources, normalizer.completed_lines)
+
+    def collapse(
+        key: tuple[str | int, ...], branches: tuple[_NormalizationBranch, ...],
+    ) -> _NormalizationState:
+        concrete = [branch.state for branch in branches
+                    if isinstance(branch.state, _NormalizationCursor)]
+        if len(concrete) == len(branches) and concrete and all(
+            state_signature(state) == state_signature(concrete[0])
+            for state in concrete[1:]
+        ):
+            guard = arena.or_(*(branch.guard for branch in branches))
+            cursor = concrete[0]
+            return _NormalizationCursor(
+                guard, replace(cursor.normalizer, guard=guard),
+                cursor.physical_line)
+        return _ForkedNormalizationCursor(key, branches)
+
+    def drain(cursor: _NormalizationCursor
+              ) -> tuple[_NormalizationCursor, tuple[SourceItem, ...]]:
+        if isinstance(cursor.normalizer, FixedFormNormalizerState):
+            state = cursor.normalizer
+            lines = state.completed_lines
+            return replace(
+                cursor, normalizer=replace(state, completed_lines=())), tuple(
+                    item for line in lines for item in line_items(line))
+        free_state = cursor.normalizer
+        lines = free_state.completed_lines
+        return replace(
+            cursor, normalizer=replace(free_state, completed_lines=())), tuple(
+                item for line in lines for item in line_items(line))
+
+    def feed_line(
+        cursor: _NormalizationCursor, line: tuple[SourceToken, ...],
+    ) -> tuple[_NormalizationCursor, tuple[SourceItem, ...]]:
+        cursor = replace(cursor, normalizer=cursor.normalizer.feed(line))
+        return drain(cursor)
+
+    def feed_token(
+        state: _NormalizationState, token: SourceToken,
+    ) -> tuple[_NormalizationState, tuple[SourceItem, ...]]:
+        if isinstance(state, _ForkedNormalizationCursor):
+            branches: list[_NormalizationBranch] = []
+            outputs: list[tuple[SourceItem, ...]] = []
+            for branch in state.alternatives:
+                child_state, child_output = feed_token(branch.state, token)
+                branches.append(_NormalizationBranch(
+                    branch.arm_id, branch.guard, child_state))
+                outputs.append(child_output)
+            if all(output == outputs[0] for output in outputs[1:]):
+                emitted = outputs[0]
+            else:
+                emitted = (SourceChoice(tuple(
+                    SourceAlternative(branch.arm_id, branch.guard, output)
+                    for branch, output in zip(branches, outputs, strict=True)),
+                    state.continuation_key),)
+            return collapse(state.continuation_key, tuple(branches)), emitted
+
+        output: list[SourceItem] = []
+        fragments = token.spelling.splitlines(keepends=True)
+        for fragment in fragments:
+            state = replace(state, physical_line=(
+                *state.physical_line,
+                SourceToken(fragment, token.origin, token.macro_epoch,
+                            token.contributing_origins)))
+            if fragment.endswith(("\n", "\r")):
+                state, emitted = feed_line(state, state.physical_line)
+                output.extend(emitted)
+                state = replace(state, physical_line=())
+        return state, tuple(output)
+
+    def finish_state(
+        state: _NormalizationState,
+    ) -> tuple[_NormalizationState, tuple[SourceItem, ...]]:
+        if isinstance(state, _ForkedNormalizationCursor):
+            branches: list[_NormalizationBranch] = []
+            outputs: list[tuple[SourceItem, ...]] = []
+            for branch in state.alternatives:
+                child_state, child_output = finish_state(branch.state)
+                branches.append(_NormalizationBranch(
+                    branch.arm_id, branch.guard, child_state))
+                outputs.append(child_output)
+            emitted = (outputs[0] if all(output == outputs[0]
+                                        for output in outputs[1:]) else
+                       (SourceChoice(tuple(
+                           SourceAlternative(branch.arm_id, branch.guard, output)
+                           for branch, output in zip(branches, outputs, strict=True)),
+                           state.continuation_key),))
+            return collapse(state.continuation_key, tuple(branches)), emitted
+
+        output: list[SourceItem] = []
+        if state.physical_line:
+            state, emitted = feed_line(state, state.physical_line)
+            output.extend(emitted)
+            state = replace(state, physical_line=())
+        result = state.normalizer.finish()
+        output.extend(item for line in result.lines for item in line_items(line))
+        return state, tuple(output)
+
+    def normalize_sequence(
+        sequence: tuple[SourceItem, ...], state: _NormalizationState,
+    ) -> tuple[tuple[SourceItem, ...], _NormalizationState]:
+        output: list[SourceItem] = []
+        for item in sequence:
+            if isinstance(item, SourceToken):
+                state, emitted = feed_token(state, item)
+                output.extend(emitted)
+                continue
+            if not isinstance(item, SourceChoice):
+                output.append(item)
+                continue
+            if isinstance(state, _ForkedNormalizationCursor):
+                branch_outputs: list[tuple[SourceItem, ...]] = []
+                branches: list[_NormalizationBranch] = []
+                for branch in state.alternatives:
+                    child_items, child_state = normalize_sequence((item,), branch.state)
+                    branch_outputs.append(child_items)
+                    branches.append(_NormalizationBranch(
+                        branch.arm_id, branch.guard, child_state))
+                output.append(SourceChoice(tuple(
+                    SourceAlternative(branch.arm_id, branch.guard, child_output)
+                    for branch, child_output in zip(
+                        branches, branch_outputs, strict=True)),
+                    state.continuation_key))
+                state = collapse(state.continuation_key, tuple(branches))
+                continue
+
+            alternatives: list[SourceAlternative] = []
+            branches = []
+            for alternative in item.alternatives:
+                branch_guard = arena.and_(state.guard, alternative.guard)
+                branch_state = fork(state, alternative.guard)
+                branch_items, branch_state = normalize_sequence(
+                    alternative.items, branch_state)
+                alternatives.append(SourceAlternative(
+                    alternative.arm_id, branch_guard, branch_items))
+                branches.append(_NormalizationBranch(
+                    alternative.arm_id, branch_guard, branch_state))
+            state = collapse(item.continuation_key, tuple(branches))
+            if (not isinstance(state, _ForkedNormalizationCursor)
+                    or any(alternative.items for alternative in alternatives)):
+                output.append(SourceChoice(tuple(alternatives),
+                                           item.continuation_key))
+        return tuple(output), state
+
+    output, state = normalize_sequence(items, initial_state(arena.true()))
+    state, final_output = finish_state(state)
+    return (*output, *final_output)
 
 def _token_dag_from_events(
     events: tuple[SourceEvent, ...],

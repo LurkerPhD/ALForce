@@ -175,7 +175,7 @@ token DAG 的边是普通顺序、guarded arm 和 endif 合流。parser 工作�
 1. 对当前语法实际遇到的分叉建立局部 continuation；每臂使用同一已有 Fortran production 解析。
 2. 相同位置、continuation 和栈可合流，guard 求 OR，保留带来源的语法替代。
 3. 完整 declaration/statement/unit 完成后立即共享后继 continuation。共同前后缀共享，不复制无关 unit。
-4. 无法在当前 production 合流时提升到最小完整祖先；包括 header、dummy 列表、表达式、成员、END/CONTAINS 边界。
+4. 无法在当前 production 合流时提升到最小完整祖先；未列入下述已实现窄范围的 header、dummy 列表、表达式、成员、END/CONTAINS 边界仍须保留 guard 并显式报告 Unsupported。
 5. 语法错误保留在其域。合法但 production/宏输入尚未支持标 Unsupported；不得归为无效 Fortran 以绕过实现。
 
 单位内部的 statement-boundary choice 不构成完整单位边界。parser work item 必须持有 `ParserContinuation`、正在构造的 unit node/body、当前 body grammar phase、开放 construct stack 和 GuardID；`ParserContinuation` 包含参数/类型/namelist/name classification、pending declaration/directive 与 scope-unit registry。每个 SourceChoice arm 从该 work item 的独立快照进入同一既有 `specification-stmt` / `execution-part-construct` productions，不重新按宏配置解析全文件。不同 parser context 的 cursor 可以并存；不得选择一个 arm 的 registries 作为其他 arm 的代表。相同 continuation/context 的 arm 可在其语法 delta 被 `GuardedSyntaxChoice` 保存后合流，共同后缀只解析、存储一次。上下文不同的 cursor 对同一后缀分别使用既有 grammar；结构相同的后缀节点按同一 source token identity 提取并共享，只有 AST interpretation 不同的最小后缀才保留 guard choice。若后续 grammar 仍无法消费某臂，诊断必须关联该 arm 的 GuardID 与源位置，兄弟臂照常保留。
@@ -187,6 +187,10 @@ token DAG 的边是普通顺序、guarded arm 和 endif 合流。parser 工作�
 R1-C2d 将同一 bounded route 扩展到该直接 block IF 的 ELSE-body statement-boundary choice：分叉时 stack/phase 必须分别为 `("IF",)`/`("ELSE",)`，活动 `IfBlock` 仍是 external unit body 最后节点；已解析的 THEN 与可选 ELSEIF 内容留在该节点，choice arms 只能增加完整 `else_body` statements。所有 arm 必须保留同一 IF/ELSE continuation 和相等 parser context；nested/adjacent choices 仅在该 ELSE body 内递归处理。共享 ELSE 后缀由同一 continuation 解析一次，既有 parser 只消费一次共享 `END IF`，unit 后缀也只解析一次；坏臂保留自己的 `SourceSyntaxDiagnostic`，合法 sibling 与公共尾缀保留。choice 出现在 ELSEIF body、IF header、嵌套 IF/其它 open construct，arm 内出现重复 ELSE/ELSEIF/END IF，或 arm 改变 parser context 时，仍须返回带 choice 源位置和有效 guard 的显式 diagnostic/Unsupported。
 
 R1-C2e 在相同 external-unit/direct-IfBlock 范围内支持 ELSE IF 分支 body choice：分叉时 stack/phase 必须分别为 `("IF",)`/`("ELSEIF",)`，活动 root `IfBlock` 必须位于 unit body 末尾，当前语法条件保留在它的最后一个 `else_if_blocks` 子节点中。arms 只能向该子节点的 `then_body` 添加完整 statement delta，且继续持有同一 root IF、同一 ELSEIF condition 与 ELSEIF phase；解析器上下文必须相同。condition 不在 choice arms 内重算或丢弃。当前 ELSEIF body 中的 nested/adjacent choices 存为该 `then_body` 的 GuardedSyntaxChoice；其共同尾缀、之后未分叉的 ELSEIF/ELSE/END IF continuation 和 IF 后 unit suffix 都只经现有 grammar 消费一次。arm 语法错误保留为带有效继承 guard 和源位置的 `SourceSyntaxDiagnostic`；arm context 不同或 continuation 不再属于当前 ELSEIF body 时，返回同样带 choice location/effective guards 的显式 diagnostic/Unsupported。当前不支持在一个 ELSEIF body 分叉后，再于共享后续 ELSEIF/ELSE body 的另一个 choice 处分叉；这类情况须显式诊断。任何 host 的 `CONTAINS` 中由 main program、subprogram、module 或 submodule 包含的 contained/internal/module procedure 虽也有 IF construct，目前均不进入此 external-unit continuation route；其中的 THEN/ELSE/ELSEIF-body choice 明确仍 unsupported，并保留 guard/location 诊断。该边界不代表其它 unit-internal grammar positions 已支持；header、dummy、expression、member、CONTAINS 内部 choices 仍是 R1 gaps。
+
+R1-C3a 支持 external `SUBROUTINE` 与 `FUNCTION` header 的 dummy-argument-list choice。分叉必须位于既有 dummy-list production 的一项边界；共同前缀、右括号和后续 header/unit body 仍由同一既有 parser production 消费一次。每个 arm 独立调用现有 subroutine/function dummy parser；结果以 `SourceFieldValueChoice` 写入该 AST 字段，而不是 `GuardedSyntaxChoice`（后者只表示语法 child 节点）。`SourceProgram` 中共同 prefix/suffix 和每个 arm 的普通 dummy 均统一表示为 `SourceDummyArgument`；每个槽自身携带稳定 NodeID、typed mapping value 和精确 source-token identities，arm 级 token 序列仅作原始来源证据，不替代 slot→token 关联。Fortran 2018 R1535/R1536（§15.6.2.2）规定 SUBROUTINE `dummy-arg` 可为名字或 `*`；R1530/R1531（§15.6.2.1）将 FUNCTION 列表规定为 `dummy-arg-name-list`，因此 alternate-return `*` 只允许 SUBROUTINE grammar。共同 `*` 的序号由 `SourceGuardedOrdinal(base, increments)` 表示：每个 `SourceGuardedOrdinalTerm` 指向同一 params 序列中一个更早的 `SourceFieldValueChoice`，并携该 choice arm 的有效 guard 与正增量；在任一配置下，序号等于 base 加上该配置命中的各项增量。此加法表示独立 choices，不枚举无关 choices 的笛卡尔积。Builder 与 strict codec 均从先前每个 SourceDummyArgument/SourceFieldValueChoice 的源 payload 重算 count profile，并要求 guarded ordinal 与完整预期 base、term key、guard、increment 序列精确相等；term key 必须唯一引用前置 dummy choice，term guard 必须证明蕴含该 choice 的某个原始 arm guard。缺项、多项、伪造项、重复或域外引用均拒绝。FUNCTION 的 `*` arm 保存为该臂带 Origin 的 `SourceSyntaxDiagnostic` 且 payload 必须是 `NoSourceValue`，不使合法 sibling 失效；成功 arm 必须是 `NoSourceDiagnostic` 且携带解析值。Strict codec 拒绝诊断与 payload 交叉组合，避免错误臂被伪装成成功空值或成功 parsed arm 被伪标错误。Field-choice 的 NodeID、SourceAlternativeID、GuardID、OriginID、SourceDummyArgument NodeID 及 source tokens 都由 strict codec 验证。每个 `SourceFieldValueChoice.source_guard` 是原 SourceTokenDAG choice 在当前继承分支内的权威有效域；它等于该 guard-local choice alternatives guard 的 OR，不能由被投影后的 arms 自行定义。相同 continuation key 在不同继承域中出现时，NodeID identity path 还包含 source_guard 的稳定 digest，避免把不同 guard-local projection 折叠成同一记录。对 CPP 条件 choice，codec 以独立保存的 `SourceConditionalArmEvent` 为权威，核验完整 ArmID 集合、每个投影 `alternative.guard` 与该 arm event 的有效 guard 等价，以及 `source_guard` 与这些有效 guard 的析取等价；因此所有 arms 同步缩小并重算 source_guard 仍会被拒绝。替代 guard 必须在共享 GuardDomain 中两两互斥并覆盖原 choice 域；无法证明互斥、覆盖或原始 arm identity 时，SourceProgram seal 失败并报告源锚点，不能把 UNKNOWN 当成通过。external 识别以既有 parser 前缀 continuation 为据；若当前前缀已进入任一 host 的 `CONTAINS`，该 choice 不得走此 external header route，必须返回带源位置和有效 guard 的 Unsupported，而不能把 header token 当成 host body 语句。ENTRY、接口体、contained/internal/module procedure 的 dummy-list choice，以及 header 其它字段的 choice 仍未由此切片支持。
+
+对于独立的条件 dummy slots，当前线性共享实现仅在每个已分叉 continuation 都没有未消费 physical line、normalizer 已完成输出队列为空，且对应固定/自由格式 logical prefix 的末尾经该格式 lexer 确认为逗号 token 时，才把该 prefix 发出为不带合成 EOL 的共享 token 序列。固定格式先按 column 6 消费真实续行标记；切点后第一条续行按已输出 logical prefix 续接，字符来源仍指回物理 token，合成逻辑 EOL 归属真正结束该 logical statement 的最后物理行。这样 `N` 个顺序 conditional dummy slots 在 SourceTokenDAG 与 SourceProgram 中各保留 `N` 个原始 choice，而不形成 prior-arm × next-choice 的乘积；每个 choice 的 AlternativeID/GuardID 保持原样。branch-dependent alternate-return index 在 choices 内及共同 suffix 都按前置 guard profile 表达并由 codec 重算。其它未能由同格式 lexer 证明的 header/separator 状态（包括 dangling string/Hollerith、未消费 fixed/free continuation prefix、空臂造成不同 suffix boundary、非逗号 delimiter）不属于这项线性 factorization guarantee；本节不宣称它们已满足 O(N)，需由独立边界用例确认后再扩展，不能用宏配置枚举掩盖增长。
 
 AST→HIR 是唯一读取原 dict AST 的位置。SourceProgram 中区分有序 specification、execution、contained units、source directive/event；声明不通过执行 body 的偶然位置推断归属。AST 按既有 purge 边界销毁。
 
@@ -392,6 +396,23 @@ NoActualKeyword = NoActualKeywordCase
 SourceActualValue = ExpressionActual(expression_node: NodeID)
                    | PercentValueActual(expression_node: NodeID,
                                         introducer_origin: OriginID)
+SourceDummyArgument = (node_id: NodeID, value: SourceMappingValue,
+                       source_tokens: tuple[SourceToken, ...],
+                       source_guard: GuardID)
+SourceGuardedOrdinalTerm = (source_choice_key: tuple[str|int, ...],
+    guard: GuardID, increment: PositiveOrdinal)
+SourceGuardedOrdinal = (base: PositiveOrdinal,
+                        increments: tuple[SourceGuardedOrdinalTerm, ...])
+SourceFieldValueAlternative = (arm_id: SourceAlternativeID, guard: GuardID,
+    origin: OriginID, source_tokens: tuple[SourceToken, ...],
+    value: SourceSyntaxValue, diagnostic: SourceDiagnostic)
+SourceFieldValueChoice = (node_id: NodeID, origin: OriginID,
+    continuation_key: tuple[str|int, ...], source_guard: GuardID,
+    alternatives: tuple[SourceFieldValueAlternative, ...])
+SourceSyntaxValue = SourceToken|SourceChild|SourceChoice|SourceScalarValue|
+    SourceSequenceValue|SourceMappingValue|NoSourceValue|SourceActual|
+    SourceUnitBodySyntax|SourceDummyArgument|SourceGuardedOrdinal|
+    SourceFieldValueChoice
 SourceRootItem = SourceChild(NodeID)|SourceChoice
 SourceUnitBodyPhase = Specification|Execution|ContainedUnit|SourceDirective|Guarded
 SourceUnitBodyAlternativePhase = (guard: GuardID,
@@ -415,6 +436,30 @@ SourceProgramProjection(Call|FunctionCall) = replace AST `args` by `actuals`
   the raw parser-AST registry still includes its declared fields.
 SourceProgramProjection(Program|Subroutine|Function|BlockData|Module|Submodule)
   = replace AST body/contains payloads by the `body: SourceUnitBodySyntax` field.
+SourceProgramProjection(Subroutine|Function).params preserves each ordinary
+  header dummy as SourceDummyArgument; a guarded dummy-list payload is one
+  SourceFieldValueChoice within the ordered params sequence. Subroutine's
+  parser-derived `alternate_returns` aggregate is omitted because each `*`
+  slot and its index are represented at the source dummy slot that owns it.
+The parser's legacy `Subroutine.alternate_returns` is only a compatibility
+projection (the maximum count across guarded dummy-list arms); it is not a
+source or semantic fact and MUST NOT be copied into `SourceProgram`. The
+ordered `params` values, including each guarded `SourceFieldValueChoice`, are
+the sole source-level authority for per-configuration alternate-return slots
+and indices. Any later semantic consumer must derive its guarded count from
+those typed parameter records or a separately sealed typed projection.
+
+Macro-expansion field choices use `MacroExpansionArmID`. Their strict codec
+closure remains OPEN: construction currently matches the projected field
+choice against its `SourceTokenDAG` choice, but serialized validation does not
+yet independently resolve each `(invocation_origin, macro_epoch, macro_name,
+alternative_ordinal)` and guard against the canonical guarded macro binding in
+`SourceProgram.macro_epochs`. The present invocation-identity and local
+alternative-coverage checks are not proof against shrinking all listed arms
+and recomputing `source_guard`; do not treat this path as independently sealed
+until that binding attestation is implemented.
+SourceChoice = (alternatives: tuple[SourceAlternative, ...],
+               continuation_key: tuple[str|int, ...], source_guard: GuardID)
 SourceAlternative = (arm_id: SourceAlternativeID, guard: GuardID,
                      items: tuple[SourceRootItem, ...], diagnostic: SourceDiagnostic)
 CallPlan = (id: CallPlanID, operation_id: OperationID,

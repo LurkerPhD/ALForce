@@ -33,6 +33,7 @@ from src.hir.source_model import (
 from src.hir.semantic_values import GuardID, SourceID
 from src.hir.guards import GuardArena, Proof
 from src.hir.guards import guard_domain_from_data
+from src.hir.source_normalization import _join_fixed_format
 from src.lexer.lexer import FortranLexer
 from src.steps.step3_parse import parse_file
 
@@ -654,3 +655,33 @@ def test_source_dag_uses_content_form_detection_and_explicit_override():
 
     assert "VALUE = 1 + 2" in detected_text
     assert "C fixed comment" in forced_free_text
+
+
+def test_source_dag_preserves_fixed_compiler_preprocessor_mode():
+    source = (
+        "      S = 'AB\n"
+        "     1CD'\n"
+        "      H = 6HABC\n"
+        "     1DEF\n"
+    )
+    source_file = build_source_event_file(source, "/src/ifort-fixed.F")
+    file_dag = token_dag_from_source_file(
+        source_file, fixed_form=True, fc="ifort", fpp=False)
+    bundle = build_source_event_bundle(
+        source, "/src/ifort-fixed.F", lambda _name, _including: None,
+        lambda _path: None)
+    bundle_dag = token_dag_from_source_bundle(
+        bundle, fixed_form=True, fc="ifort", fpp=False)
+    file_text = "".join(item.spelling for item in file_dag.items
+                        if isinstance(item, SourceToken))
+    bundle_text = "".join(item.spelling for item in bundle_dag.items
+                          if isinstance(item, SourceToken))
+    expected = "".join(_join_fixed_format(
+        source.splitlines(keepends=True), fc="ifort", fpp=False))
+    default = "".join(_join_fixed_format(
+        source.splitlines(keepends=True), fc="gfortran", fpp=True))
+
+    assert file_text == expected
+    assert bundle_text == expected
+    assert "      H = 6HABCDEF\n" in file_text
+    assert file_text != default

@@ -200,7 +200,7 @@ program-unit 的 AST `body` 在 SourceProgram 中投影为 frozen `SourceUnitBod
 
 SourceProgram 由既有 parser productions 生成，不把 AST dict 当成 payload 存入节点。每个 parser AST dataclass 有独立的封闭 `SourceSyntaxClass` tag，并在 registry 中逐字段登记；`SourceNode` 的 `syntax_class` 与其有序 `SourceField.field_key` 必须和该 AST class 的声明字段逐项一致。parser 当前两个动态语法扩展也需显式登记：`ASTNode.loop_name` 是可选的 construct-name token，`IoStatement.dynamic_specifiers` 是已解析但没有 dataclass 专属槽的有序 specifier map；其它未登记动态属性使 bridge 失败。结构子节点使用 `SourceChild(NodeID)`，语法条件的可选臂使用 `SourceChoice(SourceAlternative(...))`，标量/序列/映射及显式缺值分别使用封闭的 `SourceScalarValue`、`SourceSequenceValue`、`SourceMappingValue`、`NoSourceValue`；不得把任意 AST/dict 塞入字符串或无类型字段。AST 位置字段由 `OriginID` 承载，节点 ID 为 `NodeID(origin, structural_path)`。registry 与 parser AST dataclass 的类/字段集和上述动态字段集有静态一致性检查；新增/漏登记节点或字段立即失败。
 
-每个 `SourceFile` 以有序 `root_items: tuple[SourceChild|SourceChoice,...]` 引用其语法源起始于该物理文件的根节点；include 展开产生的顶层语法根归属其节点 OriginID 所属的被包含文件，重复 include 在同一文件的根列表中分别保存不同 `ExpansionID`/`NodeID`。根级条件选择保持为一个 `SourceChoice`，每个 arm 按源序保存子节点；其 alternatives 跨文件时，choice 归属由对应条件事件的 source file 决定；找不到唯一事件 owner 必须显式失败，不得任意塞入主文件。各文件中的局部 root 顺序加 ordered include events 保留展开顺序；不得压平成若干带 guard 的 root ID，也不得丢弃共同后缀的有序位置。SourceProgram 唯一持有源文件记录、宏 epoch snapshots、源诊断和一份共享 `GuardDomainSnapshot`；每个 SourceFile 持有 ordered events、Origin 库、root items 和同一 proof snapshot 的只读副本，用于独立文件 codec 边界。seal/codec 验证所有 file snapshot 与 SourceProgram snapshot 完全相等，因此没有第二份 proof authority。strict codec 必须递归校验所有 NodeID 引用、字段 registry、root choice 和 GuardDomainSnapshot。源位置到 AST 节点的映射按展开后的 token 顺序消费 `OriginID`，因此重复 include 中相同 path/line/column 的两次访问仍保留不同 `ExpansionID`，禁止仅用物理坐标反查并折叠身份。
+每个 `SourceFile` 以有序 `root_items: tuple[SourceChild|SourceChoice,...]` 引用其语法源起始于该物理文件的根节点；include 展开产生的顶层语法根归属其节点 OriginID 所属的被包含文件，重复 include 在同一文件的根列表中分别保存不同 `ExpansionID`/`NodeID`。根级条件选择保持为一个 `SourceChoice`，每个 arm 按源序保存子节点；其 alternatives 跨文件时，choice 归属由对应条件事件的 source file 决定；找不到唯一事件 owner 必须显式失败，不得任意塞入主文件。各文件中的局部 root 顺序加 ordered include events 保留展开顺序；不得压平成若干带 guard 的 root ID，也不得丢弃共同后缀的有序位置。SourceProgram 唯一持有源文件记录、宏 epoch snapshots、typed macro invocation 来源证据、源诊断和一份共享 `GuardDomainSnapshot`；每个 SourceFile 持有 ordered events、Origin 库、root items 和同一 proof snapshot 的只读副本，用于独立文件 codec 边界。seal/codec 验证所有 file snapshot 与 SourceProgram snapshot 完全相等，因此没有第二份 proof authority。strict codec 必须递归校验所有 NodeID 引用、字段 registry、root choice 和 GuardDomainSnapshot。源位置到 AST 节点的映射按展开后的 token 顺序消费 `OriginID`，因此重复 include 中相同 path/line/column 的两次访问仍保留不同 `ExpansionID`，禁止仅用物理坐标反查并折叠身份。
 
 ## 5. 声明、作用域和批量求解
 
@@ -449,15 +449,72 @@ the sole source-level authority for per-configuration alternate-return slots
 and indices. Any later semantic consumer must derive its guarded count from
 those typed parameter records or a separately sealed typed projection.
 
-Macro-expansion field choices use `MacroExpansionArmID`. Their strict codec
-closure remains OPEN: construction currently matches the projected field
-choice against its `SourceTokenDAG` choice, but serialized validation does not
-yet independently resolve each `(invocation_origin, macro_epoch, macro_name,
-alternative_ordinal)` and guard against the canonical guarded macro binding in
-`SourceProgram.macro_epochs`. The present invocation-identity and local
-alternative-coverage checks are not proof against shrinking all listed arms
-and recomputing `source_guard`; do not treat this path as independently sealed
-until that binding attestation is implemented.
+Macro-expansion choices use `MacroExpansionArmID(invocation_origin,
+macro_epoch, macro_name, alternative_ordinal)`. `alternative_ordinal` is the
+original index in that epoch's canonical slot bindings: filtering impossible
+guards or skipping a function-like binding without an invocation MUST NOT
+renumber it. `SourceTokenDAG` and `SourceProgram` both retain the same ordered
+`macro_invocations: tuple[SourceMacroInvocation, ...]` evidence. Each record is
+`SourceMacroInvocation(invocation_origin, macro_name, context, token_offset)`,
+where `context` is explicitly `SourceMacroInvocationRoot(event_origin)` or a
+parent `MacroExpansionArmID`. It references a token at its original absolute
+offset in a source text event or the parent's raw single-binding replacement;
+it does not copy the remaining scan suffix or store a second epoch/guard.
+The original token and epoch are derived from that context and checked against
+the invocation identity. Suffix rescans advance the offset within the same
+context; recursive replacement rescans use their parent binding as context.
+Records for single-arm expansions survive even when normalization elides their
+choice, because nested calls may depend on that parent.
+
+Strict decode and production `validate_source_program` first validate the
+ordered typed source events, including repeated/conditional include expansion
+order. The initial external environment and every guard-local define/undef
+transition must exactly reproduce the ordered epoch snapshots, including
+unknown external-candidate domains; each event/token must carry the epoch at
+its actual source position. Producer and validator share the same pure
+initial-environment and guarded slot-update functions. Paired raw directive
+text is skipped at the same transition point as the producer; it cannot be a
+macro invocation root. This consumes typed events, without reparsing Fortran
+or selecting/enumerating macro configurations.
+
+Invocation evidence is resolved recursively with explicit cycle, duplicate
+identity, invalid offset, wrong source/parent identity and missing-parent
+rejection. A root invocation obtains its effective domain from its original
+source event. A nested invocation obtains the already proven parent invocation
+domain intersected with the parent's canonical binding guard. Only a
+rescan-capable definition can be a parent. The same pure single-binding
+substitution algorithm used by the producer reconstructs the parent's raw
+replacement, including function actuals, stringification and token pasting;
+the evidence cannot supply replacement tokens or an independent parent guard.
+Thus invocation domains can be strictly smaller than global binding domains.
+
+Provenance validation starts at source roots under true, recursively validates
+source choices and propagates their proven arm domains through syntax children
+and field values. A node's retained guard must equal its independent inherited
+syntax domain; it cannot define that domain. Each `SourceDummyArgument` must
+also have a `source_guard` equivalent to that independently inherited domain,
+including ordinary/shared slots and slots nested under macro or CPP arms.
+Recomputing its guard-dependent NodeID does not establish this equivalence;
+validation propagates the trusted ancestor domain through its payload.
+`SourceActual` carries no independent guard: its referenced expression node
+receives the same trusted inherited domain and the SourceNode guard check.
+Every source node must be reached
+from those roots, so detaching a node cannot bypass provenance validation.
+Each macro choice must have the
+exact expected original binding identities and guards, intersected with that
+inherited syntax domain, and its `source_guard` must equal their full union.
+Its continuation key must also be the canonical key of that invocation, and
+alternatives retain canonical binding order. Its listed arms/guard/NodeID, and
+even the owning node guard, cannot be shrunk
+together to produce their own proof. Conditional choices retain their
+independent `SourceConditionalArmEvent` identity/guard check. All proof
+requirements reject UNKNOWN. These checks establish source provenance only;
+they do not close the remaining R1 grammar or normalization coverage gaps.
+In particular, independent macro invocations on one physical dummy-list line
+still require normalization factorization: measuring linear invocation-evidence
+storage does not satisfy the complete token-DAG/SourceProgram linear sharing
+requirement. Recursive epoch-identity serialization also remains a separate R1
+size boundary; this provenance contract does not waive either requirement.
 SourceChoice = (alternatives: tuple[SourceAlternative, ...],
                continuation_key: tuple[str|int, ...], source_guard: GuardID)
 SourceAlternative = (arm_id: SourceAlternativeID, guard: GuardID,

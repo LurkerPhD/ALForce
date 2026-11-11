@@ -19,6 +19,7 @@ from src.hir.source_model import (
     SourceConditionalArmEvent,
     SourceConditionalEndEvent,
     SourceIncludeEvent,
+    SourceIncludeKind,
     SourceMacroDefinitionValue,
     SourceMacroDefineEvent,
     SourceMacroEnvironmentEvent,
@@ -541,7 +542,9 @@ def test_normalized_token_dag_guards_continuation_arms_and_shares_suffix():
     dag = token_dag_from_source_file(
         build_source_event_file(source, "/src/continued-choice.F90"))
 
-    choices = [item for item in dag.items if isinstance(item, SourceChoice)]
+    choices = [item for item in dag.items
+               if isinstance(item, SourceChoice)
+               and item.continuation_key[0] == "after-conditional"]
     assert len(choices) == 1
     choice = choices[0]
     alternatives = [
@@ -612,7 +615,9 @@ def test_nested_continuation_choices_reconverge_before_shared_suffix():
     )
     dag = token_dag_from_source_file(
         build_source_event_file(source, "/src/nested-continuation.F90"))
-    choices = [item for item in dag.items if isinstance(item, SourceChoice)]
+    choices = [item for item in dag.items
+               if isinstance(item, SourceChoice)
+               and item.continuation_key[0] == "after-conditional"]
     assert len(choices) == 1
     outer_choice = choices[0]
     inner_choices = [item for item in outer_choice.alternatives[0].items
@@ -762,3 +767,189 @@ def test_non_source_form_dir_control_does_not_switch_normalizer():
 
     assert "VALUE = 1 + 2" in normalized
     assert "IGNORE_TKR" not in normalized
+
+
+def test_bundle_include_restores_fixed_parent_form_and_keeps_repeat_identity():
+    child_path = "/src/form-child.inc"
+    child_text = "!DIR$ FREE\nCHILD = &\n  1"
+    source = (
+        "      INCLUDE 'form-child.inc'\n"
+        "      PARENT1 = 1 +\n"
+        "     1 2\n"
+        "      INCLUDE 'form-child.inc'\n"
+        "      PARENT2 = 3 +\n"
+        "     1 4\n"
+    )
+    bundle = build_source_event_bundle(
+        source, "/src/fixed-parent.F",
+        lambda name, _including: child_path if name == "form-child.inc" else None,
+        lambda path: child_text if path == child_path else None,
+    )
+    include_events = [event.payload for event in bundle.files[0].events
+                      if isinstance(event.payload, SourceIncludeEvent)]
+    dag = token_dag_from_source_bundle(bundle)
+    emitted = "".join(item.spelling for item in dag.items
+                      if isinstance(item, SourceToken))
+
+    assert len(include_events) == 2
+    assert all(event.kind is SourceIncludeKind.FORTRAN
+               for event in include_events)
+    assert include_events[0].expansion_id != include_events[1].expansion_id
+    assert emitted.count("CHILD = 1") == 2
+    assert "PARENT1 = 1 + 2" in emitted
+    assert "PARENT2 = 3 + 4" in emitted
+    assert "DIR$" not in emitted
+
+
+def test_bundle_cpp_include_restores_free_parent_form_and_final_line_boundary():
+    child_path = "/src/fixed-child.inc"
+    child_text = "!DIR$ FIXED\n      CHILD = 1"
+    source = '#include "fixed-child.inc"\nAFTER = 2\n'
+    bundle = build_source_event_bundle(
+        source, "/src/free-parent.F90",
+        lambda name, _including: child_path if name == "fixed-child.inc" else None,
+        lambda path: child_text if path == child_path else None,
+    )
+    include_event = next(event.payload for event in bundle.files[0].events
+                         if isinstance(event.payload, SourceIncludeEvent))
+    dag = token_dag_from_source_bundle(bundle)
+    emitted = "".join(item.spelling for item in dag.items
+                      if isinstance(item, SourceToken))
+
+    assert include_event.kind is SourceIncludeKind.CPP
+    assert "CHILD = 1" in emitted
+    assert "AFTER = 2" in emitted
+    assert "DIR$" not in emitted
+
+
+def test_fortran_include_end_continuation_survives_restored_parent_form():
+    child_path = "/src/free-continuation-child.inc"
+    child_text = "!DIR$ FREE\nVALUE = &"
+    source = "      INCLUDE 'free-continuation-child.inc'\n      1\n"
+    bundle = build_source_event_bundle(
+        source, "/src/fixed-continuation-parent.F",
+        lambda name, _including: (
+            child_path if name == "free-continuation-child.inc" else None),
+        lambda path: child_text if path == child_path else None,
+    )
+
+    dag = token_dag_from_source_bundle(bundle)
+    emitted = "".join(item.spelling for item in dag.items
+                       if isinstance(item, SourceToken))
+    source_tokens = [item for item in dag.items if isinstance(item, SourceToken)]
+    child_file_id = next(source_file.file_id for source_file in bundle.files
+                         if source_file.file_id.key[0] == child_path)
+    parent_file_id = bundle.files[0].file_id
+
+    # F2018 6.4 disallows continuation at the Fortran INCLUDE boundary;
+    # Flang's prescanner accepts it as a compiler extension and suppresses
+    # the final included newline. This path preserves that behavior.
+    assert " ".join(emitted.split()) == "VALUE = 1"
+    value_token = next(item for item in source_tokens if item.spelling == "VALUE")
+    one_token = next(item for item in source_tokens if item.spelling == "1")
+    assert value_token.origin.file_id == child_file_id
+    assert one_token.origin.file_id == parent_file_id
+
+
+def test_cpp_include_preserves_free_continuation_textual_replacement():
+    child_path = "/src/continued-child.inc"
+    child_text = "  1"
+    source = 'VALUE = &\n#include "continued-child.inc"\nAFTER = 2\n'
+    bundle = build_source_event_bundle(
+        source, "/src/free-include-parent.F90",
+        lambda name, _including: child_path if name == "continued-child.inc" else None,
+        lambda path: child_text if path == child_path else None,
+    )
+    dag = token_dag_from_source_bundle(bundle)
+    emitted = "".join(item.spelling for item in dag.items
+                      if isinstance(item, SourceToken))
+
+    assert "VALUE = 1" in emitted
+    assert "AFTER = 2" in emitted
+    assert "VALUE = 1AFTER" not in emitted
+
+
+def test_guarded_include_restores_form_only_in_its_branch():
+    child_path = "/src/guarded-free-child.inc"
+    source = (
+        "#if SWITCH\n"
+        "      INCLUDE 'guarded-free-child.inc'\n"
+        "      AFTER = 1 +\n"
+        "     1 1\n"
+        "#else\n"
+        "      OTHER = 2 +\n"
+        "     1 3\n"
+        "#endif\n"
+    )
+    arena = GuardArena()
+    source_id = SourceID(("source", "guarded-include-form"))
+    operation_sets = (("-DSWITCH=1",), ("-USWITCH",))
+    candidates = external_macro_candidates_from_operation_sets(
+        source_id, operation_sets, arena, candidate_universe_complete=True)
+    candidate_sets = external_macro_candidate_sets_from_operation_sets(
+        source_id, operation_sets, arena, candidate_universe_complete=True)
+    bundle = build_source_event_bundle(
+        source, "/src/guarded-include-parent.F",
+        lambda name, _including: (
+            child_path if name == "guarded-free-child.inc" else None),
+        lambda path: "!DIR$ FREE\nCHILD = &\n  1" if path == child_path else None,
+        candidates, arena, True, candidate_sets,
+    )
+    dag = token_dag_from_source_bundle(bundle)
+    proof = GuardArena.from_snapshot(dag.guard_domain)
+
+    def expanded_texts(items, guard):
+        paths = [(guard, "")]
+        for item in items:
+            if isinstance(item, SourceToken):
+                paths = [(path_guard, text + item.spelling)
+                         for path_guard, text in paths]
+            elif isinstance(item, SourceChoice):
+                expanded = []
+                for path_guard, text in paths:
+                    for alternative in item.alternatives:
+                        branch_guard = proof.and_(path_guard, alternative.guard)
+                        if proof.satisfiable(branch_guard) is Proof.NO:
+                            continue
+                        expanded.extend(
+                            (leaf_guard, text + leaf_text)
+                            for leaf_guard, leaf_text in expanded_texts(
+                                alternative.items, branch_guard))
+                paths = expanded
+        return paths
+
+    paths = expanded_texts(dag.items, proof.true())
+    valid_texts = {text for guard, text in paths
+                   if proof.satisfiable(guard) is Proof.YES and text.strip()}
+    assert valid_texts == {
+        "CHILD = 1\n      AFTER = 1 + 1\n",
+        "      OTHER = 2 + 3\n",
+    }
+
+    choices = [item for item in dag.items
+               if isinstance(item, SourceChoice)
+               and item.continuation_key[0] == "after-conditional"]
+    assert choices
+    selector_guards = tuple(candidate_set.selector_guard
+                            for candidate_set in candidate_sets)
+    assert proof.disjoint(*selector_guards) is Proof.YES
+    assert proof.implies(proof.true(), proof.or_(*selector_guards)) is Proof.YES
+
+
+def test_include_event_kind_survives_bundle_serialization():
+    paths = {"cpp.inc": "/src/cpp.inc", "fortran.inc": "/src/fortran.inc"}
+    bundle = build_source_event_bundle(
+        '#include "cpp.inc"\nINCLUDE \'fortran.inc\'\n',
+        "/src/include-kinds.F90",
+        lambda name, _including: paths.get(name),
+        lambda _path: "integer child\n",
+    )
+    serialized = source_event_bundle_to_data(bundle)
+    root_events = serialized["files"][0]["events"]
+    encoded_kinds = [event["payload"]["kind"] for event in root_events
+                     if event["payload"].get("record") == "SourceIncludeEvent"]
+    kinds = [event.payload.kind for event in bundle.files[0].events
+             if isinstance(event.payload, SourceIncludeEvent)]
+
+    assert kinds == [SourceIncludeKind.CPP, SourceIncludeKind.FORTRAN]
+    assert encoded_kinds == ["cpp-include", "fortran-include"]

@@ -4,6 +4,7 @@ from typing import get_args
 import pytest
 
 from src.hir.source_event_builder import (
+    _IncludeBoundary,
     build_source_event_file,
     build_source_event_bundle,
     external_macro_candidates_from_operation_sets,
@@ -799,6 +800,57 @@ def test_bundle_include_restores_fixed_parent_form_and_keeps_repeat_identity():
     assert "PARENT1 = 1 + 2" in emitted
     assert "PARENT2 = 3 + 4" in emitted
     assert "DIR$" not in emitted
+
+
+def test_nested_include_restores_each_enclosing_source_form():
+    child_path = "/src/nested-free-child.inc"
+    grandchild_path = "/src/nested-fixed-grandchild.inc"
+    source = (
+        "      INCLUDE 'nested-free-child.inc'\n"
+        "      PARENT = 4 +\n"
+        "     1 5\n"
+    )
+    child_text = (
+        "!DIR$ FREE\n"
+        '#include "nested-fixed-grandchild.inc"\n'
+        "CHILD = &\n"
+        "  3\n"
+    )
+    grandchild_text = (
+        "!DIR$ FIXED\n"
+        "      GRAND = 1 +\n"
+        "     1 2"
+    )
+    include_paths = {
+        "nested-free-child.inc": child_path,
+        "nested-fixed-grandchild.inc": grandchild_path,
+    }
+    bundle = build_source_event_bundle(
+        source, "/src/nested-fixed-parent.F",
+        lambda name, _including: include_paths.get(name),
+        lambda path: {
+            child_path: child_text,
+            grandchild_path: grandchild_text,
+        }.get(path),
+    )
+
+    dag = token_dag_from_source_bundle(bundle)
+    emitted = "".join(item.spelling for item in dag.items
+                       if isinstance(item, SourceToken))
+
+    assert "GRAND = 1 + 2" in emitted
+    assert "CHILD = 3" in emitted
+    assert "PARENT = 4 + 5" in emitted
+    assert "DIR$" not in emitted
+
+    def assert_no_internal_boundaries(items):
+        for item in items:
+            assert not isinstance(item, _IncludeBoundary)
+            if isinstance(item, SourceChoice):
+                for alternative in item.alternatives:
+                    assert_no_internal_boundaries(alternative.items)
+
+    assert_no_internal_boundaries(dag.items)
 
 
 def test_bundle_cpp_include_restores_free_parent_form_and_final_line_boundary():

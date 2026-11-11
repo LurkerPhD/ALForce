@@ -719,16 +719,34 @@ def test_guarded_source_form_switch_does_not_leak_to_other_arm():
     )
     source_file = build_source_event_file(source, "/src/guarded-form-switch.F")
     dag = token_dag_from_source_file(source_file)
-    choice = next(item for item in dag.items if isinstance(item, SourceChoice))
-    alternatives = ["".join(item.spelling for item in arm.items
-                             if isinstance(item, SourceToken))
-                    for arm in choice.alternatives]
+    arena = GuardArena.from_snapshot(dag.guard_domain)
 
-    assert len(alternatives) == 2
-    assert "VALUE = 1" in alternatives[0]
-    assert "OTHER = 1 + 2" in alternatives[1]
-    assert "OTHER = 1 + 2" not in alternatives[0]
-    assert "VALUE = 1" not in alternatives[1]
+    def expanded_texts(items, guard):
+        paths = [(guard, "")]
+        for item in items:
+            if isinstance(item, SourceToken):
+                paths = [(path_guard, text + item.spelling)
+                         for path_guard, text in paths]
+            elif isinstance(item, SourceChoice):
+                expanded = []
+                for path_guard, text in paths:
+                    for alternative in item.alternatives:
+                        branch_guard = arena.and_(path_guard, alternative.guard)
+                        if arena.satisfiable(branch_guard) is Proof.NO:
+                            continue
+                        expanded.extend(
+                            (leaf_guard, text + leaf_text)
+                            for leaf_guard, leaf_text in expanded_texts(
+                                alternative.items, branch_guard))
+                paths = expanded
+        return paths
+
+    valid_texts = {
+        text for guard, text in expanded_texts(dag.items, arena.true())
+        if arena.satisfiable(guard) is Proof.YES and text.strip()
+    }
+    assert valid_texts == {
+        "VALUE = 1\n", "      OTHER = 1 + 2\n"}
 
 
 def test_non_source_form_dir_control_does_not_switch_normalizer():

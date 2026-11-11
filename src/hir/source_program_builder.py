@@ -156,6 +156,10 @@ def build_source_program(
     """
     if syntax.source_id != bundle.source_id or dag.source_id != bundle.source_id:
         raise ValueError("source syntax, events and token DAG have different SourceID")
+    if dag.source_bundle != bundle:
+        raise ValueError("source token DAG has a different canonical source-event owner")
+    if dag.epoch_ids != tuple(epoch.epoch_id for epoch in bundle.macro_epochs):
+        raise ValueError("source token DAG has a different canonical epoch registry")
     if syntax.guard_domain != bundle.guard_domain or syntax.guard_domain != dag.guard_domain:
         raise ValueError("source syntax and source events have different guard domains")
     if not bundle.files:
@@ -565,7 +569,9 @@ def build_source_program(
         file_roots[owner].append(root)
     files = tuple(SourceFile(source_file.file_id, source_file.origins,
                              tuple(file_roots[source_file.file_id]),
-                             source_file.events, source_file.guard_domain)
+                             source_file.events, source_file.guard_domain,
+                             source_file.source_id, source_file.epoch_ids,
+                             source_file.expansion_entries)
                   for source_file in bundle.files)
     program = SourceProgram(
         bundle.source_id, tuple(files), tuple(nodes.values()),
@@ -843,6 +849,11 @@ def validate_source_program(program: SourceProgram, guard_domain: GuardDomainSna
         raise ValueError("SourceProgram has no source files")
     if program.guard_domain != guard_domain:
         raise ValueError("SourceProgram has a different guard proof domain")
+    if any(file.source_id != program.source_id for file in program.files):
+        raise ValueError("SourceProgram file belongs to a different source scope")
+    if any(file.epoch_ids != tuple(epoch.epoch_id for epoch in program.macro_epochs)
+           for file in program.files):
+        raise ValueError("SourceProgram file epoch registry differs from source authority")
     if any(file.guard_domain != guard_domain for file in program.files):
         raise ValueError("SourceProgram files disagree with their shared proof domain")
     node_ids = [node.node_id for node in program.nodes]
@@ -853,8 +864,9 @@ def validate_source_program(program: SourceProgram, guard_domain: GuardDomainSna
     field_value_ids: list[NodeID] = []
     visited_actual_nodes: set[NodeID] = set()
     arena = GuardArena.from_snapshot(guard_domain)
+    token_epochs: dict[OriginID, Any] = {}
     macro_arms = validate_macro_invocations(
-        program.files, program.macro_epochs, program.macro_invocations, arena)
+        program.files, program.macro_epochs, program.macro_invocations, arena, token_epochs)
     conditional_arms: dict[OriginID, list[tuple[ArmID, GuardID]]] = {}
     for source_file in program.files:
         for event in source_file.events:
@@ -880,6 +892,9 @@ def validate_source_program(program: SourceProgram, guard_domain: GuardDomainSna
                     raise ValueError("call actual source ordinals are not contiguous")
             for item in source_field.items:
                 _validate_syntax_value(item, node_map, arena)
+                for token in _field_source_tokens(item):
+                    if token_epochs.get(token.origin) != token.macro_epoch:
+                        raise ValueError("source syntax token epoch differs from its independent source provenance")
                 field_value_ids.extend(_source_field_identity_ids(item))
             if (source_field.field_key == ("params",)
                     and node.syntax_class in (SourceSyntaxClass.SUBROUTINE,
@@ -956,6 +971,24 @@ def validate_source_program(program: SourceProgram, guard_domain: GuardDomainSna
             validate_provenance(root, arena.true())
     if {node_id for node_id, _guard in visited_provenance} != set(node_map):
         raise ValueError("SourceProgram has source nodes outside independent syntax roots")
+
+
+def _field_source_tokens(value: SourceSyntaxValue) -> Iterable[SourceToken]:
+    if isinstance(value, SourceToken):
+        yield value
+    elif isinstance(value, SourceDummyArgument):
+        yield from value.source_tokens
+        yield from _field_source_tokens(value.value)
+    elif isinstance(value, SourceFieldValueChoice):
+        for arm in value.alternatives:
+            yield from arm.source_tokens
+            yield from _field_source_tokens(arm.value)
+    elif isinstance(value, SourceSequenceValue):
+        for item in value.items:
+            yield from _field_source_tokens(item)
+    elif isinstance(value, SourceMappingValue):
+        for entry in value.entries:
+            yield from _field_source_tokens(entry.value)
 
 
 def _field_value_choices(value: SourceSyntaxValue) -> Iterable[SourceFieldValueChoice]:
@@ -1519,157 +1552,11 @@ def _source_field_identity_ids(value: SourceSyntaxValue) -> list[NodeID]:
 
 
 def source_program_to_data(program: SourceProgram) -> dict[str, object]:
-    from dataclasses import fields as data_fields, is_dataclass as data_is_dataclass
-
-    def encode(value: object) -> object:
-        if isinstance(value, Enum):
-            return {"record": type(value).__name__, "value": value.value}
-        if data_is_dataclass(value):
-            return {"record": type(value).__name__, **{
-                field.name: encode(getattr(value, field.name))
-                for field in data_fields(value)}}
-        if isinstance(value, tuple):
-            return [encode(item) for item in value]
-        if value is None or isinstance(value, (str, int, float, bool)):
-            return value
-        raise TypeError(f"unsupported SourceProgram value {type(value).__name__}")
-
-    result = encode(program)
-    if not isinstance(result, dict):
-        raise TypeError("SourceProgram serializer produced a non-record root")
-    return result
+    from src.hir.source_checkpoint import source_checkpoint_to_data
+    return source_checkpoint_to_data(program)
 
 
 def source_program_from_data(data: dict[str, object]) -> SourceProgram:
-    """Decode the closed SourceProgram graph; reject unknown syntax fields."""
-    import src.hir.semantic_values as semantic_values
-    import src.hir.source_model as source_model
-    from typing import Union, get_args, get_origin, get_type_hints
-    from types import UnionType
-
-    record_names = (
-        "SourceProgram", "SourceFile", "SourceNode", "SourceField",
-        "SourceChild", "SourceChoice", "SourceAlternative", "SourceToken",
-        "NoSourceDiagnostic", "SourceSyntaxDiagnostic",
-        "SourceScalarValue", "SourceSequenceValue", "SourceMappingEntry",
-        "SourceGuardedOrdinalTerm", "SourceGuardedOrdinal",
-        "SourceMappingValue", "NoSourceValue", "SourceActual",
-        "SourceDummyArgument",
-        "SourceFieldValueAlternative", "SourceFieldValueChoice",
-        "NoActualKeyword", "ActualKeywordToken", "ExpressionActual",
-        "PercentValueActual", "SourceUnitBodyAlternativePhase",
-        "SourceUnitBodyItem", "SourceUnitBodySyntax",
-        "SourceEvent",
-        "SourceEventDiagnostic", "SourceTextEvent", "SourceConditionalArmEvent",
-        "SourceConditionalEndEvent", "SourceMacroDefineEvent", "SourceMacroUndefEvent",
-        "SourceMacroEnvironmentEvent", "SourceIncludeEvent", "MacroEpochSnapshot",
-        "GuardDomainSnapshot", "GuardAtomRecord", "GuardGroupRecord",
-        "GuardedMacroSlot", "GuardedMacroBinding", "SourceMacroDefinitionValue",
-        "ExternalMacroDefinitionValue", "ExternalMacroUndefinedValue", "UndefinedMacroValue",
-        "UnknownMacroValue", "ExternalMacroCandidate", "ExternalMacroCandidateSet",
-        "MacroCandidateID", "MacroCandidateSetID", "ArmID", "MacroExpansionArmID",
-        "MacroEpochID", "SourceMacroInvocation", "SourceMacroInvocationRoot",
-    )
-    semantic_names = ("SourceID", "FileID", "OriginID", "SourceSpan", "ExpansionID", "GuardID", "NodeID")
-    record_types: dict[str, type] = {}
-    for module, names in ((source_model, record_names), (semantic_values, semantic_names)):
-        for name in names:
-            record_type = getattr(module, name, None)
-            if not isinstance(record_type, type) or not is_dataclass(record_type):
-                raise RuntimeError(f"invalid SourceProgram codec record {name}")
-            record_types[name] = record_type
-    enum_types: dict[str, type[Enum]] = {}
-    for name in ("SourceSyntaxClass", "SourceNodeKind", "SourceFieldName",
-                 "SourceUnitBodyPhase",
-                 "ConditionalArmKind", "MacroForm", "MacroCandidateSourceKind", "SourceIncludeKind"):
-        enum_type = getattr(source_model, name, None)
-        if not isinstance(enum_type, type) or not issubclass(enum_type, Enum):
-            raise RuntimeError(f"invalid SourceProgram codec enum {name}")
-        enum_types[name] = enum_type
-    for name in ("EntityKind", "ScopeKind", "OperationKind", "StorageKind", "PlanFamily"):
-        enum_type = getattr(semantic_values, name, None)
-        if isinstance(enum_type, type) and issubclass(enum_type, Enum):
-            enum_types[name] = enum_type
-
-    def decode(value: object, expected: object) -> object:
-        origin = get_origin(expected)
-        args = get_args(expected)
-        if expected is GuardID:
-            if not isinstance(value, dict) or value.get("record") != "GuardID":
-                raise ValueError("expected tagged GuardID")
-
-            def decode_guard_part(part: object) -> object:
-                if isinstance(part, list):
-                    return tuple(decode_guard_part(item) for item in part)
-                if type(part) in (str, int):
-                    return part
-                raise ValueError("malformed GuardID expression key")
-
-            expression_key = value.get("expression_key")
-            if not isinstance(expression_key, list):
-                raise ValueError("GuardID expression key is not a tuple encoding")
-            return GuardID(tuple(decode_guard_part(part)
-                                 for part in expression_key))
-        if origin in (Union, UnionType):
-            if value is None and type(None) in args:
-                return None
-            if isinstance(value, dict):
-                record_name = value.get("record")
-                record_candidates = [candidate for candidate in args
-                                     if isinstance(candidate, type)
-                                     and is_dataclass(candidate)
-                                     and candidate.__name__ == record_name]
-                enum_candidates = [candidate for candidate in args
-                                   if isinstance(candidate, type)
-                                   and issubclass(candidate, Enum)
-                                   and candidate.__name__ == record_name]
-                if len(record_candidates) == 1:
-                    return decode(value, record_candidates[0])
-                if len(enum_candidates) == 1:
-                    return decode(value, enum_candidates[0])
-                raise ValueError(f"unregistered SourceProgram union tag {record_name!r}")
-            for candidate in args:
-                if isinstance(candidate, type) and type(value) is candidate and candidate in (str, int, float, bool):
-                    return value
-                if get_origin(candidate) is tuple and isinstance(value, list):
-                    try:
-                        return decode(value, candidate)
-                    except (TypeError, ValueError):
-                        continue
-            raise ValueError("SourceProgram union value has no matching variant")
-        if isinstance(expected, type) and issubclass(expected, Enum):
-            if not isinstance(value, dict) or value.get("record") != expected.__name__:
-                raise ValueError(f"expected tagged {expected.__name__}")
-            return expected(value.get("value"))
-        if origin is tuple:
-            if not isinstance(value, list):
-                raise ValueError("SourceProgram tuple field is not a list")
-            if len(args) == 2 and args[1] is not Ellipsis:
-                if len(value) != 2:
-                    raise ValueError("fixed SourceProgram tuple has wrong length")
-                return tuple(decode(item, item_type) for item, item_type in zip(value, args))
-            item_type = args[0] if args else object
-            return tuple(decode(item, item_type) for item in value)
-        if isinstance(expected, type) and is_dataclass(expected):
-            if not isinstance(value, dict) or value.get("record") != expected.__name__:
-                raise ValueError(f"expected SourceProgram record {expected.__name__}")
-            expected_fields = {field.name for field in fields(expected)}
-            actual_fields = set(value) - {"record"}
-            if actual_fields != expected_fields:
-                raise ValueError(
-                    f"malformed {expected.__name__}: missing={sorted(expected_fields - actual_fields)}, "
-                    f"extra={sorted(actual_fields - expected_fields)}")
-            hints = get_type_hints(expected)
-            return expected(**{field.name: decode(value[field.name], hints[field.name])
-                               for field in fields(expected)})
-        if expected in (str, int, float, bool):
-            if type(value) is not expected:
-                raise ValueError(f"expected {expected.__name__} in SourceProgram")
-            return value
-        return value
-
-    result = decode(data, source_model.SourceProgram)
-    if not isinstance(result, SourceProgram):
-        raise ValueError("SourceProgram codec returned the wrong root")
-    validate_source_program(result, result.guard_domain)
-    return result
+    from src.hir.source_checkpoint import source_checkpoint_from_data
+    result = source_checkpoint_from_data(data, SourceProgram)
+    return cast(SourceProgram, result)

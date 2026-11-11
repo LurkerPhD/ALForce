@@ -6,7 +6,7 @@ intermediate representations used throughout the pipeline.
 """
 
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Optional, Callable
 from enum import Enum, auto
 import re
 
@@ -33,34 +33,38 @@ import re
 # ``__dict__``, and a plain node serializes its ``__dict__``.  One writer,
 # and a field added to a node reaches the dict without anyone remembering to
 # add it to a list.
-def ast_node_to_dict(node: Any) -> Any:
+def ast_node_to_dict(node: Any, record_encoder: Callable[[Any], Any] | None = None) -> Any:
     """Serialize an AST node (or a list of them) to a JSON-compatible dict."""
+    if record_encoder is not None:
+        encoded = record_encoder(node)
+        if encoded is not node:
+            return encoded
     if node is None:
         return None
     if isinstance(node, (list, tuple)):
-        return [ast_node_to_dict(n) for n in node]
+        return [ast_node_to_dict(n, record_encoder) for n in node]
     if isinstance(node, dict):
-        return {k: ast_node_to_dict(v) for k, v in node.items()}
+        return {k: ast_node_to_dict(v, record_encoder) for k, v in node.items()}
     if hasattr(node, '__dataclass_fields__'):
-        return _dataclass_node_to_dict(node)
+        return _dataclass_node_to_dict(node, record_encoder)
     if hasattr(node, '__dict__'):
-        return _plain_node_to_dict(node)
+        return _plain_node_to_dict(node, record_encoder)
     return node
 
 
-def _node_field_to_dict(value: Any) -> Any:
+def _node_field_to_dict(value: Any, record_encoder: Callable[[Any], Any] | None = None) -> Any:
     if isinstance(value, (list, tuple)):
-        return [ast_node_to_dict(v) for v in value]
+        return [ast_node_to_dict(v, record_encoder) for v in value]
     if isinstance(value, (set, frozenset)):
-        return [ast_node_to_dict(v) for v in value]
+        return [ast_node_to_dict(v, record_encoder) for v in value]
     if hasattr(value, '__dataclass_fields__') or hasattr(value, '__dict__'):
-        return ast_node_to_dict(value)
+        return ast_node_to_dict(value, record_encoder)
     if isinstance(value, dict):
-        return ast_node_to_dict(value)
+        return ast_node_to_dict(value, record_encoder)
     return value
 
 
-def _dataclass_node_to_dict(node: Any) -> dict:
+def _dataclass_node_to_dict(node: Any, record_encoder: Callable[[Any], Any] | None = None) -> dict:
     result = {"__type__": node.__dict__.get("__type__", type(node).__name__)}
     for field_name in node.__dataclass_fields__:
         value = getattr(node, field_name)
@@ -69,7 +73,7 @@ def _dataclass_node_to_dict(node: Any) -> dict:
                 result["node_type"] = (value.value
                                        if hasattr(value, 'value') else value)
             continue
-        result[field_name] = _node_field_to_dict(value)
+        result[field_name] = _node_field_to_dict(value, record_encoder)
     # Dynamic attributes set at runtime (e.g. loop_name on EXIT/CYCLE nodes)
     # live in __dict__ but are not declared dataclass fields.
     for key, value in node.__dict__.items():
@@ -77,18 +81,18 @@ def _dataclass_node_to_dict(node: Any) -> dict:
             continue
         if key == "node_type":
             continue
-        result[key] = _node_field_to_dict(value)
+        result[key] = _node_field_to_dict(value, record_encoder)
     return result
 
 
-def _plain_node_to_dict(node: Any) -> dict:
+def _plain_node_to_dict(node: Any, record_encoder: Callable[[Any], Any] | None = None) -> dict:
     result = {}
     for key, value in node.__dict__.items():
         if key == "node_type":
             result["node_type"] = (value.value
                                    if hasattr(value, 'value') else value)
         else:
-            result[key] = _node_field_to_dict(value)
+            result[key] = _node_field_to_dict(value, record_encoder)
     return result
 
 

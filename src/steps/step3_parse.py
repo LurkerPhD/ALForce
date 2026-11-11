@@ -131,6 +131,8 @@ def _parse_file_worker(finfo: dict) -> dict:
             "errors": [str(error)],
             "source_token_dag": dag_data,
         }
+    source_program_data = source_program_to_data(source_program)
+    source_references = _source_syntax_references(source_program_data)
     has_guarded_choices = any(
         isinstance(item, GuardedSyntaxChoice) for item in syntax_program.items)
     result: dict[str, Any]
@@ -148,7 +150,7 @@ def _parse_file_worker(finfo: dict) -> dict:
     else:
         from src.ast_nodes import ast_node_to_dict
         result = {
-            "units": [ast_node_to_dict(item) for item in syntax_program.items],
+            "units": [ast_node_to_dict(item, source_references) for item in syntax_program.items],
             "errors": [],
             "diagnostics": [],
             "warnings": [],
@@ -157,97 +159,64 @@ def _parse_file_worker(finfo: dict) -> dict:
     result["id"] = finfo["id"]
     result["source_path"] = source_path
     result["flags"] = finfo.get("flags", {})
-    result["guarded_syntax"] = _guarded_syntax_program_to_data(syntax_program)
-    result["source_program"] = source_program_to_data(source_program)
+    result["guarded_syntax"] = {
+        "record": "SourceProgramSyntaxView", "source_program": "source_program",
+        "source": list(source_program.source_id.key),
+    }
+    result["source_program"] = source_program_data
     result["source_event_bundle"] = bundle_data
     result["source_token_dag"] = dag_data
     result["source_model_required"] = True
     return result
 
 
-def _guarded_syntax_program_to_data(program: GuardedSyntaxProgram) -> dict:
-    from dataclasses import fields, is_dataclass
-    from enum import Enum
-    from src.ast_nodes import ast_node_to_dict
+def _source_syntax_references(data: dict[str, Any]) -> Any:
+    """Legacy AST shells reference canonical source fields instead of copying them."""
+    from src.hir.source_model import SourceFieldValueChoice
+    references: dict[tuple, dict[str, Any]] = {}
+    choices: dict[tuple, dict[str, Any]] = {}
 
-    def convert_choice(item: GuardedSyntaxChoice) -> dict:
-        return {
-            "record": "GuardedSyntaxChoice",
-            "continuation_key": list(item.continuation_key),
-            "alternatives": [
-                {
-                    "record": "GuardedSyntaxAlternative",
-                    "guard": {
-                        "record": "GuardID",
-                        "expression_key": list(
-                            alternative.guard.expression_key),
-                    },
-                    "diagnostic": alternative.diagnostic,
-                    "items": [convert(child) for child in alternative.items],
+    def freeze(value: Any) -> Any:
+        return tuple(freeze(item) for item in value) if isinstance(value, list) else value
+    pending: list[Any] = list(data["nodes"])
+    while pending:
+        value = pending.pop()
+        if isinstance(value, list):
+            pending.extend(value)
+        elif isinstance(value, dict):
+            if value.get("record") == "SourceFieldValueChoice":
+                node_id = value["node_id"]
+                references[tuple(node_id["structural_path"])] = {
+                    "record": "SourceProgramFieldRef", "source_program": "source_program",
+                    "source": list(data["source_id"]["key"]), "node_id": node_id,
                 }
-                for alternative in item.alternatives
-            ],
-        }
+            elif value.get("record") == "SourceChoice":
+                key = (tuple(value["continuation_key"]), tuple(
+                    freeze(arm["guard"]["expression_key"]) for arm in value["alternatives"]))
+                reference = {
+                    "record": "SourceProgramChoiceRef", "source_program": "source_program",
+                    "source": list(data["source_id"]["key"]),
+                    "choice_key": {
+                        "continuation_key": value["continuation_key"],
+                        "source_guard": value["source_guard"],
+                        "alternatives": [{"arm_id": arm["arm_id"], "guard": arm["guard"]}
+                                         for arm in value["alternatives"]],
+                    },
+                }
+                if key in choices and choices[key] != reference:
+                    raise ValueError("source choice provenance key has conflicting canonical identities")
+                choices[key] = reference
+            pending.extend(value.values())
 
-    def convert_embedded(value: object) -> object:
+    def encode(value: Any) -> Any:
+        if isinstance(value, SourceFieldValueChoice):
+            return references[value.node_id.structural_path]
         if isinstance(value, GuardedSyntaxChoice):
-            return convert_choice(value)
-        if isinstance(value, (list, tuple)):
-            return [convert_embedded(child) for child in value]
-        if isinstance(value, dict):
-            return {key: convert_embedded(child) for key, child in value.items()}
-        if isinstance(value, Enum):
-            return value.value
-        if is_dataclass(value) or hasattr(value, "__dict__"):
-            source_fields = ({field.name: getattr(value, field.name)
-                             for field in fields(value)}
-                            if is_dataclass(value) else vars(value))
-            encoded: dict[str, object] = {}
-            if is_dataclass(value):
-                encoded["__type__"] = vars(value).get("__type__", type(value).__name__)
-            for key, child in source_fields.items():
-                if key == "node_type":
-                    if child is not None:
-                        encoded[key] = getattr(child, "value", child)
-                    continue
-                encoded[key] = convert_embedded(child)
-            return encoded
-        return ast_node_to_dict(value)
+            key = (value.continuation_key, tuple(arm.guard.expression_key for arm in value.alternatives))
+            return choices[key]
+        return value
 
-    def convert(item: object) -> object:
-        if isinstance(item, GuardedSyntaxChoice):
-            return convert_choice(item)
-        return convert_embedded(item)
-
-    return {
-        "record": "GuardedSyntaxProgram",
-        "source_id": {"record": "SourceID", "key": list(program.source_id.key)},
-        "items": [convert(item) for item in program.items],
-        "guard_domain": {
-            "max_atoms": program.guard_domain.max_atoms,
-            "atoms": [
-                {"key": atom.key, "source_key": list(atom.source_key),
-                 "epoch_key": list(atom.epoch_key), "tokens": list(atom.tokens)}
-                for atom in program.guard_domain.atoms
-            ],
-            "groups": [
-                {"key": group.key,
-                 "arm_guards": [{
-                     "record": "GuardID",
-                     "expression_key": list(guard.expression_key),
-                 }
-                                for guard in group.arm_guards],
-                 "complete": group.complete}
-                for group in program.guard_domain.groups
-            ],
-            "constraints": [{
-                "record": "GuardID",
-                "expression_key": list(guard.expression_key),
-            }
-                            for guard in program.guard_domain.constraints],
-            "unknowns": list(program.guard_domain.unknowns),
-        },
-    }
+    return encode
 
 
 def run_parse(work_dir: str, force: bool = False, jobs: int = 0) -> dict:

@@ -19,9 +19,22 @@ from src.hir.semantic_values import (
 
 
 @dataclass(frozen=True, slots=True)
+class MacroEpochAnchor:
+    root_origin: OriginID
+    ordinal: int
+
+
+@dataclass(frozen=True, slots=True)
 class MacroEpochID:
     event_origin: OriginID
-    predecessor: MacroEpochID | None
+    predecessor: MacroEpochAnchor | None
+
+    @property
+    def anchor(self) -> MacroEpochAnchor:
+        if self.predecessor is None:
+            return MacroEpochAnchor(self.event_origin, 0)
+        return MacroEpochAnchor(self.predecessor.root_origin,
+                                self.predecessor.ordinal + 1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,8 +206,9 @@ class GuardedMacroSlot:
 
 @dataclass(frozen=True, slots=True)
 class MacroEpochSnapshot:
+    """Initial environment slots, or only slots changed by this source event."""
     epoch_id: MacroEpochID
-    slots: tuple[GuardedMacroSlot, ...]
+    updates: tuple[GuardedMacroSlot, ...]
 
 
 class SourceSyntaxClass(Enum):
@@ -732,12 +746,21 @@ class SourceEvent:
 
 
 @dataclass(frozen=True, slots=True)
+class SourceExpansionEntry:
+    expansion_id: ExpansionID
+    entry_epoch: MacroEpochID
+
+
+@dataclass(frozen=True, slots=True)
 class SourceFile:
     file_id: FileID
     origins: tuple[OriginID, ...]
     root_items: tuple[SourceRootItem, ...]
     events: tuple[SourceEvent, ...]
     guard_domain: GuardDomainSnapshot
+    source_id: SourceID
+    epoch_ids: tuple[MacroEpochID, ...]
+    expansion_entries: tuple[SourceExpansionEntry, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -808,7 +831,9 @@ class SourceTokenDAG:
     items: tuple[SourceItem, ...]
     diagnostics: tuple[SourceMacroCandidateDiagnostic, ...]
     guard_domain: GuardDomainSnapshot
+    source_bundle: SourceEventBundle
     macro_invocations: tuple[SourceMacroInvocation, ...] = ()
+    epoch_ids: tuple[MacroEpochID, ...] = ()
 
 
 SOURCE_NODE_REGISTRY = MappingProxyType({

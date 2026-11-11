@@ -14,6 +14,7 @@ from src.hir.semantic_values import (
     ExpansionID, FileID, GuardID, OriginID, SourceID, SourceSpan,
 )
 from src.hir.guards import GuardArena, Proof
+from src.hir.source_epochs import SourceMacroEnvironmentIndex
 from src.hir.source_normalization import (
     FixedFormNormalizerState, FreeFormNormalizerState,
     MappedFixedLogicalLine, MappedFreeLogicalLine, _is_fixed_format,
@@ -36,7 +37,7 @@ from src.hir.source_model import (
     MacroBindingValue,
     MacroEpochID,
     MacroExpansionArmID,
-    SourceMacroInvocation, SourceMacroInvocationRoot,
+    SourceMacroInvocation, SourceMacroInvocationRoot, SourceExpansionEntry,
     macro_expansion_choice_key,
     MacroForm,
     SourceConditionalArmEvent,
@@ -279,6 +280,7 @@ def build_source_event_file(
         lines = [""]
     environment_origin = _origin(file_id, expansion, 0, 0, 0)
     epoch = MacroEpochID(environment_origin, None)
+    epoch_ids = [epoch]
     frames: list[_ConditionalFrame] = []
     events: list[SourceEvent] = [SourceEvent(
         environment_origin, arena.true(), epoch,
@@ -376,7 +378,8 @@ def build_source_event_file(
             payload = SourceMacroDefineEvent(name, form, parameters, repl)
             events.append(SourceEvent(origin, active_guard(), epoch, payload))
             append_source_text(line, line_number, active_guard())
-            epoch = MacroEpochID(origin, epoch)
+            epoch = MacroEpochID(origin, epoch.anchor)
+            epoch_ids.append(epoch)
             continue
 
         undef_match = _UNDEF.match(body)
@@ -384,7 +387,8 @@ def build_source_event_file(
             payload = SourceMacroUndefEvent(undef_match.group(1))
             events.append(SourceEvent(origin, active_guard(), epoch, payload))
             append_source_text(line, line_number, active_guard())
-            epoch = MacroEpochID(origin, epoch)
+            epoch = MacroEpochID(origin, epoch.anchor)
+            epoch_ids.append(epoch)
             continue
 
         include_name: str | None = None
@@ -421,16 +425,21 @@ def build_source_event_file(
         events.append(SourceEvent(origin, active_guard(), epoch,
                                   SourceTextEvent(tokens)))
 
-    return SourceFile(file_id, tuple(origins), (), tuple(events), arena.snapshot())
+    identity = SourceID(("source-file", *file_id.key, hashlib.sha256(
+        source_text.encode("utf-8", errors="surrogateescape")).hexdigest()))
+    return SourceFile(file_id, tuple(origins), (), tuple(events), arena.snapshot(),
+                      identity, tuple(epoch_ids),
+                      (SourceExpansionEntry(expansion, epoch_ids[0]),))
 
 
 class _MutableSourceFile:
-    __slots__ = ("file_id", "origins", "events")
+    __slots__ = ("file_id", "origins", "events", "expansion_entries")
 
     def __init__(self, file_id: FileID) -> None:
         self.file_id = file_id
         self.origins: list[OriginID] = []
         self.events: list[SourceEvent] = []
+        self.expansion_entries: list[SourceExpansionEntry] = []
 
 
 def initial_macro_slots(
@@ -543,6 +552,8 @@ class _RecursiveEventScan:
         if self.epoch is None:
             self.active_paths.remove(canonical_path)
             raise ValueError("included source was scanned before the root macro epoch")
+
+        record.expansion_entries.append(SourceExpansionEntry(expansion, self.epoch))
 
         # An included file has its own directive-stack boundary. It may be
         # expanded while the including file is inside a conditional, but its
@@ -732,10 +743,10 @@ class _RecursiveEventScan:
             del self.frames[conditional_entry_depth:]
         self.active_paths.remove(canonical_path)
 
-    def _snapshot(self) -> MacroEpochSnapshot:
+    def _snapshot(self, changed_name: str | None = None) -> MacroEpochSnapshot:
         assert self.epoch is not None
-        slots = tuple(GuardedMacroSlot(name, self.macro_slots[name])
-                      for name in sorted(self.macro_slots))
+        names = sorted(self.macro_slots) if changed_name is None else (changed_name,)
+        slots = tuple(GuardedMacroSlot(name, self.macro_slots[name]) for name in names)
         return MacroEpochSnapshot(self.epoch, slots)
 
     def _environment_key(self) -> tuple[str | int, ...]:
@@ -940,8 +951,8 @@ class _RecursiveEventScan:
             self.macro_slots.get(name), self.environment_origin,
             name, guard, value, self.arena)
         predecessor = self.epoch
-        self.epoch = MacroEpochID(origin, predecessor)
-        self.macro_epochs.append(self._snapshot())
+        self.epoch = MacroEpochID(origin, predecessor.anchor)
+        self.macro_epochs.append(self._snapshot(name))
 
 
 def build_source_event_bundle(
@@ -971,255 +982,81 @@ def build_source_event_bundle(
             frame.origin, "SOURCE_CONDITIONAL_UNTERMINATED",
             "conditional group has no matching #endif"))
     guard_domain = state.arena.snapshot()
-    files = tuple(
-        SourceFile(file_id, tuple(state.files[file_id].origins), (),
-                   tuple(state.files[file_id].events), guard_domain)
-        for file_id in state.file_order
-    )
     identity = hashlib.sha256(repr((
         root_file_id.key,
         tuple((file_id.key, state.content_hashes[file_id])
               for file_id in state.file_order),
     )).encode("utf-8")).hexdigest()
+    files = tuple(
+        SourceFile(file_id, tuple(state.files[file_id].origins), (),
+                   tuple(state.files[file_id].events), guard_domain, SourceID((identity,)),
+                   tuple(epoch.epoch_id for epoch in state.macro_epochs),
+                   tuple(state.files[file_id].expansion_entries))
+        for file_id in state.file_order
+    )
     return SourceEventBundle(
         SourceID((identity,)), files, tuple(state.macro_epochs),
         tuple(state.diagnostics), guard_domain)
 
 
 def source_event_file_to_data(source_file: SourceFile) -> dict:
-    """Serialize the typed source-event slice into pipeline JSON primitives."""
-    def convert(value: object) -> object:
-        if isinstance(value, Enum):
-            return value.value
-        if is_dataclass(value):
-            return {
-                "record": type(value).__name__,
-                **{field.name: convert(getattr(value, field.name))
-                   for field in fields(value)},
-            }
-        if isinstance(value, tuple):
-            return [convert(item) for item in value]
-        if value is None or isinstance(value, (str, int, float, bool)):
-            return value
-        raise TypeError(f"unsupported source-event value: {type(value).__name__}")
-
-    return convert(source_file)  # type: ignore[return-value]
+    from src.hir.source_checkpoint import source_checkpoint_to_data
+    return source_checkpoint_to_data(source_file)
 
 
 def source_event_bundle_to_data(bundle: SourceEventBundle) -> dict:
-    """Serialize a complete recursive include/event bundle for checkpoints."""
-    return source_event_file_to_data(bundle)  # type: ignore[arg-type,return-value]
+    from src.hir.source_checkpoint import source_checkpoint_to_data
+    return source_checkpoint_to_data(bundle)
 
 
 def source_event_bundle_from_data(data: dict[str, object]) -> SourceEventBundle:
-    """Decode the closed SourceEventBundle record graph from pipeline JSON."""
-    import src.hir.semantic_values as semantic_values
-    import src.hir.source_model as source_model
-
-    record_names = (
-        "SourceEventBundle", "SourceFile", "SourceEvent",
-        "SourceEventDiagnostic", "MacroEpochSnapshot", "GuardedMacroSlot",
-        "GuardedMacroBinding", "SourceMacroDefinitionValue",
-        "ExternalMacroDefinitionValue", "ExternalMacroUndefinedValue",
-        "UndefinedMacroValue", "UnknownMacroValue", "SourceToken",
-        "SourceMacroEnvironmentEvent", "ExternalMacroCandidate",
-        "ExternalMacroCandidateSet", "MacroCandidateID",
-        "MacroCandidateSetID", "SourceConditionalArmEvent", "ArmID",
-        "SourceConditionalEndEvent", "SourceMacroDefineEvent",
-        "SourceMacroUndefEvent", "SourceIncludeEvent",
-        "GuardDomainSnapshot", "GuardAtomRecord", "GuardGroupRecord",
-        "SourceChild", "SourceAlternative", "NoSourceDiagnostic",
-        "SourceSyntaxDiagnostic", "SourceChoice", "SourceField",
-        "SourceNode", "SourceScalarValue", "SourceSequenceValue",
-        "SourceMappingEntry", "SourceMappingValue", "NoSourceValue",
-    )
-    record_types: dict[str, type] = {}
-    for name in record_names:
-        value = getattr(source_model, name, None)
-        if not isinstance(value, type) or not is_dataclass(value):
-            raise RuntimeError(f"invalid source-event codec registry entry {name}")
-        record_types[name] = value
-    for name in ("SourceID", "FileID", "OriginID", "SourceSpan", "ExpansionID", "GuardID"):
-        value = getattr(semantic_values, name, None)
-        if not isinstance(value, type) or not is_dataclass(value):
-            raise RuntimeError(f"invalid semantic identity codec entry {name}")
-        record_types[name] = value
-
-    def decode(value: object, expected: object) -> object:
-        origin = get_origin(expected)
-        args = get_args(expected)
-        if origin in (Union, UnionType):
-            if value is None and type(None) in args:
-                return None
-            # Primitive tagged unions (currently str | int) are serialized as
-            # JSON scalars and must be resolved by value type. Record unions
-            # remain closed and are resolved only by their explicit tag.
-            record_candidates = [candidate for candidate in args
-                                 if isinstance(candidate, type)
-                                 and is_dataclass(candidate)]
-            if not isinstance(value, dict):
-                matching = [candidate for candidate in args
-                            if isinstance(candidate, type)
-                            and candidate in (str, int, bool, float)
-                            and type(value) is candidate]
-                if len(matching) == 1:
-                    return value
-                if not matching:
-                    failures: list[str] = []
-                    for candidate in args:
-                        if candidate in (str, int, bool, float, type(None)):
-                            continue
-                        try:
-                            return decode(value, candidate)
-                        except (TypeError, ValueError) as error:
-                            failures.append(str(error))
-                    if failures:
-                        raise ValueError(
-                            "source-event union value matches no variant: "
-                            + "; ".join(failures))
-                raise ValueError("invalid primitive source-event union value")
-            record_name = value.get("record") if isinstance(value, dict) else None
-            candidates = [candidate for candidate in record_candidates
-                          if candidate.__name__ == record_name]
-            if len(candidates) != 1:
-                raise ValueError(f"unregistered or ambiguous union record {record_name!r}")
-            return decode(value, candidates[0])
-        if expected is type(None):
-            if value is not None:
-                raise ValueError("expected explicit null source-event field")
-            return None
-        if isinstance(expected, type) and issubclass(expected, Enum):
-            return expected(value)
-        if origin is tuple:
-            if not isinstance(value, list):
-                raise ValueError("source-event tuple field is not a JSON list")
-            item_type = args[0] if args else object
-            return tuple(decode(item, item_type) for item in value)
-        if isinstance(expected, type) and is_dataclass(expected):
-            if not isinstance(value, dict) or value.get("record") != expected.__name__:
-                raise ValueError(f"expected source-event record {expected.__name__}")
-            expected_fields = {field.name for field in fields(expected)}
-            actual_fields = set(value) - {"record"}
-            if expected_fields != actual_fields:
-                raise ValueError(
-                    f"malformed {expected.__name__}: "
-                    f"missing={sorted(expected_fields - actual_fields)}, "
-                    f"extra={sorted(actual_fields - expected_fields)}")
-            hints = get_type_hints(expected)
-            kwargs = {field.name: decode(value[field.name], hints[field.name])
-                      for field in fields(expected)}
-            return expected(**kwargs)
-        if expected in (str, int, bool):
-            if not isinstance(value, expected):
-                raise ValueError(f"expected {expected.__name__} in source-event field")
-        return value
-
-    result = decode(data, record_types["SourceEventBundle"])
-    if not isinstance(result, SourceEventBundle):
-        raise ValueError("source-event decoder returned the wrong root type")
-    return result
+    from src.hir.source_checkpoint import source_checkpoint_from_data
+    return cast(SourceEventBundle, source_checkpoint_from_data(data, SourceEventBundle))
 
 
 def source_token_dag_to_data(dag: SourceTokenDAG) -> dict[str, object]:
-    """Serialize a token DAG without erasing record or enum identities."""
-    def convert(value: object) -> object:
-        if isinstance(value, Enum):
-            return {"$enum": type(value).__name__, "value": value.value}
-        if is_dataclass(value):
-            return {
-                "$record": type(value).__name__,
-                **{field.name: convert(getattr(value, field.name))
-                   for field in fields(value)},
-            }
-        if isinstance(value, tuple):
-            return [convert(item) for item in value]
-        if value is None or isinstance(value, (str, int, float, bool)):
-            return value
-        raise TypeError(f"unsupported source-token-DAG value: {type(value).__name__}")
-
-    encoded = convert(dag)
-    if not isinstance(encoded, dict):
-        raise TypeError("source-token-DAG serializer produced a non-object")
-    return encoded
+    from src.hir.source_checkpoint import source_checkpoint_to_data
+    return source_checkpoint_to_data(dag)
 
 
 def source_token_dag_from_data(data: dict[str, object]) -> SourceTokenDAG:
-    """Decode the closed source token-DAG record/enum schema."""
-    import src.hir.semantic_values as semantic_values
-    from src.hir.semantic_values import GuardID
-    from src.hir.source_model import (
-        ArmID, GuardAtomRecord, GuardDomainSnapshot, GuardGroupRecord,
-        MacroEpochID, MacroExpansionArmID, NoSourceDiagnostic,
-        SourceMacroInvocation, SourceMacroInvocationRoot,
-        SourceAlternative, SourceSyntaxDiagnostic,
-        SourceChoice, SourceMacroCandidateDiagnostic, SourceToken,
-    )
-
-    record_types: dict[str, type] = {
-        cls.__name__: cls for cls in (
-            SourceTokenDAG, SourceToken, SourceChoice, SourceAlternative,
-            NoSourceDiagnostic, SourceSyntaxDiagnostic,
-            MacroEpochID, ArmID, MacroExpansionArmID,
-            SourceMacroInvocation, SourceMacroInvocationRoot,
-            SourceMacroCandidateDiagnostic, GuardDomainSnapshot,
-            GuardAtomRecord, GuardGroupRecord, GuardID,
-            semantic_values.SourceID, semantic_values.OriginID,
-            semantic_values.FileID, semantic_values.SourceSpan,
-            semantic_values.ExpansionID,
-        )
-    }
-    enum_types: dict[str, type[Enum]] = {}
-
-    def decode(value: object) -> object:
-        if isinstance(value, list):
-            return tuple(decode(item) for item in value)
-        if not isinstance(value, dict):
-            return value
-        record_name = value.get("$record")
-        if isinstance(record_name, str):
-            record_type = record_types.get(record_name)
-            if record_type is None:
-                raise ValueError(f"unregistered source token-DAG record {record_name}")
-            expected = {field.name for field in fields(record_type)}
-            actual = set(value) - {"$record"}
-            if actual != expected:
-                missing = sorted(expected - actual)
-                extra = sorted(actual - expected)
-                raise ValueError(
-                    f"malformed {record_name}: missing={missing}, extra={extra}")
-            kwargs = {key: decode(item) for key, item in value.items()
-                      if key != "$record"}
-            return record_type(**kwargs)
-        enum_name = value.get("$enum")
-        if isinstance(enum_name, str):
-            enum_type = enum_types.get(enum_name)
-            if enum_type is None:
-                raise ValueError(f"unregistered source token-DAG enum {enum_name}")
-            return enum_type(value.get("value"))
-        return {key: decode(item) for key, item in value.items()}
-
-    result = decode(data)
-    if not isinstance(result, SourceTokenDAG):
-        raise ValueError("serialized source token DAG has the wrong root record")
-    return result
+    from src.hir.source_checkpoint import source_checkpoint_from_data
+    return cast(SourceTokenDAG, source_checkpoint_from_data(data, SourceTokenDAG))
 
 
 def source_text_from_event_file_data(data: dict) -> str:
-    """Reconstruct physical source from the authoritative ordered event stream."""
-    if data.get("record") != "SourceFile":
-        raise ValueError("parse input is not a SourceFile event record")
-    pieces: list[str] = []
-    for event in data.get("events", ()):
-        if event.get("record") != "SourceEvent":
-            raise ValueError("malformed source event record")
-        payload = event.get("payload", {})
-        if payload.get("record") != "SourceTextEvent":
-            continue
-        for token in payload.get("tokens", ()):
-            if token.get("record") != "SourceToken":
-                raise ValueError("malformed source token record")
-            pieces.append(token["spelling"])
-    return "".join(pieces)
+    from src.hir.source_checkpoint import source_checkpoint_from_data
+    source_file = source_checkpoint_from_data(data, SourceFile)
+    return "".join(token.spelling for event in source_file.events
+                   if isinstance(event.payload, SourceTextEvent)
+                   for token in event.payload.tokens)
+
+
+def _event_file_bundle(source_file: SourceFile) -> SourceEventBundle:
+    """Project typed file events to the same canonical epoch delta authority."""
+    arena = GuardArena.from_snapshot(source_file.guard_domain)
+    slots: dict[str, tuple[GuardedMacroBinding, ...]] = {}
+    snapshots: list[MacroEpochSnapshot] = []
+    environment_origin: OriginID | None = None
+    for event in source_file.events:
+        payload = event.payload
+        if isinstance(payload, SourceMacroEnvironmentEvent):
+            environment_origin = event.origin
+            slots = initial_macro_slots(payload.candidates, event.origin, arena)
+            snapshots.append(MacroEpochSnapshot(event.macro_epoch, tuple(
+                GuardedMacroSlot(name, slots[name]) for name in sorted(slots))))
+        elif isinstance(payload, (SourceMacroDefineEvent, SourceMacroUndefEvent)):
+            if environment_origin is None:
+                raise ValueError("source event file has no root environment")
+            value: MacroBindingValue = (SourceMacroDefinitionValue(
+                event.origin, payload.form, payload.parameters, payload.replacement)
+                if isinstance(payload, SourceMacroDefineEvent) else UndefinedMacroValue(event.origin))
+            slots[payload.name] = updated_macro_slot(
+                slots.get(payload.name), environment_origin, payload.name, event.guard, value, arena)
+            snapshots.append(MacroEpochSnapshot(MacroEpochID(event.origin, event.macro_epoch.anchor),
+                (GuardedMacroSlot(payload.name, slots[payload.name]),)))
+    return SourceEventBundle(source_file.source_id, (source_file,), tuple(snapshots), (),
+                             source_file.guard_domain)
 
 
 def token_dag_from_source_file(
@@ -1234,8 +1071,8 @@ def token_dag_from_source_file(
             _source_file_uses_fixed_form(source_file)
             if fixed_form is None else fixed_form), fc=fc, fpp=fpp)
     return SourceTokenDAG(
-        SourceID(("source-file", *source_file.file_id.key)),
-        items, (), arena.snapshot())
+        source_file.source_id, items, (), arena.snapshot(),
+        _event_file_bundle(source_file), (), source_file.epoch_ids)
 
 
 def token_dag_from_source_bundle(
@@ -1244,7 +1081,7 @@ def token_dag_from_source_bundle(
 ) -> SourceTokenDAG:
     """Expand include edges into one guarded token DAG in source order."""
     if not bundle.files:
-        return SourceTokenDAG(bundle.source_id, (), (), bundle.guard_domain)
+        return SourceTokenDAG(bundle.source_id, (), (), bundle.guard_domain, bundle)
     arena = GuardArena.from_snapshot(bundle.guard_domain)
     files = {source_file.file_id: source_file for source_file in bundle.files}
     flattened: list[SourceEvent | _IncludeBoundary] = []
@@ -1276,7 +1113,7 @@ def token_dag_from_source_bundle(
             flattened.append(event)
 
     visit(bundle.files[0].file_id)
-    snapshots = {snapshot.epoch_id: snapshot for snapshot in bundle.macro_epochs}
+    snapshots = SourceMacroEnvironmentIndex(bundle.macro_epochs)
     environment = next((event.payload for event in bundle.files[0].events
                         if isinstance(event.payload, SourceMacroEnvironmentEvent)), None)
     candidates = environment.candidates if environment is not None else ()
@@ -1294,7 +1131,8 @@ def token_dag_from_source_bundle(
             _source_file_uses_fixed_form(bundle.files[0])
             if fixed_form is None else fixed_form), fc=fc, fpp=fpp)
     return SourceTokenDAG(bundle.source_id, items, tuple(diagnostics),
-                          arena.snapshot(), tuple(invocations))
+                          arena.snapshot(), bundle, tuple(invocations),
+                          tuple(snapshot.epoch_id for snapshot in bundle.macro_epochs))
 
 
 def _source_file_uses_fixed_form(source_file: SourceFile) -> bool:
@@ -1935,7 +1773,7 @@ def _normalize_expanded_source_items(
 
 def _token_dag_from_events(
     events: tuple[SourceEvent | _IncludeBoundary, ...],
-    snapshots: dict[MacroEpochID, MacroEpochSnapshot] | None = None,
+    snapshots: SourceMacroEnvironmentIndex | None = None,
     diagnostics: list[SourceMacroCandidateDiagnostic] | None = None,
     candidate_names: set[str] | None = None,
     candidate_universe_complete: bool = False,
@@ -2024,7 +1862,7 @@ def _token_dag_from_events(
             output_stack[-1].extend(tokens)
         else:
             output_stack[-1].extend(_expand_macro_tokens(
-                tokens, event.guard, snapshots.get(event.macro_epoch),
+                tokens, event.guard, snapshots,
                 diagnostics, candidate_names,
                 candidate_universe_complete, arena, invocations,
                 SourceMacroInvocationRoot(event.origin)))
@@ -2121,7 +1959,7 @@ def macro_binding_replacement(
 
 def _expand_macro_tokens(
     tokens: tuple[SourceToken, ...], guard: GuardID,
-    snapshot: MacroEpochSnapshot | None,
+    snapshot: SourceMacroEnvironmentIndex | None,
     diagnostics: list[SourceMacroCandidateDiagnostic] | None = None,
     candidate_names: set[str] | None = None,
     candidate_universe_complete: bool = False,
@@ -2134,7 +1972,6 @@ def _expand_macro_tokens(
         return tokens
     if arena is None:
         raise ValueError("macro expansion requires the token-DAG GuardArena")
-    slots = {slot.name: slot.bindings for slot in snapshot.slots}
     candidate_names = candidate_names or set()
 
 
@@ -2152,7 +1989,7 @@ def _expand_macro_tokens(
         for index, token in enumerate(items):
             if not re.fullmatch(r"[A-Za-z_]\w*", token.spelling):
                 continue
-            bindings = slots.get(token.spelling)
+            bindings = snapshot.lookup(token.macro_epoch, token.spelling)
             if not bindings:
                 if (not candidate_universe_complete
                         and _is_declaration_prefix_macro(items, index)

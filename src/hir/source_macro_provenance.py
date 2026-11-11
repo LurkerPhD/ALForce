@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 
 from src.hir.guards import GuardArena, Proof
+from src.hir.source_epochs import SourceMacroEnvironmentIndex, validate_file_epoch_order
 from src.hir.semantic_values import GuardID, OriginID
 from src.hir.source_event_builder import (
     initial_macro_slots, macro_binding_replacement, updated_macro_slot,
@@ -29,6 +30,7 @@ def macro_invocation_key(arm: MacroExpansionArmID) -> _InvocationKey:
 def validate_macro_invocations(
     files: tuple[SourceFile, ...], epochs: tuple[MacroEpochSnapshot, ...],
     invocations: tuple[SourceMacroInvocation, ...], arena: GuardArena,
+    token_epochs: dict[OriginID, MacroEpochID] | None = None,
 ) -> dict[_InvocationKey, dict[MacroExpansionArmID, GuardID]]:
     """Derive arm guards without reading any projected syntax-choice guards.
 
@@ -43,6 +45,15 @@ def validate_macro_invocations(
               if isinstance(event.payload, SourceTextEvent)
               and not next((token.spelling.strip() for token in event.payload.tokens
                             if token.spelling.strip()), "").startswith("#")}
+    if token_epochs is not None:
+        for file in files:
+            for event in file.events:
+                payload = event.payload
+                tokens = payload.tokens if isinstance(payload, SourceTextEvent) else (
+                    (*payload.parameters, *payload.replacement)
+                    if isinstance(payload, SourceMacroDefineEvent) else ())
+                for token in tokens:
+                    token_epochs[token.origin] = token.macro_epoch
     records: dict[tuple[OriginID, str], SourceMacroInvocation] = {}
     for invocation in invocations:
         key = (invocation.invocation_origin, invocation.macro_name)
@@ -89,17 +100,13 @@ def validate_macro_invocations(
         token = tokens[offset]
         if token.spelling in stack:
             raise ValueError("macro invocation violates recursive rescan exclusion")
-        snapshot = snapshots.get(token.macro_epoch)
-        if snapshot is None:
+        if not snapshots.contains(token.macro_epoch):
             raise ValueError("macro invocation has no canonical epoch snapshot")
-        slots = {slot.name: slot for slot in snapshot.slots}
-        if len(slots) != len(snapshot.slots):
-            raise ValueError("macro epoch repeats a slot name")
-        slot = slots.get(token.spelling)
-        if slot is None:
+        bindings = snapshots.lookup(token.macro_epoch, token.spelling)
+        if bindings is None:
             raise ValueError("macro invocation name has no canonical epoch binding")
         expected: dict[MacroExpansionArmID, GuardID] = {}
-        for ordinal, binding in enumerate(slot.bindings):
+        for ordinal, binding in enumerate(bindings):
             guard = arena.and_(active_guard, binding.guard)
             if arena.satisfiable(guard) is Proof.NO:
                 continue
@@ -109,6 +116,9 @@ def validate_macro_invocations(
             arm_id = MacroExpansionArmID(token.origin, token.macro_epoch,
                                          token.spelling, ordinal)
             expected[arm_id] = guard
+            if token_epochs is not None:
+                for replacement_token in projected.tokens:
+                    token_epochs[replacement_token.origin] = replacement_token.macro_epoch
             if not isinstance(binding.value, (
                     UndefinedMacroValue, ExternalMacroUndefinedValue, UnknownMacroValue)):
                 replacements[arm_id] = projected.tokens
@@ -159,19 +169,24 @@ def _ordered_events(files: tuple[SourceFile, ...]) -> Iterator[SourceEvent]:
 def _validate_macro_epochs(
     files: tuple[SourceFile, ...], epochs: tuple[MacroEpochSnapshot, ...],
     arena: GuardArena,
-) -> dict[MacroEpochID, MacroEpochSnapshot]:
+) -> SourceMacroEnvironmentIndex:
     """Check snapshots and event epochs against ordered typed macro updates."""
+    for file in files:
+        validate_file_epoch_order(file)
+    entries = {entry.expansion_id: entry.entry_epoch for file in files
+               for entry in file.expansion_entries}
+    entered: set = set()
+    index = SourceMacroEnvironmentIndex(epochs)
     snapshots = {snapshot.epoch_id: snapshot for snapshot in epochs}
-    if len(snapshots) != len(epochs):
-        raise ValueError("macro provenance repeats an epoch identity")
     slots: dict[str, tuple[GuardedMacroBinding, ...]] = {}
     current: MacroEpochID | None = None
     environment_origin: OriginID | None = None
     expected_epochs: list[MacroEpochID] = []
 
-    def check_snapshot(epoch: MacroEpochID) -> None:
+    def check_snapshot(epoch: MacroEpochID, changed_name: str | None = None) -> None:
+        names = sorted(slots) if changed_name is None else (changed_name,)
         expected = MacroEpochSnapshot(epoch, tuple(
-            GuardedMacroSlot(name, slots[name]) for name in sorted(slots)))
+            GuardedMacroSlot(name, slots[name]) for name in names))
         if snapshots.get(epoch) != expected:
             raise ValueError("macro epoch snapshot differs from ordered source bindings")
         expected_epochs.append(epoch)
@@ -185,6 +200,10 @@ def _validate_macro_epochs(
             current = MacroEpochID(environment_origin, None)
             slots = initial_macro_slots(payload.candidates, environment_origin, arena)
             check_snapshot(current)
+        if event.origin.expansion_id not in entered:
+            if entries.get(event.origin.expansion_id) != current:
+                raise ValueError("source expansion entry differs from ordered include context")
+            entered.add(event.origin.expansion_id)
         if current is None or event.macro_epoch != current:
             raise ValueError("macro source event has an incorrect ordered epoch")
         if isinstance(payload, SourceTextEvent) and any(
@@ -199,8 +218,8 @@ def _validate_macro_epochs(
             slots[payload.name] = updated_macro_slot(
                 slots.get(payload.name), environment_origin, payload.name,
                 event.guard, definition, arena)
-            current = MacroEpochID(event.origin, current)
-            check_snapshot(current)
+            current = MacroEpochID(event.origin, current.anchor)
+            check_snapshot(current, payload.name)
     if tuple(expected_epochs) != tuple(snapshot.epoch_id for snapshot in epochs):
         raise ValueError("macro epoch inventory differs from ordered source events")
-    return snapshots
+    return index

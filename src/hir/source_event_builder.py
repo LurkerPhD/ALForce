@@ -404,7 +404,7 @@ def build_source_event_file(
         events.append(SourceEvent(origin, active_guard(), epoch,
                                   SourceTextEvent(tokens)))
 
-    return SourceFile(file_id, tuple(origins), (), tuple(events))
+    return SourceFile(file_id, tuple(origins), (), tuple(events), arena.snapshot())
 
 
 class _MutableSourceFile:
@@ -929,9 +929,10 @@ def build_source_event_bundle(
         state.diagnostics.append(SourceEventDiagnostic(
             frame.origin, "SOURCE_CONDITIONAL_UNTERMINATED",
             "conditional group has no matching #endif"))
+    guard_domain = state.arena.snapshot()
     files = tuple(
         SourceFile(file_id, tuple(state.files[file_id].origins), (),
-                   tuple(state.files[file_id].events))
+                   tuple(state.files[file_id].events), guard_domain)
         for file_id in state.file_order
     )
     identity = hashlib.sha256(repr((
@@ -941,7 +942,7 @@ def build_source_event_bundle(
     )).encode("utf-8")).hexdigest()
     return SourceEventBundle(
         SourceID((identity,)), files, tuple(state.macro_epochs),
-        tuple(state.diagnostics))
+        tuple(state.diagnostics), guard_domain)
 
 
 def source_event_file_to_data(source_file: SourceFile) -> dict:
@@ -989,15 +990,18 @@ def source_text_from_event_file_data(data: dict) -> str:
 
 def token_dag_from_source_file(source_file: SourceFile) -> SourceTokenDAG:
     """Turn conditional source events into a shared-suffix token DAG."""
+    arena = GuardArena.from_snapshot(source_file.guard_domain)
+    items = _token_dag_from_events(source_file.events, arena=arena)
     return SourceTokenDAG(
         SourceID(("source-file", *source_file.file_id.key)),
-        _token_dag_from_events(source_file.events), ())
+        items, (), arena.snapshot())
 
 
 def token_dag_from_source_bundle(bundle: SourceEventBundle) -> SourceTokenDAG:
     """Expand include edges into one guarded token DAG in source order."""
     if not bundle.files:
-        return SourceTokenDAG(bundle.source_id, (), ())
+        return SourceTokenDAG(bundle.source_id, (), (), bundle.guard_domain)
+    arena = GuardArena.from_snapshot(bundle.guard_domain)
     files = {source_file.file_id: source_file for source_file in bundle.files}
     flattened: list[SourceEvent] = []
 
@@ -1031,8 +1035,9 @@ def token_dag_from_source_bundle(bundle: SourceEventBundle) -> SourceTokenDAG:
     diagnostics: list[SourceMacroCandidateDiagnostic] = []
     items = _token_dag_from_events(
         tuple(flattened), snapshots, diagnostics, candidate_names,
-        candidate_universe_complete)
-    return SourceTokenDAG(bundle.source_id, items, tuple(diagnostics))
+        candidate_universe_complete, arena)
+    return SourceTokenDAG(bundle.source_id, items, tuple(diagnostics),
+                          arena.snapshot())
 
 
 def _token_dag_from_events(
@@ -1041,7 +1046,10 @@ def _token_dag_from_events(
     diagnostics: list[SourceMacroCandidateDiagnostic] | None = None,
     candidate_names: set[str] | None = None,
     candidate_universe_complete: bool = False,
+    arena: GuardArena | None = None,
 ) -> tuple[SourceItem, ...]:
+    if arena is None:
+        raise ValueError("token-DAG construction requires an authoritative GuardArena")
     output: list[SourceItem] = []
     output_stack: list[list[SourceItem]] = [output]
     choice_stack: list[dict[str, object]] = []
@@ -1116,7 +1124,7 @@ def _token_dag_from_events(
             output_stack[-1].extend(_expand_macro_tokens(
                 tokens, event.guard, snapshots.get(event.macro_epoch),
                 diagnostics, candidate_names,
-                candidate_universe_complete))
+                candidate_universe_complete, arena))
 
     if choice_stack:
         raise ValueError("unterminated conditional source group")
@@ -1129,13 +1137,15 @@ def _expand_macro_tokens(
     diagnostics: list[SourceMacroCandidateDiagnostic] | None = None,
     candidate_names: set[str] | None = None,
     candidate_universe_complete: bool = False,
+    arena: GuardArena | None = None,
 ) -> tuple[SourceItem, ...]:
     """Expand guarded macro definitions without selecting a build variant."""
     if snapshot is None:
         return tokens
+    if arena is None:
+        raise ValueError("macro expansion requires the token-DAG GuardArena")
     slots = {slot.name: slot.bindings for slot in snapshot.slots}
     candidate_names = candidate_names or set()
-    guard_arena = GuardArena()
 
     def invoke(tokens_to_scan: tuple[SourceToken, ...], start: int
                ) -> tuple[int, tuple[tuple[SourceToken, ...], ...]] | None:
@@ -1201,7 +1211,7 @@ def _expand_macro_tokens(
                 continue
             alternatives: list[tuple[SourceAlternative, int]] = []
             for ordinal, binding in enumerate(bindings):
-                branch_guard = guard_arena.and_(active_guard, binding.guard)
+                branch_guard = arena.and_(active_guard, binding.guard)
                 value = binding.value
                 replacement: tuple[SourceToken, ...]
                 if isinstance(value, (

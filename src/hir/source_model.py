@@ -361,6 +361,7 @@ class SourceFile:
     origins: tuple[OriginID, ...]
     root_nodes: tuple[NodeID, ...]
     events: tuple[SourceEvent, ...]
+    guard_domain: GuardDomainSnapshot
 
 
 @dataclass(frozen=True, slots=True)
@@ -378,11 +379,38 @@ class SourceEventDiagnostic:
 
 
 @dataclass(frozen=True, slots=True)
+class GuardAtomRecord:
+    key: str
+    source_key: tuple[str | int, ...]
+    epoch_key: tuple[str | int, ...]
+    tokens: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class GuardGroupRecord:
+    key: str
+    arm_guards: tuple[GuardID, ...]
+    complete: bool
+
+
+@dataclass(frozen=True, slots=True)
+class GuardDomainSnapshot:
+    """Immutable proof context required to interpret serialized GuardIDs."""
+
+    max_atoms: int
+    atoms: tuple[GuardAtomRecord, ...]
+    groups: tuple[GuardGroupRecord, ...]
+    constraints: tuple[GuardID, ...]
+    unknowns: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class SourceEventBundle:
     source_id: SourceID
     files: tuple[SourceFile, ...]
     macro_epochs: tuple[MacroEpochSnapshot, ...]
     diagnostics: tuple[SourceEventDiagnostic, ...]
+    guard_domain: GuardDomainSnapshot
 
 
 @dataclass(frozen=True, slots=True)
@@ -399,6 +427,7 @@ class SourceTokenDAG:
     source_id: SourceID
     items: tuple[SourceItem, ...]
     diagnostics: tuple[SourceMacroCandidateDiagnostic, ...]
+    guard_domain: GuardDomainSnapshot
 
 
 SOURCE_NODE_REGISTRY = MappingProxyType({

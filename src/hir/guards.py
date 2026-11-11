@@ -12,6 +12,9 @@ from enum import Enum
 from typing import Mapping
 
 from src.hir.semantic_values import GuardExpressionPart, GuardID
+from src.hir.source_model import (
+    GuardAtomRecord, GuardDomainSnapshot, GuardGroupRecord,
+)
 
 
 class Proof(Enum):
@@ -33,6 +36,47 @@ class GuardGroup:
     key: str
     arm_guards: tuple[GuardID, ...]
     complete: bool
+
+
+def guard_domain_from_data(data: Mapping[str, object]) -> GuardDomainSnapshot:
+    """Restore a guard snapshot serialized with source-event records."""
+    def tuple_tree(value: object) -> object:
+        if isinstance(value, list):
+            return tuple(tuple_tree(item) for item in value)
+        return value
+
+    def guard(value: object) -> GuardID:
+        if isinstance(value, Mapping):
+            value = value["expression_key"]
+        tree = tuple_tree(value)
+        if not isinstance(tree, tuple):
+            raise ValueError("serialized GuardID expression_key must be a tuple")
+        return GuardID(tree)
+
+    max_atoms = data["max_atoms"]
+    atoms_data = data["atoms"]
+    groups_data = data["groups"]
+    constraints_data = data["constraints"]
+    unknowns_data = data["unknowns"]
+    if (not isinstance(max_atoms, int) or not isinstance(atoms_data, list)
+            or not isinstance(groups_data, list)
+            or not isinstance(constraints_data, list)
+            or not isinstance(unknowns_data, list)):
+        raise ValueError("malformed serialized GuardDomainSnapshot")
+    atoms = tuple(GuardAtomRecord(
+        str(item["key"]), tuple(item["source_key"]),
+        tuple(item["epoch_key"]), tuple(item["tokens"]))
+        for item in atoms_data if isinstance(item, Mapping))
+    groups = tuple(GuardGroupRecord(
+        str(item["key"]), tuple(guard(value) for value in item["arm_guards"]),
+        bool(item["complete"]))
+        for item in groups_data if isinstance(item, Mapping))
+    if len(atoms) != len(atoms_data) or len(groups) != len(groups_data):
+        raise ValueError("malformed guard atom/group record")
+    return GuardDomainSnapshot(
+        max_atoms, atoms, groups,
+        tuple(guard(value) for value in constraints_data),
+        tuple(str(value) for value in unknowns_data))
 
 
 _TRUE = GuardID(("bool", 1))
@@ -65,6 +109,34 @@ class GuardArena:
         self._groups: dict[str, GuardGroup] = {}
         self._constraints: list[GuardID] = []
         self._unknowns: set[str] = set()
+
+    @classmethod
+    def from_snapshot(cls, snapshot: GuardDomainSnapshot) -> GuardArena:
+        """Create an independent mutable proof arena from an immutable domain."""
+        arena = cls(snapshot.max_atoms)
+        arena._atoms = {
+            atom.key: GuardAtom(atom.key, atom.source_key, atom.epoch_key, atom.tokens)
+            for atom in snapshot.atoms
+        }
+        arena._groups = {
+            group.key: GuardGroup(group.key, group.arm_guards, group.complete)
+            for group in snapshot.groups
+        }
+        arena._constraints = list(snapshot.constraints)
+        arena._unknowns = set(snapshot.unknowns)
+        return arena
+
+    def snapshot(self) -> GuardDomainSnapshot:
+        """Export all proof state as immutable, deterministic source data."""
+        return GuardDomainSnapshot(
+            self.max_atoms,
+            tuple(GuardAtomRecord(atom.key, atom.source_key, atom.epoch_key, atom.tokens)
+                  for _key, atom in sorted(self._atoms.items())),
+            tuple(GuardGroupRecord(group.key, group.arm_guards, group.complete)
+                  for _key, group in sorted(self._groups.items())),
+            tuple(sorted(set(self._constraints), key=repr)),
+            tuple(sorted(self._unknowns)),
+        )
 
     @staticmethod
     def true() -> GuardID:

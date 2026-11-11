@@ -38,7 +38,28 @@ class MacroExpansionArmID:
     alternative_ordinal: int
 
 
+def macro_expansion_choice_key(
+    origin: OriginID, macro_name: str,
+) -> tuple[str | int, ...]:
+    return ("macro-expansion", repr(origin), macro_name)
+
+
 SourceAlternativeID = ArmID | MacroExpansionArmID
+
+
+@dataclass(frozen=True, slots=True)
+class SourceMacroInvocationRoot:
+    event_origin: OriginID
+
+
+@dataclass(frozen=True, slots=True)
+class SourceMacroInvocation:
+    """One rescan position, anchored to a source event or parent replacement."""
+
+    invocation_origin: OriginID
+    macro_name: str
+    context: SourceMacroInvocationRoot | MacroExpansionArmID
+    token_offset: int
 
 
 class ConditionalArmKind(Enum):
@@ -727,6 +748,7 @@ class SourceProgram:
     macro_epochs: tuple[MacroEpochSnapshot, ...]
     diagnostics: tuple[SourceEventDiagnostic, ...]
     guard_domain: GuardDomainSnapshot
+    macro_invocations: tuple[SourceMacroInvocation, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -786,6 +808,7 @@ class SourceTokenDAG:
     items: tuple[SourceItem, ...]
     diagnostics: tuple[SourceMacroCandidateDiagnostic, ...]
     guard_domain: GuardDomainSnapshot
+    macro_invocations: tuple[SourceMacroInvocation, ...] = ()
 
 
 SOURCE_NODE_REGISTRY = MappingProxyType({

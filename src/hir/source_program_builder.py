@@ -9,6 +9,9 @@ from typing import Any, Iterable, Mapping, cast
 from src.ast_nodes import ASTNode
 from src.hir.semantic_values import FileID, GuardID, NodeID, OriginID, SourceID
 from src.hir.guards import GuardArena, Proof
+from src.hir.source_macro_provenance import (
+    macro_invocation_key, validate_macro_invocations,
+)
 from src.hir.source_model import (
     ActualKeywordToken, ExpressionActual, NoActualKeyword,
     ArmID, GuardDomainSnapshot, MacroExpansionArmID, PercentValueActual,
@@ -22,7 +25,7 @@ from src.hir.source_model import (
     SourceSequenceValue, SourceSyntaxClass,
     SourceGuardedOrdinal, SourceGuardedOrdinalTerm,
     SourceActualValue,
-    source_field_value_choice_path,
+    source_field_value_choice_path, macro_expansion_choice_key,
     source_dummy_argument_path,
     SourceUnitBodyAlternativePhase, SourceUnitBodyItem,
     SourceUnitBodyPhase, SourceUnitBodySyntax,
@@ -566,7 +569,8 @@ def build_source_program(
                   for source_file in bundle.files)
     program = SourceProgram(
         bundle.source_id, tuple(files), tuple(nodes.values()),
-        bundle.macro_epochs, bundle.diagnostics, bundle.guard_domain)
+        bundle.macro_epochs, bundle.diagnostics, bundle.guard_domain,
+        dag.macro_invocations)
     validate_source_program(program, syntax.guard_domain)
     return program
 
@@ -849,6 +853,8 @@ def validate_source_program(program: SourceProgram, guard_domain: GuardDomainSna
     field_value_ids: list[NodeID] = []
     visited_actual_nodes: set[NodeID] = set()
     arena = GuardArena.from_snapshot(guard_domain)
+    macro_arms = validate_macro_invocations(
+        program.files, program.macro_epochs, program.macro_invocations, arena)
     conditional_arms: dict[OriginID, list[tuple[ArmID, GuardID]]] = {}
     for source_file in program.files:
         for event in source_file.events:
@@ -874,9 +880,6 @@ def validate_source_program(program: SourceProgram, guard_domain: GuardDomainSna
                     raise ValueError("call actual source ordinals are not contiguous")
             for item in source_field.items:
                 _validate_syntax_value(item, node_map, arena)
-                for choice in _field_value_choices(item):
-                    _validate_field_choice_provenance(
-                        choice, conditional_arms, arena)
                 field_value_ids.extend(_source_field_identity_ids(item))
             if (source_field.field_key == ("params",)
                     and node.syntax_class in (SourceSyntaxClass.SUBROUTINE,
@@ -904,6 +907,55 @@ def validate_source_program(program: SourceProgram, guard_domain: GuardDomainSna
                 raise ValueError(
                     "SourceFile root item is stored under the wrong source-file owner")
             _validate_root_item(root_item, node_map, arena)
+
+    visited_provenance: set[tuple[NodeID, GuardID]] = set()
+
+    def validate_provenance(value: SourceSyntaxValue, inherited_guard: GuardID) -> None:
+        if isinstance(value, SourceChild):
+            key = (value.node_id, inherited_guard)
+            if key in visited_provenance:
+                return
+            visited_provenance.add(key)
+            node = node_map[value.node_id]
+            if arena.equivalent(node.source_guard, inherited_guard) is not Proof.YES:
+                raise ValueError("source node guard differs from its independent syntax context")
+            for field in node.fields:
+                for item in field.items:
+                    validate_provenance(item, inherited_guard)
+        elif isinstance(value, (SourceFieldValueChoice, SourceChoice)):
+            _validate_field_choice_provenance(
+                value, conditional_arms, macro_arms, inherited_guard, arena)
+            for alternative in value.alternatives:
+                if isinstance(value, SourceFieldValueChoice):
+                    assert isinstance(alternative, SourceFieldValueAlternative)
+                    validate_provenance(alternative.value, alternative.guard)
+                else:
+                    assert isinstance(alternative, SourceAlternative)
+                    for item in alternative.items:
+                        if isinstance(item, (SourceChild, SourceChoice)):
+                            validate_provenance(item, alternative.guard)
+        elif isinstance(value, SourceDummyArgument):
+            if arena.equivalent(value.source_guard, inherited_guard) is not Proof.YES:
+                raise ValueError(
+                    "dummy argument guard differs from its independent syntax context")
+            validate_provenance(value.value, inherited_guard)
+        elif isinstance(value, SourceSequenceValue):
+            for item in value.items:
+                validate_provenance(item, inherited_guard)
+        elif isinstance(value, SourceMappingValue):
+            for entry in value.entries:
+                validate_provenance(entry.value, inherited_guard)
+        elif isinstance(value, SourceUnitBodySyntax):
+            for ordered in value.source_order:
+                validate_provenance(ordered.child, inherited_guard)
+        elif isinstance(value, SourceActual):
+            validate_provenance(SourceChild(value.value.expression_node), inherited_guard)
+
+    for file in program.files:
+        for root in file.root_items:
+            validate_provenance(root, arena.true())
+    if {node_id for node_id, _guard in visited_provenance} != set(node_map):
+        raise ValueError("SourceProgram has source nodes outside independent syntax roots")
 
 
 def _field_value_choices(value: SourceSyntaxValue) -> Iterable[SourceFieldValueChoice]:
@@ -1009,14 +1061,15 @@ def _alt_return_count_profile(
 
 
 def _validate_field_choice_provenance(
-    choice: SourceFieldValueChoice,
+    choice: SourceFieldValueChoice | SourceChoice,
     conditional_arms: Mapping[OriginID, list[tuple[ArmID, GuardID]]],
-    arena: GuardArena,
+    macro_arms: Mapping[tuple, dict[MacroExpansionArmID, GuardID]],
+    inherited_guard: GuardID, arena: GuardArena,
 ) -> None:
     arm_ids = tuple(arm.arm_id for arm in choice.alternatives)
     if arm_ids and all(isinstance(arm_id, ArmID) for arm_id in arm_ids):
         owner = arm_ids[0].conditional_origin
-        if choice.origin != owner or any(
+        if (isinstance(choice, SourceFieldValueChoice) and choice.origin != owner) or any(
                 arm_id.conditional_origin != owner
                 for arm_id in arm_ids if isinstance(arm_id, ArmID)):
             raise ValueError("field-value choice has inconsistent conditional owner")
@@ -1042,14 +1095,34 @@ def _validate_field_choice_provenance(
         return
     if arm_ids and all(isinstance(arm_id, MacroExpansionArmID)
                        for arm_id in arm_ids):
-        if any(arm_id.invocation_origin != choice.origin
-               for arm_id in arm_ids
-               if isinstance(arm_id, MacroExpansionArmID)):
+        if isinstance(choice, SourceFieldValueChoice) and any(
+                arm_id.invocation_origin != choice.origin
+                for arm_id in arm_ids
+                if isinstance(arm_id, MacroExpansionArmID)):
             raise ValueError("field-value macro arms have a different invocation owner")
-        source_domain = arena.or_(*(alternative.guard
-                                    for alternative in choice.alternatives))
+        first = arm_ids[0]
+        assert isinstance(first, MacroExpansionArmID)
+        if choice.continuation_key != macro_expansion_choice_key(
+                first.invocation_origin, first.macro_name):
+            raise ValueError("macro choice continuation differs from its invocation identity")
+        invocation_key = macro_invocation_key(first)
+        canonical = macro_arms.get(invocation_key)
+        if canonical is None:
+            raise ValueError("field-value macro choice has no independent invocation evidence")
+        expected = {
+            arm_id: arena.and_(guard, inherited_guard)
+            for arm_id, guard in canonical.items()
+            if arena.satisfiable(arena.and_(guard, inherited_guard)) is not Proof.NO
+        }
+        if arm_ids != tuple(expected):
+            raise ValueError("field-value macro arms differ from canonical epoch bindings")
+        source_domain = arena.or_(*expected.values())
         if arena.equivalent(choice.source_guard, source_domain) is not Proof.YES:
-            raise ValueError("field-value macro arms do not cover their source domain")
+            raise ValueError("field-value macro domain differs from independent invocation domain")
+        for alternative in choice.alternatives:
+            assert isinstance(alternative.arm_id, MacroExpansionArmID)
+            if arena.equivalent(alternative.guard, expected[alternative.arm_id]) is not Proof.YES:
+                raise ValueError("field-value macro arm guard differs from canonical epoch binding")
         return
     raise ValueError("field-value choice mixes source arm identity kinds")
 
@@ -1495,6 +1568,7 @@ def source_program_from_data(data: dict[str, object]) -> SourceProgram:
         "ExternalMacroDefinitionValue", "ExternalMacroUndefinedValue", "UndefinedMacroValue",
         "UnknownMacroValue", "ExternalMacroCandidate", "ExternalMacroCandidateSet",
         "MacroCandidateID", "MacroCandidateSetID", "ArmID", "MacroExpansionArmID",
+        "MacroEpochID", "SourceMacroInvocation", "SourceMacroInvocationRoot",
     )
     semantic_names = ("SourceID", "FileID", "OriginID", "SourceSpan", "ExpansionID", "GuardID", "NodeID")
     record_types: dict[str, type] = {}

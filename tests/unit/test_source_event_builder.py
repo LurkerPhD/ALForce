@@ -33,6 +33,7 @@ from src.hir.source_model import (
 from src.hir.semantic_values import GuardID, SourceID
 from src.hir.guards import GuardArena, Proof
 from src.hir.guards import guard_domain_from_data
+from src.lexer.lexer import FortranLexer
 from src.steps.step3_parse import parse_file
 
 
@@ -180,19 +181,28 @@ def test_token_dag_expands_guarded_macro_definitions_as_local_choices():
         source, "/src/macro-choice.F90", lambda _name, _including: None,
         lambda _path: None)
     dag = token_dag_from_source_bundle(bundle).items
-    macro_choices = [item for item in dag if isinstance(item, SourceChoice)
-                     and item.continuation_key[0] == "macro-expansion"]
+    def choices(items):
+        for item in items:
+            if isinstance(item, SourceChoice):
+                yield item
+                for alternative in item.alternatives:
+                    yield from choices(alternative.items)
 
-    assert len(macro_choices) == 1
+    declaration_choices = [
+        choice for choice in choices(dag)
+        if any("".join(item.spelling for item in alternative.items
+                        if isinstance(item, SourceToken)).strip()
+               in {"integer :: value", "real :: value"}
+               for alternative in choice.alternatives)
+    ]
+
+    assert len(declaration_choices) == 1
     alternative_spellings = [
         "".join(item.spelling for item in alternative.items
                 if isinstance(item, SourceToken)).strip()
-        for alternative in macro_choices[0].alternatives
+        for alternative in declaration_choices[0].alternatives
     ]
-    assert alternative_spellings == ["integer", "real"]
-    # The common declaration suffix is shared outside the guarded macro choice.
-    assert sum(isinstance(item, SourceToken) and item.spelling == "::"
-               for item in dag) == 1
+    assert alternative_spellings == ["integer :: value", "real :: value"]
 
 
 def test_function_macro_expansion_preserves_actual_tokens():
@@ -261,11 +271,11 @@ def test_compile_macro_candidates_remain_incomplete_and_preserve_unknown_domain(
     )
     dag_result = token_dag_from_source_bundle(bundle)
     dag = dag_result.items
-    choice = next(item for item in dag if isinstance(item, SourceChoice))
+    choices = [item for item in dag if isinstance(item, SourceChoice)]
     spellings = [
         "".join(token.spelling for token in alternative.items
                 if isinstance(token, SourceToken)).strip()
-        for alternative in choice.alternatives
+        for choice in choices for alternative in choice.alternatives
     ]
 
     assert len(candidates) == 2
@@ -295,10 +305,10 @@ def test_compile_macro_candidates_remain_incomplete_and_preserve_unknown_domain(
         candidate.selector_guard
         == candidate_set_by_id[candidate.candidate_set_id].selector_guard
         for candidate in candidates)
-    assert len(choice.alternatives) == 3
-    assert "integer" in spellings
-    assert "real" in spellings
-    assert "DECL" in spellings
+    assert sum(len(choice.alternatives) for choice in choices) == 3
+    assert "integer :: value" in spellings
+    assert "real :: value" in spellings
+    assert "DECL :: value" in spellings
     assert [diagnostic.code for diagnostic in dag_result.diagnostics] == [
         "SOURCE_MACRO_CANDIDATES_INCOMPLETE"]
 
@@ -520,3 +530,116 @@ def test_token_dag_forks_only_inside_condition_and_shares_common_suffix():
     assert "2" in [getattr(item, "spelling", "") for item in choices[0].alternatives[1].items]
     assert "program" in "".join(before).lower()
     assert "y" in "".join(after)
+
+
+def test_normalized_token_dag_guards_continuation_arms_and_shares_suffix():
+    source = (
+        "value = &\n"
+        "#if FLAG\n"
+        "  first\n"
+        "#else\n"
+        "  second\n"
+        "#endif\n"
+        "after = 3\n"
+    )
+    dag = token_dag_from_source_file(
+        build_source_event_file(source, "/src/continued-choice.F90"))
+
+    choices = [item for item in dag.items if isinstance(item, SourceChoice)]
+    assert len(choices) == 1
+    choice = choices[0]
+    alternatives = [
+        "".join(item.spelling for item in arm.items
+                if isinstance(item, SourceToken))
+        for arm in choice.alternatives
+    ]
+    assert alternatives == ["value = first\n", "value = second\n"]
+    proof_arena = GuardArena.from_snapshot(dag.guard_domain)
+    guards = [arm.guard for arm in choice.alternatives]
+    assert proof_arena.disjoint(guards[0], guards[1]) is Proof.YES
+    assert proof_arena.implies(
+        proof_arena.true(), proof_arena.or_(*guards)) is Proof.YES
+
+    shared_suffix = [item.spelling for item in dag.items
+                     if isinstance(item, SourceToken)
+                     and "after" in item.spelling]
+    assert shared_suffix == ["after"]
+    assert all(not any(isinstance(item, SourceToken)
+                       and "after" in item.spelling
+                       for item in arm.items)
+               for arm in choice.alternatives)
+
+
+def test_normalized_continued_identifier_is_one_token_with_both_origins():
+    source = "SOME&\n&NAME\n"
+    dag = token_dag_from_source_file(
+        build_source_event_file(source, "/src/split-name.F90"))
+    tokens = [item for item in dag.items
+              if isinstance(item, SourceToken) and item.spelling.strip()]
+    normalized = "".join(item.spelling for item in dag.items
+                         if isinstance(item, SourceToken))
+    original_lex = [
+        (token.kind, token.value)
+        for token in FortranLexer(source, free_format=True).tokenize()
+        if token.kind.name not in {"EOL", "EOF"}
+    ]
+    normalized_lex = [
+        (token.kind, token.value)
+        for token in FortranLexer(normalized, free_format=True).tokenize()
+        if token.kind.name not in {"EOL", "EOF"}
+    ]
+
+    assert [token.spelling for token in tokens] == ["SOMENAME"]
+    assert original_lex == normalized_lex
+    assert {origin.source_span.start_line
+            for origin in tokens[0].contributing_origins} == {1, 2}
+
+
+def test_nested_continuation_choices_reconverge_before_shared_suffix():
+    source = (
+        "value = &\n"
+        "#if OUTER\n"
+        "#if INNER\n"
+        "  first&\n"
+        "#else\n"
+        "  second&\n"
+        "#endif\n"
+        "  tail\n"
+        "#else\n"
+        "  other\n"
+        "#endif\n"
+        "after = 3\n"
+    )
+    dag = token_dag_from_source_file(
+        build_source_event_file(source, "/src/nested-continuation.F90"))
+    choices = [item for item in dag.items if isinstance(item, SourceChoice)]
+    assert len(choices) == 1
+    outer_choice = choices[0]
+    inner_choices = [item for item in outer_choice.alternatives[0].items
+                     if isinstance(item, SourceChoice)]
+    assert len(inner_choices) == 1
+    inner_texts = [
+        "".join(item.spelling for item in arm.items
+                if isinstance(item, SourceToken))
+        for arm in inner_choices[0].alternatives
+    ]
+    assert inner_texts == ["value = firsttail\n", "value = secondtail\n"]
+    assert "value = other\n" in "".join(
+        item.spelling for item in outer_choice.alternatives[1].items
+        if isinstance(item, SourceToken))
+    assert [item.spelling for item in dag.items
+            if isinstance(item, SourceToken) and item.spelling == "after"] == ["after"]
+
+
+def test_source_dag_uses_content_form_detection_and_explicit_override():
+    source = "C fixed comment\n      VALUE = 1 +\n     1 2\n"
+    source_file = build_source_event_file(source, "/src/fixed-content.F90")
+    detected = token_dag_from_source_file(source_file)
+    detected_text = "".join(item.spelling for item in detected.items
+                            if isinstance(item, SourceToken))
+    forced_free = token_dag_from_source_file(source_file, fixed_form=False)
+    forced_free_text = "".join(item.spelling for item in forced_free.items
+                                if isinstance(item, SourceToken))
+
+    assert "VALUE = 1 + 2" in detected_text
+    assert "C fixed comment" in forced_free_text

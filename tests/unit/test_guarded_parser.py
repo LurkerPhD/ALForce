@@ -246,12 +246,13 @@ def test_syntax_error_arm_is_retained_with_its_guard_and_valid_sibling():
                for arm in guarded_choice.alternatives)
 
 
-def test_choice_inside_open_construct_gets_guarded_unsupported_diagnostic():
+def test_choice_inside_nested_open_constructs_gets_unsupported_diagnostic():
     source = (
         "program sample\n"
         "if (.true.) then\n"
+        "do i = 1, 2\n"
         "#if FEATURE\nprint *, 1\n#else\nprint *, 2\n#endif\n"
-        "end if\nend program sample\n"
+        "end do\nend if\nend program sample\n"
     )
     dag = token_dag_from_source_file(
         build_source_event_file(source, "/src/open-construct-choice.F90"))
@@ -265,7 +266,7 @@ def test_choice_inside_open_construct_gets_guarded_unsupported_diagnostic():
     assert "/src/open-construct-choice.F90:" in message
     assert "under guard" in message
     assert "open construct" in message
-    assert "IF" in message
+    assert "IF" in message and "DO" in message
 
 
 def test_choice_inside_direct_do_body_keeps_arms_and_shared_continuation():
@@ -302,6 +303,186 @@ def test_choice_inside_direct_do_body_keeps_arms_and_shared_continuation():
 
     source_program = build_source_program(parsed, bundle, dag)
     assert source_program_from_data(source_program_to_data(source_program)) == source_program
+
+
+def test_choice_inside_direct_if_then_body_shares_end_if_and_source_program():
+    source = (
+        "program sample\n"
+        "if (.true.) then\n"
+        "#if FEATURE\nprint *, 1\n#else\nprint *, 2\n#endif\n"
+        "print *, 3\n"
+        "end if\nprint *, 4\nend program sample\n"
+    )
+    path = "/src/open-if-choice.F90"
+    bundle = build_source_event_bundle(source, path, lambda _p, _i: None,
+                                       lambda _p: None)
+    dag = token_dag_from_source_bundle(bundle)
+    syntax = parse_token_dag(dag, source_path=path, free_format=True)
+    program = syntax.items[0]
+    assert isinstance(program, Program)
+    if_block = program.body[0]
+    assert type(if_block).__name__ == "IfBlock"
+    assert len(if_block.then_body) == 2
+    choice, shared_then = if_block.then_body
+    assert isinstance(choice, GuardedSyntaxChoice)
+    assert [type(arm.items[0]).__name__ for arm in choice.alternatives] == [
+        "IoStatement", "IoStatement"]
+    assert type(shared_then).__name__ == "IoStatement"
+    assert sum(type(item).__name__ == "IoStatement"
+               for item in if_block.then_body) == 1
+    # The shared END IF closes this block once; the following statement stays
+    # in the unit body rather than either guarded arm.
+    assert len(program.body) == 2
+    assert type(program.body[1]).__name__ == "IoStatement"
+
+    from src.hir.guards import GuardArena, Proof
+    arena = GuardArena.from_snapshot(dag.guard_domain)
+    arm_guards = tuple(arm.guard for arm in choice.alternatives)
+    assert arena.disjoint(*arm_guards) is Proof.YES
+    assert arena.implies(arena.true(), arena.or_(*arm_guards)) is Proof.YES
+
+    source_program = build_source_program(syntax, bundle, dag)
+    restored = source_program_from_data(source_program_to_data(source_program))
+    node_map = {node.node_id: node for node in restored.nodes}
+    root = restored.files[0].root_items[0]
+    unit_node = node_map[root.node_id]
+    unit_body = next(field.items[0] for field in unit_node.fields
+                     if field.name.value == "unit_body")
+    assert unit_body.source_order[0].phase.value == "execution"
+    assert unit_body.source_order[1].phase.value == "execution"
+
+
+def test_nested_and_adjacent_choices_in_direct_if_then_body():
+    source = (
+        "program sample\nif (.true.) then\n"
+        "#if OUTER\n#if INNER\nprint *, 1\n#else\nprint *, 2\n#endif\n"
+        "#else\nprint *, 3\n#endif\n"
+        "#if SECOND\nprint *, 4\n#else\nprint *, 5\n#endif\n"
+        "print *, 6\nend if\nend program sample\n"
+    )
+    path = "/src/nested-open-if-choice.F90"
+    dag = token_dag_from_source_file(
+        build_source_event_file(source, path))
+    parsed = parse_token_dag(dag, source_path=path, free_format=True)
+    program = parsed.items[0]
+    assert isinstance(program, Program)
+    if_block = program.body[0]
+    assert type(if_block).__name__ == "IfBlock"
+    assert len(if_block.then_body) == 3
+    outer, adjacent, shared = if_block.then_body
+    assert isinstance(outer, GuardedSyntaxChoice)
+    assert isinstance(adjacent, GuardedSyntaxChoice)
+    assert isinstance(outer.alternatives[0].items[0], GuardedSyntaxChoice)
+    assert type(shared).__name__ == "IoStatement"
+    assert sum(type(item).__name__ == "IoStatement"
+               for item in if_block.then_body) == 1
+
+
+def test_malformed_direct_if_arm_keeps_diagnostic_and_valid_sibling():
+    source = (
+        "program sample\nif (.true.) then\n"
+        "#if BROKEN\nif ( then\n#else\nprint *, 2\n#endif\n"
+        "print *, 3\nend if\nend program sample\n"
+    )
+    path = "/src/malformed-open-if-choice.F90"
+    dag = token_dag_from_source_file(
+        build_source_event_file(source, path))
+    parsed = parse_token_dag(dag, source_path=path, free_format=True)
+    program = parsed.items[0]
+    assert isinstance(program, Program)
+    if_block = program.body[0]
+    assert type(if_block).__name__ == "IfBlock"
+    choice = if_block.then_body[0]
+    assert isinstance(choice, GuardedSyntaxChoice)
+    broken = next(arm for arm in choice.alternatives
+                  if isinstance(arm.diagnostic, SourceSyntaxDiagnostic))
+    valid = next(arm for arm in choice.alternatives
+                 if isinstance(arm.diagnostic, NoSourceDiagnostic))
+    assert broken.diagnostic.origin.file_id.key == (path,)
+    assert broken.diagnostic.origin.source_span.start_line == 4
+    assert broken.items == ()
+    assert len(valid.items) == 1
+    assert type(valid.items[0]).__name__ == "IoStatement"
+    assert len(if_block.then_body) == 2
+    assert type(if_block.then_body[1]).__name__ == "IoStatement"
+    from src.hir.guards import GuardArena, Proof
+    arena = GuardArena.from_snapshot(dag.guard_domain)
+    assert arena.disjoint(broken.guard, valid.guard) is Proof.YES
+    assert arena.implies(arena.true(), arena.or_(broken.guard, valid.guard)) is Proof.YES
+
+
+def test_direct_if_context_divergence_reports_choice_location_and_guards(monkeypatch):
+    source = (
+        "program sample\nif (.true.) then\n"
+        "#if LEFT\nprint *, 1\n#else\nprint *, 2\n#endif\n"
+        "print *, 3\nend if\nend program sample\n"
+    )
+    path = "/src/divergent-if-context.F90"
+    dag = token_dag_from_source_file(build_source_event_file(source, path))
+    from src.parser.parser import FortranParser
+    parse_if_statement = FortranParser._parse_if_statement
+
+    def diverge_arm_context(parser, statements):
+        parse_if_statement(parser, statements)
+        if statements and type(statements[-1]).__name__ == "IoStatement":
+            # Inject a branch-local parser fact to exercise this reachable
+            # refusal path without assigning that effect to Fortran syntax.
+            parser._param_values["test_branch_context"] = statements[-1].line
+
+    monkeypatch.setattr(FortranParser, "_parse_if_statement", diverge_arm_context)
+    try:
+        parse_token_dag(dag, source_path=path, free_format=True)
+    except GuardedParseError as error:
+        message = str(error)
+    else:
+        raise AssertionError("context-divergent IF arms were merged")
+    assert f"{path}:4:" in message
+    assert "under guards" in message
+    assert "context-preserving statements" in message
+
+
+def test_module_contained_procedure_if_choice_is_explicitly_unsupported():
+    source = (
+        "module sample\ncontains\nsubroutine run()\n"
+        "if (.true.) then\n"
+        "#if LEFT\nprint *, 1\n#else\nprint *, 2\n#endif\n"
+        "end if\nend subroutine run\nend module sample\n"
+    )
+    path = "/src/module-contained-if-choice.F90"
+    dag = token_dag_from_source_file(build_source_event_file(source, path))
+    try:
+        parse_token_dag(dag, source_path=path, free_format=True)
+    except GuardedParseError as error:
+        message = str(error)
+    else:
+        raise AssertionError(
+            "module-contained IF choice bypassed the bounded parser route")
+    assert f"{path}:6:" in message
+    assert "under guard" in message
+    assert "open construct" in message
+    assert "IF" in message
+
+
+def test_main_program_contained_procedure_if_choice_is_explicitly_unsupported():
+    source = (
+        "program host\ncontains\nsubroutine run()\n"
+        "if (.true.) then\n"
+        "#if LEFT\nprint *, 1\n#else\nprint *, 2\n#endif\n"
+        "end if\nend subroutine run\nend program host\n"
+    )
+    path = "/src/internal-procedure-if-choice.F90"
+    dag = token_dag_from_source_file(build_source_event_file(source, path))
+    try:
+        parse_token_dag(dag, source_path=path, free_format=True)
+    except GuardedParseError as error:
+        message = str(error)
+    else:
+        raise AssertionError(
+            "internal procedure IF choice bypassed the bounded parser route")
+    assert f"{path}:6:" in message
+    assert "under guard" in message
+    assert "open construct" in message
+    assert "IF" in message
 
 
 def test_nested_and_adjacent_choices_inside_do_keep_single_common_tail():

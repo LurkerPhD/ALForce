@@ -56,6 +56,39 @@ def test_parser_continuation_restore_preserves_position_and_pending_records():
     assert isinstance(restored.diagnostics, DiagnosticCollector)
 
 
+def test_parser_continuation_preserves_nested_if_branch_phases():
+    parser = FortranParser(_tokens(
+        "program p\n"
+        "if (.true.) then\n"
+        "if (.false.) then\n"
+        "else if (.true.) then\n"
+        "else\n"
+    ))
+    parser.parse()
+    checkpoint = parser.continuation_checkpoint()
+    assert checkpoint.open_construct_stack == ("IF", "IF")
+    assert checkpoint.if_branch_stack == ("THEN", "ELSE")
+
+    restored = FortranParser(_tokens("program q\nend\n"))
+    restored.restore_continuation(checkpoint)
+    assert restored.continuation_checkpoint().if_branch_stack == (
+        "THEN", "ELSE")
+
+    elseif_parser = FortranParser(_tokens(
+        "program p\n"
+        "if (.true.) then\n"
+        "else if (.false.) then\n"
+    ))
+    elseif_parser.parse()
+    elseif_checkpoint = elseif_parser.continuation_checkpoint()
+    assert elseif_checkpoint.open_construct_stack == ("IF",)
+    assert elseif_checkpoint.if_branch_stack == ("ELSEIF",)
+    elseif_restored = FortranParser(_tokens("program q\nend\n"))
+    elseif_restored.restore_continuation(elseif_checkpoint)
+    assert elseif_restored.continuation_checkpoint().if_branch_stack == (
+        "ELSEIF",)
+
+
 def test_top_level_parser_checkpoint_resumes_at_shared_next_unit():
     tokens = _tokens(
         "program first\nend program first\n"

@@ -485,6 +485,113 @@ def test_main_program_contained_procedure_if_choice_is_explicitly_unsupported():
     assert "IF" in message
 
 
+def test_choice_inside_direct_if_else_body_keeps_else_and_shared_suffix():
+    source = (
+        "program sample\nif (.true.) then\nprint *, 0\nelse\n"
+        "#if FEATURE\nprint *, 1\n#else\nprint *, 2\n#endif\n"
+        "print *, 3\nend if\nprint *, 4\nend program sample\n"
+    )
+    path = "/src/open-if-else-choice.F90"
+    bundle = build_source_event_bundle(source, path, lambda _p, _i: None,
+                                       lambda _p: None)
+    dag = token_dag_from_source_bundle(bundle)
+    syntax = parse_token_dag(dag, source_path=path, free_format=True)
+    program = syntax.items[0]
+    assert isinstance(program, Program)
+    if_block = program.body[0]
+    assert type(if_block).__name__ == "IfBlock"
+    assert len(if_block.then_body) == 1
+    assert type(if_block.then_body[0]).__name__ == "IoStatement"
+    assert len(if_block.else_body) == 2
+    choice, shared_else = if_block.else_body
+    assert isinstance(choice, GuardedSyntaxChoice)
+    assert [type(arm.items[0]).__name__ for arm in choice.alternatives] == [
+        "IoStatement", "IoStatement"]
+    assert type(shared_else).__name__ == "IoStatement"
+    assert len(program.body) == 2
+    assert type(program.body[1]).__name__ == "IoStatement"
+    from src.hir.guards import GuardArena, Proof
+    arena = GuardArena.from_snapshot(dag.guard_domain)
+    guards = tuple(arm.guard for arm in choice.alternatives)
+    assert arena.disjoint(*guards) is Proof.YES
+    assert arena.implies(arena.true(), arena.or_(*guards)) is Proof.YES
+
+    source_program = build_source_program(syntax, bundle, dag)
+    restored = source_program_from_data(source_program_to_data(source_program))
+    assert restored == source_program
+
+
+def test_nested_and_adjacent_choices_inside_direct_if_else_body():
+    source = (
+        "program sample\nif (.true.) then\nprint *, 0\nelse\n"
+        "#if OUTER\n#if INNER\nprint *, 1\n#else\nprint *, 2\n#endif\n"
+        "#else\nprint *, 3\n#endif\n"
+        "#if SECOND\nprint *, 4\n#else\nprint *, 5\n#endif\n"
+        "print *, 6\nend if\nend program sample\n"
+    )
+    path = "/src/nested-open-if-else-choice.F90"
+    parsed = parse_token_dag(
+        token_dag_from_source_file(build_source_event_file(source, path)),
+        source_path=path, free_format=True)
+    program = parsed.items[0]
+    assert isinstance(program, Program)
+    if_block = program.body[0]
+    assert type(if_block).__name__ == "IfBlock"
+    assert len(if_block.else_body) == 3
+    outer, adjacent, shared = if_block.else_body
+    assert isinstance(outer, GuardedSyntaxChoice)
+    assert isinstance(adjacent, GuardedSyntaxChoice)
+    assert isinstance(outer.alternatives[0].items[0], GuardedSyntaxChoice)
+    assert type(shared).__name__ == "IoStatement"
+
+
+def test_malformed_direct_if_else_arm_keeps_diagnostic_and_valid_sibling():
+    source = (
+        "program sample\nif (.true.) then\nprint *, 0\nelse\n"
+        "#if BROKEN\nif ( then\n#else\nprint *, 2\n#endif\n"
+        "print *, 3\nend if\nend program sample\n"
+    )
+    path = "/src/malformed-open-if-else-choice.F90"
+    dag = token_dag_from_source_file(build_source_event_file(source, path))
+    parsed = parse_token_dag(dag, source_path=path, free_format=True)
+    program = parsed.items[0]
+    assert isinstance(program, Program)
+    if_block = program.body[0]
+    choice = if_block.else_body[0]
+    assert isinstance(choice, GuardedSyntaxChoice)
+    broken = next(arm for arm in choice.alternatives
+                  if isinstance(arm.diagnostic, SourceSyntaxDiagnostic))
+    valid = next(arm for arm in choice.alternatives
+                 if isinstance(arm.diagnostic, NoSourceDiagnostic))
+    assert broken.diagnostic.origin.file_id.key == (path,)
+    assert broken.diagnostic.origin.source_span.start_line == 6
+    assert broken.items == ()
+    assert len(valid.items) == 1
+    assert type(valid.items[0]).__name__ == "IoStatement"
+    assert len(if_block.else_body) == 2
+    assert type(if_block.else_body[1]).__name__ == "IoStatement"
+
+
+def test_choice_inside_direct_if_elseif_body_remains_explicitly_unsupported():
+    source = (
+        "program sample\nif (.true.) then\nprint *, 0\n"
+        "else if (.false.) then\n"
+        "#if FEATURE\nprint *, 1\n#else\nprint *, 2\n#endif\n"
+        "end if\nend program sample\n"
+    )
+    path = "/src/open-if-elseif-choice.F90"
+    dag = token_dag_from_source_file(build_source_event_file(source, path))
+    try:
+        parse_token_dag(dag, source_path=path, free_format=True)
+    except GuardedParseError as error:
+        message = str(error)
+    else:
+        raise AssertionError("ELSEIF choice bypassed the bounded ELSE route")
+    assert f"{path}:6:" in message
+    assert "under guard" in message
+    assert "open construct" in message
+
+
 def test_nested_and_adjacent_choices_inside_do_keep_single_common_tail():
     source = (
         "program sample\ndo i = 1, 2\n"

@@ -393,7 +393,7 @@ def test_guard_domain_survives_bundle_handoff_and_serialization_roundtrip():
         candidates, arena, False, candidate_sets)
     dag = token_dag_from_source_bundle(bundle)
     data = source_event_bundle_to_data(bundle)
-    restored_snapshot = guard_domain_from_data(data["guard_domain"])
+    restored_snapshot = source_event_bundle_from_data(data).guard_domain
     restored_arena = GuardArena.from_snapshot(restored_snapshot)
     selector_guards = tuple(candidate_set.selector_guard
                             for candidate_set in candidate_sets)
@@ -466,7 +466,7 @@ def test_macro_definitions_in_sibling_arms_remain_guarded_after_merge():
         lambda _path: None,
     )
     final = bundle.macro_epochs[-1]
-    value_slot = next(slot for slot in final.slots if slot.name == "VALUE")
+    value_slot = next(slot for slot in final.updates if slot.name == "VALUE")
     replacement_values = {
         binding.value.replacement[0].spelling for binding in value_slot.bindings
         if isinstance(binding.value, SourceMacroDefinitionValue)
@@ -1043,7 +1043,7 @@ def test_include_event_kind_survives_bundle_serialization():
              if isinstance(event.payload, SourceIncludeEvent)]
 
     assert kinds == [SourceIncludeKind.CPP, SourceIncludeKind.FORTRAN]
-    assert encoded_kinds == ["cpp-include", "fortran-include"]
+    assert encoded_kinds == [{"record": "SourceIncludeKind", "value": kind.value} for kind in kinds]
 
 
 def test_source_event_bundle_typed_codec_round_trips_recursive_events():
@@ -1079,21 +1079,9 @@ def test_source_token_dag_decoder_rejects_unregistered_or_malformed_records():
     with pytest.raises(ValueError, match="unregistered"):
         source_token_dag_from_data(unknown)
 
-    malformed = {
-        "$record": "SourceTokenDAG",
-        "source_id": {"$record": "SourceID", "key": []},
-        "items": [],
-        "diagnostics": [],
-        "macro_invocations": [],
-        "guard_domain": {
-            "$record": "GuardDomainSnapshot",
-            "max_atoms": 8,
-            "atoms": [],
-            "groups": [],
-            "constraints": [],
-            "unknowns": [],
-            "unexpected": "not allowed",
-        },
-    }
+    malformed = source_token_dag_to_data(token_dag_from_source_file(
+        build_source_event_file("program p\nend program p\n", "/src/malformed.F90")))
+    domain = malformed["checkpoint"]["records"][malformed["guard_domain"]["index"]]
+    domain["unexpected"] = "not allowed"
     with pytest.raises(ValueError, match="extra=.*unexpected"):
         source_token_dag_from_data(malformed)

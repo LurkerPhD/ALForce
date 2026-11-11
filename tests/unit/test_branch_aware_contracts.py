@@ -716,7 +716,7 @@ def test_source_program_core_is_ordered_syntax_with_no_semantic_node_payloads():
         "guard_domain", "macro_invocations",
     )
     assert tuple(field.name for field in dataclasses.fields(SourceFile)) == (
-        "file_id", "origins", "root_items", "events", "guard_domain",
+        "file_id", "origins", "root_items", "events", "guard_domain", "source_id", "epoch_ids", "expansion_entries",
     )
     assert tuple(field.name for field in dataclasses.fields(SourceEvent)) == (
         "origin", "guard", "macro_epoch", "payload",

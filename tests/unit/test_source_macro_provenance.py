@@ -46,6 +46,10 @@ def _build(source, *, operation_sets=None, complete=False, includes=None):
     return program, dag
 
 
+def _shared(data, ref):
+    return data["checkpoint"]["records"][ref["index"]]
+
+
 def _records(value, name):
     if isinstance(value, dict):
         if value.get("record") == name:
@@ -115,12 +119,12 @@ def test_macro_epoch_define_undef_redefine_and_include_order():
     encoded = source_program_to_data(program)
     # Change the token, its event and retained invocation to the earlier valid
     # epoch together. The ordered source-event proof must still reject it.
-    earlier = next(_records(encoded["macro_epochs"][0], "MacroEpochID"))
+    earlier = deepcopy(encoded["macro_epochs"][0]["epoch_id"])
     for event in _records(encoded, "SourceEvent"):
         if any(token["origin"] == source_program_to_data(program)["macro_invocations"][-1]["invocation_origin"]
-               for token in _records(event.get("payload"), "SourceToken")):
+               for token in (_shared(encoded, ref) for ref in event.get("payload", {}).get("tokens", []))):
             event["macro_epoch"] = deepcopy(earlier)
-            for token in _records(event["payload"], "SourceToken"):
+            for token in (_shared(encoded, ref) for ref in event["payload"]["tokens"]):
                 token["macro_epoch"] = deepcopy(earlier)
     with pytest.raises(ValueError, match="incorrect ordered epoch"):
         source_program_from_data(encoded)
@@ -188,7 +192,7 @@ def test_macro_choice_codec_rejects_synchronized_forgery(mutation):
             arm["arm_id"]["macro_name"] = "OTHER"
     else:
         data["macro_invocations"] = []
-    with pytest.raises(ValueError, match="canonical epoch|independent invocation|independent syntax context|continuation differs"):
+    with pytest.raises(ValueError, match="canonical epoch|independent invocation|independent syntax context|continuation differs|independent source provenance"):
         source_program_from_data(data)
 
 
@@ -215,7 +219,9 @@ def test_macro_invocation_codec_rejects_bad_evidence_graph(mutation):
     elif mutation == "token":
         inner["macro_name"] = "OTHER"
     else:
-        data["macro_epochs"][-1]["slots"][-1]["bindings"][0]["guard"]["expression_key"] = ["bool", 0]
+        slot = _shared(data, data["macro_epochs"][-1]["updates"][-1])
+        binding = _shared(data, slot["bindings"][0])
+        binding["guard"]["expression_key"] = ["bool", 0]
     with pytest.raises(ValueError, match="macro invocation|macro provenance|macro epoch"):
         source_program_from_data(data)
 

@@ -1809,7 +1809,14 @@ def test_step2_dag_is_the_step3_parser_input_and_keeps_guarded_syntax(tmp_path):
     assert parsed["source_token_dag"] == dag_data
     assert parsed["source_program"]["record"] == "SourceProgram"
     syntax = parsed["guarded_syntax"]
-    assert syntax["guard_domain"]["max_atoms"] == dag.guard_domain.max_atoms
-    assert syntax["items"][0]["record"] == "GuardedSyntaxChoice"
-    assert syntax["items"][0]["alternatives"][0]["items"][0]["name"].lower() == "left"
-    assert syntax["items"][1]["name"].lower() == "shared"
+    assert syntax == {"record": "SourceProgramSyntaxView", "source_program": "source_program",
+                      "source": list(dag.source_id.key)}
+    restored = source_program_from_data(parsed["source_program"])
+    assert restored.guard_domain.max_atoms == dag.guard_domain.max_atoms
+    roots = restored.files[0].root_items
+    assert isinstance(roots[0], SourceChoice)
+    by_id = {node.node_id: node for node in restored.nodes}
+    left = by_id[roots[0].alternatives[0].items[0].node_id]
+    shared = by_id[roots[1].node_id]
+    assert next(field.items[0].value for field in left.fields if field.field_key == ("name",)).lower() == "left"
+    assert next(field.items[0].value for field in shared.fields if field.field_key == ("name",)).lower() == "shared"

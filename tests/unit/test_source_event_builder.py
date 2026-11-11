@@ -181,28 +181,25 @@ def test_token_dag_expands_guarded_macro_definitions_as_local_choices():
         source, "/src/macro-choice.F90", lambda _name, _including: None,
         lambda _path: None)
     dag = token_dag_from_source_bundle(bundle).items
-    def choices(items):
-        for item in items:
-            if isinstance(item, SourceChoice):
-                yield item
-                for alternative in item.alternatives:
-                    yield from choices(alternative.items)
-
     declaration_choices = [
-        choice for choice in choices(dag)
-        if any("".join(item.spelling for item in alternative.items
-                        if isinstance(item, SourceToken)).strip()
-               in {"integer :: value", "real :: value"}
-               for alternative in choice.alternatives)
+        (index, choice) for index, choice in enumerate(dag)
+        if isinstance(choice, SourceChoice)
+        and {"".join(item.spelling for item in alternative.items
+                     if isinstance(item, SourceToken)).strip()
+             for alternative in choice.alternatives} == {"integer", "real"}
     ]
 
     assert len(declaration_choices) == 1
+    choice_index, declaration_choice = declaration_choices[0]
     alternative_spellings = [
         "".join(item.spelling for item in alternative.items
                 if isinstance(item, SourceToken)).strip()
-        for alternative in declaration_choices[0].alternatives
+        for alternative in declaration_choice.alternatives
     ]
-    assert alternative_spellings == ["integer :: value", "real :: value"]
+    assert alternative_spellings == ["integer", "real"]
+    common_suffix = [item.spelling.strip() for item in dag[choice_index + 1:]
+                     if isinstance(item, SourceToken) and item.spelling.strip()]
+    assert common_suffix[:2] == ["::", "value"]
 
 
 def test_function_macro_expansion_preserves_actual_tokens():
@@ -306,9 +303,7 @@ def test_compile_macro_candidates_remain_incomplete_and_preserve_unknown_domain(
         == candidate_set_by_id[candidate.candidate_set_id].selector_guard
         for candidate in candidates)
     assert sum(len(choice.alternatives) for choice in choices) == 3
-    assert "integer :: value" in spellings
-    assert "real :: value" in spellings
-    assert "DECL :: value" in spellings
+    assert set(spellings) == {"integer", "real", "DECL"}
     assert [diagnostic.code for diagnostic in dag_result.diagnostics] == [
         "SOURCE_MACRO_CANDIDATES_INCOMPLETE"]
 
@@ -553,7 +548,11 @@ def test_normalized_token_dag_guards_continuation_arms_and_shares_suffix():
                 if isinstance(item, SourceToken))
         for arm in choice.alternatives
     ]
-    assert alternatives == ["value = first\n", "value = second\n"]
+    assert alternatives == ["first\n", "second\n"]
+    choice_index = dag.items.index(choice)
+    shared_prefix = "".join(item.spelling for item in dag.items[:choice_index]
+                            if isinstance(item, SourceToken))
+    assert shared_prefix == "value = "
     proof_arena = GuardArena.from_snapshot(dag.guard_domain)
     guards = [arm.guard for arm in choice.alternatives]
     assert proof_arena.disjoint(guards[0], guards[1]) is Proof.YES
@@ -618,13 +617,25 @@ def test_nested_continuation_choices_reconverge_before_shared_suffix():
     inner_choices = [item for item in outer_choice.alternatives[0].items
                      if isinstance(item, SourceChoice)]
     assert len(inner_choices) == 1
+    proof_arena = GuardArena.from_snapshot(dag.guard_domain)
+    outer_guards = [arm.guard for arm in outer_choice.alternatives]
+    assert proof_arena.disjoint(outer_guards[0], outer_guards[1]) is Proof.YES
+    assert proof_arena.implies(
+        proof_arena.true(), proof_arena.or_(*outer_guards)) is Proof.YES
+    inner_guards = [arm.guard for arm in inner_choices[0].alternatives]
+    assert proof_arena.disjoint(inner_guards[0], inner_guards[1]) is Proof.YES
+    assert proof_arena.implies(
+        outer_guards[0], proof_arena.or_(*inner_guards)) is Proof.YES
     inner_texts = [
         "".join(item.spelling for item in arm.items
                 if isinstance(item, SourceToken))
         for arm in inner_choices[0].alternatives
     ]
-    assert inner_texts == ["value = firsttail\n", "value = secondtail\n"]
-    assert "value = other\n" in "".join(
+    assert inner_texts == ["firsttail", "secondtail"]
+    prefix = "".join(item.spelling for item in dag.items[:dag.items.index(outer_choice)]
+                     if isinstance(item, SourceToken))
+    assert prefix == "value = "
+    assert "other\n" in "".join(
         item.spelling for item in outer_choice.alternatives[1].items
         if isinstance(item, SourceToken))
     assert [item.spelling for item in dag.items

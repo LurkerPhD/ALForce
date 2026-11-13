@@ -411,6 +411,15 @@ class CallProductionEffect:
 
 
 @dataclass(frozen=True, slots=True)
+class ContinueProductionEffect:
+    continuation: ProductionFrame
+
+    def __post_init__(self) -> None:
+        if type(self.continuation) not in (ExpressionFrame, PrimaryFrame):
+            raise TypeError("production continuation requires a registered typed frame")
+
+
+@dataclass(frozen=True, slots=True)
 class ReturnValueEffect:
     value: SyntaxBuildValue
 
@@ -489,6 +498,7 @@ class CompleteEffect:
 
 ProductionEffect: TypeAlias = (
     ReadTokenEffect | ScanLookaheadEffect | CallProductionEffect
+    | ContinueProductionEffect
     | ReturnValueEffect | NeedControlEffect | WriteSyntaxEffect
     | EmitDiagnosticEffect | RecoverEffect | CompleteEffect
 )
@@ -1218,6 +1228,17 @@ class ProductionMachine:
             return MachineEffectBatch((replace(
                 item, stack=child, last_token=None, last_return=None,
                 control_answer=None),))
+        if isinstance(effect, ContinueProductionEffect):
+            if item.stack is None:
+                raise ValueError("a root-complete work item cannot continue a production")
+            current = self.stack_table.record(item.stack).frame
+            if (current.identity != effect.continuation.identity
+                    or type(current) is not type(effect.continuation)):
+                raise ValueError("production continuation belongs to a different activation")
+            updated_stack = self.stack_table.update(item.stack, effect.continuation)
+            return MachineEffectBatch((replace(
+                item, stack=updated_stack, last_token=None, last_return=None,
+                control_answer=None),))
         if isinstance(effect, ReturnValueEffect):
             if item.stack is None:
                 raise ValueError("a root-complete work item cannot return again")
@@ -1557,7 +1578,7 @@ class ProductionMachine:
 
 _PRODUCTION_EFFECT_TYPES = (
     ReadTokenEffect, ScanLookaheadEffect, CallProductionEffect,
-    ReturnValueEffect, NeedControlEffect, WriteSyntaxEffect,
+    ContinueProductionEffect, ReturnValueEffect, NeedControlEffect, WriteSyntaxEffect,
     EmitDiagnosticEffect, RecoverEffect, CompleteEffect,
 )
 

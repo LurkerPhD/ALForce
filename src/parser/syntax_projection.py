@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 from src.ast_nodes import (
     ArrayConstructor,
@@ -20,6 +20,8 @@ from src.ast_nodes import (
 )
 from src.hir.source_model import SOURCE_AST_FIELD_REGISTRY, SourceSyntaxClass
 from src.parser.production_values import (
+    ActualArgumentProductionResult,
+    ExpressionProductionResult,
     NamedCharacterKindPrefix,
     NamedKindSuffix,
     NoKindSuffix,
@@ -33,6 +35,8 @@ from src.parser.production_values import (
     SyntaxScalar,
     SyntaxSequence,
     SyntaxTokenValue,
+    ProductionPortValue,
+    SelectorProductionResult,
 )
 
 
@@ -80,6 +84,25 @@ _AST_LOCATION_FIELDS = frozenset({"line", "col", "source_file", "label"})
 def project_syntax(value: SyntaxBuildValue) -> Any:
     """Project one concrete syntax result; guarded choices require a caller split."""
     return _project_value(value)
+
+
+def project_production_result(value: ProductionPortValue) -> Any:
+    """Project a registered production return value for an ordinary caller."""
+    if type(value) is ExpressionProductionResult:
+        return project_syntax(value.expression)
+    if type(value) is ActualArgumentProductionResult:
+        keyword = (
+            value.keyword.token.value
+            if isinstance(value.keyword, SyntaxNameSyntax) else None
+        )
+        return project_syntax(value.expression), keyword, value.parenthesized
+    if type(value) is SelectorProductionResult:
+        return project_syntax(value.syntax), project_syntax(value.expression)
+    if type(value) in (
+            ExpressionProductionResult, ActualArgumentProductionResult,
+            SelectorProductionResult):
+        raise TypeError("unregistered production port result reached projection")
+    return project_syntax(cast(SyntaxBuildValue, value))
 
 
 def _project_value(value: SyntaxBuildValue) -> ASTNode | Any | None:

@@ -36,6 +36,8 @@ from src.parser.production_cursor import (
     SourceArmPathEntry,
 )
 from src.parser.production_values import (
+    ActualArgumentProductionResult,
+    ExpressionProductionResult,
     NamedCharacterKindPrefix,
     NamedKindSuffix,
     NoKindSuffix,
@@ -49,9 +51,11 @@ from src.parser.production_values import (
     SyntaxScalar,
     SyntaxSequence,
     SyntaxTokenValue,
+    ProductionPortValue,
+    SelectorProductionResult,
     replace_syntax_field,
 )
-from src.parser.syntax_projection import project_syntax
+from src.parser.syntax_projection import project_production_result
 
 
 class ProductionID(Enum):
@@ -423,11 +427,11 @@ class ContinueProductionEffect:
 
 @dataclass(frozen=True, slots=True)
 class ReturnValueEffect:
-    value: SyntaxBuildValue
+    value: ProductionPortValue
 
     def __post_init__(self) -> None:
-        if type(self.value) not in _SYNTAX_VALUE_TYPES:
-            raise TypeError("production return requires a typed syntax value")
+        if type(self.value) not in _PRODUCTION_PORT_VALUE_TYPES:
+            raise TypeError("production return requires a registered typed port value")
 
 
 @dataclass(frozen=True, slots=True)
@@ -515,6 +519,13 @@ _SYNTAX_VALUE_TYPES = (
     SyntaxAbsent, SyntaxScalar, SyntaxSequence, SyntaxNode, SyntaxChoice,
     SyntaxTokenValue, SyntaxNameSyntax, NoKindSuffix, NumericKindSuffix,
     NamedKindSuffix, NumericCharacterKindPrefix, NamedCharacterKindPrefix,
+)
+
+_PRODUCTION_PORT_VALUE_TYPES = (
+    *_SYNTAX_VALUE_TYPES,
+    ExpressionProductionResult,
+    ActualArgumentProductionResult,
+    SelectorProductionResult,
 )
 
 
@@ -1048,7 +1059,7 @@ class MachineStackRecord:
 class ProductionResume:
     caller: MachineStackRef | None
     return_port: ReturnPortID
-    value: SyntaxBuildValue
+    value: ProductionPortValue
 
     def __post_init__(self) -> None:
         if self.caller is not None and type(self.caller) is not MachineStackRef:
@@ -1057,8 +1068,26 @@ class ProductionResume:
             raise TypeError("production resume requires a registered return port")
         if (self.caller is None) != (self.return_port is ReturnPortID.ROOT_RESULT):
             raise ValueError("root completion and root return port must agree")
-        if type(self.value) not in _SYNTAX_VALUE_TYPES:
-            raise TypeError("production resume requires a typed syntax value")
+        if type(self.value) not in _PRODUCTION_PORT_VALUE_TYPES:
+            raise TypeError("production resume requires a registered typed port value")
+        if (self.return_port is ReturnPortID.SELECTOR_VALUE
+                and type(self.value) not in _SYNTAX_VALUE_TYPES + (SelectorProductionResult,)):
+            raise TypeError(
+                f"{self.return_port.value} return port rejects "
+                f"{type(self.value).__name__}")
+        if (self.return_port is ReturnPortID.LIST_ITEM
+                and type(self.value) not in _SYNTAX_VALUE_TYPES + (
+                    ActualArgumentProductionResult,)):
+            raise TypeError(
+                f"{self.return_port.value} return port rejects "
+                f"{type(self.value).__name__}")
+        if (self.return_port not in (ReturnPortID.ROOT_RESULT,
+                                     ReturnPortID.SELECTOR_VALUE,
+                                     ReturnPortID.LIST_ITEM)
+                and type(self.value) not in _SYNTAX_VALUE_TYPES):
+            raise TypeError(
+                f"{self.return_port.value} return port rejects "
+                f"{type(self.value).__name__}")
 
 
 class MachineStackTable:
@@ -1127,7 +1156,7 @@ class MachineStackTable:
     def return_value(
         self,
         reference: MachineStackRef,
-        value: SyntaxBuildValue,
+        value: ProductionPortValue,
     ) -> ProductionResume:
         record = self.record(reference)
         return ProductionResume(record.parent, record.return_port, value)
@@ -1164,7 +1193,7 @@ class MachineWorkItem:
     syntax_writes: tuple[SyntaxWriteResult, ...] = ()
     diagnostics: tuple[EmitDiagnosticEffect, ...] = ()
     completed: bool = False
-    result: SyntaxBuildValue | None = None
+    result: ProductionPortValue | None = None
 
     def __post_init__(self) -> None:
         if type(self.cursor) is not BranchCursor:
@@ -1200,8 +1229,8 @@ class MachineWorkItem:
             raise TypeError("machine diagnostics must remain a local immutable transaction")
         if type(self.completed) is not bool:
             raise TypeError("machine completion flag must be concrete")
-        if self.result is not None and type(self.result) not in _SYNTAX_VALUE_TYPES:
-            raise TypeError("machine result must be typed source syntax")
+        if self.result is not None and type(self.result) not in _PRODUCTION_PORT_VALUE_TYPES:
+            raise TypeError("machine result must be a registered typed port value")
         if self.completed and self.stack is not None:
             raise ValueError("completed work item cannot retain an active frame stack")
 
@@ -1243,7 +1272,7 @@ class ProductionMachine:
             raise ValueError("only a completed production result can be projected")
         if item.result is None:
             return None
-        return project_syntax(item.result)
+        return project_production_result(item.result)
 
     def child_identity(
         self,

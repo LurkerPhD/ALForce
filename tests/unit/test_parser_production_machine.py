@@ -5,6 +5,7 @@ import pytest
 from src.hir.guards import GuardArena, Proof
 from src.hir.semantic_values import ExpansionID, FileID, OriginID, SourceID, SourceSpan
 from src.hir.source_model import ArmID, SourceSyntaxClass
+from src.lexer.lexer import FortranLexer, TokenKind
 from src.parser.production_machine import (
     ActivationAnchor,
     CallSiteID,
@@ -18,11 +19,15 @@ from src.parser.production_machine import (
     FrameIdentity,
     FrameRef,
     FrameTable,
+    LookaheadID,
     MachineStackTable,
     NeedControlEffect,
+    NeedLookaheadResult,
     NeedPresence,
     NeedScalarPredicate,
     NeedSyntaxTag,
+    NeedTokenKind,
+    NeedTokenSpelling,
     MachineScopeRef,
     ParserScopeKind,
     ParserScopeTable,
@@ -35,6 +40,7 @@ from src.parser.production_machine import (
     SyntaxScalar,
     WriteSyntaxEffect,
 )
+from src.parser.production_cursor import AstOnlyTokenInput, ProductionCursor
 from src.parser.production_values import (
     SyntaxAbsent,
     SyntaxArm,
@@ -306,3 +312,31 @@ def test_control_demand_merges_equal_answers_without_dropping_provenance() -> No
     assert result.groups[0].answer is True
     assert len(result.groups[0].provenance) == 2
     assert guards.equivalent(result.groups[0].guard, guards.true()) is Proof.YES
+
+
+def test_control_demand_uses_explicit_token_and_lookahead_observations() -> None:
+    guards = GuardArena()
+    token = ProductionCursor(AstOnlyTokenInput(
+        tuple(FortranLexer("Alpha", free_format=True).tokenize()),
+        "token-demand.f90",
+    )).peek()
+    assert token is not None
+    resolver = ControlDemandResolver(guards)
+
+    kind_result = resolver.resolve(
+        NeedTokenKind((TokenKind.IDENTIFIER,)), guards.true(), current_token=token)
+    spelling_result = resolver.resolve(
+        NeedTokenSpelling(("ALPHA",)), guards.true(), current_token=token)
+    lookahead_result = resolver.resolve(
+        NeedLookaheadResult(LookaheadID.NAME_FOLLOWED_BY_EQUALS),
+        guards.true(),
+        lookahead_results=((LookaheadID.NAME_FOLLOWED_BY_EQUALS, True),),
+    )
+
+    assert kind_result.groups[0].answer is True
+    assert spelling_result.groups[0].answer is True
+    assert lookahead_result.groups[0].answer is True
+    with pytest.raises(ValueError, match="no scanner result"):
+        resolver.resolve(
+            NeedLookaheadResult(LookaheadID.NAME_FOLLOWED_BY_EQUALS),
+            guards.true())

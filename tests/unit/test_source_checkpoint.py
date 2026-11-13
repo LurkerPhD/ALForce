@@ -126,6 +126,18 @@ def test_dag_macro_expansion_token_epoch_is_attested_by_canonical_parent_binding
         source_token_dag_from_data(data)
 
 
+def test_dag_expansion_spelling_is_attested_after_the_actual_normalizer():
+    _bundle, dag, _program = _build(_SOURCE)
+    assert source_token_dag_from_data(source_token_dag_to_data(dag)) == dag
+    data = source_token_dag_to_data(dag)
+    token = next(row for row in data["checkpoint"]["records"]
+                 if row["record"] == "SourceToken" and row["spelling"] == "x"
+                 and _row(data, _row(data, row["origin"])["expansion_id"])["caller"] is not None)
+    token["spelling"] = "forged"
+    with pytest.raises(ValueError, match="independent normalized source"):
+        source_token_dag_from_data(data)
+
+
 @pytest.mark.parametrize("mutation", ["missing", "wrong_kind", "cross_source", "negative", "boolean", "cycle", "duplicate", "anchor", "delta", "epoch", "inline", "extra", "retag_scope"])
 def test_checkpoint_rejects_invalid_references_and_epoch_graph(mutation):
     bundle, _dag, _program = _build(_SOURCE)

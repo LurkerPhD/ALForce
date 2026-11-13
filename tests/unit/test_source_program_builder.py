@@ -1270,6 +1270,53 @@ def test_inquire_size_component_expression_has_exact_io_source_owner(tmp_path):
                for node in program.nodes)
 
 
+def test_step3_read_component_substring_is_one_internal_file_designator(tmp_path):
+    from src.lexer.lexer import tokenize
+    from src.parser.parser import FortranParser
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import _parse_file_worker
+
+    source = (
+        "program p\n"
+        "type :: t\n"
+        "character :: a\n"
+        "end type\n"
+        "type(t) :: d\n"
+        "integer :: x\n"
+        "read(d%a(1:4),'(i4)') x\n"
+        "end program p\n"
+    )
+    source_path = tmp_path / "read-component-substring.f90"
+    source_path.write_text(source, encoding="utf-8")
+
+    parser = FortranParser(
+        tokenize(source, source_file=str(source_path), free_format=True),
+        str(source_path),
+    )
+    ast = parser.parse()
+    assert parser.errors == []
+    body = ast[0].body
+    io = next(node for node in body if type(node).__name__ == "IoStatement")
+
+    assert io.unit is None
+    assert io.fmt == "'(i4)'"
+    assert io.fmt_label == 0
+    assert len(body) == 4
+    assert [item.name for item in io.io_list] == ["x"]
+    assert isinstance(io.internal_file, dict)
+    assert io.internal_file.get("__type__") == "MemberArrayRef"
+    assert io.internal_file.get("member") == "a"
+
+    preproc = _build_preproc_file_record(
+        {"id": "read-component-substring", "path": str(source_path),
+         "flags": {}}, [], "gfortran")
+    result = _parse_file_worker(preproc)
+    assert result["status"] == "ok", result.get("errors")
+    program = source_program_from_data(result["source_program"])
+    assert any(node.syntax_class is SourceSyntaxClass.MEMBERARRAYREF
+               for node in program.nodes)
+
+
 def test_step3_native_type_selector_keeps_exact_source_and_owner_field_ref(tmp_path):
     from copy import deepcopy
     from src.steps.step2_preproc import _build_preproc_file_record

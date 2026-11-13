@@ -25,6 +25,7 @@ from src.parser.production_machine import (
     LookaheadID,
     LookaheadObservation,
     MachineWorkItem,
+    MachineStackRef,
     MachineStackTable,
     NeedControlEffect,
     NeedLookaheadResult,
@@ -38,6 +39,7 @@ from src.parser.production_machine import (
     ParserScopeTable,
     ProductionMachine,
     ProductionID,
+    ProductionResume,
     ReadTokenEffect,
     ReturnValueEffect,
     ScanLookaheadEffect,
@@ -62,6 +64,7 @@ from src.parser.production_cursor import (
     SourceTokenSlice,
 )
 from src.parser.production_values import (
+    ExpressionProductionResult,
     SyntaxAbsent,
     SyntaxArm,
     SyntaxChoice,
@@ -314,6 +317,11 @@ def test_machine_applies_calls_returns_and_root_completion() -> None:
     caller_continuation = ExpressionFrame(
         caller_identity, ExpressionPhase.WAIT_PRIMARY, False, 0)
     machine = ProductionMachine(frames, stacks, GuardArena())
+    with pytest.raises(TypeError, match="expression_primary return port rejects"):
+        ProductionResume(
+            MachineStackRef(scope, 0), ReturnPortID.EXPRESSION_PRIMARY,
+            ExpressionProductionResult(SyntaxScalar("wrong-port")),
+        )
     work = MachineWorkItem(
         BranchCursor(ProductionCursor(AstOnlyTokenInput((), "effects.f90"))),
         caller, machine.guards.true())
@@ -323,7 +331,9 @@ def test_machine_applies_calls_returns_and_root_completion() -> None:
     returned = machine.apply(
         called, ReturnValueEffect(SyntaxScalar("operand"))).work_items[0]
     completed = machine.apply(
-        returned, ReturnValueEffect(SyntaxScalar("final"))).work_items[0]
+        returned,
+        ReturnValueEffect(ExpressionProductionResult(SyntaxScalar("final"))),
+    ).work_items[0]
 
     assert called.stack is not None
     assert returned.stack is not None
@@ -333,7 +343,7 @@ def test_machine_applies_calls_returns_and_root_completion() -> None:
     assert returned.last_return.return_port is ReturnPortID.EXPRESSION_PRIMARY
     assert completed.completed
     assert completed.stack is None
-    assert completed.result == SyntaxScalar("final")
+    assert completed.result == ExpressionProductionResult(SyntaxScalar("final"))
     assert machine.project_completed_result(completed) == "final"
 
 

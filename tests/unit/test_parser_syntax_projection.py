@@ -7,6 +7,8 @@ from src.hir.semantic_values import ExpansionID, FileID, GuardID, OriginID, Sour
 from src.hir.source_model import ArmID, SourceSyntaxClass
 from src.lexer.lexer import TokenKind
 from src.parser.production_values import (
+    ActualArgumentProductionResult,
+    ExpressionProductionResult,
     NamedKindSuffix,
     NumericCharacterKindPrefix,
     SyntaxArm,
@@ -16,8 +18,15 @@ from src.parser.production_values import (
     SyntaxNode,
     SyntaxScalar,
     SyntaxTokenValue,
+    SelectorProductionResult,
+    SelectorResultKind,
+    SyntaxAbsent,
 )
-from src.parser.syntax_projection import SyntaxProjectionError, project_syntax
+from src.parser.syntax_projection import (
+    SyntaxProjectionError,
+    project_production_result,
+    project_syntax,
+)
 
 
 def _token(kind: TokenKind, value: str) -> SyntaxTokenValue:
@@ -115,3 +124,17 @@ def test_projector_rejects_conflicting_literal_kind_sites() -> None:
 
     with pytest.raises(SyntaxProjectionError, match="both a kind suffix and prefix"):
         project_syntax(literal)
+
+
+def test_projector_handles_typed_production_return_records() -> None:
+    keyword = SyntaxNameSyntax(_token(TokenKind.IDENTIFIER, "Count"))
+
+    assert project_production_result(
+        ExpressionProductionResult(SyntaxScalar(3))) == 3
+    assert project_production_result(ActualArgumentProductionResult(
+        SyntaxScalar(4), keyword, True)) == (4, "Count", True)
+    assert project_production_result(SelectorProductionResult(
+        SelectorResultKind.TYPE_KIND,
+        SyntaxScalar("INTEGER"),
+        SyntaxAbsent(),
+    )) == ("INTEGER", None)

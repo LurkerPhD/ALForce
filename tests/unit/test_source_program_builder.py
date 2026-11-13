@@ -1450,6 +1450,41 @@ def test_derived_fortran_type_shape_does_not_duplicate_source_dimension():
                for node in derived_type_views)
 
 
+def test_scalar_case_value_shares_its_single_source_child():
+    source = (
+        "program p\n"
+        "integer :: x\n"
+        "x = 7\n"
+        "select case (x)\n"
+        "case (7)\n"
+        "print *, 'matched'\n"
+        "end select\n"
+        "end program p\n"
+    )
+
+    program = _parse_source(source, "/src/scalar-case-value.f90")
+    select_case = next(node for node in program.nodes
+                       if node.syntax_class is SourceSyntaxClass.SELECTCASE)
+    cases = next(field.items[0] for field in select_case.fields
+                 if field.field_key == ("cases",))
+    assert isinstance(cases, SourceSequenceValue)
+    case_tuple = cases.items[0]
+    assert isinstance(case_tuple, SourceSequenceValue)
+    selectors = case_tuple.items[0]
+    assert isinstance(selectors, SourceSequenceValue)
+    selector = selectors.items[0]
+    assert isinstance(selector, SourceMappingValue)
+    bounds = {entry.key: entry.value for entry in selector.entries}
+    assert set(bounds) == {"low", "high"}
+    assert isinstance(bounds["low"], SourceChild)
+    assert bounds["low"] == bounds["high"]
+    assert sum(node.syntax_class is SourceSyntaxClass.LITERAL
+               and any(field.field_key == ("value",)
+                       and field.items == (SourceScalarValue(7),)
+                       for field in node.fields)
+               for node in program.nodes) == 2
+
+
 def test_step3_native_type_selector_keeps_exact_source_and_owner_field_ref(tmp_path):
     from copy import deepcopy
     from src.steps.step2_preproc import _build_preproc_file_record

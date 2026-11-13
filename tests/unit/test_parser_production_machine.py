@@ -859,3 +859,23 @@ def test_nested_parentheses_keep_one_parenthesized_syntax_marker() -> None:
     assert expression["left"]["value"] == 1
     assert expression["right"]["value"] == 2
     assert expression["parenthesized"] is True
+
+
+def test_named_kind_suffix_can_end_with_underscore() -> None:
+    from src.steps.step3_parse import parse_file
+
+    parsed = parse_file(
+        "program p\n"
+        "integer, parameter :: i8_ = kind(1)\n"
+        "integer :: x\n"
+        "x = 1_i8_\n"
+        "end program p\n",
+        "named-kind-trailing-underscore.f90",
+        True,
+    )
+
+    assert parsed["status"] == "ok"
+    literal = parsed["units"][0]["body"][2]["value"]
+    assert literal["__type__"] == "Literal"
+    assert literal["value"] == 1
+    assert literal["kind_name"] == "i8_"

@@ -498,7 +498,19 @@ def _native_syntax_values(
                 raise ValueError("native syntax node has no exact source token origin")
             if any(id(token) not in original_ids for token in value.source_tokens):
                 raise ValueError("native syntax node references a token outside the supplied SourceTokenDAG")
-            origin = value.source_tokens[0].origin
+            origin_token = value.source_tokens[0]
+            if value.syntax_class in (
+                    SourceSyntaxClass.ARRAYREF,
+                    SourceSyntaxClass.FUNCTIONCALL):
+                name_field = next((field for field in value.fields
+                                   if field.key == "name"), None)
+                if (name_field is None
+                        or not isinstance(name_field.value, SyntaxNameSyntax)
+                        or not name_field.value.token.source_slices):
+                    raise ValueError(
+                        "native named expression has no exact designator token")
+                origin_token = name_field.value.token.source_slices[0].token
+            origin = origin_token.origin
             node_id = NodeID(origin, ("native", value.syntax_class.value, *path))
             node_kind = _node_kind(value.syntax_class)
             # The expression kernel encodes an array-constructor type-spec as

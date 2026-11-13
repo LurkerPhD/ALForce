@@ -2220,6 +2220,9 @@ class ExpressionKernel:
                     frame,
                     phase=PrimaryPhase.WAIT_CALL_RANGE_COLON,
                     array_ref=True,
+                    array_dimensions=frame.array_dimensions + tuple(
+                        actual.expression for actual in frame.actuals),
+                    actuals=(),
                     range_start=SyntaxAbsent(),
                     range_colon=SyntaxTokenValue.from_read_token(observation),
                     array_punctuation=frame.array_punctuation + (
@@ -2329,8 +2332,10 @@ class ExpressionKernel:
                     frame,
                     phase=PrimaryPhase.WAIT_CALL_RANGE_COLON,
                     array_ref=True,
+                    array_dimensions=frame.array_dimensions + tuple(
+                        actual.expression for actual in frame.actuals[:-1]),
                     range_start=frame.actuals[-1].expression,
-                    actuals=frame.actuals[:-1],
+                    actuals=(),
                     range_colon=SyntaxTokenValue.from_read_token(observation),
                     array_punctuation=frame.array_punctuation + (
                         SyntaxTokenValue.from_read_token(observation),),
@@ -2403,11 +2408,13 @@ class ExpressionKernel:
                 return ReturnValueEffect(SyntaxAbsent())
             if isinstance(observation, CanonicalTokenChoice):
                 return ReadTokenEffect(consume=False)
-            if observation.kind is TokenKind.DELIMITER and observation.value == ")":
+            if (observation.kind is TokenKind.DELIMITER
+                    and observation.value in (",", ")")):
                 return ContinueProductionEffect(replace(
                     frame, range_end=SyntaxAbsent(),
                     phase=PrimaryPhase.WAIT_CALL_RANGE_DELIMITER,
-                    closing=SyntaxTokenValue.from_read_token(observation),
+                    closing=(SyntaxTokenValue.from_read_token(observation)
+                             if observation.value == ")" else None),
                 ))
             if observation.kind is TokenKind.DELIMITER and observation.value == ":":
                 return ContinueProductionEffect(replace(

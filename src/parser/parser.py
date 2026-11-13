@@ -11238,7 +11238,8 @@ class FortranParser(_ExprMixin):
         """Parse I/O list items, including function calls and implied-DO."""
         # An item is an ImpliedDo node or any parsed expression node.
         items: List[Any] = []
-        while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
+        while (self.peek().kind not in (TokenKind.EOL, TokenKind.EOF)
+               and not self.match(TokenKind.DELIMITER, ")")):
             if self.match(TokenKind.KEYWORD, "CALL") or (
                 self.peek().kind == TokenKind.IDENTIFIER and self.peek().value.upper() == "CALL"
             ):

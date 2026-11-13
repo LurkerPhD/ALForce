@@ -187,6 +187,37 @@ def test_interface_dummy_bounds_are_retained_in_source_program():
         assert isinstance(shape.items[0].items[0], SourceChild)
 
 
+def test_interface_dummy_bound_shell_reference_is_registered(tmp_path):
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import _parse_file_worker
+
+    source_path = tmp_path / "interface-dummy-shell.f90"
+    source_path.write_text(
+        "module m\n"
+        "interface\n"
+        "subroutine s(n,a)\n"
+        "integer, intent(in) :: n\n"
+        "real, intent(in) :: a(n)\n"
+        "end subroutine s\n"
+        "end interface\n"
+        "end module m\n",
+        encoding="utf-8",
+    )
+    preproc = _build_preproc_file_record(
+        {"id": "interface-dummy-shell", "path": str(source_path), "flags": {}},
+        [], "gfortran")
+
+    result = _parse_file_worker(preproc)
+
+    assert result["status"] == "ok"
+    interface = next(item for item in result["units"][0]["body"]
+                     if item.get("__type__") == "InterfaceBlock")
+    bound_ref = interface["proc_param_dims"]["s"]["a"][0][0]
+    assert bound_ref["record"] == "SourceProgramNodeRef"
+    assert bound_ref["node_id"] in [node["node_id"]
+                                    for node in result["source_program"]["nodes"]]
+
+
 @pytest.mark.parametrize(("type_spec", "field_key", "selector"), [
     ("INTEGER(4)", "kind_selector", "type_kind"),
     ("CHARACTER(LEN=5)", "length_selector", "character_length"),

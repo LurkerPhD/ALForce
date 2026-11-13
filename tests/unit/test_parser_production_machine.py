@@ -425,6 +425,39 @@ def test_machine_forks_source_tokens_then_joins_at_the_shared_suffix() -> None:
     assert written.syntax_writes[0].updated.fields[0].value == SyntaxScalar("after")
 
 
+def test_machine_can_observe_a_branch_token_without_consuming_it() -> None:
+    tokens = FortranLexer("x + 1", "peek.f90", free_format=True).tokenize()
+    cursor = ProductionCursor(AstOnlyTokenInput(tokens, "peek.f90"))
+    source_id = SourceID(("source", "peek.f90"))
+    scope = MachineScopeRef(source_id, "", 0)
+    scopes = ParserScopeTable(scope)
+    file_scope = scopes.intern(
+        None, ParserScopeKind.FILE, ActivationAnchor(source_id, ("file",)))
+    frames = FrameTable(scope)
+    stacks = MachineStackTable(scope, frames)
+    frame = ExpressionFrame(FrameIdentity(
+        ProductionID.PARSE_EXPRESSION,
+        ActivationAnchor(source_id, ("root",)),
+        file_scope, None, CallSiteID.ROOT, ("root",)),
+        ExpressionPhase.ENTER, False, 0)
+    stack = stacks.push(None, frame)
+    machine = ProductionMachine(frames, stacks, GuardArena())
+    work = MachineWorkItem(
+        BranchCursor(cursor), stack, machine.guards.true())
+
+    observed = machine.apply(work, ReadTokenEffect(consume=False)).work_items[0]
+
+    assert observed.last_token == cursor.peek()
+    assert observed.cursor == work.cursor
+    assert observed.cursor.peek() == cursor.peek()
+
+    consumed = machine.apply(observed, ReadTokenEffect()).work_items[0]
+
+    assert consumed.last_token == observed.last_token
+    assert consumed.cursor != observed.cursor
+    assert consumed.cursor.peek() == cursor.fork(1).peek()
+
+
 def test_control_demand_splits_only_its_value_and_preserves_arm_paths() -> None:
     guards = GuardArena()
     file_id = FileID(("file", "demand.f90"))

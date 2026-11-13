@@ -1262,6 +1262,9 @@ class ProductionMachine:
             raise TypeError("child identity requires a registered non-root call site")
         if type(token) is not ReadToken:
             raise TypeError("child identity requires the token anchoring its activation")
+        cursor_token = item.cursor.peek()
+        if type(cursor_token) is not ReadToken or cursor_token != token:
+            raise ValueError("child token is not the current token on its branch cursor")
         if type(occurrence) is not tuple or any(
                 type(part) not in (str, int) for part in occurrence):
             raise TypeError("child occurrence must be a flat immutable scalar tuple")

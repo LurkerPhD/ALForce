@@ -2647,6 +2647,38 @@ def test_step3_arrayref_indices_use_exact_native_list_slot_and_field_ref(tmp_pat
                    for item in walk(result["units"]))
 
 
+def test_step3_data_array_element_target_has_registered_ast_fields(tmp_path):
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import _parse_file_worker
+
+    source_path = tmp_path / "data-array-element.f90"
+    source_path.write_text(
+        "program p\n"
+        "integer :: nums(2)\n"
+        "data nums(1) /23/\n"
+        "print *, nums(1)\n"
+        "end program p\n",
+        encoding="utf-8",
+    )
+    result = _parse_file_worker(_build_preproc_file_record(
+        {"id": "data-array-element", "path": str(source_path), "flags": {}},
+        [], "gfortran"))
+
+    assert result["status"] == "ok", result.get("errors")
+    program = source_program_from_data(result["source_program"])
+    data_target = next(
+        node for node in program.nodes
+        if node.syntax_class is SourceSyntaxClass.ARRAYREF
+        and node.origin.source_span.start_line == 3)
+    name_field = next(field for field in data_target.fields
+                      if field.field_key == ("name",))
+    assert name_field.items == (SourceScalarValue("nums"),)
+    indices_field = next(field for field in data_target.fields
+                         if field.field_key == ("indices",))
+    assert len(indices_field.items) == 1
+    assert isinstance(indices_field.items[0], SourceSequenceValue)
+
+
 def test_step3_memberarrayref_indices_use_exact_native_list_slot_and_field_ref(tmp_path):
     from src.steps.step2_preproc import _build_preproc_file_record
     from src.steps.step3_parse import _parse_file_worker

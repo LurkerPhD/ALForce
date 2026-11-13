@@ -1108,9 +1108,12 @@ def test_sourceprogram_registry_covers_every_parser_ast_dataclass_field():
     assert {syntax_class.value for syntax_class in SourceSyntaxClass
             if syntax_class not in (SourceSyntaxClass.GENERIC,
                                    SourceSyntaxClass.MEMBERARRAYREF,
-                                   SourceSyntaxClass.DATAREPEATCOUNT)} == set(discovered)
+                                   SourceSyntaxClass.DATAREPEATCOUNT,
+                                   SourceSyntaxClass.EQUIVALENCE)} == set(discovered)
     assert SOURCE_PROGRAM_NODE_FIELD_REGISTRY[
         SourceSyntaxClass.DATAREPEATCOUNT] == ("count_name", "value")
+    assert SOURCE_PROGRAM_NODE_FIELD_REGISTRY[
+        SourceSyntaxClass.EQUIVALENCE] == ("groups",)
 
 
 def test_sourceprogram_preserves_root_choice_and_strict_round_trip():

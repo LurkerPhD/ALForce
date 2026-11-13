@@ -16,7 +16,7 @@ from src.parser.production_cursor import ProductionCursor
 from src.ast_nodes import (
     BinaryOp, UnaryOp, Literal, Identifier, ArrayRef, FunctionCall,
     SubstringRef, ArrayConstructor, MemberAccess,
-    ASTNode, VariableInfo,
+    ASTNode, VariableInfo, TypeMember,
 )
 from src.parser.production_values import (
     SelectorProductionResult, SyntaxActualArgumentSequence, SyntaxNameSyntax,
@@ -70,7 +70,7 @@ class NativeExpressionSlot:
     cursor: "BranchCursor"
     active_guard: "GuardID"
     source_paths: "tuple[tuple[SourceArmPathEntry, ...], ...]"
-    owner: ASTNode | VariableInfo | dict[str, Any] | None = None
+    owner: ASTNode | VariableInfo | TypeMember | dict[str, Any] | None = None
     field_key: str | None = None
     field_path: tuple[str | int, ...] = ()
 

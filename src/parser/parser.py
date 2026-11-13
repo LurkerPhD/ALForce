@@ -3379,7 +3379,8 @@ class FortranParser(_ExprMixin):
             # to ``skip_to_eol()``, so the component did not exist at all.
             _append_type_members(tdecl,
                                  self.parse_procedure_component_decl(),
-                                 is_pointer=True)
+                                 is_pointer=True,
+                                 native_expression_slots=self._native_expression_slots)
             return True
         # Parse member declaration (INTEGER, REAL, ...).
         tok = self.peek()
@@ -3390,7 +3391,9 @@ class FortranParser(_ExprMixin):
             mem_decl = self.parse_declaration()
             if mem_decl is not None:
                 is_pointer = "POINTER" in getattr(mem_decl, "attributes", [])
-                _append_type_members(tdecl, mem_decl, is_pointer)
+                _append_type_members(
+                    tdecl, mem_decl, is_pointer,
+                    native_expression_slots=self._native_expression_slots)
         else:
             self.skip_to_eol()
         return True
@@ -3729,7 +3732,9 @@ class FortranParser(_ExprMixin):
             ):
                 mem_decl = self.parse_declaration()
                 if mem_decl is not None:
-                    _append_type_members(sdecl, mem_decl, False)
+                    _append_type_members(
+                        sdecl, mem_decl, False,
+                        native_expression_slots=self._native_expression_slots)
             else:
                 self.skip_to_eol()
 
@@ -11642,7 +11647,9 @@ _TYPE_ASSIGNMENT_KEYWORDS = frozenset((
 
 def _append_type_members(tdecl: Union[TypeDeclaration, StructureDeclaration],
                          mem_decl: Declaration,
-                         is_pointer: bool = False) -> None:
+                         is_pointer: bool = False,
+                         native_expression_slots: list[NativeExpressionSlot] | None = None,
+                         ) -> None:
     """Append TypeMember entries from a member declaration to *tdecl*.
 
     Both a TYPE block (``TypeDeclaration``) and a DEC STRUCTURE block
@@ -11660,7 +11667,7 @@ def _append_type_members(tdecl: Union[TypeDeclaration, StructureDeclaration],
         if _t.upper().startswith("PASS(") and _t.endswith(")"):
             pass_arg = _t[len("PASS("):-1].strip().lower()
     for vi in getattr(mem_decl, "variables", []):
-        tdecl.members.append(TypeMember(
+        member = TypeMember(
             name=vi.name,
             var_type=mem_decl.var_type,
             kind=mem_decl.kind,
@@ -11683,6 +11690,11 @@ def _append_type_members(tdecl: Union[TypeDeclaration, StructureDeclaration],
             is_polymorphic=bool(getattr(mem_decl, "is_polymorphic", False)),
             nopass=nopass,
             pass_arg=pass_arg,
-        ))
+        )
+        tdecl.members.append(member)
+        if native_expression_slots is not None:
+            for index, slot in enumerate(native_expression_slots):
+                if (slot.owner is vi and slot.field_key == "dimension"):
+                    native_expression_slots[index] = replace(slot, owner=member)
 
 

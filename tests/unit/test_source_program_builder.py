@@ -90,6 +90,32 @@ def _native_literal(text: str = "program p\ninteger :: x\nx = 3_8\nend program p
     return bundle, dag, guard, node, token
 
 
+def test_array_dimension_bounds_have_an_exact_native_source_owner():
+    program = _parse_source(
+        "program p\ninteger :: a(1:2)\nend program p\n", "/src/dimension.f90")
+
+    variables = [node for node in program.nodes
+                 if node.syntax_class is SourceSyntaxClass.VARIABLEINFO]
+    variable = next(node for node in variables
+                    if any(field.field_key == ("name",)
+                           and field.items == (SourceScalarValue("a"),)
+                           for field in node.fields))
+    dimension = next(field for field in variable.fields
+                     if field.field_key == ("dimension",))
+    assert len(dimension.items) == 1
+    assert isinstance(dimension.items[0], SourceSequenceValue)
+    bounds = dimension.items[0].items
+    assert len(bounds) == 1
+    assert isinstance(bounds[0], SourceSequenceValue)
+    assert len(bounds[0].items) == 2
+    assert all(isinstance(bound, SourceChild) for bound in bounds[0].items)
+    literal_nodes = {node.node_id: node for node in program.nodes
+                     if node.syntax_class is SourceSyntaxClass.LITERAL}
+    values = {next(field.items[0].value for field in literal_nodes[bound.node_id].fields
+                   if field.field_key == ("value",)) for bound in bounds[0].items}
+    assert values == {1, 2}
+
+
 def test_native_builder_visitor_preserves_exact_kind_origin_and_slice():
     bundle, dag, guard, node, token = _native_literal()
     program = build_source_program(NativeSyntaxProgram(

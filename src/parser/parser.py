@@ -6483,6 +6483,9 @@ class FortranParser(_ExprMixin):
         tok = self.peek()
         if tok.kind in (TokenKind.EOL, TokenKind.EOF):
             return None
+        if (tok.kind == TokenKind.DELIMITER
+                and tok.value in (",", ")")):
+            return None
         if tok.kind == TokenKind.OPERATOR and tok.value == "*":
             # assumed-size bound A(*)
             self.advance()
@@ -8268,10 +8271,12 @@ class FortranParser(_ExprMixin):
         if self.match(TokenKind.DELIMITER, "("):
             saved_pos = self.pos
             self.advance()
-            start = self.parse_expression()
+            start = (None if self.match(TokenKind.DELIMITER, ":")
+                     else self.parse_expression())
             if self.match(TokenKind.DELIMITER, ":"):
                 self.advance()
-                end = self.parse_expression()
+                end = (None if self.match(TokenKind.DELIMITER, ")")
+                       else self.parse_expression())
                 self.expect(TokenKind.DELIMITER, ")")
                 target = SubstringRef(target=target, start=start, end=end)
             else:

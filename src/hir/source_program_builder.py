@@ -76,13 +76,20 @@ _UNIT_SYNTAX_CLASSES = frozenset({
     "Program", "Subroutine", "Function", "BlockData", "Module", "Submodule",
 })
 
-# Parser-owned member designators are a closed dictionary carrier rather than
-# AST dataclasses. Keep their bridge schema separate from the mechanical
-# dataclass registry above.
+# These parser-owned expressions are sometimes carried as lightweight tagged
+# dictionaries rather than AST dataclasses. Their SourceProgram bridge keeps
+# only semantic fields; the legacy dictionary's omitted AST base fields do
+# not change the parser output and are not source syntax dependencies.
 _SOURCE_AST_DICTIONARY_FIELD_REGISTRY = {
+    SourceSyntaxClass.IDENTIFIER: ("name",),
+    SourceSyntaxClass.ARRAYREF: ("name", "indices"),
+    SourceSyntaxClass.SUBSTRINGREF: ("target", "start", "end"),
     SourceSyntaxClass.MEMBERARRAYREF: (
         "target", "member", "indices", "keyword_args"),
 }
+_SOURCE_AST_DICTIONARY_BASE_FIELDS = frozenset({
+    "node_type", "line", "col", "source_file", "label",
+})
 
 
 def _node_kind(syntax_class: SourceSyntaxClass) -> SourceNodeKind:
@@ -1690,12 +1697,14 @@ def _syntax_fields(value: object, syntax_class: SourceSyntaxClass) -> tuple[tupl
         expected = _SOURCE_AST_DICTIONARY_FIELD_REGISTRY[syntax_class]
         raw = {key: item for key, item in value.items() if key != "__type__"}
         if "keyword_args" not in raw:
-            raw["keyword_args"] = None
-        if set(raw) != set(expected):
+            if syntax_class is SourceSyntaxClass.MEMBERARRAYREF:
+                raw["keyword_args"] = None
+        missing = set(expected) - set(raw)
+        extra = set(raw) - set(expected) - _SOURCE_AST_DICTIONARY_BASE_FIELDS
+        if missing or extra:
             raise ValueError(
                 f"AST dictionary {syntax_class.value} fields differ from registry: "
-                f"missing={sorted(set(expected) - set(raw))}, "
-                f"extra={sorted(set(raw) - set(expected))}")
+                f"missing={sorted(missing)}, extra={sorted(extra)}")
         return tuple((name, raw[name]) for name in expected)
     expected = SOURCE_AST_FIELD_REGISTRY[syntax_class]
     dynamic = SOURCE_AST_DYNAMIC_FIELD_REGISTRY.get(syntax_class, ())

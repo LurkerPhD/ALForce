@@ -106,6 +106,22 @@ def test_native_constructor_syntax_uses_its_registered_source_fields(
     assert tuple(field.field_key[0] for field in node.fields) == native_fields
 
 
+def test_data_repeat_count_dictionary_is_registered_source_syntax():
+    program = _parse_source(
+        "program p\n"
+        "integer, parameter :: n = 3\n"
+        "integer :: x(3)\n"
+        "data x /n*7/\n"
+        "end program p\n",
+        "/src/data-repeat-count-schema.f90",
+    )
+
+    repeat = next(node for node in program.nodes
+                  if node.syntax_class.value == "DataRepeatCount")
+    assert tuple(field.field_key[0] for field in repeat.fields) == (
+        "count_name", "value")
+
+
 def test_parenthesized_member_array_ref_keeps_its_native_source_marker():
     program = _parse_source(
         "program p\n"

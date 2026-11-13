@@ -149,6 +149,44 @@ def test_typed_array_constructor_uses_a_closed_type_spec_node():
         "var_type", "kind", "kind_name")
 
 
+def test_interface_dummy_bounds_are_retained_in_source_program():
+    program = _parse_source(
+        "module m\n"
+        "interface\n"
+        "  subroutine s(n,a,b)\n"
+        "    integer, intent(in) :: n\n"
+        "    real, intent(in) :: a(n)\n"
+        "    real, intent(in) :: b(n)\n"
+        "  end subroutine s\n"
+        "end interface\n"
+        "end module m\n",
+        "/src/interface-dummy-bounds.f90",
+    )
+
+    identifiers = [node for node in program.nodes
+                   if node.syntax_class is SourceSyntaxClass.IDENTIFIER]
+    assert sum(any(field.field_key == ("name",)
+                   and len(field.items) == 1
+                   and isinstance(field.items[0], SourceNameSyntax)
+                   and field.items[0].spelling == "n"
+                   for field in node.fields)
+               for node in identifiers) == 2
+    interface = next(node for node in program.nodes
+                     if node.syntax_class is SourceSyntaxClass.INTERFACEBLOCK)
+    dims = next(field for field in interface.fields
+                if field.field_key == ("proc_param_dims",))
+    assert isinstance(dims.items[0], SourceMappingValue)
+    proc_dims = next(entry.value for entry in dims.items[0].entries
+                     if entry.key == "s")
+    assert isinstance(proc_dims, SourceMappingValue)
+    for dummy in ("a", "b"):
+        shape = next(entry.value for entry in proc_dims.entries
+                     if entry.key == dummy)
+        assert isinstance(shape, SourceSequenceValue)
+        assert isinstance(shape.items[0], SourceSequenceValue)
+        assert isinstance(shape.items[0].items[0], SourceChild)
+
+
 @pytest.mark.parametrize(("type_spec", "field_key", "selector"), [
     ("INTEGER(4)", "kind_selector", "type_kind"),
     ("CHARACTER(LEN=5)", "length_selector", "character_length"),

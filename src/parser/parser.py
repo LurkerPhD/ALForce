@@ -10988,7 +10988,7 @@ class FortranParser(_ExprMixin):
                     and _nxt.value not in (",", ")"):
                 self.pos = saved_pos
                 expr = self.parse_expression()
-                if expr is not None and attr in {"iostat_var", "unit"}:
+                if expr is not None and attr in {"iostat_var", "unit", "file"}:
                     self._bind_native_expression_slot(expr, io, attr)
                 val = self._io_expr_to_dict(expr)
             else:
@@ -11028,14 +11028,14 @@ class FortranParser(_ExprMixin):
             if _nxt.kind == TokenKind.DELIMITER and _nxt.value in ("(", "%"):
                 self.pos = saved_pos
                 expr = self.parse_expression()
-                if expr is not None and attr in {"iostat_var", "unit"}:
+                if expr is not None and attr in {"iostat_var", "unit", "file"}:
                     self._bind_native_expression_slot(expr, io, attr)
                 val = self._io_expr_to_dict(expr)
             elif (_nxt.kind == TokenKind.OPERATOR
                   and self._get_prec(_nxt.value) > 0):
                 self.pos = saved_pos
                 expr = self.parse_expression()
-                if expr is not None and attr in {"iostat_var", "unit"}:
+                if expr is not None and attr in {"iostat_var", "unit", "file"}:
                     self._bind_native_expression_slot(expr, io, attr)
                 val = self._io_expr_to_dict(expr)
             elif self.peek().kind == TokenKind.OPERATOR \
@@ -11049,7 +11049,7 @@ class FortranParser(_ExprMixin):
                 # branch above states for `RECL=10*4`.
                 self.pos = saved_pos
                 expr = self.parse_expression()
-                if expr is not None and attr in {"iostat_var", "unit"}:
+                if expr is not None and attr in {"iostat_var", "unit", "file"}:
                     self._bind_native_expression_slot(expr, io, attr)
                 val = self._io_expr_to_dict(expr)
             elif attr in _CHAR_EXPR_IO_SPECS:

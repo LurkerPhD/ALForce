@@ -252,7 +252,20 @@ def test_allocate_character_type_selector_keeps_exact_source_owner(tmp_path):
     assert isinstance(selector, SourceTypeSelectorSyntax)
     assert selector.selector is SourceTypeSelectorKind.CHARACTER_LENGTH
     assert tuple(part.token.spelling for part in selector.source_slices) == (
-        "(", "kind", "=", "ck", ",", "len", "=", "4", ")")
+        "(", "kind", "=", "ck", ",", "len", "=", ")")
+    assert isinstance(selector.expression, SourceSequenceValue)
+    length_expr, kind_expr = selector.expression.items
+    assert isinstance(length_expr, SourceChild)
+    assert isinstance(kind_expr, SourceChild)
+    expression_nodes = {node.node_id: node for node in program.nodes}
+    assert expression_nodes[length_expr.node_id].syntax_class is SourceSyntaxClass.LITERAL
+    assert any(field.field_key == ("value",)
+               and field.items == (SourceScalarValue(4),)
+               for field in expression_nodes[length_expr.node_id].fields)
+    assert expression_nodes[kind_expr.node_id].syntax_class is SourceSyntaxClass.IDENTIFIER
+    name_field = next(field for field in expression_nodes[kind_expr.node_id].fields
+                      if field.field_key == ("name",))
+    assert name_field.items[0].spelling == "ck"
 
     def walk(value):
         if isinstance(value, dict):
@@ -265,8 +278,10 @@ def test_allocate_character_type_selector_keeps_exact_source_owner(tmp_path):
 
     selector_refs = [record for unit in result["units"] for record in walk(unit)
                      if record.get("record") == "SourceProgramFieldRef"]
-    assert len(selector_refs) == 1
-    assert selector_refs[0]["field_key"] == ["length_selector"]
+    allocate_refs = [record for record in selector_refs
+                     if record["node_id"]["structural_path"][1] == "Allocate"]
+    assert len(allocate_refs) == 1
+    assert allocate_refs[0]["field_key"] == ["length_selector"]
 
 
 def test_stop_character_code_slot_binds_to_its_message_field(tmp_path):

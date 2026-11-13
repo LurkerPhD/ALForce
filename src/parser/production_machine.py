@@ -1,0 +1,430 @@
+"""Source-scoped identity tables for the iterative production machine.
+
+Grammar steps live in the production kernel.  This module owns only their
+source-local frame and control-stack identities, so parent chains stay flat in
+hash keys and can be walked without Python recursion.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import Enum
+
+from src.hir.semantic_values import ExpansionID, SourceID
+from src.hir.source_model import (
+    ArmID,
+    MacroEpochID,
+    MacroExpansionArmID,
+    OriginID,
+    SourceAlternativeID,
+    SourceChoice,
+    SourceToken,
+)
+from src.parser.production_cursor import (
+    AstOnlyTokenInput,
+    CanonicalSourceInput,
+    CanonicalTokenChoice,
+    ProductionCursor,
+    ReadToken,
+)
+
+
+class ProductionID(Enum):
+    FOLD_KIND_INQUIRY = "fold_kind_inquiry"
+    PARSE_CHARACTER_LENGTH = "parse_character_length"
+    PARSE_IMPLIED_DO_BODY_ITEM = "parse_implied_do_body_item"
+    PARSE_IMPLIED_DO_CONTROL = "parse_implied_do_control"
+    PARSE_KIND_SELECTOR = "parse_kind_selector"
+    PARSE_LEN_CALL_ARG = "parse_len_call_arg"
+    PARSE_LEN_VALUE = "parse_len_value"
+    PARSE_PAREN_LENGTH = "parse_paren_length"
+    PARSE_STAR_LENGTH = "parse_star_length"
+    PARSE_TYPE_KIND = "parse_type_kind"
+    PEEK_NEXT_KIND = "peek_next_kind"
+    REPARSER_SELECTOR = "reparse_selector"
+    SPEC_HAS_PAREN = "spec_has_paren"
+    TRY_PARSE_IMPLIED_DO = "try_parse_implied_do"
+    ARRAY_CONSTRUCTOR_TYPE_SPEC_END = "array_constructor_type_spec_end"
+    LOGICAL_LITERAL = "logical_literal"
+    MAYBE_SUBSTRING_SUFFIX = "maybe_substring_suffix"
+    PARSE_ACTUAL_ARG = "parse_actual_arg"
+    PARSE_EXPRESSION_LIST = "parse_expression_list"
+    PARSE_EXPRESSION_PRIMARY = "parse_expression_primary"
+    PARSE_MEMBER_SUFFIX = "parse_member_suffix"
+    PARSE_MULTI_DIM_RANGE = "parse_multi_dim_range"
+    PARSE_PAREN_CALL_OR_REF = "parse_paren_call_or_ref"
+    PARSE_PRIMARY_NAME = "parse_primary_name"
+    PARSE_SLASH_ARRAY_CONSTRUCTOR = "parse_slash_array_constructor"
+    PARSE_TYPE_SPEC_TOKENS = "parse_type_spec_tokens"
+    TRY_ARRAY_CONSTRUCTOR_TYPE_SPEC = "try_array_constructor_type_spec"
+    TRY_CONSUME_KEYWORD_ARG = "try_consume_keyword_arg"
+    TRY_KIND_PREFIXED_CHAR_LITERAL = "try_kind_prefixed_char_literal"
+    PARSE_EXPRESSION = "parse_expression"
+    PARSE_LITERAL = "parse_literal"
+    PARSE_PRIMARY = "parse_primary"
+
+
+class CallSiteID(Enum):
+    ROOT = "root"
+    EXPRESSION_PRIMARY = "expression_primary"
+    EXPRESSION_RHS = "expression_rhs"
+    EXPRESSION_MEMBER = "expression_member"
+    EXPRESSION_SUBSTRING = "expression_substring"
+    PRIMARY_PAREN_CONTENT = "primary_paren_content"
+    PRIMARY_NAME_SUFFIX = "primary_name_suffix"
+    ARGUMENT_EXPRESSION = "argument_expression"
+    EXPRESSION_LIST_ITEM = "expression_list_item"
+    ARRAY_CONSTRUCTOR_ITEM = "array_constructor_item"
+    ARRAY_CONSTRUCTOR_TYPE = "array_constructor_type"
+    TYPE_KIND_SELECTOR = "type_kind_selector"
+    TYPE_CHARACTER_LENGTH = "type_character_length"
+    CHARACTER_LENGTH_VALUE = "character_length_value"
+    IMPLIED_DO_BODY_ITEM = "implied_do_body_item"
+    IMPLIED_DO_CONTROL = "implied_do_control"
+    SELECTOR_EXPRESSION = "selector_expression"
+    LOOKAHEAD = "lookahead"
+
+
+class ControlKind(Enum):
+    IF = "if"
+    DO = "do"
+    SELECT = "select"
+    WHERE = "where"
+    FORALL = "forall"
+    ASSOCIATE = "associate"
+    BLOCK = "block"
+    INTERFACE = "interface"
+    DERIVED_TYPE = "derived_type"
+    IMPLIED_DO = "implied_do"
+
+
+@dataclass(frozen=True, slots=True)
+class ActivationAnchor:
+    """Flat, complete source occurrence key for a production activation."""
+
+    source_id: SourceID | None
+    structural_key: tuple[str | int, ...]
+
+    def __post_init__(self) -> None:
+        if self.source_id is not None and type(self.source_id) is not SourceID:
+            raise TypeError("activation source identity must be a SourceID")
+        if type(self.structural_key) is not tuple or any(
+                type(item) not in (str, int) for item in self.structural_key):
+            raise TypeError("activation key must be a flat immutable scalar tuple")
+
+
+@dataclass(frozen=True, slots=True)
+class MachineScopeRef:
+    """A table reference scoped to one canonical source or AST-only input."""
+
+    source_id: SourceID | None
+    ast_source_path: str
+    slot: int
+
+    def __post_init__(self) -> None:
+        if self.source_id is not None and type(self.source_id) is not SourceID:
+            raise TypeError("machine source scope requires a SourceID")
+        if type(self.ast_source_path) is not str:
+            raise TypeError("AST-only scope path must be a string")
+        if self.source_id is None and not self.ast_source_path:
+            raise ValueError("machine scope needs canonical or AST-only input identity")
+        if type(self.slot) is not int or self.slot < 0:
+            raise ValueError("machine scope slot must be non-negative")
+
+
+@dataclass(frozen=True, slots=True)
+class FrameRef:
+    scope: MachineScopeRef
+    slot: int
+
+    def __post_init__(self) -> None:
+        if type(self.scope) is not MachineScopeRef:
+            raise TypeError("frame reference requires a machine scope")
+        if type(self.slot) is not int or self.slot < 0:
+            raise ValueError("frame slot must be non-negative")
+
+
+@dataclass(frozen=True, slots=True)
+class FrameIdentity:
+    production: ProductionID
+    activation: ActivationAnchor
+    parent: FrameRef | None
+    call_site: CallSiteID
+    source_occurrence: tuple[str | int, ...]
+
+    def __post_init__(self) -> None:
+        if type(self.production) is not ProductionID:
+            raise TypeError("frame production must be a registered ProductionID")
+        if type(self.activation) is not ActivationAnchor:
+            raise TypeError("frame activation must be source anchored")
+        if type(self.call_site) is not CallSiteID:
+            raise TypeError("frame call site must be statically registered")
+        if type(self.source_occurrence) is not tuple or any(
+                type(item) not in (str, int) for item in self.source_occurrence):
+            raise TypeError("source occurrence identity must be a flat scalar tuple")
+        if self.parent is not None and type(self.parent) is not FrameRef:
+            raise TypeError("frame parent must be a FrameRef")
+
+
+@dataclass(frozen=True, slots=True)
+class FrameRecord:
+    reference: FrameRef
+    identity: FrameIdentity
+
+
+class FrameTable:
+    """Intern canonical frame identities without hashing parent chains."""
+
+    def __init__(self, scope: MachineScopeRef) -> None:
+        self.scope = scope
+        self._records: list[FrameRecord] = []
+        self._by_identity: dict[FrameIdentity, FrameRef] = {}
+
+    def intern(self, identity: FrameIdentity) -> FrameRef:
+        if identity.activation.source_id != self.scope.source_id:
+            raise ValueError("frame activation belongs to a different source scope")
+        if identity.parent is not None and identity.parent.scope != self.scope:
+            raise ValueError("frame parent belongs to a different source scope")
+        existing = self._by_identity.get(identity)
+        if existing is not None:
+            record = self.record(existing)
+            if record.identity != identity:
+                raise ValueError("frame identity key collision")
+            return existing
+        reference = FrameRef(self.scope, len(self._records))
+        record = FrameRecord(reference, identity)
+        self._records.append(record)
+        self._by_identity[identity] = reference
+        return reference
+
+    def record(self, reference: FrameRef) -> FrameRecord:
+        if reference.scope != self.scope:
+            raise ValueError("frame reference belongs to a different source scope")
+        try:
+            record = self._records[reference.slot]
+        except IndexError as error:
+            raise ValueError("frame reference is not present in its source table") from error
+        if record.reference != reference:
+            raise ValueError("frame table reference does not match its record")
+        return record
+
+    def parent_chain(self, reference: FrameRef) -> tuple[FrameRef, ...]:
+        chain: list[FrameRef] = []
+        current: FrameRef | None = reference
+        while current is not None:
+            chain.append(current)
+            current = self.record(current).identity.parent
+        return tuple(chain)
+
+    def __len__(self) -> int:
+        return len(self._records)
+
+
+@dataclass(frozen=True, slots=True)
+class ControlSkeletonRef:
+    scope: MachineScopeRef
+    slot: int
+
+    def __post_init__(self) -> None:
+        if type(self.scope) is not MachineScopeRef:
+            raise TypeError("control reference requires a machine scope")
+        if type(self.slot) is not int or self.slot < 0:
+            raise ValueError("control slot must be non-negative")
+
+
+@dataclass(frozen=True, slots=True)
+class ControlSkeletonRecord:
+    reference: ControlSkeletonRef
+    kind: ControlKind
+    owner_anchor: ActivationAnchor
+    parent: ControlSkeletonRef | None
+
+
+class ControlSkeletonTable:
+    """Intern persistent construct-stack nodes by parent reference."""
+
+    def __init__(self, scope: MachineScopeRef) -> None:
+        self.scope = scope
+        self._records: list[ControlSkeletonRecord] = []
+        self._by_key: dict[
+            tuple[ControlKind, ActivationAnchor, ControlSkeletonRef | None],
+            ControlSkeletonRef,
+        ] = {}
+
+    def push(
+        self,
+        parent: ControlSkeletonRef | None,
+        kind: ControlKind,
+        owner_anchor: ActivationAnchor,
+    ) -> ControlSkeletonRef:
+        if type(kind) is not ControlKind or type(owner_anchor) is not ActivationAnchor:
+            raise TypeError("control node requires a registered kind and source anchor")
+        if owner_anchor.source_id != self.scope.source_id:
+            raise ValueError("control node belongs to a different source scope")
+        if parent is not None:
+            self.record(parent)
+        key = (kind, owner_anchor, parent)
+        reference = self._by_key.get(key)
+        if reference is not None:
+            if self.record(reference) != ControlSkeletonRecord(
+                    reference, kind, owner_anchor, parent):
+                raise ValueError("control skeleton key collision")
+            return reference
+        reference = ControlSkeletonRef(self.scope, len(self._records))
+        record = ControlSkeletonRecord(reference, kind, owner_anchor, parent)
+        self._records.append(record)
+        self._by_key[key] = reference
+        return reference
+
+    def record(self, reference: ControlSkeletonRef) -> ControlSkeletonRecord:
+        if reference.scope != self.scope:
+            raise ValueError("control reference belongs to a different source scope")
+        try:
+            record = self._records[reference.slot]
+        except IndexError as error:
+            raise ValueError("control reference is not present in its source table") from error
+        if record.reference != reference:
+            raise ValueError("control table reference does not match its record")
+        return record
+
+    def pop(self, reference: ControlSkeletonRef | None) -> ControlSkeletonRef | None:
+        return None if reference is None else self.record(reference).parent
+
+    def chain(self, reference: ControlSkeletonRef | None) -> tuple[ControlSkeletonRef, ...]:
+        result: list[ControlSkeletonRef] = []
+        current = reference
+        while current is not None:
+            result.append(current)
+            current = self.record(current).parent
+        return tuple(result)
+
+    def __len__(self) -> int:
+        return len(self._records)
+
+
+def activation_for_cursor(cursor: ProductionCursor) -> ActivationAnchor:
+    """Build a deterministic activation anchor from the cursor's exact input."""
+    item = cursor.peek()
+    if isinstance(cursor.input, AstOnlyTokenInput):
+        token = item.token if isinstance(item, ReadToken) else None
+        token_key: tuple[str | int, ...] = (
+            "ast-token", cursor.position,
+            "" if token is None else token.kind.name,
+            "" if token is None else token.value,
+            0 if token is None else token.line,
+            0 if token is None else token.col,
+        )
+        return ActivationAnchor(None, ("ast", cursor.input.source_path, *token_key))
+    if isinstance(item, CanonicalTokenChoice):
+        return ActivationAnchor(
+            cursor.input.source_id,
+            ("choice", *_choice_key(item.source_choice)))
+    if isinstance(item, ReadToken):
+        return ActivationAnchor(
+            cursor.input.source_id,
+            ("token", *tuple(
+                part
+                for source_slice in item.source_slices
+                for part in _source_slice_key(source_slice.token,
+                                              source_slice.start,
+                                              source_slice.end)),
+             "position", cursor.position))
+    previous = cursor.input.items[cursor.position - 1] if cursor.position else None
+    previous_key = (
+        _source_slice_key(previous.source_slices[-1].token,
+                          previous.source_slices[-1].start,
+                          previous.source_slices[-1].end)
+        if isinstance(previous, ReadToken) and previous.source_slices else ())
+    return ActivationAnchor(
+        cursor.input.source_id,
+        ("eof", *previous_key, "position", cursor.position))
+
+
+def _source_slice_key(
+    token: SourceToken, start: int, end: int,
+) -> tuple[str | int, ...]:
+    origin_key = _origin_key(token.origin)
+    epoch_key = _epoch_key(token.macro_epoch)
+    contributors = tuple(
+        part for origin in token.contributing_origins for part in _origin_key(origin))
+    return ("slice", *origin_key, "epoch", *epoch_key,
+            "spelling", token.spelling, "contributors", *contributors,
+            "range", start, end)
+
+
+def _origin_key(origin: OriginID) -> tuple[str | int, ...]:
+    expansion_chain: list[tuple[tuple[str | int, ...], int]] = []
+    expansion: ExpansionID | None = origin.expansion_id
+    while expansion is not None:
+        expansion_chain.append((expansion.include_origin_key, expansion.source_ordinal))
+        expansion = expansion.caller
+    flattened_expansion = tuple(
+        part for include_key, ordinal in reversed(expansion_chain)
+        for part in ("expansion", *include_key, ordinal))
+    span = origin.source_span
+    return (
+        "file", *origin.file_id.key,
+        "span", span.start_line, span.start_column, span.end_line, span.end_column,
+        *flattened_expansion,
+    )
+
+
+def _epoch_key(epoch: MacroEpochID) -> tuple[str | int, ...]:
+    event = _origin_key(epoch.event_origin)
+    predecessor = epoch.predecessor
+    if predecessor is None:
+        return ("event", *event, "root")
+    return (
+        "event", *event,
+        "predecessor", *_origin_key(predecessor.root_origin), predecessor.ordinal,
+    )
+
+
+def _choice_key(choice: SourceChoice) -> tuple[str | int, ...]:
+    parts: list[str | int] = ["continuation"]
+    parts.extend(choice.continuation_key)
+    parts.extend(("guard", *_flatten_parts(choice.source_guard.expression_key), "arms"))
+    for alternative in choice.alternatives:
+        parts.extend(_arm_key(alternative.arm_id))
+        parts.extend(("guard", *_flatten_parts(alternative.guard.expression_key)))
+    return tuple(parts)
+
+
+def _flatten_parts(values: tuple[object, ...]) -> tuple[str | int, ...]:
+    result: list[str | int] = []
+    pending: list[object] = list(reversed(values))
+    while pending:
+        part = pending.pop()
+        if type(part) is tuple:
+            result.append("tuple-start")
+            pending.append(_TupleEnd)
+            pending.extend(reversed(part))
+        elif part is _TupleEnd:
+            result.append("tuple-end")
+        elif type(part) is str:
+            result.append(part)
+        elif type(part) is int:
+            result.append(part)
+        else:
+            raise TypeError("source identity contains a non-scalar structural part")
+    return tuple(result)
+
+
+class _TupleEndType:
+    __slots__ = ()
+
+
+_TupleEnd = _TupleEndType()
+
+
+def _arm_key(arm_id: SourceAlternativeID) -> tuple[str | int, ...]:
+    if type(arm_id) is ArmID:
+        origin = arm_id.conditional_origin
+        return ("arm", *_origin_key(origin), arm_id.source_index)
+    if type(arm_id) is MacroExpansionArmID:
+        return (
+            "macro-arm", *_origin_key(arm_id.invocation_origin),
+            *_epoch_key(arm_id.macro_epoch), arm_id.macro_name,
+            arm_id.alternative_ordinal,
+        )
+    raise TypeError("unregistered source alternative identity")

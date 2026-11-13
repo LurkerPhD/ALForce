@@ -366,6 +366,44 @@ def test_machine_applies_typed_production_continuations() -> None:
     assert not advanced.completed
 
 
+def test_machine_builds_child_identity_from_source_token_and_static_call_site() -> None:
+    tokens = FortranLexer("x + 1", "identity.f90", free_format=True).tokenize()
+    cursor = ProductionCursor(AstOnlyTokenInput(tokens, "identity.f90"))
+    scope = MachineScopeRef(None, "identity.f90", 0)
+    scopes = ParserScopeTable(scope)
+    file_scope = scopes.intern(
+        None, ParserScopeKind.FILE, ActivationAnchor(None, ("file",)))
+    frames = FrameTable(scope)
+    stacks = MachineStackTable(scope, frames)
+    root_frame = ExpressionFrame(FrameIdentity(
+        ProductionID.PARSE_EXPRESSION,
+        ActivationAnchor(None, ("root",)),
+        file_scope, None, CallSiteID.ROOT, ("root",)),
+        ExpressionPhase.ENTER, False, 0)
+    root = stacks.push(None, root_frame)
+    machine = ProductionMachine(frames, stacks, GuardArena())
+    work = MachineWorkItem(
+        BranchCursor(cursor), root, machine.guards.true())
+    observed = machine.apply(work, ReadTokenEffect(consume=False)).work_items[0]
+    assert observed.last_token is not None
+
+    identity = machine.child_identity(
+        observed, ProductionID.PARSE_PRIMARY,
+        CallSiteID.EXPRESSION_PRIMARY, observed.last_token)
+    repeated = machine.child_identity(
+        observed, ProductionID.PARSE_PRIMARY,
+        CallSiteID.EXPRESSION_PRIMARY, observed.last_token)
+
+    assert identity == repeated
+    assert identity.activation.source_id is None
+    assert identity.parent == frames.intern(root_frame.identity)
+    assert identity.return_port is ReturnPortID.EXPRESSION_PRIMARY
+    assert identity.source_occurrence[:3] == (
+        "child-call", CallSiteID.EXPRESSION_PRIMARY.value,
+        ProductionID.PARSE_PRIMARY.value)
+    assert observed.cursor.peek() == observed.last_token
+
+
 def test_machine_forks_source_tokens_then_joins_at_the_shared_suffix() -> None:
     path = "/src/machine-choice.F90"
     dag = token_dag_from_source_file(build_source_event_file(

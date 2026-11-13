@@ -247,6 +247,7 @@ class SourceSyntaxClass(Enum):
     FORMAT = "Format"
     DATASTMT = "DataStmt"
     DATAREPEATCOUNT = "DataRepeatCount"
+    EQUIVALENCE = "Equivalence"
     SELECTCASE = "SelectCase"
     SELECTTYPE = "SelectType"
     WHERECONSTRUCT = "WhereConstruct"
@@ -344,6 +345,7 @@ SOURCE_AST_DYNAMIC_FIELD_REGISTRY = MappingProxyType({
 # mechanical inventory; these schemas describe the closed source graph.
 _NATIVE_SOURCE_NODE_FIELDS = {
     SourceSyntaxClass.DATAREPEATCOUNT: ("count_name", "value"),
+    SourceSyntaxClass.EQUIVALENCE: ("groups",),
     SourceSyntaxClass.LITERAL: ("value", "lit_type", "kind_syntax"),
     SourceSyntaxClass.IDENTIFIER: ("name",),
     SourceSyntaxClass.BINARYOP: ("op", "left", "right"),

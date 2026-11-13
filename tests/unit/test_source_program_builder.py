@@ -2375,3 +2375,50 @@ def test_step3_projects_native_member_access_with_registered_source_fields(tmp_p
                   if node.syntax_class is SourceSyntaxClass.MEMBERACCESS)
     assert tuple(field.field_key for field in member.fields) == (
         ("target",), ("member",))
+
+
+def test_read_pos_component_expression_has_exact_io_source_owner(tmp_path):
+    from src.hir.source_event_builder import source_token_dag_from_data
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import _parse_file_worker
+
+    source_path = tmp_path / "read-pos-component.f90"
+    source_path.write_text(
+        "program p\n"
+        "  type reader_t\n"
+        "    integer :: ipos\n"
+        "  end type reader_t\n"
+        "  type(reader_t) :: r\n"
+        "  integer :: x\n"
+        "  read(unit=10, pos=r%ipos) x\n"
+        "end program p\n",
+        encoding="utf-8",
+    )
+    preproc = _build_preproc_file_record(
+        {"id": "read-pos-component", "path": str(source_path), "flags": {}},
+        [], "gfortran")
+    dag = source_token_dag_from_data(preproc["source_token_dag"])
+    syntax = parse_token_dag(
+        dag, source_path=str(source_path), free_format=True)
+
+    def walk(value):
+        if is_dataclass(value):
+            yield value
+            for field in fields(value):
+                yield from walk(getattr(value, field.name))
+        elif isinstance(value, (list, tuple)):
+            for child in value:
+                yield from walk(child)
+
+    io = next(node for node in walk(syntax.items)
+              if type(node).__name__ == "IoStatement")
+    slots = [slot for slot in syntax.native_expression_slots
+             if slot.slot.owner is io and slot.slot.field_key == "pos"]
+    assert len(slots) == 1
+    assert type(slots[0].slot.projected).__name__ == "MemberAccess"
+
+    result = _parse_file_worker(preproc)
+    assert result["status"] == "ok", result.get("errors")
+    program = source_program_from_data(result["source_program"])
+    assert any(node.syntax_class is SourceSyntaxClass.MEMBERACCESS
+               for node in program.nodes)

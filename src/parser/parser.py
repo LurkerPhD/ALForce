@@ -3393,7 +3393,8 @@ class FortranParser(_ExprMixin):
                 is_pointer = "POINTER" in getattr(mem_decl, "attributes", [])
                 _append_type_members(
                     tdecl, mem_decl, is_pointer,
-                    native_expression_slots=self._native_expression_slots)
+                    native_expression_slots=self._native_expression_slots,
+                    native_type_selector_slots=self._native_type_selector_slots)
         else:
             self.skip_to_eol()
         return True
@@ -3734,7 +3735,8 @@ class FortranParser(_ExprMixin):
                 if mem_decl is not None:
                     _append_type_members(
                         sdecl, mem_decl, False,
-                        native_expression_slots=self._native_expression_slots)
+                        native_expression_slots=self._native_expression_slots,
+                        native_type_selector_slots=self._native_type_selector_slots)
             else:
                 self.skip_to_eol()
 
@@ -11623,6 +11625,7 @@ def _append_type_members(tdecl: Union[TypeDeclaration, StructureDeclaration],
                          mem_decl: Declaration,
                          is_pointer: bool = False,
                          native_expression_slots: list[NativeExpressionSlot] | None = None,
+                         native_type_selector_slots: list[NativeTypeSelectorSlot] | None = None,
                          ) -> None:
     """Append TypeMember entries from a member declaration to *tdecl*.
 
@@ -11643,10 +11646,18 @@ def _append_type_members(tdecl: Union[TypeDeclaration, StructureDeclaration],
     declaration_dimension_slots: list[NativeExpressionSlot] = []
     declaration_dimension_slot_indices: list[int] = []
     if native_expression_slots is not None:
-        for index, slot in enumerate(native_expression_slots):
-            if slot.owner is mem_decl and slot.field_key == "dimension":
-                declaration_dimension_slots.append(slot)
+        for index, expression_slot in enumerate(native_expression_slots):
+            if (expression_slot.owner is mem_decl
+                    and expression_slot.field_key == "dimension"):
+                declaration_dimension_slots.append(expression_slot)
                 declaration_dimension_slot_indices.append(index)
+    declaration_selector_slots: list[NativeTypeSelectorSlot] = []
+    declaration_selector_slot_indices: list[int] = []
+    if native_type_selector_slots is not None:
+        for index, slot in enumerate(native_type_selector_slots):
+            if slot.owner is mem_decl:
+                declaration_selector_slots.append(slot)
+                declaration_selector_slot_indices.append(index)
     members: list[TypeMember] = []
     for vi in getattr(mem_decl, "variables", []):
         member = TypeMember(
@@ -11676,15 +11687,25 @@ def _append_type_members(tdecl: Union[TypeDeclaration, StructureDeclaration],
         tdecl.members.append(member)
         members.append(member)
         if native_expression_slots is not None:
-            for index, slot in enumerate(native_expression_slots):
-                if (slot.owner is vi and slot.field_key == "dimension"):
-                    native_expression_slots[index] = replace(slot, owner=member)
+            for index, expression_slot in enumerate(native_expression_slots):
+                if (expression_slot.owner is vi
+                        and expression_slot.field_key == "dimension"):
+                    native_expression_slots[index] = replace(
+                        expression_slot, owner=member)
     if declaration_dimension_slots and native_expression_slots is not None:
         for index in reversed(declaration_dimension_slot_indices):
             del native_expression_slots[index]
         native_expression_slots.extend(
             replace(slot, owner=member)
             for slot in declaration_dimension_slots
+            for member in members
+        )
+    if declaration_selector_slots and native_type_selector_slots is not None:
+        for index in reversed(declaration_selector_slot_indices):
+            del native_type_selector_slots[index]
+        native_type_selector_slots.extend(
+            replace(slot, owner=member)
+            for slot in declaration_selector_slots
             for member in members
         )
 

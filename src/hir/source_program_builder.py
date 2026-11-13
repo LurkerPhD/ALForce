@@ -964,6 +964,8 @@ def build_source_program(
         expected_fields = {
             ("Declaration", "kind_selector"): SourceTypeSelectorKind.TYPE_KIND,
             ("Declaration", "length_selector"): SourceTypeSelectorKind.CHARACTER_LENGTH,
+            ("TypeMember", "kind_selector"): SourceTypeSelectorKind.TYPE_KIND,
+            ("TypeMember", "length_selector"): SourceTypeSelectorKind.CHARACTER_LENGTH,
             ("VariableInfo", "length_selector"):
                 SourceTypeSelectorKind.CHARACTER_LENGTH,
             ("Allocate", "length_selector"):
@@ -1004,7 +1006,8 @@ def build_source_program(
             projected, selector_nodes = _native_syntax_values(
                 (slot.native_result,), dag, guarded_slot.outer_guard, proof_arena)
             for selector_node in selector_nodes:
-                if selector_node.node_id in nodes:
+                existing = nodes.get(selector_node.node_id)
+                if existing is not None and existing != selector_node:
                     raise ValueError("native selector repeats a SourceNode identity")
                 nodes[selector_node.node_id] = selector_node
             exact_slices = selector_slice_parts(slot.native_result.syntax)
@@ -1156,6 +1159,7 @@ def build_source_program(
                                 SourceSyntaxClass.FUNCTION,
                                 SourceSyntaxClass.VARIABLEINFO,
                                 SourceSyntaxClass.ALLOCATE)
+            or syntax_class is SourceSyntaxClass.TYPEMEMBER
             else {})
         interface_selectors = (interface_selector_sites(value, guard, arm_path)
             if syntax_class is SourceSyntaxClass.INTERFACEBLOCK else ())
@@ -1249,6 +1253,8 @@ def build_source_program(
                 selector_order = ("length_selector",)
             elif syntax_class is SourceSyntaxClass.ALLOCATE:
                 selector_order = ("length_selector",)
+            elif syntax_class is SourceSyntaxClass.TYPEMEMBER:
+                selector_order = ("kind_selector", "length_selector")
             for selector_field_key in selector_order:
                 selector_syntax = selector_syntaxes.get(selector_field_key)
                 if selector_syntax is not None:

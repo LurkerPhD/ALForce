@@ -101,7 +101,7 @@ class NativeTypeSelectorSlot:
     cursor: "BranchCursor"
     active_guard: "GuardID"
     source_paths: "tuple[tuple[SourceArmPathEntry, ...], ...]"
-    owner: ASTNode | VariableInfo | None = None
+    owner: ASTNode | VariableInfo | TypeMember | None = None
     field_key: str | None = None
     site_anchor: SyntaxNameSyntax | None = None
 
@@ -114,7 +114,8 @@ class NativeTypeSelectorSlot:
             raise TypeError("native selector tuple has invalid compatibility values")
         if type(self.native_result) is not SelectorProductionResult:
             raise TypeError("native selector slot requires a typed production result")
-        if self.owner is not None and not isinstance(self.owner, (ASTNode, VariableInfo)):
+        if self.owner is not None and not isinstance(
+                self.owner, (ASTNode, VariableInfo, TypeMember)):
             raise TypeError("native selector owner must be its exact AST/source carrier")
         if self.field_key is not None and type(self.field_key) is not str:
             raise TypeError("native selector field key must be registered text")

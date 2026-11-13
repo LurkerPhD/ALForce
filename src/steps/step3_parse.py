@@ -364,14 +364,17 @@ def _source_syntax_references(
             raise ValueError("native type selector field reference lacks its exact AST owner")
         owner_type = type(slot.slot.owner).__name__
         compatibility_field = (
-            "kind_expr" if field_key == "kind_selector" else
+            "kind_expr" if field_key == "kind_selector"
+            and owner_type != "TypeMember" else
             "return_kind" if field_key == "return_kind_selector" else
             "length_expr" if field_key == "length_selector"
-            and owner_type == "Declaration" else
+            and owner_type in {"Declaration", "TypeMember"} else
             "char_len" if field_key == "length_selector"
             and owner_type == "VariableInfo" else None)
         if (compatibility_field is None
                 and field_key != "return_length_selector"
+                and not (owner_type == "TypeMember"
+                         and field_key == "kind_selector")
                 and not (owner_type == "Allocate"
                          and field_key == "length_selector")):
             raise ValueError("interface selector requires its registered site-anchor shell")
@@ -544,7 +547,7 @@ def _source_syntax_references(
             for field_name, reference in direct_refs:
                 setattr(value, field_name, reference)
             if dynamic_refs:
-                if type(value).__name__ not in {"Function", "Allocate"}:
+                if type(value).__name__ not in {"Function", "Allocate", "TypeMember"}:
                     raise ValueError(
                         "dynamic selector refs are only registered for Function or Allocate")
                 setattr(value, "native_type_selector_refs", dynamic_refs)

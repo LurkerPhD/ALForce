@@ -1337,7 +1337,8 @@ def validate_source_node_schema(node: SourceNode) -> None:
     if node.syntax_class in (SourceSyntaxClass.DECLARATION,
                              SourceSyntaxClass.FUNCTION,
                              SourceSyntaxClass.VARIABLEINFO,
-                             SourceSyntaxClass.ALLOCATE):
+                             SourceSyntaxClass.ALLOCATE,
+                             SourceSyntaxClass.TYPEMEMBER):
         selector_fields = (
             (("kind_selector", SourceFieldName.KIND_SELECTOR,
               SourceTypeSelectorKind.TYPE_KIND),
@@ -1350,6 +1351,11 @@ def validate_source_node_schema(node: SourceNode) -> None:
             (("length_selector", SourceFieldName.LENGTH_SELECTOR,
               SourceTypeSelectorKind.CHARACTER_LENGTH),)
             if node.syntax_class is SourceSyntaxClass.ALLOCATE else
+            (("kind_selector", SourceFieldName.KIND_SELECTOR,
+              SourceTypeSelectorKind.TYPE_KIND),
+             ("length_selector", SourceFieldName.LENGTH_SELECTOR,
+              SourceTypeSelectorKind.CHARACTER_LENGTH))
+            if node.syntax_class is SourceSyntaxClass.TYPEMEMBER else
             (("return_kind_selector", SourceFieldName.RETURN_KIND_SELECTOR,
               SourceTypeSelectorKind.TYPE_KIND),
              ("return_length_selector", SourceFieldName.RETURN_LENGTH_SELECTOR,

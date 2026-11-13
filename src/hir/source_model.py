@@ -340,8 +340,17 @@ SOURCE_AST_DYNAMIC_FIELD_REGISTRY = MappingProxyType({
 # SourceProgram is a syntax projection of the parser AST, not a second copy of
 # the parser's position-index sidecars.  The raw AST registry above remains the
 # mechanical inventory; these schemas describe the closed source graph.
+_NATIVE_EXPRESSION_SOURCE_FIELDS = {
+    SourceSyntaxClass.LITERAL: ("value", "lit_type", "kind_syntax"),
+    SourceSyntaxClass.IDENTIFIER: ("name",),
+    SourceSyntaxClass.BINARYOP: ("op", "left", "right"),
+    SourceSyntaxClass.UNARYOP: ("op", "operand"),
+    SourceSyntaxClass.FUNCTIONCALL: ("name", "actuals"),
+}
+
 SOURCE_PROGRAM_NODE_FIELD_REGISTRY = MappingProxyType({
-    syntax_class: tuple(
+    syntax_class: _NATIVE_EXPRESSION_SOURCE_FIELDS[syntax_class]
+    if syntax_class in _NATIVE_EXPRESSION_SOURCE_FIELDS else tuple(
         "actuals" if syntax_class in (SourceSyntaxClass.CALL,
                                       SourceSyntaxClass.FUNCTIONCALL)
         and field_name == "args" else field_name
@@ -799,7 +808,7 @@ SourceSyntaxValue = (
     | SourceSequenceValue | SourceMappingValue | NoSourceValue
     | SourceActual | SourceUnitBodySyntax | SourceFieldValueChoice
     | SourceDummyArgument | SourceGuardedOrdinal | SourceNameSyntax
-    | SourceLiteralKindSyntax
+    | SourceLiteralKindSyntax | SourceTokenSlice
 )
 
 SourceRootItem = SourceChild | SourceChoice
@@ -1110,6 +1119,88 @@ def validate_source_node_schema(node: SourceNode) -> None:
             f"source node schema contains duplicate fields for {node.syntax_class.value}: "
             f"expected={expected}, actual={actual}"
         )
+    if node.syntax_class in _NATIVE_EXPRESSION_SOURCE_FIELDS:
+        # Native literals preserve written kind syntax. `raw` is present on
+        # literal classes where the lexer supplied a BOZ representation, and
+        # character prefixes occupy their own mutually exclusive field.
+        if node.syntax_class is SourceSyntaxClass.LITERAL:
+            native_base = ("value", "lit_type")
+            native_kind = actual in (
+                (*native_base, "kind_syntax"),
+                (*native_base, "raw", "kind_syntax"),
+                (*native_base, "character_kind_prefix"),
+            )
+            if native_kind:
+                kind_name = actual[-1]
+                kind_field = node.fields[-1].items
+                if (len(kind_field) != 1
+                        or not isinstance(kind_field[0], SourceLiteralKindSyntax)):
+                    raise ValueError("native literal is missing its typed source kind record")
+                expected_site = (SourceLiteralKindSite.CHARACTER_PREFIX
+                                 if kind_name == "character_kind_prefix"
+                                 else SourceLiteralKindSite.NONE
+                                 if kind_field[0].site is SourceLiteralKindSite.NONE
+                                 else SourceLiteralKindSite.SUFFIX)
+                if kind_field[0].site is not expected_site:
+                    raise ValueError("native literal kind record is attached to the wrong field")
+                return
+        else:
+            # Parentheses are represented as an explicit native source marker
+            # on a subset of expression nodes.
+            base = _NATIVE_EXPRESSION_SOURCE_FIELDS[node.syntax_class]
+            if actual == (*base, "parenthesized"):
+                marker = node.fields[-1].items
+                if len(marker) == 1 and isinstance(marker[0], SourceScalarValue) \
+                        and marker[0].value is True:
+                    return
+                raise ValueError("native parenthesized expression marker must be true")
+            if actual == base:
+                return
+        # Transitional one-way AST projection shape. NativeSyntaxProgram does
+        # not use or manufacture this representation.
+        if node.syntax_class is SourceSyntaxClass.LITERAL:
+            legacy_literal = ("node_type", "line", "col", "source_file", "label",
+                              "value", "lit_type", "raw", "kind", "kind_name")
+            if actual == legacy_literal:
+                return
+        if node.syntax_class is SourceSyntaxClass.FUNCTIONCALL:
+            if (len(node.fields) == 2
+                    and node.fields[0].field_key == ("name",)
+                    and len(node.fields[0].items) == 1
+                    and isinstance(node.fields[0].items[0], SourceNameSyntax)
+                    and node.fields[1].field_key == ("actuals",)
+                    and len(node.fields[1].items) == 1
+                    and isinstance(node.fields[1].items[0], SourceSequenceValue)
+                    and all(isinstance(actual, SourceActual)
+                            for actual in node.fields[1].items[0].items)):
+                return
+            legacy_function_call = tuple(
+                "actuals" if field_name == "args" else field_name
+                for field_name in SOURCE_AST_FIELD_REGISTRY[node.syntax_class]
+                if field_name not in ("keyword_args", "paren_args", "by_val_args"))
+            if actual == legacy_function_call:
+                return
+            raise ValueError("native FunctionCall requires exact name and typed actuals")
+        if node.syntax_class is SourceSyntaxClass.IDENTIFIER:
+            if (len(node.fields) != 1 or len(node.fields[0].items) != 1
+                    or not isinstance(node.fields[0].items[0], SourceNameSyntax)):
+                legacy_identifier: tuple[str, ...] = tuple(
+                    SOURCE_AST_FIELD_REGISTRY[node.syntax_class])
+                if actual == legacy_identifier:
+                    return
+                raise ValueError("native name-bearing expression requires exact SourceNameSyntax")
+            return
+        if node.syntax_class in (SourceSyntaxClass.BINARYOP,
+                                 SourceSyntaxClass.UNARYOP):
+            op_field = node.fields[0].items if node.fields else ()
+            if (not op_field or not isinstance(op_field[0], SourceScalarValue)
+                    or not isinstance(op_field[0].value, str)):
+                legacy_expression: tuple[str, ...] = tuple(
+                    SOURCE_AST_FIELD_REGISTRY[node.syntax_class])
+                if actual == legacy_expression:
+                    return
+                raise ValueError("native expression operator must be a typed source scalar")
+            return
     if actual != expected:
         raise ValueError(
             f"source node schema mismatch for {node.syntax_class.value}: "

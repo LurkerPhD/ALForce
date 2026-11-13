@@ -24,6 +24,8 @@ from src.hir.source_model import (
     SourceMappingValue, SourceNode, SourceNodeKind, SourceProgram,
     NoSourceDiagnostic, NoSourceValue, SourceRootItem, SourceScalarValue,
     SourceSequenceValue, SourceSyntaxClass,
+    SourceNameSyntax, SourceLiteralKindSyntax, SourceLiteralKindSite,
+    SourceLiteralKindForm, SourceTokenSlice,
     SourceGuardedOrdinal, SourceGuardedOrdinalTerm,
     SourceActualValue,
     source_field_value_choice_path, macro_expansion_choice_key,
@@ -33,6 +35,16 @@ from src.hir.source_model import (
     SourceSyntaxValue, SourceToken, SourceTokenDAG, SOURCE_AST_FIELD_REGISTRY,
     SOURCE_AST_DYNAMIC_FIELD_REGISTRY, SOURCE_PROGRAM_NODE_FIELD_REGISTRY,
     validate_source_node_schema,
+)
+from src.parser.production_values import (
+    ActualArgumentProductionResult, ExpressionProductionResult,
+    NamedCharacterKindPrefix, NamedKindSuffix, NoKindSuffix,
+    NumericCharacterKindPrefix, NumericKindSuffix, ProductionPortValue,
+    SelectorProductionResult, SyntaxAbsent, SyntaxChoice,
+    SyntaxActualArgumentSequence,
+    SyntaxNameSyntax, SyntaxNode, SyntaxScalar, SyntaxSequence,
+    SyntaxTokenValue,
+    NativeSyntaxProgram,
 )
 from src.parser.guarded import (
     GuardedSyntaxAlternative, GuardedSyntaxChoice, GuardedSyntaxItem,
@@ -144,8 +156,241 @@ def _unit_body_phase_for_root(
     return SourceUnitBodyPhase.GUARDED
 
 
+def _native_syntax_values(
+    values: tuple[ProductionPortValue, ...], dag: SourceTokenDAG,
+    source_guard: GuardID, arena: GuardArena,
+) -> tuple[tuple[SourceSyntaxValue, ...], tuple[SourceNode, ...]]:
+    """Project native production records through their exact DAG token lineage.
+
+    This is deliberately separate from the temporary AST based builder path:
+    it never searches by spelling or source coordinates and never chooses an
+    arm from a guarded choice.
+    """
+    original_tokens = tuple(_tokens(dag.items))
+    original_ids = {id(token) for token in original_tokens}
+    nodes: dict[NodeID, SourceNode] = {}
+
+    def check_slice(part: SourceTokenSlice) -> None:
+        if id(part.token) not in original_ids:
+            raise ValueError("native syntax slice references a token outside the supplied SourceTokenDAG")
+        if part.end > len(part.token.spelling):
+            raise ValueError("native syntax slice exceeds its original source token")
+
+    def slices(token: SyntaxTokenValue) -> tuple[SourceTokenSlice, ...]:
+        if token.source_id != dag.source_id or not token.source_slices:
+            raise ValueError("native syntax token lacks canonical source lineage")
+        for part in token.source_slices:
+            check_slice(part)
+        return token.source_slices
+
+    def widen(parts: tuple[SourceTokenSlice, ...], *, before: bool) -> tuple[SourceTokenSlice, ...]:
+        first = parts[0]
+        last = parts[-1]
+        if before:
+            if first.start == 0 or first.token.spelling[first.start - 1] != "_":
+                raise ValueError("literal kind suffix has no source underscore")
+            edge = SourceTokenSlice(first.token, first.start - 1, first.start)
+            return (edge, *parts)
+        if last.end >= len(last.token.spelling) or last.token.spelling[last.end] != "_":
+            raise ValueError("character kind prefix has no source underscore")
+        edge = SourceTokenSlice(last.token, last.end, last.end + 1)
+        return (*parts, edge)
+
+    def name_value(value: SyntaxNameSyntax) -> SourceNameSyntax:
+        parts = slices(value.token)
+        return SourceNameSyntax(value.token.value, parts)
+
+    def kind_value(
+        value: NoKindSuffix | NumericKindSuffix | NamedKindSuffix
+        | NumericCharacterKindPrefix | NamedCharacterKindPrefix,
+        guard: GuardID,
+    ) -> SourceLiteralKindSyntax:
+        if isinstance(value, NoKindSuffix):
+            return SourceLiteralKindSyntax(
+                SourceLiteralKindSite.NONE, SourceLiteralKindForm.NONE, "",
+                (), NoSourceValue(), guard)
+        if isinstance(value, NumericKindSuffix):
+            parts = widen(slices(value.token), before=True)
+            return SourceLiteralKindSyntax(
+                SourceLiteralKindSite.SUFFIX, SourceLiteralKindForm.NUMERIC,
+                "".join(part.spelling for part in parts), parts,
+                NoSourceValue(), guard)
+        if isinstance(value, NamedKindSuffix):
+            named = name_value(value.name)
+            parts = widen(named.source_slices, before=True)
+            return SourceLiteralKindSyntax(
+                SourceLiteralKindSite.SUFFIX, SourceLiteralKindForm.NAMED,
+                "".join(part.spelling for part in parts), parts, named, guard)
+        if isinstance(value, NumericCharacterKindPrefix):
+            parts = widen(slices(value.token), before=False)
+            return SourceLiteralKindSyntax(
+                SourceLiteralKindSite.CHARACTER_PREFIX,
+                SourceLiteralKindForm.NUMERIC,
+                "".join(part.spelling for part in parts), parts,
+                NoSourceValue(), guard)
+        if isinstance(value, NamedCharacterKindPrefix):
+            named = name_value(value.name)
+            parts = widen(named.source_slices, before=False)
+            return SourceLiteralKindSyntax(
+                SourceLiteralKindSite.CHARACTER_PREFIX,
+                SourceLiteralKindForm.NAMED,
+                "".join(part.spelling for part in parts), parts, named, guard)
+        raise TypeError(f"unregistered native literal kind value {type(value).__name__}")
+
+    def convert(value: ProductionPortValue, guard: GuardID,
+                path: tuple[str | int, ...]) -> SourceSyntaxValue:
+        if isinstance(value, ExpressionProductionResult):
+            return convert(value.expression, guard, (*path, "expression"))
+        if isinstance(value, SelectorProductionResult):
+            return SourceMappingValue((
+                SourceMappingEntry("selector", SourceScalarValue(value.selector.value)),
+                SourceMappingEntry("syntax", convert(value.syntax, guard, (*path, "syntax"))),
+                SourceMappingEntry("expression", convert(value.expression, guard, (*path, "expression"))),
+            ))
+        if isinstance(value, ActualArgumentProductionResult):
+            keyword: SourceSyntaxValue = (name_value(value.keyword)
+                if isinstance(value.keyword, SyntaxNameSyntax) else NoSourceValue())
+            return SourceMappingValue((
+                SourceMappingEntry("expression", convert(value.expression, guard, (*path, "expression"))),
+                SourceMappingEntry("keyword", keyword),
+                SourceMappingEntry("parenthesized", SourceScalarValue(value.parenthesized)),
+            ))
+        if isinstance(value, SyntaxAbsent):
+            return NoSourceValue()
+        if isinstance(value, SyntaxScalar):
+            return SourceScalarValue(value.value)
+        if isinstance(value, SyntaxSequence):
+            return SourceSequenceValue(tuple(convert(item, guard, (*path, index))
+                                             for index, item in enumerate(value.items)))
+        if isinstance(value, SyntaxActualArgumentSequence):
+            return SourceSequenceValue(tuple(convert(item, guard, (*path, index))
+                                             for index, item in enumerate(value.items)))
+        if isinstance(value, SyntaxChoice):
+            raise ValueError("native SyntaxChoice conversion awaits canonical source choice joining")
+        if isinstance(value, SyntaxTokenValue):
+            parts = slices(value)
+            if len(parts) == 1 and parts[0].start == 0 and parts[0].end == len(parts[0].token.spelling):
+                return parts[0].token
+            return SourceSequenceValue(tuple(parts))
+        if isinstance(value, SyntaxNameSyntax):
+            return name_value(value)
+        if isinstance(value, (NoKindSuffix, NumericKindSuffix, NamedKindSuffix,
+                              NumericCharacterKindPrefix, NamedCharacterKindPrefix)):
+            return kind_value(value, guard)
+        if isinstance(value, SyntaxNode):
+            if not value.source_tokens:
+                raise ValueError("native syntax node has no exact source token origin")
+            if any(id(token) not in original_ids for token in value.source_tokens):
+                raise ValueError("native syntax node references a token outside the supplied SourceTokenDAG")
+            origin = value.source_tokens[0].origin
+            node_id = NodeID(origin, ("native", value.syntax_class.value, *path))
+            fields_out: list[SourceField] = []
+            for field in value.fields:
+                item: SourceSyntaxValue
+                if (field.key == "args" and value.syntax_class in (
+                        SourceSyntaxClass.CALL, SourceSyntaxClass.FUNCTIONCALL)):
+                    if not isinstance(field.value, SyntaxActualArgumentSequence):
+                        raise TypeError(
+                            "native call actuals must use SyntaxActualArgumentSequence")
+                    actuals: list[SourceSyntaxValue] = []
+                    for ordinal, actual in enumerate(field.value.items):
+                        if not isinstance(actual, ActualArgumentProductionResult):
+                            raise TypeError(
+                                "native call actual must retain ActualArgumentProductionResult")
+                        expression = convert(
+                            actual.expression, guard,
+                            (*path, "actuals", ordinal, "expression"))
+                        if not isinstance(expression, SourceChild):
+                            raise TypeError(
+                                "native actual expression must project to a source node")
+                        expression_origin = nodes[expression.node_id].origin
+                        if isinstance(actual.keyword, SyntaxNameSyntax):
+                            keyword_syntax = name_value(actual.keyword)
+                            keyword_origin = keyword_syntax.source_slices[0].token.origin
+                            keyword: ActualKeywordToken | NoActualKeyword = ActualKeywordToken(
+                                keyword_syntax.spelling, keyword_origin)
+                        else:
+                            keyword = NoActualKeyword()
+                        actual_id = NodeID(
+                            expression_origin,
+                            ("source-actual", "native", *path, ordinal))
+                        actuals.append(SourceActual(
+                            actual_id, ordinal, keyword,
+                            ExpressionActual(expression.node_id), actual.parenthesized))
+                    item = SourceSequenceValue(tuple(actuals))
+                    fields_out.append(SourceField(
+                        ("actuals",), SourceFieldName.ACTUALS, (item,)))
+                    continue
+                if field.key in ("kind_syntax", "character_kind_prefix"):
+                    item = kind_value(field.value, guard)
+                elif (value.syntax_class is SourceSyntaxClass.IDENTIFIER
+                      and field.key == "name") or (
+                        value.syntax_class in (SourceSyntaxClass.CALL,
+                                               SourceSyntaxClass.FUNCTIONCALL)
+                        and field.key == "name"):
+                    if not isinstance(field.value, SyntaxNameSyntax):
+                        raise TypeError(
+                            "native name field must retain SyntaxNameSyntax token lineage")
+                    item = name_value(field.value)
+                else:
+                    item = convert(field.value, guard, (*path, field.key))
+                items = item.items if isinstance(item, SourceSequenceValue) else (item,)
+                fields_out.append(SourceField((field.key,), _field_name(field.key), items))
+            node = SourceNode(node_id, _node_kind(value.syntax_class), origin,
+                              guard, tuple(fields_out), value.syntax_class)
+            if node_id in nodes:
+                raise ValueError("native syntax tree repeats a structural node identity")
+            nodes[node_id] = node
+            return SourceChild(node_id)
+        raise TypeError(f"unregistered native production value {type(value).__name__}")
+
+    projected = tuple(convert(value, source_guard, (index,))
+                      for index, value in enumerate(values))
+    return projected, tuple(nodes.values())
+
+
+def _build_native_source_program(
+    syntax: NativeSyntaxProgram, bundle: SourceEventBundle, dag: SourceTokenDAG,
+) -> SourceProgram:
+    if syntax.source_id != bundle.source_id or dag.source_id != bundle.source_id:
+        raise ValueError("native syntax, events and token DAG have different SourceID")
+    if dag.source_bundle != bundle:
+        raise ValueError("source token DAG has a different canonical source-event owner")
+    if dag.epoch_ids != tuple(epoch.epoch_id for epoch in bundle.macro_epochs):
+        raise ValueError("source token DAG has a different canonical epoch registry")
+    if syntax.guard_domain != bundle.guard_domain or syntax.guard_domain != dag.guard_domain:
+        raise ValueError("native syntax and source events have different guard domains")
+    if not any(syntax.source_path in source_file.file_id.key for source_file in bundle.files):
+        raise ValueError("native syntax source path is absent from its source-event bundle")
+    validate_token_dag_sequence(dag)
+    arena = GuardArena.from_snapshot(bundle.guard_domain)
+    roots, nodes = _native_syntax_values(
+        syntax.items, dag, arena.true(), arena)
+    node_map = {node.node_id: node for node in nodes}
+    by_file: dict[FileID, list[SourceRootItem]] = {
+        source_file.file_id: [] for source_file in bundle.files
+    }
+    for root in roots:
+        if not isinstance(root, SourceChild):
+            raise TypeError("native top-level production root must be a syntax node")
+        owner = node_map[root.node_id].origin.file_id
+        if owner not in by_file:
+            raise ValueError("native syntax root belongs to an unknown source file")
+        by_file[owner].append(root)
+    files = tuple(SourceFile(
+        source_file.file_id, source_file.origins, tuple(by_file[source_file.file_id]),
+        source_file.events, source_file.guard_domain, source_file.source_id,
+        source_file.epoch_ids, source_file.expansion_entries)
+        for source_file in bundle.files)
+    program = SourceProgram(
+        bundle.source_id, files, nodes, bundle.macro_epochs, bundle.diagnostics,
+        bundle.guard_domain, dag.macro_invocations, dag.normalization)
+    validate_source_program(program, syntax.guard_domain)
+    return program
+
+
 def build_source_program(
-    syntax: GuardedSyntaxProgram,
+    syntax: GuardedSyntaxProgram | NativeSyntaxProgram,
     bundle: SourceEventBundle,
     dag: SourceTokenDAG,
 ) -> SourceProgram:
@@ -155,6 +400,8 @@ def build_source_program(
     source conditions, macro epochs and include provenance remain in the
     event bundle/token DAG attached to the same SourceProgram files.
     """
+    if isinstance(syntax, NativeSyntaxProgram):
+        return _build_native_source_program(syntax, bundle, dag)
     if syntax.source_id != bundle.source_id or dag.source_id != bundle.source_id:
         raise ValueError("source syntax, events and token DAG have different SourceID")
     if dag.source_bundle != bundle:
@@ -899,7 +1146,7 @@ def validate_source_program(program: SourceProgram, guard_domain: GuardDomainSna
                 if ordinals != tuple(range(len(ordinals))):
                     raise ValueError("call actual source ordinals are not contiguous")
             for item in source_field.items:
-                _validate_syntax_value(item, node_map, arena)
+                _validate_syntax_value(item, node_map, arena, node.source_guard)
                 for token in _field_source_tokens(item):
                     if token_epochs.get(token.origin) != token.macro_epoch:
                         raise ValueError("source syntax token epoch differs from its independent source provenance")
@@ -986,6 +1233,16 @@ def validate_source_program(program: SourceProgram, guard_domain: GuardDomainSna
 def _field_source_tokens(value: SourceSyntaxValue) -> Iterable[SourceToken]:
     if isinstance(value, SourceToken):
         yield value
+    elif isinstance(value, SourceTokenSlice):
+        yield value.token
+    elif isinstance(value, SourceNameSyntax):
+        for part in value.source_slices:
+            yield part.token
+    elif isinstance(value, SourceLiteralKindSyntax):
+        for part in value.source_slices:
+            yield part.token
+        if isinstance(value.name, SourceNameSyntax):
+            yield from _field_source_tokens(value.name)
     elif isinstance(value, SourceDummyArgument):
         yield from value.source_tokens
         yield from _field_source_tokens(value.value)
@@ -1286,10 +1543,25 @@ def _validate_root_item(
 
 def _validate_syntax_value(value: SourceSyntaxValue,
                            node_map: dict[NodeID, SourceNode],
-                           arena: GuardArena) -> None:
+                           arena: GuardArena,
+                           inherited_guard: GuardID | None = None) -> None:
     if isinstance(value, SourceChild):
         if value.node_id not in node_map:
             raise ValueError("SourceField references a missing node")
+    elif isinstance(value, SourceTokenSlice):
+        if value.end > len(value.token.spelling):
+            raise ValueError("SourceTokenSlice exceeds its source token")
+    elif isinstance(value, SourceNameSyntax):
+        if not value.source_slices or "".join(part.spelling for part in value.source_slices) != value.spelling:
+            raise ValueError("SourceNameSyntax does not match its exact source slices")
+    elif isinstance(value, SourceLiteralKindSyntax):
+        if inherited_guard is not None and arena.equivalent(
+                value.source_guard, inherited_guard) is not Proof.YES:
+            raise ValueError("literal kind source guard differs from its owning syntax node")
+        for part in value.source_slices:
+            _validate_syntax_value(part, node_map, arena, inherited_guard)
+        if isinstance(value.name, SourceNameSyntax):
+            _validate_syntax_value(value.name, node_map, arena, inherited_guard)
     elif isinstance(value, SourceChoice):
         guards = tuple(alternative.guard for alternative in value.alternatives)
         if not guards:
@@ -1305,15 +1577,15 @@ def _validate_syntax_value(value: SourceSyntaxValue,
         for alternative in value.alternatives:
             for item in alternative.items:
                 if isinstance(item, SourceChild):
-                    _validate_syntax_value(item, node_map, arena)
+                    _validate_syntax_value(item, node_map, arena, alternative.guard)
                 elif isinstance(item, SourceChoice):
-                    _validate_syntax_value(item, node_map, arena)
+                    _validate_syntax_value(item, node_map, arena, alternative.guard)
     elif isinstance(value, SourceSequenceValue):
         for sequence_item in value.items:
-            _validate_syntax_value(sequence_item, node_map, arena)
+            _validate_syntax_value(sequence_item, node_map, arena, inherited_guard)
     elif isinstance(value, SourceMappingValue):
         for entry in value.entries:
-            _validate_syntax_value(entry.value, node_map, arena)
+            _validate_syntax_value(entry.value, node_map, arena, inherited_guard)
     elif isinstance(value, SourceDummyArgument):
         if value.node_id in node_map:
             raise ValueError("SourceDummyArgument NodeID collides with a SourceNode")
@@ -1335,7 +1607,7 @@ def _validate_syntax_value(value: SourceSyntaxValue,
                              else str(entries.get("name", "")).replace(" ", "").upper())
         if source_spelling != expected_spelling:
             raise ValueError("SourceDummyArgument payload disagrees with its source tokens")
-        _validate_syntax_value(value.value, node_map, arena)
+        _validate_syntax_value(value.value, node_map, arena, inherited_guard)
     elif isinstance(value, SourceFieldValueChoice):
         if value.node_id in node_map:
             raise ValueError("SourceFieldValueChoice NodeID collides with a SourceNode")
@@ -1392,7 +1664,7 @@ def _validate_syntax_value(value: SourceSyntaxValue,
                         "NoSourceDiagnostic field-choice arm must have parsed payload")
             else:
                 raise ValueError("field-choice arm has an invalid diagnostic tag")
-            _validate_syntax_value(alternative.value, node_map, arena)
+            _validate_syntax_value(alternative.value, node_map, arena, alternative.guard)
     elif isinstance(value, SourceGuardedOrdinal):
         if value.base < 1:
             raise ValueError("SourceGuardedOrdinal base must be positive")

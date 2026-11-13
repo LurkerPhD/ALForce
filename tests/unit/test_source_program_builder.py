@@ -2732,6 +2732,30 @@ def test_step3_open_character_specifier_has_registered_identifier_fields(tmp_pat
                for node in program.nodes)
 
 
+def test_step3_intent_statement_without_separator_has_unit_body_phase(tmp_path):
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import _parse_file_worker
+
+    source_path = tmp_path / "intent-statement.f90"
+    source_path.write_text(
+        "subroutine s(x)\n"
+        "real :: x\n"
+        "intent(in) x\n"
+        "end subroutine s\n",
+        encoding="utf-8",
+    )
+    result = _parse_file_worker(_build_preproc_file_record(
+        {"id": "intent-statement", "path": str(source_path), "flags": {}},
+        [], "gfortran"))
+
+    assert result["status"] == "ok", result.get("errors")
+    statement = next(node for node in result["units"][0]["body"]
+                     if node["line"] == 3)
+    assert statement["var_type"] == ""
+    assert statement["attributes"] == ["INTENT(IN)"]
+    assert [variable["name"] for variable in statement["variables"]] == ["x"]
+
+
 def test_step3_memberarrayref_indices_use_exact_native_list_slot_and_field_ref(tmp_path):
     from src.steps.step2_preproc import _build_preproc_file_record
     from src.steps.step3_parse import _parse_file_worker

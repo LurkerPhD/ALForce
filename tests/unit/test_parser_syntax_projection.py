@@ -2,7 +2,7 @@
 
 import pytest
 
-from src.ast_nodes import BinaryOp, Identifier, Literal
+from src.ast_nodes import BinaryOp, Declaration, Identifier, Literal
 from src.hir.semantic_values import ExpansionID, FileID, GuardID, OriginID, SourceSpan
 from src.hir.source_model import ArmID, SourceSyntaxClass
 from src.lexer.lexer import TokenKind
@@ -67,6 +67,25 @@ def test_projector_maps_numeric_character_kind_prefix() -> None:
     assert projected.lit_type == "CHARACTER"
     assert projected.kind == 8
     assert projected.kind_name == ""
+
+
+def test_projector_builds_array_constructor_type_spec_declaration() -> None:
+    type_spec = SyntaxNode(SourceSyntaxClass.DECLARATION, (
+        SyntaxField("var_type", SyntaxScalar("CHARACTER")),
+        SyntaxField("kind_name", SyntaxScalar("ck")),
+        SyntaxField("length", SyntaxScalar(12)),
+        SyntaxField("length_specified", SyntaxScalar(True)),
+        SyntaxField("source_file", SyntaxScalar("projection.f90")),
+    ))
+
+    projected = project_syntax(type_spec)
+
+    assert isinstance(projected, Declaration)
+    assert projected.var_type == "CHARACTER"
+    assert projected.kind_name == "ck"
+    assert projected.length == 12
+    assert projected.length_specified
+    assert projected.source_file == "projection.f90"
 
 
 def test_projector_requires_guarded_syntax_to_be_split() -> None:

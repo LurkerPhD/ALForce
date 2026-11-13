@@ -2345,3 +2345,32 @@ def test_source_builder_rejects_wrong_native_expression_list_owner_or_field():
     with pytest.raises(ValueError, match="unregistered owner field"):
         build_source_program(replace(
             syntax, native_expression_list_slots=(wrong_field,)), bundle, dag)
+
+
+def test_step3_projects_native_member_access_with_registered_source_fields(tmp_path):
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import _parse_file_worker
+
+    source_path = tmp_path / "member-access.f90"
+    source_path.write_text(
+        "program p\n"
+        "type t\n"
+        "  integer :: value\n"
+        "end type t\n"
+        "type(t) :: x\n"
+        "print *, x%value\n"
+        "end program p\n",
+        encoding="utf-8",
+    )
+    preproc = _build_preproc_file_record(
+        {"id": "member-access", "path": str(source_path), "flags": {}},
+        [], "gfortran")
+
+    result = _parse_file_worker(preproc)
+
+    assert result["status"] == "ok", result.get("errors")
+    program = source_program_from_data(result["source_program"])
+    member = next(node for node in program.nodes
+                  if node.syntax_class is SourceSyntaxClass.MEMBERACCESS)
+    assert tuple(field.field_key for field in member.fields) == (
+        ("target",), ("member",))

@@ -3,11 +3,14 @@
 from src.lexer.lexer import FortranLexer
 from src.parser.parser import FortranParser
 from src.parser.production_cursor import (
+    CanonicalTokenAlternative,
+    CanonicalTokenChoice,
     AstOnlyTokenInput,
     CanonicalLexicalToken,
     CanonicalSourceInput,
     ProductionCursor,
     ReadToken,
+    SourceArmPathEntry,
     SourceTokenSlice,
 )
 from src.hir.source_event_builder import (
@@ -95,3 +98,38 @@ def test_canonical_cursor_keeps_exact_original_source_token_slices() -> None:
     assert first.is_canonical
     assert first.value.lower() == "x"
     assert first.source_slices[0].token is source_tokens[0]
+
+
+def test_canonical_cursor_exposes_source_choice_without_selecting_an_arm() -> None:
+    path = "/src/cursor-choice.F90"
+    dag = token_dag_from_source_file(build_source_event_file(
+        "#if A\nx=1\n#else\nx=2\n#endif\nafter=3\n", path))
+    choice = next(item for item in dag.items if hasattr(item, "alternatives"))
+    alternatives = []
+    for source_arm in choice.alternatives:
+        arm_items = []
+        for source_token in source_arm.items:
+            assert type(source_token) is SourceToken
+            token = FortranLexer(
+                source_token.spelling, path, free_format=True).tokenize()[0]
+            lexical = CanonicalLexicalToken(
+                token.kind, token.value, token.line, token.col, token.source_file)
+            arm_items.append(ReadToken(
+                lexical, source_token.spelling,
+                (SourceTokenSlice(source_token, 0, len(source_token.spelling)),),
+                dag.source_id))
+        arm_input = CanonicalSourceInput(
+            dag, source_arm.items, tuple(arm_items),
+            (SourceArmPathEntry(source_arm.arm_id, source_arm.guard),))
+        alternatives.append(CanonicalTokenAlternative(
+            source_arm.arm_id, source_arm.guard, arm_input))
+    source_choice = CanonicalTokenChoice(choice, tuple(alternatives))
+    source_input = CanonicalSourceInput(
+        dag, dag.items, (source_choice,))
+
+    item, next_cursor = ProductionCursor(source_input).advance()
+
+    assert isinstance(item, CanonicalTokenChoice)
+    assert tuple(arm.arm_id for arm in item.alternatives) == tuple(
+        arm.arm_id for arm in choice.alternatives)
+    assert next_cursor.peek() is None

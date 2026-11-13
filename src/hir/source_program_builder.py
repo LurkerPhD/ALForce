@@ -962,6 +962,8 @@ def build_source_program(
             ("Declaration", "length_selector"): SourceTypeSelectorKind.CHARACTER_LENGTH,
             ("VariableInfo", "length_selector"):
                 SourceTypeSelectorKind.CHARACTER_LENGTH,
+            ("Allocate", "length_selector"):
+                SourceTypeSelectorKind.CHARACTER_LENGTH,
             ("Function", "return_kind_selector"): SourceTypeSelectorKind.TYPE_KIND,
             ("Function", "return_length_selector"): SourceTypeSelectorKind.CHARACTER_LENGTH,
             ("InterfaceBlock", "proc_return_kind_selector"):
@@ -1148,7 +1150,8 @@ def build_source_program(
         selector_syntaxes = (native_selector_values(value, guard, arm_path)
             if syntax_class in (SourceSyntaxClass.DECLARATION,
                                 SourceSyntaxClass.FUNCTION,
-                                SourceSyntaxClass.VARIABLEINFO)
+                                SourceSyntaxClass.VARIABLEINFO,
+                                SourceSyntaxClass.ALLOCATE)
             else {})
         interface_selectors = (interface_selector_sites(value, guard, arm_path)
             if syntax_class is SourceSyntaxClass.INTERFACEBLOCK else ())
@@ -1239,6 +1242,8 @@ def build_source_program(
             if syntax_class is SourceSyntaxClass.FUNCTION:
                 selector_order = ("return_kind_selector", "return_length_selector")
             elif syntax_class is SourceSyntaxClass.VARIABLEINFO:
+                selector_order = ("length_selector",)
+            elif syntax_class is SourceSyntaxClass.ALLOCATE:
                 selector_order = ("length_selector",)
             for selector_field_key in selector_order:
                 selector_syntax = selector_syntaxes.get(selector_field_key)

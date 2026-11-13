@@ -1112,7 +1112,7 @@ SOURCE_NODE_REGISTRY = MappingProxyType({
     SourceNodeKind.STATEMENT: (
         SourceFieldName.LABEL, SourceFieldName.STATEMENT_KIND,
         SourceFieldName.OPERANDS, SourceFieldName.CONTROL, SourceFieldName.LITERAL,
-        SourceFieldName.ACTUALS,
+        SourceFieldName.ACTUALS, SourceFieldName.LENGTH_SELECTOR,
     ),
     SourceNodeKind.CONSTRUCT: (
         SourceFieldName.CONSTRUCT_KIND, SourceFieldName.SELECTOR,
@@ -1156,6 +1156,7 @@ _SOURCE_NODE_OPTIONAL_INVENTORY_FIELDS = frozenset({
     SourceFieldName.RETURN_KIND_SELECTOR,
     SourceFieldName.RETURN_LENGTH_SELECTOR,
     SourceFieldName.PROC_RETURN_KIND_SELECTORS,
+    SourceFieldName.LENGTH_SELECTOR,
 })
 
 SOURCE_EVENT_PAYLOAD_REGISTRY = frozenset({
@@ -1316,7 +1317,8 @@ def validate_source_node_schema(node: SourceNode) -> None:
             return
     if node.syntax_class in (SourceSyntaxClass.DECLARATION,
                              SourceSyntaxClass.FUNCTION,
-                             SourceSyntaxClass.VARIABLEINFO):
+                             SourceSyntaxClass.VARIABLEINFO,
+                             SourceSyntaxClass.ALLOCATE):
         selector_fields = (
             (("kind_selector", SourceFieldName.KIND_SELECTOR,
               SourceTypeSelectorKind.TYPE_KIND),
@@ -1326,6 +1328,9 @@ def validate_source_node_schema(node: SourceNode) -> None:
             (("length_selector", SourceFieldName.LENGTH_SELECTOR,
               SourceTypeSelectorKind.CHARACTER_LENGTH),)
             if node.syntax_class is SourceSyntaxClass.VARIABLEINFO else
+            (("length_selector", SourceFieldName.LENGTH_SELECTOR,
+              SourceTypeSelectorKind.CHARACTER_LENGTH),)
+            if node.syntax_class is SourceSyntaxClass.ALLOCATE else
             (("return_kind_selector", SourceFieldName.RETURN_KIND_SELECTOR,
               SourceTypeSelectorKind.TYPE_KIND),
              ("return_length_selector", SourceFieldName.RETURN_LENGTH_SELECTOR,

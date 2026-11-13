@@ -8526,6 +8526,7 @@ class FortranParser(_ExprMixin):
         mold = None
         errmsg = None
         char_len = None
+        character_selector_slot_index: int | None = None
         alloc_type_name = ""
         while not self.match(TokenKind.DELIMITER, ")"):
             # R928 alloc-opt.  Answered before the allocation item, because
@@ -8554,7 +8555,7 @@ class FortranParser(_ExprMixin):
             if char_len is None:
                 ts_len = self._try_parse_allocate_type_spec()
                 if ts_len is not None:
-                    char_len = ts_len
+                    char_len, character_selector_slot_index = ts_len
                     continue
                 alloc_type = self._try_parse_allocate_general_type_spec()
                 if alloc_type is not False:
@@ -8574,8 +8575,16 @@ class FortranParser(_ExprMixin):
                 self.advance()
         if self.match(TokenKind.DELIMITER, ")"):
             self.advance()
-        return Allocate(allocations=allocations, stat_var=stat_var,
-                        source=source, mold=mold, errmsg=errmsg)
+        allocate = Allocate(allocations=allocations, stat_var=stat_var,
+                            source=source, mold=mold, errmsg=errmsg)
+        if character_selector_slot_index is not None:
+            selector_slots = self._native_type_selector_slots
+            if not 0 <= character_selector_slot_index < len(selector_slots):
+                raise ValueError("ALLOCATE character selector slot was rolled back")
+            selector_slots[character_selector_slot_index] = replace(
+                selector_slots[character_selector_slot_index], owner=allocate,
+                field_key="length_selector")
+        return allocate
 
     def _try_parse_allocate_general_type_spec(self) -> Any:
         """Consume a non-CHARACTER ALLOCATE type-spec (F2018 R927).
@@ -8646,7 +8655,7 @@ class FortranParser(_ExprMixin):
         self.advance()
         return type_name
 
-    def _try_parse_allocate_type_spec(self) -> Optional[Any]:
+    def _try_parse_allocate_type_spec(self) -> Optional[tuple[Any, int]]:
         """Parse an ALLOCATE type-spec ``CHARACTER(char-selector) ::``.
 
         The char-selector is a selector LIST (F2018 R721), not a single
@@ -8654,107 +8663,24 @@ class FortranParser(_ExprMixin):
         ``(KIND=expr, LEN=value)`` and ``(KIND=expr)`` are all legal — so
         KIND may lead the list, and either selector may be the only one.
 
-        Returns the CHARACTER length expression AST node of the list — ``1``
-        when the list carries no LEN selector (F2018 7.4.4.2: an unspecified
-        character length is 1, the default a declaration takes too) — or None
-        when the current position is not a CHARACTER type-spec (the caller
-        then falls back to the plain allocation-item path).  On success
-        consumes the type-spec and the ``::``; on failure restores the token
-        position.
+        Returns the compatibility length expression and its native selector
+        slot index, or None when the current position is not a CHARACTER
+        type-spec. On success consumes the type-spec and the ``::``; on
+        failure restores the token position.
         """
         tok = self.peek()
-        if tok.kind not in (TokenKind.KEYWORD, TokenKind.IDENTIFIER):
-            return None
-        if tok.value.upper() != "CHARACTER":
+        if tok.kind not in (TokenKind.KEYWORD, TokenKind.IDENTIFIER) \
+                or tok.value.upper() != "CHARACTER":
             return None
         save = self.pos
         self.advance()  # CHARACTER
         if not self.match(TokenKind.DELIMITER, "("):
             self.pos = save
             return None
-        self.advance()  # (
-        length_expr = None
-        #: True when the selector spelled ``LEN=*``.  That states NO length —
-        #: the dummy's own is kept — so it must not be replaced by the
-        #: "unspecified length is 1" default below.
-        length_is_assumed = False
-        while not self.match(TokenKind.DELIMITER, ")"):
-            if self.peek().kind in (TokenKind.EOF, TokenKind.EOL):
-                self.pos = save
-                return None
-            tok = self.peek()
-            if tok.value.upper() == "KIND":
-                self.advance()  # KIND
-                if not self.match(TokenKind.OPERATOR, "="):
-                    self.pos = save
-                    return None
-                self.advance()  # =
-                # The kind VALUE is not a CHARACTER length — consume it and
-                # leave the length to the LEN selector (this one or a later
-                # one in the list).
-                if self.parse_expression() is None:
-                    self.pos = save
-                    return None
-            elif tok.value.upper() == "LEN":
-                self.advance()  # LEN
-                if self.match(TokenKind.OPERATOR, "="):
-                    self.advance()  # =
-                    if self.match(TokenKind.OPERATOR, "*"):
-                        # ``CHARACTER(LEN=*)`` — the length an ALLOCATABLE
-                        # dummy already declares (F2018 9.7.1.2 with 7.4.4.2:
-                        # an assumed-length dummy's LEN is its actual
-                        # argument's, and ALLOCATE states no new one).  The
-                        # ``*`` is not an expression, so parsing it as one
-                        # returned None, rolled the whole type-spec back, and
-                        # the statement fell into the allocation-item path —
-                        # where ``character`` became a plain variable name and
-                        # the entire ALLOCATE vanished, leaving two empty
-                        # declarations (measured: gap_dg_allocate_assumed_
-                        # charlen_1's ``allocate(character(len=*) :: bar,
-                        # barbar)``).
-                        #
-                        # ``None`` is the sentinel for "no length stated", and
-                        # every consumer already treats it as "keep the
-                        # dummy's own length" — the same value an ABSENT
-                        # selector produces at the end of this function.
-                        self.advance()  # *
-                        length_expr = None
-                        length_is_assumed = True
-                    else:
-                        length_expr = self.parse_expression()
-                elif self.match(TokenKind.DELIMITER, "("):
-                    # LEN(sym) — the CHARACTER length of sym.
-                    self.advance()  # (
-                    sym = ""
-                    if self.peek().kind in (TokenKind.IDENTIFIER,
-                                            TokenKind.KEYWORD):
-                        sym = self.advance().value
-                    if self.match(TokenKind.DELIMITER, ")"):
-                        self.advance()
-                    length_expr = FunctionCall(
-                        name="len", args=[Identifier(name=sym)])
-                else:
-                    self.pos = save
-                    return None
-                if length_expr is None and not length_is_assumed:
-                    self.pos = save
-                    return None
-            else:
-                # A positional selector — ``CHARACTER(N)``, or the R721 form
-                # ``( len-value , kind-value )``.  Only the FIRST positional
-                # selector is the length; a second one is the kind value
-                # (``allocate(character(10, tfc) :: str)`` sizes the string
-                # 10), so it must not overwrite the length.
-                sel = self.parse_expression()
-                if sel is None:
-                    self.pos = save
-                    return None
-                if length_expr is None:
-                    length_expr = sel
-            if self.match(TokenKind.DELIMITER, ","):
-                self.advance()
-        self.advance()  # )
-        # ``::`` — two colon delimiters.
+        selector_slots = self._native_type_selector_slots
+        selector_start = len(selector_slots)
+        length, length_name, length_inquiry, length_expr, _, _ = \
+            self._parse_character_length("CHARACTER")
         if not (self.match(TokenKind.DELIMITER, ":")
                 and self.pos + 1 < len(self.tokens)
                 and self.tokens[self.pos + 1].kind == TokenKind.DELIMITER
@@ -8763,13 +8689,23 @@ class FortranParser(_ExprMixin):
             return None
         self.advance()
         self.advance()
-        if length_expr is None:
-            # ``LEN=*`` deliberately does NOT take the unspecified-length
-            # default of 1: it states "the length this object already has",
-            # and lowering reads a literal 0 as exactly that.
-            length_expr = Literal(value=(0 if length_is_assumed else 1),
-                                  lit_type="INTEGER")
-        return length_expr
+        if length_expr is not None:
+            compatibility_length = length_expr
+        elif length_name and length_inquiry:
+            compatibility_length = FunctionCall(
+                name="len", args=[Identifier(name=length_name)])
+        elif length_name:
+            compatibility_length = Identifier(name=length_name)
+        else:
+            compatibility_length = Literal(
+                value=0 if length < 0 else length, lit_type="INTEGER")
+        matching = [index for index in range(selector_start, len(selector_slots))
+                    if selector_slots[index].native_result.selector.value
+                    == "character_length"]
+        if len(matching) != 1:
+            raise ValueError(
+                "ALLOCATE CHARACTER type-spec did not produce one native selector slot")
+        return compatibility_length, matching[0]
 
     def _parens_followed_by_member(self) -> bool:
         """Does the ``(`` at the cursor close and then continue a member chain?

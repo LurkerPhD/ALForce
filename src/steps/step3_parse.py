@@ -370,7 +370,10 @@ def _source_syntax_references(
             and owner_type == "Declaration" else
             "char_len" if field_key == "length_selector"
             and owner_type == "VariableInfo" else None)
-        if compatibility_field is None and field_key != "return_length_selector":
+        if (compatibility_field is None
+                and field_key != "return_length_selector"
+                and not (owner_type == "Allocate"
+                         and field_key == "length_selector")):
             raise ValueError("interface selector requires its registered site-anchor shell")
         native_field_ref_candidates.append((slot.slot.owner, reference, compatibility_field))
         native_selector_owner_refs.append((slot.slot.owner, compatibility_field, reference))
@@ -541,8 +544,9 @@ def _source_syntax_references(
             for field_name, reference in direct_refs:
                 setattr(value, field_name, reference)
             if dynamic_refs:
-                if type(value).__name__ != "Function":
-                    raise ValueError("dynamic selector refs are only registered for Function")
+                if type(value).__name__ not in {"Function", "Allocate"}:
+                    raise ValueError(
+                        "dynamic selector refs are only registered for Function or Allocate")
                 setattr(value, "native_type_selector_refs", dynamic_refs)
             return value
         if isinstance(value, SourceFieldValueChoice):

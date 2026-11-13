@@ -1262,6 +1262,12 @@ def test_inquire_size_component_expression_has_exact_io_source_owner(tmp_path):
     assert len(slots) == 1
     assert type(slots[0].slot.projected).__name__ == "MemberAccess"
 
+    from src.steps.step3_parse import _parse_file_worker
+    result = _parse_file_worker(preproc)
+    assert result["status"] == "ok", result.get("errors")
+    assert any(node["syntax_class"] == "MemberAccess"
+               for node in result["source_program"]["nodes"])
+
 
 def test_step3_native_type_selector_keeps_exact_source_and_owner_field_ref(tmp_path):
     from copy import deepcopy

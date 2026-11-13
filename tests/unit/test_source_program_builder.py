@@ -1470,9 +1470,7 @@ def test_scalar_case_value_shares_its_single_source_child():
     assert isinstance(cases, SourceSequenceValue)
     case_tuple = cases.items[0]
     assert isinstance(case_tuple, SourceSequenceValue)
-    selectors = case_tuple.items[0]
-    assert isinstance(selectors, SourceSequenceValue)
-    selector = selectors.items[0]
+    selector = case_tuple.items[0]
     assert isinstance(selector, SourceMappingValue)
     bounds = {entry.key: entry.value for entry in selector.entries}
     assert set(bounds) == {"low", "high"}

@@ -11,7 +11,9 @@ from enum import Enum
 from typing import TypeAlias
 
 from src.hir.source_model import SourceAlternativeID, SourceSyntaxClass, SourceToken
-from src.hir.semantic_values import GuardID
+from src.hir.semantic_values import GuardID, SourceID
+from src.lexer.lexer import TokenKind
+from src.parser.production_cursor import ReadToken, SourceTokenSlice
 
 
 class SyntaxValue:
@@ -111,13 +113,115 @@ class SyntaxChoice(SyntaxValue):
             raise ValueError("syntax choice must retain at least one source arm")
 
 
+@dataclass(frozen=True, slots=True)
+class SyntaxTokenValue(SyntaxValue):
+    """Frozen lexical value with optional canonical source lineage."""
+
+    kind: TokenKind
+    value: str
+    lexeme: str
+    line: int
+    col: int
+    source_file: str
+    source_id: SourceID | None
+    source_slices: tuple[SourceTokenSlice, ...]
+
+    def __post_init__(self) -> None:
+        if type(self.kind) is not TokenKind:
+            raise TypeError("syntax token kind must be registered")
+        if any(type(item) is not str for item in (self.value, self.lexeme, self.source_file)):
+            raise TypeError("syntax token text and path must be strings")
+        if type(self.line) is not int or type(self.col) is not int:
+            raise TypeError("syntax token location must use integer coordinates")
+        if type(self.source_slices) is not tuple or any(
+                type(item) is not SourceTokenSlice for item in self.source_slices):
+            raise TypeError("syntax token source slices must be an immutable tuple")
+        if self.source_id is None:
+            if self.source_slices:
+                raise ValueError("AST-only syntax token cannot carry source slices")
+        else:
+            if type(self.source_id) is not SourceID:
+                raise TypeError("canonical syntax token requires a SourceID")
+            if (not self.source_slices
+                    or "".join(part.spelling for part in self.source_slices) != self.lexeme):
+                raise ValueError("canonical syntax token slices differ from its lexeme")
+
+    @classmethod
+    def from_read_token(cls, token: ReadToken) -> "SyntaxTokenValue":
+        """Freeze the lexical result without retaining the mutable lexer Token."""
+        return cls(
+            token.kind, token.value, token.lexeme, token.line, token.col,
+            token.source_file, token.source_id, token.source_slices)
+
+
+@dataclass(frozen=True, slots=True)
+class SyntaxNameSyntax(SyntaxValue):
+    token: SyntaxTokenValue
+
+    def __post_init__(self) -> None:
+        if type(self.token) is not SyntaxTokenValue:
+            raise TypeError("source name requires a frozen lexical token")
+        if self.token.kind not in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+            raise ValueError("source name token is not an identifier spelling")
+
+
+@dataclass(frozen=True, slots=True)
+class NoKindSuffix(SyntaxValue):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class NumericKindSuffix(SyntaxValue):
+    token: SyntaxTokenValue
+
+    def __post_init__(self) -> None:
+        if type(self.token) is not SyntaxTokenValue:
+            raise TypeError("numeric kind suffix requires its source token")
+        if self.token.kind not in (TokenKind.INTEGER_LIT, TokenKind.IDENTIFIER):
+            raise ValueError("numeric kind suffix token has an invalid lexical category")
+
+
+@dataclass(frozen=True, slots=True)
+class NamedKindSuffix(SyntaxValue):
+    name: SyntaxNameSyntax
+
+    def __post_init__(self) -> None:
+        if type(self.name) is not SyntaxNameSyntax:
+            raise TypeError("named kind suffix requires source name syntax")
+
+
+@dataclass(frozen=True, slots=True)
+class NumericCharacterKindPrefix(SyntaxValue):
+    token: SyntaxTokenValue
+
+    def __post_init__(self) -> None:
+        if type(self.token) is not SyntaxTokenValue:
+            raise TypeError("numeric character kind prefix requires its source token")
+        if self.token.kind is not TokenKind.INTEGER_LIT:
+            raise ValueError("numeric character kind prefix must be an integer token")
+
+
+@dataclass(frozen=True, slots=True)
+class NamedCharacterKindPrefix(SyntaxValue):
+    name: SyntaxNameSyntax
+
+    def __post_init__(self) -> None:
+        if type(self.name) is not SyntaxNameSyntax:
+            raise TypeError("named character kind prefix requires source name syntax")
+
+
 SyntaxBuildValue: TypeAlias = (
     SyntaxAbsent | SyntaxScalar | SyntaxSequence | SyntaxNode | SyntaxChoice
+    | SyntaxTokenValue | SyntaxNameSyntax | NoKindSuffix | NumericKindSuffix
+    | NamedKindSuffix | NumericCharacterKindPrefix | NamedCharacterKindPrefix
 )
 
 
 def _require_syntax_value(value: SyntaxBuildValue) -> None:
-    if type(value) not in (SyntaxAbsent, SyntaxScalar, SyntaxSequence, SyntaxNode, SyntaxChoice):
+    if type(value) not in (
+            SyntaxAbsent, SyntaxScalar, SyntaxSequence, SyntaxNode, SyntaxChoice,
+            SyntaxTokenValue, SyntaxNameSyntax, NoKindSuffix, NumericKindSuffix,
+            NamedKindSuffix, NumericCharacterKindPrefix, NamedCharacterKindPrefix):
         raise TypeError("unregistered syntax build value")
 
 

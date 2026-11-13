@@ -7,8 +7,13 @@ from src.hir.source_model import SourceSyntaxClass
 from src.lexer.lexer import FortranLexer
 from src.parser.production_cursor import AstOnlyTokenInput, ProductionCursor
 from src.parser.production_values import (
+    ActualArgumentProductionResult,
+    ExpressionProductionResult,
     NamedKindSuffix,
     NoKindSuffix,
+    SelectorProductionResult,
+    SelectorResultKind,
+    SyntaxAbsent,
     SyntaxChoice,
     SyntaxField,
     SyntaxNameSyntax,
@@ -53,3 +58,25 @@ def test_named_kind_syntax_freezes_lexeme_without_parameter_folding() -> None:
     assert name.token.value.lower() == "wp"
     assert isinstance(kind, NamedKindSuffix)
     assert isinstance(NoKindSuffix(), NoKindSuffix)
+
+
+def test_production_results_are_typed_immutable_ports() -> None:
+    expression = ExpressionProductionResult(SyntaxAbsent())
+    actual = ActualArgumentProductionResult(
+        SyntaxScalar(3), SyntaxAbsent(), False)
+    selector = SelectorProductionResult(
+        SelectorResultKind.TYPE_KIND, NoKindSuffix(), SyntaxAbsent())
+
+    for result in (expression, actual, selector):
+        with pytest.raises(TypeError, match="explicit control demand"):
+            bool(result)
+
+    with pytest.raises((AttributeError, TypeError)):
+        actual.parenthesized = True  # type: ignore[misc]
+
+
+def test_actual_argument_port_rejects_non_name_keyword_and_coerced_bool() -> None:
+    with pytest.raises(TypeError, match="source name syntax"):
+        ActualArgumentProductionResult(SyntaxScalar(1), SyntaxScalar("x"), False)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="concrete boolean"):
+        ActualArgumentProductionResult(SyntaxScalar(1), SyntaxAbsent(), 0)  # type: ignore[arg-type]

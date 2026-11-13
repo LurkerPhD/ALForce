@@ -218,7 +218,12 @@ def test_interface_dummy_bound_shell_reference_is_registered(tmp_path):
                                     for node in result["source_program"]["nodes"]]
 
 
-def test_call_keyword_survives_array_section_actual_in_production_worker(tmp_path):
+@pytest.mark.parametrize("actual_expression", [
+    "x(:,1)",
+    "identity(x(:,1))",
+])
+def test_call_keyword_survives_named_expression_actual_in_production_worker(
+        tmp_path, actual_expression):
     from src.steps.step2_preproc import _build_preproc_file_record
     from src.steps.step3_parse import _parse_file_worker
 
@@ -230,7 +235,7 @@ def test_call_keyword_survives_array_section_actual_in_production_worker(tmp_pat
         "end subroutine consume\n"
         "program p\n"
         "real :: x(2,3)\n"
-        "call consume(x, b=x(:,1))\n"
+        f"call consume(x, b={actual_expression})\n"
         "end program p\n",
         encoding="utf-8",
     )
@@ -242,9 +247,10 @@ def test_call_keyword_survives_array_section_actual_in_production_worker(tmp_pat
 
     assert result["status"] == "ok"
     call = next(node for node in result["source_program"]["nodes"]
-                if node["syntax_class"] == "Call")
+                if node["syntax_class"]["value"] == "Call")
     actuals = next(field["items"][0] for field in call["fields"]
                    if field["field_key"] == ["actuals"])
+    assert len(actuals["items"]) == 2
     assert actuals["items"][1]["keyword"]["spelling"] == "b"
 
 

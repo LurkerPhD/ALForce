@@ -149,6 +149,18 @@ def test_equivalence_substring_objects_keep_literal_bounds_in_source_graph():
     statement = next(node for node in program.nodes
                      if node.syntax_class.value == "Equivalence")
     assert tuple(field.field_key[0] for field in statement.fields) == ("groups",)
+    literals = sorted(
+        (node for node in program.nodes
+         if node.syntax_class is SourceSyntaxClass.LITERAL
+         and node.origin.source_span.start_line == 3),
+        key=lambda node: node.origin.source_span.start_column)
+    assert [(node.origin.source_span.start_column,
+             node.fields[0].items[0].value) for node in literals] == [
+                 (16, "1"), (18, "1"), (24, "2"), (26, "2")]
+    assert all(isinstance(node.fields[-1].items[0], SourceLiteralKindSyntax)
+               for node in literals)
+    assert all(node.fields[-1].items[0].site is SourceLiteralKindSite.NONE
+               for node in literals)
 
 
 def test_parenthesized_member_array_ref_keeps_its_native_source_marker():

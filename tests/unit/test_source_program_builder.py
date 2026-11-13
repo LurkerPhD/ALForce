@@ -311,18 +311,19 @@ def test_io_specifier_array_element_keeps_exact_source_owner(tmp_path):
     assert len(iostat_field.items) == 1
     assert isinstance(iostat_field.items[0], SourceChild)
 
-    def walk(value):
+    def walk(value, path=()):
         if isinstance(value, dict):
-            yield value
-            for child in value.values():
-                yield from walk(child)
+            yield path, value
+            for key, child in value.items():
+                yield from walk(child, (*path, key))
         elif isinstance(value, list):
-            for child in value:
-                yield from walk(child)
+            for index, child in enumerate(value):
+                yield from walk(child, (*path, index))
 
-    refs = [record for unit in result["units"] for record in walk(unit)
-            if record.get("record") == "SourceProgramFieldRef"
-            and record.get("field_key") == ["iostat_var"]]
+    refs = [(path, record) for unit in result["units"]
+            for path, record in walk(unit)
+            if path[-1:] == ("iostat_var",)
+            and record.get("record") == "SourceProgramNodeRef"]
     assert len(refs) == 1
 
 

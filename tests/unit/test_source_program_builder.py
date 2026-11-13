@@ -917,6 +917,34 @@ def test_step3_native_type_selector_keeps_exact_source_and_owner_field_ref(tmp_p
             misplaced, result["source_program"], {}, expected)
 
 
+def test_character_length_inquiry_actuals_keep_selector_source_tokens():
+    program = _parse_source(
+        "subroutine p(c)\n"
+        "character(*) :: c\n"
+        "character(len=len(c)) :: x\n"
+        "end subroutine p\n",
+        "/src/selector-length-inquiry.f90",
+    )
+    declaration = next(node for node in program.nodes
+                       if node.syntax_class is SourceSyntaxClass.DECLARATION
+                       and any(field.field_key == ("length_selector",)
+                               for field in node.fields)
+                       and any("LEN" in tuple(
+                           part.token.spelling.upper()
+                           for part in field.items[0].source_slices)
+                           for field in node.fields
+                           if field.field_key == ("length_selector",)))
+    selector = next(field.items[0] for field in declaration.fields
+                    if field.field_key == ("length_selector",))
+
+    assert isinstance(selector, SourceTypeSelectorSyntax)
+    assert selector.selector is SourceTypeSelectorKind.CHARACTER_LENGTH
+    assert tuple(part.token.spelling.upper() for part in selector.source_slices) == (
+        "(", "LEN", "=", "LEN", "(", "C", ")", ")")
+    assert isinstance(selector.expression, SourceChild)
+    assert selector.source_guard == declaration.source_guard
+
+
 def test_step3_guarded_type_selector_keeps_all_choice_arms_and_source_tokens(tmp_path):
     from src.steps.step2_preproc import _build_preproc_file_record
     from src.steps.step3_parse import _parse_file_worker

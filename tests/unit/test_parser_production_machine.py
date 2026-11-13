@@ -403,6 +403,17 @@ def test_machine_builds_child_identity_from_source_token_and_static_call_site() 
         ProductionID.PARSE_PRIMARY.value)
     assert observed.cursor.peek() == observed.last_token
 
+    caller_continuation = ExpressionFrame(
+        root_frame.identity, ExpressionPhase.WAIT_PRIMARY, False, 0)
+    called = machine.call_primary(
+        observed, observed.last_token, False, 0, caller_continuation).work_items[0]
+    assert called.stack is not None
+    child_record = stacks.record(called.stack)
+    assert isinstance(child_record.frame, PrimaryFrame)
+    assert child_record.frame.identity == identity
+    assert child_record.parent is not None
+    assert stacks.record(child_record.parent).frame is caller_continuation
+
 
 def test_machine_forks_source_tokens_then_joins_at_the_shared_suffix() -> None:
     path = "/src/machine-choice.F90"

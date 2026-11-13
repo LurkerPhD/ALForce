@@ -218,6 +218,36 @@ def test_interface_dummy_bound_shell_reference_is_registered(tmp_path):
                                     for node in result["source_program"]["nodes"]]
 
 
+def test_call_keyword_survives_array_section_actual_in_production_worker(tmp_path):
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import _parse_file_worker
+
+    source_path = tmp_path / "keyword-array-section.f90"
+    source_path.write_text(
+        "subroutine consume(a, b)\n"
+        "real :: a(:,:)\n"
+        "real :: b(:,:)\n"
+        "end subroutine consume\n"
+        "program p\n"
+        "real :: x(2,3)\n"
+        "call consume(x, b=x(:,1))\n"
+        "end program p\n",
+        encoding="utf-8",
+    )
+    preproc = _build_preproc_file_record(
+        {"id": "keyword-array-section", "path": str(source_path), "flags": {}},
+        [], "gfortran")
+
+    result = _parse_file_worker(preproc)
+
+    assert result["status"] == "ok"
+    call = next(node for node in result["source_program"]["nodes"]
+                if node["syntax_class"] == "Call")
+    actuals = next(field["items"][0] for field in call["fields"]
+                   if field["field_key"] == ["actuals"])
+    assert actuals["items"][1]["keyword"]["spelling"] == "b"
+
+
 @pytest.mark.parametrize(("type_spec", "field_key", "selector"), [
     ("INTEGER(4)", "kind_selector", "type_kind"),
     ("CHARACTER(LEN=5)", "length_selector", "character_length"),

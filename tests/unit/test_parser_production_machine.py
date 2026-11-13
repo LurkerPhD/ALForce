@@ -837,3 +837,25 @@ def test_parenthesized_primary_parses_full_logical_expression() -> None:
     assert expression["op"] == ".EQV."
     assert expression["left"]["__type__"] == "BinaryOp"
     assert expression["left"]["op"] == ".AND."
+
+
+def test_nested_parentheses_keep_one_parenthesized_syntax_marker() -> None:
+    from src.steps.step3_parse import parse_file
+
+    parsed = parse_file(
+        "program p\n"
+        "integer :: x\n"
+        "x = ((1 + 2))\n"
+        "end program p\n",
+        "nested-parenthesized-expression.f90",
+        True,
+    )
+
+    assert parsed["status"] == "ok"
+    assignment = parsed["units"][0]["body"][1]
+    expression = assignment["value"]
+    assert expression["__type__"] == "BinaryOp"
+    assert expression["op"] == "+"
+    assert expression["left"]["value"] == 1
+    assert expression["right"]["value"] == 2
+    assert expression["parenthesized"] is True

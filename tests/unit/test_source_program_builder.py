@@ -163,6 +163,20 @@ def test_equivalence_substring_objects_keep_literal_bounds_in_source_graph():
                for node in literals)
 
 
+def test_cray_pointer_statement_is_registered_source_syntax():
+    program = _parse_source(
+        "program p\n"
+        "integer ptr, x\n"
+        "pointer (ptr, x)\n"
+        "end program p\n",
+        "/src/cray-pointer-schema.f90",
+    )
+
+    statement = next(node for node in program.nodes
+                     if node.syntax_class.value == "PointerStmt")
+    assert tuple(field.field_key[0] for field in statement.fields) == ("pairs",)
+
+
 def test_parenthesized_member_array_ref_keeps_its_native_source_marker():
     program = _parse_source(
         "program p\n"

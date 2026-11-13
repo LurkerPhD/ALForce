@@ -2732,7 +2732,8 @@ def test_step3_open_character_specifier_has_registered_identifier_fields(tmp_pat
                for node in program.nodes)
 
 
-def test_step3_intent_statement_without_separator_has_unit_body_phase(tmp_path):
+@pytest.mark.parametrize("separator", ["", "::"])
+def test_step3_intent_statement_has_unit_body_phase(tmp_path, separator):
     from src.steps.step2_preproc import _build_preproc_file_record
     from src.steps.step3_parse import _parse_file_worker
 
@@ -2740,7 +2741,7 @@ def test_step3_intent_statement_without_separator_has_unit_body_phase(tmp_path):
     source_path.write_text(
         "subroutine s(x)\n"
         "real :: x\n"
-        "intent(in) x\n"
+        f"intent(in) {separator} x\n"
         "end subroutine s\n",
         encoding="utf-8",
     )

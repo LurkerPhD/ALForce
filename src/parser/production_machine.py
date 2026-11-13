@@ -11,7 +11,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import TypeAlias
 
-from src.hir.semantic_values import ExpansionID, SourceID
+from src.hir.guards import GuardArena, Proof
+from src.hir.semantic_values import ExpansionID, GuardID, SourceID
 from src.hir.source_model import (
     ArmID,
     MacroEpochID,
@@ -315,11 +316,20 @@ class ScalarPredicateID(Enum):
     CHARACTER_CLASS = "character_class"
 
 
+class CharacterClassID(Enum):
+    ASCII_ALPHA = "ascii_alpha"
+    ASCII_ALNUM_UNDERSCORE = "ascii_alnum_underscore"
+    ASCII_DIGITS = "ascii_digits"
+    HEX_DIGITS = "hex_digits"
+    OCTAL_DIGITS = "octal_digits"
+    BINARY_DIGITS = "binary_digits"
+
+
 @dataclass(frozen=True, slots=True)
 class NeedScalarPredicate:
     value: SyntaxBuildValue
     predicate: ScalarPredicateID
-    operands: tuple[str | int | bool, ...]
+    operands: tuple[str | int | bool | CharacterClassID, ...]
 
     def __post_init__(self) -> None:
         if type(self.value) not in _SYNTAX_VALUE_TYPES:
@@ -327,8 +337,12 @@ class NeedScalarPredicate:
         if type(self.predicate) is not ScalarPredicateID:
             raise TypeError("scalar predicate must be registered")
         if type(self.operands) is not tuple or any(
-                type(item) not in (str, int, bool) for item in self.operands):
-            raise TypeError("scalar predicate operands must be immutable scalars")
+                type(item) not in (str, int, bool, CharacterClassID)
+                for item in self.operands):
+            raise TypeError("scalar predicate operands must be registered immutable values")
+        if self.predicate is ScalarPredicateID.CHARACTER_CLASS and (
+                len(self.operands) != 1 or type(self.operands[0]) is not CharacterClassID):
+            raise ValueError("character-class predicate requires one registered class")
 
 
 ControlDemand: TypeAlias = (
@@ -459,6 +473,218 @@ _SYNTAX_VALUE_TYPES = (
     SyntaxTokenValue, SyntaxNameSyntax, NoKindSuffix, NumericKindSuffix,
     NamedKindSuffix, NumericCharacterKindPrefix, NamedCharacterKindPrefix,
 )
+
+
+@dataclass(frozen=True, slots=True)
+class ControlPathStep:
+    continuation_key: tuple[str | int, ...]
+    arm_id: SourceAlternativeID
+    guard: GuardID
+
+    def __post_init__(self) -> None:
+        if type(self.continuation_key) is not tuple or any(
+                type(part) not in (str, int) for part in self.continuation_key):
+            raise TypeError("control path continuation key must be flat and immutable")
+        if type(self.arm_id) not in SourceAlternativeID.__args__:
+            raise TypeError("control path requires a registered source alternative")
+        if type(self.guard) is not GuardID:
+            raise TypeError("control path requires the original arm guard")
+
+
+@dataclass(frozen=True, slots=True)
+class ControlProvenancePath:
+    steps: tuple[ControlPathStep, ...]
+
+    def __post_init__(self) -> None:
+        if type(self.steps) is not tuple or any(
+                type(step) is not ControlPathStep for step in self.steps):
+            raise TypeError("control provenance requires immutable source path steps")
+
+
+@dataclass(frozen=True, slots=True)
+class ControlAnswerGroup:
+    answer: bool
+    guard: GuardID
+    provenance: tuple[ControlProvenancePath, ...]
+
+    def __post_init__(self) -> None:
+        if type(self.answer) is not bool or type(self.guard) is not GuardID:
+            raise TypeError("control answer group requires a concrete result and guard")
+        if type(self.provenance) is not tuple or any(
+                type(path) is not ControlProvenancePath for path in self.provenance):
+            raise TypeError("control answer provenance must be immutable source paths")
+
+
+@dataclass(frozen=True, slots=True)
+class ControlDemandResult:
+    groups: tuple[ControlAnswerGroup, ...]
+
+    def __post_init__(self) -> None:
+        if type(self.groups) is not tuple or any(
+                type(group) is not ControlAnswerGroup for group in self.groups):
+            raise TypeError("control result requires immutable answer groups")
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class _ControlPathLink:
+    step: ControlPathStep
+    parent: "_ControlPathLink | None"
+
+
+class ControlDemandResolver:
+    """Evaluate explicit grammar controls while retaining source choice paths."""
+
+    def __init__(self, guards: GuardArena) -> None:
+        if type(guards) is not GuardArena:
+            raise TypeError("control resolver requires the source guard arena")
+        self.guards = guards
+
+    def resolve(
+        self,
+        demand: ControlDemand,
+        active_guard: GuardID,
+        *,
+        current_token: ReadToken | None = None,
+        lookahead_results: tuple[tuple[LookaheadID, bool], ...] = (),
+    ) -> ControlDemandResult:
+        if type(demand) not in _CONTROL_DEMAND_TYPES:
+            raise TypeError("control resolver requires a registered demand")
+        if type(active_guard) is not GuardID:
+            raise TypeError("control resolver requires the active source guard")
+        if type(lookahead_results) is not tuple or any(
+                type(pair) is not tuple or len(pair) != 2
+                or type(pair[0]) is not LookaheadID or type(pair[1]) is not bool
+                for pair in lookahead_results):
+            raise TypeError("lookahead results must be immutable registered answers")
+        if len({lookahead for lookahead, _answer in lookahead_results}) != len(
+                lookahead_results):
+            raise ValueError("lookahead results repeat a scanner identity")
+        if self.guards.satisfiable(active_guard) is Proof.NO:
+            return ControlDemandResult(())
+        if isinstance(demand, NeedTokenKind):
+            if current_token is None:
+                raise ValueError("token-kind demand requires the current token")
+            return self._single(
+                current_token.kind in demand.kinds, active_guard)
+        if isinstance(demand, NeedTokenSpelling):
+            if current_token is None:
+                raise ValueError("token-spelling demand requires the current token")
+            spellings = tuple(item.upper() for item in demand.spellings)
+            return self._single(current_token.value.upper() in spellings, active_guard)
+        if isinstance(demand, NeedLookaheadResult):
+            answers = dict(lookahead_results)
+            if demand.lookahead not in answers:
+                raise ValueError("lookahead demand has no scanner result")
+            return self._single(answers[demand.lookahead], active_guard)
+
+        pending: list[tuple[SyntaxBuildValue, GuardID, _ControlPathLink | None]] = [
+            (demand.value, active_guard, None)]
+        grouped: dict[bool, tuple[list[GuardID], list[ControlProvenancePath]]] = {}
+        while pending:
+            value, domain, path_link = pending.pop()
+            if isinstance(value, SyntaxChoice):
+                choice_domain = self.guards.and_(domain, value.source_guard)
+                for arm in reversed(value.alternatives):
+                    arm_domain = self.guards.and_(choice_domain, arm.guard)
+                    if self.guards.satisfiable(arm_domain) is Proof.NO:
+                        continue
+                    step = ControlPathStep(value.continuation_key, arm.arm_id, arm.guard)
+                    pending.append((arm.value, arm_domain,
+                                    _ControlPathLink(step, path_link)))
+                continue
+            answer = _evaluate_concrete_demand(demand, value)
+            paths: list[ControlPathStep] = []
+            current = path_link
+            while current is not None:
+                paths.append(current.step)
+                current = current.parent
+            provenance = ControlProvenancePath(tuple(reversed(paths)))
+            guards_for_answer, paths_for_answer = grouped.setdefault(
+                answer, ([], []))
+            guards_for_answer.append(domain)
+            paths_for_answer.append(provenance)
+        return ControlDemandResult(tuple(
+            ControlAnswerGroup(answer, self.guards.or_(*domains), tuple(paths))
+            for answer, (domains, paths) in sorted(grouped.items())
+        ))
+
+    def _single(self, answer: bool, guard: GuardID) -> ControlDemandResult:
+        return ControlDemandResult((ControlAnswerGroup(answer, guard, ()),))
+
+
+def _evaluate_concrete_demand(
+    demand: ControlDemand,
+    value: SyntaxBuildValue,
+) -> bool:
+    if isinstance(demand, NeedPresence):
+        return type(value) is not SyntaxAbsent
+    if isinstance(demand, NeedSyntaxTag):
+        return type(value) is SyntaxNode and value.syntax_class in demand.allowed_tags
+    if isinstance(demand, NeedSequenceShape):
+        if type(value) is not SyntaxSequence:
+            return False
+        count = len(value.items)
+        return count >= demand.minimum and (
+            demand.maximum is None or count <= demand.maximum)
+    if isinstance(demand, NeedScalarPredicate):
+        scalar = _control_scalar(value)
+        if scalar is None:
+            return False
+        if demand.predicate is ScalarPredicateID.EQUAL:
+            return (len(demand.operands) == 1
+                    and type(scalar) is type(demand.operands[0])
+                    and scalar == demand.operands[0])
+        if demand.predicate is ScalarPredicateID.LESS_THAN:
+            if len(demand.operands) != 1:
+                return False
+            operand = demand.operands[0]
+            if type(scalar) is int and type(operand) is int:
+                return scalar < operand
+            if type(scalar) is float and type(operand) is float:
+                return scalar < operand
+            if type(scalar) is str and type(operand) is str:
+                return scalar < operand
+            return False
+        if demand.predicate is ScalarPredicateID.MEMBER_OF:
+            return any(type(scalar) is type(item) and scalar == item
+                       for item in demand.operands)
+        if demand.predicate in (ScalarPredicateID.HAS_PREFIX, ScalarPredicateID.HAS_SUFFIX):
+            if type(scalar) is not str or len(demand.operands) != 1 \
+                    or type(demand.operands[0]) is not str:
+                return False
+            if demand.predicate is ScalarPredicateID.HAS_PREFIX:
+                return scalar.startswith(demand.operands[0])
+            return scalar.endswith(demand.operands[0])
+        if demand.predicate is ScalarPredicateID.CHARACTER_CLASS:
+            return _matches_character_class(scalar, demand.operands[0])
+    raise TypeError("token and lookahead demands require cursor observations")
+
+
+def _control_scalar(value: SyntaxBuildValue) -> str | int | float | bool | None:
+    if type(value) is SyntaxScalar:
+        return value.value
+    if type(value) is SyntaxTokenValue:
+        return value.value
+    if type(value) is SyntaxNameSyntax:
+        return value.token.value
+    return None
+
+
+def _matches_character_class(value: str | int | float | bool, kind: object) -> bool:
+    if type(value) is not str or not value:
+        return False
+    classes = {
+        CharacterClassID.ASCII_ALPHA: frozenset(
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+        CharacterClassID.ASCII_ALNUM_UNDERSCORE: frozenset(
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"),
+        CharacterClassID.ASCII_DIGITS: frozenset("0123456789"),
+        CharacterClassID.HEX_DIGITS: frozenset("0123456789abcdefABCDEF"),
+        CharacterClassID.OCTAL_DIGITS: frozenset("01234567"),
+        CharacterClassID.BINARY_DIGITS: frozenset("01"),
+    }
+    allowed = classes.get(kind) if type(kind) is CharacterClassID else None
+    return allowed is not None and all(character in allowed for character in value)
 
 
 @dataclass(frozen=True, slots=True)

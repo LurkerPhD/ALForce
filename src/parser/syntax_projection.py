@@ -153,9 +153,14 @@ def _project_value(
 
     if value.syntax_class is SourceSyntaxClass.MEMBERARRAYREF:
         fields = {field.key: field.value for field in value.fields}
-        expected = {"target", "member", "indices", "keyword_args"}
-        if fields.keys() != expected:
+        expected = ("target", "member", "indices", "keyword_args")
+        actual = tuple(field.key for field in value.fields)
+        if actual not in (expected, (*expected, "parenthesized")):
             raise SyntaxProjectionError("MemberArrayRef fields differ from its closed schema")
+        if "parenthesized" in fields:
+            marker = fields["parenthesized"]
+            if type(marker) is not SyntaxScalar or marker.value is not True:
+                raise SyntaxProjectionError("MemberArrayRef parenthesized marker must be true")
         target = _project_value(fields["target"])
         member = _project_value(fields["member"])
         indices = _project_value(fields["indices"])

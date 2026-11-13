@@ -351,6 +351,21 @@ class ReturnValueEffect:
 
 
 @dataclass(frozen=True, slots=True)
+class SyntaxFieldPort:
+    """A concrete registered field on one source syntax class."""
+
+    syntax_class: SourceSyntaxClass
+    field_key: str
+
+    def __post_init__(self) -> None:
+        if type(self.syntax_class) is not SourceSyntaxClass:
+            raise TypeError("syntax field port requires a registered syntax class")
+        if type(self.field_key) is not str or self.field_key not in SOURCE_AST_FIELD_REGISTRY[
+                self.syntax_class]:
+            raise ValueError("syntax field port is not registered for its syntax class")
+
+
+@dataclass(frozen=True, slots=True)
 class NeedControlEffect:
     demand: ControlDemand
 
@@ -362,15 +377,16 @@ class NeedControlEffect:
 @dataclass(frozen=True, slots=True)
 class WriteSyntaxEffect:
     owner: SyntaxNode
-    field_key: str
+    port: SyntaxFieldPort
     value: SyntaxBuildValue
 
     def __post_init__(self) -> None:
         if type(self.owner) is not SyntaxNode:
             raise TypeError("syntax write requires an immutable syntax node")
-        if type(self.field_key) is not str or self.field_key not in SOURCE_AST_FIELD_REGISTRY[
-                self.owner.syntax_class]:
-            raise ValueError("syntax write requires a registered field on its owner")
+        if type(self.port) is not SyntaxFieldPort:
+            raise TypeError("syntax write requires a registered field port")
+        if self.port.syntax_class is not self.owner.syntax_class:
+            raise ValueError("syntax field port belongs to a different owner class")
         if type(self.value) not in _SYNTAX_VALUE_TYPES:
             raise TypeError("syntax write requires a typed syntax value")
 

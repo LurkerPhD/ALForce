@@ -11070,15 +11070,17 @@ class FortranParser(_ExprMixin):
 
     def _parse_inquire_specifier_value(self, io: IoStatement, spec: str) -> None:
         """Parse the value of an INQUIRE specifier (may be variable references)."""
-        token_kind, val = self._parse_inquire_spec_value(spec)
-        self._assign_inquire_spec(io, spec, token_kind, val)
+        token_kind, val, native_expression = self._parse_inquire_spec_value(spec)
+        self._assign_inquire_spec(
+            io, spec, token_kind, val, native_expression=native_expression)
 
     def _parse_inquire_spec_value(self, spec: str) -> tuple:
-        """Parse one INQUIRE specifier value; returns (token_kind, value)."""
+        """Parse one INQUIRE specifier value and retain its native expression."""
         token_kind = self.peek().kind
         # Same heterogeneous value shape as _parse_io_specifier_value (str /
         # int / Identifier dict), returned for _assign_inquire_spec to store.
         val: Any
+        native_expression = None
         if token_kind == TokenKind.STRING_LIT:
             val = self.advance().value
             # For FILE/NAME, preserve Fortran quotes to distinguish string
@@ -11096,7 +11098,8 @@ class FortranParser(_ExprMixin):
             # whole expression keeps the sign and any designator behind it
             # (``unit=-n``), through the same expression path a parenthesized
             # or component value already takes.
-            val = self._io_expr_to_dict(self.parse_expression())
+            native_expression = self.parse_expression()
+            val = self._io_expr_to_dict(native_expression)
         elif token_kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
             saved_pos = self.pos
             name_token = self.advance()
@@ -11110,24 +11113,24 @@ class FortranParser(_ExprMixin):
             if (_nxt.kind == TokenKind.DELIMITER
                     and _nxt.value in ("(", "%")):
                 self.pos = saved_pos
-                expr = self.parse_expression()
-                val = self._io_expr_to_dict(expr)
+                native_expression = self.parse_expression()
+                val = self._io_expr_to_dict(native_expression)
             elif _nxt.kind == TokenKind.OPERATOR and _nxt.value not in (",", ")"):
                 # The value continues as an expression — same rule as the
                 # READ/WRITE specifier path (see _parse_io_specifier_value):
                 # INQUIRE(NEXTSCR=n+1) must keep the `+1`.
                 self.pos = saved_pos
-                val = self._io_expr_to_dict(self.parse_expression())
+                native_expression = self.parse_expression()
+                val = self._io_expr_to_dict(native_expression)
         elif token_kind == TokenKind.OPERATOR and self.peek().value == "*":
             val = "*"
             self.advance()
         else:
             val = self.advance().value
-        return token_kind, val
+        return token_kind, val, native_expression
 
-    @staticmethod
-    def _assign_inquire_spec(io: IoStatement, spec: str, token_kind: TokenKind,
-                             val: Any) -> None:
+    def _assign_inquire_spec(self, io: IoStatement, spec: str, token_kind: TokenKind,
+                             val: Any, *, native_expression: Any = None) -> None:
         """Map an INQUIRE spec to its IoStatement attribute and set it."""
         spec_map = {
             "UNIT": "unit", "FMT": "fmt", "END": "end_label",
@@ -11164,6 +11167,8 @@ class FortranParser(_ExprMixin):
             "IOLENGTH": "iolength_expr",
         }
         attr = spec_map.get(spec, spec.lower())
+        if native_expression is not None:
+            self._bind_native_expression_slot(native_expression, io, attr)
         # FILE can be a literal string or a variable — distinguish by kind.
         if attr == "file":
             if isinstance(val, dict):

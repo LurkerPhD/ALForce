@@ -347,6 +347,7 @@ _NATIVE_EXPRESSION_SOURCE_FIELDS = {
     SourceSyntaxClass.BINARYOP: ("op", "left", "right"),
     SourceSyntaxClass.UNARYOP: ("op", "operand"),
     SourceSyntaxClass.FUNCTIONCALL: ("name", "actuals"),
+    SourceSyntaxClass.MEMBERACCESS: ("target", "member"),
     SourceSyntaxClass.MEMBERARRAYREF: (
         "target", "member", "indices", "keyword_args"),
 }
@@ -1295,6 +1296,24 @@ def validate_source_node_schema(node: SourceNode) -> None:
                     for actual_value in keyword_args.items[0].items):
                 raise ValueError("native MemberArrayRef keyword args require SourceActual records")
             return
+        if node.syntax_class is SourceSyntaxClass.MEMBERACCESS:
+            if actual == _NATIVE_EXPRESSION_SOURCE_FIELDS[node.syntax_class]:
+                target, member = node.fields
+                if (len(target.items) != 1
+                        or not isinstance(target.items[0], (SourceChild, SourceSequenceValue))):
+                    raise ValueError(
+                        "native MemberAccess target must retain its expression syntax")
+                if (len(member.items) != 1
+                        or not isinstance(member.items[0],
+                                           (SourceNameSyntax, SourceScalarValue))
+                        or isinstance(member.items[0], SourceScalarValue)
+                        and type(member.items[0].value) is not str):
+                    raise ValueError(
+                        "MemberAccess member requires exact SourceNameSyntax or a closed AST name")
+                return
+            if actual == tuple(SOURCE_AST_FIELD_REGISTRY[node.syntax_class]):
+                return
+            raise ValueError("native MemberAccess fields differ from its source schema")
         if node.syntax_class is SourceSyntaxClass.IDENTIFIER:
             if (len(node.fields) != 1 or len(node.fields[0].items) != 1
                     or not isinstance(node.fields[0].items[0], SourceNameSyntax)):

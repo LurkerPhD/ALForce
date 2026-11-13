@@ -793,8 +793,8 @@ def build_source_program(
                             quote + quote, quote)
                     else:
                         raise ValueError("STOP message slot has an unsupported literal type")
-                elif (field_name in {"iostat_var", "unit", "file"}
-                      and type(owner).__name__ == "IoStatement"
+                elif (type(owner).__name__ == "IoStatement"
+                      and field_name in owner.__dataclass_fields__
                       and isinstance(slot.projected, ASTNode)):
                     expected_value = ast_node_to_dict(slot.projected)
                 else:

@@ -402,6 +402,12 @@ def test_machine_builds_child_identity_from_source_token_and_static_call_site() 
         "child-call", CallSiteID.EXPRESSION_PRIMARY.value,
         ProductionID.PARSE_PRIMARY.value)
     assert observed.cursor.peek() == observed.last_token
+    next_token = cursor.fork(1).peek()
+    assert isinstance(next_token, ReadToken)
+    with pytest.raises(ValueError, match="not the current token"):
+        machine.child_identity(
+            observed, ProductionID.PARSE_PRIMARY,
+            CallSiteID.EXPRESSION_PRIMARY, next_token)
 
     caller_continuation = ExpressionFrame(
         root_frame.identity, ExpressionPhase.WAIT_PRIMARY, False, 0)

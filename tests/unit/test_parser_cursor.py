@@ -9,6 +9,7 @@ from src.parser.production_cursor import (
     AstOnlyTokenInput,
     CanonicalLexicalToken,
     CanonicalSourceInput,
+    CursorReturn,
     ProductionCursor,
     ReadToken,
     SourceArmPathEntry,
@@ -196,3 +197,16 @@ def test_branch_cursor_returns_to_shared_suffix_after_each_source_arm() -> None:
     assert isinstance(suffix_item, ReadToken)
     assert suffix_item.value.lower() == "after"
     assert after_suffix.peek() is None
+
+
+def test_branch_cursor_unwinds_deep_return_chain_iteratively() -> None:
+    cursor = ProductionCursor(AstOnlyTokenInput((), "deep.f90"))
+    returns = None
+    for _ in range(1200):
+        returns = CursorReturn(cursor, returns)
+    branch = BranchCursor(cursor, returns)
+
+    normalized = branch._normalized()
+
+    assert normalized.returns is None
+    assert normalized.current == cursor

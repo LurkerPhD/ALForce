@@ -1,7 +1,7 @@
 """Canonical source checkpoint graphs preserve source/epoch authority."""
 
 from copy import deepcopy
-from dataclasses import fields, is_dataclass
+from dataclasses import fields, is_dataclass, replace
 import json
 
 import pytest
@@ -14,7 +14,24 @@ from src.hir.source_event_builder import (
     token_dag_from_source_bundle, token_dag_from_source_file,
 )
 from src.hir.source_epochs import SourceMacroEnvironmentIndex
-from src.hir.source_model import MacroEpochID, MacroEpochAnchor, SourceFile, SourceTextEvent
+from src.hir.semantic_values import GuardID
+from src.hir.source_model import (
+    MacroEpochID,
+    MacroEpochAnchor,
+    NoSourceValue,
+    SourceFile,
+    SourceField,
+    SourceLiteralKindForm,
+    SourceLiteralKindSite,
+    SourceLiteralKindSyntax,
+    SourceNameSyntax,
+    SourceNode,
+    SourceChoice,
+    SourceSyntaxClass,
+    SourceTextEvent,
+    SourceToken,
+    SourceTokenSlice,
+)
 from src.hir.source_program_builder import build_source_program, source_program_from_data, source_program_to_data
 from src.parser.guarded import parse_token_dag
 
@@ -31,6 +48,17 @@ def _build(source, path="/src/graph.F90", includes=None):
 
 def _row(data, ref):
     return data["checkpoint"]["records"][ref["index"]]
+
+
+def _tokens_in_dag(items):
+    pending = list(reversed(items))
+    while pending:
+        item = pending.pop()
+        if isinstance(item, SourceToken):
+            yield item
+        elif isinstance(item, SourceChoice):
+            for alternative in reversed(item.alternatives):
+                pending.extend(reversed(alternative.items))
 
 
 def _refs(value):
@@ -80,6 +108,116 @@ def test_checkpoint_boundaries_json_roundtrip_with_shared_canonical_epochs(root)
                     and any(token.spelling == "subroutine" for token in event.payload.tokens))
         assert text.macro_epoch is epochs[1]
         assert all(token.macro_epoch is epochs[1] for token in text.payload.tokens)
+
+
+def test_source_program_checkpoint_roundtrips_exact_named_literal_kind_syntax():
+    _bundle, dag, program = _build(
+        "program p\ninteger, parameter :: wp=8, x=2_wp\nend\n", "/src/kind-source.F90")
+    token = next(item for item in _tokens_in_dag(dag.items)
+                 if item.spelling == "_wp")
+    name = SourceNameSyntax("wp", (SourceTokenSlice(token, 1, 3),))
+    kind_syntax = SourceLiteralKindSyntax(
+        SourceLiteralKindSite.SUFFIX,
+        SourceLiteralKindForm.NAMED,
+        "_wp",
+        (SourceTokenSlice(token, 0, 3),),
+        name,
+        next(node.source_guard for node in program.nodes
+             if node.syntax_class is SourceSyntaxClass.LITERAL),
+    )
+    literal_index = next(index for index, node in enumerate(program.nodes)
+                         if node.syntax_class is SourceSyntaxClass.LITERAL)
+    literal = program.nodes[literal_index]
+    literal_fields = tuple(
+        replace(field, items=(kind_syntax,))
+        if field.field_key == ("kind_name",) else field
+        for field in literal.fields
+    )
+    nodes = list(program.nodes)
+    nodes[literal_index] = replace(literal, fields=literal_fields)
+    source_program = replace(program, nodes=tuple(nodes))
+
+    data = source_program_to_data(source_program)
+    restored = source_program_from_data(json.loads(json.dumps(data)))
+
+    assert restored == source_program
+    row = next(row for row in data["checkpoint"]["records"]
+               if row["record"] == "SourceToken" and row["spelling"] == "_wp")
+    assert row["spelling"] == token.spelling
+    encoded_kind = next(item for item in _walk(data)
+                        if item.get("record") == "SourceLiteralKindSyntax")
+    encoded_slice = encoded_kind["source_slices"][0]
+    assert encoded_slice["record"] == "SourceTokenSlice"
+    assert encoded_slice["token"]["record"] == "SourceRef"
+
+    malformed = deepcopy(data)
+    malformed_kind = next(item for item in _walk(malformed)
+                          if item.get("record") == "SourceLiteralKindSyntax")
+    malformed_kind["source_slices"][0]["end"] = len(token.spelling) + 1
+    with pytest.raises(ValueError, match="outside its original token"):
+        source_program_from_data(malformed)
+
+
+def test_source_literal_kind_record_rejects_wrong_name_subspan():
+    _bundle, dag, program = _build(
+        "program p\ninteger, parameter :: wp=8, x=2_wp\nend\n", "/src/kind-slice.F90")
+    tokens = tuple(_tokens_in_dag(dag.items))
+    token = next(item for item in tokens if item.spelling == "_wp")
+    other_name_token = next(item for item in tokens
+                            if item.spelling == "wp" and item is not token)
+    guard = next(node.source_guard for node in program.nodes
+                 if node.syntax_class is SourceSyntaxClass.LITERAL)
+    name = SourceNameSyntax("wp", (SourceTokenSlice(other_name_token, 0, 2),))
+
+    with pytest.raises(ValueError, match="exact source subspan"):
+        SourceLiteralKindSyntax(
+            SourceLiteralKindSite.SUFFIX,
+            SourceLiteralKindForm.NAMED,
+            "_wp",
+            (SourceTokenSlice(token, 0, 3),),
+            name,
+            guard,
+        )
+
+
+def test_source_literal_kind_record_covers_all_suffix_and_character_prefix_forms():
+    bundle = build_source_event_bundle(
+        "program p\ninteger :: a=2_8, b=3_wp\n"
+        "character :: c=1_'x', d=wp_'x'\nend\n",
+        "/src/kind-forms.F90", lambda _name, _path: None, lambda _path: "",
+    )
+    dag = token_dag_from_source_bundle(bundle)
+    tokens = {token.spelling: token for token in _tokens_in_dag(dag.items)}
+    guard = GuardID(("true",))
+
+    no_kind = SourceLiteralKindSyntax(
+        SourceLiteralKindSite.NONE, SourceLiteralKindForm.NONE,
+        "", (), NoSourceValue(), guard)
+    numeric_suffix = SourceLiteralKindSyntax(
+        SourceLiteralKindSite.SUFFIX, SourceLiteralKindForm.NUMERIC,
+        "_8", (SourceTokenSlice(tokens["_8"], 0, 2),), NoSourceValue(), guard)
+    named_suffix = SourceLiteralKindSyntax(
+        SourceLiteralKindSite.SUFFIX, SourceLiteralKindForm.NAMED,
+        "_wp", (SourceTokenSlice(tokens["_wp"], 0, 3),),
+        SourceNameSyntax("wp", (SourceTokenSlice(tokens["_wp"], 1, 3),)), guard)
+    numeric_prefix = SourceLiteralKindSyntax(
+        SourceLiteralKindSite.CHARACTER_PREFIX, SourceLiteralKindForm.NUMERIC,
+        "1_", (SourceTokenSlice(tokens["1"], 0, 1),
+               SourceTokenSlice(tokens["_"], 0, 1)), NoSourceValue(), guard)
+    named_prefix = SourceLiteralKindSyntax(
+        SourceLiteralKindSite.CHARACTER_PREFIX, SourceLiteralKindForm.NAMED,
+        "wp_", (SourceTokenSlice(tokens["wp_"], 0, 3),),
+        SourceNameSyntax("wp", (SourceTokenSlice(tokens["wp_"], 0, 2),)), guard)
+
+    assert tuple(record.form for record in (
+        no_kind, numeric_suffix, named_suffix, numeric_prefix, named_prefix,
+    )) == (
+        SourceLiteralKindForm.NONE,
+        SourceLiteralKindForm.NUMERIC,
+        SourceLiteralKindForm.NAMED,
+        SourceLiteralKindForm.NUMERIC,
+        SourceLiteralKindForm.NAMED,
+    )
 
 
 @pytest.mark.parametrize("kind", ["event", "token", "entry"])

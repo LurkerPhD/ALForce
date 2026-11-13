@@ -146,7 +146,7 @@ def test_array_dimension_bounds_have_an_exact_native_source_owner(tmp_path):
     assert source_values == {1, 2}
 
 
-def test_stop_character_code_slot_binds_to_its_message_field():
+def test_stop_character_code_slot_binds_to_its_message_field(tmp_path):
     program = _parse_source(
         "program p\nstop 'halt'\nend program p\n", "/src/stop-message.f90")
 
@@ -162,6 +162,31 @@ def test_stop_character_code_slot_binds_to_its_message_field():
     assert any(field.field_key == ("value",)
                and field.items[0] == SourceScalarValue("'halt'")
                for field in literal.fields)
+
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import _parse_file_worker
+
+    source_path = tmp_path / "stop-message.F90"
+    source_path.write_text(
+        "program p\nstop 'halt'\nend program p\n", encoding="utf-8")
+    preproc = _build_preproc_file_record(
+        {"id": "stop-message", "path": str(source_path), "flags": {}},
+        [], "gfortran")
+    result = _parse_file_worker(preproc)
+    assert result["status"] == "ok"
+
+    def walk(value):
+        if isinstance(value, dict):
+            yield value
+            for child in value.values():
+                yield from walk(child)
+        elif isinstance(value, list):
+            for child in value:
+                yield from walk(child)
+
+    references = [record for record in walk(result["units"])
+                  if record.get("record") == "SourceProgramNodeRef"]
+    assert len(references) == 1
 
 
 def test_native_builder_visitor_preserves_exact_kind_origin_and_slice():

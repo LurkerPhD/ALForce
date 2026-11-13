@@ -248,6 +248,7 @@ class SourceSyntaxClass(Enum):
     DATASTMT = "DataStmt"
     DATAREPEATCOUNT = "DataRepeatCount"
     EQUIVALENCE = "Equivalence"
+    POINTERSTMT = "PointerStmt"
     SELECTCASE = "SelectCase"
     SELECTTYPE = "SelectType"
     WHERECONSTRUCT = "WhereConstruct"
@@ -346,6 +347,7 @@ SOURCE_AST_DYNAMIC_FIELD_REGISTRY = MappingProxyType({
 _NATIVE_SOURCE_NODE_FIELDS = {
     SourceSyntaxClass.DATAREPEATCOUNT: ("count_name", "value"),
     SourceSyntaxClass.EQUIVALENCE: ("groups",),
+    SourceSyntaxClass.POINTERSTMT: ("pairs",),
     SourceSyntaxClass.LITERAL: ("value", "lit_type", "kind_syntax"),
     SourceSyntaxClass.IDENTIFIER: ("name",),
     SourceSyntaxClass.BINARYOP: ("op", "left", "right"),

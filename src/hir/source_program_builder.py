@@ -61,7 +61,7 @@ _EXPR_CLASSES = frozenset({"BinaryOp", "UnaryOp", "Literal", "Identifier", "Arra
 _CONSTRUCT_CLASSES = frozenset({"IfBlock", "BlockConstruct", "AssociateConstruct", "DoLoop", "SelectCase", "SelectType", "WhereConstruct", "ForallConstruct"})
 _SPECIFICATION_CLASSES = frozenset({
     "Declaration", "UseStmt", "DataStmt", "TypeDeclaration",
-    "StructureDeclaration", "InterfaceBlock", "Equivalence",
+    "StructureDeclaration", "InterfaceBlock", "Equivalence", "PointerStmt",
 })
 _SOURCE_DIRECTIVE_CLASSES = frozenset({"CppDirective", "OmpDirective"})
 _EXECUTION_CLASSES = frozenset({
@@ -83,6 +83,7 @@ _UNIT_SYNTAX_CLASSES = frozenset({
 _SOURCE_AST_DICTIONARY_FIELD_REGISTRY = {
     SourceSyntaxClass.DATAREPEATCOUNT: ("count_name", "value"),
     SourceSyntaxClass.EQUIVALENCE: ("groups",),
+    SourceSyntaxClass.POINTERSTMT: ("pairs",),
     SourceSyntaxClass.LITERAL: ("value", "lit_type"),
     SourceSyntaxClass.IDENTIFIER: ("name",),
     SourceSyntaxClass.ARRAYREF: ("name", "indices"),

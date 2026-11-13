@@ -122,6 +122,22 @@ def test_adapter_uses_explicit_source_form_and_maps_eol(
     assert tokens[-1].kind is TokenKind.EOF
 
 
+def test_fixed_form_labeled_statement_maps_its_exact_statement_token():
+    source = "      PROGRAM P\n   20 CONTINUE\n      END\n"
+    path = "/src/fixed-label.f"
+    _bundle, dag = _build_dag(source, path, fixed_form=True)
+
+    adapted = build_canonical_source_input(dag, path, dag.normalization)
+    tokens = _read_tokens(adapted)
+    statement = next(token for token in tokens
+                     if token.value.upper() == "CONTINUE")
+
+    assert statement.line == 2
+    assert statement.lexeme == "CONTINUE"
+    assert tuple(part.spelling for part in statement.source_slices) == ("CONTINUE",)
+    assert statement.source_slices[0].token.origin.source_span.start_column == 7
+
+
 def test_nested_choices_keep_arm_identity_path_and_common_suffix_once():
     _bundle, dag = _build_dag(
         "#if OUTER\n#if INNER\nx=1\n#else\nx=2\n#endif\n"

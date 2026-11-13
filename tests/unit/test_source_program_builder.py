@@ -146,6 +146,24 @@ def test_array_dimension_bounds_have_an_exact_native_source_owner(tmp_path):
     assert source_values == {1, 2}
 
 
+def test_stop_character_code_slot_binds_to_its_message_field():
+    program = _parse_source(
+        "program p\nstop 'halt'\nend program p\n", "/src/stop-message.f90")
+
+    stop = next(node for node in program.nodes
+                if node.syntax_class is SourceSyntaxClass.STOP)
+    message = next(field for field in stop.fields
+                   if field.field_key == ("message",))
+    assert len(message.items) == 1
+    assert isinstance(message.items[0], SourceChild)
+    literal = next(node for node in program.nodes
+                   if node.node_id == message.items[0].node_id)
+    assert literal.syntax_class is SourceSyntaxClass.LITERAL
+    assert any(field.field_key == ("value",)
+               and field.items[0] == SourceScalarValue("'halt'")
+               for field in literal.fields)
+
+
 def test_native_builder_visitor_preserves_exact_kind_origin_and_slice():
     bundle, dag, guard, node, token = _native_literal()
     program = build_source_program(NativeSyntaxProgram(

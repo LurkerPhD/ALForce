@@ -180,10 +180,12 @@ def test_cray_pointer_statement_is_registered_source_syntax():
 def test_print_format_function_call_dictionary_projects_typed_actuals():
     program = _parse_source(
         "program p\n"
+        "integer i\n"
         "character(len=4), external :: fmt\n"
-        "print fmt(), 1\n"
+        "print fmt(i), i\n"
         "end program p\n"
-        "character(len=4) function fmt()\n"
+        "character(len=4) function fmt(i)\n"
+        "integer i\n"
         "fmt='(i1)'\n"
         "end function fmt\n",
         "/src/print-function-format.f90",
@@ -194,7 +196,8 @@ def test_print_format_function_call_dictionary_projects_typed_actuals():
     assert tuple(field.field_key[0] for field in call.fields) == ("name", "actuals")
     assert isinstance(call.fields[0].items[0], SourceNameSyntax)
     assert isinstance(call.fields[1].items[0], SourceSequenceValue)
-    assert call.fields[1].items[0].items == ()
+    assert len(call.fields[1].items[0].items) == 1
+    assert isinstance(call.fields[1].items[0].items[0], SourceActual)
 
 
 def test_parenthesized_member_array_ref_keeps_its_native_source_marker():

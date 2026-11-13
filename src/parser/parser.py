@@ -31,7 +31,9 @@ from src.ast_nodes import (
 )
 
 
-from src.parser._expr_mixin import _ExprMixin, NativeTypeSelectorSlot
+from src.parser._expr_mixin import (
+    _ExprMixin, NativeExpressionSlot, NativeTypeSelectorSlot,
+)
 from src.parser.production_cursor import (
     AstOnlyTokenInput, BranchCursor, CanonicalTokenChoice, ProductionCursor, ReadToken,
 )
@@ -6116,11 +6118,12 @@ class FortranParser(_ExprMixin):
                         self.advance()   # second '.'
                         dims.append([".."])
                     else:
-                        bound = self._read_dim_expr()
+                        dim_index = len(dims)
+                        bound = self._read_dim_expr(decl, (dim_index, 0))
                         if bound is not None:
                             if self.match(TokenKind.DELIMITER, ":"):
                                 self.advance()
-                                upper = self._read_dim_expr()
+                                upper = self._read_dim_expr(decl, (dim_index, 1))
                                 dims.append([bound, upper if upper is not None else ":"])
                             else:
                                 dims.append([bound])
@@ -6408,12 +6411,14 @@ class FortranParser(_ExprMixin):
                     _next = self.advance()
                     _part = _next.value.lower() if _next.kind == TokenKind.KEYWORD else _next.value
                     name += _part
-                dims = self._parse_var_dims()
+                vi = VariableInfo(name=name)
+                dims = self._parse_var_dims(owner=vi)
                 selector_slots = self._native_type_selector_slots
                 selector_slot_start = len(selector_slots)
                 var_len = self._parse_var_length(decl)
-                dims.extend(self._parse_var_dims())  # dims after *len
-                vi = VariableInfo(name=name, dimension=dims, char_len=var_len)
+                dims.extend(self._parse_var_dims(owner=vi))  # dims after *len
+                vi.dimension = dims
+                vi.char_len = var_len
                 for index in range(selector_slot_start, len(selector_slots)):
                     selector_slots[index] = replace(
                         selector_slots[index], owner=vi,
@@ -6427,7 +6432,10 @@ class FortranParser(_ExprMixin):
             else:
                 break
 
-    def _read_dim_expr(self) -> Optional[Any]:
+    def _read_dim_expr(
+        self, owner: ASTNode | VariableInfo | None = None,
+        field_path: tuple[int, ...] = (),
+    ) -> Optional[Any]:
         """Parse a dimension bound expression.
 
         Returns an int literal, the assumed-size marker ``*``, a symbolic
@@ -6447,7 +6455,23 @@ class FortranParser(_ExprMixin):
         expr = self.parse_expression()
         if expr is None:
             return None
+
+        def bind_scalarized_expression() -> None:
+            if owner is None or not field_path:
+                return
+            slots = getattr(self, "_native_expression_slots", None)
+            if not isinstance(slots, list):
+                return
+            for index in range(len(slots) - 1, -1, -1):
+                slot = slots[index]
+                if type(slot) is NativeExpressionSlot and slot.projected is expr:
+                    slots[index] = replace(
+                        slot, owner=owner, field_key="dimension",
+                        field_path=field_path)
+                    return
+
         if isinstance(expr, Literal) and expr.lit_type == "INTEGER":
+            bind_scalarized_expression()
             return int(expr.value)
         if isinstance(expr, UnaryOp) and expr.op in ("-", "+") \
                 and isinstance(expr.operand, Literal) \
@@ -6455,10 +6479,12 @@ class FortranParser(_ExprMixin):
             # A(-1:5) — keep the plain-int fast path (existing consumers
             # expect an int for constant lower bounds).
             v = int(expr.operand.value)
+            bind_scalarized_expression()
             return -v if expr.op == "-" else v
         if isinstance(expr, Identifier):
             # Single symbolic name — keep the legacy symbolic-string path
             # (resolved through global_symbols cpp_name at lowering).
+            bind_scalarized_expression()
             return expr.name
         return expr
 
@@ -6475,7 +6501,9 @@ class FortranParser(_ExprMixin):
                 and self.tokens[self.pos + 1].kind == TokenKind.DELIMITER
                 and self.tokens[self.pos + 1].value == ".")
 
-    def _parse_var_dims(self) -> list:
+    def _parse_var_dims(
+        self, owner: ASTNode | VariableInfo | None = None,
+    ) -> list:
         """Parse ``(dim1, dim2, ...)`` after a variable or ``*len`` suffix."""
         # Each entry is one bound: an int literal, the assumed-size "*", the
         # assumed-rank "..", a symbolic name str, or a parsed expression
@@ -6521,12 +6549,13 @@ class FortranParser(_ExprMixin):
                 # guard, RANK(x)) can tell them apart.
                 dims.append([".."])
             else:
-                bound = self._read_dim_expr()
+                dim_index = len(dims)
+                bound = self._read_dim_expr(owner, (dim_index, 0))
                 if bound is None:
                     break
                 if self.match(TokenKind.DELIMITER, ":"):
                     self.advance()
-                    upper = self._read_dim_expr()
+                    upper = self._read_dim_expr(owner, (dim_index, 1))
                     dims.append([bound, upper if upper is not None else ":"])
                 else:
                     dims.append([bound])

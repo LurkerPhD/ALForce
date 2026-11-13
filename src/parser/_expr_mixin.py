@@ -70,6 +70,9 @@ class NativeExpressionSlot:
     cursor: "BranchCursor"
     active_guard: "GuardID"
     source_paths: "tuple[tuple[SourceArmPathEntry, ...], ...]"
+    owner: ASTNode | VariableInfo | dict[str, Any] | None = None
+    field_key: str | None = None
+    field_path: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

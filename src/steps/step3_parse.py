@@ -199,6 +199,7 @@ def _source_syntax_references(
     references: dict[tuple, dict[str, Any]] = {}
     choices: dict[tuple, tuple[Any, dict[str, Any]]] = {}
     native_references: list[tuple[Any, dict[str, Any]]] = []
+    native_owned_node_refs: list[tuple[Any, str, tuple[int, ...], dict[str, Any]]] = []
     native_node_refs: dict[tuple[str | int, ...], tuple] = {}
     native_field_ref_candidates: list[tuple[Any, dict[str, Any], str | None]] = []
     native_field_refs: dict[tuple[str | int, ...], tuple] = {}
@@ -312,7 +313,13 @@ def _source_syntax_references(
         else:
             raise ValueError(
                 f"native slot root cannot be represented in the shell: {type(source_value).__name__}")
-        native_references.append((slot.slot.projected, reference))
+        if slot.slot.owner is not None:
+            if slot.slot.field_key != "dimension" or not slot.slot.field_path:
+                raise ValueError("native expression slot has an unregistered owner field")
+            native_owned_node_refs.append((
+                slot.slot.owner, slot.slot.field_key, slot.slot.field_path, reference))
+        else:
+            native_references.append((slot.slot.projected, reference))
 
     for slot, node_id, _selector in native_type_selector_sources or ():
         node_key = freeze(_inline_record_data(node_id))
@@ -379,6 +386,12 @@ def _source_syntax_references(
         native_list_owner_refs.append((slot.slot.owner, reference))
 
     def collect_visible_slot_paths(value: Any, path: tuple[str | int, ...]) -> None:
+        for owner, field_name, field_path, reference in native_owned_node_refs:
+            if value is owner:
+                target_path = (*path, field_name, *field_path)
+                if target_path in native_node_refs:
+                    raise ValueError("native owned field has duplicate shell references")
+                native_node_refs[target_path] = freeze(reference["node_id"])
         for owner, reference in native_list_owner_refs:
             if value is owner:
                 target_path = (*path, "indices")
@@ -386,16 +399,16 @@ def _source_syntax_references(
                     raise ValueError("native list field has duplicate shell owners")
                 native_field_refs[target_path] = (
                     freeze(reference["node_id"]), freeze(reference["field_key"]))
-        for owner, reference, field_name in native_field_ref_candidates:
+        for owner, reference, selector_field_name in native_field_ref_candidates:
             if value is owner:
-                if field_name is None:
+                if selector_field_name is None:
                     dynamic_refs = [entry for entry in native_field_ref_candidates
                                     if entry[0] is owner and entry[2] is None]
                     index = next(i for i, entry in enumerate(dynamic_refs)
                                  if entry[1] is reference)
                     target_path = (*path, "native_type_selector_refs", index)
                 else:
-                    target_path = (*path, field_name)
+                    target_path = (*path, selector_field_name)
                 if target_path in native_field_refs:
                     raise ValueError("native selector field has duplicate shell owners")
                 native_field_refs[target_path] = (
@@ -445,6 +458,35 @@ def _source_syntax_references(
         collect_visible_slot_paths(root, (index,))
 
     def encode(value: Any) -> Any:
+        owned_refs = [(field_name, field_path, reference)
+                      for owner, field_name, field_path, reference
+                      in native_owned_node_refs if owner is value]
+        for field_name, field_path, reference in owned_refs:
+            if is_dataclass(value) and field_name in value.__dataclass_fields__:
+                target = getattr(value, field_name)
+                def copy_sequences(item: Any) -> Any:
+                    if isinstance(item, list):
+                        return [copy_sequences(child) for child in item]
+                    if isinstance(item, tuple):
+                        return tuple(copy_sequences(child) for child in item)
+                    if isinstance(item, dict):
+                        return {key: copy_sequences(child)
+                                for key, child in item.items()}
+                    return item
+                target = copy_sequences(target)
+                setattr(value, field_name, target)
+            elif type(value) is dict and field_name in value:
+                target = value[field_name]
+            else:
+                raise ValueError("native expression owner has no registered shell field")
+            for index in field_path[:-1]:
+                if not isinstance(target, list) or not 0 <= index < len(target):
+                    raise ValueError("native expression field path is outside its shell owner")
+                target = target[index]
+            last = field_path[-1]
+            if not isinstance(target, list) or not 0 <= last < len(target):
+                raise ValueError("native expression field path is outside its shell owner")
+            target[last] = reference
         list_refs = [reference for owner, reference in native_list_owner_refs
                      if owner is value]
         if list_refs:

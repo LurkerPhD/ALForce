@@ -6,7 +6,7 @@ from dataclasses import fields, is_dataclass, replace
 from enum import Enum
 from typing import Any, Iterable, Mapping, cast
 
-from src.ast_nodes import ASTNode
+from src.ast_nodes import ASTNode, Identifier, Literal, UnaryOp
 from src.hir.semantic_values import FileID, GuardID, NodeID, OriginID, SourceID
 from src.hir.guards import GuardArena, Proof
 from src.hir.source_macro_provenance import (
@@ -128,6 +128,7 @@ _FIELD_NAMES: dict[str, SourceFieldName] = {
     "branches": SourceFieldName.BRANCHES,
     "members": SourceFieldName.COMPONENTS,
     "indices": SourceFieldName.SUBSCRIPTS,
+    "dimension": SourceFieldName.DIMENSION,
     "module_name": SourceFieldName.MODULE_NAME,
     "procedures": SourceFieldName.PROCEDURES,
     "items": SourceFieldName.ITEMS,
@@ -740,6 +741,79 @@ def build_source_program(
             native_slot_sources.append((slot, projected[0]))
         return projected[0]
 
+    def native_dimension_value(
+        owner: object, value: object, guard: GuardID,
+        structural_path: tuple[str | int, ...],
+        arm_path: tuple[SourceArmPathEntry, ...],
+    ) -> SourceSyntaxValue:
+        owned_slots = tuple(
+            slot for slot in native_slots
+            if slot.slot.owner is owner and slot.slot.field_key == "dimension")
+
+        def visit(item: object, path: tuple[int, ...]) -> SourceSyntaxValue:
+            matches = tuple(slot for slot in owned_slots
+                            if slot.slot.field_path == path)
+            if matches:
+                if len(matches) != 1:
+                    raise ValueError("dimension field path has multiple native expression slots")
+                guarded_slot = matches[0]
+                slot = guarded_slot.slot
+                expected_value: object
+                if isinstance(slot.projected, Literal) and slot.projected.lit_type == "INTEGER":
+                    expected_value = int(slot.projected.value)
+                elif isinstance(slot.projected, Identifier):
+                    expected_value = slot.projected.name
+                elif (isinstance(slot.projected, UnaryOp)
+                      and slot.projected.op in ("-", "+")
+                      and isinstance(slot.projected.operand, Literal)
+                      and slot.projected.operand.lit_type == "INTEGER"):
+                    operand = int(slot.projected.operand.value)
+                    expected_value = -operand if slot.projected.op == "-" else operand
+                else:
+                    raise ValueError("dimension native slot has no scalar compatibility value")
+                if item != expected_value:
+                    raise ValueError("dimension native slot differs from its exact AST field")
+                if any(consumed is guarded_slot for consumed in consumed_native_slots):
+                    raise ValueError("native expression field slot was consumed more than once")
+                if guarded_slot.outer_arm_path != arm_path:
+                    raise ValueError(
+                        "native expression field slot has a different inherited arm path")
+                if (proof_arena.equivalent(guarded_slot.outer_guard, guard) is not Proof.YES
+                        or proof_arena.equivalent(slot.active_guard, guard) is not Proof.YES):
+                    raise ValueError("native expression field slot guard differs from its AST owner")
+                if slot.activation.source_id != dag.source_id:
+                    raise ValueError(
+                        "native expression activation belongs to a different SourceID")
+                for source_path in slot.source_paths:
+                    for entry in source_path:
+                        source_guard = source_arm_guards.get(entry.arm_id)
+                        if (source_guard is None or proof_arena.equivalent(
+                                source_guard, entry.guard) is not Proof.YES):
+                            raise ValueError(
+                                "native expression field slot contains a foreign source arm path")
+                projected, native_nodes = _native_syntax_values(
+                    (slot.native_result,), dag, guarded_slot.outer_guard, proof_arena,
+                    root_paths=(structural_path,))
+                for native_node in native_nodes:
+                    if native_node.node_id in nodes:
+                        raise ValueError(
+                            "native expression field slot repeats a SourceNode identity")
+                    nodes[native_node.node_id] = native_node
+                consumed_native_slots.append(guarded_slot)
+                if native_slot_sources is not None:
+                    native_slot_sources.append((guarded_slot, projected[0]))
+                if not isinstance(projected[0], SourceChild):
+                    raise TypeError("dimension bound must project to a SourceNode")
+                return projected[0]
+            if isinstance(item, (list, tuple)):
+                return SourceSequenceValue(tuple(
+                    visit(child, (*path, index))
+                    for index, child in enumerate(item)))
+            return syntax_value(item, guard, (*structural_path, *path),
+                                resolve_origin(owner, None), arm_path)
+
+        return visit(value, ())
+
     def native_expression_list_value(
         owner: object, value: object, guard: GuardID,
         structural_path: tuple[str | int, ...],
@@ -1054,6 +1128,9 @@ def build_source_program(
         interface_selectors = (interface_selector_sites(value, guard, arm_path)
             if syntax_class is SourceSyntaxClass.INTERFACEBLOCK else ())
         native_lists: dict[str, SourceSequenceValue] = {}
+        native_dimensions = any(
+            slot.slot.owner is value and slot.slot.field_key == "dimension"
+            for slot in native_slots)
         for list_slot in native_list_slots:
             if list_slot.slot.owner is not value:
                 continue
@@ -1121,6 +1198,10 @@ def build_source_program(
                 item = source_dummy_params(
                     value, field_value, syntax_class, guard,
                     (*structural_path, field_name), origin, arm_path)
+            elif field_name == "dimension" and native_dimensions:
+                item = native_dimension_value(
+                    value, field_value, guard,
+                    (*structural_path, field_name), arm_path)
             else:
                 item = syntax_value(field_value, guard,
                                     (*structural_path, field_name), origin,

@@ -400,6 +400,7 @@ class SourceFieldName(Enum):
     TYPE_SPEC = "type_spec"
     ATTRIBUTES = "attributes"
     ENTITIES = "entities"
+    DIMENSION = "dimension"
     INITIALIZER = "initializer"
     LABEL = "label"
     STATEMENT_KIND = "statement_kind"
@@ -1129,7 +1130,7 @@ SOURCE_NODE_REGISTRY = MappingProxyType({
     SourceNodeKind.TYPE_SPECIFICATION: (
         SourceFieldName.CATEGORY, SourceFieldName.KIND_SELECTOR,
         SourceFieldName.LENGTH_SELECTOR, SourceFieldName.DERIVED_NAME,
-        SourceFieldName.POLYMORPHIC,
+        SourceFieldName.POLYMORPHIC, SourceFieldName.DIMENSION,
     ),
     SourceNodeKind.INTERFACE_BLOCK: (
         SourceFieldName.HEADER, SourceFieldName.PROCEDURES,

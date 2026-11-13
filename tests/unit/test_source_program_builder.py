@@ -284,6 +284,48 @@ def test_allocate_character_type_selector_keeps_exact_source_owner(tmp_path):
     assert allocate_refs[0]["field_key"] == ["length_selector"]
 
 
+def test_io_specifier_array_element_keeps_exact_source_owner(tmp_path):
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import _parse_file_worker
+
+    source_path = tmp_path / "io_specifier_array_element.f90"
+    source_path.write_text(
+        "program p\n"
+        "integer :: ios(2), x\n"
+        "read(*,*,iostat=ios(1)) x\n"
+        "end program p\n",
+        encoding="utf-8",
+    )
+    preproc = _build_preproc_file_record(
+        {"id": "io_specifier_array_element", "path": str(source_path), "flags": {}},
+        [], "gfortran")
+
+    result = _parse_file_worker(preproc)
+
+    assert result["status"] == "ok", result.get("errors")
+    program = source_program_from_data(result["source_program"])
+    io_statement = next(node for node in program.nodes
+                        if node.syntax_class is SourceSyntaxClass.IOSTATEMENT)
+    iostat_field = next(field for field in io_statement.fields
+                        if field.field_key == ("iostat_var",))
+    assert len(iostat_field.items) == 1
+    assert isinstance(iostat_field.items[0], SourceChild)
+
+    def walk(value):
+        if isinstance(value, dict):
+            yield value
+            for child in value.values():
+                yield from walk(child)
+        elif isinstance(value, list):
+            for child in value:
+                yield from walk(child)
+
+    refs = [record for unit in result["units"] for record in walk(unit)
+            if record.get("record") == "SourceProgramFieldRef"
+            and record.get("field_key") == ["iostat_var"]]
+    assert len(refs) == 1
+
+
 def test_stop_character_code_slot_binds_to_its_message_field(tmp_path):
     program = _parse_source(
         "program p\nstop 'halt'\nend program p\n", "/src/stop-message.f90")

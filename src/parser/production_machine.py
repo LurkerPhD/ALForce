@@ -185,6 +185,21 @@ class LookaheadID(Enum):
 
 
 @dataclass(frozen=True, slots=True)
+class LookaheadObservation:
+    lookahead: LookaheadID
+    value: bool | TokenKind | None
+
+    def __post_init__(self) -> None:
+        if type(self.lookahead) is not LookaheadID:
+            raise TypeError("lookahead observation requires a registered scanner")
+        if self.lookahead is LookaheadID.NEXT_TOKEN_KIND:
+            if self.value is not None and type(self.value) is not TokenKind:
+                raise TypeError("next-token scanner returns TokenKind or absence")
+        elif type(self.value) is not bool:
+            raise TypeError("registered grammar lookaheads return concrete booleans")
+
+
+@dataclass(frozen=True, slots=True)
 class ExpressionFrame:
     identity: FrameIdentity
     phase: ExpressionPhase
@@ -266,10 +281,16 @@ class NeedTokenSpelling:
 @dataclass(frozen=True, slots=True)
 class NeedLookaheadResult:
     lookahead: LookaheadID
+    expected: bool | TokenKind | None
 
     def __post_init__(self) -> None:
         if type(self.lookahead) is not LookaheadID:
             raise TypeError("lookahead demand requires a registered scanner")
+        if self.lookahead is LookaheadID.NEXT_TOKEN_KIND:
+            if self.expected is not None and type(self.expected) is not TokenKind:
+                raise TypeError("next-token demand expects a TokenKind or absence")
+        elif type(self.expected) is not bool:
+            raise TypeError("boolean lookahead demands require a concrete expected answer")
 
 
 @dataclass(frozen=True, slots=True)
@@ -551,18 +572,17 @@ class ControlDemandResolver:
         active_guard: GuardID,
         *,
         current_token: ReadToken | None = None,
-        lookahead_results: tuple[tuple[LookaheadID, bool], ...] = (),
+        lookahead_results: tuple[LookaheadObservation, ...] = (),
     ) -> ControlDemandResult:
         if type(demand) not in _CONTROL_DEMAND_TYPES:
             raise TypeError("control resolver requires a registered demand")
         if type(active_guard) is not GuardID:
             raise TypeError("control resolver requires the active source guard")
         if type(lookahead_results) is not tuple or any(
-                type(pair) is not tuple or len(pair) != 2
-                or type(pair[0]) is not LookaheadID or type(pair[1]) is not bool
-                for pair in lookahead_results):
-            raise TypeError("lookahead results must be immutable registered answers")
-        if len({lookahead for lookahead, _answer in lookahead_results}) != len(
+                type(observation) is not LookaheadObservation
+                for observation in lookahead_results):
+            raise TypeError("lookahead results must be registered scanner observations")
+        if len({observation.lookahead for observation in lookahead_results}) != len(
                 lookahead_results):
             raise ValueError("lookahead results repeat a scanner identity")
         if self.guards.satisfiable(active_guard) is Proof.NO:
@@ -578,10 +598,13 @@ class ControlDemandResolver:
             spellings = tuple(item.upper() for item in demand.spellings)
             return self._single(current_token.value.upper() in spellings, active_guard)
         if isinstance(demand, NeedLookaheadResult):
-            answers = dict(lookahead_results)
+            answers = {observation.lookahead: observation.value
+                       for observation in lookahead_results}
             if demand.lookahead not in answers:
                 raise ValueError("lookahead demand has no scanner result")
-            return self._single(answers[demand.lookahead], active_guard)
+            actual = answers[demand.lookahead]
+            answer = type(actual) is type(demand.expected) and actual == demand.expected
+            return self._single(answer, active_guard)
 
         pending: list[tuple[SyntaxBuildValue, GuardID, _ControlPathLink | None]] = [
             (demand.value, active_guard, None)]
@@ -674,6 +697,24 @@ def _control_scalar(value: SyntaxBuildValue) -> str | int | float | bool | None:
     if type(value) is SyntaxNameSyntax:
         return value.token.value
     return None
+
+
+def _name_followed_by_equals(tokens: tuple[ReadToken | None, ...]) -> bool:
+    first = tokens[0] if tokens else None
+    second = tokens[1] if len(tokens) > 1 else None
+    return (
+        first is not None
+        and first.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)
+        and second is not None
+        and second.kind is TokenKind.OPERATOR
+        and second.value == "="
+    )
+
+
+def _next_token_is_paren(tokens: tuple[ReadToken | None, ...]) -> bool:
+    second = tokens[1] if len(tokens) > 1 else None
+    return (second is not None and second.kind is TokenKind.DELIMITER
+            and second.value == "(")
 
 
 def _matches_character_class(value: str | int | float | bool, kind: object) -> bool:
@@ -1058,7 +1099,7 @@ class MachineWorkItem:
     last_token: ReadToken | None = None
     last_return: ProductionResume | None = None
     control_answer: ControlAnswerGroup | None = None
-    lookahead_results: tuple[tuple[LookaheadID, bool], ...] = ()
+    lookahead_results: tuple[LookaheadObservation, ...] = ()
     syntax_writes: tuple[SyntaxWriteResult, ...] = ()
     diagnostics: tuple[EmitDiagnosticEffect, ...] = ()
     completed: bool = False
@@ -1083,10 +1124,12 @@ class MachineWorkItem:
         if self.control_answer is not None and type(self.control_answer) is not ControlAnswerGroup:
             raise TypeError("machine control result must be a guarded answer group")
         if type(self.lookahead_results) is not tuple or any(
-                type(pair) is not tuple or len(pair) != 2
-                or type(pair[0]) is not LookaheadID or type(pair[1]) is not bool
-                for pair in self.lookahead_results):
-            raise TypeError("machine lookahead results must be immutable registered answers")
+                type(observation) is not LookaheadObservation
+                for observation in self.lookahead_results):
+            raise TypeError("machine lookahead results must be registered observations")
+        if len({observation.lookahead for observation in self.lookahead_results}) != len(
+                self.lookahead_results):
+            raise ValueError("machine work item repeats a lookahead result")
         if type(self.syntax_writes) is not tuple or any(
                 type(write) is not SyntaxWriteResult for write in self.syntax_writes):
             raise TypeError("machine syntax writes must be immutable port results")
@@ -1157,6 +1200,8 @@ class ProductionMachine:
             raise TypeError("production machine requires a registered effect")
         if isinstance(effect, ReadTokenEffect):
             return self._read_token(item)
+        if isinstance(effect, ScanLookaheadEffect):
+            return self._scan_lookahead(item, effect)
         if isinstance(effect, CallProductionEffect):
             if item.stack is None:
                 raise ValueError("a root-complete work item cannot call a production")
@@ -1208,8 +1253,177 @@ class ProductionMachine:
             return MachineEffectBatch((replace(
                 item, stack=None, last_token=None, last_return=None,
                 control_answer=None, completed=True),))
-        raise NotImplementedError(
-            "lookahead effects require the registered persistent scanner machine")
+        raise AssertionError("registered production effect has no machine route")
+
+    def _scan_lookahead(
+        self,
+        item: MachineWorkItem,
+        effect: ScanLookaheadEffect,
+    ) -> MachineEffectBatch:
+        if effect.lookahead is LookaheadID.NEXT_TOKEN_KIND:
+            scanned = self._scan_fixed(item, 2)
+            return self._record_lookahead(item, scanned, effect.lookahead)
+        if effect.lookahead is LookaheadID.NAME_FOLLOWED_BY_EQUALS:
+            scanned = self._scan_fixed(item, 2)
+            return self._record_lookahead(item, scanned, effect.lookahead)
+        if effect.lookahead is LookaheadID.TYPE_SPEC_PAREN:
+            scanned = self._scan_fixed(item, 2)
+            return self._record_lookahead(item, scanned, effect.lookahead)
+        if effect.lookahead is LookaheadID.IMPLIED_DO_CONTROL:
+            scanned = self._scan_fixed(item, 2)
+            return self._record_lookahead(item, scanned, effect.lookahead)
+        if effect.lookahead is LookaheadID.ARRAY_CONSTRUCTOR_TYPE_SPEC:
+            return self._scan_array_type_spec(item)
+        raise TypeError("unregistered lookahead scanner")
+
+    def _scan_fixed(
+        self,
+        item: MachineWorkItem,
+        count: int,
+    ) -> tuple[tuple[GuardID, tuple[tuple[SourceArmPathEntry, ...], ...],
+                     tuple[ReadToken | None, ...]], ...]:
+        pending: list[tuple[
+            BranchCursor, GuardID, tuple[tuple[SourceArmPathEntry, ...], ...],
+            tuple[ReadToken | None, ...],
+        ]] = [(item.cursor, item.active_guard, item.source_paths, ())]
+        finished = []
+        while pending:
+            cursor, guard, paths, tokens = pending.pop()
+            if len(tokens) >= count:
+                finished.append((guard, paths, tokens))
+                continue
+            observation = cursor.peek()
+            if observation is None:
+                finished.append((guard, paths, tokens + (None,)))
+                continue
+            if isinstance(observation, CanonicalTokenChoice):
+                for alternative in reversed(observation.alternatives):
+                    domain = self.guards.and_(
+                        guard, observation.source_choice.source_guard, alternative.guard)
+                    if self.guards.satisfiable(domain) is Proof.NO:
+                        continue
+                    entry = SourceArmPathEntry(alternative.arm_id, alternative.guard)
+                    pending.append((
+                        cursor.select(alternative), domain,
+                        tuple(path + (entry,) for path in paths), tokens))
+                continue
+            if type(observation) is not ReadToken:
+                raise TypeError("lookahead cursor returned an unregistered token")
+            token, advanced = cursor.advance()
+            if type(token) is not ReadToken:
+                raise TypeError("lookahead cursor failed to advance a token")
+            pending.append((advanced, guard, paths, tokens + (token,)))
+        return tuple(finished)
+
+    def _scan_array_type_spec(self, item: MachineWorkItem) -> MachineEffectBatch:
+        pending: list[tuple[
+            BranchCursor, GuardID, tuple[tuple[SourceArmPathEntry, ...], ...], int,
+        ]] = [(item.cursor, item.active_guard, item.source_paths, 0)]
+        finished: list[tuple[
+            GuardID, tuple[tuple[SourceArmPathEntry, ...], ...], bool,
+        ]] = []
+        while pending:
+            cursor, guard, paths, depth = pending.pop()
+            token = cursor.peek()
+            if token is None:
+                finished.append((guard, paths, False))
+                continue
+            if isinstance(token, CanonicalTokenChoice):
+                for alternative in reversed(token.alternatives):
+                    domain = self.guards.and_(
+                        guard, token.source_choice.source_guard, alternative.guard)
+                    if self.guards.satisfiable(domain) is Proof.NO:
+                        continue
+                    entry = SourceArmPathEntry(alternative.arm_id, alternative.guard)
+                    pending.append((
+                        cursor.select(alternative), domain,
+                        tuple(path + (entry,) for path in paths), depth))
+                continue
+            if type(token) is not ReadToken:
+                raise TypeError("array type-spec scanner saw an unregistered token")
+            if token.kind in (TokenKind.EOF, TokenKind.EOL):
+                finished.append((guard, paths, False))
+                continue
+            if token.kind is TokenKind.DELIMITER:
+                if token.value in ("(", "["):
+                    depth += 1
+                elif token.value in (")", "]"):
+                    if depth == 0:
+                        finished.append((guard, paths, False))
+                        continue
+                    depth -= 1
+                elif depth == 0:
+                    if token.value != ":":
+                        finished.append((guard, paths, False))
+                        continue
+                    probe = replace(
+                        item, cursor=cursor, active_guard=guard, source_paths=paths)
+                    pair = self._scan_fixed(probe, 2)
+                    for pair_guard, pair_paths, pair_tokens in pair:
+                        second = pair_tokens[1] if len(pair_tokens) > 1 else None
+                        found = (second is not None
+                                 and second.kind is TokenKind.DELIMITER
+                                 and second.value == ":")
+                        finished.append((pair_guard, pair_paths, found))
+                    continue
+            _read, advanced = cursor.advance()
+            pending.append((advanced, guard, paths, depth))
+        return self._record_boolean_lookahead(
+            item, LookaheadID.ARRAY_CONSTRUCTOR_TYPE_SPEC, tuple(finished))
+
+    def _record_boolean_lookahead(
+        self,
+        item: MachineWorkItem,
+        lookahead: LookaheadID,
+        scanned: tuple[tuple[
+            GuardID, tuple[tuple[SourceArmPathEntry, ...], ...], bool,
+        ], ...],
+    ) -> MachineEffectBatch:
+        produced = []
+        for guard, paths, value in scanned:
+            observation = LookaheadObservation(lookahead, value)
+            previous = tuple(result for result in item.lookahead_results
+                             if result.lookahead is not lookahead)
+            produced.append(replace(
+                item, active_guard=guard, source_paths=paths,
+                last_token=None, last_return=None, control_answer=None,
+                lookahead_results=previous + (observation,),
+            ))
+        return self._batch(tuple(produced))
+
+    def _record_lookahead(
+        self,
+        item: MachineWorkItem,
+        scanned: tuple[tuple[GuardID, tuple[tuple[SourceArmPathEntry, ...], ...],
+                             tuple[ReadToken | None, ...]], ...],
+        lookahead: LookaheadID,
+    ) -> MachineEffectBatch:
+        produced = []
+        for guard, paths, tokens in scanned:
+            value: bool | TokenKind | None
+            if lookahead is LookaheadID.NEXT_TOKEN_KIND:
+                value = None if len(tokens) < 2 or tokens[1] is None else tokens[1].kind
+            elif lookahead in (
+                    LookaheadID.NAME_FOLLOWED_BY_EQUALS,
+                    LookaheadID.IMPLIED_DO_CONTROL):
+                value = _name_followed_by_equals(tokens)
+            elif lookahead is LookaheadID.TYPE_SPEC_PAREN:
+                value = _next_token_is_paren(tokens)
+            else:
+                raise ValueError("fixed lookahead recorder received an unsupported scanner")
+            observation = LookaheadObservation(lookahead, value)
+            previous = tuple(result for result in item.lookahead_results
+                             if result.lookahead is not lookahead)
+            produced.append(replace(
+                item,
+                active_guard=guard,
+                source_paths=paths,
+                last_token=None,
+                last_return=None,
+                control_answer=None,
+                lookahead_results=previous + (observation,),
+            ))
+        return self._batch(tuple(produced))
 
     def _read_token(self, item: MachineWorkItem) -> MachineEffectBatch:
         pending = [item]

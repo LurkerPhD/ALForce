@@ -105,6 +105,25 @@ def test_native_constructor_syntax_uses_its_registered_source_fields(
     assert tuple(field.field_key[0] for field in node.fields) == native_fields
 
 
+def test_parenthesized_member_array_ref_keeps_its_native_source_marker():
+    program = _parse_source(
+        "program p\n"
+        "type :: t\n"
+        "integer :: a(2)\n"
+        "end type\n"
+        "type(t) :: x\n"
+        "x%a(1) = (x%a(1))\n"
+        "end program p\n",
+        "/src/parenthesized-member-array.f90",
+    )
+
+    node = next(node for node in program.nodes
+                if node.syntax_class is SourceSyntaxClass.MEMBERARRAYREF
+                and any(field.field_key == ("parenthesized",) for field in node.fields))
+    assert tuple(field.field_key[0] for field in node.fields) == (
+        "target", "member", "indices", "keyword_args", "parenthesized")
+
+
 @pytest.mark.parametrize(("type_spec", "field_key", "selector"), [
     ("INTEGER(4)", "kind_selector", "type_kind"),
     ("CHARACTER(LEN=5)", "length_selector", "character_length"),

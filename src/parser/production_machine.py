@@ -28,6 +28,7 @@ from src.lexer.lexer import TokenKind
 from src.parser.production_cursor import (
     AstOnlyTokenInput,
     BranchCursor,
+    CanonicalLexicalToken,
     CanonicalSourceInput,
     CanonicalTokenChoice,
     ProductionCursor,
@@ -726,6 +727,51 @@ def _name_followed_by_equals(tokens: tuple[ReadToken | None, ...]) -> bool:
     )
 
 
+def _token_activation_key(token: ReadToken) -> tuple[str | int, ...]:
+    if token.source_id is None:
+        return (
+            "ast-token", token.source_file, token.line, token.col,
+            token.kind.name, token.value, token.lexeme,
+        )
+    parts: list[str | int] = ["canonical-token", *token.source_id.key]
+    for source_slice in token.source_slices:
+        source_token = source_slice.token
+        parts.extend((
+            "slice", *_origin_activation_key(source_token.origin),
+            "macro-event", *_origin_activation_key(source_token.macro_epoch.event_origin),
+            "slice-offset", source_slice.start, source_slice.end,
+        ))
+        predecessor = source_token.macro_epoch.predecessor
+        if predecessor is not None:
+            parts.extend((
+                "macro-predecessor",
+                *_origin_activation_key(predecessor.root_origin),
+                "macro-ordinal", predecessor.ordinal,
+            ))
+    if not token.source_slices:
+        raise ValueError("canonical child activation requires source token slices")
+    return tuple(parts)
+
+
+def _origin_activation_key(origin: OriginID) -> tuple[str | int, ...]:
+    parts: list[str | int] = [
+        "file", *origin.file_id.key,
+        "span", origin.source_span.start_line, origin.source_span.start_column,
+        origin.source_span.end_line, origin.source_span.end_column,
+    ]
+    expansions: list[ExpansionID] = []
+    expansion: ExpansionID | None = origin.expansion_id
+    while expansion is not None:
+        expansions.append(expansion)
+        expansion = expansion.caller
+    for expansion in reversed(expansions):
+        parts.extend((
+            "include", *expansion.include_origin_key,
+            "ordinal", expansion.source_ordinal,
+        ))
+    return tuple(parts)
+
+
 def _next_token_is_paren(tokens: tuple[ReadToken | None, ...]) -> bool:
     second = tokens[1] if len(tokens) > 1 else None
     return (second is not None and second.kind is TokenKind.DELIMITER
@@ -1198,6 +1244,56 @@ class ProductionMachine:
         if item.result is None:
             return None
         return project_syntax(item.result)
+
+    def child_identity(
+        self,
+        item: MachineWorkItem,
+        production: ProductionID,
+        call_site: CallSiteID,
+        token: ReadToken,
+        occurrence: tuple[str | int, ...] = (),
+    ) -> FrameIdentity:
+        """Build a flat source identity for one child at its starting token."""
+        if item.stack is None:
+            raise ValueError("a root-complete work item cannot create a child identity")
+        if type(production) is not ProductionID:
+            raise TypeError("child identity requires a registered production")
+        if type(call_site) is not CallSiteID or call_site is CallSiteID.ROOT:
+            raise TypeError("child identity requires a registered non-root call site")
+        if type(token) is not ReadToken:
+            raise TypeError("child identity requires the token anchoring its activation")
+        if type(occurrence) is not tuple or any(
+                type(part) not in (str, int) for part in occurrence):
+            raise TypeError("child occurrence must be a flat immutable scalar tuple")
+        if token.source_id != self.stack_table.scope.source_id:
+            raise ValueError("child token belongs to a different machine source")
+        if token.source_id is None:
+            cursor_input = item.cursor.current.input
+            if type(cursor_input) is not AstOnlyTokenInput:
+                raise ValueError("AST-only child token is outside its input capability")
+            if token.source_file != cursor_input.source_path:
+                raise ValueError("AST-only child token changed its diagnostic source path")
+        elif type(token.token) is not CanonicalLexicalToken:
+            raise TypeError("canonical child token requires frozen lexical data")
+
+        caller = self.stack_table.record(item.stack).frame
+        caller_ref = self.frame_table.intern(caller.identity)
+        token_key = _token_activation_key(token)
+        activation = ActivationAnchor(
+            token.source_id,
+            ("production-token", production.value, *token_key),
+        )
+        source_occurrence = (
+            "child-call", call_site.value, production.value, *token_key, *occurrence)
+        return FrameIdentity(
+            production,
+            activation,
+            caller.identity.lexical_scope,
+            caller_ref,
+            call_site,
+            source_occurrence,
+            _CALL_SITE_RETURN_PORT[call_site],
+        )
 
     def apply_batch(
         self,

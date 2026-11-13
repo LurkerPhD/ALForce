@@ -4,6 +4,7 @@ import pytest
 
 from src.ast_nodes import (
     ASTNode,
+    Assignment,
     ArrayRef,
     ArrayConstructor,
     BinaryOp,
@@ -726,6 +727,31 @@ def test_native_expression_machine_parses_postfix_substring_bounds() -> None:
     assert isinstance(expression.target, Literal)
     assert expression.start.value == 2
     assert expression.end.value == 3
+
+
+def test_parser_accepts_substring_of_multidimensional_array_element() -> None:
+    source_path = "array-element-substring-assignment.f90"
+    source = (
+        "program p\n"
+        "character(5) :: msg(2,2)\n"
+        "msg(1,1)(1:) = ' '\n"
+        "end program p\n"
+    )
+    parser = FortranParser(
+        FortranLexer(source, source_path, free_format=True).tokenize(),
+        source_path)
+
+    programs = parser.parse()
+
+    assert parser.errors == []
+    assert len(programs) == 1
+    assignment = programs[0].body[1]
+    assert isinstance(assignment, Assignment)
+    assert isinstance(assignment.target, SubstringRef)
+    assert isinstance(assignment.target.target, ArrayRef)
+    assert len(assignment.target.target.indices) == 2
+    assert assignment.target.start.value == 1
+    assert assignment.target.end is None
 
 
 def test_native_expression_machine_parses_array_range_reference() -> None:

@@ -15,6 +15,7 @@ from src.hir.source_model import (
     SourceScalarValue,
     SourceSequenceValue,
     SourceSyntaxClass,
+    SourceNameSyntax,
     SourceUnitBodySyntax,
     SourceActual,
     ActualKeywordToken,
@@ -45,6 +46,7 @@ from src.parser.production_values import (
     SyntaxField,
     SyntaxNode,
     SyntaxScalar,
+    SyntaxSequence,
     SyntaxTokenValue,
 )
 from src.lexer.lexer import TokenKind
@@ -172,6 +174,102 @@ def test_native_function_call_projects_typed_actual_without_ast_sidecars():
     assert actuals.items[0].source_ordinal == 0
 
 
+def test_native_member_array_ref_keeps_target_name_indices_and_absence():
+    text = "program p\nx = object%member(index)\nend program p\n"
+    bundle = build_source_event_bundle(text, "/src/member.f90", lambda *_: None, lambda *_: None)
+    dag = token_dag_from_source_bundle(bundle)
+    tokens = tuple(_tokens(dag.items))
+    token_by_spelling = {token.spelling: token for token in tokens}
+
+    def name(spelling: str) -> NativeSyntaxNameSyntax:
+        token = token_by_spelling[spelling]
+        lexical = SyntaxTokenValue(
+            TokenKind.IDENTIFIER, spelling, spelling,
+            token.origin.source_span.start_line,
+            token.origin.source_span.start_column, "/src/member.f90",
+            bundle.source_id, (SourceTokenSlice(token, 0, len(spelling)),))
+        return NativeSyntaxNameSyntax(lexical)
+
+    target_token = token_by_spelling["object"]
+    index_token = token_by_spelling["index"]
+    target = SyntaxNode(
+        SourceSyntaxClass.IDENTIFIER,
+        (SyntaxField("name", name("object")),), (target_token,))
+    index = SyntaxNode(
+        SourceSyntaxClass.IDENTIFIER,
+        (SyntaxField("name", name("index")),), (index_token,))
+    member_ref = SyntaxNode(
+        SourceSyntaxClass.MEMBERARRAYREF,
+        (SyntaxField("target", target),
+         SyntaxField("member", name("member")),
+         SyntaxField("indices", SyntaxSequence((index,))),
+         SyntaxField("keyword_args", SyntaxAbsent())),
+        (target_token, token_by_spelling["%"], token_by_spelling["member"],
+         token_by_spelling["("], index_token, token_by_spelling[")"]))
+    program = build_source_program(NativeSyntaxProgram(
+        bundle.source_id, "/src/member.f90", bundle.guard_domain, (member_ref,)), bundle, dag)
+
+    ref_node = next(node for node in program.nodes
+                    if node.syntax_class is SourceSyntaxClass.MEMBERARRAYREF)
+    fields_by_key = {field.field_key: field.items[0] for field in ref_node.fields}
+    assert isinstance(fields_by_key[("target",)], SourceChild)
+    member_name = fields_by_key[("member",)]
+    assert isinstance(member_name, SourceNameSyntax)
+    assert member_name.spelling == "member"
+    assert isinstance(fields_by_key[("indices",)], SourceSequenceValue)
+    assert isinstance(fields_by_key[("keyword_args",)], NoSourceValue)
+    assert source_program_from_data(source_program_to_data(program)) == program
+
+
+def test_native_member_array_ref_projects_keyword_actual_records():
+    text = "program p\nx = object%member(index=value)\nend program p\n"
+    bundle = build_source_event_bundle(text, "/src/member-keyword.f90", lambda *_: None, lambda *_: None)
+    dag = token_dag_from_source_bundle(bundle)
+    token_by_spelling = {token.spelling: token for token in _tokens(dag.items)}
+
+    def name(spelling: str) -> NativeSyntaxNameSyntax:
+        token = token_by_spelling[spelling]
+        return NativeSyntaxNameSyntax(SyntaxTokenValue(
+            TokenKind.IDENTIFIER, spelling, spelling,
+            token.origin.source_span.start_line,
+            token.origin.source_span.start_column, "/src/member-keyword.f90",
+            bundle.source_id, (SourceTokenSlice(token, 0, len(spelling)),)))
+
+    target_token = token_by_spelling["object"]
+    value_token = token_by_spelling["value"]
+    target = SyntaxNode(
+        SourceSyntaxClass.IDENTIFIER,
+        (SyntaxField("name", name("object")),), (target_token,))
+    value = SyntaxNode(
+        SourceSyntaxClass.IDENTIFIER,
+        (SyntaxField("name", name("value")),), (value_token,))
+    member_ref = SyntaxNode(
+        SourceSyntaxClass.MEMBERARRAYREF,
+        (SyntaxField("target", target),
+         SyntaxField("member", name("member")),
+         SyntaxField("indices", SyntaxSequence((value,))),
+         SyntaxField("keyword_args", SyntaxActualArgumentSequence((
+             ActualArgumentProductionResult(value, name("index"), False),)))),
+        (target_token, token_by_spelling["%"], token_by_spelling["member"],
+         token_by_spelling["("], token_by_spelling["index"],
+         token_by_spelling["="], value_token, token_by_spelling[")"]))
+    program = build_source_program(NativeSyntaxProgram(
+        bundle.source_id, "/src/member-keyword.f90", bundle.guard_domain,
+        (member_ref,)), bundle, dag)
+
+    ref_node = next(node for node in program.nodes
+                    if node.syntax_class is SourceSyntaxClass.MEMBERARRAYREF)
+    keyword_args = next(field for field in ref_node.fields
+                        if field.field_key == ("keyword_args",)).items[0]
+    assert isinstance(keyword_args, SourceSequenceValue)
+    assert len(keyword_args.items) == 1
+    keyword_actual = keyword_args.items[0]
+    assert isinstance(keyword_actual, SourceActual)
+    assert isinstance(keyword_actual.keyword, ActualKeywordToken)
+    assert keyword_actual.keyword.spelling == "index"
+    assert keyword_actual.keyword.origin is token_by_spelling["index"].origin
+
+
 def test_sourceprogram_registry_covers_every_parser_ast_dataclass_field():
     discovered = {
         name: tuple(field.name for field in fields(value))
@@ -185,7 +283,9 @@ def test_sourceprogram_registry_covers_every_parser_ast_dataclass_field():
     }
 
     assert registered == discovered
-    assert {syntax_class.value for syntax_class in SourceSyntaxClass if syntax_class is not SourceSyntaxClass.GENERIC} == set(discovered)
+    assert {syntax_class.value for syntax_class in SourceSyntaxClass
+            if syntax_class not in (SourceSyntaxClass.GENERIC,
+                                   SourceSyntaxClass.MEMBERARRAYREF)} == set(discovered)
 
 
 def test_sourceprogram_preserves_root_choice_and_strict_round_trip():

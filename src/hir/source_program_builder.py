@@ -171,6 +171,7 @@ def _native_syntax_values(
     original_tokens = tuple(_tokens(dag.items))
     original_ids = {id(token) for token in original_tokens}
     nodes: dict[NodeID, SourceNode] = {}
+    choice_index = _choice_index(dag.items)
 
     def check_slice(part: SourceTokenSlice) -> None:
         if id(part.token) not in original_ids:
@@ -270,6 +271,153 @@ def _native_syntax_values(
                 ExpressionActual(expression.node_id), actual.parenthesized))
         return SourceSequenceValue(tuple(actuals))
 
+    def syntax_value_tokens(value: ProductionPortValue) -> tuple[SourceToken, ...]:
+        """Collect exact native token owners in traversal order, without spelling lookup."""
+        found: list[SourceToken] = []
+
+        def visit(item: ProductionPortValue) -> None:
+            if isinstance(item, SyntaxNode):
+                found.extend(item.source_tokens)
+                for field in item.fields:
+                    visit(field.value)
+            elif isinstance(item, SyntaxTokenValue):
+                for part in item.source_slices:
+                    found.append(part.token)
+            elif isinstance(item, SyntaxNameSyntax):
+                visit(item.token)
+            elif isinstance(item, SyntaxSequence):
+                for child in item.items:
+                    visit(child)
+            elif isinstance(item, SyntaxActualArgumentSequence):
+                for child in item.items:
+                    visit(child)
+            elif isinstance(item, ActualArgumentProductionResult):
+                visit(item.expression)
+                if isinstance(item.keyword, SyntaxNameSyntax):
+                    visit(item.keyword)
+            elif isinstance(item, ExpressionProductionResult):
+                visit(item.expression)
+            elif isinstance(item, SelectorProductionResult):
+                visit(item.syntax)
+                visit(item.expression)
+            elif isinstance(item, SyntaxChoice):
+                for arm in item.alternatives:
+                    visit(arm.value)
+            elif isinstance(item, (NumericKindSuffix, NamedKindSuffix,
+                                   NumericCharacterKindPrefix,
+                                   NamedCharacterKindPrefix)):
+                visit(item.token if isinstance(item, (NumericKindSuffix,
+                                                       NumericCharacterKindPrefix))
+                      else item.name)
+
+        visit(value)
+        unique: list[SourceToken] = []
+        seen: set[int] = set()
+        for token in found:
+            if id(token) not in original_ids:
+                raise ValueError(
+                    "native syntax choice references a token outside the supplied SourceTokenDAG")
+            if id(token) not in seen:
+                seen.add(id(token))
+                unique.append(token)
+        return tuple(unique)
+
+    def source_choice_for(value: SyntaxChoice) -> SourceChoice:
+        candidates = choice_index.get(value.continuation_key, ())
+        matches: list[SourceChoice] = []
+        for candidate in candidates:
+            if len(candidate.alternatives) != len(value.alternatives):
+                continue
+            if arena.equivalent(value.source_guard, candidate.source_guard) is not Proof.YES:
+                continue
+            aligned = True
+            for native_arm, source_arm in zip(
+                    value.alternatives, candidate.alternatives):
+                native_token_ids = {
+                    id(token) for token in syntax_value_tokens(native_arm.value)}
+                source_token_ids = {
+                    id(token) for token in _tokens(source_arm.items)}
+                if (native_arm.arm_id != source_arm.arm_id
+                        or arena.equivalent(
+                            native_arm.guard, source_arm.guard) is not Proof.YES
+                        or not native_token_ids.issubset(source_token_ids)):
+                    aligned = False
+                    break
+            if aligned:
+                matches.append(candidate)
+        if len(matches) != 1:
+            raise ValueError(
+                "native SyntaxChoice has no unique exact SourceTokenDAG choice owner")
+        return matches[0]
+
+    def root_items(value: SourceSyntaxValue) -> tuple[SourceRootItem, ...] | None:
+        if isinstance(value, (SourceChild, SourceChoice)):
+            return (value,)
+        if isinstance(value, SourceSequenceValue):
+            result: list[SourceRootItem] = []
+            for item in value.items:
+                nested = root_items(item)
+                if nested is None:
+                    return None
+                result.extend(nested)
+            return tuple(result)
+        return None
+
+    def convert_choice(
+        value: SyntaxChoice, guard: GuardID, path: tuple[str | int, ...],
+    ) -> SourceSyntaxValue:
+        source_choice = source_choice_for(value)
+        converted: list[SourceSyntaxValue] = []
+        for index, arm in enumerate(value.alternatives):
+            converted.append(convert(
+                arm.value, arm.guard, (*path, "choice", index)))
+        child_alternatives: list[tuple[SourceRootItem, ...]] = []
+        all_child_values = True
+        for arm_value in converted:
+            items = root_items(arm_value)
+            if items is None:
+                all_child_values = False
+                break
+            child_alternatives.append(items)
+        if all_child_values:
+            alternatives = tuple(
+                SourceAlternative(
+                    source_arm.arm_id, source_arm.guard, child_items,
+                    source_arm.diagnostic)
+                for source_arm, child_items in zip(
+                    source_choice.alternatives, child_alternatives))
+            return SourceChoice(
+                alternatives, source_choice.continuation_key,
+                source_choice.source_guard)
+
+        arm_values: list[SourceFieldValueAlternative] = []
+        for source_arm, syntax_arm, converted_value in zip(
+                source_choice.alternatives, value.alternatives, converted):
+            exact_tokens = syntax_value_tokens(syntax_arm.value)
+            owner = (exact_tokens[0].origin if exact_tokens else
+                     source_arm.arm_id.conditional_origin
+                     if isinstance(source_arm.arm_id, ArmID) else
+                     source_arm.arm_id.invocation_origin
+                     if isinstance(source_arm.arm_id, MacroExpansionArmID) else None)
+            if owner is None:
+                raise ValueError("native SyntaxChoice arm has no source origin owner")
+            arm_values.append(SourceFieldValueAlternative(
+                source_arm.arm_id, source_arm.guard, owner, exact_tokens,
+                converted_value, source_arm.diagnostic))
+        origin = (source_choice.alternatives[0].arm_id.conditional_origin
+                  if isinstance(source_choice.alternatives[0].arm_id, ArmID) else
+                  source_choice.alternatives[0].arm_id.invocation_origin
+                  if isinstance(source_choice.alternatives[0].arm_id,
+                                MacroExpansionArmID) else None)
+        if origin is None:
+            raise ValueError("native SyntaxChoice has no source origin owner")
+        identity = NodeID(
+            origin, source_field_value_choice_path(
+                value.continuation_key, value.source_guard))
+        return SourceFieldValueChoice(
+            identity, origin, value.continuation_key, value.source_guard,
+            tuple(arm_values))
+
     def convert(value: ProductionPortValue, guard: GuardID,
                 path: tuple[str | int, ...]) -> SourceSyntaxValue:
         if isinstance(value, ExpressionProductionResult):
@@ -299,7 +447,7 @@ def _native_syntax_values(
             return SourceSequenceValue(tuple(convert(item, guard, (*path, index))
                                              for index, item in enumerate(value.items)))
         if isinstance(value, SyntaxChoice):
-            raise ValueError("native SyntaxChoice conversion awaits canonical source choice joining")
+            return convert_choice(value, guard, path)
         if isinstance(value, SyntaxTokenValue):
             parts = slices(value)
             if len(parts) == 1 and parts[0].start == 0 and parts[0].end == len(parts[0].token.spelling):
@@ -402,9 +550,10 @@ def _build_native_source_program(
         source_file.file_id: [] for source_file in bundle.files
     }
     for root in roots:
-        if not isinstance(root, SourceChild):
-            raise TypeError("native top-level production root must be a syntax node")
-        owner = node_map[root.node_id].origin.file_id
+        if not isinstance(root, (SourceChild, SourceChoice)):
+            raise TypeError(
+                "native top-level production root must be a syntax node or source choice")
+        owner = _root_item_owner(root, node_map, _conditional_arm_owners(bundle.files))
         if owner not in by_file:
             raise ValueError("native syntax root belongs to an unknown source file")
         by_file[owner].append(root)
@@ -946,9 +1095,12 @@ def _dummy_header_groups(
     if found is None:
         raise ValueError("procedure header has no exact SourceToken identity")
     sequence, header_index = found
-    open_index = next((index for index in range(header_index + 1, len(sequence))
-                       if isinstance(sequence[index], SourceToken)
-                       and sequence[index].spelling == "("), None)
+    open_index = None
+    for index in range(header_index + 1, len(sequence)):
+        candidate = sequence[index]
+        if isinstance(candidate, SourceToken) and candidate.spelling == "(":
+            open_index = index
+            break
     if open_index is None:
         return ()
 
@@ -1376,18 +1528,18 @@ def _alt_return_count_profile(
         if not cases:
             return 0, ()
         baseline = min(case[1] for case in cases)
-        increments: list[SourceGuardedOrdinalTerm] = []
+        choice_increments: list[SourceGuardedOrdinalTerm] = []
         for guard_case, case_base, case_terms in cases:
             delta = case_base - baseline
             if delta:
-                increments.append(SourceGuardedOrdinalTerm(
+                choice_increments.append(SourceGuardedOrdinalTerm(
                     value.continuation_key, guard_case, delta))
             for term in case_terms:
-                increments.append(SourceGuardedOrdinalTerm(
+                choice_increments.append(SourceGuardedOrdinalTerm(
                     term.source_choice_key,
                     arena.and_(guard_case, term.guard),
                     term.increment))
-        return baseline, tuple(increments)
+        return baseline, tuple(choice_increments)
     return 0, ()
 
 
@@ -1440,19 +1592,21 @@ def _validate_field_choice_provenance(
         canonical = macro_arms.get(invocation_key)
         if canonical is None:
             raise ValueError("field-value macro choice has no independent invocation evidence")
-        expected = {
+        macro_expected = {
             arm_id: arena.and_(guard, inherited_guard)
             for arm_id, guard in canonical.items()
             if arena.satisfiable(arena.and_(guard, inherited_guard)) is not Proof.NO
         }
-        if arm_ids != tuple(expected):
+        if arm_ids != tuple(macro_expected):
             raise ValueError("field-value macro arms differ from canonical epoch bindings")
-        source_domain = arena.or_(*expected.values())
+        source_domain = arena.or_(*macro_expected.values())
         if arena.equivalent(choice.source_guard, source_domain) is not Proof.YES:
             raise ValueError("field-value macro domain differs from independent invocation domain")
         for alternative in choice.alternatives:
             assert isinstance(alternative.arm_id, MacroExpansionArmID)
-            if arena.equivalent(alternative.guard, expected[alternative.arm_id]) is not Proof.YES:
+            if arena.equivalent(
+                    alternative.guard,
+                    macro_expected[alternative.arm_id]) is not Proof.YES:
                 raise ValueError("field-value macro arm guard differs from canonical epoch binding")
         return
     raise ValueError("field-value choice mixes source arm identity kinds")
@@ -1706,10 +1860,10 @@ def _validate_syntax_value(value: SourceSyntaxValue,
             if arena.satisfiable(term.guard) is Proof.NO:
                 raise ValueError("SourceGuardedOrdinal term guard is impossible")
             by_choice.setdefault(term.source_choice_key, []).append(term.guard)
-        for guards in by_choice.values():
-            if any(arena.disjoint(guards[left], guards[right]) is not Proof.YES
-                   for left in range(len(guards))
-                   for right in range(left + 1, len(guards))):
+        for term_guards in by_choice.values():
+            if any(arena.disjoint(term_guards[left], term_guards[right]) is not Proof.YES
+                   for left in range(len(term_guards))
+                   for right in range(left + 1, len(term_guards))):
                 raise ValueError(
                     "SourceGuardedOrdinal terms overlap within a source choice")
     elif isinstance(value, SourceActual):

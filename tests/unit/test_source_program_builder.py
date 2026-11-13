@@ -40,7 +40,7 @@ from src.hir.source_program_builder import (
     source_program_to_data,
 )
 from src.parser.guarded import parse_token_dag
-from src.hir.guards import GuardArena
+from src.hir.guards import GuardArena, Proof
 from src.hir.source_program_builder import _native_syntax_values, _validate_syntax_value, _tokens
 from src.parser.production_values import (
     NativeSyntaxProgram,
@@ -207,7 +207,7 @@ def test_print_format_function_call_dictionary_projects_typed_actuals():
     assert isinstance(argument.fields[0].items[0], SourceNameSyntax)
 
 
-def test_source_defined_cpp_macro_eliminates_only_proven_impossible_arm():
+def test_source_defined_cpp_macro_preserves_proven_impossible_arm_provenance():
     program = _parse_source(
         "#define FEATURE\n"
         "program p\n"
@@ -228,10 +228,64 @@ def test_source_defined_cpp_macro_eliminates_only_proven_impossible_arm():
                 if field.field_key == ("body",))
     choice = next(item.child for item in body.source_order
                   if isinstance(item.child, SourceChoice))
-    assert len(choice.alternatives) == 1
+    assert len(choice.alternatives) == 2
+    arena = GuardArena.from_snapshot(program.guard_domain)
+    impossible = [alternative for alternative in choice.alternatives
+                  if arena.satisfiable(alternative.guard) is Proof.NO]
+    assert len(impossible) == 1
+    assert impossible[0].items == ()
     assignment = next(node for node in program.nodes
                       if node.syntax_class is SourceSyntaxClass.ASSIGNMENT)
     assert assignment.origin.source_span.start_line == 5
+
+
+def test_step3_choice_reference_accepts_parser_pruned_dead_arm(tmp_path):
+    from dataclasses import fields, is_dataclass
+
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import _parse_file_worker
+
+    source_path = tmp_path / "source-defined-choice.F90"
+    source_path.write_text(
+        "#define FEATURE\n"
+        "program p\n"
+        "integer x\n"
+        "#ifdef FEATURE\n"
+        "x = 1\n"
+        "#else\n"
+        "x = 2\n"
+        "#endif\n"
+        "end program p\n",
+        encoding="utf-8",
+    )
+    preproc = _build_preproc_file_record(
+        {"id": "f0", "path": str(source_path), "flags": {}},
+        [str(tmp_path)], "gfortran")
+
+    result = _parse_file_worker(preproc)
+
+    # The compatibility shell and its SourceProgram choice references must
+    # still encode cleanly when preprocessing proves one source arm impossible.
+    assert result["status"] == "ok"
+    assert result["errors"] == []
+    program = source_program_from_data(result["source_program"])
+
+    def source_choices(value):
+        if isinstance(value, SourceChoice):
+            yield value
+        elif is_dataclass(value):
+            for field in fields(value):
+                yield from source_choices(getattr(value, field.name))
+        elif isinstance(value, (tuple, list)):
+            for child in value:
+                yield from source_choices(child)
+
+    choices = [choice for node in program.nodes for choice in source_choices(node)]
+    arena = GuardArena.from_snapshot(program.guard_domain)
+    assert any(len(choice.alternatives) == 2
+               and sum(arena.satisfiable(alternative.guard) is Proof.NO
+                   for alternative in choice.alternatives) == 1
+               for choice in choices)
 
 
 def test_parenthesized_member_array_ref_keeps_its_native_source_marker():

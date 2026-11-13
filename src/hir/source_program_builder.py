@@ -81,6 +81,7 @@ _UNIT_SYNTAX_CLASSES = frozenset({
 # only semantic fields; the legacy dictionary's omitted AST base fields do
 # not change the parser output and are not source syntax dependencies.
 _SOURCE_AST_DICTIONARY_FIELD_REGISTRY = {
+    SourceSyntaxClass.DATAREPEATCOUNT: ("count_name", "value"),
     SourceSyntaxClass.IDENTIFIER: ("name",),
     SourceSyntaxClass.ARRAYREF: ("name", "indices"),
     SourceSyntaxClass.SUBSTRINGREF: ("target", "start", "end"),

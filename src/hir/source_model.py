@@ -246,6 +246,7 @@ class SourceSyntaxClass(Enum):
     IOSTATEMENT = "IoStatement"
     FORMAT = "Format"
     DATASTMT = "DataStmt"
+    DATAREPEATCOUNT = "DataRepeatCount"
     SELECTCASE = "SelectCase"
     SELECTTYPE = "SelectType"
     WHERECONSTRUCT = "WhereConstruct"
@@ -342,6 +343,7 @@ SOURCE_AST_DYNAMIC_FIELD_REGISTRY = MappingProxyType({
 # the parser's position-index sidecars.  The raw AST registry above remains the
 # mechanical inventory; these schemas describe the closed source graph.
 _NATIVE_SOURCE_NODE_FIELDS = {
+    SourceSyntaxClass.DATAREPEATCOUNT: ("count_name", "value"),
     SourceSyntaxClass.LITERAL: ("value", "lit_type", "kind_syntax"),
     SourceSyntaxClass.IDENTIFIER: ("name",),
     SourceSyntaxClass.BINARYOP: ("op", "left", "right"),

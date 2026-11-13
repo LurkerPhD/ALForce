@@ -137,6 +137,20 @@ def test_equivalence_statement_dictionary_is_registered_source_syntax():
     assert tuple(field.field_key[0] for field in statement.fields) == ("groups",)
 
 
+def test_equivalence_substring_objects_keep_literal_bounds_in_source_graph():
+    program = _parse_source(
+        "program p\n"
+        "character a*2, b*3\n"
+        "equivalence (a(1:1), b(2:2))\n"
+        "end program p\n",
+        "/src/equivalence-substring-schema.f90",
+    )
+
+    statement = next(node for node in program.nodes
+                     if node.syntax_class.value == "Equivalence")
+    assert tuple(field.field_key[0] for field in statement.fields) == ("groups",)
+
+
 def test_parenthesized_member_array_ref_keeps_its_native_source_marker():
     program = _parse_source(
         "program p\n"

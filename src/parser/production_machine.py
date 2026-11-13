@@ -7,7 +7,7 @@ hash keys and can be walked without Python recursion.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import TypeAlias
 
@@ -27,10 +27,12 @@ from src.hir.source_model import (
 from src.lexer.lexer import TokenKind
 from src.parser.production_cursor import (
     AstOnlyTokenInput,
+    BranchCursor,
     CanonicalSourceInput,
     CanonicalTokenChoice,
     ProductionCursor,
     ReadToken,
+    SourceArmPathEntry,
 )
 from src.parser.production_values import (
     NamedCharacterKindPrefix,
@@ -46,6 +48,7 @@ from src.parser.production_values import (
     SyntaxScalar,
     SyntaxSequence,
     SyntaxTokenValue,
+    replace_syntax_field,
 )
 
 
@@ -369,12 +372,15 @@ class ScanLookaheadEffect:
 class CallProductionEffect:
     child: ProductionFrame
     return_port: ReturnPortID
+    caller_continuation: ProductionFrame
 
     def __post_init__(self) -> None:
         if type(self.child) not in (ExpressionFrame, PrimaryFrame):
             raise TypeError("production call requires a registered typed frame")
         if type(self.return_port) is not ReturnPortID:
             raise TypeError("production call requires a registered return port")
+        if type(self.caller_continuation) not in (ExpressionFrame, PrimaryFrame):
+            raise TypeError("production call requires a typed caller continuation")
         if self.child.identity.return_port is not self.return_port:
             raise ValueError("production call return port disagrees with child frame identity")
 
@@ -1034,6 +1040,301 @@ class MachineStackTable:
 
     def __len__(self) -> int:
         return len(self._records)
+
+
+@dataclass(frozen=True, slots=True)
+class SyntaxWriteResult:
+    original: SyntaxNode
+    port: SyntaxFieldPort
+    updated: SyntaxNode
+
+
+@dataclass(frozen=True, slots=True)
+class MachineWorkItem:
+    cursor: BranchCursor
+    stack: MachineStackRef | None
+    active_guard: GuardID
+    source_paths: tuple[tuple[SourceArmPathEntry, ...], ...] = ((),)
+    last_token: ReadToken | None = None
+    last_return: ProductionResume | None = None
+    control_answer: ControlAnswerGroup | None = None
+    lookahead_results: tuple[tuple[LookaheadID, bool], ...] = ()
+    syntax_writes: tuple[SyntaxWriteResult, ...] = ()
+    diagnostics: tuple[EmitDiagnosticEffect, ...] = ()
+    completed: bool = False
+    result: SyntaxBuildValue | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.cursor) is not BranchCursor:
+            raise TypeError("machine work item requires a branch cursor")
+        if self.stack is not None and type(self.stack) is not MachineStackRef:
+            raise TypeError("machine work item stack must be a runtime stack reference")
+        if type(self.active_guard) is not GuardID:
+            raise TypeError("machine work item requires an active source guard")
+        if type(self.source_paths) is not tuple or not self.source_paths or any(
+                type(path) is not tuple or any(
+                    type(entry) is not SourceArmPathEntry for entry in path)
+                for path in self.source_paths):
+            raise TypeError("machine work item paths must retain registered source arms")
+        if self.last_token is not None and type(self.last_token) is not ReadToken:
+            raise TypeError("machine token result must retain its cursor observation")
+        if self.last_return is not None and type(self.last_return) is not ProductionResume:
+            raise TypeError("machine return result must use a registered return port")
+        if self.control_answer is not None and type(self.control_answer) is not ControlAnswerGroup:
+            raise TypeError("machine control result must be a guarded answer group")
+        if type(self.lookahead_results) is not tuple or any(
+                type(pair) is not tuple or len(pair) != 2
+                or type(pair[0]) is not LookaheadID or type(pair[1]) is not bool
+                for pair in self.lookahead_results):
+            raise TypeError("machine lookahead results must be immutable registered answers")
+        if type(self.syntax_writes) is not tuple or any(
+                type(write) is not SyntaxWriteResult for write in self.syntax_writes):
+            raise TypeError("machine syntax writes must be immutable port results")
+        if type(self.diagnostics) is not tuple or any(
+                type(diagnostic) is not EmitDiagnosticEffect
+                for diagnostic in self.diagnostics):
+            raise TypeError("machine diagnostics must remain a local immutable transaction")
+        if type(self.completed) is not bool:
+            raise TypeError("machine completion flag must be concrete")
+        if self.result is not None and type(self.result) not in _SYNTAX_VALUE_TYPES:
+            raise TypeError("machine result must be typed source syntax")
+        if self.completed and self.stack is not None:
+            raise ValueError("completed work item cannot retain an active frame stack")
+
+
+@dataclass(frozen=True, slots=True)
+class MachineEffectBatch:
+    work_items: tuple[MachineWorkItem, ...]
+
+    def __post_init__(self) -> None:
+        if type(self.work_items) is not tuple or any(
+                type(item) is not MachineWorkItem for item in self.work_items):
+            raise TypeError("machine effect batch requires immutable work items")
+
+
+class ProductionMachine:
+    """Apply production effects to isolated source-local work-item snapshots."""
+
+    def __init__(
+        self,
+        frame_table: FrameTable,
+        stack_table: MachineStackTable,
+        guards: GuardArena,
+    ) -> None:
+        if type(frame_table) is not FrameTable or type(stack_table) is not MachineStackTable:
+            raise TypeError("production machine requires registered frame tables")
+        if stack_table.frame_table is not frame_table:
+            raise ValueError("production machine frame and stack tables do not match")
+        if type(guards) is not GuardArena:
+            raise TypeError("production machine requires its source guard arena")
+        self.frame_table = frame_table
+        self.stack_table = stack_table
+        self.guards = guards
+        self.control_resolver = ControlDemandResolver(guards)
+
+    def apply_batch(
+        self,
+        items: tuple[MachineWorkItem, ...],
+        effect: ProductionEffect,
+    ) -> MachineEffectBatch:
+        if type(items) is not tuple or any(type(item) is not MachineWorkItem for item in items):
+            raise TypeError("machine batch requires immutable registered work items")
+        produced: list[MachineWorkItem] = []
+        for item in items:
+            produced.extend(self.apply(item, effect).work_items)
+        return self._batch(tuple(produced))
+
+    def apply(
+        self,
+        item: MachineWorkItem,
+        effect: ProductionEffect,
+    ) -> MachineEffectBatch:
+        if type(item) is not MachineWorkItem:
+            raise TypeError("production machine accepts registered work items only")
+        if item.completed:
+            raise ValueError("cannot apply an effect to a completed work item")
+        if type(effect) not in _PRODUCTION_EFFECT_TYPES:
+            raise TypeError("production machine requires a registered effect")
+        if isinstance(effect, ReadTokenEffect):
+            return self._read_token(item)
+        if isinstance(effect, CallProductionEffect):
+            if item.stack is None:
+                raise ValueError("a root-complete work item cannot call a production")
+            caller = self.stack_table.record(item.stack)
+            if caller.frame.identity != effect.caller_continuation.identity:
+                raise ValueError("call effect continuation belongs to a different caller")
+            updated_caller = self.stack_table.update(
+                item.stack, effect.caller_continuation)
+            child = self.stack_table.push(updated_caller, effect.child)
+            return MachineEffectBatch((replace(
+                item, stack=child, last_token=None, last_return=None,
+                control_answer=None),))
+        if isinstance(effect, ReturnValueEffect):
+            if item.stack is None:
+                raise ValueError("a root-complete work item cannot return again")
+            resume = self.stack_table.return_value(item.stack, effect.value)
+            if resume.caller is None:
+                return MachineEffectBatch((replace(
+                    item, stack=None, last_token=None, last_return=resume,
+                    control_answer=None, completed=True, result=resume.value),))
+            return MachineEffectBatch((replace(
+                item, stack=resume.caller, last_token=None, last_return=resume,
+                control_answer=None),))
+        if isinstance(effect, NeedControlEffect):
+            resolution = self.control_resolver.resolve(
+                effect.demand, item.active_guard,
+                current_token=item.last_token,
+                lookahead_results=item.lookahead_results)
+            return self._batch(tuple(replace(
+                item, active_guard=group.guard, control_answer=group,
+                last_token=None, last_return=None)
+                for group in resolution.groups))
+        if isinstance(effect, WriteSyntaxEffect):
+            updated = replace_syntax_field(
+                effect.owner, effect.port.field_key, effect.value)
+            write = SyntaxWriteResult(effect.owner, effect.port, updated)
+            return MachineEffectBatch((replace(
+                item, syntax_writes=item.syntax_writes + (write,),
+                last_token=None, last_return=None, control_answer=None),))
+        if isinstance(effect, EmitDiagnosticEffect):
+            return MachineEffectBatch((replace(
+                item, diagnostics=item.diagnostics + (effect,),
+                last_token=None, last_return=None, control_answer=None),))
+        if isinstance(effect, RecoverEffect):
+            return self._recover(item, effect)
+        if isinstance(effect, CompleteEffect):
+            if item.stack is None or self.stack_table.record(item.stack).parent is not None:
+                raise ValueError("only the root production can complete the machine")
+            return MachineEffectBatch((replace(
+                item, stack=None, last_token=None, last_return=None,
+                control_answer=None, completed=True),))
+        raise NotImplementedError(
+            "lookahead effects require the registered persistent scanner machine")
+
+    def _read_token(self, item: MachineWorkItem) -> MachineEffectBatch:
+        pending = [item]
+        finished: list[MachineWorkItem] = []
+        while pending:
+            current = pending.pop()
+            observation = current.cursor.peek()
+            if observation is None:
+                finished.append(replace(current, last_token=None,
+                                        last_return=None, control_answer=None))
+                continue
+            if isinstance(observation, CanonicalTokenChoice):
+                for alternative in reversed(observation.alternatives):
+                    domain = self.guards.and_(
+                        current.active_guard,
+                        observation.source_choice.source_guard,
+                        alternative.guard)
+                    if self.guards.satisfiable(domain) is Proof.NO:
+                        continue
+                    branch = current.cursor.select(alternative)
+                    entry = SourceArmPathEntry(alternative.arm_id, alternative.guard)
+                    pending.append(replace(
+                        current, cursor=branch, active_guard=domain,
+                        source_paths=tuple(path + (entry,)
+                                           for path in current.source_paths),
+                        last_token=None, last_return=None, control_answer=None))
+                continue
+            token, cursor = current.cursor.advance()
+            if type(token) is not ReadToken:
+                raise TypeError("branch cursor returned an unregistered token result")
+            finished.append(replace(
+                current, cursor=cursor, last_token=token,
+                last_return=None, control_answer=None))
+        return self._batch(tuple(finished))
+
+    def _recover(
+        self,
+        item: MachineWorkItem,
+        effect: RecoverEffect,
+    ) -> MachineEffectBatch:
+        pending = [item]
+        finished: list[MachineWorkItem] = []
+        while pending:
+            current = pending.pop()
+            observation = current.cursor.peek()
+            if observation is None:
+                finished.append(replace(current, last_token=None,
+                                        last_return=None, control_answer=None))
+                continue
+            if isinstance(observation, CanonicalTokenChoice):
+                for alternative in reversed(observation.alternatives):
+                    domain = self.guards.and_(
+                        current.active_guard,
+                        observation.source_choice.source_guard,
+                        alternative.guard)
+                    if self.guards.satisfiable(domain) is Proof.NO:
+                        continue
+                    entry = SourceArmPathEntry(alternative.arm_id, alternative.guard)
+                    pending.append(replace(
+                        current, cursor=current.cursor.select(alternative),
+                        active_guard=domain,
+                        source_paths=tuple(path + (entry,)
+                                           for path in current.source_paths),
+                        last_token=None, last_return=None, control_answer=None))
+                continue
+            if not isinstance(observation, ReadToken):
+                raise TypeError("branch cursor returned an unregistered recovery token")
+            if observation.kind in effect.synchronization_kinds:
+                finished.append(replace(current, last_token=observation,
+                                        last_return=None, control_answer=None))
+                continue
+            _token, cursor = current.cursor.advance()
+            pending.append(replace(current, cursor=cursor, last_token=None,
+                                   last_return=None, control_answer=None))
+        return self._batch(tuple(finished))
+
+    def _batch(self, items: tuple[MachineWorkItem, ...]) -> MachineEffectBatch:
+        joined: dict[tuple[object, ...], MachineWorkItem] = {}
+        order: list[tuple[object, ...]] = []
+        for item in items:
+            key = self._continuation_key(item)
+            previous = joined.get(key)
+            if previous is None:
+                joined[key] = item
+                order.append(key)
+                continue
+            control = previous.control_answer
+            if control is not None:
+                if item.control_answer is None or item.control_answer.answer != control.answer:
+                    raise ValueError("machine join key omitted a different control answer")
+                control = ControlAnswerGroup(
+                    control.answer,
+                    self.guards.or_(control.guard, item.control_answer.guard),
+                    control.provenance + item.control_answer.provenance,
+                )
+            joined[key] = replace(
+                previous,
+                active_guard=self.guards.or_(previous.active_guard, item.active_guard),
+                source_paths=previous.source_paths + item.source_paths,
+                control_answer=control,
+            )
+        return MachineEffectBatch(tuple(joined[key] for key in order))
+
+    @staticmethod
+    def _continuation_key(item: MachineWorkItem) -> tuple[object, ...]:
+        return (
+            id(item.cursor.current.input), item.cursor.current.position,
+            id(item.cursor.returns), item.stack,
+            id(item.last_token),
+            None if item.last_return is None else (
+                item.last_return.caller, item.last_return.return_port,
+                id(item.last_return.value)),
+            None if item.control_answer is None else item.control_answer.answer,
+            item.lookahead_results,
+            tuple(id(write) for write in item.syntax_writes),
+            tuple(id(diagnostic) for diagnostic in item.diagnostics),
+            item.completed, id(item.result),
+        )
+
+
+_PRODUCTION_EFFECT_TYPES = (
+    ReadTokenEffect, ScanLookaheadEffect, CallProductionEffect,
+    ReturnValueEffect, NeedControlEffect, WriteSyntaxEffect,
+    EmitDiagnosticEffect, RecoverEffect, CompleteEffect,
+)
 
 
 @dataclass(frozen=True, slots=True)

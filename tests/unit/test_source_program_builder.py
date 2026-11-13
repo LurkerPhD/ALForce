@@ -1418,6 +1418,38 @@ def test_step3_read_component_substring_is_one_internal_file_designator(tmp_path
                for node in program.nodes)
 
 
+def test_derived_fortran_type_shape_does_not_duplicate_source_dimension():
+    source = (
+        "program array_shape_expression_source\n"
+        "integer, parameter :: n = 2\n"
+        "integer :: values(n + 1)\n"
+        "values = 0\n"
+        "values(3) = 7\n"
+        "print *, size(values), values(3)\n"
+        "end program array_shape_expression_source\n"
+    )
+
+    program = _parse_source(source, "/src/array-shape-expression.f90")
+
+    assert not any(node.syntax_class is SourceSyntaxClass.FORTRANTYPE
+                   for node in program.nodes)
+    binary_expressions = [node for node in program.nodes
+                          if node.syntax_class is SourceSyntaxClass.BINARYOP]
+    assert len(binary_expressions) == 1
+    declarations = [node for node in program.nodes
+                    if node.syntax_class is SourceSyntaxClass.DECLARATION]
+    assert len(declarations) == 2
+    derived_type_views = [node for node in program.nodes
+                          if node.syntax_class in (
+                              SourceSyntaxClass.DECLARATION,
+                              SourceSyntaxClass.VARIABLEINFO)]
+    assert all(any(field.field_key == ("fortran_type",)
+                   and len(field.items) == 1
+                   and isinstance(field.items[0], NoSourceValue)
+                   for field in node.fields)
+               for node in derived_type_views)
+
+
 def test_step3_native_type_selector_keeps_exact_source_and_owner_field_ref(tmp_path):
     from copy import deepcopy
     from src.steps.step2_preproc import _build_preproc_file_record

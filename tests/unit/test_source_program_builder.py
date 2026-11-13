@@ -2676,7 +2676,10 @@ def test_step3_data_array_element_target_has_registered_ast_fields(tmp_path):
     indices_field = next(field for field in data_target.fields
                          if field.field_key == ("indices",))
     assert len(indices_field.items) == 1
-    assert isinstance(indices_field.items[0], SourceSequenceValue)
+    assert isinstance(indices_field.items[0], SourceChild)
+    nodes_by_id = {node.node_id: node for node in program.nodes}
+    assert nodes_by_id[indices_field.items[0].node_id].syntax_class is (
+        SourceSyntaxClass.LITERAL)
 
 
 def test_step3_memberarrayref_indices_use_exact_native_list_slot_and_field_ref(tmp_path):

@@ -210,10 +210,64 @@ class NamedCharacterKindPrefix(SyntaxValue):
             raise TypeError("named character kind prefix requires source name syntax")
 
 
+@dataclass(frozen=True, slots=True)
+class ExpressionProductionResult(SyntaxValue):
+    """Typed return value for expression productions, including explicit absence."""
+
+    expression: "SyntaxBuildValue"
+
+    def __post_init__(self) -> None:
+        _require_syntax_value(self.expression)
+
+
+@dataclass(frozen=True, slots=True)
+class ActualArgumentProductionResult(SyntaxValue):
+    """An actual expression plus its source keyword and parenthesized syntax."""
+
+    expression: "SyntaxBuildValue"
+    keyword: SyntaxNameSyntax | SyntaxAbsent
+    parenthesized: bool
+
+    def __post_init__(self) -> None:
+        _require_syntax_value(self.expression)
+        if type(self.keyword) not in (SyntaxNameSyntax, SyntaxAbsent):
+            raise TypeError("actual keyword must be source name syntax or explicit absence")
+        if type(self.parenthesized) is not bool:
+            raise TypeError("actual parenthesized marker must be a concrete boolean")
+
+
+class SelectorResultKind(Enum):
+    TYPE_KIND = "type_kind"
+    CHARACTER_LENGTH = "character_length"
+    LENGTH_VALUE = "length_value"
+    PAREN_LENGTH = "paren_length"
+    STAR_LENGTH = "star_length"
+
+
+@dataclass(frozen=True, slots=True)
+class SelectorProductionResult(SyntaxValue):
+    """Source syntax returned by a kind or character-length selector."""
+
+    selector: SelectorResultKind
+    syntax: "SyntaxBuildValue"
+    expression: "SyntaxBuildValue"
+
+    def __post_init__(self) -> None:
+        if type(self.selector) is not SelectorResultKind:
+            raise TypeError("selector result requires a registered selector kind")
+        _require_syntax_value(self.syntax)
+        _require_syntax_value(self.expression)
+
+
 SyntaxBuildValue: TypeAlias = (
     SyntaxAbsent | SyntaxScalar | SyntaxSequence | SyntaxNode | SyntaxChoice
     | SyntaxTokenValue | SyntaxNameSyntax | NoKindSuffix | NumericKindSuffix
     | NamedKindSuffix | NumericCharacterKindPrefix | NamedCharacterKindPrefix
+)
+
+ProductionPortValue: TypeAlias = (
+    SyntaxBuildValue | ExpressionProductionResult
+    | ActualArgumentProductionResult | SelectorProductionResult
 )
 
 

@@ -2682,6 +2682,31 @@ def test_step3_data_array_element_target_has_registered_ast_fields(tmp_path):
         SourceSyntaxClass.LITERAL)
 
 
+def test_step3_data_named_constant_value_has_registered_ast_fields(tmp_path):
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import _parse_file_worker
+
+    source_path = tmp_path / "data-named-constant.f90"
+    source_path.write_text(
+        "program p\n"
+        "integer, parameter :: k = 23\n"
+        "integer :: n\n"
+        "data n /k/\n"
+        "print *, n\n"
+        "end program p\n",
+        encoding="utf-8",
+    )
+    result = _parse_file_worker(_build_preproc_file_record(
+        {"id": "data-named-constant", "path": str(source_path), "flags": {}},
+        [], "gfortran"))
+
+    assert result["status"] == "ok", result.get("errors")
+    program = source_program_from_data(result["source_program"])
+    assert any(node.syntax_class is SourceSyntaxClass.IDENTIFIER
+               and node.origin.source_span.start_line == 4
+               for node in program.nodes)
+
+
 def test_step3_memberarrayref_indices_use_exact_native_list_slot_and_field_ref(tmp_path):
     from src.steps.step2_preproc import _build_preproc_file_record
     from src.steps.step3_parse import _parse_file_worker

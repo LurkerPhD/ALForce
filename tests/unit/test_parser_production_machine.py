@@ -13,7 +13,9 @@ from src.parser.production_machine import (
     ExpressionFrame,
     ExpressionPhase,
     FrameIdentity,
+    FrameRef,
     FrameTable,
+    MachineStackTable,
     NeedControlEffect,
     NeedScalarPredicate,
     NeedSyntaxTag,
@@ -22,6 +24,8 @@ from src.parser.production_machine import (
     ParserScopeTable,
     ProductionID,
     ReturnPortID,
+    PrimaryFrame,
+    PrimaryPhase,
     ScalarPredicateID,
     SyntaxFieldPort,
     SyntaxScalar,
@@ -56,6 +60,7 @@ def test_frame_interning_and_parent_walk_are_iterative_past_recursion_depth() ->
             parent,
             CallSiteID.EXPRESSION_RHS,
             ("occurrence", ordinal),
+            ReturnPortID.EXPRESSION_RHS,
         )
         parent = frames.intern(identity)
 
@@ -122,9 +127,10 @@ def test_expression_frames_and_effects_use_closed_typed_grammar_values() -> None
         ProductionID.PARSE_EXPRESSION,
         ActivationAnchor(source_id, ("token", 1)),
         file_scope,
-        None,
-        CallSiteID.ROOT,
+        FrameRef(machine_scope, 0),
+        CallSiteID.EXPRESSION_PRIMARY,
         ("expression", 1),
+        ReturnPortID.EXPRESSION_PRIMARY,
     )
     child = ExpressionFrame(identity, ExpressionPhase.ENTER, False, 0)
 
@@ -150,6 +156,8 @@ def test_expression_frames_and_effects_use_closed_typed_grammar_values() -> None
     assert write.port.field_key == "left"
     with pytest.raises(TypeError, match="registered typed demand"):
         NeedControlEffect(lambda: True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="disagrees with child frame identity"):
+        CallProductionEffect(child, ReturnPortID.ROOT_RESULT)
     with pytest.raises(TypeError, match="registered source syntax classes"):
         NeedSyntaxTag(SyntaxScalar("literal"), ("Literal",))  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="not registered"):
@@ -157,3 +165,87 @@ def test_expression_frames_and_effects_use_closed_typed_grammar_values() -> None
     with pytest.raises(ValueError, match="different owner class"):
         WriteSyntaxEffect(
             owner, SyntaxFieldPort(SourceSyntaxClass.LITERAL, "value"), SyntaxScalar(4))
+
+
+def test_runtime_stack_routes_child_return_to_its_exact_caller_port() -> None:
+    source_id = SourceID(("source", "return.f90"))
+    scope = MachineScopeRef(source_id, "", 0)
+    scopes = ParserScopeTable(scope)
+    file_scope = scopes.intern(
+        None, ParserScopeKind.FILE, ActivationAnchor(source_id, ("file",)))
+    frame_table = FrameTable(scope)
+    stack = MachineStackTable(scope, frame_table)
+    root_identity = FrameIdentity(
+        ProductionID.PARSE_EXPRESSION,
+        ActivationAnchor(source_id, ("token", "root")),
+        file_scope,
+        None,
+        CallSiteID.ROOT,
+        ("root",),
+    )
+    root_frame = ExpressionFrame(root_identity, ExpressionPhase.WAIT_PRIMARY, False, 0)
+    root = stack.push(None, root_frame)
+    child_identity = FrameIdentity(
+        ProductionID.PARSE_PRIMARY,
+        ActivationAnchor(source_id, ("token", "child")),
+        file_scope,
+        frame_table.intern(root_identity),
+        CallSiteID.EXPRESSION_PRIMARY,
+        ("child",),
+        ReturnPortID.EXPRESSION_PRIMARY,
+    )
+    child = stack.push(
+        root, PrimaryFrame(child_identity, PrimaryPhase.RETURN, False, 0))
+
+    updated_root = stack.update(root, ExpressionFrame(
+        root_identity, ExpressionPhase.OPERATOR, False, 0,
+        left=SyntaxScalar("left operand")))
+    resume = stack.return_value(child, SyntaxScalar("operand"))
+
+    assert stack.record(root).frame.phase is ExpressionPhase.WAIT_PRIMARY
+    assert stack.record(updated_root).frame.phase is ExpressionPhase.OPERATOR
+    assert resume.caller == root
+    assert resume.return_port is ReturnPortID.EXPRESSION_PRIMARY
+    assert resume.value == SyntaxScalar("operand")
+    root_resume = stack.return_value(root, SyntaxAbsent())
+    assert root_resume.caller is None
+    assert root_resume.return_port is ReturnPortID.ROOT_RESULT
+
+
+def test_runtime_stack_parent_walk_is_iterative_past_recursion_depth() -> None:
+    source_id = SourceID(("source", "deep-runtime-stack.f90"))
+    scope = MachineScopeRef(source_id, "", 0)
+    scopes = ParserScopeTable(scope)
+    file_scope = scopes.intern(
+        None, ParserScopeKind.FILE, ActivationAnchor(source_id, ("file",)))
+    frame_table = FrameTable(scope)
+    stack = MachineStackTable(scope, frame_table)
+    identity = FrameIdentity(
+        ProductionID.PARSE_EXPRESSION,
+        ActivationAnchor(source_id, ("token", "root")),
+        file_scope,
+        None,
+        CallSiteID.ROOT,
+        ("root",),
+    )
+    active = stack.push(
+        None, ExpressionFrame(identity, ExpressionPhase.ENTER, False, 0))
+
+    for ordinal in range(1200):
+        identity = FrameIdentity(
+            ProductionID.PARSE_EXPRESSION,
+            ActivationAnchor(source_id, ("token", ordinal)),
+            file_scope,
+            frame_table.intern(stack.record(active).frame.identity),
+            CallSiteID.EXPRESSION_RHS,
+            ("child", ordinal),
+            ReturnPortID.EXPRESSION_RHS,
+        )
+        active = stack.push(
+            active, ExpressionFrame(identity, ExpressionPhase.ENTER, False, 0))
+
+    chain = stack.parent_chain(active)
+
+    assert len(stack) == 1201
+    assert len(chain) == 1201
+    assert stack.record(chain[-1]).frame.identity.call_site is CallSiteID.ROOT

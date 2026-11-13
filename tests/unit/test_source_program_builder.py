@@ -177,6 +177,26 @@ def test_cray_pointer_statement_is_registered_source_syntax():
     assert tuple(field.field_key[0] for field in statement.fields) == ("pairs",)
 
 
+def test_print_format_function_call_dictionary_projects_typed_actuals():
+    program = _parse_source(
+        "program p\n"
+        "character(len=4), external :: fmt\n"
+        "print fmt(), 1\n"
+        "end program p\n"
+        "character(len=4) function fmt()\n"
+        "fmt='(i1)'\n"
+        "end function fmt\n",
+        "/src/print-function-format.f90",
+    )
+
+    call = next(node for node in program.nodes
+                if node.syntax_class is SourceSyntaxClass.FUNCTIONCALL)
+    assert tuple(field.field_key[0] for field in call.fields) == ("name", "actuals")
+    assert isinstance(call.fields[0].items[0], SourceNameSyntax)
+    assert isinstance(call.fields[1].items[0], SourceSequenceValue)
+    assert call.fields[1].items[0].items == ()
+
+
 def test_parenthesized_member_array_ref_keeps_its_native_source_marker():
     program = _parse_source(
         "program p\n"

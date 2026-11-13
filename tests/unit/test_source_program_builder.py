@@ -12,6 +12,7 @@ from src.hir.source_model import (
     SOURCE_PROGRAM_NODE_FIELD_REGISTRY,
     SourceChild,
     SourceChoice,
+    SourceDummyArgument,
     SourceMappingValue,
     SourceScalarValue,
     SourceSequenceValue,
@@ -303,6 +304,30 @@ def test_no_dummy_subroutine_does_not_scan_body_parentheses_as_header_slots():
     params = next(field for field in subroutine.fields
                   if field.field_key == ("params",))
     assert params.items == ()
+
+
+def test_entry_dummy_slots_bind_to_entry_statement_header():
+    program = _parse_source(
+        "subroutine s(a)\n"
+        "integer a, b\n"
+        "a = 1\n"
+        "entry t(b)\n"
+        "b = 7\n"
+        "end subroutine s\n",
+        "/src/entry-dummy-header.f90",
+    )
+
+    procedures = [node for node in program.nodes
+                  if node.syntax_class is SourceSyntaxClass.SUBROUTINE]
+    assert len(procedures) == 2
+    parameter_fields = [next(field for field in node.fields
+                             if field.field_key == ("params",))
+                        for node in procedures]
+    assert all(len(field.items) == 1
+               and isinstance(field.items[0], SourceDummyArgument)
+               for field in parameter_fields)
+    assert {field.items[0].source_tokens[0].spelling.casefold()
+            for field in parameter_fields} == {"a", "b"}
 
 
 def test_parenthesized_member_array_ref_keeps_its_native_source_marker():

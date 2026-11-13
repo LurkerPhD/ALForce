@@ -146,6 +146,46 @@ def test_array_dimension_bounds_have_an_exact_native_source_owner(tmp_path):
     assert source_values == {1, 2}
 
 
+def test_derived_type_member_dimension_keeps_its_native_source_owner(tmp_path):
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import _parse_file_worker
+
+    source_path = tmp_path / "member_dimension.f90"
+    source_path.write_text(
+        "module m\n"
+        "type :: t\n"
+        "integer :: flags(3)\n"
+        "end type t\n"
+        "end module m\n",
+        encoding="utf-8",
+    )
+    preproc = _build_preproc_file_record(
+        {"id": "member_dimension", "path": str(source_path), "flags": {}},
+        [], "gfortran")
+
+    result = _parse_file_worker(preproc)
+
+    assert result["status"] == "ok"
+    program = source_program_from_data(result["source_program"])
+    member = next(node for node in program.nodes
+                  if node.syntax_class is SourceSyntaxClass.TYPEMEMBER
+                  and any(field.field_key == ("name",)
+                          and field.items == (SourceScalarValue("flags"),)
+                          for field in node.fields))
+    dimension = next(field for field in member.fields
+                     if field.field_key == ("dimension",))
+    assert len(dimension.items) == 1
+    assert isinstance(dimension.items[0], SourceSequenceValue)
+    bound, = dimension.items[0].items
+    assert isinstance(bound, SourceChild)
+    literal = next(node for node in program.nodes
+                   if node.node_id == bound.node_id)
+    assert literal.syntax_class is SourceSyntaxClass.LITERAL
+    assert any(field.field_key == ("value",)
+               and field.items == (SourceScalarValue(3),)
+               for field in literal.fields)
+
+
 def test_stop_character_code_slot_binds_to_its_message_field(tmp_path):
     program = _parse_source(
         "program p\nstop 'halt'\nend program p\n", "/src/stop-message.f90")

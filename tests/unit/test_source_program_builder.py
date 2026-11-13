@@ -9,6 +9,7 @@ from src.hir.source_event_builder import build_source_event_bundle, token_dag_fr
 from src.hir.source_model import (
     SOURCE_AST_DYNAMIC_FIELD_REGISTRY,
     SOURCE_AST_FIELD_REGISTRY,
+    SOURCE_PROGRAM_NODE_FIELD_REGISTRY,
     SourceChild,
     SourceChoice,
     SourceMappingValue,
@@ -1092,7 +1093,10 @@ def test_sourceprogram_registry_covers_every_parser_ast_dataclass_field():
     assert registered == discovered
     assert {syntax_class.value for syntax_class in SourceSyntaxClass
             if syntax_class not in (SourceSyntaxClass.GENERIC,
-                                   SourceSyntaxClass.MEMBERARRAYREF)} == set(discovered)
+                                   SourceSyntaxClass.MEMBERARRAYREF,
+                                   SourceSyntaxClass.DATAREPEATCOUNT)} == set(discovered)
+    assert SOURCE_PROGRAM_NODE_FIELD_REGISTRY[
+        SourceSyntaxClass.DATAREPEATCOUNT] == ("count_name", "value")
 
 
 def test_sourceprogram_preserves_root_choice_and_strict_round_trip():

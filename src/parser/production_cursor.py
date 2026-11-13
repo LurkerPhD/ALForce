@@ -275,28 +275,44 @@ class ProductionCursor:
 
 
 @dataclass(frozen=True, slots=True)
+class CursorReturn:
+    """One persistent return edge from a selected source alternative."""
+
+    cursor: ProductionCursor
+    parent: "CursorReturn | None" = None
+
+    def __post_init__(self) -> None:
+        if type(self.cursor) is not ProductionCursor:
+            raise TypeError("cursor return requires a production cursor")
+        if self.parent is not None:
+            if type(self.parent) is not CursorReturn:
+                raise TypeError("cursor return parent must be a persistent return edge")
+            if not _same_cursor_source(self.cursor.input, self.parent.cursor.input):
+                raise ValueError("cursor return chain crosses source scopes")
+
+
+@dataclass(frozen=True, slots=True)
 class BranchCursor:
     """A branch-local cursor with persistent return points to common suffixes."""
 
     current: ProductionCursor
-    returns: tuple[ProductionCursor, ...] = ()
+    returns: CursorReturn | None = None
 
     def __post_init__(self) -> None:
         if type(self.current) is not ProductionCursor:
             raise TypeError("branch cursor requires a production cursor")
-        if type(self.returns) is not tuple or any(
-                type(cursor) is not ProductionCursor for cursor in self.returns):
-            raise TypeError("branch cursor returns must be immutable production cursors")
-        if any(not _same_cursor_source(self.current.input, cursor.input)
-               for cursor in self.returns):
-            raise ValueError("branch return points must remain source-local")
+        if self.returns is not None:
+            if type(self.returns) is not CursorReturn:
+                raise TypeError("branch cursor requires a persistent return edge")
+            if not _same_cursor_source(self.current.input, self.returns.cursor.input):
+                raise ValueError("branch return points must remain source-local")
 
     def _normalized(self) -> "BranchCursor":
         current = self.current
         returns = self.returns
         while current.peek() is None and returns:
-            current = returns[-1]
-            returns = returns[:-1]
+            current = returns.cursor
+            returns = returns.parent
         return BranchCursor(current, returns)
 
     def peek(self) -> CursorItem:
@@ -323,7 +339,7 @@ class BranchCursor:
             normalized.current.input, normalized.current.position + 1)
         return BranchCursor(
             ProductionCursor(alternative.input),
-            normalized.returns + (parent_suffix,),
+            CursorReturn(parent_suffix, normalized.returns),
         )
 
 def _ast_lexeme(token: Token) -> str:

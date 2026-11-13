@@ -5202,6 +5202,8 @@ class FortranParser(_ExprMixin):
             if self._data_after_paren_is_data():
                 return self.parse_data()
             return self.parse_assignment_or_call()
+        if value == "INTENT" and self._is_intent_stmt():
+            return self.parse_intent_stmt()
         if value in ("CONTINUE", "CYCLE", "EXIT"):
             return self._parse_continue_like(value, label)
         # ATTRIBUTE specification statements (F2018 R826) — the statement
@@ -5422,6 +5424,10 @@ class FortranParser(_ExprMixin):
         # Handle INTERFACE blocks
         if value == "INTERFACE":
             return self.parse_interface()
+
+        if tok.kind == TokenKind.KEYWORD and value == "INTENT" \
+                and self._is_intent_stmt():
+            return self.parse_intent_stmt()
 
         if tok.kind == TokenKind.KEYWORD and value in _ATTRIBUTE_STMT_WORDS \
                 and self._is_attribute_stmt(value):
@@ -7147,6 +7153,74 @@ class FortranParser(_ExprMixin):
             return True
         return (nxt.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)
                 and nxt.value.upper() != "(")
+
+    def _is_intent_stmt(self) -> bool:
+        """Disambiguate R849 INTENT statements from a keyword array reference."""
+        if (self._keyword_is_assignment("INTENT")
+                or self._looks_like_assignment_after_paren(self.pos)):
+            return False
+        if (self.pos + 1 >= len(self.tokens)
+                or self.tokens[self.pos + 1].kind != TokenKind.DELIMITER
+                or self.tokens[self.pos + 1].value != "("):
+            return False
+        depth = 0
+        close = None
+        for index in range(self.pos + 1, len(self.tokens)):
+            token = self.tokens[index]
+            if token.kind != TokenKind.DELIMITER:
+                continue
+            if token.value == "(":
+                depth += 1
+            elif token.value == ")":
+                depth -= 1
+                if depth == 0:
+                    close = index
+                    break
+        if close is None or close + 1 >= len(self.tokens):
+            return False
+        following = self.tokens[close + 1]
+        return (following.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)
+                or (following.kind == TokenKind.DELIMITER
+                    and following.value == ":")
+                or (following.kind == TokenKind.OPERATOR
+                    and following.value == "::"))
+
+    def parse_intent_stmt(self) -> ASTNode:
+        """Parse F2018 R849 ``INTENT(spec) [::] dummy-name-list``."""
+        self.advance()  # INTENT
+        if not self.match(TokenKind.DELIMITER, "("):
+            raise ParseError("Expected '(' after INTENT")
+        self.advance()
+        if self.peek().kind not in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+            raise ParseError("Expected INTENT specification")
+        intent_spec = self.advance().value.upper()
+        if intent_spec not in {"IN", "OUT", "INOUT"}:
+            raise ParseError(f"Invalid INTENT specification {intent_spec!r}")
+        if not self.match(TokenKind.DELIMITER, ")"):
+            raise ParseError("Expected ')' after INTENT specification")
+        self.advance()
+        if self.match(TokenKind.OPERATOR, "::"):
+            self.advance()
+        elif self.match(TokenKind.DELIMITER, ":"):
+            self.advance()
+            if not self.match(TokenKind.DELIMITER, ":"):
+                raise ParseError("Expected second ':' in INTENT separator")
+            self.advance()
+
+        declaration = Declaration(
+            var_type="", attributes=[f"INTENT({intent_spec})"])
+        while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
+            if self.match(TokenKind.DELIMITER, ","):
+                self.advance()
+                continue
+            token = self.peek()
+            if token.kind not in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                raise ParseError("Expected dummy argument name in INTENT statement")
+            declaration.variables.append(VariableInfo(
+                name=self.advance().value.lower()))
+        if not declaration.variables:
+            raise ParseError("INTENT statement requires a dummy argument name")
+        return declaration
 
     def parse_attribute_stmt(self, attr: str) -> ASTNode:
         """Parse an ATTRIBUTE specification statement (F2018 R826).

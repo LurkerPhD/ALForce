@@ -144,6 +144,8 @@ class ExpressionPhase(Enum):
     WAIT_MEMBER_KEYWORD_EQUALS = "wait_member_keyword_equals"
     WAIT_MEMBER_EXPRESSION = "wait_member_expression"
     WAIT_MEMBER_SEPARATOR = "wait_member_separator"
+    WAIT_MEMBER_RANGE_UPPER = "wait_member_range_upper"
+    WAIT_MEMBER_RANGE_STEP = "wait_member_range_step"
     WAIT_MEMBER_CLOSE = "wait_member_close"
     WAIT_SUBSTRING = "wait_substring"
     RETURN = "return"
@@ -338,6 +340,10 @@ class ExpressionFrame:
     member_parenthesized: bool = False
     member_equal_pending: bool = False
     member_indices: tuple[SyntaxBuildValue, ...] = ()
+    member_range_lower: SyntaxBuildValue | None = None
+    member_range_upper: SyntaxBuildValue | None = None
+    member_range_colon: SyntaxTokenValue | None = None
+    member_range_step_colon: SyntaxTokenValue | None = None
     substring_phase: SubstringPhase | None = None
     substring_open: SyntaxTokenValue | None = None
     substring_colon: SyntaxTokenValue | None = None
@@ -378,6 +384,12 @@ class ExpressionFrame:
         if type(self.member_indices) is not tuple or any(
                 type(value) not in _SYNTAX_VALUE_TYPES for value in self.member_indices):
             raise TypeError("member indices must retain typed syntax")
+        for value in (self.member_range_lower, self.member_range_upper):
+            if value is not None and type(value) not in _SYNTAX_VALUE_TYPES:
+                raise TypeError("member range bounds must retain typed syntax")
+        for token in (self.member_range_colon, self.member_range_step_colon):
+            if token is not None and type(token) is not SyntaxTokenValue:
+                raise TypeError("member range separators must retain typed source tokens")
         if self.substring_phase is not None and type(self.substring_phase) is not SubstringPhase:
             raise TypeError("substring phase must be registered")
         for token in (self.substring_open, self.substring_colon, self.substring_close):

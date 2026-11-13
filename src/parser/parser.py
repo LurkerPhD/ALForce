@@ -5698,6 +5698,12 @@ class FortranParser(_ExprMixin):
         if (len(token_values) >= 3 and token_values[0] == "*"
                 and "*" in token_values[1:]):
             marker = "*"
+        elif (len(token_values) >= 3 and token_values[0] == "("
+              and token_values[1] in ("*", ":")):
+            # F2018 R722's positional type-param-value is assumed length for
+            # ``*`` and deferred length for ``:``. The compatibility tuple
+            # carries that grammar marker; it does not evaluate a selector.
+            marker = token_values[1]
         else:
             for index, value in enumerate(token_values[:-2]):
                 if (value == "LEN" and token_values[index + 1] == "="

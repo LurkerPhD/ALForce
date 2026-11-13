@@ -1060,6 +1060,25 @@ class ExpressionKernel:
         item: MachineWorkItem,
         frame: ExpressionFrame,
     ) -> ProductionEffect:
+        def finish_member_range(
+            current: ExpressionFrame,
+            upper: SyntaxBuildValue,
+            step: SyntaxBuildValue | None = None,
+        ) -> ContinueProductionEffect:
+            lower = current.member_range_lower
+            if lower is None:
+                raise ValueError("member section subscript lost its lower bound")
+            bounds = (lower, upper) if step is None else (lower, upper, step)
+            return ContinueProductionEffect(replace(
+                current,
+                phase=ExpressionPhase.WAIT_MEMBER_SEPARATOR,
+                member_indices=current.member_indices + (SyntaxSequence(bounds),),
+                member_range_lower=None,
+                member_range_upper=None,
+                member_range_colon=None,
+                member_range_step_colon=None,
+            ))
+
         if frame.phase is ExpressionPhase.ENTER:
             observation = item.cursor.peek()
             if isinstance(observation, CanonicalTokenChoice):
@@ -1197,6 +1216,16 @@ class ExpressionKernel:
                     member_punctuation=frame.member_punctuation + (
                         SyntaxTokenValue.from_read_token(observation),),
                 ))
+            if (observation.kind is TokenKind.DELIMITER
+                    and observation.value == ":"):
+                colon = SyntaxTokenValue.from_read_token(observation)
+                return ContinueProductionEffect(replace(
+                    frame,
+                    phase=ExpressionPhase.WAIT_MEMBER_RANGE_UPPER,
+                    member_range_lower=SyntaxAbsent(),
+                    member_range_colon=colon,
+                    member_punctuation=frame.member_punctuation + (colon,),
+                ))
             if observation.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                 lookahead = next((result for result in item.lookahead_results
                                   if result.lookahead is LookaheadID.NAME_FOLLOWED_BY_EQUALS), None)
@@ -1292,6 +1321,20 @@ class ExpressionKernel:
             observation = item.cursor.peek()
             if (isinstance(observation, ReadToken)
                     and observation.kind is TokenKind.DELIMITER
+                    and observation.value == ":"):
+                if not frame.member_indices:
+                    raise ValueError("member section subscript has no lower expression")
+                colon = SyntaxTokenValue.from_read_token(observation)
+                return ContinueProductionEffect(replace(
+                    frame,
+                    phase=ExpressionPhase.WAIT_MEMBER_RANGE_UPPER,
+                    member_indices=frame.member_indices[:-1],
+                    member_range_lower=frame.member_indices[-1],
+                    member_range_colon=colon,
+                    member_punctuation=frame.member_punctuation + (colon,),
+                ))
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.DELIMITER
                     and observation.value == ","):
                 comma = SyntaxTokenValue.from_read_token(observation)
                 return ContinueProductionEffect(replace(
@@ -1311,6 +1354,73 @@ class ExpressionKernel:
                 ))
             return self._return_expression(
                 frame, frame.left if frame.left is not None else SyntaxAbsent())
+
+        if frame.phase is ExpressionPhase.WAIT_MEMBER_RANGE_UPPER:
+            range_colon = frame.member_range_colon
+            if range_colon is None:
+                raise ValueError("member section subscript lost its colon")
+            if (item.last_token is None
+                    or not _read_matches_syntax_token(item.last_token, range_colon)):
+                observation = item.cursor.peek()
+                if (isinstance(observation, ReadToken)
+                        and _read_matches_syntax_token(observation, range_colon)):
+                    return ReadTokenEffect(consume=True)
+            if item.last_return is not None:
+                if item.last_return.return_port is not ReturnPortID.MEMBER_SUFFIX:
+                    raise ValueError("member section upper bound returned through the wrong port")
+                upper = _syntax_return(item.last_return.value)
+                observation = item.cursor.peek()
+                if (isinstance(observation, ReadToken)
+                        and observation.kind is TokenKind.DELIMITER
+                        and observation.value == ":"):
+                    step_colon = SyntaxTokenValue.from_read_token(observation)
+                    return ContinueProductionEffect(replace(
+                        frame,
+                        phase=ExpressionPhase.WAIT_MEMBER_RANGE_STEP,
+                        member_range_upper=upper,
+                        member_range_step_colon=step_colon,
+                        member_punctuation=frame.member_punctuation + (step_colon,),
+                    ))
+                return finish_member_range(frame, upper)
+            observation = item.cursor.peek()
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.DELIMITER
+                    and observation.value in (",", ")")):
+                return finish_member_range(frame, SyntaxAbsent())
+            if observation is None or isinstance(observation, CanonicalTokenChoice):
+                return ReadTokenEffect(consume=False)
+            return _call_expression(
+                machine, item, frame, observation,
+                CallSiteID.EXPRESSION_MEMBER, False, 0,
+            )
+
+        if frame.phase is ExpressionPhase.WAIT_MEMBER_RANGE_STEP:
+            member_stride_colon = frame.member_range_step_colon
+            range_upper = frame.member_range_upper
+            if member_stride_colon is None or range_upper is None:
+                raise ValueError("member section stride lost its range")
+            if (item.last_token is None
+                    or not _read_matches_syntax_token(item.last_token, member_stride_colon)):
+                observation = item.cursor.peek()
+                if (isinstance(observation, ReadToken)
+                        and _read_matches_syntax_token(observation, member_stride_colon)):
+                    return ReadTokenEffect(consume=True)
+            if item.last_return is not None:
+                if item.last_return.return_port is not ReturnPortID.MEMBER_SUFFIX:
+                    raise ValueError("member section stride returned through the wrong port")
+                return finish_member_range(
+                    frame, range_upper, _syntax_return(item.last_return.value))
+            observation = item.cursor.peek()
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.DELIMITER
+                    and observation.value in (",", ")")):
+                return finish_member_range(frame, range_upper, SyntaxAbsent())
+            if observation is None or isinstance(observation, CanonicalTokenChoice):
+                return ReadTokenEffect(consume=False)
+            return _call_expression(
+                machine, item, frame, observation,
+                CallSiteID.EXPRESSION_MEMBER, False, 0,
+            )
 
         if frame.phase is ExpressionPhase.WAIT_MEMBER_CLOSE:
             if (frame.left is None or frame.suffix is None or frame.member_name is None
@@ -1335,6 +1445,8 @@ class ExpressionKernel:
                     suffix=None, member_name=None, member_open=None, member_close=None,
                     member_punctuation=(), member_pending_keyword=None,
                     member_arguments=(), member_indices=(),
+                    member_range_lower=None, member_range_upper=None,
+                    member_range_colon=None, member_range_step_colon=None,
                 ))
             return ReadTokenEffect(consume=True)
 

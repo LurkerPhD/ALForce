@@ -1295,6 +1295,39 @@ class ProductionMachine:
             _CALL_SITE_RETURN_PORT[call_site],
         )
 
+    def call_expression(
+        self,
+        item: MachineWorkItem,
+        call_site: CallSiteID,
+        token: ReadToken,
+        stop_at_logical: bool,
+        min_precedence: int,
+        continuation: ProductionFrame,
+    ) -> MachineEffectBatch:
+        """Push an expression child through its static return port."""
+        identity = self.child_identity(
+            item, ProductionID.PARSE_EXPRESSION, call_site, token)
+        child = ExpressionFrame(
+            identity, ExpressionPhase.ENTER, stop_at_logical, min_precedence)
+        return self.apply(item, CallProductionEffect(
+            child, identity.return_port, continuation))
+
+    def call_primary(
+        self,
+        item: MachineWorkItem,
+        token: ReadToken,
+        stop_at_logical: bool,
+        min_precedence: int,
+        continuation: ExpressionFrame,
+    ) -> MachineEffectBatch:
+        """Push the primary child of an expression through its registered port."""
+        identity = self.child_identity(
+            item, ProductionID.PARSE_PRIMARY, CallSiteID.EXPRESSION_PRIMARY, token)
+        child = PrimaryFrame(
+            identity, PrimaryPhase.ENTER, stop_at_logical, min_precedence)
+        return self.apply(item, CallProductionEffect(
+            child, ReturnPortID.EXPRESSION_PRIMARY, continuation))
+
     def apply_batch(
         self,
         items: tuple[MachineWorkItem, ...],

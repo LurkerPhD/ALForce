@@ -138,6 +138,20 @@ def test_fixed_form_labeled_statement_maps_its_exact_statement_token():
     assert statement.source_slices[0].token.origin.source_span.start_column == 7
 
 
+def test_fixed_form_statement_field_indentation_keeps_exact_token_column():
+    source = "      PROGRAM P\n        X=1\n      END\n"
+    path = "/src/fixed-indented-statement.f"
+    _bundle, dag = _build_dag(source, path, fixed_form=True)
+
+    adapted = build_canonical_source_input(dag, path, dag.normalization)
+    tokens = _read_tokens(adapted)
+    name = next(token for token in tokens if token.value.upper() == "X")
+
+    assert name.line == 2
+    assert name.source_slices[0].token.origin.source_span.start_column == 9
+    assert tuple(part.spelling for part in name.source_slices) == ("X",)
+
+
 def test_nested_choices_keep_arm_identity_path_and_common_suffix_once():
     _bundle, dag = _build_dag(
         "#if OUTER\n#if INNER\nx=1\n#else\nx=2\n#endif\n"

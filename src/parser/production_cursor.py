@@ -1,0 +1,342 @@
+"""Immutable token inputs for the shared parser production machine.
+
+The AST-only input is suitable for the ordinary lexer/parser compatibility
+surface.  The canonical input carries references back to the already-checked
+source token DAG; it never reconstructs macro state or chooses a source arm.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import TypeAlias
+
+from src.hir.semantic_values import GuardID, SourceID
+from src.hir.source_model import (
+    SourceAlternativeID,
+    SourceChoice,
+    SourceItem,
+    SourceToken,
+    SourceTokenDAG,
+)
+from src.lexer.lexer import Token, TokenKind
+
+
+@dataclass(frozen=True, slots=True)
+class SourceTokenSlice:
+    """An exact half-open character interval in one normalized source token."""
+
+    token: SourceToken
+    start: int
+    end: int
+
+    def __post_init__(self) -> None:
+        if type(self.token) is not SourceToken:
+            raise TypeError("source slice requires a canonical SourceToken")
+        if type(self.start) is not int or type(self.end) is not int:
+            raise TypeError("source slice offsets must be integers")
+        if self.start < 0 or self.end <= self.start or self.end > len(self.token.spelling):
+            raise ValueError("source slice is outside its original token spelling")
+
+    @property
+    def spelling(self) -> str:
+        return self.token.spelling[self.start:self.end]
+
+
+@dataclass(frozen=True, slots=True)
+class CanonicalLexicalToken:
+    """Frozen lexer result for one token in the normalized source DAG."""
+
+    kind: TokenKind
+    value: str
+    line: int
+    col: int
+    source_file: str
+
+    def __post_init__(self) -> None:
+        if type(self.kind) is not TokenKind:
+            raise TypeError("canonical lexical token requires a registered TokenKind")
+        if type(self.value) is not str or type(self.source_file) is not str:
+            raise TypeError("canonical lexical token text and path must be strings")
+        if type(self.line) is not int or type(self.col) is not int:
+            raise TypeError("canonical lexical token location must use integer coordinates")
+
+
+@dataclass(frozen=True, slots=True)
+class ReadToken:
+    """One lexer token plus the capability and source text that produced it."""
+
+    token: Token | CanonicalLexicalToken
+    lexeme: str
+    source_slices: tuple[SourceTokenSlice, ...] = ()
+    source_id: SourceID | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.lexeme) is not str:
+            raise TypeError("ReadToken lexeme must be a string")
+        if type(self.source_slices) is not tuple or any(
+                type(part) is not SourceTokenSlice for part in self.source_slices):
+            raise TypeError("ReadToken source mapping must be an immutable slice tuple")
+        if self.source_id is None:
+            if type(self.token) is not Token:
+                raise TypeError("AST-only ReadToken requires the original lexer Token")
+            if self.source_slices:
+                raise ValueError("AST-only token cannot carry canonical source slices")
+        else:
+            if type(self.token) is not CanonicalLexicalToken:
+                raise TypeError("canonical ReadToken requires a frozen lexical token")
+            if type(self.source_id) is not SourceID:
+                raise TypeError("canonical ReadToken requires a SourceID")
+            is_synthetic_eof = (
+                type(self.token) is CanonicalLexicalToken
+                and self.token.kind is TokenKind.EOF
+                and self.lexeme == ""
+                and not self.source_slices)
+            if not self.source_slices and not is_synthetic_eof:
+                raise ValueError("canonical token requires exact source slices")
+            if (self.source_slices
+                    and "".join(part.spelling for part in self.source_slices) != self.lexeme):
+                raise ValueError("canonical source slices do not spell the lexer lexeme")
+
+    @property
+    def kind(self) -> TokenKind:
+        return self.token.kind
+
+    @property
+    def value(self) -> str:
+        return self.token.value
+
+    @property
+    def line(self) -> int:
+        return self.token.line
+
+    @property
+    def col(self) -> int:
+        return self.token.col
+
+    @property
+    def source_file(self) -> str:
+        return self.token.source_file
+
+    @property
+    def is_canonical(self) -> bool:
+        return self.source_id is not None
+
+
+@dataclass(frozen=True, slots=True)
+class SourceArmPathEntry:
+    arm_id: SourceAlternativeID
+    guard: GuardID
+
+    def __post_init__(self) -> None:
+        if type(self.arm_id) not in SourceAlternativeID.__args__:
+            raise TypeError("source path requires a registered alternative identity")
+        if type(self.guard) is not GuardID:
+            raise TypeError("source path requires a GuardID")
+
+
+@dataclass(frozen=True, slots=True)
+class CanonicalTokenAlternative:
+    arm_id: SourceAlternativeID
+    guard: GuardID
+    input: "CanonicalSourceInput"
+
+    def __post_init__(self) -> None:
+        if type(self.arm_id) not in SourceAlternativeID.__args__:
+            raise TypeError("canonical alternative requires a registered arm identity")
+        if type(self.guard) is not GuardID:
+            raise TypeError("canonical alternative requires a GuardID")
+        if type(self.input) is not CanonicalSourceInput:
+            raise TypeError("canonical alternative requires a canonical input fragment")
+
+
+@dataclass(frozen=True, slots=True)
+class CanonicalTokenChoice:
+    """A source choice event; the cursor exposes it without selecting an arm."""
+
+    source_choice: SourceChoice
+    alternatives: tuple[CanonicalTokenAlternative, ...]
+
+    def __post_init__(self) -> None:
+        if type(self.source_choice) is not SourceChoice:
+            raise TypeError("canonical choice must reference an original SourceChoice")
+        if type(self.alternatives) is not tuple or any(
+                type(arm) is not CanonicalTokenAlternative for arm in self.alternatives):
+            raise TypeError("canonical choice alternatives must be immutable records")
+        expected = tuple((arm.arm_id, arm.guard) for arm in self.source_choice.alternatives)
+        actual = tuple((arm.arm_id, arm.guard) for arm in self.alternatives)
+        if actual != expected:
+            raise ValueError("canonical token choice differs from its source arms")
+
+
+CanonicalCursorItem: TypeAlias = ReadToken | CanonicalTokenChoice
+
+
+@dataclass(frozen=True, slots=True)
+class AstOnlyTokenInput:
+    """A token sequence with diagnostic locations but no source provenance."""
+
+    tokens: Sequence[Token]
+    source_path: str
+
+    def __post_init__(self) -> None:
+        if type(self.tokens) not in (list, tuple) or any(
+                type(token) is not Token for token in self.tokens):
+            raise TypeError("AST-only input requires a lexer-token list or tuple")
+        if type(self.source_path) is not str:
+            raise TypeError("AST-only diagnostic path must be a string")
+
+
+@dataclass(frozen=True, slots=True)
+class CanonicalSourceInput:
+    """A cursor fragment tied to an existing, validated SourceTokenDAG."""
+
+    owner: SourceTokenDAG
+    source_items: tuple[SourceItem, ...]
+    items: tuple[CanonicalCursorItem, ...]
+    inherited_arm_path: tuple[SourceArmPathEntry, ...] = ()
+
+    def __post_init__(self) -> None:
+        if type(self.owner) is not SourceTokenDAG:
+            raise TypeError("canonical input requires its original SourceTokenDAG owner")
+        if type(self.source_items) is not tuple or type(self.items) is not tuple:
+            raise TypeError("canonical input fragments must be immutable tuples")
+        if type(self.inherited_arm_path) is not tuple or any(
+                type(entry) is not SourceArmPathEntry for entry in self.inherited_arm_path):
+            raise TypeError("canonical input arm path must be immutable registered entries")
+        if self.inherited_arm_path not in _source_fragment_paths(
+                self.owner.items, self.source_items):
+            raise ValueError("canonical input fragment is outside its inherited source path")
+        source_tokens = frozenset(_source_tokens(self.source_items))
+        for item in self.items:
+            if type(item) is ReadToken:
+                if item.source_id != self.owner.source_id:
+                    raise ValueError("canonical token belongs to a different SourceID")
+                if type(item.token) is not CanonicalLexicalToken:
+                    raise TypeError("canonical input cannot retain mutable lexer tokens")
+                if any(part.token not in source_tokens for part in item.source_slices):
+                    raise ValueError("canonical token slice is not owned by this source DAG")
+            elif type(item) is CanonicalTokenChoice:
+                if not _contains_choice(self.source_items, item.source_choice):
+                    raise ValueError("canonical choice is not present in this source fragment")
+                for source_arm, alternative in zip(
+                        item.source_choice.alternatives, item.alternatives, strict=True):
+                    if alternative.input.owner is not self.owner:
+                        raise ValueError("canonical choice arm changed its DAG owner")
+                    if not _same_source_items(source_arm.items, alternative.input.source_items):
+                        raise ValueError("canonical choice arm changed its source fragment")
+                    expected_path = self.inherited_arm_path + (
+                        SourceArmPathEntry(alternative.arm_id, alternative.guard),)
+                    if alternative.input.inherited_arm_path != expected_path:
+                        raise ValueError("canonical choice arm has an invalid inherited path")
+            else:
+                raise TypeError("canonical input contains an unregistered cursor item")
+
+    @property
+    def source_id(self) -> SourceID:
+        return self.owner.source_id
+
+
+CursorInput: TypeAlias = AstOnlyTokenInput | CanonicalSourceInput
+CursorItem: TypeAlias = ReadToken | CanonicalTokenChoice | None
+
+
+@dataclass(frozen=True, slots=True)
+class ProductionCursor:
+    """Persistent cursor shared by ordinary and guarded production drivers."""
+
+    input: CursorInput
+    position: int = 0
+
+    def __post_init__(self) -> None:
+        if type(self.input) not in (AstOnlyTokenInput, CanonicalSourceInput):
+            raise TypeError("production cursor requires a registered input capability")
+        if type(self.position) is not int or self.position < 0:
+            raise ValueError("cursor position must be a non-negative integer")
+
+    def peek(self) -> CursorItem:
+        if isinstance(self.input, AstOnlyTokenInput):
+            if self.position >= len(self.input.tokens):
+                return None
+            token = self.input.tokens[self.position]
+            return ReadToken(token, _ast_lexeme(token))
+        if self.position >= len(self.input.items):
+            return None
+        return self.input.items[self.position]
+
+    def advance(self) -> tuple[CursorItem, "ProductionCursor"]:
+        item = self.peek()
+        if item is None:
+            return None, self
+        return item, ProductionCursor(self.input, self.position + 1)
+
+    def fork(self, position: int | None = None) -> "ProductionCursor":
+        return ProductionCursor(self.input, self.position if position is None else position)
+
+def _ast_lexeme(token: Token) -> str:
+    """Return the lexer's spelling without inventing canonical source text."""
+    if token.kind.name in {"EOL", "EOF"}:
+        return ""
+    return token.value
+
+
+def _source_tokens(items: tuple[SourceItem, ...]) -> tuple[SourceToken, ...]:
+    found: list[SourceToken] = []
+    pending = list(reversed(items))
+    while pending:
+        item = pending.pop()
+        if type(item) is SourceToken:
+            found.append(item)
+        elif type(item) is SourceChoice:
+            for alternative in reversed(item.alternatives):
+                pending.extend(reversed(alternative.items))
+    return tuple(found)
+
+
+def _contains_choice(items: tuple[SourceItem, ...], expected: SourceChoice) -> bool:
+    pending = list(reversed(items))
+    while pending:
+        item = pending.pop()
+        if type(item) is SourceChoice:
+            if item is expected:
+                return True
+            for alternative in reversed(item.alternatives):
+                pending.extend(reversed(alternative.items))
+    return False
+
+
+def _same_source_items(
+    left: tuple[SourceItem, ...], right: tuple[SourceItem, ...],
+) -> bool:
+    return len(left) == len(right) and all(
+        first is second for first, second in zip(left, right, strict=True))
+
+
+def _source_fragment_paths(
+    root: tuple[SourceItem, ...], fragment: tuple[SourceItem, ...],
+) -> tuple[tuple[SourceArmPathEntry, ...], ...]:
+    """Find source-provenance paths for an exact contiguous DAG fragment."""
+    paths: list[tuple[SourceArmPathEntry, ...]] = []
+    pending: list[tuple[tuple[SourceItem, ...], tuple[SourceArmPathEntry, ...]]] = [
+        (root, ())]
+    while pending:
+        items, path = pending.pop()
+        if _is_identity_subsequence(items, fragment):
+            paths.append(path)
+        for item in reversed(items):
+            if type(item) is SourceChoice:
+                for alternative in reversed(item.alternatives):
+                    pending.append((alternative.items, path + (
+                        SourceArmPathEntry(alternative.arm_id, alternative.guard),)))
+    return tuple(paths)
+
+
+def _is_identity_subsequence(
+    items: tuple[SourceItem, ...], fragment: tuple[SourceItem, ...],
+) -> bool:
+    if not fragment:
+        return not items
+    last_start = len(items) - len(fragment)
+    return any(all(items[start + offset] is part
+                   for offset, part in enumerate(fragment))
+               for start in range(last_start + 1))

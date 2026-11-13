@@ -32,6 +32,9 @@ from src.ast_nodes import (
 
 
 from src.parser._expr_mixin import _ExprMixin
+from src.parser.production_cursor import (
+    AstOnlyTokenInput, ProductionCursor, ReadToken,
+)
 from src.diagnostics import Diagnostic, DiagnosticCollector
 from src.io_specifiers import CHAR_EXPR_IO_SPECS as _CHAR_EXPR_IO_SPECS
 from src.kind_defaults import (
@@ -195,9 +198,11 @@ class FortranParser(_ExprMixin):
 
     def __init__(self, tokens: List[Token], source_file: str = "",
                  diagnostics: Optional['DiagnosticCollector'] = None) -> None:
-        self.tokens = tokens
-        self.pos = 0
+        self._tokens = tokens
         self.source_file = source_file
+        self._production_cursor = ProductionCursor(
+            AstOnlyTokenInput(tokens, source_file))
+        self.pos = 0
         self.errors: list = []  # non-fatal parse errors from error recovery
         self._production_closed = False
         self._open_construct_stack: list[str] = []
@@ -246,6 +251,31 @@ class FortranParser(_ExprMixin):
         self._guarded_field_values: Dict[str, object] = {}
         self._guarded_alt_return_counts: Dict[str, int] = {}
         self._guarded_alt_return_offset = 0
+
+    @property
+    def tokens(self) -> List[Token]:
+        return self._tokens
+
+    @tokens.setter
+    def tokens(self, tokens: List[Token]) -> None:
+        self._tokens = tokens
+        if hasattr(self, "_production_cursor"):
+            self._production_cursor = ProductionCursor(
+                AstOnlyTokenInput(tokens, self.source_file), self.pos)
+
+    @property
+    def pos(self) -> int:
+        if hasattr(self, "_production_cursor"):
+            return self._production_cursor.position
+        return self._pos
+
+    @pos.setter
+    def pos(self, position: int) -> None:
+        if hasattr(self, "_production_cursor"):
+            self._production_cursor = ProductionCursor(
+                self._production_cursor.input, position)
+        else:
+            self._pos = position
 
     def continuation_checkpoint(self) -> ParserContinuation:
         """Capture parser grammar context at a production boundary.
@@ -490,8 +520,11 @@ class FortranParser(_ExprMixin):
         return None
 
     def peek(self) -> Token:
-        if self.pos < len(self.tokens):
-            return self.tokens[self.pos]
+        item = self._production_cursor.peek()
+        if isinstance(item, ReadToken):
+            if isinstance(item.token, Token):
+                return item.token
+            raise TypeError("ordinary FortranParser cannot consume canonical tokens")
         return Token(TokenKind.EOF, "", 0, 0)
 
     def advance(self) -> Token:

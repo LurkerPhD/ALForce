@@ -154,7 +154,9 @@ def _lex_run(
     for token in lexical_tokens:
         if token.kind is TokenKind.EOF:
             continue
-        offsets = _token_character_offsets(token, mapped.text, line_starts)
+        offsets = _token_character_offsets(
+            token, mapped.text, line_starts,
+            fixed_form=normalization.form is SourceForm.FIXED)
         if not offsets:
             # The lexer emits an EOL for a final unterminated line as a parser
             # convenience. No source-backed token is created for that marker.
@@ -201,13 +203,23 @@ def _line_column_offset(
 
 
 def _token_character_offsets(
-    token: Token, text: str, line_starts: tuple[int, ...],
+    token: Token, text: str, line_starts: tuple[int, ...], *, fixed_form: bool = False,
 ) -> tuple[int, ...]:
     if token.kind is TokenKind.EOL:
         line_start = _line_column_offset(token.line, 1, text, line_starts)
         newline = text.find("\n", line_start)
         return (newline,) if newline >= 0 else ()
-    start = _line_column_offset(token.line, token.col, text, line_starts)
+    column = token.col
+    if (fixed_form and token.kind not in (
+            TokenKind.LABEL, TokenKind.OMP_DIRECTIVE, TokenKind.CPP_DIRECTIVE)):
+        line_start = _line_column_offset(token.line, 1, text, line_starts)
+        line_end = text.find("\n", line_start)
+        if line_end < 0:
+            line_end = len(text)
+        source_field_start = min(line_start + 6, line_end)
+        source_field = text[source_field_start:line_end]
+        column += len(source_field) - len(source_field.lstrip())
+    start = _line_column_offset(token.line, column, text, line_starts)
     if token.kind is TokenKind.OMP_DIRECTIVE:
         line_end = text.find("\n", start)
         if line_end < 0:
@@ -215,16 +227,41 @@ def _token_character_offsets(
         return tuple(range(start, line_end))
     if token.kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT,
                       TokenKind.REAL_LIT, TokenKind.DOUBLE_LIT):
-        offsets: list[int] = []
+        numeric_offsets: list[int] = []
         cursor = start
         for expected in token.value:
             while cursor < len(text) and text[cursor].isspace():
                 cursor += 1
             if cursor >= len(text) or text[cursor].casefold() != expected.casefold():
                 raise ValueError("numeric lexer value has an ambiguous normalized source span")
-            offsets.append(cursor)
+            numeric_offsets.append(cursor)
             cursor += 1
-        return tuple(offsets)
+        return tuple(numeric_offsets)
+    if fixed_form and token.kind is TokenKind.HOLLERITH:
+        marker = token.value.upper().find("H")
+        if marker <= 0:
+            raise ValueError("Hollerith lexer value has no count marker")
+        hollerith_offsets: list[int] = []
+        cursor = start
+        for expected in token.value[:marker]:
+            while cursor < len(text) and text[cursor] in " \t":
+                cursor += 1
+            if cursor >= len(text) or text[cursor].casefold() != expected.casefold():
+                raise ValueError("Hollerith count cannot be mapped to its source spelling")
+            hollerith_offsets.append(cursor)
+            cursor += 1
+        while cursor < len(text) and text[cursor] in " \t":
+            cursor += 1
+        if cursor >= len(text) or text[cursor].casefold() != "h":
+            raise ValueError("Hollerith marker cannot be mapped to its source spelling")
+        hollerith_offsets.append(cursor)
+        cursor += 1
+        payload = token.value[marker + 1:]
+        end = cursor + len(payload)
+        if end > len(text) or text[cursor:end] != payload:
+            raise ValueError("Hollerith payload cannot be mapped to its exact source spelling")
+        hollerith_offsets.extend(range(cursor, end))
+        return tuple(hollerith_offsets)
     width = len(token.value)
     if width == 0:
         return ()
@@ -232,11 +269,31 @@ def _token_character_offsets(
     if end > len(text):
         raise ValueError("lexer token extends beyond its normalized source run")
     raw = text[start:end]
+    if token.kind is TokenKind.HEX_LIT:
+        # Some compilers accept the nonstandard postfix-radix BOZ extension.
+        # The lexer normalizes it to prefix form, while the source slice must
+        # retain the exact spelling (for example, 'abc'z).
+        if (len(raw) == width and token.value[:2].casefold() == "z'"
+                and token.value.endswith("'")
+                and raw[:1] == "'" and raw[-2:].casefold() == "'z"
+                and raw[1:-2] == token.value[2:-1]):
+            return tuple(range(start, end))
+    if fixed_form and token.kind is not TokenKind.STRING_LIT:
+        fixed_offsets: list[int] = []
+        cursor = start
+        for expected in token.value:
+            while cursor < len(text) and text[cursor] in " \t":
+                cursor += 1
+            if cursor >= len(text) or text[cursor].casefold() != expected.casefold():
+                raise ValueError("fixed-form token cannot be mapped across insignificant blanks")
+            fixed_offsets.append(cursor)
+            cursor += 1
+        return tuple(fixed_offsets)
     if token.kind in (TokenKind.OCTAL_LIT, TokenKind.BINARY_LIT) and len(token.value) == len(raw):
-        marker = token.value[0]
-        matches = (marker in "Oo" and raw[-1:].casefold() == "o"
+        radix_marker = token.value[0]
+        matches = (radix_marker in "Oo" and raw[-1:].casefold() == "o"
                    and token.value[1:].casefold() == raw[:-1].casefold()) or (
-                   marker in "Bb" and raw[-1:].casefold() == "b"
+                   radix_marker in "Bb" and raw[-1:].casefold() == "b"
                    and token.value[1:].casefold() == raw[:-1].casefold())
         if matches:
             return tuple(range(start, end))

@@ -792,6 +792,9 @@ def build_source_program(
 
     def selector_slice_parts(value: ProductionPortValue) -> tuple[SourceTokenSlice, ...]:
         found: list[SourceTokenSlice] = []
+        original_order = {
+            id(token): index for index, token in enumerate(_tokens(dag.items))
+        }
 
         def visit(item: ProductionPortValue) -> None:
             if isinstance(item, SyntaxTokenValue):
@@ -811,9 +814,16 @@ def build_source_program(
             elif isinstance(item, SyntaxNode):
                 for child in item.fields:
                     visit(child.value)
+                for token in item.source_tokens:
+                    if token.spelling in {"(", ")", ","}:
+                        found.append(SourceTokenSlice(token, 0, len(token.spelling)))
             elif isinstance(item, SyntaxChoice):
                 for arm in item.alternatives:
                     visit(arm.value)
+            elif isinstance(item, SyntaxActualArgumentSequence):
+                for actual in item.items:
+                    visit(actual.expression)
+                    visit(actual.keyword)
             elif isinstance(item, SelectorProductionResult):
                 visit(item.syntax)
             elif isinstance(item, (NoKindSuffix, NumericKindSuffix,
@@ -832,7 +842,12 @@ def build_source_program(
                     f"unregistered selector token syntax {type(item).__name__}")
 
         visit(value)
-        return tuple(found)
+        unique: dict[tuple[int, int, int], SourceTokenSlice] = {}
+        for part in found:
+            unique[(id(part.token), part.start, part.end)] = part
+        return tuple(sorted(
+            unique.values(),
+            key=lambda part: (original_order[id(part.token)], part.start, part.end)))
 
     def native_selector_values(
         owner: object, guard: GuardID,

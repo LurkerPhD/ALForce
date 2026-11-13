@@ -213,8 +213,8 @@ def _token_character_offsets(
         if line_end < 0:
             line_end = len(text)
         return tuple(range(start, line_end))
-    if token.kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
-                      TokenKind.DOUBLE_LIT):
+    if token.kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT,
+                      TokenKind.REAL_LIT, TokenKind.DOUBLE_LIT):
         offsets: list[int] = []
         cursor = start
         for expected in token.value:

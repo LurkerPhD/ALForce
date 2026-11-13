@@ -152,6 +152,44 @@ def test_fixed_form_statement_field_indentation_keeps_exact_token_column():
     assert tuple(part.spelling for part in name.source_slices) == ("X",)
 
 
+@pytest.mark.parametrize(
+    ("source", "value", "kind", "source_parts"),
+    [
+        ("      INTEGER CNT(5),CNT 1(5)\n", "CNT1", TokenKind.IDENTIFIER,
+         ("CNT", "1")),
+        ("      IF (K. LE .0.0001) X=1\n", ".LE.", TokenKind.OPERATOR,
+         (".", "LE", ".")),
+        ("      DATA NAME / 4 HRCOV /\n", "4HRCOV", TokenKind.HOLLERITH,
+         ("4", "HRCOV")),
+    ],
+)
+def test_fixed_form_blank_insensitive_lexemes_keep_disjoint_source_slices(
+        source: str, value: str, kind: TokenKind, source_parts: tuple[str, ...],
+):
+    path = "/src/fixed-spaced-lexeme.f"
+    _bundle, dag = _build_dag(source, path, fixed_form=True)
+
+    adapted = build_canonical_source_input(dag, path, dag.normalization)
+    token = next(token for token in _read_tokens(adapted)
+                 if token.kind is kind and token.value.upper() == value.upper())
+
+    assert token.lexeme.upper().replace(" ", "") == value.upper().replace(" ", "")
+    assert tuple(part.spelling for part in token.source_slices) == source_parts
+
+
+def test_free_form_trailing_hex_radix_maps_its_written_spelling():
+    path = "/src/trailing-hex-radix.f90"
+    _bundle, dag = _build_dag("integer :: iz\ndata iz /'abc'z/\nend\n",
+                              path, fixed_form=False)
+
+    adapted = build_canonical_source_input(dag, path, dag.normalization)
+    token = next(token for token in _read_tokens(adapted)
+                 if token.kind is TokenKind.HEX_LIT)
+
+    assert token.lexeme == "'abc'z"
+    assert "".join(part.spelling for part in token.source_slices) == "'abc'z"
+
+
 def test_nested_choices_keep_arm_identity_path_and_common_suffix_once():
     _bundle, dag = _build_dag(
         "#if OUTER\n#if INNER\nx=1\n#else\nx=2\n#endif\n"

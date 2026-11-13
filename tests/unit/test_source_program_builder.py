@@ -16,6 +16,7 @@ from src.hir.source_model import (
     SourceSequenceValue,
     SourceSyntaxClass,
     SourceNameSyntax,
+    SourceFieldValueChoice,
     SourceUnitBodySyntax,
     SourceActual,
     ActualKeywordToken,
@@ -47,6 +48,8 @@ from src.parser.production_values import (
     SyntaxNode,
     SyntaxScalar,
     SyntaxSequence,
+    SyntaxArm,
+    SyntaxChoice,
     SyntaxTokenValue,
 )
 from src.lexer.lexer import TokenKind
@@ -268,6 +271,198 @@ def test_native_member_array_ref_projects_keyword_actual_records():
     assert isinstance(keyword_actual.keyword, ActualKeywordToken)
     assert keyword_actual.keyword.spelling == "index"
     assert keyword_actual.keyword.origin is token_by_spelling["index"].origin
+
+
+def _native_name_node(token, bundle, source_path: str) -> SyntaxNode:
+    lexical = SyntaxTokenValue(
+        TokenKind.IDENTIFIER, token.spelling, token.spelling,
+        token.origin.source_span.start_line,
+        token.origin.source_span.start_column, source_path, bundle.source_id,
+        (SourceTokenSlice(token, 0, len(token.spelling)),))
+    return SyntaxNode(
+        SourceSyntaxClass.IDENTIFIER,
+        (SyntaxField("name", NativeSyntaxNameSyntax(lexical)),), (token,))
+
+
+def _native_choice_bundle(text: str):
+    source_path = "/src/native-choice.f90"
+    bundle = build_source_event_bundle(text, source_path, lambda *_: None, lambda *_: None)
+    dag = token_dag_from_source_bundle(bundle)
+    choices = [item for item in dag.items if isinstance(item, SourceChoice)]
+    assert len(choices) == 1
+    return source_path, bundle, dag, choices[0]
+
+
+def _native_choice(source_choice, values) -> SyntaxChoice:
+    return SyntaxChoice(
+        source_choice.continuation_key, source_choice.source_guard,
+        tuple(SyntaxArm(alt.arm_id, alt.guard, value)
+              for alt, value in zip(source_choice.alternatives, values)))
+
+
+def test_native_root_choice_preserves_source_arms_and_round_trips_checkpoint():
+    source_path, bundle, dag, source_choice = _native_choice_bundle(
+        "#if FEATURE\nleft\n#else\nright\n#endif\n")
+    tokens_by_spelling = {token.spelling: token for token in _tokens(dag.items)}
+    native_choice = _native_choice(source_choice, tuple(
+        _native_name_node(tokens_by_spelling[spelling], bundle, source_path)
+        for spelling in ("left", "right")))
+    program = build_source_program(NativeSyntaxProgram(
+        bundle.source_id, source_path, bundle.guard_domain,
+        (native_choice,)), bundle, dag)
+
+    root = program.files[0].root_items[0]
+    assert isinstance(root, SourceChoice)
+    assert root.continuation_key == source_choice.continuation_key
+    assert root.source_guard == source_choice.source_guard
+    assert tuple((arm.arm_id, arm.guard) for arm in root.alternatives) == tuple(
+        (arm.arm_id, arm.guard) for arm in source_choice.alternatives)
+    assert all(isinstance(item, SourceChild)
+               for arm in root.alternatives for item in arm.items)
+    for spelling, alternative in zip(("left", "right"), root.alternatives):
+        child = alternative.items[0]
+        assert isinstance(child, SourceChild)
+        identifier = next(node for node in program.nodes if node.node_id == child.node_id)
+        name = next(field.items[0] for field in identifier.fields
+                    if field.field_key == ("name",))
+        assert isinstance(name, SourceNameSyntax)
+        assert name.source_slices[0].token is tokens_by_spelling[spelling]
+    assert source_program_from_data(source_program_to_data(program)) == program
+
+
+def test_native_nested_root_choices_preserve_nested_token_dag_ownership():
+    source_path = "/src/native-nested-choice.f90"
+    text = ("#if OUTER\nouter_left\n#if INNER\nnested_left\n#else\n"
+            "nested_right\n#endif\n#else\nouter_right\n#endif\n")
+    bundle = build_source_event_bundle(text, source_path, lambda *_: None, lambda *_: None)
+    dag = token_dag_from_source_bundle(bundle)
+    outer = next(item for item in dag.items if isinstance(item, SourceChoice))
+    nested = next(item for item in outer.alternatives[0].items
+                  if isinstance(item, SourceChoice))
+    tokens = {token.spelling: token for token in _tokens(dag.items)}
+    nested_syntax = _native_choice(nested, tuple(
+        _native_name_node(tokens[name], bundle, source_path)
+        for name in ("nested_left", "nested_right")))
+    outer_syntax = _native_choice(outer, (
+        SyntaxSequence((_native_name_node(tokens["outer_left"], bundle, source_path),
+                        nested_syntax)),
+        _native_name_node(tokens["outer_right"], bundle, source_path),
+    ))
+    program = build_source_program(NativeSyntaxProgram(
+        bundle.source_id, source_path, bundle.guard_domain,
+        (outer_syntax,)), bundle, dag)
+
+    root = program.files[0].root_items[0]
+    assert isinstance(root, SourceChoice)
+    nested_source = next(item for item in root.alternatives[0].items
+                         if isinstance(item, SourceChoice))
+    assert nested_source.continuation_key == nested.continuation_key
+    assert tuple(arm.arm_id for arm in nested_source.alternatives) == tuple(
+        arm.arm_id for arm in nested.alternatives)
+    assert source_program_from_data(source_program_to_data(program)) == program
+
+
+def test_native_expression_field_child_choice_preserves_arms_and_round_trips():
+    source_path, bundle, dag, source_choice = _native_choice_bundle(
+        "base\n#if FEATURE\nleft\n#else\nright\n#endif\n")
+    tokens_by_spelling = {token.spelling: token for token in _tokens(dag.items)}
+    child_choice = _native_choice(source_choice, tuple(
+        _native_name_node(tokens_by_spelling[spelling], bundle, source_path)
+        for spelling in ("left", "right")))
+    base = _native_name_node(tokens_by_spelling["base"], bundle, source_path)
+    expression = SyntaxNode(
+        SourceSyntaxClass.BINARYOP,
+        (SyntaxField("op", SyntaxScalar("+")),
+         SyntaxField("left", base), SyntaxField("right", child_choice)),
+        (tokens_by_spelling["base"], tokens_by_spelling["left"],
+         tokens_by_spelling["right"]))
+    program = build_source_program(NativeSyntaxProgram(
+        bundle.source_id, source_path, bundle.guard_domain, (expression,)), bundle, dag)
+
+    root = program.files[0].root_items[0]
+    assert isinstance(root, SourceChild)
+    binary = next(node for node in program.nodes if node.node_id == root.node_id)
+    right = next(field for field in binary.fields if field.field_key == ("right",))
+    assert len(right.items) == 1 and isinstance(right.items[0], SourceChoice)
+    projected_choice = right.items[0]
+    assert projected_choice.continuation_key == source_choice.continuation_key
+    assert projected_choice.source_guard == source_choice.source_guard
+    assert tuple((arm.arm_id, arm.guard) for arm in projected_choice.alternatives) == tuple(
+        (arm.arm_id, arm.guard) for arm in source_choice.alternatives)
+    for spelling, alternative in zip(("left", "right"), projected_choice.alternatives):
+        child = alternative.items[0]
+        assert isinstance(child, SourceChild)
+        identifier = next(node for node in program.nodes if node.node_id == child.node_id)
+        name = next(field.items[0] for field in identifier.fields
+                    if field.field_key == ("name",))
+        assert isinstance(name, SourceNameSyntax)
+        assert name.source_slices[0].token is tokens_by_spelling[spelling]
+    assert source_program_from_data(source_program_to_data(program)) == program
+
+
+def test_native_expression_scalar_choice_projects_field_value_choice():
+    source_path, bundle, dag, source_choice = _native_choice_bundle(
+        "base\n#if FEATURE\nleft\n#else\nright\n#endif\n")
+    tokens_by_spelling = {token.spelling: token for token in _tokens(dag.items)}
+    base = _native_name_node(tokens_by_spelling["base"], bundle, source_path)
+    op_choice = _native_choice(
+        source_choice, (SyntaxScalar("+"), SyntaxScalar("-")))
+    expression = SyntaxNode(
+        SourceSyntaxClass.BINARYOP,
+        (SyntaxField("op", op_choice), SyntaxField("left", base),
+         SyntaxField("right", base)),
+        (tokens_by_spelling["base"], tokens_by_spelling["left"],
+         tokens_by_spelling["right"]))
+    program = build_source_program(NativeSyntaxProgram(
+        bundle.source_id, source_path, bundle.guard_domain, (expression,)), bundle, dag)
+
+    root = program.files[0].root_items[0]
+    assert isinstance(root, SourceChild)
+    binary = next(node for node in program.nodes if node.node_id == root.node_id)
+    op = next(field for field in binary.fields if field.field_key == ("op",))
+    assert len(op.items) == 1 and isinstance(op.items[0], SourceFieldValueChoice)
+    projected_choice = op.items[0]
+    assert projected_choice.continuation_key == source_choice.continuation_key
+    assert projected_choice.source_guard == source_choice.source_guard
+    assert tuple((arm.arm_id, arm.guard) for arm in projected_choice.alternatives) == tuple(
+        (arm.arm_id, arm.guard) for arm in source_choice.alternatives)
+    assert source_program_from_data(source_program_to_data(program)) == program
+
+
+def test_native_syntax_choice_rejects_wrong_source_domain():
+    from dataclasses import replace
+
+    source_path, bundle, dag, source_choice = _native_choice_bundle(
+        "#if FEATURE\nleft\n#else\nright\n#endif\n")
+    tokens_by_spelling = {token.spelling: token for token in _tokens(dag.items)}
+    native_choice = _native_choice(source_choice, tuple(
+        _native_name_node(tokens_by_spelling[spelling], bundle, source_path)
+        for spelling in ("left", "right")))
+    wrong_domain = replace(
+        native_choice, source_guard=GuardArena.from_snapshot(
+            bundle.guard_domain).false())
+
+    with pytest.raises(ValueError, match="no unique exact SourceTokenDAG choice owner"):
+        build_source_program(NativeSyntaxProgram(
+            bundle.source_id, source_path, bundle.guard_domain,
+            (wrong_domain,)), bundle, dag)
+
+
+def test_native_syntax_choice_rejects_ambiguous_token_dag_owner():
+    from dataclasses import replace
+
+    source_path, bundle, dag, source_choice = _native_choice_bundle(
+        "#if FEATURE\nleft\n#else\nright\n#endif\n")
+    tokens_by_spelling = {token.spelling: token for token in _tokens(dag.items)}
+    native_choice = _native_choice(source_choice, tuple(
+        _native_name_node(tokens_by_spelling[spelling], bundle, source_path)
+        for spelling in ("left", "right")))
+    ambiguous_dag = replace(dag, items=(*dag.items, source_choice))
+    arena = GuardArena.from_snapshot(bundle.guard_domain)
+
+    with pytest.raises(ValueError, match="no unique exact SourceTokenDAG choice owner"):
+        _native_syntax_values(
+            (native_choice,), ambiguous_dag, arena.true(), arena)
 
 
 def test_sourceprogram_registry_covers_every_parser_ast_dataclass_field():

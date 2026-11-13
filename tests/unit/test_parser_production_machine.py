@@ -817,3 +817,23 @@ def test_io_list_array_section_keeps_scalar_subscript_before_triplet(
     assert array_ref["indices"][1][1] is None
     if dimensions == 3:
         assert array_ref["indices"][2] == [None, None]
+
+
+def test_parenthesized_primary_parses_full_logical_expression() -> None:
+    from src.steps.step3_parse import parse_file
+
+    parsed = parse_file(
+        "program p\n"
+        "logical :: a,b\n"
+        "print *, (a .and. b) .eqv. .false.\n"
+        "end program p\n",
+        "parenthesized-logical-expression.f90",
+        True,
+    )
+
+    assert parsed["status"] == "ok"
+    expression = parsed["units"][0]["body"][1]["io_list"][0]
+    assert expression["__type__"] == "BinaryOp"
+    assert expression["op"] == ".EQV."
+    assert expression["left"]["__type__"] == "BinaryOp"
+    assert expression["left"]["op"] == ".AND."

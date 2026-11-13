@@ -1265,8 +1265,9 @@ def test_inquire_size_component_expression_has_exact_io_source_owner(tmp_path):
     from src.steps.step3_parse import _parse_file_worker
     result = _parse_file_worker(preproc)
     assert result["status"] == "ok", result.get("errors")
-    assert any(node["syntax_class"] == "MemberAccess"
-               for node in result["source_program"]["nodes"])
+    program = source_program_from_data(result["source_program"])
+    assert any(node.syntax_class is SourceSyntaxClass.MEMBERACCESS
+               for node in program.nodes)
 
 
 def test_step3_native_type_selector_keeps_exact_source_and_owner_field_ref(tmp_path):

@@ -3071,6 +3071,14 @@ def _parenthesized(
 ) -> SyntaxBuildValue:
     if type(value) is not SyntaxNode:
         return value
+    fields = list(value.fields)
+    marker_index = next((index for index, field in enumerate(fields)
+                         if field.key == "parenthesized"), None)
+    marker = SyntaxField("parenthesized", SyntaxScalar(True))
+    if marker_index is None:
+        fields.append(marker)
+    else:
+        fields[marker_index] = marker
     source_tokens = list(value.source_tokens)
     for token in (introducer, closing):
         if token is not None:
@@ -3079,7 +3087,7 @@ def _parenthesized(
                     source_tokens.append(part.token)
     return SyntaxNode(
         value.syntax_class,
-        value.fields + (SyntaxField("parenthesized", SyntaxScalar(True)),),
+        tuple(fields),
         tuple(source_tokens),
     )
 
@@ -3169,7 +3177,7 @@ def _kind_syntax(
 ) -> NoKindSuffix | NumericKindSuffix | NamedKindSuffix:
     if suffix is None:
         return NoKindSuffix()
-    separator = token.lexeme.rfind("_")
+    separator = token.lexeme.find("_")
     if separator < 0:
         raise ValueError("lexer value contains a kind suffix absent from its lexeme")
     suffix_token = SyntaxTokenValue.from_read_token_range(

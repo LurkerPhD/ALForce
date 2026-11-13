@@ -1068,6 +1068,10 @@ def test_character_length_kernel_preserves_positional_star_and_deferred_forms() 
     _, named_kind = parse_declaration("(kind=4,len=10)")
     assert named_kind.kind == 4
     assert named_kind.length == 10
+    _, inquiry = parse_declaration("(len=len(s))")
+    assert inquiry.length == 0
+    assert inquiry.length_name == "s"
+    assert inquiry.length_inquiry
 
 
 @pytest.mark.parametrize(
@@ -1087,11 +1091,6 @@ def test_character_length_kernel_preserves_positional_marker_forms(
     assert parser.errors == []
     assert declaration.length == expected_length
     assert declaration.length_deferred is expected_deferred
-
-    _, inquiry = parse_declaration("(len=len(s))")
-    assert inquiry.length == 0
-    assert inquiry.length_name == "s"
-    assert inquiry.length_inquiry
 
 
 def test_character_length_legacy_entry_wrappers_use_the_same_kernel() -> None:

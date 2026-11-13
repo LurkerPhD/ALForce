@@ -90,6 +90,21 @@ def _native_literal(text: str = "program p\ninteger :: x\nx = 3_8\nend program p
     return bundle, dag, guard, node, token
 
 
+@pytest.mark.parametrize(("source", "syntax_class", "native_fields"), [
+    ("program p\ninteger :: x(2)\nx = [1,2]\nend program p\n",
+     SourceSyntaxClass.ARRAYCONSTRUCTOR, ("values", "type_spec")),
+    ("program p\ninteger :: x(2), i\nx = [(i, i=1,2)]\nend program p\n",
+     SourceSyntaxClass.IMPLIEDDO, ("body", "var", "start", "end", "step")),
+])
+def test_native_constructor_syntax_uses_its_registered_source_fields(
+        source, syntax_class, native_fields):
+    program = _parse_source(source, "/src/native-constructor-schema.f90")
+
+    node = next(node for node in program.nodes
+                if node.syntax_class is syntax_class)
+    assert tuple(field.field_key[0] for field in node.fields) == native_fields
+
+
 @pytest.mark.parametrize(("type_spec", "field_key", "selector"), [
     ("INTEGER(4)", "kind_selector", "type_kind"),
     ("CHARACTER(LEN=5)", "length_selector", "character_length"),

@@ -1,7 +1,7 @@
 from copy import deepcopy
 from dataclasses import fields, is_dataclass
 
-from src.ast_nodes import Program, Subroutine
+from src.ast_nodes import Program, Subroutine, ast_node_to_dict
 from src.hir.source_event_builder import (
     build_source_event_bundle,
     build_source_event_file,
@@ -100,6 +100,30 @@ def test_in_unit_declaration_choice_keeps_shared_execution_suffix_once():
     assert type(choice.alternatives[0].items[0]).__name__ == "Declaration"
     assert type(choice.alternatives[1].items[0]).__name__ == "Declaration"
     assert type(shared_print).__name__ == "IoStatement"
+
+
+def test_ast_serialization_accepts_guarded_choice_slots_dataclass():
+    source = (
+        "program sample\n"
+        "integer :: x\n"
+        "#if FEATURE\nx = 1\n"
+        "#else\nx = 2\n#endif\n"
+        "print *, x\n"
+        "end program sample\n"
+    )
+    dag = token_dag_from_source_file(
+        build_source_event_file(source, "/src/guarded-choice-serialization.F90"))
+    program = parse_token_dag(
+        dag, source_path="/src/guarded-choice-serialization.F90",
+        free_format=True).items[0]
+
+    serialized = ast_node_to_dict(program)
+
+    guarded = next(item for item in serialized["body"]
+                   if item["__type__"] == "GuardedSyntaxChoice")
+    assert len(guarded["alternatives"]) == 2
+    assert [arm["items"][0]["__type__"] for arm in guarded["alternatives"]] == [
+        "Assignment", "Assignment"]
 
 
 def test_in_unit_executable_choice_and_common_statement_are_structurally_shared():

@@ -13,6 +13,7 @@ from src.hir.source_model import (
     SourceChoice,
     SourceMappingValue,
     SourceScalarValue,
+    SourceSequenceValue,
     SourceSyntaxClass,
     SourceUnitBodySyntax,
     SourceActual,
@@ -20,6 +21,11 @@ from src.hir.source_model import (
     ExpressionActual,
     NoActualKeyword,
     PercentValueActual,
+    SourceTokenSlice,
+    SourceLiteralKindSyntax,
+    SourceLiteralKindSite,
+    SourceLiteralKindForm,
+    NoSourceValue,
 )
 from src.hir.source_program_builder import (
     build_source_program,
@@ -27,6 +33,21 @@ from src.hir.source_program_builder import (
     source_program_to_data,
 )
 from src.parser.guarded import parse_token_dag
+from src.hir.guards import GuardArena
+from src.hir.source_program_builder import _native_syntax_values, _validate_syntax_value, _tokens
+from src.parser.production_values import (
+    NativeSyntaxProgram,
+    NumericKindSuffix,
+    ActualArgumentProductionResult,
+    SyntaxActualArgumentSequence,
+    SyntaxNameSyntax as NativeSyntaxNameSyntax,
+    SyntaxAbsent,
+    SyntaxField,
+    SyntaxNode,
+    SyntaxScalar,
+    SyntaxTokenValue,
+)
+from src.lexer.lexer import TokenKind
 
 
 def _parse_source(text: str, source_path: str, *, include_text: dict[str, str] | None = None):
@@ -39,6 +60,116 @@ def _parse_source(text: str, source_path: str, *, include_text: dict[str, str] |
     dag = token_dag_from_source_bundle(bundle)
     syntax = parse_token_dag(dag, source_path=source_path, free_format=True)
     return build_source_program(syntax, bundle, dag)
+
+
+def _native_literal(text: str = "program p\ninteger :: x\nx = 3_8\nend program p\n"):
+    bundle = build_source_event_bundle(text, "/src/native.f90", lambda *_: None, lambda *_: None)
+    dag = token_dag_from_source_bundle(bundle)
+    literal_token = next(token for token in _tokens(dag.items) if token.spelling == "3")
+    token = next(token for token in _tokens(dag.items) if token.spelling == "_8")
+    guard = GuardArena.from_snapshot(bundle.guard_domain).true()
+    suffix_slice = SourceTokenSlice(token, 1, 2)
+    suffix = SyntaxTokenValue(
+        TokenKind.INTEGER_LIT, "8", "8", token.origin.source_span.start_line,
+        token.origin.source_span.start_column + 1, "/src/native.f90",
+        bundle.source_id, (suffix_slice,))
+    node = SyntaxNode(
+        SourceSyntaxClass.LITERAL,
+        (SyntaxField("value", SyntaxScalar(3)),
+         SyntaxField("lit_type", SyntaxScalar("INTEGER")),
+         SyntaxField("kind_syntax", NumericKindSuffix(suffix))),
+        (literal_token, token))
+    return bundle, dag, guard, node, token
+
+
+def test_native_builder_visitor_preserves_exact_kind_origin_and_slice():
+    bundle, dag, guard, node, token = _native_literal()
+    program = build_source_program(NativeSyntaxProgram(
+        bundle.source_id, "/src/native.f90", bundle.guard_domain, (node,)), bundle, dag)
+    values, nodes = _native_syntax_values((node,), dag, guard, GuardArena.from_snapshot(bundle.guard_domain))
+
+    assert len(values) == len(nodes) == 1
+    assert program.nodes == nodes
+    assert source_program_from_data(source_program_to_data(program)) == program
+    kind_field = next(field for field in nodes[0].fields if field.field_key == ("kind_syntax",))
+    kind = kind_field.items[0]
+    assert isinstance(kind, SourceLiteralKindSyntax)
+    assert (kind.site, kind.form, kind.spelling) == (
+        SourceLiteralKindSite.SUFFIX, SourceLiteralKindForm.NUMERIC, "_8")
+    assert kind.source_slices == (
+        SourceTokenSlice(token, 0, 1), SourceTokenSlice(token, 1, 2))
+    assert kind.source_slices[0].token is token
+    assert nodes[0].origin is node.source_tokens[0].origin
+    assert kind.source_guard == guard
+
+
+def test_native_builder_visitor_rejects_foreign_source_token_slice():
+    bundle, dag, guard, node, _token = _native_literal()
+    foreign = next(token for token in _tokens(dag.items) if token.spelling == "_8")
+    from dataclasses import replace
+
+    foreign = replace(foreign)
+    foreign_suffix = SyntaxTokenValue(
+        TokenKind.INTEGER_LIT, "8", "8", 1, 1, "/src/native.f90",
+        bundle.source_id, (SourceTokenSlice(foreign, 1, 2),))
+    retargeted = SyntaxNode(node.syntax_class, (
+        SyntaxField("value", SyntaxScalar(3)),
+        SyntaxField("lit_type", SyntaxScalar("INTEGER")),
+        SyntaxField("kind_syntax", NumericKindSuffix(foreign_suffix))),
+        node.source_tokens)
+
+    with pytest.raises(ValueError, match="outside the supplied SourceTokenDAG"):
+        _native_syntax_values((retargeted,), dag, guard, GuardArena.from_snapshot(bundle.guard_domain))
+
+
+def test_native_literal_kind_rejects_guard_different_from_owner():
+    bundle, _dag, guard, _node, token = _native_literal()
+    arena = GuardArena.from_snapshot(bundle.guard_domain)
+    wrong_guard = arena.false()
+    value = SourceLiteralKindSyntax(
+        SourceLiteralKindSite.SUFFIX, SourceLiteralKindForm.NUMERIC, "_8",
+        (SourceTokenSlice(token, 0, 2),), NoSourceValue(), wrong_guard)
+
+    with pytest.raises(ValueError, match="owning syntax node"):
+        _validate_syntax_value(value, {}, arena, guard)
+
+
+def test_native_function_call_projects_typed_actual_without_ast_sidecars():
+    text = "program p\nresult = factory(input)\nend program p\n"
+    bundle = build_source_event_bundle(text, "/src/call.f90", lambda *_: None, lambda *_: None)
+    dag = token_dag_from_source_bundle(bundle)
+    tokens = tuple(_tokens(dag.items))
+    function_token = next(token for token in tokens if token.spelling == "factory")
+    argument_token = next(token for token in tokens if token.spelling == "input")
+    def name(token):
+        lexical = SyntaxTokenValue(
+            TokenKind.IDENTIFIER, token.spelling, token.spelling,
+            token.origin.source_span.start_line,
+            token.origin.source_span.start_column, "/src/call.f90",
+            bundle.source_id, (SourceTokenSlice(token, 0, len(token.spelling)),))
+        return NativeSyntaxNameSyntax(lexical)
+
+    expression = SyntaxNode(
+        SourceSyntaxClass.IDENTIFIER,
+        (SyntaxField("name", name(argument_token)),), (argument_token,))
+    function = SyntaxNode(
+        SourceSyntaxClass.FUNCTIONCALL,
+        (SyntaxField("name", name(function_token)),
+         SyntaxField("args", SyntaxActualArgumentSequence((
+             ActualArgumentProductionResult(expression, SyntaxAbsent(), False),)))),
+        (function_token, argument_token))
+    program = build_source_program(NativeSyntaxProgram(
+        bundle.source_id, "/src/call.f90", bundle.guard_domain, (function,)), bundle, dag)
+
+    function_node = next(node for node in program.nodes
+                         if node.syntax_class is SourceSyntaxClass.FUNCTIONCALL)
+    actual_field = next(field for field in function_node.fields
+                        if field.field_key == ("actuals",))
+    actuals = actual_field.items[0]
+    assert isinstance(actuals, SourceSequenceValue)
+    assert len(actuals.items) == 1
+    assert isinstance(actuals.items[0], SourceActual)
+    assert actuals.items[0].source_ordinal == 0
 
 
 def test_sourceprogram_registry_covers_every_parser_ast_dataclass_field():

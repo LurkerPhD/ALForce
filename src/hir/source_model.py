@@ -499,6 +499,121 @@ class SourceToken:
 
 
 @dataclass(frozen=True, slots=True)
+class SourceTokenSlice:
+    """An exact half-open character span in an original normalized token."""
+
+    token: SourceToken
+    start: int
+    end: int
+
+    def __post_init__(self) -> None:
+        if type(self.token) is not SourceToken:
+            raise TypeError("source token slice requires an original SourceToken")
+        if type(self.start) is not int or type(self.end) is not int:
+            raise TypeError("source token slice offsets must be integers")
+        if self.start < 0 or self.end <= self.start or self.end > len(self.token.spelling):
+            raise ValueError("source token slice is outside its original token")
+
+    @property
+    def spelling(self) -> str:
+        return self.token.spelling[self.start:self.end]
+
+
+@dataclass(frozen=True, slots=True)
+class SourceNameSyntax:
+    """A name spelling tied to its exact original token character spans."""
+
+    spelling: str
+    source_slices: tuple[SourceTokenSlice, ...]
+
+    def __post_init__(self) -> None:
+        if type(self.spelling) is not str or not self.spelling:
+            raise ValueError("source name spelling must be a non-empty string")
+        if type(self.source_slices) is not tuple or not self.source_slices or any(
+                type(part) is not SourceTokenSlice for part in self.source_slices):
+            raise TypeError("source name requires immutable exact token slices")
+        if _source_slice_spelling(self.source_slices) != self.spelling:
+            raise ValueError("source name slices do not spell the retained name")
+
+
+class SourceLiteralKindSite(Enum):
+    NONE = "none"
+    SUFFIX = "suffix"
+    CHARACTER_PREFIX = "character_prefix"
+
+
+class SourceLiteralKindForm(Enum):
+    NONE = "none"
+    NUMERIC = "numeric"
+    NAMED = "named"
+
+
+@dataclass(frozen=True, slots=True)
+class SourceLiteralKindSyntax:
+    """Literal KIND source form, preserving exact spelling and source guard.
+
+    `source_slices` cover the complete written kind component, including its
+    separating underscore. `name` retains the exact name subspan for named
+    forms. No resolved integer kind or literal value is copied here.
+    """
+
+    site: SourceLiteralKindSite
+    form: SourceLiteralKindForm
+    spelling: str
+    source_slices: tuple[SourceTokenSlice, ...]
+    name: SourceNameSyntax | NoSourceValue
+    source_guard: GuardID
+
+    def __post_init__(self) -> None:
+        if type(self.site) is not SourceLiteralKindSite:
+            raise TypeError("literal kind site must be registered")
+        if type(self.form) is not SourceLiteralKindForm:
+            raise TypeError("literal kind form must be registered")
+        if type(self.spelling) is not str:
+            raise TypeError("literal kind spelling must be a string")
+        if type(self.source_slices) is not tuple or any(
+                type(part) is not SourceTokenSlice for part in self.source_slices):
+            raise TypeError("literal kind requires immutable exact token slices")
+        if type(self.source_guard) is not GuardID:
+            raise TypeError("literal kind syntax requires its inherited source guard")
+
+        if self.site is SourceLiteralKindSite.NONE:
+            if (self.form is not SourceLiteralKindForm.NONE or self.spelling
+                    or self.source_slices or type(self.name) is not NoSourceValue):
+                raise ValueError("absent literal kind cannot retain a written component")
+            return
+
+        if self.site is SourceLiteralKindSite.SUFFIX:
+            if not self.spelling.startswith("_"):
+                raise ValueError("literal KIND suffix must include its leading underscore")
+        elif not self.spelling.endswith("_"):
+            raise ValueError("character KIND prefix must include its trailing underscore")
+        if (not self.source_slices
+                or _source_slice_spelling(self.source_slices) != self.spelling):
+            raise ValueError("literal kind slices do not spell the written component")
+
+        if self.form is SourceLiteralKindForm.NUMERIC:
+            digits = (self.spelling[1:] if self.site is SourceLiteralKindSite.SUFFIX
+                      else self.spelling[:-1])
+            if (not digits or any(digit not in "0123456789" for digit in digits)
+                    or type(self.name) is not NoSourceValue):
+                raise ValueError("numeric literal kind must contain only digits")
+            return
+        if self.form is not SourceLiteralKindForm.NAMED:
+            raise ValueError("written literal kind must be numeric or named")
+        if type(self.name) is not SourceNameSyntax:
+            raise TypeError("named literal kind requires source name syntax")
+        if self.site is SourceLiteralKindSite.SUFFIX:
+            expected_slices = _source_slice_after(self.source_slices, 1)
+            expected_name = self.spelling[1:]
+        else:
+            expected_slices = _source_slice_before(self.source_slices, 1)
+            expected_name = self.spelling[:-1]
+        if self.name.spelling != expected_name or self.name.source_slices != expected_slices:
+            raise ValueError("named literal kind does not match its exact source subspan")
+
+
+@dataclass(frozen=True, slots=True)
 class SourceChild:
     node_id: NodeID
 
@@ -632,11 +747,59 @@ class NoSourceValue:
     """Explicitly absent optional syntax payload."""
 
 
+def _source_slice_spelling(slices: tuple[SourceTokenSlice, ...]) -> str:
+    return "".join(part.spelling for part in slices)
+
+
+def _source_slice_after(
+    slices: tuple[SourceTokenSlice, ...], count: int,
+) -> tuple[SourceTokenSlice, ...]:
+    result: list[SourceTokenSlice] = []
+    remaining = count
+    for part in slices:
+        width = part.end - part.start
+        if remaining >= width:
+            remaining -= width
+            continue
+        start = part.start + remaining
+        remaining = 0
+        result.append(SourceTokenSlice(part.token, start, part.end))
+    if remaining:
+        raise ValueError("source slice component is shorter than its delimiter")
+    return tuple(result)
+
+
+def _source_slice_before(
+    slices: tuple[SourceTokenSlice, ...], count: int,
+) -> tuple[SourceTokenSlice, ...]:
+    total = sum(part.end - part.start for part in slices)
+    if count > total:
+        raise ValueError("source slice component is shorter than its delimiter")
+    return _source_slice_prefix(slices, total - count)
+
+
+def _source_slice_prefix(
+    slices: tuple[SourceTokenSlice, ...], count: int,
+) -> tuple[SourceTokenSlice, ...]:
+    result: list[SourceTokenSlice] = []
+    remaining = count
+    for part in slices:
+        if remaining <= 0:
+            break
+        width = min(part.end - part.start, remaining)
+        result.append(SourceTokenSlice(part.token, part.start, part.start + width))
+        remaining -= width
+    if remaining:
+        raise ValueError("source slice component is shorter than its delimiter")
+    return tuple(result)
+
+
 SourceSyntaxValue = (
     SourceToken | SourceChild | SourceChoice | SourceScalarValue
     | SourceSequenceValue | SourceMappingValue | NoSourceValue
     | SourceActual | SourceUnitBodySyntax | SourceFieldValueChoice
-    | SourceDummyArgument | SourceGuardedOrdinal
+    | SourceDummyArgument | SourceGuardedOrdinal | SourceNameSyntax
+    | SourceLiteralKindSyntax
 )
 
 SourceRootItem = SourceChild | SourceChoice

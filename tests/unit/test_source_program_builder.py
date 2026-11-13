@@ -1162,6 +1162,8 @@ def test_step3_native_expression_slots_link_exact_kind_syntax_and_shell_refs(tmp
     assert all(record["source"] == result["source_program"]["source_id"]["key"]
                for record in node_refs)
     assert not any(record.get("__type__") == "SyntaxChoice" for record in records)
+
+
     def native_ref_paths(value, path=()):
         if isinstance(value, list):
             for index, child in enumerate(value):
@@ -1219,6 +1221,46 @@ def test_step3_native_expression_slots_link_exact_kind_syntax_and_shell_refs(tmp
     with pytest.raises(ValueError, match="outside its SourceProgram"):
         validate_source_syntax_references(
             foreign_scope, result["source_program"], expected_native_refs)
+
+
+def test_inquire_size_component_expression_has_exact_io_source_owner(tmp_path):
+    from src.hir.source_event_builder import source_token_dag_from_data
+    from src.steps.step2_preproc import _build_preproc_file_record
+
+    source_path = tmp_path / "inquire-size-component.f90"
+    source_path.write_text(
+        "program p\n"
+        "  type box\n"
+        "    integer :: filesize\n"
+        "  end type box\n"
+        "  type(box) :: x\n"
+        "  inquire(unit=1, size=x%filesize)\n"
+        "end program p\n",
+        encoding="utf-8",
+    )
+    preproc = _build_preproc_file_record(
+        {"id": "inquire-size-component", "path": str(source_path), "flags": {}},
+        [], "gfortran")
+    dag = source_token_dag_from_data(preproc["source_token_dag"])
+    syntax = parse_token_dag(
+        dag, source_path=str(source_path), free_format=True)
+
+    def walk(value):
+        if is_dataclass(value):
+            yield value
+            for field in fields(value):
+                yield from walk(getattr(value, field.name))
+        elif isinstance(value, (list, tuple)):
+            for child in value:
+                yield from walk(child)
+
+    io = next(node for node in walk(syntax.items)
+              if type(node).__name__ == "IoStatement")
+    slots = [slot for slot in syntax.native_expression_slots
+             if slot.slot.owner is io and slot.slot.field_key == "size_var"]
+
+    assert len(slots) == 1
+    assert type(slots[0].slot.projected).__name__ == "MemberAccess"
 
 
 def test_step3_native_type_selector_keeps_exact_source_and_owner_field_ref(tmp_path):

@@ -334,6 +334,7 @@ def test_machine_applies_calls_returns_and_root_completion() -> None:
     assert completed.completed
     assert completed.stack is None
     assert completed.result == SyntaxScalar("final")
+    assert machine.project_completed_result(completed) == "final"
 
 
 def test_machine_applies_typed_production_continuations() -> None:

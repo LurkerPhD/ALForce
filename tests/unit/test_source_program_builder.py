@@ -1733,6 +1733,40 @@ def test_step3_character_length_selectors_keep_exact_owner_refs(tmp_path):
             expected_fields)
 
 
+def test_step3_type_component_selector_is_owned_by_type_member(tmp_path):
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import _parse_file_worker
+
+    source_path = tmp_path / "type-component-selector.f90"
+    source_path.write_text(
+        "module m\n"
+        "type :: t\n"
+        "character(len=10) :: x\n"
+        "end type t\n"
+        "end module m\n",
+        encoding="utf-8",
+    )
+    preproc = _build_preproc_file_record(
+        {"id": "type-component-selector", "path": str(source_path),
+         "flags": {}}, [], "gfortran")
+
+    result = _parse_file_worker(preproc)
+
+    assert result["status"] == "ok", result.get("errors")
+    program = source_program_from_data(result["source_program"])
+    member = next(node for node in program.nodes
+                  if node.syntax_class is SourceSyntaxClass.TYPEMEMBER
+                  and any(field.field_key == ("length_selector",)
+                          for field in node.fields))
+    selector = next(field.items[0] for field in member.fields
+                    if field.field_key == ("length_selector",))
+    assert isinstance(selector, SourceTypeSelectorSyntax)
+    assert selector.selector is SourceTypeSelectorKind.CHARACTER_LENGTH
+    assert tuple(part.token.spelling for part in selector.source_slices) == (
+        "(", "len", "=", ")")
+    assert selector.source_guard == member.source_guard
+
+
 def test_step3_guarded_character_length_selectors_keep_choice_arms(tmp_path):
     from src.steps.step2_preproc import _build_preproc_file_record
     from src.steps.step3_parse import _parse_file_worker

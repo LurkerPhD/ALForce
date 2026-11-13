@@ -132,6 +132,101 @@ class MachineScopeRef:
             raise ValueError("machine scope slot must be non-negative")
 
 
+class ParserScopeKind(Enum):
+    FILE = "file"
+    PROGRAM_UNIT = "program_unit"
+    INTERFACE_BODY = "interface_body"
+    DERIVED_TYPE = "derived_type"
+    CONSTRUCT = "construct"
+    BLOCK = "block"
+    ASSOCIATE = "associate"
+    SELECT_BRANCH = "select_branch"
+    IMPLIED_DO = "implied_do"
+
+
+@dataclass(frozen=True, slots=True)
+class ParserScopeRef:
+    source_scope: MachineScopeRef
+    slot: int
+
+    def __post_init__(self) -> None:
+        if type(self.source_scope) is not MachineScopeRef:
+            raise TypeError("parser scope reference requires a source scope")
+        if type(self.slot) is not int or self.slot < 0:
+            raise ValueError("parser scope slot must be non-negative")
+
+
+@dataclass(frozen=True, slots=True)
+class ParserScopeRecord:
+    reference: ParserScopeRef
+    kind: ParserScopeKind
+    owner_anchor: ActivationAnchor
+    parent: ParserScopeRef | None
+
+
+class ParserScopeTable:
+    """Intern grammar scopes by owner anchor and a flat parent reference."""
+
+    def __init__(self, source_scope: MachineScopeRef) -> None:
+        self.source_scope = source_scope
+        self._records: list[ParserScopeRecord] = []
+        self._by_identity: dict[
+            tuple[ParserScopeKind, ActivationAnchor, ParserScopeRef | None],
+            ParserScopeRef,
+        ] = {}
+
+    def intern(
+        self,
+        parent: ParserScopeRef | None,
+        kind: ParserScopeKind,
+        owner_anchor: ActivationAnchor,
+    ) -> ParserScopeRef:
+        if type(kind) is not ParserScopeKind:
+            raise TypeError("parser scope kind must be registered")
+        if type(owner_anchor) is not ActivationAnchor:
+            raise TypeError("parser scope requires its source owner anchor")
+        if owner_anchor.source_id != self.source_scope.source_id:
+            raise ValueError("parser scope owner belongs to a different source")
+        if parent is not None:
+            self.record(parent)
+        elif kind is not ParserScopeKind.FILE:
+            raise ValueError("root parser scope must be the file scope")
+        key = (kind, owner_anchor, parent)
+        existing = self._by_identity.get(key)
+        if existing is not None:
+            if self.record(existing) != ParserScopeRecord(
+                    existing, kind, owner_anchor, parent):
+                raise ValueError("parser scope identity key collision")
+            return existing
+        reference = ParserScopeRef(self.source_scope, len(self._records))
+        record = ParserScopeRecord(reference, kind, owner_anchor, parent)
+        self._records.append(record)
+        self._by_identity[key] = reference
+        return reference
+
+    def record(self, reference: ParserScopeRef) -> ParserScopeRecord:
+        if reference.source_scope != self.source_scope:
+            raise ValueError("parser scope belongs to a different source scope")
+        try:
+            record = self._records[reference.slot]
+        except IndexError as error:
+            raise ValueError("parser scope reference is not registered") from error
+        if record.reference != reference:
+            raise ValueError("parser scope reference does not match its record")
+        return record
+
+    def parent_chain(self, reference: ParserScopeRef) -> tuple[ParserScopeRef, ...]:
+        result: list[ParserScopeRef] = []
+        current: ParserScopeRef | None = reference
+        while current is not None:
+            result.append(current)
+            current = self.record(current).parent
+        return tuple(result)
+
+    def __len__(self) -> int:
+        return len(self._records)
+
+
 @dataclass(frozen=True, slots=True)
 class FrameRef:
     scope: MachineScopeRef
@@ -148,6 +243,7 @@ class FrameRef:
 class FrameIdentity:
     production: ProductionID
     activation: ActivationAnchor
+    lexical_scope: ParserScopeRef
     parent: FrameRef | None
     call_site: CallSiteID
     source_occurrence: tuple[str | int, ...]
@@ -157,6 +253,8 @@ class FrameIdentity:
             raise TypeError("frame production must be a registered ProductionID")
         if type(self.activation) is not ActivationAnchor:
             raise TypeError("frame activation must be source anchored")
+        if type(self.lexical_scope) is not ParserScopeRef:
+            raise TypeError("frame identity requires a parser lexical scope")
         if type(self.call_site) is not CallSiteID:
             raise TypeError("frame call site must be statically registered")
         if type(self.source_occurrence) is not tuple or any(
@@ -183,6 +281,8 @@ class FrameTable:
     def intern(self, identity: FrameIdentity) -> FrameRef:
         if identity.activation.source_id != self.scope.source_id:
             raise ValueError("frame activation belongs to a different source scope")
+        if identity.lexical_scope.source_scope != self.scope:
+            raise ValueError("frame lexical scope belongs to a different source")
         if identity.parent is not None and identity.parent.scope != self.scope:
             raise ValueError("frame parent belongs to a different source scope")
         existing = self._by_identity.get(identity)

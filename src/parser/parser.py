@@ -8034,6 +8034,19 @@ class FortranParser(_ExprMixin):
                 break
         return targets
 
+    @staticmethod
+    def _data_ast_dict(node_type: str, kind: NodeType, **fields: Any) -> dict:
+        """Build a tagged DATA expression dictionary with the AST base fields."""
+        return {
+            "__type__": node_type,
+            "node_type": kind.value,
+            "line": 0,
+            "col": 0,
+            "source_file": "",
+            "label": 0,
+            **fields,
+        }
+
     def _parse_data_array_ref(self, name: str) -> dict:
         """Parse ``name(idx...)`` DATA target (with optional substring suffix)."""
         self.advance()  # consume (
@@ -8054,8 +8067,9 @@ class FortranParser(_ExprMixin):
                                         TokenKind.DOUBLE_LIT):
                     hi_open = self.parse_literal()
                 elif self.peek().kind == TokenKind.IDENTIFIER:
-                    hi_open = {"__type__": "Identifier",
-                               "name": self.advance().value}
+                    hi_open = self._data_ast_dict(
+                        "Identifier", NodeType.IDENTIFIER,
+                        name=self.advance().value)
                 indices.append([None, hi_open])
                 if self.match(TokenKind.DELIMITER, ","):
                     self.advance()
@@ -8075,8 +8089,9 @@ class FortranParser(_ExprMixin):
                                             TokenKind.DOUBLE_LIT):
                         indices.append([val, self.parse_literal()])
                     elif self.peek().kind == TokenKind.IDENTIFIER:
-                        indices.append([val, {"__type__": "Identifier",
-                                              "name": self.advance().value}])
+                        indices.append([val, self._data_ast_dict(
+                            "Identifier", NodeType.IDENTIFIER,
+                            name=self.advance().value)])
                     else:
                         indices.append([val, None])
                 else:
@@ -8086,18 +8101,21 @@ class FortranParser(_ExprMixin):
                 # Colon range: id_lo:id_hi
                 if self.match(TokenKind.DELIMITER, ":"):
                     self.advance()
-                    id_node = {"__type__": "Identifier", "name": id_name}
+                    id_node = self._data_ast_dict(
+                        "Identifier", NodeType.IDENTIFIER, name=id_name)
                     if self.peek().kind in (TokenKind.INTEGER_LIT,
                                             TokenKind.REAL_LIT,
                                             TokenKind.DOUBLE_LIT):
                         indices.append([id_node, self.parse_literal()])
                     elif self.peek().kind == TokenKind.IDENTIFIER:
-                        indices.append([id_node, {"__type__": "Identifier",
-                                                  "name": self.advance().value}])
+                        indices.append([id_node, self._data_ast_dict(
+                            "Identifier", NodeType.IDENTIFIER,
+                            name=self.advance().value)])
                     else:
                         indices.append([id_node, None])
                 else:
-                    indices.append({"__type__": "Identifier", "name": id_name})
+                    indices.append(self._data_ast_dict(
+                        "Identifier", NodeType.IDENTIFIER, name=id_name))
             elif self.match(TokenKind.DELIMITER, ","):
                 self.advance()
                 continue
@@ -8106,7 +8124,8 @@ class FortranParser(_ExprMixin):
                 break
             else:
                 break
-        arr_ref = {"__type__": "ArrayRef", "name": name, "indices": indices}
+        arr_ref = self._data_ast_dict(
+            "ArrayRef", NodeType.ARRAY_REF, name=name, indices=indices)
         return self._parse_data_substring_suffix(arr_ref)
 
     def _parse_data_substring_suffix(self, arr_ref: Any) -> Any:
@@ -8130,14 +8149,14 @@ class FortranParser(_ExprMixin):
                                         TokenKind.IDENTIFIER):
                     hi = self.parse_literal() \
                         if self.peek().kind == TokenKind.INTEGER_LIT \
-                        else {"__type__": "Identifier",
-                              "name": self.advance().value}
+                        else self._data_ast_dict(
+                            "Identifier", NodeType.IDENTIFIER,
+                            name=self.advance().value)
                     if self.match(TokenKind.DELIMITER, ")"):
                         self.advance()
-                        return {"__type__": "SubstringRef",
-                                "target": arr_ref,
-                                "start": lo,
-                                "end": hi}
+                        return self._data_ast_dict(
+                            "SubstringRef", NodeType.ARRAY_REF,
+                            target=arr_ref, start=lo, end=hi)
         self.pos = saved_pos
         return arr_ref
 

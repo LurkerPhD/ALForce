@@ -10666,14 +10666,7 @@ class FortranParser(_ExprMixin):
                 # Function call as format: print func(args), items
                 self.pos = save_pos
                 expr = self.parse_expression()
-                # Serialize to JSON-compatible dict
-                io.fmt_expr = {
-                    "__type__": "FunctionCall",
-                    "name": getattr(expr, "name", fmt_name),
-                    "args": [{"__type__": "Identifier", "name": a.name} 
-                             if hasattr(a, "name") else {"__type__": "Literal", "value": a.value}
-                             for a in getattr(expr, "args", [])]
-                }
+                io.fmt_expr = self._io_expr_to_dict(expr)
                 io.fmt = getattr(expr, "name", fmt_name)
                 if self.match(TokenKind.DELIMITER, ","):
                     self.advance()

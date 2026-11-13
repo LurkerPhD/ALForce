@@ -746,8 +746,87 @@ def build_source_program(
         value: object, guard: GuardID, structural_path: tuple[str | int, ...],
         arm_path: tuple[SourceArmPathEntry, ...],
     ) -> SourceSyntaxValue | None:
+        nonlocal token_cursor
         matches = tuple(slot for slot in native_slots
                         if slot.slot.projected is value)
+        serialized_descendants: tuple[GuardedNativeExpressionSlot, ...] = ()
+        if not matches and isinstance(value, Mapping) and "__type__" in value:
+            # I/O expressions are serialized into tagged dictionaries on the
+            # legacy IoStatement AST. Recover their native slot by exact AST
+            # serialization plus the syntax node's source-token identity.
+            from src.ast_nodes import ast_node_to_dict
+
+            serialized_matches = tuple(
+                slot for slot in native_slots
+                if ast_node_to_dict(slot.slot.projected) == value)
+            if serialized_matches:
+                name = value.get("name")
+                if isinstance(name, str):
+                    origin = resolve_origin(value, None)
+                    serialized_matches = tuple(
+                        slot for slot in serialized_matches
+                        if isinstance(slot.slot.native_result, ExpressionProductionResult)
+                        and isinstance(slot.slot.native_result.expression, SyntaxNode)
+                        and any(field.key == "name"
+                                and isinstance(field.value, SyntaxNameSyntax)
+                                and field.value.token.source_slices
+                                and field.value.token.source_slices[0].token.origin == origin
+                                for field in slot.slot.native_result.expression.fields))
+                if len(serialized_matches) > 1:
+                    dag_token_indices = {
+                        id(token): index for index, token in enumerate(source_tokens)}
+
+                    def source_start(candidate: GuardedNativeExpressionSlot) -> int:
+                        if (candidate.outer_arm_path != arm_path
+                                or proof_arena.equivalent(candidate.outer_guard, guard)
+                                is not Proof.YES
+                                or proof_arena.equivalent(candidate.slot.active_guard, guard)
+                                is not Proof.YES
+                                or not isinstance(candidate.slot.native_result,
+                                                  ExpressionProductionResult)
+                                or not isinstance(candidate.slot.native_result.expression,
+                                                  SyntaxNode)):
+                            return len(source_tokens) + 1
+                        positions = [dag_token_indices[id(token)]
+                                     for token in candidate.slot.native_result.expression.source_tokens
+                                     if id(token) in dag_token_indices]
+                        return min((position for position in positions
+                                    if position >= token_cursor),
+                                   default=len(source_tokens) + 1)
+
+                    ordered_matches = sorted(serialized_matches, key=source_start)
+                    if (not ordered_matches
+                            or source_start(ordered_matches[0]) > len(source_tokens)
+                            or (len(ordered_matches) > 1
+                                and source_start(ordered_matches[0])
+                                == source_start(ordered_matches[1]))):
+                        raise ValueError(
+                            "serialized I/O expression has no unique source-token slot")
+                    serialized_matches = (ordered_matches[0],)
+                matches = serialized_matches
+                if matches:
+                    parent = matches[0].slot.projected
+                    descendants: set[int] = set()
+
+                    def collect_ast_descendants(item: object) -> None:
+                        if isinstance(item, ASTNode):
+                            if id(item) in descendants:
+                                return
+                            descendants.add(id(item))
+                            for field in fields(item):
+                                collect_ast_descendants(getattr(item, field.name))
+                        elif isinstance(item, (list, tuple)):
+                            for child in item:
+                                collect_ast_descendants(child)
+                        elif isinstance(item, Mapping):
+                            for child in item.values():
+                                collect_ast_descendants(child)
+
+                    collect_ast_descendants(parent)
+                    serialized_descendants = tuple(
+                        candidate for candidate in native_slots
+                        if candidate is not matches[0]
+                        and id(candidate.slot.projected) in descendants)
         if not matches:
             return None
         if len(matches) != 1:
@@ -786,6 +865,27 @@ def build_source_program(
             nodes[native_node.node_id] = native_node
         native_slot_values[id(slot)] = projected[0]
         consumed_native_slots.append(slot)
+        for descendant in serialized_descendants:
+            if descendant.outer_arm_path != arm_path:
+                raise ValueError(
+                    "serialized I/O expression child slot has a different arm path")
+            if (proof_arena.equivalent(descendant.outer_guard, guard) is not Proof.YES
+                    or proof_arena.equivalent(descendant.slot.active_guard, guard)
+                    is not Proof.YES):
+                raise ValueError(
+                    "serialized I/O expression child slot has a different guard")
+            if any(consumed is descendant for consumed in consumed_native_slots):
+                raise ValueError(
+                    "serialized I/O expression child slot was consumed more than once")
+            consumed_native_slots.append(descendant)
+        if isinstance(value, Mapping) and "__type__" in value \
+                and isinstance(slot.slot.native_result, ExpressionProductionResult):
+            nested_tokens = slot.slot.native_result.expression.source_tokens
+            dag_token_indices = {id(token): index for index, token in enumerate(source_tokens)}
+            covered_indices = [dag_token_indices[id(token)] for token in nested_tokens
+                               if id(token) in dag_token_indices]
+            if covered_indices:
+                token_cursor = max(token_cursor, max(covered_indices) + 1)
         if native_slot_sources is not None:
             native_slot_sources.append((slot, projected[0]))
         return projected[0]

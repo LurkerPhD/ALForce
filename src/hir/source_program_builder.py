@@ -785,7 +785,9 @@ def build_source_program(
                 guarded_slot = matches[0]
                 slot = guarded_slot.slot
                 expected_value: object
-                if field_name == "dimension":
+                if (field_name == "dimension"
+                        or field_name == "proc_param_dims"
+                        and type(owner).__name__ == "InterfaceBlock"):
                     if isinstance(slot.projected, Literal) and slot.projected.lit_type == "INTEGER":
                         expected_value = int(slot.projected.value)
                     elif isinstance(slot.projected, Identifier):
@@ -863,6 +865,11 @@ def build_source_program(
                 return SourceSequenceValue(tuple(
                     visit(child, (*path, index))
                     for index, child in enumerate(item)))
+            if isinstance(item, Mapping) and "__type__" not in item:
+                return SourceMappingValue(tuple(
+                    SourceMappingEntry(str(key), visit(
+                        child, (*path, str(key))))
+                    for key, child in item.items()))
             return syntax_value(item, guard, (*structural_path, *path),
                                 resolve_origin(owner, None), arm_path)
 

@@ -4329,7 +4329,7 @@ class FortranParser(_ExprMixin):
             # the head's dummy order (see ``proc_params``); a declaration
             # naming anything else (a local, or the FUNCTION's result) only
             # matches no head name and is ignored.
-            dummy_decl = self._parse_interface_dummy_decl()
+            dummy_decl = self._parse_interface_dummy_decl(iface, proc_name)
             if dummy_decl is not None:
                 self._record_interface_dummy_attrs(
                     iface, proc_name, dummy_decl[0], dummy_decl[1])
@@ -4446,7 +4446,8 @@ class FortranParser(_ExprMixin):
             return 0
         return 0
 
-    def _parse_interface_dummy_decl(self
+    def _parse_interface_dummy_decl(self, iface: InterfaceBlock,
+                                    proc_name: str
                                     ) -> Optional[Tuple[List[str], List[str],
                                                         str,
                                                         Dict[str, int],
@@ -4653,7 +4654,9 @@ class FortranParser(_ExprMixin):
                     _spec_pos = toks_start + k + 1
                     _after = self.pos
                     self.pos = _spec_pos
-                    dims[_name] = self._parse_var_dims()
+                    dims[_name] = self._parse_var_dims(
+                        owner=iface, field_key="proc_param_dims",
+                        field_path_prefix=(proc_name.lower(), _name))
                     self.pos = _after
                 elif dim_rank:
                     dims[_name] = [[":"] for _ in range(dim_rank)]
@@ -6465,7 +6468,8 @@ class FortranParser(_ExprMixin):
 
     def _read_dim_expr(
         self, owner: ASTNode | VariableInfo | None = None,
-        field_path: tuple[int, ...] = (),
+        field_path: tuple[str | int, ...] = (),
+        field_key: str = "dimension",
     ) -> Optional[Any]:
         """Parse a dimension bound expression.
 
@@ -6490,7 +6494,7 @@ class FortranParser(_ExprMixin):
         def bind_scalarized_expression() -> None:
             if owner is not None and field_path:
                 self._bind_native_expression_slot(
-                    expr, owner, "dimension", field_path)
+                    expr, owner, field_key, field_path)
 
         if isinstance(expr, Literal) and expr.lit_type == "INTEGER":
             bind_scalarized_expression()
@@ -6540,6 +6544,8 @@ class FortranParser(_ExprMixin):
 
     def _parse_var_dims(
         self, owner: ASTNode | VariableInfo | None = None,
+        *, field_key: str = "dimension",
+        field_path_prefix: tuple[str | int, ...] = (),
     ) -> list:
         """Parse ``(dim1, dim2, ...)`` after a variable or ``*len`` suffix."""
         # Each entry is one bound: an int literal, the assumed-size "*", the
@@ -6587,12 +6593,14 @@ class FortranParser(_ExprMixin):
                 dims.append([".."])
             else:
                 dim_index = len(dims)
-                bound = self._read_dim_expr(owner, (dim_index, 0))
+                bound = self._read_dim_expr(
+                    owner, (*field_path_prefix, dim_index, 0), field_key)
                 if bound is None:
                     break
                 if self.match(TokenKind.DELIMITER, ":"):
                     self.advance()
-                    upper = self._read_dim_expr(owner, (dim_index, 1))
+                    upper = self._read_dim_expr(
+                        owner, (*field_path_prefix, dim_index, 1), field_key)
                     dims.append([bound, upper if upper is not None else ":"])
                 else:
                     dims.append([bound])

@@ -15,6 +15,7 @@ from src.hir.source_model import (
     SourceScalarValue,
     SourceSequenceValue,
     SourceSyntaxClass,
+    SourceNodeKind,
     SourceNameSyntax,
     SourceFieldValueChoice,
     SourceUnitBodySyntax,
@@ -122,6 +123,30 @@ def test_parenthesized_member_array_ref_keeps_its_native_source_marker():
                 and any(field.field_key == ("parenthesized",) for field in node.fields))
     assert tuple(field.field_key[0] for field in node.fields) == (
         "target", "member", "indices", "keyword_args", "parenthesized")
+
+
+def test_typed_array_constructor_uses_a_closed_type_spec_node():
+    program = _parse_source(
+        "program p\n"
+        "character(:), allocatable :: z(:)\n"
+        "allocate(z, source=[character(0)::'a'])\n"
+        "end program p\n",
+        "/src/typed-array-constructor.f90",
+    )
+
+    constructor = next(node for node in program.nodes
+                       if node.syntax_class is SourceSyntaxClass.ARRAYCONSTRUCTOR)
+    type_spec_field = next(field for field in constructor.fields
+                           if field.field_key == ("type_spec",))
+    assert len(type_spec_field.items) == 1
+    type_spec_ref = type_spec_field.items[0]
+    assert isinstance(type_spec_ref, SourceChild)
+    type_spec = next(node for node in program.nodes
+                     if node.node_id == type_spec_ref.node_id)
+    assert type_spec.kind is SourceNodeKind.TYPE_SPECIFICATION
+    assert type_spec.syntax_class is SourceSyntaxClass.DECLARATION
+    assert tuple(field.field_key[0] for field in type_spec.fields) == (
+        "var_type", "kind", "kind_name")
 
 
 @pytest.mark.parametrize(("type_spec", "field_key", "selector"), [

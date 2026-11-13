@@ -150,6 +150,28 @@ class ReturnPortID(Enum):
     SELECTOR_VALUE = "selector_value"
 
 
+_CALL_SITE_RETURN_PORT = {
+    CallSiteID.ROOT: ReturnPortID.ROOT_RESULT,
+    CallSiteID.EXPRESSION_PRIMARY: ReturnPortID.EXPRESSION_PRIMARY,
+    CallSiteID.EXPRESSION_RHS: ReturnPortID.EXPRESSION_RHS,
+    CallSiteID.EXPRESSION_MEMBER: ReturnPortID.MEMBER_SUFFIX,
+    CallSiteID.EXPRESSION_SUBSTRING: ReturnPortID.SUBSTRING_SUFFIX,
+    CallSiteID.PRIMARY_PAREN_CONTENT: ReturnPortID.PAREN_EXPRESSION,
+    CallSiteID.PRIMARY_NAME_SUFFIX: ReturnPortID.NAME_SUFFIX,
+    CallSiteID.ARGUMENT_EXPRESSION: ReturnPortID.LIST_ITEM,
+    CallSiteID.EXPRESSION_LIST_ITEM: ReturnPortID.LIST_ITEM,
+    CallSiteID.ARRAY_CONSTRUCTOR_ITEM: ReturnPortID.LIST_ITEM,
+    CallSiteID.ARRAY_CONSTRUCTOR_TYPE: ReturnPortID.SELECTOR_VALUE,
+    CallSiteID.TYPE_KIND_SELECTOR: ReturnPortID.SELECTOR_VALUE,
+    CallSiteID.TYPE_CHARACTER_LENGTH: ReturnPortID.SELECTOR_VALUE,
+    CallSiteID.CHARACTER_LENGTH_VALUE: ReturnPortID.SELECTOR_VALUE,
+    CallSiteID.IMPLIED_DO_BODY_ITEM: ReturnPortID.LIST_ITEM,
+    CallSiteID.IMPLIED_DO_CONTROL: ReturnPortID.SELECTOR_VALUE,
+    CallSiteID.SELECTOR_EXPRESSION: ReturnPortID.SELECTOR_VALUE,
+    CallSiteID.LOOKAHEAD: ReturnPortID.SELECTOR_VALUE,
+}
+
+
 class LookaheadID(Enum):
     NEXT_TOKEN_KIND = "next_token_kind"
     NAME_FOLLOWED_BY_EQUALS = "name_followed_by_equals"
@@ -339,6 +361,8 @@ class CallProductionEffect:
             raise TypeError("production call requires a registered typed frame")
         if type(self.return_port) is not ReturnPortID:
             raise TypeError("production call requires a registered return port")
+        if self.child.identity.return_port is not self.return_port:
+            raise ValueError("production call return port disagrees with child frame identity")
 
 
 @dataclass(frozen=True, slots=True)
@@ -586,6 +610,7 @@ class FrameIdentity:
     parent: FrameRef | None
     call_site: CallSiteID
     source_occurrence: tuple[str | int, ...]
+    return_port: ReturnPortID = ReturnPortID.ROOT_RESULT
 
     def __post_init__(self) -> None:
         if type(self.production) is not ProductionID:
@@ -596,6 +621,12 @@ class FrameIdentity:
             raise TypeError("frame identity requires a parser lexical scope")
         if type(self.call_site) is not CallSiteID:
             raise TypeError("frame call site must be statically registered")
+        if type(self.return_port) is not ReturnPortID:
+            raise TypeError("frame return port must be statically registered")
+        if self.return_port is not _CALL_SITE_RETURN_PORT[self.call_site]:
+            raise ValueError("frame return port disagrees with its static call site")
+        if (self.call_site is CallSiteID.ROOT) != (self.parent is None):
+            raise ValueError("only root frames may omit a parent frame")
         if type(self.source_occurrence) is not tuple or any(
                 type(item) not in (str, int) for item in self.source_occurrence):
             raise TypeError("source occurrence identity must be a flat scalar tuple")
@@ -654,6 +685,126 @@ class FrameTable:
             chain.append(current)
             current = self.record(current).identity.parent
         return tuple(chain)
+
+    def __len__(self) -> int:
+        return len(self._records)
+
+
+@dataclass(frozen=True, slots=True)
+class MachineStackRef:
+    scope: MachineScopeRef
+    slot: int
+
+    def __post_init__(self) -> None:
+        if type(self.scope) is not MachineScopeRef:
+            raise TypeError("runtime stack reference requires a machine scope")
+        if type(self.slot) is not int or self.slot < 0:
+            raise ValueError("runtime stack slot must be non-negative")
+
+
+@dataclass(frozen=True, slots=True)
+class MachineStackRecord:
+    reference: MachineStackRef
+    frame: ProductionFrame
+    parent: MachineStackRef | None
+    return_port: ReturnPortID
+
+
+@dataclass(frozen=True, slots=True)
+class ProductionResume:
+    caller: MachineStackRef | None
+    return_port: ReturnPortID
+    value: SyntaxBuildValue
+
+    def __post_init__(self) -> None:
+        if self.caller is not None and type(self.caller) is not MachineStackRef:
+            raise TypeError("production resume caller must be a runtime stack reference")
+        if type(self.return_port) is not ReturnPortID:
+            raise TypeError("production resume requires a registered return port")
+        if (self.caller is None) != (self.return_port is ReturnPortID.ROOT_RESULT):
+            raise ValueError("root completion and root return port must agree")
+        if type(self.value) not in _SYNTAX_VALUE_TYPES:
+            raise TypeError("production resume requires a typed syntax value")
+
+
+class MachineStackTable:
+    """Intern immutable runtime frame states with O(1) parent references."""
+
+    def __init__(self, scope: MachineScopeRef, frame_table: FrameTable) -> None:
+        if type(scope) is not MachineScopeRef or type(frame_table) is not FrameTable:
+            raise TypeError("runtime stack requires its source scope and frame table")
+        if frame_table.scope != scope:
+            raise ValueError("runtime stack and frame table scopes differ")
+        self.scope = scope
+        self.frame_table = frame_table
+        self._records: list[MachineStackRecord] = []
+        self._by_state: dict[
+            tuple[ProductionFrame, MachineStackRef | None, ReturnPortID], MachineStackRef
+        ] = {}
+
+    def push(
+        self,
+        parent: MachineStackRef | None,
+        frame: ProductionFrame,
+    ) -> MachineStackRef:
+        if type(frame) not in (ExpressionFrame, PrimaryFrame):
+            raise TypeError("runtime stack accepts registered production frames only")
+        identity_ref = self.frame_table.intern(frame.identity)
+        if identity_ref.scope != self.scope:
+            raise ValueError("runtime frame belongs to a different source scope")
+        if parent is None:
+            if frame.identity.parent is not None:
+                raise ValueError("root runtime frame identity has a parent")
+            if frame.identity.return_port is not ReturnPortID.ROOT_RESULT:
+                raise ValueError("root runtime frame must use the root result port")
+        else:
+            parent_record = self.record(parent)
+            parent_identity = self.frame_table.intern(parent_record.frame.identity)
+            if frame.identity.parent != parent_identity:
+                raise ValueError("child runtime frame identity omits its active parent")
+        key = (frame, parent, frame.identity.return_port)
+        existing = self._by_state.get(key)
+        if existing is not None:
+            return existing
+        reference = MachineStackRef(self.scope, len(self._records))
+        record = MachineStackRecord(
+            reference, frame, parent, frame.identity.return_port)
+        self._records.append(record)
+        self._by_state[key] = reference
+        return reference
+
+    def update(self, reference: MachineStackRef, frame: ProductionFrame) -> MachineStackRef:
+        record = self.record(reference)
+        if type(frame) is not type(record.frame) or frame.identity != record.frame.identity:
+            raise ValueError("runtime frame update must retain its production activation")
+        return self.push(record.parent, frame)
+
+    def record(self, reference: MachineStackRef) -> MachineStackRecord:
+        if reference.scope != self.scope:
+            raise ValueError("runtime stack reference belongs to another source")
+        try:
+            record = self._records[reference.slot]
+        except IndexError as error:
+            raise ValueError("runtime stack reference is not registered") from error
+        if record.reference != reference:
+            raise ValueError("runtime stack reference does not match its record")
+        return record
+
+    def return_value(
+        self,
+        reference: MachineStackRef,
+        value: SyntaxBuildValue,
+    ) -> ProductionResume:
+        record = self.record(reference)
+        return ProductionResume(record.parent, record.return_port, value)
+
+    def parent_chain(self, reference: MachineStackRef) -> tuple[MachineStackRef, ...]:
+        result: list[MachineStackRef] = []
+        current: MachineStackRef | None = reference
+        while current is not None:
+            result.append(current)
+            current = self.record(current).parent
+        return tuple(result)
 
     def __len__(self) -> int:
         return len(self._records)

@@ -23,8 +23,11 @@ from src.parser.production_machine import (
     ProductionID,
     ReturnPortID,
     ScalarPredicateID,
+    SyntaxFieldPort,
     SyntaxScalar,
+    WriteSyntaxEffect,
 )
+from src.parser.production_values import SyntaxAbsent, SyntaxField, SyntaxNode
 
 
 def test_frame_interning_and_parent_walk_are_iterative_past_recursion_depth() -> None:
@@ -130,13 +133,27 @@ def test_expression_frames_and_effects_use_closed_typed_grammar_values() -> None
         SyntaxScalar(3), ScalarPredicateID.EQUAL, (3,)))
     tag_demand = NeedControlEffect(NeedSyntaxTag(
         SyntaxScalar("literal"), (SourceSyntaxClass.LITERAL,)))
+    owner = SyntaxNode(SourceSyntaxClass.BINARYOP, (
+        SyntaxField("left", SyntaxAbsent()),
+        SyntaxField("right", SyntaxAbsent()),
+        SyntaxField("op", SyntaxScalar("+")),
+    ))
 
     assert call.child is child
     assert isinstance(demand.demand, NeedScalarPredicate)
     assert demand.demand.predicate is ScalarPredicateID.EQUAL
     assert isinstance(tag_demand.demand, NeedSyntaxTag)
     assert tag_demand.demand.allowed_tags == (SourceSyntaxClass.LITERAL,)
+    write = WriteSyntaxEffect(
+        owner, SyntaxFieldPort(SourceSyntaxClass.BINARYOP, "left"), SyntaxScalar(4))
+
+    assert write.port.field_key == "left"
     with pytest.raises(TypeError, match="registered typed demand"):
         NeedControlEffect(lambda: True)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="registered source syntax classes"):
         NeedSyntaxTag(SyntaxScalar("literal"), ("Literal",))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="not registered"):
+        SyntaxFieldPort(SourceSyntaxClass.BINARYOP, "name")
+    with pytest.raises(ValueError, match="different owner class"):
+        WriteSyntaxEffect(
+            owner, SyntaxFieldPort(SourceSyntaxClass.LITERAL, "value"), SyntaxScalar(4))

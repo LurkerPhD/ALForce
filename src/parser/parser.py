@@ -3988,6 +3988,11 @@ class FortranParser(_ExprMixin):
         """
         selector_slot_start = len(getattr(self, "_native_type_selector_slots", ()))
         ret_type: Optional[str] = None
+        # F2018 R1527 makes the procedure-prefix a set: PURE / ELEMENTAL /
+        # RECURSIVE / IMPURE may precede the type-spec as well as follow it.
+        # Consume a leading prefix first so a later name such as DOUBLE is not
+        # mistaken for the start of a type declaration.
+        self._skip_func_prefixes()
         if self.peek().kind == TokenKind.KEYWORD \
                 and self.peek().value.upper() in _TYPE_KEYWORDS:
             ret_type = self._parse_interface_type_prefix()
@@ -4006,7 +4011,7 @@ class FortranParser(_ExprMixin):
         if kw not in ("FUNCTION", "SUBROUTINE"):
             return None, None
         self.advance()  # FUNCTION / SUBROUTINE
-        if self.peek().kind != TokenKind.IDENTIFIER:
+        if self.peek().kind not in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
             return None, None
         branch = self._normalized_branch_cursor()
         site_read = branch.peek() if branch is not None else self._production_cursor.peek()
@@ -4232,8 +4237,21 @@ class FortranParser(_ExprMixin):
                 if self.peek().kind == TokenKind.KEYWORD \
                         and self.peek().value.upper() in ("FUNCTION", "SUBROUTINE"):
                     self.advance()
+                    self.skip_to_eol()
+                    return
+                if self.peek().kind in (TokenKind.EOL, TokenKind.EOF):
+                    # A bare END is also a complete function/subroutine end
+                    # statement (F2018 R1532/R1533).
+                    self.skip_to_eol()
+                    return
+                # END TYPE / END ENUM close specification constructs inside
+                # an interface body; they do not terminate its procedure.
+                # Returning on END TYPE exposed the following TYPE(t) dummy
+                # declaration to the enclosing interface loop, where it was
+                # misread as a procedure type prefix and left an unowned
+                # selector slot (reduced from gap_dg_bind_c_dts_5).
                 self.skip_to_eol()
-                return
+                continue
             # A NESTED interface block inside this procedure's body::
             #
             #     module subroutine b(x, f)
@@ -7193,6 +7211,8 @@ class FortranParser(_ExprMixin):
         interface name so the type-resolution pass can look its result type
         up — this parser does not resolve USE-imported interfaces.
         """
+        selector_slots = getattr(self, "_native_type_selector_slots", None)
+        selector_slot_start = len(selector_slots) if selector_slots is not None else 0
         self.advance()  # PROCEDURE
         iface_name = ""
         decl_extra_attrs: List[str] = []
@@ -7233,6 +7253,10 @@ class FortranParser(_ExprMixin):
                            length=decl_length, length_expr=decl_length_expr,
                            attributes=[f"PROCEDURE({iface_name})"]
                            + decl_extra_attrs)
+        if selector_slots is not None:
+            for index in range(selector_slot_start, len(selector_slots)):
+                selector_slots[index] = replace(
+                    selector_slots[index], owner=decl)
         # proc-decl-attr-spec-list (F2018 R1514: POINTER / INTENT / OPTIONAL /
         # SAVE / ...) sits between the interface name and the ``::``.  It is
         # an attribute list, not a name list: reading it as names registered

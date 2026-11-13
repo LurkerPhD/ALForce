@@ -207,6 +207,33 @@ def test_print_format_function_call_dictionary_projects_typed_actuals():
     assert isinstance(argument.fields[0].items[0], SourceNameSyntax)
 
 
+def test_source_defined_cpp_macro_eliminates_only_proven_impossible_arm():
+    program = _parse_source(
+        "#define FEATURE\n"
+        "program p\n"
+        "integer x\n"
+        "#ifdef FEATURE\n"
+        "x = 1\n"
+        "#else\n"
+        "x = 2\n"
+        "#endif\n"
+        "print *, x\n"
+        "end program p\n",
+        "/src/source-defined-choice.F90",
+    )
+
+    unit = next(node for node in program.nodes
+                if node.syntax_class is SourceSyntaxClass.PROGRAM)
+    body = next(field.items[0] for field in unit.fields
+                if field.field_key == ("body",))
+    choice = next(item.child for item in body.source_order
+                  if isinstance(item.child, SourceChoice))
+    assert len(choice.alternatives) == 1
+    assignment = next(node for node in program.nodes
+                      if node.syntax_class is SourceSyntaxClass.ASSIGNMENT)
+    assert assignment.origin.source_span.start_line == 5
+
+
 def test_parenthesized_member_array_ref_keeps_its_native_source_marker():
     program = _parse_source(
         "program p\n"

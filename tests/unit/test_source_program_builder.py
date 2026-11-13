@@ -27,6 +27,9 @@ from src.hir.source_model import (
     SourceLiteralKindSyntax,
     SourceLiteralKindSite,
     SourceLiteralKindForm,
+    SourceTypeSelectorSyntax,
+    SourceTypeSelectorKind,
+    SourceTypeSelectorSiteSyntax,
     NoSourceValue,
 )
 from src.hir.source_program_builder import (
@@ -106,6 +109,26 @@ def test_native_builder_visitor_preserves_exact_kind_origin_and_slice():
     assert kind.source_slices[0].token is token
     assert nodes[0].origin is node.source_tokens[0].origin
     assert kind.source_guard == guard
+
+
+def test_ast_only_parser_result_cannot_be_promoted_to_canonical_source_program():
+    from src.lexer.lexer import FortranLexer
+    from src.parser.parser import FortranParser
+    from src.parser.production_values import ExpressionProductionResult
+
+    source_path = "/src/ast-only-native.f90"
+    bundle = build_source_event_bundle(
+        "3_8", source_path, lambda *_: None, lambda *_: None)
+    dag = token_dag_from_source_bundle(bundle)
+    parser = FortranParser(FortranLexer("3_8", source_path, free_format=True).tokenize(),
+                           source_path)
+    assert parser.parse_expression() is not None
+    native_result = parser._last_native_expression_result
+    assert type(native_result) is ExpressionProductionResult
+    with pytest.raises(ValueError, match="exact source token origin"):
+        build_source_program(NativeSyntaxProgram(
+            bundle.source_id, source_path, bundle.guard_domain,
+            (native_result.expression,)), bundle, dag)
 
 
 def test_native_builder_visitor_rejects_foreign_source_token_slice():
@@ -520,6 +543,32 @@ def test_sourceprogram_keeps_repeated_include_origin_identity():
     assert root_nodes[0].node_id != root_nodes[1].node_id
 
 
+def test_sourceprogram_repeated_include_literal_kind_slices_keep_expansion_identity():
+    from src.hir.source_model import SourceLiteralKindSyntax
+
+    program = _parse_source(
+        'program p\n#include "literal.inc"\n#include "literal.inc"\n'
+        'end program p\n',
+        "/src/repeated-kind.F90",
+        include_text={"literal.inc": "integer :: x=2_wp\n"},
+    )
+    kinds = [field.items[0] for node in program.nodes
+             if node.syntax_class is SourceSyntaxClass.LITERAL
+             for field in node.fields if field.field_key == ("kind_syntax",)
+             and field.items and isinstance(field.items[0], SourceLiteralKindSyntax)]
+    assert len(kinds) == 2
+    first, second = kinds
+    assert first.spelling == second.spelling == "_wp"
+    first_token = first.source_slices[0].token
+    second_token = second.source_slices[0].token
+    assert first_token.spelling == second_token.spelling == "_wp"
+    assert first_token.origin.file_id == second_token.origin.file_id
+    assert first_token.origin.source_span == second_token.origin.source_span
+    assert first_token is not second_token
+    assert first_token.origin.expansion_id != second_token.origin.expansion_id
+    assert source_program_from_data(source_program_to_data(program)) == program
+
+
 def test_sourceprogram_cross_file_choice_is_owned_by_conditional_source_file():
     program = _parse_source(
         '#if FEATURE\n#include "left.inc"\n#else\n#include "right.inc"\n#endif\n',
@@ -651,7 +700,7 @@ def test_call_actual_projection_owns_keyword_and_percent_value_syntax():
         expression = by_id[actual.value.expression_node]
         name_field = next(field for field in expression.fields
                           if field.field_key == ("name",))
-        return name_field.items[0].value
+        return name_field.items[0].spelling
     assert [identifier_name(actual) for actual in actuals] == [
         "first", "second", "fourth",
     ]
@@ -695,3 +744,1160 @@ def test_step3_publishes_typed_source_program_for_guarded_default_input(tmp_path
     assert result["source_program"]["record"] == "SourceProgram"
     decoded = source_program_from_data(result["source_program"])
     assert isinstance(decoded.files[0].root_items[0], SourceChoice)
+
+
+def test_step3_native_expression_slots_link_exact_kind_syntax_and_shell_refs(tmp_path):
+    from copy import deepcopy
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import (
+        _parse_file_worker, validate_source_syntax_references, freeze_data,
+    )
+
+    source_path = tmp_path / "native-kind.F90"
+    source_path.write_text(
+        "program p\ninteger, parameter :: wp=8, x=2_wp\nend program p\n",
+        encoding="utf-8",
+    )
+    preproc = _build_preproc_file_record(
+        {"id": "native-kind", "path": str(source_path), "flags": {}},
+        [], "gfortran")
+    result = _parse_file_worker(preproc)
+
+    assert result["status"] == "ok"
+    program = source_program_from_data(result["source_program"])
+    literal = next(node for node in program.nodes
+                   if node.syntax_class is SourceSyntaxClass.LITERAL
+                   and any(field.field_key == ("kind_syntax",)
+                           and isinstance(field.items[0], SourceLiteralKindSyntax)
+                           and field.items[0].spelling == "_wp"
+                           for field in node.fields))
+    kind = next(field.items[0] for field in literal.fields
+                if field.field_key == ("kind_syntax",))
+    assert isinstance(kind, SourceLiteralKindSyntax)
+    assert kind.form is SourceLiteralKindForm.NAMED
+    assert kind.spelling == "_wp"
+    assert tuple((part.token.spelling, part.start, part.end)
+                 for part in kind.source_slices) == (("_wp", 0, 1), ("_wp", 1, 3))
+
+    def walk(value):
+        if isinstance(value, dict):
+            yield value
+            for child in value.values():
+                yield from walk(child)
+        elif isinstance(value, list):
+            for child in value:
+                yield from walk(child)
+
+    records = list(walk(result["units"]))
+    node_refs = [record for record in records
+                 if record.get("record") == "SourceProgramNodeRef"]
+    assert node_refs
+    assert all(record["source"] == result["source_program"]["source_id"]["key"]
+               for record in node_refs)
+    assert not any(record.get("__type__") == "SyntaxChoice" for record in records)
+    def native_ref_paths(value, path=()):
+        if isinstance(value, list):
+            for index, child in enumerate(value):
+                yield from native_ref_paths(child, (*path, index))
+        elif isinstance(value, dict):
+            if value.get("record") == "SourceProgramNodeRef":
+                yield path, freeze_data(value["node_id"])
+            else:
+                for key, child in value.items():
+                    yield from native_ref_paths(child, (*path, key))
+
+    expected_native_refs = dict(native_ref_paths(result["units"]))
+    validate_source_syntax_references(
+        result["units"], result["source_program"], expected_native_refs)
+
+    malformed = deepcopy(result["units"])
+    bad_ref = next(record for record in walk(malformed)
+                   if record.get("record") == "SourceProgramNodeRef")
+    bad_ref["node_id"]["structural_path"] = ["retargeted"]
+    with pytest.raises(ValueError, match="unknown NodeID"):
+        validate_source_syntax_references(
+            malformed, result["source_program"], expected_native_refs)
+
+    other_node = next(node["node_id"] for node in result["source_program"]["nodes"]
+                      if freeze_data(node["node_id"]) not in expected_native_refs.values())
+    retargeted_existing = deepcopy(result["units"])
+    next(record for record in walk(retargeted_existing)
+         if record.get("record") == "SourceProgramNodeRef")["node_id"] = other_node
+    with pytest.raises(ValueError, match="not attached to its exact native expression field"):
+        validate_source_syntax_references(
+            retargeted_existing, result["source_program"], expected_native_refs)
+
+    misplaced = deepcopy(result["units"])
+    declaration_value = next(record for record in walk(misplaced)
+                             if record.get("__type__") == "VariableInfo"
+                             and isinstance(record.get("initial_value"), dict)
+                             and record["initial_value"].get("record")
+                             == "SourceProgramNodeRef")
+    declaration_value["name"], declaration_value["initial_value"] = (
+        declaration_value["initial_value"], declaration_value["name"])
+    with pytest.raises(ValueError, match="not attached to its exact native expression field"):
+        validate_source_syntax_references(
+            misplaced, result["source_program"], expected_native_refs)
+
+    unknown_record = deepcopy(result["units"])
+    next(record for record in walk(unknown_record)
+         if record.get("record") == "SourceProgramNodeRef")["record"] = "SourceProgramMysteryRef"
+    with pytest.raises(ValueError, match="unknown source syntax reference"):
+        validate_source_syntax_references(
+            unknown_record, result["source_program"], expected_native_refs)
+
+    foreign_scope = deepcopy(result["units"])
+    next(record for record in walk(foreign_scope)
+         if record.get("record") == "SourceProgramNodeRef")["source"] = ["foreign"]
+    with pytest.raises(ValueError, match="outside its SourceProgram"):
+        validate_source_syntax_references(
+            foreign_scope, result["source_program"], expected_native_refs)
+
+
+def test_step3_native_type_selector_keeps_exact_source_and_owner_field_ref(tmp_path):
+    from copy import deepcopy
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import _parse_file_worker, validate_source_syntax_references, freeze_data
+
+    source_path = tmp_path / "type-selector.F90"
+    source_path.write_text(
+        "program p\ninteger(kind=8) :: x\nend program p\n", encoding="utf-8")
+    preproc = _build_preproc_file_record(
+        {"id": "type-selector", "path": str(source_path), "flags": {}},
+        [], "gfortran")
+    result = _parse_file_worker(preproc)
+
+    assert result["status"] == "ok"
+    program = source_program_from_data(result["source_program"])
+    declaration = next(node for node in program.nodes
+                       if node.syntax_class is SourceSyntaxClass.DECLARATION
+                       and any(field.field_key == ("kind_selector",)
+                               for field in node.fields))
+    selector = next(field.items[0] for field in declaration.fields
+                    if field.field_key == ("kind_selector",))
+    assert isinstance(selector, SourceTypeSelectorSyntax)
+    assert selector.selector is SourceTypeSelectorKind.TYPE_KIND
+    assert tuple(part.token.spelling for part in selector.source_slices) == (
+        "(", "kind", "=", ")")
+    assert isinstance(selector.expression, SourceChild)
+    assert selector.source_guard == declaration.source_guard
+
+    def walk(value, path=()):
+        if isinstance(value, dict):
+            if value.get("record") in (
+                    "SourceProgramFieldRef", "SourceProgramNodeRef"):
+                yield path, value
+            for key, child in value.items():
+                yield from walk(child, (*path, key))
+        elif isinstance(value, list):
+            for index, child in enumerate(value):
+                yield from walk(child, (*path, index))
+
+    shell_field_refs = list(walk(result["units"]))
+    assert len(shell_field_refs) == 1
+    field_path, reference = shell_field_refs[0]
+    expected = {field_path: (freeze_data(reference["node_id"]),
+                             freeze_data(reference["field_key"]))}
+    validate_source_syntax_references(
+        result["units"], result["source_program"], {}, expected)
+
+    misplaced = deepcopy(result["units"])
+    declaration_shell = next(item for item in walk(misplaced)
+                             if item[1].get("record") == "SourceProgramFieldRef")[0]
+    # Rebuild the reference under a different Declaration field.
+    path = list(declaration_shell)
+    assert path[-1] == "kind_expr"
+    path[-1] = "kind"
+    target = misplaced
+    for component in path[:-1]:
+        target = target[component]
+    target[path[-1]] = target.pop("kind_expr")
+    with pytest.raises(ValueError, match="not attached to its exact selector owner"):
+        validate_source_syntax_references(
+            misplaced, result["source_program"], {}, expected)
+
+
+def test_step3_guarded_type_selector_keeps_all_choice_arms_and_source_tokens(tmp_path):
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import _parse_file_worker
+
+    source_path = tmp_path / "guarded-type-selector.F90"
+    source_path.write_text(
+        "#if A\n#define V 4\n#else\n#define V 8\n#endif\n"
+        "program p\nreal(kind=V) :: x\nend program p\n",
+        encoding="utf-8",
+    )
+    preproc = _build_preproc_file_record(
+        {"id": "guarded-type-selector", "path": str(source_path), "flags": {}},
+        [], "gfortran")
+    result = _parse_file_worker(preproc)
+
+    assert result["status"] == "ok"
+    program = source_program_from_data(result["source_program"])
+    declaration = next(node for node in program.nodes
+                       if node.syntax_class is SourceSyntaxClass.DECLARATION
+                       and any(field.field_key == ("kind_selector",)
+                               for field in node.fields))
+    selector = next(field.items[0] for field in declaration.fields
+                    if field.field_key == ("kind_selector",))
+    assert isinstance(selector, SourceTypeSelectorSyntax)
+    assert isinstance(selector.expression, SourceChoice)
+    assert len(selector.expression.alternatives) == 2
+    assert len({arm.arm_id for arm in selector.expression.alternatives}) == 2
+    assert all(arm.items and isinstance(arm.items[0], SourceChild)
+               for arm in selector.expression.alternatives)
+    assert all(arm.guard != selector.source_guard
+               for arm in selector.expression.alternatives)
+
+    def walk(value):
+        if isinstance(value, dict):
+            yield value
+            for child in value.values():
+                yield from walk(child)
+        elif isinstance(value, list):
+            for child in value:
+                yield from walk(child)
+
+    shell = list(walk(result["units"]))
+    assert sum(item.get("record") == "SourceProgramFieldRef" for item in shell) == 1
+    assert not any(item.get("__type__") == "SyntaxChoice" for item in shell)
+
+    from dataclasses import replace
+    from src.hir.semantic_values import NodeID
+    from src.hir.source_model import (
+        SourceTokenSlice,
+    )
+    from src.hir.source_program_builder import validate_source_program
+    foreign_bundle = build_source_event_bundle(
+        "program q\ninteger :: y\nend\n", str(tmp_path / "foreign.F90"),
+        lambda _name, _path: None, lambda _path: "")
+    foreign_token = next(_tokens(token_dag_from_source_bundle(foreign_bundle).items))
+    declaration_index = program.nodes.index(declaration)
+
+    def with_selector(updated_selector):
+        updated_nodes = list(program.nodes)
+        node = updated_nodes[declaration_index]
+        updated_fields = tuple(
+            replace(field, items=(updated_selector,))
+            if field.field_key == ("kind_selector",) else field
+            for field in node.fields)
+        updated_nodes[declaration_index] = replace(node, fields=updated_fields)
+        return replace(program, nodes=tuple(updated_nodes))
+
+    unknown_child = replace(
+        selector,
+        expression=SourceChild(NodeID(
+            selector.source_slices[0].token.origin, ("missing-selector-child",))))
+    with pytest.raises(ValueError, match="missing node"):
+        validate_source_program(with_selector(unknown_child), program.guard_domain)
+
+    foreign_slice = replace(
+        selector,
+        source_slices=(SourceTokenSlice(
+            foreign_token, 0, len(foreign_token.spelling)), *selector.source_slices[1:]))
+    with pytest.raises(ValueError, match="independent source provenance"):
+        validate_source_program(with_selector(foreign_slice), program.guard_domain)
+
+    wrong_choice = replace(
+        selector.expression,
+        source_guard=selector.expression.alternatives[0].guard)
+    wrong_nested_guard = replace(selector, expression=wrong_choice)
+    with pytest.raises(ValueError, match="source guard differs"):
+        validate_source_program(with_selector(wrong_nested_guard), program.guard_domain)
+
+
+def test_step3_split_kind_selector_equals_choice_preserves_exact_arms(tmp_path):
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import _parse_file_worker
+
+    source_path = tmp_path / "split-kind-selector.F90"
+    source_path.write_text(
+        "program p\nreal(kind &\n#if A\n= &\n#else\n= &\n#endif\n"
+        "8) :: x\nend program p\n", encoding="utf-8")
+    preproc = _build_preproc_file_record(
+        {"id": "split-kind-selector", "path": str(source_path), "flags": {}},
+        [], "gfortran")
+    result = _parse_file_worker(preproc)
+
+    assert result["status"] == "ok"
+    program = source_program_from_data(result["source_program"])
+    declaration = next(node for node in program.nodes
+                       if node.syntax_class is SourceSyntaxClass.DECLARATION
+                       and any(field.field_key == ("kind_selector",)
+                               for field in node.fields))
+    selector = next(field.items[0] for field in declaration.fields
+                    if field.field_key == ("kind_selector",))
+    assert isinstance(selector, SourceTypeSelectorSyntax)
+    assert isinstance(selector.syntax, SourceSequenceValue)
+    choice = next(item for item in selector.syntax.items
+                  if isinstance(item, SourceFieldValueChoice))
+    assert len(choice.alternatives) == 2
+    assert tuple(arm.source_tokens[0].spelling for arm in choice.alternatives) == (
+        "=", "=")
+    assert choice.alternatives[0].arm_id != choice.alternatives[1].arm_id
+    assert all(arm.guard != selector.source_guard for arm in choice.alternatives)
+    assert tuple(item.spelling for item in selector.source_slices) == (
+        "(", "kind", "=", "=", ")")
+    def walk(value):
+        if isinstance(value, dict):
+            yield value
+            for child in value.values():
+                yield from walk(child)
+        elif isinstance(value, list):
+            for child in value:
+                yield from walk(child)
+    assert any(record.get("record") == "SourceProgramFieldRef"
+               for record in walk(result["units"]))
+
+
+def test_step3_interface_type_selectors_use_exact_procedure_token_anchors(tmp_path):
+    from copy import deepcopy
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import (
+        _parse_file_worker, validate_source_syntax_references, freeze_data,
+    )
+
+    source_path = tmp_path / "interface-type-selectors.F90"
+    source_path.write_text(
+        "program p\ninterface\nreal(kind=8) function f(x)\n"
+        "integer :: x\nend function f\n"
+        "real(kind=4) function g(x)\ninteger :: x\nend function g\n"
+        "end interface\nend program p\n", encoding="utf-8")
+    preproc = _build_preproc_file_record(
+        {"id": "interface-type-selectors", "path": str(source_path), "flags": {}},
+        [], "gfortran")
+    result = _parse_file_worker(preproc)
+    assert result["status"] == "ok"
+
+    program = source_program_from_data(result["source_program"])
+    interface = next(node for node in program.nodes
+                     if node.syntax_class is SourceSyntaxClass.INTERFACEBLOCK
+                     and any(field.field_key == ("proc_return_kind_selectors",)
+                             for field in node.fields))
+    sites = next(field.items[0] for field in interface.fields
+                 if field.field_key == ("proc_return_kind_selectors",))
+    assert isinstance(sites, SourceSequenceValue)
+    assert len(sites.items) == 2
+    assert all(isinstance(site, SourceTypeSelectorSiteSyntax)
+               for site in sites.items)
+    site_anchors = [site.site_anchor for site in sites.items]
+    assert len({tuple((part.token.origin, part.start, part.end)
+                      for part in anchor.source_slices)
+                for anchor in site_anchors}) == 2
+
+    def refs(value, path=()):
+        if isinstance(value, dict):
+            if value.get("record") == "SourceProgramTypeSelectorSiteRef":
+                yield path, value
+            for key, child in value.items():
+                yield from refs(child, (*path, key))
+        elif isinstance(value, list):
+            for index, child in enumerate(value):
+                yield from refs(child, (*path, index))
+
+    refs_by_path = list(refs(result["units"]))
+    assert len(refs_by_path) == 2
+    expected = {
+        path: (freeze_data(ref["node_id"]), freeze_data(ref["field_key"]),
+               freeze_data(ref["site_anchor"]))
+        for path, ref in refs_by_path
+    }
+    validate_source_syntax_references(
+        result["units"], result["source_program"], {}, {}, expected)
+
+    retargeted = deepcopy(result["units"])
+    bad_refs = [ref for _path, ref in refs(retargeted)]
+    bad_refs[0]["site_anchor"], bad_refs[1]["site_anchor"] = (
+        bad_refs[1]["site_anchor"], bad_refs[0]["site_anchor"])
+    with pytest.raises(ValueError, match="wrong owner anchor"):
+        validate_source_syntax_references(
+            retargeted, result["source_program"], {}, {}, expected)
+
+    same_spelling_other_token = deepcopy(result["units"])
+    same_spelling_refs = [ref for _path, ref in refs(same_spelling_other_token)]
+    assert same_spelling_refs[0]["site_anchor"]["spelling"] == "f"
+    same_spelling_refs[0]["site_anchor"]["source_slices"][0]["token"]\
+        ["origin"]["source_span"]["start_line"] = 5
+    with pytest.raises(ValueError, match="site anchor is absent"):
+        validate_source_syntax_references(
+            same_spelling_other_token, result["source_program"], {}, {}, expected)
+
+    wrong_field = deepcopy(result["units"])
+    next(ref for _path, ref in refs(wrong_field))["field_key"] = ["return_kind_selector"]
+    with pytest.raises(ValueError, match="invalid schema"):
+        validate_source_syntax_references(
+            wrong_field, result["source_program"], {}, {}, expected)
+
+
+def test_step3_function_return_kind_selector_is_owner_bound(tmp_path):
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import _parse_file_worker
+
+    source_path = tmp_path / "function-return-kind.F90"
+    source_path.write_text(
+        "real(kind=8) function f(x)\ninteger :: x\nf=x\nend function f\n",
+        encoding="utf-8")
+    preproc = _build_preproc_file_record(
+        {"id": "function-return-kind", "path": str(source_path), "flags": {}},
+        [], "gfortran")
+    result = _parse_file_worker(preproc)
+    assert result["status"] == "ok"
+    program = source_program_from_data(result["source_program"])
+    function = next(node for node in program.nodes
+                    if node.syntax_class is SourceSyntaxClass.FUNCTION
+                    and any(field.field_key == ("return_kind_selector",)
+                            for field in node.fields))
+    selector = next(field.items[0] for field in function.fields
+                    if field.field_key == ("return_kind_selector",))
+    assert isinstance(selector, SourceTypeSelectorSyntax)
+    assert selector.selector is SourceTypeSelectorKind.TYPE_KIND
+    assert selector.source_guard == function.source_guard
+    def walk(value):
+        if isinstance(value, dict):
+            yield value
+            for child in value.values():
+                yield from walk(child)
+        elif isinstance(value, list):
+            for child in value:
+                yield from walk(child)
+    field_refs = [record for unit in result["units"] for record in walk(unit)
+                  if record.get("record") == "SourceProgramFieldRef"]
+    assert len(field_refs) == 1
+    assert field_refs[0]["field_key"] == ["return_kind_selector"]
+
+
+def test_step3_character_length_selectors_keep_exact_owner_refs(tmp_path):
+    from copy import deepcopy
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import _parse_file_worker, validate_source_syntax_references, freeze_data
+
+    source_path = tmp_path / "character-length-selector.F90"
+    source_path.write_text(
+        "program p\ncharacter(len=8) :: x\nend program p\n"
+        "character(len=4) function f()\nf='abcd'\nend function f\n",
+        encoding="utf-8")
+    preproc = _build_preproc_file_record(
+        {"id": "character-length-selector", "path": str(source_path), "flags": {}},
+        [], "gfortran")
+    result = _parse_file_worker(preproc)
+    assert result["status"] == "ok", result.get("errors")
+
+    program = source_program_from_data(result["source_program"])
+    selector_nodes = [node for node in program.nodes
+                      if any(field.field_key in (
+                          ("length_selector",), ("return_length_selector",))
+                             for field in node.fields)]
+    declaration = next(node for node in selector_nodes
+                       if node.syntax_class is SourceSyntaxClass.DECLARATION)
+    function = next(node for node in selector_nodes
+                    if node.syntax_class is SourceSyntaxClass.FUNCTION)
+    for node, field_key in ((declaration, ("length_selector",)),
+                            (function, ("return_length_selector",))):
+        selector = next(field.items[0] for field in node.fields
+                        if field.field_key == field_key)
+        assert isinstance(selector, SourceTypeSelectorSyntax)
+        assert selector.selector is SourceTypeSelectorKind.CHARACTER_LENGTH
+        assert selector.source_guard == node.source_guard
+        assert tuple(part.token.spelling for part in selector.source_slices) == (
+            "(", "len", "=", ")")
+
+    def walk(value, path=()):
+        if isinstance(value, dict):
+            if value.get("record") in (
+                    "SourceProgramFieldRef", "SourceProgramNodeRef"):
+                yield path, value
+            for key, child in value.items():
+                yield from walk(child, (*path, key))
+        elif isinstance(value, list):
+            for index, child in enumerate(value):
+                yield from walk(child, (*path, index))
+
+    references = list(walk(result["units"]))
+    field_references = [(path, reference) for path, reference in references
+                        if reference["record"] == "SourceProgramFieldRef"]
+    node_references = [(path, reference) for path, reference in references
+                       if reference["record"] == "SourceProgramNodeRef"]
+    assert len(field_references) == 2
+    expected_fields = {path: (freeze_data(reference["node_id"]),
+                              freeze_data(reference["field_key"]))
+                       for path, reference in field_references}
+    expected_nodes = {path: freeze_data(reference["node_id"])
+                      for path, reference in node_references}
+    validate_source_syntax_references(
+        result["units"], result["source_program"], expected_nodes, expected_fields)
+    assert {tuple(reference["field_key"]) for _path, reference in field_references} == {
+        ("length_selector",), ("return_length_selector",)}
+    return_length_path, _return_length_ref = next(
+        (path, reference) for path, reference in field_references
+        if reference["field_key"] == ["return_length_selector"])
+    wrong_owner_field = deepcopy(result["units"])
+    target = wrong_owner_field
+    for component in return_length_path[:-1]:
+        target = target[component]
+    target[return_length_path[-1]]["field_key"] = ["name"]
+    with pytest.raises(ValueError, match="exact selector owner"):
+        validate_source_syntax_references(
+            wrong_owner_field, result["source_program"], expected_nodes,
+            expected_fields)
+
+
+def test_step3_guarded_character_length_selectors_keep_choice_arms(tmp_path):
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import _parse_file_worker
+
+    source_path = tmp_path / "guarded-character-length.F90"
+    source_path.write_text(
+        "program p\n#if A\ncharacter(len=8) :: x\n#else\n"
+        "character(len=4) :: x\n#endif\nend program p\n",
+        encoding="utf-8")
+    preproc = _build_preproc_file_record(
+        {"id": "guarded-character-length", "path": str(source_path), "flags": {}},
+        [], "gfortran")
+    result = _parse_file_worker(preproc)
+    assert result["status"] == "ok", result.get("errors")
+
+    program = source_program_from_data(result["source_program"])
+    declarations = [node for node in program.nodes
+                    if node.syntax_class is SourceSyntaxClass.DECLARATION
+                    and any(field.field_key == ("length_selector",)
+                            for field in node.fields)]
+    assert len(declarations) == 2
+    selectors = [next(field.items[0] for field in node.fields
+                      if field.field_key == ("length_selector",))
+                 for node in declarations]
+    assert all(isinstance(selector, SourceTypeSelectorSyntax)
+               for selector in selectors)
+    assert all(selector.selector is SourceTypeSelectorKind.CHARACTER_LENGTH
+               and selector.source_guard == declaration.source_guard
+               and tuple(part.token.spelling for part in selector.source_slices)
+               == ("(", "len", "=", ")")
+               for declaration, selector in zip(declarations, selectors, strict=True))
+    assert len({selector.source_guard for selector in selectors}) == 2
+    assert {selector.source_slices[0].token.origin.source_span.start_line
+            for selector in selectors} == {3, 5}
+
+    def source_choices(value):
+        found = []
+        if isinstance(value, SourceChoice):
+            found.append(value)
+        if is_dataclass(value):
+            for field in fields(value):
+                found.extend(source_choices(getattr(value, field.name)))
+        elif isinstance(value, (tuple, list)):
+            for child in value:
+                found.extend(source_choices(child))
+        return found
+
+    body_choices = [choice for node in program.nodes
+                    if node.syntax_class is SourceSyntaxClass.PROGRAM
+                    for choice in source_choices(node)]
+    matching_choices = [choice for choice in body_choices
+                        if {alternative.guard for alternative in choice.alternatives}
+                        == {selector.source_guard for selector in selectors}]
+    assert len(matching_choices) == 2
+    assert all(len(choice.alternatives) == 2 for choice in matching_choices)
+    assert all(len(alternative.items) == 1
+               and isinstance(alternative.items[0], SourceChild)
+               for choice in matching_choices for alternative in choice.alternatives)
+    assert ({alternative.arm_id for alternative in matching_choices[0].alternatives}
+            == {alternative.arm_id for alternative in matching_choices[1].alternatives})
+
+    def walk(value):
+        if isinstance(value, dict):
+            yield value
+            for child in value.values():
+                yield from walk(child)
+        elif isinstance(value, list):
+            for child in value:
+                yield from walk(child)
+
+    shell_records = list(walk(result["units"]))
+    choice_refs = [record for record in shell_records
+                   if record.get("record") == "SourceProgramChoiceRef"]
+    assert len(choice_refs) == 1
+    shell_alternatives = choice_refs[0]["choice_key"]["alternatives"]
+    assert len(shell_alternatives) == 2
+    source_arm_ids = {
+        alternative.arm_id.source_index
+        for choice in matching_choices for alternative in choice.alternatives
+    }
+    assert {alternative["arm_id"]["source_index"]
+            for alternative in shell_alternatives} == source_arm_ids
+    assert all(alternative["arm_id"]["record"] == "ArmID"
+               for alternative in shell_alternatives)
+    assert not any(record.get("__type__") == "SyntaxChoice"
+                   for record in shell_records)
+
+
+def test_step3_character_length_expression_choice_keeps_exact_native_arms(tmp_path):
+    from src.hir.source_model import SourceChoice
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import (
+        _parse_file_worker, freeze_data, validate_source_syntax_references,
+    )
+
+    source_path = tmp_path / "character-length-expression-choice.F90"
+    source_path.write_text(
+        "program p\n#if A\n#define N 4\n#else\n#define N 8\n#endif\n"
+        "character(len=N+1) :: x\nend program p\n",
+        encoding="utf-8")
+    preproc = _build_preproc_file_record(
+        {"id": "character-length-expression-choice", "path": str(source_path),
+         "flags": {}}, [], "gfortran")
+    result = _parse_file_worker(preproc)
+    assert result["status"] == "ok", result.get("errors")
+
+    source_data = result["source_program"]
+    program = source_program_from_data(source_data)
+    declaration = next(node for node in program.nodes
+                       if node.syntax_class is SourceSyntaxClass.DECLARATION
+                       and any(field.field_key == ("length_selector",)
+                               for field in node.fields))
+    selector = next(field.items[0] for field in declaration.fields
+                    if field.field_key == ("length_selector",))
+    assert isinstance(selector, SourceTypeSelectorSyntax)
+    assert selector.selector is SourceTypeSelectorKind.CHARACTER_LENGTH
+    assert selector.source_guard == declaration.source_guard
+    assert tuple(part.token.spelling for part in selector.source_slices) == (
+        "(", "len", "=", ")")
+    assert isinstance(selector.expression, SourceSequenceValue)
+    assert isinstance(selector.expression.items[0], SourceChoice)
+    expression_choice = selector.expression.items[0]
+    assert len(expression_choice.alternatives) == 2
+    assert len({alternative.arm_id for alternative in expression_choice.alternatives}) == 2
+    assert len({alternative.guard for alternative in expression_choice.alternatives}) == 2
+    assert expression_choice.source_guard == selector.source_guard
+    assert all(alternative.guard != selector.source_guard
+               and len(alternative.items) == 1
+               and isinstance(alternative.items[0], SourceChild)
+               for alternative in expression_choice.alternatives)
+
+    by_id = {node.node_id: node for node in program.nodes}
+    branch_values = []
+    for alternative in expression_choice.alternatives:
+        expression_node = by_id[alternative.items[0].node_id]
+        assert expression_node.syntax_class is SourceSyntaxClass.BINARYOP
+        assert expression_node.source_guard == alternative.guard
+        left = next(field.items[0] for field in expression_node.fields
+                    if field.field_key == ("left",))
+        right = next(field.items[0] for field in expression_node.fields
+                     if field.field_key == ("right",))
+        assert isinstance(left, SourceChild) and isinstance(right, SourceChild)
+        left_node = by_id[left.node_id]
+        right_node = by_id[right.node_id]
+        left_value = next(field.items[0].value for field in left_node.fields
+                          if field.field_key == ("value",))
+        right_value = next(field.items[0].value for field in right_node.fields
+                           if field.field_key == ("value",))
+        branch_values.append((left_value, right_value))
+    assert set(branch_values) == {(4, 1), (8, 1)}
+
+    def source_choices(value):
+        found = []
+        if isinstance(value, SourceChoice):
+            found.append(value)
+        if is_dataclass(value):
+            for field in fields(value):
+                found.extend(source_choices(getattr(value, field.name)))
+        elif isinstance(value, (tuple, list)):
+            for child in value:
+                found.extend(source_choices(child))
+        return found
+
+    syntax_choices = source_choices(selector.syntax)
+    assert syntax_choices
+    assert all({alternative.arm_id for alternative in choice.alternatives}
+               == {alternative.arm_id for alternative in expression_choice.alternatives}
+               for choice in syntax_choices)
+
+    def walk(value, path=()):
+        if isinstance(value, dict):
+            if value.get("record") in (
+                    "SourceProgramFieldRef", "SourceProgramNodeRef"):
+                yield path, value
+            for key, child in value.items():
+                yield from walk(child, (*path, key))
+        elif isinstance(value, list):
+            for index, child in enumerate(value):
+                yield from walk(child, (*path, index))
+
+    shell_refs = list(walk(result["units"]))
+    field_refs = [(path, reference) for path, reference in shell_refs
+                  if reference["record"] == "SourceProgramFieldRef"]
+    selector_refs = [(path, reference) for path, reference in field_refs
+                     if reference["field_key"] == ["length_selector"]]
+    assert len(selector_refs) == 1
+    selector_path, selector_ref = selector_refs[0]
+    declaration_data = next(node for node in source_data["nodes"]
+                             if node["syntax_class"]["value"] == "Declaration"
+                             and any(field["field_key"] == ["length_selector"]
+                                     for field in node["fields"]))
+    assert freeze_data(selector_ref["node_id"]) == freeze_data(
+        declaration_data["node_id"])
+    expected_fields = {path: (freeze_data(reference["node_id"]),
+                              freeze_data(reference["field_key"]))
+                       for path, reference in field_refs}
+    node_refs = [(path, reference) for path, reference in shell_refs
+                 if reference["record"] == "SourceProgramNodeRef"]
+    expected_nodes = {path: freeze_data(reference["node_id"])
+                      for path, reference in node_refs}
+    validate_source_syntax_references(
+        result["units"], source_data, expected_nodes, expected_fields)
+    assert selector_path[-1] == "length_expr"
+
+
+@pytest.mark.parametrize(("declaration", "expected_spans"), [
+    ("character a*5, b*(7)", (("*", "5"), ("*", "(", ")"))),
+    ("character a*(len=5), b*(*)",
+     (("*", "(", "len", "=", ")"), ("*", "(", "*", ")"))),
+    ("character a*(:)", (("*", "(", ":", ")"),)),
+])
+def test_step3_variableinfo_length_selector_has_exact_owner_and_shell_ref(
+    tmp_path, declaration, expected_spans,
+):
+    from copy import deepcopy
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import (
+        _parse_file_worker, freeze_data, validate_source_syntax_references,
+    )
+
+    source_path = tmp_path / "variableinfo-length-selector.F90"
+    source_path.write_text(
+        f"program p\n{declaration}\nend program p\n", encoding="utf-8")
+    result = _parse_file_worker(_build_preproc_file_record(
+        {"id": "variableinfo-length-selector", "path": str(source_path),
+         "flags": {}}, [], "gfortran"))
+    assert result["status"] == "ok", result.get("errors")
+
+    source_data = result["source_program"]
+    program = source_program_from_data(source_data)
+    variable_nodes = [node for node in program.nodes
+                      if node.syntax_class is SourceSyntaxClass.VARIABLEINFO
+                      and any(field.field_key == ("length_selector",)
+                              for field in node.fields)]
+    assert len(variable_nodes) == len(expected_spans)
+    for node, expected in zip(variable_nodes, expected_spans, strict=True):
+        assert next(field.items[0] for field in node.fields
+                    if field.field_key == ("char_len",)) == NoSourceValue()
+        selector = next(field.items[0] for field in node.fields
+                        if field.field_key == ("length_selector",))
+        assert isinstance(selector, SourceTypeSelectorSyntax)
+        assert selector.selector is SourceTypeSelectorKind.CHARACTER_LENGTH
+        assert selector.source_guard == node.source_guard
+        assert tuple(part.token.spelling for part in selector.source_slices) == expected
+
+    def walk(value, path=()):
+        if isinstance(value, dict):
+            if value.get("record") in (
+                    "SourceProgramFieldRef", "SourceProgramNodeRef"):
+                yield path, value
+            for key, child in value.items():
+                yield from walk(child, (*path, key))
+        elif isinstance(value, list):
+            for index, child in enumerate(value):
+                yield from walk(child, (*path, index))
+
+    shell_refs = list(walk(result["units"]))
+    selector_refs = [(path, reference) for path, reference in shell_refs
+                     if reference["record"] == "SourceProgramFieldRef"
+                     and reference["field_key"] == ["length_selector"]]
+    assert len(selector_refs) == len(variable_nodes)
+    source_node_by_id = {
+        freeze_data(node["node_id"]): node
+        for node in source_data["nodes"]
+        if node["syntax_class"]["value"] == "VariableInfo"
+        and any(field["field_key"] == ["length_selector"] for field in node["fields"])
+    }
+    assert {freeze_data(reference["node_id"]) for _path, reference in selector_refs} \
+        == set(source_node_by_id)
+    for path, reference in selector_refs:
+        assert path[-1] == "char_len"
+        assert freeze_data(reference["node_id"]) in source_node_by_id
+
+    field_refs = [(path, reference) for path, reference in shell_refs
+                  if reference["record"] == "SourceProgramFieldRef"]
+    expected_fields = {path: (freeze_data(reference["node_id"]),
+                              freeze_data(reference["field_key"]))
+                       for path, reference in field_refs}
+    node_refs = [(path, reference) for path, reference in shell_refs
+                 if reference["record"] == "SourceProgramNodeRef"]
+    expected_nodes = {path: freeze_data(reference["node_id"])
+                      for path, reference in node_refs}
+    validate_source_syntax_references(
+        result["units"], source_data, expected_nodes, expected_fields)
+
+    if len(selector_refs) > 1:
+        original_path, original_ref = selector_refs[0]
+        other_node_id = next(
+            freeze_data(reference["node_id"])
+            for path, reference in selector_refs[1:]
+            if path != original_path)
+        wrong_owner = deepcopy(result["units"])
+        target = wrong_owner
+        for part in original_path[:-1]:
+            target = target[part]
+        target[original_path[-1]]["node_id"] = other_node_id
+        with pytest.raises(ValueError, match="exact selector owner"):
+            validate_source_syntax_references(
+                wrong_owner, source_data, expected_nodes, expected_fields)
+
+    original_path, _original_ref = selector_refs[0]
+    wrong_field = deepcopy(result["units"])
+    target = wrong_field
+    for part in original_path[:-1]:
+        target = target[part]
+    target[original_path[-1]]["field_key"] = ["name"]
+    with pytest.raises(ValueError, match="exact selector owner"):
+        validate_source_syntax_references(
+            wrong_field, source_data, expected_nodes, expected_fields)
+
+def test_unit_body_branch_slots_keep_arm_guard_and_exact_literal_source(tmp_path):
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import (
+        _parse_file_worker, validate_source_syntax_references,
+    )
+    from src.hir.source_event_builder import (
+        source_event_bundle_from_data, source_token_dag_from_data,
+    )
+
+    source_path = tmp_path / "branch-slots.F90"
+    source_path.write_text(
+        "program p\n#if FEATURE\nx=2_wp\n#else\nx=3_4\n#endif\nend program p\n",
+        encoding="utf-8",
+    )
+    preproc = _build_preproc_file_record(
+        {"id": "branch-slots", "path": str(source_path), "flags": {}},
+        [], "gfortran")
+    dag = source_token_dag_from_data(preproc["source_token_dag"])
+    syntax = parse_token_dag(dag, source_path=str(source_path), free_format=True)
+
+    assert len(syntax.native_expression_slots) == 2
+    arm_ids = tuple(slot.outer_arm_path[-1].arm_id
+                    for slot in syntax.native_expression_slots)
+    assert len(set(arm_ids)) == 2
+    assert all(slot.slot.active_guard == slot.outer_guard
+               for slot in syntax.native_expression_slots)
+    assert all(slot.outer_arm_path[-1].guard == slot.outer_guard
+               for slot in syntax.native_expression_slots)
+
+    program = build_source_program(
+        syntax, source_event_bundle_from_data(preproc["source_event_bundle"]), dag)
+    literal_nodes = [node for node in program.nodes
+                     if node.syntax_class is SourceSyntaxClass.LITERAL]
+    kinds = [field.items[0] for node in literal_nodes for field in node.fields
+             if field.field_key == ("kind_syntax",)]
+    assert {kind.spelling for kind in kinds if isinstance(kind, SourceLiteralKindSyntax)} == {
+        "_wp", "_4"}
+    dag_tokens = {id(token) for token in _tokens(dag.items)}
+    assert all(id(part.token) in dag_tokens for kind in kinds
+               if isinstance(kind, SourceLiteralKindSyntax)
+               for part in kind.source_slices)
+
+    result = _parse_file_worker(preproc)
+    assert result["status"] == "ok"
+    worker_program = source_program_from_data(result["source_program"])
+    assert all(node.node_id.structural_path[:1] == ("native",)
+               for node in worker_program.nodes
+               if node.syntax_class is SourceSyntaxClass.LITERAL)
+    def walk(value):
+        if isinstance(value, dict):
+            yield value
+            for child in value.values():
+                yield from walk(child)
+        elif isinstance(value, list):
+            for child in value:
+                yield from walk(child)
+    records = list(walk(result["units"]))
+    assert any(record.get("record") == "SourceProgramChoiceRef" for record in records)
+    assert not any(record.get("record") == "SourceProgramNodeRef" for record in records)
+    validate_source_syntax_references(result["units"], result["source_program"], {})
+
+
+@pytest.mark.parametrize("construct", ["if", "do"])
+def test_open_construct_branch_expression_slots_are_native_and_guarded(
+    tmp_path, construct,
+):
+    from src.hir.source_event_builder import (
+        source_event_bundle_from_data, source_token_dag_from_data,
+    )
+    from src.hir.source_model import SourceChoice
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import _parse_file_worker
+
+    body = ("if (.true.) then\n" if construct == "if" else "do i=1,2\n")
+    end = "end if\n" if construct == "if" else "end do\n"
+    source_path = tmp_path / f"{construct}-branch-expression.F90"
+    source_path.write_text(
+        "program p\n" + body + "#if A\nx=2_wp\n#else\nx=3_4\n#endif\n"
+        + end + "end program p\n",
+        encoding="utf-8",
+    )
+    preproc = _build_preproc_file_record(
+        {"id": f"{construct}-branch-expression", "path": str(source_path), "flags": {}},
+        [], "gfortran")
+    dag = source_token_dag_from_data(preproc["source_token_dag"])
+    bundle = source_event_bundle_from_data(preproc["source_event_bundle"])
+    syntax = parse_token_dag(dag, source_path=str(source_path), free_format=True)
+    branch_slots = [slot for slot in syntax.native_expression_slots
+                    if slot.outer_arm_path]
+    assert len(branch_slots) == 2
+    assert len({slot.outer_arm_path[-1].arm_id for slot in branch_slots}) == 2
+    assert all(slot.outer_guard == slot.outer_arm_path[-1].guard
+               and slot.slot.active_guard == slot.outer_guard
+               for slot in branch_slots)
+
+    program = build_source_program(syntax, bundle, dag)
+    native_literals = [node for node in program.nodes
+                       if node.syntax_class is SourceSyntaxClass.LITERAL
+                       and node.node_id.structural_path[:1] == ("native",)]
+    branch_literals = [node for node in native_literals
+                       if any(field.field_key == ("kind_syntax",)
+                              and isinstance(field.items[0], SourceLiteralKindSyntax)
+                              and field.items[0].spelling in ("_wp", "_4")
+                              for field in node.fields)]
+    assert len(branch_literals) == 2
+    kinds = [field.items[0] for node in branch_literals for field in node.fields
+             if field.field_key == ("kind_syntax",)]
+    assert {kind.spelling for kind in kinds
+            if isinstance(kind, SourceLiteralKindSyntax)} == {"_wp", "_4"}
+    source_tokens = {id(token) for token in _tokens(dag.items)}
+    assert all(id(part.token) in source_tokens for kind in kinds
+               if isinstance(kind, SourceLiteralKindSyntax)
+               for part in kind.source_slices)
+
+    dag_choice = next(item for item in dag.items if isinstance(item, SourceChoice))
+    def source_value_walk(value):
+        if isinstance(value, SourceChoice):
+            yield value
+        elif is_dataclass(value):
+            for field in fields(value):
+                yield from source_value_walk(getattr(value, field.name))
+        elif isinstance(value, (list, tuple)):
+            for child in value:
+                yield from source_value_walk(child)
+
+    program_choices = [
+        value for node in program.nodes for field in node.fields for item in field.items
+        for value in source_value_walk(item)]
+    branch_choice = next(choice for choice in program_choices
+                         if choice.continuation_key == dag_choice.continuation_key)
+    assert tuple((arm.arm_id, arm.guard) for arm in branch_choice.alternatives) == tuple(
+        (arm.arm_id, arm.guard) for arm in dag_choice.alternatives)
+
+    result = _parse_file_worker(preproc)
+    assert result["status"] == "ok"
+
+
+def test_step3_nested_expression_choice_uses_outer_native_node_ref(tmp_path):
+    from src.hir.source_event_builder import source_token_dag_from_data
+    from src.hir.source_model import SourceChild, SourceChoice
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import _parse_file_worker
+
+    source_path = tmp_path / "macro-choice-suffix.F90"
+    source_path.write_text(
+        "program p\n#if A\n#define V 2_wp\n#else\n#define V 3_4\n#endif\n"
+        "x=1+V+5\nend program p\n",
+        encoding="utf-8",
+    )
+    preproc = _build_preproc_file_record(
+        {"id": "macro-choice-suffix", "path": str(source_path), "flags": {}},
+        [], "gfortran")
+    dag = source_token_dag_from_data(preproc["source_token_dag"])
+    source_choices = [item for item in dag.items if isinstance(item, SourceChoice)]
+    assert len(source_choices) == 1
+    result = _parse_file_worker(preproc)
+
+    assert result["status"] == "ok"
+    program = source_program_from_data(result["source_program"])
+    native_nodes = {node.node_id: node for node in program.nodes
+                    if node.node_id.structural_path[:1] == ("native",)}
+    outer = next(node for node in native_nodes.values()
+                 if node.syntax_class.value == "BinaryOp"
+                 and node.node_id.structural_path[-1:] == ("expression",))
+    fields = {field.field_key: field.items[0] for field in outer.fields}
+    left = fields[("left",)]
+    assert isinstance(left, SourceChild)
+    inner = native_nodes[left.node_id]
+    choice = next(value for field in inner.fields for value in field.items
+                  if isinstance(value, SourceChoice))
+    assert choice.continuation_key == source_choices[0].continuation_key
+    assert choice.source_guard == source_choices[0].source_guard
+    assert tuple((arm.arm_id, arm.guard) for arm in choice.alternatives) == tuple(
+        (arm.arm_id, arm.guard) for arm in source_choices[0].alternatives)
+
+    literal_kinds = [field.items[0] for node in program.nodes
+                     if node.syntax_class is SourceSyntaxClass.LITERAL
+                     for field in node.fields if field.field_key == ("kind_syntax",)]
+    assert {kind.spelling for kind in literal_kinds
+            if isinstance(kind, SourceLiteralKindSyntax)} >= {"_wp", "_4"}
+    suffix_fives = [node for node in program.nodes
+                    if node.syntax_class is SourceSyntaxClass.LITERAL
+                    and any(field.field_key == ("value",)
+                            and isinstance(field.items[0], SourceScalarValue)
+                            and field.items[0].value == 5
+                            for field in node.fields)]
+    assert len(suffix_fives) == 1
+
+    def walk(value):
+        if isinstance(value, dict):
+            yield value
+            for child in value.values():
+                yield from walk(child)
+        elif isinstance(value, list):
+            for child in value:
+                yield from walk(child)
+
+    assignments = [value for value in walk(result["units"])
+                   if value.get("__type__") == "Assignment"]
+    assert len(assignments) == 1
+    assignment_value = assignments[0]["value"]
+    assert assignment_value["record"] == "SourceProgramNodeRef"
+    assert assignment_value["node_id"] == next(
+        encoded["node_id"] for encoded in result["source_program"]["nodes"]
+        if encoded.get("syntax_class", {}).get("value") == "BinaryOp"
+        and encoded["node_id"]["structural_path"][-1:] == ["expression"])
+    assert not any(value.get("__type__") == "SyntaxChoice"
+                   for value in walk(result["units"]))
+
+
+def test_step3_arrayref_indices_use_exact_native_list_slot_and_field_ref(tmp_path):
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import _parse_file_worker
+
+    source_path = tmp_path / "native-indices.f90"
+    source_path.write_text(
+        "program p\ninteger :: a, i\na(i+1_wp)=2\nend program p\n",
+        encoding="utf-8",
+    )
+    result = _parse_file_worker(_build_preproc_file_record(
+        {"id": "native-indices", "path": str(source_path), "flags": {}},
+        [], "gfortran"))
+
+    assert result["status"] == "ok"
+    program = source_program_from_data(result["source_program"])
+    array_ref = next(node for node in program.nodes
+                     if node.syntax_class is SourceSyntaxClass.ARRAYREF)
+    indices_field = next(field for field in array_ref.fields
+                         if field.field_key == ("indices",))
+    assert len(indices_field.items) == 1
+    assert isinstance(indices_field.items[0], SourceSequenceValue)
+    index_actual = indices_field.items[0].items[0]
+    assert isinstance(index_actual, SourceMappingValue)
+    expression = next(entry.value for entry in index_actual.entries
+                      if entry.key == "expression")
+    assert isinstance(expression, SourceChild)
+    native_nodes = {node.node_id: node for node in program.nodes
+                    if node.node_id.structural_path[:1] == ("native",)}
+    index_expression = native_nodes[expression.node_id]
+    assert index_expression.syntax_class is SourceSyntaxClass.BINARYOP
+    right = next(field.items[0] for field in index_expression.fields
+                 if field.field_key == ("right",))
+    assert isinstance(right, SourceChild)
+    literal = native_nodes[right.node_id]
+    literal_kind = next(field.items[0] for field in literal.fields
+                        if field.field_key == ("kind_syntax",))
+    assert isinstance(literal_kind, SourceLiteralKindSyntax)
+    assert literal_kind.spelling == "_wp"
+    assert tuple((part.token.spelling, part.start, part.end)
+                 for part in literal_kind.source_slices) == (("_wp", 0, 1), ("_wp", 1, 3))
+
+    def walk(value):
+        if isinstance(value, dict):
+            yield value
+            for child in value.values():
+                yield from walk(child)
+        elif isinstance(value, list):
+            for child in value:
+                yield from walk(child)
+
+    refs = [(path, item) for path, item in _walk_path(result["units"])
+            if isinstance(item, dict) and item.get("record") == "SourceProgramFieldRef"]
+    assert any(path[-2:] == ("target", "indices") for path, _ref in refs)
+    assert any(ref.get("field_key") == ["indices"] for _path, ref in refs)
+    assert not any(item.get("__type__") == "SyntaxActualArgumentSequence"
+                   for item in walk(result["units"]))
+
+
+def test_step3_memberarrayref_indices_use_exact_native_list_slot_and_field_ref(tmp_path):
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import _parse_file_worker
+
+    source_path = tmp_path / "native-member-indices.f90"
+    source_path.write_text(
+        "program p\ninteger :: obj, i\nobj%a(i+1_wp)=2\nend program p\n",
+        encoding="utf-8",
+    )
+    result = _parse_file_worker(_build_preproc_file_record(
+        {"id": "native-member-indices", "path": str(source_path), "flags": {}},
+        [], "gfortran"))
+
+    assert result["status"] == "ok"
+    program = source_program_from_data(result["source_program"])
+    member_ref = next(node for node in program.nodes
+                      if node.syntax_class is SourceSyntaxClass.MEMBERARRAYREF)
+    indices_field = next(field for field in member_ref.fields
+                         if field.field_key == ("indices",))
+    assert len(indices_field.items) == 1
+    assert isinstance(indices_field.items[0], SourceSequenceValue)
+    member_field = next(field for field in member_ref.fields
+                        if field.field_key == ("member",))
+    assert isinstance(member_field.items[0], SourceScalarValue)
+    assert member_field.items[0].value == "a"
+    index_actual = indices_field.items[0].items[0]
+    assert isinstance(index_actual, SourceMappingValue)
+    expression = next(entry.value for entry in index_actual.entries
+                      if entry.key == "expression")
+    assert isinstance(expression, SourceChild)
+    native_nodes = {node.node_id: node for node in program.nodes
+                    if node.node_id.structural_path[:1] == ("native",)}
+    index_expression = native_nodes[expression.node_id]
+    assert index_expression.syntax_class is SourceSyntaxClass.BINARYOP
+    right = next(field.items[0] for field in index_expression.fields
+                 if field.field_key == ("right",))
+    literal = native_nodes[right.node_id]
+    kind = next(field.items[0] for field in literal.fields
+                if field.field_key == ("kind_syntax",))
+    assert isinstance(kind, SourceLiteralKindSyntax)
+    assert tuple((part.token.spelling, part.start, part.end)
+                 for part in kind.source_slices) == (("_wp", 0, 1), ("_wp", 1, 3))
+
+    refs = [(path, item) for path, item in _walk_path(result["units"])
+            if isinstance(item, dict) and item.get("record") == "SourceProgramFieldRef"]
+    assert any(path[-2:] == ("target", "indices") for path, _ref in refs)
+    assert any(ref.get("field_key") == ["indices"] for _path, ref in refs)
+
+
+def _walk_path(value, path=()):
+    if isinstance(value, dict):
+        yield path, value
+        for key, child in value.items():
+            yield from _walk_path(child, (*path, key))
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            yield from _walk_path(child, (*path, index))
+
+
+def test_source_builder_rejects_wrong_native_expression_list_owner_or_field():
+    from dataclasses import replace
+
+    text = "program p\ninteger :: a, i\na(i+1)=2\nend program p\n"
+    bundle = build_source_event_bundle(
+        text, "/src/list-owner.f90", lambda *_: None, lambda *_: None)
+    dag = token_dag_from_source_bundle(bundle)
+    syntax = parse_token_dag(dag, source_path="/src/list-owner.f90", free_format=True)
+    assert len(syntax.native_expression_list_slots) == 1
+    guarded_slot = syntax.native_expression_list_slots[0]
+
+    wrong_owner_slot = replace(
+        guarded_slot.slot, owner=syntax.items[0])
+    wrong_owner = replace(guarded_slot, slot=wrong_owner_slot)
+    with pytest.raises(ValueError, match="absent from its exact AST owner"):
+        build_source_program(replace(
+            syntax, native_expression_list_slots=(wrong_owner,)), bundle, dag)
+
+    wrong_field_slot = replace(guarded_slot.slot, field_key="values")
+    wrong_field = replace(guarded_slot, slot=wrong_field_slot)
+    with pytest.raises(ValueError, match="unregistered owner field"):
+        build_source_program(replace(
+            syntax, native_expression_list_slots=(wrong_field,)), bundle, dag)

@@ -24,6 +24,8 @@ from src.hir.source_model import (
     SourceLiteralKindForm,
     SourceLiteralKindSite,
     SourceLiteralKindSyntax,
+    SourceTypeSelectorKind,
+    SourceTypeSelectorSyntax,
     SourceNameSyntax,
     SourceNode,
     SourceChoice,
@@ -31,6 +33,7 @@ from src.hir.source_model import (
     SourceTextEvent,
     SourceToken,
     SourceTokenSlice,
+    SourceScalarValue,
 )
 from src.hir.source_program_builder import build_source_program, source_program_from_data, source_program_to_data
 from src.parser.guarded import parse_token_dag
@@ -130,7 +133,7 @@ def test_source_program_checkpoint_roundtrips_exact_named_literal_kind_syntax():
     literal = program.nodes[literal_index]
     literal_fields = tuple(
         replace(field, items=(kind_syntax,))
-        if field.field_key == ("kind_name",) else field
+        if field.field_key == ("kind_syntax",) else field
         for field in literal.fields
     )
     nodes = list(program.nodes)
@@ -180,6 +183,73 @@ def test_source_literal_kind_record_rejects_wrong_name_subspan():
         )
 
 
+def test_source_literal_kind_codec_rejects_placement_underscore_digits_and_name():
+    _bundle, _dag, program = _build(
+        "program p\ninteger :: numeric=2_8, named=3_wp, other=4_x\nend\n",
+        "/src/kind-codec-reject.F90")
+    encoded = source_program_to_data(program)
+
+    def literal_node(data, spelling):
+        return next(node for node in data["nodes"]
+                    if node.get("record") == "SourceNode"
+                    and node["syntax_class"]["value"] == "Literal"
+                    and any(field["field_key"] == ["kind_syntax"]
+                            and any(item.get("record") == "SourceLiteralKindSyntax"
+                                    and item["spelling"] == spelling
+                                    for item in field["items"])
+                            for field in node["fields"]))
+
+    malformed = deepcopy(encoded)
+    numeric = literal_node(malformed, "_8")
+    next(field for field in numeric["fields"]
+         if field["field_key"] == ["kind_syntax"])["field_key"] = [
+             "character_kind_prefix"]
+    with pytest.raises(ValueError, match="source node schema mismatch for Literal"):
+        source_program_from_data(malformed)
+
+    malformed = deepcopy(encoded)
+    numeric_kind = next(item for item in _walk(malformed)
+                        if item.get("record") == "SourceLiteralKindSyntax"
+                        and item["spelling"] == "_8")
+    numeric_kind["spelling"] = "8"
+    with pytest.raises(ValueError, match="leading underscore"):
+        source_program_from_data(malformed)
+
+    malformed = deepcopy(encoded)
+    kind = next(item for item in _walk(malformed)
+                if item.get("record") == "SourceLiteralKindSyntax"
+                and item["spelling"] == "_wp")
+    token_index = next(index for index, row in enumerate(
+        malformed["checkpoint"]["records"])
+        if row.get("record") == "SourceToken" and row["spelling"] == "_x")
+    kind["form"] = {"record": "SourceLiteralKindForm", "value": "numeric"}
+    kind["spelling"] = "_x"
+    kind["source_slices"] = [{
+        "record": "SourceTokenSlice",
+        "token": {"record": "SourceRef", "source": malformed["checkpoint"]["source"],
+                  "kind": "SourceToken", "index": token_index},
+        "start": 0, "end": 2,
+    }]
+    kind["name"] = {"record": "NoSourceValue"}
+    with pytest.raises(ValueError, match="numeric literal kind must contain only digits"):
+        source_program_from_data(malformed)
+
+    malformed = deepcopy(encoded)
+    named = next(item for item in _walk(malformed)
+                 if item.get("record") == "SourceLiteralKindSyntax"
+                 and item["spelling"] == "_wp")
+    name_token = named["name"]["source_slices"][0]["token"]
+    named["name"] = {
+        "record": "SourceNameSyntax", "spelling": "p",
+        "source_slices": [{
+            "record": "SourceTokenSlice", "token": name_token,
+            "start": 2, "end": 3,
+        }],
+    }
+    with pytest.raises(ValueError, match="exact source subspan"):
+        source_program_from_data(malformed)
+
+
 def test_source_literal_kind_record_covers_all_suffix_and_character_prefix_forms():
     bundle = build_source_event_bundle(
         "program p\ninteger :: a=2_8, b=3_wp\n"
@@ -220,6 +290,109 @@ def test_source_literal_kind_record_covers_all_suffix_and_character_prefix_forms
     )
 
 
+def test_source_program_roundtrips_native_literal_kind_forms_and_logical_literal():
+    source = (
+        "program p\ninteger, parameter :: wp=4\ninteger :: i\n"
+        "logical :: l\ncharacter :: c\ni=1_8\nl=.true._wp\n"
+        "c=2_'a'\nc=wp_'b'\nc='c'\nend program p\n")
+    _bundle, dag, program = _build(source, "/src/all-kind-forms.F90")
+    literals = [node for node in program.nodes
+                if node.syntax_class is SourceSyntaxClass.LITERAL]
+    kind_records = [field.items[0] for node in literals for field in node.fields
+                    if field.field_key in (("kind_syntax",),
+                                           ("character_kind_prefix",))
+                    and field.items and isinstance(
+                        field.items[0], SourceLiteralKindSyntax)]
+    assert len(kind_records) == 6
+    assert {(kind.site, kind.form) for kind in kind_records} == {
+        (SourceLiteralKindSite.NONE, SourceLiteralKindForm.NONE),
+        (SourceLiteralKindSite.SUFFIX, SourceLiteralKindForm.NUMERIC),
+        (SourceLiteralKindSite.SUFFIX, SourceLiteralKindForm.NAMED),
+        (SourceLiteralKindSite.CHARACTER_PREFIX, SourceLiteralKindForm.NUMERIC),
+        (SourceLiteralKindSite.CHARACTER_PREFIX, SourceLiteralKindForm.NAMED),
+    }
+    numeric_prefix = next(kind for kind in kind_records
+                          if kind.site is SourceLiteralKindSite.CHARACTER_PREFIX
+                          and kind.form is SourceLiteralKindForm.NUMERIC)
+    assert tuple((part.token.spelling, part.start, part.end)
+                 for part in numeric_prefix.source_slices) == (("2", 0, 1), ("_", 0, 1))
+    logical_suffix = next(kind for kind in kind_records
+                          if kind.site is SourceLiteralKindSite.SUFFIX
+                          and kind.form is SourceLiteralKindForm.NAMED)
+    assert logical_suffix.spelling == "_wp"
+    assert tuple((part.token.spelling, part.start, part.end)
+                 for part in logical_suffix.source_slices) == (
+                     ("_wp", 0, 1), ("_wp", 1, 3))
+    named_prefix = next(kind for kind in kind_records
+                        if kind.site is SourceLiteralKindSite.CHARACTER_PREFIX
+                        and kind.form is SourceLiteralKindForm.NAMED)
+    assert named_prefix.spelling == "wp_"
+    assert tuple((part.token.spelling, part.start, part.end)
+                 for part in named_prefix.source_slices) == (
+                     ("wp_", 0, 2), ("wp_", 2, 3))
+    numeric_suffix = next(kind for kind in kind_records
+                          if kind.site is SourceLiteralKindSite.SUFFIX
+                          and kind.form is SourceLiteralKindForm.NUMERIC)
+    assert tuple((part.token.spelling, part.start, part.end)
+                 for part in numeric_suffix.source_slices) == (
+                     ("_8", 0, 1), ("_8", 1, 2))
+    assert all(any(token is part.token for token in _tokens_in_dag(dag.items))
+               for kind in kind_records for part in kind.source_slices)
+    assert sum(kind.site is SourceLiteralKindSite.NONE for kind in kind_records) == 2
+
+    encoded = source_program_to_data(program)
+    restored = source_program_from_data(json.loads(json.dumps(encoded)))
+    assert restored == program
+    encoded_kinds = [item for item in _walk(encoded)
+                     if item.get("record") == "SourceLiteralKindSyntax"]
+    assert len(encoded_kinds) >= 6
+    assert all(all(part["token"]["record"] == "SourceRef"
+                   for part in item["source_slices"])
+               for item in encoded_kinds)
+def test_source_type_selector_checkpoint_roundtrip_and_closed_owner_schema():
+    from src.hir.source_model import validate_source_node_schema
+
+    _bundle, dag, program = _build(
+        "program p\ninteger(kind=8) :: x\nend\n", "/src/type-selector.F90")
+    declaration_index = next(
+        index for index, node in enumerate(program.nodes)
+        if node.syntax_class is SourceSyntaxClass.DECLARATION)
+    declaration = program.nodes[declaration_index]
+    selector_field = next(field for field in declaration.fields
+                          if field.field_key == ("kind_selector",))
+    assert len(selector_field.items) == 1
+    selector = selector_field.items[0]
+    assert isinstance(selector, SourceTypeSelectorSyntax)
+    assert selector.selector is SourceTypeSelectorKind.TYPE_KIND
+    assert selector.source_slices
+    assert selector.source_guard == declaration.source_guard
+
+    validate_source_node_schema(declaration)
+    data = source_program_to_data(program)
+    restored = source_program_from_data(json.loads(json.dumps(data)))
+    assert restored == program
+    record = next(item for item in _walk(data)
+                  if item.get("record") == "SourceTypeSelectorSyntax")
+    assert record["selector"]["value"] == "type_kind"
+    assert len(record["source_slices"]) == len(selector.source_slices)
+    assert all(item["token"]["record"] == "SourceRef"
+               for item in record["source_slices"])
+
+    wrong_node = declaration
+    wrong_selector = replace(selector, source_guard=GuardID(("wrong",)))
+    wrong_node = replace(
+        wrong_node, fields=(*wrong_node.fields[:-1],
+                            replace(selector_field, items=(wrong_selector,))))
+    with pytest.raises(ValueError, match="guard differs from its owner"):
+        validate_source_node_schema(wrong_node)
+
+    malformed = deepcopy(data)
+    encoded = next(item for item in _walk(malformed)
+                   if item.get("record") == "SourceTypeSelectorSyntax")
+    encoded["source_slices"][0]["end"] = len(
+        selector.source_slices[0].token.spelling) + 1
+    with pytest.raises(ValueError, match="outside its original token"):
+        source_program_from_data(malformed)
 @pytest.mark.parametrize("kind", ["event", "token", "entry"])
 def test_independent_source_file_rejects_wrong_registered_epoch(kind):
     file = build_source_event_file(_SOURCE, "/src/file-epoch.F90")

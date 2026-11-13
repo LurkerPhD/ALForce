@@ -5,6 +5,9 @@ import pytest
 from src.hir.guards import GuardArena, Proof
 from src.hir.semantic_values import ExpansionID, FileID, OriginID, SourceID, SourceSpan
 from src.hir.source_event_builder import build_source_event_file, token_dag_from_source_file
+from src.hir.source_event_builder import (
+    build_source_event_bundle, token_dag_from_source_bundle,
+)
 from src.hir.source_model import ArmID, SourceChoice, SourceSyntaxClass, SourceToken
 from src.lexer.lexer import FortranLexer, TokenKind
 from src.parser.production_machine import (
@@ -63,6 +66,7 @@ from src.parser.production_cursor import (
     SourceArmPathEntry,
     SourceTokenSlice,
 )
+from src.parser.source_cursor_adapter import build_canonical_source_input
 from src.parser.production_values import (
     ExpressionProductionResult,
     SyntaxAbsent,
@@ -366,7 +370,7 @@ def test_machine_applies_typed_production_continuations() -> None:
         BranchCursor(ProductionCursor(AstOnlyTokenInput((), "continue.f90"))),
         root, machine.guards.true())
     continuation = ExpressionFrame(
-        identity, ExpressionPhase.OPERATOR, False, 0, SyntaxScalar("lhs"))
+        identity, ExpressionPhase.OPERATOR, False, 0, left=SyntaxScalar("lhs"))
 
     advanced = machine.apply(
         work, ContinueProductionEffect(continuation)).work_items[0]
@@ -374,6 +378,38 @@ def test_machine_applies_typed_production_continuations() -> None:
     assert advanced.stack is not None
     assert stacks.record(advanced.stack).frame is continuation
     assert not advanced.completed
+
+
+def test_machine_driver_runs_kernel_steps_iteratively_to_a_typed_result() -> None:
+    tokens = FortranLexer("x", "driver.f90", free_format=True).tokenize()
+    cursor = BranchCursor(ProductionCursor(
+        AstOnlyTokenInput(tokens, "driver.f90")))
+    scope = MachineScopeRef(None, "driver.f90", 0)
+    scopes = ParserScopeTable(scope)
+    file_scope = scopes.intern(
+        None, ParserScopeKind.FILE, ActivationAnchor(None, ("file",)))
+    frames = FrameTable(scope)
+    stacks = MachineStackTable(scope, frames)
+    frame = ExpressionFrame(FrameIdentity(
+        ProductionID.PARSE_EXPRESSION,
+        ActivationAnchor(None, ("root",)), file_scope, None,
+        CallSiteID.ROOT, ("root",)),
+        ExpressionPhase.ENTER, False, 0)
+    root = stacks.push(None, frame)
+    machine = ProductionMachine(frames, stacks, GuardArena())
+    initial = MachineWorkItem(cursor, root, machine.guards.true())
+
+    def step(item: MachineWorkItem) -> ReadTokenEffect | ReturnValueEffect:
+        if item.last_token is None:
+            return ReadTokenEffect()
+        return ReturnValueEffect(ExpressionProductionResult(
+            SyntaxScalar(item.last_token.value)))
+
+    (completed,) = machine._drive((initial,), step)
+
+    assert completed.completed
+    assert completed.cursor.current.position == 1
+    assert machine.project_completed_result(completed) == "x"
 
 
 def test_machine_builds_child_identity_from_source_token_and_static_call_site() -> None:
@@ -499,7 +535,7 @@ def test_machine_forks_source_tokens_then_joins_at_the_shared_suffix() -> None:
     assert isinstance(root_frame, ExpressionFrame)
     continuation = ExpressionFrame(
         root_frame.identity, ExpressionPhase.OPERATOR, False, 0,
-        SyntaxScalar("left"))
+        left=SyntaxScalar("left"))
     continued = machine.apply_batch(
         observed, ContinueProductionEffect(continuation)).work_items
     assert len(continued) == 2
@@ -539,6 +575,63 @@ def test_machine_forks_source_tokens_then_joins_at_the_shared_suffix() -> None:
     assert written.control_answer is None
     assert len(written.syntax_writes) == 1
     assert written.syntax_writes[0].updated.fields[0].value == SyntaxScalar("after")
+
+
+def test_machine_joins_typed_child_returns_before_common_suffix() -> None:
+    path = "/src/return-choice.F90"
+    bundle = build_source_event_bundle(
+        "#if A\n3\n#else\n4\n#endif\nafter=5\n",
+        path, lambda *_: None, lambda *_: None)
+    dag = token_dag_from_source_bundle(bundle)
+    canonical = build_canonical_source_input(dag, path, dag.normalization)
+    initial = BranchCursor(ProductionCursor(canonical))
+    source_choice = initial.peek()
+    assert isinstance(source_choice, CanonicalTokenChoice)
+
+    scope = MachineScopeRef(dag.source_id, path, 0)
+    scopes = ParserScopeTable(scope)
+    file_scope = scopes.intern(
+        None, ParserScopeKind.FILE, ActivationAnchor(dag.source_id, ("file", path)))
+    frames = FrameTable(scope)
+    stacks = MachineStackTable(scope, frames)
+    caller = ExpressionFrame(
+        FrameIdentity(
+            ProductionID.PARSE_EXPRESSION,
+            ActivationAnchor(dag.source_id, ("caller", path)),
+            file_scope, None, CallSiteID.ROOT, ("caller", path)),
+        ExpressionPhase.WAIT_RHS, False, 0,
+    )
+    caller_ref = stacks.push(None, caller)
+    machine = ProductionMachine(frames, stacks, GuardArena.from_snapshot(dag.guard_domain))
+
+    branches = []
+    for arm_index, arm in enumerate(source_choice.alternatives):
+        selected = initial.select(arm)
+        branch_end = BranchCursor(ProductionCursor(
+            selected.current.input, len(selected.current.input.items)), selected.returns)
+        branches.append(MachineWorkItem(
+            branch_end,
+            caller_ref,
+            arm.guard,
+            ((SourceArmPathEntry(arm.arm_id, arm.guard),),),
+            last_return=ProductionResume(
+                caller_ref, ReturnPortID.SELECTOR_VALUE, SyntaxScalar(arm_index)),
+        ))
+
+    joined = machine._batch(tuple(branches)).work_items
+
+    assert len(joined) == 1
+    assert joined[0].cursor.peek() is not None
+    assert joined[0].cursor.peek().value == "after"
+    assert joined[0].last_return is not None
+    assert type(joined[0].last_return.value) is SyntaxChoice
+    choice = joined[0].last_return.value
+    assert choice.continuation_key == source_choice.source_choice.continuation_key
+    assert tuple((arm.arm_id, arm.guard) for arm in choice.alternatives) == tuple(
+        (arm.arm_id, arm.guard) for arm in source_choice.source_choice.alternatives)
+    assert not hasattr(choice, "cursor")
+    assert tuple(arm.value for arm in choice.alternatives) == (
+        SyntaxScalar(0), SyntaxScalar(1))
 
 
 def test_machine_can_observe_a_branch_token_without_consuming_it() -> None:

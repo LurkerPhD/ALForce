@@ -99,7 +99,9 @@ class TestEndToEndFill:
     def test_2int_fills_all_typed_exprs(self):
         from src.hir.nodes import HirExpr
         import dataclasses
-        res, ctx = self._run(str(deck_path("2int.f")), True)
+        # .f is fixed form; interpreting its column-6 continuation marker as
+        # free-form text used to turn each constructor into an empty value.
+        res, ctx = self._run(str(deck_path("2int.f")), False)
         assert res.ok, [d.message for d in res.diagnostics.errors()]
         filled = unfilled = 0
         def walk(node):
@@ -121,10 +123,9 @@ class TestEndToEndFill:
         for hu in ctx.hir_units or []:
             for stmt in hu.body:
                 walk(stmt)
-        # 2int has 9 typable exprs; the 2 empty array constructors are
-        # documented H008 exemptions.
-        assert filled == 9
-        assert unfilled == 2
+        # Fixed-form parsing retains both array-constructor value lists.
+        assert filled == 54
+        assert unfilled == 0
 
     def test_hollerith_gate_fills_all(self):
         from src.hir.nodes import HirExpr

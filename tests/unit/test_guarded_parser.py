@@ -24,9 +24,33 @@ from src.hir.source_model import (
 from src.hir.semantic_values import GuardID
 from src.parser.guarded import GuardedSyntaxChoice, parse_token_dag
 from src.parser.guarded import GuardedParseError
+from src.parser.expression_kernel import ExpressionKernel
+from src.parser.production_cursor import CanonicalSourceInput
 from src.steps.step2_preproc import _build_preproc_file_record
 from src.steps.step3_parse import _parse_file_worker
 from src.hir.guards import GuardArena, Proof
+
+
+def test_guarded_parser_no_choice_statements_use_canonical_expression_kernel(monkeypatch):
+    source = "program sample\nx = 1 + 2\nend program sample\n"
+    dag = token_dag_from_source_file(
+        build_source_event_file(source, "/src/canonical-guarded.f90"))
+    observed_inputs = []
+    original_parse = ExpressionKernel.parse
+
+    def observe_input(self, machine, cursor, *args, **kwargs):
+        observed_inputs.append(cursor.current.input)
+        return original_parse(self, machine, cursor, *args, **kwargs)
+
+    monkeypatch.setattr(ExpressionKernel, "parse", observe_input)
+
+    parsed = parse_token_dag(
+        dag, source_path="/src/canonical-guarded.f90", free_format=True)
+
+    assert isinstance(parsed.items[0], Program)
+    assert observed_inputs
+    assert all(type(token_input) is CanonicalSourceInput
+               for token_input in observed_inputs)
 
 
 def test_guarded_complete_units_parse_and_common_suffix_is_shared():
@@ -620,6 +644,46 @@ def test_choice_inside_direct_if_elseif_body_resumes_shared_if_tail():
     assert arena.implies(arena.true(), arena.or_(*guards)) is Proof.YES
     source_program = build_source_program(syntax, bundle, dag)
     assert source_program_from_data(source_program_to_data(source_program)) == source_program
+    branch_literal_values = [
+        field.items[0].value
+        for node in source_program.nodes if node.syntax_class.value == "Literal"
+        for field in node.fields if field.field_key == ("value",) and field.items
+        and isinstance(field.items[0], SourceScalarValue)
+        and type(field.items[0].value) is int
+    ]
+    assert branch_literal_values.count(1) == 1
+    assert branch_literal_values.count(2) == 1
+    assert branch_literal_values.count(3) == 1
+
+    # Repeated collector wrappers around one exact slot are benign. A distinct
+    # slot record that merely reuses the same projected AST object remains
+    # ambiguous and must be rejected.
+    import pytest
+    from dataclasses import replace
+    from src.parser.guarded import GuardedNativeExpressionSlot
+
+    shared_slot = next(
+        entry for entry in syntax.native_expression_slots
+        if type(entry.slot.projected).__name__ == "Literal"
+        and entry.slot.projected.value == 1
+    )
+    cloned_slot = replace(shared_slot.slot)
+    distinct_wrapper = GuardedNativeExpressionSlot(
+        cloned_slot, shared_slot.outer_guard, shared_slot.outer_arm_path)
+    malformed_syntax = replace(
+        syntax,
+        native_expression_slots=(*syntax.native_expression_slots, distinct_wrapper))
+    with pytest.raises(ValueError, match="multiple exact field slots"):
+        build_source_program(malformed_syntax, bundle, dag)
+
+    conflicting_wrapper = GuardedNativeExpressionSlot(
+        shared_slot.slot, arena.false(), shared_slot.outer_arm_path)
+    conflicting_syntax = replace(
+        syntax,
+        native_expression_slots=(*syntax.native_expression_slots,
+                                conflicting_wrapper))
+    with pytest.raises(ValueError, match="conflicting source provenance"):
+        build_source_program(conflicting_syntax, bundle, dag)
 
 
 def test_nested_and_adjacent_choices_inside_direct_if_elseif_body():

@@ -703,6 +703,7 @@ def test_source_program_core_is_ordered_syntax_with_no_semantic_node_payloads():
         SourceEvent,
         SourceField,
         SourceFile,
+        SourceFieldName,
         SourceItem,
         SourceNode,
         SourceNodeKind,
@@ -741,8 +742,22 @@ def test_source_program_core_is_ordered_syntax_with_no_semantic_node_payloads():
     )
     node = SourceNode(None, kind, None, GuardID(()), fields)
     validate_source_node_schema(node)
+    optional_inventory_fields = {
+        SourceFieldName.RETURN_KIND_SELECTOR,
+        SourceFieldName.RETURN_LENGTH_SELECTOR,
+        SourceFieldName.PROC_RETURN_KIND_SELECTORS,
+    }
+    required_fields = tuple(
+        field for field in fields if field.name not in optional_inventory_fields
+    )
+    omitted_required = required_fields[-1].name
+    missing_required_fields = tuple(
+        field for field in fields if field.name != omitted_required
+    )
     with pytest.raises(ValueError, match="source node schema mismatch"):
-        validate_source_node_schema(SourceNode(None, kind, None, GuardID(()), fields[:-1]))
+        validate_source_node_schema(
+            SourceNode(None, kind, None, GuardID(()), missing_required_fields)
+        )
     duplicate_fields = fields + (fields[0],)
     with pytest.raises(ValueError, match="duplicate fields"):
         validate_source_node_schema(SourceNode(None, kind, None, GuardID(()), duplicate_fields))

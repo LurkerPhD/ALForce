@@ -3,6 +3,7 @@
 from src.lexer.lexer import FortranLexer
 from src.parser.parser import FortranParser
 from src.parser.production_cursor import (
+    BranchCursor,
     CanonicalTokenAlternative,
     CanonicalTokenChoice,
     AstOnlyTokenInput,
@@ -124,12 +125,74 @@ def test_canonical_cursor_exposes_source_choice_without_selecting_an_arm() -> No
         alternatives.append(CanonicalTokenAlternative(
             source_arm.arm_id, source_arm.guard, arm_input))
     source_choice = CanonicalTokenChoice(choice, tuple(alternatives))
+    suffix_token = next(item for item in dag.items if type(item) is SourceToken)
+    suffix_lexed = FortranLexer(
+        suffix_token.spelling, path, free_format=True).tokenize()[0]
+    suffix_read = ReadToken(
+        CanonicalLexicalToken(
+            suffix_lexed.kind, suffix_lexed.value, suffix_lexed.line,
+            suffix_lexed.col, suffix_lexed.source_file),
+        suffix_token.spelling,
+        (SourceTokenSlice(suffix_token, 0, len(suffix_token.spelling)),),
+        dag.source_id,
+    )
     source_input = CanonicalSourceInput(
-        dag, dag.items, (source_choice,))
+        dag, dag.items, (source_choice, suffix_read))
 
     item, next_cursor = ProductionCursor(source_input).advance()
 
     assert isinstance(item, CanonicalTokenChoice)
     assert tuple(arm.arm_id for arm in item.alternatives) == tuple(
         arm.arm_id for arm in choice.alternatives)
-    assert next_cursor.peek() is None
+    assert next_cursor.peek() == suffix_read
+
+
+def test_branch_cursor_returns_to_shared_suffix_after_each_source_arm() -> None:
+    path = "/src/cursor-choice.F90"
+    dag = token_dag_from_source_file(build_source_event_file(
+        "#if A\nx=1\n#else\nx=2\n#endif\nafter=3\n", path))
+    choice = next(item for item in dag.items if hasattr(item, "alternatives"))
+    alternatives = []
+    for source_arm in choice.alternatives:
+        arm_items = []
+        for source_token in source_arm.items:
+            token = FortranLexer(
+                source_token.spelling, path, free_format=True).tokenize()[0]
+            lexical = CanonicalLexicalToken(
+                token.kind, token.value, token.line, token.col, token.source_file)
+            arm_items.append(ReadToken(
+                lexical, source_token.spelling,
+                (SourceTokenSlice(source_token, 0, len(source_token.spelling)),),
+                dag.source_id))
+        arm_input = CanonicalSourceInput(
+            dag, source_arm.items, tuple(arm_items),
+            (SourceArmPathEntry(source_arm.arm_id, source_arm.guard),))
+        alternatives.append(CanonicalTokenAlternative(
+            source_arm.arm_id, source_arm.guard, arm_input))
+    source_choice = CanonicalTokenChoice(choice, tuple(alternatives))
+    suffix_token = dag.items[1]
+    suffix_lexed = FortranLexer(
+        suffix_token.spelling, path, free_format=True).tokenize()[0]
+    suffix = ReadToken(
+        CanonicalLexicalToken(
+            suffix_lexed.kind, suffix_lexed.value,
+            suffix_lexed.line, suffix_lexed.col, suffix_lexed.source_file),
+        suffix_token.spelling,
+        (SourceTokenSlice(suffix_token, 0, len(suffix_token.spelling)),),
+        dag.source_id)
+    root = CanonicalSourceInput(dag, dag.items, (source_choice, suffix))
+    branch = BranchCursor(ProductionCursor(root))
+
+    selected = branch.select(source_choice.alternatives[0])
+    branch_values = []
+    for _ in source_choice.alternatives[0].input.items:
+        item, selected = selected.advance()
+        assert isinstance(item, ReadToken)
+        branch_values.append(item.value)
+
+    suffix_item, after_suffix = selected.advance()
+
+    assert branch_values[:3] == ["x", "=", "1"]
+    assert isinstance(suffix_item, ReadToken)
+    assert suffix_item.value.lower() == "after"
+    assert after_suffix.peek() is None

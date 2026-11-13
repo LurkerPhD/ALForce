@@ -83,6 +83,7 @@ _UNIT_SYNTAX_CLASSES = frozenset({
 _SOURCE_AST_DICTIONARY_FIELD_REGISTRY = {
     SourceSyntaxClass.DATAREPEATCOUNT: ("count_name", "value"),
     SourceSyntaxClass.EQUIVALENCE: ("groups",),
+    SourceSyntaxClass.LITERAL: ("value", "lit_type"),
     SourceSyntaxClass.IDENTIFIER: ("name",),
     SourceSyntaxClass.ARRAYREF: ("name", "indices"),
     SourceSyntaxClass.SUBSTRINGREF: ("target", "start", "end"),
@@ -1124,17 +1125,34 @@ def build_source_program(
 
     def resolve_origin(value: object, inherited: OriginID | None) -> OriginID:
         nonlocal token_cursor
-        line = getattr(value, "line", 0)
-        col = getattr(value, "col", 0)
-        syntax_name = type(value).__name__
+        if isinstance(value, Mapping):
+            line = value.get("line", 0)
+            col = value.get("col", 0)
+            syntax_name = str(value.get("__type__", ""))
+        else:
+            line = getattr(value, "line", 0)
+            col = getattr(value, "col", 0)
+            syntax_name = type(value).__name__
+        if isinstance(value, Mapping) and syntax_name == "Equivalence" and token_origins:
+            keyword_matches = [
+                index for index in range(token_cursor, len(source_tokens))
+                if source_tokens[index].origin.source_span.start_line == line
+                and source_tokens[index].spelling.casefold() == "equivalence"
+            ]
+            if keyword_matches:
+                token_cursor = keyword_matches[0]
+                return token_origins[token_cursor]
         if not line and token_origins:
             # Several expression nodes intentionally have no parser source
             # coordinates. Resolve their first token in the already ordered
             # expansion stream; never fall back to a path/line match for
             # repeated INCLUDE occurrences.
-            text = (getattr(value, "name", None)
-                    or getattr(value, "raw", None)
-                    or getattr(value, "value", None))
+            if isinstance(value, Mapping):
+                text = value.get("name") or value.get("raw") or value.get("value")
+            else:
+                text = (getattr(value, "name", None)
+                        or getattr(value, "raw", None)
+                        or getattr(value, "value", None))
             if isinstance(text, str) and text:
                 token_matches = [
                     index for index in range(token_cursor, len(source_tokens))
@@ -1197,6 +1215,7 @@ def build_source_program(
                  structural_path: tuple[str | int, ...],
                  inherited: OriginID | None,
                  arm_path: tuple[SourceArmPathEntry, ...] = ()) -> SourceChild:
+        nonlocal token_cursor
         syntax_class = _syntax_class(value)
         origin = resolve_origin(value, inherited)
         node_id = NodeID(origin, ("ast", syntax_class.value, *structural_path))
@@ -1207,6 +1226,27 @@ def build_source_program(
         # source syntax is a tree, and repeated references get distinct paths.
         source_fields: list[SourceField] = []
         raw_by_name = dict(raw_fields)
+        lightweight_literal = (
+            isinstance(value, Mapping)
+            and syntax_class is SourceSyntaxClass.LITERAL
+            and set(raw_by_name) == {"value", "lit_type"})
+        if lightweight_literal:
+            token_index = next((index for index, token_origin in enumerate(token_origins)
+                                if token_origin == origin), None)
+            if token_index is None:
+                raise ValueError("lightweight literal has no exact source-token origin")
+            literal_token = source_tokens[token_index]
+            if literal_token.spelling != str(raw_by_name["value"]):
+                raise ValueError("lightweight literal value differs from its source token")
+            token_cursor = token_index + 1
+            if token_index + 1 < len(source_tokens):
+                following = source_tokens[token_index + 1]
+                same_expansion = (
+                    following.origin.file_id == origin.file_id
+                    and following.origin.expansion_id == origin.expansion_id)
+                if same_expansion and following.spelling.startswith("_"):
+                    raise ValueError(
+                        "lightweight literal dropped a written KIND suffix")
         selector_syntaxes = (native_selector_values(value, guard, arm_path)
             if syntax_class in (SourceSyntaxClass.DECLARATION,
                                 SourceSyntaxClass.FUNCTION,
@@ -1307,6 +1347,12 @@ def build_source_program(
                                     arm_path)
             items = item.items if isinstance(item, SourceSequenceValue) else (item,)
             source_fields.append(SourceField((field_name,), _field_name(field_name), items))
+        if lightweight_literal:
+            source_fields.append(SourceField(
+                ("kind_syntax",), SourceFieldName.TOKENS,
+                (SourceLiteralKindSyntax(
+                    SourceLiteralKindSite.NONE, SourceLiteralKindForm.NONE, "", (),
+                    NoSourceValue(), guard),)))
         if selector_syntaxes:
             selector_order = ("kind_selector", "length_selector")
             if syntax_class is SourceSyntaxClass.FUNCTION:
@@ -1695,19 +1741,25 @@ def _syntax_class(value: object) -> SourceSyntaxClass:
 
 
 def _syntax_fields(value: object, syntax_class: SourceSyntaxClass) -> tuple[tuple[str, object], ...]:
-    if isinstance(value, Mapping) and syntax_class in _SOURCE_AST_DICTIONARY_FIELD_REGISTRY:
+    if (isinstance(value, Mapping)
+            and syntax_class in _SOURCE_AST_DICTIONARY_FIELD_REGISTRY):
         expected = _SOURCE_AST_DICTIONARY_FIELD_REGISTRY[syntax_class]
         raw = {key: item for key, item in value.items() if key != "__type__"}
-        if "keyword_args" not in raw:
-            if syntax_class is SourceSyntaxClass.MEMBERARRAYREF:
-                raw["keyword_args"] = None
-        missing = set(expected) - set(raw)
-        extra = set(raw) - set(expected) - _SOURCE_AST_DICTIONARY_BASE_FIELDS
-        if missing or extra:
-            raise ValueError(
-                f"AST dictionary {syntax_class.value} fields differ from registry: "
-                f"missing={sorted(missing)}, extra={sorted(extra)}")
-        return tuple((name, raw[name]) for name in expected)
+        if (syntax_class is SourceSyntaxClass.LITERAL
+                and (not set(expected) <= set(raw)
+                     or not set(raw) <= set(expected) | _SOURCE_AST_DICTIONARY_BASE_FIELDS)):
+            expected = SOURCE_AST_FIELD_REGISTRY[syntax_class]
+        else:
+            if "keyword_args" not in raw:
+                if syntax_class is SourceSyntaxClass.MEMBERARRAYREF:
+                    raw["keyword_args"] = None
+            missing = set(expected) - set(raw)
+            extra = set(raw) - set(expected) - _SOURCE_AST_DICTIONARY_BASE_FIELDS
+            if missing or extra:
+                raise ValueError(
+                    f"AST dictionary {syntax_class.value} fields differ from registry: "
+                    f"missing={sorted(missing)}, extra={sorted(extra)}")
+            return tuple((name, raw[name]) for name in expected)
     expected = SOURCE_AST_FIELD_REGISTRY[syntax_class]
     dynamic = SOURCE_AST_DYNAMIC_FIELD_REGISTRY.get(syntax_class, ())
     if isinstance(value, Mapping):

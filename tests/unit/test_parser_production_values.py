@@ -4,12 +4,18 @@ import pytest
 
 from src.hir.semantic_values import GuardID
 from src.hir.source_model import SourceSyntaxClass
+from src.lexer.lexer import FortranLexer
+from src.parser.production_cursor import AstOnlyTokenInput, ProductionCursor
 from src.parser.production_values import (
+    NamedKindSuffix,
+    NoKindSuffix,
     SyntaxChoice,
     SyntaxField,
+    SyntaxNameSyntax,
     SyntaxNode,
     SyntaxScalar,
     SyntaxSequence,
+    SyntaxTokenValue,
 )
 
 
@@ -32,3 +38,18 @@ def test_syntax_node_rejects_duplicate_fields() -> None:
 def test_syntax_choice_rejects_empty_source_domain() -> None:
     with pytest.raises(ValueError, match="at least one source arm"):
         SyntaxChoice(("expression",), GuardID(("true",)), ())
+
+
+def test_named_kind_syntax_freezes_lexeme_without_parameter_folding() -> None:
+    lexer_token = FortranLexer("wp", free_format=True).tokenize()[0]
+    read_token = ProductionCursor(AstOnlyTokenInput((lexer_token,), "kind.f90")).peek()
+    assert read_token is not None
+    token_value = SyntaxTokenValue.from_read_token(read_token)
+    name = SyntaxNameSyntax(token_value)
+    kind = NamedKindSuffix(name)
+
+    lexer_token.value = "changed"
+
+    assert name.token.value.lower() == "wp"
+    assert isinstance(kind, NamedKindSuffix)
+    assert isinstance(NoKindSuffix(), NoKindSuffix)

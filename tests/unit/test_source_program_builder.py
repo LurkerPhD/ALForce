@@ -223,6 +223,52 @@ def test_derived_type_dimension_attribute_keeps_its_native_source_owner(tmp_path
         assert isinstance(bound, SourceChild)
 
 
+def test_allocate_character_type_selector_keeps_exact_source_owner(tmp_path):
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import _parse_file_worker
+
+    source_path = tmp_path / "allocate_character_selector.f90"
+    source_path.write_text(
+        "program p\n"
+        "integer, parameter :: ck=1\n"
+        "character(:), allocatable :: x\n"
+        "allocate(character(kind=ck,len=4) :: x)\n"
+        "end program p\n",
+        encoding="utf-8",
+    )
+    preproc = _build_preproc_file_record(
+        {"id": "allocate_character_selector", "path": str(source_path), "flags": {}},
+        [], "gfortran")
+
+    result = _parse_file_worker(preproc)
+
+    assert result["status"] == "ok"
+    program = source_program_from_data(result["source_program"])
+    allocate = next(node for node in program.nodes
+                    if node.syntax_class is SourceSyntaxClass.ALLOCATE)
+    selector_field = next(field for field in allocate.fields
+                          if field.field_key == ("length_selector",))
+    selector, = selector_field.items
+    assert isinstance(selector, SourceTypeSelectorSyntax)
+    assert selector.selector is SourceTypeSelectorKind.CHARACTER_LENGTH
+    assert tuple(part.token.spelling for part in selector.source_slices) == (
+        "(", "kind", "=", "ck", ",", "len", "=", "4", ")")
+
+    def walk(value):
+        if isinstance(value, dict):
+            yield value
+            for child in value.values():
+                yield from walk(child)
+        elif isinstance(value, list):
+            for child in value:
+                yield from walk(child)
+
+    selector_refs = [record for unit in result["units"] for record in walk(unit)
+                     if record.get("record") == "SourceProgramFieldRef"]
+    assert len(selector_refs) == 1
+    assert selector_refs[0]["field_key"] == ["length_selector"]
+
+
 def test_stop_character_code_slot_binds_to_its_message_field(tmp_path):
     program = _parse_source(
         "program p\nstop 'halt'\nend program p\n", "/src/stop-message.f90")

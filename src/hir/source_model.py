@@ -263,6 +263,7 @@ class SourceSyntaxClass(Enum):
     ARRAYREF = "ArrayRef"
     SUBSTRINGREF = "SubstringRef"
     MEMBERACCESS = "MemberAccess"
+    MEMBERARRAYREF = "MemberArrayRef"
     FUNCTIONCALL = "FunctionCall"
     TYPEMEMBER = "TypeMember"
     TYPEBOUNDPROCEDURE = "TypeBoundProcedure"
@@ -346,11 +347,12 @@ _NATIVE_EXPRESSION_SOURCE_FIELDS = {
     SourceSyntaxClass.BINARYOP: ("op", "left", "right"),
     SourceSyntaxClass.UNARYOP: ("op", "operand"),
     SourceSyntaxClass.FUNCTIONCALL: ("name", "actuals"),
+    SourceSyntaxClass.MEMBERARRAYREF: (
+        "target", "member", "indices", "keyword_args"),
 }
 
 SOURCE_PROGRAM_NODE_FIELD_REGISTRY = MappingProxyType({
-    syntax_class: _NATIVE_EXPRESSION_SOURCE_FIELDS[syntax_class]
-    if syntax_class in _NATIVE_EXPRESSION_SOURCE_FIELDS else tuple(
+    **{syntax_class: tuple(
         "actuals" if syntax_class in (SourceSyntaxClass.CALL,
                                       SourceSyntaxClass.FUNCTIONCALL)
         and field_name == "args" else field_name
@@ -371,7 +373,8 @@ SOURCE_PROGRAM_NODE_FIELD_REGISTRY = MappingProxyType({
                                   SourceSyntaxClass.FUNCTIONCALL)
                  and field_name in ("keyword_args", "paren_args", "by_val_args"))
     )
-    for syntax_class, field_names in SOURCE_AST_FIELD_REGISTRY.items()
+       for syntax_class, field_names in SOURCE_AST_FIELD_REGISTRY.items()},
+    **_NATIVE_EXPRESSION_SOURCE_FIELDS,
 })
 
 class SourceNodeKind(Enum):
@@ -1181,6 +1184,27 @@ def validate_source_node_schema(node: SourceNode) -> None:
             if actual == legacy_function_call:
                 return
             raise ValueError("native FunctionCall requires exact name and typed actuals")
+        if node.syntax_class is SourceSyntaxClass.MEMBERARRAYREF:
+            if actual != _NATIVE_EXPRESSION_SOURCE_FIELDS[node.syntax_class]:
+                raise ValueError("native MemberArrayRef fields differ from its source schema")
+            target, member, indices, keyword_args = node.fields
+            if (len(target.items) != 1
+                    or not isinstance(target.items[0], (SourceChild, SourceSequenceValue))):
+                raise ValueError("native MemberArrayRef target must retain its expression syntax")
+            if (len(member.items) != 1
+                    or not isinstance(member.items[0], SourceNameSyntax)):
+                raise ValueError("native MemberArrayRef member requires exact SourceNameSyntax")
+            if (len(indices.items) != 1
+                    or not isinstance(indices.items[0], SourceSequenceValue)):
+                raise ValueError("native MemberArrayRef indices must retain their sequence")
+            if len(keyword_args.items) != 1 or not isinstance(
+                    keyword_args.items[0], (SourceSequenceValue, NoSourceValue)):
+                raise ValueError("native MemberArrayRef keyword args must be typed or absent")
+            if isinstance(keyword_args.items[0], SourceSequenceValue) and not all(
+                    isinstance(actual_value, SourceActual)
+                    for actual_value in keyword_args.items[0].items):
+                raise ValueError("native MemberArrayRef keyword args require SourceActual records")
+            return
         if node.syntax_class is SourceSyntaxClass.IDENTIFIER:
             if (len(node.fields) != 1 or len(node.fields[0].items) != 1
                     or not isinstance(node.fields[0].items[0], SourceNameSyntax)):

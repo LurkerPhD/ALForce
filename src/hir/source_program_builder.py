@@ -54,7 +54,7 @@ from src.parser.guarded import (
 
 _UNIT_CLASSES = frozenset({"Program", "Subroutine", "Function", "BlockData", "Module", "Submodule"})
 _TYPE_CLASSES = frozenset({"FortranType", "ScalarType", "CharacterType", "ArrayType", "DerivedType", "TypeDeclaration", "StructureDeclaration", "TypeMember", "TypeBoundProcedure"})
-_EXPR_CLASSES = frozenset({"BinaryOp", "UnaryOp", "Literal", "Identifier", "ArrayRef", "SubstringRef", "MemberAccess", "FunctionCall", "ArrayConstructor", "ImpliedDo"})
+_EXPR_CLASSES = frozenset({"BinaryOp", "UnaryOp", "Literal", "Identifier", "ArrayRef", "SubstringRef", "MemberAccess", "MemberArrayRef", "FunctionCall", "ArrayConstructor", "ImpliedDo"})
 _CONSTRUCT_CLASSES = frozenset({"IfBlock", "BlockConstruct", "AssociateConstruct", "DoLoop", "SelectCase", "SelectType", "WhereConstruct", "ForallConstruct"})
 _SPECIFICATION_CLASSES = frozenset({
     "Declaration", "UseStmt", "DataStmt", "TypeDeclaration",
@@ -89,7 +89,9 @@ def _node_kind(syntax_class: SourceSyntaxClass) -> SourceNodeKind:
     if name in {"CppDirective", "OmpDirective"}:
         return SourceNodeKind.DIRECTIVE
     if name in _EXPR_CLASSES:
-        return SourceNodeKind.DESIGNATOR if name in {"Identifier", "ArrayRef", "SubstringRef", "MemberAccess"} else SourceNodeKind.EXPRESSION
+        return SourceNodeKind.DESIGNATOR if name in {
+            "Identifier", "ArrayRef", "SubstringRef", "MemberAccess",
+            "MemberArrayRef"} else SourceNodeKind.EXPRESSION
     if name in _CONSTRUCT_CLASSES:
         return SourceNodeKind.CONSTRUCT
     return SourceNodeKind.STATEMENT
@@ -237,6 +239,37 @@ def _native_syntax_values(
                 "".join(part.spelling for part in parts), parts, named, guard)
         raise TypeError(f"unregistered native literal kind value {type(value).__name__}")
 
+    def actual_sequence(
+        sequence: SyntaxActualArgumentSequence,
+        guard: GuardID,
+        path: tuple[str | int, ...],
+    ) -> SourceSequenceValue:
+        actuals: list[SourceSyntaxValue] = []
+        for ordinal, actual in enumerate(sequence.items):
+            if not isinstance(actual, ActualArgumentProductionResult):
+                raise TypeError(
+                    "native actual sequence must retain ActualArgumentProductionResult")
+            expression = convert(
+                actual.expression, guard,
+                (*path, ordinal, "expression"))
+            if not isinstance(expression, SourceChild):
+                raise TypeError("native actual expression must project to a source node")
+            expression_origin = nodes[expression.node_id].origin
+            if isinstance(actual.keyword, SyntaxNameSyntax):
+                keyword_syntax = name_value(actual.keyword)
+                keyword_origin = keyword_syntax.source_slices[0].token.origin
+                keyword: ActualKeywordToken | NoActualKeyword = ActualKeywordToken(
+                    keyword_syntax.spelling, keyword_origin)
+            else:
+                keyword = NoActualKeyword()
+            actual_id = NodeID(
+                expression_origin,
+                ("source-actual", "native", *path, ordinal))
+            actuals.append(SourceActual(
+                actual_id, ordinal, keyword,
+                ExpressionActual(expression.node_id), actual.parenthesized))
+        return SourceSequenceValue(tuple(actuals))
+
     def convert(value: ProductionPortValue, guard: GuardID,
                 path: tuple[str | int, ...]) -> SourceSyntaxValue:
         if isinstance(value, ExpressionProductionResult):
@@ -292,34 +325,32 @@ def _native_syntax_values(
                     if not isinstance(field.value, SyntaxActualArgumentSequence):
                         raise TypeError(
                             "native call actuals must use SyntaxActualArgumentSequence")
-                    actuals: list[SourceSyntaxValue] = []
-                    for ordinal, actual in enumerate(field.value.items):
-                        if not isinstance(actual, ActualArgumentProductionResult):
-                            raise TypeError(
-                                "native call actual must retain ActualArgumentProductionResult")
-                        expression = convert(
-                            actual.expression, guard,
-                            (*path, "actuals", ordinal, "expression"))
-                        if not isinstance(expression, SourceChild):
-                            raise TypeError(
-                                "native actual expression must project to a source node")
-                        expression_origin = nodes[expression.node_id].origin
-                        if isinstance(actual.keyword, SyntaxNameSyntax):
-                            keyword_syntax = name_value(actual.keyword)
-                            keyword_origin = keyword_syntax.source_slices[0].token.origin
-                            keyword: ActualKeywordToken | NoActualKeyword = ActualKeywordToken(
-                                keyword_syntax.spelling, keyword_origin)
-                        else:
-                            keyword = NoActualKeyword()
-                        actual_id = NodeID(
-                            expression_origin,
-                            ("source-actual", "native", *path, ordinal))
-                        actuals.append(SourceActual(
-                            actual_id, ordinal, keyword,
-                            ExpressionActual(expression.node_id), actual.parenthesized))
-                    item = SourceSequenceValue(tuple(actuals))
+                    item = actual_sequence(
+                        field.value, guard, (*path, "actuals"))
                     fields_out.append(SourceField(
                         ("actuals",), SourceFieldName.ACTUALS, (item,)))
+                    continue
+                if (value.syntax_class is SourceSyntaxClass.MEMBERARRAYREF
+                        and field.key == "indices"):
+                    if not isinstance(field.value, SyntaxSequence):
+                        raise TypeError("native MemberArrayRef indices must retain SyntaxSequence")
+                    item = convert(field.value, guard, (*path, "indices"))
+                    assert isinstance(item, SourceSequenceValue)
+                    fields_out.append(SourceField(
+                        ("indices",), _field_name("indices"), (item,)))
+                    continue
+                if (value.syntax_class is SourceSyntaxClass.MEMBERARRAYREF
+                        and field.key == "keyword_args"):
+                    if isinstance(field.value, SyntaxAbsent):
+                        item = NoSourceValue()
+                    elif isinstance(field.value, SyntaxActualArgumentSequence):
+                        item = actual_sequence(
+                            field.value, guard, (*path, "keyword_args"))
+                    else:
+                        raise TypeError(
+                            "native MemberArrayRef keyword_args must be typed actuals or absent")
+                    fields_out.append(SourceField(
+                        ("keyword_args",), _field_name("keyword_args"), (item,)))
                     continue
                 if field.key in ("kind_syntax", "character_kind_prefix"):
                     item = kind_value(field.value, guard)

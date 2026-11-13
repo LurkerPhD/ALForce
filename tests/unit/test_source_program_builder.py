@@ -288,6 +288,23 @@ def test_step3_choice_reference_accepts_parser_pruned_dead_arm(tmp_path):
                for choice in choices)
 
 
+def test_no_dummy_subroutine_does_not_scan_body_parentheses_as_header_slots():
+    program = _parse_source(
+        "subroutine s\n"
+        "integer x(2)\n"
+        "x = 3\n"
+        "print *, x(1)\n"
+        "end subroutine s\n",
+        "/src/no-dummy-subroutine-body-parens.f90",
+    )
+
+    subroutine = next(node for node in program.nodes
+                      if node.syntax_class is SourceSyntaxClass.SUBROUTINE)
+    params = next(field for field in subroutine.fields
+                  if field.field_key == ("params",))
+    assert params.items == ()
+
+
 def test_parenthesized_member_array_ref_keeps_its_native_source_marker():
     program = _parse_source(
         "program p\n"

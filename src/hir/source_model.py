@@ -341,13 +341,17 @@ SOURCE_AST_DYNAMIC_FIELD_REGISTRY = MappingProxyType({
 # SourceProgram is a syntax projection of the parser AST, not a second copy of
 # the parser's position-index sidecars.  The raw AST registry above remains the
 # mechanical inventory; these schemas describe the closed source graph.
-_NATIVE_EXPRESSION_SOURCE_FIELDS = {
+_NATIVE_SOURCE_NODE_FIELDS = {
     SourceSyntaxClass.LITERAL: ("value", "lit_type", "kind_syntax"),
     SourceSyntaxClass.IDENTIFIER: ("name",),
     SourceSyntaxClass.BINARYOP: ("op", "left", "right"),
     SourceSyntaxClass.UNARYOP: ("op", "operand"),
     SourceSyntaxClass.FUNCTIONCALL: ("name", "actuals"),
     SourceSyntaxClass.MEMBERACCESS: ("target", "member"),
+    SourceSyntaxClass.ARRAYREF: ("name", "indices"),
+    SourceSyntaxClass.SUBSTRINGREF: ("target", "start", "end"),
+    SourceSyntaxClass.ARRAYCONSTRUCTOR: ("values", "type_spec"),
+    SourceSyntaxClass.IMPLIEDDO: ("body", "var", "start", "end", "step"),
     SourceSyntaxClass.MEMBERARRAYREF: (
         "target", "member", "indices", "keyword_args"),
 }
@@ -375,7 +379,7 @@ SOURCE_PROGRAM_NODE_FIELD_REGISTRY = MappingProxyType({
                  and field_name in ("keyword_args", "paren_args", "by_val_args"))
     )
        for syntax_class, field_names in SOURCE_AST_FIELD_REGISTRY.items()},
-    **_NATIVE_EXPRESSION_SOURCE_FIELDS,
+    **_NATIVE_SOURCE_NODE_FIELDS,
 })
 
 class SourceNodeKind(Enum):
@@ -1210,7 +1214,7 @@ def validate_source_node_schema(node: SourceNode) -> None:
             f"source node schema contains duplicate fields for {node.syntax_class.value}: "
             f"expected={expected}, actual={actual}"
         )
-    if node.syntax_class in _NATIVE_EXPRESSION_SOURCE_FIELDS:
+    if node.syntax_class in _NATIVE_SOURCE_NODE_FIELDS:
         # Native literals preserve written kind syntax. `raw` is present on
         # literal classes where the lexer supplied a BOZ representation, and
         # character prefixes occupy their own mutually exclusive field.
@@ -1238,7 +1242,7 @@ def validate_source_node_schema(node: SourceNode) -> None:
         else:
             # Parentheses are represented as an explicit native source marker
             # on a subset of expression nodes.
-            base = _NATIVE_EXPRESSION_SOURCE_FIELDS[node.syntax_class]
+            base = _NATIVE_SOURCE_NODE_FIELDS[node.syntax_class]
             if actual == (*base, "parenthesized"):
                 marker = node.fields[-1].items
                 if len(marker) == 1 and isinstance(marker[0], SourceScalarValue) \
@@ -1253,6 +1257,12 @@ def validate_source_node_schema(node: SourceNode) -> None:
             legacy_literal = ("node_type", "line", "col", "source_file", "label",
                               "value", "lit_type", "raw", "kind", "kind_name")
             if actual == legacy_literal:
+                return
+        if node.syntax_class in (SourceSyntaxClass.ARRAYREF,
+                                 SourceSyntaxClass.SUBSTRINGREF,
+                                 SourceSyntaxClass.ARRAYCONSTRUCTOR,
+                                 SourceSyntaxClass.IMPLIEDDO):
+            if actual == tuple(SOURCE_AST_FIELD_REGISTRY[node.syntax_class]):
                 return
         if node.syntax_class is SourceSyntaxClass.FUNCTIONCALL:
             if (len(node.fields) == 2
@@ -1273,7 +1283,7 @@ def validate_source_node_schema(node: SourceNode) -> None:
                 return
             raise ValueError("native FunctionCall requires exact name and typed actuals")
         if node.syntax_class is SourceSyntaxClass.MEMBERARRAYREF:
-            if actual != _NATIVE_EXPRESSION_SOURCE_FIELDS[node.syntax_class]:
+            if actual != _NATIVE_SOURCE_NODE_FIELDS[node.syntax_class]:
                 raise ValueError("native MemberArrayRef fields differ from its source schema")
             target, member, indices, keyword_args = node.fields
             if (len(target.items) != 1
@@ -1297,7 +1307,7 @@ def validate_source_node_schema(node: SourceNode) -> None:
                 raise ValueError("native MemberArrayRef keyword args require SourceActual records")
             return
         if node.syntax_class is SourceSyntaxClass.MEMBERACCESS:
-            if actual == _NATIVE_EXPRESSION_SOURCE_FIELDS[node.syntax_class]:
+            if actual == _NATIVE_SOURCE_NODE_FIELDS[node.syntax_class]:
                 target, member = node.fields
                 if (len(target.items) != 1
                         or not isinstance(target.items[0], (SourceChild, SourceSequenceValue))):

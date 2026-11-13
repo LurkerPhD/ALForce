@@ -273,11 +273,74 @@ class ProductionCursor:
     def fork(self, position: int | None = None) -> "ProductionCursor":
         return ProductionCursor(self.input, self.position if position is None else position)
 
+
+@dataclass(frozen=True, slots=True)
+class BranchCursor:
+    """A branch-local cursor with persistent return points to common suffixes."""
+
+    current: ProductionCursor
+    returns: tuple[ProductionCursor, ...] = ()
+
+    def __post_init__(self) -> None:
+        if type(self.current) is not ProductionCursor:
+            raise TypeError("branch cursor requires a production cursor")
+        if type(self.returns) is not tuple or any(
+                type(cursor) is not ProductionCursor for cursor in self.returns):
+            raise TypeError("branch cursor returns must be immutable production cursors")
+        if any(not _same_cursor_source(self.current.input, cursor.input)
+               for cursor in self.returns):
+            raise ValueError("branch return points must remain source-local")
+
+    def _normalized(self) -> "BranchCursor":
+        current = self.current
+        returns = self.returns
+        while current.peek() is None and returns:
+            current = returns[-1]
+            returns = returns[:-1]
+        return BranchCursor(current, returns)
+
+    def peek(self) -> CursorItem:
+        return self._normalized().current.peek()
+
+    def advance(self) -> tuple[CursorItem, "BranchCursor"]:
+        normalized = self._normalized()
+        item = normalized.current.peek()
+        if item is None:
+            return None, normalized
+        if isinstance(item, CanonicalTokenChoice):
+            raise ValueError("canonical choice must be selected before advancing")
+        _, advanced = normalized.current.advance()
+        return item, BranchCursor(advanced, normalized.returns)
+
+    def select(self, alternative: CanonicalTokenAlternative) -> "BranchCursor":
+        normalized = self._normalized()
+        item = normalized.current.peek()
+        if not isinstance(item, CanonicalTokenChoice):
+            raise ValueError("branch selection requires a canonical token choice")
+        if type(alternative) is not CanonicalTokenAlternative or alternative not in item.alternatives:
+            raise ValueError("selected alternative is not an arm of the current source choice")
+        parent_suffix = ProductionCursor(
+            normalized.current.input, normalized.current.position + 1)
+        return BranchCursor(
+            ProductionCursor(alternative.input),
+            normalized.returns + (parent_suffix,),
+        )
+
 def _ast_lexeme(token: Token) -> str:
     """Return the lexer's spelling without inventing canonical source text."""
     if token.kind.name in {"EOL", "EOF"}:
         return ""
     return token.value
+
+
+def _same_cursor_source(left: CursorInput, right: CursorInput) -> bool:
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, AstOnlyTokenInput) and isinstance(right, AstOnlyTokenInput):
+        return left.source_path == right.source_path
+    if isinstance(left, CanonicalSourceInput) and isinstance(right, CanonicalSourceInput):
+        return left.owner is right.owner
+    return False
 
 
 def _source_tokens(items: tuple[SourceItem, ...]) -> tuple[SourceToken, ...]:

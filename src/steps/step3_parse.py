@@ -141,7 +141,8 @@ def _parse_file_worker(finfo: dict) -> dict:
     source_program_data = source_program_to_data(source_program)
     source_references = _source_syntax_references(
         source_program_data, native_slot_sources, syntax_program.items,
-        native_type_selector_sources, native_expression_list_sources)
+        native_type_selector_sources, native_expression_list_sources,
+        source_program.guard_domain)
     has_guarded_choices = any(
         isinstance(item, GuardedSyntaxChoice) for item in syntax_program.items)
     result: dict[str, Any]
@@ -191,11 +192,14 @@ def _source_syntax_references(
     carrier_roots: tuple[Any, ...] = (),
     native_type_selector_sources: list[tuple[Any, Any, Any]] | None = None,
     native_expression_list_sources: list[tuple[Any, Any, Any]] | None = None,
+    guard_domain: Any | None = None,
 ) -> "_SourceSyntaxReferenceEncoder":
     """Legacy AST shells reference canonical source fields instead of copying them."""
     from src.hir.source_model import (
         SourceChild, SourceChoice, SourceFieldValueChoice,
     )
+    from src.hir.guards import GuardArena, Proof
+    from src.hir.semantic_values import GuardID
     references: dict[tuple, dict[str, Any]] = {}
     choices: dict[tuple, tuple[Any, dict[str, Any]]] = {}
     native_references: list[tuple[Any, dict[str, Any]]] = []
@@ -230,6 +234,19 @@ def _source_syntax_references(
         if isinstance(value, list):
             return [expand_refs(item) for item in value]
         return value
+
+    proof_arena = (GuardArena.from_snapshot(guard_domain)
+                   if guard_domain is not None else None)
+
+    def tupleize(value: Any) -> Any:
+        if isinstance(value, list):
+            return tuple(tupleize(item) for item in value)
+        return value
+
+    def guard_from_data(value: dict[str, Any]) -> GuardID:
+        if value.get("record") != "GuardID" or "expression_key" not in value:
+            raise ValueError("SourceChoice contains a malformed serialized GuardID")
+        return GuardID(tupleize(value["expression_key"]))
     pending: list[Any] = [*data["nodes"],
                           *data.get("checkpoint", {}).get("records", [])]
     while pending:
@@ -570,12 +587,22 @@ def _source_syntax_references(
         if isinstance(value, SourceFieldValueChoice):
             return references[value.node_id.structural_path]
         if isinstance(value, GuardedSyntaxChoice):
-            candidates = [reference for record, reference in choices.values()
-                          if tuple(record["continuation_key"]) == value.continuation_key
-                          and tuple(freeze(arm["guard"])
-                                    for arm in record["alternatives"])
-                          == tuple(freeze(_guard_data(arm.guard))
-                                   for arm in value.alternatives)]
+            syntax_guards = tuple(_guard_data(arm.guard)
+                                  for arm in value.alternatives)
+            candidates = []
+            for record, reference in choices.values():
+                if tuple(record["continuation_key"]) != value.continuation_key:
+                    continue
+                active_guards = tuple(
+                    arm["guard"] for arm in record["alternatives"]
+                    if (proof_arena is None
+                        or proof_arena.satisfiable(
+                            guard_from_data(arm["guard"])) is not Proof.NO))
+                if (len(active_guards) == len(syntax_guards)
+                        and all(freeze(candidate_guard) == freeze(syntax_guard)
+                                for candidate_guard, syntax_guard in zip(
+                                    active_guards, syntax_guards))):
+                    candidates.append(reference)
             if len(candidates) != 1:
                 raise ValueError("guarded syntax choice has no unique SourceProgram choice record")
             return candidates[0]

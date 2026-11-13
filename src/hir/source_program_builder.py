@@ -76,6 +76,11 @@ _UNIT_SYNTAX_CLASSES = frozenset({
     "Program", "Subroutine", "Function", "BlockData", "Module", "Submodule",
 })
 
+
+def _same_guard(arena: GuardArena, left: GuardID, right: GuardID) -> bool:
+    return left == right or arena.equivalent(left, right) is Proof.YES
+
+
 # These parser-owned expressions are sometimes carried as lightweight tagged
 # dictionaries rather than AST dataclasses. Their SourceProgram bridge keeps
 # only semantic fields; the legacy dictionary's omitted AST base fields do
@@ -686,6 +691,10 @@ def build_source_program(
     original_ids = {id(token) for token in source_tokens}
     token_origins = tuple(token.origin for token in source_tokens)
     proof_arena = GuardArena.from_snapshot(bundle.guard_domain)
+
+    def same_guard(left: GuardID, right: GuardID) -> bool:
+        return _same_guard(proof_arena, left, right)
+
     token_cursor = 0
     nodes: dict[NodeID, SourceNode] = {}
     choices = _choice_index(dag.items)
@@ -735,12 +744,22 @@ def build_source_program(
     native_slot_values: dict[int, SourceSyntaxValue] = {}
     consumed_native_selector_slots: list[GuardedNativeTypeSelectorSlot] = []
     consumed_native_list_slots: list[GuardedNativeExpressionListSlot] = []
+    source_arm_path_guards: dict[ArmID, set[GuardID]] = {}
+    for candidates in choices.values():
+        for choice in candidates:
+            for alternative in choice.alternatives:
+                source_arm_path_guards.setdefault(alternative.arm_id, set()).add(
+                    alternative.guard)
     source_arm_guards = {
-        alternative.arm_id: alternative.guard
-        for candidates in choices.values()
-        for choice in candidates
-        for alternative in choice.alternatives
+        event.payload.arm_id: event.guard
+        for source_file in bundle.files
+        for event in source_file.events
+        if isinstance(event.payload, SourceConditionalArmEvent)
     }
+
+    def source_arm_path_is_owned(entry: SourceArmPathEntry) -> bool:
+        return any(same_guard(source_guard, entry.guard)
+                   for source_guard in source_arm_path_guards.get(entry.arm_id, ()))
 
     def native_expression_value(
         value: object, guard: GuardID, structural_path: tuple[str | int, ...],
@@ -834,18 +853,25 @@ def build_source_program(
         slot = matches[0]
         if slot.outer_arm_path != arm_path:
             raise ValueError("native expression field slot has a different inherited arm path")
-        if (proof_arena.equivalent(slot.outer_guard, guard) is not Proof.YES
-                or proof_arena.equivalent(slot.slot.active_guard, guard) is not Proof.YES):
-            raise ValueError("native expression field slot guard differs from its AST owner")
+        if (not same_guard(slot.outer_guard, guard)
+                or not same_guard(slot.slot.active_guard, guard)):
+            raise ValueError(
+                "native expression field slot guard differs from its AST owner: "
+                f"slot={slot.outer_guard.expression_key!r}/"
+                f"{slot.slot.active_guard.expression_key!r}, "
+                f"owner={guard.expression_key!r}")
         if slot.slot.activation.source_id != dag.source_id:
             raise ValueError("native expression activation belongs to a different SourceID")
         for path in slot.slot.source_paths:
             for entry in path:
-                source_guard = source_arm_guards.get(entry.arm_id)
-                if (source_guard is None or proof_arena.equivalent(
-                        source_guard, entry.guard) is not Proof.YES):
+                if not source_arm_path_is_owned(entry):
+                    expected_guards = tuple(
+                        value.expression_key for value in
+                        source_arm_path_guards.get(entry.arm_id, ()))
                     raise ValueError(
-                        "native expression field slot contains a foreign source arm path")
+                            "native expression field slot contains a foreign source arm path: "
+                            f"{entry.arm_id!r} has {entry.guard.expression_key!r}, "
+                        f"expected one of {expected_guards!r}")
         prior_value = native_slot_values.get(id(slot))
         if prior_value is not None:
             # Some legacy AST adapters reuse one exact expression object in
@@ -957,17 +983,15 @@ def build_source_program(
                 if guarded_slot.outer_arm_path != arm_path:
                     raise ValueError(
                         "native expression field slot has a different inherited arm path")
-                if (proof_arena.equivalent(guarded_slot.outer_guard, guard) is not Proof.YES
-                        or proof_arena.equivalent(slot.active_guard, guard) is not Proof.YES):
+                if (not same_guard(guarded_slot.outer_guard, guard)
+                        or not same_guard(slot.active_guard, guard)):
                     raise ValueError("native expression field slot guard differs from its AST owner")
                 if slot.activation.source_id != dag.source_id:
                     raise ValueError(
                         "native expression activation belongs to a different SourceID")
                 for source_path in slot.source_paths:
                     for entry in source_path:
-                        source_guard = source_arm_guards.get(entry.arm_id)
-                        if (source_guard is None or proof_arena.equivalent(
-                                source_guard, entry.guard) is not Proof.YES):
+                        if not source_arm_path_is_owned(entry):
                             raise ValueError(
                                 "native expression field slot contains a foreign source arm path")
                 projected, native_nodes = _native_syntax_values(
@@ -1023,17 +1047,15 @@ def build_source_program(
             raise ValueError("native expression-list slot has an unregistered owner field")
         if guarded_slot.outer_arm_path != arm_path:
             raise ValueError("native expression-list slot has a different inherited arm path")
-        if (proof_arena.equivalent(guarded_slot.outer_guard, guard) is not Proof.YES
-                or proof_arena.equivalent(slot.active_guard, guard) is not Proof.YES):
+        if (not same_guard(guarded_slot.outer_guard, guard)
+                or not same_guard(slot.active_guard, guard)):
             raise ValueError("native expression-list slot guard differs from its AST owner")
         if slot.activation.source_id != dag.source_id:
             raise ValueError(
                 "native expression-list activation belongs to a different SourceID")
         for path in slot.source_paths:
             for entry in path:
-                source_guard = source_arm_guards.get(entry.arm_id)
-                if (source_guard is None or proof_arena.equivalent(
-                        source_guard, entry.guard) is not Proof.YES):
+                if not source_arm_path_is_owned(entry):
                     raise ValueError(
                         "native expression-list slot contains a foreign source arm path")
         projected, list_nodes = _native_syntax_values(
@@ -1143,8 +1165,8 @@ def build_source_program(
                 raise ValueError("native type selector slot was consumed more than once")
             if guarded_slot.outer_arm_path != arm_path:
                 raise ValueError("native type selector slot has a different inherited arm path")
-            if (proof_arena.equivalent(guarded_slot.outer_guard, guard) is not Proof.YES
-                    or proof_arena.equivalent(slot.active_guard, guard) is not Proof.YES):
+            if (not same_guard(guarded_slot.outer_guard, guard)
+                    or not same_guard(slot.active_guard, guard)):
                 raise ValueError("native type selector guard differs from its AST owner")
             if slot.activation.source_id != dag.source_id:
                 raise ValueError(
@@ -1153,9 +1175,7 @@ def build_source_program(
                 raise ValueError("native type selector production differs from its owner field")
             for path in slot.source_paths:
                 for entry in path:
-                    source_guard = source_arm_guards.get(entry.arm_id)
-                    if (source_guard is None or proof_arena.equivalent(
-                            source_guard, entry.guard) is not Proof.YES):
+                    if not source_arm_path_is_owned(entry):
                         raise ValueError(
                             "native type selector contains a foreign source arm path")
             projected, selector_nodes = _native_syntax_values(
@@ -1760,29 +1780,86 @@ def build_source_program(
             source_choice_candidates = choices.get(item.continuation_key, ())
             if not source_choice_candidates:
                 raise ValueError(f"syntax choice {item.continuation_key!r} has no token-DAG owner")
-            source_choice = source_choice_candidates.pop(0)
-            if len(source_choice.alternatives) != len(item.alternatives):
-                raise ValueError("parser choice alternatives differ from token-DAG alternatives")
+            matches: list[tuple[SourceChoice, dict[int, int]]] = []
+            syntax_domain = proof_arena.or_(
+                *(alternative.guard for alternative in item.alternatives))
+            for candidate in source_choice_candidates:
+                matched_alternatives: dict[int, int] = {}
+                used_source_alternatives: set[int] = set()
+                for syntax_index, syntax_alternative in enumerate(
+                        item.alternatives):
+                    matching_indices: list[int] = []
+                    for index, source_alternative in enumerate(
+                            candidate.alternatives):
+                        effective_guard = proof_arena.and_(
+                            guard, source_alternative.guard)
+                        if proof_arena.satisfiable(effective_guard) is Proof.NO:
+                            continue
+                        if (effective_guard == syntax_alternative.guard
+                                or proof_arena.equivalent(
+                                    effective_guard,
+                                    syntax_alternative.guard) is Proof.YES):
+                            matching_indices.append(index)
+                    if len(matching_indices) != 1:
+                        break
+                    index = matching_indices[0]
+                    if index in used_source_alternatives:
+                        break
+                    used_source_alternatives.add(index)
+                    matched_alternatives[index] = syntax_index
+
+                active_indices = {
+                    index for index, source_alternative in enumerate(
+                        candidate.alternatives)
+                    if proof_arena.satisfiable(proof_arena.and_(
+                        guard, source_alternative.guard)) is not Proof.NO
+                }
+                if (len(matched_alternatives) != len(item.alternatives)
+                        or used_source_alternatives != active_indices
+                        or proof_arena.satisfiable(syntax_domain) is Proof.NO):
+                    continue
+                matches.append((candidate, matched_alternatives))
+
+            if len(matches) != 1:
+                raise ValueError(
+                    "guarded syntax choice has no unique exact token-DAG arm match: "
+                    f"continuation={item.continuation_key!r}, "
+                    f"inherited={guard.expression_key!r}, "
+                    f"syntax={[alt.guard.expression_key for alt in item.alternatives]!r}, "
+                    f"candidates={len(source_choice_candidates)}")
+            source_choice, matched_alternatives = matches[0]
+            source_choice_candidates.remove(source_choice)
             alternatives: list[SourceAlternative] = []
-            for index, alternative in enumerate(item.alternatives):
-                raw_alternative = source_choice.alternatives[index]
-                if raw_alternative.guard != alternative.guard:
-                    raise ValueError(
-                        "guarded syntax alternative differs from its source arm guard")
+            for source_index, raw_alternative in enumerate(
+                    source_choice.alternatives):
+                syntax_index = matched_alternatives.get(source_index)
                 alternative_items: list[SourceRootItem] = []
-                nested_arm_path = (*arm_path, SourceArmPathEntry(
-                    raw_alternative.arm_id, raw_alternative.guard))
-                for child_index, child in enumerate(alternative.items):
-                    root_child = item_to_root(
-                        child, alternative.guard,
-                        (*structural_path, "choice", index, child_index), inherited,
-                        nested_arm_path)
-                    alternative_items.append(root_child)
+                event_guard = source_arm_guards.get(raw_alternative.arm_id)
+                if event_guard is None:
+                    raise ValueError(
+                        "token-DAG conditional arm has no source event owner")
+                effective_guard = proof_arena.and_(guard, event_guard)
+                if syntax_index is not None:
+                    alternative = item.alternatives[syntax_index]
+                    nested_arm_path = (*arm_path, SourceArmPathEntry(
+                        raw_alternative.arm_id, effective_guard))
+                    for child_index, child in enumerate(alternative.items):
+                        root_child = item_to_root(
+                            child, effective_guard,
+                            (*structural_path, "choice", syntax_index,
+                             child_index), inherited, nested_arm_path)
+                        alternative_items.append(root_child)
+                    diagnostic = alternative.diagnostic
+                else:
+                    # Retain source-event identity for an arm which the parser
+                    # proved impossible in this inherited context.
+                    diagnostic = raw_alternative.diagnostic
                 alternatives.append(SourceAlternative(
-                    raw_alternative.arm_id, alternative.guard,
-                    tuple(alternative_items), alternative.diagnostic))
+                    raw_alternative.arm_id, effective_guard,
+                    tuple(alternative_items), diagnostic))
             return SourceChoice(tuple(alternatives), item.continuation_key,
-                                source_choice.source_guard)
+                                proof_arena.or_(*(alternative.guard
+                                                 for alternative in alternatives)))
         if not is_dataclass(item) and not isinstance(item, ASTNode):
             raise TypeError(f"parser root is not registered syntax: {type(item).__name__}")
         return node_for(item, guard, structural_path, inherited, arm_path)
@@ -2209,7 +2286,7 @@ def validate_source_program(program: SourceProgram, guard_domain: GuardDomainSna
                 return
             visited_provenance.add(key)
             node = node_map[value.node_id]
-            if arena.equivalent(node.source_guard, inherited_guard) is not Proof.YES:
+            if not _same_guard(arena, node.source_guard, inherited_guard):
                 raise ValueError("source node guard differs from its independent syntax context")
             for field in node.fields:
                 for item in field.items:
@@ -2227,12 +2304,12 @@ def validate_source_program(program: SourceProgram, guard_domain: GuardDomainSna
                         if isinstance(item, (SourceChild, SourceChoice)):
                             validate_provenance(item, alternative.guard)
         elif isinstance(value, SourceDummyArgument):
-            if arena.equivalent(value.source_guard, inherited_guard) is not Proof.YES:
+            if not _same_guard(arena, value.source_guard, inherited_guard):
                 raise ValueError(
                     "dummy argument guard differs from its independent syntax context")
             validate_provenance(value.value, inherited_guard)
         elif isinstance(value, SourceTypeSelectorSyntax):
-            if arena.equivalent(value.source_guard, inherited_guard) is not Proof.YES:
+            if not _same_guard(arena, value.source_guard, inherited_guard):
                 raise ValueError(
                     "type selector source guard differs from its owning syntax node")
             validate_provenance(value.expression, inherited_guard)
@@ -2422,15 +2499,19 @@ def _validate_field_choice_provenance(
                 or set(actual_ids) != set(expected_by_id)):
             raise ValueError(
                 "field-value choice arms differ from source conditional events")
+        expected_by_id = {
+            arm_id: arena.and_(inherited_guard, arm_guard)
+            for arm_id, arm_guard in expected_by_id.items()
+        }
         source_domain = arena.or_(*expected_by_id.values())
-        if arena.equivalent(choice.source_guard, source_domain) is not Proof.YES:
+        if not _same_guard(arena, choice.source_guard, source_domain):
             raise ValueError(
                 "field-value choice domain differs from source conditional events")
         for alternative in choice.alternatives:
             assert isinstance(alternative.arm_id, ArmID)
-            if arena.equivalent(
-                    alternative.guard, expected_by_id[alternative.arm_id]
-            ) is not Proof.YES:
+            if not _same_guard(
+                    arena, alternative.guard,
+                    expected_by_id[alternative.arm_id]):
                 raise ValueError(
                     "field-value arm guard differs from its source conditional event")
         return
@@ -2572,7 +2653,7 @@ def _validate_root_item(
            for right in range(left + 1, len(guards))):
         raise ValueError("SourceFile root choice alternatives are not proven disjoint")
     coverage = arena.or_(*guards)
-    if arena.equivalent(item.source_guard, coverage) is not Proof.YES:
+    if not _same_guard(arena, item.source_guard, coverage):
         raise ValueError("SourceFile root choice does not cover its source guard")
     for alternative in item.alternatives:
         if arena.satisfiable(alternative.guard) is Proof.NO:
@@ -2598,16 +2679,16 @@ def _validate_syntax_value(value: SourceSyntaxValue,
         if not value.source_slices or "".join(part.spelling for part in value.source_slices) != value.spelling:
             raise ValueError("SourceNameSyntax does not match its exact source slices")
     elif isinstance(value, SourceLiteralKindSyntax):
-        if inherited_guard is not None and arena.equivalent(
-                value.source_guard, inherited_guard) is not Proof.YES:
+        if inherited_guard is not None and not _same_guard(
+                arena, value.source_guard, inherited_guard):
             raise ValueError("literal kind source guard differs from its owning syntax node")
         for part in value.source_slices:
             _validate_syntax_value(part, node_map, arena, inherited_guard)
         if isinstance(value.name, SourceNameSyntax):
             _validate_syntax_value(value.name, node_map, arena, inherited_guard)
     elif isinstance(value, SourceTypeSelectorSyntax):
-        if inherited_guard is not None and arena.equivalent(
-                value.source_guard, inherited_guard) is not Proof.YES:
+        if inherited_guard is not None and not _same_guard(
+                arena, value.source_guard, inherited_guard):
             raise ValueError("type selector source guard differs from its owning syntax node")
         for part in value.source_slices:
             _validate_syntax_value(part, node_map, arena, inherited_guard)
@@ -2624,7 +2705,7 @@ def _validate_syntax_value(value: SourceSyntaxValue,
                for left in range(len(guards))
                for right in range(left + 1, len(guards))):
             raise ValueError("SourceChoice alternatives are not proven disjoint")
-        if arena.equivalent(value.source_guard, arena.or_(*guards)) is not Proof.YES:
+        if not _same_guard(arena, value.source_guard, arena.or_(*guards)):
             raise ValueError("SourceChoice source guard differs from its alternatives")
         if arena.satisfiable(value.source_guard) is Proof.NO:
             raise ValueError("SourceChoice source guard is impossible")
@@ -2684,7 +2765,7 @@ def _validate_syntax_value(value: SourceSyntaxValue,
             raise ValueError(
                 "SourceFieldValueChoice guards are not proven disjoint")
         coverage = arena.or_(*guards)
-        if arena.equivalent(value.source_guard, coverage) is not Proof.YES:
+        if not _same_guard(arena, value.source_guard, coverage):
             raise ValueError(
                 "SourceFieldValueChoice arms do not cover its source guard")
         if any(arena.implies(guard, value.source_guard) is not Proof.YES

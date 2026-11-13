@@ -65,7 +65,8 @@ def _node_field_to_dict(value: Any, record_encoder: Callable[[Any], Any] | None 
 
 
 def _dataclass_node_to_dict(node: Any, record_encoder: Callable[[Any], Any] | None = None) -> dict:
-    result = {"__type__": node.__dict__.get("__type__", type(node).__name__)}
+    dynamic_fields = getattr(node, "__dict__", {})
+    result = {"__type__": dynamic_fields.get("__type__", type(node).__name__)}
     for field_name in node.__dataclass_fields__:
         value = getattr(node, field_name)
         if field_name == "node_type":
@@ -76,7 +77,7 @@ def _dataclass_node_to_dict(node: Any, record_encoder: Callable[[Any], Any] | No
         result[field_name] = _node_field_to_dict(value, record_encoder)
     # Dynamic attributes set at runtime (e.g. loop_name on EXIT/CYCLE nodes)
     # live in __dict__ but are not declared dataclass fields.
-    for key, value in node.__dict__.items():
+    for key, value in dynamic_fields.items():
         if key in node.__dataclass_fields__ or key in result:
             continue
         if key == "node_type":

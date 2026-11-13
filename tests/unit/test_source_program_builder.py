@@ -1647,9 +1647,9 @@ def test_step3_interface_accepts_prefix_before_keyword_procedure_name(tmp_path):
     program = source_program_from_data(result["source_program"])
     interface = next(node for node in program.nodes
                      if node.syntax_class is SourceSyntaxClass.INTERFACEBLOCK)
-    assert "double" in interface.fields[
-        next(i for i, field in enumerate(interface.fields)
-             if field.field_key == ("procedures",))].items[0].items
+    procedures = next(field for field in interface.fields
+                      if field.field_key == ("procedures",))
+    assert procedures.items == (SourceScalarValue("DOUBLE"),)
 
 
 def test_step3_function_return_kind_selector_is_owner_bound(tmp_path):

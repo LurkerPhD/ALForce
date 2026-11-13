@@ -197,7 +197,14 @@ def test_print_format_function_call_dictionary_projects_typed_actuals():
     assert isinstance(call.fields[0].items[0], SourceNameSyntax)
     assert isinstance(call.fields[1].items[0], SourceSequenceValue)
     assert len(call.fields[1].items[0].items) == 1
-    assert isinstance(call.fields[1].items[0].items[0], SourceActual)
+    actual = call.fields[1].items[0].items[0]
+    assert isinstance(actual, SourceActual)
+    assert isinstance(actual.value, ExpressionActual)
+    argument = next(node for node in program.nodes
+                    if node.node_id == actual.value.expression_node)
+    assert argument.syntax_class is SourceSyntaxClass.IDENTIFIER
+    assert argument.origin.source_span.start_column == 11
+    assert isinstance(argument.fields[0].items[0], SourceNameSyntax)
 
 
 def test_parenthesized_member_array_ref_keeps_its_native_source_marker():

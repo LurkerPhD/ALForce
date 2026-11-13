@@ -4,7 +4,8 @@ import pytest
 
 from src.hir.guards import GuardArena, Proof
 from src.hir.semantic_values import ExpansionID, FileID, OriginID, SourceID, SourceSpan
-from src.hir.source_model import ArmID, SourceSyntaxClass
+from src.hir.source_event_builder import build_source_event_file, token_dag_from_source_file
+from src.hir.source_model import ArmID, SourceChoice, SourceSyntaxClass, SourceToken
 from src.lexer.lexer import FortranLexer, TokenKind
 from src.parser.production_machine import (
     ActivationAnchor,
@@ -14,12 +15,14 @@ from src.parser.production_machine import (
     ControlDemandResolver,
     ControlKind,
     ControlSkeletonTable,
+    CompleteEffect,
     ExpressionFrame,
     ExpressionPhase,
     FrameIdentity,
     FrameRef,
     FrameTable,
     LookaheadID,
+    MachineWorkItem,
     MachineStackTable,
     NeedControlEffect,
     NeedLookaheadResult,
@@ -31,7 +34,10 @@ from src.parser.production_machine import (
     MachineScopeRef,
     ParserScopeKind,
     ParserScopeTable,
+    ProductionMachine,
     ProductionID,
+    ReadTokenEffect,
+    ReturnValueEffect,
     ReturnPortID,
     PrimaryFrame,
     PrimaryPhase,
@@ -40,7 +46,18 @@ from src.parser.production_machine import (
     SyntaxScalar,
     WriteSyntaxEffect,
 )
-from src.parser.production_cursor import AstOnlyTokenInput, ProductionCursor
+from src.parser.production_cursor import (
+    AstOnlyTokenInput,
+    BranchCursor,
+    CanonicalLexicalToken,
+    CanonicalSourceInput,
+    CanonicalTokenAlternative,
+    CanonicalTokenChoice,
+    ProductionCursor,
+    ReadToken,
+    SourceArmPathEntry,
+    SourceTokenSlice,
+)
 from src.parser.production_values import (
     SyntaxAbsent,
     SyntaxArm,
@@ -150,7 +167,8 @@ def test_expression_frames_and_effects_use_closed_typed_grammar_values() -> None
     )
     child = ExpressionFrame(identity, ExpressionPhase.ENTER, False, 0)
 
-    call = CallProductionEffect(child, ReturnPortID.EXPRESSION_PRIMARY)
+    call = CallProductionEffect(
+        child, ReturnPortID.EXPRESSION_PRIMARY, child)
     demand = NeedControlEffect(NeedScalarPredicate(
         SyntaxScalar(3), ScalarPredicateID.EQUAL, (3,)))
     tag_demand = NeedControlEffect(NeedSyntaxTag(
@@ -173,7 +191,7 @@ def test_expression_frames_and_effects_use_closed_typed_grammar_values() -> None
     with pytest.raises(TypeError, match="registered typed demand"):
         NeedControlEffect(lambda: True)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="disagrees with child frame identity"):
-        CallProductionEffect(child, ReturnPortID.ROOT_RESULT)
+        CallProductionEffect(child, ReturnPortID.ROOT_RESULT, child)
     with pytest.raises(TypeError, match="registered source syntax classes"):
         NeedSyntaxTag(SyntaxScalar("literal"), ("Literal",))  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="not registered"):
@@ -265,6 +283,131 @@ def test_runtime_stack_parent_walk_is_iterative_past_recursion_depth() -> None:
     assert len(stack) == 1201
     assert len(chain) == 1201
     assert stack.record(chain[-1]).frame.identity.call_site is CallSiteID.ROOT
+
+
+def test_machine_applies_calls_returns_and_root_completion() -> None:
+    source_id = SourceID(("source", "effects.f90"))
+    scope = MachineScopeRef(source_id, "", 0)
+    scopes = ParserScopeTable(scope)
+    file_scope = scopes.intern(
+        None, ParserScopeKind.FILE, ActivationAnchor(source_id, ("file",)))
+    frames = FrameTable(scope)
+    stacks = MachineStackTable(scope, frames)
+    caller_identity = FrameIdentity(
+        ProductionID.PARSE_EXPRESSION,
+        ActivationAnchor(source_id, ("token", "caller")),
+        file_scope, None, CallSiteID.ROOT, ("caller",))
+    caller_frame = ExpressionFrame(
+        caller_identity, ExpressionPhase.ENTER, False, 0)
+    caller = stacks.push(None, caller_frame)
+    child_identity = FrameIdentity(
+        ProductionID.PARSE_PRIMARY,
+        ActivationAnchor(source_id, ("token", "child")),
+        file_scope, frames.intern(caller_identity),
+        CallSiteID.EXPRESSION_PRIMARY, ("child",),
+        ReturnPortID.EXPRESSION_PRIMARY)
+    child = PrimaryFrame(
+        child_identity, PrimaryPhase.RETURN, False, 0)
+    caller_continuation = ExpressionFrame(
+        caller_identity, ExpressionPhase.WAIT_PRIMARY, False, 0)
+    machine = ProductionMachine(frames, stacks, GuardArena())
+    work = MachineWorkItem(
+        BranchCursor(ProductionCursor(AstOnlyTokenInput((), "effects.f90"))),
+        caller, machine.guards.true())
+
+    called = machine.apply(work, CallProductionEffect(
+        child, ReturnPortID.EXPRESSION_PRIMARY, caller_continuation)).work_items[0]
+    returned = machine.apply(
+        called, ReturnValueEffect(SyntaxScalar("operand"))).work_items[0]
+    completed = machine.apply(
+        returned, ReturnValueEffect(SyntaxScalar("final"))).work_items[0]
+
+    assert called.stack is not None
+    assert returned.stack is not None
+    assert returned.last_return is not None
+    assert stacks.record(called.stack).frame == child
+    assert stacks.record(returned.stack).frame == caller_continuation
+    assert returned.last_return.return_port is ReturnPortID.EXPRESSION_PRIMARY
+    assert completed.completed
+    assert completed.stack is None
+    assert completed.result == SyntaxScalar("final")
+
+
+def test_machine_forks_source_tokens_then_joins_at_the_shared_suffix() -> None:
+    path = "/src/machine-choice.F90"
+    dag = token_dag_from_source_file(build_source_event_file(
+        "#if A\nx=1\n#else\nx=2\n#endif\nafter=3\n", path))
+    source_choice = next(item for item in dag.items if isinstance(item, SourceChoice))
+
+    def read_source_token(token: SourceToken) -> ReadToken:
+        lexical_token = FortranLexer(
+            token.spelling, path, free_format=True).tokenize()[0]
+        return ReadToken(CanonicalLexicalToken(
+            lexical_token.kind, lexical_token.value,
+            lexical_token.line, lexical_token.col, lexical_token.source_file),
+            token.spelling,
+            (SourceTokenSlice(token, 0, len(token.spelling)),),
+            dag.source_id)
+
+    alternatives = []
+    for source_arm in source_choice.alternatives:
+        arm_input = CanonicalSourceInput(
+            dag, source_arm.items,
+            tuple(read_source_token(token) for token in source_arm.items
+                  if type(token) is SourceToken),
+            (SourceArmPathEntry(source_arm.arm_id, source_arm.guard),))
+        alternatives.append(CanonicalTokenAlternative(
+            source_arm.arm_id, source_arm.guard, arm_input))
+    cursor_choice = CanonicalTokenChoice(source_choice, tuple(alternatives))
+    suffix = tuple(read_source_token(token) for token in dag.items[1:]
+                   if type(token) is SourceToken)
+    source_input = CanonicalSourceInput(
+        dag, dag.items, (cursor_choice, *suffix))
+    cursor = ProductionCursor(source_input)
+    scope = MachineScopeRef(dag.source_id, "", 0)
+    scopes = ParserScopeTable(scope)
+    file_scope = scopes.intern(
+        None, ParserScopeKind.FILE, ActivationAnchor(dag.source_id, ("file",)))
+    frames = FrameTable(scope)
+    stacks = MachineStackTable(scope, frames)
+    root_frame = ExpressionFrame(FrameIdentity(
+        ProductionID.PARSE_EXPRESSION,
+        ActivationAnchor(dag.source_id, ("root",)),
+        file_scope, None, CallSiteID.ROOT, ("root",)),
+        ExpressionPhase.ENTER, False, 0)
+    root = stacks.push(None, root_frame)
+    guards = GuardArena.from_snapshot(dag.guard_domain)
+    machine = ProductionMachine(frames, stacks, guards)
+    work = MachineWorkItem(BranchCursor(cursor), root, guards.true())
+
+    batch = machine.apply(work, ReadTokenEffect())
+    assert len(batch.work_items) == 2
+    for _ in range(4):
+        batch = machine.apply_batch(batch.work_items, ReadTokenEffect())
+
+    assert len(batch.work_items) == 1
+    joined = batch.work_items[0]
+    assert joined.last_token is suffix[0]
+    assert joined.cursor.peek() == suffix[1]
+    assert len(joined.source_paths) == 2
+    assert {path[0].arm_id for path in joined.source_paths} == {
+        alternative.arm_id for alternative in source_choice.alternatives}
+
+    controlled = machine.apply(joined, NeedControlEffect(
+        NeedTokenSpelling(("AFTER",)))).work_items[0]
+    assert controlled.control_answer is not None
+    assert controlled.control_answer.answer is True
+    owner = SyntaxNode(SourceSyntaxClass.IDENTIFIER, (
+        SyntaxField("name", SyntaxScalar("before")),))
+    written = machine.apply(controlled, WriteSyntaxEffect(
+        owner,
+        SyntaxFieldPort(SourceSyntaxClass.IDENTIFIER, "name"),
+        SyntaxScalar("after"),
+    )).work_items[0]
+
+    assert written.control_answer is None
+    assert len(written.syntax_writes) == 1
+    assert written.syntax_writes[0].updated.fields[0].value == SyntaxScalar("after")
 
 
 def test_control_demand_splits_only_its_value_and_preserves_arm_paths() -> None:

@@ -16,6 +16,7 @@ from src.parser.production_machine import (
     ControlKind,
     ControlSkeletonTable,
     CompleteEffect,
+    ContinueProductionEffect,
     ExpressionFrame,
     ExpressionPhase,
     FrameIdentity,
@@ -333,6 +334,35 @@ def test_machine_applies_calls_returns_and_root_completion() -> None:
     assert completed.completed
     assert completed.stack is None
     assert completed.result == SyntaxScalar("final")
+
+
+def test_machine_applies_typed_production_continuations() -> None:
+    source_id = SourceID(("source", "continue.f90"))
+    scope = MachineScopeRef(source_id, "", 0)
+    scopes = ParserScopeTable(scope)
+    file_scope = scopes.intern(
+        None, ParserScopeKind.FILE, ActivationAnchor(source_id, ("file",)))
+    frames = FrameTable(scope)
+    stacks = MachineStackTable(scope, frames)
+    identity = FrameIdentity(
+        ProductionID.PARSE_EXPRESSION,
+        ActivationAnchor(source_id, ("root",)),
+        file_scope, None, CallSiteID.ROOT, ("root",))
+    initial = ExpressionFrame(identity, ExpressionPhase.ENTER, False, 0)
+    root = stacks.push(None, initial)
+    machine = ProductionMachine(frames, stacks, GuardArena())
+    work = MachineWorkItem(
+        BranchCursor(ProductionCursor(AstOnlyTokenInput((), "continue.f90"))),
+        root, machine.guards.true())
+    continuation = ExpressionFrame(
+        identity, ExpressionPhase.OPERATOR, False, 0, SyntaxScalar("lhs"))
+
+    advanced = machine.apply(
+        work, ContinueProductionEffect(continuation)).work_items[0]
+
+    assert advanced.stack is not None
+    assert stacks.record(advanced.stack).frame is continuation
+    assert not advanced.completed
 
 
 def test_machine_forks_source_tokens_then_joins_at_the_shared_suffix() -> None:

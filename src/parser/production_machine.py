@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from enum import Enum
-from typing import TypeAlias
+from typing import Any, TypeAlias
 
 from src.hir.guards import GuardArena, Proof
 from src.hir.semantic_values import ExpansionID, GuardID, SourceID
@@ -50,6 +50,7 @@ from src.parser.production_values import (
     SyntaxTokenValue,
     replace_syntax_field,
 )
+from src.parser.syntax_projection import project_syntax
 
 
 class ProductionID(Enum):
@@ -1188,6 +1189,15 @@ class ProductionMachine:
         self.stack_table = stack_table
         self.guards = guards
         self.control_resolver = ControlDemandResolver(guards)
+
+    @staticmethod
+    def project_completed_result(item: MachineWorkItem) -> Any:
+        """Return the ordinary AST/scalar value after a root result completes."""
+        if type(item) is not MachineWorkItem or not item.completed:
+            raise ValueError("only a completed production result can be projected")
+        if item.result is None:
+            return None
+        return project_syntax(item.result)
 
     def apply_batch(
         self,

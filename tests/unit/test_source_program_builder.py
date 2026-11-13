@@ -1621,6 +1621,37 @@ def test_step3_interface_type_selectors_use_exact_procedure_token_anchors(tmp_pa
             wrong_field, result["source_program"], {}, {}, expected)
 
 
+def test_step3_interface_accepts_prefix_before_keyword_procedure_name(tmp_path):
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import _parse_file_worker
+
+    source_path = tmp_path / "interface-keyword-name.f90"
+    source_path.write_text(
+        "program p\n"
+        "interface\n"
+        "pure function double(string)\n"
+        "character(*) :: string\n"
+        "character(len=len(string)*2) :: double\n"
+        "end function double\n"
+        "end interface\n"
+        "end program p\n",
+        encoding="utf-8",
+    )
+    preproc = _build_preproc_file_record(
+        {"id": "interface-keyword-name", "path": str(source_path),
+         "flags": {}}, [], "gfortran")
+
+    result = _parse_file_worker(preproc)
+
+    assert result["status"] == "ok", result.get("errors")
+    program = source_program_from_data(result["source_program"])
+    interface = next(node for node in program.nodes
+                     if node.syntax_class is SourceSyntaxClass.INTERFACEBLOCK)
+    assert "double" in interface.fields[
+        next(i for i, field in enumerate(interface.fields)
+             if field.field_key == ("procedures",))].items[0].items
+
+
 def test_step3_function_return_kind_selector_is_owner_bound(tmp_path):
     from src.steps.step2_preproc import _build_preproc_file_record
     from src.steps.step3_parse import _parse_file_worker

@@ -772,6 +772,7 @@ class SourceProgram:
     diagnostics: tuple[SourceEventDiagnostic, ...]
     guard_domain: GuardDomainSnapshot
     macro_invocations: tuple[SourceMacroInvocation, ...]
+    normalization: SourceNormalizationConfig
 
 
 @dataclass(frozen=True, slots=True)
@@ -825,6 +826,24 @@ class SourceMacroCandidateDiagnostic:
     message: str
 
 
+class SourceTokenProducerKind(Enum):
+    DIRECT_FILE = "DirectFile"
+    EXPANDED_BUNDLE = "ExpandedBundle"
+
+
+class SourceForm(Enum):
+    FIXED = "Fixed"
+    FREE = "Free"
+
+
+@dataclass(frozen=True, slots=True)
+class SourceNormalizationConfig:
+    producer: SourceTokenProducerKind
+    form: SourceForm
+    fc: str
+    fpp: bool
+
+
 @dataclass(frozen=True, slots=True)
 class SourceTokenDAG:
     source_id: SourceID
@@ -832,6 +851,7 @@ class SourceTokenDAG:
     diagnostics: tuple[SourceMacroCandidateDiagnostic, ...]
     guard_domain: GuardDomainSnapshot
     source_bundle: SourceEventBundle
+    normalization: SourceNormalizationConfig
     macro_invocations: tuple[SourceMacroInvocation, ...] = ()
     epoch_ids: tuple[MacroEpochID, ...] = ()
 

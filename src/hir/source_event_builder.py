@@ -60,6 +60,7 @@ from src.hir.source_model import (
     SourceAlternativeID,
     SourceToken,
     SourceTokenDAG,
+    SourceNormalizationConfig, SourceTokenProducerKind, SourceForm,
     SourceItem,
     UndefinedMacroValue,
     UnknownMacroValue,
@@ -1066,13 +1067,16 @@ def token_dag_from_source_file(
     """Turn conditional source events into a shared-suffix token DAG."""
     arena = GuardArena.from_snapshot(source_file.guard_domain)
     items = _token_dag_from_events(source_file.events, arena=arena)
+    effective_fixed = (_source_file_uses_fixed_form(source_file)
+                       if fixed_form is None else fixed_form)
     items = _normalize_expanded_source_items(
-        items, arena, fixed_form=(
-            _source_file_uses_fixed_form(source_file)
-            if fixed_form is None else fixed_form), fc=fc, fpp=fpp)
+        items, arena, fixed_form=effective_fixed, fc=fc, fpp=fpp)
     return SourceTokenDAG(
         source_file.source_id, items, (), arena.snapshot(),
-        _event_file_bundle(source_file), (), source_file.epoch_ids)
+        _event_file_bundle(source_file), SourceNormalizationConfig(
+            SourceTokenProducerKind.DIRECT_FILE,
+            SourceForm.FIXED if effective_fixed else SourceForm.FREE, fc, fpp),
+        (), source_file.epoch_ids)
 
 
 def token_dag_from_source_bundle(
@@ -1080,8 +1084,14 @@ def token_dag_from_source_bundle(
     fc: str = "gfortran", fpp: bool = True,
 ) -> SourceTokenDAG:
     """Expand include edges into one guarded token DAG in source order."""
+    effective_fixed = (_source_file_uses_fixed_form(bundle.files[0])
+                       if fixed_form is None and bundle.files else bool(fixed_form))
+    normalization = SourceNormalizationConfig(
+        SourceTokenProducerKind.EXPANDED_BUNDLE,
+        SourceForm.FIXED if effective_fixed else SourceForm.FREE, fc, fpp)
     if not bundle.files:
-        return SourceTokenDAG(bundle.source_id, (), (), bundle.guard_domain, bundle)
+        return SourceTokenDAG(bundle.source_id, (), (), bundle.guard_domain, bundle,
+                              normalization)
     arena = GuardArena.from_snapshot(bundle.guard_domain)
     files = {source_file.file_id: source_file for source_file in bundle.files}
     flattened: list[SourceEvent | _IncludeBoundary] = []
@@ -1127,11 +1137,9 @@ def token_dag_from_source_bundle(
         tuple(flattened), snapshots, diagnostics, candidate_names,
         candidate_universe_complete, arena, invocations)
     items = _normalize_expanded_source_items(
-        items, arena, fixed_form=(
-            _source_file_uses_fixed_form(bundle.files[0])
-            if fixed_form is None else fixed_form), fc=fc, fpp=fpp)
+        items, arena, fixed_form=effective_fixed, fc=fc, fpp=fpp)
     return SourceTokenDAG(bundle.source_id, items, tuple(diagnostics),
-                          arena.snapshot(), bundle, tuple(invocations),
+                          arena.snapshot(), bundle, normalization, tuple(invocations),
                           tuple(snapshot.epoch_id for snapshot in bundle.macro_epochs))
 
 

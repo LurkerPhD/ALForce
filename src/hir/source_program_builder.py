@@ -10,7 +10,8 @@ from src.ast_nodes import ASTNode
 from src.hir.semantic_values import FileID, GuardID, NodeID, OriginID, SourceID
 from src.hir.guards import GuardArena, Proof
 from src.hir.source_macro_provenance import (
-    macro_invocation_key, validate_macro_invocations,
+    macro_invocation_key, validate_macro_invocations, canonical_normalized_dag,
+    validate_token_dag_sequence,
 )
 from src.hir.source_model import (
     ActualKeywordToken, ExpressionActual, NoActualKeyword,
@@ -162,6 +163,7 @@ def build_source_program(
         raise ValueError("source token DAG has a different canonical epoch registry")
     if syntax.guard_domain != bundle.guard_domain or syntax.guard_domain != dag.guard_domain:
         raise ValueError("source syntax and source events have different guard domains")
+    validate_token_dag_sequence(dag)
     if not bundle.files:
         raise ValueError("SourceProgram requires at least one source file")
 
@@ -576,7 +578,7 @@ def build_source_program(
     program = SourceProgram(
         bundle.source_id, tuple(files), tuple(nodes.values()),
         bundle.macro_epochs, bundle.diagnostics, bundle.guard_domain,
-        dag.macro_invocations)
+        dag.macro_invocations, dag.normalization)
     validate_source_program(program, syntax.guard_domain)
     return program
 
@@ -867,6 +869,12 @@ def validate_source_program(program: SourceProgram, guard_domain: GuardDomainSna
     token_epochs: dict[OriginID, Any] = {}
     macro_arms = validate_macro_invocations(
         program.files, program.macro_epochs, program.macro_invocations, arena, token_epochs)
+    canonical_dag = canonical_normalized_dag(SourceEventBundle(
+        program.source_id, program.files, program.macro_epochs,
+        program.diagnostics, program.guard_domain), program.normalization)
+    if canonical_dag.macro_invocations != program.macro_invocations:
+        raise ValueError("source syntax macro invocations differ from independent source provenance")
+    canonical_tokens = frozenset(_tokens(canonical_dag.items))
     conditional_arms: dict[OriginID, list[tuple[ArmID, GuardID]]] = {}
     for source_file in program.files:
         for event in source_file.events:
@@ -895,6 +903,8 @@ def validate_source_program(program: SourceProgram, guard_domain: GuardDomainSna
                 for token in _field_source_tokens(item):
                     if token_epochs.get(token.origin) != token.macro_epoch:
                         raise ValueError("source syntax token epoch differs from its independent source provenance")
+                    if token not in canonical_tokens:
+                        raise ValueError("source syntax token differs from its independent normalized source")
                 field_value_ids.extend(_source_field_identity_ids(item))
             if (source_field.field_key == ("params",)
                     and node.syntax_class in (SourceSyntaxClass.SUBROUTINE,

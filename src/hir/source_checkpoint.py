@@ -26,7 +26,8 @@ _RECORD_NAMES = (
     "ExternalMacroDefinitionValue ExternalMacroUndefinedValue UndefinedMacroValue UnknownMacroValue "
     "ExternalMacroCandidate ExternalMacroCandidateSet MacroCandidateID MacroCandidateSetID ArmID "
     "MacroExpansionArmID MacroEpochID MacroEpochAnchor SourceMacroInvocation SourceMacroInvocationRoot "
-    "SourceEventBundle SourceTokenDAG SourceMacroCandidateDiagnostic SourceExpansionEntry"
+    "SourceEventBundle SourceTokenDAG SourceMacroCandidateDiagnostic SourceExpansionEntry "
+    "SourceNormalizationConfig"
 ).split()
 _RECORDS = {name: getattr(source, name) for name in _RECORD_NAMES}
 _RECORDS.update({name: getattr(identities, name) for name in (
@@ -249,6 +250,7 @@ def source_checkpoint_from_data(data: dict[str, Any], expected_root: type) -> An
     elif isinstance(root, source.SourceEventBundle):
         validate_bundle(root)
     elif isinstance(root, source.SourceTokenDAG):
+        from src.hir.source_macro_provenance import validate_token_dag_sequence
         bundle = root.source_bundle
         if bundle.source_id != root.source_id or bundle.guard_domain != root.guard_domain:
             raise ValueError("source DAG has a different source-event provenance owner")
@@ -265,6 +267,7 @@ def source_checkpoint_from_data(data: dict[str, Any], expected_root: type) -> An
             elif isinstance(item, source.SourceChoice):
                 for alternative in item.alternatives:
                     pending_tokens.extend(alternative.items)
+        validate_token_dag_sequence(root)
     # All table rows must be reachable, not merely well-formed orphan records.
     reached: set[int] = set()
     pending: list[Any] = [body, metadata["epochs"]]

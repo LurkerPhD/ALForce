@@ -17,10 +17,55 @@ from src.hir.source_model import (
     SourceEvent, SourceIncludeEvent, SourceMacroEnvironmentEvent,
     SourceMacroDefineEvent, SourceMacroUndefEvent, SourceMacroDefinitionValue,
     ExternalMacroDefinitionValue, GuardedMacroBinding, GuardedMacroSlot,
+    SourceEventBundle, SourceNormalizationConfig, SourceTokenProducerKind,
+    SourceForm, SourceTokenDAG,
 )
 
 
 _InvocationKey = tuple[OriginID, MacroEpochID, str]
+
+
+def canonical_normalized_dag(
+    bundle: SourceEventBundle, normalization: SourceNormalizationConfig,
+) -> SourceTokenDAG:
+    """Replay the sole source producer, not a second normalizer or parser.
+
+    Effective options and producer policy are explicit checkpoint inputs.
+    No codec is called here; replay therefore cannot attest itself recursively.
+    """
+    from src.hir.source_event_builder import (
+        token_dag_from_source_bundle, token_dag_from_source_file,
+    )
+
+    if (type(normalization) is not SourceNormalizationConfig
+            or type(normalization.producer) is not SourceTokenProducerKind
+            or type(normalization.form) is not SourceForm
+            or type(normalization.fc) is not str or type(normalization.fpp) is not bool):
+        raise ValueError("source normalization has an invalid effective configuration")
+    fixed = normalization.form is SourceForm.FIXED
+    if normalization.producer is SourceTokenProducerKind.DIRECT_FILE:
+        if len(bundle.files) != 1:
+            raise ValueError("direct-file source normalization requires exactly one file")
+        expected = token_dag_from_source_file(
+            bundle.files[0], fixed_form=fixed, fc=normalization.fc, fpp=normalization.fpp)
+    else:
+        expected = token_dag_from_source_bundle(
+            bundle, fixed_form=fixed, fc=normalization.fc, fpp=normalization.fpp)
+    if (expected.source_id != bundle.source_id
+            or expected.guard_domain != bundle.guard_domain
+            or expected.source_bundle != bundle):
+        raise ValueError("source normalization replay differs from its independent owner")
+    return expected
+
+
+def validate_token_dag_sequence(dag: SourceTokenDAG) -> None:
+    """Attest normalized spellings, order, guards and complete source lineage."""
+    expected = canonical_normalized_dag(dag.source_bundle, dag.normalization)
+    if (dag.items != expected.items or dag.diagnostics != expected.diagnostics
+            or dag.macro_invocations != expected.macro_invocations
+            or dag.epoch_ids != expected.epoch_ids
+            or dag.guard_domain != expected.guard_domain):
+        raise ValueError("source DAG sequence differs from its independent normalized source")
 
 
 def macro_invocation_key(arm: MacroExpansionArmID) -> _InvocationKey:

@@ -10574,7 +10574,7 @@ class FortranParser(_ExprMixin):
             self.advance()
             # First argument: unit number (bare integer, no unit=)
             if self.peek().kind == TokenKind.INTEGER_LIT:
-                io.unit = self._parse_positional_unit()
+                io.unit = self._parse_positional_unit(io)
             elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                 ident = self.advance().value
                 if self.match(TokenKind.OPERATOR, "="):
@@ -10590,7 +10590,7 @@ class FortranParser(_ExprMixin):
                         self._parse_inquire_specifier_value(io, spec)
                 elif self.peek().kind == TokenKind.INTEGER_LIT:
                     if io.unit is None:
-                        io.unit = self._parse_positional_unit()
+                        io.unit = self._parse_positional_unit(io)
                     else:
                         self.advance()
                 elif self.match(TokenKind.DELIMITER, ","):
@@ -10712,7 +10712,7 @@ class FortranParser(_ExprMixin):
                     io.unit = "*"   # mark unit as handled (default = 6)
                 self.advance()
             elif self.peek().kind == TokenKind.INTEGER_LIT:
-                value = self._parse_positional_unit() if io.unit is None \
+                value = self._parse_positional_unit(io) if io.unit is None \
                     else int(self.advance().value)
                 if io.unit is None:
                     io.unit = value
@@ -10758,7 +10758,7 @@ class FortranParser(_ExprMixin):
             self.advance()
             while not self.match(TokenKind.DELIMITER, ")"):
                 if self.peek().kind == TokenKind.INTEGER_LIT:
-                    io.unit = self._parse_positional_unit()
+                    io.unit = self._parse_positional_unit(io)
                 elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                     saved = self.pos
                     name = self.advance().value
@@ -10774,6 +10774,8 @@ class FortranParser(_ExprMixin):
                         # R1209) — any expression is legal here.
                         self.pos = saved
                         expr = self.parse_expression()
+                        if expr is not None:
+                            self._bind_native_expression_slot(expr, io, "unit")
                         io.unit = self._io_expr_to_dict(expr)
                 elif self.match(TokenKind.DELIMITER, ","):
                     self.advance()
@@ -10781,7 +10783,10 @@ class FortranParser(_ExprMixin):
                     # A unit operand may START with an operator — ``OPEN
                     # (-10, FILE=...)`` is one scalar-int-expr, not a stray
                     # sign token to discard (discarding it opened unit +10).
-                    io.unit = self._io_expr_to_dict(self.parse_expression())
+                    expr = self.parse_expression()
+                    if expr is not None:
+                        self._bind_native_expression_slot(expr, io, "unit")
+                    io.unit = self._io_expr_to_dict(expr)
                 else:
                     self.advance()
             self.expect(TokenKind.DELIMITER, ")")
@@ -10794,12 +10799,12 @@ class FortranParser(_ExprMixin):
         # element or function call — so the full expression must be kept:
         # REWIND(SCR(1)) must not lose its subscript.
         if self.peek().kind == TokenKind.INTEGER_LIT:
-            io.unit = self._parse_positional_unit()
+            io.unit = self._parse_positional_unit(io)
         elif self.match(TokenKind.DELIMITER, "("):
             self.advance()
             # First arg may be unit expression without 'unit='
             if self.peek().kind == TokenKind.INTEGER_LIT:
-                io.unit = self._parse_positional_unit()
+                io.unit = self._parse_positional_unit(io)
             elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                 saved = self.pos
                 name = self.advance().value
@@ -10810,11 +10815,14 @@ class FortranParser(_ExprMixin):
                 else:
                     # it's a unit expression
                     self.pos = saved
-                    io.unit = self._io_expr_to_dict(self.parse_expression())
+                    expr = self.parse_expression()
+                    if expr is not None:
+                        self._bind_native_expression_slot(expr, io, "unit")
+                    io.unit = self._io_expr_to_dict(expr)
             while not self.match(TokenKind.DELIMITER, ")"):
                 if self.peek().kind == TokenKind.INTEGER_LIT:
                     if io.unit is None:
-                        io.unit = self._parse_positional_unit()
+                        io.unit = self._parse_positional_unit(io)
                     else:
                         self.advance()
                 elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
@@ -10828,15 +10836,21 @@ class FortranParser(_ExprMixin):
                     # A unit operand may START with an operator — ``REWIND
                     # (-10)`` is one scalar-int-expr, not a stray sign token
                     # to discard (discarding it opened unit +10).
-                    io.unit = self._io_expr_to_dict(self.parse_expression())
+                    expr = self.parse_expression()
+                    if expr is not None:
+                        self._bind_native_expression_slot(expr, io, "unit")
+                    io.unit = self._io_expr_to_dict(expr)
                 else:
                     self.advance()
             self.expect(TokenKind.DELIMITER, ")")
         elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
             # Bare unit expression without parentheses: REWIND unit
-            io.unit = self._io_expr_to_dict(self.parse_expression())
+            expr = self.parse_expression()
+            if expr is not None:
+                self._bind_native_expression_slot(expr, io, "unit")
+            io.unit = self._io_expr_to_dict(expr)
         return io
-    def _parse_positional_unit(self) -> Any:
+    def _parse_positional_unit(self, io: IoStatement) -> Any:
         """Parse a positional unit operand (no ``UNIT=`` keyword).
 
         The unit is a scalar-int-expr (F2018 R1209), not one token: taking
@@ -10853,7 +10867,10 @@ class FortranParser(_ExprMixin):
         if nxt is not None and nxt.kind == TokenKind.OPERATOR \
                 and nxt.value not in (",", ")"):
             self.pos = saved
-            return self._io_expr_to_dict(self.parse_expression())
+            expr = self.parse_expression()
+            if expr is not None:
+                self._bind_native_expression_slot(expr, io, "unit")
+            return self._io_expr_to_dict(expr)
         from src.ast_nodes import split_literal_kind_suffix
         return int(split_literal_kind_suffix(tok.value)[0])
 
@@ -10971,7 +10988,7 @@ class FortranParser(_ExprMixin):
                     and _nxt.value not in (",", ")"):
                 self.pos = saved_pos
                 expr = self.parse_expression()
-                if expr is not None and attr == "iostat_var":
+                if expr is not None and attr in {"iostat_var", "unit"}:
                     self._bind_native_expression_slot(expr, io, attr)
                 val = self._io_expr_to_dict(expr)
             else:
@@ -11011,14 +11028,14 @@ class FortranParser(_ExprMixin):
             if _nxt.kind == TokenKind.DELIMITER and _nxt.value in ("(", "%"):
                 self.pos = saved_pos
                 expr = self.parse_expression()
-                if expr is not None and attr == "iostat_var":
+                if expr is not None and attr in {"iostat_var", "unit"}:
                     self._bind_native_expression_slot(expr, io, attr)
                 val = self._io_expr_to_dict(expr)
             elif (_nxt.kind == TokenKind.OPERATOR
                   and self._get_prec(_nxt.value) > 0):
                 self.pos = saved_pos
                 expr = self.parse_expression()
-                if expr is not None and attr == "iostat_var":
+                if expr is not None and attr in {"iostat_var", "unit"}:
                     self._bind_native_expression_slot(expr, io, attr)
                 val = self._io_expr_to_dict(expr)
             elif self.peek().kind == TokenKind.OPERATOR \
@@ -11032,7 +11049,7 @@ class FortranParser(_ExprMixin):
                 # branch above states for `RECL=10*4`.
                 self.pos = saved_pos
                 expr = self.parse_expression()
-                if expr is not None and attr == "iostat_var":
+                if expr is not None and attr in {"iostat_var", "unit"}:
                     self._bind_native_expression_slot(expr, io, attr)
                 val = self._io_expr_to_dict(expr)
             elif attr in _CHAR_EXPR_IO_SPECS:

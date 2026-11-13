@@ -783,3 +783,37 @@ def test_registered_lookahead_scanners_keep_the_main_cursor_unmoved() -> None:
         assert resolved.control_answer is not None
         assert resolved.control_answer.answer is True
         assert completed.completed
+
+
+@pytest.mark.parametrize(("section", "range_lower", "dimensions"), [
+    ("x(1,:)", None, 2),
+    ("x(1,2:)", 2, 2),
+    ("x(1,2:,:)", 2, 3),
+])
+def test_io_list_array_section_keeps_scalar_subscript_before_triplet(
+        section: str, range_lower: int | None, dimensions: int) -> None:
+    from src.steps.step3_parse import parse_file
+
+    parsed = parse_file(
+        "program p\n"
+        "real :: x(2,3)\n"
+        f"print *, {section}\n"
+        "end program p\n",
+        "io-array-section.f90",
+        True,
+    )
+
+    assert parsed["status"] == "ok"
+    io_stmt = parsed["units"][0]["body"][1]
+    array_ref = io_stmt["io_list"][0]
+    assert array_ref["__type__"] == "ArrayRef"
+    assert len(array_ref["indices"]) == dimensions
+    assert array_ref["indices"][0]["value"] == 1
+    range_lower_node = array_ref["indices"][1][0]
+    if range_lower is None:
+        assert range_lower_node is None
+    else:
+        assert range_lower_node["value"] == range_lower
+    assert array_ref["indices"][1][1] is None
+    if dimensions == 3:
+        assert array_ref["indices"][2] == [None, None]

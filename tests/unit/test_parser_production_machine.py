@@ -22,6 +22,7 @@ from src.parser.production_machine import (
     FrameRef,
     FrameTable,
     LookaheadID,
+    LookaheadObservation,
     MachineWorkItem,
     MachineStackTable,
     NeedControlEffect,
@@ -38,6 +39,7 @@ from src.parser.production_machine import (
     ProductionID,
     ReadTokenEffect,
     ReturnValueEffect,
+    ScanLookaheadEffect,
     ReturnPortID,
     PrimaryFrame,
     PrimaryPhase,
@@ -380,6 +382,19 @@ def test_machine_forks_source_tokens_then_joins_at_the_shared_suffix() -> None:
     machine = ProductionMachine(frames, stacks, guards)
     work = MachineWorkItem(BranchCursor(cursor), root, guards.true())
 
+    scan = machine.apply(work, ScanLookaheadEffect(
+        LookaheadID.NEXT_TOKEN_KIND)).work_items
+    assert len(scan) == 1
+    assert scan[0].cursor.peek() is cursor_choice
+    assert scan[0].lookahead_results == (
+        LookaheadObservation(LookaheadID.NEXT_TOKEN_KIND, TokenKind.OPERATOR),)
+    looked_ahead = machine.apply(scan[0], NeedControlEffect(
+        NeedLookaheadResult(
+            LookaheadID.NEXT_TOKEN_KIND, TokenKind.OPERATOR))).work_items[0]
+    assert looked_ahead.control_answer is not None
+    assert looked_ahead.control_answer.answer is True
+    assert len(looked_ahead.source_paths) == 2
+
     batch = machine.apply(work, ReadTokenEffect())
     assert len(batch.work_items) == 2
     for _ in range(4):
@@ -471,9 +486,10 @@ def test_control_demand_uses_explicit_token_and_lookahead_observations() -> None
     spelling_result = resolver.resolve(
         NeedTokenSpelling(("ALPHA",)), guards.true(), current_token=token)
     lookahead_result = resolver.resolve(
-        NeedLookaheadResult(LookaheadID.NAME_FOLLOWED_BY_EQUALS),
+        NeedLookaheadResult(LookaheadID.NAME_FOLLOWED_BY_EQUALS, True),
         guards.true(),
-        lookahead_results=((LookaheadID.NAME_FOLLOWED_BY_EQUALS, True),),
+        lookahead_results=(LookaheadObservation(
+            LookaheadID.NAME_FOLLOWED_BY_EQUALS, True),),
     )
 
     assert kind_result.groups[0].answer is True
@@ -481,5 +497,47 @@ def test_control_demand_uses_explicit_token_and_lookahead_observations() -> None
     assert lookahead_result.groups[0].answer is True
     with pytest.raises(ValueError, match="no scanner result"):
         resolver.resolve(
-            NeedLookaheadResult(LookaheadID.NAME_FOLLOWED_BY_EQUALS),
+            NeedLookaheadResult(LookaheadID.NAME_FOLLOWED_BY_EQUALS, True),
             guards.true())
+
+
+def test_registered_lookahead_scanners_keep_the_main_cursor_unmoved() -> None:
+    cases = (
+        ("x = 1", LookaheadID.NEXT_TOKEN_KIND, TokenKind.OPERATOR),
+        ("x = 1", LookaheadID.NAME_FOLLOWED_BY_EQUALS, True),
+        ("TYPE (node)", LookaheadID.TYPE_SPEC_PAREN, True),
+        ("i = 1, 3", LookaheadID.IMPLIED_DO_CONTROL, True),
+        ("real :: 1", LookaheadID.ARRAY_CONSTRUCTOR_TYPE_SPEC, True),
+    )
+    for ordinal, (text, scanner, expected) in enumerate(cases):
+        source_path = f"lookahead-{ordinal}.f90"
+        machine_scope = MachineScopeRef(None, source_path, 0)
+        scopes = ParserScopeTable(machine_scope)
+        file_scope = scopes.intern(
+            None, ParserScopeKind.FILE,
+            ActivationAnchor(None, ("ast", source_path)))
+        frames = FrameTable(machine_scope)
+        stacks = MachineStackTable(machine_scope, frames)
+        root_frame = ExpressionFrame(FrameIdentity(
+            ProductionID.PARSE_EXPRESSION,
+            ActivationAnchor(None, ("root", ordinal)),
+            file_scope, None, CallSiteID.ROOT, ("root", ordinal)),
+            ExpressionPhase.ENTER, False, 0)
+        root = stacks.push(None, root_frame)
+        guards = GuardArena()
+        machine = ProductionMachine(frames, stacks, guards)
+        lexer_tokens = tuple(FortranLexer(text, free_format=True).tokenize())
+        cursor = BranchCursor(ProductionCursor(AstOnlyTokenInput(
+            lexer_tokens, source_path)))
+        work = MachineWorkItem(cursor, root, guards.true())
+
+        scanned = machine.apply(work, ScanLookaheadEffect(scanner)).work_items[0]
+        resolved = machine.apply(scanned, NeedControlEffect(
+            NeedLookaheadResult(scanner, expected))).work_items[0]
+        completed = machine.apply(work, CompleteEffect()).work_items[0]
+
+        assert cursor.current.position == 0
+        assert scanned.cursor.current.position == 0
+        assert resolved.control_answer is not None
+        assert resolved.control_answer.answer is True
+        assert completed.completed

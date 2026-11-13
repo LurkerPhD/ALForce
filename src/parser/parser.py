@@ -7959,8 +7959,10 @@ class FortranParser(_ExprMixin):
                                                 repeat_count_param)
                         continue
                     id_val = self.advance().value
-                    self._append_data_value(ds, {"__type__": "Identifier", "name": id_val},
-                                            repeat_count, repeat_count_param)
+                    self._append_data_value(
+                        ds, self._data_ast_dict(
+                            "Identifier", NodeType.IDENTIFIER, name=id_val),
+                        repeat_count, repeat_count_param)
                 else:
                     self.advance()  # skip unrecognized
             return True

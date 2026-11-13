@@ -500,6 +500,14 @@ def _native_syntax_values(
                 raise ValueError("native syntax node references a token outside the supplied SourceTokenDAG")
             origin = value.source_tokens[0].origin
             node_id = NodeID(origin, ("native", value.syntax_class.value, *path))
+            node_kind = _node_kind(value.syntax_class)
+            # The expression kernel encodes an array-constructor type-spec as
+            # a compact Declaration-tagged node; preserve its actual role.
+            if (value.syntax_class is SourceSyntaxClass.DECLARATION
+                    and path[-1:] == ("type_spec",)
+                    and tuple(field.key for field in value.fields)
+                    == ("var_type", "kind", "kind_name")):
+                node_kind = SourceNodeKind.TYPE_SPECIFICATION
             fields_out: list[SourceField] = []
             for field in value.fields:
                 item: SourceSyntaxValue
@@ -549,8 +557,15 @@ def _native_syntax_values(
                 else:
                     item = convert(field.value, guard, (*path, field.key))
                 items = item.items if isinstance(item, SourceSequenceValue) else (item,)
-                fields_out.append(SourceField((field.key,), _field_name(field.key), items))
-            node = SourceNode(node_id, _node_kind(value.syntax_class), origin,
+                field_name = _field_name(field.key)
+                if node_kind is SourceNodeKind.TYPE_SPECIFICATION:
+                    field_name = {
+                        "var_type": SourceFieldName.CATEGORY,
+                        "kind": SourceFieldName.KIND_VALUE,
+                        "kind_name": SourceFieldName.KIND_NAME,
+                    }.get(field.key, field_name)
+                fields_out.append(SourceField((field.key,), field_name, items))
+            node = SourceNode(node_id, node_kind, origin,
                               guard, tuple(fields_out), value.syntax_class)
             if node_id in nodes:
                 raise ValueError("native syntax tree repeats a structural node identity")

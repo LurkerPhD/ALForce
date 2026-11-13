@@ -423,6 +423,8 @@ class SourceFieldName(Enum):
     SUBSCRIPTS = "subscripts"
     SUBSTRING = "substring"
     CATEGORY = "category"
+    KIND_VALUE = "kind_value"
+    KIND_NAME = "kind_name"
     KIND_SELECTOR = "kind_selector"
     RETURN_KIND_SELECTOR = "return_kind_selector"
     RETURN_LENGTH_SELECTOR = "return_length_selector"
@@ -1133,7 +1135,8 @@ SOURCE_NODE_REGISTRY = MappingProxyType({
         SourceFieldName.SUBSCRIPTS, SourceFieldName.SUBSTRING,
     ),
     SourceNodeKind.TYPE_SPECIFICATION: (
-        SourceFieldName.CATEGORY, SourceFieldName.KIND_SELECTOR,
+        SourceFieldName.CATEGORY, SourceFieldName.KIND_VALUE,
+        SourceFieldName.KIND_NAME, SourceFieldName.KIND_SELECTOR,
         SourceFieldName.LENGTH_SELECTOR, SourceFieldName.DERIVED_NAME,
         SourceFieldName.POLYMORPHIC, SourceFieldName.DIMENSION,
     ),
@@ -1214,6 +1217,23 @@ def validate_source_node_schema(node: SourceNode) -> None:
             f"source node schema contains duplicate fields for {node.syntax_class.value}: "
             f"expected={expected}, actual={actual}"
         )
+    if (node.kind is SourceNodeKind.TYPE_SPECIFICATION
+            and node.syntax_class is SourceSyntaxClass.DECLARATION
+            and node.node_id.structural_path[-1:] == ("type_spec",)
+            and actual == ("var_type", "kind", "kind_name")):
+        expected_values = (str, int, str)
+        expected_names = (SourceFieldName.CATEGORY, SourceFieldName.KIND_VALUE,
+                          SourceFieldName.KIND_NAME)
+        for field, field_key, value_type, expected_name in zip(
+                node.fields, actual, expected_values, expected_names, strict=True):
+            if (field.field_key != (field_key,)
+                    or field.name is not expected_name
+                    or len(field.items) != 1
+                    or type(field.items[0]) is not SourceScalarValue
+                    or type(field.items[0].value) is not value_type):
+                raise ValueError(
+                    "native array-constructor type-spec requires exact scalar fields")
+        return
     if node.syntax_class in _NATIVE_SOURCE_NODE_FIELDS:
         # Native literals preserve written kind syntax. `raw` is present on
         # literal classes where the lexer supplied a BOZ representation, and

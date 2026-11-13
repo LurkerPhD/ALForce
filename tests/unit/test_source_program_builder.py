@@ -90,6 +90,48 @@ def _native_literal(text: str = "program p\ninteger :: x\nx = 3_8\nend program p
     return bundle, dag, guard, node, token
 
 
+@pytest.mark.parametrize(("type_spec", "field_key", "selector"), [
+    ("INTEGER(4)", "kind_selector", "type_kind"),
+    ("CHARACTER(LEN=5)", "length_selector", "character_length"),
+])
+def test_procedure_decl_transfers_inline_result_selector_to_emitted_declaration(
+        type_spec, field_key, selector):
+    program = _parse_source(
+        f"program p\nprocedure({type_spec}), pointer :: proc\nend program p\n",
+        "/src/procedure-type-selector.f90")
+
+    selected = [field for node in program.nodes
+                if node.syntax_class is SourceSyntaxClass.DECLARATION
+                for field in node.fields if field.field_key == (field_key,)]
+    assert len(selected) == 1
+    value = selected[0].items[0]
+    assert isinstance(value, SourceTypeSelectorSyntax)
+    assert value.selector.value == selector
+
+
+def test_interface_derived_type_declaration_does_not_leave_selector_slot():
+    program = _parse_source(
+        "program p\n"
+        "interface\n"
+        "function f(x) bind(c)\n"
+        "type, bind(c) :: t\n"
+        "integer :: n\n"
+        "end type t\n"
+        "type(t) :: x\n"
+        "integer :: f\n"
+        "end function f\n"
+        "end interface\n"
+        "end program p\n",
+        "/src/interface-derived-type-selector.f90")
+
+    selectors = [field for node in program.nodes for field in node.fields
+                 if field.field_key in {
+                     ("kind_selector",), ("length_selector",),
+                     ("proc_return_kind_selectors",),
+                 }]
+    assert selectors == []
+
+
 def test_array_dimension_bounds_have_an_exact_native_source_owner(tmp_path):
     program = _parse_source(
         "program p\ninteger :: a(1:2)\nend program p\n", "/src/dimension.f90")

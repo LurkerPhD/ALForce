@@ -6,7 +6,7 @@ from dataclasses import fields, is_dataclass, replace
 from enum import Enum
 from typing import Any, Iterable, Mapping, cast
 
-from src.ast_nodes import ASTNode, Identifier, Literal, UnaryOp
+from src.ast_nodes import ASTNode, Identifier, Literal, UnaryOp, ast_node_to_dict
 from src.hir.semantic_values import FileID, GuardID, NodeID, OriginID, SourceID
 from src.hir.guards import GuardArena, Proof
 from src.hir.source_macro_provenance import (
@@ -793,6 +793,10 @@ def build_source_program(
                             quote + quote, quote)
                     else:
                         raise ValueError("STOP message slot has an unsupported literal type")
+                elif (field_name == "iostat_var"
+                      and type(owner).__name__ == "IoStatement"
+                      and isinstance(slot.projected, ASTNode)):
+                    expected_value = ast_node_to_dict(slot.projected)
                 else:
                     raise ValueError("native expression slot has an unregistered owner field")
                 if item != expected_value:

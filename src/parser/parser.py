@@ -10970,7 +10970,10 @@ class FortranParser(_ExprMixin):
             if _nxt is not None and _nxt.kind == TokenKind.OPERATOR \
                     and _nxt.value not in (",", ")"):
                 self.pos = saved_pos
-                val = self._io_expr_to_dict(self.parse_expression())
+                expr = self.parse_expression()
+                if expr is not None and attr == "iostat_var":
+                    self._bind_native_expression_slot(expr, io, attr)
+                val = self._io_expr_to_dict(expr)
             else:
                 # An INTEGER literal carries its KIND suffix in its own text
                 # (``12345678901_8``), and Python's int() reads a ``_`` as a
@@ -11008,11 +11011,15 @@ class FortranParser(_ExprMixin):
             if _nxt.kind == TokenKind.DELIMITER and _nxt.value in ("(", "%"):
                 self.pos = saved_pos
                 expr = self.parse_expression()
+                if expr is not None and attr == "iostat_var":
+                    self._bind_native_expression_slot(expr, io, attr)
                 val = self._io_expr_to_dict(expr)
             elif (_nxt.kind == TokenKind.OPERATOR
                   and self._get_prec(_nxt.value) > 0):
                 self.pos = saved_pos
                 expr = self.parse_expression()
+                if expr is not None and attr == "iostat_var":
+                    self._bind_native_expression_slot(expr, io, attr)
                 val = self._io_expr_to_dict(expr)
             elif self.peek().kind == TokenKind.OPERATOR \
                     and self.peek().value not in (",", ")"):
@@ -11024,7 +11031,10 @@ class FortranParser(_ExprMixin):
                 # where the program names record 3).  Same rule the INTEGER
                 # branch above states for `RECL=10*4`.
                 self.pos = saved_pos
-                val = self._io_expr_to_dict(self.parse_expression())
+                expr = self.parse_expression()
+                if expr is not None and attr == "iostat_var":
+                    self._bind_native_expression_slot(expr, io, attr)
+                val = self._io_expr_to_dict(expr)
             elif attr in _CHAR_EXPR_IO_SPECS:
                 # char-expr specifiers (ACCESS=, FORM=, ACTION=, ... — F2018
                 # R1209): a bare identifier is a VARIABLE reference, not a

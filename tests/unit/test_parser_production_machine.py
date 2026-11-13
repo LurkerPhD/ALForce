@@ -2,12 +2,15 @@
 
 import pytest
 
-from src.hir.semantic_values import SourceID
-from src.hir.source_model import SourceSyntaxClass
+from src.hir.guards import GuardArena, Proof
+from src.hir.semantic_values import ExpansionID, FileID, OriginID, SourceID, SourceSpan
+from src.hir.source_model import ArmID, SourceSyntaxClass
 from src.parser.production_machine import (
     ActivationAnchor,
     CallSiteID,
     CallProductionEffect,
+    CharacterClassID,
+    ControlDemandResolver,
     ControlKind,
     ControlSkeletonTable,
     ExpressionFrame,
@@ -17,6 +20,7 @@ from src.parser.production_machine import (
     FrameTable,
     MachineStackTable,
     NeedControlEffect,
+    NeedPresence,
     NeedScalarPredicate,
     NeedSyntaxTag,
     MachineScopeRef,
@@ -31,7 +35,13 @@ from src.parser.production_machine import (
     SyntaxScalar,
     WriteSyntaxEffect,
 )
-from src.parser.production_values import SyntaxAbsent, SyntaxField, SyntaxNode
+from src.parser.production_values import (
+    SyntaxAbsent,
+    SyntaxArm,
+    SyntaxChoice,
+    SyntaxField,
+    SyntaxNode,
+)
 
 
 def test_frame_interning_and_parent_walk_are_iterative_past_recursion_depth() -> None:
@@ -249,3 +259,50 @@ def test_runtime_stack_parent_walk_is_iterative_past_recursion_depth() -> None:
     assert len(stack) == 1201
     assert len(chain) == 1201
     assert stack.record(chain[-1]).frame.identity.call_site is CallSiteID.ROOT
+
+
+def test_control_demand_splits_only_its_value_and_preserves_arm_paths() -> None:
+    guards = GuardArena()
+    file_id = FileID(("file", "demand.f90"))
+    expansion = ExpansionID(None, ("source", "demand.f90"), 0)
+    origin = OriginID(file_id, SourceSpan(1, 1, 1, 1), expansion)
+    arms = (ArmID(origin, 0), ArmID(origin, 1))
+    arm_guards = guards.choice(("conditional", 0), (), (("A",), None))
+    choice = SyntaxChoice(("expression", "operand"), guards.true(), (
+        SyntaxArm(arms[0], arm_guards[0], SyntaxAbsent()),
+        SyntaxArm(arms[1], arm_guards[1], SyntaxScalar(3)),
+    ))
+    resolver = ControlDemandResolver(guards)
+
+    result = resolver.resolve(NeedPresence(choice), guards.true())
+
+    assert {group.answer for group in result.groups} == {False, True}
+    assert all(len(group.provenance) == 1 for group in result.groups)
+    assert {group.provenance[0].steps[0].arm_id for group in result.groups} == set(arms)
+    assert guards.disjoint(result.groups[0].guard, result.groups[1].guard) is Proof.YES
+
+
+def test_control_demand_merges_equal_answers_without_dropping_provenance() -> None:
+    guards = GuardArena()
+    file_id = FileID(("file", "demand-merge.f90"))
+    origin = OriginID(
+        file_id, SourceSpan(1, 1, 1, 1), ExpansionID(None, ("merge",), 0))
+    first = ArmID(origin, 0)
+    second = ArmID(origin, 1)
+    alternatives = guards.choice(("conditional", 1), (), (("B",), None))
+    choice = SyntaxChoice(("expression", "name"), guards.true(), (
+        SyntaxArm(first, alternatives[0], SyntaxScalar("alpha")),
+        SyntaxArm(second, alternatives[1], SyntaxScalar("beta")),
+    ))
+
+    result = ControlDemandResolver(guards).resolve(
+        NeedScalarPredicate(
+            choice, ScalarPredicateID.CHARACTER_CLASS,
+            (CharacterClassID.ASCII_ALPHA,)),
+        guards.true(),
+    )
+
+    assert len(result.groups) == 1
+    assert result.groups[0].answer is True
+    assert len(result.groups[0].provenance) == 2
+    assert guards.equivalent(result.groups[0].guard, guards.true()) is Proof.YES

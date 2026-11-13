@@ -709,6 +709,7 @@ def build_source_program(
                 "repeated native expression-list slot has conflicting source provenance")
     native_list_slots = tuple(unique_native_list_slots)
     consumed_native_slots: list[GuardedNativeExpressionSlot] = []
+    native_slot_values: dict[int, SourceSyntaxValue] = {}
     consumed_native_selector_slots: list[GuardedNativeTypeSelectorSlot] = []
     consumed_native_list_slots: list[GuardedNativeExpressionListSlot] = []
     source_arm_guards = {
@@ -729,8 +730,6 @@ def build_source_program(
         if len(matches) != 1:
             raise ValueError("native expression projection has multiple exact field slots")
         slot = matches[0]
-        if any(consumed is slot for consumed in consumed_native_slots):
-            raise ValueError("native expression field slot was consumed more than once")
         if slot.outer_arm_path != arm_path:
             raise ValueError("native expression field slot has a different inherited arm path")
         if (proof_arena.equivalent(slot.outer_guard, guard) is not Proof.YES
@@ -745,6 +744,16 @@ def build_source_program(
                         source_guard, entry.guard) is not Proof.YES):
                     raise ValueError(
                         "native expression field slot contains a foreign source arm path")
+        prior_value = native_slot_values.get(id(slot))
+        if prior_value is not None:
+            # Some legacy AST adapters reuse one exact expression object in
+            # multiple compatibility fields (for example CASE value -> both
+            # low and high). Keep that one canonical source node shared; only
+            # a repeated reference to the same slot/projection may take this
+            # path. Distinct activations or source tokens remain distinct.
+            return prior_value
+        if any(consumed is slot for consumed in consumed_native_slots):
+            raise ValueError("native expression slot was consumed without a source value")
         projected, native_nodes = _native_syntax_values(
             (slot.slot.native_result,), dag, slot.outer_guard, proof_arena,
             root_paths=(structural_path,))
@@ -752,6 +761,7 @@ def build_source_program(
             if native_node.node_id in nodes:
                 raise ValueError("native expression field slot repeats a SourceNode identity")
             nodes[native_node.node_id] = native_node
+        native_slot_values[id(slot)] = projected[0]
         consumed_native_slots.append(slot)
         if native_slot_sources is not None:
             native_slot_sources.append((slot, projected[0]))
@@ -1211,6 +1221,15 @@ def build_source_program(
                 source_fields.append(SourceField(
                     (field_name,), _field_name(field_name),
                     (native_lists[field_name],)))
+                continue
+            if field_name == "fortran_type":
+                # FortranType is a parser-derived compatibility view, not
+                # source grammar. Its dimensions alias the declaration's
+                # VariableInfo/Declaration bounds, whose native slots already
+                # own those exact source expressions. Keep the registered AST
+                # field explicit without projecting the derived duplicate.
+                source_fields.append(SourceField(
+                    (field_name,), _field_name(field_name), (NoSourceValue(),)))
                 continue
             if field_name in skip:
                 if field_name == "body" and syntax_class.value in _UNIT_SYNTAX_CLASSES:

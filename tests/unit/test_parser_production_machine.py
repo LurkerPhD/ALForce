@@ -426,6 +426,26 @@ def test_machine_forks_source_tokens_then_joins_at_the_shared_suffix() -> None:
     assert looked_ahead.control_answer.answer is True
     assert len(looked_ahead.source_paths) == 2
 
+    observed = machine.apply(work, ReadTokenEffect(consume=False)).work_items
+    assert len(observed) == 2
+    assert all(item.last_token is not None
+               and item.cursor.peek() == item.last_token for item in observed)
+    root_frame = stacks.record(root).frame
+    assert isinstance(root_frame, ExpressionFrame)
+    continuation = ExpressionFrame(
+        root_frame.identity, ExpressionPhase.OPERATOR, False, 0,
+        SyntaxScalar("left"))
+    continued = machine.apply_batch(
+        observed, ContinueProductionEffect(continuation)).work_items
+    assert len(continued) == 2
+    assert all(item.last_token is None for item in continued)
+    consumed_observations = machine.apply_batch(
+        observed, ReadTokenEffect()).work_items
+    assert len(consumed_observations) == 2
+    assert all(item.last_token is not None
+               and item.cursor.peek() != item.last_token
+               for item in consumed_observations)
+
     batch = machine.apply(work, ReadTokenEffect())
     assert len(batch.work_items) == 2
     for _ in range(4):

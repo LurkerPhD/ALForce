@@ -90,7 +90,7 @@ def _native_literal(text: str = "program p\ninteger :: x\nx = 3_8\nend program p
     return bundle, dag, guard, node, token
 
 
-def test_array_dimension_bounds_have_an_exact_native_source_owner():
+def test_array_dimension_bounds_have_an_exact_native_source_owner(tmp_path):
     program = _parse_source(
         "program p\ninteger :: a(1:2)\nend program p\n", "/src/dimension.f90")
 
@@ -105,15 +105,45 @@ def test_array_dimension_bounds_have_an_exact_native_source_owner():
     assert len(dimension.items) == 1
     assert isinstance(dimension.items[0], SourceSequenceValue)
     bounds = dimension.items[0].items
-    assert len(bounds) == 1
-    assert isinstance(bounds[0], SourceSequenceValue)
-    assert len(bounds[0].items) == 2
-    assert all(isinstance(bound, SourceChild) for bound in bounds[0].items)
+    assert len(bounds) == 2
+    assert all(isinstance(bound, SourceChild) for bound in bounds)
     literal_nodes = {node.node_id: node for node in program.nodes
                      if node.syntax_class is SourceSyntaxClass.LITERAL}
     values = {next(field.items[0].value for field in literal_nodes[bound.node_id].fields
-                   if field.field_key == ("value",)) for bound in bounds[0].items}
+                   if field.field_key == ("value",)) for bound in bounds}
     assert values == {1, 2}
+
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import _parse_file_worker
+
+    source_path = tmp_path / "dimension.F90"
+    source_path.write_text(
+        "program p\ninteger :: a(1:2)\nend program p\n", encoding="utf-8")
+    preproc = _build_preproc_file_record(
+        {"id": "dimension", "path": str(source_path), "flags": {}},
+        [], "gfortran")
+    result = _parse_file_worker(preproc)
+
+    assert result["status"] == "ok"
+
+    def walk(value):
+        if isinstance(value, dict):
+            yield value
+            for child in value.values():
+                yield from walk(child)
+        elif isinstance(value, list):
+            for child in value:
+                yield from walk(child)
+
+    references = [record for record in walk(result["units"])
+                  if record.get("record") == "SourceProgramNodeRef"]
+    assert len(references) == 2
+    source_nodes = source_program_from_data(result["source_program"]).nodes
+    source_values = {next(field.items[0].value for field in node.fields
+                          if field.field_key == ("value",))
+                     for node in source_nodes
+                     if node.syntax_class is SourceSyntaxClass.LITERAL}
+    assert source_values == {1, 2}
 
 
 def test_native_builder_visitor_preserves_exact_kind_origin_and_slice():

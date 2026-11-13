@@ -1570,6 +1570,11 @@ def build_source_program(
     ) -> SourceSequenceValue:
         if not isinstance(raw_params, (list, tuple)):
             raise TypeError("procedure dummy list must be an ordered sequence")
+        if not raw_params:
+            # There are no parsed dummy slots to associate with header source
+            # groups. Do not search into the specification/execution part for
+            # a later parenthesis (for example an array declaration).
+            return SourceSequenceValue(())
         keyword = ("subroutine" if syntax_class is SourceSyntaxClass.SUBROUTINE
                    else "function")
         header_groups = _dummy_header_groups(dag.items, inherited, keyword)

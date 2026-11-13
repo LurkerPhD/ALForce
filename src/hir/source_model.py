@@ -1111,7 +1111,7 @@ SOURCE_NODE_REGISTRY = MappingProxyType({
     ),
     SourceNodeKind.STATEMENT: (
         SourceFieldName.LABEL, SourceFieldName.STATEMENT_KIND,
-        SourceFieldName.OPERANDS, SourceFieldName.CONTROL,
+        SourceFieldName.OPERANDS, SourceFieldName.CONTROL, SourceFieldName.LITERAL,
         SourceFieldName.ACTUALS,
     ),
     SourceNodeKind.CONSTRUCT: (

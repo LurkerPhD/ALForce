@@ -199,7 +199,9 @@ def _source_syntax_references(
     references: dict[tuple, dict[str, Any]] = {}
     choices: dict[tuple, tuple[Any, dict[str, Any]]] = {}
     native_references: list[tuple[Any, dict[str, Any]]] = []
-    native_owned_node_refs: list[tuple[Any, str, tuple[int, ...], dict[str, Any]]] = []
+    native_owned_node_refs: list[
+        tuple[Any, str, tuple[str | int, ...], dict[str, Any]]
+    ] = []
     native_node_refs: dict[tuple[str | int, ...], tuple] = {}
     native_field_ref_candidates: list[tuple[Any, dict[str, Any], str | None]] = []
     native_field_refs: dict[tuple[str | int, ...], tuple] = {}
@@ -314,10 +316,15 @@ def _source_syntax_references(
             raise ValueError(
                 f"native slot root cannot be represented in the shell: {type(source_value).__name__}")
         if slot.slot.owner is not None:
-            if slot.slot.field_key != "dimension" or not slot.slot.field_path:
+            field_key = slot.slot.field_key
+            if (field_key is None
+                    or not is_dataclass(slot.slot.owner)
+                    or field_key not in slot.slot.owner.__dataclass_fields__
+                    or field_key == "dimension" and not slot.slot.field_path
+                    or field_key != "dimension" and slot.slot.field_path):
                 raise ValueError("native expression slot has an unregistered owner field")
             native_owned_node_refs.append((
-                slot.slot.owner, slot.slot.field_key, slot.slot.field_path, reference))
+                slot.slot.owner, field_key, slot.slot.field_path, reference))
         else:
             native_references.append((slot.slot.projected, reference))
 
@@ -479,12 +486,20 @@ def _source_syntax_references(
                 target = value[field_name]
             else:
                 raise ValueError("native expression owner has no registered shell field")
+            if not field_path:
+                if is_dataclass(value):
+                    setattr(value, field_name, reference)
+                else:
+                    value[field_name] = reference
+                continue
             for index in field_path[:-1]:
-                if not isinstance(target, list) or not 0 <= index < len(target):
+                if (not isinstance(index, int) or not isinstance(target, list)
+                        or not 0 <= index < len(target)):
                     raise ValueError("native expression field path is outside its shell owner")
                 target = target[index]
             last = field_path[-1]
-            if not isinstance(target, list) or not 0 <= last < len(target):
+            if (not isinstance(last, int) or not isinstance(target, list)
+                    or not 0 <= last < len(target)):
                 raise ValueError("native expression field path is outside its shell owner")
             target[last] = reference
         list_refs = [reference for owner, reference in native_list_owner_refs

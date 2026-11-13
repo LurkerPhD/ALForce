@@ -114,6 +114,7 @@ _FIELD_NAMES: dict[str, SourceFieldName] = {
     "name": SourceFieldName.BASE_NAME,
     "target": SourceFieldName.DESIGNATOR,
     "value": SourceFieldName.LITERAL,
+    "message": SourceFieldName.LITERAL,
     "kind_selector": SourceFieldName.KIND_SELECTOR,
     "return_kind_selector": SourceFieldName.RETURN_KIND_SELECTOR,
     "length_selector": SourceFieldName.LENGTH_SELECTOR,
@@ -741,16 +742,16 @@ def build_source_program(
             native_slot_sources.append((slot, projected[0]))
         return projected[0]
 
-    def native_dimension_value(
-        owner: object, value: object, guard: GuardID,
+    def native_owned_expression_value(
+        owner: object, field_name: str, value: object, guard: GuardID,
         structural_path: tuple[str | int, ...],
         arm_path: tuple[SourceArmPathEntry, ...],
     ) -> SourceSyntaxValue:
         owned_slots = tuple(
             slot for slot in native_slots
-            if slot.slot.owner is owner and slot.slot.field_key == "dimension")
+            if slot.slot.owner is owner and slot.slot.field_key == field_name)
 
-        def visit(item: object, path: tuple[int, ...]) -> SourceSyntaxValue:
+        def visit(item: object, path: tuple[str | int, ...]) -> SourceSyntaxValue:
             matches = tuple(slot for slot in owned_slots
                             if slot.slot.field_path == path)
             if matches:
@@ -759,20 +760,44 @@ def build_source_program(
                 guarded_slot = matches[0]
                 slot = guarded_slot.slot
                 expected_value: object
-                if isinstance(slot.projected, Literal) and slot.projected.lit_type == "INTEGER":
-                    expected_value = int(slot.projected.value)
-                elif isinstance(slot.projected, Identifier):
-                    expected_value = slot.projected.name
-                elif (isinstance(slot.projected, UnaryOp)
-                      and slot.projected.op in ("-", "+")
-                      and isinstance(slot.projected.operand, Literal)
-                      and slot.projected.operand.lit_type == "INTEGER"):
-                    operand = int(slot.projected.operand.value)
-                    expected_value = -operand if slot.projected.op == "-" else operand
+                if field_name == "dimension":
+                    if isinstance(slot.projected, Literal) and slot.projected.lit_type == "INTEGER":
+                        expected_value = int(slot.projected.value)
+                    elif isinstance(slot.projected, Identifier):
+                        expected_value = slot.projected.name
+                    elif (isinstance(slot.projected, UnaryOp)
+                          and slot.projected.op in ("-", "+")
+                          and isinstance(slot.projected.operand, Literal)
+                          and slot.projected.operand.lit_type == "INTEGER"):
+                        operand = int(slot.projected.operand.value)
+                        expected_value = -operand if slot.projected.op == "-" else operand
+                    else:
+                        raise ValueError(
+                            "dimension native slot has no scalar compatibility value")
+                elif field_name == "message" and type(owner).__name__ == "Stop":
+                    if not isinstance(slot.projected, Literal):
+                        raise ValueError("STOP message native slot is not a literal")
+                    literal_type = (slot.projected.lit_type or "").upper()
+                    if literal_type == "INTEGER":
+                        expected_value = str(slot.projected.value)
+                    elif literal_type in ("CHARACTER", "STRING"):
+                        spelling = str(slot.projected.value)
+                        quote_index = min((index for index, char in enumerate(spelling)
+                                           if char in "'\""), default=-1)
+                        if quote_index < 0 or len(spelling) <= quote_index + 1:
+                            raise ValueError("STOP message literal has no quote delimiters")
+                        quote = spelling[quote_index]
+                        if spelling[-1] != quote:
+                            raise ValueError("STOP message literal has mismatched delimiters")
+                        expected_value = spelling[quote_index + 1:-1].replace(
+                            quote + quote, quote)
+                    else:
+                        raise ValueError("STOP message slot has an unsupported literal type")
                 else:
-                    raise ValueError("dimension native slot has no scalar compatibility value")
+                    raise ValueError("native expression slot has an unregistered owner field")
                 if item != expected_value:
-                    raise ValueError("dimension native slot differs from its exact AST field")
+                    raise ValueError(
+                        f"native expression differs from its exact AST field {field_name}")
                 if any(consumed is guarded_slot for consumed in consumed_native_slots):
                     raise ValueError("native expression field slot was consumed more than once")
                 if guarded_slot.outer_arm_path != arm_path:
@@ -1128,9 +1153,10 @@ def build_source_program(
         interface_selectors = (interface_selector_sites(value, guard, arm_path)
             if syntax_class is SourceSyntaxClass.INTERFACEBLOCK else ())
         native_lists: dict[str, SourceSequenceValue] = {}
-        native_dimensions = any(
-            slot.slot.owner is value and slot.slot.field_key == "dimension"
-            for slot in native_slots)
+        native_owned_fields = {
+            slot.slot.field_key for slot in native_slots
+            if slot.slot.owner is value and slot.slot.field_key is not None
+        }
         for list_slot in native_list_slots:
             if list_slot.slot.owner is not value:
                 continue
@@ -1198,9 +1224,9 @@ def build_source_program(
                 item = source_dummy_params(
                     value, field_value, syntax_class, guard,
                     (*structural_path, field_name), origin, arm_path)
-            elif field_name == "dimension" and native_dimensions:
-                item = native_dimension_value(
-                    value, field_value, guard,
+            elif field_name in native_owned_fields:
+                item = native_owned_expression_value(
+                    value, field_name, field_value, guard,
                     (*structural_path, field_name), arm_path)
             else:
                 item = syntax_value(field_value, guard,

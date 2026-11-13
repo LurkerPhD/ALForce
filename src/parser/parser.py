@@ -6457,18 +6457,9 @@ class FortranParser(_ExprMixin):
             return None
 
         def bind_scalarized_expression() -> None:
-            if owner is None or not field_path:
-                return
-            slots = getattr(self, "_native_expression_slots", None)
-            if not isinstance(slots, list):
-                return
-            for index in range(len(slots) - 1, -1, -1):
-                slot = slots[index]
-                if type(slot) is NativeExpressionSlot and slot.projected is expr:
-                    slots[index] = replace(
-                        slot, owner=owner, field_key="dimension",
-                        field_path=field_path)
-                    return
+            if owner is not None and field_path:
+                self._bind_native_expression_slot(
+                    expr, owner, "dimension", field_path)
 
         if isinstance(expr, Literal) and expr.lit_type == "INTEGER":
             bind_scalarized_expression()
@@ -6487,6 +6478,21 @@ class FortranParser(_ExprMixin):
             bind_scalarized_expression()
             return expr.name
         return expr
+
+    def _bind_native_expression_slot(
+        self, expression: ASTNode, owner: ASTNode | VariableInfo,
+        field_key: str, field_path: tuple[str | int, ...] = (),
+    ) -> None:
+        slots = getattr(self, "_native_expression_slots", None)
+        if not isinstance(slots, list):
+            return
+        for index in range(len(slots) - 1, -1, -1):
+            slot = slots[index]
+            if type(slot) is NativeExpressionSlot and slot.projected is expression:
+                slots[index] = replace(
+                    slot, owner=owner, field_key=field_key,
+                    field_path=field_path)
+                return
 
     def _at_assumed_rank_marker(self) -> bool:
         """True when the cursor is on the ``..`` of an assumed-rank dimension.
@@ -10518,8 +10524,10 @@ class FortranParser(_ExprMixin):
         if isinstance(code_expr, Literal):
             _lt = (code_expr.lit_type or "").upper()
             if _lt in ("INTEGER", "CHARACTER", "STRING"):
-                return Stop(message=char_token_value(code_expr.value)
+                stop = Stop(message=char_token_value(code_expr.value)
                             if _lt != "INTEGER" else str(code_expr.value))
+                self._bind_native_expression_slot(code_expr, stop, "message")
+                return stop
         return Stop(code_expr=code_expr)
 
     def parse_pause(self) -> ASTNode:

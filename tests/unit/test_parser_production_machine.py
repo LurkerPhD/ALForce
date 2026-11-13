@@ -1,17 +1,29 @@
 """Identity and persistent-stack invariants of the production machine."""
 
+import pytest
+
 from src.hir.semantic_values import SourceID
+from src.hir.source_model import SourceSyntaxClass
 from src.parser.production_machine import (
     ActivationAnchor,
     CallSiteID,
+    CallProductionEffect,
     ControlKind,
     ControlSkeletonTable,
+    ExpressionFrame,
+    ExpressionPhase,
     FrameIdentity,
     FrameTable,
+    NeedControlEffect,
+    NeedScalarPredicate,
+    NeedSyntaxTag,
     MachineScopeRef,
     ParserScopeKind,
     ParserScopeTable,
     ProductionID,
+    ReturnPortID,
+    ScalarPredicateID,
+    SyntaxScalar,
 )
 
 
@@ -95,3 +107,36 @@ def test_lexical_scopes_use_owner_identity_and_flat_parent_references() -> None:
             ActivationAnchor(source_id, ("construct", ordinal)))
 
     assert len(scopes.parent_chain(parent)) == 1202
+
+
+def test_expression_frames_and_effects_use_closed_typed_grammar_values() -> None:
+    source_id = SourceID(("source", "expr.f90"))
+    machine_scope = MachineScopeRef(source_id, "", 0)
+    scopes = ParserScopeTable(machine_scope)
+    file_scope = scopes.intern(
+        None, ParserScopeKind.FILE, ActivationAnchor(source_id, ("file",)))
+    identity = FrameIdentity(
+        ProductionID.PARSE_EXPRESSION,
+        ActivationAnchor(source_id, ("token", 1)),
+        file_scope,
+        None,
+        CallSiteID.ROOT,
+        ("expression", 1),
+    )
+    child = ExpressionFrame(identity, ExpressionPhase.ENTER, False, 0)
+
+    call = CallProductionEffect(child, ReturnPortID.EXPRESSION_PRIMARY)
+    demand = NeedControlEffect(NeedScalarPredicate(
+        SyntaxScalar(3), ScalarPredicateID.EQUAL, (3,)))
+    tag_demand = NeedControlEffect(NeedSyntaxTag(
+        SyntaxScalar("literal"), (SourceSyntaxClass.LITERAL,)))
+
+    assert call.child is child
+    assert isinstance(demand.demand, NeedScalarPredicate)
+    assert demand.demand.predicate is ScalarPredicateID.EQUAL
+    assert isinstance(tag_demand.demand, NeedSyntaxTag)
+    assert tag_demand.demand.allowed_tags == (SourceSyntaxClass.LITERAL,)
+    with pytest.raises(TypeError, match="registered typed demand"):
+        NeedControlEffect(lambda: True)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="registered source syntax classes"):
+        NeedSyntaxTag(SyntaxScalar("literal"), ("Literal",))  # type: ignore[arg-type]

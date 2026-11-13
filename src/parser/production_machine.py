@@ -377,7 +377,11 @@ ControlDemand: TypeAlias = (
 
 @dataclass(frozen=True, slots=True)
 class ReadTokenEffect:
-    pass
+    consume: bool = True
+
+    def __post_init__(self) -> None:
+        if type(self.consume) is not bool:
+            raise TypeError("token read consumption mode must be concrete")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1199,7 +1203,7 @@ class ProductionMachine:
         if type(effect) not in _PRODUCTION_EFFECT_TYPES:
             raise TypeError("production machine requires a registered effect")
         if isinstance(effect, ReadTokenEffect):
-            return self._read_token(item)
+            return self._read_token(item, effect.consume)
         if isinstance(effect, ScanLookaheadEffect):
             return self._scan_lookahead(item, effect)
         if isinstance(effect, CallProductionEffect):
@@ -1425,7 +1429,11 @@ class ProductionMachine:
             ))
         return self._batch(tuple(produced))
 
-    def _read_token(self, item: MachineWorkItem) -> MachineEffectBatch:
+    def _read_token(
+        self,
+        item: MachineWorkItem,
+        consume: bool,
+    ) -> MachineEffectBatch:
         pending = [item]
         finished: list[MachineWorkItem] = []
         while pending:
@@ -1451,7 +1459,10 @@ class ProductionMachine:
                                            for path in current.source_paths),
                         last_token=None, last_return=None, control_answer=None))
                 continue
-            token, cursor = current.cursor.advance()
+            if consume:
+                token, cursor = current.cursor.advance()
+            else:
+                token, cursor = observation, current.cursor
             if type(token) is not ReadToken:
                 raise TypeError("branch cursor returned an unregistered token result")
             finished.append(replace(

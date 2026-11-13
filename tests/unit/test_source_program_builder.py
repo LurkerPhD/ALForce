@@ -941,7 +941,8 @@ def test_character_length_inquiry_actuals_keep_selector_source_tokens():
     assert selector.selector is SourceTypeSelectorKind.CHARACTER_LENGTH
     assert tuple(part.token.spelling.upper() for part in selector.source_slices) == (
         "(", "LEN", "=", "LEN", "(", "C", ")", ")")
-    assert isinstance(selector.expression, SourceChild)
+    assert isinstance(selector.expression, SourceSequenceValue)
+    assert isinstance(selector.expression.items[0], SourceChild)
     assert selector.source_guard == declaration.source_guard
 
 

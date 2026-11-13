@@ -11666,6 +11666,14 @@ def _append_type_members(tdecl: Union[TypeDeclaration, StructureDeclaration],
         _t = str(_a).strip()
         if _t.upper().startswith("PASS(") and _t.endswith(")"):
             pass_arg = _t[len("PASS("):-1].strip().lower()
+    declaration_dimension_slots: list[NativeExpressionSlot] = []
+    declaration_dimension_slot_indices: list[int] = []
+    if native_expression_slots is not None:
+        for index, slot in enumerate(native_expression_slots):
+            if slot.owner is mem_decl and slot.field_key == "dimension":
+                declaration_dimension_slots.append(slot)
+                declaration_dimension_slot_indices.append(index)
+    members: list[TypeMember] = []
     for vi in getattr(mem_decl, "variables", []):
         member = TypeMember(
             name=vi.name,
@@ -11692,9 +11700,18 @@ def _append_type_members(tdecl: Union[TypeDeclaration, StructureDeclaration],
             pass_arg=pass_arg,
         )
         tdecl.members.append(member)
+        members.append(member)
         if native_expression_slots is not None:
             for index, slot in enumerate(native_expression_slots):
                 if (slot.owner is vi and slot.field_key == "dimension"):
                     native_expression_slots[index] = replace(slot, owner=member)
+    if declaration_dimension_slots and native_expression_slots is not None:
+        for index in reversed(declaration_dimension_slot_indices):
+            del native_expression_slots[index]
+        native_expression_slots.extend(
+            replace(slot, owner=member)
+            for slot in declaration_dimension_slots
+            for member in members
+        )
 
 

@@ -9,6 +9,7 @@ from src.ast_nodes import (
     ArrayRef,
     ASTNode,
     BinaryOp,
+    Declaration,
     FunctionCall,
     Identifier,
     ImpliedDo,
@@ -17,7 +18,7 @@ from src.ast_nodes import (
     SubstringRef,
     UnaryOp,
 )
-from src.hir.source_model import SourceSyntaxClass
+from src.hir.source_model import SOURCE_AST_FIELD_REGISTRY, SourceSyntaxClass
 from src.parser.production_values import (
     NamedCharacterKindPrefix,
     NamedKindSuffix,
@@ -43,6 +44,7 @@ _AST_NODE_TYPES: dict[SourceSyntaxClass, type[ASTNode]] = {
     SourceSyntaxClass.ARRAYCONSTRUCTOR: ArrayConstructor,
     SourceSyntaxClass.ARRAYREF: ArrayRef,
     SourceSyntaxClass.BINARYOP: BinaryOp,
+    SourceSyntaxClass.DECLARATION: Declaration,
     SourceSyntaxClass.FUNCTIONCALL: FunctionCall,
     SourceSyntaxClass.IDENTIFIER: Identifier,
     SourceSyntaxClass.IMPLIEDDO: ImpliedDo,
@@ -56,6 +58,9 @@ _AST_FIELDS: dict[SourceSyntaxClass, frozenset[str]] = {
     SourceSyntaxClass.ARRAYCONSTRUCTOR: frozenset({"values", "type_spec"}),
     SourceSyntaxClass.ARRAYREF: frozenset({"name", "indices"}),
     SourceSyntaxClass.BINARYOP: frozenset({"op", "left", "right"}),
+    SourceSyntaxClass.DECLARATION: frozenset(
+        SOURCE_AST_FIELD_REGISTRY[SourceSyntaxClass.DECLARATION]
+    ) - frozenset({"node_type", "line", "col", "source_file", "label"}),
     SourceSyntaxClass.FUNCTIONCALL: frozenset({
         "name", "args", "is_intrinsic", "keyword_args", "paren_args",
     }),
@@ -104,9 +109,9 @@ def _project_value(value: SyntaxBuildValue) -> ASTNode | Any | None:
         raise SyntaxProjectionError(
             f"{value.syntax_class.value} has no ordinary AST projection")
     fields = {field.key: field.value for field in value.fields}
-    allowed = _AST_FIELDS[value.syntax_class] | _AST_LOCATION_FIELDS | {
-        "kind_syntax", "character_kind_prefix", "parenthesized",
-    }
+    allowed = _AST_FIELDS[value.syntax_class] | _AST_LOCATION_FIELDS | {"parenthesized"}
+    if value.syntax_class is SourceSyntaxClass.LITERAL:
+        allowed |= {"kind_syntax", "character_kind_prefix"}
     unknown = fields.keys() - allowed
     if unknown:
         raise SyntaxProjectionError(

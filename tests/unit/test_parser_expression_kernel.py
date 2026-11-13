@@ -1069,6 +1069,25 @@ def test_character_length_kernel_preserves_positional_star_and_deferred_forms() 
     assert named_kind.kind == 4
     assert named_kind.length == 10
 
+
+@pytest.mark.parametrize(
+    ("spec", "expected_length", "expected_deferred"),
+    [("(*)", -1, False), ("(:)", 0, True)],
+)
+def test_character_length_kernel_preserves_positional_marker_forms(
+        spec: str, expected_length: int, expected_deferred: bool) -> None:
+    source = f"program p\ncharacter{spec} :: x\nend program p\n"
+    path = "character-length-positional-marker.f90"
+    parser = FortranParser(
+        FortranLexer(source, path, free_format=True).tokenize(), path)
+    program = parser.parse()[0]
+    declaration = next(
+        item for item in program.body if isinstance(item, Declaration))
+
+    assert parser.errors == []
+    assert declaration.length == expected_length
+    assert declaration.length_deferred is expected_deferred
+
     _, inquiry = parse_declaration("(len=len(s))")
     assert inquiry.length == 0
     assert inquiry.length_name == "s"

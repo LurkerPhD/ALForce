@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+from typing import TypeAlias
 
 from src.hir.semantic_values import ExpansionID, SourceID
 from src.hir.source_model import (
@@ -18,14 +19,32 @@ from src.hir.source_model import (
     OriginID,
     SourceAlternativeID,
     SourceChoice,
+    SourceSyntaxClass,
     SourceToken,
+    SOURCE_AST_FIELD_REGISTRY,
 )
+from src.lexer.lexer import TokenKind
 from src.parser.production_cursor import (
     AstOnlyTokenInput,
     CanonicalSourceInput,
     CanonicalTokenChoice,
     ProductionCursor,
     ReadToken,
+)
+from src.parser.production_values import (
+    NamedCharacterKindPrefix,
+    NamedKindSuffix,
+    NoKindSuffix,
+    NumericCharacterKindPrefix,
+    NumericKindSuffix,
+    SyntaxAbsent,
+    SyntaxBuildValue,
+    SyntaxChoice,
+    SyntaxNameSyntax,
+    SyntaxNode,
+    SyntaxScalar,
+    SyntaxSequence,
+    SyntaxTokenValue,
 )
 
 
@@ -96,6 +115,310 @@ class ControlKind(Enum):
     INTERFACE = "interface"
     DERIVED_TYPE = "derived_type"
     IMPLIED_DO = "implied_do"
+
+
+class ExpressionPhase(Enum):
+    ENTER = "enter"
+    WAIT_PRIMARY = "wait_primary"
+    OPERATOR = "operator"
+    WAIT_RHS = "wait_rhs"
+    WAIT_MEMBER = "wait_member"
+    WAIT_SUBSTRING = "wait_substring"
+    RETURN = "return"
+
+
+class PrimaryPhase(Enum):
+    ENTER = "enter"
+    WAIT_PAREN_EXPRESSION = "wait_paren_expression"
+    WAIT_COMPLEX_IMAGINARY = "wait_complex_imaginary"
+    WAIT_UNARY_OPERAND = "wait_unary_operand"
+    WAIT_NAME_SUFFIX = "wait_name_suffix"
+    RETURN = "return"
+
+
+class ReturnPortID(Enum):
+    ROOT_RESULT = "root_result"
+    EXPRESSION_PRIMARY = "expression_primary"
+    EXPRESSION_RHS = "expression_rhs"
+    PAREN_EXPRESSION = "paren_expression"
+    COMPLEX_IMAGINARY = "complex_imaginary"
+    UNARY_OPERAND = "unary_operand"
+    NAME_SUFFIX = "name_suffix"
+    MEMBER_SUFFIX = "member_suffix"
+    SUBSTRING_SUFFIX = "substring_suffix"
+    LIST_ITEM = "list_item"
+    SELECTOR_VALUE = "selector_value"
+
+
+class LookaheadID(Enum):
+    NEXT_TOKEN_KIND = "next_token_kind"
+    NAME_FOLLOWED_BY_EQUALS = "name_followed_by_equals"
+    TYPE_SPEC_PAREN = "type_spec_paren"
+    ARRAY_CONSTRUCTOR_TYPE_SPEC = "array_constructor_type_spec"
+    IMPLIED_DO_CONTROL = "implied_do_control"
+
+
+@dataclass(frozen=True, slots=True)
+class ExpressionFrame:
+    identity: FrameIdentity
+    phase: ExpressionPhase
+    stop_at_logical: bool
+    min_precedence: int
+    left: SyntaxBuildValue | None = None
+    operator: SyntaxTokenValue | None = None
+    right_min_precedence: int = 0
+    right_stops_at_comparison: bool = False
+
+    def __post_init__(self) -> None:
+        if self.identity.production is not ProductionID.PARSE_EXPRESSION:
+            raise ValueError("ExpressionFrame has a non-expression identity")
+        if type(self.phase) is not ExpressionPhase:
+            raise TypeError("expression phase must be registered")
+        if type(self.stop_at_logical) is not bool:
+            raise TypeError("stop_at_logical must be a concrete grammar control")
+        if type(self.min_precedence) is not int or self.min_precedence < 0:
+            raise ValueError("minimum precedence must be non-negative")
+        if self.left is not None and type(self.left) not in _SYNTAX_VALUE_TYPES:
+            raise TypeError("expression frame left value is not typed syntax")
+        if self.operator is not None and type(self.operator) is not SyntaxTokenValue:
+            raise TypeError("expression operator must retain its typed token")
+        if type(self.right_min_precedence) is not int or self.right_min_precedence < 0:
+            raise ValueError("right precedence must be non-negative")
+        if type(self.right_stops_at_comparison) is not bool:
+            raise TypeError("comparison stop flag must be concrete")
+
+
+@dataclass(frozen=True, slots=True)
+class PrimaryFrame:
+    identity: FrameIdentity
+    phase: PrimaryPhase
+    stop_at_logical: bool
+    min_precedence: int
+    introducer: SyntaxTokenValue | None = None
+    expression: SyntaxBuildValue | None = None
+    imaginary: SyntaxBuildValue | None = None
+
+    def __post_init__(self) -> None:
+        if self.identity.production is not ProductionID.PARSE_PRIMARY:
+            raise ValueError("PrimaryFrame has a non-primary identity")
+        if type(self.phase) is not PrimaryPhase:
+            raise TypeError("primary phase must be registered")
+        if type(self.stop_at_logical) is not bool:
+            raise TypeError("stop_at_logical must be a concrete grammar control")
+        if type(self.min_precedence) is not int or self.min_precedence < 0:
+            raise ValueError("minimum precedence must be non-negative")
+        if self.introducer is not None and type(self.introducer) is not SyntaxTokenValue:
+            raise TypeError("primary introducer must retain its typed token")
+        for value in (self.expression, self.imaginary):
+            if value is not None and type(value) not in _SYNTAX_VALUE_TYPES:
+                raise TypeError("primary frame child must be typed syntax")
+
+
+ProductionFrame: TypeAlias = ExpressionFrame | PrimaryFrame
+
+
+@dataclass(frozen=True, slots=True)
+class NeedTokenKind:
+    kinds: tuple[TokenKind, ...]
+
+    def __post_init__(self) -> None:
+        if type(self.kinds) is not tuple or not self.kinds or any(
+                type(kind) is not TokenKind for kind in self.kinds):
+            raise TypeError("token-kind demand requires a non-empty registered kind tuple")
+
+
+@dataclass(frozen=True, slots=True)
+class NeedTokenSpelling:
+    spellings: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if type(self.spellings) is not tuple or not self.spellings or any(
+                type(spelling) is not str for spelling in self.spellings):
+            raise TypeError("token-spelling demand requires a non-empty spelling tuple")
+
+
+@dataclass(frozen=True, slots=True)
+class NeedLookaheadResult:
+    lookahead: LookaheadID
+
+    def __post_init__(self) -> None:
+        if type(self.lookahead) is not LookaheadID:
+            raise TypeError("lookahead demand requires a registered scanner")
+
+
+@dataclass(frozen=True, slots=True)
+class NeedPresence:
+    value: SyntaxBuildValue
+
+    def __post_init__(self) -> None:
+        if type(self.value) not in _SYNTAX_VALUE_TYPES:
+            raise TypeError("presence demand requires a typed syntax value")
+
+
+@dataclass(frozen=True, slots=True)
+class NeedSyntaxTag:
+    value: SyntaxBuildValue
+    allowed_tags: tuple[SourceSyntaxClass, ...]
+
+    def __post_init__(self) -> None:
+        if type(self.value) not in _SYNTAX_VALUE_TYPES:
+            raise TypeError("syntax-tag demand requires a typed syntax value")
+        if type(self.allowed_tags) is not tuple or not self.allowed_tags or any(
+                type(tag) is not SourceSyntaxClass for tag in self.allowed_tags):
+            raise TypeError("syntax-tag demand requires registered source syntax classes")
+
+
+@dataclass(frozen=True, slots=True)
+class NeedSequenceShape:
+    value: SyntaxBuildValue
+    minimum: int
+    maximum: int | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.value) not in _SYNTAX_VALUE_TYPES:
+            raise TypeError("sequence-shape demand requires a typed syntax value")
+        if type(self.minimum) is not int or self.minimum < 0:
+            raise ValueError("minimum sequence size must be non-negative")
+        if self.maximum is not None and (
+                type(self.maximum) is not int or self.maximum < self.minimum):
+            raise ValueError("maximum sequence size must be at least its minimum")
+
+
+class ScalarPredicateID(Enum):
+    EQUAL = "equal"
+    LESS_THAN = "less_than"
+    MEMBER_OF = "member_of"
+    HAS_PREFIX = "has_prefix"
+    HAS_SUFFIX = "has_suffix"
+    CHARACTER_CLASS = "character_class"
+
+
+@dataclass(frozen=True, slots=True)
+class NeedScalarPredicate:
+    value: SyntaxBuildValue
+    predicate: ScalarPredicateID
+    operands: tuple[str | int | bool, ...]
+
+    def __post_init__(self) -> None:
+        if type(self.value) not in _SYNTAX_VALUE_TYPES:
+            raise TypeError("scalar predicate requires a typed syntax value")
+        if type(self.predicate) is not ScalarPredicateID:
+            raise TypeError("scalar predicate must be registered")
+        if type(self.operands) is not tuple or any(
+                type(item) not in (str, int, bool) for item in self.operands):
+            raise TypeError("scalar predicate operands must be immutable scalars")
+
+
+ControlDemand: TypeAlias = (
+    NeedTokenKind | NeedTokenSpelling | NeedLookaheadResult | NeedPresence
+    | NeedSyntaxTag | NeedSequenceShape | NeedScalarPredicate
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ReadTokenEffect:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class ScanLookaheadEffect:
+    lookahead: LookaheadID
+
+    def __post_init__(self) -> None:
+        if type(self.lookahead) is not LookaheadID:
+            raise TypeError("lookahead effect requires a registered scanner")
+
+
+@dataclass(frozen=True, slots=True)
+class CallProductionEffect:
+    child: ProductionFrame
+    return_port: ReturnPortID
+
+    def __post_init__(self) -> None:
+        if type(self.child) not in (ExpressionFrame, PrimaryFrame):
+            raise TypeError("production call requires a registered typed frame")
+        if type(self.return_port) is not ReturnPortID:
+            raise TypeError("production call requires a registered return port")
+
+
+@dataclass(frozen=True, slots=True)
+class ReturnValueEffect:
+    value: SyntaxBuildValue
+
+    def __post_init__(self) -> None:
+        if type(self.value) not in _SYNTAX_VALUE_TYPES:
+            raise TypeError("production return requires a typed syntax value")
+
+
+@dataclass(frozen=True, slots=True)
+class NeedControlEffect:
+    demand: ControlDemand
+
+    def __post_init__(self) -> None:
+        if type(self.demand) not in _CONTROL_DEMAND_TYPES:
+            raise TypeError("control effect requires a registered typed demand")
+
+
+@dataclass(frozen=True, slots=True)
+class WriteSyntaxEffect:
+    owner: SyntaxNode
+    field_key: str
+    value: SyntaxBuildValue
+
+    def __post_init__(self) -> None:
+        if type(self.owner) is not SyntaxNode:
+            raise TypeError("syntax write requires an immutable syntax node")
+        if type(self.field_key) is not str or self.field_key not in SOURCE_AST_FIELD_REGISTRY[
+                self.owner.syntax_class]:
+            raise ValueError("syntax write requires a registered field on its owner")
+        if type(self.value) not in _SYNTAX_VALUE_TYPES:
+            raise TypeError("syntax write requires a typed syntax value")
+
+
+@dataclass(frozen=True, slots=True)
+class EmitDiagnosticEffect:
+    anchor: ActivationAnchor
+    message: str
+
+    def __post_init__(self) -> None:
+        if type(self.anchor) is not ActivationAnchor:
+            raise TypeError("diagnostic effect requires a source activation anchor")
+        if type(self.message) is not str:
+            raise TypeError("diagnostic message must be text")
+
+
+@dataclass(frozen=True, slots=True)
+class RecoverEffect:
+    synchronization_kinds: tuple[TokenKind, ...]
+
+    def __post_init__(self) -> None:
+        if type(self.synchronization_kinds) is not tuple or not self.synchronization_kinds or any(
+                type(kind) is not TokenKind for kind in self.synchronization_kinds):
+            raise TypeError("recovery effect requires registered synchronization tokens")
+
+
+@dataclass(frozen=True, slots=True)
+class CompleteEffect:
+    pass
+
+
+ProductionEffect: TypeAlias = (
+    ReadTokenEffect | ScanLookaheadEffect | CallProductionEffect
+    | ReturnValueEffect | NeedControlEffect | WriteSyntaxEffect
+    | EmitDiagnosticEffect | RecoverEffect | CompleteEffect
+)
+
+_CONTROL_DEMAND_TYPES = (
+    NeedTokenKind, NeedTokenSpelling, NeedLookaheadResult, NeedPresence,
+    NeedSyntaxTag, NeedSequenceShape, NeedScalarPredicate,
+)
+
+
+_SYNTAX_VALUE_TYPES = (
+    SyntaxAbsent, SyntaxScalar, SyntaxSequence, SyntaxNode, SyntaxChoice,
+    SyntaxTokenValue, SyntaxNameSyntax, NoKindSuffix, NumericKindSuffix,
+    NamedKindSuffix, NumericCharacterKindPrefix, NamedCharacterKindPrefix,
+)
 
 
 @dataclass(frozen=True, slots=True)

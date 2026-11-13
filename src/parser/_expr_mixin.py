@@ -8,17 +8,27 @@ monolithic parser.py as part of P0-C2a (architecture audit).
 Mixed into ``FortranParser`` via multiple inheritance.
 """
 
-from typing import TYPE_CHECKING, Any, List, Optional
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any, List, Optional, cast
 from src.lexer.lexer import TokenKind, is_defined_operator
 from src.kind_defaults import KIND_SINGLE_REAL
+from src.parser.production_cursor import ProductionCursor
 from src.ast_nodes import (
     BinaryOp, UnaryOp, Literal, Identifier, ArrayRef, FunctionCall,
     SubstringRef, ArrayConstructor, MemberAccess,
-    ASTNode,
+    ASTNode, VariableInfo,
+)
+from src.parser.production_values import (
+    SelectorProductionResult, SyntaxActualArgumentSequence, SyntaxNameSyntax,
+    SyntaxTokenValue,
 )
 
 if TYPE_CHECKING:
     from src.lexer.lexer import Token
+    from src.hir.semantic_values import GuardID
+    from src.parser.production_machine import ActivationAnchor, SourceArmPathEntry
+    from src.parser.production_cursor import BranchCursor
+    from src.parser.production_values import ExpressionProductionResult, SyntaxChoice
 
 
 def _literal_is_double(part: Any) -> bool:
@@ -40,6 +50,75 @@ def _complex_literal_type(left: Any, right: Any) -> str:
     return ("DOUBLE_COMPLEX"
             if _literal_is_double(left) or _literal_is_double(right)
             else "COMPLEX")
+
+
+@dataclass(frozen=True, slots=True)
+class NativeExpressionSlot:
+    """Exact wrapper boundary linking a projected expression to its source value.
+
+    The activation and guarded source paths come from the machine invocation;
+    ``projected`` is the exact object returned by that invocation. Consumers
+    may use this transient record to associate a native subtree with its outer
+    AST carrier without rediscovering that relationship from spelling or
+    traversal order.
+    """
+
+    activation: "ActivationAnchor"
+    projected: "ASTNode | dict[str, Any] | SyntaxChoice"
+    native_result: "ExpressionProductionResult"
+    start_cursor: "BranchCursor"
+    cursor: "BranchCursor"
+    active_guard: "GuardID"
+    source_paths: "tuple[tuple[SourceArmPathEntry, ...], ...]"
+
+
+@dataclass(frozen=True, slots=True)
+class NativeExpressionListSlot:
+    """Exact transient pairing of a projected AST list and its native items."""
+
+    activation: "ActivationAnchor"
+    projected: list[Any]
+    native_result: SyntaxActualArgumentSequence
+    start_cursor: "BranchCursor"
+    cursor: "BranchCursor"
+    active_guard: "GuardID"
+    source_paths: "tuple[tuple[SourceArmPathEntry, ...], ...]"
+    owner: ASTNode | dict[str, Any] | None = None
+    field_key: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class NativeTypeSelectorSlot:
+    """Exact transient pairing of a type-selector result and legacy tuple."""
+
+    activation: "ActivationAnchor"
+    projected: tuple[int, str, str | bool, object | None]
+    native_result: SelectorProductionResult
+    start_cursor: "BranchCursor"
+    cursor: "BranchCursor"
+    active_guard: "GuardID"
+    source_paths: "tuple[tuple[SourceArmPathEntry, ...], ...]"
+    owner: ASTNode | VariableInfo | None = None
+    field_key: str | None = None
+    site_anchor: SyntaxNameSyntax | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.projected) is not tuple or len(self.projected) != 4:
+            raise TypeError("native selector slot requires its exact projected tuple")
+        if (type(self.projected[0]) is not int
+                or type(self.projected[1]) is not str
+                or type(self.projected[2]) not in (str, bool)):
+            raise TypeError("native selector tuple has invalid compatibility values")
+        if type(self.native_result) is not SelectorProductionResult:
+            raise TypeError("native selector slot requires a typed production result")
+        if self.owner is not None and not isinstance(self.owner, (ASTNode, VariableInfo)):
+            raise TypeError("native selector owner must be its exact AST/source carrier")
+        if self.field_key is not None and type(self.field_key) is not str:
+            raise TypeError("native selector field key must be registered text")
+        if (self.owner is None) != (self.field_key is None):
+            raise ValueError("native selector owner and field key must be paired")
+        if self.site_anchor is not None and type(self.site_anchor) is not SyntaxNameSyntax:
+            raise TypeError("native selector site anchor must preserve source name syntax")
 
 
 class _ExprHost:
@@ -77,6 +156,80 @@ class _ExprHost:
     # ``peek()``/``advance()`` cannot express without consuming.
     tokens: List[Any]
     pos: int
+    _production_cursor: ProductionCursor
+
+    def _expression_machine_context(self) -> tuple[Any, Any, Any, Any]:
+        """Create a scoped kernel driver for either AST-only or canonical input."""
+        from src.hir.guards import GuardArena
+        from src.parser.production_cursor import (
+            AstOnlyTokenInput,
+            BranchCursor,
+            CanonicalSourceInput,
+            ProductionCursor,
+            ReadToken,
+        )
+        from src.parser.production_machine import (
+            ActivationAnchor,
+            FrameTable,
+            MachineScopeRef,
+            MachineStackTable,
+            ParserScopeKind,
+            ParserScopeTable,
+            ProductionMachine,
+        )
+
+        branch_cursor = getattr(self, "_production_branch_cursor", None)
+        token_input = (branch_cursor.current.input if branch_cursor is not None
+                       else self._production_cursor.input)
+        if isinstance(token_input, CanonicalSourceInput):
+            first_token = next((item for item in token_input.items
+                                if isinstance(item, ReadToken)), None)
+            source_path = self.source_file or (
+                first_token.source_file if first_token is not None else
+                f"<source:{token_input.source_id.key!r}>")
+            source_id = token_input.source_id
+            machine_scope = MachineScopeRef(source_id, source_path, 0)
+            guards = GuardArena.from_snapshot(token_input.owner.guard_domain)
+            active_guard = getattr(self, "_production_active_guard", None)
+            if active_guard is None:
+                active_guard = guards.true()
+                for entry in token_input.inherited_arm_path:
+                    active_guard = guards.and_(active_guard, entry.guard)
+            active_paths = getattr(self, "_production_active_source_paths", None)
+            if active_paths is None:
+                active_paths = (token_input.inherited_arm_path,)
+            cursor = branch_cursor or BranchCursor(self._production_cursor)
+        elif isinstance(token_input, AstOnlyTokenInput):
+            source_path = self.source_file or (
+                self.tokens[0].source_file if self.tokens else "<ast-only>")
+            source_id = None
+            machine_scope = MachineScopeRef(None, source_path, 0)
+            guards = GuardArena()
+            active_guard = getattr(self, "_production_active_guard", None)
+            if active_guard is None:
+                active_guard = guards.true()
+            active_paths = getattr(self, "_production_active_source_paths", None)
+            if active_paths is None:
+                active_paths = ((),)
+            if token_input.source_path != source_path:
+                cursor = BranchCursor(ProductionCursor(
+                    AstOnlyTokenInput(token_input.tokens, source_path), self.pos))
+            else:
+                cursor = branch_cursor or BranchCursor(self._production_cursor)
+        else:
+            raise TypeError("expression kernel requires a registered token input")
+
+        lexical_scopes = ParserScopeTable(machine_scope)
+        lexical_scope = lexical_scopes.intern(
+            None,
+            ParserScopeKind.FILE,
+            ActivationAnchor(source_id, ("file", source_path)),
+        )
+        frames = FrameTable(machine_scope)
+        stacks = MachineStackTable(machine_scope, frames)
+        machine = ProductionMachine(
+            frames, stacks, guards, initial_source_paths=active_paths)
+        return machine, cursor, lexical_scope, active_guard
 
     def _try_parse_implied_do(self) -> Optional[Any]:
         raise NotImplementedError
@@ -172,64 +325,65 @@ class _ExprMixin(_ExprHost):
 
     def parse_expression(self, *, stop_at_logical: bool = False,
                          min_prec: int = 0) -> Optional[ASTNode]:
-        """Parse an expression using precedence climbing."""
-        left = self._parse_expression_primary(stop_at_logical, min_prec)
-        if left is None:
-            return None
-
-        while True:
-            while self.peek().kind == TokenKind.OPERATOR:
-                op_tok = self.peek()
-                op_val = op_tok.value.upper()
-                prec = self._get_prec(op_val)
-                if prec < min_prec:
-                    break
-                if stop_at_logical and op_val in self._LOGICAL_OPS:
-                    break
-                if prec == 0:
-                    break
-                self.advance()
-                next_min_prec = prec if op_val == "**" else prec + 1
-                right_stop = op_val in self._CMP_OPS
-                right = self.parse_expression(stop_at_logical=right_stop,
-                                              min_prec=next_min_prec)
-                if right:
-                    left = BinaryOp(op=op_val, left=left, right=right)
-                else:
-                    break
-                continue
-
-            if self.match(TokenKind.DELIMITER, "%") \
-                    or self.match(TokenKind.DELIMITER, "."):
-                left = self._parse_member_suffix(left)
-                continue
-
-            # A ``(lo:hi)`` suffix makes a completed primary a SUBSTRING
-            # reference: F2018 R908/R909 make the parent-string a
-            # scalar-variable-name, an array-element, a
-            # scalar-structure-component (a ``%`` chain), an array section or a
-            # scalar-character-LITERAL-constant.  The suffix is therefore a
-            # postfix of ANY primary, and this loop is the one point every
-            # primary reaches.  ``_parse_paren_call_or_ref`` already applies it
-            # to its own call / ``A(:)`` / single-subscript exits, so
-            # re-applying it there is a no-op; the exits missing it (a literal,
-            # a ``%`` member chain, and the section forms whose lower bound is
-            # an EXPRESSION, e.g. ``a(1:2)(2:4)``) used to return the bare
-            # primary and leave ``(lo:hi)`` to the enclosing parser.  That
-            # raised "Expected ')'" and the ENCLOSING UNIT was dropped whole —
-            # every name in it then fell back to IMPLICIT typing (measured on
-            # gfortran.dg's actual_array_substr_1 / actual_array_subref /
-            # string_array_constructor_4, where a ``character(len=…) :: a(4)``
-            # arrived as scalar REAL and the downstream error named an innocent
-            # construct).  The attach must stay INSIDE this loop: a substring is
-            # itself an operand, so ``e(1:1)(1:1) == x`` still owes the ``==``
-            # to the operator loop above.
-            sub = self._maybe_substring_suffix(left)
-            if sub is left:
-                break
-            left = sub
-
-        return left
+        """Parse through the registered native production machine."""
+        from src.parser.expression_kernel import ExpressionKernel
+        from src.parser.production_machine import activation_for_cursor
+        from src.parser.production_values import (
+            ExpressionProductionResult, SyntaxAbsent, SyntaxChoice,
+        )
+        self._last_native_expression_result = None
+        machine, cursor, lexical_scope, active_guard = self._expression_machine_context()
+        start_cursor = cursor
+        activation = activation_for_cursor(cursor.current)
+        results = ExpressionKernel().parse(
+            machine,
+            cursor,
+            lexical_scope,
+            active_guard,
+            stop_at_logical=stop_at_logical,
+            min_precedence=min_prec,
+        )
+        if len(results) != 1:
+            raise ValueError("ordinary expression parsing produced guarded branches")
+        self._production_cursor = results[0].cursor.current
+        self._production_branch_cursor = (
+            results[0].cursor if results[0].cursor.returns is not None else None)
+        native_result = results[0].result
+        if (type(native_result) is ExpressionProductionResult
+                and type(cast(ExpressionProductionResult, native_result).expression)
+                is SyntaxChoice):
+            result = cast(ExpressionProductionResult, native_result).expression
+        else:
+            result = machine.project_completed_result(results[0])
+        if (result is not None and not isinstance(result, ASTNode)
+                and not (isinstance(result, dict)
+                         and result.get("__type__") == "MemberArrayRef")
+                and type(result) is not SyntaxChoice):
+            raise TypeError("expression production projected a non-expression result")
+        if (result is not None and type(native_result) is ExpressionProductionResult
+                and type(cast(ExpressionProductionResult, native_result).expression)
+                is not SyntaxAbsent):
+            native_result = cast(ExpressionProductionResult, native_result)
+            self._last_native_expression_result = native_result
+            native_results = getattr(self, "_native_expression_results", None)
+            if native_results is None:
+                native_results = []
+                self._native_expression_results = native_results
+            native_results.append(native_result)
+            native_slots = getattr(self, "_native_expression_slots", None)
+            if native_slots is None:
+                native_slots = []
+                self._native_expression_slots = native_slots
+            native_slots.append(NativeExpressionSlot(
+                activation,
+                result,
+                native_result,
+                start_cursor,
+                results[0].cursor,
+                results[0].active_guard,
+                results[0].source_paths,
+            ))
+        return cast(Optional[ASTNode], result)
 
     def _parse_expression_primary(self, stop_at_logical: bool,
                                   min_prec: int) -> Optional[ASTNode]:
@@ -409,43 +563,20 @@ class _ExprMixin(_ExprHost):
         return name
 
     def parse_primary(self) -> Optional[ASTNode]:
-        """Parse a primary expression."""
-        tok = self.peek()
-        kind_char = self._try_kind_prefixed_char_literal()
-        if kind_char is not None:
-            return kind_char
-        if tok.kind == TokenKind.OPERATOR \
-                and tok.value.upper().startswith((".TRUE.", ".FALSE.")):
-            self.advance()
-            return self._logical_literal(tok.value)
-        if tok.kind == TokenKind.HOLLERITH:
-            self.advance()
-            return Literal(value=tok.value, lit_type="HOLLERITH")
-        if tok.kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
-                        TokenKind.DOUBLE_LIT, TokenKind.STRING_LIT,
-                        TokenKind.HEX_LIT, TokenKind.OCTAL_LIT,
-                        TokenKind.BINARY_LIT):
-            return self.parse_literal()
-        elif tok.kind == TokenKind.DELIMITER and tok.value == "[":
-            # ``[ ac-value-list ]`` is one of the two spellings of an array
-            # constructor (F2018 R769), so its value list is the same
-            # production the old ``(/ ... /)`` spelling parses — including
-            # the ``ac-implied-do`` (R771) it must therefore accept too.
-            self.advance()
-            type_spec = self._try_array_constructor_type_spec()
-            values = self._parse_expression_list(implied_do=True)
-            if self.match(TokenKind.DELIMITER, "]"):
-                self.advance()
-            return ArrayConstructor(values=values, type_spec=type_spec)
-        elif tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-            name = self._parse_primary_name()
-            if self.match(TokenKind.DELIMITER, "("):
-                self.advance()
-                return self._parse_paren_call_or_ref(name)
-            return Identifier(name=name)
-        if tok.kind == TokenKind.DELIMITER and tok.value == "(/":
-            return self._parse_slash_array_constructor()
-        return None
+        """Parse a primary through the registered expression kernel."""
+        from src.parser.expression_kernel import ExpressionKernel
+        machine, cursor, lexical_scope, active_guard = self._expression_machine_context()
+        results = ExpressionKernel().parse_primary(
+            machine, cursor, lexical_scope, active_guard)
+        if len(results) != 1:
+            raise ValueError("ordinary primary parsing produced guarded branches")
+        self._production_cursor = results[0].cursor.current
+        self._production_branch_cursor = (
+            results[0].cursor if results[0].cursor.returns is not None else None)
+        result = machine.project_completed_result(results[0])
+        if result is not None and not isinstance(result, ASTNode):
+            raise TypeError("primary production projected a non-expression result")
+        return result
 
     def _parse_primary_name(self) -> str:
         """Parse a (possibly space-merged) identifier name."""
@@ -670,126 +801,20 @@ class _ExprMixin(_ExprHost):
                        kind=kind, kind_name=kind_name)
 
     def parse_literal(self) -> Literal:
-        """Parse a literal value."""
-        tok = self.advance()
-        lit_type = {
-            TokenKind.INTEGER_LIT: "INTEGER",
-            TokenKind.REAL_LIT: "REAL",
-            TokenKind.DOUBLE_LIT: "DOUBLE",
-            TokenKind.STRING_LIT: "CHARACTER",
-            TokenKind.HEX_LIT: "INTEGER",
-            TokenKind.OCTAL_LIT: "INTEGER",
-            TokenKind.BINARY_LIT: "INTEGER",
-        }.get(tok.kind, "UNKNOWN")
-
-        if lit_type == "INTEGER":
-            try:
-                if tok.kind == TokenKind.HEX_LIT:
-                    hex_raw = tok.value
-                    if hex_raw[0] in "'\"":
-                        hex_raw = hex_raw.rstrip("xX").strip("'\"")
-                    else:
-                        hex_raw = hex_raw[1:].strip("'\"")
-                    return Literal(value=int(hex_raw, 16), lit_type=lit_type, raw=f"0x{hex_raw}")
-                if tok.kind == TokenKind.OCTAL_LIT:
-                    oct_raw = tok.value[2:].strip("'\"")
-                    return Literal(value=int(oct_raw, 8), lit_type=lit_type, raw=f"0o{oct_raw}")
-                if tok.kind == TokenKind.BINARY_LIT:
-                    bin_raw = tok.value[2:].strip("'\"")
-                    return Literal(value=int(bin_raw, 2), lit_type=lit_type, raw=f"0b{bin_raw}")
-                # ``2_8`` — an INTEGER literal with a KIND suffix (F2018
-                # 7.1.5.1).  int("2_8") would yield 28 (Python 3.6+ treats
-                # '_' as a digit separator inside int()), so the KIND suffix
-                # must be split off first — exactly like the REAL/DOUBLE
-                # branch below.  The suffix is carried on ``kind`` so the
-                # typed-HIR passes can size the literal (INTEGER(8) literal →
-                # 8-byte C++ value, e.g. ``2_8**40`` must not overflow a
-                # 4-byte int).
-                int_raw = tok.value
-                kind = 0
-                kind_name = ""
-                if "_" in int_raw:
-                    int_raw, _, kind_suffix = int_raw.partition("_")
-                    try:
-                        kind = int(kind_suffix)
-                    except ValueError:
-                        # A NAMED kind suffix (``2_wp``): resolved by value
-                        # when this unit declares the parameter, otherwise
-                        # carried by name for the type-resolution pass — the
-                        # same treatment the REAL/DOUBLE branch below gives
-                        # it, so the literal's width is not silently the
-                        # build default.
-                        kv = self._param_values.get(kind_suffix.lower())
-                        if kv is not None:
-                            kind = kv
-                        else:
-                            kind_name = kind_suffix.lower()
-                return Literal(value=int(int_raw), lit_type=lit_type, kind=kind,
-                               kind_name=kind_name)
-            except ValueError:
-                return Literal(value=tok.value, lit_type=lit_type)
-        elif lit_type in ("REAL", "DOUBLE"):
-            parts = tok.value.split("_", 1)
-            clean = parts[0].replace("D", "E").replace("d", "e")
-            kind = 0
-            kind_name = ""
-            if len(parts) > 1:
-                clean = clean + "_" + parts[1]
-                ks = parts[1].lower()
-                # A DIGIT suffix is the kind itself (``1.0_8``); it is kept on
-                # ``kind`` for the downstream width check.  Lowering's
-                # ``_lower_literal`` documents the division of labour: a
-                # digit suffix selects the C++ literal's width, while every
-                # NAMED suffix is folded into ``lit_type`` HERE.
-                if ks.isdigit():
-                    kind = int(ks)
-                elif ks in ("dp", "r8", "d", "q", "dk", "rd", "dble"):
-                    lit_type = "DOUBLE"
-                else:
-                    # A user-defined kind PARAMETER (``REAL(WP) :: X`` with
-                    # ``WP = KIND(1.D0)``).  ``self._param_values`` holds the
-                    # parser's already-folded KIND() value, and a literal
-                    # written with that name IS that kind — so resolve it by
-                    # VALUE, exactly as the whitelist above resolves the
-                    # standard spellings by NAME.
-                    #
-                    # Leaving it at the default width was a silent
-                    # mis-scaling, not a cosmetic difference: `dnrm2.f90`'s
-                    # ``tsml/tbig/ssml/sbig`` (the scaling thresholds of the
-                    # BLAS norm) folded to the SINGLE-precision machine
-                    # parameters, because ``0._wp`` looked like a default
-                    # real.  ``DNRM2`` then returned 0 for any entry below
-                    # ~1e-19 until the squaring underflowed, ``DGEQP3``'s QR
-                    # got an all-zero R, ``DGESVDQ`` produced garbage, and
-                    # ``DDRVBD`` bailed out with INFO=2 — one driver short of
-                    # 74,100 checks, and the same shape in 22 more files.
-                    #
-                    # ``KIND_SINGLE_REAL`` is the default real kind, so the
-                    # ``lit_type`` stays REAL for it and only a wider value
-                    # promotes — a ``_sp`` literal must remain single.
-                    #
-                    # A parameter this unit does not declare (a USE-imported
-                    # one) is NOT resolvable here — ``_param_values`` is
-                    # unit-scoped — and used to be dropped on the floor,
-                    # leaving the literal at the file's DEFAULT width.  Under
-                    # a build whose default is wider that silently widens a
-                    # single-precision literal: ``3.3_sp`` became a plain
-                    # double under ``-r8``, so the single-precision CMPLX it
-                    # fed was built from a narrowed double
-                    # (gap_cmplx_kind_name, i8-gfortran).  Carry the NAME on
-                    # ``kind_name`` so the type-resolution pass, which has the
-                    # symbol table, can resolve it by value.
-                    kv = self._param_values.get(ks)
-                    if kv is not None:
-                        kind = kv
-                        if kv > KIND_SINGLE_REAL:
-                            lit_type = "DOUBLE"
-                    else:
-                        kind_name = ks
-            return Literal(value=clean, lit_type=lit_type, kind=kind,
-                           kind_name=kind_name)
-        else:
-            return Literal(value=tok.value, lit_type=lit_type)
+        """Parse through the separately registered literal production."""
+        from src.parser.expression_kernel import ExpressionKernel
+        machine, cursor, lexical_scope, active_guard = self._expression_machine_context()
+        results = ExpressionKernel().parse_literal(
+            machine, cursor, lexical_scope, active_guard)
+        if len(results) != 1:
+            raise ValueError("ordinary literal parsing produced guarded branches")
+        self._production_cursor = results[0].cursor.current
+        self._production_branch_cursor = (
+            results[0].cursor if results[0].cursor.returns is not None else None)
+        value = machine.project_completed_result(results[0])
+        if not isinstance(value, Literal):
+            raise ValueError("literal production did not return a Literal node")
+        return value
 
     def _try_array_constructor_type_spec(self) -> Optional[ASTNode]:
         """Optional ``type-spec ::`` at the head of an ``ac-spec`` (F2018 R770).
@@ -848,6 +873,8 @@ class _ExprMixin(_ExprHost):
         reports diagnostics, so a rejected candidate cannot leave a trace.
         """
         from src.ast_nodes import Declaration
+        selector_slots = getattr(self, "_native_type_selector_slots", None)
+        selector_slot_start = len(selector_slots) if selector_slots is not None else 0
         start = self.pos
         base = str(self.tokens[start].value).upper()
         after = start + 1
@@ -926,139 +953,115 @@ class _ExprMixin(_ExprHost):
                                kind_expr=kind_expr,
                                source_file=self.source_file)
         self.pos = end + 2  # past the '::'
+        selector_slots = getattr(self, "_native_type_selector_slots", None)
+        if selector_slots is not None:
+            from src.parser.production_values import SelectorResultKind
+            for index in range(selector_slot_start, len(selector_slots)):
+                slot = selector_slots[index]
+                field_key = (
+                    "length_selector"
+                    if slot.native_result.selector is SelectorResultKind.CHARACTER_LENGTH
+                    else "kind_selector")
+                selector_slots[index] = replace(
+                    slot, owner=decl, field_key=field_key)
         return decl
 
     def _parse_expression_list(self, implied_do: bool = False,
                                keywords: Optional[List[Any]] = None,
                                keyword_offset: int = 0,
-                               parens: Optional[List[int]] = None) -> list:
-        """Parse a list of expressions separated by commas, stopping at ) or EOL.
+                               parens: Optional[List[int]] = None,
+                               *, capture_native_slot: bool = True) -> list:
+        """Parse expression-list items through the registered list kernel."""
+        from src.parser.expression_kernel import ExpressionKernel
+        from src.parser.production_machine import activation_for_cursor
+        from src.parser.production_values import (
+            SyntaxAbsent, SyntaxActualArgumentSequence,
+        )
+        from src.parser.syntax_projection import project_syntax
 
-        *implied_do* admits an implied-DO element (F2018 R771
-        ``ac-implied-do``).  Only an array constructor's value list does: the
-        same list shape is also used for subscripts and argument lists, where
-        an implied-DO is not part of the grammar, so the capability is opt-in
-        rather than always on.
+        machine, cursor, lexical_scope, active_guard = self._expression_machine_context()
+        start_cursor = cursor
+        activation = activation_for_cursor(cursor.current)
+        results = ExpressionKernel().parse_expression_list(
+            machine, cursor, lexical_scope, active_guard,
+            allow_implied_do=implied_do,
+            allow_keywords=keywords is not None,
+            keyword_offset=keyword_offset,
+        )
+        if len(results) != 1:
+            raise ValueError("ordinary expression-list parsing produced guarded branches")
+        result = results[0].result
+        if type(result) is not SyntaxActualArgumentSequence:
+            raise TypeError("expression-list kernel returned an unregistered result")
 
-        *keywords* opts an ARGUMENT list in to ``NAME = value`` association
-        (F2018 R1520/15.5.2.4): each recognized keyword appends its
-        ``(name_lower, actual_index)`` pair — the same shape ``parse_call``
-        records for a CALL statement — so the caller can carry it on the
-        ``FunctionCall``.  *keyword_offset* is how many actuals of that call
-        precede this list, because the index is counted over the CALL's whole
-        argument list while this function numbers only its own.  A list that
-        passes no *keywords* (a subscript, an array constructor, an I/O list)
-        keeps reading ``=`` as the expression parser does.
+        expressions: list[Any] = []
+        keyword_updates: list[tuple[str, int]] = []
+        parenthesized_updates: list[int] = []
+        for index, actual in enumerate(result.items):
+            expressions.append(
+                None if type(actual.expression) is SyntaxAbsent
+                else project_syntax(actual.expression))
+            if isinstance(actual.keyword, SyntaxNameSyntax):
+                keyword_updates.append((actual.keyword.token.value,
+                                        keyword_offset + index))
+            if actual.parenthesized:
+                parenthesized_updates.append(keyword_offset + index)
 
-        *parens*, also an argument-list capability, collects the indices of
-        actuals written as a parenthesized group (``foo((x), x)``): the
-        parentheses make the actual an EXPRESSION rather than a designator
-        (F2018 R1520), and the expression parser drops them, so the fact
-        must be captured here.  An actual that merely STARTS with a group
-        (``(a+b)*c``) is collected too — it is a value either way, so the
-        temporary the consumer materializes is correct for it as well.
-        """
-        exprs: list = []
-        depth = 0
-        # True right after a top-level ',' — the next ':' opens a NEW
-        # subscript triplet and must not swallow the preceding comma-separated
-        # element as its lo (A(1,:) → [1, [None, None]], NOT A(1:) =
-        # [[1, None]]).  A ':' directly following an element (no comma) is
-        # that element's own triplet bound (A(1:3) → [[1, 3]]).
-        just_comma = False
-        _EXPR_START = (TokenKind.IDENTIFIER, TokenKind.KEYWORD,
-                       TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
-                       TokenKind.DOUBLE_LIT, TokenKind.STRING_LIT,
-                       TokenKind.HEX_LIT, TokenKind.OCTAL_LIT,
-                       TokenKind.BINARY_LIT)
-        while self.peek().kind not in (TokenKind.EOF, TokenKind.EOL):
-            tok = self.peek()
-            if tok.kind == TokenKind.DELIMITER and tok.value in (")", "]") and depth == 0:
-                break
-            if tok.kind == TokenKind.DELIMITER and tok.value == "," and depth == 0:
-                self.advance()
-                just_comma = True
-                continue
-            if tok.kind == TokenKind.DELIMITER and tok.value == ":" and depth == 0:
-                self.advance()
-                prev = exprs[-1] if exprs else None
-                if just_comma or prev is None:
-                    # ':' starts a new subscript triplet whose lo is None:
-                    # the previous element is a complete subscript separated
-                    # by ',' (A(1,:) → [1, [None, None]]), or this is the
-                    # list head (A(:, 2) → [[None, None], 2]) — either way
-                    # the existing element stays untouched.
-                    if self.peek().kind not in (TokenKind.DELIMITER, TokenKind.EOF, TokenKind.EOL) \
-                       or (self.peek().kind == TokenKind.DELIMITER and self.peek().value not in (")", ",", ":")):
-                        hi = self.parse_expression()
-                    else:
-                        hi = None
-                    exprs.append([None, hi])
-                    just_comma = False
-                    continue
-                if isinstance(prev, list):
-                    # The previous element is an already-closed range, so
-                    # this ':' cannot rebind it as its lo: it is either the
-                    # stride of that range (G(1:3:2) → append) or the start
-                    # of a NEW section range whose lo is None (G(1:3, :) /
-                    # G(:,:)) — the previous subscript stays complete.
-                    if self.peek().kind not in (TokenKind.DELIMITER, TokenKind.EOF, TokenKind.EOL) \
-                       or (self.peek().kind == TokenKind.DELIMITER and self.peek().value not in (")", ",", ":")):
-                        prev.append(self.parse_expression())
-                    else:
-                        if self.peek().kind not in (TokenKind.DELIMITER, TokenKind.EOF, TokenKind.EOL) \
-                           or (self.peek().kind == TokenKind.DELIMITER and self.peek().value not in (")", ",", ":")):
-                            hi = self.parse_expression()
-                        else:
-                            hi = None
-                        exprs.append([None, hi])
-                    just_comma = False
-                    continue
-                lo = prev
-                if exprs:
-                    exprs.pop()
-                if self.peek().kind not in (TokenKind.DELIMITER, TokenKind.EOF, TokenKind.EOL) \
-                   or (self.peek().kind == TokenKind.DELIMITER and self.peek().value not in (")", ",", ":")):
-                    hi = self.parse_expression()
-                else:
-                    hi = None
-                exprs.append([lo, hi])
-                just_comma = False
-                continue
-            # An ac-value may be an implied-DO.  Attempted ONLY where the
-            # caller says the grammar admits one, and only at a '(';
-            # ``_try_parse_implied_do`` rewinds to the '(' when the group is
-            # not one, so every construct this list parsed before — a
-            # parenthesised sub-expression included, e.g. ``[ (a+b)*c ]`` —
-            # still takes the general expression branch below unchanged.
-            if implied_do and tok.kind == TokenKind.DELIMITER \
-                    and tok.value == "(":
-                ido = self._try_parse_implied_do()
-                if ido is not None:
-                    exprs.append(ido)
-                    just_comma = False
-                    continue
-            if tok.kind == TokenKind.OPERATOR or tok.kind in _EXPR_START or \
-               (tok.kind == TokenKind.DELIMITER and tok.value in ("(/", "[", "(")):
-                kw_name = None
-                if keywords is not None:
-                    kw_name = self._try_consume_keyword_arg()
-                # Peeked AFTER the keyword: ``k = (i)`` puts the group behind
-                # the association, not at the argument's first token.
-                _paren = (parens is not None
-                          and self.peek().kind == TokenKind.DELIMITER
-                          and self.peek().value == "(")
-                expr = self.parse_expression()
-                if expr is not None:
-                    if kw_name is not None and keywords is not None:
-                        keywords.append((kw_name,
-                                         keyword_offset + len(exprs)))
-                    if parens is not None and _paren:
-                        parens.append(keyword_offset + len(exprs))
-                    exprs.append(expr)
-                    just_comma = False
-                else:
-                    break
-            else:
-                break
-        return exprs
+        if capture_native_slot:
+            list_slots = getattr(self, "_native_expression_list_slots", None)
+            if list_slots is None:
+                list_slots = []
+                self._native_expression_list_slots = list_slots
+            list_slots.append(NativeExpressionListSlot(
+                activation,
+                expressions,
+                result,
+                start_cursor,
+                results[0].cursor,
+                results[0].active_guard,
+                results[0].source_paths,
+            ))
+
+        # Publish cursor and caller side effects only after the complete result
+        # has been validated and projected successfully.
+        self._production_cursor = results[0].cursor.current
+        self._production_branch_cursor = (
+            results[0].cursor if results[0].cursor.returns is not None else None)
+        if keywords is not None:
+            keywords.extend(keyword_updates)
+        if parens is not None:
+            parens.extend(parenthesized_updates)
+        return expressions
+
+    def _bind_native_expression_list_slot(
+        self,
+        projected: list[Any],
+        owner: ASTNode | dict[str, Any],
+        field_key: str,
+    ) -> None:
+        """Bind a list slot at the exact AST field construction site."""
+        slots = getattr(self, "_native_expression_list_slots", None)
+        if slots is None:
+            raise ValueError("native expression-list slot collector is unavailable")
+        matches = [index for index, slot in enumerate(slots)
+                   if slot.projected is projected]
+        if len(matches) != 1:
+            raise ValueError("expression-list owner binding requires one exact list slot")
+        index = matches[0]
+        slot = slots[index]
+        if slot.owner is not None or slot.field_key is not None:
+            raise ValueError("expression-list slot was already bound to an AST field")
+        if type(owner) not in (dict,) and not isinstance(owner, ASTNode):
+            raise TypeError("expression-list owner must be an AST node or registered carrier")
+        if type(field_key) is not str or not field_key:
+            raise ValueError("expression-list field key must be a concrete name")
+        accepted_port = (
+            isinstance(owner, ArrayRef) and field_key == "indices"
+            or isinstance(owner, FunctionCall) and field_key == "args"
+            or type(owner) is dict
+            and owner.get("__type__") == "MemberArrayRef"
+            and field_key == "indices"
+        )
+        if not accepted_port:
+            raise ValueError("expression-list owner and field differ from registered ports")
+        slots[index] = replace(slot, owner=owner, field_key=field_key)

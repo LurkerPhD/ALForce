@@ -418,6 +418,9 @@ class SourceFieldName(Enum):
     SUBSTRING = "substring"
     CATEGORY = "category"
     KIND_SELECTOR = "kind_selector"
+    RETURN_KIND_SELECTOR = "return_kind_selector"
+    RETURN_LENGTH_SELECTOR = "return_length_selector"
+    PROC_RETURN_KIND_SELECTORS = "proc_return_kind_selectors"
     LENGTH_SELECTOR = "length_selector"
     DERIVED_NAME = "derived_name"
     POLYMORPHIC = "polymorphic"
@@ -625,6 +628,64 @@ class SourceLiteralKindSyntax:
             raise ValueError("named literal kind does not match its exact source subspan")
 
 
+class SourceTypeSelectorKind(Enum):
+    TYPE_KIND = "type_kind"
+    CHARACTER_LENGTH = "character_length"
+    LENGTH_VALUE = "length_value"
+    PAREN_LENGTH = "paren_length"
+    STAR_LENGTH = "star_length"
+
+
+@dataclass(frozen=True, slots=True)
+class SourceTypeSelectorSyntax:
+    """Written declaration selector with exact token spans and native value."""
+
+    selector: SourceTypeSelectorKind
+    source_slices: tuple[SourceTokenSlice, ...]
+    syntax: "SourceSyntaxValue"
+    expression: "SourceSyntaxValue"
+    source_guard: GuardID
+
+    def __post_init__(self) -> None:
+        if type(self.selector) is not SourceTypeSelectorKind:
+            raise TypeError("type selector kind must be registered")
+        if type(self.source_slices) is not tuple or not self.source_slices or any(
+                type(part) is not SourceTokenSlice for part in self.source_slices):
+            raise TypeError("type selector requires exact immutable source token slices")
+        if type(self.source_guard) is not GuardID:
+            raise TypeError("type selector syntax requires its inherited source guard")
+        if not isinstance(self.syntax, (
+                SourceChild, SourceScalarValue, SourceSequenceValue,
+                SourceMappingValue, SourceChoice, SourceFieldValueChoice,
+                SourceToken, SourceTokenSlice, SourceNameSyntax,
+                SourceLiteralKindSyntax, SourceTypeSelectorSyntax,
+                SourceTypeSelectorSiteSyntax, NoSourceValue, SourceActual,
+                SourceDummyArgument, SourceGuardedOrdinal)):
+            raise TypeError("type selector syntax is not a registered source value")
+        if not isinstance(self.expression, (
+                SourceChild, SourceScalarValue, SourceSequenceValue,
+                SourceMappingValue, SourceChoice, SourceFieldValueChoice,
+                SourceToken, SourceTokenSlice, SourceNameSyntax,
+                SourceLiteralKindSyntax, SourceTypeSelectorSyntax,
+                NoSourceValue, SourceActual, SourceDummyArgument,
+                SourceGuardedOrdinal)):
+            raise TypeError("type selector expression is not a registered source value")
+
+
+@dataclass(frozen=True, slots=True)
+class SourceTypeSelectorSiteSyntax:
+    """Interface selector owned by the exact procedure-name token lineage."""
+
+    site_anchor: SourceNameSyntax
+    selector: SourceTypeSelectorSyntax
+
+    def __post_init__(self) -> None:
+        if type(self.site_anchor) is not SourceNameSyntax:
+            raise TypeError("interface selector site requires exact source name syntax")
+        if type(self.selector) is not SourceTypeSelectorSyntax:
+            raise TypeError("interface selector site requires typed selector syntax")
+
+
 @dataclass(frozen=True, slots=True)
 class SourceChild:
     node_id: NodeID
@@ -811,7 +872,8 @@ SourceSyntaxValue = (
     | SourceSequenceValue | SourceMappingValue | NoSourceValue
     | SourceActual | SourceUnitBodySyntax | SourceFieldValueChoice
     | SourceDummyArgument | SourceGuardedOrdinal | SourceNameSyntax
-    | SourceLiteralKindSyntax | SourceTokenSlice
+    | SourceLiteralKindSyntax | SourceTypeSelectorSyntax | SourceTokenSlice
+    | SourceTypeSelectorSiteSyntax
 )
 
 SourceRootItem = SourceChild | SourceChoice
@@ -1037,6 +1099,10 @@ SOURCE_NODE_REGISTRY = MappingProxyType({
         SourceFieldName.SPECIFICATION,
         SourceFieldName.EXECUTION, SourceFieldName.CONTAINED_UNITS,
         SourceFieldName.END_STATEMENT,
+        # Registered here for the closed node-field inventory; these are
+        # optional Function SourceProgram extensions, not generic unit fields.
+        SourceFieldName.RETURN_KIND_SELECTOR,
+        SourceFieldName.RETURN_LENGTH_SELECTOR,
     ),
     SourceNodeKind.DECLARATION: (
         SourceFieldName.TYPE_SPEC, SourceFieldName.ATTRIBUTES,
@@ -1068,6 +1134,8 @@ SOURCE_NODE_REGISTRY = MappingProxyType({
     SourceNodeKind.INTERFACE_BLOCK: (
         SourceFieldName.HEADER, SourceFieldName.PROCEDURES,
         SourceFieldName.END_STATEMENT,
+        # Optional exact-site extension, validated below for InterfaceBlock.
+        SourceFieldName.PROC_RETURN_KIND_SELECTORS,
     ),
     SourceNodeKind.USE_STATEMENT: (
         SourceFieldName.MODULE_NAME, SourceFieldName.ONLY,
@@ -1081,6 +1149,12 @@ SOURCE_NODE_REGISTRY = MappingProxyType({
         SourceFieldName.TOKENS, SourceFieldName.CONDITION,
         SourceFieldName.MACRO_EPOCH,
     ),
+})
+
+_SOURCE_NODE_OPTIONAL_INVENTORY_FIELDS = frozenset({
+    SourceFieldName.RETURN_KIND_SELECTOR,
+    SourceFieldName.RETURN_LENGTH_SELECTOR,
+    SourceFieldName.PROC_RETURN_KIND_SELECTORS,
 })
 
 SOURCE_EVENT_PAYLOAD_REGISTRY = frozenset({
@@ -1097,7 +1171,13 @@ SOURCE_EVENT_PAYLOAD_REGISTRY = frozenset({
 def validate_source_node_schema(node: SourceNode) -> None:
     """Reject missing, extra, or reordered syntax fields for a node class."""
     if node.syntax_class is SourceSyntaxClass.GENERIC:
-        expected_generic = SOURCE_NODE_REGISTRY[node.kind]
+        # Some inventory fields are optional for generic projections because
+        # only typed SourceProgram nodes own their meaning. Generic nodes may
+        # omit them, while the registry still fixes their position if present.
+        registered_generic = SOURCE_NODE_REGISTRY[node.kind]
+        expected_generic = tuple(
+            field for field in registered_generic
+            if field not in _SOURCE_NODE_OPTIONAL_INVENTORY_FIELDS)
         actual_generic = tuple(field.name for field in node.fields)
         if (len(expected_generic) != len(set(expected_generic))
                 or len(actual_generic) != len(set(actual_generic))):
@@ -1105,10 +1185,15 @@ def validate_source_node_schema(node: SourceNode) -> None:
                 f"source node schema contains duplicate fields for {node.kind.value}: "
                 f"expected={expected_generic}, actual={actual_generic}"
             )
-        if actual_generic != expected_generic:
+        accepted_generic = tuple(
+            field for field in registered_generic
+            if field not in _SOURCE_NODE_OPTIONAL_INVENTORY_FIELDS
+            or field in actual_generic)
+        if actual_generic != accepted_generic:
             raise ValueError(
                 f"source node schema mismatch for {node.kind.value}: "
-                f"expected={expected_generic}, actual={actual_generic}"
+                f"required={expected_generic}, accepted_order={accepted_generic}, "
+                f"actual={actual_generic}"
             )
         return
     expected = (*SOURCE_PROGRAM_NODE_FIELD_REGISTRY[node.syntax_class],
@@ -1192,8 +1277,11 @@ def validate_source_node_schema(node: SourceNode) -> None:
                     or not isinstance(target.items[0], (SourceChild, SourceSequenceValue))):
                 raise ValueError("native MemberArrayRef target must retain its expression syntax")
             if (len(member.items) != 1
-                    or not isinstance(member.items[0], SourceNameSyntax)):
-                raise ValueError("native MemberArrayRef member requires exact SourceNameSyntax")
+                    or not isinstance(member.items[0], (SourceNameSyntax, SourceScalarValue))
+                    or isinstance(member.items[0], SourceScalarValue)
+                    and type(member.items[0].value) is not str):
+                raise ValueError(
+                    "MemberArrayRef member requires exact SourceNameSyntax or a closed AST name")
             if (len(indices.items) != 1
                     or not isinstance(indices.items[0], SourceSequenceValue)):
                 raise ValueError("native MemberArrayRef indices must retain their sequence")
@@ -1224,6 +1312,76 @@ def validate_source_node_schema(node: SourceNode) -> None:
                 if actual == legacy_expression:
                     return
                 raise ValueError("native expression operator must be a typed source scalar")
+            return
+    if node.syntax_class in (SourceSyntaxClass.DECLARATION,
+                             SourceSyntaxClass.FUNCTION,
+                             SourceSyntaxClass.VARIABLEINFO):
+        selector_fields = (
+            (("kind_selector", SourceFieldName.KIND_SELECTOR,
+              SourceTypeSelectorKind.TYPE_KIND),
+             ("length_selector", SourceFieldName.LENGTH_SELECTOR,
+              SourceTypeSelectorKind.CHARACTER_LENGTH))
+            if node.syntax_class is SourceSyntaxClass.DECLARATION else
+            (("length_selector", SourceFieldName.LENGTH_SELECTOR,
+              SourceTypeSelectorKind.CHARACTER_LENGTH),)
+            if node.syntax_class is SourceSyntaxClass.VARIABLEINFO else
+            (("return_kind_selector", SourceFieldName.RETURN_KIND_SELECTOR,
+              SourceTypeSelectorKind.TYPE_KIND),
+             ("return_length_selector", SourceFieldName.RETURN_LENGTH_SELECTOR,
+              SourceTypeSelectorKind.CHARACTER_LENGTH))
+        )
+        selector_names = tuple(item[0] for item in selector_fields)
+        allowed_tails = tuple(
+            tail for mask in range(1, 1 << len(selector_names))
+            for tail in (tuple(name for index, name in enumerate(selector_names)
+                               if mask & (1 << index)),)
+        )
+        source_base = tuple(expected)
+        if (len(actual) >= len(source_base)
+                and actual[:len(source_base)] == source_base):
+            tail = actual[len(source_base):]
+            if tail in allowed_tails:
+                expected_by_name = {name: (field_name, selector_kind)
+                                    for name, field_name, selector_kind in selector_fields}
+                for field, field_name in zip(
+                        node.fields[len(source_base):], tail, strict=True):
+                    if type(field_name) is not str:
+                        raise ValueError("native selector field key must be registered text")
+                    expected_name, selector_kind = expected_by_name[field_name]
+                    if (field.field_key != (field_name,)
+                            or field.name is not expected_name
+                            or len(field.items) != 1
+                            or type(field.items[0]) is not SourceTypeSelectorSyntax
+                            or field.items[0].selector is not selector_kind):
+                        raise ValueError(
+                            f"native {node.syntax_class.value} {field_name} requires "
+                            "its typed selector source record")
+                    if field.items[0].source_guard != node.source_guard:
+                        raise ValueError(
+                            f"native {node.syntax_class.value} selector guard differs "
+                            "from its owner")
+                return
+    if node.syntax_class is SourceSyntaxClass.INTERFACEBLOCK:
+        selector_fields = (*expected, "proc_return_kind_selectors")
+        if actual == selector_fields:
+            field = node.fields[-1]
+            if (field.field_key != ("proc_return_kind_selectors",)
+                    or field.name is not SourceFieldName.PROC_RETURN_KIND_SELECTORS
+                    or len(field.items) != 1
+                    or not isinstance(field.items[0], SourceSequenceValue)
+                    or not all(type(item) is SourceTypeSelectorSiteSyntax
+                               for item in field.items[0].items)):
+                raise ValueError(
+                    "InterfaceBlock selectors require exact typed procedure site anchors")
+            site_values = tuple(
+                item for item in field.items[0].items
+                if isinstance(item, SourceTypeSelectorSiteSyntax))
+            anchors = tuple(
+                tuple((id(part.token), part.start, part.end)
+                      for part in item.site_anchor.source_slices)
+                for item in site_values)
+            if len(anchors) != len(set(anchors)):
+                raise ValueError("InterfaceBlock repeats an exact selector site anchor")
             return
     if actual != expected:
         raise ValueError(

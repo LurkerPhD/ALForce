@@ -7,9 +7,10 @@ hash keys and can be walked without Python recursion.
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, replace
 from enum import Enum
-from typing import Any, TypeAlias
+from typing import Any, Callable, TypeAlias, cast
 
 from src.hir.guards import GuardArena, Proof
 from src.hir.semantic_values import ExpansionID, GuardID, SourceID
@@ -44,6 +45,8 @@ from src.parser.production_values import (
     NumericCharacterKindPrefix,
     NumericKindSuffix,
     SyntaxAbsent,
+    SyntaxActualArgumentSequence,
+    SyntaxArm,
     SyntaxBuildValue,
     SyntaxChoice,
     SyntaxNameSyntax,
@@ -53,6 +56,7 @@ from src.parser.production_values import (
     SyntaxTokenValue,
     ProductionPortValue,
     SelectorProductionResult,
+    SelectorResultKind,
     replace_syntax_field,
 )
 from src.parser.syntax_projection import project_production_result
@@ -100,6 +104,9 @@ class CallSiteID(Enum):
     EXPRESSION_MEMBER = "expression_member"
     EXPRESSION_SUBSTRING = "expression_substring"
     PRIMARY_PAREN_CONTENT = "primary_paren_content"
+    PRIMARY_COMPLEX_IMAGINARY = "primary_complex_imaginary"
+    PRIMARY_UNARY_OPERAND = "primary_unary_operand"
+    PRIMARY_LITERAL = "primary_literal"
     PRIMARY_NAME_SUFFIX = "primary_name_suffix"
     ARGUMENT_EXPRESSION = "argument_expression"
     EXPRESSION_LIST_ITEM = "expression_list_item"
@@ -133,17 +140,119 @@ class ExpressionPhase(Enum):
     OPERATOR = "operator"
     WAIT_RHS = "wait_rhs"
     WAIT_MEMBER = "wait_member"
+    WAIT_MEMBER_ARGUMENT = "wait_member_argument"
+    WAIT_MEMBER_KEYWORD_EQUALS = "wait_member_keyword_equals"
+    WAIT_MEMBER_EXPRESSION = "wait_member_expression"
+    WAIT_MEMBER_SEPARATOR = "wait_member_separator"
+    WAIT_MEMBER_CLOSE = "wait_member_close"
     WAIT_SUBSTRING = "wait_substring"
     RETURN = "return"
+
+
+class SubstringPhase(Enum):
+    OPEN = "open"
+    START = "start"
+    COLON = "colon"
+    END = "end"
+    CLOSE = "close"
 
 
 class PrimaryPhase(Enum):
     ENTER = "enter"
     WAIT_PAREN_EXPRESSION = "wait_paren_expression"
+    WAIT_IMPLIED_DO_CONTROL = "wait_implied_do_control"
+    WAIT_IMPLIED_DO_BODY_ITEM = "wait_implied_do_body_item"
+    WAIT_IMPLIED_DO_BODY_SEPARATOR = "wait_implied_do_body_separator"
+    WAIT_IMPLIED_DO_COMPLEX_CLOSE = "wait_implied_do_complex_close"
+    WAIT_IMPLIED_DO_EQUALS = "wait_implied_do_equals"
+    WAIT_IMPLIED_DO_START = "wait_implied_do_start"
+    WAIT_IMPLIED_DO_START_SEPARATOR = "wait_implied_do_start_separator"
+    WAIT_IMPLIED_DO_END = "wait_implied_do_end"
+    WAIT_IMPLIED_DO_STEP = "wait_implied_do_step"
+    WAIT_IMPLIED_DO_CLOSE = "wait_implied_do_close"
     WAIT_COMPLEX_IMAGINARY = "wait_complex_imaginary"
     WAIT_UNARY_OPERAND = "wait_unary_operand"
-    WAIT_NAME_SUFFIX = "wait_name_suffix"
+    WAIT_LITERAL = "wait_literal"
+    WAIT_PRIMARY_NAME = "wait_primary_name"
+    WAIT_CALL_OPEN = "wait_call_open"
+    WAIT_CALL_ARGUMENT = "wait_call_argument"
+    WAIT_CALL_KEYWORD_NAME = "wait_call_keyword_name"
+    WAIT_CALL_KEYWORD_EQUALS = "wait_call_keyword_equals"
+    WAIT_CALL_EXPRESSION = "wait_call_expression"
+    WAIT_CALL_SEPARATOR = "wait_call_separator"
+    WAIT_CALL_RANGE_COLON = "wait_call_range_colon"
+    WAIT_CALL_RANGE_END = "wait_call_range_end"
+    WAIT_CALL_RANGE_DELIMITER = "wait_call_range_delimiter"
+    WAIT_CALL_RANGE_STEP = "wait_call_range_step"
+    WAIT_CALL_RANGE_STEP_EXPRESSION = "wait_call_range_step_expression"
+    WAIT_CALL_RANGE_COMMA = "wait_call_range_comma"
+    WAIT_CALL_CLOSE = "wait_call_close"
+    WAIT_ARRAY_VALUE = "wait_array_value"
+    WAIT_ARRAY_TYPE_SPEC = "wait_array_type_spec"
+    WAIT_ARRAY_SEPARATOR = "wait_array_separator"
+    WAIT_ARRAY_CLOSE = "wait_array_close"
     RETURN = "return"
+
+
+class LiteralPhase(Enum):
+    ENTER = "enter"
+    WAIT_PREFIX = "wait_prefix"
+    WAIT_CHARACTER = "wait_character"
+
+
+class TypeKindPhase(Enum):
+    ENTER = "enter"
+    WAIT_OPEN = "wait_open"
+    SELECTOR = "selector"
+    WAIT_KEYWORD = "wait_keyword"
+    WAIT_EQUALS = "wait_equals"
+    WAIT_SELECTOR = "wait_selector"
+    WAIT_SELECTOR_VALUE = "wait_selector_value"
+    WAIT_CLOSE = "wait_close"
+    WAIT_STAR_VALUE = "wait_star_value"
+    RETURN = "return"
+
+
+class LengthValuePhase(Enum):
+    ENTER = "enter"
+    WAIT_EXPRESSION = "wait_expression"
+
+
+class ExpressionListPhase(Enum):
+    ENTER = "enter"
+    KEYWORD = "keyword"
+    WAIT_KEYWORD = "wait_keyword"
+    WAIT_KEYWORD_EQUALS = "wait_keyword_equals"
+    WAIT_KEYWORD_VALUE = "wait_keyword_value"
+    WAIT_ITEM = "wait_item"
+    WAIT_RANGE_UPPER = "wait_range_upper"
+    WAIT_RANGE_STEP = "wait_range_step"
+    SEPARATOR = "separator"
+
+
+class TypeSpecPhase(Enum):
+    ENTER = "enter"
+    BASE = "base"
+    DOUBLE_SECOND = "double_second"
+    DERIVED_OPEN = "derived_open"
+    DERIVED_NAME = "derived_name"
+    DERIVED_CLOSE = "derived_close"
+    SELECTOR = "selector"
+    WAIT_SELECTOR = "wait_selector"
+    SEPARATOR = "separator"
+    RETURN = "return"
+
+
+class CharacterLengthPhase(Enum):
+    ENTER = "enter"
+    STAR_SUFFIX = "star_suffix"
+    PAREN_ITEM = "paren_item"
+    WAIT_KEYWORD = "wait_keyword"
+    WAIT_EQUALS = "wait_equals"
+    WAIT_VALUE = "wait_value"
+    PAREN_AFTER_VALUE = "paren_after_value"
+    WAIT_COMMA = "wait_comma"
+    WAIT_CLOSE = "wait_close"
 
 
 class ReturnPortID(Enum):
@@ -167,6 +276,9 @@ _CALL_SITE_RETURN_PORT = {
     CallSiteID.EXPRESSION_MEMBER: ReturnPortID.MEMBER_SUFFIX,
     CallSiteID.EXPRESSION_SUBSTRING: ReturnPortID.SUBSTRING_SUFFIX,
     CallSiteID.PRIMARY_PAREN_CONTENT: ReturnPortID.PAREN_EXPRESSION,
+    CallSiteID.PRIMARY_COMPLEX_IMAGINARY: ReturnPortID.COMPLEX_IMAGINARY,
+    CallSiteID.PRIMARY_UNARY_OPERAND: ReturnPortID.UNARY_OPERAND,
+    CallSiteID.PRIMARY_LITERAL: ReturnPortID.EXPRESSION_PRIMARY,
     CallSiteID.PRIMARY_NAME_SUFFIX: ReturnPortID.NAME_SUFFIX,
     CallSiteID.ARGUMENT_EXPRESSION: ReturnPortID.LIST_ITEM,
     CallSiteID.EXPRESSION_LIST_ITEM: ReturnPortID.LIST_ITEM,
@@ -211,10 +323,27 @@ class ExpressionFrame:
     phase: ExpressionPhase
     stop_at_logical: bool
     min_precedence: int
+    allow_implied_do: bool = False
     left: SyntaxBuildValue | None = None
     operator: SyntaxTokenValue | None = None
     right_min_precedence: int = 0
     right_stops_at_comparison: bool = False
+    suffix: SyntaxTokenValue | None = None
+    member_name: SyntaxTokenValue | None = None
+    member_open: SyntaxTokenValue | None = None
+    member_close: SyntaxTokenValue | None = None
+    member_punctuation: tuple[SyntaxTokenValue, ...] = ()
+    member_pending_keyword: SyntaxNameSyntax | SyntaxAbsent | None = None
+    member_arguments: tuple[ActualArgumentProductionResult, ...] = ()
+    member_parenthesized: bool = False
+    member_equal_pending: bool = False
+    member_indices: tuple[SyntaxBuildValue, ...] = ()
+    substring_phase: SubstringPhase | None = None
+    substring_open: SyntaxTokenValue | None = None
+    substring_colon: SyntaxTokenValue | None = None
+    substring_close: SyntaxTokenValue | None = None
+    substring_start: SyntaxBuildValue | None = None
+    substring_end: SyntaxBuildValue | None = None
 
     def __post_init__(self) -> None:
         if self.identity.production is not ProductionID.PARSE_EXPRESSION:
@@ -225,10 +354,38 @@ class ExpressionFrame:
             raise TypeError("stop_at_logical must be a concrete grammar control")
         if type(self.min_precedence) is not int or self.min_precedence < 0:
             raise ValueError("minimum precedence must be non-negative")
+        if type(self.allow_implied_do) is not bool:
+            raise TypeError("implied-do capability must be concrete")
         if self.left is not None and type(self.left) not in _SYNTAX_VALUE_TYPES:
             raise TypeError("expression frame left value is not typed syntax")
         if self.operator is not None and type(self.operator) is not SyntaxTokenValue:
             raise TypeError("expression operator must retain its typed token")
+        for token in (self.suffix, self.member_name, self.member_open, self.member_close):
+            if token is not None and type(token) is not SyntaxTokenValue:
+                raise TypeError("expression suffix locals must retain typed tokens")
+        if type(self.member_punctuation) is not tuple or any(
+                type(token) is not SyntaxTokenValue for token in self.member_punctuation):
+            raise TypeError("member punctuation must retain typed source tokens")
+        if self.member_pending_keyword is not None and type(self.member_pending_keyword) not in (
+                SyntaxNameSyntax, SyntaxAbsent):
+            raise TypeError("member argument keyword must retain a typed name or absence")
+        if type(self.member_arguments) is not tuple or any(
+                type(actual) is not ActualArgumentProductionResult
+                for actual in self.member_arguments):
+            raise TypeError("member actuals must be an immutable typed result tuple")
+        if type(self.member_parenthesized) is not bool or type(self.member_equal_pending) is not bool:
+            raise TypeError("member actual control state must be concrete")
+        if type(self.member_indices) is not tuple or any(
+                type(value) not in _SYNTAX_VALUE_TYPES for value in self.member_indices):
+            raise TypeError("member indices must retain typed syntax")
+        if self.substring_phase is not None and type(self.substring_phase) is not SubstringPhase:
+            raise TypeError("substring phase must be registered")
+        for token in (self.substring_open, self.substring_colon, self.substring_close):
+            if token is not None and type(token) is not SyntaxTokenValue:
+                raise TypeError("substring punctuation must retain typed tokens")
+        for value in (self.substring_start, self.substring_end):
+            if value is not None and type(value) not in _SYNTAX_VALUE_TYPES:
+                raise TypeError("substring bounds must retain typed syntax")
         if type(self.right_min_precedence) is not int or self.right_min_precedence < 0:
             raise ValueError("right precedence must be non-negative")
         if type(self.right_stops_at_comparison) is not bool:
@@ -243,7 +400,44 @@ class PrimaryFrame:
     min_precedence: int
     introducer: SyntaxTokenValue | None = None
     expression: SyntaxBuildValue | None = None
+    implied_do_var: SyntaxNameSyntax | None = None
+    implied_do_body: tuple[SyntaxBuildValue, ...] = ()
+    implied_do_start: SyntaxBuildValue | None = None
+    implied_do_end: SyntaxBuildValue | None = None
+    implied_do_step: SyntaxBuildValue | None = None
+    implied_do_step_started: bool = False
+    implied_do_equals_pending: bool = False
+    implied_do_separator_consumed: bool = False
+    implied_do_tokens: tuple[SyntaxTokenValue, ...] = ()
     imaginary: SyntaxBuildValue | None = None
+    separator: SyntaxTokenValue | None = None
+    closing: SyntaxTokenValue | None = None
+    call_name: SyntaxNameSyntax | None = None
+    call_open: SyntaxTokenValue | None = None
+    call_keyword: SyntaxNameSyntax | SyntaxAbsent | None = None
+    actuals: tuple[ActualArgumentProductionResult, ...] = ()
+    call_parenthesized: bool = False
+    call_parenthesized_checked: bool = False
+    array_ref: bool = False
+    array_dimensions: tuple[SyntaxBuildValue, ...] = ()
+    array_punctuation: tuple[SyntaxTokenValue, ...] = ()
+    range_start: SyntaxBuildValue | None = None
+    range_end: SyntaxBuildValue | None = None
+    range_step: SyntaxBuildValue | None = None
+    range_colon: SyntaxTokenValue | None = None
+    range_step_colon: SyntaxTokenValue | None = None
+    array_constructor: bool = False
+    array_close_spelling: str | None = None
+    array_open: SyntaxTokenValue | None = None
+    array_close: SyntaxTokenValue | None = None
+    array_values: tuple[SyntaxBuildValue, ...] = ()
+    array_type_checked: bool = False
+    array_type_tokens: tuple[SyntaxTokenValue, ...] = ()
+    array_type_spec: SyntaxBuildValue | None = None
+    name_parts: tuple[SyntaxTokenValue, ...] = ()
+    name_consumed: int = 0
+    literal_prefix_checked: bool = False
+    allow_implied_do: bool = False
 
     def __post_init__(self) -> None:
         if self.identity.production is not ProductionID.PARSE_PRIMARY:
@@ -254,14 +448,275 @@ class PrimaryFrame:
             raise TypeError("stop_at_logical must be a concrete grammar control")
         if type(self.min_precedence) is not int or self.min_precedence < 0:
             raise ValueError("minimum precedence must be non-negative")
+        if type(self.allow_implied_do) is not bool:
+            raise TypeError("implied-do capability must be concrete")
         if self.introducer is not None and type(self.introducer) is not SyntaxTokenValue:
             raise TypeError("primary introducer must retain its typed token")
+        for token in (self.separator, self.closing):
+            if token is not None and type(token) is not SyntaxTokenValue:
+                raise TypeError("primary delimiter locals must retain typed tokens")
+        if self.call_name is not None and type(self.call_name) is not SyntaxNameSyntax:
+            raise TypeError("call name must retain its exact source token")
+        if self.call_open is not None and type(self.call_open) is not SyntaxTokenValue:
+            raise TypeError("call opening delimiter must retain its source token")
+        if self.call_keyword is not None and type(self.call_keyword) not in (
+                SyntaxNameSyntax, SyntaxAbsent):
+            raise TypeError("call keyword must retain a typed name or absence")
+        if type(self.actuals) is not tuple or any(
+                type(actual) is not ActualArgumentProductionResult for actual in self.actuals):
+            raise TypeError("call actuals must be an immutable typed result tuple")
+        if (type(self.call_parenthesized) is not bool
+                or type(self.call_parenthesized_checked) is not bool):
+            raise TypeError("call actual parenthesized state must be concrete")
+        if type(self.array_ref) is not bool:
+            raise TypeError("array-reference classification must be concrete")
+        if type(self.array_dimensions) is not tuple or any(
+                type(value) not in _SYNTAX_VALUE_TYPES for value in self.array_dimensions):
+            raise TypeError("array dimensions must be immutable typed syntax")
+        if type(self.array_punctuation) is not tuple or any(
+                type(token) is not SyntaxTokenValue for token in self.array_punctuation):
+            raise TypeError("array punctuation must retain typed source tokens")
+        for value in (self.range_start, self.range_end, self.range_step):
+            if value is not None and type(value) not in _SYNTAX_VALUE_TYPES:
+                raise TypeError("array range bounds must retain typed syntax")
+        for token in (self.range_colon, self.range_step_colon):
+            if token is not None and type(token) is not SyntaxTokenValue:
+                raise TypeError("array range separators must retain typed tokens")
+        if type(self.array_constructor) is not bool:
+            raise TypeError("array constructor flag must be concrete")
+        if self.array_close_spelling not in (None, "]", "/)"):
+            raise ValueError("array constructor close spelling is not registered")
+        for token in (self.array_open, self.array_close):
+            if token is not None and type(token) is not SyntaxTokenValue:
+                raise TypeError("array constructor delimiters must retain typed tokens")
+        if type(self.array_values) is not tuple or any(
+                type(value) not in _SYNTAX_VALUE_TYPES for value in self.array_values):
+            raise TypeError("array constructor values must retain typed syntax")
+        if type(self.array_type_checked) is not bool:
+            raise TypeError("array constructor type-spec state must be concrete")
+        if type(self.array_type_tokens) is not tuple or any(
+                type(token) is not SyntaxTokenValue for token in self.array_type_tokens):
+            raise TypeError("array constructor type-spec tokens must retain typed syntax")
+        if self.array_type_spec is not None and type(self.array_type_spec) not in _SYNTAX_VALUE_TYPES:
+            raise TypeError("array constructor type-spec must retain typed syntax")
+        if type(self.name_parts) is not tuple or any(
+                type(token) is not SyntaxTokenValue for token in self.name_parts):
+            raise TypeError("primary name parts must retain their typed source tokens")
+        if type(self.name_consumed) is not int or not 0 <= self.name_consumed <= len(self.name_parts):
+            raise ValueError("primary name cursor is outside its frozen token parts")
+        if type(self.literal_prefix_checked) is not bool:
+            raise TypeError("literal prefix lookahead state must be concrete")
         for value in (self.expression, self.imaginary):
             if value is not None and type(value) not in _SYNTAX_VALUE_TYPES:
                 raise TypeError("primary frame child must be typed syntax")
+        if self.implied_do_var is not None and type(self.implied_do_var) is not SyntaxNameSyntax:
+            raise TypeError("implied-do control variable must retain typed name syntax")
+        if type(self.implied_do_body) is not tuple or any(
+                type(value) not in _SYNTAX_VALUE_TYPES for value in self.implied_do_body):
+            raise TypeError("implied-do body must retain an immutable typed item sequence")
+        for value in (self.implied_do_start, self.implied_do_end, self.implied_do_step):
+            if value is not None and type(value) not in _SYNTAX_VALUE_TYPES:
+                raise TypeError("implied-do control values must retain typed syntax")
+        if (type(self.implied_do_step_started) is not bool
+                or type(self.implied_do_equals_pending) is not bool
+                or type(self.implied_do_separator_consumed) is not bool):
+            raise TypeError("implied-do step parser state must be concrete")
+        if type(self.implied_do_tokens) is not tuple or any(
+                type(token) is not SyntaxTokenValue for token in self.implied_do_tokens):
+            raise TypeError("implied-do delimiters must retain typed source tokens")
 
 
-ProductionFrame: TypeAlias = ExpressionFrame | PrimaryFrame
+@dataclass(frozen=True, slots=True)
+class LiteralFrame:
+    identity: FrameIdentity
+    phase: LiteralPhase
+    prefix: SyntaxTokenValue | None = None
+
+    def __post_init__(self) -> None:
+        if self.identity.production is not ProductionID.PARSE_LITERAL:
+            raise ValueError("LiteralFrame has a non-literal identity")
+        if type(self.phase) is not LiteralPhase:
+            raise TypeError("literal phase must be registered")
+        if self.prefix is not None and type(self.prefix) is not SyntaxTokenValue:
+            raise TypeError("literal prefix must retain its typed source token")
+
+
+@dataclass(frozen=True, slots=True)
+class TypeKindFrame:
+    identity: FrameIdentity
+    phase: TypeKindPhase
+    base_type: str
+    opening: SyntaxTokenValue | None = None
+    star: SyntaxTokenValue | None = None
+    keyword: SyntaxNameSyntax | None = None
+    equals: SyntaxTokenValue | None = None
+    comma: SyntaxTokenValue | None = None
+    marker: SyntaxTokenValue | None = None
+    expression: SyntaxBuildValue | None = None
+    closing: SyntaxTokenValue | None = None
+    syntax_items: tuple[SyntaxBuildValue, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.identity.production is not ProductionID.PARSE_TYPE_KIND:
+            raise ValueError("TypeKindFrame has a non-type-kind identity")
+        if type(self.phase) is not TypeKindPhase:
+            raise TypeError("type-kind phase must be registered")
+        if type(self.base_type) is not str or not self.base_type:
+            raise TypeError("type-kind frame requires concrete base spelling")
+        for token in (self.opening, self.star, self.equals, self.closing):
+            if token is not None and type(token) is not SyntaxTokenValue:
+                raise TypeError("type-kind delimiters must retain typed tokens")
+        if self.keyword is not None and type(self.keyword) is not SyntaxNameSyntax:
+            raise TypeError("type-kind keyword must retain source name syntax")
+        if self.expression is not None and type(self.expression) not in _SYNTAX_VALUE_TYPES:
+            raise TypeError("type selector expression must retain typed syntax")
+        if type(self.syntax_items) is not tuple or any(
+                type(value) not in _SYNTAX_VALUE_TYPES for value in self.syntax_items):
+            raise TypeError("type selector punctuation must be an immutable typed tuple")
+
+
+@dataclass(frozen=True, slots=True)
+class LengthValueFrame:
+    identity: FrameIdentity
+    phase: LengthValuePhase
+    marker: SyntaxTokenValue | None = None
+    expression: SyntaxBuildValue | None = None
+
+    def __post_init__(self) -> None:
+        if self.identity.production is not ProductionID.PARSE_LEN_VALUE:
+            raise ValueError("LengthValueFrame has a non-length-value identity")
+        if type(self.phase) is not LengthValuePhase:
+            raise TypeError("length-value phase must be registered")
+        if self.marker is not None and type(self.marker) is not SyntaxTokenValue:
+            raise TypeError("length marker must retain its typed source token")
+        if self.expression is not None and type(self.expression) not in _SYNTAX_VALUE_TYPES:
+            raise TypeError("length expression must retain typed syntax")
+
+
+@dataclass(frozen=True, slots=True)
+class CharacterLengthFrame:
+    identity: FrameIdentity
+    phase: CharacterLengthPhase
+    star: SyntaxTokenValue | None = None
+    opening: SyntaxTokenValue | None = None
+    closing: SyntaxTokenValue | None = None
+    keyword: SyntaxNameSyntax | None = None
+    equals: SyntaxTokenValue | None = None
+    comma: SyntaxTokenValue | None = None
+    marker: SyntaxTokenValue | None = None
+    category: str | None = None
+    star_parens: bool = False
+    length_value: SyntaxBuildValue | None = None
+    kind_value: SyntaxBuildValue | None = None
+    syntax_items: tuple[SyntaxBuildValue, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.identity.production is not ProductionID.PARSE_CHARACTER_LENGTH:
+            raise ValueError("CharacterLengthFrame has a non-character-length identity")
+        if type(self.phase) is not CharacterLengthPhase:
+            raise TypeError("character-length phase must be registered")
+        for token in (self.star, self.opening, self.closing, self.equals,
+                      self.comma, self.marker):
+            if token is not None and type(token) is not SyntaxTokenValue:
+                raise TypeError("character-length punctuation must retain source tokens")
+        if self.keyword is not None and type(self.keyword) is not SyntaxNameSyntax:
+            raise TypeError("character-length keyword must retain source name syntax")
+        if self.category is not None and self.category not in ("LEN", "KIND", "POSITIONAL"):
+            raise ValueError("character-length selector category is not registered")
+        if type(self.star_parens) is not bool:
+            raise TypeError("character star-parenthesis state must be concrete")
+        for value in (self.length_value, self.kind_value):
+            if value is not None and type(value) not in _SYNTAX_VALUE_TYPES:
+                raise TypeError("character selector values must retain typed syntax")
+        if type(self.syntax_items) is not tuple or any(
+                type(value) not in _SYNTAX_VALUE_TYPES for value in self.syntax_items):
+            raise TypeError("character-length syntax must be an immutable typed tuple")
+
+
+@dataclass(frozen=True, slots=True)
+class ExpressionListFrame:
+    identity: FrameIdentity
+    phase: ExpressionListPhase
+    allow_implied_do: bool
+    allow_keywords: bool
+    keyword_offset: int
+    items: tuple[ActualArgumentProductionResult, ...] = ()
+    pending_keyword: SyntaxNameSyntax | SyntaxAbsent | None = None
+    expression: SyntaxBuildValue | None = None
+    parenthesized: bool = False
+    lower: SyntaxBuildValue | None = None
+    range_upper: SyntaxBuildValue | None = None
+    range_step: SyntaxBuildValue | None = None
+    range_colon: SyntaxTokenValue | None = None
+    range_step_colon: SyntaxTokenValue | None = None
+    just_comma: bool = False
+
+    def __post_init__(self) -> None:
+        if self.identity.production is not ProductionID.PARSE_EXPRESSION_LIST:
+            raise ValueError("ExpressionListFrame has a non-list identity")
+        if type(self.phase) is not ExpressionListPhase:
+            raise TypeError("expression-list phase must be registered")
+        if type(self.allow_implied_do) is not bool or type(self.allow_keywords) is not bool:
+            raise TypeError("expression-list grammar capabilities must be concrete")
+        if type(self.keyword_offset) is not int or self.keyword_offset < 0:
+            raise ValueError("expression-list keyword offset must be non-negative")
+        if type(self.items) is not tuple or any(
+                type(item) is not ActualArgumentProductionResult for item in self.items):
+            raise TypeError("expression-list items must retain typed actual results")
+        if self.pending_keyword is not None and type(self.pending_keyword) not in (
+                SyntaxNameSyntax, SyntaxAbsent):
+            raise TypeError("expression-list keyword must retain typed name or absence")
+        for value in (self.expression, self.lower, self.range_upper, self.range_step):
+            if value is not None and type(value) not in _SYNTAX_VALUE_TYPES:
+                raise TypeError("expression-list values must retain typed syntax")
+        if type(self.parenthesized) is not bool or type(self.just_comma) is not bool:
+            raise TypeError("expression-list local controls must be concrete")
+        for token in (self.range_colon, self.range_step_colon):
+            if token is not None and type(token) is not SyntaxTokenValue:
+                raise TypeError("expression-list range separators must retain source tokens")
+
+
+@dataclass(frozen=True, slots=True)
+class TypeSpecFrame:
+    identity: FrameIdentity
+    phase: TypeSpecPhase
+    base_tokens: tuple[SyntaxTokenValue, ...] = ()
+    base_type: str = ""
+    derived_open: SyntaxTokenValue | None = None
+    derived_name: SyntaxTokenValue | None = None
+    derived_close: SyntaxTokenValue | None = None
+    selector: SelectorProductionResult | SyntaxChoice | None = None
+    separator_tokens: tuple[SyntaxTokenValue, ...] = ()
+    is_polymorphic: bool = False
+
+    def __post_init__(self) -> None:
+        if self.identity.production is not ProductionID.PARSE_TYPE_SPEC_TOKENS:
+            raise ValueError("TypeSpecFrame has a non-type-spec identity")
+        if type(self.phase) is not TypeSpecPhase:
+            raise TypeError("type-spec phase must be registered")
+        if type(self.base_tokens) is not tuple or any(
+                type(token) is not SyntaxTokenValue for token in self.base_tokens):
+            raise TypeError("type-spec base must retain typed source tokens")
+        if type(self.base_type) is not str:
+            raise TypeError("type-spec normalized base must be a string")
+        for token in (self.derived_open, self.derived_name, self.derived_close):
+            if token is not None and type(token) is not SyntaxTokenValue:
+                raise TypeError("derived type delimiters/name must retain source tokens")
+        if self.derived_name is not None and type(self.derived_name) is not SyntaxTokenValue:
+            raise TypeError("derived type name must retain its source token")
+        if self.selector is not None and type(self.selector) not in (
+                SelectorProductionResult, SyntaxChoice):
+            raise TypeError("type-spec selector must retain a typed selector result")
+        if type(self.separator_tokens) is not tuple or any(
+                type(token) is not SyntaxTokenValue for token in self.separator_tokens):
+            raise TypeError("type-spec separator must retain typed source tokens")
+        if type(self.is_polymorphic) is not bool:
+            raise TypeError("type-spec polymorphism marker must be concrete")
+
+
+ProductionFrame: TypeAlias = (
+    ExpressionFrame | PrimaryFrame | LiteralFrame | TypeKindFrame | LengthValueFrame
+    | CharacterLengthFrame | ExpressionListFrame | TypeSpecFrame)
 
 
 @dataclass(frozen=True, slots=True)
@@ -406,11 +861,16 @@ class CallProductionEffect:
     caller_continuation: ProductionFrame
 
     def __post_init__(self) -> None:
-        if type(self.child) not in (ExpressionFrame, PrimaryFrame):
+        if type(self.child) not in (
+                ExpressionFrame, PrimaryFrame, LiteralFrame, TypeKindFrame,
+                LengthValueFrame, CharacterLengthFrame, ExpressionListFrame,
+                TypeSpecFrame):
             raise TypeError("production call requires a registered typed frame")
         if type(self.return_port) is not ReturnPortID:
             raise TypeError("production call requires a registered return port")
-        if type(self.caller_continuation) not in (ExpressionFrame, PrimaryFrame):
+        if type(self.caller_continuation) not in (
+                ExpressionFrame, PrimaryFrame, TypeKindFrame, LengthValueFrame,
+                CharacterLengthFrame, ExpressionListFrame, TypeSpecFrame):
             raise TypeError("production call requires a typed caller continuation")
         if self.child.identity.return_port is not self.return_port:
             raise ValueError("production call return port disagrees with child frame identity")
@@ -421,7 +881,10 @@ class ContinueProductionEffect:
     continuation: ProductionFrame
 
     def __post_init__(self) -> None:
-        if type(self.continuation) not in (ExpressionFrame, PrimaryFrame):
+        if type(self.continuation) not in (
+                ExpressionFrame, PrimaryFrame, LiteralFrame, TypeKindFrame,
+                LengthValueFrame, CharacterLengthFrame, ExpressionListFrame,
+                TypeSpecFrame):
             raise TypeError("production continuation requires a registered typed frame")
 
 
@@ -519,6 +982,7 @@ _SYNTAX_VALUE_TYPES = (
     SyntaxAbsent, SyntaxScalar, SyntaxSequence, SyntaxNode, SyntaxChoice,
     SyntaxTokenValue, SyntaxNameSyntax, NoKindSuffix, NumericKindSuffix,
     NamedKindSuffix, NumericCharacterKindPrefix, NamedCharacterKindPrefix,
+    SyntaxActualArgumentSequence,
 )
 
 _PRODUCTION_PORT_VALUE_TYPES = (
@@ -1110,7 +1574,10 @@ class MachineStackTable:
         parent: MachineStackRef | None,
         frame: ProductionFrame,
     ) -> MachineStackRef:
-        if type(frame) not in (ExpressionFrame, PrimaryFrame):
+        if type(frame) not in (
+                ExpressionFrame, PrimaryFrame, LiteralFrame, TypeKindFrame,
+                LengthValueFrame, CharacterLengthFrame, ExpressionListFrame,
+                TypeSpecFrame):
             raise TypeError("runtime stack accepts registered production frames only")
         identity_ref = self.frame_table.intern(frame.identity)
         if identity_ref.scope != self.scope:
@@ -1253,6 +1720,7 @@ class ProductionMachine:
         frame_table: FrameTable,
         stack_table: MachineStackTable,
         guards: GuardArena,
+        initial_source_paths: tuple[tuple[SourceArmPathEntry, ...], ...] = ((),),
     ) -> None:
         if type(frame_table) is not FrameTable or type(stack_table) is not MachineStackTable:
             raise TypeError("production machine requires registered frame tables")
@@ -1260,9 +1728,15 @@ class ProductionMachine:
             raise ValueError("production machine frame and stack tables do not match")
         if type(guards) is not GuardArena:
             raise TypeError("production machine requires its source guard arena")
+        if type(initial_source_paths) is not tuple or not initial_source_paths or any(
+                type(path) is not tuple or any(
+                    type(entry) is not SourceArmPathEntry for entry in path)
+                for path in initial_source_paths):
+            raise TypeError("production machine requires immutable active source paths")
         self.frame_table = frame_table
         self.stack_table = stack_table
         self.guards = guards
+        self.initial_source_paths = initial_source_paths
         self.control_resolver = ControlDemandResolver(guards)
 
     @staticmethod
@@ -1273,6 +1747,326 @@ class ProductionMachine:
         if item.result is None:
             return None
         return project_production_result(item.result)
+
+    def start_expression(
+        self,
+        cursor: BranchCursor,
+        lexical_scope: ParserScopeRef,
+        active_guard: GuardID,
+        *,
+        stop_at_logical: bool = False,
+        min_precedence: int = 0,
+    ) -> MachineWorkItem:
+        """Create a source-local expression root without an AST parser adapter."""
+        if type(cursor) is not BranchCursor:
+            raise TypeError("expression root requires a branch cursor")
+        if type(lexical_scope) is not ParserScopeRef:
+            raise TypeError("expression root requires a registered lexical scope")
+        if lexical_scope.source_scope != self.stack_table.scope:
+            raise ValueError("expression lexical scope belongs to another machine")
+        if type(active_guard) is not GuardID:
+            raise TypeError("expression root requires an active source guard")
+        if type(stop_at_logical) is not bool:
+            raise TypeError("stop_at_logical must be a concrete grammar control")
+        if type(min_precedence) is not int or min_precedence < 0:
+            raise ValueError("minimum precedence must be non-negative")
+
+        cursor_input = cursor.current.input
+        if isinstance(cursor_input, AstOnlyTokenInput):
+            if self.stack_table.scope.source_id is not None:
+                raise ValueError("AST-only input cannot enter a canonical machine scope")
+            if self.stack_table.scope.ast_source_path != cursor_input.source_path:
+                raise ValueError("AST-only input path differs from its machine scope")
+        elif isinstance(cursor_input, CanonicalSourceInput):
+            if self.stack_table.scope.source_id != cursor_input.source_id:
+                raise ValueError("canonical input belongs to another machine source")
+
+        activation = activation_for_cursor(cursor.current)
+        identity = FrameIdentity(
+            ProductionID.PARSE_EXPRESSION,
+            activation,
+            lexical_scope,
+            None,
+            CallSiteID.ROOT,
+            ("root-expression", *activation.structural_key),
+        )
+        root = ExpressionFrame(
+            identity, ExpressionPhase.ENTER,
+            stop_at_logical, min_precedence)
+        stack = self.stack_table.push(None, root)
+        return MachineWorkItem(
+            cursor, stack, active_guard, source_paths=self.initial_source_paths)
+
+    def start_primary(
+        self,
+        cursor: BranchCursor,
+        lexical_scope: ParserScopeRef,
+        active_guard: GuardID,
+        *,
+        stop_at_logical: bool = False,
+        min_precedence: int = 0,
+        allow_implied_do: bool = False,
+    ) -> MachineWorkItem:
+        """Create a native primary root for ordinary production wrappers."""
+        if type(cursor) is not BranchCursor:
+            raise TypeError("primary root requires a branch cursor")
+        if type(lexical_scope) is not ParserScopeRef:
+            raise TypeError("primary root requires a registered lexical scope")
+        if lexical_scope.source_scope != self.stack_table.scope:
+            raise ValueError("primary lexical scope belongs to another machine")
+        if type(active_guard) is not GuardID:
+            raise TypeError("primary root requires an active source guard")
+        if type(stop_at_logical) is not bool:
+            raise TypeError("stop_at_logical must be a concrete grammar control")
+        if type(min_precedence) is not int or min_precedence < 0:
+            raise ValueError("minimum precedence must be non-negative")
+        if type(allow_implied_do) is not bool:
+            raise TypeError("implied-do capability must be concrete")
+
+        cursor_input = cursor.current.input
+        if isinstance(cursor_input, AstOnlyTokenInput):
+            if self.stack_table.scope.source_id is not None:
+                raise ValueError("AST-only input cannot enter a canonical machine scope")
+            if self.stack_table.scope.ast_source_path != cursor_input.source_path:
+                raise ValueError("AST-only input path differs from its machine scope")
+        elif isinstance(cursor_input, CanonicalSourceInput):
+            if self.stack_table.scope.source_id != cursor_input.source_id:
+                raise ValueError("canonical input belongs to another machine source")
+
+        activation = activation_for_cursor(cursor.current)
+        identity = FrameIdentity(
+            ProductionID.PARSE_PRIMARY,
+            activation,
+            lexical_scope,
+            None,
+            CallSiteID.ROOT,
+            ("root-primary", *activation.structural_key),
+        )
+        root = PrimaryFrame(
+            identity, PrimaryPhase.ENTER, stop_at_logical, min_precedence,
+            allow_implied_do=allow_implied_do)
+        stack = self.stack_table.push(None, root)
+        return MachineWorkItem(
+            cursor, stack, active_guard, source_paths=self.initial_source_paths)
+
+    def start_literal(
+        self,
+        cursor: BranchCursor,
+        lexical_scope: ParserScopeRef,
+        active_guard: GuardID,
+    ) -> MachineWorkItem:
+        """Create a distinct registered literal production activation."""
+        if type(cursor) is not BranchCursor:
+            raise TypeError("literal root requires a branch cursor")
+        if type(lexical_scope) is not ParserScopeRef:
+            raise TypeError("literal root requires a registered lexical scope")
+        if lexical_scope.source_scope != self.stack_table.scope:
+            raise ValueError("literal lexical scope belongs to another machine")
+        if type(active_guard) is not GuardID:
+            raise TypeError("literal root requires an active source guard")
+
+        cursor_input = cursor.current.input
+        if isinstance(cursor_input, AstOnlyTokenInput):
+            if self.stack_table.scope.source_id is not None:
+                raise ValueError("AST-only input cannot enter a canonical machine scope")
+            if self.stack_table.scope.ast_source_path != cursor_input.source_path:
+                raise ValueError("AST-only input path differs from its machine scope")
+        elif isinstance(cursor_input, CanonicalSourceInput):
+            if self.stack_table.scope.source_id != cursor_input.source_id:
+                raise ValueError("canonical input belongs to another machine source")
+
+        observation = cursor.peek()
+        allowed = (
+            TokenKind.INTEGER_LIT, TokenKind.REAL_LIT, TokenKind.DOUBLE_LIT,
+            TokenKind.STRING_LIT, TokenKind.HEX_LIT, TokenKind.OCTAL_LIT,
+            TokenKind.BINARY_LIT, TokenKind.HOLLERITH, TokenKind.OPERATOR,
+            TokenKind.IDENTIFIER,
+        )
+        if observation is None or isinstance(observation, CanonicalTokenChoice):
+            raise ValueError("literal root requires a concrete literal token")
+        if observation.kind not in allowed:
+            raise ValueError("literal root token is outside the literal lexical category")
+        if (observation.kind is TokenKind.OPERATOR
+                and not observation.value.upper().startswith((".TRUE.", ".FALSE."))):
+            raise ValueError("literal root operator is not a logical literal")
+        if (observation.kind is TokenKind.IDENTIFIER
+                and not observation.value.endswith("_")):
+            raise ValueError("literal root identifier is not a character-kind prefix")
+
+        activation = activation_for_cursor(cursor.current)
+        identity = FrameIdentity(
+            ProductionID.PARSE_LITERAL,
+            activation,
+            lexical_scope,
+            None,
+            CallSiteID.ROOT,
+            ("root-literal", *activation.structural_key),
+        )
+        root = LiteralFrame(identity, LiteralPhase.ENTER)
+        stack = self.stack_table.push(None, root)
+        return MachineWorkItem(
+            cursor, stack, active_guard, source_paths=self.initial_source_paths)
+
+    def start_type_kind(
+        self,
+        cursor: BranchCursor,
+        lexical_scope: ParserScopeRef,
+        active_guard: GuardID,
+        base_type: str,
+    ) -> MachineWorkItem:
+        """Create a source-anchored type-kind selector production root."""
+        if type(cursor) is not BranchCursor:
+            raise TypeError("type-kind root requires a branch cursor")
+        if type(lexical_scope) is not ParserScopeRef:
+            raise TypeError("type-kind root requires a registered lexical scope")
+        if lexical_scope.source_scope != self.stack_table.scope:
+            raise ValueError("type-kind lexical scope belongs to another machine")
+        if type(active_guard) is not GuardID:
+            raise TypeError("type-kind root requires an active source guard")
+        if type(base_type) is not str or not base_type:
+            raise ValueError("type-kind root requires concrete base spelling")
+        cursor_input = cursor.current.input
+        if isinstance(cursor_input, AstOnlyTokenInput):
+            if self.stack_table.scope.source_id is not None:
+                raise ValueError("AST-only input cannot enter a canonical machine scope")
+            if self.stack_table.scope.ast_source_path != cursor_input.source_path:
+                raise ValueError("AST-only input path differs from its machine scope")
+        elif isinstance(cursor_input, CanonicalSourceInput):
+            if self.stack_table.scope.source_id != cursor_input.source_id:
+                raise ValueError("canonical input belongs to another machine")
+        activation = activation_for_cursor(cursor.current)
+        identity = FrameIdentity(
+            ProductionID.PARSE_TYPE_KIND,
+            activation,
+            lexical_scope,
+            None,
+            CallSiteID.ROOT,
+            ("root-type-kind", *activation.structural_key),
+        )
+        root = TypeKindFrame(identity, TypeKindPhase.ENTER, base_type)
+        stack = self.stack_table.push(None, root)
+        return MachineWorkItem(
+            cursor, stack, active_guard, source_paths=self.initial_source_paths)
+
+    def start_len_value(
+        self,
+        cursor: BranchCursor,
+        lexical_scope: ParserScopeRef,
+        active_guard: GuardID,
+    ) -> MachineWorkItem:
+        """Create a registered CHARACTER length-value production root."""
+        if type(cursor) is not BranchCursor:
+            raise TypeError("length-value root requires a branch cursor")
+        if type(lexical_scope) is not ParserScopeRef:
+            raise TypeError("length-value root requires a registered lexical scope")
+        if lexical_scope.source_scope != self.stack_table.scope:
+            raise ValueError("length-value lexical scope belongs to another machine")
+        if type(active_guard) is not GuardID:
+            raise TypeError("length-value root requires an active source guard")
+        cursor_input = cursor.current.input
+        if isinstance(cursor_input, AstOnlyTokenInput):
+            if self.stack_table.scope.source_id is not None:
+                raise ValueError("AST-only input cannot enter a canonical machine scope")
+            if self.stack_table.scope.ast_source_path != cursor_input.source_path:
+                raise ValueError("AST-only input path differs from its machine scope")
+        elif isinstance(cursor_input, CanonicalSourceInput):
+            if self.stack_table.scope.source_id != cursor_input.source_id:
+                raise ValueError("canonical input belongs to another machine source")
+        activation = activation_for_cursor(cursor.current)
+        identity = FrameIdentity(
+            ProductionID.PARSE_LEN_VALUE,
+            activation,
+            lexical_scope,
+            None,
+            CallSiteID.ROOT,
+            ("root-len-value", *activation.structural_key),
+        )
+        root = LengthValueFrame(identity, LengthValuePhase.ENTER)
+        stack = self.stack_table.push(None, root)
+        return MachineWorkItem(
+            cursor, stack, active_guard, source_paths=self.initial_source_paths)
+
+    def start_character_length(
+        self,
+        cursor: BranchCursor,
+        lexical_scope: ParserScopeRef,
+        active_guard: GuardID,
+    ) -> MachineWorkItem:
+        """Create a registered CHARACTER type-parameter suffix root."""
+        if type(cursor) is not BranchCursor:
+            raise TypeError("character-length root requires a branch cursor")
+        if type(lexical_scope) is not ParserScopeRef:
+            raise TypeError("character-length root requires a registered lexical scope")
+        if lexical_scope.source_scope != self.stack_table.scope:
+            raise ValueError("character-length lexical scope belongs to another machine")
+        if type(active_guard) is not GuardID:
+            raise TypeError("character-length root requires an active source guard")
+        cursor_input = cursor.current.input
+        if isinstance(cursor_input, AstOnlyTokenInput):
+            if self.stack_table.scope.source_id is not None:
+                raise ValueError("AST-only input cannot enter a canonical machine scope")
+            if self.stack_table.scope.ast_source_path != cursor_input.source_path:
+                raise ValueError("AST-only input path differs from its machine scope")
+        elif isinstance(cursor_input, CanonicalSourceInput):
+            if self.stack_table.scope.source_id != cursor_input.source_id:
+                raise ValueError("canonical input belongs to another machine source")
+        activation = activation_for_cursor(cursor.current)
+        identity = FrameIdentity(
+            ProductionID.PARSE_CHARACTER_LENGTH,
+            activation,
+            lexical_scope,
+            None,
+            CallSiteID.ROOT,
+            ("root-character-length", *activation.structural_key),
+        )
+        root = CharacterLengthFrame(identity, CharacterLengthPhase.ENTER)
+        stack = self.stack_table.push(None, root)
+        return MachineWorkItem(
+            cursor, stack, active_guard, source_paths=self.initial_source_paths)
+
+    def start_expression_list(
+        self,
+        cursor: BranchCursor,
+        lexical_scope: ParserScopeRef,
+        active_guard: GuardID,
+        *,
+        allow_implied_do: bool = False,
+        allow_keywords: bool = False,
+        keyword_offset: int = 0,
+    ) -> MachineWorkItem:
+        """Create a typed expression-list production root."""
+        if type(cursor) is not BranchCursor:
+            raise TypeError("expression-list root requires a branch cursor")
+        if type(lexical_scope) is not ParserScopeRef:
+            raise TypeError("expression-list root requires a registered lexical scope")
+        if lexical_scope.source_scope != self.stack_table.scope:
+            raise ValueError("expression-list lexical scope belongs to another machine")
+        if type(active_guard) is not GuardID:
+            raise TypeError("expression-list root requires an active source guard")
+        if type(allow_implied_do) is not bool or type(allow_keywords) is not bool:
+            raise TypeError("expression-list grammar capabilities must be concrete")
+        if type(keyword_offset) is not int or keyword_offset < 0:
+            raise ValueError("expression-list keyword offset must be non-negative")
+        cursor_input = cursor.current.input
+        if isinstance(cursor_input, AstOnlyTokenInput):
+            if self.stack_table.scope.source_id is not None:
+                raise ValueError("AST-only input cannot enter a canonical machine scope")
+            if self.stack_table.scope.ast_source_path != cursor_input.source_path:
+                raise ValueError("AST-only input path differs from its machine scope")
+        elif isinstance(cursor_input, CanonicalSourceInput):
+            if self.stack_table.scope.source_id != cursor_input.source_id:
+                raise ValueError("canonical input belongs to another machine source")
+        activation = activation_for_cursor(cursor.current)
+        identity = FrameIdentity(
+            ProductionID.PARSE_EXPRESSION_LIST, activation, lexical_scope, None,
+            CallSiteID.ROOT, ("root-expression-list", *activation.structural_key),
+        )
+        root = ExpressionListFrame(
+            identity, ExpressionListPhase.ENTER, allow_implied_do,
+            allow_keywords, keyword_offset)
+        stack = self.stack_table.push(None, root)
+        return MachineWorkItem(
+            cursor, stack, active_guard, source_paths=self.initial_source_paths)
 
     def child_identity(
         self,
@@ -1371,6 +2165,42 @@ class ProductionMachine:
         for item in items:
             produced.extend(self.apply(item, effect).work_items)
         return self._batch(tuple(produced))
+
+    def _drive(
+        self,
+        work_items: tuple[MachineWorkItem, ...],
+        step: Callable[[MachineWorkItem], ProductionEffect],
+    ) -> tuple[MachineWorkItem, ...]:
+        """Run the registered kernel stepper to completion with a work queue.
+
+        Each production transition is represented by one registered effect;
+        recursive parser calls are therefore returned to the queue as frame
+        pushes instead of Python calls.  Completed branches stay separate so
+        only a production kernel with the right return schema can join syntax.
+        """
+        if type(work_items) is not tuple or any(
+                type(item) is not MachineWorkItem for item in work_items):
+            raise TypeError("machine driver requires immutable registered work items")
+        if not callable(step):
+            raise TypeError("machine requires a production-kernel stepper")
+        pending = deque(work_items)
+        completed: list[MachineWorkItem] = []
+        while pending:
+            item = pending.popleft()
+            if item.completed:
+                completed.append(item)
+                continue
+            effect = step(item)
+            if type(effect) not in _PRODUCTION_EFFECT_TYPES:
+                raise TypeError("production kernel returned an unregistered effect")
+            for updated in self.apply(item, effect).work_items:
+                if updated.completed:
+                    completed.append(updated)
+                else:
+                    pending.append(updated)
+            if pending:
+                pending = deque(self._join_return_port_choices(tuple(pending)))
+        return tuple(completed)
 
     def apply(
         self,
@@ -1645,10 +2475,15 @@ class ProductionMachine:
                         continue
                     branch = current.cursor.select(alternative)
                     entry = SourceArmPathEntry(alternative.arm_id, alternative.guard)
+                    matching_paths = tuple(
+                        path for path in current.source_paths
+                        if any(existing.arm_id == entry.arm_id for existing in path))
+                    selected_paths = (
+                        matching_paths if matching_paths else tuple(
+                            path + (entry,) for path in current.source_paths))
                     pending.append(replace(
                         current, cursor=branch, active_guard=domain,
-                        source_paths=tuple(path + (entry,)
-                                           for path in current.source_paths),
+                        source_paths=selected_paths,
                         last_token=None, last_return=None, control_answer=None))
                 continue
             if consume:
@@ -1659,7 +2494,8 @@ class ProductionMachine:
                 raise TypeError("branch cursor returned an unregistered token result")
             finished.append(replace(
                 current, cursor=cursor, last_token=token,
-                last_return=None, control_answer=None))
+                last_return=None, control_answer=None,
+                lookahead_results=(() if consume else current.lookahead_results)))
         return self._batch(tuple(finished))
 
     def _recover(
@@ -1704,6 +2540,7 @@ class ProductionMachine:
         return self._batch(tuple(finished))
 
     def _batch(self, items: tuple[MachineWorkItem, ...]) -> MachineEffectBatch:
+        items = self._join_return_port_choices(items)
         joined: dict[tuple[object, ...], MachineWorkItem] = {}
         order: list[tuple[object, ...]] = []
         for item in items:
@@ -1730,8 +2567,116 @@ class ProductionMachine:
             )
         return MachineEffectBatch(tuple(joined[key] for key in order))
 
+    def _join_return_port_choices(
+        self,
+        items: tuple[MachineWorkItem, ...],
+    ) -> tuple[MachineWorkItem, ...]:
+        """Join complete source-choice values at a common typed return port."""
+        current = list(items)
+        while True:
+            groups: dict[tuple[object, ...], list[int]] = {}
+            cursors: dict[tuple[object, ...], BranchCursor] = {}
+            for index, item in enumerate(current):
+                resume = item.last_return
+                if (resume is None or resume.caller is None
+                        or type(resume.value) not in _SYNTAX_VALUE_TYPES):
+                    continue
+                cursor = _normalize_choice_return_cursor(item.cursor)
+                key: tuple[object, ...] = (
+                    resume.caller,
+                    resume.return_port,
+                    item.stack,
+                    _branch_cursor_key(cursor),
+                    item.lookahead_results,
+                    item.syntax_writes,
+                    item.diagnostics,
+                    item.completed,
+                )
+                groups.setdefault(key, []).append(index)
+                cursors[key] = cursor
+
+            replacement: dict[int, MachineWorkItem] = {}
+            removed: set[int] = set()
+            for key, indices in groups.items():
+                if len(indices) < 2:
+                    continue
+                group = tuple(current[index] for index in indices)
+                owner = group[0].cursor.current.input
+                if not isinstance(owner, CanonicalSourceInput):
+                    continue
+                choices = _source_choices(owner.owner.items)
+                for source_choice in choices:
+                    arm_ids = {arm.arm_id for arm in source_choice.alternatives}
+                    by_arm: dict[object, MachineWorkItem] = {}
+                    compatible = True
+                    for item in group:
+                        matching = {
+                            entry.arm_id
+                            for path in item.source_paths
+                            for entry in path
+                            if entry.arm_id in arm_ids
+                        }
+                        if len(matching) != 1:
+                            compatible = False
+                            break
+                        arm_id = next(iter(matching))
+                        if arm_id in by_arm:
+                            compatible = False
+                            break
+                        by_arm[arm_id] = item
+                    if not compatible or arm_ids != by_arm.keys():
+                        continue
+                    values: dict[object, SyntaxBuildValue] = {}
+                    for arm in source_choice.alternatives:
+                        branch_return = by_arm[arm.arm_id].last_return
+                        if (branch_return is None
+                                or type(branch_return.value) not in _SYNTAX_VALUE_TYPES):
+                            compatible = False
+                            break
+                        values[arm.arm_id] = cast(
+                            SyntaxBuildValue, branch_return.value)
+                    if not compatible:
+                        continue
+                    syntax_choice = SyntaxChoice(
+                        source_choice.continuation_key,
+                        source_choice.source_guard,
+                        tuple(SyntaxArm(
+                            arm.arm_id, arm.guard, values[arm.arm_id])
+                            for arm in source_choice.alternatives),
+                    )
+                    first = group[0]
+                    assert first.last_return is not None
+                    joined_item = replace(
+                        first,
+                        cursor=cursors[key],
+                        active_guard=self.guards.or_(
+                            *(item.active_guard for item in group)),
+                        source_paths=tuple(
+                            path for item in group for path in item.source_paths),
+                        last_token=None,
+                        last_return=ProductionResume(
+                            first.last_return.caller,
+                            first.last_return.return_port,
+                            syntax_choice,
+                        ),
+                    )
+                    replacement[indices[0]] = joined_item
+                    removed.update(indices[1:])
+                    break
+            if not replacement:
+                return tuple(current)
+            current = [replacement.get(index, item)
+                       for index, item in enumerate(current)
+                       if index not in removed]
+
     @staticmethod
     def _continuation_key(item: MachineWorkItem) -> tuple[object, ...]:
+        """Return a process-local work-queue bucket, never a source identity.
+
+        Object IDs here only coalesce simultaneously live runtime objects in
+        one machine batch. They are never stored in a frame, source value,
+        activation anchor, checkpoint, or serialized record.
+        """
         return (
             id(item.cursor.current.input), item.cursor.current.position,
             id(item.cursor.returns), item.stack,
@@ -1872,6 +2817,48 @@ def activation_for_cursor(cursor: ProductionCursor) -> ActivationAnchor:
     return ActivationAnchor(
         cursor.input.source_id,
         ("eof", *previous_key, "position", cursor.position))
+
+
+def _normalize_choice_return_cursor(cursor: BranchCursor) -> BranchCursor:
+    """Normalize explicit end-of-arm sentinels for a typed return join only."""
+    normalized = cursor._normalized()
+    while normalized.returns is not None:
+        item = normalized.current.peek()
+        if item is not None and not (
+                isinstance(item, ReadToken) and item.kind is TokenKind.EOF):
+            break
+        normalized = BranchCursor(
+            normalized.returns.cursor,
+            normalized.returns.parent,
+        )._normalized()
+    return normalized
+
+
+def _branch_cursor_key(cursor: BranchCursor) -> tuple[object, ...]:
+    """Bucket live branch cursors during one join attempt.
+
+    Python object IDs distinguish the exact in-memory input/return objects;
+    this tuple is ephemeral queue state and is not part of any source or frame
+    identity. Persistent choice identity is copied from the source DAG below.
+    """
+    returns: list[tuple[int, int]] = []
+    current = cursor.returns
+    while current is not None:
+        returns.append((id(current.cursor.input), current.cursor.position))
+        current = current.parent
+    return (id(cursor.current.input), cursor.current.position, tuple(returns))
+
+
+def _source_choices(items: tuple[object, ...]) -> tuple[SourceChoice, ...]:
+    found: list[SourceChoice] = []
+    pending = list(reversed(items))
+    while pending:
+        item = pending.pop()
+        if isinstance(item, SourceChoice):
+            found.append(item)
+            for alternative in reversed(item.alternatives):
+                pending.extend(reversed(alternative.items))
+    return tuple(found)
 
 
 def _source_slice_key(

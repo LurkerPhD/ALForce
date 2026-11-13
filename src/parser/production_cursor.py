@@ -17,30 +17,10 @@ from src.hir.source_model import (
     SourceChoice,
     SourceItem,
     SourceToken,
+    SourceTokenSlice,
     SourceTokenDAG,
 )
 from src.lexer.lexer import Token, TokenKind
-
-
-@dataclass(frozen=True, slots=True)
-class SourceTokenSlice:
-    """An exact half-open character interval in one normalized source token."""
-
-    token: SourceToken
-    start: int
-    end: int
-
-    def __post_init__(self) -> None:
-        if type(self.token) is not SourceToken:
-            raise TypeError("source slice requires a canonical SourceToken")
-        if type(self.start) is not int or type(self.end) is not int:
-            raise TypeError("source slice offsets must be integers")
-        if self.start < 0 or self.end <= self.start or self.end > len(self.token.spelling):
-            raise ValueError("source slice is outside its original token spelling")
-
-    @property
-    def spelling(self) -> str:
-        return self.token.spelling[self.start:self.end]
 
 
 @dataclass(frozen=True, slots=True)

@@ -10,7 +10,12 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import TypeAlias
 
-from src.hir.source_model import SourceAlternativeID, SourceSyntaxClass, SourceToken
+from src.hir.source_model import (
+    GuardDomainSnapshot,
+    SourceAlternativeID,
+    SourceSyntaxClass,
+    SourceToken,
+)
 from src.hir.semantic_values import GuardID, SourceID
 from src.lexer.lexer import TokenKind
 from src.parser.production_cursor import ReadToken, SourceTokenSlice
@@ -153,6 +158,44 @@ class SyntaxTokenValue(SyntaxValue):
             token.kind, token.value, token.lexeme, token.line, token.col,
             token.source_file, token.source_id, token.source_slices)
 
+    @classmethod
+    def from_read_token_range(
+        cls,
+        token: ReadToken,
+        start: int,
+        end: int,
+        value: str,
+    ) -> "SyntaxTokenValue":
+        """Freeze an exact lexical subspan, such as a literal kind suffix."""
+        if type(start) is not int or type(end) is not int:
+            raise TypeError("token subspan offsets must be integers")
+        if start < 0 or end <= start or end > len(token.lexeme):
+            raise ValueError("token subspan is outside the lexer-recognized lexeme")
+        if type(value) is not str or not value:
+            raise ValueError("token subspan value must be non-empty text")
+
+        lexeme = token.lexeme[start:end]
+        slices: list[SourceTokenSlice] = []
+        offset = 0
+        for source_slice in token.source_slices:
+            source_end = offset + len(source_slice.spelling)
+            overlap_start = max(start, offset)
+            overlap_end = min(end, source_end)
+            if overlap_start < overlap_end:
+                slices.append(SourceTokenSlice(
+                    source_slice.token,
+                    source_slice.start + overlap_start - offset,
+                    source_slice.start + overlap_end - offset,
+                ))
+            offset = source_end
+        if token.source_id is not None and (
+                "".join(source_slice.spelling for source_slice in slices) != lexeme):
+            raise ValueError("token subspan does not map to exact canonical source slices")
+        kind = TokenKind.INTEGER_LIT if value.isdecimal() else TokenKind.IDENTIFIER
+        return cls(
+            kind, value, lexeme, token.line, token.col, token.source_file,
+            token.source_id, tuple(slices))
+
 
 @dataclass(frozen=True, slots=True)
 class SyntaxNameSyntax(SyntaxValue):
@@ -236,6 +279,18 @@ class ActualArgumentProductionResult(SyntaxValue):
             raise TypeError("actual parenthesized marker must be a concrete boolean")
 
 
+@dataclass(frozen=True, slots=True)
+class SyntaxActualArgumentSequence(SyntaxValue):
+    """Ordered actual-argument ports nested under a call syntax node."""
+
+    items: tuple[ActualArgumentProductionResult, ...]
+
+    def __post_init__(self) -> None:
+        if type(self.items) is not tuple or any(
+                type(item) is not ActualArgumentProductionResult for item in self.items):
+            raise TypeError("call actuals require an immutable typed argument tuple")
+
+
 class SelectorResultKind(Enum):
     TYPE_KIND = "type_kind"
     CHARACTER_LENGTH = "character_length"
@@ -263,6 +318,7 @@ SyntaxBuildValue: TypeAlias = (
     SyntaxAbsent | SyntaxScalar | SyntaxSequence | SyntaxNode | SyntaxChoice
     | SyntaxTokenValue | SyntaxNameSyntax | NoKindSuffix | NumericKindSuffix
     | NamedKindSuffix | NumericCharacterKindPrefix | NamedCharacterKindPrefix
+    | SyntaxActualArgumentSequence
 )
 
 ProductionPortValue: TypeAlias = (
@@ -271,11 +327,40 @@ ProductionPortValue: TypeAlias = (
 )
 
 
+@dataclass(frozen=True, slots=True)
+class NativeSyntaxProgram:
+    """Ordered parser-native roots with their canonical source guard scope.
+
+    Guarded roots retain choices as ``SyntaxChoice`` values inside ``items``;
+    ordinary roots retain their concrete syntax values. The builder receives
+    the original bundle and token DAG separately and must validate every token
+    slice against those owners.
+    """
+
+    source_id: SourceID
+    source_path: str
+    guard_domain: GuardDomainSnapshot
+    items: tuple[SyntaxBuildValue, ...]
+
+    def __post_init__(self) -> None:
+        if type(self.source_id) is not SourceID:
+            raise TypeError("native syntax program requires a canonical SourceID")
+        if type(self.source_path) is not str or not self.source_path:
+            raise ValueError("native syntax program requires its source path")
+        if type(self.guard_domain) is not GuardDomainSnapshot:
+            raise TypeError("native syntax program requires its source guard domain")
+        if type(self.items) is not tuple:
+            raise TypeError("native syntax program items must retain source order")
+        for item in self.items:
+            _require_syntax_value(item)
+
+
 def _require_syntax_value(value: SyntaxBuildValue) -> None:
     if type(value) not in (
             SyntaxAbsent, SyntaxScalar, SyntaxSequence, SyntaxNode, SyntaxChoice,
             SyntaxTokenValue, SyntaxNameSyntax, NoKindSuffix, NumericKindSuffix,
-            NamedKindSuffix, NumericCharacterKindPrefix, NamedCharacterKindPrefix):
+            NamedKindSuffix, NumericCharacterKindPrefix, NamedCharacterKindPrefix,
+            SyntaxActualArgumentSequence):
         raise TypeError("unregistered syntax build value")
 
 

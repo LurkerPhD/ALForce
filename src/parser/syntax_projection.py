@@ -19,6 +19,7 @@ from src.ast_nodes import (
     UnaryOp,
 )
 from src.hir.source_model import SOURCE_AST_FIELD_REGISTRY, SourceSyntaxClass
+from src.lexer.lexer import TokenKind
 from src.parser.production_values import (
     ActualArgumentProductionResult,
     ExpressionProductionResult,
@@ -28,6 +29,7 @@ from src.parser.production_values import (
     NumericCharacterKindPrefix,
     NumericKindSuffix,
     SyntaxAbsent,
+    SyntaxActualArgumentSequence,
     SyntaxBuildValue,
     SyntaxChoice,
     SyntaxNameSyntax,
@@ -105,20 +107,42 @@ def project_production_result(value: ProductionPortValue) -> Any:
     return project_syntax(cast(SyntaxBuildValue, value))
 
 
-def _project_value(value: SyntaxBuildValue) -> ASTNode | Any | None:
+def _project_value(
+    value: SyntaxBuildValue, *, allow_nested_choice: bool = False,
+) -> ASTNode | Any | None:
     if type(value) is SyntaxAbsent:
         return None
     if type(value) is SyntaxScalar:
         return value.value
     if type(value) is SyntaxSequence:
-        return [_project_value(item) for item in value.items]
+        return [_project_value(item, allow_nested_choice=allow_nested_choice)
+                for item in value.items]
+    if type(value) is SyntaxActualArgumentSequence:
+        expressions = [_project_value(
+            item.expression, allow_nested_choice=allow_nested_choice)
+            for item in value.items]
+        keyword_args = [
+            [item.keyword.token.value, index]
+            for index, item in enumerate(value.items)
+            if isinstance(item.keyword, SyntaxNameSyntax)
+        ]
+        paren_args = [
+            index for index, item in enumerate(value.items) if item.parenthesized
+        ]
+        return expressions, keyword_args, paren_args
     if type(value) is SyntaxChoice:
+        if allow_nested_choice:
+            # Preserve the guarded typed value inside its ordinary AST carrier.
+            # SourceProgram projection replaces the carrier through its exact
+            # NativeExpressionSlot, so this object is never serialized as AST.
+            return value
         raise SyntaxProjectionError(
             "a guarded syntax choice must be split before ordinary AST projection")
     if type(value) is SyntaxTokenValue:
         return value.value
     if type(value) is SyntaxNameSyntax:
-        return value.token.value
+        return (value.token.value.lower()
+                if value.token.kind is TokenKind.KEYWORD else value.token.value)
     if type(value) in (
             NoKindSuffix, NumericKindSuffix, NamedKindSuffix,
             NumericCharacterKindPrefix, NamedCharacterKindPrefix):
@@ -126,6 +150,31 @@ def _project_value(value: SyntaxBuildValue) -> ASTNode | Any | None:
             "literal kind syntax is only projectable through its owning Literal")
     if type(value) is not SyntaxNode:
         raise TypeError("unregistered syntax value reached AST projection")
+
+    if value.syntax_class is SourceSyntaxClass.MEMBERARRAYREF:
+        fields = {field.key: field.value for field in value.fields}
+        expected = {"target", "member", "indices", "keyword_args"}
+        if fields.keys() != expected:
+            raise SyntaxProjectionError("MemberArrayRef fields differ from its closed schema")
+        target = _project_value(fields["target"])
+        member = _project_value(fields["member"])
+        indices = _project_value(fields["indices"])
+        keyword_value = fields["keyword_args"]
+        if type(keyword_value) is SyntaxAbsent:
+            member_keyword_args: list[list[Any]] = []
+        elif type(keyword_value) is SyntaxActualArgumentSequence:
+            _, member_keyword_args, _ = _project_actual_arguments(keyword_value)
+        else:
+            raise SyntaxProjectionError("MemberArrayRef keyword args are not typed actuals")
+        result: dict[str, Any] = {
+            "__type__": "MemberArrayRef",
+            "target": target,
+            "member": str(member).lower(),
+            "indices": indices,
+        }
+        if member_keyword_args:
+            result["keyword_args"] = member_keyword_args
+        return result
 
     node_type = _AST_NODE_TYPES.get(value.syntax_class)
     if node_type is None:
@@ -143,8 +192,26 @@ def _project_value(value: SyntaxBuildValue) -> ASTNode | Any | None:
     kwargs: dict[str, Any] = {}
     for key in _AST_FIELDS[value.syntax_class] | _AST_LOCATION_FIELDS:
         if key in fields:
-            kwargs[key] = _project_value(fields[key])
+            if (value.syntax_class is SourceSyntaxClass.FUNCTIONCALL
+                    and key == "args"
+                    and type(fields[key]) is SyntaxActualArgumentSequence):
+                arguments, keyword_args, paren_args = _project_actual_arguments(
+                    cast(SyntaxActualArgumentSequence, fields[key]))
+                kwargs[key] = arguments
+                kwargs["keyword_args"] = keyword_args
+                kwargs["paren_args"] = paren_args
+                continue
+            kwargs[key] = _project_value(fields[key], allow_nested_choice=True)
     if value.syntax_class is SourceSyntaxClass.LITERAL:
+        literal_type = fields.get("lit_type")
+        literal_value = fields.get("value")
+        if (type(literal_type) is SyntaxScalar
+                and cast(SyntaxScalar, literal_type).value
+                in ("COMPLEX", "DOUBLE_COMPLEX")
+                and type(literal_value) is SyntaxSequence):
+            kwargs["value"] = tuple(
+                _project_value(item)
+                for item in cast(SyntaxSequence, literal_value).items)
         _project_literal_kind(fields, kwargs)
     projected = node_type(**kwargs)
     if "parenthesized" in fields:
@@ -153,6 +220,21 @@ def _project_value(value: SyntaxBuildValue) -> ASTNode | Any | None:
             raise SyntaxProjectionError("parenthesized marker must be a concrete boolean")
         projected.__dict__["parenthesized"] = parenthesized.value
     return projected
+
+
+def _project_actual_arguments(
+    value: SyntaxActualArgumentSequence,
+) -> tuple[list[Any], list[list[Any]], list[int]]:
+    expressions = [project_syntax(item.expression) for item in value.items]
+    keyword_args = [
+        [item.keyword.token.value, index]
+        for index, item in enumerate(value.items)
+        if isinstance(item.keyword, SyntaxNameSyntax)
+    ]
+    paren_args = [
+        index for index, item in enumerate(value.items) if item.parenthesized
+    ]
+    return expressions, keyword_args, paren_args
 
 
 def _project_literal_kind(

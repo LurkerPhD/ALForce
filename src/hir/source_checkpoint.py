@@ -15,7 +15,8 @@ from src.hir.source_epochs import SourceMacroEnvironmentIndex
 
 _RECORD_NAMES = (
     "SourceProgram SourceFile SourceNode SourceField SourceChild SourceChoice SourceAlternative "
-    "SourceToken SourceTokenSlice SourceNameSyntax SourceLiteralKindSyntax "
+    "SourceToken SourceTokenSlice SourceNameSyntax SourceLiteralKindSyntax SourceTypeSelectorSyntax SourceTypeSelectorSiteSyntax "
+    "SourceTypeSelectorKind "
     "NoSourceDiagnostic SourceSyntaxDiagnostic SourceScalarValue SourceSequenceValue "
     "SourceMappingEntry SourceMappingValue NoSourceValue SourceActual SourceDummyArgument "
     "SourceGuardedOrdinalTerm SourceGuardedOrdinal SourceFieldValueAlternative SourceFieldValueChoice "

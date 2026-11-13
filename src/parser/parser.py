@@ -6,8 +6,8 @@ using the node types defined in ast_nodes.py.
 """
 
 from copy import deepcopy
-from dataclasses import dataclass
-from typing import (Any, Callable, Dict, Iterator, List, Optional, Tuple,
+from dataclasses import dataclass, replace
+from typing import (Any, Callable, Dict, Iterator, List, Optional, Tuple, cast,
                     TypeVar, Union, TYPE_CHECKING, Literal as TypingLiteral)
 
 if TYPE_CHECKING:
@@ -31,9 +31,9 @@ from src.ast_nodes import (
 )
 
 
-from src.parser._expr_mixin import _ExprMixin
+from src.parser._expr_mixin import _ExprMixin, NativeTypeSelectorSlot
 from src.parser.production_cursor import (
-    AstOnlyTokenInput, ProductionCursor, ReadToken,
+    AstOnlyTokenInput, BranchCursor, CanonicalTokenChoice, ProductionCursor, ReadToken,
 )
 from src.diagnostics import Diagnostic, DiagnosticCollector
 from src.io_specifiers import CHAR_EXPR_IO_SPECS as _CHAR_EXPR_IO_SPECS
@@ -88,6 +88,10 @@ class ParserContinuation:
     open_construct_stack: tuple[str, ...]
     if_branch_stack: tuple[IfBranchPhase, ...]
     production_closed: bool
+    native_expression_result_count: int = 0
+    native_expression_slot_count: int = 0
+    native_expression_list_slot_count: int = 0
+    native_type_selector_slot_count: int = 0
 
 
 # Block-END keywords: `END IF` / `END DO` / ... close a CONSTRUCT, not the
@@ -202,6 +206,13 @@ class FortranParser(_ExprMixin):
         self.source_file = source_file
         self._production_cursor = ProductionCursor(
             AstOnlyTokenInput(tokens, source_file))
+        self._production_branch_cursor: Optional[BranchCursor] = None
+        self._production_active_guard: Any = None
+        self._production_active_source_paths: Any = None
+        self._native_expression_results: list = []
+        self._native_expression_slots: list = []
+        self._native_expression_list_slots: list = []
+        self._native_type_selector_slots: list = []
         self.pos = 0
         self.errors: list = []  # non-fatal parse errors from error recovery
         self._production_closed = False
@@ -259,23 +270,88 @@ class FortranParser(_ExprMixin):
     @tokens.setter
     def tokens(self, tokens: List[Token]) -> None:
         self._tokens = tokens
+        self._production_branch_cursor = None
         if hasattr(self, "_production_cursor"):
             self._production_cursor = ProductionCursor(
                 AstOnlyTokenInput(tokens, self.source_file), self.pos)
 
     @property
     def pos(self) -> int:
+        branch = self._normalized_branch_cursor()
+        if branch is not None:
+            return branch.current.position
         if hasattr(self, "_production_cursor"):
             return self._production_cursor.position
         return self._pos
 
     @pos.setter
     def pos(self, position: int) -> None:
+        branch = getattr(self, "_production_branch_cursor", None)
+        current = branch.current if branch is not None else getattr(
+            self, "_production_cursor", None)
+        if current is not None and position < current.position:
+            self._rollback_native_expression_results(position, current.input)
+            self._rollback_native_type_selector_slots(position, current.input)
+        if branch is not None:
+            current = ProductionCursor(branch.current.input, position)
+            self._production_branch_cursor = BranchCursor(current, branch.returns)
+            self._production_cursor = current
+            return
         if hasattr(self, "_production_cursor"):
             self._production_cursor = ProductionCursor(
                 self._production_cursor.input, position)
         else:
             self._pos = position
+
+    def _rollback_native_expression_results(self, position: int, token_input: Any) -> None:
+        """Discard wrapper observations from a parser cursor transaction rollback."""
+        slots = getattr(self, "_native_expression_slots", None)
+        results = getattr(self, "_native_expression_results", None)
+        list_slots = getattr(self, "_native_expression_list_slots", None)
+        if list_slots is not None:
+            list_slots[:] = [slot for slot in list_slots if not (
+                slot.start_cursor.current.input is token_input
+                and slot.start_cursor.current.position >= position)]
+        if slots is None or results is None:
+            return
+        kept = [slot for slot in slots if not (
+            slot.start_cursor.current.input is token_input
+            and slot.start_cursor.current.position >= position)]
+        if len(kept) == len(slots):
+            return
+        slots[:] = kept
+        results[:] = [slot.native_result for slot in kept]
+        last = getattr(self, "_last_native_expression_result", None)
+        if last is not None and all(slot.native_result is not last for slot in kept):
+            self._last_native_expression_result = (
+                kept[-1].native_result if kept else None)
+
+    def _rollback_native_type_selector_slots(
+        self, position: int, token_input: Any,
+    ) -> None:
+        slots = getattr(self, "_native_type_selector_slots", None)
+        if slots is None:
+            return
+        slots[:] = [slot for slot in slots if not (
+            slot.start_cursor.current.input is token_input
+            and slot.start_cursor.current.position >= position)]
+
+    def _normalized_branch_cursor(self) -> Optional[BranchCursor]:
+        branch = getattr(self, "_production_branch_cursor", None)
+        if branch is None:
+            return None
+        normalized = branch._normalized()
+        while normalized.returns is not None:
+            item = normalized.current.peek()
+            if not (isinstance(item, ReadToken) and item.kind is TokenKind.EOF):
+                break
+            normalized = BranchCursor(
+                normalized.returns.cursor,
+                normalized.returns.parent,
+            )._normalized()
+        self._production_branch_cursor = normalized if normalized.returns else None
+        self._production_cursor = normalized.current
+        return normalized if normalized.returns else None
 
     def continuation_checkpoint(self) -> ParserContinuation:
         """Capture parser grammar context at a production boundary.
@@ -304,11 +380,30 @@ class FortranParser(_ExprMixin):
             tuple(self._open_construct_stack),
             tuple(self._if_branch_stack),
             self._production_closed,
+            len(getattr(self, "_native_expression_results", ())),
+            len(getattr(self, "_native_expression_slots", ())),
+            len(getattr(self, "_native_expression_list_slots", ())),
+            len(getattr(self, "_native_type_selector_slots", ())),
         )
 
     def restore_continuation(self, checkpoint: ParserContinuation) -> None:
         """Restore an explicit grammar checkpoint into this parser."""
         self.pos = checkpoint.token_position
+        native_results = getattr(self, "_native_expression_results", None)
+        if native_results is not None:
+            del native_results[checkpoint.native_expression_result_count:]
+        native_slots = getattr(self, "_native_expression_slots", None)
+        if native_slots is not None:
+            del native_slots[checkpoint.native_expression_slot_count:]
+        native_list_slots = getattr(self, "_native_expression_list_slots", None)
+        if native_list_slots is not None:
+            del native_list_slots[checkpoint.native_expression_list_slot_count:]
+        type_selector_slots = getattr(self, "_native_type_selector_slots", None)
+        if type_selector_slots is not None:
+            del type_selector_slots[checkpoint.native_type_selector_slot_count:]
+        if native_results is not None:
+            self._last_native_expression_result = (
+                native_results[-1] if native_results else None)
         self._param_values = dict(checkpoint.param_values)
         self._host_param_names = set(checkpoint.host_param_names)
         self._namelist_groups = set(checkpoint.namelist_groups)
@@ -520,11 +615,18 @@ class FortranParser(_ExprMixin):
         return None
 
     def peek(self) -> Token:
-        item = self._production_cursor.peek()
+        branch = self._normalized_branch_cursor()
+        item = branch.peek() if branch is not None else self._production_cursor.peek()
         if isinstance(item, ReadToken):
             if isinstance(item.token, Token):
                 return item.token
-            raise TypeError("ordinary FortranParser cannot consume canonical tokens")
+            from src.parser.production_cursor import CanonicalLexicalToken
+            if isinstance(item.token, CanonicalLexicalToken):
+                return Token(
+                    item.token.kind, item.token.value, item.token.line,
+                    item.token.col, item.token.source_file,
+                )
+            raise TypeError("parser cursor returned an unregistered lexical token")
         return Token(TokenKind.EOF, "", 0, 0)
 
     def advance(self) -> Token:
@@ -567,15 +669,25 @@ class FortranParser(_ExprMixin):
 
     def _peek_next_kind(self) -> Optional[TokenKind]:
         """Peek at the token after the current one."""
-        if self.pos + 1 < len(self.tokens):
-            return self.tokens[self.pos + 1].kind
-        return None
+        item = self._peek_next_read_token()
+        return item.kind if item is not None else None
+
+    def _peek_next_read_token(self) -> Optional[ReadToken]:
+        """Read one token ahead on the active cursor without losing returns."""
+        branch = self._normalized_branch_cursor()
+        current = branch.current if branch is not None else self._production_cursor
+        if isinstance(current.peek(), CanonicalTokenChoice):
+            return None
+        lookahead = BranchCursor(
+            current.fork(current.position + 1),
+            branch.returns if branch is not None else None)
+        item = lookahead.peek()
+        return item if isinstance(item, ReadToken) else None
 
     def _peek_next_value(self) -> Optional[str]:
         """Peek at the value of the token after the current one."""
-        if self.pos + 1 < len(self.tokens):
-            return self.tokens[self.pos + 1].value
-        return None
+        item = self._peek_next_read_token()
+        return item.value if item is not None else None
 
     def skip_eol(self) -> None:
         """Skip EOL tokens and semicolons (statement separators)."""
@@ -839,10 +951,8 @@ class FortranParser(_ExprMixin):
 
     def _spec_has_paren(self) -> bool:
         """True when the token after the KEYWORD at the cursor is a ``(``."""
-        if self.pos + 1 >= len(self.tokens):
-            return False
-        nxt = self.tokens[self.pos + 1]
-        return nxt.kind == TokenKind.DELIMITER and nxt.value == "("
+        return (self._peek_next_kind() is TokenKind.DELIMITER
+                and self._peek_next_value() == "(")
 
     def _parse_simple_unit_keyword(self, keyword: str,
                                    units: List[ASTNode]) -> None:
@@ -2025,6 +2135,7 @@ class FortranParser(_ExprMixin):
 
     def _parse_typed_function(self) -> Function:
         """Parse a FUNCTION with a type prefix, e.g., CHARACTER*4 FUNCTION name(args)."""
+        selector_slot_start = len(getattr(self, "_native_type_selector_slots", ()))
         line = self._unit_line()
         # Cursor is at the type keyword (CHARACTER, INTEGER, REAL, etc.)
         return_type = self.advance().value.upper()  # e.g., "CHARACTER"
@@ -2095,6 +2206,18 @@ class FortranParser(_ExprMixin):
                        return_kind=return_kind, source_file=self.source_file,
                        result_name=result_name, line=line,
                        is_bind_c=is_bind_c, bind_c_name=bind_c_name)
+        selector_slots = getattr(self, "_native_type_selector_slots", None)
+        if selector_slots is not None:
+            from src.parser.production_values import SelectorResultKind
+            for index in range(selector_slot_start, len(selector_slots)):
+                field_key = (
+                    "return_length_selector"
+                    if selector_slots[index].native_result.selector
+                    is SelectorResultKind.CHARACTER_LENGTH
+                    else "return_kind_selector")
+                selector_slots[index] = replace(
+                    selector_slots[index], owner=func,
+                    field_key=field_key)
         func.is_elemental = is_elemental
         func.is_pure = is_pure
         # Store character length if applicable
@@ -2152,6 +2275,15 @@ class FortranParser(_ExprMixin):
 
     def _parse_return_type_suffix(self, return_type: str) -> tuple:
         """Parse ``*n`` / ``*(*)`` / ``*(N)`` return-type suffixes."""
+        if return_type == "CHARACTER":
+            if (self.match(TokenKind.OPERATOR, "*")
+                    or self.match(TokenKind.DELIMITER, "(")):
+                character = self._parse_character_length("CHARACTER")
+                # The wrapper preserves symbolic/expression length syntax in
+                # the source selector slot; this legacy return-type pair only
+                # carries the ordinary integer and kind compatibility fields.
+                return character[4], character[0]
+            return 0, 0
         return_kind = 0
         return_length = 0
         if not (self.peek().kind == TokenKind.OPERATOR
@@ -3845,6 +3977,7 @@ class FortranParser(_ExprMixin):
         writes its type on a declaration line inside the body instead.
         ``proc_name`` is None when no name could be parsed.
         """
+        selector_slot_start = len(getattr(self, "_native_type_selector_slots", ()))
         ret_type: Optional[str] = None
         if self.peek().kind == TokenKind.KEYWORD \
                 and self.peek().value.upper() in _TYPE_KEYWORDS:
@@ -3866,7 +3999,20 @@ class FortranParser(_ExprMixin):
         self.advance()  # FUNCTION / SUBROUTINE
         if self.peek().kind != TokenKind.IDENTIFIER:
             return None, None
+        branch = self._normalized_branch_cursor()
+        site_read = branch.peek() if branch is not None else self._production_cursor.peek()
         proc_name = self.advance().value
+        site_anchor = None
+        if isinstance(site_read, ReadToken):
+            from src.parser.production_values import SyntaxNameSyntax, SyntaxTokenValue
+            site_anchor = SyntaxNameSyntax(SyntaxTokenValue.from_read_token(site_read))
+        selector_slots = getattr(self, "_native_type_selector_slots", None)
+        if selector_slots is not None:
+            for index in range(selector_slot_start, len(selector_slots)):
+                selector_slots[index] = replace(
+                    selector_slots[index], owner=iface,
+                    field_key="proc_return_kind_selector",
+                    site_anchor=site_anchor)
         iface.procedures.append(proc_name)
         # The DUMMY-ARGUMENT list, in the order the head writes it — the
         # position order every later reader indexes by.  Recorded here (not
@@ -5414,8 +5560,10 @@ class FortranParser(_ExprMixin):
             return "DOUBLE COMPLEX"
         return var_type
 
-    def _parse_character_length(self, var_type: str) -> tuple:
-        """Parse a CHARACTER length suffix (*N / (LEN=...) / (*)).
+    def _parse_character_length(
+        self, var_type: str, *, _capture_selector_slot: bool = True,
+    ) -> tuple:
+        """Parse a CHARACTER length suffix through the native selector kernel.
 
         Returns ``(length, length_name, length_inquiry, length_expr,
         kind, kind_name)``.  A length that cannot be folded at parse time (a
@@ -5432,13 +5580,139 @@ class FortranParser(_ExprMixin):
         indistinguishable, so ``operator(//)`` over ``ck``/``cdk`` strings
         resolved to whichever specific was declared first.
         """
-        star_len = self._parse_star_length()
-        if star_len is not None:
-            return star_len
-        paren_len = self._parse_paren_length()
-        if paren_len is not None:
-            return paren_len
-        return 0, "", False, None, 0, ""
+        from src.parser.expression_kernel import ExpressionKernel
+        from src.parser.production_machine import activation_for_cursor
+        from src.parser.production_values import (
+            SelectorProductionResult, SelectorResultKind, SyntaxAbsent,
+            SyntaxActualArgumentSequence, SyntaxChoice, SyntaxNameSyntax,
+            SyntaxNode, SyntaxSequence, SyntaxTokenValue,
+        )
+        from src.parser.syntax_projection import project_syntax
+
+        machine, cursor, lexical_scope, active_guard = self._expression_machine_context()
+        start_cursor = cursor
+        activation = activation_for_cursor(cursor.current)
+        results = ExpressionKernel().parse_character_length(
+            machine, cursor, lexical_scope, active_guard)
+        if len(results) != 1 or type(results[0].result) is not SelectorProductionResult:
+            raise ValueError("character-length production returned an unjoined result")
+        result = cast(SelectorProductionResult, results[0].result)
+        if result.selector is not SelectorResultKind.CHARACTER_LENGTH:
+            raise ValueError("character-length production returned another selector")
+        completed = results[0]
+        self._production_cursor = completed.cursor.current
+        self._production_branch_cursor = (
+            completed.cursor if completed.cursor.returns is not None else None)
+
+        if type(result.expression) is not SyntaxSequence or len(result.expression.items) != 2:
+            raise ValueError("character-length result lost its fixed length/kind ports")
+        length_value, kind_value = result.expression.items
+        syntax = result.syntax
+
+        def compatibility_value(value: Any) -> Any:
+            if type(value) is SyntaxAbsent:
+                return None
+            if type(value) is SyntaxTokenValue:
+                if value.kind is TokenKind.INTEGER_LIT:
+                    return int(value.value)
+                if value.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                    return Identifier(name=value.value)
+                return value.value
+            if has_guarded_syntax(value):
+                # The native selector slot owns the full branch-aware value.
+                # The AST compatibility tuple has no choice port, so its
+                # placeholder must not select one arm or invoke a second
+                # projection grammar.
+                return None
+            return project_syntax(value)
+
+        def has_guarded_syntax(value: Any) -> bool:
+            if type(value) is SyntaxChoice:
+                return True
+            if type(value) is SyntaxSequence:
+                return any(has_guarded_syntax(item) for item in value.items)
+            if type(value) is SyntaxNode:
+                return any(has_guarded_syntax(field.value) for field in value.fields)
+            if type(value) is SyntaxActualArgumentSequence:
+                return any(has_guarded_syntax(item.expression) for item in value.items)
+            return False
+
+        length = compatibility_value(length_value)
+        kind = compatibility_value(kind_value)
+        length_name = ""
+        length_inquiry = False
+        length_expr = None
+        char_kind = 0
+        char_kind_name = ""
+        if type(length) is int:
+            pass
+        elif isinstance(length, Literal) and length.lit_type == "INTEGER":
+            # A directly written decimal integer is syntax, not a PARAMETER
+            # lookup or selector constant-folding step.
+            length = int(length.value)
+        elif isinstance(length, Identifier):
+            length_name = length.name
+            length = 0
+        elif isinstance(length, FunctionCall) and length.name.upper() == "LEN":
+            if len(length.args) == 1 and isinstance(length.args[0], Identifier):
+                length_name = length.args[0].name
+                length_inquiry = True
+                length = 0
+            else:
+                length_expr = length
+                length = 0
+        elif length is not None:
+            length_expr = length
+            length = 0
+        if type(kind) is int:
+            char_kind = kind
+        elif isinstance(kind, Literal) and kind.lit_type == "INTEGER":
+            char_kind = int(kind.value)
+        elif isinstance(kind, Identifier):
+            char_kind_name = kind.name
+        elif kind is not None:
+            # The compatibility AST has no expression field for a CHARACTER
+            # KIND selector. The unfurled expression remains in the native
+            # slot and is consumed by SourceProgram.
+            pass
+        def written_tokens(value: Any) -> Iterator[SyntaxTokenValue]:
+            if type(value) is SyntaxTokenValue:
+                yield value
+            elif isinstance(value, SyntaxNameSyntax):
+                if value.token is not None:
+                    yield value.token
+            elif type(value) is SyntaxSequence:
+                for child in value.items:
+                    yield from written_tokens(child)
+
+        syntax_items = tuple(written_tokens(syntax))
+        marker = None
+        token_values = tuple(item.value.upper() for item in syntax_items)
+        if (len(token_values) >= 3 and token_values[0] == "*"
+                and "*" in token_values[1:]):
+            marker = "*"
+        else:
+            for index, value in enumerate(token_values[:-2]):
+                if (value == "LEN" and token_values[index + 1] == "="
+                        and token_values[index + 2] in ("*", ":")):
+                    marker = token_values[index + 2]
+                    break
+        if length is None and marker is not None:
+            length = -1 if marker == "*" else -2
+        if type(length) is not int:
+            length = 0
+        legacy = (length, length_name, length_inquiry, length_expr)
+        slots = getattr(self, "_native_type_selector_slots", None)
+        if slots is None:
+            slots = []
+            self._native_type_selector_slots = slots
+        if (_capture_selector_slot and type(syntax) is SyntaxSequence
+                and syntax.items):
+            selector_projection = (length, length_name, length_inquiry, length_expr)
+            slots.append(NativeTypeSelectorSlot(
+                activation, selector_projection, result, start_cursor, completed.cursor,
+                completed.active_guard, completed.source_paths))
+        return (*legacy, char_kind, char_kind_name)
 
     def _parse_star_length(self) -> Optional[tuple]:
         """Parse a ``*N`` / ``*(LEN=...)`` / ``*(*)`` suffix.
@@ -5455,42 +5729,12 @@ class FortranParser(_ExprMixin):
         """
         if not self.match(TokenKind.OPERATOR, "*"):
             return None
-        self.advance()
-        if self.peek().kind == TokenKind.INTEGER_LIT:
-            return int(self.advance().value), "", False, None, 0, ""
-        if self.peek().kind != TokenKind.DELIMITER \
-                or self.peek().value != "(":
-            return 0, "", False, None, 0, ""
-        self.advance()  # (
-        if self.peek().kind == TokenKind.KEYWORD \
-                and self.peek().value.upper() == "LEN":
-            self.advance()  # LEN
-            if self.match(TokenKind.OPERATOR, "="):
-                self.advance()  # =
-                val, ln, li, lx = self._parse_len_value()
-                if self.match(TokenKind.DELIMITER, ")"):
-                    self.advance()
-                return val, ln, li, lx, 0, ""
-            if self.match(TokenKind.DELIMITER, "("):
-                # ``*(LEN(sym))`` — the LEN inquiry IS the length.
-                self.advance()  # (
-                ln, li = self._parse_len_call_arg()
-                if self.match(TokenKind.DELIMITER, ")"):
-                    self.advance()
-                return 0, ln, li, None, 0, ""
-        if self.peek().kind == TokenKind.OPERATOR \
-                and self.peek().value == "*":
-            self.advance()
-            length = -1  # assumed length (with or without a variable name)
-            length_name, length_inquiry, length_expr = "", False, None
-            if self.peek().kind == TokenKind.IDENTIFIER:
-                self.advance()  # (*) with variable name
-        else:
-            length, length_name, length_inquiry, length_expr = \
-                self._parse_len_value()
-        if self.match(TokenKind.DELIMITER, ")"):
-            self.advance()
-        return length, length_name, length_inquiry, length_expr, 0, ""
+        # Shared production path for legacy callers that only request the
+        # star spelling. The selector is intentionally not attached to an
+        # owner here; source-owning declaration/function callers use
+        # `_parse_character_length` directly.
+        return self._parse_character_length(
+            "CHARACTER", _capture_selector_slot=False)
 
     def _parse_paren_length(self) -> Optional[tuple]:
         """Parse a ``(LEN=..., KIND=...)`` suffix.
@@ -5519,86 +5763,12 @@ class FortranParser(_ExprMixin):
         """
         if not self.match(TokenKind.DELIMITER, "("):
             return None
-        self.advance()  # consume (
-        char_len = 0
-        length_name = ""
-        length_inquiry = False
-        length_expr = None
-        char_kind = 0
-        char_kind_name = ""
-        # Parse kind/len specifiers in any order, separated by commas.
-        while not self.match(TokenKind.DELIMITER, ")"):
-            if self.peek().kind in (TokenKind.EOF, TokenKind.EOL):
-                break
-            tok = self.peek()
-            if tok.value.upper() == "KIND":
-                self.advance()  # consume KIND
-                if self.match(TokenKind.OPERATOR, "="):
-                    self.advance()
-                # The kind selector is CHARACTER's KIND type parameter — an
-                # independent type parameter from the LEN below, so it is
-                # recorded rather than consumed.  It is the SAME question every
-                # other intrinsic type's ``type(KIND=...)`` asks, so it goes
-                # through the one parser for a kind selector: that folds a
-                # local PARAMETER here and carries a symbol forward in
-                # ``char_kind_name`` for KindResolutionPass.
-                if self.peek().kind == TokenKind.OPERATOR \
-                        and self.peek().value == '*':
-                    # ``KIND=*`` — a kind type parameter to be assumed from
-                    # the actual (F2018 7.4.4.2); there is no value to record.
-                    self.advance()
-                else:
-                    char_kind, char_kind_name, _ck_inq = \
-                        self._parse_kind_selector()
-            elif tok.value.upper() == "LEN":
-                saved = self.pos
-                self.advance()  # consume LEN
-                if self.match(TokenKind.OPERATOR, "="):
-                    self.advance()
-                    val, ln, li, lx = self._parse_len_value()
-                    char_len, length_name, length_inquiry = val, ln, li
-                    if lx is not None:
-                        length_expr = lx
-                else:
-                    # Bare ``LEN(sym)``.  It may be the WHOLE length or the
-                    # FIRST TERM of a specification expression
-                    # (``CHARACTER(LEN(sym)+3)``).  Consuming the ``(sym)``
-                    # group here and resuming at the ``+`` lost the inquiry
-                    # and left ``+3`` as the length (gap_dg_dependent_decls_1:
-                    # ``CHARACTER(LEN(y)+3) :: z`` declared width 3 instead
-                    # of len(y)+3).  ``_parse_len_value`` owns that decision
-                    # — it restores and re-parses the full expression when a
-                    # binary operator follows — so rewind and hand it the
-                    # LEN.
-                    self.pos = saved
-                    val, ln, li, lx = self._parse_len_value()
-                    char_len, length_name, length_inquiry = val, ln, li
-                    if lx is not None:
-                        length_expr = lx
-            elif tok.kind in (TokenKind.INTEGER_LIT, TokenKind.IDENTIFIER,
-                              TokenKind.KEYWORD, TokenKind.OPERATOR) \
-                    or (tok.kind == TokenKind.DELIMITER
-                        and tok.value in ("(", ":")):
-                # CHARACTER(N) shorthand — the value may be a full
-                # specification expression (e.g. ``CHARACTER(10*JCARD_LEN)``),
-                # or the bare ``:`` of a deferred length with the LEN=
-                # specifier omitted (``CHARACTER(:)`` == ``CHARACTER(LEN=:)``,
-                # F2018 7.4.4.2).  Both route through the shared
-                # ``_parse_len_value``, which returns -2 for ``:``.
-                val, ln, li, lx = self._parse_len_value()
-                char_len, length_name, length_inquiry = val, ln, li
-                if lx is not None:
-                    length_expr = lx
-            else:
-                self.advance()  # skip unexpected token
-            if self.match(TokenKind.DELIMITER, ","):
-                self.advance()
-            if self.match(TokenKind.DELIMITER, ")"):
-                break
-        if self.match(TokenKind.DELIMITER, ")"):
-            self.advance()
-        return (char_len, length_name, length_inquiry, length_expr,
-                char_kind, char_kind_name)
+        # Keep the legacy tuple adapter, but parse and preserve selector
+        # grammar through the registered machine without PARAMETER folding.
+        # Source-owning declaration/function callers enter through the
+        # full-character-selector wrapper instead.
+        return self._parse_character_length(
+            "CHARACTER", _capture_selector_slot=False)
 
     def _parse_len_value(self) -> tuple:
         """Parse a ``LEN=`` value: a CHARACTER length specification expression.
@@ -5619,66 +5789,46 @@ class FortranParser(_ExprMixin):
                                  expression node) folded at resolution time
                                  by CharLenResolutionPass
         """
-        if self.peek().kind == TokenKind.OPERATOR and self.peek().value == '*':
-            self.advance()  # assumed length
-            return -1, "", False, None
-        if self.peek().kind == TokenKind.DELIMITER and self.peek().value == ':':
-            # Deferred length (``LEN=:`` / ``*(:)``) — the length type
-            # parameter is deferred until ALLOCATE(CHARACTER(LEN=expr) :: var).
-            self.advance()
-            return -2, "", False, None
-        if self.peek().kind == TokenKind.KEYWORD \
-                and self.peek().value.upper() == "LEN" \
-                and self._spec_has_paren():
-            # LEN(...) — the CHARACTER length of the designator inside.  The
-            # ``(`` is what MAKES this the inquiry: Fortran has no reserved
-            # words, so ``CHARACTER(LEN=LEN)`` declares a length that is the
-            # VALUE of a dummy named LEN (gcc's auto_pointer_array_result_1).
-            #
-            # The whole specifier is parsed as ONE expression rather than by
-            # grabbing the first name and skipping to the next ``)``: the
-            # argument is a general designator, and ``LEN(double(string))``
-            # has a nested ``)`` that the old skip stopped at, after which the
-            # remaining ``)`` ended the declaration and its ENTITY LIST was
-            # lost entirely (measured: gap_dg_char_result_1's ``f5``/``f6``
-            # became implicitly typed INTEGER-implicit reals).  Parsing the
-            # expression also keeps a longer specifier (``LEN(sym)+7``) in one
-            # piece, so the LEN term never drops out
-            # (gap_dyn_len_internal_write).
-            expr = self.parse_expression()
-            if expr is None:
-                return 0, "", False, None
-            if (isinstance(expr, FunctionCall)
-                    and (expr.name or "").lower() == "len"
-                    and not expr.keyword_args and len(expr.args) == 1
-                    and isinstance(expr.args[0], Identifier)):
-                # The bare inquiry form the marker exists for.
-                return 0, expr.args[0].name, True, None
-            value = self._eval_param_expr(expr)
-            if value is not None:
-                return value, "", False, None
-            if isinstance(expr, Identifier):
-                return 0, expr.name, False, None
-            # Any other specification expression (``LEN(<designator>)`` over
-            # a substring or function reference, or an arithmetic expression
-            # over unresolved names) is carried forward whole.
-            return 0, "", False, expr
-        expr = self.parse_expression()
-        if expr is None:
+        from src.parser.expression_kernel import ExpressionKernel
+        from src.parser.production_values import (
+            SelectorProductionResult, SelectorResultKind, SyntaxAbsent,
+            SyntaxSequence, SyntaxTokenValue,
+        )
+        from src.parser.syntax_projection import project_syntax
+        machine, cursor, lexical_scope, active_guard = self._expression_machine_context()
+        results = ExpressionKernel().parse_len_value(
+            machine, cursor, lexical_scope, active_guard)
+        if len(results) != 1 or type(results[0].result) is not SelectorProductionResult:
+            raise ValueError("length-value production returned an unjoined result")
+        result = cast(SelectorProductionResult, results[0].result)
+        if result.selector is not SelectorResultKind.LENGTH_VALUE:
+            raise ValueError("length-value production returned another selector kind")
+        self._production_cursor = results[0].cursor.current
+        self._production_branch_cursor = (
+            results[0].cursor if results[0].cursor.returns is not None else None)
+        if type(result.expression) is SyntaxAbsent:
+            syntax = result.syntax
+            if type(syntax) is SyntaxSequence and syntax.items:
+                marker = syntax.items[0]
+                if type(marker) is SyntaxTokenValue and marker.value == "*":
+                    return -1, "", False, None
+                if type(marker) is SyntaxTokenValue and marker.value == ":":
+                    return -2, "", False, None
             return 0, "", False, None
-        value = self._eval_param_expr(expr)
-        if value is not None:
-            # Foldable from this unit's local PARAMETER table.
-            return value, "", False, None
-        if isinstance(expr, Identifier):
-            # A USE-imported (or later-declared) named constant: carry the
-            # symbol forward for CharLenResolutionPass instead of degrading
-            # to assumed-length.
-            return 0, expr.name, False, None
-        # A specification expression over names the parser cannot resolve yet
-        # (USE-imported / later-declared named constants): carry the whole
-        # expression forward so CharLenResolutionPass can fold it.
-        return 0, "", False, expr
+        expression = project_syntax(result.expression)
+        if isinstance(expression, Literal) and expression.lit_type == "INTEGER":
+            try:
+                return int(expression.value), "", False, None
+            except (TypeError, ValueError):
+                pass
+        if isinstance(expression, Identifier):
+            return 0, expression.name, False, None
+        if (isinstance(expression, FunctionCall)
+                and (expression.name or "").casefold() == "len"
+                and not expression.keyword_args and len(expression.args) == 1
+                and isinstance(expression.args[0], Identifier)):
+            return 0, expression.args[0].name, True, None
+        return 0, "", False, expression
 
     def _parse_len_call_arg(self) -> tuple:
         """After ``LEN(``, parse the argument name up to the matching ``)``.
@@ -5790,86 +5940,101 @@ class FortranParser(_ExprMixin):
             return 0, args[0].name, name.upper()
         return 0, "", ""
 
+    def _parse_type_kind_native(self, var_type: str) -> Any:
+        """Return the unfurled type-kind selector syntax from the kernel."""
+        from src.parser.expression_kernel import ExpressionKernel
+        from src.parser.production_values import (
+            SelectorProductionResult, SelectorResultKind, SyntaxAbsent,
+            SyntaxChoice, SyntaxSequence,
+        )
+        if var_type.startswith("TYPE("):
+            return SelectorProductionResult(
+                SelectorResultKind.TYPE_KIND, SyntaxSequence(()), SyntaxAbsent())
+        machine, cursor, lexical_scope, active_guard = self._expression_machine_context()
+        start_cursor = cursor
+        from src.parser.production_machine import activation_for_cursor
+        activation = activation_for_cursor(cursor.current)
+        results = ExpressionKernel().parse_type_kind(
+            machine, cursor, lexical_scope, active_guard, var_type)
+        if len(results) != 1 or type(results[0].result) is not SelectorProductionResult:
+            raise ValueError("type-kind production returned an unjoined selector result")
+        selector_result = cast(SelectorProductionResult, results[0].result)
+        if selector_result.selector is not SelectorResultKind.TYPE_KIND:
+            raise ValueError("type-kind production returned another selector category")
+        self._production_cursor = results[0].cursor.current
+        self._production_branch_cursor = (
+            results[0].cursor if results[0].cursor.returns is not None else None)
+        selector: Any = selector_result.expression
+        projected_selector: Any = None
+        if type(selector) is not SyntaxAbsent:
+            from src.parser.production_values import SyntaxChoice
+            if type(selector) is SyntaxChoice:
+                projected_selector = selector
+            else:
+                from src.parser.syntax_projection import project_syntax
+                projected_selector = project_syntax(selector)
+        projected = (0, "", "", projected_selector)
+        slots = getattr(self, "_native_type_selector_slots", None)
+        if slots is None:
+            slots = []
+            self._native_type_selector_slots = slots
+        if (type(selector_result.syntax) is SyntaxChoice
+                or (type(selector_result.syntax) is SyntaxSequence
+                    and cast(SyntaxSequence, selector_result.syntax).items)):
+            slots.append(NativeTypeSelectorSlot(
+                activation, projected, selector_result, start_cursor,
+                results[0].cursor, results[0].active_guard, results[0].source_paths))
+        return selector_result
+
     def _parse_type_kind(self, var_type: str) -> Tuple[int, str, str, Any]:
-        """Parse a ``*kind`` / ``type(kind=N)`` / ``type(N)`` suffix.
-
-        Returns ``(kind, kind_name, kind_inquiry, kind_expr)``.  ``kind`` is
-        the resolved integer kind (0 = default); ``kind_name`` is the
-        unresolved kind-selector symbol name (empty when the kind resolved or
-        was absent); ``kind_inquiry`` is the INQUIRY that symbol is the
-        operand of — ``""`` for a bare symbol (the symbol's own KIND answers),
-        ``"LEN"`` for ``type(LEN(x))`` (the operand's LENGTH answers).
-
-        ``kind_expr`` carries a selector that is an EXPRESSION over names the
-        parser cannot fold (``integer(len(z)+1)``, ``integer(kind(z)+2)``) —
-        the same contract ``Declaration.length_expr`` states for a CHARACTER
-        length.  ``kind_name`` cannot stand in for it: that field means "the
-        symbol whose declared kind answers this", and an arithmetic
-        expression is not a symbol.
-        """
-        # Handle *kind: INTEGER*4, REAL*8, etc.
+        """Parse the selector and adapt it to the ordinary parser tuple."""
+        from src.parser.production_values import (
+            SelectorProductionResult, SelectorResultKind, SyntaxAbsent,
+            SyntaxTokenValue,
+        )
+        slots_before = len(getattr(self, "_native_type_selector_slots", ()))
+        selector_result = self._parse_type_kind_native(var_type)
+        if type(selector_result) is not SelectorProductionResult:
+            raise TypeError("type-kind wrapper returned an unregistered selector")
+        if selector_result.selector is not SelectorResultKind.TYPE_KIND:
+            raise ValueError("type-kind wrapper returned another selector kind")
         kind = 0
         kind_name = ""
         kind_inquiry = ""
         kind_expr: Any = None
-        # Handle type(kind=N): REAL(kind=4), INTEGER(kind=8), etc., and the
-        # positional shorthand type(N): REAL(8), REAL(DOUBLE).
-        # Skip for TYPE(name) — already consumed the (name) part above
-        if not var_type.startswith("TYPE(") and self.match(TokenKind.DELIMITER, "("):
-            self.advance()  # consume '('
-            # Where the SELECTOR starts, so the whole of it can be re-parsed
-            # as one expression when the piecemeal fold below cannot answer
-            # it (see the ``_skipped`` branch).
-            _sel_start = self.pos
-            if self.peek().value.upper() == "KIND":
-                self.advance()  # KIND
-                if self.match(TokenKind.OPERATOR, "="):
-                    self.advance()  # =
-                    kind, kind_name, kind_inquiry = self._parse_kind_selector()
-                elif self.match(TokenKind.DELIMITER, "("):
-                    # The selector IS the KIND inquiry applied to an
-                    # expression (``REAL(KIND(1.D0))``) — the ``KIND`` just
-                    # consumed names the inquiry, not the ``KIND=`` keyword.
-                    kind, kind_name, kind_inquiry = \
-                        self._fold_kind_inquiry("KIND")
+        selector = selector_result.expression
+        slots = getattr(self, "_native_type_selector_slots", None)
+        slot = (slots[slots_before]
+                if slots is not None and len(slots) > slots_before else None)
+        projected_selector = (
+            selector.value if type(selector) is SyntaxTokenValue
+            else slot.projected[3] if slot is not None else None
+        )
+        if type(selector) is SyntaxTokenValue:
+            # Preserve the star suffix's written token for a later type pass.
+            kind_expr = selector.value
+        elif projected_selector is not None and isinstance(projected_selector, Identifier):
+            kind_name = projected_selector.name
+        elif projected_selector is not None:
+            if (isinstance(projected_selector, Literal)
+                    and projected_selector.lit_type == "INTEGER"):
+                # A direct integer literal is syntax carrying its own value;
+                # this does not consult parameter or kind-resolution state.
+                kind = int(projected_selector.value)
+            elif (isinstance(projected_selector, FunctionCall)
+                    and projected_selector.name.upper() in {"KIND", "LEN"}):
+                kind_inquiry = projected_selector.name.upper()
+                if (len(projected_selector.args) == 1
+                        and isinstance(projected_selector.args[0], Identifier)):
+                    kind_name = projected_selector.args[0].name
                 else:
-                    kind, kind_name, kind_inquiry = self._parse_kind_selector()
+                    kind_expr = projected_selector
             else:
-                # Positional kind-selector: type(expr) == type(kind=expr).
-                kind, kind_name, kind_inquiry = self._parse_kind_selector()
-            # Skip to ')'.  Anything this loop walks past is part of the
-            # SELECTOR, so a returned symbol no longer spells it: the
-            # reader above folded only the leading sub-expression
-            # (``integer(len(z)+1)`` yields ``z`` and leaves ``+1`` here).
-            #
-            # The WHOLE selector is therefore re-parsed as one expression and
-            # carried forward in ``kind_expr``.  That is the only spelling
-            # that keeps its meaning: ``kind_name``'s contract is "a symbol
-            # whose declared kind answers this", which an arithmetic
-            # expression is not — recording just ``z`` from ``len(z)+1``
-            # answers the selector with a number derived from ``z`` alone
-            # (measured: gap_dg_associate_49's second construct declared
-            # INTEGER*3 where the selector says 4, and dropping it entirely
-            # made the same declaration silently take the build default, so
-            # ``integer(len(z)+1)`` became INTEGER*8 under -i8; both are
-            # wrong and both are on that case).
-            _skipped = False
-            while not self.match(TokenKind.DELIMITER, ")"):
-                if self.peek().kind in (TokenKind.EOF, TokenKind.EOL):
-                    break
-                _skipped = True
-                self.advance()
-            _sel_end = self.pos
-            if self.match(TokenKind.DELIMITER, ")"):
-                self.advance()
-            if _skipped:
-                kind, kind_name, kind_inquiry = 0, "", ""
-                kind_expr = self._reparse_selector(_sel_start, _sel_end)
-        elif self.match(TokenKind.OPERATOR, "*"):
-            self.advance()
-            if self.peek().kind == TokenKind.INTEGER_LIT:
-                kind = star_suffix_kind(var_type, int(self.advance().value))
-        return kind, kind_name, kind_inquiry, kind_expr
+                kind_expr = projected_selector
+        projected = (kind, kind_name, kind_inquiry, kind_expr)
+        if slots is not None and slot is not None:
+            slots[slots_before] = replace(slot, projected=projected)
+        return projected
 
     def _reparse_selector(self, start: int, end: int) -> Any:
         """Re-read the token slice ``[start, end)`` as ONE expression.
@@ -6063,6 +6228,8 @@ class FortranParser(_ExprMixin):
 
     def parse_declaration(self) -> Declaration:
         """Parse type declaration: INTEGER, REAL, DOUBLE PRECISION, TYPE(name), etc."""
+        selector_slots = getattr(self, "_native_type_selector_slots", None)
+        selector_slot_start = len(selector_slots) if selector_slots is not None else 0
         type_token = self.advance()
         var_type = type_token.value.upper()
 
@@ -6169,6 +6336,17 @@ class FortranParser(_ExprMixin):
                            length_deferred=length_deferred,
                            length_specified=length_specified,
                            is_polymorphic=_was_class)
+        selector_slots = getattr(self, "_native_type_selector_slots", None)
+        if selector_slots is not None:
+            from src.parser.production_values import SelectorResultKind
+            for index in range(selector_slot_start, len(selector_slots)):
+                slot = selector_slots[index]
+                field_key = (
+                    "length_selector"
+                    if slot.native_result.selector is SelectorResultKind.CHARACTER_LENGTH
+                    else "kind_selector")
+                selector_slots[index] = replace(
+                    slot, owner=decl, field_key=field_key)
 
         # Handle F90 attributes before ::
         captured_attrs = self._capture_declaration_attributes(decl)
@@ -6231,9 +6409,15 @@ class FortranParser(_ExprMixin):
                     _part = _next.value.lower() if _next.kind == TokenKind.KEYWORD else _next.value
                     name += _part
                 dims = self._parse_var_dims()
+                selector_slots = self._native_type_selector_slots
+                selector_slot_start = len(selector_slots)
                 var_len = self._parse_var_length(decl)
                 dims.extend(self._parse_var_dims())  # dims after *len
                 vi = VariableInfo(name=name, dimension=dims, char_len=var_len)
+                for index in range(selector_slot_start, len(selector_slots)):
+                    selector_slots[index] = replace(
+                        selector_slots[index], owner=vi,
+                        field_key="length_selector")
                 if common:
                     if self._parse_common_var_initializer(vi, decl):
                         return  # let parse_common() start the next block
@@ -6355,39 +6539,18 @@ class FortranParser(_ExprMixin):
         var_len = decl.length
         if not self.match(TokenKind.OPERATOR, "*"):
             return var_len
-        self.advance()
-        if self.peek().kind == TokenKind.INTEGER_LIT:
-            var_len = int(self.advance().value)
-        elif (self.peek().kind == TokenKind.DELIMITER and
-              self.peek().value == "("):
-            # CHARACTER*(*) assumed-length or CHARACTER*(var) variable-length
-            # e.g., character str2*(*), character strings*(size)(dim)
-            self.advance()  # consume (
-            if self.peek().kind == TokenKind.OPERATOR and self.peek().value == "*":
-                self.advance()  # assumed-length
-                var_len = -1
-            else:
-                # ``*(N)`` / ``*(LEN=...)`` — a named constant, a LEN(sym)
-                # inquiry, or a specification expression.  Whatever cannot be
-                # folded at parse time is carried forward on the declaration
-                # (CharLenResolutionPass resolves it) instead of degrading to
-                # assumed-length, matching the parenthesized ``(LEN=...)``
-                # path.
-                val, ln, li, lx = self._parse_len_value()
-                if val == -2:
-                    # ``*(:)`` — deferred length type parameter (variable-level
-                    # spelling of CHARACTER(LEN=:)).
-                    decl.length_deferred = True
-                    var_len = 0
-                else:
-                    var_len = val
-                    if lx is not None:
-                        decl.length_expr = lx
-                    else:
-                        decl.length_name = ln
-                        decl.length_inquiry = li
-            if self.match(TokenKind.DELIMITER, ")"):
-                self.advance()
+        length, length_name, length_inquiry, length_expr, _, _ = \
+            self._parse_character_length("CHARACTER")
+        if length == -2:
+            decl.length_deferred = True
+            var_len = 0
+        else:
+            var_len = length
+            if length_expr is not None:
+                decl.length_expr = length_expr
+            elif length_name:
+                decl.length_name = length_name
+                decl.length_inquiry = length_inquiry
         return var_len
 
     def _parse_var_initializer(self, vi: VariableInfo) -> None:
@@ -7993,9 +8156,11 @@ class FortranParser(_ExprMixin):
         # Array reference (also applies to member access like s%flags(1)).
         if isinstance(target, Identifier):
             target = ArrayRef(name=name, indices=indices)
+            self._bind_native_expression_list_slot(indices, target, "indices")
         elif isinstance(target, MemberAccess):
             target = self._make_member_array_ref(
                 target.target, target.member, indices)
+            self._bind_native_expression_list_slot(indices, target, "indices")
 
         # %member or .member after array subscript: o%items(1)%value / pts(i).x
         while self.match(TokenKind.DELIMITER, "%") \
@@ -8010,6 +8175,8 @@ class FortranParser(_ExprMixin):
                 mindices = self._parse_expression_list()
                 self.expect(TokenKind.DELIMITER, ")")
                 target = self._make_member_array_ref(target, m.lower(), mindices)
+                self._bind_native_expression_list_slot(
+                    mindices, target, "indices")
             else:
                 target = MemberAccess(target=target, member=m.lower())
 
@@ -8039,6 +8206,8 @@ class FortranParser(_ExprMixin):
                 else:
                     target = self._make_member_array_ref(
                         target, "", obj_indices)
+                self._bind_native_expression_list_slot(
+                    obj_indices, target, "indices")
 
         if self.match(TokenKind.OPERATOR, "="):
             self.advance()
@@ -8094,6 +8263,7 @@ class FortranParser(_ExprMixin):
                 idx = self._parse_expression_list()
                 self.expect(TokenKind.DELIMITER, ")")
                 designator = ArrayRef(name=name, indices=idx)
+                self._bind_native_expression_list_slot(idx, designator, "indices")
             while self.match(TokenKind.DELIMITER, "%"):
                 self.advance()  # %
                 if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
@@ -8114,6 +8284,8 @@ class FortranParser(_ExprMixin):
                     self.expect(TokenKind.DELIMITER, ")")
                     designator = self._make_member_array_ref(
                         designator, name.lower(), idx)
+                    self._bind_native_expression_list_slot(
+                        idx, designator, "indices")
                 else:
                     designator = MemberAccess(target=designator,
                                               member=name.lower())
@@ -8350,9 +8522,10 @@ class FortranParser(_ExprMixin):
                     continue
             item = self._parse_allocate_item()
             if item is not None:
-                allocations.append({"name": item[0], "shape": item[1],
-                                    "target": item[2], "char_len": char_len,
-                                    "alloc_type": alloc_type_name})
+                allocation = {"name": item[0], "shape": item[1],
+                              "target": item[2], "char_len": char_len,
+                              "alloc_type": alloc_type_name}
+                allocations.append(allocation)
             elif self._skip_allocate_unknown():
                 break
             else:
@@ -8611,6 +8784,7 @@ class FortranParser(_ExprMixin):
             outer_idx = self._parse_expression_list()
             self.expect(TokenKind.DELIMITER, ")")
             base = ArrayRef(name=alloc_name, indices=outer_idx)
+            self._bind_native_expression_list_slot(outer_idx, base, "indices")
             while self.match(TokenKind.DELIMITER, "%") \
                     or self.match(TokenKind.DELIMITER, "."):
                 self.advance()
@@ -8627,7 +8801,7 @@ class FortranParser(_ExprMixin):
                     # ':' — it returned None at the colon and the collector
                     # `break`ed, silently discarding the upper bound and every
                     # later dimension / allocation item (round-20 audit E1).
-                    alloc_shape.extend(self._parse_expression_list())
+                    alloc_shape = self._parse_expression_list(capture_native_slot=False)
                     if self.match(TokenKind.DELIMITER, ")"):
                         self.advance()
                     target_ast = MemberAccess(target=base, member=m.lower())
@@ -8661,6 +8835,8 @@ class FortranParser(_ExprMixin):
                     self.expect(TokenKind.DELIMITER, ")")
                     base = self._make_member_array_ref(
                         base, m.lower(), _midx)
+                    self._bind_native_expression_list_slot(
+                        _midx, base, "indices")
                     continue
                 if self.match(TokenKind.DELIMITER, "(") \
                         and self._parens_followed_by_member():
@@ -8670,6 +8846,8 @@ class FortranParser(_ExprMixin):
                     _midx = self._parse_expression_list()
                     self.expect(TokenKind.DELIMITER, ")")
                     base = self._make_member_array_ref(base, m.lower(), _midx)
+                    self._bind_native_expression_list_slot(
+                        _midx, base, "indices")
                     continue
                 if self.match(TokenKind.DELIMITER, "("):
                     # Member shape: %member(shape...) — the allocation shape.
@@ -8681,7 +8859,7 @@ class FortranParser(_ExprMixin):
                     # ':' — it returned None at the colon and the collector
                     # `break`ed, silently discarding the upper bound and every
                     # later dimension / allocation item (round-20 audit E1).
-                    alloc_shape.extend(self._parse_expression_list())
+                    alloc_shape = self._parse_expression_list(capture_native_slot=False)
                     if self.match(TokenKind.DELIMITER, ")"):
                         self.advance()
                     target_ast = MemberAccess(target=base, member=m.lower())
@@ -8694,7 +8872,7 @@ class FortranParser(_ExprMixin):
             # Bare array: arr(shape) — the parentheses are the shape.
             self.advance()
             # Subscript-triplet authority — see the member-shape branch.
-            alloc_shape.extend(self._parse_expression_list())
+            alloc_shape = self._parse_expression_list(capture_native_slot=False)
             if self.match(TokenKind.DELIMITER, ")"):
                 self.advance()
         return alloc_name, alloc_shape, target_ast
@@ -11065,33 +11243,34 @@ class FortranParser(_ExprMixin):
     def _try_parse_implied_do(self) -> Optional[ImpliedDo]:
         """Try to parse (expr-list, var=start, end [, step]) as implied-DO.
         Assumes '(' already matched. Returns None if not an implied-DO."""
-        saved_pos = self.pos  # position at '('
-        self.advance()  # consume '('
+        if not self.match(TokenKind.DELIMITER, "("):
+            return None
+        from src.parser.expression_kernel import ExpressionKernel
+        from src.parser.production_values import SyntaxNode
 
-        # Parse the I/O items inside (expressions or nested implied-DOs).
-        body_items = []
-        while True:
-            item = self._parse_implied_do_body_item(saved_pos)
-            if item is None:
-                return None
-            body_items.append(item)
-
-            # After each item, check for ',' or 'var=...' (implied-DO control)
-            if self.match(TokenKind.DELIMITER, ","):
-                self.advance()  # consume ','
-                ctrl = self._parse_implied_do_control(body_items)
-                if ctrl is not None:
-                    return ctrl
-                # Continue parsing more body items
-                continue
-            elif self.match(TokenKind.DELIMITER, ")"):
-                # Just a parenthesized expression list, not implied-DO
-                self.advance()  # consume ')'
-                self.pos = saved_pos
-                return None
-            else:
-                self.pos = saved_pos
-                return None
+        machine, cursor, lexical_scope, active_guard = self._expression_machine_context()
+        start_cursor = cursor
+        start_branch = self._production_branch_cursor
+        results = ExpressionKernel().parse_implied_do(
+            machine, cursor, lexical_scope, active_guard)
+        if len(results) == 1:
+            native = results[0].result
+            if (type(native) is SyntaxNode
+                    and native.syntax_class.value == "ImpliedDo"):
+                completed = results[0]
+                self._production_cursor = completed.cursor.current
+                self._production_branch_cursor = (
+                    completed.cursor if completed.cursor.returns is not None else None)
+                projected = machine.project_completed_result(completed)
+                if isinstance(projected, ImpliedDo):
+                    return projected
+                raise TypeError("implied-do kernel projected another AST type")
+        # Speculative grammar failure owns no parser cursor mutation. The
+        # caller will parse the parenthesized value through its own kernel
+        # path from this exact branch cursor.
+        self._production_cursor = start_cursor.current
+        self._production_branch_cursor = start_branch
+        return None
 
     def _parse_implied_do_body_item(self, saved_pos: int) -> Optional[Any]:
         """Parse one implied-DO body item; None restores and aborts.

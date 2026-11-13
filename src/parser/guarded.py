@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import TypeAlias, cast
 
@@ -25,6 +25,14 @@ from src.hir.source_model import (
 from src.diagnostics import DiagnosticSeverity
 from src.lexer.lexer import FortranLexer, Token, TokenKind
 from src.parser.parser import FortranParser, ParserContinuation, ParseError
+from src.parser.production_cursor import (
+    CanonicalLexicalToken, CanonicalTokenChoice, ProductionCursor,
+    ReadToken, SourceArmPathEntry,
+)
+from src.parser.source_cursor_adapter import _adapt_fragment
+from src.parser._expr_mixin import (
+    NativeExpressionListSlot, NativeExpressionSlot, NativeTypeSelectorSlot,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +62,60 @@ class GuardedSyntaxProgram:
     source_id: SourceID
     items: tuple[GuardedSyntaxItem, ...]
     guard_domain: GuardDomainSnapshot
+    native_expression_slots: tuple["GuardedNativeExpressionSlot", ...] = ()
+    native_type_selector_slots: tuple["GuardedNativeTypeSelectorSlot", ...] = ()
+    native_expression_list_slots: tuple["GuardedNativeExpressionListSlot", ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class GuardedNativeExpressionSlot:
+    """Transient exact production projection attached to its outer guard path."""
+
+    slot: NativeExpressionSlot
+    outer_guard: GuardID
+    outer_arm_path: tuple[SourceArmPathEntry, ...]
+
+    def __post_init__(self) -> None:
+        if type(self.slot) is not NativeExpressionSlot:
+            raise TypeError("guarded native expression slot requires the parser boundary record")
+        if type(self.outer_guard) is not GuardID:
+            raise TypeError("guarded native expression slot requires its outer source guard")
+
+
+@dataclass(frozen=True, slots=True)
+class GuardedNativeTypeSelectorSlot:
+    """Transient exact selector production attached to its outer guard path."""
+
+    slot: NativeTypeSelectorSlot
+    outer_guard: GuardID
+    outer_arm_path: tuple[SourceArmPathEntry, ...]
+
+    def __post_init__(self) -> None:
+        if type(self.slot) is not NativeTypeSelectorSlot:
+            raise TypeError("guarded type selector slot requires the parser boundary record")
+        if type(self.outer_guard) is not GuardID:
+            raise TypeError("guarded type selector slot requires its outer source guard")
+        if type(self.outer_arm_path) is not tuple or any(
+                type(entry) is not SourceArmPathEntry for entry in self.outer_arm_path):
+            raise TypeError("guarded native expression slot requires a closed source arm path")
+
+
+@dataclass(frozen=True, slots=True)
+class GuardedNativeExpressionListSlot:
+    """Transient exact list projection attached to its outer guard path."""
+
+    slot: NativeExpressionListSlot
+    outer_guard: GuardID
+    outer_arm_path: tuple[SourceArmPathEntry, ...]
+
+    def __post_init__(self) -> None:
+        if type(self.slot) is not NativeExpressionListSlot:
+            raise TypeError("guarded native list slot requires its parser boundary record")
+        if type(self.outer_guard) is not GuardID:
+            raise TypeError("guarded native list slot requires its outer source guard")
+        if type(self.outer_arm_path) is not tuple or any(
+                type(entry) is not SourceArmPathEntry for entry in self.outer_arm_path):
+            raise TypeError("guarded native list slot requires a closed source arm path")
 
 
 ParserUnitNode: TypeAlias = Program | Subroutine | Function | BlockData | Module | Submodule
@@ -62,6 +124,28 @@ ParserUnitNode: TypeAlias = Program | Subroutine | Function | BlockData | Module
 def _has_parsed_contained_units(unit: ParserUnitNode) -> bool:
     """Whether the open prefix has crossed this unit's CONTAINS production."""
     return bool(getattr(unit, "contains", ()))
+
+
+def _attach_canonical_cursor(
+    parser: FortranParser, items: tuple[object, ...], dag: SourceTokenDAG,
+    source_path: str, active_guard: GuardID,
+    source_arm_path: tuple[SourceArmPathEntry, ...],
+) -> None:
+    _set_parser_active_context(parser, active_guard, source_arm_path)
+    if items and all(isinstance(item, SourceToken) for item in items):
+        parser._production_cursor = ProductionCursor(_adapt_fragment(
+            dag, cast(tuple, items), source_arm_path, source_path,
+            dag.normalization, include_eof=True))
+
+
+def _set_parser_active_context(
+    parser: FortranParser,
+    active_guard: GuardID,
+    source_arm_path: tuple[SourceArmPathEntry, ...],
+) -> None:
+    """Keep parser execution context separate from a cursor fragment's provenance."""
+    parser._production_active_guard = active_guard
+    parser._production_active_source_paths = (source_arm_path,)
 
 
 def _choice_unsupported_message(
@@ -84,6 +168,7 @@ class _UnitParserWorkItem:
     active_unit: ParserUnitNode
     body_phase: SourceUnitBodyPhase
     open_construct_stack: tuple[str, ...]
+    source_arm_path: tuple[SourceArmPathEntry, ...] = ()
 
 
 class GuardedParseError(ValueError):
@@ -100,6 +185,29 @@ def parse_token_dag(
     once after all alternative continuations prove equivalent.
     """
     arena = GuardArena.from_snapshot(dag.guard_domain)
+    native_expression_slots: list[GuardedNativeExpressionSlot] = []
+    native_type_selector_slots: list[GuardedNativeTypeSelectorSlot] = []
+    native_expression_list_slots: list[GuardedNativeExpressionListSlot] = []
+
+    def retain_native_slots(
+        parser: FortranParser, guard: GuardID,
+        arm_path: tuple[SourceArmPathEntry, ...],
+    ) -> None:
+        for slot in getattr(parser, "_native_expression_slots", ()):
+            if type(slot) is not NativeExpressionSlot:
+                raise TypeError("parser published an unregistered native expression slot")
+            native_expression_slots.append(GuardedNativeExpressionSlot(
+                slot, guard, arm_path))
+        for slot in getattr(parser, "_native_type_selector_slots", ()):
+            if type(slot) is not NativeTypeSelectorSlot:
+                raise TypeError("parser published an unregistered native type selector slot")
+            native_type_selector_slots.append(GuardedNativeTypeSelectorSlot(
+                slot, guard, arm_path))
+        for slot in getattr(parser, "_native_expression_list_slots", ()):
+            if type(slot) is not NativeExpressionListSlot:
+                raise TypeError("parser published an unregistered native expression-list slot")
+            native_expression_list_slots.append(GuardedNativeExpressionListSlot(
+                slot, guard, arm_path))
     first_choice_index = next((index for index, item in enumerate(dag.items)
                                if isinstance(item, SourceChoice)), None)
     dummy_kind = (_choice_dummy_list_kind(
@@ -142,6 +250,7 @@ def parse_token_dag(
     def parse_items(
         items: tuple[object, ...], checkpoint: ParserContinuation,
         inherited_guard: GuardID,
+        inherited_arm_path: tuple[SourceArmPathEntry, ...] = (),
     ) -> tuple[tuple[GuardedSyntaxItem, ...], ParserContinuation]:
         choice_index = next((index for index, item in enumerate(items)
                              if isinstance(item, SourceChoice)), None)
@@ -149,8 +258,19 @@ def parse_token_dag(
             tokens, field_values, alt_return_counts = _lex_parser_items(
                 items, source_path, free_format)
             parser = FortranParser(tokens, source_path)
+            _set_parser_active_context(parser, inherited_guard, inherited_arm_path)
             parser._guarded_field_values.update(field_values)
             parser._guarded_alt_return_counts.update(alt_return_counts)
+            if items and all(isinstance(item, SourceToken) for item in items):
+                canonical_input = _adapt_fragment(
+                    dag,
+                    cast(tuple, items),
+                    inherited_arm_path,
+                    source_path,
+                    dag.normalization,
+                    include_eof=True,
+                )
+                parser._production_cursor = ProductionCursor(canonical_input)
             parser.restore_continuation(replace(checkpoint, token_position=0))
             try:
                 ast_units = tuple(parser.parse())
@@ -158,6 +278,7 @@ def parse_token_dag(
                 raise GuardedParseError(str(error)) from error
             if parser.errors:
                 raise GuardedParseError("; ".join(parser.errors))
+            retain_native_slots(parser, inherited_guard, inherited_arm_path)
             return ast_units, parser.continuation_checkpoint()
 
         index = choice_index
@@ -166,7 +287,7 @@ def parse_token_dag(
         assert isinstance(choice, SourceChoice)
         suffix = items[index + 1:]
         prefix_ast, prefix_checkpoint = parse_items(
-            prefix, checkpoint, inherited_guard)
+            prefix, checkpoint, inherited_guard, inherited_arm_path)
         if prefix and not prefix_checkpoint.production_closed:
             origin = _first_origin(choice)
             raise GuardedParseError(
@@ -183,7 +304,9 @@ def parse_token_dag(
             if arena.satisfiable(branch_guard) is Proof.NO:
                 continue
             branch_items, branch_checkpoint = parse_items(
-                alternative.items, prefix_checkpoint, branch_guard)
+                alternative.items, prefix_checkpoint, branch_guard,
+                inherited_arm_path + (SourceArmPathEntry(
+                    alternative.arm_id, alternative.guard),))
             if alternative.items and not branch_checkpoint.production_closed:
                 origin = _first_origin(choice)
                 raise GuardedParseError(
@@ -207,8 +330,56 @@ def parse_token_dag(
         choice_node = GuardedSyntaxChoice(
             choice.continuation_key, tuple(alternatives))
         suffix_ast, final_checkpoint = parse_items(
-            suffix, end_checkpoints[0], inherited_guard)
+            suffix, end_checkpoints[0], inherited_guard, inherited_arm_path)
         return (*prefix_ast, choice_node, *suffix_ast), final_checkpoint
+
+    if first_choice_index is not None and dummy_kind is None:
+        canonical_input = _adapt_fragment(
+            dag, dag.items, (), source_path, dag.normalization, include_eof=True)
+        compatibility_tokens: list[Token] = []
+        for cursor_item in canonical_input.items:
+            if isinstance(cursor_item, ReadToken):
+                if not isinstance(cursor_item.token, CanonicalLexicalToken):
+                    raise TypeError("canonical source input contains a noncanonical lexer token")
+                token = cursor_item.token
+                compatibility_tokens.append(Token(
+                    token.kind, token.value, token.line, token.col,
+                    token.source_file))
+            elif isinstance(cursor_item, CanonicalTokenChoice):
+                origin = _first_origin(cursor_item.source_choice)
+                compatibility_tokens.append(Token(
+                    TokenKind.EOF, "", origin.source_span.start_line,
+                    origin.source_span.start_column, source_path))
+            else:
+                raise TypeError("canonical input contains an unregistered cursor item")
+        native_parser = FortranParser(compatibility_tokens, source_path)
+        native_parser._production_cursor = ProductionCursor(canonical_input)
+        try:
+            native_units = tuple(native_parser.parse())
+        except ParseError:
+            native_units = ()
+        cursor_position = native_parser.pos
+        cursor_at_end = (canonical_input.items[cursor_position]
+                         if 0 <= cursor_position < len(canonical_input.items)
+                         else None)
+        complete_source = (
+            cursor_position == len(canonical_input.items) - 1
+            and isinstance(cursor_at_end, ReadToken)
+            and isinstance(cursor_at_end.token, CanonicalLexicalToken)
+            and cursor_at_end.token.kind is TokenKind.EOF)
+        parser_slots = tuple(getattr(native_parser, "_native_expression_slots", ()))
+        native_choice_result = any(
+            type(slot.native_result.expression).__name__ == "SyntaxChoice"
+            for slot in parser_slots if type(slot) is NativeExpressionSlot)
+        if complete_source and not native_parser.errors:
+            retain_native_slots(native_parser, arena.true(), ())
+            return GuardedSyntaxProgram(
+                dag.source_id, native_units, dag.guard_domain,
+                tuple(native_expression_slots), tuple(native_type_selector_slots),
+                tuple(native_expression_list_slots))
+        if native_choice_result:
+            raise GuardedParseError(
+                "native expression choice did not consume its canonical common suffix")
 
     # Unit-body choices use the existing unit and statement productions. The
     # outer parser first consumes the common prefix, then the guarded driver
@@ -224,6 +395,10 @@ def parse_token_dag(
         prefix_parser = FortranParser(prefix_tokens, source_path)
         prefix_parser._guarded_field_values.update(field_values)
         prefix_parser._guarded_alt_return_counts.update(alt_return_counts)
+        if prefix and all(isinstance(item, SourceToken) for item in prefix):
+            prefix_parser._production_cursor = ProductionCursor(_adapt_fragment(
+                dag, cast(tuple, prefix), (), source_path, dag.normalization,
+                include_eof=True))
         try:
             prefix_units = prefix_parser.parse()
         except ParseError as error:
@@ -236,6 +411,7 @@ def parse_token_dag(
                 f"at {origin.file_id.key[0]}:{origin.source_span.start_line}:"
                 f"{origin.source_span.start_column} under guard "
                 f"{guard.expression_key!r}: {error}") from error
+        retain_native_slots(prefix_parser, arena.true(), ())
         checkpoint = prefix_parser.continuation_checkpoint()
         prefix_errors = list(prefix_parser.errors)
         prefix_errors.extend(
@@ -272,11 +448,14 @@ def parse_token_dag(
                 and _last_unit_do_loop(active_unit) is not None):
             parsed_unit, _do_checkpoint, trailing_units = _parse_open_do_choice(
                 dag.items[first_choice:], active_unit, checkpoint,
-                arena, source_path, free_format, arena.true())
+                arena, source_path, free_format, arena.true(),
+                dag, retain_native_slots)
             prefix_units = [item for item in prefix_units if item is not active_unit]
             prefix_units.extend((parsed_unit, *trailing_units))
             return GuardedSyntaxProgram(
-                dag.source_id, tuple(prefix_units), dag.guard_domain)
+                dag.source_id, tuple(prefix_units), dag.guard_domain,
+                tuple(native_expression_slots), tuple(native_type_selector_slots),
+                tuple(native_expression_list_slots))
         if (active_unit is not None
                 and checkpoint.open_construct_stack == ("IF",)
                 and checkpoint.if_branch_stack == ("THEN",)
@@ -284,11 +463,14 @@ def parse_token_dag(
                 and _last_unit_then_if(active_unit) is not None):
             parsed_unit, _if_checkpoint, trailing_units = _parse_open_if_choice(
                 dag.items[first_choice:], active_unit, checkpoint,
-                arena, source_path, free_format, arena.true())
+                arena, source_path, free_format, arena.true(),
+                dag, retain_native_slots)
             prefix_units = [item for item in prefix_units if item is not active_unit]
             prefix_units.extend((parsed_unit, *trailing_units))
             return GuardedSyntaxProgram(
-                dag.source_id, tuple(prefix_units), dag.guard_domain)
+                dag.source_id, tuple(prefix_units), dag.guard_domain,
+                tuple(native_expression_slots), tuple(native_type_selector_slots),
+                tuple(native_expression_list_slots))
         if (active_unit is not None
                 and checkpoint.open_construct_stack == ("IF",)
                 and checkpoint.if_branch_stack == ("ELSE",)
@@ -296,11 +478,14 @@ def parse_token_dag(
                 and _last_unit_else_if(active_unit) is not None):
             parsed_unit, _if_checkpoint, trailing_units = _parse_open_if_else_choice(
                 dag.items[first_choice:], active_unit, checkpoint,
-                arena, source_path, free_format, arena.true())
+                arena, source_path, free_format, arena.true(),
+                dag, retain_native_slots)
             prefix_units = [item for item in prefix_units if item is not active_unit]
             prefix_units.extend((parsed_unit, *trailing_units))
             return GuardedSyntaxProgram(
-                dag.source_id, tuple(prefix_units), dag.guard_domain)
+                dag.source_id, tuple(prefix_units), dag.guard_domain,
+                tuple(native_expression_slots), tuple(native_type_selector_slots),
+                tuple(native_expression_list_slots))
         if (active_unit is not None
                 and checkpoint.open_construct_stack == ("IF",)
                 and checkpoint.if_branch_stack == ("ELSEIF",)
@@ -308,11 +493,14 @@ def parse_token_dag(
                 and _last_unit_elseif_branch(active_unit) is not None):
             parsed_unit, _if_checkpoint, trailing_units = _parse_open_if_elseif_choice(
                 dag.items[first_choice:], active_unit, checkpoint,
-                arena, source_path, free_format, arena.true())
+                arena, source_path, free_format, arena.true(),
+                dag, retain_native_slots)
             prefix_units = [item for item in prefix_units if item is not active_unit]
             prefix_units.extend((parsed_unit, *trailing_units))
             return GuardedSyntaxProgram(
-                dag.source_id, tuple(prefix_units), dag.guard_domain)
+                dag.source_id, tuple(prefix_units), dag.guard_domain,
+                tuple(native_expression_slots), tuple(native_type_selector_slots),
+                tuple(native_expression_list_slots))
         if checkpoint.open_construct_stack:
             choice = dag.items[first_choice]
             assert isinstance(choice, SourceChoice)
@@ -328,23 +516,30 @@ def parse_token_dag(
             parsed_unit, _checkpoint, trailing_units = _parse_unit_body_dag(
                 dag.items[first_choice:],
                 _make_unit_work_item(arena.true(), active_unit, checkpoint),
-                arena, source_path, free_format)
+                arena, source_path, free_format, retain_native_slots, dag)
             # The unit-body parser consumes through its END statement. Any
             # remaining units must have been included in the same token
             # segment, where the normal parser remains authoritative.
             prefix_units = [item for item in prefix_units if item is not active_unit]
             prefix_units.extend((parsed_unit, *trailing_units))
             return GuardedSyntaxProgram(
-                dag.source_id, tuple(prefix_units), dag.guard_domain)
+                dag.source_id, tuple(prefix_units), dag.guard_domain,
+                tuple(native_expression_slots), tuple(native_type_selector_slots),
+                tuple(native_expression_list_slots))
 
     parsed_items, _final_checkpoint = parse_items(
         dag.items, initial_checkpoint, arena.true())
-    return GuardedSyntaxProgram(dag.source_id, parsed_items, dag.guard_domain)
+    return GuardedSyntaxProgram(
+        dag.source_id, parsed_items, dag.guard_domain,
+        tuple(native_expression_slots), tuple(native_type_selector_slots),
+                tuple(native_expression_list_slots))
 
 
 def _parse_unit_body_dag(
     items: tuple[object, ...], work_item: _UnitParserWorkItem,
     arena: GuardArena, source_path: str, free_format: bool,
+    retain_slots: Callable[[FortranParser, GuardID, tuple[SourceArmPathEntry, ...]], None],
+    dag: SourceTokenDAG,
 ) -> tuple[ParserUnitNode, ParserContinuation, tuple[ASTNode, ...]]:
     """Resume a unit body at statement boundaries and preserve guarded arms.
 
@@ -361,12 +556,20 @@ def _parse_unit_body_dag(
     choice_index = next((index for index, item in enumerate(items)
                          if isinstance(item, SourceChoice)), None)
     prefix = items if choice_index is None else items[:choice_index]
-    active = deepcopy(unit)
+    # The incoming unit is the exact parser carrier for slots captured by the
+    # prefix parser. Branch callers provide their own deep copy when isolation
+    # is needed, so retain this object as the common-prefix owner.
+    active = unit
     parser = FortranParser([], source_path)
+    _set_parser_active_context(parser, work_item.guard, work_item.source_arm_path)
     parser.restore_continuation(replace(checkpoint, token_position=0))
     if prefix:
         parser.tokens = _lex_source_tokens(
             _require_tokens(prefix), source_path, free_format)
+        if all(isinstance(item, SourceToken) for item in prefix):
+            parser._production_cursor = ProductionCursor(_adapt_fragment(
+                dag, cast(tuple, prefix), work_item.source_arm_path,
+                source_path, dag.normalization, include_eof=True))
         parser.pos = 0
         try:
             if isinstance(active, (Module, Submodule)):
@@ -382,6 +585,7 @@ def _parse_unit_body_dag(
             trailing_units = tuple(parser.parse())
     else:
         trailing_units = ()
+    retain_slots(parser, inherited_guard, work_item.source_arm_path)
     current_checkpoint = parser.continuation_checkpoint()
     if choice_index is None:
         return active, current_checkpoint, trailing_units
@@ -404,18 +608,23 @@ def _parse_unit_body_dag(
     branch_units: list[ParserUnitNode] = []
     branch_checkpoints: list[ParserContinuation] = []
     branch_guards: list[GuardID] = []
+    branch_paths: list[tuple[SourceArmPathEntry, ...]] = []
     branch_diagnostics: list[NoSourceDiagnostic | SourceSyntaxDiagnostic] = []
 
     for alternative in choice.alternatives:
         branch_guard = arena.and_(inherited_guard, alternative.guard)
         if arena.satisfiable(branch_guard) is Proof.NO:
             continue
+        branch_path = work_item.source_arm_path + (SourceArmPathEntry(
+            alternative.arm_id, alternative.guard),)
         diagnostic: NoSourceDiagnostic | SourceSyntaxDiagnostic = NoSourceDiagnostic()
         try:
             branch_unit, branch_checkpoint, branch_trailing = _parse_unit_body_dag(
                 alternative.items,
-                _make_unit_work_item(branch_guard, active, current_checkpoint),
-                arena, source_path, free_format)
+                _make_unit_work_item(
+                branch_guard, deepcopy(active), current_checkpoint,
+                    branch_path),
+                arena, source_path, free_format, retain_slots, dag)
             if branch_trailing:
                 raise GuardedParseError(
                     "guarded unit-body arm closes its unit before the choice "
@@ -429,6 +638,7 @@ def _parse_unit_body_dag(
         branch_units.append(branch_unit)
         branch_checkpoints.append(branch_checkpoint)
         branch_guards.append(branch_guard)
+        branch_paths.append(branch_path)
         branch_diagnostics.append(diagnostic)
     if not branch_units:
         raise GuardedParseError("source choice has no satisfiable alternative")
@@ -444,8 +654,9 @@ def _parse_unit_body_dag(
             suffix_base.body = list(base_body)
             common_unit, common_checkpoint, common_trailing = _parse_unit_body_dag(
                 suffix, _make_unit_work_item(
-                    inherited_guard, suffix_base, branch_checkpoints[0]),
-                arena, source_path, free_format)
+                    inherited_guard, suffix_base, branch_checkpoints[0],
+                    work_item.source_arm_path),
+                arena, source_path, free_format, retain_slots, dag)
             added = tuple(_unit_body(common_unit)[base_count:])
             syntax_choice = GuardedSyntaxChoice(
                 choice.continuation_key,
@@ -454,16 +665,18 @@ def _parse_unit_body_dag(
                     tuple(_unit_body(branch)[base_count:]), diagnostic)
                     for guard, branch, diagnostic in zip(
                         branch_guards, branch_units, branch_diagnostics)))
-            final_unit = deepcopy(active)
+            final_unit = active
             final_unit.body = [*base_body, syntax_choice, *added]
             return final_unit, common_checkpoint, common_trailing
-        for branch, branch_checkpoint, branch_guard in zip(
-                branch_units, branch_checkpoints, branch_guards):
+        for branch, branch_checkpoint, branch_guard, branch_path in zip(
+                branch_units, branch_checkpoints, branch_guards, branch_paths):
+            branch_start_count = len(_unit_body(branch))
             completed, _completed_checkpoint, completed_trailing = _parse_unit_body_dag(
                 suffix, _make_unit_work_item(
-                    branch_guard, branch, branch_checkpoint),
-                arena, source_path, free_format)
-            suffix_items.append(tuple(_unit_body(completed)[base_count:]))
+                    branch_guard, deepcopy(branch), branch_checkpoint,
+                    branch_path),
+                arena, source_path, free_format, retain_slots, dag)
+            suffix_items.append(tuple(_unit_body(completed)[branch_start_count:]))
             divergent_trailing.append(completed_trailing)
     else:
         suffix_items = [() for _ in branch_units]
@@ -480,7 +693,7 @@ def _parse_unit_body_dag(
         for guard, delta, diagnostic in zip(
             branch_guards, branch_deltas, branch_diagnostics))
     syntax_choice = GuardedSyntaxChoice(choice.continuation_key, alternatives)
-    final_unit = deepcopy(active)
+    final_unit = active
     final_unit.body = [*base_body, syntax_choice, *common_suffix]
     # The syntax retains all divergent guard contexts. After the containing
     # unit closes, the next unit parser resets unit-local registries; retain a
@@ -520,7 +733,9 @@ def _ast_sequences_equal(left: tuple[object, ...], right: tuple[object, ...]) ->
 
 
 def _make_unit_work_item(guard: GuardID, unit: ParserUnitNode,
-                         continuation: ParserContinuation) -> _UnitParserWorkItem:
+                         continuation: ParserContinuation,
+                         source_arm_path: tuple[SourceArmPathEntry, ...] = (),
+                         ) -> _UnitParserWorkItem:
     body = getattr(unit, "body", ())
     last = body[-1] if isinstance(body, list) and body else None
     if isinstance(last, GuardedSyntaxChoice):
@@ -536,7 +751,7 @@ def _make_unit_work_item(guard: GuardID, unit: ParserUnitNode,
     else:
         phase = SourceUnitBodyPhase.EXECUTION
     return _UnitParserWorkItem(guard, continuation, unit, phase,
-                               continuation.open_construct_stack)
+                               continuation.open_construct_stack, source_arm_path)
 
 
 def _arm_diagnostic(error: GuardedParseError, items: tuple[object, ...],
@@ -590,12 +805,15 @@ def _parse_open_if_elseif_choice(
     items: tuple[object, ...], unit: ParserUnitNode,
     checkpoint: ParserContinuation, arena: GuardArena,
     source_path: str, free_format: bool, inherited_guard: GuardID,
+    dag: SourceTokenDAG,
+    retain_slots: Callable[[FortranParser, GuardID, tuple[SourceArmPathEntry, ...]], None],
+    inherited_arm_path: tuple[SourceArmPathEntry, ...] = (),
     *, allow_open_end: bool = False,
 ) -> tuple[ParserUnitNode, ParserContinuation, tuple[ASTNode, ...]]:
     """Fork a direct unit-body ELSEIF and resume its shared IF tail."""
     choice_index = next((index for index, item in enumerate(items)
                          if isinstance(item, SourceChoice)), None)
-    common_unit = deepcopy(unit)
+    common_unit = unit
     active = _last_unit_elseif_branch(common_unit)
     if active is None:
         raise GuardedParseError("open IF choice has no owning ELSEIF block")
@@ -607,6 +825,8 @@ def _parse_open_if_elseif_choice(
         tokens = _lex_source_tokens(_require_tokens(prefix), source_path, free_format)
         parser.tokens = tokens
         parser.pos = 0
+        _attach_canonical_cursor(
+            parser, prefix, dag, source_path, inherited_guard, inherited_arm_path)
         try:
             parser._continue_if_elseif(if_block, elseif_block)
         except ParseError as error:
@@ -618,12 +838,15 @@ def _parse_open_if_elseif_choice(
         parser._parse_remaining_into_body(_unit_body(common_unit))
         _raise_parser_diagnostics(parser, "statements following IF")
         trailing = tuple(parser.parse()) if parser.peek().kind is not TokenKind.EOF else ()
+        retain_slots(parser, inherited_guard, inherited_arm_path)
         return common_unit, parser.continuation_checkpoint(), trailing
 
     if prefix:
         parser.tokens = _lex_source_tokens(
             _require_tokens(prefix), source_path, free_format)
         parser.pos = 0
+        _attach_canonical_cursor(
+            parser, prefix, dag, source_path, inherited_guard, inherited_arm_path)
         try:
             parser._parse_if_elseif_fragment(elseif_block)
         except ParseError as error:
@@ -642,10 +865,12 @@ def _parse_open_if_elseif_choice(
                 f"{error}") from error
         _raise_parser_diagnostics(parser, "common ELSEIF prefix")
     current = parser.continuation_checkpoint()
+    retain_slots(parser, inherited_guard, inherited_arm_path)
     if choice_index is None:
         if (current.open_construct_stack != ("IF",)
                 or current.if_branch_stack != ("ELSEIF",)):
             raise GuardedParseError("ELSEIF arm did not preserve its IF continuation")
+        retain_slots(parser, inherited_guard, inherited_arm_path)
         return common_unit, current, ()
     if (current.open_construct_stack != ("IF",)
             or current.if_branch_stack != ("ELSEIF",)):
@@ -679,7 +904,9 @@ def _parse_open_if_elseif_choice(
         try:
             branch_unit, branch_checkpoint, branch_trailing = _parse_open_if_elseif_choice(
                 alternative.items, branch_unit, current, arena,
-                source_path, free_format, branch_guard, allow_open_end=True)
+                source_path, free_format, branch_guard, dag, retain_slots,
+                inherited_arm_path + (SourceArmPathEntry(
+                    alternative.arm_id, alternative.guard),), allow_open_end=True)
             branch_active = _last_unit_elseif_branch(branch_unit)
             if branch_active is None:
                 raise GuardedParseError("forked IF arm lost its owning ELSEIF block")
@@ -729,19 +956,23 @@ def _parse_open_if_elseif_choice(
         choice.continuation_key, tuple(alternatives)))
     return _parse_open_if_elseif_choice(
         suffix, common_unit, branch_checkpoints[0], arena,
-        source_path, free_format, inherited_guard, allow_open_end=allow_open_end)
+        source_path, free_format, inherited_guard, dag, retain_slots,
+        inherited_arm_path, allow_open_end=allow_open_end)
 
 
 def _parse_open_if_else_choice(
     items: tuple[object, ...], unit: ParserUnitNode,
     checkpoint: ParserContinuation, arena: GuardArena,
     source_path: str, free_format: bool, inherited_guard: GuardID,
+    dag: SourceTokenDAG,
+    retain_slots: Callable[[FortranParser, GuardID, tuple[SourceArmPathEntry, ...]], None],
+    inherited_arm_path: tuple[SourceArmPathEntry, ...] = (),
     *, allow_open_end: bool = False,
 ) -> tuple[ParserUnitNode, ParserContinuation, tuple[ASTNode, ...]]:
     """Fork a direct unit-body IF's ELSE block and rejoin its END IF tail."""
     choice_index = next((index for index, item in enumerate(items)
                          if isinstance(item, SourceChoice)), None)
-    common_unit = deepcopy(unit)
+    common_unit = unit
     if_block = _last_unit_else_if(common_unit)
     if if_block is None:
         raise GuardedParseError("open IF choice has no owning ELSE block")
@@ -752,6 +983,8 @@ def _parse_open_if_else_choice(
         parser.tokens = _lex_source_tokens(
             _require_tokens(prefix), source_path, free_format)
         parser.pos = 0
+        _attach_canonical_cursor(
+            parser, prefix, dag, source_path, inherited_guard, inherited_arm_path)
         try:
             parser._parse_if_else_fragment(
                 if_block, close_if=not allow_open_end and choice_index is None)
@@ -764,16 +997,19 @@ def _parse_open_if_else_choice(
             if not allow_open_end:
                 raise GuardedParseError(
                     "source ended before the open ELSE/IF construct closed")
+            retain_slots(parser, inherited_guard, inherited_arm_path)
             return common_unit, current, ()
         parser._parse_remaining_into_body(_unit_body(common_unit))
         _raise_parser_diagnostics(parser, "statements following IF")
         trailing = tuple(parser.parse()) if parser.peek().kind is not TokenKind.EOF else ()
+        retain_slots(parser, inherited_guard, inherited_arm_path)
         return common_unit, parser.continuation_checkpoint(), trailing
 
     if (current.open_construct_stack != ("IF",)
             or current.if_branch_stack != ("ELSE",)):
         raise GuardedParseError(
             "IF continuation prefix leaves the direct ELSE body before its choice")
+    retain_slots(parser, inherited_guard, inherited_arm_path)
     choice = items[choice_index]
     assert isinstance(choice, SourceChoice)
     suffix = items[choice_index + 1:]
@@ -792,7 +1028,9 @@ def _parse_open_if_else_choice(
         try:
             branch_unit, branch_checkpoint, branch_trailing = _parse_open_if_else_choice(
                 alternative.items, branch_unit, current, arena,
-                source_path, free_format, branch_guard, allow_open_end=True)
+                source_path, free_format, branch_guard, dag, retain_slots,
+                inherited_arm_path + (SourceArmPathEntry(
+                    alternative.arm_id, alternative.guard),), allow_open_end=True)
             branch_if = _last_unit_else_if(branch_unit)
             if branch_if is None:
                 raise GuardedParseError("forked IF arm lost its owning ELSE block")
@@ -835,19 +1073,23 @@ def _parse_open_if_else_choice(
         choice.continuation_key, tuple(alternatives)))
     return _parse_open_if_else_choice(
         suffix, common_unit, branch_checkpoints[0], arena,
-        source_path, free_format, inherited_guard, allow_open_end=allow_open_end)
+        source_path, free_format, inherited_guard, dag, retain_slots,
+        inherited_arm_path, allow_open_end=allow_open_end)
 
 
 def _parse_open_if_choice(
     items: tuple[object, ...], unit: ParserUnitNode,
     checkpoint: ParserContinuation, arena: GuardArena,
     source_path: str, free_format: bool, inherited_guard: GuardID,
+    dag: SourceTokenDAG,
+    retain_slots: Callable[[FortranParser, GuardID, tuple[SourceArmPathEntry, ...]], None],
+    inherited_arm_path: tuple[SourceArmPathEntry, ...] = (),
     *, allow_open_end: bool = False,
 ) -> tuple[ParserUnitNode, ParserContinuation, tuple[ASTNode, ...]]:
     """Fork a direct unit-body IF's THEN block and rejoin its END IF tail."""
     choice_index = next((index for index, item in enumerate(items)
                          if isinstance(item, SourceChoice)), None)
-    common_unit = deepcopy(unit)
+    common_unit = unit
     if_block = _last_unit_then_if(common_unit)
     if if_block is None:
         raise GuardedParseError("open IF choice has no owning direct THEN block")
@@ -859,6 +1101,8 @@ def _parse_open_if_choice(
         parser.tokens = _lex_source_tokens(
             _require_tokens(prefix), source_path, free_format)
         parser.pos = 0
+        _attach_canonical_cursor(
+            parser, prefix, dag, source_path, inherited_guard, inherited_arm_path)
         try:
             if allow_open_end:
                 parser._parse_if_then_fragment(then_body)
@@ -873,16 +1117,19 @@ def _parse_open_if_choice(
             if not allow_open_end:
                 raise GuardedParseError(
                     "source ended before the open IF construct closed")
+            retain_slots(parser, inherited_guard, inherited_arm_path)
             return common_unit, current, ()
         parser._parse_remaining_into_body(_unit_body(common_unit))
         _raise_parser_diagnostics(parser, "statements following IF")
         trailing = tuple(parser.parse()) if parser.peek().kind is not TokenKind.EOF else ()
+        retain_slots(parser, inherited_guard, inherited_arm_path)
         return common_unit, parser.continuation_checkpoint(), trailing
 
     if (current.open_construct_stack != ("IF",)
             or current.if_branch_stack != ("THEN",)):
         raise GuardedParseError(
             "IF continuation prefix leaves the direct THEN body before its choice")
+    retain_slots(parser, inherited_guard, inherited_arm_path)
     choice = items[choice_index]
     assert isinstance(choice, SourceChoice)
     suffix = items[choice_index + 1:]
@@ -901,7 +1148,9 @@ def _parse_open_if_choice(
         try:
             branch_unit, branch_checkpoint, branch_trailing = _parse_open_if_choice(
                 alternative.items, branch_unit, current, arena,
-                source_path, free_format, branch_guard, allow_open_end=True)
+                source_path, free_format, branch_guard, dag, retain_slots,
+                inherited_arm_path + (SourceArmPathEntry(
+                    alternative.arm_id, alternative.guard),), allow_open_end=True)
             branch_if = _last_unit_then_if(branch_unit)
             if branch_if is None:
                 raise GuardedParseError("forked IF arm lost its owning THEN block")
@@ -944,13 +1193,17 @@ def _parse_open_if_choice(
         choice.continuation_key, tuple(alternatives)))
     return _parse_open_if_choice(
         suffix, common_unit, branch_checkpoints[0], arena,
-        source_path, free_format, inherited_guard, allow_open_end=allow_open_end)
+        source_path, free_format, inherited_guard, dag, retain_slots,
+        inherited_arm_path, allow_open_end=allow_open_end)
 
 
 def _parse_open_do_choice(
     items: tuple[object, ...], unit: ParserUnitNode,
     checkpoint: ParserContinuation, arena: GuardArena,
     source_path: str, free_format: bool, inherited_guard: GuardID,
+    dag: SourceTokenDAG,
+    retain_slots: Callable[[FortranParser, GuardID, tuple[SourceArmPathEntry, ...]], None],
+    inherited_arm_path: tuple[SourceArmPathEntry, ...] = (),
     *, allow_open_end: bool = False,
 ) -> tuple[ParserUnitNode, ParserContinuation, tuple[ASTNode, ...]]:
     """Fork a direct unit-body DO at statement boundaries and rejoin its tail.
@@ -961,7 +1214,7 @@ def _parse_open_do_choice(
     """
     choice_index = next((index for index, item in enumerate(items)
                          if isinstance(item, SourceChoice)), None)
-    common_unit = deepcopy(unit)
+    common_unit = unit
     loop = _last_unit_do_loop(common_unit)
     if loop is None:
         raise GuardedParseError("open DO choice has no owning unit-body loop")
@@ -973,6 +1226,8 @@ def _parse_open_do_choice(
         parser.tokens = _lex_source_tokens(
             _require_tokens(prefix), source_path, free_format)
         parser.pos = 0
+        _attach_canonical_cursor(
+            parser, prefix, dag, source_path, inherited_guard, inherited_arm_path)
         try:
             parser._parse_do_body(loop_body, loop.label, already_open=True)
         except ParseError as error:
@@ -984,16 +1239,19 @@ def _parse_open_do_choice(
             if not allow_open_end:
                 raise GuardedParseError(
                     "source ended before the open DO construct closed")
+            retain_slots(parser, inherited_guard, inherited_arm_path)
             return common_unit, current, ()
         parser._parse_remaining_into_body(_unit_body(common_unit))
         _raise_parser_diagnostics(parser, "statements following DO")
         trailing = tuple(parser.parse()) if parser.peek().kind is not TokenKind.EOF else ()
+        retain_slots(parser, inherited_guard, inherited_arm_path)
         return common_unit, parser.continuation_checkpoint(), trailing
 
     if current.open_construct_stack != ("DO",):
         raise GuardedParseError(
             "DO continuation prefix closes or changes the active construct "
             "before its guarded choice")
+    retain_slots(parser, inherited_guard, inherited_arm_path)
     choice = items[choice_index]
     assert isinstance(choice, SourceChoice)
     suffix = items[choice_index + 1:]
@@ -1012,7 +1270,9 @@ def _parse_open_do_choice(
         try:
             branch_unit, branch_checkpoint, branch_trailing = _parse_open_do_choice(
                 alternative.items, branch_unit, current, arena,
-                source_path, free_format, branch_guard, allow_open_end=True)
+                source_path, free_format, branch_guard, dag, retain_slots,
+                inherited_arm_path + (SourceArmPathEntry(
+                    alternative.arm_id, alternative.guard),), allow_open_end=True)
             branch_loop = _last_unit_do_loop(branch_unit)
             if branch_loop is None:
                 raise GuardedParseError("forked DO arm lost its owning loop")
@@ -1049,7 +1309,8 @@ def _parse_open_do_choice(
         choice.continuation_key, tuple(alternative_nodes)))
     return _parse_open_do_choice(
         suffix, common_unit, branch_checkpoints[0], arena,
-        source_path, free_format, inherited_guard, allow_open_end=allow_open_end)
+        source_path, free_format, inherited_guard, dag, retain_slots,
+        inherited_arm_path, allow_open_end=allow_open_end)
 
 
 def _raise_parser_diagnostics(parser: FortranParser, context: str) -> None:
@@ -1484,7 +1745,15 @@ def _first_item_origin(items: tuple[object, ...]) -> OriginID | None:
 
 
 def _checkpoint_context(checkpoint: ParserContinuation) -> ParserContinuation:
-    return replace(checkpoint, token_position=0, errors=(), diagnostics=())
+    return replace(
+        checkpoint,
+        token_position=0,
+        errors=(),
+        diagnostics=(),
+        native_expression_result_count=0,
+        native_expression_slot_count=0,
+        native_type_selector_slot_count=0,
+    )
 
 
 def _require_tokens(items: tuple[object, ...]) -> tuple[SourceToken, ...]:

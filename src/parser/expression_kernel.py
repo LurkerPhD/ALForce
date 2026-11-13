@@ -1,0 +1,3136 @@
+"""Native step kernel for the expression and primary productions.
+
+The machine owns cursor movement, source branching, and the explicit frame
+stack.  This module owns only grammar transitions and frozen syntax values.
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from typing import cast
+
+from src.hir.semantic_values import GuardID
+from src.hir.source_model import SourceChoice, SourceSyntaxClass, SourceToken
+from src.lexer.lexer import TokenKind, is_defined_operator
+from src.parser.production_cursor import (
+    BranchCursor, CanonicalSourceInput, CanonicalTokenChoice, ReadToken,
+)
+from src.parser.production_machine import (
+    CallProductionEffect,
+    CallSiteID,
+    ContinueProductionEffect,
+    CharacterLengthFrame,
+    CharacterLengthPhase,
+    ExpressionFrame,
+    ExpressionPhase,
+    ExpressionListFrame,
+    ExpressionListPhase,
+    TypeSpecFrame,
+    TypeSpecPhase,
+    LengthValueFrame,
+    LengthValuePhase,
+    LiteralFrame,
+    LiteralPhase,
+    TypeKindFrame,
+    TypeKindPhase,
+    LookaheadID,
+    MachineWorkItem,
+    PrimaryFrame,
+    PrimaryPhase,
+    ProductionFrame,
+    ProductionEffect,
+    ProductionID,
+    ProductionMachine,
+    ParserScopeRef,
+    ProductionPortValue,
+    ReadTokenEffect,
+    ReturnPortID,
+    ReturnValueEffect,
+    ScanLookaheadEffect,
+    SubstringPhase,
+    SyntaxTokenValue,
+)
+from src.parser.production_values import (
+    ActualArgumentProductionResult,
+    ExpressionProductionResult,
+    NamedCharacterKindPrefix,
+    NamedKindSuffix,
+    NoKindSuffix,
+    NumericCharacterKindPrefix,
+    NumericKindSuffix,
+    SyntaxAbsent,
+    SyntaxActualArgumentSequence,
+    SyntaxBuildValue,
+    SyntaxField,
+    SyntaxNameSyntax,
+    SyntaxNode,
+    SyntaxArm,
+    SyntaxChoice,
+    SyntaxScalar,
+    SyntaxSequence,
+    SelectorProductionResult,
+    SelectorResultKind,
+)
+
+
+_PRECEDENCE = {
+    "**": 10,
+    "*": 9,
+    "/": 9,
+    "+": 8,
+    "-": 8,
+    "//": 7,
+    ".EQ.": 6,
+    ".NE.": 6,
+    ".LT.": 6,
+    ".LE.": 6,
+    ".GT.": 6,
+    ".GE.": 6,
+    "==": 6,
+    "/=": 6,
+    "<=": 6,
+    ">=": 6,
+    "<": 6,
+    ">": 6,
+    ".NOT.": 5,
+    ".AND.": 4,
+    ".OR.": 3,
+    ".EQV.": 2,
+    ".NEQV.": 2,
+    "=": 1,
+}
+_LOGICAL_OPERATORS = frozenset({".AND.", ".OR.", ".EQV.", ".NEQV."})
+_COMPARISON_OPERATORS = frozenset({
+    ".EQ.", ".NE.", ".LT.", ".LE.", ".GT.", ".GE.",
+    "==", "/=", "<=", ">=", "<", ">",
+})
+
+
+class ExpressionKernel:
+    """Step the current registered expression/primary frame."""
+
+    def step(self, machine: ProductionMachine, item: MachineWorkItem) -> ProductionEffect:
+        if item.stack is None:
+            raise ValueError("expression kernel cannot step a completed root")
+        frame = machine.stack_table.record(item.stack).frame
+        if type(frame) is ExpressionFrame:
+            return self._step_expression(machine, item, frame)
+        if type(frame) is PrimaryFrame:
+            return self._step_primary(machine, item, frame)
+        if type(frame) is LiteralFrame:
+            return self._step_literal(item, frame)
+        if type(frame) is TypeKindFrame:
+            return self._step_type_kind(machine, item, frame)
+        if type(frame) is LengthValueFrame:
+            return self._step_len_value(machine, item, frame)
+        if type(frame) is CharacterLengthFrame:
+            return self._step_character_length(machine, item, frame)
+        if type(frame) is ExpressionListFrame:
+            return self._step_expression_list(machine, item, frame)
+        if type(frame) is TypeSpecFrame:
+            return self._step_type_spec(machine, item, frame)
+        raise TypeError("expression kernel received an unregistered frame")
+
+    def parse(
+        self,
+        machine: ProductionMachine,
+        cursor: BranchCursor,
+        lexical_scope: ParserScopeRef,
+        active_guard: GuardID,
+        *,
+        stop_at_logical: bool = False,
+        min_precedence: int = 0,
+    ) -> tuple[MachineWorkItem, ...]:
+        """Run one expression root through the same step path used by guarded input."""
+        root = machine.start_expression(
+            cursor, lexical_scope, active_guard,
+            stop_at_logical=stop_at_logical,
+            min_precedence=min_precedence,
+        )
+        completed = machine._drive((root,), lambda item: self.step(machine, item))
+        return self._join_expression_choices(machine, cursor, completed)
+
+    def parse_primary(
+        self,
+        machine: ProductionMachine,
+        cursor: BranchCursor,
+        lexical_scope: ParserScopeRef,
+        active_guard: GuardID,
+        *,
+        stop_at_logical: bool = False,
+        min_precedence: int = 0,
+    ) -> tuple[MachineWorkItem, ...]:
+        """Run one primary production through the registered machine path."""
+        root = machine.start_primary(
+            cursor, lexical_scope, active_guard,
+            stop_at_logical=stop_at_logical,
+            min_precedence=min_precedence,
+        )
+        return machine._drive((root,), lambda item: self.step(machine, item))
+
+    def parse_implied_do(
+        self,
+        machine: ProductionMachine,
+        cursor: BranchCursor,
+        lexical_scope: ParserScopeRef,
+        active_guard: GuardID,
+    ) -> tuple[MachineWorkItem, ...]:
+        """Probe an implied-do using the primary grammar's typed phases."""
+        root = machine.start_primary(
+            cursor, lexical_scope, active_guard, allow_implied_do=True)
+        return machine._drive((root,), lambda item: self.step(machine, item))
+
+    def parse_literal(
+        self,
+        machine: ProductionMachine,
+        cursor: BranchCursor,
+        lexical_scope: ParserScopeRef,
+        active_guard: GuardID,
+    ) -> tuple[MachineWorkItem, ...]:
+        """Run the separately registered literal leaf production."""
+        root = machine.start_literal(cursor, lexical_scope, active_guard)
+        return machine._drive((root,), lambda item: self.step(machine, item))
+
+    def parse_type_kind(
+        self,
+        machine: ProductionMachine,
+        cursor: BranchCursor,
+        lexical_scope: ParserScopeRef,
+        active_guard: GuardID,
+        base_type: str,
+    ) -> tuple[MachineWorkItem, ...]:
+        """Run the type-kind suffix grammar through its registered frame."""
+        root = machine.start_type_kind(
+            cursor, lexical_scope, active_guard, base_type)
+        completed = machine._drive((root,), lambda item: self.step(machine, item))
+        return _join_selector_choices(
+            cursor, completed, active_guard, SelectorResultKind.TYPE_KIND)
+
+    def parse_len_value(
+        self,
+        machine: ProductionMachine,
+        cursor: BranchCursor,
+        lexical_scope: ParserScopeRef,
+        active_guard: GuardID,
+    ) -> tuple[MachineWorkItem, ...]:
+        """Run the CHARACTER length-value production through the same machine."""
+        root = machine.start_len_value(cursor, lexical_scope, active_guard)
+        completed = machine._drive((root,), lambda item: self.step(machine, item))
+        return _join_selector_choices(
+            cursor, completed, active_guard, SelectorResultKind.LENGTH_VALUE)
+
+    def parse_character_length(
+        self,
+        machine: ProductionMachine,
+        cursor: BranchCursor,
+        lexical_scope: ParserScopeRef,
+        active_guard: GuardID,
+    ) -> tuple[MachineWorkItem, ...]:
+        """Run CHARACTER's star/parenthesized selector through the kernel."""
+        root = machine.start_character_length(cursor, lexical_scope, active_guard)
+        completed = machine._drive((root,), lambda item: self.step(machine, item))
+        return _join_selector_choices(
+            cursor, completed, active_guard, SelectorResultKind.CHARACTER_LENGTH)
+
+    def parse_expression_list(
+        self,
+        machine: ProductionMachine,
+        cursor: BranchCursor,
+        lexical_scope: ParserScopeRef,
+        active_guard: GuardID,
+        *,
+        allow_implied_do: bool = False,
+        allow_keywords: bool = False,
+        keyword_offset: int = 0,
+    ) -> tuple[MachineWorkItem, ...]:
+        """Run a list of expression/actual items through typed iterative frames."""
+        root = machine.start_expression_list(
+            cursor, lexical_scope, active_guard,
+            allow_implied_do=allow_implied_do,
+            allow_keywords=allow_keywords,
+            keyword_offset=keyword_offset)
+        return machine._drive((root,), lambda item: self.step(machine, item))
+
+    def _step_len_value(
+        self,
+        machine: ProductionMachine,
+        item: MachineWorkItem,
+        frame: LengthValueFrame,
+    ) -> ProductionEffect:
+        if frame.phase is LengthValuePhase.ENTER:
+            if frame.marker is not None:
+                if (item.last_token is not None
+                        and _read_matches_syntax_token(item.last_token, frame.marker)):
+                    marker = frame.marker
+                    return ReturnValueEffect(SelectorProductionResult(
+                        SelectorResultKind.LENGTH_VALUE,
+                        SyntaxSequence((marker,)), SyntaxAbsent()))
+                return ReadTokenEffect(consume=True)
+            observation = item.cursor.peek()
+            if isinstance(observation, CanonicalTokenChoice):
+                return ReadTokenEffect(consume=False)
+            if observation is None:
+                return ReturnValueEffect(SelectorProductionResult(
+                    SelectorResultKind.LENGTH_VALUE,
+                    SyntaxAbsent(), SyntaxAbsent()))
+            if ((observation.kind is TokenKind.OPERATOR and observation.value == "*")
+                    or (observation.kind is TokenKind.DELIMITER and observation.value == ":")):
+                marker = SyntaxTokenValue.from_read_token(observation)
+                return ContinueProductionEffect(replace(frame, marker=marker))
+            return _call_expression(
+                machine, item, replace(frame, phase=LengthValuePhase.WAIT_EXPRESSION),
+                observation,
+                CallSiteID.CHARACTER_LENGTH_VALUE, False, 0)
+
+        if frame.phase is LengthValuePhase.WAIT_EXPRESSION:
+            if item.last_return is None:
+                return ReadTokenEffect(consume=False)
+            if item.last_return.return_port is not ReturnPortID.SELECTOR_VALUE:
+                raise ValueError("length expression returned through the wrong port")
+            expression = _syntax_return(item.last_return.value)
+            return ReturnValueEffect(SelectorProductionResult(
+                SelectorResultKind.LENGTH_VALUE, expression, expression))
+        raise NotImplementedError(f"length-value phase {frame.phase.value} is not migrated")
+
+    def _step_type_spec(
+        self,
+        machine: ProductionMachine,
+        item: MachineWorkItem,
+        frame: TypeSpecFrame,
+    ) -> ProductionEffect:
+        """Read the R702 type-spec prefix used by an array constructor."""
+        tokens = frame.base_tokens
+        if item.last_token is not None:
+            token = SyntaxTokenValue.from_read_token(item.last_token)
+            if (token.value == ":" and tokens
+                    and tokens[-1].value == ":"):
+                type_tokens = tokens[:-1]
+                if not type_tokens:
+                    return ReturnValueEffect(SyntaxAbsent())
+                return ReturnValueEffect(_array_constructor_type_spec(type_tokens))
+            if token.value == "::":
+                if not tokens:
+                    return ReturnValueEffect(SyntaxAbsent())
+                return ReturnValueEffect(_array_constructor_type_spec(tokens))
+            tokens = (*tokens, token)
+            return ContinueProductionEffect(replace(frame, base_tokens=tokens))
+
+        observation = item.cursor.peek()
+        if isinstance(observation, CanonicalTokenChoice):
+            return ReadTokenEffect(consume=False)
+        if observation is None or observation.kind is TokenKind.EOF:
+            return ReturnValueEffect(SyntaxAbsent())
+        depth = sum(token.value == "(" for token in tokens) - sum(
+            token.value == ")" for token in tokens)
+        if observation.kind is TokenKind.DELIMITER:
+            if observation.value == "]" and depth == 0:
+                return ReturnValueEffect(SyntaxAbsent())
+            if observation.value == "," and depth == 0:
+                return ReturnValueEffect(SyntaxAbsent())
+        return ReadTokenEffect(consume=True)
+
+    def _step_character_length(
+        self,
+        machine: ProductionMachine,
+        item: MachineWorkItem,
+        frame: CharacterLengthFrame,
+    ) -> ProductionEffect:
+        observation = item.cursor.peek()
+        if frame.phase is CharacterLengthPhase.ENTER:
+            if frame.opening is not None:
+                if (item.last_token is not None
+                        and _read_matches_syntax_token(item.last_token, frame.opening)):
+                    return ContinueProductionEffect(
+                        replace(frame, phase=CharacterLengthPhase.PAREN_ITEM))
+                return ReadTokenEffect(consume=True)
+            if frame.star is not None:
+                if (item.last_token is not None
+                        and _read_matches_syntax_token(item.last_token, frame.star)):
+                    return ContinueProductionEffect(
+                        replace(frame, phase=CharacterLengthPhase.STAR_SUFFIX))
+                return ReadTokenEffect(consume=True)
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.OPERATOR
+                    and observation.value == "*"):
+                token = SyntaxTokenValue.from_read_token(observation)
+                return ContinueProductionEffect(replace(
+                    frame, star=token, syntax_items=(token,)))
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.DELIMITER
+                    and observation.value == "("):
+                token = SyntaxTokenValue.from_read_token(observation)
+                return ContinueProductionEffect(replace(
+                    frame, opening=token, syntax_items=(token,)))
+            return _return_character_length(frame)
+
+        if frame.phase is CharacterLengthPhase.STAR_SUFFIX:
+            if type(frame.length_value) is SyntaxTokenValue:
+                if (item.last_token is not None and _read_matches_syntax_token(
+                        item.last_token, cast(SyntaxTokenValue, frame.length_value))):
+                    return _return_character_length(frame)
+                return ReadTokenEffect(consume=True)
+            if isinstance(observation, CanonicalTokenChoice):
+                return ReadTokenEffect(consume=False)
+            if (isinstance(observation, ReadToken)
+                    and observation.kind in (
+                        TokenKind.INTEGER_LIT, TokenKind.IDENTIFIER, TokenKind.KEYWORD)):
+                token = SyntaxTokenValue.from_read_token(observation)
+                return ContinueProductionEffect(replace(
+                    frame, length_value=token,
+                    syntax_items=(*frame.syntax_items, token)))
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.DELIMITER
+                    and observation.value == "("):
+                token = SyntaxTokenValue.from_read_token(observation)
+                return ContinueProductionEffect(replace(
+                    frame, phase=CharacterLengthPhase.ENTER,
+                    opening=token, star_parens=True,
+                    syntax_items=(*frame.syntax_items, token)))
+            return _return_character_length(frame)
+
+        if frame.phase is CharacterLengthPhase.PAREN_ITEM:
+            if frame.closing is not None:
+                if (item.last_token is not None and _read_matches_syntax_token(
+                        item.last_token, frame.closing)):
+                    return _return_character_length(frame)
+                return ReadTokenEffect(consume=True)
+            if isinstance(observation, CanonicalTokenChoice):
+                return ReadTokenEffect(consume=False)
+            if observation is None:
+                return _return_character_length(frame)
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.DELIMITER
+                    and observation.value == ")"):
+                token = SyntaxTokenValue.from_read_token(observation)
+                return ContinueProductionEffect(replace(
+                    frame, phase=CharacterLengthPhase.WAIT_CLOSE,
+                    closing=token, syntax_items=(*frame.syntax_items, token)))
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.DELIMITER
+                    and observation.value == ","):
+                token = SyntaxTokenValue.from_read_token(observation)
+                return ContinueProductionEffect(replace(
+                    frame, phase=CharacterLengthPhase.WAIT_COMMA,
+                    comma=token, syntax_items=(*frame.syntax_items, token)))
+            if (isinstance(observation, ReadToken)
+                    and observation.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)):
+                lookahead = next((result for result in item.lookahead_results
+                                  if result.lookahead is LookaheadID.NAME_FOLLOWED_BY_EQUALS),
+                                 None)
+                if lookahead is None:
+                    return ScanLookaheadEffect(LookaheadID.NAME_FOLLOWED_BY_EQUALS)
+                category = observation.value.upper()
+                if lookahead.value is True and category in ("LEN", "KIND"):
+                    name = SyntaxNameSyntax(SyntaxTokenValue.from_read_token(observation))
+                    return ContinueProductionEffect(replace(
+                        frame, phase=CharacterLengthPhase.WAIT_KEYWORD,
+                        keyword=name, category=category))
+            return _call_len_value(
+                machine, item,
+                replace(frame, category="POSITIONAL"),
+                cast(ReadToken, observation))
+
+        if frame.phase is CharacterLengthPhase.WAIT_KEYWORD:
+            if frame.keyword is None:
+                raise ValueError("character selector keyword state lost its name")
+            if frame.keyword.token is None:
+                raise ValueError("character selector keyword lost its source token")
+            if (item.last_token is not None and _read_matches_syntax_token(
+                    item.last_token, frame.keyword.token)):
+                return ContinueProductionEffect(
+                    replace(frame, phase=CharacterLengthPhase.WAIT_EQUALS))
+            return ReadTokenEffect(consume=True)
+
+        if frame.phase is CharacterLengthPhase.WAIT_EQUALS:
+            if frame.keyword is None or frame.keyword.token is None:
+                raise ValueError("character selector equals state lost its keyword")
+            if frame.equals is not None:
+                if (item.last_token is not None and _read_matches_syntax_token(
+                        item.last_token, frame.equals)):
+                    return ContinueProductionEffect(
+                        replace(frame, phase=CharacterLengthPhase.WAIT_VALUE))
+                return ReadTokenEffect(consume=True)
+            if isinstance(observation, CanonicalTokenChoice):
+                return ReadTokenEffect(consume=False)
+            if observation is None:
+                return _return_character_length(frame)
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.OPERATOR
+                    and observation.value == "="):
+                token = SyntaxTokenValue.from_read_token(observation)
+                return ContinueProductionEffect(replace(
+                    frame, equals=token,
+                    syntax_items=(*frame.syntax_items, frame.keyword.token, token)))
+            return _return_character_length(frame)
+
+        if frame.phase is CharacterLengthPhase.WAIT_VALUE:
+            if item.last_return is not None:
+                if item.last_return.return_port is not ReturnPortID.SELECTOR_VALUE:
+                    raise ValueError("character selector value returned through the wrong port")
+                value = item.last_return.value
+                if type(value) is SelectorProductionResult:
+                    selector_result = cast(SelectorProductionResult, value)
+                    if selector_result.selector is not SelectorResultKind.LENGTH_VALUE:
+                        raise ValueError("character length child returned another selector kind")
+                    child_expression = selector_result.expression
+                    child_syntax = selector_result.syntax
+                elif type(value) is ExpressionProductionResult:
+                    child_expression = cast(ExpressionProductionResult, value).expression
+                    child_syntax = child_expression
+                else:
+                    child_expression = _syntax_return(value)
+                    child_syntax = child_expression
+                updated = replace(
+                    frame,
+                    phase=CharacterLengthPhase.PAREN_AFTER_VALUE,
+                    length_value=(child_expression if frame.category in ("LEN", "POSITIONAL")
+                                  else frame.length_value),
+                    kind_value=(child_expression if frame.category == "KIND"
+                                else frame.kind_value),
+                    syntax_items=(*frame.syntax_items, child_syntax),
+                    category=None, keyword=None, equals=None,
+                )
+                return ContinueProductionEffect(updated)
+            if frame.marker is not None:
+                if (item.last_token is not None and _read_matches_syntax_token(
+                        item.last_token, frame.marker)):
+                    updated = replace(
+                        frame, phase=CharacterLengthPhase.PAREN_AFTER_VALUE,
+                        syntax_items=(*frame.syntax_items, frame.marker),
+                        kind_value=SyntaxAbsent() if frame.category == "KIND"
+                        else frame.kind_value,
+                        category=None, keyword=None, equals=None, marker=None)
+                    return ContinueProductionEffect(updated)
+                return ReadTokenEffect(consume=True)
+            if isinstance(observation, CanonicalTokenChoice):
+                return ReadTokenEffect(consume=False)
+            if observation is None:
+                return _return_character_length(frame)
+            if (frame.category == "KIND" and isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.OPERATOR and observation.value == "*"):
+                token = SyntaxTokenValue.from_read_token(observation)
+                return ContinueProductionEffect(replace(frame, marker=token))
+            if frame.category == "KIND":
+                return _call_expression(
+                    machine, item, replace(frame, phase=CharacterLengthPhase.WAIT_VALUE),
+                    cast(ReadToken, observation), CallSiteID.SELECTOR_EXPRESSION,
+                    False, 0)
+            return _call_len_value(machine, item, frame, cast(ReadToken, observation))
+
+        if frame.phase is CharacterLengthPhase.PAREN_AFTER_VALUE:
+            if isinstance(observation, CanonicalTokenChoice):
+                return ReadTokenEffect(consume=False)
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.DELIMITER
+                    and observation.value == ","):
+                token = SyntaxTokenValue.from_read_token(observation)
+                return ContinueProductionEffect(replace(
+                    frame, phase=CharacterLengthPhase.WAIT_COMMA,
+                    comma=token, syntax_items=(*frame.syntax_items, token)))
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.DELIMITER
+                    and observation.value == ")"):
+                token = SyntaxTokenValue.from_read_token(observation)
+                return ContinueProductionEffect(replace(
+                    frame, phase=CharacterLengthPhase.WAIT_CLOSE,
+                    closing=token, syntax_items=(*frame.syntax_items, token)))
+            return _return_character_length(frame)
+
+        if frame.phase is CharacterLengthPhase.WAIT_COMMA:
+            if frame.comma is None:
+                raise ValueError("character selector comma state lost its token")
+            if (item.last_token is not None and _read_matches_syntax_token(
+                    item.last_token, frame.comma)):
+                return ContinueProductionEffect(replace(
+                    frame, phase=CharacterLengthPhase.PAREN_ITEM, comma=None))
+            return ReadTokenEffect(consume=True)
+
+        if frame.phase is CharacterLengthPhase.WAIT_CLOSE:
+            if frame.closing is None:
+                raise ValueError("character selector close state lost its token")
+            if (item.last_token is not None and _read_matches_syntax_token(
+                    item.last_token, frame.closing)):
+                return _return_character_length(frame)
+            return ReadTokenEffect(consume=True)
+        raise NotImplementedError(
+            f"character-length phase {frame.phase.value} is not migrated")
+
+    def _step_expression_list(
+        self,
+        machine: ProductionMachine,
+        item: MachineWorkItem,
+        frame: ExpressionListFrame,
+    ) -> ProductionEffect:
+        observation = item.cursor.peek()
+
+        def call_item(
+            continuation: ExpressionListFrame,
+            token: ReadToken,
+            *,
+            implied_do: bool = False,
+        ) -> CallProductionEffect:
+            identity = machine.child_identity(
+                item, ProductionID.PARSE_EXPRESSION,
+                CallSiteID.EXPRESSION_LIST_ITEM, token)
+            child = ExpressionFrame(
+                identity, ExpressionPhase.ENTER, False, 0,
+                allow_implied_do=implied_do)
+            return CallProductionEffect(child, identity.return_port, continuation)
+
+        def append_item(
+            current: ExpressionListFrame,
+            expression: SyntaxBuildValue,
+        ) -> ContinueProductionEffect:
+            actual = ActualArgumentProductionResult(
+                expression,
+                current.pending_keyword if current.pending_keyword is not None else SyntaxAbsent(),
+                current.parenthesized,
+            )
+            return ContinueProductionEffect(replace(
+                current, phase=ExpressionListPhase.SEPARATOR,
+                items=(*current.items, actual), pending_keyword=None,
+                expression=None, parenthesized=False, lower=None,
+                range_upper=None, range_step=None, range_colon=None,
+                range_step_colon=None, just_comma=False,
+            ))
+
+        if frame.phase in (ExpressionListPhase.ENTER, ExpressionListPhase.KEYWORD):
+            if observation is None:
+                return ReturnValueEffect(SyntaxActualArgumentSequence(frame.items))
+            if isinstance(observation, CanonicalTokenChoice):
+                return ReadTokenEffect(consume=False)
+            if observation.kind in (TokenKind.EOF, TokenKind.EOL):
+                return ReturnValueEffect(SyntaxActualArgumentSequence(frame.items))
+            if observation.kind is TokenKind.DELIMITER and observation.value in (")", "]", "/)"):
+                return ReturnValueEffect(SyntaxActualArgumentSequence(frame.items))
+            if observation.kind is TokenKind.DELIMITER and observation.value == ",":
+                return ReadTokenEffect(consume=True)
+            if observation.kind is TokenKind.DELIMITER and observation.value == ":":
+                return ContinueProductionEffect(replace(
+                    frame, phase=ExpressionListPhase.WAIT_RANGE_UPPER,
+                    lower=SyntaxAbsent(), range_colon=SyntaxTokenValue.from_read_token(observation),
+                    pending_keyword=SyntaxAbsent(), parenthesized=False,
+                ))
+            if (frame.allow_implied_do and observation.kind is TokenKind.DELIMITER
+                    and observation.value == "("):
+                return call_item(replace(
+                    frame, phase=ExpressionListPhase.WAIT_ITEM,
+                    pending_keyword=SyntaxAbsent(), parenthesized=False,
+                ), observation, implied_do=True)
+            if frame.allow_keywords and observation.kind in (
+                    TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                lookahead = next((result for result in item.lookahead_results
+                                  if result.lookahead is LookaheadID.NAME_FOLLOWED_BY_EQUALS), None)
+                if lookahead is None:
+                    return ScanLookaheadEffect(LookaheadID.NAME_FOLLOWED_BY_EQUALS)
+                if lookahead.value is True:
+                    return ContinueProductionEffect(replace(
+                        frame, phase=ExpressionListPhase.WAIT_KEYWORD_EQUALS,
+                        pending_keyword=SyntaxNameSyntax(
+                            SyntaxTokenValue.from_read_token(observation))))
+            if (observation.kind in (
+                    TokenKind.OPERATOR, TokenKind.IDENTIFIER, TokenKind.KEYWORD,
+                    TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
+                    TokenKind.DOUBLE_LIT, TokenKind.STRING_LIT,
+                    TokenKind.HEX_LIT, TokenKind.OCTAL_LIT, TokenKind.BINARY_LIT)
+                    or observation.kind is TokenKind.DELIMITER
+                    and observation.value in ("(/", "[", "(")):
+                return call_item(replace(
+                    frame, phase=ExpressionListPhase.WAIT_ITEM,
+                    pending_keyword=SyntaxAbsent(),
+                    parenthesized=(observation.kind is TokenKind.DELIMITER
+                                   and observation.value == "("),
+                ), observation)
+            return ReturnValueEffect(SyntaxActualArgumentSequence(frame.items))
+
+        if frame.phase is ExpressionListPhase.WAIT_KEYWORD_EQUALS:
+            if not isinstance(frame.pending_keyword, SyntaxNameSyntax):
+                raise ValueError("expression-list keyword lost its source name")
+            if (item.last_token is None or not _read_matches_syntax_token(
+                    item.last_token, frame.pending_keyword.token)):
+                if isinstance(observation, ReadToken) and _read_matches_syntax_token(
+                        observation, frame.pending_keyword.token):
+                    return ReadTokenEffect(consume=True)
+                return ReturnValueEffect(SyntaxActualArgumentSequence(frame.items))
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.OPERATOR and observation.value == "="):
+                return ContinueProductionEffect(replace(
+                    frame, phase=ExpressionListPhase.WAIT_KEYWORD_VALUE,
+                ))
+            return ReturnValueEffect(SyntaxActualArgumentSequence(frame.items))
+
+        if frame.phase is ExpressionListPhase.WAIT_KEYWORD_VALUE:
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.OPERATOR and observation.value == "="):
+                return ReadTokenEffect(consume=True)
+            if isinstance(observation, ReadToken):
+                return call_item(replace(
+                    frame, phase=ExpressionListPhase.WAIT_ITEM,
+                    parenthesized=(observation.kind is TokenKind.DELIMITER
+                                   and observation.value == "("),
+                ), observation)
+            return ReturnValueEffect(SyntaxActualArgumentSequence(frame.items))
+
+        if frame.phase is ExpressionListPhase.WAIT_ITEM:
+            if item.last_return is None:
+                if isinstance(observation, ReadToken):
+                    return call_item(frame, observation)
+                return ReturnValueEffect(SyntaxActualArgumentSequence(frame.items))
+            if item.last_return.return_port is not ReturnPortID.LIST_ITEM:
+                raise ValueError("expression-list item returned through the wrong port")
+            value = _syntax_return(item.last_return.value)
+            if type(value) is SyntaxAbsent:
+                return ReturnValueEffect(SyntaxActualArgumentSequence(frame.items))
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.DELIMITER
+                    and observation.value == ":"):
+                return ContinueProductionEffect(replace(
+                    frame, phase=ExpressionListPhase.WAIT_RANGE_UPPER,
+                    lower=value, range_colon=SyntaxTokenValue.from_read_token(observation),
+                ))
+            return append_item(frame, value)
+
+        if frame.phase is ExpressionListPhase.WAIT_RANGE_UPPER:
+            if (frame.range_colon is not None
+                    and (item.last_token is None or not _read_matches_syntax_token(
+                        item.last_token, frame.range_colon))):
+                if isinstance(observation, ReadToken) and _read_matches_syntax_token(
+                        observation, frame.range_colon):
+                    return ReadTokenEffect(consume=True)
+            if item.last_return is not None:
+                if item.last_return.return_port is not ReturnPortID.LIST_ITEM:
+                    raise ValueError("range upper bound returned through the wrong port")
+                upper = _syntax_return(item.last_return.value)
+                current = replace(frame, range_upper=upper)
+                observation = item.cursor.peek()
+                if (isinstance(observation, ReadToken)
+                        and observation.kind is TokenKind.DELIMITER
+                        and observation.value == ":"):
+                    return ContinueProductionEffect(replace(
+                        current, phase=ExpressionListPhase.WAIT_RANGE_STEP,
+                        range_step_colon=SyntaxTokenValue.from_read_token(observation),
+                    ))
+                return append_item(current, SyntaxSequence((
+                    current.lower if current.lower is not None else SyntaxAbsent(), upper)))
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.DELIMITER
+                    and observation.value in (",", ")", "]")):
+                return append_item(frame, SyntaxSequence((
+                    frame.lower if frame.lower is not None else SyntaxAbsent(), SyntaxAbsent())))
+            if isinstance(observation, ReadToken):
+                return call_item(frame, observation)
+            return append_item(frame, SyntaxSequence((
+                frame.lower if frame.lower is not None else SyntaxAbsent(), SyntaxAbsent())))
+
+        if frame.phase is ExpressionListPhase.WAIT_RANGE_STEP:
+            if (frame.range_step_colon is not None
+                    and (item.last_token is None or not _read_matches_syntax_token(
+                        item.last_token, frame.range_step_colon))):
+                if isinstance(observation, ReadToken) and _read_matches_syntax_token(
+                        observation, frame.range_step_colon):
+                    return ReadTokenEffect(consume=True)
+            if item.last_return is not None:
+                if item.last_return.return_port is not ReturnPortID.LIST_ITEM:
+                    raise ValueError("range stride returned through the wrong port")
+                step = _syntax_return(item.last_return.value)
+                return append_item(frame, SyntaxSequence((
+                    frame.lower if frame.lower is not None else SyntaxAbsent(), frame.range_upper if frame.range_upper is not None else SyntaxAbsent(), step)))
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.DELIMITER
+                    and observation.value in (",", ")", "]")):
+                return append_item(frame, SyntaxSequence((
+                    frame.lower if frame.lower is not None else SyntaxAbsent(), frame.range_upper if frame.range_upper is not None else SyntaxAbsent(),
+                    SyntaxAbsent())))
+            if isinstance(observation, ReadToken):
+                return call_item(frame, observation)
+            return append_item(frame, SyntaxSequence((
+                frame.lower if frame.lower is not None else SyntaxAbsent(), frame.range_upper if frame.range_upper is not None else SyntaxAbsent(),
+                SyntaxAbsent())))
+
+        if frame.phase is ExpressionListPhase.SEPARATOR:
+            if isinstance(observation, ReadToken) and observation.kind is TokenKind.DELIMITER \
+                    and observation.value == ",":
+                return ContinueProductionEffect(replace(
+                    frame, phase=ExpressionListPhase.ENTER, just_comma=True,
+                ))
+            if isinstance(observation, CanonicalTokenChoice):
+                return ReadTokenEffect(consume=False)
+            return ReturnValueEffect(SyntaxActualArgumentSequence(frame.items))
+
+        raise NotImplementedError(f"expression-list phase {frame.phase.value} is not migrated")
+
+    def _step_type_kind(
+        self, machine: ProductionMachine, item: MachineWorkItem,
+        frame: TypeKindFrame,
+    ) -> ProductionEffect:
+        observation = item.cursor.peek()
+        if frame.phase is TypeKindPhase.ENTER:
+            if frame.opening is not None:
+                if (item.last_token is not None and _read_matches_syntax_token(
+                        item.last_token, frame.opening)):
+                    return ContinueProductionEffect(
+                        replace(frame, phase=TypeKindPhase.WAIT_OPEN))
+                return ReadTokenEffect(consume=True)
+            if frame.star is not None:
+                if (item.last_token is not None and _read_matches_syntax_token(
+                        item.last_token, frame.star)):
+                    return ContinueProductionEffect(
+                        replace(frame, phase=TypeKindPhase.WAIT_STAR_VALUE))
+                return ReadTokenEffect(consume=True)
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.DELIMITER
+                    and observation.value == "("):
+                token = SyntaxTokenValue.from_read_token(observation)
+                return ContinueProductionEffect(replace(
+                    frame, opening=token,
+                    syntax_items=(token,)))
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.OPERATOR
+                    and observation.value == "*"):
+                token = SyntaxTokenValue.from_read_token(observation)
+                return ContinueProductionEffect(replace(
+                    frame, star=token,
+                    syntax_items=(token,)))
+            return self._return_type_kind(frame, SyntaxAbsent())
+
+        if frame.phase is TypeKindPhase.WAIT_OPEN:
+            if frame.opening is None:
+                raise ValueError("type-kind opening delimiter was not consumed")
+            if (isinstance(observation, ReadToken)
+                    and observation.value.casefold() == "kind"
+                    and observation.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)):
+                lookahead = next((result for result in item.lookahead_results
+                                  if result.lookahead is LookaheadID.NAME_FOLLOWED_BY_EQUALS),
+                                 None)
+                if lookahead is None:
+                    return ScanLookaheadEffect(LookaheadID.NAME_FOLLOWED_BY_EQUALS)
+                if lookahead.value is not True:
+                    return self._call_type_kind_selector(machine, item, frame)
+                name = SyntaxNameSyntax(SyntaxTokenValue.from_read_token(observation))
+                token = name.token
+                return ContinueProductionEffect(replace(
+                    frame, phase=TypeKindPhase.WAIT_KEYWORD, keyword=name,
+                    syntax_items=(*frame.syntax_items, token)))
+            return self._call_type_kind_selector(machine, item, frame)
+
+        if frame.phase is TypeKindPhase.WAIT_KEYWORD:
+            if frame.keyword is None:
+                raise ValueError("type-kind keyword state has no keyword")
+            if isinstance(observation, CanonicalTokenChoice):
+                return ReadTokenEffect(consume=False)
+            if (isinstance(observation, ReadToken)
+                    and _read_matches_syntax_token(observation, frame.keyword.token)):
+                return ReadTokenEffect(consume=True)
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.OPERATOR
+                    and observation.value == "="):
+                token = SyntaxTokenValue.from_read_token(observation)
+                return ContinueProductionEffect(replace(
+                    frame, phase=TypeKindPhase.WAIT_EQUALS, equals=token,
+                    syntax_items=(*frame.syntax_items, token)))
+            return self._return_type_kind(frame, SyntaxAbsent())
+
+        if frame.phase is TypeKindPhase.WAIT_EQUALS:
+            if frame.equals is None:
+                raise ValueError("type-kind equals state has no source token")
+            if (item.last_token is not None and _read_matches_syntax_token(
+                    item.last_token, frame.equals)):
+                return ContinueProductionEffect(replace(
+                    frame, phase=TypeKindPhase.SELECTOR))
+            return ReadTokenEffect(consume=True)
+
+        if frame.phase in (TypeKindPhase.SELECTOR, TypeKindPhase.WAIT_SELECTOR_VALUE):
+            if item.last_return is not None:
+                if item.last_return.return_port is not ReturnPortID.SELECTOR_VALUE:
+                    raise ValueError("type-kind expression returned through the wrong port")
+                value = _syntax_return(item.last_return.value)
+                return ContinueProductionEffect(replace(
+                    frame, phase=TypeKindPhase.WAIT_CLOSE, expression=value))
+            return self._call_type_kind_selector(machine, item, frame)
+
+        if frame.phase is TypeKindPhase.WAIT_CLOSE:
+            if frame.closing is not None:
+                if (item.last_token is not None and _read_matches_syntax_token(
+                        item.last_token, frame.closing)):
+                    return self._return_type_kind(
+                        frame, frame.expression if frame.expression is not None
+                        else SyntaxAbsent())
+                return ReadTokenEffect(consume=True)
+            if isinstance(observation, CanonicalTokenChoice):
+                return ReadTokenEffect(consume=False)
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.DELIMITER
+                    and observation.value == ")"):
+                token = SyntaxTokenValue.from_read_token(observation)
+                return ContinueProductionEffect(replace(
+                    frame, closing=token,
+                    syntax_items=(*frame.syntax_items, token)))
+            return self._return_type_kind(
+                replace(frame, phase=TypeKindPhase.RETURN),
+                frame.expression if frame.expression is not None else SyntaxAbsent())
+
+        if frame.phase is TypeKindPhase.WAIT_STAR_VALUE:
+            if type(frame.expression) is SyntaxTokenValue:
+                if (item.last_token is not None and _read_matches_syntax_token(
+                        item.last_token, frame.expression)):
+                    return self._return_type_kind(frame, frame.expression)
+                return ReadTokenEffect(consume=True)
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.INTEGER_LIT):
+                token = SyntaxTokenValue.from_read_token(observation)
+                updated = replace(frame,
+                                  expression=token,
+                                  syntax_items=(*frame.syntax_items, token))
+                return ContinueProductionEffect(updated)
+            return self._return_type_kind(frame, SyntaxAbsent())
+
+        if frame.phase is TypeKindPhase.RETURN:
+            return self._return_type_kind(
+                frame, frame.expression if frame.expression is not None else SyntaxAbsent())
+        raise NotImplementedError(f"type-kind phase {frame.phase.value} is not migrated")
+
+    @staticmethod
+    def _return_type_kind(
+        frame: TypeKindFrame, expression: SyntaxBuildValue,
+    ) -> ReturnValueEffect:
+        return ReturnValueEffect(SelectorProductionResult(
+            SelectorResultKind.TYPE_KIND,
+            SyntaxSequence(frame.syntax_items),
+            expression,
+        ))
+
+    @staticmethod
+    def _call_type_kind_selector(
+        machine: ProductionMachine, item: MachineWorkItem, frame: TypeKindFrame,
+    ) -> ProductionEffect:
+        observation = item.cursor.peek()
+        if isinstance(observation, CanonicalTokenChoice):
+            return ReadTokenEffect(consume=False)
+        if not isinstance(observation, ReadToken):
+            return ReturnValueEffect(SelectorProductionResult(
+                SelectorResultKind.TYPE_KIND,
+                SyntaxSequence(frame.syntax_items), SyntaxAbsent()))
+        identity = machine.child_identity(
+            item, ProductionID.PARSE_EXPRESSION, CallSiteID.TYPE_KIND_SELECTOR,
+            observation)
+        child = ExpressionFrame(
+            identity, ExpressionPhase.ENTER, False, 0)
+        continuation = replace(frame, phase=TypeKindPhase.SELECTOR)
+        return CallProductionEffect(child, identity.return_port, continuation)
+
+    @staticmethod
+    def _join_expression_choices(
+        machine: ProductionMachine,
+        cursor: BranchCursor,
+        completed: tuple[MachineWorkItem, ...],
+    ) -> tuple[MachineWorkItem, ...]:
+        if len(completed) <= 1:
+            return completed
+        source_choices = _canonical_choices(cursor.current.input)
+        for source_choice in source_choices:
+            values: dict[object, tuple[GuardID, SyntaxBuildValue]] = {}
+            compatible = True
+            continuations = []
+            for item in completed:
+                if type(item.result) is not ExpressionProductionResult:
+                    compatible = False
+                    break
+                normalized = item.cursor._normalized()
+                continuation = (normalized.returns.cursor if normalized.returns
+                                else normalized.current)
+                continuations.append(continuation)
+                entries = tuple(path[-1] for path in item.source_paths if path)
+                matches = tuple(entry for entry in entries if any(
+                    entry.arm_id == arm.arm_id for arm in source_choice.alternatives))
+                if len(matches) != 1:
+                    compatible = False
+                    break
+                entry = matches[0]
+                expression_result = cast(ExpressionProductionResult, item.result)
+                values[entry.arm_id] = (
+                    entry.guard, expression_result.expression)
+            if (not compatible
+                    or len(values) != len(source_choice.alternatives)
+                    or len(continuations) != len(completed)
+                    or any(value != continuations[0] for value in continuations[1:])
+                    or any(item.syntax_writes != completed[0].syntax_writes
+                           or item.diagnostics != completed[0].diagnostics
+                           for item in completed[1:])):
+                continue
+            arms = tuple(SyntaxArm(
+                source_arm.arm_id,
+                source_arm.guard,
+                values[source_arm.arm_id][1],
+            ) for source_arm in source_choice.alternatives)
+            choice = SyntaxChoice(
+                source_choice.continuation_key,
+                source_choice.source_guard,
+                arms,
+            )
+            representative = completed[0]
+            normalized_cursor = representative.cursor._normalized()
+            joined = replace(
+                representative,
+                cursor=normalized_cursor,
+                active_guard=source_choice.source_guard,
+                source_paths=tuple(path for item in completed
+                                   for path in item.source_paths),
+                last_token=None,
+                last_return=None,
+                completed=True,
+                result=ExpressionProductionResult(choice),
+            )
+            return (joined,)
+        return completed
+
+    def _step_literal(self, item: MachineWorkItem, frame: LiteralFrame) -> ProductionEffect:
+        if frame.phase is LiteralPhase.ENTER:
+            consumed = item.last_token
+            if consumed is not None and item.cursor.peek() != consumed:
+                if (consumed.kind is TokenKind.OPERATOR
+                        and consumed.value.upper().startswith((".TRUE.", ".FALSE."))):
+                    return ReturnValueEffect(_logical_literal(consumed))
+                if consumed.kind in (
+                        TokenKind.INTEGER_LIT, TokenKind.REAL_LIT, TokenKind.DOUBLE_LIT,
+                        TokenKind.STRING_LIT, TokenKind.HEX_LIT, TokenKind.OCTAL_LIT,
+                        TokenKind.BINARY_LIT, TokenKind.HOLLERITH):
+                    return ReturnValueEffect(_literal(consumed))
+                return ReturnValueEffect(SyntaxAbsent())
+
+            observation = item.cursor.peek()
+            if observation is None:
+                return ReturnValueEffect(SyntaxAbsent())
+            if isinstance(observation, CanonicalTokenChoice):
+                return ReadTokenEffect(consume=False)
+            lookahead = next((result for result in item.lookahead_results
+                              if result.lookahead is LookaheadID.NEXT_TOKEN_KIND), None)
+            if (observation.kind in (TokenKind.IDENTIFIER, TokenKind.INTEGER_LIT)
+                    and observation.value.endswith("_")):
+                if lookahead is None:
+                    return ScanLookaheadEffect(LookaheadID.NEXT_TOKEN_KIND)
+                if lookahead.value is TokenKind.STRING_LIT:
+                    return ContinueProductionEffect(replace(
+                        frame,
+                        phase=LiteralPhase.WAIT_PREFIX,
+                        prefix=SyntaxTokenValue.from_read_token(observation),
+                    ))
+                if observation.kind is TokenKind.IDENTIFIER:
+                    return ReturnValueEffect(SyntaxAbsent())
+            if (observation.kind is TokenKind.OPERATOR
+                    and observation.value.upper().startswith((".TRUE.", ".FALSE."))):
+                return ReadTokenEffect(consume=True)
+            if observation.kind in (
+                    TokenKind.INTEGER_LIT, TokenKind.REAL_LIT, TokenKind.DOUBLE_LIT,
+                    TokenKind.STRING_LIT, TokenKind.HEX_LIT, TokenKind.OCTAL_LIT,
+                    TokenKind.BINARY_LIT, TokenKind.HOLLERITH):
+                return ReadTokenEffect(consume=True)
+            return ReturnValueEffect(SyntaxAbsent())
+
+        if frame.phase is LiteralPhase.WAIT_PREFIX:
+            if frame.prefix is None:
+                raise ValueError("character literal lost its kind prefix")
+            if (item.last_token is not None
+                    and _read_matches_syntax_token(item.last_token, frame.prefix)):
+                return ContinueProductionEffect(replace(
+                    frame, phase=LiteralPhase.WAIT_CHARACTER))
+            observation = item.cursor.peek()
+            if (isinstance(observation, ReadToken)
+                    and _read_matches_syntax_token(observation, frame.prefix)):
+                return ReadTokenEffect(consume=True)
+            return ReturnValueEffect(SyntaxAbsent())
+
+        if frame.phase is LiteralPhase.WAIT_CHARACTER:
+            if frame.prefix is None:
+                raise ValueError("character literal lost its kind prefix")
+            consumed = item.last_token
+            if (consumed is not None and item.cursor.peek() != consumed
+                    and consumed.kind is TokenKind.STRING_LIT):
+                return ReturnValueEffect(_character_prefix_literal(frame.prefix, consumed))
+            observation = item.cursor.peek()
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.STRING_LIT):
+                return ReadTokenEffect(consume=True)
+            return ReturnValueEffect(SyntaxAbsent())
+
+        raise NotImplementedError(f"literal phase {frame.phase.value} is not migrated")
+
+    def _step_expression(
+        self,
+        machine: ProductionMachine,
+        item: MachineWorkItem,
+        frame: ExpressionFrame,
+    ) -> ProductionEffect:
+        if frame.phase is ExpressionPhase.ENTER:
+            observation = item.cursor.peek()
+            if isinstance(observation, CanonicalTokenChoice):
+                return ReadTokenEffect(consume=False)
+            if observation is None:
+                return self._return_expression(frame, SyntaxAbsent())
+            return self._call_primary(machine, item, frame, observation)
+
+        if frame.phase is ExpressionPhase.WAIT_PRIMARY:
+            if item.last_return is None:
+                raise ValueError("expression primary return port is missing")
+            if item.last_return.return_port is not ReturnPortID.EXPRESSION_PRIMARY:
+                raise ValueError("expression resumed through the wrong primary port")
+            if type(item.last_return.value) is SyntaxAbsent:
+                return self._return_expression(frame, item.last_return.value)
+            continuation = replace(
+                frame, phase=ExpressionPhase.OPERATOR,
+                left=_syntax_return(item.last_return.value))
+            return ContinueProductionEffect(continuation)
+
+        if frame.phase is ExpressionPhase.OPERATOR:
+            token = item.last_token
+            if token is not None and item.cursor.peek() != token:
+                if (token.kind is TokenKind.DELIMITER
+                        and token.value in ("%", ".")):
+                    return ContinueProductionEffect(replace(
+                        frame,
+                        phase=ExpressionPhase.WAIT_MEMBER,
+                        suffix=SyntaxTokenValue.from_read_token(token),
+                    ))
+                op = token.value.upper()
+                precedence = _precedence(op)
+                if precedence == 0:
+                    return self._return_expression(
+                        frame, frame.left if frame.left is not None else SyntaxAbsent())
+                continuation = replace(
+                    frame,
+                    phase=ExpressionPhase.WAIT_RHS,
+                    operator=SyntaxTokenValue.from_read_token(token),
+                    right_min_precedence=precedence if op == "**" else precedence + 1,
+                    right_stops_at_comparison=op in _COMPARISON_OPERATORS,
+                )
+                return ContinueProductionEffect(continuation)
+
+            observation = item.cursor.peek()
+            if observation is None:
+                return self._return_expression(
+                    frame, frame.left if frame.left is not None else SyntaxAbsent())
+            if isinstance(observation, CanonicalTokenChoice):
+                return ReadTokenEffect(consume=False)
+            if observation.kind is TokenKind.DELIMITER and observation.value in ("%", "."):
+                return ReadTokenEffect(consume=True)
+            if (observation.kind is TokenKind.DELIMITER
+                    and observation.value == "("):
+                return ContinueProductionEffect(replace(
+                    frame,
+                    phase=ExpressionPhase.WAIT_SUBSTRING,
+                    substring_phase=SubstringPhase.OPEN,
+                    substring_open=SyntaxTokenValue.from_read_token(observation),
+                ))
+            if observation.kind is not TokenKind.OPERATOR:
+                return self._return_expression(
+                    frame, frame.left if frame.left is not None else SyntaxAbsent())
+            op = observation.value.upper()
+            precedence = _precedence(op)
+            if precedence < frame.min_precedence or precedence == 0:
+                return self._return_expression(
+                    frame, frame.left if frame.left is not None else SyntaxAbsent())
+            if frame.stop_at_logical and op in _LOGICAL_OPERATORS:
+                return self._return_expression(
+                    frame, frame.left if frame.left is not None else SyntaxAbsent())
+            return ReadTokenEffect(consume=True)
+
+        if frame.phase is ExpressionPhase.WAIT_MEMBER:
+            if frame.left is None or frame.suffix is None:
+                raise ValueError("member suffix continuation is incomplete")
+            if frame.member_name is not None:
+                if (item.last_token is None
+                        or not _read_matches_syntax_token(
+                            item.last_token, frame.member_name)):
+                    observation = item.cursor.peek()
+                    if (isinstance(observation, ReadToken)
+                            and _read_matches_syntax_token(
+                                observation, frame.member_name)):
+                        return ReadTokenEffect(consume=True)
+                    return self._return_expression(frame, frame.left)
+                observation = item.cursor.peek()
+                if (isinstance(observation, ReadToken)
+                        and observation.kind is TokenKind.DELIMITER
+                        and observation.value == "("):
+                    opening = SyntaxTokenValue.from_read_token(observation)
+                    return ContinueProductionEffect(replace(
+                        frame,
+                        phase=ExpressionPhase.WAIT_MEMBER_ARGUMENT,
+                        member_open=opening,
+                        member_punctuation=(opening,),
+                    ))
+                member = _member_access(frame.left, frame.suffix, frame.member_name)
+                return ContinueProductionEffect(replace(
+                    frame, phase=ExpressionPhase.OPERATOR, left=member,
+                    suffix=None, member_name=None,
+                ))
+            observation = item.cursor.peek()
+            if (isinstance(observation, ReadToken)
+                    and observation.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)):
+                continuation = replace(
+                    frame,
+                    member_name=SyntaxTokenValue.from_read_token(observation),
+                )
+                return ContinueProductionEffect(continuation)
+            return self._return_expression(frame, frame.left)
+
+        if frame.phase is ExpressionPhase.WAIT_MEMBER_ARGUMENT:
+            if frame.left is None or frame.member_name is None or frame.member_open is None:
+                raise ValueError("member argument list lost its target or delimiters")
+            observation = item.cursor.peek()
+            if not frame.member_punctuation:
+                raise ValueError("member argument list lost its current delimiter")
+            if (item.last_token is None
+                    or not _read_matches_syntax_token(
+                        item.last_token, frame.member_punctuation[-1])):
+                if (isinstance(observation, ReadToken)
+                        and _read_matches_syntax_token(
+                            observation, frame.member_punctuation[-1])):
+                    return ReadTokenEffect(consume=True)
+            if observation is None:
+                return self._return_expression(frame, frame.left)
+            if isinstance(observation, CanonicalTokenChoice):
+                return ReadTokenEffect(consume=False)
+            if observation.kind is TokenKind.DELIMITER and observation.value == ")":
+                return ContinueProductionEffect(replace(
+                    frame,
+                    phase=ExpressionPhase.WAIT_MEMBER_CLOSE,
+                    member_close=SyntaxTokenValue.from_read_token(observation),
+                    member_punctuation=frame.member_punctuation + (
+                        SyntaxTokenValue.from_read_token(observation),),
+                ))
+            if observation.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                lookahead = next((result for result in item.lookahead_results
+                                  if result.lookahead is LookaheadID.NAME_FOLLOWED_BY_EQUALS), None)
+                if lookahead is None:
+                    return ScanLookaheadEffect(LookaheadID.NAME_FOLLOWED_BY_EQUALS)
+                if lookahead.value is True:
+                    return ContinueProductionEffect(replace(
+                        frame,
+                        phase=ExpressionPhase.WAIT_MEMBER_KEYWORD_EQUALS,
+                        member_pending_keyword=SyntaxNameSyntax(
+                            SyntaxTokenValue.from_read_token(observation)),
+                    ))
+            return _call_expression(
+                machine, item, replace(
+                    frame,
+                    phase=ExpressionPhase.WAIT_MEMBER_EXPRESSION,
+                    member_pending_keyword=SyntaxAbsent(),
+                    member_parenthesized=(observation.kind is TokenKind.DELIMITER
+                                          and observation.value == "("),
+                ),
+                observation, CallSiteID.EXPRESSION_MEMBER, False, 0,
+            )
+
+        if frame.phase is ExpressionPhase.WAIT_MEMBER_KEYWORD_EQUALS:
+            if not isinstance(frame.member_pending_keyword, SyntaxNameSyntax):
+                raise ValueError("member keyword association lost its name")
+            keyword = frame.member_pending_keyword.token
+            if item.last_token is None or not _read_matches_syntax_token(item.last_token, keyword):
+                observation = item.cursor.peek()
+                if isinstance(observation, ReadToken) and _read_matches_syntax_token(observation, keyword):
+                    return ReadTokenEffect(consume=True)
+                return self._return_expression(
+                    frame, frame.left if frame.left is not None else SyntaxAbsent())
+            observation = item.cursor.peek()
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.OPERATOR
+                    and observation.value == "="):
+                equals = SyntaxTokenValue.from_read_token(observation)
+                return ContinueProductionEffect(replace(
+                    frame,
+                    phase=ExpressionPhase.WAIT_MEMBER_EXPRESSION,
+                    member_punctuation=frame.member_punctuation + (keyword, equals),
+                    member_parenthesized=False,
+                    member_equal_pending=True,
+                ))
+            return self._return_expression(
+                frame, frame.left if frame.left is not None else SyntaxAbsent())
+
+        if frame.phase is ExpressionPhase.WAIT_MEMBER_EXPRESSION:
+            if frame.member_equal_pending:
+                expected_equal = frame.member_punctuation[-1]
+                if (item.last_token is None
+                        or not _read_matches_syntax_token(item.last_token, expected_equal)):
+                    observation = item.cursor.peek()
+                    if (isinstance(observation, ReadToken)
+                            and _read_matches_syntax_token(observation, expected_equal)):
+                        return ReadTokenEffect(consume=True)
+                    return self._return_expression(
+                        frame, frame.left if frame.left is not None else SyntaxAbsent())
+                frame = replace(frame, member_equal_pending=False)
+            if item.last_return is not None:
+                if item.last_return.return_port is not ReturnPortID.MEMBER_SUFFIX:
+                    raise ValueError("member argument returned through the wrong port")
+                value = _syntax_return(item.last_return.value)
+                keyword_arg = frame.member_pending_keyword
+                actual = ActualArgumentProductionResult(
+                    value, keyword_arg if keyword_arg is not None else SyntaxAbsent(),
+                    frame.member_parenthesized,
+                )
+                if isinstance(keyword_arg, SyntaxNameSyntax):
+                    arguments = frame.member_arguments + (actual,)
+                    indices = frame.member_indices
+                else:
+                    arguments = frame.member_arguments
+                    indices = frame.member_indices + (value,)
+                return ContinueProductionEffect(replace(
+                    frame,
+                    phase=ExpressionPhase.WAIT_MEMBER_SEPARATOR,
+                    member_arguments=arguments,
+                    member_indices=indices,
+                    member_pending_keyword=None,
+                    member_parenthesized=False,
+                ))
+            observation = item.cursor.peek()
+            if observation is None or isinstance(observation, CanonicalTokenChoice):
+                return ReadTokenEffect(consume=False)
+            return _call_expression(
+                machine, item, frame, observation,
+                CallSiteID.EXPRESSION_MEMBER, False, 0,
+            )
+
+        if frame.phase is ExpressionPhase.WAIT_MEMBER_SEPARATOR:
+            observation = item.cursor.peek()
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.DELIMITER
+                    and observation.value == ","):
+                comma = SyntaxTokenValue.from_read_token(observation)
+                return ContinueProductionEffect(replace(
+                    frame,
+                    phase=ExpressionPhase.WAIT_MEMBER_ARGUMENT,
+                    member_punctuation=frame.member_punctuation + (comma,),
+                ))
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.DELIMITER
+                    and observation.value == ")"):
+                return ContinueProductionEffect(replace(
+                    frame,
+                    phase=ExpressionPhase.WAIT_MEMBER_CLOSE,
+                    member_close=SyntaxTokenValue.from_read_token(observation),
+                    member_punctuation=frame.member_punctuation + (
+                        SyntaxTokenValue.from_read_token(observation),),
+                ))
+            return self._return_expression(
+                frame, frame.left if frame.left is not None else SyntaxAbsent())
+
+        if frame.phase is ExpressionPhase.WAIT_MEMBER_CLOSE:
+            if (frame.left is None or frame.suffix is None or frame.member_name is None
+                    or frame.member_close is None):
+                raise ValueError("member suffix close lost its source fields")
+            if (item.last_token is not None
+                    and _read_matches_syntax_token(item.last_token, frame.member_close)):
+                keyword_args = (SyntaxActualArgumentSequence(frame.member_arguments)
+                                if frame.member_arguments else SyntaxAbsent())
+                node = _node(
+                    SourceSyntaxClass.MEMBERARRAYREF,
+                    (SyntaxField("target", frame.left),
+                     SyntaxField("member", SyntaxNameSyntax(frame.member_name)),
+                     SyntaxField("indices", SyntaxSequence(frame.member_indices)),
+                     SyntaxField("keyword_args", keyword_args)),
+                    frame.left, *frame.member_indices,
+                    *(actual.expression for actual in frame.member_arguments),
+                    tokens=(frame.suffix, frame.member_name, *frame.member_punctuation),
+                )
+                return ContinueProductionEffect(replace(
+                    frame, phase=ExpressionPhase.OPERATOR, left=node,
+                    suffix=None, member_name=None, member_open=None, member_close=None,
+                    member_punctuation=(), member_pending_keyword=None,
+                    member_arguments=(), member_indices=(),
+                ))
+            return ReadTokenEffect(consume=True)
+
+        if frame.phase is ExpressionPhase.WAIT_SUBSTRING:
+            if frame.left is None or frame.substring_phase is None:
+                raise ValueError("substring suffix continuation is incomplete")
+            if frame.substring_phase is SubstringPhase.OPEN:
+                if frame.substring_open is None:
+                    raise ValueError("substring suffix lost its opening delimiter")
+                if (item.last_token is not None
+                        and _read_matches_syntax_token(item.last_token, frame.substring_open)):
+                    return ContinueProductionEffect(replace(
+                        frame, substring_phase=SubstringPhase.START))
+                return ReadTokenEffect(consume=True)
+
+            if frame.substring_phase is SubstringPhase.START:
+                if item.last_return is not None:
+                    if item.last_return.return_port is not ReturnPortID.SUBSTRING_SUFFIX:
+                        raise ValueError("substring start returned through the wrong port")
+                    return ContinueProductionEffect(replace(
+                        frame, substring_start=_syntax_return(item.last_return.value),
+                        substring_phase=SubstringPhase.COLON,
+                    ))
+                observation = item.cursor.peek()
+                if observation is None:
+                    return ReturnValueEffect(SyntaxAbsent())
+                if isinstance(observation, CanonicalTokenChoice):
+                    return ReadTokenEffect(consume=False)
+                if observation.kind is TokenKind.DELIMITER and observation.value == ":":
+                    return ContinueProductionEffect(replace(
+                        frame, substring_start=SyntaxAbsent(),
+                        substring_phase=SubstringPhase.COLON,
+                    ))
+                return _call_expression(
+                    machine, item, frame, observation,
+                    CallSiteID.EXPRESSION_SUBSTRING, False, 0,
+                )
+
+            if frame.substring_phase is SubstringPhase.COLON:
+                if frame.substring_colon is None:
+                    observation = item.cursor.peek()
+                    if (isinstance(observation, ReadToken)
+                            and observation.kind is TokenKind.DELIMITER
+                            and observation.value == ":"):
+                        return ContinueProductionEffect(replace(
+                            frame,
+                            substring_colon=SyntaxTokenValue.from_read_token(observation),
+                        ))
+                    return ReturnValueEffect(SyntaxAbsent())
+                if (item.last_token is not None
+                        and _read_matches_syntax_token(
+                            item.last_token, frame.substring_colon)):
+                    return ContinueProductionEffect(replace(
+                        frame, substring_phase=SubstringPhase.END))
+                return ReadTokenEffect(consume=True)
+
+            if frame.substring_phase is SubstringPhase.END:
+                if item.last_return is not None:
+                    if item.last_return.return_port is not ReturnPortID.SUBSTRING_SUFFIX:
+                        raise ValueError("substring end returned through the wrong port")
+                    return ContinueProductionEffect(replace(
+                        frame, substring_end=_syntax_return(item.last_return.value),
+                        substring_phase=SubstringPhase.CLOSE,
+                    ))
+                observation = item.cursor.peek()
+                if observation is None:
+                    return ReturnValueEffect(SyntaxAbsent())
+                if isinstance(observation, CanonicalTokenChoice):
+                    return ReadTokenEffect(consume=False)
+                if observation.kind is TokenKind.DELIMITER and observation.value == ")":
+                    return ContinueProductionEffect(replace(
+                        frame, substring_end=SyntaxAbsent(),
+                        substring_phase=SubstringPhase.CLOSE,
+                        substring_close=SyntaxTokenValue.from_read_token(observation),
+                    ))
+                return _call_expression(
+                    machine, item, frame, observation,
+                    CallSiteID.EXPRESSION_SUBSTRING, False, 0,
+                )
+
+            if frame.substring_phase is SubstringPhase.CLOSE:
+                if frame.substring_close is None:
+                    observation = item.cursor.peek()
+                    if (isinstance(observation, ReadToken)
+                            and observation.kind is TokenKind.DELIMITER
+                            and observation.value == ")"):
+                        return ContinueProductionEffect(replace(
+                            frame,
+                            substring_close=SyntaxTokenValue.from_read_token(observation),
+                        ))
+                    return ReturnValueEffect(SyntaxAbsent())
+                if (item.last_token is not None
+                        and _read_matches_syntax_token(
+                            item.last_token, frame.substring_close)):
+                    if frame.substring_open is None or frame.substring_colon is None:
+                        raise ValueError("substring node lost its source punctuation")
+                    start = (frame.substring_start if frame.substring_start is not None
+                             else SyntaxAbsent())
+                    end = (frame.substring_end if frame.substring_end is not None
+                           else SyntaxAbsent())
+                    node = _node(
+                        SourceSyntaxClass.SUBSTRINGREF,
+                        (SyntaxField("target", frame.left),
+                         SyntaxField("start", start),
+                         SyntaxField("end", end)),
+                        frame.left, start, end,
+                        tokens=(frame.substring_open, frame.substring_colon,
+                                frame.substring_close),
+                    )
+                    return ContinueProductionEffect(replace(
+                        frame,
+                        phase=ExpressionPhase.OPERATOR,
+                        left=node,
+                        substring_phase=None,
+                        substring_open=None,
+                        substring_colon=None,
+                        substring_close=None,
+                        substring_start=None,
+                        substring_end=None,
+                    ))
+                return ReadTokenEffect(consume=True)
+
+        if frame.phase is ExpressionPhase.WAIT_RHS:
+            if item.last_return is not None:
+                if item.last_return.return_port is not ReturnPortID.EXPRESSION_RHS:
+                    raise ValueError("expression resumed through the wrong RHS port")
+                if frame.left is None or frame.operator is None:
+                    raise ValueError("binary expression continuation is incomplete")
+                right = _syntax_return(item.last_return.value)
+                node = _node(
+                    SourceSyntaxClass.BINARYOP,
+                    (SyntaxField("op", SyntaxScalar(frame.operator.value.upper())),
+                     SyntaxField("left", frame.left),
+                     SyntaxField("right", right)),
+                    frame.left, right, tokens=(frame.operator,),
+                )
+                return ContinueProductionEffect(replace(
+                    frame, phase=ExpressionPhase.OPERATOR,
+                    left=node, operator=None, right_min_precedence=0,
+                    right_stops_at_comparison=False,
+                ))
+            observation = item.cursor.peek()
+            if observation is None:
+                return self._return_expression(
+                    frame, frame.left if frame.left is not None else SyntaxAbsent())
+            if isinstance(observation, CanonicalTokenChoice):
+                return ReadTokenEffect(consume=False)
+            return _call_expression(
+                machine, item, frame, observation,
+                CallSiteID.EXPRESSION_RHS,
+                frame.right_stops_at_comparison,
+                frame.right_min_precedence,
+            )
+
+        if frame.phase is ExpressionPhase.RETURN:
+            return self._return_expression(
+                frame, frame.left if frame.left is not None else SyntaxAbsent())
+        raise NotImplementedError(f"expression phase {frame.phase.value} is not migrated")
+
+    def _step_primary(
+        self,
+        machine: ProductionMachine,
+        item: MachineWorkItem,
+        frame: PrimaryFrame,
+    ) -> ProductionEffect:
+        if frame.phase is PrimaryPhase.ENTER:
+            consumed = item.last_token
+            if consumed is not None and item.cursor.peek() != consumed:
+                return self._primary_from_token(machine, item, frame, consumed)
+            observation = item.cursor.peek()
+            if observation is None:
+                return ReturnValueEffect(SyntaxAbsent())
+            if isinstance(observation, CanonicalTokenChoice):
+                return ReadTokenEffect(consume=False)
+            if (observation.kind in (
+                    TokenKind.INTEGER_LIT, TokenKind.REAL_LIT, TokenKind.DOUBLE_LIT,
+                    TokenKind.STRING_LIT, TokenKind.HEX_LIT, TokenKind.OCTAL_LIT,
+                    TokenKind.BINARY_LIT, TokenKind.HOLLERITH)
+                    or (observation.kind is TokenKind.OPERATOR
+                        and observation.value.upper().startswith((".TRUE.", ".FALSE.")))):
+                return _call_literal(machine, item, frame, observation)
+            if (observation.kind in (TokenKind.IDENTIFIER, TokenKind.INTEGER_LIT)
+                    and observation.value.endswith("_")):
+                lookahead = next((result for result in item.lookahead_results
+                                  if result.lookahead is LookaheadID.NEXT_TOKEN_KIND), None)
+                if not frame.literal_prefix_checked and lookahead is None:
+                    return ScanLookaheadEffect(LookaheadID.NEXT_TOKEN_KIND)
+                if lookahead is not None and lookahead.value is TokenKind.STRING_LIT:
+                    return _call_literal(machine, item, frame, observation)
+                if observation.kind is TokenKind.INTEGER_LIT:
+                    return _call_literal(machine, item, frame, observation)
+                if not frame.literal_prefix_checked:
+                    return ContinueProductionEffect(replace(
+                        frame, literal_prefix_checked=True))
+            return ReadTokenEffect(consume=True)
+
+        if frame.phase is PrimaryPhase.WAIT_LITERAL:
+            if item.last_return is None:
+                raise ValueError("literal child returned no typed result")
+            if item.last_return.return_port is not ReturnPortID.EXPRESSION_PRIMARY:
+                raise ValueError("literal child returned through the wrong primary port")
+            return ReturnValueEffect(_syntax_return(item.last_return.value))
+
+        if frame.phase is PrimaryPhase.WAIT_PAREN_EXPRESSION:
+            if frame.expression is None:
+                if item.last_return is not None:
+                    if item.last_return.return_port is not ReturnPortID.PAREN_EXPRESSION:
+                        raise ValueError("parenthesized expression returned on the wrong port")
+                    return ContinueProductionEffect(replace(
+                        frame, expression=_syntax_return(item.last_return.value)))
+                observation = item.cursor.peek()
+                if observation is None:
+                    return ReturnValueEffect(SyntaxAbsent())
+                if isinstance(observation, CanonicalTokenChoice):
+                    return ReadTokenEffect(consume=False)
+                return _call_expression(
+                    machine, item, frame, observation,
+                    CallSiteID.PRIMARY_PAREN_CONTENT,
+                    frame.stop_at_logical, 0,
+                )
+            consumed = item.last_token
+            if (consumed is not None and item.cursor.peek() != consumed
+                    and consumed.kind is TokenKind.DELIMITER
+                    and consumed.value == ")"):
+                return ContinueProductionEffect(replace(
+                    frame, phase=PrimaryPhase.RETURN,
+                    expression=_parenthesized(
+                        frame.expression, frame.introducer, frame.closing)))
+            if (consumed is not None and item.cursor.peek() != consumed
+                    and consumed.kind is TokenKind.DELIMITER
+                    and consumed.value == ","):
+                if _inside_array_constructor_item(machine, item):
+                    return ContinueProductionEffect(replace(
+                        frame,
+                        phase=PrimaryPhase.WAIT_IMPLIED_DO_CONTROL,
+                        separator=SyntaxTokenValue.from_read_token(consumed),
+                        implied_do_tokens=(SyntaxTokenValue.from_read_token(consumed),),
+                        implied_do_separator_consumed=False,
+                        implied_do_body=(frame.expression if frame.expression is not None
+                                         else SyntaxAbsent(),),
+                    ))
+                return ContinueProductionEffect(replace(
+                    frame, phase=PrimaryPhase.WAIT_COMPLEX_IMAGINARY))
+            observation = item.cursor.peek()
+            if observation is None:
+                return ReturnValueEffect(frame.expression)
+            if isinstance(observation, CanonicalTokenChoice):
+                return ReadTokenEffect(consume=False)
+            if observation.kind is TokenKind.DELIMITER and observation.value == ")":
+                if frame.closing is None:
+                    return ContinueProductionEffect(replace(
+                        frame, closing=SyntaxTokenValue.from_read_token(observation)))
+                return ReadTokenEffect(consume=True)
+            if observation.kind is TokenKind.DELIMITER and observation.value == ",":
+                if _inside_array_constructor_item(machine, item):
+                    return ContinueProductionEffect(replace(
+                        frame,
+                        phase=PrimaryPhase.WAIT_IMPLIED_DO_CONTROL,
+                        separator=SyntaxTokenValue.from_read_token(observation),
+                        implied_do_tokens=(SyntaxTokenValue.from_read_token(observation),),
+                        implied_do_separator_consumed=False,
+                        implied_do_body=(frame.expression if frame.expression is not None
+                                         else SyntaxAbsent(),),
+                    ))
+                return ContinueProductionEffect(replace(
+                    frame, phase=PrimaryPhase.WAIT_COMPLEX_IMAGINARY,
+                    separator=SyntaxTokenValue.from_read_token(observation),
+                ))
+            return ReturnValueEffect(frame.expression)
+
+        if frame.phase is PrimaryPhase.WAIT_IMPLIED_DO_CONTROL:
+            if frame.separator is None:
+                raise ValueError("implied-do parser lost its control separator")
+            if not frame.implied_do_separator_consumed:
+                if (item.last_token is not None
+                        and _read_matches_syntax_token(item.last_token, frame.separator)):
+                    return ContinueProductionEffect(replace(
+                        frame, implied_do_separator_consumed=True))
+                observation = item.cursor.peek()
+                if isinstance(observation, ReadToken) and _read_matches_syntax_token(
+                        observation, frame.separator):
+                    return ReadTokenEffect(consume=True)
+                return ReturnValueEffect(SyntaxAbsent())
+            lookahead = next((result for result in item.lookahead_results
+                              if result.lookahead is LookaheadID.IMPLIED_DO_CONTROL), None)
+            if lookahead is None:
+                return ScanLookaheadEffect(LookaheadID.IMPLIED_DO_CONTROL)
+            if lookahead.value is not True:
+                return ContinueProductionEffect(replace(
+                    frame,
+                    phase=PrimaryPhase.WAIT_IMPLIED_DO_BODY_ITEM,
+                    separator=None,
+                    implied_do_separator_consumed=False,
+                ))
+            observation = item.cursor.peek()
+            if (not isinstance(observation, ReadToken)
+                    or observation.kind not in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)):
+                return ReturnValueEffect(SyntaxAbsent())
+            return ContinueProductionEffect(replace(
+                frame,
+                phase=PrimaryPhase.WAIT_IMPLIED_DO_EQUALS,
+                implied_do_var=SyntaxNameSyntax(
+                    SyntaxTokenValue.from_read_token(observation)),
+                separator=None,
+                implied_do_separator_consumed=False,
+            ))
+
+        if frame.phase is PrimaryPhase.WAIT_IMPLIED_DO_BODY_ITEM:
+            if item.last_return is not None:
+                if item.last_return.return_port is not ReturnPortID.LIST_ITEM:
+                    raise ValueError("implied-do body item returned through the wrong port")
+                return ContinueProductionEffect(replace(
+                    frame,
+                    phase=PrimaryPhase.WAIT_IMPLIED_DO_BODY_SEPARATOR,
+                    implied_do_body=frame.implied_do_body + (
+                        _syntax_return(item.last_return.value),),
+                ))
+            observation = item.cursor.peek()
+            if observation is None or isinstance(observation, CanonicalTokenChoice):
+                return ReadTokenEffect(consume=False)
+            return _call_expression(
+                machine, item, frame, observation,
+                CallSiteID.IMPLIED_DO_BODY_ITEM, False, 0,
+            )
+
+        if frame.phase is PrimaryPhase.WAIT_IMPLIED_DO_BODY_SEPARATOR:
+            observation = item.cursor.peek()
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.DELIMITER
+                    and observation.value == ","):
+                comma = SyntaxTokenValue.from_read_token(observation)
+                return ContinueProductionEffect(replace(
+                    frame,
+                    phase=PrimaryPhase.WAIT_IMPLIED_DO_CONTROL,
+                    separator=comma,
+                    implied_do_tokens=frame.implied_do_tokens + (comma,),
+                    implied_do_separator_consumed=False,
+                ))
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.DELIMITER
+                    and observation.value == ")"
+                    and len(frame.implied_do_body) == 2):
+                return ContinueProductionEffect(replace(
+                    frame,
+                    phase=PrimaryPhase.WAIT_IMPLIED_DO_COMPLEX_CLOSE,
+                    closing=SyntaxTokenValue.from_read_token(observation),
+                ))
+            return ReturnValueEffect(SyntaxAbsent())
+
+        if frame.phase is PrimaryPhase.WAIT_IMPLIED_DO_COMPLEX_CLOSE:
+            if frame.closing is None or frame.introducer is None or not frame.implied_do_tokens:
+                raise ValueError("complex list fallback lost its source delimiters")
+            if (item.last_token is not None
+                    and _read_matches_syntax_token(item.last_token, frame.closing)):
+                return ReturnValueEffect(_complex_literal(
+                    frame.implied_do_body[0], frame.implied_do_body[1],
+                    frame.introducer, frame.implied_do_tokens[0], frame.closing,
+                ))
+            return ReadTokenEffect(consume=True)
+
+        if frame.phase is PrimaryPhase.WAIT_IMPLIED_DO_EQUALS:
+            if frame.implied_do_var is None:
+                raise ValueError("implied-do control lost its variable name")
+            name = frame.implied_do_var.token
+            consumed = item.last_token
+            if consumed is None or not _read_matches_syntax_token(consumed, name):
+                observation = item.cursor.peek()
+                if isinstance(observation, ReadToken) and _read_matches_syntax_token(observation, name):
+                    return ReadTokenEffect(consume=True)
+                return ReturnValueEffect(SyntaxAbsent())
+            observation = item.cursor.peek()
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.OPERATOR
+                    and observation.value == "="):
+                equals = SyntaxTokenValue.from_read_token(observation)
+                return ContinueProductionEffect(replace(
+                    frame,
+                    phase=PrimaryPhase.WAIT_IMPLIED_DO_START,
+                    implied_do_tokens=frame.implied_do_tokens + (equals,),
+                    implied_do_equals_pending=True,
+                ))
+            return ReturnValueEffect(SyntaxAbsent())
+
+        if frame.phase is PrimaryPhase.WAIT_IMPLIED_DO_START:
+            if frame.implied_do_equals_pending:
+                expected_equals = frame.implied_do_tokens[-1]
+                if (item.last_token is None
+                        or not _read_matches_syntax_token(item.last_token, expected_equals)):
+                    observation = item.cursor.peek()
+                    if (isinstance(observation, ReadToken)
+                            and _read_matches_syntax_token(observation, expected_equals)):
+                        return ReadTokenEffect(consume=True)
+                    return ReturnValueEffect(SyntaxAbsent())
+                return ContinueProductionEffect(replace(
+                    frame, implied_do_equals_pending=False))
+            if frame.implied_do_start is None:
+                if item.last_return is not None:
+                    if item.last_return.return_port is not ReturnPortID.SELECTOR_VALUE:
+                        raise ValueError("implied-do start returned through the wrong port")
+                    return ContinueProductionEffect(replace(
+                        frame, implied_do_start=_syntax_return(item.last_return.value),
+                        phase=PrimaryPhase.WAIT_IMPLIED_DO_START_SEPARATOR,
+                    ))
+                observation = item.cursor.peek()
+                if observation is None or isinstance(observation, CanonicalTokenChoice):
+                    return ReadTokenEffect(consume=False)
+                return _call_expression(
+                    machine, item, frame, observation,
+                    CallSiteID.IMPLIED_DO_CONTROL, False, 0,
+                )
+
+        if frame.phase is PrimaryPhase.WAIT_IMPLIED_DO_START_SEPARATOR:
+            if frame.implied_do_start is None:
+                raise ValueError("implied-do start separator lacks a start value")
+            if frame.separator is None:
+                observation = item.cursor.peek()
+                if (isinstance(observation, ReadToken)
+                        and observation.kind is TokenKind.DELIMITER
+                        and observation.value == ","):
+                    return ContinueProductionEffect(replace(
+                        frame,
+                        separator=SyntaxTokenValue.from_read_token(observation),
+                        implied_do_tokens=frame.implied_do_tokens + (
+                            SyntaxTokenValue.from_read_token(observation),),
+                    ))
+                return ReturnValueEffect(SyntaxAbsent())
+            if (item.last_token is not None
+                    and _read_matches_syntax_token(item.last_token, frame.separator)):
+                return ContinueProductionEffect(replace(
+                    frame, phase=PrimaryPhase.WAIT_IMPLIED_DO_END,
+                ))
+            observation = item.cursor.peek()
+            if isinstance(observation, ReadToken) and _read_matches_syntax_token(
+                    observation, frame.separator):
+                return ReadTokenEffect(consume=True)
+            return ReturnValueEffect(SyntaxAbsent())
+
+        if frame.phase is PrimaryPhase.WAIT_IMPLIED_DO_END:
+            if frame.implied_do_end is None:
+                if item.last_return is not None:
+                    if item.last_return.return_port is not ReturnPortID.SELECTOR_VALUE:
+                        raise ValueError("implied-do end returned through the wrong port")
+                    return ContinueProductionEffect(replace(
+                        frame, implied_do_end=_syntax_return(item.last_return.value),
+                    ))
+                observation = item.cursor.peek()
+                if observation is None or isinstance(observation, CanonicalTokenChoice):
+                    return ReadTokenEffect(consume=False)
+                return _call_expression(
+                    machine, item, frame, observation,
+                    CallSiteID.IMPLIED_DO_CONTROL, False, 0,
+                )
+            observation = item.cursor.peek()
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.DELIMITER
+                    and observation.value == ","):
+                return ContinueProductionEffect(replace(
+                    frame,
+                    phase=PrimaryPhase.WAIT_IMPLIED_DO_STEP,
+                    separator=SyntaxTokenValue.from_read_token(observation),
+                    implied_do_step_started=False,
+                    implied_do_separator_consumed=False,
+                ))
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.DELIMITER
+                    and observation.value == ")"):
+                return ContinueProductionEffect(replace(
+                    frame,
+                    phase=PrimaryPhase.WAIT_IMPLIED_DO_CLOSE,
+                    closing=SyntaxTokenValue.from_read_token(observation),
+                ))
+            return ReturnValueEffect(SyntaxAbsent())
+
+        if frame.phase is PrimaryPhase.WAIT_IMPLIED_DO_STEP:
+            if not frame.implied_do_step_started:
+                if frame.separator is None:
+                    raise ValueError("implied-do step lost its separator")
+                if not frame.implied_do_separator_consumed:
+                    if (item.last_token is not None
+                            and _read_matches_syntax_token(item.last_token, frame.separator)):
+                        return ContinueProductionEffect(replace(
+                            frame, implied_do_separator_consumed=True))
+                    observation = item.cursor.peek()
+                    if isinstance(observation, ReadToken) and _read_matches_syntax_token(
+                            observation, frame.separator):
+                        return ReadTokenEffect(consume=True)
+                    return ReturnValueEffect(SyntaxAbsent())
+                return ContinueProductionEffect(replace(
+                    frame,
+                    implied_do_step_started=True,
+                    implied_do_tokens=frame.implied_do_tokens + (frame.separator,),
+                ))
+            if item.last_return is not None:
+                if item.last_return.return_port is not ReturnPortID.SELECTOR_VALUE:
+                    raise ValueError("implied-do step returned through the wrong port")
+                return ContinueProductionEffect(replace(
+                    frame,
+                    implied_do_step=_syntax_return(item.last_return.value),
+                    phase=PrimaryPhase.WAIT_IMPLIED_DO_CLOSE,
+                ))
+            observation = item.cursor.peek()
+            if observation is None or isinstance(observation, CanonicalTokenChoice):
+                return ReadTokenEffect(consume=False)
+            return _call_expression(
+                machine, item, frame, observation,
+                CallSiteID.IMPLIED_DO_CONTROL, False, 0,
+            )
+
+        if frame.phase is PrimaryPhase.WAIT_IMPLIED_DO_CLOSE:
+            if frame.introducer is None or frame.implied_do_var is None \
+                    or frame.implied_do_start is None or frame.implied_do_end is None:
+                raise ValueError("implied-do close lost its control syntax")
+            if frame.closing is None:
+                observation = item.cursor.peek()
+                if (isinstance(observation, ReadToken)
+                        and observation.kind is TokenKind.DELIMITER
+                        and observation.value == ")"):
+                    return ContinueProductionEffect(replace(
+                        frame, closing=SyntaxTokenValue.from_read_token(observation)))
+                return ReturnValueEffect(SyntaxAbsent())
+            if (item.last_token is not None
+                    and _read_matches_syntax_token(item.last_token, frame.closing)):
+                step = frame.implied_do_step if frame.implied_do_step is not None else SyntaxAbsent()
+                return ReturnValueEffect(_node(
+                    SourceSyntaxClass.IMPLIEDDO,
+                    (SyntaxField("body", frame.implied_do_body[0]
+                                 if len(frame.implied_do_body) == 1
+                                 else SyntaxSequence(frame.implied_do_body)),
+                     SyntaxField("var", frame.implied_do_var),
+                     SyntaxField("start", frame.implied_do_start),
+                     SyntaxField("end", frame.implied_do_end),
+                     SyntaxField("step", step)),
+                    *(frame.implied_do_body),
+                    frame.implied_do_start,
+                    frame.implied_do_end, step,
+                    tokens=(frame.introducer, frame.implied_do_var.token,
+                            *frame.implied_do_tokens, frame.closing),
+                ))
+            return ReadTokenEffect(consume=True)
+
+        if frame.phase is PrimaryPhase.WAIT_COMPLEX_IMAGINARY:
+            if frame.separator is None:
+                raise ValueError("complex primary lost its comma token")
+            consumed = item.last_token
+            if (consumed is None or item.cursor.peek() == consumed):
+                observation = item.cursor.peek()
+                if isinstance(observation, CanonicalTokenChoice):
+                    return ReadTokenEffect(consume=False)
+                if (type(observation) is ReadToken
+                        and observation.kind is TokenKind.DELIMITER
+                        and observation.value == ","):
+                    return ReadTokenEffect(consume=True)
+            if frame.imaginary is None:
+                if item.last_return is not None:
+                    if item.last_return.return_port is not ReturnPortID.COMPLEX_IMAGINARY:
+                        raise ValueError("complex imaginary expression returned on wrong port")
+                    return ContinueProductionEffect(replace(
+                        frame, imaginary=_syntax_return(item.last_return.value)))
+                observation = item.cursor.peek()
+                if observation is None:
+                    return ReturnValueEffect(SyntaxAbsent())
+                if isinstance(observation, CanonicalTokenChoice):
+                    return ReadTokenEffect(consume=False)
+                return _call_expression(
+                    machine, item, frame, observation,
+                    CallSiteID.PRIMARY_COMPLEX_IMAGINARY,
+                    frame.stop_at_logical, 0,
+                )
+            consumed = item.last_token
+            if (consumed is not None and item.cursor.peek() != consumed
+                    and consumed.kind is TokenKind.DELIMITER
+                    and consumed.value == ")"):
+                if frame.expression is None:
+                    raise ValueError("complex primary lost its real expression")
+                return ContinueProductionEffect(replace(
+                    frame, phase=PrimaryPhase.RETURN,
+                    expression=_complex_literal(
+                        frame.expression, frame.imaginary,
+                        frame.introducer, frame.separator, frame.closing),
+                ))
+            observation = item.cursor.peek()
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.DELIMITER
+                    and observation.value == ")"):
+                if frame.closing is None:
+                    return ContinueProductionEffect(replace(
+                        frame, closing=SyntaxTokenValue.from_read_token(observation)))
+                return ReadTokenEffect(consume=True)
+            if isinstance(observation, CanonicalTokenChoice):
+                return ReadTokenEffect(consume=False)
+            return ReturnValueEffect(SyntaxAbsent())
+
+        if frame.phase is PrimaryPhase.WAIT_PRIMARY_NAME:
+            if not frame.name_parts:
+                raise ValueError("primary name continuation has no lexical parts")
+            if frame.name_consumed < len(frame.name_parts):
+                expected = frame.name_parts[frame.name_consumed]
+                if (item.last_token is not None
+                        and _read_matches_syntax_token(item.last_token, expected)):
+                    return ContinueProductionEffect(replace(
+                        frame, name_consumed=frame.name_consumed + 1))
+                observation = item.cursor.peek()
+                if (isinstance(observation, ReadToken)
+                        and _read_matches_syntax_token(observation, expected)):
+                    return ReadTokenEffect(consume=True)
+                return ReturnValueEffect(SyntaxAbsent())
+
+            observation = item.cursor.peek()
+            if isinstance(observation, CanonicalTokenChoice):
+                return ReadTokenEffect(consume=False)
+            if (isinstance(observation, ReadToken)
+                    and observation.kind in (
+                        TokenKind.IDENTIFIER, TokenKind.KEYWORD, TokenKind.INTEGER_LIT)):
+                return ContinueProductionEffect(replace(
+                    frame,
+                    name_parts=frame.name_parts + (
+                        SyntaxTokenValue.from_read_token(observation),),
+                ))
+            primary_name = _combined_name(frame.name_parts)
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.DELIMITER
+                    and observation.value == "("):
+                return ContinueProductionEffect(replace(
+                    frame,
+                    phase=PrimaryPhase.WAIT_CALL_OPEN,
+                    call_name=primary_name,
+                ))
+            return ReturnValueEffect(_node(
+                SourceSyntaxClass.IDENTIFIER,
+                (SyntaxField("name", primary_name),),
+                tokens=frame.name_parts,
+            ))
+
+        if frame.phase is PrimaryPhase.WAIT_ARRAY_VALUE:
+            if not frame.array_constructor or frame.array_close_spelling is None:
+                raise ValueError("array constructor lost its delimiter contract")
+            if not frame.array_type_checked:
+                lookahead = next((result for result in item.lookahead_results
+                                  if result.lookahead is LookaheadID.ARRAY_CONSTRUCTOR_TYPE_SPEC), None)
+                if lookahead is None:
+                    return ScanLookaheadEffect(LookaheadID.ARRAY_CONSTRUCTOR_TYPE_SPEC)
+                if lookahead.value is True:
+                    return ContinueProductionEffect(replace(
+                        frame, phase=PrimaryPhase.WAIT_ARRAY_TYPE_SPEC,
+                        array_type_checked=True,
+                    ))
+                return ContinueProductionEffect(replace(frame, array_type_checked=True))
+            if item.last_return is not None:
+                if item.last_return.return_port is not ReturnPortID.LIST_ITEM:
+                    raise ValueError("array value returned through the wrong list port")
+                return ContinueProductionEffect(replace(
+                    frame,
+                    phase=PrimaryPhase.WAIT_ARRAY_SEPARATOR,
+                    array_values=frame.array_values + (
+                        _syntax_return(item.last_return.value),),
+                ))
+            observation = item.cursor.peek()
+            if observation is None:
+                return ReturnValueEffect(SyntaxAbsent())
+            if isinstance(observation, CanonicalTokenChoice):
+                return ReadTokenEffect(consume=False)
+            if (observation.kind is TokenKind.DELIMITER
+                    and observation.value == frame.array_close_spelling):
+                return ContinueProductionEffect(replace(
+                    frame, phase=PrimaryPhase.WAIT_ARRAY_CLOSE,
+                    array_close=SyntaxTokenValue.from_read_token(observation),
+                ))
+            return _call_expression(
+                machine, item, frame, observation,
+                CallSiteID.ARRAY_CONSTRUCTOR_ITEM, False, 0,
+            )
+
+        if frame.phase is PrimaryPhase.WAIT_ARRAY_TYPE_SPEC:
+            if item.last_return is not None:
+                if item.last_return.return_port is not ReturnPortID.SELECTOR_VALUE:
+                    raise ValueError("array type-spec returned through the wrong port")
+                type_spec = _syntax_return(item.last_return.value)
+                if type(type_spec) is SyntaxAbsent:
+                    return ReturnValueEffect(SyntaxAbsent())
+                return ContinueProductionEffect(replace(
+                    frame, phase=PrimaryPhase.WAIT_ARRAY_VALUE,
+                    array_type_tokens=(), array_type_spec=type_spec,
+                ))
+            observation = item.cursor.peek()
+            if not isinstance(observation, ReadToken):
+                return ReadTokenEffect(consume=False)
+            identity = machine.child_identity(
+                item, ProductionID.PARSE_TYPE_SPEC_TOKENS,
+                CallSiteID.ARRAY_CONSTRUCTOR_TYPE, observation)
+            child = TypeSpecFrame(identity, TypeSpecPhase.ENTER)
+            return CallProductionEffect(
+                child, identity.return_port,
+                replace(frame, phase=PrimaryPhase.WAIT_ARRAY_TYPE_SPEC))
+
+        if frame.phase is PrimaryPhase.WAIT_ARRAY_SEPARATOR:
+            consumed = item.last_token
+            if (consumed is not None and item.cursor.peek() != consumed
+                    and consumed.kind is TokenKind.DELIMITER
+                    and consumed.value == ","):
+                return ContinueProductionEffect(replace(
+                    frame, phase=PrimaryPhase.WAIT_ARRAY_VALUE))
+            observation = item.cursor.peek()
+            if isinstance(observation, CanonicalTokenChoice):
+                return ReadTokenEffect(consume=False)
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.DELIMITER
+                    and observation.value == ","):
+                return ReadTokenEffect(consume=True)
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.DELIMITER
+                    and observation.value == frame.array_close_spelling):
+                return ContinueProductionEffect(replace(
+                    frame, phase=PrimaryPhase.WAIT_ARRAY_CLOSE,
+                    array_close=SyntaxTokenValue.from_read_token(observation),
+                ))
+            return ReturnValueEffect(SyntaxAbsent())
+
+        if frame.phase is PrimaryPhase.WAIT_ARRAY_CLOSE:
+            if frame.array_open is None or frame.array_close is None:
+                raise ValueError("array constructor lost a delimiter token")
+            if (item.last_token is not None
+                    and _read_matches_syntax_token(item.last_token, frame.array_close)):
+                node = _node(
+                    SourceSyntaxClass.ARRAYCONSTRUCTOR,
+                    (SyntaxField("values", SyntaxSequence(frame.array_values)),
+                     SyntaxField("type_spec", frame.array_type_spec
+                                  if frame.array_type_spec is not None
+                                  else SyntaxAbsent())),
+                    *frame.array_values,
+                    tokens=(frame.array_open, frame.array_close),
+                )
+                return ReturnValueEffect(node)
+            return ReadTokenEffect(consume=True)
+
+        if frame.phase is PrimaryPhase.WAIT_CALL_OPEN:
+            if frame.call_name is None:
+                raise ValueError("call primary lost its name syntax")
+            if frame.call_open is None:
+                observation = item.cursor.peek()
+                if (isinstance(observation, ReadToken)
+                        and observation.kind is TokenKind.DELIMITER
+                        and observation.value == "("):
+                    return ContinueProductionEffect(replace(
+                        frame,
+                        call_open=SyntaxTokenValue.from_read_token(observation),
+                    ))
+                return ReturnValueEffect(SyntaxAbsent())
+            if item.last_token is not None and _read_matches_syntax_token(
+                    item.last_token, frame.call_open):
+                return ContinueProductionEffect(replace(
+                    frame, phase=PrimaryPhase.WAIT_CALL_ARGUMENT,
+                    call_parenthesized=False,
+                    call_parenthesized_checked=False))
+            return ReadTokenEffect(consume=True)
+
+        if frame.phase is PrimaryPhase.WAIT_CALL_ARGUMENT:
+            if frame.call_name is None or frame.call_open is None:
+                raise ValueError("call argument list lost its name or opening delimiter")
+            observation = item.cursor.peek()
+            if observation is None:
+                return ReturnValueEffect(SyntaxAbsent())
+            if isinstance(observation, CanonicalTokenChoice):
+                return ReadTokenEffect(consume=False)
+            if observation.kind is TokenKind.DELIMITER and observation.value == ")":
+                return ContinueProductionEffect(replace(
+                    frame, phase=PrimaryPhase.WAIT_CALL_CLOSE,
+                    closing=SyntaxTokenValue.from_read_token(observation),
+                ))
+            if observation.kind is TokenKind.DELIMITER and observation.value == ":":
+                return ContinueProductionEffect(replace(
+                    frame,
+                    phase=PrimaryPhase.WAIT_CALL_RANGE_COLON,
+                    array_ref=True,
+                    range_start=SyntaxAbsent(),
+                    range_colon=SyntaxTokenValue.from_read_token(observation),
+                    array_punctuation=frame.array_punctuation + (
+                        SyntaxTokenValue.from_read_token(observation),),
+                ))
+            lookahead = next((result for result in item.lookahead_results
+                              if result.lookahead.name == "NAME_FOLLOWED_BY_EQUALS"), None)
+            if lookahead is None:
+                if observation.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                    return ScanLookaheadEffect(LookaheadID.NAME_FOLLOWED_BY_EQUALS)
+                return ContinueProductionEffect(replace(
+                    frame, phase=PrimaryPhase.WAIT_CALL_EXPRESSION,
+                    call_keyword=SyntaxAbsent(),
+                ))
+            if lookahead.value is True:
+                return ContinueProductionEffect(replace(
+                    frame,
+                    phase=PrimaryPhase.WAIT_CALL_KEYWORD_NAME,
+                    call_keyword=SyntaxNameSyntax(
+                        SyntaxTokenValue.from_read_token(observation)),
+                ))
+            return ContinueProductionEffect(replace(
+                frame, phase=PrimaryPhase.WAIT_CALL_EXPRESSION,
+                call_keyword=SyntaxAbsent(),
+            ))
+
+        if frame.phase is PrimaryPhase.WAIT_CALL_KEYWORD_NAME:
+            if not isinstance(frame.call_keyword, SyntaxNameSyntax):
+                raise ValueError("keyword argument lost its name syntax")
+            if (item.last_token is not None
+                    and _read_matches_syntax_token(
+                        item.last_token, frame.call_keyword.token)):
+                return ContinueProductionEffect(replace(
+                    frame, phase=PrimaryPhase.WAIT_CALL_KEYWORD_EQUALS))
+            observation = item.cursor.peek()
+            if (isinstance(observation, ReadToken)
+                    and _read_matches_syntax_token(
+                        observation, frame.call_keyword.token)):
+                return ReadTokenEffect(consume=True)
+            return ReturnValueEffect(SyntaxAbsent())
+
+        if frame.phase is PrimaryPhase.WAIT_CALL_KEYWORD_EQUALS:
+            consumed = item.last_token
+            if (consumed is not None and consumed.kind is TokenKind.OPERATOR
+                    and consumed.value == "=" and item.cursor.peek() != consumed):
+                return ContinueProductionEffect(replace(
+                    frame, phase=PrimaryPhase.WAIT_CALL_EXPRESSION))
+            observation = item.cursor.peek()
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.OPERATOR
+                    and observation.value == "="):
+                return ReadTokenEffect(consume=True)
+            return ReturnValueEffect(SyntaxAbsent())
+
+        if frame.phase is PrimaryPhase.WAIT_CALL_EXPRESSION:
+            if item.last_return is not None:
+                if item.last_return.return_port is not ReturnPortID.LIST_ITEM:
+                    raise ValueError("call actual returned through the wrong list port")
+                expression = _syntax_return(item.last_return.value)
+                keyword = frame.call_keyword
+                if keyword is None:
+                    raise ValueError("call actual did not retain keyword presence")
+                actual = ActualArgumentProductionResult(
+                    expression, keyword, frame.call_parenthesized)
+                return ContinueProductionEffect(replace(
+                    frame,
+                    phase=PrimaryPhase.WAIT_CALL_SEPARATOR,
+                    actuals=frame.actuals + (actual,),
+                    call_keyword=None,
+                    call_parenthesized=False,
+                    call_parenthesized_checked=False,
+                ))
+            observation = item.cursor.peek()
+            if observation is None:
+                return ReturnValueEffect(SyntaxAbsent())
+            if isinstance(observation, CanonicalTokenChoice):
+                return ReadTokenEffect(consume=False)
+            if not frame.call_parenthesized_checked:
+                return ContinueProductionEffect(replace(
+                    frame,
+                    call_parenthesized=(
+                        observation.kind is TokenKind.DELIMITER
+                        and observation.value == "("),
+                    call_parenthesized_checked=True,
+                ))
+            return _call_expression(
+                machine, item, frame, observation,
+                CallSiteID.ARGUMENT_EXPRESSION, False, 0,
+            )
+
+        if frame.phase is PrimaryPhase.WAIT_CALL_SEPARATOR:
+            consumed = item.last_token
+            if (consumed is not None and item.cursor.peek() != consumed
+                    and consumed.kind is TokenKind.DELIMITER
+                    and consumed.value == ","):
+                return ContinueProductionEffect(replace(
+                    frame, phase=PrimaryPhase.WAIT_CALL_ARGUMENT))
+            observation = item.cursor.peek()
+            if isinstance(observation, CanonicalTokenChoice):
+                return ReadTokenEffect(consume=False)
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.DELIMITER
+                    and observation.value == ":"):
+                if not frame.actuals or isinstance(frame.actuals[-1].keyword, SyntaxNameSyntax):
+                    return ReturnValueEffect(SyntaxAbsent())
+                return ContinueProductionEffect(replace(
+                    frame,
+                    phase=PrimaryPhase.WAIT_CALL_RANGE_COLON,
+                    array_ref=True,
+                    range_start=frame.actuals[-1].expression,
+                    actuals=frame.actuals[:-1],
+                    range_colon=SyntaxTokenValue.from_read_token(observation),
+                    array_punctuation=frame.array_punctuation + (
+                        SyntaxTokenValue.from_read_token(observation),),
+                ))
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.DELIMITER
+                    and observation.value == ","):
+                if frame.array_ref:
+                    if not frame.actuals:
+                        return ReturnValueEffect(SyntaxAbsent())
+                    return ContinueProductionEffect(replace(
+                        frame,
+                        phase=PrimaryPhase.WAIT_CALL_RANGE_COMMA,
+                        separator=SyntaxTokenValue.from_read_token(observation),
+                        array_dimensions=frame.array_dimensions + (
+                            frame.actuals[-1].expression,),
+                        actuals=frame.actuals[:-1],
+                    ))
+                return ReadTokenEffect(consume=True)
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.DELIMITER
+                    and observation.value == ")"):
+                if frame.array_ref and frame.actuals:
+                    return ContinueProductionEffect(replace(
+                        frame,
+                        phase=PrimaryPhase.WAIT_CALL_CLOSE,
+                        closing=SyntaxTokenValue.from_read_token(observation),
+                        array_dimensions=frame.array_dimensions + (
+                            frame.actuals[-1].expression,),
+                        actuals=frame.actuals[:-1],
+                    ))
+                return ContinueProductionEffect(replace(
+                    frame, phase=PrimaryPhase.WAIT_CALL_CLOSE,
+                    closing=SyntaxTokenValue.from_read_token(observation),
+                ))
+            return ReturnValueEffect(SyntaxAbsent())
+
+        if frame.phase is PrimaryPhase.WAIT_CALL_RANGE_COLON:
+            if frame.range_colon is None:
+                raise ValueError("array range lost its colon")
+            if (item.last_token is not None
+                    and _read_matches_syntax_token(item.last_token, frame.range_colon)):
+                return ContinueProductionEffect(replace(
+                    frame, phase=PrimaryPhase.WAIT_CALL_RANGE_END))
+            return ReadTokenEffect(consume=True)
+
+        if frame.phase is PrimaryPhase.WAIT_CALL_RANGE_END:
+            if item.last_return is not None:
+                if item.last_return.return_port is not ReturnPortID.LIST_ITEM:
+                    raise ValueError("array range bound returned through the wrong list port")
+                following = item.cursor.peek()
+                if (isinstance(following, ReadToken)
+                        and following.kind is TokenKind.DELIMITER
+                        and following.value == ":"):
+                    return ContinueProductionEffect(replace(
+                        frame,
+                        phase=PrimaryPhase.WAIT_CALL_RANGE_STEP,
+                        range_end=_syntax_return(item.last_return.value),
+                        range_step_colon=SyntaxTokenValue.from_read_token(following),
+                        array_punctuation=frame.array_punctuation + (
+                            SyntaxTokenValue.from_read_token(following),),
+                    ))
+                return ContinueProductionEffect(replace(
+                    frame,
+                    phase=PrimaryPhase.WAIT_CALL_RANGE_DELIMITER,
+                    range_end=_syntax_return(item.last_return.value),
+                ))
+            observation = item.cursor.peek()
+            if observation is None:
+                return ReturnValueEffect(SyntaxAbsent())
+            if isinstance(observation, CanonicalTokenChoice):
+                return ReadTokenEffect(consume=False)
+            if observation.kind is TokenKind.DELIMITER and observation.value == ")":
+                return ContinueProductionEffect(replace(
+                    frame, range_end=SyntaxAbsent(),
+                    phase=PrimaryPhase.WAIT_CALL_RANGE_DELIMITER,
+                    closing=SyntaxTokenValue.from_read_token(observation),
+                ))
+            if observation.kind is TokenKind.DELIMITER and observation.value == ":":
+                return ContinueProductionEffect(replace(
+                    frame, range_end=SyntaxAbsent(),
+                    phase=PrimaryPhase.WAIT_CALL_RANGE_STEP,
+                    range_step_colon=SyntaxTokenValue.from_read_token(observation),
+                    array_punctuation=frame.array_punctuation + (
+                        SyntaxTokenValue.from_read_token(observation),),
+                ))
+            return _call_expression(
+                machine, item, frame, observation,
+                CallSiteID.EXPRESSION_LIST_ITEM, False, 0,
+            )
+
+        if frame.phase is PrimaryPhase.WAIT_CALL_RANGE_STEP:
+            if frame.range_step_colon is None:
+                raise ValueError("array range stride lost its colon")
+            if (item.last_token is not None
+                    and _read_matches_syntax_token(
+                        item.last_token, frame.range_step_colon)):
+                return ContinueProductionEffect(replace(
+                    frame, phase=PrimaryPhase.WAIT_CALL_RANGE_STEP_EXPRESSION))
+            return ReadTokenEffect(consume=True)
+
+        if frame.phase is PrimaryPhase.WAIT_CALL_RANGE_STEP_EXPRESSION:
+            if item.last_return is not None:
+                if item.last_return.return_port is not ReturnPortID.LIST_ITEM:
+                    raise ValueError("array range stride returned through the wrong list port")
+                return ContinueProductionEffect(replace(
+                    frame,
+                    phase=PrimaryPhase.WAIT_CALL_RANGE_DELIMITER,
+                    range_step=_syntax_return(item.last_return.value),
+                ))
+            observation = item.cursor.peek()
+            if observation is None:
+                return ReturnValueEffect(SyntaxAbsent())
+            if isinstance(observation, CanonicalTokenChoice):
+                return ReadTokenEffect(consume=False)
+            if observation.kind is TokenKind.DELIMITER and observation.value in (",", ")"):
+                return ContinueProductionEffect(replace(
+                    frame,
+                    phase=PrimaryPhase.WAIT_CALL_RANGE_DELIMITER,
+                    range_step=SyntaxAbsent(),
+                ))
+            return _call_expression(
+                machine, item, frame, observation,
+                CallSiteID.EXPRESSION_LIST_ITEM, False, 0,
+            )
+
+        if frame.phase is PrimaryPhase.WAIT_CALL_RANGE_DELIMITER:
+            observation = item.cursor.peek()
+            if isinstance(observation, CanonicalTokenChoice):
+                return ReadTokenEffect(consume=False)
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.DELIMITER
+                    and observation.value == ":"
+                    and frame.range_step_colon is None):
+                return ContinueProductionEffect(replace(
+                    frame,
+                    phase=PrimaryPhase.WAIT_CALL_RANGE_STEP,
+                    range_step_colon=SyntaxTokenValue.from_read_token(observation),
+                    array_punctuation=frame.array_punctuation + (
+                        SyntaxTokenValue.from_read_token(observation),),
+                ))
+            start = frame.range_start if frame.range_start is not None else SyntaxAbsent()
+            end = frame.range_end if frame.range_end is not None else SyntaxAbsent()
+            parts: tuple[SyntaxBuildValue, ...] = (start, end)
+            if frame.range_step_colon is not None:
+                parts += (frame.range_step if frame.range_step is not None
+                          else SyntaxAbsent(),)
+            dimension = SyntaxSequence(parts)
+            updated_dimensions = frame.array_dimensions + (dimension,)
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.DELIMITER
+                    and observation.value == ","):
+                return ContinueProductionEffect(replace(
+                    frame,
+                    phase=PrimaryPhase.WAIT_CALL_RANGE_COMMA,
+                    separator=SyntaxTokenValue.from_read_token(observation),
+                    array_dimensions=updated_dimensions,
+                    range_start=None,
+                    range_end=None,
+                    range_step=None,
+                    range_colon=None,
+                    range_step_colon=None,
+                ))
+            if (isinstance(observation, ReadToken)
+                    and observation.kind is TokenKind.DELIMITER
+                    and observation.value == ")"):
+                return ContinueProductionEffect(replace(
+                    frame,
+                    phase=PrimaryPhase.WAIT_CALL_CLOSE,
+                    closing=SyntaxTokenValue.from_read_token(observation),
+                    array_dimensions=updated_dimensions,
+                    range_start=None,
+                    range_end=None,
+                    range_step=None,
+                    range_colon=None,
+                    range_step_colon=None,
+                ))
+            return ReturnValueEffect(SyntaxAbsent())
+
+        if frame.phase is PrimaryPhase.WAIT_CALL_RANGE_COMMA:
+            if frame.separator is None:
+                raise ValueError("array range list lost its comma token")
+            if (item.last_token is not None
+                    and _read_matches_syntax_token(item.last_token, frame.separator)):
+                return ContinueProductionEffect(replace(
+                    frame, phase=PrimaryPhase.WAIT_CALL_ARGUMENT,
+                    separator=None,
+                ))
+            return ReadTokenEffect(consume=True)
+
+        if frame.phase is PrimaryPhase.WAIT_CALL_CLOSE:
+            if frame.call_name is None or frame.call_open is None or frame.closing is None:
+                raise ValueError("call close continuation is incomplete")
+            if (item.last_token is not None
+                    and _read_matches_syntax_token(item.last_token, frame.closing)):
+                if frame.array_ref:
+                    dimensions = SyntaxSequence(frame.array_dimensions)
+                    node = _node(
+                        SourceSyntaxClass.ARRAYREF,
+                        (SyntaxField("name", frame.call_name),
+                         SyntaxField("indices", dimensions)),
+                        *frame.array_dimensions,
+                        tokens=(frame.call_name.token, frame.call_open,
+                                *frame.array_punctuation, frame.closing),
+                    )
+                    return ReturnValueEffect(node)
+                args = SyntaxActualArgumentSequence(frame.actuals)
+                keyword_tokens = tuple(
+                    actual.keyword.token for actual in frame.actuals
+                    if isinstance(actual.keyword, SyntaxNameSyntax))
+                node = _node(
+                    SourceSyntaxClass.FUNCTIONCALL,
+                    (SyntaxField("name", frame.call_name),
+                     SyntaxField("args", args)),
+                    *(actual.expression for actual in frame.actuals),
+                    tokens=(
+                        frame.call_name.token, frame.call_open, frame.closing,
+                        *keyword_tokens,
+                    ),
+                )
+                return ReturnValueEffect(node)
+            return ReadTokenEffect(consume=True)
+
+        if frame.phase is PrimaryPhase.WAIT_UNARY_OPERAND:
+            if item.last_return is None:
+                observation = item.cursor.peek()
+                if observation is None:
+                    return ReturnValueEffect(SyntaxAbsent())
+                if isinstance(observation, CanonicalTokenChoice):
+                    return ReadTokenEffect(consume=False)
+                if frame.introducer is None:
+                    raise ValueError("unary primary lost its operator token")
+                unary = frame.introducer.value.upper()
+                if is_defined_operator(unary):
+                    return _call_primary(
+                        machine, item, frame, observation,
+                        stop_at_logical=frame.stop_at_logical,
+                        min_precedence=frame.min_precedence,
+                    )
+                minimum = _precedence("**") if unary in ("+", "-") else _precedence(".NOT.")
+                return _call_expression(
+                    machine, item, frame, observation,
+                    CallSiteID.PRIMARY_UNARY_OPERAND,
+                    stop_at_logical=False, min_precedence=minimum,
+                )
+            if frame.introducer is None:
+                raise ValueError("unary primary lost its operator token")
+            port = (ReturnPortID.EXPRESSION_PRIMARY
+                    if is_defined_operator(frame.introducer.value.upper())
+                    else ReturnPortID.UNARY_OPERAND)
+            if item.last_return.return_port is not port:
+                raise ValueError("unary operand returned on the wrong port")
+            operand = _syntax_return(item.last_return.value)
+            if is_defined_operator(frame.introducer.value.upper()):
+                operator = frame.introducer.value.upper()
+            else:
+                operator = frame.introducer.value
+            result = _node(
+                SourceSyntaxClass.UNARYOP,
+                (SyntaxField("op", SyntaxScalar(operator)),
+                 SyntaxField("operand", operand)),
+                operand, tokens=(frame.introducer,),
+            )
+            return ReturnValueEffect(result)
+
+        if frame.phase is PrimaryPhase.RETURN:
+            return ReturnValueEffect(
+                frame.expression if frame.expression is not None else SyntaxAbsent())
+        raise NotImplementedError(f"primary phase {frame.phase.value} is not migrated")
+
+    def _primary_from_token(
+        self,
+        machine: ProductionMachine,
+        item: MachineWorkItem,
+        frame: PrimaryFrame,
+        token: ReadToken,
+    ) -> ProductionEffect:
+        syntax_token = SyntaxTokenValue.from_read_token(token)
+        if (token.kind is TokenKind.DELIMITER
+                and token.value in ("[", "(/")):
+            return ContinueProductionEffect(replace(
+                frame,
+                phase=PrimaryPhase.WAIT_ARRAY_VALUE,
+                array_constructor=True,
+                array_close_spelling="]" if token.value == "[" else "/)",
+                array_open=syntax_token,
+            ))
+        if token.kind is TokenKind.DELIMITER and token.value == "(":
+            continuation = replace(
+                frame, phase=PrimaryPhase.WAIT_PAREN_EXPRESSION,
+                introducer=syntax_token,
+            )
+            observation = item.cursor.peek()
+            if observation is None:
+                return ReturnValueEffect(SyntaxAbsent())
+            if isinstance(observation, CanonicalTokenChoice):
+                return ContinueProductionEffect(continuation)
+            return _call_expression(
+                machine, item, continuation, observation,
+                CallSiteID.PRIMARY_PAREN_CONTENT,
+                frame.stop_at_logical, 0,
+            )
+        if token.kind is TokenKind.OPERATOR and token.value in ("+", "-"):
+            return self._call_unary(machine, item, frame, token, "numeric")
+        if token.kind is TokenKind.OPERATOR and token.value.upper() == ".NOT.":
+            return self._call_unary(machine, item, frame, token, "expression")
+        if token.kind is TokenKind.OPERATOR and is_defined_operator(token.value):
+            return self._call_unary(machine, item, frame, token, "primary")
+        if token.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+            return ContinueProductionEffect(replace(
+                frame,
+                phase=PrimaryPhase.WAIT_PRIMARY_NAME,
+                name_parts=(syntax_token,),
+                name_consumed=1,
+            ))
+        return ReturnValueEffect(SyntaxAbsent())
+
+    def _call_unary(
+        self,
+        machine: ProductionMachine,
+        item: MachineWorkItem,
+        frame: PrimaryFrame,
+        token: ReadToken,
+        operand_kind: str,
+    ) -> ProductionEffect:
+        continuation = replace(
+            frame,
+            phase=PrimaryPhase.WAIT_UNARY_OPERAND,
+            introducer=SyntaxTokenValue.from_read_token(token),
+        )
+        observation = item.cursor.peek()
+        if observation is None:
+            return ReturnValueEffect(SyntaxAbsent())
+        if isinstance(observation, CanonicalTokenChoice):
+            return ContinueProductionEffect(continuation)
+        if operand_kind == "primary":
+            return _call_primary(
+                machine, item, continuation, observation,
+                frame.stop_at_logical, frame.min_precedence,
+            )
+        minimum = _precedence("**") if operand_kind == "numeric" else _precedence(".NOT.")
+        return _call_expression(
+            machine, item, continuation, observation,
+            CallSiteID.PRIMARY_UNARY_OPERAND,
+            stop_at_logical=False, min_precedence=minimum,
+        )
+
+    @staticmethod
+    def _return_expression(
+        frame: ExpressionFrame,
+        value: SyntaxBuildValue,
+    ) -> ReturnValueEffect:
+        if frame.identity.return_port is ReturnPortID.ROOT_RESULT:
+            return ReturnValueEffect(ExpressionProductionResult(value))
+        return ReturnValueEffect(value)
+
+    @staticmethod
+    def _call_primary(
+        machine: ProductionMachine,
+        item: MachineWorkItem,
+        frame: ExpressionFrame,
+        token: ReadToken,
+    ) -> CallProductionEffect:
+        identity = machine.child_identity(
+            item, ProductionID.PARSE_PRIMARY, CallSiteID.EXPRESSION_PRIMARY, token)
+        child = PrimaryFrame(
+            identity, PrimaryPhase.ENTER,
+            frame.stop_at_logical, frame.min_precedence,
+            allow_implied_do=frame.allow_implied_do)
+        continuation = replace(frame, phase=ExpressionPhase.WAIT_PRIMARY)
+        return CallProductionEffect(child, identity.return_port, continuation)
+
+
+def _call_expression(
+    machine: ProductionMachine,
+    item: MachineWorkItem,
+    caller: ProductionFrame,
+    token: ReadToken,
+    call_site: CallSiteID,
+    stop_at_logical: bool,
+    min_precedence: int,
+) -> CallProductionEffect:
+    identity = machine.child_identity(
+        item, ProductionID.PARSE_EXPRESSION, call_site, token)
+    child = ExpressionFrame(
+        identity, ExpressionPhase.ENTER, stop_at_logical, min_precedence)
+    return CallProductionEffect(child, identity.return_port, caller)
+
+
+def _call_len_value(
+    machine: ProductionMachine,
+    item: MachineWorkItem,
+    caller: CharacterLengthFrame,
+    token: ReadToken,
+) -> CallProductionEffect:
+    identity = machine.child_identity(
+        item, ProductionID.PARSE_LEN_VALUE,
+        CallSiteID.CHARACTER_LENGTH_VALUE, token)
+    child = LengthValueFrame(identity, LengthValuePhase.ENTER)
+    continuation = replace(caller, phase=CharacterLengthPhase.WAIT_VALUE)
+    return CallProductionEffect(child, identity.return_port, continuation)
+
+
+def _return_character_length(frame: CharacterLengthFrame) -> ReturnValueEffect:
+    expression = SyntaxSequence((
+        frame.length_value if frame.length_value is not None else SyntaxAbsent(),
+        frame.kind_value if frame.kind_value is not None else SyntaxAbsent(),
+    ))
+    return ReturnValueEffect(SelectorProductionResult(
+        SelectorResultKind.CHARACTER_LENGTH,
+        SyntaxSequence(frame.syntax_items), expression,
+    ))
+
+
+def _call_primary(
+    machine: ProductionMachine,
+    item: MachineWorkItem,
+    caller: PrimaryFrame,
+    token: ReadToken,
+    stop_at_logical: bool,
+    min_precedence: int,
+) -> CallProductionEffect:
+    identity = machine.child_identity(
+        item, ProductionID.PARSE_PRIMARY, CallSiteID.EXPRESSION_PRIMARY, token)
+    child = PrimaryFrame(
+        identity, PrimaryPhase.ENTER, stop_at_logical, min_precedence)
+    return CallProductionEffect(child, identity.return_port, caller)
+
+
+def _call_literal(
+    machine: ProductionMachine,
+    item: MachineWorkItem,
+    caller: PrimaryFrame,
+    token: ReadToken,
+) -> CallProductionEffect:
+    identity = machine.child_identity(
+        item, ProductionID.PARSE_LITERAL, CallSiteID.PRIMARY_LITERAL, token)
+    child = LiteralFrame(identity, LiteralPhase.ENTER)
+    continuation = replace(caller, phase=PrimaryPhase.WAIT_LITERAL)
+    return CallProductionEffect(child, identity.return_port, continuation)
+
+
+def _precedence(operator: str) -> int:
+    return _PRECEDENCE.get(operator.upper(), 1 if is_defined_operator(operator) else 0)
+
+
+def _read_matches_syntax_token(
+    read: ReadToken,
+    syntax: SyntaxTokenValue,
+) -> bool:
+    return (
+        read.kind is syntax.kind
+        and read.value == syntax.value
+        and read.lexeme == syntax.lexeme
+        and read.source_id == syntax.source_id
+        and read.line == syntax.line
+        and read.col == syntax.col
+        and read.source_slices == syntax.source_slices
+    )
+
+
+def _type_kind_keyword_equals(item: MachineWorkItem) -> bool:
+    """Bounded same-input lookahead distinguishes KIND= from KIND(expr)."""
+    branch = BranchCursor(
+        item.cursor.current.fork(item.cursor.current.position + 1),
+        item.cursor.returns,
+    )
+    following = branch.peek()
+    return (isinstance(following, ReadToken)
+            and following.kind is TokenKind.OPERATOR
+            and following.value == "=")
+
+
+def _combined_name(parts: tuple[SyntaxTokenValue, ...]) -> SyntaxNameSyntax:
+    if not parts:
+        raise ValueError("primary name cannot have an empty token sequence")
+    source_id = parts[0].source_id
+    if any(part.source_id != source_id for part in parts):
+        raise ValueError("primary name token parts cross source identities")
+    slices = tuple(source_slice for part in parts for source_slice in part.source_slices)
+    value = "".join(
+        part.value.lower() if part.kind is TokenKind.KEYWORD else part.value
+        for part in parts)
+    lexeme = "".join(part.lexeme for part in parts)
+    return SyntaxNameSyntax(SyntaxTokenValue(
+        TokenKind.IDENTIFIER, value, lexeme,
+        parts[0].line, parts[0].col, parts[0].source_file,
+        source_id, slices,
+    ))
+
+
+def _syntax_return(value: ProductionPortValue) -> SyntaxBuildValue:
+    if type(value) in (
+            ExpressionProductionResult, ActualArgumentProductionResult,
+            SelectorProductionResult):
+        raise TypeError("expression child returned a non-syntax production result")
+    return cast(SyntaxBuildValue, value)
+
+
+def _node(
+    syntax_class: SourceSyntaxClass,
+    fields: tuple[SyntaxField, ...],
+    *children: SyntaxBuildValue,
+    tokens: tuple[SyntaxTokenValue, ...] = (),
+) -> SyntaxNode:
+    source_tokens: list[SourceToken] = []
+    pending = list(reversed(children))
+    while pending:
+        child = pending.pop()
+        if type(child) is SyntaxNode:
+            for source_token in child.source_tokens:
+                if all(source_token is not existing for existing in source_tokens):
+                    source_tokens.append(source_token)
+        elif type(child) is SyntaxSequence:
+            pending.extend(reversed(child.items))
+        elif type(child) is SyntaxActualArgumentSequence:
+            for actual in reversed(child.items):
+                pending.append(actual.expression)
+                if isinstance(actual.keyword, SyntaxNameSyntax):
+                    for source_slice in actual.keyword.token.source_slices:
+                        if all(source_slice.token is not existing
+                               for existing in source_tokens):
+                            source_tokens.append(source_slice.token)
+    for token in tokens:
+        for part in token.source_slices:
+            if all(part.token is not existing for existing in source_tokens):
+                source_tokens.append(part.token)
+    return SyntaxNode(syntax_class, fields, tuple(source_tokens))
+
+
+def _member_access(
+    target: SyntaxBuildValue,
+    suffix: SyntaxTokenValue,
+    member_token: SyntaxTokenValue,
+) -> SyntaxNode:
+    return _node(
+        SourceSyntaxClass.MEMBERACCESS,
+        (SyntaxField("target", target),
+         SyntaxField("member", SyntaxScalar(member_token.value.lower()))),
+        target,
+        tokens=(suffix, member_token),
+    )
+
+
+def _array_constructor_type_spec(tokens: tuple[SyntaxTokenValue, ...]) -> SyntaxNode:
+    """Build the intrinsic/derived type-spec value preceding an ac-spec."""
+    if not tokens:
+        raise ValueError("array constructor type-spec is empty")
+    words = tuple(token.value for token in tokens)
+    base = words[0].upper()
+    if base == "DOUBLE" and len(words) > 1 and words[1].upper() in (
+            "PRECISION", "COMPLEX"):
+        base = f"DOUBLE {words[1].upper()}"
+    elif base in ("TYPE", "CLASS") and len(words) > 3:
+        if words[1] == "(" and words[2].isidentifier():
+            base = f"TYPE({words[2].lower()})"
+    elif base not in {
+            "INTEGER", "REAL", "COMPLEX", "LOGICAL", "CHARACTER",
+            "DOUBLE PRECISION", "DOUBLE COMPLEX"}:
+        base = f"TYPE({base.lower()})"
+
+    kind: int = 0
+    kind_name = ""
+    for index, token in enumerate(tokens):
+        if token.value.lower() == "kind" and index + 2 < len(tokens):
+            selector = tokens[index + 2]
+            if selector.value.isdecimal():
+                kind = int(selector.value)
+            else:
+                kind_name = selector.value.lower()
+            break
+    fields = (
+        SyntaxField("var_type", SyntaxScalar(base)),
+        SyntaxField("kind", SyntaxScalar(kind)),
+        SyntaxField("kind_name", SyntaxScalar(kind_name)),
+    )
+    return _node(SourceSyntaxClass.DECLARATION, fields, tokens=tokens)
+
+
+def _inside_array_constructor_item(
+    machine: ProductionMachine,
+    item: MachineWorkItem,
+) -> bool:
+    current = item.stack
+    while current is not None:
+        record = machine.stack_table.record(current)
+        frame = record.frame
+        if isinstance(frame, PrimaryFrame) and frame.allow_implied_do:
+            return True
+        if (frame.identity.production is ProductionID.PARSE_EXPRESSION
+                and frame.identity.call_site is CallSiteID.ARRAY_CONSTRUCTOR_ITEM):
+            return True
+        current = record.parent
+    return False
+
+
+def _canonical_choices(source_input: object) -> tuple[SourceChoice, ...]:
+    if type(source_input) is not CanonicalSourceInput:
+        return ()
+    canonical_input = cast(CanonicalSourceInput, source_input)
+    found: list[SourceChoice] = []
+    pending = list(reversed(canonical_input.items))
+    while pending:
+        item = pending.pop()
+        if type(item) is CanonicalTokenChoice:
+            found.append(item.source_choice)
+            for alternative in reversed(item.alternatives):
+                pending.extend(reversed(alternative.input.items))
+    return tuple(found)
+
+
+def _join_selector_choices(
+    cursor: BranchCursor,
+    completed: tuple[MachineWorkItem, ...],
+    active_guard: GuardID,
+    selector_kind: SelectorResultKind,
+) -> tuple[MachineWorkItem, ...]:
+    """Join guarded selector productions at their exact canonical choice."""
+    if len(completed) <= 1:
+        return completed
+    for source_choice in _canonical_choices(cursor.current.input):
+        values: dict[object, tuple[GuardID, SyntaxBuildValue]] = {}
+        syntax_values: dict[object, SyntaxBuildValue] = {}
+        expression_values: dict[object, SyntaxBuildValue] = {}
+        continuations = []
+        compatible = True
+        for item in completed:
+            if type(item.result) is not SelectorProductionResult:
+                compatible = False
+                break
+            result = cast(SelectorProductionResult, item.result)
+            if result.selector is not selector_kind:
+                compatible = False
+                break
+            normalized = item.cursor._normalized()
+            continuations.append((normalized.current, normalized.returns))
+            arm_entries = tuple(
+                entry for path in item.source_paths for entry in path
+                if any(entry.arm_id == arm.arm_id
+                       for arm in source_choice.alternatives))
+            matches_by_id = {entry.arm_id: entry for entry in arm_entries}
+            matches = tuple(matches_by_id.values())
+            if len(matches) != 1:
+                compatible = False
+                break
+            entry = matches[0]
+            values[entry.arm_id] = (entry.guard, result.expression)
+            syntax_values[entry.arm_id] = result.syntax
+            expression_values[entry.arm_id] = result.expression
+        if (not compatible
+                or len(values) != len(source_choice.alternatives)
+                or len(continuations) != len(completed)
+                or any(value != continuations[0] for value in continuations[1:])):
+            continue
+        def join_field(field_values: dict[object, SyntaxBuildValue]) -> SyntaxBuildValue:
+            ordered = tuple(field_values[arm.arm_id]
+                            for arm in source_choice.alternatives)
+            if all(value == ordered[0] for value in ordered[1:]):
+                return ordered[0]
+            return SyntaxChoice(
+                source_choice.continuation_key,
+                source_choice.source_guard,
+                tuple(SyntaxArm(arm.arm_id, arm.guard, field_values[arm.arm_id])
+                      for arm in source_choice.alternatives),
+            )
+        syntax_ordered = tuple(
+            syntax_values[arm.arm_id] for arm in source_choice.alternatives)
+        if all(type(value) is SyntaxSequence for value in syntax_ordered):
+            sequences = tuple(cast(SyntaxSequence, value).items
+                              for value in syntax_ordered)
+            if all(len(sequence) == len(sequences[0])
+                   for sequence in sequences[1:]):
+                syntax_items: list[SyntaxBuildValue] = []
+                for index in range(len(sequences[0])):
+                    values_at_index = tuple(sequence[index]
+                                            for sequence in sequences)
+                    if all(value == values_at_index[0]
+                           for value in values_at_index[1:]):
+                        syntax_items.append(values_at_index[0])
+                    else:
+                        syntax_items.append(SyntaxChoice(
+                            source_choice.continuation_key,
+                            source_choice.source_guard,
+                            tuple(SyntaxArm(
+                                arm.arm_id, arm.guard, value)
+                                for arm, value in zip(
+                                    source_choice.alternatives,
+                                    values_at_index)),
+                        ))
+                syntax: SyntaxBuildValue = SyntaxSequence(tuple(syntax_items))
+            else:
+                syntax = join_field(syntax_values)
+        else:
+            syntax = join_field(syntax_values)
+        ordered_expressions = tuple(
+            expression_values[arm.arm_id] for arm in source_choice.alternatives)
+        expression: SyntaxBuildValue
+        if (selector_kind is SelectorResultKind.CHARACTER_LENGTH
+                and all(type(value) is SyntaxSequence
+                        and len(cast(SyntaxSequence, value).items) == 2
+                        for value in ordered_expressions)):
+            expression_sequences = tuple(
+                cast(SyntaxSequence, value).items for value in ordered_expressions)
+            expression = SyntaxSequence(tuple(
+                join_field({arm.arm_id: sequence[index]
+                            for arm, sequence in zip(
+                                source_choice.alternatives,
+                                expression_sequences, strict=True)})
+                for index in range(2)))
+        else:
+            expression = join_field(expression_values)
+        representative = completed[0]
+        result = SelectorProductionResult(
+            selector_kind, syntax, expression)
+        paths = tuple(path for item in completed for path in item.source_paths)
+        return (replace(
+            representative,
+            cursor=BranchCursor(*continuations[0]),
+            active_guard=active_guard,
+            source_paths=paths,
+            result=result,
+            completed=True,
+        ),)
+    return completed
+
+
+def _parenthesized(
+    value: SyntaxBuildValue,
+    introducer: SyntaxTokenValue | None,
+    closing: SyntaxTokenValue | None,
+) -> SyntaxBuildValue:
+    if type(value) is not SyntaxNode:
+        return value
+    source_tokens = list(value.source_tokens)
+    for token in (introducer, closing):
+        if token is not None:
+            for part in token.source_slices:
+                if all(part.token is not existing for existing in source_tokens):
+                    source_tokens.append(part.token)
+    return SyntaxNode(
+        value.syntax_class,
+        value.fields + (SyntaxField("parenthesized", SyntaxScalar(True)),),
+        tuple(source_tokens),
+    )
+
+
+def _complex_literal(
+    left: SyntaxBuildValue,
+    right: SyntaxBuildValue,
+    introducer: SyntaxTokenValue | None,
+    separator: SyntaxTokenValue | None,
+    closing: SyntaxTokenValue | None,
+) -> SyntaxNode:
+    literal_type = "COMPLEX"
+    for value in (left, right):
+        if type(value) is SyntaxNode:
+            for field in value.fields:
+                if (field.key == "lit_type" and type(field.value) is SyntaxScalar
+                        and field.value.value == "DOUBLE"):
+                    literal_type = "DOUBLE_COMPLEX"
+    value = SyntaxSequence((left, right))
+    return _node(
+        SourceSyntaxClass.LITERAL,
+        (SyntaxField("value", value),
+         SyntaxField("lit_type", SyntaxScalar(literal_type)),
+         SyntaxField("kind_syntax", NoKindSuffix())),
+        left, right,
+        tokens=tuple(token for token in (introducer, separator, closing)
+                     if token is not None),
+    )
+
+
+def _literal(token: ReadToken) -> SyntaxNode:
+    kind = token.kind
+    text = token.value
+    literal_type = {
+        TokenKind.INTEGER_LIT: "INTEGER",
+        TokenKind.REAL_LIT: "REAL",
+        TokenKind.DOUBLE_LIT: "DOUBLE",
+        TokenKind.STRING_LIT: "CHARACTER",
+        TokenKind.HEX_LIT: "INTEGER",
+        TokenKind.OCTAL_LIT: "INTEGER",
+        TokenKind.BINARY_LIT: "INTEGER",
+        TokenKind.HOLLERITH: "HOLLERITH",
+    }.get(kind, "UNKNOWN")
+    raw: str | None = None
+    value: str | int = text
+    kind_syntax: NoKindSuffix | NumericKindSuffix | NamedKindSuffix = NoKindSuffix()
+    if kind is TokenKind.INTEGER_LIT:
+        number, suffix = _split_kind_suffix(text)
+        try:
+            value = int(number)
+        except ValueError:
+            value = text
+        kind_syntax = _kind_syntax(token, suffix)
+    elif kind in (TokenKind.REAL_LIT, TokenKind.DOUBLE_LIT):
+        number, suffix = _split_kind_suffix(text)
+        value = number.replace("D", "E").replace("d", "e")
+        kind_syntax = _kind_syntax(token, suffix)
+    elif kind in (TokenKind.HEX_LIT, TokenKind.OCTAL_LIT, TokenKind.BINARY_LIT):
+        base = {TokenKind.HEX_LIT: 16, TokenKind.OCTAL_LIT: 8,
+                TokenKind.BINARY_LIT: 2}[kind]
+        raw_digits = _boz_digits(kind, text)
+        try:
+            value = int(raw_digits, base)
+        except ValueError:
+            value = text
+        raw = {16: "0x", 8: "0o", 2: "0b"}[base] + raw_digits
+    return _node(
+        SourceSyntaxClass.LITERAL,
+        (SyntaxField("value", SyntaxScalar(value)),
+         SyntaxField("lit_type", SyntaxScalar(literal_type)),
+         SyntaxField("raw", SyntaxAbsent() if raw is None else SyntaxScalar(raw)),
+         SyntaxField("kind_syntax", kind_syntax)),
+        tokens=(SyntaxTokenValue.from_read_token(token),),
+    )
+
+
+def _split_kind_suffix(text: str) -> tuple[str, str | None]:
+    if "_" not in text:
+        return text, None
+    number, _, suffix = text.partition("_")
+    return number, suffix or None
+
+
+def _kind_syntax(
+    token: ReadToken,
+    suffix: str | None,
+) -> NoKindSuffix | NumericKindSuffix | NamedKindSuffix:
+    if suffix is None:
+        return NoKindSuffix()
+    separator = token.lexeme.rfind("_")
+    if separator < 0:
+        raise ValueError("lexer value contains a kind suffix absent from its lexeme")
+    suffix_token = SyntaxTokenValue.from_read_token_range(
+        token, separator + 1, len(token.lexeme), suffix)
+    if suffix.isdecimal():
+        return NumericKindSuffix(suffix_token)
+    return NamedKindSuffix(SyntaxNameSyntax(suffix_token))
+
+
+def _boz_digits(kind: TokenKind, text: str) -> str:
+    if kind is TokenKind.HEX_LIT:
+        if text and text[0] in "'\"":
+            return text.rstrip("xX").strip("'\"")
+        return text[1:].strip("'\"")
+    return text[2:].strip("'\"")
+
+
+def _logical_literal(token: ReadToken) -> SyntaxNode:
+    text, suffix = _split_kind_suffix(token.value.upper())
+    kind_syntax = _kind_syntax(token, suffix)
+    return _node(
+        SourceSyntaxClass.LITERAL,
+        (SyntaxField("value", SyntaxScalar(text == ".TRUE.")),
+         SyntaxField("lit_type", SyntaxScalar("LOGICAL")),
+         SyntaxField("kind_syntax", kind_syntax)),
+        tokens=(SyntaxTokenValue.from_read_token(token),),
+    )
+
+
+def _character_prefix_literal(
+    prefix: SyntaxTokenValue,
+    string: ReadToken,
+) -> SyntaxNode:
+    value = prefix.value[:-1]
+    prefix_token = _syntax_token_subrange(
+        prefix, 0, len(prefix.lexeme) - 1, value)
+    kind_prefix: NumericCharacterKindPrefix | NamedCharacterKindPrefix
+    if value.isdecimal():
+        kind_prefix = NumericCharacterKindPrefix(prefix_token)
+    else:
+        kind_prefix = NamedCharacterKindPrefix(SyntaxNameSyntax(prefix_token))
+    string_syntax = SyntaxTokenValue.from_read_token(string)
+    return _node(
+        SourceSyntaxClass.LITERAL,
+        (SyntaxField("value", SyntaxScalar(string.value)),
+         SyntaxField("lit_type", SyntaxScalar("CHARACTER")),
+         SyntaxField("character_kind_prefix", kind_prefix)),
+        tokens=(prefix_token, string_syntax),
+    )
+
+
+def _syntax_token_subrange(
+    token: SyntaxTokenValue,
+    start: int,
+    end: int,
+    value: str,
+) -> SyntaxTokenValue:
+    if start < 0 or end <= start or end > len(token.lexeme):
+        raise ValueError("syntax token subrange is outside its lexeme")
+    lexeme = token.lexeme[start:end]
+    slices = []
+    offset = 0
+    for source_slice in token.source_slices:
+        source_end = offset + len(source_slice.spelling)
+        overlap_start = max(start, offset)
+        overlap_end = min(end, source_end)
+        if overlap_start < overlap_end:
+            from src.parser.production_cursor import SourceTokenSlice
+            slices.append(SourceTokenSlice(
+                source_slice.token,
+                source_slice.start + overlap_start - offset,
+                source_slice.start + overlap_end - offset,
+            ))
+        offset = source_end
+    if token.source_id is not None and (
+            "".join(part.spelling for part in slices) != lexeme):
+        raise ValueError("syntax token subrange lacks exact canonical source slices")
+    kind = TokenKind.INTEGER_LIT if value.isdecimal() else TokenKind.IDENTIFIER
+    return SyntaxTokenValue(
+        kind, value, lexeme, token.line, token.col, token.source_file,
+        token.source_id, tuple(slices))
+
+

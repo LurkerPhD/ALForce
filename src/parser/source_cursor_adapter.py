@@ -23,6 +23,7 @@ from src.parser.production_cursor import (
     CanonicalTokenChoice,
     ReadToken,
     SourceArmPathEntry,
+    _source_fragment_paths,
 )
 
 
@@ -70,6 +71,22 @@ def _adapt_fragment(
     normalization: SourceNormalizationConfig,
     *, include_eof: bool,
 ) -> CanonicalSourceInput:
+    source_paths = _source_fragment_paths(dag.items, source_items)
+    if arm_path in source_paths:
+        source_arm_path = arm_path
+    else:
+        inherited_candidates = tuple(
+            path for path in source_paths
+            if len(path) <= len(arm_path)
+            and arm_path[:len(path)] == path
+        )
+        if inherited_candidates:
+            source_arm_path = max(inherited_candidates, key=len)
+        elif len(source_paths) == 1:
+            source_arm_path = source_paths[0]
+        else:
+            raise ValueError(
+                "source fragment does not have one exact inherited arm path")
     canonical_items: list[ReadToken | CanonicalTokenChoice] = []
     run: list[SourceToken] = []
 
@@ -88,7 +105,7 @@ def _adapt_fragment(
         _reject_choice_boundary_joins(source_items, item, normalization)
         alternatives: list[CanonicalTokenAlternative] = []
         for source_arm in item.alternatives:
-            arm_path_next = arm_path + (SourceArmPathEntry(
+            arm_path_next = source_arm_path + (SourceArmPathEntry(
                 source_arm.arm_id, source_arm.guard),)
             arm_input = _adapt_fragment(
                 dag, source_arm.items, arm_path_next, source_path, normalization,
@@ -99,7 +116,8 @@ def _adapt_fragment(
     flush()
     if include_eof:
         canonical_items.append(_eof_token(dag, source_path))
-    return CanonicalSourceInput(dag, source_items, tuple(canonical_items), arm_path)
+    return CanonicalSourceInput(
+        dag, source_items, tuple(canonical_items), source_arm_path)
 
 
 def _eof_token(dag: SourceTokenDAG, source_path: str) -> ReadToken:

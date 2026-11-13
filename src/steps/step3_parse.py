@@ -7,7 +7,8 @@ PYTHONPATH is inherited from the pipeline runner (run_pipeline.py).
 import os
 
 import argparse
-from typing import Any, Dict
+from dataclasses import dataclass, fields, is_dataclass
+from typing import Any, Callable, Dict
 from src.pipeline_utils import read_json, write_json, setup_logging
 from src.lexer.lexer import FortranLexer
 from src.parser.parser import FortranParser, ParseError
@@ -122,7 +123,13 @@ def _parse_file_worker(finfo: dict) -> dict:
     try:
         syntax_program = parse_token_dag(
             dag, source_path=source_path, free_format=is_free)
-        source_program = build_source_program(syntax_program, bundle, dag)
+        native_slot_sources: list[Any] = []
+        native_type_selector_sources: list[Any] = []
+        native_expression_list_sources: list[Any] = []
+        source_program = build_source_program(
+            syntax_program, bundle, dag, native_slot_sources=native_slot_sources,
+            native_type_selector_sources=native_type_selector_sources,
+            native_expression_list_sources=native_expression_list_sources)
     except (ParseError, ValueError) as error:
         return {
             "id": finfo["id"],
@@ -132,7 +139,9 @@ def _parse_file_worker(finfo: dict) -> dict:
             "source_token_dag": dag_data,
         }
     source_program_data = source_program_to_data(source_program)
-    source_references = _source_syntax_references(source_program_data)
+    source_references = _source_syntax_references(
+        source_program_data, native_slot_sources, syntax_program.items,
+        native_type_selector_sources, native_expression_list_sources)
     has_guarded_choices = any(
         isinstance(item, GuardedSyntaxChoice) for item in syntax_program.items)
     result: dict[str, Any]
@@ -149,8 +158,14 @@ def _parse_file_worker(finfo: dict) -> dict:
         }
     else:
         from src.ast_nodes import ast_node_to_dict
+        units = [ast_node_to_dict(item, source_references)
+                 for item in syntax_program.items]
+        validate_source_syntax_references(
+            units, source_program_data, source_references.native_node_refs,
+            source_references.native_field_refs,
+            source_references.native_interface_ref_paths)
         result = {
-            "units": [ast_node_to_dict(item, source_references) for item in syntax_program.items],
+            "units": units,
             "errors": [],
             "diagnostics": [],
             "warnings": [],
@@ -170,15 +185,50 @@ def _parse_file_worker(finfo: dict) -> dict:
     return result
 
 
-def _source_syntax_references(data: dict[str, Any]) -> Any:
+def _source_syntax_references(
+    data: dict[str, Any],
+    native_slot_sources: list[tuple[Any, Any]] | None = None,
+    carrier_roots: tuple[Any, ...] = (),
+    native_type_selector_sources: list[tuple[Any, Any, Any]] | None = None,
+    native_expression_list_sources: list[tuple[Any, Any, Any]] | None = None,
+) -> "_SourceSyntaxReferenceEncoder":
     """Legacy AST shells reference canonical source fields instead of copying them."""
-    from src.hir.source_model import SourceFieldValueChoice
+    from src.hir.source_model import (
+        SourceChild, SourceChoice, SourceFieldValueChoice,
+    )
     references: dict[tuple, dict[str, Any]] = {}
-    choices: dict[tuple, dict[str, Any]] = {}
+    choices: dict[tuple, tuple[Any, dict[str, Any]]] = {}
+    native_references: list[tuple[Any, dict[str, Any]]] = []
+    native_node_refs: dict[tuple[str | int, ...], tuple] = {}
+    native_field_ref_candidates: list[tuple[Any, dict[str, Any], str | None]] = []
+    native_field_refs: dict[tuple[str | int, ...], tuple] = {}
+    native_selector_owner_refs: list[tuple[Any, str | None, dict[str, Any]]] = []
+    native_list_owner_refs: list[tuple[Any, dict[str, Any]]] = []
+    native_interface_site_refs: list[tuple[Any, dict[str, Any]]] = []
+    native_interface_ref_paths: dict[tuple[str | int, ...], tuple] = {}
 
     def freeze(value: Any) -> Any:
-        return tuple(freeze(item) for item in value) if isinstance(value, list) else value
-    pending: list[Any] = list(data["nodes"])
+        if isinstance(value, dict):
+            return tuple(sorted((key, freeze(item)) for key, item in value.items()))
+        if isinstance(value, (list, tuple)):
+            return tuple(freeze(item) for item in value)
+        return value
+
+    checkpoint_rows = data.get("checkpoint", {}).get("records", [])
+
+    def expand_refs(value: Any) -> Any:
+        if isinstance(value, dict) and value.get("record") == "SourceRef":
+            index = value.get("index")
+            if type(index) is not int or not 0 <= index < len(checkpoint_rows):
+                raise ValueError("SourceProgram contains an invalid OriginID reference")
+            return expand_refs(checkpoint_rows[index])
+        if isinstance(value, dict):
+            return {key: expand_refs(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [expand_refs(item) for item in value]
+        return value
+    pending: list[Any] = [*data["nodes"],
+                          *data.get("checkpoint", {}).get("records", [])]
     while pending:
         value = pending.pop()
         if isinstance(value, list):
@@ -186,13 +236,15 @@ def _source_syntax_references(data: dict[str, Any]) -> Any:
         elif isinstance(value, dict):
             if value.get("record") == "SourceFieldValueChoice":
                 node_id = value["node_id"]
-                references[tuple(node_id["structural_path"])] = {
+                reference = {
                     "record": "SourceProgramFieldRef", "source_program": "source_program",
                     "source": list(data["source_id"]["key"]), "node_id": node_id,
                 }
+                path = tuple(node_id["structural_path"])
+                if path in references and references[path] != reference:
+                    raise ValueError("source field path has conflicting canonical identities")
+                references[path] = reference
             elif value.get("record") == "SourceChoice":
-                key = (tuple(value["continuation_key"]), tuple(
-                    freeze(arm["guard"]["expression_key"]) for arm in value["alternatives"]))
                 reference = {
                     "record": "SourceProgramChoiceRef", "source_program": "source_program",
                     "source": list(data["source_id"]["key"]),
@@ -203,20 +255,479 @@ def _source_syntax_references(data: dict[str, Any]) -> Any:
                                          for arm in value["alternatives"]],
                     },
                 }
-                if key in choices and choices[key] != reference:
-                    raise ValueError("source choice provenance key has conflicting canonical identities")
-                choices[key] = reference
+                # Canonicalize checkpoint SourceRefs before comparing branch
+                # identity. Two syntax ports can point to distinct child
+                # payload records while naming the same source-arm choice.
+                key = freeze(expand_refs(reference["choice_key"]))
+                previous = choices.get(key)
+                if previous is not None:
+                    previous_record, previous_reference = previous
+                    previous_identity = freeze(expand_refs({
+                        "continuation_key": previous_record["continuation_key"],
+                        "source_guard": previous_record["source_guard"],
+                        "alternatives": [{
+                            "arm_id": arm["arm_id"], "guard": arm["guard"],
+                        } for arm in previous_record["alternatives"]],
+                    }))
+                    if previous_identity != key or previous_reference != reference:
+                        raise ValueError(
+                            "source choice key has conflicting canonical identity")
+                    # A source choice identity names the branch selection, not
+                    # the field payload. The same DAG choice can therefore
+                    # occur in multiple syntax fields whose alternatives point
+                    # at different SourceNodes (for example expression ports
+                    # and their written-syntax ports). Keep one canonical
+                    # branch reference after proving the complete identity.
+                else:
+                    choices[key] = (value, reference)
             pending.extend(value.values())
 
+    node_candidates: dict[tuple, list[dict[str, Any]]] = {}
+    for node in data["nodes"]:
+        key = freeze(expand_refs(node["node_id"]))
+        node_candidates.setdefault(key, []).append(node)
+    for slot, source_value in native_slot_sources or ():
+        if isinstance(source_value, SourceChild):
+            candidates = node_candidates.get(
+                freeze(_inline_record_data(source_value.node_id)), [])
+            if len(candidates) != 1:
+                raise ValueError("native slot SourceChild has no unique exact SourceNode")
+            reference = {
+                "record": "SourceProgramNodeRef", "source_program": "source_program",
+                "source": list(data["source_id"]["key"]),
+                "node_id": candidates[0]["node_id"],
+            }
+        elif isinstance(source_value, SourceFieldValueChoice):
+            try:
+                reference = references[source_value.node_id.structural_path]
+            except KeyError as error:
+                raise ValueError("native slot field choice has no exact SourceProgram record") from error
+        elif isinstance(source_value, SourceChoice):
+            key = freeze(expand_refs(_source_choice_key(source_value)))
+            candidates = [reference for record, reference in choices.values()
+                          if freeze(expand_refs(reference["choice_key"])) == key]
+            if len(candidates) != 1:
+                raise ValueError("native slot SourceChoice has no unique exact SourceProgram record")
+            reference = candidates[0]
+        else:
+            raise ValueError(
+                f"native slot root cannot be represented in the shell: {type(source_value).__name__}")
+        native_references.append((slot.slot.projected, reference))
+
+    for slot, node_id, _selector in native_type_selector_sources or ():
+        node_key = freeze(_inline_record_data(node_id))
+        candidates = node_candidates.get(node_key, [])
+        field_key = slot.slot.field_key
+        if len(candidates) != 1 or field_key not in {
+                "kind_selector", "return_kind_selector", "length_selector",
+                "return_length_selector", "proc_return_kind_selector"}:
+            raise ValueError("native type selector has no unique registered SourceProgram field")
+        if field_key == "proc_return_kind_selector":
+            if slot.slot.owner is None or slot.slot.site_anchor is None:
+                raise ValueError("interface selector reference lacks its exact owner/site anchor")
+            from src.hir.source_model import SourceNameSyntax
+            site_anchor = SourceNameSyntax(
+                slot.slot.site_anchor.token.value,
+                slot.slot.site_anchor.token.source_slices)
+            reference = {
+                "record": "SourceProgramTypeSelectorSiteRef",
+                "source_program": "source_program",
+                "source": list(data["source_id"]["key"]),
+                "node_id": candidates[0]["node_id"],
+                "field_key": ["proc_return_kind_selectors"],
+                "site_anchor": _inline_record_data(site_anchor),
+            }
+            native_interface_site_refs.append((slot.slot.owner, reference))
+            continue
+        reference = {
+            "record": "SourceProgramFieldRef", "source_program": "source_program",
+            "source": list(data["source_id"]["key"]),
+            "node_id": candidates[0]["node_id"],
+            "field_key": ["proc_return_kind_selectors"
+                          if field_key == "proc_return_kind_selector" else field_key],
+        }
+        if slot.slot.owner is None:
+            raise ValueError("native type selector field reference lacks its exact AST owner")
+        owner_type = type(slot.slot.owner).__name__
+        compatibility_field = (
+            "kind_expr" if field_key == "kind_selector" else
+            "return_kind" if field_key == "return_kind_selector" else
+            "length_expr" if field_key == "length_selector"
+            and owner_type == "Declaration" else
+            "char_len" if field_key == "length_selector"
+            and owner_type == "VariableInfo" else None)
+        if compatibility_field is None and field_key != "return_length_selector":
+            raise ValueError("interface selector requires its registered site-anchor shell")
+        native_field_ref_candidates.append((slot.slot.owner, reference, compatibility_field))
+        native_selector_owner_refs.append((slot.slot.owner, compatibility_field, reference))
+
+    for slot, node_id, _source_value in native_expression_list_sources or ():
+        node_key = freeze(_inline_record_data(node_id))
+        candidates = node_candidates.get(node_key, [])
+        if (len(candidates) != 1 or slot.slot.field_key != "indices"
+                or type(slot.slot.owner) is dict
+                and slot.slot.owner.get("__type__") != "MemberArrayRef"
+                or not is_dataclass(slot.slot.owner)
+                and type(slot.slot.owner) is not dict):
+            raise ValueError("native expression-list slot has no unique registered source field")
+        reference = {
+            "record": "SourceProgramFieldRef", "source_program": "source_program",
+            "source": list(data["source_id"]["key"]),
+            "node_id": candidates[0]["node_id"],
+            "field_key": ["indices"],
+        }
+        native_list_owner_refs.append((slot.slot.owner, reference))
+
+    def collect_visible_slot_paths(value: Any, path: tuple[str | int, ...]) -> None:
+        for owner, reference in native_list_owner_refs:
+            if value is owner:
+                target_path = (*path, "indices")
+                if target_path in native_field_refs:
+                    raise ValueError("native list field has duplicate shell owners")
+                native_field_refs[target_path] = (
+                    freeze(reference["node_id"]), freeze(reference["field_key"]))
+        for owner, reference, field_name in native_field_ref_candidates:
+            if value is owner:
+                if field_name is None:
+                    dynamic_refs = [entry for entry in native_field_ref_candidates
+                                    if entry[0] is owner and entry[2] is None]
+                    index = next(i for i, entry in enumerate(dynamic_refs)
+                                 if entry[1] is reference)
+                    target_path = (*path, "native_type_selector_refs", index)
+                else:
+                    target_path = (*path, field_name)
+                if target_path in native_field_refs:
+                    raise ValueError("native selector field has duplicate shell owners")
+                native_field_refs[target_path] = (
+                    freeze(reference["node_id"]),
+                    freeze(reference["field_key"]))
+        for entry_index, (owner, reference) in enumerate(native_interface_site_refs):
+            if value is owner:
+                owner_index = sum(1 for previous_owner, _ in
+                                  native_interface_site_refs[:entry_index]
+                                  if previous_owner is owner)
+                target_path = (*path, "native_type_selector_refs", owner_index)
+                if target_path in native_interface_ref_paths:
+                    raise ValueError("interface selector site ref has duplicate shell owner")
+                native_interface_ref_paths[target_path] = (
+                    freeze(reference["node_id"]),
+                    freeze(reference["field_key"]),
+                    freeze(reference["site_anchor"]))
+        matches = [reference for projected, reference in native_references
+                   if projected is value]
+        if matches:
+            if len(matches) != 1:
+                raise ValueError("native slot projection occurs at multiple source-shell fields")
+            reference = matches[0]
+            if reference["record"] == "SourceProgramNodeRef":
+                if path in native_node_refs:
+                    raise ValueError("native NodeRef has multiple compatibility-shell fields")
+                native_node_refs[path] = freeze(reference["node_id"])
+            return
+        if isinstance(value, (GuardedSyntaxChoice, SourceFieldValueChoice)):
+            return
+        if isinstance(value, (list, tuple)):
+            for index, child in enumerate(value):
+                collect_visible_slot_paths(child, (*path, index))
+        elif isinstance(value, dict):
+            for key, child in value.items():
+                collect_visible_slot_paths(child, (*path, key))
+        elif is_dataclass(value):
+            for field in fields(value):
+                if field.name != "node_type":
+                    collect_visible_slot_paths(
+                        getattr(value, field.name), (*path, field.name))
+            for key, child in getattr(value, "__dict__", {}).items():
+                if key not in value.__dataclass_fields__ and key != "node_type":
+                    collect_visible_slot_paths(child, (*path, key))
+
+    for index, root in enumerate(carrier_roots):
+        collect_visible_slot_paths(root, (index,))
+
     def encode(value: Any) -> Any:
+        list_refs = [reference for owner, reference in native_list_owner_refs
+                     if owner is value]
+        if list_refs:
+            if len(list_refs) != 1:
+                raise ValueError("native list owner has multiple field references")
+            reference = list_refs[0]
+            if type(value) is dict:
+                value["indices"] = reference
+            elif is_dataclass(value) and "indices" in value.__dataclass_fields__:
+                setattr(value, "indices", reference)
+            else:
+                raise ValueError("native list owner has no registered shell field")
+            return value
+        interface_refs = [reference for owner, reference in native_interface_site_refs
+                          if owner is value]
+        if interface_refs:
+            if len(interface_refs) != len({freeze(ref["site_anchor"])
+                                           for ref in interface_refs}):
+                raise ValueError("interface selector owner repeats a site anchor")
+            setattr(value, "native_type_selector_refs", interface_refs)
+            return value
+        selector_owners = [entry for entry in native_selector_owner_refs
+                           if entry[0] is value]
+        if selector_owners:
+            direct_refs = [(field_name, reference)
+                           for _owner, field_name, reference in selector_owners
+                           if field_name is not None]
+            dynamic_refs = [reference for _owner, field_name, reference in selector_owners
+                            if field_name is None]
+            direct_names = [field_name for field_name, _reference in direct_refs]
+            if len(direct_names) != len(set(direct_names)):
+                raise ValueError("AST selector owner repeats a native field record")
+            if direct_refs and (not is_dataclass(value)
+                                or any(field_name not in value.__dataclass_fields__
+                                       for field_name, _reference in direct_refs)):
+                raise ValueError("native selector owner has no registered AST carrier field")
+            for field_name, reference in direct_refs:
+                setattr(value, field_name, reference)
+            if dynamic_refs:
+                if type(value).__name__ != "Function":
+                    raise ValueError("dynamic selector refs are only registered for Function")
+                setattr(value, "native_type_selector_refs", dynamic_refs)
+            return value
         if isinstance(value, SourceFieldValueChoice):
             return references[value.node_id.structural_path]
         if isinstance(value, GuardedSyntaxChoice):
-            key = (value.continuation_key, tuple(arm.guard.expression_key for arm in value.alternatives))
-            return choices[key]
+            candidates = [reference for record, reference in choices.values()
+                          if tuple(record["continuation_key"]) == value.continuation_key
+                          and tuple(freeze(arm["guard"])
+                                    for arm in record["alternatives"])
+                          == tuple(freeze(_guard_data(arm.guard))
+                                   for arm in value.alternatives)]
+            if len(candidates) != 1:
+                raise ValueError("guarded syntax choice has no unique SourceProgram choice record")
+            return candidates[0]
+        matches = [reference for projected, reference in native_references
+                   if projected is value]
+        if matches:
+            if len(matches) != 1:
+                raise ValueError("native expression has multiple exact source slots")
+            return matches[0]
         return value
 
-    return encode
+    return _SourceSyntaxReferenceEncoder(
+        encode, native_node_refs, native_field_refs, native_interface_ref_paths)
+
+
+def _guard_data(guard: Any) -> dict[str, Any]:
+    return _inline_record_data(guard)
+
+
+def _origin_data(origin: Any) -> dict[str, Any]:
+    return _inline_record_data(origin)
+
+
+def _source_choice_key(choice: Any) -> dict[str, Any]:
+    return {
+        "continuation_key": _inline_record_data(choice.continuation_key),
+        "source_guard": _inline_record_data(choice.source_guard),
+        "alternatives": [{
+            "arm_id": _inline_record_data(arm.arm_id),
+            "guard": _inline_record_data(arm.guard),
+        } for arm in choice.alternatives],
+    }
+
+
+def _inline_record_data(value: Any) -> Any:
+    from dataclasses import fields, is_dataclass
+    from enum import Enum
+    if isinstance(value, Enum):
+        return {"record": type(value).__name__, "value": value.value}
+    if is_dataclass(value):
+        return {"record": type(value).__name__, **{
+            field.name: _inline_record_data(getattr(value, field.name))
+            for field in fields(value)}}
+    if isinstance(value, tuple):
+        return [_inline_record_data(item) for item in value]
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class _SourceSyntaxReferenceEncoder:
+    encode: Callable[[Any], Any]
+    native_node_refs: dict[tuple[str | int, ...], tuple]
+    native_field_refs: dict[tuple[str | int, ...], tuple]
+    native_interface_ref_paths: dict[tuple[str | int, ...], tuple]
+
+    def __call__(self, value: Any) -> Any:
+        return self.encode(value)
+
+
+def validate_source_syntax_references(
+    units: list[Any], source_program: dict[str, Any],
+    expected_native_node_refs: dict[tuple[str | int, ...], tuple],
+    expected_native_field_refs: dict[tuple[str | int, ...], tuple] | None = None,
+    expected_native_interface_refs: dict[tuple[str | int, ...], tuple] | None = None,
+) -> None:
+    """Validate the closed compatibility-shell reference records."""
+    source_key = source_program["source_id"]["key"]
+    nodes = {freeze_data(node["node_id"]): node for node in source_program["nodes"]}
+    checkpoint_records = source_program.get("checkpoint", {}).get("records", [])
+
+    def expand_checkpoint_refs(value: Any, active: frozenset[int] = frozenset()) -> Any:
+        if isinstance(value, dict) and value.get("record") == "SourceRef":
+            index = value.get("index")
+            if type(index) is not int or not 0 <= index < len(checkpoint_records):
+                raise ValueError("interface selector contains an invalid source reference")
+            if index in active:
+                raise ValueError("interface selector source references contain a cycle")
+            return expand_checkpoint_refs(
+                checkpoint_records[index], active | frozenset((index,)))
+        if isinstance(value, dict):
+            return {key: expand_checkpoint_refs(child, active)
+                    for key, child in value.items()}
+        if isinstance(value, list):
+            return [expand_checkpoint_refs(child, active) for child in value]
+        return value
+    field_refs: set[tuple] = set()
+    choices: set[tuple] = set()
+    pending: list[Any] = [*source_program["nodes"],
+                          *source_program.get("checkpoint", {}).get("records", [])]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, list):
+            pending.extend(value)
+        elif isinstance(value, dict):
+            if value.get("record") == "SourceFieldValueChoice":
+                field_refs.add(freeze_data(value["node_id"]))
+            elif value.get("record") == "SourceChoice":
+                choices.add(freeze_data({
+                    "continuation_key": value["continuation_key"],
+                    "source_guard": value["source_guard"],
+                    "alternatives": [{"arm_id": arm["arm_id"], "guard": arm["guard"]}
+                                     for arm in value["alternatives"]],
+                }))
+            pending.extend(value.values())
+
+    seen_native_paths: set[tuple[str | int, ...]] = set()
+    seen_native_field_paths: set[tuple[str | int, ...]] = set()
+    seen_native_interface_paths: set[tuple[str | int, ...]] = set()
+    expected_native_field_refs = expected_native_field_refs or {}
+    expected_native_interface_refs = expected_native_interface_refs or {}
+
+    def visit_shell(value: Any, path: tuple[str | int, ...]) -> None:
+        if isinstance(value, list):
+            for index, child in enumerate(value):
+                visit_shell(child, (*path, index))
+            return
+        if not isinstance(value, dict):
+            return
+        record = value.get("record")
+        if isinstance(record, str) and record.startswith("SourceProgram"):
+            if set(value) - {"record", "source_program", "source", "node_id", "choice_key", "field_key", "site_anchor"}:
+                raise ValueError("source syntax reference contains unknown fields")
+            if value.get("source_program") != "source_program" or value.get("source") != source_key:
+                raise ValueError("source syntax reference points outside its SourceProgram")
+            if record == "SourceProgramNodeRef":
+                if set(value) != {"record", "source_program", "source", "node_id"}:
+                    raise ValueError("source node reference has an invalid schema")
+                node_id = freeze_data(value["node_id"])
+                if node_id not in nodes:
+                    raise ValueError("source node reference targets an unknown NodeID")
+                expected = expected_native_node_refs.get(path)
+                if expected is None or expected != node_id:
+                    raise ValueError(
+                        "source node reference is not attached to its exact native expression field")
+                if path in seen_native_paths:
+                    raise ValueError("native expression field has duplicate NodeRefs")
+                seen_native_paths.add(path)
+            elif record == "SourceProgramFieldRef":
+                if set(value) == {"record", "source_program", "source", "node_id", "field_key"}:
+                    node_id = freeze_data(value["node_id"])
+                    field_key = freeze_data(value["field_key"])
+                    node = nodes.get(node_id)
+                    if node is None or not isinstance(value["field_key"], list):
+                        raise ValueError("source field reference targets an unknown node field")
+                    field_names = tuple(
+                        field["field_key"][0] for field in node.get("fields", [])
+                        if len(field.get("field_key", [])) == 1)
+                    if value["field_key"][0] not in field_names:
+                        raise ValueError("source field reference targets an unknown node field")
+                    expected = expected_native_field_refs.get(path)
+                    if expected is None or (node_id, field_key) != expected:
+                        raise ValueError("source field reference is not attached to its exact selector owner")
+                    if path in seen_native_field_paths:
+                        raise ValueError("native selector field has duplicate compatibility refs")
+                    seen_native_field_paths.add(path)
+                elif set(value) == {"record", "source_program", "source", "node_id"}:
+                    if freeze_data(value["node_id"]) not in field_refs:
+                        raise ValueError("source field reference targets an unknown field value")
+                else:
+                    raise ValueError("source field reference has an invalid schema")
+            elif record == "SourceProgramChoiceRef":
+                if set(value) != {"record", "source_program", "source", "choice_key"}:
+                    raise ValueError("source choice reference has an invalid schema")
+                if freeze_data(value["choice_key"]) not in choices:
+                    raise ValueError("source choice reference targets an unknown choice")
+            elif record == "SourceProgramTypeSelectorSiteRef":
+                required = {"record", "source_program", "source", "node_id",
+                            "field_key", "site_anchor"}
+                if set(value) != required or value["field_key"] != [
+                        "proc_return_kind_selectors"]:
+                    raise ValueError("interface selector site reference has an invalid schema")
+                node_id = freeze_data(value["node_id"])
+                node = nodes.get(node_id)
+                if node is None:
+                    raise ValueError("interface selector site reference targets an unknown node")
+                target_field = value["field_key"][0]
+                matching_fields = [field for field in node.get("fields", [])
+                                   if field.get("field_key") == [target_field]]
+                if len(matching_fields) != 1:
+                    raise ValueError("interface selector site reference targets an unknown field")
+                anchor_key = freeze_data(value["site_anchor"])
+
+                def matching_site(item: Any) -> bool:
+                    if isinstance(item, dict):
+                        if item.get("record") == "SourceRef":
+                            item = expand_checkpoint_refs(item)
+                        if (isinstance(item, dict)
+                                and item.get("record") == "SourceTypeSelectorSiteSyntax"
+                                and freeze_data(expand_checkpoint_refs(
+                                    item.get("site_anchor")))
+                                == freeze_data(expand_checkpoint_refs(
+                                    value["site_anchor"]))):
+                            return True
+                        if isinstance(item, dict):
+                            return any(matching_site(child) for child in item.values())
+                    if isinstance(item, list):
+                        return any(matching_site(child) for child in item)
+                    return False
+
+                if not matching_site(matching_fields[0].get("items", [])):
+                    raise ValueError("interface selector site anchor is absent from its SourceProgram field")
+                expected = expected_native_interface_refs.get(path)
+                reference_key = (node_id, freeze_data(value["field_key"]), anchor_key)
+                if expected is None or reference_key != expected:
+                    raise ValueError("interface selector site ref is attached to the wrong owner anchor")
+                if path in seen_native_interface_paths:
+                    raise ValueError("interface selector site has duplicate compatibility refs")
+                seen_native_interface_paths.add(path)
+            else:
+                raise ValueError(f"unknown source syntax reference record {record}")
+            return
+        if value.get("__type__") == "SyntaxChoice":
+            raise ValueError("native SyntaxChoice leaked into the compatibility shell")
+        for key, child in value.items():
+            visit_shell(child, (*path, key))
+
+    for index, value in enumerate(units):
+        visit_shell(value, (index,))
+    if seen_native_paths != set(expected_native_node_refs):
+        raise ValueError("compatibility shell is missing an exact native expression NodeRef")
+    if seen_native_field_paths != set(expected_native_field_refs):
+        raise ValueError("compatibility shell is missing an exact native selector FieldRef")
+    if seen_native_interface_paths != set(expected_native_interface_refs):
+        raise ValueError("compatibility shell is missing an exact interface selector site ref")
+
+def freeze_data(value: Any) -> Any:
+    if isinstance(value, dict):
+        return tuple(sorted((key, freeze_data(item)) for key, item in value.items()))
+    if isinstance(value, list):
+        return tuple(freeze_data(item) for item in value)
+    return value
 
 
 def run_parse(work_dir: str, force: bool = False, jobs: int = 0) -> dict:

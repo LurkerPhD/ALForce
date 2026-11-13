@@ -25,7 +25,8 @@ from src.hir.source_model import (
     NoSourceDiagnostic, NoSourceValue, SourceRootItem, SourceScalarValue,
     SourceSequenceValue, SourceSyntaxClass,
     SourceNameSyntax, SourceLiteralKindSyntax, SourceLiteralKindSite,
-    SourceLiteralKindForm, SourceTokenSlice,
+    SourceLiteralKindForm, SourceTypeSelectorSyntax,
+    SourceTypeSelectorKind, SourceTypeSelectorSiteSyntax, SourceTokenSlice,
     SourceGuardedOrdinal, SourceGuardedOrdinalTerm,
     SourceActualValue,
     source_field_value_choice_path, macro_expansion_choice_key,
@@ -46,8 +47,10 @@ from src.parser.production_values import (
     SyntaxTokenValue,
     NativeSyntaxProgram,
 )
+from src.parser.production_cursor import SourceArmPathEntry
 from src.parser.guarded import (
-    GuardedSyntaxAlternative, GuardedSyntaxChoice, GuardedSyntaxItem,
+    GuardedNativeExpressionListSlot, GuardedNativeExpressionSlot, GuardedSyntaxAlternative,
+    GuardedNativeTypeSelectorSlot, GuardedSyntaxChoice, GuardedSyntaxItem,
     GuardedSyntaxProgram,
 )
 
@@ -72,6 +75,14 @@ _EXECUTION_CLASSES = frozenset({
 _UNIT_SYNTAX_CLASSES = frozenset({
     "Program", "Subroutine", "Function", "BlockData", "Module", "Submodule",
 })
+
+# Parser-owned member designators are a closed dictionary carrier rather than
+# AST dataclasses. Keep their bridge schema separate from the mechanical
+# dataclass registry above.
+_SOURCE_AST_DICTIONARY_FIELD_REGISTRY = {
+    SourceSyntaxClass.MEMBERARRAYREF: (
+        "target", "member", "indices", "keyword_args"),
+}
 
 
 def _node_kind(syntax_class: SourceSyntaxClass) -> SourceNodeKind:
@@ -103,6 +114,10 @@ _FIELD_NAMES: dict[str, SourceFieldName] = {
     "name": SourceFieldName.BASE_NAME,
     "target": SourceFieldName.DESIGNATOR,
     "value": SourceFieldName.LITERAL,
+    "kind_selector": SourceFieldName.KIND_SELECTOR,
+    "return_kind_selector": SourceFieldName.RETURN_KIND_SELECTOR,
+    "length_selector": SourceFieldName.LENGTH_SELECTOR,
+    "return_length_selector": SourceFieldName.RETURN_LENGTH_SELECTOR,
     "left": SourceFieldName.OPERANDS,
     "right": SourceFieldName.OPERANDS,
     "operand": SourceFieldName.OPERANDS,
@@ -161,6 +176,7 @@ def _unit_body_phase_for_root(
 def _native_syntax_values(
     values: tuple[ProductionPortValue, ...], dag: SourceTokenDAG,
     source_guard: GuardID, arena: GuardArena,
+    *, root_paths: tuple[tuple[str | int, ...], ...] | None = None,
 ) -> tuple[tuple[SourceSyntaxValue, ...], tuple[SourceNode, ...]]:
     """Project native production records through their exact DAG token lineage.
 
@@ -194,14 +210,25 @@ def _native_syntax_values(
                 raise ValueError("literal kind suffix has no source underscore")
             edge = SourceTokenSlice(first.token, first.start - 1, first.start)
             return (edge, *parts)
-        if last.end >= len(last.token.spelling) or last.token.spelling[last.end] != "_":
-            raise ValueError("character kind prefix has no source underscore")
-        edge = SourceTokenSlice(last.token, last.end, last.end + 1)
+        if last.end < len(last.token.spelling) and last.token.spelling[last.end] == "_":
+            edge = SourceTokenSlice(last.token, last.end, last.end + 1)
+            return (*parts, edge)
+        positions = [index for index, token in enumerate(original_tokens)
+                     if token is last.token]
+        if len(positions) != 1 or positions[0] + 1 >= len(original_tokens):
+            raise ValueError("character kind prefix has no unique following source token")
+        underscore = original_tokens[positions[0] + 1]
+        if underscore.spelling != "_":
+            raise ValueError("character kind prefix is not followed by its source underscore")
+        edge = SourceTokenSlice(underscore, 0, len(underscore.spelling))
         return (*parts, edge)
 
     def name_value(value: SyntaxNameSyntax) -> SourceNameSyntax:
         parts = slices(value.token)
-        return SourceNameSyntax(value.token.value, parts)
+        source_spelling = "".join(part.spelling for part in parts)
+        if source_spelling.casefold() != value.token.value.casefold():
+            raise ValueError("native name token value differs from its source slices")
+        return SourceNameSyntax(source_spelling, parts)
 
     def kind_value(
         value: NoKindSuffix | NumericKindSuffix | NamedKindSuffix
@@ -325,6 +352,11 @@ def _native_syntax_values(
     def source_choice_for(value: SyntaxChoice) -> SourceChoice:
         candidates = choice_index.get(value.continuation_key, ())
         matches: list[SourceChoice] = []
+        native_token_sets = tuple(
+            {id(token) for token in syntax_value_tokens(arm.value)}
+            for arm in value.alternatives)
+        common_native_ids = (set.intersection(*native_token_sets)
+                             if native_token_sets else set())
         for candidate in candidates:
             if len(candidate.alternatives) != len(value.alternatives):
                 continue
@@ -337,10 +369,11 @@ def _native_syntax_values(
                     id(token) for token in syntax_value_tokens(native_arm.value)}
                 source_token_ids = {
                     id(token) for token in _tokens(source_arm.items)}
+                branch_native_ids = native_token_ids - common_native_ids
                 if (native_arm.arm_id != source_arm.arm_id
                         or arena.equivalent(
                             native_arm.guard, source_arm.guard) is not Proof.YES
-                        or not native_token_ids.issubset(source_token_ids)):
+                        or not branch_native_ids.issubset(source_token_ids)):
                     aligned = False
                     break
             if aligned:
@@ -523,8 +556,12 @@ def _native_syntax_values(
             return SourceChild(node_id)
         raise TypeError(f"unregistered native production value {type(value).__name__}")
 
-    projected = tuple(convert(value, source_guard, (index,))
-                      for index, value in enumerate(values))
+    if root_paths is not None and len(root_paths) != len(values):
+        raise ValueError("native syntax root paths do not match their result values")
+    projected = tuple(convert(
+        value, source_guard,
+        root_paths[index] if root_paths is not None else (index,))
+        for index, value in enumerate(values))
     return projected, tuple(nodes.values())
 
 
@@ -573,6 +610,10 @@ def build_source_program(
     syntax: GuardedSyntaxProgram | NativeSyntaxProgram,
     bundle: SourceEventBundle,
     dag: SourceTokenDAG,
+    *,
+    native_slot_sources: list[tuple[GuardedNativeExpressionSlot, SourceSyntaxValue]] | None = None,
+    native_type_selector_sources: list[tuple[GuardedNativeTypeSelectorSlot, NodeID, SourceTypeSelectorSyntax]] | None = None,
+    native_expression_list_sources: list[tuple[GuardedNativeExpressionListSlot, NodeID, SourceSyntaxValue]] | None = None,
 ) -> SourceProgram:
     """Convert parser syntax nodes into a closed, guard-preserving SourceProgram.
 
@@ -582,6 +623,12 @@ def build_source_program(
     """
     if isinstance(syntax, NativeSyntaxProgram):
         return _build_native_source_program(syntax, bundle, dag)
+    if native_slot_sources is not None and native_slot_sources:
+        raise ValueError("native slot source output must be empty on entry")
+    if native_type_selector_sources is not None and native_type_selector_sources:
+        raise ValueError("native type selector source output must be empty on entry")
+    if native_expression_list_sources is not None and native_expression_list_sources:
+        raise ValueError("native expression-list source output must be empty on entry")
     if syntax.source_id != bundle.source_id or dag.source_id != bundle.source_id:
         raise ValueError("source syntax, events and token DAG have different SourceID")
     if dag.source_bundle != bundle:
@@ -596,11 +643,308 @@ def build_source_program(
 
     all_origins = tuple(origin for source_file in bundle.files for origin in source_file.origins)
     source_tokens = tuple(_tokens(dag.items))
+    original_ids = {id(token) for token in source_tokens}
     token_origins = tuple(token.origin for token in source_tokens)
     proof_arena = GuardArena.from_snapshot(bundle.guard_domain)
     token_cursor = 0
     nodes: dict[NodeID, SourceNode] = {}
     choices = _choice_index(dag.items)
+    # A guarded parser can retain the same parser-owned slot each time it
+    # closes a nested branch continuation. Collapse only duplicate wrappers
+    # around that exact immutable slot record, and only when their provenance
+    # agrees. Equal AST projections or equal spellings are not sufficient:
+    # separate activations may legitimately project similar values.
+    unique_native_slots: list[GuardedNativeExpressionSlot] = []
+    for candidate in syntax.native_expression_slots:
+        existing = next((slot for slot in unique_native_slots
+                         if slot.slot is candidate.slot), None)
+        if existing is None:
+            unique_native_slots.append(candidate)
+            continue
+        if (existing.outer_guard != candidate.outer_guard
+                or existing.outer_arm_path != candidate.outer_arm_path
+                or existing.slot.activation != candidate.slot.activation
+                or existing.slot.active_guard != candidate.slot.active_guard
+                or existing.slot.source_paths != candidate.slot.source_paths
+                or existing.slot.native_result != candidate.slot.native_result
+                or existing.slot.projected is not candidate.slot.projected):
+            raise ValueError(
+                "repeated native expression slot has conflicting source provenance")
+    native_slots = tuple(unique_native_slots)
+    native_selector_slots = syntax.native_type_selector_slots
+    unique_native_list_slots: list[GuardedNativeExpressionListSlot] = []
+    for candidate in syntax.native_expression_list_slots:
+        existing = next((slot for slot in unique_native_list_slots
+                         if slot.slot is candidate.slot), None)
+        if existing is None:
+            unique_native_list_slots.append(candidate)
+            continue
+        if (existing.outer_guard != candidate.outer_guard
+                or existing.outer_arm_path != candidate.outer_arm_path
+                or existing.slot.activation != candidate.slot.activation
+                or existing.slot.active_guard != candidate.slot.active_guard
+                or existing.slot.source_paths != candidate.slot.source_paths
+                or existing.slot.native_result != candidate.slot.native_result
+                or existing.slot.projected is not candidate.slot.projected
+                or existing.slot.owner is not candidate.slot.owner
+                or existing.slot.field_key != candidate.slot.field_key):
+            raise ValueError(
+                "repeated native expression-list slot has conflicting source provenance")
+    native_list_slots = tuple(unique_native_list_slots)
+    consumed_native_slots: list[GuardedNativeExpressionSlot] = []
+    consumed_native_selector_slots: list[GuardedNativeTypeSelectorSlot] = []
+    consumed_native_list_slots: list[GuardedNativeExpressionListSlot] = []
+    source_arm_guards = {
+        alternative.arm_id: alternative.guard
+        for candidates in choices.values()
+        for choice in candidates
+        for alternative in choice.alternatives
+    }
+
+    def native_expression_value(
+        value: object, guard: GuardID, structural_path: tuple[str | int, ...],
+        arm_path: tuple[SourceArmPathEntry, ...],
+    ) -> SourceSyntaxValue | None:
+        matches = tuple(slot for slot in native_slots
+                        if slot.slot.projected is value)
+        if not matches:
+            return None
+        if len(matches) != 1:
+            raise ValueError("native expression projection has multiple exact field slots")
+        slot = matches[0]
+        if any(consumed is slot for consumed in consumed_native_slots):
+            raise ValueError("native expression field slot was consumed more than once")
+        if slot.outer_arm_path != arm_path:
+            raise ValueError("native expression field slot has a different inherited arm path")
+        if (proof_arena.equivalent(slot.outer_guard, guard) is not Proof.YES
+                or proof_arena.equivalent(slot.slot.active_guard, guard) is not Proof.YES):
+            raise ValueError("native expression field slot guard differs from its AST owner")
+        if slot.slot.activation.source_id != dag.source_id:
+            raise ValueError("native expression activation belongs to a different SourceID")
+        for path in slot.slot.source_paths:
+            for entry in path:
+                source_guard = source_arm_guards.get(entry.arm_id)
+                if (source_guard is None or proof_arena.equivalent(
+                        source_guard, entry.guard) is not Proof.YES):
+                    raise ValueError(
+                        "native expression field slot contains a foreign source arm path")
+        projected, native_nodes = _native_syntax_values(
+            (slot.slot.native_result,), dag, slot.outer_guard, proof_arena,
+            root_paths=(structural_path,))
+        for native_node in native_nodes:
+            if native_node.node_id in nodes:
+                raise ValueError("native expression field slot repeats a SourceNode identity")
+            nodes[native_node.node_id] = native_node
+        consumed_native_slots.append(slot)
+        if native_slot_sources is not None:
+            native_slot_sources.append((slot, projected[0]))
+        return projected[0]
+
+    def native_expression_list_value(
+        owner: object, value: object, guard: GuardID,
+        structural_path: tuple[str | int, ...],
+        arm_path: tuple[SourceArmPathEntry, ...], field_key: str,
+    ) -> SourceSequenceValue | None:
+        matches = tuple(slot for slot in native_list_slots
+                        if slot.slot.owner is owner
+                        and slot.slot.field_key == field_key)
+        if not matches:
+            return None
+        if len(matches) != 1:
+            raise ValueError("native expression-list owner has multiple exact field slots")
+        guarded_slot = matches[0]
+        slot = guarded_slot.slot
+        if slot.projected is not value:
+            raise ValueError("native expression-list slot does not own its exact AST field")
+        if any(consumed is guarded_slot for consumed in consumed_native_list_slots):
+            raise ValueError("native expression-list slot was consumed more than once")
+        expected_owner_field = (
+            isinstance(owner, ASTNode) and type(owner).__name__ == "ArrayRef"
+            or type(owner) is dict and owner.get("__type__") == "MemberArrayRef")
+        if field_key != "indices" or not expected_owner_field:
+            raise ValueError("native expression-list slot has an unregistered owner field")
+        if guarded_slot.outer_arm_path != arm_path:
+            raise ValueError("native expression-list slot has a different inherited arm path")
+        if (proof_arena.equivalent(guarded_slot.outer_guard, guard) is not Proof.YES
+                or proof_arena.equivalent(slot.active_guard, guard) is not Proof.YES):
+            raise ValueError("native expression-list slot guard differs from its AST owner")
+        if slot.activation.source_id != dag.source_id:
+            raise ValueError(
+                "native expression-list activation belongs to a different SourceID")
+        for path in slot.source_paths:
+            for entry in path:
+                source_guard = source_arm_guards.get(entry.arm_id)
+                if (source_guard is None or proof_arena.equivalent(
+                        source_guard, entry.guard) is not Proof.YES):
+                    raise ValueError(
+                        "native expression-list slot contains a foreign source arm path")
+        projected, list_nodes = _native_syntax_values(
+            (slot.native_result,), dag, guarded_slot.outer_guard, proof_arena,
+            root_paths=(structural_path,))
+        for list_node in list_nodes:
+            if list_node.node_id in nodes:
+                raise ValueError("native expression-list repeats a SourceNode identity")
+            nodes[list_node.node_id] = list_node
+        if not isinstance(projected[0], SourceSequenceValue):
+            raise TypeError("native expression-list result must retain a source sequence")
+        consumed_native_list_slots.append(guarded_slot)
+        return projected[0]
+
+    def selector_slice_parts(value: ProductionPortValue) -> tuple[SourceTokenSlice, ...]:
+        found: list[SourceTokenSlice] = []
+
+        def visit(item: ProductionPortValue) -> None:
+            if isinstance(item, SyntaxTokenValue):
+                if item.source_id != dag.source_id or not item.source_slices:
+                    raise ValueError("selector token lacks canonical source lineage")
+                for part in item.source_slices:
+                    if (id(part.token) not in original_ids
+                            or part.end > len(part.token.spelling)):
+                        raise ValueError(
+                            "selector token slice is outside the supplied SourceTokenDAG")
+                found.extend(item.source_slices)
+            elif isinstance(item, SyntaxNameSyntax):
+                visit(item.token)
+            elif isinstance(item, SyntaxSequence):
+                for child in item.items:
+                    visit(child)
+            elif isinstance(item, SyntaxNode):
+                for child in item.fields:
+                    visit(child.value)
+            elif isinstance(item, SyntaxChoice):
+                for arm in item.alternatives:
+                    visit(arm.value)
+            elif isinstance(item, SelectorProductionResult):
+                visit(item.syntax)
+            elif isinstance(item, (NoKindSuffix, NumericKindSuffix,
+                                   NamedKindSuffix, NumericCharacterKindPrefix,
+                                   NamedCharacterKindPrefix)):
+                if isinstance(item, (NumericKindSuffix,
+                                     NumericCharacterKindPrefix)):
+                    visit(item.token)
+                elif isinstance(item, (NamedKindSuffix,
+                                       NamedCharacterKindPrefix)):
+                    visit(item.name)
+            elif isinstance(item, SyntaxScalar | SyntaxAbsent):
+                return
+            else:
+                raise TypeError(
+                    f"unregistered selector token syntax {type(item).__name__}")
+
+        visit(value)
+        return tuple(found)
+
+    def native_selector_values(
+        owner: object, guard: GuardID,
+        arm_path: tuple[SourceArmPathEntry, ...],
+        selected: GuardedNativeTypeSelectorSlot | None = None,
+    ) -> dict[str, SourceTypeSelectorSyntax]:
+        matches = ((selected,) if selected is not None else tuple(
+            slot for slot in native_selector_slots if slot.slot.owner is owner))
+        if not matches:
+            return {}
+        expected_fields = {
+            ("Declaration", "kind_selector"): SourceTypeSelectorKind.TYPE_KIND,
+            ("Declaration", "length_selector"): SourceTypeSelectorKind.CHARACTER_LENGTH,
+            ("VariableInfo", "length_selector"):
+                SourceTypeSelectorKind.CHARACTER_LENGTH,
+            ("Function", "return_kind_selector"): SourceTypeSelectorKind.TYPE_KIND,
+            ("Function", "return_length_selector"): SourceTypeSelectorKind.CHARACTER_LENGTH,
+            ("InterfaceBlock", "proc_return_kind_selector"):
+                SourceTypeSelectorKind.TYPE_KIND,
+        }
+        results: dict[str, SourceTypeSelectorSyntax] = {}
+        for guarded_slot in matches:
+            slot = guarded_slot.slot
+            field_key = slot.field_key
+            expected_selector = expected_fields.get((type(owner).__name__, field_key or ""))
+            if field_key is None or expected_selector is None:
+                raise ValueError("native type selector slot has an unregistered owner field")
+            if field_key in results:
+                raise ValueError("AST selector owner has duplicate native selector fields")
+            if any(consumed is guarded_slot for consumed in consumed_native_selector_slots):
+                raise ValueError("native type selector slot was consumed more than once")
+            if guarded_slot.outer_arm_path != arm_path:
+                raise ValueError("native type selector slot has a different inherited arm path")
+            if (proof_arena.equivalent(guarded_slot.outer_guard, guard) is not Proof.YES
+                    or proof_arena.equivalent(slot.active_guard, guard) is not Proof.YES):
+                raise ValueError("native type selector guard differs from its AST owner")
+            if slot.activation.source_id != dag.source_id:
+                raise ValueError(
+                    "native type selector activation belongs to a different SourceID")
+            if slot.native_result.selector.value != expected_selector.value:
+                raise ValueError("native type selector production differs from its owner field")
+            for path in slot.source_paths:
+                for entry in path:
+                    source_guard = source_arm_guards.get(entry.arm_id)
+                    if (source_guard is None or proof_arena.equivalent(
+                            source_guard, entry.guard) is not Proof.YES):
+                        raise ValueError(
+                            "native type selector contains a foreign source arm path")
+            projected, selector_nodes = _native_syntax_values(
+                (slot.native_result,), dag, guarded_slot.outer_guard, proof_arena)
+            for selector_node in selector_nodes:
+                if selector_node.node_id in nodes:
+                    raise ValueError("native selector repeats a SourceNode identity")
+                nodes[selector_node.node_id] = selector_node
+            exact_slices = selector_slice_parts(slot.native_result.syntax)
+            if not exact_slices:
+                raise ValueError("native type selector has no exact source token slices")
+            mapped = projected[0]
+            if not isinstance(mapped, SourceMappingValue):
+                raise TypeError("native selector result must project to a typed mapping")
+            selector_syntax_value = next((entry.value for entry in mapped.entries
+                                          if entry.key == "syntax"), None)
+            expression = next((entry.value for entry in mapped.entries
+                               if entry.key == "expression"), None)
+            if selector_syntax_value is None or expression is None:
+                raise ValueError(
+                    "native selector result omitted syntax or expression source")
+            results[field_key] = SourceTypeSelectorSyntax(
+                SourceTypeSelectorKind(slot.native_result.selector.value),
+                exact_slices, selector_syntax_value, expression,
+                guarded_slot.outer_guard)
+            consumed_native_selector_slots.append(guarded_slot)
+        return results
+
+    def native_selector_value(
+        owner: object, guard: GuardID,
+        arm_path: tuple[SourceArmPathEntry, ...],
+        selected: GuardedNativeTypeSelectorSlot | None = None,
+    ) -> SourceTypeSelectorSyntax | None:
+        if selected is not None:
+            owner_values = native_selector_values(owner, guard, arm_path, selected)
+            return owner_values.get(selected.slot.field_key or "")
+        values = native_selector_values(owner, guard, arm_path)
+        if len(values) > 1:
+            raise ValueError("InterfaceBlock has multiple selector slots without site anchors")
+        return next(iter(values.values()), None)
+
+    def interface_selector_sites(
+        owner: object, guard: GuardID,
+        arm_path: tuple[SourceArmPathEntry, ...],
+    ) -> tuple[tuple[GuardedNativeTypeSelectorSlot, SourceTypeSelectorSiteSyntax], ...]:
+        matches = tuple(slot for slot in native_selector_slots
+                        if slot.slot.owner is owner)
+        sites: list[tuple[GuardedNativeTypeSelectorSlot,
+                          SourceTypeSelectorSiteSyntax]] = []
+        for guarded_slot in matches:
+            if guarded_slot.slot.field_key != "proc_return_kind_selector":
+                raise ValueError("InterfaceBlock has an unregistered selector slot")
+            if guarded_slot.slot.site_anchor is None:
+                raise ValueError("interface selector lacks its exact procedure-name token anchor")
+            selector = native_selector_value(
+                owner, guard, arm_path, selected=guarded_slot)
+            if selector is None:
+                raise ValueError("interface selector slot was not converted")
+            anchor_token = guarded_slot.slot.site_anchor.token
+            anchor = SourceNameSyntax(
+                anchor_token.value, selector_slice_parts(guarded_slot.slot.site_anchor))
+            if any(existing.site_anchor.source_slices == anchor.source_slices
+                   for _existing_slot, existing in sites):
+                raise ValueError("InterfaceBlock repeats an exact selector site anchor")
+            sites.append((guarded_slot, SourceTypeSelectorSiteSyntax(anchor, selector)))
+        return tuple(sites)
 
     def resolve_origin(value: object, inherited: OriginID | None) -> OriginID:
         nonlocal token_cursor
@@ -673,7 +1017,10 @@ def build_source_program(
             return candidates[0]
         raise ValueError("parser syntax node has no source origin")
 
-    def node_for(value: object, guard: GuardID, structural_path: tuple[str | int, ...], inherited: OriginID | None) -> SourceChild:
+    def node_for(value: object, guard: GuardID,
+                 structural_path: tuple[str | int, ...],
+                 inherited: OriginID | None,
+                 arm_path: tuple[SourceArmPathEntry, ...] = ()) -> SourceChild:
         syntax_class = _syntax_class(value)
         origin = resolve_origin(value, inherited)
         node_id = NodeID(origin, ("ast", syntax_class.value, *structural_path))
@@ -684,6 +1031,29 @@ def build_source_program(
         # source syntax is a tree, and repeated references get distinct paths.
         source_fields: list[SourceField] = []
         raw_by_name = dict(raw_fields)
+        selector_syntaxes = (native_selector_values(value, guard, arm_path)
+            if syntax_class in (SourceSyntaxClass.DECLARATION,
+                                SourceSyntaxClass.FUNCTION,
+                                SourceSyntaxClass.VARIABLEINFO)
+            else {})
+        interface_selectors = (interface_selector_sites(value, guard, arm_path)
+            if syntax_class is SourceSyntaxClass.INTERFACEBLOCK else ())
+        native_lists: dict[str, SourceSequenceValue] = {}
+        for list_slot in native_list_slots:
+            if list_slot.slot.owner is not value:
+                continue
+            field_key = list_slot.slot.field_key
+            if field_key != "indices":
+                raise ValueError("native expression-list slot has an unregistered owner field")
+            raw_list = raw_by_name.get(field_key)
+            if raw_list is None:
+                raise ValueError("native expression-list field is absent from its exact AST owner")
+            mapped_list = native_expression_list_value(
+                value, raw_list, guard, (*structural_path, field_key),
+                arm_path, field_key)
+            if mapped_list is None:
+                raise ValueError("native expression-list slot was not consumed")
+            native_lists[field_key] = mapped_list
         if syntax_class.value in _UNIT_SYNTAX_CLASSES:
             skip = {"body", "contains"}
         else:
@@ -693,59 +1063,133 @@ def build_source_program(
         if syntax_class in (SourceSyntaxClass.CALL, SourceSyntaxClass.FUNCTIONCALL):
             skip.update({"args", "keyword_args", "paren_args", "by_val_args"})
         for field_name, field_value in raw_fields:
+            if field_name in native_lists:
+                source_fields.append(SourceField(
+                    (field_name,), _field_name(field_name),
+                    (native_lists[field_name],)))
+                continue
             if field_name in skip:
                 if field_name == "body" and syntax_class.value in _UNIT_SYNTAX_CLASSES:
                     body = unit_body_syntax(raw_by_name.get("body", ()),
                                             raw_by_name.get("contains", ()), guard,
-                                            (*structural_path, "body"), origin)
+                                            (*structural_path, "body"), origin,
+                                            arm_path)
                     source_fields.append(SourceField(("body",),
                         SourceFieldName.UNIT_BODY, (body,)))
                 elif field_name == "args" and syntax_class in (
                         SourceSyntaxClass.CALL, SourceSyntaxClass.FUNCTIONCALL):
                     actual_items = call_actuals(
                         raw_by_name, syntax_class, guard,
-                        (*structural_path, "actuals"), origin)
+                        (*structural_path, "actuals"), origin, arm_path)
                     source_fields.append(SourceField(("actuals",),
                         SourceFieldName.ACTUALS, (actual_items,)))
                 continue
+            compatibility_selector_fields = {
+                "kind_expr": "kind_selector",
+                "return_kind": "return_kind_selector",
+                "length_expr": ("return_length_selector"
+                                if syntax_class is SourceSyntaxClass.FUNCTION
+                                else "length_selector"),
+                "char_len": "length_selector",
+            }
+            selector_field = compatibility_selector_fields.get(field_name)
+            if selector_field is not None and selector_field in selector_syntaxes:
+                # The legacy semantic expression may contain a transient
+                # SyntaxChoice. Its exact source authority is the typed native
+                # selector record appended below.
+                source_fields.append(SourceField(
+                    (field_name,), _field_name(field_name), (NoSourceValue(),)))
+                continue
+            item: SourceSyntaxValue
             if (field_name == "params" and syntax_class in (
                     SourceSyntaxClass.SUBROUTINE, SourceSyntaxClass.FUNCTION)):
                 item = source_dummy_params(
                     value, field_value, syntax_class, guard,
-                    (*structural_path, field_name), origin)
+                    (*structural_path, field_name), origin, arm_path)
             else:
                 item = syntax_value(field_value, guard,
-                                    (*structural_path, field_name), origin)
+                                    (*structural_path, field_name), origin,
+                                    arm_path)
             items = item.items if isinstance(item, SourceSequenceValue) else (item,)
             source_fields.append(SourceField((field_name,), _field_name(field_name), items))
+        if selector_syntaxes:
+            selector_order = ("kind_selector", "length_selector")
+            if syntax_class is SourceSyntaxClass.FUNCTION:
+                selector_order = ("return_kind_selector", "return_length_selector")
+            elif syntax_class is SourceSyntaxClass.VARIABLEINFO:
+                selector_order = ("length_selector",)
+            for selector_field_key in selector_order:
+                selector_syntax = selector_syntaxes.get(selector_field_key)
+                if selector_syntax is not None:
+                    source_fields.append(SourceField(
+                        (selector_field_key,), _field_name(selector_field_key),
+                        (selector_syntax,)))
+        if interface_selectors:
+            source_fields.append(SourceField(
+                ("proc_return_kind_selectors",),
+                SourceFieldName.PROC_RETURN_KIND_SELECTORS,
+                (SourceSequenceValue(tuple(site for _slot, site in interface_selectors)),)))
         node = SourceNode(node_id, _node_kind(syntax_class), origin, guard,
                           tuple(source_fields), syntax_class)
         validate_source_node_schema(node)
         nodes[node_id] = node
+        if native_expression_list_sources is not None:
+            for list_slot in consumed_native_list_slots:
+                if list_slot.slot.owner is value:
+                    mapped_list = native_lists.get(list_slot.slot.field_key or "")
+                    if mapped_list is None:
+                        raise ValueError("native expression-list source field was not projected")
+                    native_expression_list_sources.append((list_slot, node_id, mapped_list))
+        if selector_syntaxes and native_type_selector_sources is not None:
+            for slot in consumed_native_selector_slots:
+                if slot.slot.owner is value:
+                    selector_syntax = selector_syntaxes.get(slot.slot.field_key or "")
+                    if selector_syntax is None:
+                        raise ValueError("native selector source field was not projected")
+                    native_type_selector_sources.append((slot, node_id, selector_syntax))
+        if interface_selectors and native_type_selector_sources is not None:
+            for slot, site in interface_selectors:
+                native_type_selector_sources.append((slot, node_id, site.selector))
         return SourceChild(node_id)
 
-    def syntax_value(value: object, guard: GuardID, structural_path: tuple[str | int, ...], inherited: OriginID) -> SourceSyntaxValue:
+    def syntax_value(
+        value: object, guard: GuardID,
+        structural_path: tuple[str | int, ...], inherited: OriginID,
+        arm_path: tuple[SourceArmPathEntry, ...] = (),
+    ) -> SourceSyntaxValue:
+        native_value = native_expression_value(
+            value, guard, structural_path, arm_path)
+        if native_value is not None:
+            return native_value
         if isinstance(value, SourceFieldValueChoice):
             return value
         if isinstance(value, GuardedSyntaxChoice):
-            return item_to_root(value, guard, structural_path, inherited)
+            return item_to_root(value, guard, structural_path, inherited, arm_path)
         if value is None:
             from src.hir.source_model import NoSourceValue
             return NoSourceValue()
         if _is_syntax_node(value):
-            return node_for(value, guard, structural_path, inherited)
+            return node_for(value, guard, structural_path, inherited, arm_path)
         if isinstance(value, (list, tuple)):
             return SourceSequenceValue(tuple(
-                syntax_value(item, guard, (*structural_path, index), inherited)
+                syntax_value(item, guard, (*structural_path, index), inherited,
+                             arm_path)
                 for index, item in enumerate(value)))
+        if isinstance(value, (set, frozenset)):
+            ordered_values = sorted(value, key=repr)
+            return SourceSequenceValue(tuple(
+                syntax_value(item, guard, (*structural_path, index), inherited,
+                             arm_path)
+                for index, item in enumerate(ordered_values)))
         if isinstance(value, Mapping):
             # Parser-created expression records use the same closed class and
             # declared-field schema as dataclass AST nodes.
             if "__type__" in value:
-                return node_for(value, guard, structural_path, inherited)
+                return node_for(value, guard, structural_path, inherited,
+                                arm_path)
             return SourceMappingValue(tuple(
                 SourceMappingEntry(str(key), syntax_value(item, guard,
-                    (*structural_path, str(key)), inherited))
+                    (*structural_path, str(key)), inherited, arm_path))
                 for key, item in value.items()))
         if isinstance(value, Enum):
             value = value.value
@@ -756,6 +1200,7 @@ def build_source_program(
     def source_dummy_params(
         unit: object, raw_params: object, syntax_class: SourceSyntaxClass,
         guard: GuardID, path: tuple[str | int, ...], inherited: OriginID,
+        arm_path: tuple[SourceArmPathEntry, ...] = (),
     ) -> SourceSequenceValue:
         if not isinstance(raw_params, (list, tuple)):
             raise TypeError("procedure dummy list must be an ordered sequence")
@@ -804,7 +1249,8 @@ def build_source_program(
             if not tokens:
                 raise ValueError("ordinary dummy slot has no source token")
             typed = syntax_value(raw_param, guard,
-                                 (*path, ordinal, "value"), tokens[0].origin)
+                                 (*path, ordinal, "value"), tokens[0].origin,
+                                 arm_path)
             if not isinstance(typed, SourceMappingValue):
                 raise TypeError("ordinary dummy syntax must be a typed mapping")
             fields = list(typed.entries)
@@ -829,10 +1275,11 @@ def build_source_program(
         return SourceSequenceValue(tuple(records))
 
     def root_child(value: object, guard: GuardID,
-                   path: tuple[str | int, ...], inherited: OriginID) -> SourceRootItem:
+                   path: tuple[str | int, ...], inherited: OriginID,
+                   arm_path: tuple[SourceArmPathEntry, ...] = ()) -> SourceRootItem:
         if isinstance(value, GuardedSyntaxChoice):
-            return item_to_root(value, guard, path, inherited)
-        child = syntax_value(value, guard, path, inherited)
+            return item_to_root(value, guard, path, inherited, arm_path)
+        child = syntax_value(value, guard, path, inherited, arm_path)
         if not isinstance(child, (SourceChild, SourceChoice)):
             raise TypeError("unit body item must be a syntax node or guarded choice")
         return child
@@ -855,7 +1302,8 @@ def build_source_program(
         return _unit_body_phase_for_class_name(_syntax_class(value).value)
 
     def unit_body_syntax(body: object, contains: object, guard: GuardID,
-                         path: tuple[str | int, ...], inherited: OriginID) -> SourceUnitBodySyntax:
+                         path: tuple[str | int, ...], inherited: OriginID,
+                         arm_path: tuple[SourceArmPathEntry, ...] = ()) -> SourceUnitBodySyntax:
         body_values = tuple(body) if isinstance(body, (list, tuple)) else ()
         contained_values = tuple(contains) if isinstance(contains, (list, tuple)) else ()
         spec_items: list[SourceRootItem] = []
@@ -865,7 +1313,8 @@ def build_source_program(
         ordered: list[SourceUnitBodyItem] = []
         for index, child_value in enumerate(body_values):
             phase = body_phase(child_value)
-            child = root_child(child_value, guard, (*path, "body", index), inherited)
+            child = root_child(
+                child_value, guard, (*path, "body", index), inherited, arm_path)
             if phase is SourceUnitBodyPhase.GUARDED:
                 if not isinstance(child_value, GuardedSyntaxChoice):
                     raise ValueError("guarded phase requires a syntax choice")
@@ -891,7 +1340,9 @@ def build_source_program(
             phase = body_phase(child_value)
             if phase is not SourceUnitBodyPhase.CONTAINED_UNIT:
                 raise ValueError("unit contains list includes a non-contained unit")
-            child = root_child(child_value, guard, (*path, "contains", index), inherited)
+            child = root_child(
+                child_value, guard, (*path, "contains", index), inherited,
+                arm_path)
             contained_items.append(child)
             ordered.append(SourceUnitBodyItem(phase, child))
         return SourceUnitBodySyntax(tuple(spec_items), tuple(exec_items),
@@ -900,7 +1351,9 @@ def build_source_program(
 
     def call_actuals(raw_fields: Mapping[str, object], syntax_class: SourceSyntaxClass,
                      guard: GuardID, path: tuple[str | int, ...],
-                     inherited: OriginID) -> SourceSequenceValue:
+                     inherited: OriginID,
+                     arm_path: tuple[SourceArmPathEntry, ...] = (),
+                     ) -> SourceSequenceValue:
         args = raw_fields.get("args", ())
         if not isinstance(args, (list, tuple)):
             raise TypeError("parser call args must be an ordered sequence")
@@ -920,7 +1373,9 @@ def build_source_program(
         by_val_indices = set(by_val_values)
         records: list[SourceSyntaxValue] = []
         for ordinal, expression in enumerate(args):
-            expr_value = syntax_value(expression, guard, (*path, ordinal, "expression"), inherited)
+            expr_value = syntax_value(
+                expression, guard, (*path, ordinal, "expression"), inherited,
+                arm_path)
             if not isinstance(expr_value, SourceChild):
                 raise TypeError("call actual expression must have a SourceNode identity")
             expression_origin = nodes[expr_value.node_id].origin
@@ -952,7 +1407,9 @@ def build_source_program(
         return SourceSequenceValue(tuple(records))
 
     def item_to_root(item: GuardedSyntaxItem, guard: GuardID,
-                     structural_path: tuple[str | int, ...], inherited: OriginID | None) -> SourceRootItem:
+                     structural_path: tuple[str | int, ...],
+                     inherited: OriginID | None,
+                     arm_path: tuple[SourceArmPathEntry, ...] = ()) -> SourceRootItem:
         if isinstance(item, GuardedSyntaxChoice):
             source_choice_candidates = choices.get(item.continuation_key, ())
             if not source_choice_candidates:
@@ -963,11 +1420,17 @@ def build_source_program(
             alternatives: list[SourceAlternative] = []
             for index, alternative in enumerate(item.alternatives):
                 raw_alternative = source_choice.alternatives[index]
+                if raw_alternative.guard != alternative.guard:
+                    raise ValueError(
+                        "guarded syntax alternative differs from its source arm guard")
                 alternative_items: list[SourceRootItem] = []
+                nested_arm_path = (*arm_path, SourceArmPathEntry(
+                    raw_alternative.arm_id, raw_alternative.guard))
                 for child_index, child in enumerate(alternative.items):
                     root_child = item_to_root(
                         child, alternative.guard,
-                        (*structural_path, "choice", index, child_index), inherited)
+                        (*structural_path, "choice", index, child_index), inherited,
+                        nested_arm_path)
                     alternative_items.append(root_child)
                 alternatives.append(SourceAlternative(
                     raw_alternative.arm_id, alternative.guard,
@@ -976,7 +1439,7 @@ def build_source_program(
                                 source_choice.source_guard)
         if not is_dataclass(item) and not isinstance(item, ASTNode):
             raise TypeError(f"parser root is not registered syntax: {type(item).__name__}")
-        return node_for(item, guard, structural_path, inherited)
+        return node_for(item, guard, structural_path, inherited, arm_path)
 
     roots_list: list[SourceRootItem] = []
     for index, item in enumerate(syntax.items):
@@ -986,6 +1449,15 @@ def build_source_program(
         # across repeated include expansions whose physical coordinates repeat.
         if token_origins:
             token_cursor += 1
+    if len(consumed_native_slots) != len(native_slots):
+        raise ValueError(
+            "guarded parser native expression slot is missing from its outer AST carrier")
+    if len(consumed_native_selector_slots) != len(native_selector_slots):
+        raise ValueError(
+            "guarded parser native type selector slot is missing from its Declaration owner")
+    if len(consumed_native_list_slots) != len(native_list_slots):
+        raise ValueError(
+            "guarded parser native expression-list slot is missing from its exact owner field")
     nodes_by_id = {node.node_id: node for node in nodes.values()}
     file_roots: dict[object, list[SourceRootItem]] = {
         source_file.file_id: [] for source_file in bundle.files
@@ -1024,6 +1496,17 @@ def _syntax_class(value: object) -> SourceSyntaxClass:
 
 
 def _syntax_fields(value: object, syntax_class: SourceSyntaxClass) -> tuple[tuple[str, object], ...]:
+    if isinstance(value, Mapping) and syntax_class in _SOURCE_AST_DICTIONARY_FIELD_REGISTRY:
+        expected = _SOURCE_AST_DICTIONARY_FIELD_REGISTRY[syntax_class]
+        raw = {key: item for key, item in value.items() if key != "__type__"}
+        if "keyword_args" not in raw:
+            raw["keyword_args"] = None
+        if set(raw) != set(expected):
+            raise ValueError(
+                f"AST dictionary {syntax_class.value} fields differ from registry: "
+                f"missing={sorted(set(expected) - set(raw))}, "
+                f"extra={sorted(set(raw) - set(expected))}")
+        return tuple((name, raw[name]) for name in expected)
     expected = SOURCE_AST_FIELD_REGISTRY[syntax_class]
     dynamic = SOURCE_AST_DYNAMIC_FIELD_REGISTRY.get(syntax_class, ())
     if isinstance(value, Mapping):
@@ -1394,6 +1877,14 @@ def validate_source_program(program: SourceProgram, guard_domain: GuardDomainSna
                 raise ValueError(
                     "dummy argument guard differs from its independent syntax context")
             validate_provenance(value.value, inherited_guard)
+        elif isinstance(value, SourceTypeSelectorSyntax):
+            if arena.equivalent(value.source_guard, inherited_guard) is not Proof.YES:
+                raise ValueError(
+                    "type selector source guard differs from its owning syntax node")
+            validate_provenance(value.expression, inherited_guard)
+            validate_provenance(value.syntax, inherited_guard)
+        elif isinstance(value, SourceTypeSelectorSiteSyntax):
+            validate_provenance(value.selector, inherited_guard)
         elif isinstance(value, SourceSequenceValue):
             for item in value.items:
                 validate_provenance(item, inherited_guard)
@@ -1426,6 +1917,14 @@ def _field_source_tokens(value: SourceSyntaxValue) -> Iterable[SourceToken]:
             yield part.token
         if isinstance(value.name, SourceNameSyntax):
             yield from _field_source_tokens(value.name)
+    elif isinstance(value, SourceTypeSelectorSyntax):
+        for part in value.source_slices:
+            yield part.token
+        yield from _field_source_tokens(value.syntax)
+        yield from _field_source_tokens(value.expression)
+    elif isinstance(value, SourceTypeSelectorSiteSyntax):
+        yield from _field_source_tokens(value.site_anchor)
+        yield from _field_source_tokens(value.selector)
     elif isinstance(value, SourceDummyArgument):
         yield from value.source_tokens
         yield from _field_source_tokens(value.value)
@@ -1454,6 +1953,11 @@ def _field_value_choices(value: SourceSyntaxValue) -> Iterable[SourceFieldValueC
     elif isinstance(value, SourceMappingValue):
         for entry in value.entries:
             yield from _field_value_choices(entry.value)
+    elif isinstance(value, SourceTypeSelectorSyntax):
+        yield from _field_value_choices(value.syntax)
+        yield from _field_value_choices(value.expression)
+    elif isinstance(value, SourceTypeSelectorSiteSyntax):
+        yield from _field_value_choices(value.selector)
 
 
 def _apply_preceding_alt_return_profile(
@@ -1747,6 +2251,17 @@ def _validate_syntax_value(value: SourceSyntaxValue,
             _validate_syntax_value(part, node_map, arena, inherited_guard)
         if isinstance(value.name, SourceNameSyntax):
             _validate_syntax_value(value.name, node_map, arena, inherited_guard)
+    elif isinstance(value, SourceTypeSelectorSyntax):
+        if inherited_guard is not None and arena.equivalent(
+                value.source_guard, inherited_guard) is not Proof.YES:
+            raise ValueError("type selector source guard differs from its owning syntax node")
+        for part in value.source_slices:
+            _validate_syntax_value(part, node_map, arena, inherited_guard)
+        _validate_syntax_value(value.syntax, node_map, arena, inherited_guard)
+        _validate_syntax_value(value.expression, node_map, arena, inherited_guard)
+    elif isinstance(value, SourceTypeSelectorSiteSyntax):
+        _validate_syntax_value(value.site_anchor, node_map, arena, inherited_guard)
+        _validate_syntax_value(value.selector, node_map, arena, inherited_guard)
     elif isinstance(value, SourceChoice):
         guards = tuple(alternative.guard for alternative in value.alternatives)
         if not guards:
@@ -2015,6 +2530,11 @@ def _source_field_identity_ids(value: SourceSyntaxValue) -> list[NodeID]:
     if isinstance(value, SourceMappingValue):
         return [node_id for entry in value.entries
                 for node_id in _source_field_identity_ids(entry.value)]
+    if isinstance(value, SourceTypeSelectorSyntax):
+        return [*_source_field_identity_ids(value.syntax),
+                *_source_field_identity_ids(value.expression)]
+    if isinstance(value, SourceTypeSelectorSiteSyntax):
+        return _source_field_identity_ids(value.selector)
     return []
 
 

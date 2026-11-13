@@ -186,6 +186,43 @@ def test_derived_type_member_dimension_keeps_its_native_source_owner(tmp_path):
                for field in literal.fields)
 
 
+def test_derived_type_dimension_attribute_keeps_its_native_source_owner(tmp_path):
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import _parse_file_worker
+
+    source_path = tmp_path / "member_dimension_attribute.f90"
+    source_path.write_text(
+        "module m\n"
+        "type :: t\n"
+        "integer, dimension(3) :: flags, mask\n"
+        "end type t\n"
+        "end module m\n",
+        encoding="utf-8",
+    )
+    preproc = _build_preproc_file_record(
+        {"id": "member_dimension_attribute", "path": str(source_path), "flags": {}},
+        [], "gfortran")
+
+    result = _parse_file_worker(preproc)
+
+    assert result["status"] == "ok"
+    program = source_program_from_data(result["source_program"])
+    members = [node for node in program.nodes
+               if node.syntax_class is SourceSyntaxClass.TYPEMEMBER
+               and any(field.field_key == ("name",)
+                       and field.items[0] in (SourceScalarValue("flags"),
+                                              SourceScalarValue("mask"))
+                       for field in node.fields)]
+    assert len(members) == 2
+    for member in members:
+        dimension = next(field for field in member.fields
+                         if field.field_key == ("dimension",))
+        assert len(dimension.items) == 1
+        assert isinstance(dimension.items[0], SourceSequenceValue)
+        bound, = dimension.items[0].items
+        assert isinstance(bound, SourceChild)
+
+
 def test_stop_character_code_slot_binds_to_its_message_field(tmp_path):
     program = _parse_source(
         "program p\nstop 'halt'\nend program p\n", "/src/stop-message.f90")

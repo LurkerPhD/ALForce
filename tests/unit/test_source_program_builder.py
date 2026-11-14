@@ -42,7 +42,9 @@ from src.hir.source_program_builder import (
 )
 from src.parser.guarded import parse_token_dag
 from src.hir.guards import GuardArena, Proof
-from src.hir.source_program_builder import _native_syntax_values, _validate_syntax_value, _tokens
+from src.hir.source_program_builder import (
+    _native_syntax_values, _syntax_fields, _validate_syntax_value, _tokens,
+)
 from src.parser.production_values import (
     NativeSyntaxProgram,
     NumericKindSuffix,
@@ -1453,6 +1455,14 @@ def test_registered_parser_dynamic_syntax_fields_are_preserved():
         SourceSyntaxClass.ASTNODE, SourceSyntaxClass.IOSTATEMENT,
         SourceSyntaxClass.LITERAL,
     }
+
+
+def test_astnode_serialization_type_marker_must_match_node_type():
+    node = ast_nodes.ASTNode(node_type=ast_nodes.NodeType.PAUSE)
+    node.__dict__["__type__"] = "STOP"
+
+    with pytest.raises(ValueError, match="disagrees with node_type"):
+        _syntax_fields(node, SourceSyntaxClass.ASTNODE)
 
 
 def test_sourceprogram_projects_unit_specification_and_execution_in_source_order():

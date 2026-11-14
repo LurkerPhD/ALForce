@@ -697,6 +697,13 @@ def build_source_program(
 
     token_cursor = 0
     nodes: dict[NodeID, SourceNode] = {}
+    # Some parser constructs intentionally expose one source statement through
+    # more than one AST view. In particular, a parameterized ENTRY shares its
+    # trailing body nodes with the containing procedure. Keep one SourceNode
+    # identity for an exact reused parser object in the same guard context.
+    ast_object_nodes: dict[
+        int, list[tuple[GuardID, tuple[SourceArmPathEntry, ...], NodeID]]
+    ] = {}
     choices = _choice_index(dag.items)
     # A guarded parser can retain the same parser-owned slot each time it
     # closes a nested branch continuation. Collapse only duplicate wrappers
@@ -1337,11 +1344,25 @@ def build_source_program(
                  inherited: OriginID | None,
                  arm_path: tuple[SourceArmPathEntry, ...] = ()) -> SourceChild:
         nonlocal token_cursor
+        is_syntax_object = (
+            isinstance(value, ASTNode)
+            or isinstance(value, Mapping) and "__type__" in value)
+        if is_syntax_object:
+            for prior_guard, prior_arm_path, prior_node_id in ast_object_nodes.get(
+                    id(value), ()):
+                if same_guard(prior_guard, guard) and prior_arm_path == arm_path:
+                    return SourceChild(prior_node_id)
         syntax_class = _syntax_class(value)
         origin = resolve_origin(value, inherited)
         node_id = NodeID(origin, ("ast", syntax_class.value, *structural_path))
         if node_id in nodes:
+            if is_syntax_object:
+                ast_object_nodes.setdefault(id(value), []).append(
+                    (guard, arm_path, node_id))
             return SourceChild(node_id)
+        if is_syntax_object:
+            ast_object_nodes.setdefault(id(value), []).append(
+                (guard, arm_path, node_id))
         raw_fields = _syntax_fields(value, syntax_class)
         # Install a placeholder only after recursively visiting children; the
         # source syntax is a tree, and repeated references get distinct paths.

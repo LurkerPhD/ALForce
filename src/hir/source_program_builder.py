@@ -744,7 +744,7 @@ def build_source_program(
     native_slot_values: dict[int, SourceSyntaxValue] = {}
     consumed_native_selector_slots: list[GuardedNativeTypeSelectorSlot] = []
     consumed_native_list_slots: list[GuardedNativeExpressionListSlot] = []
-    source_arm_path_guards: dict[ArmID, set[GuardID]] = {}
+    source_arm_path_guards: dict[SourceAlternativeID, set[GuardID]] = {}
     for candidates in choices.values():
         for choice in candidates:
             for alternative in choice.alternatives:
@@ -1849,11 +1849,16 @@ def build_source_program(
                     source_choice.alternatives):
                 syntax_index = matched_alternatives.get(source_index)
                 alternative_items: list[SourceRootItem] = []
-                event_guard = source_arm_guards.get(raw_alternative.arm_id)
-                if event_guard is None:
-                    raise ValueError(
-                        "token-DAG conditional arm has no source event owner")
-                effective_guard = proof_arena.and_(guard, event_guard)
+                if isinstance(raw_alternative.arm_id, ArmID):
+                    arm_guard = source_arm_guards.get(raw_alternative.arm_id)
+                    if arm_guard is None:
+                        raise ValueError(
+                            "token-DAG conditional arm has no source event owner")
+                else:
+                    # Macro-expansion arms are owned by their invocation and
+                    # canonical macro binding, not by a conditional event.
+                    arm_guard = raw_alternative.guard
+                effective_guard = proof_arena.and_(guard, arm_guard)
                 if syntax_index is not None:
                     alternative = item.alternatives[syntax_index]
                     nested_arm_path = (*arm_path, SourceArmPathEntry(

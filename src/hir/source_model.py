@@ -339,6 +339,7 @@ SOURCE_AST_FIELD_REGISTRY = MappingProxyType({
 SOURCE_AST_DYNAMIC_FIELD_REGISTRY = MappingProxyType({
     SourceSyntaxClass.ASTNODE: ("loop_name",),
     SourceSyntaxClass.IOSTATEMENT: ("dynamic_specifiers",),
+    SourceSyntaxClass.LITERAL: ("parenthesized",),
 })
 
 # SourceProgram is a syntax projection of the parser AST, not a second copy of
@@ -1243,17 +1244,30 @@ def validate_source_node_schema(node: SourceNode) -> None:
     if node.syntax_class in _NATIVE_SOURCE_NODE_FIELDS:
         # Native literals preserve written kind syntax. `raw` is present on
         # literal classes where the lexer supplied a BOZ representation, and
-        # character prefixes occupy their own mutually exclusive field.
+        # character prefixes occupy their own mutually exclusive field. The
+        # parser also marks a literal used as a parenthesized primary; retain
+        # that expression-vs-designator distinction in the source graph.
         if node.syntax_class is SourceSyntaxClass.LITERAL:
+            literal_fields = actual
+            if literal_fields[-1:] == ("parenthesized",):
+                marker = node.fields[-1].items
+                if (len(marker) != 1
+                        or not isinstance(marker[0], SourceScalarValue)
+                        or marker[0].value is not True):
+                    raise ValueError(
+                        "native parenthesized literal marker must be true")
+                literal_fields = literal_fields[:-1]
             native_base = ("value", "lit_type")
-            native_kind = actual in (
+            native_kind = literal_fields in (
                 (*native_base, "kind_syntax"),
                 (*native_base, "raw", "kind_syntax"),
                 (*native_base, "character_kind_prefix"),
             )
             if native_kind:
-                kind_name = actual[-1]
+                kind_name = literal_fields[-1]
                 kind_field = node.fields[-1].items
+                if actual[-1:] == ("parenthesized",):
+                    kind_field = node.fields[-2].items
                 if (len(kind_field) != 1
                         or not isinstance(kind_field[0], SourceLiteralKindSyntax)):
                     raise ValueError("native literal is missing its typed source kind record")

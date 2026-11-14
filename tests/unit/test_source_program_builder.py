@@ -332,6 +332,30 @@ def test_entry_dummy_slots_bind_to_entry_statement_header():
             for field in parameter_fields} == {"a", "b"}
 
 
+def test_entry_alternate_return_dummy_gets_its_own_ordinal():
+    program = _parse_source(
+        "subroutine s(x)\n"
+        "entry t(*)\n"
+        "return 1\n"
+        "end subroutine s\n",
+        "/src/entry-alternate-return-ordinal.f90",
+    )
+
+    entry = next(node for node in program.nodes
+                 if node.syntax_class is SourceSyntaxClass.SUBROUTINE
+                 and any(field.field_key == ("is_entry",)
+                         and field.items == (SourceScalarValue(True),)
+                         for field in node.fields))
+    params = next(field.items for field in entry.fields
+                  if field.field_key == ("params",))
+    assert len(params) == 1
+    assert isinstance(params[0], SourceDummyArgument)
+    fields = {entry.key: entry.value for entry in params[0].value.entries}
+    assert fields["type"] == SourceScalarValue("alt_return")
+    assert fields["index"] == SourceScalarValue(1)
+    assert source_program_from_data(source_program_to_data(program)) == program
+
+
 def test_parenthesized_member_array_ref_keeps_its_native_source_marker():
     program = _parse_source(
         "program p\n"

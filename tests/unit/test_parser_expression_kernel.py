@@ -1129,6 +1129,36 @@ def test_closed_expression_component_has_no_legacy_grammar_helpers() -> None:
         assert not retained, f"{owner.__name__} retains legacy grammar helpers {retained!r}"
 
 
+def test_expression_projection_handles_depth_over_python_recursion_limit() -> None:
+    operand_count = 1101
+    chunks = [
+        " + ".join("1" for _ in range(min(30, operand_count - start)))
+        for start in range(0, operand_count, 30)
+    ]
+    expression = " + &\n  & ".join(chunks)
+    source_path = "deep-expression-projection.f90"
+    parser = FortranParser(
+        FortranLexer(expression, source_path, free_format=True).tokenize(),
+        source_path,
+    )
+
+    result = parser.parse_expression()
+
+    pending = [result]
+    binary_count = 0
+    literal_count = 0
+    while pending:
+        node = pending.pop()
+        if isinstance(node, BinaryOp):
+            binary_count += 1
+            pending.extend((node.left, node.right))
+        elif isinstance(node, Literal):
+            literal_count += 1
+    assert binary_count == operand_count - 1
+    assert literal_count == operand_count
+    assert parser.peek().kind in (TokenKind.EOL, TokenKind.EOF)
+
+
 @pytest.mark.parametrize(
     ("spec", "expected_length", "expected_deferred"),
     [("(*)", -1, False), ("(:)", 0, True)],

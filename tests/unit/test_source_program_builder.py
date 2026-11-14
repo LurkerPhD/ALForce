@@ -2912,7 +2912,13 @@ def test_entry_body_reuses_native_array_index_slot_without_double_consumption(tm
         [str(tmp_path)], "gfortran"))
 
     assert result["status"] == "ok", result.get("errors")
-    assert result["source_program"]["nodes"]
+    program = source_program_from_data(result["source_program"])
+    entry_body_assignment_nodes = [
+        node for node in program.nodes
+        if node.syntax_class is SourceSyntaxClass.ASSIGNMENT
+        and node.origin.source_span.start_line == 6
+    ]
+    assert len(entry_body_assignment_nodes) == 1
 
 
 def test_step3_data_array_element_target_has_registered_ast_fields(tmp_path):

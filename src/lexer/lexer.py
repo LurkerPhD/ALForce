@@ -665,6 +665,9 @@ class FortranLexer:
         #: True when the previous directive line ended in `&` (or carried the
         #: payloadless `!$omp$` marker), i.e. the next line continues it.
         omp_continues = False
+        #: Flushing waits until the next Fortran statement, so keep the
+        #: directive's first physical line instead of stamping the flush line.
+        omp_start_line: int | None = None
 
         for raw_line in lines:
             self.col = 1
@@ -685,8 +688,8 @@ class FortranLexer:
             # branch below, which matched every `!` line.
             omp_line = omp_directive(raw_line)
             if omp_line is not None:
-                omp_buffer, omp_continues = self._join_omp_line(
-                    omp_buffer, omp_continues, *omp_line)
+                omp_buffer, omp_continues, omp_start_line = self._join_omp_line(
+                    omp_buffer, omp_continues, omp_start_line, *omp_line)
                 self.line += 1
                 continue
 
@@ -714,8 +717,9 @@ class FortranLexer:
             # A directive in flight ENDS here: what follows is a statement,
             # and a statement cannot continue a directive.
             if omp_buffer:
-                self._flush_omp_directive(omp_buffer)
-                omp_buffer, omp_continues = "", False
+                self._flush_omp_directive(
+                    omp_buffer, omp_start_line if omp_start_line is not None else self.line)
+                omp_buffer, omp_continues, omp_start_line = "", False, None
 
             # C preprocessor directive (#ifdef/#ifndef/#else/#endif/#define/
             # #include ...) — carry the whole line verbatim so it can be
@@ -764,12 +768,14 @@ class FortranLexer:
             self.line += 1
 
         if omp_buffer:
-            self._flush_omp_directive(omp_buffer)
+            self._flush_omp_directive(
+                omp_buffer, omp_start_line if omp_start_line is not None else self.line)
         if buffer:
             self._flush_free_line(buffer)
 
-    def _join_omp_line(self, buffer: str, continues: bool, payload: str,
-                       marker: bool) -> Tuple[str, bool]:
+    def _join_omp_line(self, buffer: str, continues: bool,
+                       start_line: int | None, payload: str,
+                       marker: bool) -> Tuple[str, bool, int | None]:
         """Fold one sentinelled directive line into *buffer*.
 
         A directive spans physical lines the same way a statement does, and
@@ -780,29 +786,33 @@ class FortranLexer:
         continued STARTS a new directive; the pending one is emitted first, so
         `!$omp end task` followed by `!$omp task` stays two directives.
 
-        Returns the new ``(buffer, continues)``.
+        Returns the new ``(buffer, continues, start_line)``.
         """
         piece = payload[:-1].rstrip() if payload.endswith("&") else payload
         #: Does THIS line continue the directive in flight?
         joining = continues or marker or payload.endswith("&") or payload == ""
         if buffer and not joining:
-            self._flush_omp_directive(buffer)
-            buffer = ""
+            self._flush_omp_directive(
+                buffer, start_line if start_line is not None else self.line)
+            buffer, start_line = "", None
+        if not buffer:
+            start_line = self.line
         buffer = f"{buffer} {piece}" if buffer and piece else buffer + piece
         if not buffer:
             # A continuation marker with nothing accumulated: there is no
             # directive to continue, so emit the empty directive rather than
             # silently swallow the line.
-            self._flush_omp_directive(buffer)
-            return "", False
-        return buffer, payload.endswith("&") or payload == ""
+            self._flush_omp_directive(
+                buffer, start_line if start_line is not None else self.line)
+            return "", False, None
+        return buffer, payload.endswith("&") or payload == "", start_line
 
-    def _flush_omp_directive(self, payload: str) -> None:
+    def _flush_omp_directive(self, payload: str, line: int) -> None:
         """Emit a completed OpenMP directive as its own logical line."""
         self.tokens.append(Token(
-            TokenKind.OMP_DIRECTIVE, payload, self.line, 1, self.source_file))
+            TokenKind.OMP_DIRECTIVE, payload, line, 1, self.source_file))
         self.tokens.append(Token(
-            TokenKind.EOL, "\n", self.line, 72, self.source_file))
+            TokenKind.EOL, "\n", line, 72, self.source_file))
 
     @staticmethod
     def _string_state_at_end(text: str) -> Tuple[bool, str]:

@@ -146,6 +146,17 @@ def test_native_expression_machine_keeps_exponentiation_inside_unary_minus() -> 
     assert expression.operand.op == "**"
 
 
+def test_defined_unary_operator_consumes_component_before_exponentiation() -> None:
+    expression = _parse_expression(".twice. x%v ** 2")
+
+    assert isinstance(expression, BinaryOp)
+    assert expression.op == "**"
+    assert isinstance(expression.left, UnaryOp)
+    assert expression.left.op == ".TWICE."
+    assert isinstance(expression.left.operand, MemberAccess)
+    assert expression.left.operand.member == "v"
+
+
 def test_native_expression_machine_marks_parenthesized_primary() -> None:
     expression = _parse_expression("(x)")
 

@@ -215,8 +215,18 @@ def test_member_array_ref_projects_to_legacy_ast_shape() -> None:
     assert isinstance(projected["target"], Identifier)
     assert projected["target"].name == "object"
     assert projected["member"] == "binding"
-    assert projected["indices"] == []
+    assert len(projected["indices"]) == 1
+    assert isinstance(projected["indices"][0], Identifier)
+    assert projected["indices"][0].name == "value"
     assert projected["keyword_args"] == [["index", 0]]
+
+
+def test_member_binding_projects_positional_and_keyword_actual_values() -> None:
+    machine, completed = _run_expression("object%binding(first, second=value)")
+
+    projected = machine.project_completed_result(completed)
+    assert [argument.name for argument in projected["indices"]] == ["first", "value"]
+    assert projected["keyword_args"] == [["second", 1]]
 
 
 def test_ordinary_expression_wrapper_accepts_member_array_projection() -> None:

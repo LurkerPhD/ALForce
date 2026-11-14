@@ -1266,6 +1266,86 @@ def test_guarded_character_length_expression_remains_native_in_selector_slot() -
     assert suffix_values == (1, 1)
 
 
+@pytest.mark.parametrize(
+    ("source", "owner_name", "field_key"),
+    [
+        ("program p\nreal(kind=8) :: x\nend program p\n",
+         "Declaration", "kind_selector"),
+        ("character*(n) function f()\nf='x'\nend function f\n",
+         "Function", "return_length_selector"),
+        ("interface\nreal(kind=8) function f()\nend function f\nend interface\n",
+         "InterfaceBlock", "proc_return_kind_selector"),
+    ],
+)
+def test_selector_owner_matrix_rolls_back_plain_continuation(
+        source: str, owner_name: str, field_key: str) -> None:
+    source_path = f"selector-owner-{owner_name}.f90"
+    parser = FortranParser(
+        FortranLexer(source, source_path, free_format=True).tokenize(), source_path)
+    checkpoint = parser.continuation_checkpoint()
+
+    parser.parse()
+
+    assert len(parser._native_type_selector_slots) == 1
+    slot = parser._native_type_selector_slots[0]
+    assert type(slot.owner).__name__ == owner_name
+    assert slot.field_key == field_key
+    parser.restore_continuation(checkpoint)
+    assert parser._native_type_selector_slots == []
+
+
+@pytest.mark.parametrize(
+    ("source", "owner_name", "field_key", "arm_count"),
+    [
+        ("program p\n#if FEATURE\nreal(kind=8) :: x\n#else\n"
+         "real(kind=4) :: x\n#endif\nend program p\n",
+         "Declaration", "kind_selector", 2),
+        ("#if FEATURE\ncharacter*(3) function f()\nf='x'\nend function f\n"
+         "#else\ncharacter*(5) function f()\nf='x'\nend function f\n#endif\n",
+         "Function", "return_length_selector", 2),
+        ("interface\nreal(kind= &\n#if FEATURE\n8 &\n#else\n4 &\n#endif\n"
+         ") function f()\nend function f\nend interface\n",
+         "InterfaceBlock", "proc_return_kind_selector", 1),
+    ],
+)
+def test_selector_owner_matrix_retains_guarded_alternatives(
+        source: str, owner_name: str, field_key: str, arm_count: int) -> None:
+    source_path = f"guarded-selector-owner-{owner_name}.F90"
+    bundle = build_source_event_bundle(
+        source, source_path, lambda *_: None, lambda *_: None)
+    dag: SourceTokenDAG = token_dag_from_source_bundle(bundle)
+
+    syntax = parse_token_dag(dag, source_path=source_path, free_format=True)
+
+    slots = [item.slot for item in syntax.native_type_selector_slots]
+    assert len(slots) == arm_count
+    assert all(type(slot.owner).__name__ == owner_name for slot in slots)
+    assert all(slot.field_key == field_key for slot in slots)
+    if arm_count == 2:
+        assert all(len(item.outer_arm_path) == 1
+                   for item in syntax.native_type_selector_slots)
+        assert len({item.outer_arm_path[0].arm_id
+                    for item in syntax.native_type_selector_slots}) == 2
+    else:
+        assert type(slots[0].native_result.expression) is SyntaxChoice
+
+
+def test_failed_interface_selector_head_rolls_back_unowned_slot() -> None:
+    source_path = "interface-selector-rollback.f90"
+    source = (
+        "interface\n"
+        "real(kind=8) function\n"
+        "end function\n"
+        "end interface\n"
+    )
+    parser = FortranParser(
+        FortranLexer(source, source_path, free_format=True).tokenize(), source_path)
+
+    parser.parse()
+
+    assert parser._native_type_selector_slots == []
+
+
 def test_ordinary_scanner_lookahead_follows_active_branch_return() -> None:
     path = "/src/scanner-choice-suffix.f90"
     bundle = build_source_event_bundle(

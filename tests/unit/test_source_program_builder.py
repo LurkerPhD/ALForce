@@ -2891,6 +2891,30 @@ def test_step3_arrayref_indices_use_exact_native_list_slot_and_field_ref(tmp_pat
                    for item in walk(result["units"]))
 
 
+def test_entry_body_reuses_native_array_index_slot_without_double_consumption(tmp_path):
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import _parse_file_worker
+
+    source_path = tmp_path / "entry-reused-array-index.f"
+    source_path.write_text(
+        "      SUBROUTINE S(A)\n"
+        "      DIMENSION A(1)\n"
+        "      A(1)=1\n"
+        "      RETURN\n"
+        "      ENTRY E(A)\n"
+        "      A(1)=2\n"
+        "      RETURN\n"
+        "      END\n",
+        encoding="utf-8",
+    )
+    result = _parse_file_worker(_build_preproc_file_record(
+        {"id": "entry-reused-array-index", "path": str(source_path), "flags": {}},
+        [str(tmp_path)], "gfortran"))
+
+    assert result["status"] == "ok", result.get("errors")
+    assert result["source_program"]["nodes"]
+
+
 def test_step3_data_array_element_target_has_registered_ast_fields(tmp_path):
     from src.steps.step2_preproc import _build_preproc_file_record
     from src.steps.step3_parse import _parse_file_worker

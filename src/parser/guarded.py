@@ -686,6 +686,11 @@ def _parse_unit_body_dag(
                         branch_guards, branch_units, branch_diagnostics)))
             final_unit = active
             final_unit.body = [*base_body, syntax_choice, *added]
+            if isinstance(final_unit, (Program, Subroutine, Function, Module,
+                                       Submodule)):
+                assert isinstance(common_unit, (Program, Subroutine, Function,
+                                                Module, Submodule))
+                final_unit.contains = list(common_unit.contains)
             return final_unit, common_checkpoint, common_trailing
         for branch, branch_checkpoint, branch_guard, branch_path in zip(
                 branch_units, branch_checkpoints, branch_guards, branch_paths):

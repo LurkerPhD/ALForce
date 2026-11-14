@@ -1910,6 +1910,7 @@ class FortranParser(_ExprMixin):
                 while self.peek().kind in (TokenKind.IDENTIFIER,
                                            TokenKind.KEYWORD):
                     name = self.advance().value
+                    expr = None
                     if self.match(TokenKind.OPERATOR, "="):
                         # ``enumerator :: a = 5`` — that enumerator's value is
                         # the INITIALIZATION EXPRESSION (F2018 7.6.3), and the
@@ -1926,9 +1927,10 @@ class FortranParser(_ExprMixin):
                                 folded = None
                         if folded is not None:
                             value = folded
-                    lit = _Lit(value=value, lit_type="INTEGER")
+                    initializer = (expr if expr is not None else
+                                   _Lit(value=value, lit_type="INTEGER"))
                     decl.variables.append(
-                        _VI(name=name, initial_value=lit))
+                        _VI(name=name, initial_value=initializer))
                     self._record_param_value(name, value)
                     value += 1
                     if self.match(TokenKind.DELIMITER, ","):

@@ -1660,15 +1660,23 @@ def build_source_program(
                                if entry.key == "type"), None)
             is_alt_return = (isinstance(type_value, SourceScalarValue)
                              and type_value.value == "alt_return")
-            if is_alt_return and ordinal_terms:
-                fields = [
-                    SourceMappingEntry(
-                        entry.key,
-                        SourceGuardedOrdinal(ordinal_base + 1,
-                                             tuple(ordinal_terms))
-                        if entry.key == "index" else entry.value)
-                    for entry in fields]
             if is_alt_return:
+                index_value: SourceScalarValue | SourceGuardedOrdinal
+                index_value = (
+                    SourceGuardedOrdinal(ordinal_base + 1,
+                                         tuple(ordinal_terms))
+                    if ordinal_terms else
+                    SourceScalarValue(ordinal_base + 1))
+                if any(entry.key == "index" for entry in fields):
+                    fields = [
+                        SourceMappingEntry(
+                            entry.key,
+                            index_value if entry.key == "index" else entry.value)
+                        for entry in fields]
+                else:
+                    # ENTRY's legacy AST payload records only the ``*`` kind;
+                    # the source bridge supplies the per-header ordinal.
+                    fields.append(SourceMappingEntry("index", index_value))
                 ordinal_base += 1
             records.append(SourceDummyArgument(
                 NodeID(tokens[0].origin,

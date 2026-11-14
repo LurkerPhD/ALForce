@@ -1987,7 +1987,17 @@ def _syntax_fields(value: object, syntax_class: SourceSyntaxClass) -> tuple[tupl
         raise ValueError(f"AST dataclass {syntax_class.value} fields differ from SourceProgram registry")
     extras = set(vars(value)) - set(expected)
     if syntax_class is SourceSyntaxClass.ASTNODE:
-        unexpected = extras - {"loop_name"}
+        # PAUSE is represented by the generic ASTNode class. Its parser adds
+        # ``__type__ = "PAUSE"`` for legacy AST serialization, although the
+        # declared ``node_type`` already carries that syntax identity. Validate
+        # the duplicate discriminator, then keep only the source-bearing field.
+        serialized_type = vars(value).get("__type__")
+        node_type = getattr(value, "node_type", None)
+        if (serialized_type is not None
+                and serialized_type != getattr(node_type, "name", None)):
+            raise ValueError(
+                "ASTNode serialization type marker disagrees with node_type")
+        unexpected = extras - {"loop_name", "__type__"}
         dynamic_values = {"loop_name": getattr(value, "loop_name", None)}
     elif syntax_class is SourceSyntaxClass.IOSTATEMENT:
         unexpected = set()

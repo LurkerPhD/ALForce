@@ -1908,3 +1908,27 @@ def test_step2_dag_is_the_step3_parser_input_and_keeps_guarded_syntax(tmp_path):
     shared = by_id[roots[1].node_id]
     assert next(field.items[0].value for field in left.fields if field.field_key == ("name",)).lower() == "left"
     assert next(field.items[0].value for field in shared.fields if field.field_key == ("name",)).lower() == "shared"
+
+
+def test_fixed_form_continuation_keeps_write_err_label_value(tmp_path):
+    source_path = tmp_path / "continued-dimension-err-label.f"
+    source_path.write_text(
+        "      program p\n"
+        "      dimension\n"
+        "     &nums(1)\n"
+        "      write(6,*,err=10) 42\n"
+        "   10 stop\n"
+        "      end\n",
+        encoding="utf-8",
+    )
+    preproc_file = _build_preproc_file_record(
+        {"id": "continued-dimension", "path": str(source_path), "flags": {}},
+        [str(tmp_path)], "gfortran")
+
+    parsed = _parse_file_worker(preproc_file)
+
+    assert parsed["status"] == "ok"
+    write = next(
+        statement for statement in parsed["units"][0]["body"]
+        if statement.get("__type__") == "IoStatement")
+    assert write["err_label"] == 10

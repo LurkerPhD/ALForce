@@ -540,6 +540,30 @@ def test_array_constructor_selector_codec_rejects_wrong_kind_and_guard():
     with pytest.raises(ValueError):
         source_program_from_data(wrong_guard)
 
+    wrong_category = deepcopy(encoded)
+
+    def type_spec_record(value):
+        if isinstance(value, dict):
+            if (value.get("record") == "SourceNode"
+                    and value.get("kind", {}).get("value") == "type_specification"):
+                return value
+            for child in value.values():
+                found = type_spec_record(child)
+                if found is not None:
+                    return found
+        elif isinstance(value, list):
+            for child in value:
+                found = type_spec_record(child)
+                if found is not None:
+                    return found
+        return None
+
+    type_spec = type_spec_record(wrong_category)
+    assert type_spec is not None
+    type_spec["fields"][0]["items"][0]["value"] = "CHARACTER"
+    with pytest.raises(ValueError):
+        source_program_from_data(wrong_category)
+
 
 def test_array_constructor_character_len_and_kind_in_either_order():
     program = _parse_source(

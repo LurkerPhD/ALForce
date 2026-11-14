@@ -200,6 +200,8 @@ kernel 的局部和返回值是 source 专用递归不可变的 `SyntaxBuildValu
 
 上述记录只保存语法，不把 keyword 绑定到声明、不求值 kind/length、不推断默认值。strict codec 必须验证 type-name、keyword、标记和括号分隔符的原始 SourceToken/ExpansionID、参数所属 type-spec 与 guard、列表顺序及引用的表达式节点；缺失、跨来源、跨 guard、错序或伪造的关联均拒绝。后续语义家族负责 R701、C702、C793–C795 的上下文约束与类型参数绑定；不能从显示名或重新解析原始字符串恢复丢失的参数。
 
+数组构造器的派生 `type-spec` 以 `derived_name: SourceNameSyntax` 指向类型名；仅当源中写出参数列表时增加 `type_parameters: SourceSequenceValue`。该 sequence 按源顺序包含原始括号/逗号的 `SourceTokenSlice`、`SourceTypeParameterSyntax` 和必要的 `SourceFieldValueChoice`，choice 臂以同样的 sequence 保存局部片段。`SourceTypeParameterSyntax` 含 source-scoped `NodeID`、可选 keyword 子句、`value`（表达式 `SourceChild`、保留 `*`/`:` token 的专用标记，或原始 source choice）及有效 `GuardID`。keyword 子句要么不存在，要么以 typed 记录同时保存 `SourceNameSyntax` 和 `=` 的 `SourceTokenSlice`；条件 keyword 子句保留原 source choice，各臂保存完整子句或空 sequence，不能把 keyword 和 `=` 从不同臂拼接。参数项身份由真实来源及其结构路径确定，不能只用配置相关序号。独立选择的共同前缀与后缀保持共享，codec 按各臂域验证标记、表达式、分隔符、列表顺序和所属身份。
+
 `ReturnPort[P,R]` 指定调用者 frame、恢复 phase 和返回类型；`FieldPort[C,F]` 指定 syntax class/字段和字段类型；`ListPort[C,F,T]` 指定有序 item/segment 类型。port key 不接受任意属性字符串，字段必须在源 registry 中声明。临时 list 用 `EmptySegment|ItemSegment|ConcatSegment|ChoiceSegment` 表示，append 不展开 prior choices；选项列表内部的 ordinal/count 使用源序 segment 身份或已有 guarded ordinal profile，不生成配置世界索引。若后续 grammar 真正需要长度，才请求下述 control demand。C3a 的 dummy list 是此一般 port 的一个实例，不保留 marker-token 专用 grammar 路由。
 
 **局部调度与合流。** cursor 直接引用 C3c normalizer 产生的 immutable logical-token DAG 和 segment offset、合流后继位置；fixed/free 列宽、续行、字符串/Hollerith 状态仍由同一 normalizer 持有，parser 不重做词法切分。lookahead 有自己的 persistent scan cursor 和 typed scanner phase，遇 choice 可暂停/恢复，不能先把所有 reachable tokens 展平成一条代表路径。它只识别既有 grammar 的 token shape，不执行语义分类。没有 choice 的 cursor 也是同一接口。

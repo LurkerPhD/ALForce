@@ -3010,7 +3010,7 @@ def test_repeated_interface_result_dimension_expressions_keep_distinct_slots():
     )
     dimension_calls = [
         node for node in program.nodes
-        if node.syntax_class is SourceSyntaxClass.FUNCTION_CALL
+        if node.syntax_class is SourceSyntaxClass.FUNCTIONCALL
         and node.origin.source_span.start_line == 5
     ]
 

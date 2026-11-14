@@ -1,7 +1,7 @@
 from copy import deepcopy
 from dataclasses import fields, is_dataclass
 
-from src.ast_nodes import Program, Subroutine, ast_node_to_dict
+from src.ast_nodes import NodeType, Program, Subroutine, ast_node_to_dict
 from src.hir.source_event_builder import (
     build_source_event_bundle,
     build_source_event_file,
@@ -1963,3 +1963,32 @@ def test_parenthesized_character_literal_keeps_native_source_schema(tmp_path):
         if node.syntax_class.value == "Literal"
         for field in node.fields
     )
+
+
+def test_pause_ast_type_marker_is_checked_against_node_type(tmp_path):
+    source_path = tmp_path / "pause-node-type.f90"
+    source_path.write_text(
+        "program p\n"
+        "pause\n"
+        "end program p\n",
+        encoding="utf-8",
+    )
+    preproc_file = _build_preproc_file_record(
+        {"id": "pause-node-type", "path": str(source_path), "flags": {}},
+        [str(tmp_path)], "gfortran")
+
+    parsed = _parse_file_worker(preproc_file)
+
+    assert parsed["status"] == "ok"
+    assert parsed["errors"] == []
+    source_program = source_program_from_data(parsed["source_program"])
+    pause_node = next(
+        node for node in source_program.nodes
+        if node.syntax_class.value == "ASTNode"
+        and any(field.field_key == ("node_type",)
+                and len(field.items) == 1
+                and isinstance(field.items[0], SourceScalarValue)
+                and field.items[0].value == NodeType.PAUSE.value
+                for field in node.fields)
+    )
+    assert pause_node

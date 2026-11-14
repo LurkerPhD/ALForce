@@ -3989,6 +3989,12 @@ class FortranParser(_ExprMixin):
         ``proc_name`` is None when no name could be parsed.
         """
         selector_slot_start = len(getattr(self, "_native_type_selector_slots", ()))
+
+        def rollback_selector_slots() -> None:
+            selector_slots = getattr(self, "_native_type_selector_slots", None)
+            if selector_slots is not None:
+                del selector_slots[selector_slot_start:]
+
         ret_type: Optional[str] = None
         # F2018 R1527 makes the procedure-prefix a set: PURE / ELEMENTAL /
         # RECURSIVE / IMPURE may precede the type-spec as well as follow it.
@@ -4008,12 +4014,15 @@ class FortranParser(_ExprMixin):
             # ``character(len = fn(i))``, whose length came out REAL).
             self._skip_func_prefixes()
         if self.peek().kind != TokenKind.KEYWORD:
+            rollback_selector_slots()
             return None, None
         kw = self.peek().value.upper()
         if kw not in ("FUNCTION", "SUBROUTINE"):
+            rollback_selector_slots()
             return None, None
         self.advance()  # FUNCTION / SUBROUTINE
         if self.peek().kind not in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+            rollback_selector_slots()
             return None, None
         branch = self._normalized_branch_cursor()
         site_read = branch.peek() if branch is not None else self._production_cursor.peek()

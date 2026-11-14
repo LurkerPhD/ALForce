@@ -1,5 +1,6 @@
 """SourceProgram construction and closed AST registry checks."""
 
+from copy import deepcopy
 from dataclasses import fields, is_dataclass
 
 import pytest
@@ -500,6 +501,69 @@ def test_guarded_array_constructor_kind_keeps_both_selector_expressions():
         values.append(next(field.items[0].value for field in literal.fields
                            if field.field_key == ("value",)))
     assert values == [4, 8]
+    assert source_program_from_data(source_program_to_data(program)) == program
+
+
+def test_array_constructor_selector_codec_rejects_wrong_kind_and_guard():
+    program = _parse_source(
+        "program p\nprint *, [integer(kind=4)::1]\nend program\n",
+        "/src/array-constructor-selector-codec.f90",
+    )
+    encoded = source_program_to_data(program)
+
+    def selector_record(value):
+        if isinstance(value, dict):
+            if value.get("record") == "SourceTypeSelectorSyntax":
+                return value
+            for child in value.values():
+                found = selector_record(child)
+                if found is not None:
+                    return found
+        elif isinstance(value, list):
+            for child in value:
+                found = selector_record(child)
+                if found is not None:
+                    return found
+        return None
+
+    wrong_kind = deepcopy(encoded)
+    selector = selector_record(wrong_kind)
+    assert selector is not None
+    selector["selector"]["value"] = "character_length"
+    with pytest.raises(ValueError):
+        source_program_from_data(wrong_kind)
+
+    wrong_guard = deepcopy(encoded)
+    selector = selector_record(wrong_guard)
+    assert selector is not None
+    selector["source_guard"]["expression_key"] = ["bool", 0]
+    with pytest.raises(ValueError):
+        source_program_from_data(wrong_guard)
+
+
+def test_array_constructor_character_len_and_kind_in_either_order():
+    program = _parse_source(
+        "program p\ninteger, parameter :: k=1, n=2\n"
+        "print *, [character(kind=k,len=n+1)::'a'], "
+        "[character(len=3,kind=k)::'b']\nend program\n",
+        "/src/array-constructor-character-both.f90",
+    )
+    specs = [node for node in program.nodes
+             if node.kind is SourceNodeKind.TYPE_SPECIFICATION]
+    assert len(specs) == 2
+    classes = []
+    for spec in specs:
+        selector = next(field.items[0] for field in spec.fields
+                        if field.field_key == ("length_selector",))
+        assert isinstance(selector, SourceTypeSelectorSyntax)
+        assert isinstance(selector.expression, SourceSequenceValue)
+        assert len(selector.expression.items) == 2
+        assert all(isinstance(item, SourceChild) for item in selector.expression.items)
+        classes.append([next(node.syntax_class for node in program.nodes
+                             if node.node_id == item.node_id)
+                        for item in selector.expression.items])
+    assert classes == [[SourceSyntaxClass.BINARYOP, SourceSyntaxClass.IDENTIFIER],
+                       [SourceSyntaxClass.LITERAL, SourceSyntaxClass.IDENTIFIER]]
     assert source_program_from_data(source_program_to_data(program)) == program
 
 

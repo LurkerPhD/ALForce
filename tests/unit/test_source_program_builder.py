@@ -2940,6 +2940,7 @@ def test_module_contained_suffix_after_guarded_declaration_keeps_native_slots(tm
         "end subroutine\n"
         "end module\n"
         "program p\n"
+        "use m, only: set\n"
         "integer :: x\n"
         "call set(x)\n"
         "print *, x\n"

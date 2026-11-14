@@ -1562,6 +1562,34 @@ def test_keyword_actual_before_unary_value_keeps_its_source_keyword():
     assert actual.keyword.spelling.casefold() == "boundary"
 
 
+def test_nested_keyword_actual_before_array_constructor_keeps_source_keyword():
+    program = _parse_source(
+        "program nested_keyword\n"
+        "type bar\n"
+        "integer :: limit(1)\n"
+        "end type bar\n"
+        "type(bar) :: value\n"
+        "data value / bar(reshape(source=[10],shape=[1])) /\n"
+        "print *, 'PASS'\n"
+        "end program nested_keyword\n",
+        "/src/nested-keyword-array-actual.f90",
+    )
+    reshape = next(node for node in program.nodes
+                   if node.syntax_class is SourceSyntaxClass.FUNCTIONCALL
+                   and next((field.items[0].spelling for field in node.fields
+                             if field.field_key == ("name",)
+                             and field.items), "").casefold() == "reshape")
+    actual_field = next(field for field in reshape.fields
+                        if field.field_key == ("actuals",))
+    actuals = actual_field.items[0].items
+
+    assert [actual.keyword.spelling.casefold() for actual in actuals
+            if isinstance(actual, SourceActual)
+            and isinstance(actual.keyword, ActualKeywordToken)] == [
+                "source", "shape",
+            ]
+
+
 def test_step3_publishes_typed_source_program_for_guarded_default_input(tmp_path):
     from src.steps.step2_preproc import _build_preproc_file_record
     from src.steps.step3_parse import _parse_file_worker

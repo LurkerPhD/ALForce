@@ -102,6 +102,43 @@ def test_in_unit_declaration_choice_keeps_shared_execution_suffix_once():
     assert type(shared_print).__name__ == "IoStatement"
 
 
+def test_nested_independent_choices_parse_common_suffix_once(monkeypatch):
+    from src.parser.parser import FortranParser
+
+    source = (
+        "program sample\n"
+        "#if OUTER\n"
+        "#if INNER\ninteger :: first\n"
+        "#else\nreal :: first\n#endif\n"
+        "#else\ninteger :: first\n#endif\n"
+        "#if SECOND\ninteger :: second\n"
+        "#else\nreal :: second\n#endif\n"
+        "print *, first, second\n"
+        "end program sample\n"
+    )
+    source_path = "/src/nested-independent-suffix.F90"
+    dag = token_dag_from_source_file(
+        build_source_event_file(source, source_path))
+    calls = []
+    parse_print = FortranParser._parse_print_stmt
+
+    def count_print(self, io):
+        calls.append(io)
+        return parse_print(self, io)
+
+    monkeypatch.setattr(FortranParser, "_parse_print_stmt", count_print)
+
+    parsed = parse_token_dag(dag, source_path=source_path, free_format=True)
+
+    assert len(calls) == 1
+    program = parsed.items[0]
+    assert isinstance(program, Program)
+    choices = [item for item in program.body
+               if isinstance(item, GuardedSyntaxChoice)]
+    assert len(choices) == 2
+    assert isinstance(choices[0].alternatives[0].items[0], GuardedSyntaxChoice)
+
+
 def test_ast_serialization_accepts_guarded_choice_slots_dataclass():
     source = (
         "program sample\n"

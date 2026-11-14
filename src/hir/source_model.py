@@ -1228,12 +1228,14 @@ def validate_source_node_schema(node: SourceNode) -> None:
     if (node.kind is SourceNodeKind.TYPE_SPECIFICATION
             and node.syntax_class is SourceSyntaxClass.DECLARATION
             and node.node_id.structural_path[-1:] == ("type_spec",)
-            and actual == ("var_type", "kind", "kind_name")):
+            and actual[:3] == ("var_type", "kind", "kind_name")):
+        if actual[3:] not in ((), ("kind_selector",), ("length_selector",)):
+            raise ValueError("native array-constructor type-spec has invalid selector fields")
         expected_values = (str, int, str)
         expected_names = (SourceFieldName.CATEGORY, SourceFieldName.KIND_VALUE,
                           SourceFieldName.KIND_NAME)
         for field, field_key, value_type, expected_name in zip(
-                node.fields, actual, expected_values, expected_names, strict=True):
+                node.fields[:3], actual[:3], expected_values, expected_names, strict=True):
             if (field.field_key != (field_key,)
                     or field.name is not expected_name
                     or len(field.items) != 1
@@ -1241,6 +1243,24 @@ def validate_source_node_schema(node: SourceNode) -> None:
                     or type(field.items[0].value) is not value_type):
                 raise ValueError(
                     "native array-constructor type-spec requires exact scalar fields")
+        if actual[3:]:
+            field = node.fields[3]
+            selector_field_name, selector_kind = (
+                (SourceFieldName.KIND_SELECTOR, SourceTypeSelectorKind.TYPE_KIND)
+                if actual[3] == "kind_selector" else
+                (SourceFieldName.LENGTH_SELECTOR, SourceTypeSelectorKind.CHARACTER_LENGTH))
+            category = node.fields[0].items[0]
+            assert isinstance(category, SourceScalarValue)
+            if ((selector_kind is SourceTypeSelectorKind.CHARACTER_LENGTH
+                 and category.value != "CHARACTER")
+                    or (selector_kind is SourceTypeSelectorKind.TYPE_KIND
+                        and category.value not in ("INTEGER", "REAL", "COMPLEX", "LOGICAL"))):
+                raise ValueError("array-constructor selector disagrees with its type category")
+            if (field.name is not selector_field_name or len(field.items) != 1
+                    or type(field.items[0]) is not SourceTypeSelectorSyntax
+                    or field.items[0].selector is not selector_kind
+                    or field.items[0].source_guard != node.source_guard):
+                raise ValueError("native array-constructor selector has invalid type or guard")
         return
     if node.syntax_class in _NATIVE_SOURCE_NODE_FIELDS:
         # Native literals preserve written kind syntax. `raw` is present on

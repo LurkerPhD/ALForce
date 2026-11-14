@@ -191,6 +191,68 @@ def _unit_body_phase_for_root(
     return SourceUnitBodyPhase.GUARDED
 
 
+def _selector_slice_parts(
+    value: ProductionPortValue, dag: SourceTokenDAG, original_ids: set[int],
+) -> tuple[SourceTokenSlice, ...]:
+    found: list[SourceTokenSlice] = []
+    original_order = {
+        id(token): index for index, token in enumerate(_tokens(dag.items))
+    }
+
+    def visit(item: ProductionPortValue) -> None:
+        if isinstance(item, SyntaxTokenValue):
+            if item.source_id != dag.source_id or not item.source_slices:
+                raise ValueError("selector token lacks canonical source lineage")
+            for part in item.source_slices:
+                if (id(part.token) not in original_ids
+                        or part.end > len(part.token.spelling)):
+                    raise ValueError(
+                        "selector token slice is outside the supplied SourceTokenDAG")
+            found.extend(item.source_slices)
+        elif isinstance(item, SyntaxNameSyntax):
+            visit(item.token)
+        elif isinstance(item, SyntaxSequence):
+            for child in item.items:
+                visit(child)
+        elif isinstance(item, SyntaxNode):
+            for child in item.fields:
+                visit(child.value)
+            for token in item.source_tokens:
+                if token.spelling in {"(", ")", ","}:
+                    found.append(SourceTokenSlice(token, 0, len(token.spelling)))
+        elif isinstance(item, SyntaxChoice):
+            for arm in item.alternatives:
+                visit(arm.value)
+        elif isinstance(item, SyntaxActualArgumentSequence):
+            for actual in item.items:
+                visit(actual.expression)
+                visit(actual.keyword)
+        elif isinstance(item, SelectorProductionResult):
+            visit(item.syntax)
+        elif isinstance(item, (NoKindSuffix, NumericKindSuffix,
+                               NamedKindSuffix, NumericCharacterKindPrefix,
+                               NamedCharacterKindPrefix)):
+            if isinstance(item, (NumericKindSuffix,
+                                 NumericCharacterKindPrefix)):
+                visit(item.token)
+            elif isinstance(item, (NamedKindSuffix,
+                                   NamedCharacterKindPrefix)):
+                visit(item.name)
+        elif isinstance(item, SyntaxScalar | SyntaxAbsent):
+            return
+        else:
+            raise TypeError(
+                f"unregistered selector token syntax {type(item).__name__}")
+
+    visit(value)
+    unique: dict[tuple[int, int, int], SourceTokenSlice] = {}
+    for part in found:
+        unique[(id(part.token), part.start, part.end)] = part
+    return tuple(sorted(
+        unique.values(),
+        key=lambda part: (original_order[id(part.token)], part.start, part.end)))
+
+
 def _native_syntax_values(
     values: tuple[ProductionPortValue, ...], dag: SourceTokenDAG,
     source_guard: GuardID, arena: GuardArena,
@@ -533,7 +595,7 @@ def _native_syntax_values(
             # a compact Declaration-tagged node; preserve its actual role.
             if (value.syntax_class is SourceSyntaxClass.DECLARATION
                     and path[-1:] == ("type_spec",)
-                    and tuple(field.key for field in value.fields)
+                    and tuple(field.key for field in value.fields[:3])
                     == ("var_type", "kind", "kind_name")):
                 node_kind = SourceNodeKind.TYPE_SPECIFICATION
             fields_out: list[SourceField] = []
@@ -571,7 +633,19 @@ def _native_syntax_values(
                     fields_out.append(SourceField(
                         ("keyword_args",), _field_name("keyword_args"), (item,)))
                     continue
-                if field.key in ("kind_syntax", "character_kind_prefix"):
+                if isinstance(field.value, SelectorProductionResult):
+                    if node_kind is not SourceNodeKind.TYPE_SPECIFICATION:
+                        raise ValueError("nested selector requires a type-spec owner")
+                    selector = field.value
+                    exact_slices = _selector_slice_parts(selector.syntax, dag, original_ids)
+                    if not exact_slices:
+                        raise ValueError("native selector has no exact source token slices")
+                    item = SourceTypeSelectorSyntax(
+                        SourceTypeSelectorKind(selector.selector.value), exact_slices,
+                        convert(selector.syntax, guard, (*path, field.key, "syntax")),
+                        convert(selector.expression, guard, (*path, field.key, "expression")),
+                        guard)
+                elif field.key in ("kind_syntax", "character_kind_prefix"):
                     item = kind_value(field.value, guard)
                 elif (value.syntax_class is SourceSyntaxClass.IDENTIFIER
                       and field.key == "name") or (
@@ -1077,65 +1151,6 @@ def build_source_program(
         consumed_native_list_slots.append(guarded_slot)
         return projected[0]
 
-    def selector_slice_parts(value: ProductionPortValue) -> tuple[SourceTokenSlice, ...]:
-        found: list[SourceTokenSlice] = []
-        original_order = {
-            id(token): index for index, token in enumerate(_tokens(dag.items))
-        }
-
-        def visit(item: ProductionPortValue) -> None:
-            if isinstance(item, SyntaxTokenValue):
-                if item.source_id != dag.source_id or not item.source_slices:
-                    raise ValueError("selector token lacks canonical source lineage")
-                for part in item.source_slices:
-                    if (id(part.token) not in original_ids
-                            or part.end > len(part.token.spelling)):
-                        raise ValueError(
-                            "selector token slice is outside the supplied SourceTokenDAG")
-                found.extend(item.source_slices)
-            elif isinstance(item, SyntaxNameSyntax):
-                visit(item.token)
-            elif isinstance(item, SyntaxSequence):
-                for child in item.items:
-                    visit(child)
-            elif isinstance(item, SyntaxNode):
-                for child in item.fields:
-                    visit(child.value)
-                for token in item.source_tokens:
-                    if token.spelling in {"(", ")", ","}:
-                        found.append(SourceTokenSlice(token, 0, len(token.spelling)))
-            elif isinstance(item, SyntaxChoice):
-                for arm in item.alternatives:
-                    visit(arm.value)
-            elif isinstance(item, SyntaxActualArgumentSequence):
-                for actual in item.items:
-                    visit(actual.expression)
-                    visit(actual.keyword)
-            elif isinstance(item, SelectorProductionResult):
-                visit(item.syntax)
-            elif isinstance(item, (NoKindSuffix, NumericKindSuffix,
-                                   NamedKindSuffix, NumericCharacterKindPrefix,
-                                   NamedCharacterKindPrefix)):
-                if isinstance(item, (NumericKindSuffix,
-                                     NumericCharacterKindPrefix)):
-                    visit(item.token)
-                elif isinstance(item, (NamedKindSuffix,
-                                       NamedCharacterKindPrefix)):
-                    visit(item.name)
-            elif isinstance(item, SyntaxScalar | SyntaxAbsent):
-                return
-            else:
-                raise TypeError(
-                    f"unregistered selector token syntax {type(item).__name__}")
-
-        visit(value)
-        unique: dict[tuple[int, int, int], SourceTokenSlice] = {}
-        for part in found:
-            unique[(id(part.token), part.start, part.end)] = part
-        return tuple(sorted(
-            unique.values(),
-            key=lambda part: (original_order[id(part.token)], part.start, part.end)))
-
     def native_selector_values(
         owner: object, guard: GuardID,
         arm_path: tuple[SourceArmPathEntry, ...],
@@ -1192,7 +1207,7 @@ def build_source_program(
                 if existing is not None and existing != selector_node:
                     raise ValueError("native selector repeats a SourceNode identity")
                 nodes[selector_node.node_id] = selector_node
-            exact_slices = selector_slice_parts(slot.native_result.syntax)
+            exact_slices = _selector_slice_parts(slot.native_result.syntax, dag, original_ids)
             if not exact_slices:
                 raise ValueError("native type selector has no exact source token slices")
             mapped = projected[0]
@@ -1244,7 +1259,7 @@ def build_source_program(
                 raise ValueError("interface selector slot was not converted")
             anchor_token = guarded_slot.slot.site_anchor.token
             anchor = SourceNameSyntax(
-                anchor_token.value, selector_slice_parts(guarded_slot.slot.site_anchor))
+                anchor_token.value, _selector_slice_parts(guarded_slot.slot.site_anchor, dag, original_ids))
             if any(existing.site_anchor.source_slices == anchor.source_slices
                    for _existing_slot, existing in sites):
                 raise ValueError("InterfaceBlock repeats an exact selector site anchor")

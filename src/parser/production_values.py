@@ -58,11 +58,21 @@ class SyntaxSequence(SyntaxValue):
 @dataclass(frozen=True, slots=True)
 class SyntaxField:
     key: str
-    value: SyntaxBuildValue
+    value: SyntaxBuildValue | SelectorProductionResult
 
     def __post_init__(self) -> None:
         if type(self.key) is not str or not self.key:
             raise ValueError("syntax field key must be a non-empty string")
+        if isinstance(self.value, SelectorProductionResult):
+            if type(self.value) is not SelectorProductionResult:
+                raise TypeError("selector result must use the registered type")
+            expected = {
+                "kind_selector": SelectorResultKind.TYPE_KIND,
+                "length_selector": SelectorResultKind.CHARACTER_LENGTH,
+            }.get(self.key)
+            if self.value.selector is not expected:
+                raise ValueError("selector result does not match its syntax field")
+            return
         _require_syntax_value(self.value)
 
 
@@ -383,7 +393,7 @@ class ScalarPredicateKind(Enum):
     CHARACTER_CLASS = "CharacterClass"
 
 
-def syntax_field(node: SyntaxNode, key: str) -> SyntaxBuildValue:
+def syntax_field(node: SyntaxNode, key: str) -> SyntaxBuildValue | SelectorProductionResult:
     """Read a registered concrete node field without changing the node."""
     for field in node.fields:
         if field.key == key:

@@ -299,6 +299,14 @@ class ExpressionKernel:
         frame: TypeSpecFrame,
     ) -> ProductionEffect:
         """Read the R702 type-spec prefix used by an array constructor."""
+        if frame.phase is TypeSpecPhase.WAIT_SELECTOR:
+            if item.last_return is None:
+                return ReadTokenEffect(consume=False)
+            if (item.last_return.return_port is not ReturnPortID.SELECTOR_VALUE
+                    or type(item.last_return.value) is not SelectorProductionResult):
+                raise ValueError("array type selector returned through the wrong port")
+            return ContinueProductionEffect(replace(
+                frame, phase=TypeSpecPhase.ENTER, selector=item.last_return.value))
         tokens = frame.base_tokens
         if item.last_token is not None:
             token = SyntaxTokenValue.from_read_token(item.last_token)
@@ -307,11 +315,11 @@ class ExpressionKernel:
                 type_tokens = tokens[:-1]
                 if not type_tokens:
                     return ReturnValueEffect(SyntaxAbsent())
-                return ReturnValueEffect(_array_constructor_type_spec(type_tokens))
+                return ReturnValueEffect(_array_constructor_type_spec(type_tokens, frame.selector))
             if token.value == "::":
                 if not tokens:
                     return ReturnValueEffect(SyntaxAbsent())
-                return ReturnValueEffect(_array_constructor_type_spec(tokens))
+                return ReturnValueEffect(_array_constructor_type_spec(tokens, frame.selector))
             tokens = (*tokens, token)
             return ContinueProductionEffect(replace(frame, base_tokens=tokens))
 
@@ -320,6 +328,26 @@ class ExpressionKernel:
             return ReadTokenEffect(consume=False)
         if observation is None or observation.kind is TokenKind.EOF:
             return ReturnValueEffect(SyntaxAbsent())
+        if (frame.selector is None and len(tokens) == 1
+                and tokens[0].value.upper() in
+                ("INTEGER", "REAL", "COMPLEX", "LOGICAL", "CHARACTER")
+                and ((observation.kind is TokenKind.DELIMITER and observation.value == "(")
+                     or (observation.kind is TokenKind.OPERATOR and observation.value == "*"))):
+            base = tokens[0].value.upper()
+            if base == "CHARACTER":
+                identity = machine.child_identity(
+                    item, ProductionID.PARSE_CHARACTER_LENGTH,
+                    CallSiteID.TYPE_CHARACTER_LENGTH, observation)
+                child: ProductionFrame = CharacterLengthFrame(
+                    identity, CharacterLengthPhase.ENTER)
+            else:
+                identity = machine.child_identity(
+                    item, ProductionID.PARSE_TYPE_KIND,
+                    CallSiteID.TYPE_KIND_SELECTOR, observation)
+                child = TypeKindFrame(identity, TypeKindPhase.ENTER, base)
+            return CallProductionEffect(
+                child, identity.return_port,
+                replace(frame, phase=TypeSpecPhase.WAIT_SELECTOR))
         depth = sum(token.value == "(" for token in tokens) - sum(
             token.value == ")" for token in tokens)
         if observation.kind is TokenKind.DELIMITER:
@@ -2881,7 +2909,10 @@ def _member_access(
     )
 
 
-def _array_constructor_type_spec(tokens: tuple[SyntaxTokenValue, ...]) -> SyntaxNode:
+def _array_constructor_type_spec(
+    tokens: tuple[SyntaxTokenValue, ...],
+    selector: SelectorProductionResult | SyntaxChoice | None,
+) -> SyntaxNode:
     """Build the intrinsic/derived type-spec value preceding an ac-spec."""
     if not tokens:
         raise ValueError("array constructor type-spec is empty")
@@ -2902,17 +2933,43 @@ def _array_constructor_type_spec(tokens: tuple[SyntaxTokenValue, ...]) -> Syntax
     kind_name = ""
     for index, token in enumerate(tokens):
         if token.value.lower() == "kind" and index + 2 < len(tokens):
-            selector = tokens[index + 2]
-            if selector.value.isdecimal():
-                kind = int(selector.value)
+            selector_token = tokens[index + 2]
+            if selector_token.value.isdecimal():
+                kind = int(selector_token.value)
             else:
-                kind_name = selector.value.lower()
+                kind_name = selector_token.value.lower()
             break
-    fields = (
+    if (isinstance(selector, SelectorProductionResult)
+            and isinstance(selector.syntax, SyntaxSequence)
+            and any(isinstance(part, SyntaxTokenValue) and part.value.casefold() == "kind"
+                    for part in selector.syntax.items)):
+        kind_value = selector.expression
+        if (selector.selector is SelectorResultKind.CHARACTER_LENGTH
+                and isinstance(kind_value, SyntaxSequence)
+                and len(kind_value.items) == 2):
+            kind_value = kind_value.items[1]
+        if isinstance(kind_value, SyntaxNode):
+            if kind_value.syntax_class is SourceSyntaxClass.LITERAL:
+                literal = next((field.value for field in kind_value.fields
+                                if field.key == "value"), None)
+                if isinstance(literal, SyntaxScalar) and type(literal.value) is int:
+                    kind = literal.value
+            elif kind_value.syntax_class is SourceSyntaxClass.IDENTIFIER:
+                name = next((field.value for field in kind_value.fields
+                             if field.key == "name"), None)
+                if isinstance(name, SyntaxNameSyntax):
+                    kind_name = name.token.value.lower()
+    fields: tuple[SyntaxField, ...] = (
         SyntaxField("var_type", SyntaxScalar(base)),
         SyntaxField("kind", SyntaxScalar(kind)),
         SyntaxField("kind_name", SyntaxScalar(kind_name)),
     )
+    if isinstance(selector, SelectorProductionResult):
+        key = ("length_selector" if selector.selector is SelectorResultKind.CHARACTER_LENGTH
+               else "kind_selector")
+        fields = (*fields, SyntaxField(key, selector))
+    elif selector is not None:
+        raise ValueError("array type-spec selector must retain its typed production result")
     return _node(SourceSyntaxClass.DECLARATION, fields, tokens=tokens)
 
 

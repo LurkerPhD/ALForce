@@ -110,7 +110,7 @@ def project_production_result(value: ProductionPortValue) -> Any:
 def _project_value(
     value: SyntaxBuildValue, *, allow_nested_choice: bool = False,
 ) -> ASTNode | Any | None:
-    work: list[tuple[SyntaxBuildValue, bool, bool, Any]] = [
+    work: list[tuple[SyntaxBuildValue | SelectorProductionResult, bool, bool, Any]] = [
         (value, allow_nested_choice, False, None),
     ]
     results: list[Any] = []
@@ -123,6 +123,8 @@ def _project_value(
                 del results[-count:]
             if kind == "sequence":
                 projected: Any = children
+            elif kind == "selector":
+                projected = children[0]
             elif kind == "actuals":
                 actuals = cast(SyntaxActualArgumentSequence, current)
                 keywords = [
@@ -158,7 +160,18 @@ def _project_value(
                 node, fields, node_type, keys, complex_value = metadata
                 kwargs: dict[str, Any] = {}
                 for key, child in zip(keys, children):
-                    if (node.syntax_class is SourceSyntaxClass.FUNCTIONCALL
+                    if key == "kind_selector":
+                        if child is not None:
+                            kwargs["kind_expr"] = child
+                    elif key == "length_selector":
+                        if not isinstance(child, list) or len(child) != 2:
+                            raise SyntaxProjectionError("character selector lost its value ports")
+                        if child[0] is not None:
+                            kwargs["length_specified"] = True
+                            kwargs["length_expr"] = child[0]
+                        if child[1] is not None:
+                            kwargs["kind_expr"] = child[1]
+                    elif (node.syntax_class is SourceSyntaxClass.FUNCTIONCALL
                             and key == "args"
                             and type(fields[key]) is SyntaxActualArgumentSequence):
                         args, keywords, parens = child
@@ -181,7 +194,10 @@ def _project_value(
             results.append(projected)
             continue
 
-        if type(current) is SyntaxAbsent:
+        if type(current) is SelectorProductionResult:
+            work.append((current, allow_choice, True, ("selector", 1, None)))
+            work.append((current.expression, allow_choice, False, None))
+        elif type(current) is SyntaxAbsent:
             results.append(None)
         elif type(current) is SyntaxScalar:
             results.append(current.value)
@@ -240,6 +256,8 @@ def _project_value(
                 fields = {field.key: field.value for field in current.fields}
                 allowed = (_AST_FIELDS[current.syntax_class]
                            | _AST_LOCATION_FIELDS | {"parenthesized"})
+                if current.syntax_class is SourceSyntaxClass.DECLARATION:
+                    allowed |= {"kind_selector", "length_selector"}
                 if current.syntax_class is SourceSyntaxClass.LITERAL:
                     allowed |= {"kind_syntax", "character_kind_prefix"}
                 unknown = fields.keys() - allowed
@@ -247,8 +265,10 @@ def _project_value(
                     raise SyntaxProjectionError(
                         f"{current.syntax_class.value} has unprojectable fields: "
                         f"{sorted(unknown)}")
-                keys = tuple(key for key in _AST_FIELDS[current.syntax_class]
-                             | _AST_LOCATION_FIELDS if key in fields)
+                projection_fields = _AST_FIELDS[current.syntax_class] | _AST_LOCATION_FIELDS
+                if current.syntax_class is SourceSyntaxClass.DECLARATION:
+                    projection_fields |= {"kind_selector", "length_selector"}
+                keys = tuple(key for key in projection_fields if key in fields)
                 literal_type = fields.get("lit_type")
                 literal_value = fields.get("value")
                 complex_value = (

@@ -1992,3 +1992,33 @@ def test_pause_ast_type_marker_is_checked_against_node_type(tmp_path):
                 for field in node.fields)
     )
     assert pause_node
+
+
+def test_parenthesized_binary_output_item_keeps_native_marker(tmp_path):
+    source_path = tmp_path / "parenthesized-binary-implied-do.f90"
+    source_path.write_text(
+        "program p\n"
+        "integer i\n"
+        "write(*,*) (-(i+1),i=1,2)\n"
+        "end program p\n",
+        encoding="utf-8",
+    )
+    preproc_file = _build_preproc_file_record(
+        {"id": "parenthesized-binary-implied-do", "path": str(source_path),
+         "flags": {}},
+        [str(tmp_path)], "gfortran")
+
+    parsed = _parse_file_worker(preproc_file)
+
+    assert parsed["status"] == "ok"
+    assert parsed["errors"] == []
+    source_program = source_program_from_data(parsed["source_program"])
+    assert any(
+        field.field_key == ("parenthesized",)
+        and len(field.items) == 1
+        and isinstance(field.items[0], SourceScalarValue)
+        and field.items[0].value is True
+        for node in source_program.nodes
+        if node.syntax_class.value == "BinaryOp"
+        for field in node.fields
+    )

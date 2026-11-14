@@ -396,7 +396,79 @@ def test_typed_array_constructor_uses_a_closed_type_spec_node():
     assert type_spec.kind is SourceNodeKind.TYPE_SPECIFICATION
     assert type_spec.syntax_class is SourceSyntaxClass.DECLARATION
     assert tuple(field.field_key[0] for field in type_spec.fields) == (
-        "var_type", "kind", "kind_name")
+        "var_type", "kind", "kind_name", "length_selector")
+
+
+def test_array_constructor_character_selectors_retain_distinct_expressions():
+    program = _parse_source(
+        "program p\n"
+        "print *, len([character(0)::'a']), len([character(1)::'a'])\n"
+        "end program\n",
+        "/src/array-constructor-length.f90",
+    )
+    specs = [node for node in program.nodes
+             if node.kind is SourceNodeKind.TYPE_SPECIFICATION]
+    assert len(specs) == 2
+    values = []
+    for spec in specs:
+        selector = next(field.items[0] for field in spec.fields
+                        if field.field_key == ("length_selector",))
+        assert isinstance(selector, SourceTypeSelectorSyntax)
+        assert isinstance(selector.expression, SourceSequenceValue)
+        child = selector.expression.items[0]
+        assert isinstance(child, SourceChild)
+        literal = next(node for node in program.nodes if node.node_id == child.node_id)
+        assert literal.syntax_class is SourceSyntaxClass.LITERAL
+        values.append(next(field.items[0].value for field in literal.fields
+                           if field.field_key == ("value",)))
+    assert values == [0, 1]
+
+
+def test_array_constructor_kind_selector_keeps_full_expression():
+    program = _parse_source(
+        "program p\n"
+        "integer, parameter :: k=4\n"
+        "print *, kind([integer(kind=k)::1]), kind([integer(kind=k+4)::1])\n"
+        "end program\n",
+        "/src/array-constructor-kind.f90",
+    )
+    specs = [node for node in program.nodes
+             if node.kind is SourceNodeKind.TYPE_SPECIFICATION]
+    assert len(specs) == 2
+    classes = []
+    for spec in specs:
+        selector = next(field.items[0] for field in spec.fields
+                        if field.field_key == ("kind_selector",))
+        assert isinstance(selector, SourceTypeSelectorSyntax)
+        assert isinstance(selector.expression, SourceChild)
+        expression = next(node for node in program.nodes
+                          if node.node_id == selector.expression.node_id)
+        classes.append(expression.syntax_class)
+    assert classes == [SourceSyntaxClass.IDENTIFIER, SourceSyntaxClass.BINARYOP]
+
+
+def test_array_constructor_positional_kind_selectors_retain_values():
+    program = _parse_source(
+        "program p\n"
+        "print *, kind([integer(4)::1]), kind([integer(8)::1])\n"
+        "end program\n",
+        "/src/array-constructor-positional-kind.f90",
+    )
+    specs = [node for node in program.nodes
+             if node.kind is SourceNodeKind.TYPE_SPECIFICATION]
+    assert len(specs) == 2
+    values = []
+    for spec in specs:
+        selector = next(field.items[0] for field in spec.fields
+                        if field.field_key == ("kind_selector",))
+        assert isinstance(selector, SourceTypeSelectorSyntax)
+        assert isinstance(selector.expression, SourceChild)
+        literal = next(node for node in program.nodes
+                       if node.node_id == selector.expression.node_id)
+        assert literal.syntax_class is SourceSyntaxClass.LITERAL
+        values.append(next(field.items[0].value for field in literal.fields
+                           if field.field_key == ("value",)))
+    assert values == [4, 8]
 
 
 def test_interface_dummy_bounds_are_retained_in_source_program():

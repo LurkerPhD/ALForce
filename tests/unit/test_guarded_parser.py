@@ -1932,3 +1932,34 @@ def test_fixed_form_continuation_keeps_write_err_label_value(tmp_path):
         statement for statement in parsed["units"][0]["body"]
         if statement.get("__type__") == "IoStatement")
     assert write["err_label"] == 10
+
+
+def test_parenthesized_character_literal_keeps_native_source_schema(tmp_path):
+    source_path = tmp_path / "parenthesized-character-literal.f90"
+    source_path.write_text(
+        "program p\n"
+        "character*1 s\n"
+        "s = ('P')\n"
+        "write(6,'(a)') s\n"
+        "end\n",
+        encoding="utf-8",
+    )
+    preproc_file = _build_preproc_file_record(
+        {"id": "parenthesized-character-literal", "path": str(source_path),
+         "flags": {}},
+        [str(tmp_path)], "gfortran")
+
+    parsed = _parse_file_worker(preproc_file)
+
+    assert parsed["status"] == "ok"
+    assert parsed["errors"] == []
+    source_program = source_program_from_data(parsed["source_program"])
+    assert any(
+        field.field_key == ("parenthesized",)
+        and len(field.items) == 1
+        and isinstance(field.items[0], SourceScalarValue)
+        and field.items[0].value is True
+        for node in source_program.nodes
+        if node.syntax_class.value == "Literal"
+        for field in node.fields
+    )

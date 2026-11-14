@@ -23,6 +23,7 @@ from src.hir.source_model import GuardDomainSnapshot, SourceTokenDAG, SourceToke
 from src.hir.source_event_builder import build_source_event_bundle, token_dag_from_source_bundle
 from src.lexer.lexer import FortranLexer, Token, TokenKind
 from src.parser.expression_kernel import ExpressionKernel
+from src.parser._expr_mixin import _ExprMixin
 from src.parser.parser import FortranParser
 from src.parser.guarded import parse_token_dag
 from src.parser.production_cursor import (
@@ -451,18 +452,14 @@ def test_expression_kernel_joins_nested_choices_before_common_suffix() -> None:
     assert syntax_field(syntax_field(root, "right"), "value").value == 5
 
 
-def test_type_kind_selector_uses_current_expression_kernel_cursor(monkeypatch) -> None:
+def test_type_kind_selector_uses_current_expression_kernel_cursor() -> None:
     def parse_type_kind(spec: str):
         tokens = FortranLexer(spec, "type-kind.f90", free_format=True).tokenize()
         parser = FortranParser(tokens, "type-kind.f90")
         base = parser.advance().value.upper()
-
-        def reject_reparse(*_args, **_kwargs):
-            raise AssertionError("selector must not create a parser for a token slice")
-
-        monkeypatch.setattr(parser, "_reparse_selector", reject_reparse)
         return parser._parse_type_kind(base)
 
+    assert not hasattr(FortranParser, "_reparse_selector")
     assert parse_type_kind("REAL(KIND=8)") == (8, "", "", None)
     inquiry_kind, inquiry_name, inquiry, inquiry_expr = parse_type_kind(
         "REAL(KIND(1.D0))")
@@ -1098,6 +1095,38 @@ def test_character_length_kernel_preserves_positional_star_and_deferred_forms() 
     assert inquiry.length == 0
     assert inquiry.length_name == "s"
     assert inquiry.length_inquiry
+
+
+def test_closed_expression_component_has_no_legacy_grammar_helpers() -> None:
+    legacy_helpers = (
+        (FortranParser, (
+            "_fold_kind_inquiry",
+            "_parse_implied_do_body_item",
+            "_parse_implied_do_control",
+            "_parse_kind_selector",
+            "_parse_len_call_arg",
+            "_reparse_selector",
+        )),
+        (_ExprMixin, (
+            "_array_constructor_type_spec_end",
+            "_logical_literal",
+            "_maybe_substring_suffix",
+            "_parse_actual_arg",
+            "_parse_expression_primary",
+            "_parse_member_suffix",
+            "_parse_multi_dim_range",
+            "_parse_paren_call_or_ref",
+            "_parse_primary_name",
+            "_parse_slash_array_constructor",
+            "_parse_type_spec_tokens",
+            "_try_array_constructor_type_spec",
+            "_try_consume_keyword_arg",
+            "_try_kind_prefixed_char_literal",
+        )),
+    )
+    for owner, methods in legacy_helpers:
+        retained = tuple(name for name in methods if hasattr(owner, name))
+        assert not retained, f"{owner.__name__} retains legacy grammar helpers {retained!r}"
 
 
 @pytest.mark.parametrize(

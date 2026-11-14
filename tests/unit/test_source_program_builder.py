@@ -2960,6 +2960,41 @@ def test_module_contained_suffix_after_guarded_declaration_keeps_native_slots(tm
                for node in program.nodes) == 1
 
 
+def test_module_contains_after_guarded_kind_name_initializer_is_retained(tmp_path):
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import _parse_file_worker
+
+    source_path = tmp_path / "guarded-kind-module-contains.F90"
+    source_path.write_text(
+        "module m\n"
+        "use, intrinsic :: iso_fortran_env, only: int8, int32\n"
+        "#if SELECT_INT8\n"
+        "integer, parameter :: ik=int8\n"
+        "#else\n"
+        "integer, parameter :: ik=int32\n"
+        "#endif\n"
+        "contains\n"
+        "subroutine marker()\n"
+        "end subroutine marker\n"
+        "end module m\n"
+        "program p\n"
+        "use m\n"
+        "call marker()\n"
+        "print *, 'PASS'\n"
+        "end program p\n",
+        encoding="utf-8",
+    )
+    result = _parse_file_worker(_build_preproc_file_record(
+        {"id": "guarded-kind-module-contains", "path": str(source_path),
+         "flags": {}}, [str(tmp_path)], "gfortran"))
+
+    assert result["status"] == "ok", result.get("errors")
+    program = source_program_from_data(result["source_program"])
+    assert sum(node.syntax_class is SourceSyntaxClass.SUBROUTINE
+               and node.origin.source_span.start_line == 9
+               for node in program.nodes) == 1
+
+
 def test_enum_initializer_expression_has_declaration_source_owner(tmp_path):
     from src.steps.step2_preproc import _build_preproc_file_record
     from src.steps.step3_parse import _parse_file_worker

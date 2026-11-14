@@ -2921,6 +2921,44 @@ def test_entry_body_reuses_native_array_index_slot_without_double_consumption(tm
     assert len(entry_body_assignment_nodes) == 1
 
 
+def test_module_contained_suffix_after_guarded_declaration_keeps_native_slots(tmp_path):
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import _parse_file_worker
+
+    source_path = tmp_path / "guarded-module-contained-suffix.F90"
+    source_path.write_text(
+        "module m\n"
+        "#if FOO\n"
+        "integer, parameter :: ik=4\n"
+        "#else\n"
+        "integer, parameter :: ik=8\n"
+        "#endif\n"
+        "contains\n"
+        "subroutine set(x)\n"
+        "integer :: x\n"
+        "x=7\n"
+        "end subroutine\n"
+        "end module\n"
+        "program p\n"
+        "integer :: x\n"
+        "call set(x)\n"
+        "print *, x\n"
+        "end program\n",
+        encoding="utf-8",
+    )
+    result = _parse_file_worker(_build_preproc_file_record(
+        {"id": "guarded-module-contained-suffix", "path": str(source_path),
+         "flags": {}}, [str(tmp_path)], "gfortran"))
+
+    assert result["status"] == "ok", result.get("errors")
+    program = source_program_from_data(result["source_program"])
+    assert sum(node.syntax_class is SourceSyntaxClass.SUBROUTINE
+               for node in program.nodes) == 1
+    assert sum(node.syntax_class is SourceSyntaxClass.ASSIGNMENT
+               and node.origin.source_span.start_line == 10
+               for node in program.nodes) == 1
+
+
 def test_step3_data_array_element_target_has_registered_ast_fields(tmp_path):
     from src.steps.step2_preproc import _build_preproc_file_record
     from src.steps.step3_parse import _parse_file_worker

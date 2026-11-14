@@ -1576,7 +1576,7 @@ def test_nested_keyword_actual_before_array_constructor_keeps_source_keyword():
     )
     reshape = next(node for node in program.nodes
                    if node.syntax_class is SourceSyntaxClass.FUNCTIONCALL
-                   and next((field.items[0].spelling for field in node.fields
+                   and next((field.items[0].value for field in node.fields
                              if field.field_key == ("name",)
                              and field.items), "").casefold() == "reshape")
     actual_field = next(field for field in reshape.fields

@@ -139,7 +139,10 @@ def _project_value(
                 if type(fields["keyword_args"]) is SyntaxAbsent:
                     keywords = []
                 elif keyword_is_actuals:
-                    _, keywords, _ = keyword_value
+                    keyword_values, keyword_positions, _ = keyword_value
+                    keywords = [[name, len(indices) + position]
+                                for name, position in keyword_positions]
+                    indices = [*indices, *keyword_values]
                 else:
                     raise SyntaxProjectionError(
                         "MemberArrayRef keyword args are not typed actuals")

@@ -2022,3 +2022,36 @@ def test_parenthesized_binary_output_item_keeps_native_marker(tmp_path):
         if node.syntax_class.value == "BinaryOp"
         for field in node.fields
     )
+
+
+def test_openmp_directive_source_span_precedes_following_do(tmp_path):
+    source_path = tmp_path / "openmp-directive-origin.f90"
+    source_path.write_text(
+        "program p\n"
+        "integer i,n\n"
+        "n = 2\n"
+        "!$omp parallel do\n"
+        "do i=1,n\n"
+        "end do\n"
+        "print *, n\n"
+        "end program p\n",
+        encoding="utf-8",
+    )
+    preproc_file = _build_preproc_file_record(
+        {"id": "openmp-directive-origin", "path": str(source_path),
+         "flags": {}},
+        [str(tmp_path)], "gfortran")
+
+    parsed = _parse_file_worker(preproc_file)
+
+    assert parsed["status"] == "ok"
+    assert parsed["errors"] == []
+    source_program = source_program_from_data(parsed["source_program"])
+    directive = next(
+        node for node in source_program.nodes
+        if node.syntax_class.value == "OmpDirective")
+    loop = next(
+        node for node in source_program.nodes
+        if node.syntax_class.value == "DoLoop")
+    assert directive.origin.source_span.start_line == 4
+    assert loop.origin.source_span.start_line == 5

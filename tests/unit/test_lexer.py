@@ -155,6 +155,16 @@ class TestFreeFormat:
         omp = [t for t in toks if t.kind == TokenKind.OMP_DIRECTIVE][0]
         assert omp.value == "parallel do"
 
+    def test_directive_keeps_its_start_line_when_flushed_by_following_do(self):
+        toks = tokenize(
+            "program p\ninteger i,n\n!$omp parallel do\ndo i=1,n\nend do\n",
+            free_format=True,
+        )
+        omp = next(t for t in toks if t.kind is TokenKind.OMP_DIRECTIVE)
+        do = next(t for t in toks if t.kind is TokenKind.KEYWORD and t.value == "DO")
+        assert omp.line == 3
+        assert do.line == 4
+
     def test_a_plain_comment_is_still_a_comment(self):
         toks = tokenize("! nothing\nX = 1\n", free_format=True)
         assert "OMP_DIRECTIVE" not in token_kinds(toks)

@@ -2989,8 +2989,12 @@ def test_enum_initializer_expression_has_declaration_source_owner(tmp_path):
         node for node in program.nodes
         if node.syntax_class is SourceSyntaxClass.LITERAL
         and node.origin.source_span.start_line == 4
+        and node.origin.source_span.start_column == 28
     ]
     assert len(explicit_initializer) == 1
+    value_field = next(field for field in explicit_initializer[0].fields
+                       if field.field_key == ("value",))
+    assert value_field.items == (SourceScalarValue(127),)
 
 
 def test_step3_data_array_element_target_has_registered_ast_fields(tmp_path):

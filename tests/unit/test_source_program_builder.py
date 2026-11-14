@@ -1539,6 +1539,29 @@ def test_call_actual_projection_owns_keyword_and_percent_value_syntax():
     assert restored == program
 
 
+def test_keyword_actual_before_unary_value_keeps_its_source_keyword():
+    program = _parse_source(
+        "program unary_keyword\n"
+        "call worker(boundary=-0.5)\n"
+        "print *, 'PASS'\n"
+        "contains\n"
+        "subroutine worker(boundary)\n"
+        "real :: boundary\n"
+        "end subroutine worker\n"
+        "end program unary_keyword\n",
+        "/src/unary-keyword-actual.f90",
+    )
+    call_node = next(node for node in program.nodes
+                     if node.syntax_class is SourceSyntaxClass.CALL)
+    actual_field = next(field for field in call_node.fields
+                        if field.field_key == ("actuals",))
+    actual = actual_field.items[0].items[0]
+
+    assert isinstance(actual, SourceActual)
+    assert isinstance(actual.keyword, ActualKeywordToken)
+    assert actual.keyword.spelling.casefold() == "boundary"
+
+
 def test_step3_publishes_typed_source_program_for_guarded_default_input(tmp_path):
     from src.steps.step2_preproc import _build_preproc_file_record
     from src.steps.step3_parse import _parse_file_worker

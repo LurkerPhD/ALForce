@@ -4614,6 +4614,7 @@ class FortranParser(_ExprMixin):
         k = i
         while k < len(toks):
             t = toks[k]
+            next_k = k + 1
             if t.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                 _name = t.value.lower()
                 _rank = 0
@@ -4637,6 +4638,11 @@ class FortranParser(_ExprMixin):
                             _commas += 1
                         j += 1
                     _rank = _commas + 1
+                    # The declaration entity is the name before this group.
+                    # Names inside a specification expression such as
+                    # ``y(size(x,1), size(x,1))`` are references, not further
+                    # entity declarators. Skip the complete balanced group.
+                    next_k = j + 1
                 names.append(_name)
                 ranks[_name] = _rank or dim_rank
                 # The SHAPE, not only its rank: ``a(:)`` and ``a(3:)`` are
@@ -4662,7 +4668,7 @@ class FortranParser(_ExprMixin):
                     self.pos = _after
                 elif dim_rank:
                     dims[_name] = [[":"] for _ in range(dim_rank)]
-            k += 1
+            k = next_k
         if not names:
             return None
         # The declared TYPE, in the spelling the declaration layer takes

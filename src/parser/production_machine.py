@@ -8,7 +8,7 @@ hash keys and can be walked without Python recursion.
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields as dataclass_fields, is_dataclass, replace
 from enum import Enum
 from typing import Any, Callable, TypeAlias, cast
 
@@ -1566,6 +1566,69 @@ class ProductionResume:
                 f"{type(self.value).__name__}")
 
 
+def _iterative_state_hash(value: object) -> int:
+    """Hash immutable frame state without recursing through syntax trees."""
+    work: list[tuple[object, bool, object, int]] = [(value, False, None, 0)]
+    hashes: list[int] = []
+    while work:
+        current, finishing, marker, child_count = work.pop()
+        if finishing:
+            child_hashes = hashes[-child_count:] if child_count else []
+            if child_count:
+                del hashes[-child_count:]
+            hashes.append(hash((marker, tuple(child_hashes))))
+            continue
+        if is_dataclass(current) and not isinstance(current, type):
+            comparable_fields = tuple(
+                field for field in dataclass_fields(current) if field.compare)
+            work.append((current, True, type(current), len(comparable_fields)))
+            work.extend((getattr(current, field.name), False, None, 0)
+                        for field in reversed(comparable_fields))
+        elif type(current) in (tuple, list):
+            items = cast(Any, current)
+            work.append((current, True, type(current), len(items)))
+            work.extend((item, False, None, 0) for item in reversed(items))
+        elif type(current) in (set, frozenset):
+            items = cast(Any, current)
+            work.append((current, True, type(current), len(items)))
+            work.extend((item, False, None, 0) for item in items)
+        else:
+            hashes.append(hash((type(current), current)))
+    if len(hashes) != 1:
+        raise RuntimeError("iterative state hash left unmatched values")
+    return hashes[0]
+
+
+def _iterative_state_equal(left: object, right: object) -> bool:
+    """Compare immutable frame state without invoking recursive dataclass eq."""
+    pending = [(left, right)]
+    while pending:
+        current_left, current_right = pending.pop()
+        if current_left is current_right:
+            continue
+        if type(current_left) is not type(current_right):
+            return False
+        if is_dataclass(current_left) and not isinstance(current_left, type):
+            if type(current_left).__eq__ is object.__eq__:
+                return False
+            for field in dataclass_fields(current_left):
+                if field.compare:
+                    pending.append((getattr(current_left, field.name),
+                                    getattr(current_right, field.name)))
+        elif type(current_left) in (tuple, list):
+            left_items = cast(Any, current_left)
+            right_items = cast(Any, current_right)
+            if len(left_items) != len(right_items):
+                return False
+            pending.extend(zip(left_items, right_items))
+        elif type(current_left) in (set, frozenset):
+            if current_left != current_right:
+                return False
+        elif current_left != current_right:
+            return False
+    return True
+
+
 class MachineStackTable:
     """Intern immutable runtime frame states with O(1) parent references."""
 
@@ -1578,7 +1641,8 @@ class MachineStackTable:
         self.frame_table = frame_table
         self._records: list[MachineStackRecord] = []
         self._by_state: dict[
-            tuple[ProductionFrame, MachineStackRef | None, ReturnPortID], MachineStackRef
+            tuple[int, MachineStackRef | None, ReturnPortID],
+            list[tuple[ProductionFrame, MachineStackRef]],
         ] = {}
 
     def push(
@@ -1604,15 +1668,15 @@ class MachineStackTable:
             parent_identity = self.frame_table.intern(parent_record.frame.identity)
             if frame.identity.parent != parent_identity:
                 raise ValueError("child runtime frame identity omits its active parent")
-        key = (frame, parent, frame.identity.return_port)
-        existing = self._by_state.get(key)
-        if existing is not None:
-            return existing
+        key = (_iterative_state_hash(frame), parent, frame.identity.return_port)
+        for existing_frame, existing in self._by_state.get(key, ()):
+            if _iterative_state_equal(frame, existing_frame):
+                return existing
         reference = MachineStackRef(self.scope, len(self._records))
         record = MachineStackRecord(
             reference, frame, parent, frame.identity.return_port)
         self._records.append(record)
-        self._by_state[key] = reference
+        self._by_state.setdefault(key, []).append((frame, reference))
         return reference
 
     def update(self, reference: MachineStackRef, frame: ProductionFrame) -> MachineStackRef:

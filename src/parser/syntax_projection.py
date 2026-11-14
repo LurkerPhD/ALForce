@@ -110,121 +110,166 @@ def project_production_result(value: ProductionPortValue) -> Any:
 def _project_value(
     value: SyntaxBuildValue, *, allow_nested_choice: bool = False,
 ) -> ASTNode | Any | None:
-    if type(value) is SyntaxAbsent:
-        return None
-    if type(value) is SyntaxScalar:
-        return value.value
-    if type(value) is SyntaxSequence:
-        return [_project_value(item, allow_nested_choice=allow_nested_choice)
-                for item in value.items]
-    if type(value) is SyntaxActualArgumentSequence:
-        expressions = [_project_value(
-            item.expression, allow_nested_choice=allow_nested_choice)
-            for item in value.items]
-        keyword_args = [
-            [item.keyword.token.value, index]
-            for index, item in enumerate(value.items)
-            if isinstance(item.keyword, SyntaxNameSyntax)
-        ]
-        paren_args = [
-            index for index, item in enumerate(value.items) if item.parenthesized
-        ]
-        return expressions, keyword_args, paren_args
-    if type(value) is SyntaxChoice:
-        if allow_nested_choice:
-            # Preserve the guarded typed value inside its ordinary AST carrier.
-            # SourceProgram projection replaces the carrier through its exact
-            # NativeExpressionSlot, so this object is never serialized as AST.
-            return value
-        raise SyntaxProjectionError(
-            "a guarded syntax choice must be split before ordinary AST projection")
-    if type(value) is SyntaxTokenValue:
-        return value.value
-    if type(value) is SyntaxNameSyntax:
-        return (value.token.value.lower()
-                if value.token.kind is TokenKind.KEYWORD else value.token.value)
-    if type(value) in (
-            NoKindSuffix, NumericKindSuffix, NamedKindSuffix,
-            NumericCharacterKindPrefix, NamedCharacterKindPrefix):
-        raise SyntaxProjectionError(
-            "literal kind syntax is only projectable through its owning Literal")
-    if type(value) is not SyntaxNode:
-        raise TypeError("unregistered syntax value reached AST projection")
+    work: list[tuple[SyntaxBuildValue, bool, bool, Any]] = [
+        (value, allow_nested_choice, False, None),
+    ]
+    results: list[Any] = []
+    while work:
+        current, allow_choice, finishing, frame = work.pop()
+        if finishing:
+            kind, count, metadata = frame
+            children = results[-count:] if count else []
+            if count:
+                del results[-count:]
+            if kind == "sequence":
+                projected: Any = children
+            elif kind == "actuals":
+                actuals = cast(SyntaxActualArgumentSequence, current)
+                keywords = [
+                    [item.keyword.token.value, index]
+                    for index, item in enumerate(actuals.items)
+                    if isinstance(item.keyword, SyntaxNameSyntax)
+                ]
+                parens = [index for index, item in enumerate(actuals.items)
+                          if item.parenthesized]
+                projected = children, keywords, parens
+            elif kind == "member-array-ref":
+                fields, keyword_is_actuals = metadata
+                target, member, indices, keyword_value = children
+                if type(fields["keyword_args"]) is SyntaxAbsent:
+                    keywords = []
+                elif keyword_is_actuals:
+                    _, keywords, _ = keyword_value
+                else:
+                    raise SyntaxProjectionError(
+                        "MemberArrayRef keyword args are not typed actuals")
+                projected = {
+                    "__type__": "MemberArrayRef",
+                    "target": target,
+                    "member": str(member).lower(),
+                    "indices": indices,
+                }
+                if keywords:
+                    projected["keyword_args"] = keywords
+            else:
+                node, fields, node_type, keys, complex_value = metadata
+                kwargs: dict[str, Any] = {}
+                for key, child in zip(keys, children):
+                    if (node.syntax_class is SourceSyntaxClass.FUNCTIONCALL
+                            and key == "args"
+                            and type(fields[key]) is SyntaxActualArgumentSequence):
+                        args, keywords, parens = child
+                        kwargs[key] = args
+                        kwargs["keyword_args"] = keywords
+                        kwargs["paren_args"] = parens
+                    elif key == "value" and complex_value:
+                        kwargs[key] = tuple(child)
+                    else:
+                        kwargs[key] = child
+                if node.syntax_class is SourceSyntaxClass.LITERAL:
+                    _project_literal_kind(fields, kwargs)
+                projected = node_type(**kwargs)
+                if "parenthesized" in fields:
+                    marker = fields["parenthesized"]
+                    if type(marker) is not SyntaxScalar or type(marker.value) is not bool:
+                        raise SyntaxProjectionError(
+                            "parenthesized marker must be a concrete boolean")
+                    projected.__dict__["parenthesized"] = marker.value
+            results.append(projected)
+            continue
 
-    if value.syntax_class is SourceSyntaxClass.MEMBERARRAYREF:
-        fields = {field.key: field.value for field in value.fields}
-        expected = ("target", "member", "indices", "keyword_args")
-        actual = tuple(field.key for field in value.fields)
-        if actual not in (expected, (*expected, "parenthesized")):
-            raise SyntaxProjectionError("MemberArrayRef fields differ from its closed schema")
-        if "parenthesized" in fields:
-            marker = fields["parenthesized"]
-            if type(marker) is not SyntaxScalar or marker.value is not True:
-                raise SyntaxProjectionError("MemberArrayRef parenthesized marker must be true")
-        target = _project_value(fields["target"])
-        member = _project_value(fields["member"])
-        indices = _project_value(fields["indices"])
-        keyword_value = fields["keyword_args"]
-        if type(keyword_value) is SyntaxAbsent:
-            member_keyword_args: list[list[Any]] = []
-        elif type(keyword_value) is SyntaxActualArgumentSequence:
-            _, member_keyword_args, _ = _project_actual_arguments(keyword_value)
+        if type(current) is SyntaxAbsent:
+            results.append(None)
+        elif type(current) is SyntaxScalar:
+            results.append(current.value)
+        elif type(current) is SyntaxTokenValue:
+            results.append(current.value)
+        elif type(current) is SyntaxNameSyntax:
+            results.append(current.token.value.lower()
+                           if current.token.kind is TokenKind.KEYWORD
+                           else current.token.value)
+        elif type(current) is SyntaxChoice:
+            if not allow_choice:
+                raise SyntaxProjectionError(
+                    "a guarded syntax choice must be split before ordinary AST projection")
+            results.append(current)
+        elif type(current) in (
+                NoKindSuffix, NumericKindSuffix, NamedKindSuffix,
+                NumericCharacterKindPrefix, NamedCharacterKindPrefix):
+            raise SyntaxProjectionError(
+                "literal kind syntax is only projectable through its owning Literal")
+        elif type(current) is SyntaxSequence:
+            work.append((current, allow_choice, True,
+                         ("sequence", len(current.items), None)))
+            work.extend((item, allow_choice, False, None)
+                        for item in reversed(current.items))
+        elif type(current) is SyntaxActualArgumentSequence:
+            work.append((current, allow_choice, True,
+                         ("actuals", len(current.items), None)))
+            work.extend((item.expression, allow_choice, False, None)
+                        for item in reversed(current.items))
+        elif type(current) is SyntaxNode:
+            if current.syntax_class is SourceSyntaxClass.MEMBERARRAYREF:
+                fields = {field.key: field.value for field in current.fields}
+                expected = ("target", "member", "indices", "keyword_args")
+                actual = tuple(field.key for field in current.fields)
+                if actual not in (expected, (*expected, "parenthesized")):
+                    raise SyntaxProjectionError(
+                        "MemberArrayRef fields differ from its closed schema")
+                if "parenthesized" in fields:
+                    marker = fields["parenthesized"]
+                    if type(marker) is not SyntaxScalar or marker.value is not True:
+                        raise SyntaxProjectionError(
+                            "MemberArrayRef parenthesized marker must be true")
+                keys = expected
+                keyword_is_actuals = type(
+                    fields["keyword_args"]) is SyntaxActualArgumentSequence
+                work.append((current, allow_choice, True,
+                             ("member-array-ref", len(keys),
+                              (fields, keyword_is_actuals))))
+                work.extend((fields[key], False, False, None)
+                            for key in reversed(keys))
+            else:
+                node_type = _AST_NODE_TYPES.get(current.syntax_class)
+                if node_type is None:
+                    raise SyntaxProjectionError(
+                        f"{current.syntax_class.value} has no ordinary AST projection")
+                fields = {field.key: field.value for field in current.fields}
+                allowed = (_AST_FIELDS[current.syntax_class]
+                           | _AST_LOCATION_FIELDS | {"parenthesized"})
+                if current.syntax_class is SourceSyntaxClass.LITERAL:
+                    allowed |= {"kind_syntax", "character_kind_prefix"}
+                unknown = fields.keys() - allowed
+                if unknown:
+                    raise SyntaxProjectionError(
+                        f"{current.syntax_class.value} has unprojectable fields: "
+                        f"{sorted(unknown)}")
+                keys = tuple(key for key in _AST_FIELDS[current.syntax_class]
+                             | _AST_LOCATION_FIELDS if key in fields)
+                literal_type = fields.get("lit_type")
+                literal_value = fields.get("value")
+                complex_value = (
+                    current.syntax_class is SourceSyntaxClass.LITERAL
+                    and type(literal_type) is SyntaxScalar
+                    and literal_type.value in ("COMPLEX", "DOUBLE_COMPLEX")
+                    and type(literal_value) is SyntaxSequence)
+                work.append((current, allow_choice, True,
+                             ("node", len(keys),
+                              (current, fields, node_type, keys, complex_value))))
+                for key in reversed(keys):
+                    child = fields[key]
+                    child_allow_choice = not (
+                        current.syntax_class is SourceSyntaxClass.FUNCTIONCALL
+                        and key == "args"
+                        and type(child) is SyntaxActualArgumentSequence)
+                    if key == "value" and complex_value:
+                        child_allow_choice = False
+                    work.append((child, child_allow_choice, False, None))
         else:
-            raise SyntaxProjectionError("MemberArrayRef keyword args are not typed actuals")
-        result: dict[str, Any] = {
-            "__type__": "MemberArrayRef",
-            "target": target,
-            "member": str(member).lower(),
-            "indices": indices,
-        }
-        if member_keyword_args:
-            result["keyword_args"] = member_keyword_args
-        return result
-
-    node_type = _AST_NODE_TYPES.get(value.syntax_class)
-    if node_type is None:
-        raise SyntaxProjectionError(
-            f"{value.syntax_class.value} has no ordinary AST projection")
-    fields = {field.key: field.value for field in value.fields}
-    allowed = _AST_FIELDS[value.syntax_class] | _AST_LOCATION_FIELDS | {"parenthesized"}
-    if value.syntax_class is SourceSyntaxClass.LITERAL:
-        allowed |= {"kind_syntax", "character_kind_prefix"}
-    unknown = fields.keys() - allowed
-    if unknown:
-        raise SyntaxProjectionError(
-            f"{value.syntax_class.value} has unprojectable fields: {sorted(unknown)}")
-
-    kwargs: dict[str, Any] = {}
-    for key in _AST_FIELDS[value.syntax_class] | _AST_LOCATION_FIELDS:
-        if key in fields:
-            if (value.syntax_class is SourceSyntaxClass.FUNCTIONCALL
-                    and key == "args"
-                    and type(fields[key]) is SyntaxActualArgumentSequence):
-                arguments, keyword_args, paren_args = _project_actual_arguments(
-                    cast(SyntaxActualArgumentSequence, fields[key]))
-                kwargs[key] = arguments
-                kwargs["keyword_args"] = keyword_args
-                kwargs["paren_args"] = paren_args
-                continue
-            kwargs[key] = _project_value(fields[key], allow_nested_choice=True)
-    if value.syntax_class is SourceSyntaxClass.LITERAL:
-        literal_type = fields.get("lit_type")
-        literal_value = fields.get("value")
-        if (type(literal_type) is SyntaxScalar
-                and cast(SyntaxScalar, literal_type).value
-                in ("COMPLEX", "DOUBLE_COMPLEX")
-                and type(literal_value) is SyntaxSequence):
-            kwargs["value"] = tuple(
-                _project_value(item)
-                for item in cast(SyntaxSequence, literal_value).items)
-        _project_literal_kind(fields, kwargs)
-    projected = node_type(**kwargs)
-    if "parenthesized" in fields:
-        parenthesized = fields["parenthesized"]
-        if type(parenthesized) is not SyntaxScalar or type(parenthesized.value) is not bool:
-            raise SyntaxProjectionError("parenthesized marker must be a concrete boolean")
-        projected.__dict__["parenthesized"] = parenthesized.value
-    return projected
+            raise TypeError("unregistered syntax value reached AST projection")
+    if len(results) != 1:
+        raise RuntimeError("iterative syntax projection left unmatched results")
+    return results[0]
 
 
 def _project_actual_arguments(

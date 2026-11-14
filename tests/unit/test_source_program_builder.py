@@ -400,6 +400,77 @@ def test_typed_array_constructor_uses_a_closed_type_spec_node():
         "var_type", "kind", "kind_name", "length_selector")
 
 
+def test_array_constructor_derived_type_parameters_keep_order_and_expression():
+    from src.hir import source_model
+
+    program = _parse_source(
+        "program p\n"
+        "type t(k,n)\ninteger, kind :: k\ninteger, len :: n\n"
+        "integer(kind=k) :: x(n)\nend type\n"
+        "type(t(4,2)) :: a\na%x = [1,2]\n"
+        "print *, [t(4,n=1+1)::a]\nend program\n",
+        "/src/derived-constructor-parameters.f90",
+    )
+    spec = next(node for node in program.nodes
+                if node.kind is SourceNodeKind.TYPE_SPECIFICATION
+                and node.syntax_class is SourceSyntaxClass.DECLARATION
+                and node.node_id.structural_path[-1:] == ("type_spec",))
+    name = next(field.items[0] for field in spec.fields
+                if field.field_key == ("derived_name",))
+    assert isinstance(name, SourceNameSyntax) and name.spelling.casefold() == "t"
+    params = next(field.items[0] for field in spec.fields
+                  if field.field_key == ("type_parameters",))
+    assert isinstance(params, SourceSequenceValue)
+    param_type = source_model.SourceTypeParameterSyntax
+    actuals = [item for item in params.items if isinstance(item, param_type)]
+    assert len(actuals) == 2
+    assert [part.spelling for part in params.items
+            if isinstance(part, SourceTokenSlice)] == ["(", ",", ")"]
+    assert isinstance(actuals[0].keyword_clause, NoSourceValue)
+    keyword = actuals[1].keyword_clause
+    assert isinstance(keyword, source_model.SourceTypeParameterKeywordSyntax)
+    assert keyword.name.spelling.casefold() == "n" and keyword.equals.spelling == "="
+    assert all(isinstance(item.value, SourceChild) for item in actuals)
+    values = [next(node for node in program.nodes if node.node_id == item.value.node_id)
+              for item in actuals]
+    assert [node.syntax_class for node in values] == [
+        SourceSyntaxClass.LITERAL, SourceSyntaxClass.BINARYOP]
+    assert all(item.source_guard == spec.source_guard for item in actuals)
+    assert source_program_from_data(source_program_to_data(program)) == program
+
+
+def test_guarded_derived_type_parameter_keeps_choice_inside_shared_spec():
+    from src.hir import source_model
+
+    program = _parse_source(
+        "program p\n"
+        "type t(k,n)\ninteger, kind :: k\ninteger, len :: n\n"
+        "integer(kind=k) :: x(n)\nend type\n"
+        "type(t(4,2)) :: a\na%x = [1,2]\n"
+        "print *, [t(4,n= &\n#if FLAG\n1+1 &\n#else\n2 &\n#endif\n"
+        ")::a]\nend program\n",
+        "/src/derived-constructor-guarded.F90",
+    )
+    specs = [node for node in program.nodes
+             if node.kind is SourceNodeKind.TYPE_SPECIFICATION
+             and node.syntax_class is SourceSyntaxClass.DECLARATION
+             and node.node_id.structural_path[-1:] == ("type_spec",)]
+    assert len(specs) == 1
+    field = next(field for field in specs[0].fields
+                 if field.field_key == ("type_parameters",))
+    assert len(field.items) == 1 and isinstance(field.items[0], SourceSequenceValue)
+    params = [item for item in field.items[0].items
+              if isinstance(item, source_model.SourceTypeParameterSyntax)]
+    assert len(params) == 2
+    choice = params[1].value
+    assert isinstance(choice, SourceChoice) and len(choice.alternatives) == 2
+    arena = GuardArena.from_snapshot(program.guard_domain)
+    first, second = (arm.guard for arm in choice.alternatives)
+    assert arena.disjoint(first, second) is Proof.YES
+    assert arena.equivalent(arena.or_(first, second), choice.source_guard) is Proof.YES
+    assert source_program_from_data(source_program_to_data(program)) == program
+
+
 def test_array_constructor_character_selectors_retain_distinct_expressions():
     program = _parse_source(
         "program p\n"

@@ -1786,6 +1786,11 @@ def build_source_program(
             prefix = _actual_prefix_tokens(source_tokens, token_index)
             keyword = _actual_keyword(prefix)
             expected_keyword = keyword_by_index.get(ordinal)
+            if keyword is None and expected_keyword is not None:
+                call_name = raw_fields.get("name")
+                if isinstance(call_name, str):
+                    keyword = _actual_keyword_from_call(
+                        source_tokens, inherited, call_name, ordinal)
             if (expected_keyword is None) != (keyword is None):
                 raise ValueError("parser keyword sidecar disagrees with source tokens")
             if expected_keyword is not None and keyword is not None \
@@ -2159,16 +2164,87 @@ def _actual_keyword(prefix: tuple[SourceToken, ...]) -> ActualKeywordToken | Non
           and significant[-1][1].spelling.strip() == "("
           and significant[-2][1].spelling.strip().casefold() == "%val"):
         significant = significant[:-2]
-    if len(significant) < 2:
+    # The exact enclosing call's argument list is checked by the caller when
+    # this prefix does not end at the keyword separator.
+    if not significant or significant[-1][1].spelling.strip() != "=":
         return None
-    index, equals = significant[-1]
-    if equals.spelling.strip() != "=":
+    name = significant[-2][1] if len(significant) >= 2 else None
+    if name is None:
         return None
-    name = significant[-2][1]
     spelling = name.spelling.strip()
     if not spelling or not (spelling[0].isalpha() or spelling[0] == "_"):
         return None
     if not all(char.isalnum() or char == "_" for char in spelling):
+        return None
+    return ActualKeywordToken(spelling, name.origin)
+
+
+def _actual_keyword_from_call(
+        tokens: tuple[SourceToken, ...], call_origin: OriginID,
+        call_name: str, ordinal: int) -> ActualKeywordToken | None:
+    """Read one keyword from its exact call's top-level actual-argument list.
+
+    Some parser projections anchor a nested actual expression at its enclosing
+    function designator (notably an array constructor in ``RESHAPE``). In that
+    case the expression-origin prefix has no argument boundary. The enclosing
+    call's exact designator origin still identifies the source argument list.
+    """
+    starts = [index for index, token in enumerate(tokens)
+              if token.origin == call_origin
+              and token.spelling.strip().casefold() == call_name.casefold()]
+    if not starts:
+        # CALL statement SourceNodes are anchored at the CALL keyword rather
+        # than the procedure designator. Resolve the designator immediately
+        # following that exact origin.
+        call_keywords = [index for index, token in enumerate(tokens)
+                         if token.origin == call_origin
+                         and token.spelling.strip().casefold() == "call"]
+        for index in call_keywords:
+            designator = next((cursor for cursor in range(index + 1, len(tokens))
+                               if tokens[cursor].spelling.strip()), None)
+            if (designator is not None
+                    and tokens[designator].spelling.strip().casefold()
+                    == call_name.casefold()):
+                starts.append(designator)
+    if len(starts) != 1:
+        return None
+    opening = next((index for index in range(starts[0] + 1, len(tokens))
+                    if tokens[index].spelling.strip()), None)
+    if opening is None or tokens[opening].spelling.strip() != "(":
+        return None
+
+    segments: list[list[SourceToken]] = []
+    current: list[SourceToken] = []
+    paren_depth = 1
+    bracket_depth = 0
+    for token in tokens[opening + 1:]:
+        spelling = token.spelling.strip()
+        if spelling == "(":
+            paren_depth += 1
+        elif spelling == ")":
+            paren_depth -= 1
+            if paren_depth == 0:
+                segments.append(current)
+                break
+        elif spelling == "[":
+            bracket_depth += 1
+        elif spelling == "]":
+            bracket_depth -= 1
+        if spelling == "," and paren_depth == 1 and bracket_depth == 0:
+            segments.append(current)
+            current = []
+        else:
+            current.append(token)
+    if ordinal >= len(segments):
+        return None
+    significant = [token for token in segments[ordinal]
+                   if token.spelling.strip()]
+    if len(significant) < 3 or significant[1].spelling.strip() != "=":
+        return None
+    name = significant[0]
+    spelling = name.spelling.strip()
+    if (not spelling or not (spelling[0].isalpha() or spelling[0] == "_")
+            or not all(char.isalnum() or char == "_" for char in spelling)):
         return None
     return ActualKeywordToken(spelling, name.origin)
 

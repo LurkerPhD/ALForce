@@ -471,6 +471,38 @@ def test_array_constructor_positional_kind_selectors_retain_values():
     assert values == [4, 8]
 
 
+def test_guarded_array_constructor_kind_keeps_both_selector_expressions():
+    program = _parse_source(
+        "program p\n"
+        "print *, [integer(kind= &\n"
+        "#if FLAG\n4 &\n#else\n8 &\n#endif\n"
+        ") :: 1]\n"
+        "end program\n",
+        "/src/array-constructor-guarded-kind.F90",
+    )
+    spec = next(node for node in program.nodes
+                if node.kind is SourceNodeKind.TYPE_SPECIFICATION)
+    selector = next(field.items[0] for field in spec.fields
+                    if field.field_key == ("kind_selector",))
+    assert isinstance(selector, SourceTypeSelectorSyntax)
+    choice = selector.expression
+    assert isinstance(choice, SourceChoice)
+    assert len(choice.alternatives) == 2
+    arena = GuardArena.from_snapshot(program.guard_domain)
+    first, second = (arm.guard for arm in choice.alternatives)
+    assert arena.disjoint(first, second) is Proof.YES
+    assert arena.equivalent(arena.or_(first, second), choice.source_guard) is Proof.YES
+    values = []
+    for arm in choice.alternatives:
+        assert len(arm.items) == 1 and isinstance(arm.items[0], SourceChild)
+        literal = next(node for node in program.nodes
+                       if node.node_id == arm.items[0].node_id)
+        values.append(next(field.items[0].value for field in literal.fields
+                           if field.field_key == ("value",)))
+    assert values == [4, 8]
+    assert source_program_from_data(source_program_to_data(program)) == program
+
+
 def test_interface_dummy_bounds_are_retained_in_source_program():
     program = _parse_source(
         "module m\n"

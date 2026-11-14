@@ -2960,6 +2960,39 @@ def test_module_contained_suffix_after_guarded_declaration_keeps_native_slots(tm
                for node in program.nodes) == 1
 
 
+def test_enum_initializer_expression_has_declaration_source_owner(tmp_path):
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import _parse_file_worker
+
+    source_path = tmp_path / "enum-initializer-owner.f90"
+    source_path.write_text(
+        "program p\n"
+        "implicit none\n"
+        "enum, bind(c)\n"
+        "  enumerator :: red, black=127\n"
+        "  enumerator blue\n"
+        "end enum\n"
+        "if (red /= 0) stop 1\n"
+        "if (black /= 127) stop 2\n"
+        "if (blue /= 128) stop 3\n"
+        "print *, red, black, blue\n"
+        "end program p\n",
+        encoding="utf-8",
+    )
+    result = _parse_file_worker(_build_preproc_file_record(
+        {"id": "enum-initializer-owner", "path": str(source_path),
+         "flags": {}}, [str(tmp_path)], "gfortran"))
+
+    assert result["status"] == "ok", result.get("errors")
+    program = source_program_from_data(result["source_program"])
+    explicit_initializer = [
+        node for node in program.nodes
+        if node.syntax_class is SourceSyntaxClass.LITERAL
+        and node.origin.source_span.start_line == 4
+    ]
+    assert len(explicit_initializer) == 1
+
+
 def test_step3_data_array_element_target_has_registered_ast_fields(tmp_path):
     from src.steps.step2_preproc import _build_preproc_file_record
     from src.steps.step3_parse import _parse_file_worker

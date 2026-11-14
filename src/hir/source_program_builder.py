@@ -1575,8 +1575,18 @@ def build_source_program(
             # groups. Do not search into the specification/execution part for
             # a later parenthesis (for example an array declaration).
             return SourceSequenceValue(())
-        keyword = ("subroutine" if syntax_class is SourceSyntaxClass.SUBROUTINE
-                   else "function")
+        header_keywords = (
+            {"subroutine", "entry"}
+            if syntax_class is SourceSyntaxClass.SUBROUTINE
+            else {"function", "entry"})
+        header_tokens = {
+            id(token): token for token in _tokens(dag.items)
+            if token.origin == inherited
+            and token.spelling.casefold() in header_keywords
+        }
+        if len(header_tokens) != 1:
+            raise ValueError("procedure header has no exact SourceToken identity")
+        keyword = next(iter(header_tokens.values())).spelling.casefold()
         header_groups = _dummy_header_groups(dag.items, inherited, keyword)
         if len(header_groups) != len(raw_params):
             raise ValueError(

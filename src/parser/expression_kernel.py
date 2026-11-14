@@ -2572,10 +2572,11 @@ class ExpressionKernel:
                     raise ValueError("unary primary lost its operator token")
                 unary = frame.introducer.value.upper()
                 if is_defined_operator(unary):
-                    return _call_primary(
+                    return _call_expression(
                         machine, item, frame, observation,
-                        stop_at_logical=frame.stop_at_logical,
-                        min_precedence=frame.min_precedence,
+                        CallSiteID.PRIMARY_UNARY_OPERAND,
+                        stop_at_logical=False,
+                        min_precedence=_precedence("**") + 1,
                     )
                 minimum = _precedence("**") if unary in ("+", "-") else _precedence(".NOT.")
                 return _call_expression(
@@ -2585,10 +2586,7 @@ class ExpressionKernel:
                 )
             if frame.introducer is None:
                 raise ValueError("unary primary lost its operator token")
-            port = (ReturnPortID.EXPRESSION_PRIMARY
-                    if is_defined_operator(frame.introducer.value.upper())
-                    else ReturnPortID.UNARY_OPERAND)
-            if item.last_return.return_port is not port:
+            if item.last_return.return_port is not ReturnPortID.UNARY_OPERAND:
                 raise ValueError("unary operand returned on the wrong port")
             operand = _syntax_return(item.last_return.value)
             if is_defined_operator(frame.introducer.value.upper()):
@@ -2674,9 +2672,10 @@ class ExpressionKernel:
         if isinstance(observation, CanonicalTokenChoice):
             return ContinueProductionEffect(continuation)
         if operand_kind == "primary":
-            return _call_primary(
+            return _call_expression(
                 machine, item, continuation, observation,
-                frame.stop_at_logical, frame.min_precedence,
+                CallSiteID.PRIMARY_UNARY_OPERAND,
+                stop_at_logical=False, min_precedence=_precedence("**") + 1,
             )
         minimum = _precedence("**") if operand_kind == "numeric" else _precedence(".NOT.")
         return _call_expression(

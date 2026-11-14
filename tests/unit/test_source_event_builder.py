@@ -328,6 +328,25 @@ def test_missing_empty_candidate_input_is_diagnosed_only_at_syntax_macro_positio
     assert diagnostics[0].origin.source_span.start_line == 1
 
 
+def test_fortran_statement_keywords_are_not_missing_syntax_macros():
+    source = """module m
+implicit none
+integer :: x
+public :: x
+interface
+  subroutine s()
+    import :: x
+  end subroutine s
+end interface
+end module m
+"""
+    bundle = build_source_event_bundle(
+        source, "/src/access-import-statements.F90",
+        lambda _name, _including: None, lambda _path: None)
+
+    assert token_dag_from_source_bundle(bundle).diagnostics == ()
+
+
 def test_complete_empty_candidate_universe_is_distinct_from_missing_input():
     complete_empty = build_source_event_bundle(
         "DECL :: value\n", "/src/complete-empty-candidates.F90",

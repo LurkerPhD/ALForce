@@ -11094,8 +11094,8 @@ class FortranParser(_ExprMixin):
             # a 40-byte one).  A value that continues as an expression is
             # parsed whole.
             saved_pos = self.pos
-            self.advance()
-            _nxt = self.peek() if self.pos < len(self.tokens) else None
+            value_token = self.advance()
+            _nxt = self.peek()
             if _nxt is not None and _nxt.kind == TokenKind.OPERATOR \
                     and _nxt.value not in (",", ")"):
                 self.pos = saved_pos
@@ -11111,7 +11111,7 @@ class FortranParser(_ExprMixin):
                 # expression path uses.
                 from src.ast_nodes import split_literal_kind_suffix
                 _txt, _ = split_literal_kind_suffix(
-                    self.tokens[saved_pos].value)
+                    value_token.value)
                 val = int(_txt)
         elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
             saved_pos = self.pos

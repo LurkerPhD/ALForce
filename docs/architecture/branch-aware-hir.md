@@ -196,6 +196,10 @@ FrameID 的完整结构按 source-scoped canonical activation 图保存一次：
 
 kernel 的局部和返回值是 source 专用递归不可变的 `SyntaxBuildValue`：token/name、scalar、显式 absence、node、ordered list segment、typed mapping entry、source-backed choice，以及 production 专有结果和 grammar-control enums。所有成员递归不可变；tuple 包装可变 dict/list/AST 不满足此要求。`SyntaxBuildNode` 包含 syntax class、来源 anchor 和注册字段值；字段更新返回新 node value，共享的旧 node 绝不原地修改。work item 持有自己的根/返回值，prefix 可共享，后继写采用纯函数替换。该临时 build graph 只组织 source syntax，没有语义事实查询、revision/FactStore 或第二套实体权威；freeze 后唯一结果是 SourceProgram。普通 AST dataclass/dict 由最终无 choice 值投影，不能回流到 kernel。所有老 `append/extend/pop`、属性赋值、`__dict__` 写、索引 sidecar 修改和 pending context 修改，迁移为已注册 typed port 操作。
 
+**派生类型说明中的类型参数。** Fortran 2018 R702、R754–R755 的 `derived-type-spec` 包含精确来源的 type-name，以及可选的有序 `type-param-spec-list`。数组构造器的 source type-spec 必须保留这两者，不能只保留类型名。每个参数项使用独立的 typed source 记录，保存该项的 source-scoped identity、可选 keyword 的 `SourceNameSyntax`、写出的 `=`、以及 `type-param-value`：表达式的源节点引用，或携带原始 token 的 `*` / `:` 标记（R701）。列表保留括号、逗号、源顺序及各项有效 guard；输入的条件选择保留原 ArmID 和 Guard，不能枚举宏配置，也不能把一个臂当作代表值。未写参数列表与写出的列表是不同的源语法；空列表或不符合上下文约束的标记必须产生有来源的诊断，不能伪装成省略列表。
+
+上述记录只保存语法，不把 keyword 绑定到声明、不求值 kind/length、不推断默认值。strict codec 必须验证 type-name、keyword、标记和括号分隔符的原始 SourceToken/ExpansionID、参数所属 type-spec 与 guard、列表顺序及引用的表达式节点；缺失、跨来源、跨 guard、错序或伪造的关联均拒绝。后续语义家族负责 R701、C702、C793–C795 的上下文约束与类型参数绑定；不能从显示名或重新解析原始字符串恢复丢失的参数。
+
 `ReturnPort[P,R]` 指定调用者 frame、恢复 phase 和返回类型；`FieldPort[C,F]` 指定 syntax class/字段和字段类型；`ListPort[C,F,T]` 指定有序 item/segment 类型。port key 不接受任意属性字符串，字段必须在源 registry 中声明。临时 list 用 `EmptySegment|ItemSegment|ConcatSegment|ChoiceSegment` 表示，append 不展开 prior choices；选项列表内部的 ordinal/count 使用源序 segment 身份或已有 guarded ordinal profile，不生成配置世界索引。若后续 grammar 真正需要长度，才请求下述 control demand。C3a 的 dummy list 是此一般 port 的一个实例，不保留 marker-token 专用 grammar 路由。
 
 **局部调度与合流。** cursor 直接引用 C3c normalizer 产生的 immutable logical-token DAG 和 segment offset、合流后继位置；fixed/free 列宽、续行、字符串/Hollerith 状态仍由同一 normalizer 持有，parser 不重做词法切分。lookahead 有自己的 persistent scan cursor 和 typed scanner phase，遇 choice 可暂停/恢复，不能先把所有 reachable tokens 展平成一条代表路径。它只识别既有 grammar 的 token shape，不执行语义分类。没有 choice 的 cursor 也是同一接口。

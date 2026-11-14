@@ -2995,6 +2995,28 @@ def test_module_contains_after_guarded_kind_name_initializer_is_retained(tmp_pat
                for node in program.nodes) == 1
 
 
+def test_repeated_interface_result_dimension_expressions_keep_distinct_slots():
+    program = _parse_source(
+        "program p\n"
+        "interface\n"
+        "pure function intf(x) result(y)\n"
+        "real, intent(in) :: x(:,:)\n"
+        "real :: y(size(x,1), size(x,1))\n"
+        "end function intf\n"
+        "end interface\n"
+        "print *, 'PASS'\n"
+        "end program p\n",
+        "/src/repeated-interface-result-dims.f90",
+    )
+    dimension_calls = [
+        node for node in program.nodes
+        if node.syntax_class is SourceSyntaxClass.FUNCTION_CALL
+        and node.origin.source_span.start_line == 5
+    ]
+
+    assert len(dimension_calls) == 2
+
+
 def test_enum_initializer_expression_has_declaration_source_owner(tmp_path):
     from src.steps.step2_preproc import _build_preproc_file_record
     from src.steps.step3_parse import _parse_file_worker

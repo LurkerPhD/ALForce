@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from copy import deepcopy
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
-from typing import TypeAlias, cast
+from dataclasses import dataclass, fields, is_dataclass, replace
+from typing import Any, TypeAlias, cast
 
 from src.ast_nodes import (
     ASTNode, BlockData, DoLoop, Function, IfBlock, Module, Program,
@@ -171,6 +171,36 @@ class _UnitParserWorkItem:
     source_arm_path: tuple[SourceArmPathEntry, ...] = ()
 
 
+@dataclass(slots=True)
+class _NativeSlotCollector:
+    expression_slots: list[GuardedNativeExpressionSlot]
+    type_selector_slots: list[GuardedNativeTypeSelectorSlot]
+    expression_list_slots: list[GuardedNativeExpressionListSlot]
+    source_choice_arm_ids: dict[
+        tuple[str | int, ...], tuple[ArmID | MacroExpansionArmID, ...]
+    ]
+
+    def __call__(
+        self, parser: FortranParser, guard: GuardID,
+        arm_path: tuple[SourceArmPathEntry, ...],
+    ) -> None:
+        for slot in getattr(parser, "_native_expression_slots", ()):
+            if type(slot) is not NativeExpressionSlot:
+                raise TypeError("parser published an unregistered native expression slot")
+            self.expression_slots.append(GuardedNativeExpressionSlot(
+                slot, guard, arm_path))
+        for slot in getattr(parser, "_native_type_selector_slots", ()):
+            if type(slot) is not NativeTypeSelectorSlot:
+                raise TypeError("parser published an unregistered native type selector slot")
+            self.type_selector_slots.append(GuardedNativeTypeSelectorSlot(
+                slot, guard, arm_path))
+        for slot in getattr(parser, "_native_expression_list_slots", ()):
+            if type(slot) is not NativeExpressionListSlot:
+                raise TypeError("parser published an unregistered native expression-list slot")
+            self.expression_list_slots.append(GuardedNativeExpressionListSlot(
+                slot, guard, arm_path))
+
+
 class GuardedParseError(ValueError):
     """A source DAG cannot be consumed at the current grammar boundary."""
 
@@ -185,29 +215,12 @@ def parse_token_dag(
     once after all alternative continuations prove equivalent.
     """
     arena = GuardArena.from_snapshot(dag.guard_domain)
-    native_expression_slots: list[GuardedNativeExpressionSlot] = []
-    native_type_selector_slots: list[GuardedNativeTypeSelectorSlot] = []
-    native_expression_list_slots: list[GuardedNativeExpressionListSlot] = []
-
-    def retain_native_slots(
-        parser: FortranParser, guard: GuardID,
-        arm_path: tuple[SourceArmPathEntry, ...],
-    ) -> None:
-        for slot in getattr(parser, "_native_expression_slots", ()):
-            if type(slot) is not NativeExpressionSlot:
-                raise TypeError("parser published an unregistered native expression slot")
-            native_expression_slots.append(GuardedNativeExpressionSlot(
-                slot, guard, arm_path))
-        for slot in getattr(parser, "_native_type_selector_slots", ()):
-            if type(slot) is not NativeTypeSelectorSlot:
-                raise TypeError("parser published an unregistered native type selector slot")
-            native_type_selector_slots.append(GuardedNativeTypeSelectorSlot(
-                slot, guard, arm_path))
-        for slot in getattr(parser, "_native_expression_list_slots", ()):
-            if type(slot) is not NativeExpressionListSlot:
-                raise TypeError("parser published an unregistered native expression-list slot")
-            native_expression_list_slots.append(GuardedNativeExpressionListSlot(
-                slot, guard, arm_path))
+    slot_collector = _NativeSlotCollector(
+        [], [], [], _source_choice_arm_ids(dag.items))
+    native_expression_slots = slot_collector.expression_slots
+    native_type_selector_slots = slot_collector.type_selector_slots
+    native_expression_list_slots = slot_collector.expression_list_slots
+    retain_native_slots = slot_collector
     first_choice_index = next((index for index, item in enumerate(dag.items)
                                if isinstance(item, SourceChoice)), None)
     dummy_kind = (_choice_dummy_list_kind(
@@ -538,7 +551,7 @@ def parse_token_dag(
 def _parse_unit_body_dag(
     items: tuple[object, ...], work_item: _UnitParserWorkItem,
     arena: GuardArena, source_path: str, free_format: bool,
-    retain_slots: Callable[[FortranParser, GuardID, tuple[SourceArmPathEntry, ...]], None],
+    retain_slots: _NativeSlotCollector,
     dag: SourceTokenDAG,
 ) -> tuple[ParserUnitNode, ParserContinuation, tuple[ASTNode, ...]]:
     """Resume a unit body at statement boundaries and preserve guarded arms.
@@ -549,6 +562,10 @@ def _parse_unit_body_dag(
     retain their guarded cursors and are compared for common syntax nodes.
     """
     unit = work_item.active_unit
+    native_expression_slots = retain_slots.expression_slots
+    native_type_selector_slots = retain_slots.type_selector_slots
+    native_expression_list_slots = retain_slots.expression_list_slots
+    source_choice_arm_ids = retain_slots.source_choice_arm_ids
     checkpoint = work_item.continuation
     inherited_guard = work_item.guard
     if work_item.open_construct_stack != checkpoint.open_construct_stack:
@@ -645,6 +662,8 @@ def _parse_unit_body_dag(
 
     suffix_items: list[tuple[ASTNode, ...]] = []
     divergent_trailing: list[tuple[ASTNode, ...]] = []
+    divergent_units: list[ParserUnitNode] = []
+    divergent_slot_ranges: list[tuple[tuple[int, int], tuple[int, int], tuple[int, int]]] = []
     if suffix:
         contexts_equal = all(
             _checkpoint_context(item) == _checkpoint_context(branch_checkpoints[0])
@@ -671,11 +690,23 @@ def _parse_unit_body_dag(
         for branch, branch_checkpoint, branch_guard, branch_path in zip(
                 branch_units, branch_checkpoints, branch_guards, branch_paths):
             branch_start_count = len(_unit_body(branch))
+            expression_start = len(native_expression_slots)
+            selector_start = len(native_type_selector_slots)
+            expression_list_start = len(native_expression_list_slots)
             completed, _completed_checkpoint, completed_trailing = _parse_unit_body_dag(
                 suffix, _make_unit_work_item(
                     branch_guard, deepcopy(branch), branch_checkpoint,
                     branch_path),
                 arena, source_path, free_format, retain_slots, dag)
+            expression_end = len(native_expression_slots)
+            selector_end = len(native_type_selector_slots)
+            expression_list_end = len(native_expression_list_slots)
+            divergent_units.append(completed)
+            divergent_slot_ranges.append((
+                (expression_start, expression_end),
+                (selector_start, selector_end),
+                (expression_list_start, expression_list_end),
+            ))
             suffix_items.append(tuple(_unit_body(completed)[branch_start_count:]))
             divergent_trailing.append(completed_trailing)
     else:
@@ -705,6 +736,45 @@ def _parse_unit_body_dag(
             raise GuardedParseError(
                 "context-divergent unit arms leave different top-level syntax "
                 "after the shared unit boundary")
+        canonical_contains = tuple(getattr(divergent_units[0], "contains", ()))
+        if any(not _ast_sequences_equal(
+                canonical_contains, tuple(getattr(unit, "contains", ())))
+               for unit in divergent_units[1:]):
+            raise GuardedParseError(
+                "context-divergent unit arms leave different contained-unit syntax")
+
+        # The parser has to resume a changed context separately for each arm.
+        # Once those parses converge to the same AST, the common suffix,
+        # contained procedures, and following top-level units are represented
+        # only once in the returned tree. Keep only their canonical slots and
+        # bind those slots to the parent's guard context; the other per-arm
+        # copies are parser work products, not syntax in the final tree.
+        branch_shared_contexts: list[
+            dict[int, tuple[GuardID, tuple[SourceArmPathEntry, ...]]]
+        ] = []
+        for branch_index, _ranges in enumerate(divergent_slot_ranges):
+            branch_contains = tuple(getattr(
+                divergent_units[branch_index], "contains", ()))
+            branch_tail = divergent_trailing[branch_index]
+            branch_common_suffix = (
+                branch_deltas[branch_index][-len(common_suffix):]
+                if common_suffix else ())
+            branch_shared_contexts.append(_ast_projection_contexts(
+                (*branch_common_suffix, *branch_contains, *branch_tail),
+                inherited_guard, work_item.source_arm_path, arena,
+                source_choice_arm_ids))
+        _normalize_converged_slots(
+            native_expression_slots, [ranges[0] for ranges in divergent_slot_ranges],
+            branch_shared_contexts, "projected")
+        _normalize_converged_slots(
+            native_type_selector_slots, [ranges[1] for ranges in divergent_slot_ranges],
+            branch_shared_contexts, "owner")
+        _normalize_converged_slots(
+            native_expression_list_slots,
+            [ranges[2] for ranges in divergent_slot_ranges],
+            branch_shared_contexts, "projected")
+        if hasattr(final_unit := active, "contains"):
+            final_unit.contains = list(canonical_contains)
     else:
         canonical_trailing = trailing_units
     return final_unit, branch_checkpoints[0], canonical_trailing
@@ -724,6 +794,115 @@ def _common_ast_suffix(branches: Sequence[Sequence[object]]) -> tuple[object, ..
             break
         count += 1
     return tuple(branches[0][len(branches[0]) - count:]) if count else ()
+
+
+def _ast_projection_contexts(
+    values: Sequence[object], guard: GuardID,
+    arm_path: tuple[SourceArmPathEntry, ...], arena: GuardArena | None,
+    source_choice_arm_ids: dict[
+        tuple[str | int, ...], tuple[ArmID | MacroExpansionArmID, ...]
+    ],
+) -> dict[int, tuple[GuardID, tuple[SourceArmPathEntry, ...]]]:
+    """Map converged AST identities to their actual nested guard contexts."""
+    contexts: dict[int, tuple[GuardID, tuple[SourceArmPathEntry, ...]]] = {}
+
+    def visit(value: object, active_guard: GuardID,
+              active_arm_path: tuple[SourceArmPathEntry, ...]) -> None:
+        if isinstance(value, GuardedSyntaxChoice):
+            contexts[id(value)] = (active_guard, active_arm_path)
+            arm_ids = source_choice_arm_ids.get(value.continuation_key, ())
+            if len(arm_ids) != len(value.alternatives):
+                raise GuardedParseError(
+                    "guarded syntax choice has no matching source arm identities")
+            for alternative, arm_id in zip(value.alternatives, arm_ids):
+                alternative_guard = (
+                    arena.and_(active_guard, alternative.guard)
+                    if arena is not None else alternative.guard)
+                alternative_path = active_arm_path + (SourceArmPathEntry(
+                    arm_id, alternative.guard),)
+                for child in alternative.items:
+                    visit(child, alternative_guard, alternative_path)
+            return
+        if isinstance(value, ASTNode):
+            if id(value) in contexts:
+                return
+            contexts[id(value)] = (active_guard, active_arm_path)
+            for field in fields(value):
+                visit(getattr(value, field.name), active_guard, active_arm_path)
+        elif isinstance(value, (list, tuple)):
+            contexts[id(value)] = (active_guard, active_arm_path)
+            for child in value:
+                visit(child, active_guard, active_arm_path)
+        elif isinstance(value, dict):
+            contexts[id(value)] = (active_guard, active_arm_path)
+            for child in value.values():
+                visit(child, active_guard, active_arm_path)
+        elif is_dataclass(value):
+            for field in fields(value):
+                visit(getattr(value, field.name), active_guard, active_arm_path)
+
+    for value in values:
+        visit(value, guard, arm_path)
+    return contexts
+
+
+def _source_choice_arm_ids(
+    items: Sequence[object],
+) -> dict[
+    tuple[str | int, ...], tuple[ArmID | MacroExpansionArmID, ...]
+]:
+    """Index source arm identities by the continuation key retained by Parser."""
+    choices: dict[
+        tuple[str | int, ...], tuple[ArmID | MacroExpansionArmID, ...]
+    ] = {}
+
+    def visit(sequence: Sequence[object]) -> None:
+        for item in sequence:
+            if not isinstance(item, SourceChoice):
+                continue
+            arm_ids = tuple(alternative.arm_id for alternative in item.alternatives)
+            previous = choices.setdefault(item.continuation_key, arm_ids)
+            if previous != arm_ids:
+                raise GuardedParseError(
+                    "source continuation key identifies different arm identities")
+            for alternative in item.alternatives:
+                visit(alternative.items)
+
+    visit(items)
+    return choices
+
+
+def _normalize_converged_slots(
+    collection: list[Any],
+    ranges: Sequence[tuple[int, int]],
+    shared_contexts: Sequence[dict[int, tuple[GuardID, tuple[SourceArmPathEntry, ...]]]],
+    projection: str,
+) -> None:
+    replacements: dict[int, Any] = {}
+    discarded: set[int] = set()
+    for branch_index, ((start, end), branch_contexts) in enumerate(
+            zip(ranges, shared_contexts)):
+        for slot_index in range(start, end):
+            guarded_slot = collection[slot_index]
+            target = getattr(guarded_slot.slot, projection)
+            context = branch_contexts.get(id(target))
+            if context is None:
+                continue
+            if branch_index:
+                discarded.add(slot_index)
+            else:
+                guard, arm_path = context
+                replacements[slot_index] = replace(
+                    guarded_slot,
+                    slot=replace(guarded_slot.slot, active_guard=guard),
+                    outer_guard=guard,
+                    outer_arm_path=arm_path,
+                )
+    collection[:] = [
+        replacements.get(index, slot)
+        for index, slot in enumerate(collection)
+        if index not in discarded
+    ]
 
 
 def _ast_sequences_equal(left: tuple[object, ...], right: tuple[object, ...]) -> bool:

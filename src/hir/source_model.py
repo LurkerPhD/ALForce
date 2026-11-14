@@ -340,6 +340,7 @@ SOURCE_AST_DYNAMIC_FIELD_REGISTRY = MappingProxyType({
     SourceSyntaxClass.ASTNODE: ("loop_name",),
     SourceSyntaxClass.IOSTATEMENT: ("dynamic_specifiers",),
     SourceSyntaxClass.LITERAL: ("parenthesized",),
+    SourceSyntaxClass.BINARYOP: ("parenthesized",),
 })
 
 # SourceProgram is a syntax projection of the parser AST, not a second copy of
@@ -1376,10 +1377,18 @@ def validate_source_node_schema(node: SourceNode) -> None:
         if node.syntax_class in (SourceSyntaxClass.BINARYOP,
                                  SourceSyntaxClass.UNARYOP):
             op_field = node.fields[0].items if node.fields else ()
+            legacy_expression = tuple(
+                SOURCE_AST_FIELD_REGISTRY[node.syntax_class])
+            if actual == (*legacy_expression, "parenthesized"):
+                marker = node.fields[-1].items
+                if (len(marker) == 1
+                        and isinstance(marker[0], SourceScalarValue)
+                        and marker[0].value is True):
+                    return
+                raise ValueError(
+                    "legacy parenthesized expression marker must be true")
             if (not op_field or not isinstance(op_field[0], SourceScalarValue)
                     or not isinstance(op_field[0].value, str)):
-                legacy_expression: tuple[str, ...] = tuple(
-                    SOURCE_AST_FIELD_REGISTRY[node.syntax_class])
                 if actual == legacy_expression:
                     return
                 raise ValueError("native expression operator must be a typed source scalar")

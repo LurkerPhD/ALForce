@@ -2003,8 +2003,12 @@ def _syntax_fields(value: object, syntax_class: SourceSyntaxClass) -> tuple[tupl
         unexpected = set()
         dynamic_values = {"dynamic_specifiers": {key: vars(value)[key] for key in extras}}
     else:
-        unexpected = extras
-        dynamic_values = {}
+        allowed_dynamic = SOURCE_AST_DYNAMIC_FIELD_REGISTRY.get(syntax_class, ())
+        unexpected = extras - set(allowed_dynamic)
+        dynamic_values = {
+            name: vars(value)[name]
+            for name in allowed_dynamic if name in extras
+        }
     if unexpected:
         raise ValueError(
             f"AST dataclass {syntax_class.value} has unregistered dynamic fields: "

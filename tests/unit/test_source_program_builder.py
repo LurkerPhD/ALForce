@@ -500,6 +500,44 @@ def test_independent_guarded_derived_parameters_share_one_type_spec():
     assert source_program_from_data(source_program_to_data(program)) == program
 
 
+def test_fixed_independent_guarded_derived_parameters_share_one_type_spec():
+    from src.hir import source_model
+
+    source = (
+        "      PROGRAM P\n"
+        "      TYPE T(P0,P1)\n"
+        "      INTEGER, KIND :: P0,P1\n"
+        "      INTEGER(KIND=P0) :: X\n"
+        "      END TYPE\n"
+        "      TYPE(T(2,2)) :: A\n"
+        "      PRINT *, [T(P0=\n"
+        "#if A0\n     1 1+1\n#else\n     1 2\n#endif\n"
+        "     1 ,P1=\n"
+        "#if A1\n     1 1+1\n#else\n     1 2\n#endif\n"
+        "     1 )::A]\n"
+        "      END PROGRAM\n"
+    )
+    path = "/src/fixed-independent-derived-parameters.F"
+    bundle = build_source_event_bundle(source, path, lambda *_: None, lambda *_: None)
+    dag = token_dag_from_source_bundle(bundle, fixed_form=True)
+    syntax = parse_token_dag(dag, source_path=path, free_format=False)
+    program = build_source_program(syntax, bundle, dag)
+    specs = [node for node in program.nodes
+             if node.kind is SourceNodeKind.TYPE_SPECIFICATION
+             and node.syntax_class is SourceSyntaxClass.DECLARATION
+             and node.node_id.structural_path[-1:] == ("type_spec",)]
+    assert len(specs) == 1
+    sequence = next(field.items[0] for field in specs[0].fields
+                    if field.field_key == ("type_parameters",))
+    assert isinstance(sequence, SourceSequenceValue)
+    params = [item for item in sequence.items
+              if isinstance(item, source_model.SourceTypeParameterSyntax)]
+    assert len(params) == 2
+    assert all(isinstance(item.value, SourceChoice) for item in params)
+    assert params[0].value.continuation_key != params[1].value.continuation_key
+    assert source_program_from_data(source_program_to_data(program)) == program
+
+
 def test_independent_guarded_type_parameters_do_not_expand_lookahead_worlds(monkeypatch):
     from src.parser.production_machine import LookaheadID, ProductionMachine
 

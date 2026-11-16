@@ -500,6 +500,31 @@ def test_independent_guarded_derived_parameters_share_one_type_spec():
     assert source_program_from_data(source_program_to_data(program)) == program
 
 
+def test_independent_guarded_type_parameters_do_not_expand_lookahead_worlds(monkeypatch):
+    from src.parser.production_machine import LookaheadID, ProductionMachine
+
+    original = ProductionMachine._record_boolean_lookahead
+    outcome_counts = []
+
+    def observe(machine, item, lookahead, scanned):
+        if lookahead is LookaheadID.ARRAY_CONSTRUCTOR_TYPE_SPEC:
+            outcome_counts.append(len(scanned))
+        return original(machine, item, lookahead, scanned)
+
+    monkeypatch.setattr(ProductionMachine, "_record_boolean_lookahead", observe)
+    for count in range(1, 7):
+        lines = ["program p", "print *, [t( &"]
+        for index in range(count):
+            lines.extend((
+                f"p{index}= &", f"#if A{index}", "1+1 &", "#else",
+                "2 &", "#endif", ", &" if index + 1 < count else ")::a]",
+            ))
+        lines.append("end program")
+        outcome_counts.clear()
+        _parse_source("\n".join(lines) + "\n", f"/src/parameter-scale-{count}.F90")
+        assert outcome_counts and max(outcome_counts) <= 2 * count
+
+
 def test_array_constructor_character_selectors_retain_distinct_expressions():
     program = _parse_source(
         "program p\n"

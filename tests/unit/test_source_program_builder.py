@@ -525,6 +525,32 @@ def test_independent_guarded_type_parameters_do_not_expand_lookahead_worlds(monk
         assert outcome_counts and max(outcome_counts) <= 2 * count
 
 
+def test_independent_guarded_type_parameters_do_not_expand_machine_paths(monkeypatch):
+    from src.parser.production_machine import ProductionMachine
+
+    original = ProductionMachine.apply
+    max_paths = [0]
+
+    def observe(machine, item, effect):
+        result = original(machine, item, effect)
+        for work_item in result.work_items:
+            max_paths[0] = max(max_paths[0], len(work_item.source_paths))
+        return result
+
+    monkeypatch.setattr(ProductionMachine, "apply", observe)
+    for count in range(1, 7):
+        lines = ["program p", "print *, [t( &"]
+        for index in range(count):
+            lines.extend((
+                f"p{index}= &", f"#if A{index}", "1+1 &", "#else",
+                "2 &", "#endif", ", &" if index + 1 < count else ")::a]",
+            ))
+        lines.append("end program")
+        max_paths[0] = 0
+        _parse_source("\n".join(lines) + "\n", f"/src/parameter-paths-{count}.F90")
+        assert max_paths[0] <= 2 * count
+
+
 def test_array_constructor_character_selectors_retain_distinct_expressions():
     program = _parse_source(
         "program p\n"

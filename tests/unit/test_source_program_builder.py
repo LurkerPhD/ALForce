@@ -471,6 +471,35 @@ def test_guarded_derived_type_parameter_keeps_choice_inside_shared_spec():
     assert source_program_from_data(source_program_to_data(program)) == program
 
 
+def test_independent_guarded_derived_parameters_share_one_type_spec():
+    from src.hir import source_model
+
+    program = _parse_source(
+        "program p\n"
+        "type t(p0,p1)\ninteger, kind :: p0,p1\n"
+        "integer(kind=p0) :: x\nend type\n"
+        "type(t(2,2)) :: a\n"
+        "print *, [t(p0= &\n#if A0\n1+1 &\n#else\n2 &\n#endif\n"
+        ", p1= &\n#if A1\n1+1 &\n#else\n2 &\n#endif\n)::a]\n"
+        "end program\n",
+        "/src/independent-derived-parameters.F90",
+    )
+    specs = [node for node in program.nodes
+             if node.kind is SourceNodeKind.TYPE_SPECIFICATION
+             and node.syntax_class is SourceSyntaxClass.DECLARATION
+             and node.node_id.structural_path[-1:] == ("type_spec",)]
+    assert len(specs) == 1
+    sequence = next(field.items[0] for field in specs[0].fields
+                    if field.field_key == ("type_parameters",))
+    assert isinstance(sequence, SourceSequenceValue)
+    params = [item for item in sequence.items
+              if isinstance(item, source_model.SourceTypeParameterSyntax)]
+    assert len(params) == 2
+    assert all(isinstance(item.value, SourceChoice) for item in params)
+    assert params[0].value.continuation_key != params[1].value.continuation_key
+    assert source_program_from_data(source_program_to_data(program)) == program
+
+
 def test_array_constructor_character_selectors_retain_distinct_expressions():
     program = _parse_source(
         "program p\n"

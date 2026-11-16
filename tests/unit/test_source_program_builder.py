@@ -512,7 +512,7 @@ def test_independent_guarded_type_parameters_do_not_expand_lookahead_worlds(monk
         return original(machine, item, lookahead, scanned)
 
     monkeypatch.setattr(ProductionMachine, "_record_boolean_lookahead", observe)
-    for count in range(1, 7):
+    for count in range(1, 9):
         lines = ["program p", "print *, [t( &"]
         for index in range(count):
             lines.extend((
@@ -538,7 +538,7 @@ def test_independent_guarded_type_parameters_do_not_expand_machine_paths(monkeyp
         return result
 
     monkeypatch.setattr(ProductionMachine, "apply", observe)
-    for count in range(1, 7):
+    for count in range(1, 9):
         lines = ["program p", "print *, [t( &"]
         for index in range(count):
             lines.extend((

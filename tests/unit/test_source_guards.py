@@ -111,3 +111,14 @@ def test_proof_budget_returns_unknown_instead_of_guessing():
     compound = arena.and_(left, right)
 
     assert arena.satisfiable(compound) is Proof.UNKNOWN
+
+
+def test_structural_guard_identities_do_not_need_enumeration_budget():
+    arena = GuardArena(max_atoms=1)
+    left = arena.atom(("f", 1), ("e", 0), ("A",))
+    right = arena.atom(("f", 2), ("e", 0), ("B",))
+    compound = arena.and_(left, right)
+
+    assert arena.satisfiable(compound) is Proof.UNKNOWN
+    assert arena.equivalent(compound, compound) is Proof.YES
+    assert arena.disjoint(compound, arena.not_(compound)) is Proof.YES

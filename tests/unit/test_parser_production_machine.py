@@ -714,6 +714,41 @@ def test_control_demand_merges_equal_answers_without_dropping_provenance() -> No
     assert guards.equivalent(result.groups[0].guard, guards.true()) is Proof.YES
 
 
+def test_machine_control_split_restores_its_source_choice_paths() -> None:
+    guards = GuardArena()
+    file_id = FileID(("file", "control-path.f90"))
+    origin = OriginID(file_id, SourceSpan(1, 1, 1, 1), ExpansionID(None, ("control",), 0))
+    arms = (ArmID(origin, 0), ArmID(origin, 1))
+    arm_guards = guards.choice(("conditional", 0), (), (("A",), None))
+    choice = SyntaxChoice(("source-choice",), guards.true(), (
+        SyntaxArm(arms[0], arm_guards[0], SyntaxAbsent()),
+        SyntaxArm(arms[1], arm_guards[1], SyntaxScalar(3)),
+    ))
+    scope = MachineScopeRef(None, "control-path.f90", 0)
+    scopes = ParserScopeTable(scope)
+    file_scope = scopes.intern(None, ParserScopeKind.FILE,
+                               ActivationAnchor(None, ("file",)))
+    frames = FrameTable(scope)
+    stacks = MachineStackTable(scope, frames)
+    root = stacks.push(None, ExpressionFrame(FrameIdentity(
+        ProductionID.PARSE_EXPRESSION, ActivationAnchor(None, ("root",)),
+        file_scope, None, CallSiteID.ROOT, ("root",)),
+        ExpressionPhase.ENTER, False, 0))
+    cursor = BranchCursor(ProductionCursor(AstOnlyTokenInput(
+        tuple(FortranLexer("1", free_format=True).tokenize()), "control-path.f90")))
+    machine = ProductionMachine(frames, stacks, guards)
+    work = MachineWorkItem(cursor, root, guards.true())
+
+    branches = machine.apply(work, NeedControlEffect(NeedPresence(choice))).work_items
+
+    assert len(branches) == 2
+    assert {path[-1].arm_id for branch in branches for path in branch.source_paths} == set(arms)
+    for branch in branches:
+        assert branch.control_answer is not None
+        expected_arm = arms[1] if branch.control_answer.answer else arms[0]
+        assert all(path[-1].arm_id == expected_arm for path in branch.source_paths)
+
+
 def test_control_demand_uses_explicit_token_and_lookahead_observations() -> None:
     guards = GuardArena()
     token = ProductionCursor(AstOnlyTokenInput(

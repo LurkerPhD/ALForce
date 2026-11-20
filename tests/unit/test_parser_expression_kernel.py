@@ -1192,6 +1192,38 @@ def test_character_length_preserves_positional_kind_and_allocate_default() -> No
     ] == [(1, "INTEGER"), (10, "INTEGER"), (0, "INTEGER"), (0, "INTEGER")]
 
 
+def test_parenthesized_len_call_remains_length_expression() -> None:
+    source = (
+        "program p\n"
+        "character(kind=ck, len=(len(str))) :: s\n"
+        "character*((len(str))) :: t\n"
+        "character(kind=ck, len=len(str)) :: plain\n"
+        "end program p\n"
+    )
+    parser = FortranParser(
+        FortranLexer(source, "char-paren-len.f90", free_format=True).tokenize(),
+        "char-paren-len.f90",
+    )
+    decls = [item for item in parser.parse()[0].body if isinstance(item, Declaration)]
+    paren_len_decl, star_paren_len_decl, plain_len_decl = decls
+
+    assert paren_len_decl.length == 0
+    assert paren_len_decl.length_inquiry is False
+    assert paren_len_decl.length_name == ""
+    assert isinstance(paren_len_decl.length_expr, FunctionCall)
+    assert paren_len_decl.length_expr.name.lower() == "len"
+
+    assert star_paren_len_decl.length == 0
+    assert star_paren_len_decl.length_inquiry is False
+    assert star_paren_len_decl.length_name == ""
+    assert isinstance(star_paren_len_decl.length_expr, FunctionCall)
+
+    assert plain_len_decl.length == 0
+    assert plain_len_decl.length_inquiry is True
+    assert plain_len_decl.length_name == "str"
+    assert plain_len_decl.length_expr is None
+
+
 def test_closed_expression_component_has_no_legacy_grammar_helpers() -> None:
     legacy_helpers = (
         (FortranParser, (

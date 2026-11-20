@@ -505,6 +505,39 @@ def test_guarded_type_parameter_keyword_keeps_clause_choice_and_shared_expressio
     assert source_program_from_data(source_program_to_data(program)) == program
 
 
+
+def test_guarded_equals_in_type_parameter_keyword_preserves_both_tokens():
+    from src.hir import source_model
+
+    program = _parse_source(
+        "program p\n"
+        "type t(n)\ninteger, len :: n=1\ncharacter(n) :: x\nend type\n"
+        "type(t(1)) :: a\n"
+        "print *, [t( &\nn &\n#if A\n = &\n#else\n = &\n#endif\n 1 &\n )::a]\n"
+        "end program\n",
+        "/src/guarded-type-parameter-equals.F90",
+    )
+    spec, = (node for node in program.nodes
+             if node.kind is SourceNodeKind.TYPE_SPECIFICATION
+             and node.node_id.structural_path[-1:] == ("type_spec",))
+    sequence = next(field.items[0] for field in spec.fields
+                    if field.field_key == ("type_parameters",))
+    param, = (item for item in sequence.items
+              if isinstance(item, source_model.SourceTypeParameterSyntax))
+    assert isinstance(param.value, SourceChild)
+    assert isinstance(param.keyword_clause, SourceFieldValueChoice)
+    assert len(param.keyword_clause.alternatives) == 2
+    equals = []
+    for arm in param.keyword_clause.alternatives:
+        assert isinstance(arm.value, SourceSequenceValue)
+        clause, = arm.value.items
+        assert isinstance(clause, source_model.SourceTypeParameterKeywordSyntax)
+        assert clause.name.spelling.casefold() == "n"
+        assert clause.equals.spelling == "="
+        equals.append(clause.equals.token.origin)
+    assert equals[0] != equals[1]
+    assert source_program_from_data(source_program_to_data(program)) == program
+
 def test_invalid_guarded_type_parameter_diagnoses_marker_and_keeps_valid_arm():
     program = _parse_source(
         "program p\n"

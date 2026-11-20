@@ -5701,7 +5701,9 @@ class FortranParser(_ExprMixin):
             length_name = length.name
             length = 0
         elif isinstance(length, FunctionCall) and length.name.upper() == "LEN":
-            if len(length.args) == 1 and isinstance(length.args[0], Identifier):
+            if (len(length.args) == 1 and isinstance(length.args[0], Identifier)
+                    and not length.keyword_args
+                    and not getattr(length, "parenthesized", False)):
                 length_name = length.args[0].name
                 length_inquiry = True
                 length = 0
@@ -5879,7 +5881,8 @@ class FortranParser(_ExprMixin):
         if (isinstance(expression, FunctionCall)
                 and (expression.name or "").casefold() == "len"
                 and not expression.keyword_args and len(expression.args) == 1
-                and isinstance(expression.args[0], Identifier)):
+                and isinstance(expression.args[0], Identifier)
+                and not getattr(expression, "parenthesized", False)):
             return 0, expression.args[0].name, True, None
         return 0, "", False, expression
 

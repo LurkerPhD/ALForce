@@ -207,6 +207,31 @@ class PassContext:
     # ── Phase 1: AST → HIR ──
     hir_units: List[Any] = field(default_factory=list)  # List[HirUnit]
 
+    # ── Branch-aware M2 bound pipeline artifacts ──
+    source_program: Any = None
+    source_programs: List[Any] = field(default_factory=list)
+    source_file_paths: Dict[Any, str] = field(default_factory=dict)
+    source_validated: Any = None
+    guard_domain: Any = None
+    abi_target: Any = None
+    semantic_builder: Any = None
+    scopes_collected: Any = None
+    declarations_collected: Any = None
+    associations_closed: Any = None
+    implicit_entities_collected: Any = None
+    reference_inventory: Any = None
+    collection_ready: Any = None
+    solved_program: Any = None
+    operation_plan_index: Dict[Any, Any] = field(default_factory=dict)
+    call_plan_store: Dict[Any, Any] = field(default_factory=dict)
+    write_plan_index: Dict[Any, Any] = field(default_factory=dict)
+    planned_program: Any = None
+    storage_lifecycle_ready: Any = None
+    export_ready: Any = None
+    bound_program: Any = None
+    bound_validated: Any = None
+    cpp_program: Any = None
+
     # ── Phase 2: Cross-unit analysis ──
     implicit_types: Dict[tuple, Dict[str, Any]] = field(default_factory=dict)
     common_layouts: Dict[str, Dict] = field(default_factory=dict)
@@ -694,6 +719,8 @@ class PassPipeline:
                 break
         if self.time_passes:
             self._report_pass_times()
+        if agg_dc.has_errors:
+            return PassResult.failure(agg_dc, partial_output=data)
         return PassResult.success(data, diagnostics=agg_dc)
 
     def _report_pass_times(self) -> None:

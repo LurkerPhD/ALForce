@@ -1,0 +1,49 @@
+"""WP2.7 Pass 1: seal SemanticBuilder into immutable BoundProgram."""
+
+from __future__ import annotations
+
+from src.hir.bound_program import validate_and_seal
+from src.hir.semantic_builder import SemanticBuilder
+from src.passes.infrastructure import (
+    DiagnosticCollector,
+    Pass,
+    PassContext,
+    PassResult,
+)
+
+
+class SemanticSealPass(Pass):
+    """Seal SemanticBuilder and publish immutable ctx.bound_program."""
+
+    name = "semantic-seal"
+    description = "Validate semantic readiness and seal BoundProgram"
+    input_type = dict
+    output_type = dict
+    requires = {"semantic_builder", "export_ready"}
+    produces = {"bound_program"}
+
+    def run(self, ctx: PassContext, input_data: dict) -> PassResult:
+        dc = DiagnosticCollector()
+        builder: SemanticBuilder | None = ctx.semantic_builder
+        if builder is None:
+            ctx.bound_program = None
+            dc.error("E060", "semantic-seal missing semantic_builder")
+            return PassResult.failure(dc, partial_output=input_data)
+
+        if builder.is_sealed:
+            ctx.bound_program = None
+            dc.error("E_PHASE", "SemanticBuilder was already sealed prematurely")
+            return PassResult.failure(dc, partial_output=input_data)
+
+        for err in builder.unsupported_constructs():
+            dc.error("E_UNSUP", str(err))
+        for conf in builder.conflicts():
+            dc.error("E_CONFLICT", str(conf))
+        for ub in builder.unbound_references():
+            dc.error("E_UNBOUND", str(ub))
+        if dc.has_errors:
+            ctx.bound_program = None
+            return PassResult.failure(dc, partial_output=input_data)
+
+        ctx.bound_program = validate_and_seal(builder)
+        return PassResult.success(input_data, diagnostics=dc)

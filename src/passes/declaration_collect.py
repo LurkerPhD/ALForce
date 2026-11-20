@@ -1,0 +1,291 @@
+"""WP2.5 Pass 3: collect explicit declarations and reject unsupported M2 declaration forms."""
+
+from __future__ import annotations
+
+from src.hir.semantic_builder import (
+    CellKey,
+    CollectedDeclArm,
+    SemanticBuilder,
+    StageToken,
+    source_field,
+    source_scalar_bool,
+    source_scalar_int,
+    source_scalar_str,
+    source_single_field,
+)
+from src.hir.semantic_values import EntityID, EntityKind, NodeID
+from src.hir.source_model import (
+    NoSourceValue,
+    SourceChild,
+    SourceMappingValue,
+    SourceNode,
+    SourceNodeKind,
+    SourceScalarValue,
+    SourceSequenceValue,
+    SourceToken,
+    SourceTypeSelectorSyntax,
+)
+from src.passes.infrastructure import (
+    DiagnosticCollector,
+    Pass,
+    PassContext,
+    PassResult,
+)
+from src.passes.scope_collect import iter_unit_body_nodes
+
+_SUPPORTED_DECL_TYPES = frozenset({"INTEGER", "REAL", "DOUBLE PRECISION", "LOGICAL"})
+_SUPPORTED_ATTRS = frozenset({"PARAMETER"})
+
+
+def _unsupported_family_for_type(var_type: str) -> str:
+    if var_type in {"TYPE", "CLASS", "DERIVED"}:
+        return "R4"
+    return "R3"
+
+
+def _unsupported_family_for_attr(attr: str) -> str:
+    if attr in {"DIMENSION", "ALLOCATABLE", "POINTER", "TARGET", "CONTIGUOUS"}:
+        return "R3"
+    if attr in {"INTENT", "OPTIONAL", "VALUE", "EXTERNAL", "INTRINSIC"}:
+        return "R5"
+    if attr in {"PUBLIC", "PRIVATE"}:
+        return "R6"
+    return "R3"
+
+
+def _has_nonempty_dimension(node: SourceNode) -> bool:
+    dim_val = source_single_field(node, "dimension")
+    if isinstance(dim_val, NoSourceValue):
+        return False
+    if isinstance(dim_val, SourceSequenceValue):
+        return len(dim_val.items) > 0
+    return True
+
+
+def _extract_attributes(decl_node: SourceNode) -> list[str]:
+    out: list[str] = []
+    for item in source_field(decl_node, "attributes"):
+        if isinstance(item, SourceScalarValue) and isinstance(item.value, str):
+            for part in item.value.replace(",", " ").split():
+                tok = part.strip().upper()
+                if tok:
+                    out.append(tok)
+    return out
+
+
+class DeclarationCollectPass(Pass):
+    """Collect IMPLICIT NONE, scalar declarations, and PARAMETER declarations."""
+
+    name = "declaration-collect"
+    description = "Collect explicit declarations from M2 PROGRAM units"
+    input_type = dict
+    output_type = dict
+    requires = {"semantic_builder", "scopes_collected"}
+    produces = {"declarations_collected"}
+
+    def run(self, ctx: PassContext, input_data: dict) -> PassResult:
+        dc = DiagnosticCollector()
+        builder: SemanticBuilder | None = ctx.semantic_builder
+        if builder is None:
+            dc.error("E060", "declaration-collect missing semantic_builder")
+            return PassResult.failure(dc, partial_output=input_data)
+
+        entity_counter: dict[tuple[object, str], tuple[EntityID, str]] = {}
+
+        for unit in builder.units():
+            unit_node = builder.source_node(unit.unit_node_id)
+            for _phase, child_id in iter_unit_body_nodes(builder, unit_node):
+                child = builder.source_node(child_id)
+                if child.kind is SourceNodeKind.USE_STATEMENT:
+                    err = builder.mark_unsupported(
+                        CellKey(child_id, "R6", "use"),
+                        "R6",
+                        "USE statements are not supported in M2",
+                        child_id,
+                    ).error
+                    dc.error("E_UNSUP", str(err))
+                    continue
+                if child.kind is SourceNodeKind.INTERFACE_BLOCK:
+                    err = builder.mark_unsupported(
+                        CellKey(child_id, "R5", "interface"),
+                        "R5",
+                        "interface blocks are not supported in M2",
+                        child_id,
+                    ).error
+                    dc.error("E_UNSUP", str(err))
+                    continue
+                if child.kind is not SourceNodeKind.DECLARATION:
+                    continue
+
+                var_type = source_scalar_str(child, "var_type").strip().upper()
+                decl_guard = builder.node_guard(child_id)
+
+                if var_type == "IMPLICIT":
+                    rules = source_single_field(child, "implicit_rules")
+                    if isinstance(rules, SourceMappingValue) and not rules.entries:
+                        builder.set_implicit_none(unit.unit_scope, decl_guard)
+                    else:
+                        err = builder.mark_unsupported(
+                            CellKey(child_id, "R2", "implicit_rules"),
+                            "R2",
+                            "custom IMPLICIT rules are not supported in M2 (use IMPLICIT NONE or default rules)",
+                            child_id,
+                        ).error
+                        dc.error("E_UNSUP", str(err))
+                    continue
+
+                if var_type not in _SUPPORTED_DECL_TYPES:
+                    family = _unsupported_family_for_type(var_type)
+                    err = builder.mark_unsupported(
+                        CellKey(child_id, family, "type"),
+                        family,
+                        f"declaration type '{var_type}' is not supported in M2",
+                        child_id,
+                    ).error
+                    dc.error("E_UNSUP", str(err))
+                    continue
+
+                common_name = source_scalar_str(child, "common_name")
+                if common_name:
+                    err = builder.mark_unsupported(
+                        CellKey(child_id, "R3", "common"),
+                        "R3",
+                        "COMMON blocks are not supported in M2",
+                        child_id,
+                    ).error
+                    dc.error("E_UNSUP", str(err))
+                    continue
+
+                if source_scalar_bool(child, "is_polymorphic", False):
+                    err = builder.mark_unsupported(
+                        CellKey(child_id, "R4", "polymorphic"),
+                        "R4",
+                        "polymorphic declarations are not supported in M2",
+                        child_id,
+                    ).error
+                    dc.error("E_UNSUP", str(err))
+                    continue
+
+                if _has_nonempty_dimension(child):
+                    err = builder.mark_unsupported(
+                        CellKey(child_id, "R3", "dimension"),
+                        "R3",
+                        "array declarations are not supported in M2",
+                        child_id,
+                    ).error
+                    dc.error("E_UNSUP", str(err))
+                    continue
+
+                attrs = _extract_attributes(child)
+                bad_attrs = [attr for attr in attrs if attr not in _SUPPORTED_ATTRS]
+                if bad_attrs:
+                    family = _unsupported_family_for_attr(bad_attrs[0])
+                    err = builder.mark_unsupported(
+                        CellKey(child_id, family, "attribute"),
+                        family,
+                        f"declaration attribute '{bad_attrs[0]}' is not supported in M2",
+                        child_id,
+                    ).error
+                    dc.error("E_UNSUP", str(err))
+                    continue
+                is_parameter = "PARAMETER" in attrs
+
+                kind_value = source_scalar_int(child, "kind", 0)
+                kind_name = source_scalar_str(child, "kind_name").strip().lower()
+                kind_selector_node: NodeID | None = None
+                kind_selector_token = ""
+                ks_field = source_single_field(child, "kind_selector")
+                if isinstance(ks_field, SourceTypeSelectorSyntax):
+                    if isinstance(ks_field.expression, SourceChild):
+                        kind_selector_node = ks_field.expression.node_id
+                    elif isinstance(ks_field.expression, SourceToken):
+                        kind_selector_token = ks_field.expression.spelling.strip()
+
+                var_items = source_field(child, "variables")
+                for pos, var_item in enumerate(var_items):
+                    if not isinstance(var_item, SourceChild):
+                        err = builder.mark_unsupported(
+                            CellKey(child_id, "R2", f"var_{pos}"),
+                            "R2",
+                            "split declarator list choice requires normalization before M2 collection",
+                            child_id,
+                        ).error
+                        dc.error("E_UNSUP", str(err))
+                        continue
+                    var_node = builder.source_node(var_item.node_id)
+                    raw_name = source_scalar_str(var_node, "name").strip()
+                    var_name = raw_name.lower()
+                    if not var_name:
+                        continue
+                    if _has_nonempty_dimension(var_node):
+                        err = builder.mark_unsupported(
+                            CellKey(var_item.node_id, "R3", "shape"),
+                            "R3",
+                            f"array declarations are not supported in M2: '{raw_name}'",
+                            var_item.node_id,
+                        ).error
+                        dc.error("E_UNSUP", str(err))
+                        continue
+                    if source_scalar_int(var_node, "char_len", 0) != 0:
+                        err = builder.mark_unsupported(
+                            CellKey(var_item.node_id, "R3", "char_len"),
+                            "R3",
+                            f"character length declarations are not supported in M2: '{raw_name}'",
+                            var_item.node_id,
+                        ).error
+                        dc.error("E_UNSUP", str(err))
+                        continue
+
+                    init_node: NodeID | None = None
+                    init_val = source_single_field(var_node, "initial_value")
+                    if isinstance(init_val, SourceChild):
+                        init_node = init_val.node_id
+                    if is_parameter and init_node is None:
+                        err = builder.mark_unsupported(
+                            CellKey(var_item.node_id, "R2", "param_init"),
+                            "R2",
+                            f"PARAMETER '{raw_name}' requires an initializer expression",
+                            var_item.node_id,
+                        ).error
+                        dc.error("E_UNSUP", str(err))
+                        continue
+
+                    key = (unit.unit_scope, var_name)
+                    if key in entity_counter:
+                        entity_id, preferred = entity_counter[key]
+                    else:
+                        entity_id = EntityID(
+                            kind=EntityKind.DATA,
+                            scope=unit.unit_scope,
+                            declaration_node=var_item.node_id,
+                            item_position=pos,
+                        )
+                        preferred = raw_name
+                        entity_counter[key] = (entity_id, preferred)
+                        builder.set_entity_name(entity_id, preferred)
+
+                    arm = CollectedDeclArm(
+                        entity_id=entity_id,
+                        scope_id=unit.unit_scope,
+                        var_name=var_name,
+                        guard=builder.guard_arena().and_(
+                            decl_guard, builder.node_guard(var_item.node_id)
+                        ),
+                        var_type=var_type,
+                        kind_value=kind_value,
+                        kind_name=kind_name,
+                        kind_selector_node=kind_selector_node,
+                        kind_selector_token=kind_selector_token,
+                        is_parameter=is_parameter,
+                        initializer_node=init_node,
+                        decl_node_id=child_id,
+                        origin=var_node.origin,
+                    )
+                    builder.add_decl_arm(arm)
+                    builder.associate_node_record(var_item.node_id, entity_id)
+                    builder.associate_node_record(child_id, entity_id)
+
+        ctx.declarations_collected = StageToken("declaration-collect", self.name, ())
+        if dc.has_errors:
+            return PassResult.failure(dc, partial_output=input_data)
+        return PassResult.success(input_data, diagnostics=dc)

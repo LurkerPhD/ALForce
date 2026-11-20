@@ -150,4 +150,6 @@ ignore_imports = [
     "src.passes.lower_to_cppir -> src.lowering.intent_hir",
     "src.passes.lower_to_cppir -> src.lowering.stmt_hir",
     "src.passes.lower_to_cppir -> src.lowering.unit_hir",
+    "src.passes.bound_lowering -> src.lowering.bound_context",
+    "src.passes.bound_lowering -> src.lowering.bound_unit",
 ]

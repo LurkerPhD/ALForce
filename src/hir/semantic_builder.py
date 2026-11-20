@@ -3,14 +3,24 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, is_dataclass, replace
 from enum import Enum
-from typing import Any
+from typing import Any, TypeVar, cast
 
-from src.hir.bound_program import BoundEntity, BoundNode, PlanRecord
-from src.hir.guards import GuardArena
+from src.hir.bound_program import (
+    BoundAssociations,
+    BoundEntity,
+    BoundNode,
+    BoundRecordID,
+    NoBoundAssociations,
+    PlanRecord,
+    wrap_bound_syntax,
+)
+from src.hir.guards import GuardArena, Proof
 from src.hir.semantic_plans import (
+    BoundDeclaration,
     ExportPlan,
+    IOPlan,
     LifecyclePlan,
     NamePlan,
     StoragePlan,
@@ -19,19 +29,44 @@ from src.hir.semantic_plans import (
 from src.hir.semantic_values import (
     BoundReference,
     CompilationID,
+    CoverageClaim,
+    CoverageEvidence,
+    CoverageEvidenceKind,
+    CoverageInput,
+    CoverageState,
     EntityID,
+    FileID,
+    GuardedCase,
+    GuardedValue,
     GuardID,
+    IntrinsicTypeExpr,
     NodeID,
+    OriginID,
     PlanID,
     ReferenceID,
     ScopeID,
 )
 from src.hir.source_model import (
+    ArmID,
+    ConditionalArmKind,
     GuardDomainSnapshot,
+    NoSourceValue,
+    SourceChoice,
+    SourceChild,
+    SourceConditionalArmEvent,
+    SourceConditionalEndEvent,
+    SourceFieldValueChoice,
     SourceMacroDefineEvent,
     SourceMacroEnvironmentEvent,
     SourceMacroUndefEvent,
+    SourceNameSyntax,
+    SourceNode,
+    SourceNodeKind,
     SourceProgram,
+    SourceScalarValue,
+    SourceSyntaxValue,
+    SourceTextEvent,
+    SourceUnitBodySyntax,
 )
 
 
@@ -331,6 +366,173 @@ def remap_source_guard(
     return _remap_guard_tree(guard, program_index, guard_map, arena)
 
 
+_T = TypeVar("_T")
+
+
+def source_field(node: SourceNode, field_name: str) -> tuple[SourceSyntaxValue, ...]:
+    """Return the items sequence for a named field on a SourceNode."""
+    for fld in node.fields:
+        if fld.field_key and str(fld.field_key[-1]) == field_name:
+            return fld.items
+    for fld in node.fields:
+        if fld.name.value == field_name:
+            return fld.items
+    return ()
+
+
+def source_single_field(node: SourceNode, field_name: str) -> SourceSyntaxValue:
+    """Return the single value for a field on a SourceNode, or NoSourceValue."""
+    items = source_field(node, field_name)
+    if not items:
+        return NoSourceValue()
+    return items[0]
+
+
+def source_scalar_str(node: SourceNode, field_name: str, default: str = "") -> str:
+    """Return a string scalar or SourceNameSyntax spelling from a SourceNode field."""
+    item = source_single_field(node, field_name)
+    if isinstance(item, SourceScalarValue) and isinstance(item.value, str):
+        return item.value
+    if isinstance(item, SourceNameSyntax):
+        return item.spelling
+    return default
+
+
+def source_scalar_int(node: SourceNode, field_name: str, default: int = 0) -> int:
+    """Return an int scalar from a SourceNode field."""
+    item = source_single_field(node, field_name)
+    if isinstance(item, SourceScalarValue) and type(item.value) is int:
+        return item.value
+    return default
+
+
+def source_scalar_bool(node: SourceNode, field_name: str, default: bool = False) -> bool:
+    """Return a bool scalar from a SourceNode field."""
+    item = source_single_field(node, field_name)
+    if isinstance(item, SourceScalarValue) and isinstance(item.value, bool):
+        return item.value
+    return default
+
+
+def make_guarded_value(
+    arena: GuardArena,
+    domain: GuardID,
+    cases: tuple[GuardedCase[_T], ...],
+    *,
+    kind: CoverageEvidenceKind = CoverageEvidenceKind.PROOF,
+    input_ids: tuple[CoverageInput, ...] = (),
+) -> GuardedValue[_T]:
+    """Construct a GuardedValue with exact GuardArena coverage and conflict fields."""
+    covered = arena.or_(*(case.guard for case in cases)) if cases else arena.false()
+    missing_raw = arena.and_(domain, arena.not_(covered))
+    missing = (
+        missing_raw
+        if arena.satisfiable(missing_raw) is not Proof.NO
+        else arena.false()
+    )
+    conflict_terms: list[GuardID] = []
+    for idx, c1 in enumerate(cases):
+        for c2 in cases[idx + 1:]:
+            if c1.value == c2.value:
+                continue
+            inter = arena.and_(domain, c1.guard, c2.guard)
+            if arena.satisfiable(inter) is not Proof.NO:
+                conflict_terms.append(inter)
+    conflict = arena.or_(*conflict_terms) if conflict_terms else arena.false()
+    unknown = arena.false()
+    if conflict != arena.false():
+        state = CoverageState.CONFLICT
+    elif missing != arena.false():
+        state = CoverageState.MISSING
+    else:
+        state = CoverageState.RESOLVED
+    evidence = (
+        CoverageEvidence(
+            kind=kind,
+            claim=CoverageClaim.DOMAIN_COVERED_BY_CASES,
+            domain=domain,
+            covered_domain=arena.and_(domain, covered),
+            input_ids=input_ids,
+            result=state,
+        ),
+    )
+    return GuardedValue(
+        domain=domain,
+        cases=cases,
+        missing=missing,
+        conflict=conflict,
+        unknown=unknown,
+        evidence=evidence,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class CollectedUnitRecord:
+    """Collected top-level program unit before semantic solving."""
+
+    program_index: int
+    file_id: FileID
+    unit_node_id: NodeID
+    unit_scope: ScopeID
+    name: str
+
+
+@dataclass(frozen=True, slots=True)
+class CollectedDeclArm:
+    """One guarded declaration arm collected for a variable or PARAMETER."""
+
+    entity_id: EntityID
+    scope_id: ScopeID
+    var_name: str
+    guard: GuardID
+    var_type: str
+    kind_value: int
+    kind_name: str
+    kind_selector_node: NodeID | None
+    kind_selector_token: str
+    is_parameter: bool
+    initializer_node: NodeID | None
+    decl_node_id: NodeID
+    origin: OriginID
+
+
+@dataclass(frozen=True, slots=True)
+class CollectedRefRecord:
+    """One collected identifier reference site in a unit."""
+
+    reference_id: ReferenceID
+    scope_id: ScopeID
+    node_id: NodeID
+    name: str
+    guard: GuardID
+    origin: OriginID
+    is_write: bool
+
+
+@dataclass(frozen=True, slots=True)
+class SolvedExprFact:
+    """Solved scalar type and optional constant value for an expression node."""
+
+    node_id: NodeID
+    guard: GuardID
+    type_expr: IntrinsicTypeExpr | None
+    const_value: int | float | bool | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class WritePlanRecord:
+    """Lowerable print/write operation plan anchored to a statement node."""
+
+    plan_id: PlanID
+    stmt_node_id: NodeID
+    guard: GuardID
+    unit: str
+    fmt: str
+    is_list_directed: bool
+    item_nodes: tuple[NodeID, ...]
+    io_plan: IOPlan
+
+
 @dataclass(slots=True)
 class SemanticBuilder:
     """Mutable private semantic workspace consumed prior to BoundProgram sealing."""
@@ -359,6 +561,24 @@ class SemanticBuilder:
     _conflicts: list[BoundConflictError] = field(default_factory=list)
     _unbound_references: list[UnboundReferenceError] = field(default_factory=list)
     _arena: GuardArena = field(init=False)
+    _source_programs: list[SourceProgram] = field(default_factory=list)
+    _guard_map: dict[tuple[str, int], GuardID] = field(default_factory=dict)
+    _source_nodes: dict[NodeID, tuple[int, SourceNode, GuardID]] = field(default_factory=dict)
+    _file_paths: dict[FileID, str] = field(default_factory=dict)
+    _arm_directives: dict[ArmID, str] = field(default_factory=dict)
+    _end_directives: dict[OriginID, str] = field(default_factory=dict)
+    _conditional_groups: dict[OriginID, list[tuple[ArmID, GuardID]]] = field(default_factory=dict)
+    _units: list[CollectedUnitRecord] = field(default_factory=list)
+    _implicit_none: dict[ScopeID, GuardID] = field(default_factory=dict)
+    _decl_arms: dict[tuple[ScopeID, str], list[CollectedDeclArm]] = field(default_factory=dict)
+    _entity_names: dict[EntityID, str] = field(default_factory=dict)
+    _ref_records: list[CollectedRefRecord] = field(default_factory=list)
+    _node_ref_ids: dict[NodeID, ReferenceID] = field(default_factory=dict)
+    _node_record_ids: dict[NodeID, list[BoundRecordID]] = field(default_factory=dict)
+    _solved_exprs: dict[NodeID, SolvedExprFact] = field(default_factory=dict)
+    _param_values: dict[EntityID, GuardedValue[int | float | bool]] = field(default_factory=dict)
+    _write_plans: dict[PlanID, WritePlanRecord] = field(default_factory=dict)
+    _bound_declarations: dict[EntityID, list[BoundDeclaration]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self._arena = GuardArena.from_snapshot(self.guard_domain)
@@ -672,6 +892,340 @@ class SemanticBuilder:
     def stage_tokens(self) -> tuple[StageToken, ...]:
         self._require_open_read()
         return tuple(self._stage_tokens)
+
+    def remap_guard(self, guard: GuardID, program_index: int) -> GuardID:
+        """Translate a per-SourceProgram guard into the builder's compilation GuardArena."""
+        self._require_open_read()
+        return remap_source_guard(guard, program_index, self._guard_map, self._arena)
+
+    def _record_group_arm(self, origin: OriginID, arm_id: ArmID, guard: GuardID) -> None:
+        arms = self._conditional_groups.setdefault(origin, [])
+        for existing_arm, _existing_guard in arms:
+            if existing_arm == arm_id:
+                return
+        arms.append((arm_id, guard))
+
+    def _scan_choice_guards(self, val: Any, prog_idx: int) -> None:
+        if isinstance(val, SourceChoice):
+            for alt in val.alternatives:
+                if isinstance(alt.arm_id, ArmID):
+                    self._record_group_arm(
+                        alt.arm_id.conditional_origin,
+                        alt.arm_id,
+                        self.remap_guard(alt.guard, prog_idx),
+                    )
+                for item in alt.items:
+                    self._scan_choice_guards(item, prog_idx)
+        elif isinstance(val, SourceFieldValueChoice):
+            for alt in val.alternatives:
+                if isinstance(alt.arm_id, ArmID):
+                    self._record_group_arm(
+                        alt.arm_id.conditional_origin,
+                        alt.arm_id,
+                        self.remap_guard(alt.guard, prog_idx),
+                    )
+        elif isinstance(val, SourceUnitBodySyntax):
+            for item in val.source_order:
+                self._scan_choice_guards(item.child, prog_idx)
+
+    def register_source_programs(
+        self,
+        programs: Sequence[SourceProgram],
+        guard_map: Mapping[tuple[str, int], GuardID],
+        file_paths: Mapping[FileID, str] | None = None,
+    ) -> None:
+        """Register decoded SourcePrograms, merged guard mappings, and directives."""
+        self._require_open_write()
+        self._source_programs = list(programs)
+        self._guard_map = dict(guard_map)
+        self._file_paths = dict(file_paths or {})
+        for prog_idx, program in enumerate(programs):
+            line_guards: dict[tuple[FileID, int], GuardID] = {}
+            for sf in program.files:
+                if sf.file_id not in self._file_paths:
+                    self._file_paths[sf.file_id] = (
+                        str(sf.file_id.key[0]) if sf.file_id.key else ""
+                    )
+                pending_arm: ArmID | None = None
+                pending_end: OriginID | None = None
+                for ev in sf.events:
+                    payload = ev.payload
+                    if isinstance(payload, SourceConditionalArmEvent):
+                        remapped = self.remap_guard(ev.guard, prog_idx)
+                        self._record_group_arm(
+                            payload.arm_id.conditional_origin, payload.arm_id, remapped
+                        )
+                        pending_arm = payload.arm_id
+                        pending_end = None
+                        cond_text = "".join(
+                            tok.spelling for tok in payload.condition_tokens
+                        ).strip()
+                        if payload.kind is ConditionalArmKind.ELSE:
+                            self._arm_directives.setdefault(payload.arm_id, "#else")
+                        elif payload.kind is ConditionalArmKind.ELIF:
+                            self._arm_directives.setdefault(
+                                payload.arm_id, f"#elif {cond_text}"
+                            )
+                        else:
+                            self._arm_directives.setdefault(
+                                payload.arm_id, f"#if {cond_text}"
+                            )
+                    elif isinstance(payload, SourceConditionalEndEvent):
+                        pending_end = payload.conditional_origin
+                        pending_arm = None
+                        self._end_directives.setdefault(payload.conditional_origin, "#endif")
+                    elif isinstance(payload, SourceTextEvent):
+                        text = "".join(tok.spelling for tok in payload.tokens).strip()
+                        if text.startswith("#"):
+                            if pending_arm is not None:
+                                self._arm_directives[pending_arm] = text
+                                pending_arm = None
+                            elif pending_end is not None:
+                                self._end_directives[pending_end] = text
+                                pending_end = None
+                        elif text:
+                            ev_guard = self.remap_guard(ev.guard, prog_idx)
+                            if ev_guard != self._arena.true():
+                                for tok in payload.tokens:
+                                    if tok.spelling.strip():
+                                        line_guards[
+                                            (tok.origin.file_id, tok.origin.source_span.start_line)
+                                        ] = ev_guard
+            for node in program.nodes:
+                remapped = self.remap_guard(node.source_guard, prog_idx)
+                if (
+                    remapped == self._arena.true()
+                    and node.kind is not SourceNodeKind.PROGRAM_UNIT
+                    and node.origin.source_span.start_line > 0
+                ):
+                    lguard = line_guards.get(
+                        (node.origin.file_id, node.origin.source_span.start_line)
+                    )
+                    if lguard is not None and lguard != self._arena.true():
+                        remapped = lguard
+                self._source_nodes[node.node_id] = (prog_idx, node, remapped)
+                for fld in node.fields:
+                    for item in fld.items:
+                        self._scan_choice_guards(item, prog_idx)
+            for node in program.nodes:
+                p_idx, _pnode, parent_guard = self._source_nodes[node.node_id]
+                if parent_guard == self._arena.true():
+                    continue
+                for fld in node.fields:
+                    for item in fld.items:
+                        if isinstance(item, SourceChild) and item.node_id in self._source_nodes:
+                            c_idx, c_node, c_guard = self._source_nodes[item.node_id]
+                            if c_guard == self._arena.true():
+                                self._source_nodes[item.node_id] = (
+                                    c_idx,
+                                    c_node,
+                                    parent_guard,
+                                )
+
+    def source_programs(self) -> tuple[SourceProgram, ...]:
+        self._require_open_read()
+        return tuple(self._source_programs)
+
+    def has_source_node(self, node_id: NodeID) -> bool:
+        self._require_open_read()
+        return node_id in self._source_nodes
+
+    def source_node(self, node_id: NodeID) -> SourceNode:
+        self._require_open_read()
+        return self._source_nodes[node_id][1]
+
+    def node_guard(self, node_id: NodeID) -> GuardID:
+        self._require_open_read()
+        return self._source_nodes[node_id][2]
+
+    def node_program_index(self, node_id: NodeID) -> int:
+        self._require_open_read()
+        return self._source_nodes[node_id][0]
+
+    def file_paths(self) -> tuple[tuple[FileID, str], ...]:
+        self._require_open_read()
+        return tuple(self._file_paths.items())
+
+    def arm_directives(self) -> tuple[tuple[ArmID, str], ...]:
+        self._require_open_read()
+        return tuple(self._arm_directives.items())
+
+    def end_directives(self) -> tuple[tuple[OriginID, str], ...]:
+        self._require_open_read()
+        return tuple(self._end_directives.items())
+
+    def conditional_groups(self) -> tuple[tuple[OriginID, tuple[tuple[ArmID, GuardID], ...]], ...]:
+        self._require_open_read()
+        return tuple((origin, tuple(arms)) for origin, arms in self._conditional_groups.items())
+
+    def add_unit(self, unit: CollectedUnitRecord) -> None:
+        self._require_open_write("entities")
+        self._units.append(unit)
+
+    def units(self) -> tuple[CollectedUnitRecord, ...]:
+        self._require_open_read()
+        return tuple(self._units)
+
+    def set_implicit_none(self, scope_id: ScopeID, guard: GuardID) -> None:
+        self._require_open_write("entities")
+        existing = self._implicit_none.get(scope_id)
+        self._implicit_none[scope_id] = (
+            guard if existing is None else self._arena.or_(existing, guard)
+        )
+
+    def implicit_none_guard(self, scope_id: ScopeID) -> GuardID:
+        self._require_open_read()
+        return self._implicit_none.get(scope_id, self._arena.false())
+
+    def is_implicit_none(self, scope_id: ScopeID, guard: GuardID) -> bool:
+        self._require_open_read()
+        none_guard = self._implicit_none.get(scope_id, self._arena.false())
+        return self._arena.implies(guard, none_guard) is Proof.YES
+
+    def add_decl_arm(self, arm: CollectedDeclArm) -> None:
+        self._require_open_write("entities")
+        self._decl_arms.setdefault((arm.scope_id, arm.var_name), []).append(arm)
+
+    def decl_arms_for_scope(self, scope_id: ScopeID) -> Mapping[str, tuple[CollectedDeclArm, ...]]:
+        self._require_open_read()
+        return {
+            name: tuple(arms)
+            for (s_id, name), arms in self._decl_arms.items()
+            if s_id == scope_id
+        }
+
+    def scope_decls_by_key(self) -> dict[tuple[ScopeID, str], tuple[CollectedDeclArm, ...]]:
+        self._require_open_read()
+        return {k: tuple(v) for k, v in self._decl_arms.items()}
+
+    def set_entity_name(self, entity_id: EntityID, name: str) -> None:
+        self._require_open_write("entities")
+        self._entity_names[entity_id] = name
+
+    def entity_name(self, entity_id: EntityID) -> str:
+        self._require_open_read()
+        return self._entity_names[entity_id]
+
+    def add_ref_record(self, rec: CollectedRefRecord) -> None:
+        self._require_open_write("references")
+        self._ref_records.append(rec)
+        self._node_ref_ids[rec.node_id] = rec.reference_id
+
+    def ref_records(self) -> tuple[CollectedRefRecord, ...]:
+        self._require_open_read()
+        return tuple(self._ref_records)
+
+    def ref_id_for_node(self, node_id: NodeID) -> ReferenceID | None:
+        self._require_open_read()
+        return self._node_ref_ids.get(node_id)
+
+    def associate_node_record(self, node_id: NodeID, record_id: BoundRecordID) -> None:
+        self._require_open_write()
+        bucket = self._node_record_ids.setdefault(node_id, [])
+        if record_id not in bucket:
+            bucket.append(record_id)
+
+    def set_solved_expr(self, fact: SolvedExprFact) -> None:
+        self._require_open_write("types")
+        self._solved_exprs[fact.node_id] = fact
+
+    def solved_expr(self, node_id: NodeID) -> SolvedExprFact | None:
+        self._require_open_read()
+        return self._solved_exprs.get(node_id)
+
+    def set_param_value(
+        self, entity_id: EntityID, value: GuardedValue[int | float | bool]
+    ) -> None:
+        self._require_open_write("values")
+        self._param_values[entity_id] = value
+
+    def param_value(self, entity_id: EntityID) -> GuardedValue[int | float | bool] | None:
+        self._require_open_read()
+        return self._param_values.get(entity_id)
+
+    def add_bound_declaration(self, entity_id: EntityID, decl: BoundDeclaration) -> None:
+        self._require_open_write("entities")
+        self._bound_declarations.setdefault(entity_id, []).append(decl)
+
+    def bound_declarations(self, entity_id: EntityID) -> tuple[BoundDeclaration, ...]:
+        self._require_open_read()
+        return tuple(self._bound_declarations.get(entity_id, ()))
+
+    def add_write_plan(self, record: WritePlanRecord) -> None:
+        self._require_open_write("operations")
+        self._write_plans[record.plan_id] = record
+        self._operations[record.plan_id] = record.io_plan
+
+    def write_plans(self) -> tuple[WritePlanRecord, ...]:
+        self._require_open_read()
+        return tuple(self._write_plans.values())
+
+    def _remap_source_value(
+        self,
+        value: Any,
+        prog_idx: int,
+        *,
+        owner_guard: GuardID | None = None,
+    ) -> Any:
+        if value is None or isinstance(value, (str, int, float, bool, Enum)):
+            return value
+        if type(value) is GuardID:
+            return self.remap_guard(value, prog_idx)
+        if isinstance(value, (OriginID, NodeID, FileID, NoSourceValue, SourceNameSyntax)):
+            return value
+        if isinstance(value, tuple):
+            return tuple(
+                self._remap_source_value(item, prog_idx, owner_guard=owner_guard)
+                for item in value
+            )
+        if is_dataclass(value) and not isinstance(value, type):
+            changes = {}
+            for fld_name in (f.name for f in value.__dataclass_fields__.values()):
+                old_val = getattr(value, fld_name)
+                new_val = self._remap_source_value(
+                    old_val, prog_idx, owner_guard=owner_guard
+                )
+                if (
+                    owner_guard is not None
+                    and fld_name == "source_guard"
+                    and type(new_val) is GuardID
+                    and new_val == self._arena.true()
+                ):
+                    new_val = owner_guard
+                if new_val is not old_val:
+                    changes[fld_name] = new_val
+            return replace(cast(Any, value), **changes) if changes else value
+        return value
+
+    def finalize_bound_nodes(self) -> None:
+        """Materialize immutable BoundNodes for every registered SourceNode."""
+        self._require_open_write()
+        root_ids: set[NodeID] = {u.unit_node_id for u in self._units}
+        for node_id, (prog_idx, src_node, remapped_guard) in self._source_nodes.items():
+            orig_remapped = self.remap_guard(src_node.source_guard, prog_idx)
+            owner_override = (
+                remapped_guard
+                if remapped_guard != orig_remapped
+                else None
+            )
+            remapped_node = cast(
+                SourceNode,
+                self._remap_source_value(
+                    src_node, prog_idx, owner_guard=owner_override
+                ),
+            )
+            if remapped_node.source_guard != remapped_guard:
+                remapped_node = replace(remapped_node, source_guard=remapped_guard)
+            syntax = wrap_bound_syntax(remapped_node)
+            recs = self._node_record_ids.get(node_id)
+            records: BoundAssociations = tuple(recs) if recs else NoBoundAssociations()
+            bound_node = BoundNode(
+                node_id=node_id,
+                syntax=syntax,
+                source_guard=remapped_guard,
+                records=records,
+            )
+            self.add_bound_node(bound_node, is_root=node_id in root_ids)
 
     def seal(self) -> None:
         """Permanently seal SemanticBuilder so every subsequent read or write fails."""

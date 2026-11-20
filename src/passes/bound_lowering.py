@@ -1,0 +1,53 @@
+"""WP2.8 Pass: post-seal BoundProgram lowering orchestrator into CppIR."""
+
+from __future__ import annotations
+
+from src.abi.target import AbiTarget, DEFAULT_TARGET
+from src.hir.bound_program import BoundProgram
+from src.lowering.bound_context import EmissionContext, TemporaryAllocator
+from src.lowering.bound_unit import lower_bound_program
+from src.passes.infrastructure import (
+    DiagnosticCollector,
+    Pass,
+    PassContext,
+    PassResult,
+)
+
+
+class BoundLoweringPass(Pass):
+    """Lower sealed BoundProgram using EmissionContext into ctx._cpp_units."""
+
+    name = "bound-lowering"
+    description = "Lower sealed BoundProgram into CppTranslationUnits"
+    input_type = dict
+    output_type = dict
+    requires = {"bound_program", "bound_validated", "abi_target"}
+    produces = {"cpp_program", "_cpp_units"}
+
+    def run(self, ctx: PassContext, input_data: dict) -> PassResult:
+        dc = DiagnosticCollector()
+        program: BoundProgram | None = ctx.bound_program
+        if program is None or not ctx.bound_validated:
+            ctx._cpp_units = []
+            ctx.cpp_program = None
+            dc.error("E_LOWER", "bound-lowering requires validated BoundProgram")
+            return PassResult.failure(dc, partial_output=input_data)
+
+        abi: AbiTarget = ctx.abi_target or DEFAULT_TARGET
+        out_path = program.source_path(program.file_paths[0][0]) if program.file_paths else ""
+        emit_ctx = EmissionContext(
+            bound_program=program,
+            abi_target=abi,
+            output_file=out_path,
+            node_position=None,
+            temporary_allocator=TemporaryAllocator(),
+            emitted_nodes=set(),
+        )
+        units = lower_bound_program(
+            emit_ctx,
+            int_width=int(ctx.int_width),
+            real_width=int(ctx.real_width),
+        )
+        ctx._cpp_units = units
+        ctx.cpp_program = units
+        return PassResult.success(input_data, diagnostics=dc)

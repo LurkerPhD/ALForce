@@ -1,0 +1,132 @@
+"""WP2.5 Pass 6: inventory every identifier reference site in declaration and execution trees."""
+
+from __future__ import annotations
+
+from src.hir.semantic_builder import (
+    CollectedRefRecord,
+    SemanticBuilder,
+    StageToken,
+    source_field,
+    source_scalar_str,
+    source_single_field,
+)
+from src.hir.semantic_values import NodeID, ReferenceID, ScopeID
+from src.hir.source_model import (
+    SourceChild,
+    SourceChoice,
+    SourceNode,
+    SourceNodeKind,
+    SourceUnitBodyPhase,
+)
+from src.passes.infrastructure import (
+    DiagnosticCollector,
+    Pass,
+    PassContext,
+    PassResult,
+)
+from src.passes.scope_collect import iter_unit_body_nodes
+
+
+def _collect_refs_recursive(
+    builder: SemanticBuilder,
+    scope_id: ScopeID,
+    node_id: NodeID,
+    dc: DiagnosticCollector,
+) -> None:
+    if not builder.has_source_node(node_id):
+        return
+    node = builder.source_node(node_id)
+    st = node.node_id.structural_path
+    tag = str(st[1]) if len(st) > 1 else ""
+    if tag == "VariableInfo":
+        return
+
+    if node.kind is SourceNodeKind.DESIGNATOR:
+        if source_field(node, "subscripts") or source_field(node, "components"):
+            return
+        raw_name = source_scalar_str(node, "name").strip()
+        if not raw_name:
+            raw_name = source_scalar_str(node, "base_name").strip()
+        if not raw_name:
+            return
+        ref_id = ReferenceID(owner=scope_id, node_id=node_id, field_path=("name",))
+        rec = CollectedRefRecord(
+            reference_id=ref_id,
+            scope_id=scope_id,
+            node_id=node_id,
+            name=raw_name.lower(),
+            guard=builder.node_guard(node_id),
+            origin=node.origin,
+            is_write=(str(st[-1]) == "target"),
+        )
+        builder.add_ref_record(rec)
+        builder.associate_node_record(node_id, ref_id)
+        return
+
+    def visit(val: object) -> None:
+        if isinstance(val, SourceChild):
+            _collect_refs_recursive(builder, scope_id, val.node_id, dc)
+        elif isinstance(val, SourceChoice):
+            for alt in val.alternatives:
+                for sub in alt.items:
+                    visit(sub)
+        elif hasattr(val, "items") and isinstance(getattr(val, "items"), tuple):
+            for sub in getattr(val, "items"):
+                visit(sub)
+        elif hasattr(val, "expression"):
+            visit(getattr(val, "expression"))
+
+    for fld in node.fields:
+        for item in fld.items:
+            visit(item)
+
+
+class ReferenceInventoryPass(Pass):
+    """Build the closed ReferenceID inventory across declarations and statements."""
+
+    name = "reference-inventory"
+    description = "Inventory all identifier reference sites per unit scope"
+    input_type = dict
+    output_type = dict
+    requires = {"semantic_builder", "implicit_entities_collected"}
+    produces = {"reference_inventory"}
+
+    def run(self, ctx: PassContext, input_data: dict) -> PassResult:
+        dc = DiagnosticCollector()
+        builder: SemanticBuilder | None = ctx.semantic_builder
+        if builder is None:
+            dc.error("E060", "reference-inventory missing semantic_builder")
+            return PassResult.failure(dc, partial_output=input_data)
+
+        for unit in builder.units():
+            unit_node: SourceNode = builder.source_node(unit.unit_node_id)
+            for phase, child_id in iter_unit_body_nodes(builder, unit_node):
+                if phase is SourceUnitBodyPhase.SPECIFICATION:
+                    child = builder.source_node(child_id)
+                    if child.kind is SourceNodeKind.DECLARATION:
+                        ks = source_single_field(child, "kind_selector")
+                        if hasattr(ks, "expression") and isinstance(
+                            getattr(ks, "expression"), SourceChild
+                        ):
+                            _collect_refs_recursive(
+                                builder,
+                                unit.unit_scope,
+                                getattr(ks, "expression").node_id,
+                                dc,
+                            )
+                        for var_item in source_field(child, "variables"):
+                            if isinstance(var_item, SourceChild):
+                                vnode = builder.source_node(var_item.node_id)
+                                init_v = source_single_field(vnode, "initial_value")
+                                if isinstance(init_v, SourceChild):
+                                    _collect_refs_recursive(
+                                        builder, unit.unit_scope, init_v.node_id, dc
+                                    )
+                    continue
+                if phase in (SourceUnitBodyPhase.EXECUTION, SourceUnitBodyPhase.GUARDED):
+                    _collect_refs_recursive(builder, unit.unit_scope, child_id, dc)
+
+        ctx.reference_inventory = tuple(rec.reference_id for rec in builder.ref_records())
+        if dc.has_errors:
+            return PassResult.failure(dc, partial_output=input_data)
+        return PassResult.success(input_data, diagnostics=dc)

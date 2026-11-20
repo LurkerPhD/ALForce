@@ -68,11 +68,18 @@ class FortranASTToHIRPass(Pass):
     """
 
     name = "ast-to-hir"
-    description = "Convert Fortran dict AST to typed HIR units"
+    description = "Decode SourceProgram or convert legacy Fortran dict AST"
     input_type = dict
     output_type = dict
     requires: Set[str] = {"parse_result"}
-    produces: Set[str] = {"hir_units"}
+    produces: Set[str] = {
+        "hir_units",
+        "source_program",
+        "source_programs",
+        "source_file_paths",
+        "abi_target",
+        "mixed_build",
+    }
 
     def __init__(self) -> None:
         self._dc = DiagnosticCollector()
@@ -395,10 +402,15 @@ class FortranASTToHIRPass(Pass):
         return str(arg)
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
+        from src.abi.target import AbiTarget
+        from src.hir.source_program_builder import source_program_from_data
+
         self._dc = DiagnosticCollector()
         self._ctx = ctx
         self._assoc_scopes = []
         all_units: List[HirUnit] = []
+        decoded_programs: List[Any] = []
+        source_file_paths: Dict[Any, str] = {}
 
         files = input_data.get("files", [])
         for finfo in files:
@@ -409,11 +421,18 @@ class FortranASTToHIRPass(Pass):
             if finfo.get("status") != "ok":
                 continue
             source_path = finfo.get("source_path", "")
+            if "source_program" in finfo:
+                program = source_program_from_data(finfo["source_program"])
+                decoded_programs.append(program)
+                for sf in program.files:
+                    source_file_paths[sf.file_id] = source_path or (
+                        str(sf.file_id.key[0]) if sf.file_id.key else ""
+                    )
+                continue
             if finfo.get("source_model_required"):
                 self._dc.error(
                     "E013",
-                    f"{source_path}: parser output is authoritative source syntax; "
-                    "legacy AST-to-HIR lowering is disabled until the R2 BoundProgram consumer exists",
+                    f"{source_path}: parser output is missing required SourceProgram payload",
                 )
                 continue
             file_id = finfo.get("id", "")
@@ -467,8 +486,21 @@ class FortranASTToHIRPass(Pass):
                 pending_directives = []
                 all_units.append(hir_unit)
 
+        ctx.source_programs = decoded_programs
+        ctx.source_program = decoded_programs[0] if decoded_programs else None
+        ctx.source_file_paths = source_file_paths
+        ctx.abi_target = AbiTarget(name_suffix=ctx.name_suffix)
+        ctx.mixed_build = False
         ctx.hir_units = all_units
-        self._dc.note("N003", f"Converted {len(all_units)} unit(s) to typed HIR")
+        if decoded_programs:
+            self._dc.note(
+                "N003",
+                f"Decoded {len(decoded_programs)} authoritative SourceProgram(s)",
+            )
+        else:
+            self._dc.note("N003", f"Converted {len(all_units)} unit(s) to typed HIR")
+        if self._dc.has_errors:
+            return PassResult.failure(self._dc, partial_output=input_data)
         return PassResult.success(input_data, diagnostics=self._dc)
 
     # ═══════════════════════════════════════════════════════════════

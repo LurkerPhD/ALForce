@@ -18,7 +18,12 @@ from src.cpp_ir.nodes import (
 )
 from src.hir.bound_program import BoundProgram
 from src.hir.guards import GuardArena, Proof
-from src.hir.semantic_builder import source_field, source_scalar_str, source_single_field
+from src.hir.semantic_builder import (
+    UnsupportedConstructError,
+    source_field,
+    source_scalar_str,
+    source_single_field,
+)
 from src.hir.semantic_plans import Initializer, NoInitializer
 from src.hir.semantic_values import (
     EntityID,
@@ -85,6 +90,42 @@ def _matching_conditional_group(
         ):
             return origin, arms
     return None
+
+
+def _matching_conditional_group_cover(
+    program: BoundProgram,
+    arena: GuardArena,
+    case_guards: tuple[GuardID, ...],
+) -> tuple[tuple[OriginID, tuple[tuple[ArmID, GuardID], ...], tuple[ArmID, ...]], ...] | None:
+    """Find source groups whose arm product exactly partitions guarded cases."""
+    groups: list[
+        tuple[OriginID, tuple[tuple[ArmID, GuardID], ...], tuple[ArmID, ...]]
+    ] = []
+    for origin, arms in program.conditional_groups:
+        selected: list[ArmID] = []
+        for case_guard in case_guards:
+            matches = [
+                arm_id for arm_id, arm_guard in arms
+                if arena.implies(case_guard, arm_guard) is Proof.YES
+            ]
+            if len(matches) != 1:
+                break
+            selected.append(matches[0])
+        else:
+            groups.append((origin, arms, tuple(selected)))
+
+    if not groups:
+        return None
+    for case_index, case_guard in enumerate(case_guards):
+        product_arms = [
+            next(arm_guard for arm_id, arm_guard in arms
+                 if arm_id == selections[case_index])
+            for _origin, arms, selections in groups
+        ]
+        product_guard = arena.and_(*product_arms)
+        if arena.equivalent(product_guard, case_guard) is not Proof.YES:
+            return None
+    return tuple(groups)
 
 
 def _lower_declaration(
@@ -174,14 +215,55 @@ def _lower_declaration(
                 )
             stmts.append(CppPreprocDirective(text=program.end_directive(origin)))
         else:
-            stmts.append(
-                CppVarDecl(
-                    name=emitted_name,
-                    type=cpp_types[0],
-                    init_expr=init_expr,
-                    is_constexpr=is_param,
-                )
+            group_cover = _matching_conditional_group_cover(
+                program, arena, tuple(c.guard for c in active_cases)
             )
+            if group_cover is None:
+                raise UnsupportedConstructError(
+                    "R2",
+                    "guarded declaration types do not map to source conditional groups",
+                    node_id=decl_node_id,
+                )
+            case_types = [
+                _type_expr_to_cpp(c.value, int_width, real_width)
+                for c in active_cases
+            ]
+
+            def emit_type_cases(
+                group_index: int, case_indices: tuple[int, ...]
+            ) -> list[CppStatement]:
+                if not case_indices:
+                    return []
+                if group_index == len(group_cover):
+                    leaf_types = {case_types[index].name for index in case_indices}
+                    if len(leaf_types) != 1:
+                        raise UnsupportedConstructError(
+                            "R2",
+                            "source group product leaves overlapping declaration types",
+                            node_id=decl_node_id,
+                        )
+                    return [CppVarDecl(
+                        name=emitted_name,
+                        type=case_types[case_indices[0]],
+                        init_expr=init_expr,
+                        is_constexpr=is_param,
+                    )]
+
+                origin, arms, selected_arm_ids = group_cover[group_index]
+                result: list[CppStatement] = []
+                for arm_id, _arm_guard in arms:
+                    result.append(CppPreprocDirective(
+                        text=program.arm_directive(arm_id)))
+                    arm_cases = tuple(
+                        index for index in case_indices
+                        if selected_arm_ids[index] == arm_id
+                    )
+                    result.extend(emit_type_cases(group_index + 1, arm_cases))
+                result.append(CppPreprocDirective(
+                    text=program.end_directive(origin)))
+                return result
+
+            stmts.extend(emit_type_cases(0, tuple(range(len(active_cases)))))
     return stmts
 
 

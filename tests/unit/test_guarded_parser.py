@@ -164,6 +164,31 @@ def test_reused_continuation_key_keeps_contextual_arm_guards(tmp_path):
     assert parsed["status"] == "ok", parsed.get("errors")
 
 
+def test_top_level_guarded_choice_can_end_with_an_empty_arm():
+    source = (
+        "#ifndef OMIT_BRANCH_PROGRAM\n"
+        "program branch_eof\n"
+        "  print *, 31415\n"
+        "end program branch_eof\n"
+        "#else\n"
+        "#endif\n"
+    )
+    path = "/src/guarded-empty-eof-arm.F90"
+    dag = token_dag_from_source_file(build_source_event_file(source, path))
+
+    parsed = parse_token_dag(dag, source_path=path, free_format=True)
+
+    assert len(parsed.items) == 1
+    choice = parsed.items[0]
+    assert isinstance(choice, GuardedSyntaxChoice)
+    assert len(choice.alternatives) == 2
+    assert sorted(len(alternative.items) for alternative in choice.alternatives) == [0, 1]
+    program = next(item for alternative in choice.alternatives
+                   for item in alternative.items if isinstance(item, Program))
+    assert program.name == "branch_eof"
+    assert len(program.body) == 1
+
+
 def test_ast_serialization_accepts_guarded_choice_slots_dataclass():
     source = (
         "program sample\n"

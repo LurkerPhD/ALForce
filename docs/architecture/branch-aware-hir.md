@@ -168,6 +168,8 @@ GuardArena 的 public 操作：`and/or/not/restrict/implies/disjoint/equivalent/
 
 相同拼写的宏条件跨 epoch 不自动等价。selector 来源绑定 SourceEvent/ArmID/epoch。新 selector 用项目私有前缀，经整个输入与外部宏域查重；编码以结构身份确定，碰撞确定性换名。生成物不得使用 C++ 实现保留标识符。
 
+一次编译含多个 `SourceProgram` 时，各源文件的 `GuardDomainSnapshot` 并入同一个编译级 `GuardArena`：未经源内 `#define`/`#undef` 修改的外部宏条件原子（初态环境 epoch 下对同一宏名的 `defined`/真值/符号比较原子）与具有相同操作集合摘要的外部候选配置 selector 按外部宏名或候选配置身份跨文件合一；凡被源内 `#define`/`#undef` 触及过相应宏名的 epoch 原子、文件局部条件组/arm 原子以及 `unknown` 原子均保留各自的 `SourceID`/`MacroEpochID`/`OriginID` 作用域键，不得跨文件或跨 epoch 合一。
+
 ### 4.1.1 R1-C3d：epoch DAG 与闭合 checkpoint
 
 `MacroEpochAnchor(root_origin: OriginID, ordinal: NonNegativeOrdinal)` is a source-owner-local reference to an ordered epoch. `MacroEpochID(event_origin: OriginID, predecessor: MacroEpochAnchor|None)` retains the complete event identity; its own anchor is derived as root/0 for the environment event, or predecessor.root/(predecessor.ordinal+1). The predecessor is no longer a recursively embedded MacroEpochID. Ordinal alone is not an identity: the full root/event OriginIDs, source-owner scope and ordered predecessor relation are checked against the canonical epoch registry. Hashing or printing a token's epoch must not traverse the history. No truncated digest replaces the retained structural identity.

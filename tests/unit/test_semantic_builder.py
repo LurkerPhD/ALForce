@@ -14,6 +14,7 @@ from src.hir.semantic_builder import (
     PhaseOrderViolation,
     SemanticBuilder,
     UnsupportedConstructError,
+    make_guarded_value,
     merge_source_guard_domains,
     remap_source_guard,
 )
@@ -23,11 +24,13 @@ from src.hir.semantic_values import (
     EntityKind,
     ExpansionID,
     FileID,
+    GuardID,
     NodeID,
     OriginID,
     ScopeID,
     ScopeKind,
     SourceSpan,
+    GuardedCase,
 )
 from src.hir.source_event_builder import (
     source_event_bundle_from_data,
@@ -51,6 +54,20 @@ def _build_program(tmp_path: Path, filename: str, source: str):
     bundle = source_event_bundle_from_data(preproc["source_event_bundle"])
     syntax = parse_token_dag(dag, source_path=str(path), free_format=True)
     return build_source_program(syntax, bundle, dag)
+
+
+def test_exact_unknown_guard_case_proves_coverage() -> None:
+    arena = GuardArena()
+    macro_guard = arena.atom(("macro", "FEATURE"), (), ("FEATURE",))
+    unresolved_condition = GuardID(("unknown", "unresolved-cpp-condition"))
+    domain = arena.and_(macro_guard, unresolved_condition)
+
+    guarded = make_guarded_value(
+        arena, domain,
+        (GuardedCase(domain, "resolved-target", ()),),
+    )
+
+    assert guarded.missing == arena.false()
 
 
 def test_semantic_builder_domain_freeze_and_post_seal_lockdown() -> None:

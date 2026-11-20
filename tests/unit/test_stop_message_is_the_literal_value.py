@@ -57,6 +57,11 @@ STOP_CODES = [
 #: The control: an ordinary quoted stop-code token, correct today.
 CONTROL = ("stop 'plain'", "plain", 'f2c::stop("plain");')
 
+INTEGER_STOP_CODES = [
+    ("stop 17", "f2c::stop(17);"),
+    ("stop 1 + 2", "f2c::stop(1 + 2);"),
+]
+
 
 def _parse(source: str):
     """Parse *source*; return the parser (for its errors) and the units."""
@@ -87,7 +92,10 @@ def _stop_messages(units) -> list:
 def _emit(tmp_path: Path) -> str:
     """Reduce every STOP spelling and emit it through the current M2 pipeline."""
     files = []
-    for index, (stop_code, _, _) in enumerate(STOP_CODES + [CONTROL]):
+    statements = [code for code, _, _ in STOP_CODES]
+    statements.extend(code for code, _ in INTEGER_STOP_CODES)
+    statements.append(CONTROL[0])
+    for index, stop_code in enumerate(statements):
         source_path = tmp_path / f"stop_{index}.f90"
         source_path.write_text(
             f"program p{index}\n"
@@ -107,7 +115,7 @@ def _emit(tmp_path: Path) -> str:
          "fortran_compiler": "gfortran", "saveall": False})
     res = create_full_pipeline().run(ctx, {"step": "parse", "files": files})
     assert res.ok, [d.message for d in res.diagnostics.errors()]
-    assert len(ctx._emitted) == len(STOP_CODES) + 1
+    assert len(ctx._emitted) == len(statements)
     return "\n".join(item["cpp"] for item in ctx._emitted.values())
 
 
@@ -135,7 +143,10 @@ class TestEmittedStopCallCarriesTheMessage:
 
     def test_the_three_stop_codes_reach_the_emitted_cpp(self, tmp_path):
         cpp = _emit(tmp_path)
-        missing = [call for _, _, call in STOP_CODES if call not in cpp]
+        expected = [call for _, _, call in STOP_CODES]
+        expected.extend(call for _, call in INTEGER_STOP_CODES)
+        expected.append(CONTROL[2])
+        missing = [call for call in expected if call not in cpp]
         assert not missing, (
             "the emitted C++ does not carry these stop-codes:\n  "
             + "\n  ".join(missing)

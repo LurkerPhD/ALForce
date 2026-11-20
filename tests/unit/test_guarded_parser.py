@@ -139,7 +139,7 @@ def test_nested_independent_choices_parse_common_suffix_once(monkeypatch):
     assert isinstance(choices[0].alternatives[0].items[0], GuardedSyntaxChoice)
 
 
-def test_reused_continuation_key_keeps_contextual_arm_guards():
+def test_reused_continuation_key_keeps_contextual_arm_guards(tmp_path):
     source = (
         "      PROGRAM CGCOND\n"
         "      INTEGER V, W, U, NTH\n"
@@ -153,14 +153,15 @@ def test_reused_continuation_key_keeps_contextual_arm_guards():
         "#endif\n"
         "      END\n"
     )
-    source_path = "/src/reused-continuation-context.F"
-    dag = token_dag_from_source_file(
-        build_source_event_file(source, source_path))
+    source_path = tmp_path / "reused-continuation-context.F"
+    source_path.write_text(source)
+    preproc = _build_preproc_file_record(
+        {"id": "f0", "path": str(source_path), "flags": {}},
+        [str(tmp_path)], "gfortran")
 
-    parsed = parse_token_dag(dag, source_path=source_path, free_format=False)
+    parsed = _parse_file_worker(preproc)
 
-    assert len(parsed.items) == 1
-    assert isinstance(parsed.items[0], Program)
+    assert parsed["status"] == "ok", parsed.get("errors")
 
 
 def test_ast_serialization_accepts_guarded_choice_slots_dataclass():

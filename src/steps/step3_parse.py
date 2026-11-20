@@ -149,13 +149,10 @@ def _parse_file_worker(finfo: dict) -> dict:
     if has_guarded_choices:
         result = {
             "units": [],
-            "errors": [
-                "guarded grammar alternatives were preserved; semantic lowering "
-                "requires the R2 BoundProgram consumer",
-            ],
+            "errors": [],
             "diagnostics": [],
             "warnings": [],
-            "status": "error",
+            "status": "ok",
         }
     else:
         from src.ast_nodes import ast_node_to_dict
@@ -175,6 +172,7 @@ def _parse_file_worker(finfo: dict) -> dict:
     result["id"] = finfo["id"]
     result["source_path"] = source_path
     result["flags"] = finfo.get("flags", {})
+    result["has_guarded_choices"] = has_guarded_choices
     result["guarded_syntax"] = {
         "record": "SourceProgramSyntaxView", "source_program": "source_program",
         "source": list(source_program.source_id.key),
@@ -182,7 +180,6 @@ def _parse_file_worker(finfo: dict) -> dict:
     result["source_program"] = source_program_data
     result["source_event_bundle"] = bundle_data
     result["source_token_dag"] = dag_data
-    result["source_model_required"] = True
     return result
 
 

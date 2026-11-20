@@ -624,6 +624,41 @@ def test_empty_guarded_type_parameter_rejects_retargeted_diagnostic():
     with pytest.raises(ValueError):
         source_program_from_data(encoded)
 
+
+def test_type_parameter_rejects_swapped_expression_source():
+    program = _parse_source(
+        "program p\n"
+        "type t(k)\ninteger, kind :: k\ninteger(kind=k) :: x\nend type\n"
+        "type(t(4)) :: a\nprint *, [t(k=4)::a]\nprint *, 5\nend program\n",
+        "/src/swapped-type-parameter-expression.F90",
+    )
+    encoded = source_program_to_data(program)
+
+    def records(value):
+        if isinstance(value, dict):
+            yield value
+            for child in value.values():
+                yield from records(child)
+        elif isinstance(value, list):
+            for child in value:
+                yield from records(child)
+
+    all_records = tuple(records(encoded))
+    parameter, = (item for item in all_records
+                  if item.get("record") == "SourceTypeParameterSyntax")
+    parameter_node = deepcopy(parameter["value"]["node_id"])
+    other_node, = (item["node_id"] for item in all_records
+                   if item.get("record") == "SourceNode"
+                   and item.get("syntax_class", {}).get("value") == "Literal"
+                   and item["node_id"] != parameter_node)
+    other_ref, = (item for item in all_records
+                  if item.get("record") == "SourceChild"
+                  and item["node_id"] == other_node)
+    parameter["value"]["node_id"] = deepcopy(other_node)
+    other_ref["node_id"] = parameter_node
+    with pytest.raises(ValueError):
+        source_program_from_data(encoded)
+
 def test_independent_guarded_derived_parameters_share_one_type_spec():
     from src.hir import source_model
 

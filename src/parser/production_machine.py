@@ -8,7 +8,7 @@ hash keys and can be walked without Python recursion.
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass, fields as dataclass_fields, replace
+from dataclasses import dataclass, field, fields as dataclass_fields, replace
 from enum import Enum
 from typing import Any, Callable, TypeAlias, cast
 
@@ -1376,6 +1376,7 @@ class ActivationAnchor:
 
     source_id: SourceID | None
     structural_key: tuple[str | int, ...]
+    _hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.source_id is not None and type(self.source_id) is not SourceID:
@@ -1383,6 +1384,11 @@ class ActivationAnchor:
         if type(self.structural_key) is not tuple or any(
                 type(item) not in (str, int) for item in self.structural_key):
             raise TypeError("activation key must be a flat immutable scalar tuple")
+        object.__setattr__(
+            self, "_hash", hash((ActivationAnchor, self.source_id, self.structural_key)))
+
+    def __hash__(self) -> int:
+        return self._hash
 
 
 @dataclass(frozen=True, slots=True)
@@ -1520,6 +1526,7 @@ class FrameIdentity:
     call_site: CallSiteID
     source_occurrence: tuple[str | int, ...]
     return_port: ReturnPortID = ReturnPortID.ROOT_RESULT
+    _hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if type(self.production) is not ProductionID:
@@ -1541,6 +1548,23 @@ class FrameIdentity:
             raise TypeError("source occurrence identity must be a flat scalar tuple")
         if self.parent is not None and type(self.parent) is not FrameRef:
             raise TypeError("frame parent must be a FrameRef")
+        object.__setattr__(
+            self,
+            "_hash",
+            hash((
+                FrameIdentity,
+                self.production,
+                self.activation,
+                self.lexical_scope,
+                self.parent,
+                self.call_site,
+                self.source_occurrence,
+                self.return_port,
+            )),
+        )
+
+    def __hash__(self) -> int:
+        return self._hash
 
 
 @dataclass(frozen=True, slots=True)
@@ -1654,64 +1678,9 @@ class ProductionResume:
                 f"{type(self.value).__name__}")
 
 
-def _iterative_state_hash(
-    value: object,
-    memo: dict[int, tuple[object, int]] | None = None,
-) -> int:
-    """Hash immutable frame state without recursing through syntax trees."""
-    work: list[tuple[object, bool, object, int]] = [(value, False, None, 0)]
-    hashes: list[int] = []
-    while work:
-        current, finishing, marker, child_count = work.pop()
-        if finishing:
-            child_hashes = hashes[-child_count:] if child_count else []
-            if child_count:
-                del hashes[-child_count:]
-            computed = hash((marker, tuple(child_hashes)))
-            if memo is not None and type(current) in _RECURSIVE_STATE_FIELDS:
-                memo[id(current)] = (current, computed)
-            hashes.append(computed)
-            continue
-        current_type = type(current)
-        if current_type is SyntaxNode:
-            if memo is not None:
-                cached = memo.get(id(current))
-                if cached is not None and cached[0] is current:
-                    hashes.append(cached[1])
-                    continue
-            node = cast(SyntaxNode, current)
-            tokens = node.source_tokens
-            work.append((current, True, SyntaxNode, 6))
-            work.append((node.projection_source_file, False, None, 0))
-            work.append((tokens[-1] if tokens else None, False, None, 0))
-            work.append((tokens[0] if tokens else None, False, None, 0))
-            work.append((len(tokens), False, None, 0))
-            work.append((node.fields, False, None, 0))
-            work.append((node.syntax_class, False, None, 0))
-            continue
-        field_names = _RECURSIVE_STATE_FIELDS.get(current_type)
-        if field_names is not None:
-            if memo is not None:
-                cached = memo.get(id(current))
-                if cached is not None and cached[0] is current:
-                    hashes.append(cached[1])
-                    continue
-            work.append((current, True, current_type, len(field_names)))
-            work.extend((getattr(current, name), False, None, 0)
-                        for name in reversed(field_names))
-        elif current_type in (tuple, list):
-            items = cast(Any, current)
-            work.append((current, True, current_type, len(items)))
-            work.extend((item, False, None, 0) for item in reversed(items))
-        elif current_type in (set, frozenset):
-            items = cast(Any, current)
-            work.append((current, True, current_type, len(items)))
-            work.extend((item, False, None, 0) for item in items)
-        else:
-            hashes.append(hash((current_type, current)))
-    if len(hashes) != 1:
-        raise RuntimeError("iterative state hash left unmatched values")
-    return hashes[0]
+def _iterative_state_hash(value: object) -> int:
+    """Hash immutable frame state using cached bottom-up syntax node hashes."""
+    return hash(value)
 
 
 def _iterative_state_equal(left: object, right: object) -> bool:
@@ -1726,6 +1695,9 @@ def _iterative_state_equal(left: object, right: object) -> bool:
             return False
         field_names = _RECURSIVE_STATE_FIELDS.get(left_type)
         if field_names is not None:
+            if (hasattr(current_left, "_hash")
+                    and hash(current_left) != hash(current_right)):
+                return False
             for name in field_names:
                 pending.append((getattr(current_left, name),
                                 getattr(current_right, name)))
@@ -1757,7 +1729,6 @@ class MachineStackTable:
             tuple[int, MachineStackRef | None, ReturnPortID],
             list[tuple[ProductionFrame, MachineStackRef]],
         ] = {}
-        self._hash_memo: dict[int, tuple[object, int]] = {}
 
     def push(
         self,
@@ -1782,8 +1753,7 @@ class MachineStackTable:
             parent_identity = self.frame_table.intern(parent_record.frame.identity)
             if frame.identity.parent != parent_identity:
                 raise ValueError("child runtime frame identity omits its active parent")
-        key = (_iterative_state_hash(frame, self._hash_memo), parent,
-               frame.identity.return_port)
+        key = (_iterative_state_hash(frame), parent, frame.identity.return_port)
         for existing_frame, existing in self._by_state.get(key, ()):
             if _iterative_state_equal(frame, existing_frame):
                 return existing
@@ -1810,7 +1780,19 @@ class MachineStackTable:
         record = self.record(reference)
         if type(frame) is not type(record.frame) or frame.identity != record.frame.identity:
             raise ValueError("runtime frame update must retain its production activation")
-        return self.push(record.parent, frame)
+        parent = record.parent
+        return_port = record.return_port
+        key = (_iterative_state_hash(frame), parent, return_port)
+        for existing_frame, existing in self._by_state.get(key, ()):
+            if _iterative_state_equal(frame, existing_frame):
+                return existing
+        new_ref = MachineStackRef(self.scope, len(self._records))
+        new_record = MachineStackRecord(new_ref, frame, parent, return_port)
+        self._records.append(new_record)
+        self._jumps.append(self._jumps[reference.slot])
+        self._depths.append(self._depths[reference.slot])
+        self._by_state.setdefault(key, []).append((frame, new_ref))
+        return new_ref
 
     def record(self, reference: MachineStackRef) -> MachineStackRecord:
         if reference.scope != self.scope:
@@ -2450,29 +2432,32 @@ class ProductionMachine:
         pending = deque(work_items)
         completed: list[MachineWorkItem] = []
         while pending:
-            selected: int | None = None
-            for index, candidate in enumerate(pending):
-                resume = candidate.last_return
-                if resume is None or resume.caller is None:
-                    selected = index
-                    break
-                waiting = False
-                for peer_index, peer in enumerate(pending):
-                    if peer_index == index or peer.completed or peer.stack is None:
-                        continue
-                    if (peer.last_return is not None
-                            and peer.last_return.caller == resume.caller):
-                        continue
-                    if self.stack_table.is_strict_ancestor(resume.caller, peer.stack):
-                        waiting = True
+            if len(pending) == 1:
+                item = pending.popleft()
+            else:
+                selected: int | None = None
+                for index, candidate in enumerate(pending):
+                    resume = candidate.last_return
+                    if resume is None or resume.caller is None:
+                        selected = index
                         break
-                if not waiting:
-                    selected = index
-                    break
-            if selected is None:
-                raise ValueError("production return frontier has no runnable item")
-            item = pending[selected]
-            del pending[selected]
+                    waiting = False
+                    for peer_index, peer in enumerate(pending):
+                        if peer_index == index or peer.completed or peer.stack is None:
+                            continue
+                        if (peer.last_return is not None
+                                and peer.last_return.caller == resume.caller):
+                            continue
+                        if self.stack_table.is_strict_ancestor(resume.caller, peer.stack):
+                            waiting = True
+                            break
+                    if not waiting:
+                        selected = index
+                        break
+                if selected is None:
+                    raise ValueError("production return frontier has no runnable item")
+                item = pending[selected]
+                del pending[selected]
             if item.completed:
                 completed.append(item)
                 continue
@@ -2484,7 +2469,7 @@ class ProductionMachine:
                     completed.append(updated)
                 else:
                     pending.append(updated)
-            if pending:
+            if len(pending) > 1:
                 pending = deque(self._join_return_port_choices(tuple(pending)))
         return tuple(completed)
 

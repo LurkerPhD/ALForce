@@ -301,14 +301,29 @@ class FortranParser(_ExprMixin):
 
     def _rollback_native_expression_results(self, position: int, token_input: Any) -> None:
         """Discard wrapper observations from a parser cursor transaction rollback."""
+        list_slots = getattr(self, "_native_expression_list_slots", None)
+        if list_slots:
+            last_list_slot = list_slots[-1].start_cursor.current
+            if not (last_list_slot.input is token_input
+                    and last_list_slot.position < position):
+                while list_slots:
+                    tail = list_slots[-1].start_cursor.current
+                    if tail.input is token_input and tail.position >= position:
+                        list_slots.pop()
+                    else:
+                        break
+                if any(slot.start_cursor.current.input is token_input
+                       and slot.start_cursor.current.position >= position
+                       for slot in list_slots):
+                    list_slots[:] = [slot for slot in list_slots if not (
+                        slot.start_cursor.current.input is token_input
+                        and slot.start_cursor.current.position >= position)]
         slots = getattr(self, "_native_expression_slots", None)
         results = getattr(self, "_native_expression_results", None)
-        list_slots = getattr(self, "_native_expression_list_slots", None)
-        if list_slots is not None:
-            list_slots[:] = [slot for slot in list_slots if not (
-                slot.start_cursor.current.input is token_input
-                and slot.start_cursor.current.position >= position)]
-        if slots is None or results is None:
+        if slots is None or results is None or not slots:
+            return
+        last_slot = slots[-1].start_cursor.current
+        if last_slot.input is token_input and last_slot.position < position:
             return
         kept = [slot for slot in slots if not (
             slot.start_cursor.current.input is token_input
@@ -326,7 +341,10 @@ class FortranParser(_ExprMixin):
         self, position: int, token_input: Any,
     ) -> None:
         slots = getattr(self, "_native_type_selector_slots", None)
-        if slots is None:
+        if not slots:
+            return
+        last_slot = slots[-1].start_cursor.current
+        if last_slot.input is token_input and last_slot.position < position:
             return
         slots[:] = [slot for slot in slots if not (
             slot.start_cursor.current.input is token_input

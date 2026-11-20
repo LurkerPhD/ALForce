@@ -8,7 +8,7 @@ source token DAG; it never reconstructs macro state or chooses a source arm.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TypeAlias
 
 from src.hir.semantic_values import GuardID, SourceID
@@ -158,6 +158,7 @@ class AstOnlyTokenInput:
 
     tokens: Sequence[Token]
     source_path: str
+    _read_tokens: list[ReadToken | None] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if type(self.tokens) not in (list, tuple) or any(
@@ -165,6 +166,22 @@ class AstOnlyTokenInput:
             raise TypeError("AST-only input requires a lexer-token list or tuple")
         if type(self.source_path) is not str:
             raise TypeError("AST-only diagnostic path must be a string")
+        object.__setattr__(self, "_read_tokens", [None] * len(self.tokens))
+
+    def read_token_at(self, position: int) -> ReadToken | None:
+        if position >= len(self.tokens):
+            return None
+        token = self.tokens[position]
+        if position < len(self._read_tokens):
+            cached = self._read_tokens[position]
+            if cached is not None and cached.token is token:
+                return cached
+        else:
+            self._read_tokens.extend(
+                [None] * (len(self.tokens) - len(self._read_tokens)))
+        cached = ReadToken(token, _ast_lexeme(token))
+        self._read_tokens[position] = cached
+        return cached
 
 
 @dataclass(frozen=True, slots=True)
@@ -236,10 +253,7 @@ class ProductionCursor:
 
     def peek(self) -> CursorItem:
         if isinstance(self.input, AstOnlyTokenInput):
-            if self.position >= len(self.input.tokens):
-                return None
-            token = self.input.tokens[self.position]
-            return ReadToken(token, _ast_lexeme(token))
+            return self.input.read_token_at(self.position)
         if self.position >= len(self.input.items):
             return None
         return self.input.items[self.position]
@@ -288,11 +302,15 @@ class BranchCursor:
                 raise ValueError("branch return points must remain source-local")
 
     def _normalized(self) -> "BranchCursor":
+        if self.returns is None:
+            return self
         current = self.current
-        returns = self.returns
+        returns: CursorReturn | None = self.returns
         while current.peek() is None and returns:
             current = returns.cursor
             returns = returns.parent
+        if current is self.current and returns is self.returns:
+            return self
         return BranchCursor(current, returns)
 
     def peek(self) -> CursorItem:
@@ -305,7 +323,8 @@ class BranchCursor:
             return None, normalized
         if isinstance(item, CanonicalTokenChoice):
             raise ValueError("canonical choice must be selected before advancing")
-        _, advanced = normalized.current.advance()
+        advanced = ProductionCursor(
+            normalized.current.input, normalized.current.position + 1)
         return item, BranchCursor(advanced, normalized.returns)
 
     def select(self, alternative: CanonicalTokenAlternative) -> "BranchCursor":

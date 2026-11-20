@@ -46,6 +46,95 @@ class SyntaxProjectionError(ValueError):
     """The build value cannot be represented as one ordinary AST value."""
 
 
+def _is_bare_inquiry_call(value: Any, allowed_names: tuple[str, ...]) -> bool:
+    return (
+        isinstance(value, FunctionCall)
+        and (value.name or "").upper() in allowed_names
+        and not value.keyword_args
+        and len(value.args) == 1
+        and isinstance(value.args[0], Identifier)
+        and not getattr(value, "parenthesized", False)
+    )
+
+
+def _apply_kind_selector(kwargs: dict[str, Any], value: Any) -> None:
+    if isinstance(value, Literal) and value.lit_type == "INTEGER":
+        kwargs["kind"] = int(value.value)
+        kwargs["kind_name"] = ""
+        kwargs["kind_inquiry"] = ""
+        kwargs["kind_expr"] = None
+    elif isinstance(value, Identifier):
+        kwargs["kind"] = 0
+        kwargs["kind_name"] = value.name
+        kwargs["kind_inquiry"] = ""
+        kwargs["kind_expr"] = None
+    elif _is_bare_inquiry_call(value, ("KIND", "LEN")):
+        kwargs["kind"] = 0
+        kwargs["kind_name"] = value.args[0].name
+        kwargs["kind_inquiry"] = value.name.upper()
+        kwargs["kind_expr"] = None
+    else:
+        kwargs["kind"] = 0
+        kwargs["kind_name"] = ""
+        kwargs["kind_inquiry"] = ""
+        kwargs["kind_expr"] = value
+
+
+def _length_selector_marker(selector: Any) -> str:
+    if isinstance(selector, SelectorProductionResult) and isinstance(
+            selector.syntax, SyntaxSequence):
+        for item in selector.syntax.items:
+            if (isinstance(item, SyntaxSequence) and len(item.items) == 1
+                    and isinstance(item.items[0], SyntaxTokenValue)
+                    and item.items[0].value in ("*", ":")):
+                return item.items[0].value
+    return ""
+
+
+def _apply_length_selector(
+    kwargs: dict[str, Any], raw_selector: Any, len_value: Any, kind_value: Any,
+) -> None:
+    if kind_value is not None:
+        _apply_kind_selector(kwargs, kind_value)
+    if len_value is None:
+        marker = _length_selector_marker(raw_selector)
+        if marker == "*":
+            kwargs["length"] = -1
+            kwargs["length_name"] = ""
+            kwargs["length_inquiry"] = False
+            kwargs["length_expr"] = None
+            kwargs["length_deferred"] = False
+        elif marker == ":":
+            kwargs["length"] = 0
+            kwargs["length_name"] = ""
+            kwargs["length_inquiry"] = False
+            kwargs["length_expr"] = None
+            kwargs["length_deferred"] = True
+        return
+    kwargs["length_specified"] = True
+    kwargs["length_deferred"] = False
+    if isinstance(len_value, Literal) and len_value.lit_type == "INTEGER":
+        kwargs["length"] = int(len_value.value)
+        kwargs["length_name"] = ""
+        kwargs["length_inquiry"] = False
+        kwargs["length_expr"] = None
+    elif isinstance(len_value, Identifier):
+        kwargs["length"] = 0
+        kwargs["length_name"] = len_value.name
+        kwargs["length_inquiry"] = False
+        kwargs["length_expr"] = None
+    elif _is_bare_inquiry_call(len_value, ("LEN",)):
+        kwargs["length"] = 0
+        kwargs["length_name"] = len_value.args[0].name
+        kwargs["length_inquiry"] = True
+        kwargs["length_expr"] = None
+    else:
+        kwargs["length"] = 0
+        kwargs["length_name"] = ""
+        kwargs["length_inquiry"] = False
+        kwargs["length_expr"] = len_value
+
+
 _AST_NODE_TYPES: dict[SourceSyntaxClass, type[ASTNode]] = {
     SourceSyntaxClass.ARRAYCONSTRUCTOR: ArrayConstructor,
     SourceSyntaxClass.ARRAYREF: ArrayRef,
@@ -159,18 +248,16 @@ def _project_value(
             else:
                 node, fields, node_type, keys, complex_value = metadata
                 kwargs: dict[str, Any] = {}
+                kind_selector_value: Any = None
+                length_selector_args: tuple[Any, Any, Any] | None = None
                 for key, child in zip(keys, children):
                     if key == "kind_selector":
                         if child is not None:
-                            kwargs["kind_expr"] = child
+                            kind_selector_value = child
                     elif key == "length_selector":
                         if not isinstance(child, list) or len(child) != 2:
                             raise SyntaxProjectionError("character selector lost its value ports")
-                        if child[0] is not None:
-                            kwargs["length_specified"] = True
-                            kwargs["length_expr"] = child[0]
-                        if child[1] is not None:
-                            kwargs["kind_expr"] = child[1]
+                        length_selector_args = (fields[key], child[0], child[1])
                     elif (node.syntax_class is SourceSyntaxClass.FUNCTIONCALL
                             and key == "args"
                             and type(fields[key]) is SyntaxActualArgumentSequence):
@@ -182,6 +269,10 @@ def _project_value(
                         kwargs[key] = tuple(child)
                     else:
                         kwargs[key] = child
+                if kind_selector_value is not None:
+                    _apply_kind_selector(kwargs, kind_selector_value)
+                if length_selector_args is not None:
+                    _apply_length_selector(kwargs, *length_selector_args)
                 if node.syntax_class is SourceSyntaxClass.LITERAL:
                     _project_literal_kind(fields, kwargs)
                 if (node.syntax_class is SourceSyntaxClass.DECLARATION

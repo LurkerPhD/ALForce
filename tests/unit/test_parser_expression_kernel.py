@@ -26,6 +26,7 @@ from src.parser.expression_kernel import ExpressionKernel
 from src.parser._expr_mixin import _ExprMixin
 from src.parser.parser import FortranParser
 from src.parser.guarded import parse_token_dag
+from src.steps.step3_parse import parse_file
 from src.parser.production_cursor import (
     AstOnlyTokenInput, BranchCursor, CanonicalSourceInput,
     CanonicalLexicalToken, CanonicalTokenAlternative, CanonicalTokenChoice,
@@ -581,6 +582,16 @@ def test_guarded_type_kind_selector_choice_joins_with_source_arms() -> None:
     assert tuple((arm.arm_id, arm.guard) for arm in choice.alternatives) == tuple(
         (arm.arm_id, arm.guard) for arm in source_choice.alternatives)
     assert slot.source_paths == ((),)
+
+
+@pytest.mark.parametrize("value, token", [("*", "*"), (":", ":"), ("", ")")])
+def test_plain_constructor_reports_invalid_type_parameter_location(value, token):
+    source = f"program p\nprint *, [t({value})::a]\nend program\n"
+    result = parse_file(source, "/src/invalid-type-parameter.f90", True)
+
+    assert result["status"] == "error"
+    assert any(f"at line 2, col 13: '{token}'" in error
+               for error in result["errors"])
 
 
 def test_type_kind_lookahead_choice_keeps_correlated_arm_paths() -> None:

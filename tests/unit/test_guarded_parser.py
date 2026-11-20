@@ -139,6 +139,30 @@ def test_nested_independent_choices_parse_common_suffix_once(monkeypatch):
     assert isinstance(choices[0].alternatives[0].items[0], GuardedSyntaxChoice)
 
 
+def test_reused_continuation_key_keeps_contextual_arm_guards():
+    source = (
+        "      PROGRAM CGCOND\n"
+        "      INTEGER V, W, U, NTH\n"
+        "#ifdef F2C_COND_UNDEF\n"
+        "#else\n"
+        "      W = 11\n"
+        "#endif\n"
+        "#if F2C_COND_NUM > 1\n"
+        "      U = 5\n"
+        "#else\n"
+        "#endif\n"
+        "      END\n"
+    )
+    source_path = "/src/reused-continuation-context.F"
+    dag = token_dag_from_source_file(
+        build_source_event_file(source, source_path))
+
+    parsed = parse_token_dag(dag, source_path=source_path, free_format=False)
+
+    assert len(parsed.items) == 1
+    assert isinstance(parsed.items[0], Program)
+
+
 def test_ast_serialization_accepts_guarded_choice_slots_dataclass():
     source = (
         "program sample\n"

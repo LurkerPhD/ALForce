@@ -8,7 +8,7 @@ hash keys and can be walked without Python recursion.
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass, fields as dataclass_fields, is_dataclass, replace
+from dataclasses import dataclass, fields as dataclass_fields, replace
 from enum import Enum
 from typing import Any, Callable, TypeAlias, cast
 
@@ -49,11 +49,15 @@ from src.parser.production_values import (
     SyntaxArm,
     SyntaxBuildValue,
     SyntaxChoice,
+    SyntaxField,
     SyntaxNameSyntax,
     SyntaxNode,
     SyntaxScalar,
     SyntaxSequence,
     SyntaxTokenValue,
+    SyntaxTypeParameter,
+    SyntaxTypeParameterKeyword,
+    SyntaxMissingTypeParameterValue,
     ProductionPortValue,
     SelectorProductionResult,
     SelectorResultKind,
@@ -70,6 +74,7 @@ class ProductionID(Enum):
     PARSE_KIND_SELECTOR = "parse_kind_selector"
     PARSE_LEN_CALL_ARG = "parse_len_call_arg"
     PARSE_LEN_VALUE = "parse_len_value"
+    PARSE_TYPE_PARAMETER_KEYWORD = "parse_type_parameter_keyword"
     PARSE_PAREN_LENGTH = "parse_paren_length"
     PARSE_STAR_LENGTH = "parse_star_length"
     PARSE_TYPE_KIND = "parse_type_kind"
@@ -115,6 +120,8 @@ class CallSiteID(Enum):
     TYPE_KIND_SELECTOR = "type_kind_selector"
     TYPE_CHARACTER_LENGTH = "type_character_length"
     CHARACTER_LENGTH_VALUE = "character_length_value"
+    DERIVED_TYPE_PARAMETER_VALUE = "derived_type_parameter_value"
+    DERIVED_TYPE_PARAMETER_KEYWORD = "derived_type_parameter_keyword"
     IMPLIED_DO_BODY_ITEM = "implied_do_body_item"
     IMPLIED_DO_CONTROL = "implied_do_control"
     SELECTOR_EXPRESSION = "selector_expression"
@@ -241,6 +248,17 @@ class TypeSpecPhase(Enum):
     DERIVED_CLOSE = "derived_close"
     SELECTOR = "selector"
     WAIT_SELECTOR = "wait_selector"
+    PARAM_OPEN = "param_open"
+    PARAM_ITEM = "param_item"
+    PARAM_WAIT_KEYWORD = "param_wait_keyword"
+    PARAM_KEYWORD = "param_keyword"
+    PARAM_EQUALS = "param_equals"
+    PARAM_VALUE = "param_value"
+    PARAM_VALUE_READY = "param_value_ready"
+    PARAM_WAIT_EXPRESSION = "param_wait_expression"
+    PARAM_SEPARATOR = "param_separator"
+    PARAM_WAIT_COMMA = "param_wait_comma"
+    PARAM_WAIT_CLOSE = "param_wait_close"
     SEPARATOR = "separator"
     RETURN = "return"
 
@@ -289,6 +307,8 @@ _CALL_SITE_RETURN_PORT = {
     CallSiteID.TYPE_KIND_SELECTOR: ReturnPortID.SELECTOR_VALUE,
     CallSiteID.TYPE_CHARACTER_LENGTH: ReturnPortID.SELECTOR_VALUE,
     CallSiteID.CHARACTER_LENGTH_VALUE: ReturnPortID.SELECTOR_VALUE,
+    CallSiteID.DERIVED_TYPE_PARAMETER_VALUE: ReturnPortID.SELECTOR_VALUE,
+    CallSiteID.DERIVED_TYPE_PARAMETER_KEYWORD: ReturnPortID.SELECTOR_VALUE,
     CallSiteID.IMPLIED_DO_BODY_ITEM: ReturnPortID.LIST_ITEM,
     CallSiteID.IMPLIED_DO_CONTROL: ReturnPortID.SELECTOR_VALUE,
     CallSiteID.SELECTOR_EXPRESSION: ReturnPortID.SELECTOR_VALUE,
@@ -688,6 +708,31 @@ class ExpressionListFrame:
                 raise TypeError("expression-list range separators must retain source tokens")
 
 
+class TypeParameterKeywordPhase(Enum):
+    ENTER = "enter"
+    NAME = "name"
+    EQUALS = "equals"
+    FINISH = "finish"
+
+
+@dataclass(frozen=True, slots=True)
+class TypeParameterKeywordFrame:
+    identity: FrameIdentity
+    phase: TypeParameterKeywordPhase
+    name: SyntaxNameSyntax | None = None
+    equals: SyntaxTokenValue | None = None
+
+    def __post_init__(self) -> None:
+        if self.identity.production is not ProductionID.PARSE_TYPE_PARAMETER_KEYWORD:
+            raise ValueError("type parameter keyword frame has wrong identity")
+        if type(self.phase) is not TypeParameterKeywordPhase:
+            raise TypeError("type parameter keyword phase must be registered")
+        if self.name is not None and type(self.name) is not SyntaxNameSyntax:
+            raise TypeError("type parameter keyword must retain source name")
+        if self.equals is not None and type(self.equals) is not SyntaxTokenValue:
+            raise TypeError("type parameter equals must retain source token")
+
+
 @dataclass(frozen=True, slots=True)
 class TypeSpecFrame:
     identity: FrameIdentity
@@ -700,6 +745,10 @@ class TypeSpecFrame:
     selector: SelectorProductionResult | SyntaxChoice | None = None
     separator_tokens: tuple[SyntaxTokenValue, ...] = ()
     is_polymorphic: bool = False
+    parameter_items: tuple[SyntaxBuildValue, ...] = ()
+    parameter_clause: SyntaxBuildValue | None = None
+    parameter_keyword: SyntaxNameSyntax | None = None
+    parameter_equals: SyntaxTokenValue | None = None
 
     def __post_init__(self) -> None:
         if self.identity.production is not ProductionID.PARSE_TYPE_SPEC_TOKENS:
@@ -724,11 +773,49 @@ class TypeSpecFrame:
             raise TypeError("type-spec separator must retain typed source tokens")
         if type(self.is_polymorphic) is not bool:
             raise TypeError("type-spec polymorphism marker must be concrete")
+        if type(self.parameter_items) is not tuple or any(
+                type(value) not in _SYNTAX_VALUE_TYPES for value in self.parameter_items):
+            raise TypeError("type parameters must retain immutable source syntax")
+        if self.parameter_clause is not None and type(self.parameter_clause) not in _SYNTAX_VALUE_TYPES:
+            raise TypeError("type parameter clause must retain typed syntax")
+        if self.parameter_keyword is not None and type(self.parameter_keyword) is not SyntaxNameSyntax:
+            raise TypeError("type parameter keyword must retain source name syntax")
+        if self.parameter_equals is not None and type(self.parameter_equals) is not SyntaxTokenValue:
+            raise TypeError("type parameter equals must retain source token syntax")
 
 
 ProductionFrame: TypeAlias = (
     ExpressionFrame | PrimaryFrame | LiteralFrame | TypeKindFrame | LengthValueFrame
-    | CharacterLengthFrame | ExpressionListFrame | TypeSpecFrame)
+    | CharacterLengthFrame | ExpressionListFrame | TypeSpecFrame | TypeParameterKeywordFrame)
+
+_RECURSIVE_STATE_TYPES = (
+    ExpressionFrame,
+    PrimaryFrame,
+    LiteralFrame,
+    TypeKindFrame,
+    LengthValueFrame,
+    CharacterLengthFrame,
+    ExpressionListFrame,
+    TypeSpecFrame,
+    TypeParameterKeywordFrame,
+    SyntaxNode,
+    SyntaxField,
+    SyntaxSequence,
+    SyntaxActualArgumentSequence,
+    SyntaxChoice,
+    SyntaxArm,
+    SyntaxTypeParameter,
+    SyntaxTypeParameterKeyword,
+    SyntaxMissingTypeParameterValue,
+    SelectorProductionResult,
+    ExpressionProductionResult,
+    ActualArgumentProductionResult,
+)
+_RECURSIVE_STATE_FIELDS: dict[type, tuple[str, ...]] = {
+    record_type: tuple(
+        field.name for field in dataclass_fields(record_type) if field.compare)
+    for record_type in _RECURSIVE_STATE_TYPES
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -876,13 +963,13 @@ class CallProductionEffect:
         if type(self.child) not in (
                 ExpressionFrame, PrimaryFrame, LiteralFrame, TypeKindFrame,
                 LengthValueFrame, CharacterLengthFrame, ExpressionListFrame,
-                TypeSpecFrame):
+                TypeSpecFrame, TypeParameterKeywordFrame):
             raise TypeError("production call requires a registered typed frame")
         if type(self.return_port) is not ReturnPortID:
             raise TypeError("production call requires a registered return port")
         if type(self.caller_continuation) not in (
                 ExpressionFrame, PrimaryFrame, TypeKindFrame, LengthValueFrame,
-                CharacterLengthFrame, ExpressionListFrame, TypeSpecFrame):
+                CharacterLengthFrame, ExpressionListFrame, TypeSpecFrame, TypeParameterKeywordFrame):
             raise TypeError("production call requires a typed caller continuation")
         if self.child.identity.return_port is not self.return_port:
             raise ValueError("production call return port disagrees with child frame identity")
@@ -896,7 +983,7 @@ class ContinueProductionEffect:
         if type(self.continuation) not in (
                 ExpressionFrame, PrimaryFrame, LiteralFrame, TypeKindFrame,
                 LengthValueFrame, CharacterLengthFrame, ExpressionListFrame,
-                TypeSpecFrame):
+                TypeSpecFrame, TypeParameterKeywordFrame):
             raise TypeError("production continuation requires a registered typed frame")
 
 
@@ -994,7 +1081,8 @@ _SYNTAX_VALUE_TYPES = (
     SyntaxAbsent, SyntaxScalar, SyntaxSequence, SyntaxNode, SyntaxChoice,
     SyntaxTokenValue, SyntaxNameSyntax, NoKindSuffix, NumericKindSuffix,
     NamedKindSuffix, NumericCharacterKindPrefix, NamedCharacterKindPrefix,
-    SyntaxActualArgumentSequence,
+    SyntaxActualArgumentSequence, SyntaxTypeParameterKeyword, SyntaxTypeParameter,
+    SyntaxMissingTypeParameterValue,
 )
 
 _PRODUCTION_PORT_VALUE_TYPES = (
@@ -1566,7 +1654,10 @@ class ProductionResume:
                 f"{type(self.value).__name__}")
 
 
-def _iterative_state_hash(value: object) -> int:
+def _iterative_state_hash(
+    value: object,
+    memo: dict[int, tuple[object, int]] | None = None,
+) -> int:
     """Hash immutable frame state without recursing through syntax trees."""
     work: list[tuple[object, bool, object, int]] = [(value, False, None, 0)]
     hashes: list[int] = []
@@ -1576,24 +1667,48 @@ def _iterative_state_hash(value: object) -> int:
             child_hashes = hashes[-child_count:] if child_count else []
             if child_count:
                 del hashes[-child_count:]
-            hashes.append(hash((marker, tuple(child_hashes))))
+            computed = hash((marker, tuple(child_hashes)))
+            if memo is not None and type(current) in _RECURSIVE_STATE_FIELDS:
+                memo[id(current)] = (current, computed)
+            hashes.append(computed)
             continue
-        if is_dataclass(current) and not isinstance(current, type):
-            comparable_fields = tuple(
-                field for field in dataclass_fields(current) if field.compare)
-            work.append((current, True, type(current), len(comparable_fields)))
-            work.extend((getattr(current, field.name), False, None, 0)
-                        for field in reversed(comparable_fields))
-        elif type(current) in (tuple, list):
+        current_type = type(current)
+        if current_type is SyntaxNode:
+            if memo is not None:
+                cached = memo.get(id(current))
+                if cached is not None and cached[0] is current:
+                    hashes.append(cached[1])
+                    continue
+            node = cast(SyntaxNode, current)
+            tokens = node.source_tokens
+            work.append((current, True, SyntaxNode, 6))
+            work.append((node.projection_source_file, False, None, 0))
+            work.append((tokens[-1] if tokens else None, False, None, 0))
+            work.append((tokens[0] if tokens else None, False, None, 0))
+            work.append((len(tokens), False, None, 0))
+            work.append((node.fields, False, None, 0))
+            work.append((node.syntax_class, False, None, 0))
+            continue
+        field_names = _RECURSIVE_STATE_FIELDS.get(current_type)
+        if field_names is not None:
+            if memo is not None:
+                cached = memo.get(id(current))
+                if cached is not None and cached[0] is current:
+                    hashes.append(cached[1])
+                    continue
+            work.append((current, True, current_type, len(field_names)))
+            work.extend((getattr(current, name), False, None, 0)
+                        for name in reversed(field_names))
+        elif current_type in (tuple, list):
             items = cast(Any, current)
-            work.append((current, True, type(current), len(items)))
+            work.append((current, True, current_type, len(items)))
             work.extend((item, False, None, 0) for item in reversed(items))
-        elif type(current) in (set, frozenset):
+        elif current_type in (set, frozenset):
             items = cast(Any, current)
-            work.append((current, True, type(current), len(items)))
+            work.append((current, True, current_type, len(items)))
             work.extend((item, False, None, 0) for item in items)
         else:
-            hashes.append(hash((type(current), current)))
+            hashes.append(hash((current_type, current)))
     if len(hashes) != 1:
         raise RuntimeError("iterative state hash left unmatched values")
     return hashes[0]
@@ -1606,24 +1721,20 @@ def _iterative_state_equal(left: object, right: object) -> bool:
         current_left, current_right = pending.pop()
         if current_left is current_right:
             continue
-        if type(current_left) is not type(current_right):
+        left_type = type(current_left)
+        if left_type is not type(current_right):
             return False
-        if is_dataclass(current_left) and not isinstance(current_left, type):
-            if type(current_left).__eq__ is object.__eq__:
-                return False
-            for field in dataclass_fields(current_left):
-                if field.compare:
-                    pending.append((getattr(current_left, field.name),
-                                    getattr(current_right, field.name)))
-        elif type(current_left) in (tuple, list):
+        field_names = _RECURSIVE_STATE_FIELDS.get(left_type)
+        if field_names is not None:
+            for name in field_names:
+                pending.append((getattr(current_left, name),
+                                getattr(current_right, name)))
+        elif left_type in (tuple, list):
             left_items = cast(Any, current_left)
             right_items = cast(Any, current_right)
             if len(left_items) != len(right_items):
                 return False
             pending.extend(zip(left_items, right_items))
-        elif type(current_left) in (set, frozenset):
-            if current_left != current_right:
-                return False
         elif current_left != current_right:
             return False
     return True
@@ -1640,10 +1751,13 @@ class MachineStackTable:
         self.scope = scope
         self.frame_table = frame_table
         self._records: list[MachineStackRecord] = []
+        self._depths: list[int] = []
+        self._jumps: list[tuple[MachineStackRef, ...]] = []
         self._by_state: dict[
             tuple[int, MachineStackRef | None, ReturnPortID],
             list[tuple[ProductionFrame, MachineStackRef]],
         ] = {}
+        self._hash_memo: dict[int, tuple[object, int]] = {}
 
     def push(
         self,
@@ -1653,7 +1767,7 @@ class MachineStackTable:
         if type(frame) not in (
                 ExpressionFrame, PrimaryFrame, LiteralFrame, TypeKindFrame,
                 LengthValueFrame, CharacterLengthFrame, ExpressionListFrame,
-                TypeSpecFrame):
+                TypeSpecFrame, TypeParameterKeywordFrame):
             raise TypeError("runtime stack accepts registered production frames only")
         identity_ref = self.frame_table.intern(frame.identity)
         if identity_ref.scope != self.scope:
@@ -1668,7 +1782,8 @@ class MachineStackTable:
             parent_identity = self.frame_table.intern(parent_record.frame.identity)
             if frame.identity.parent != parent_identity:
                 raise ValueError("child runtime frame identity omits its active parent")
-        key = (_iterative_state_hash(frame), parent, frame.identity.return_port)
+        key = (_iterative_state_hash(frame, self._hash_memo), parent,
+               frame.identity.return_port)
         for existing_frame, existing in self._by_state.get(key, ()):
             if _iterative_state_equal(frame, existing_frame):
                 return existing
@@ -1676,6 +1791,18 @@ class MachineStackTable:
         record = MachineStackRecord(
             reference, frame, parent, frame.identity.return_port)
         self._records.append(record)
+        jumps: list[MachineStackRef] = []
+        if parent is not None:
+            jumps.append(parent)
+            while True:
+                previous = jumps[-1]
+                level = len(jumps) - 1
+                ancestors = self._jumps[previous.slot]
+                if level >= len(ancestors):
+                    break
+                jumps.append(ancestors[level])
+        self._jumps.append(tuple(jumps))
+        self._depths.append(0 if parent is None else self._depths[parent.slot] + 1)
         self._by_state.setdefault(key, []).append((frame, reference))
         return reference
 
@@ -1711,6 +1838,23 @@ class MachineStackTable:
             result.append(current)
             current = self.record(current).parent
         return tuple(result)
+
+    def is_strict_ancestor(self, ancestor: MachineStackRef,
+                           descendant: MachineStackRef) -> bool:
+        """Compare canonical stack ancestry using bounded indexed jumps."""
+        self.record(ancestor)
+        self.record(descendant)
+        distance = self._depths[descendant.slot] - self._depths[ancestor.slot]
+        if distance <= 0:
+            return False
+        current = descendant
+        bit = 0
+        while distance:
+            if distance & 1:
+                current = self._jumps[current.slot][bit]
+            distance >>= 1
+            bit += 1
+        return current == ancestor
 
     def __len__(self) -> int:
         return len(self._records)
@@ -1786,6 +1930,35 @@ class MachineEffectBatch:
         if type(self.work_items) is not tuple or any(
                 type(item) is not MachineWorkItem for item in self.work_items):
             raise TypeError("machine effect batch requires immutable work items")
+
+
+@dataclass(frozen=True, slots=True)
+class _ArrayScanOutcome:
+    cursor: BranchCursor
+    guard: GuardID
+    paths: tuple[tuple[SourceArmPathEntry, ...], ...]
+    depth: int
+    answer: bool | None
+
+
+@dataclass(frozen=True, slots=True)
+class _ArrayScanStep:
+    cursor: BranchCursor
+    guard: GuardID
+    paths: tuple[tuple[SourceArmPathEntry, ...], ...]
+    depth: int
+    stop_key: tuple[object, ...] | None
+    sink: int
+
+
+@dataclass(frozen=True, slots=True)
+class _ArrayScanJoin:
+    suffix: BranchCursor
+    guard: GuardID
+    paths: tuple[tuple[SourceArmPathEntry, ...], ...]
+    stop_key: tuple[object, ...] | None
+    child_sink: int
+    parent_sink: int
 
 
 class ProductionMachine:
@@ -2197,6 +2370,21 @@ class ProductionMachine:
             _CALL_SITE_RETURN_PORT[call_site],
         )
 
+    def child_identity_at_cursor(
+        self, item: MachineWorkItem, production: ProductionID, call_site: CallSiteID,
+    ) -> FrameIdentity:
+        """Anchor a child before its first token, including a source choice."""
+        if item.stack is None or call_site is CallSiteID.ROOT:
+            raise ValueError("child activation requires an active parent and call site")
+        caller = self.stack_table.record(item.stack).frame
+        anchor = activation_for_cursor(item.cursor.current)
+        return FrameIdentity(
+            production, anchor, caller.identity.lexical_scope,
+            self.frame_table.intern(caller.identity), call_site,
+            ("child-cursor", call_site.value, production.value, *anchor.structural_key),
+            _CALL_SITE_RETURN_PORT[call_site],
+        )
+
     def call_expression(
         self,
         item: MachineWorkItem,
@@ -2262,7 +2450,29 @@ class ProductionMachine:
         pending = deque(work_items)
         completed: list[MachineWorkItem] = []
         while pending:
-            item = pending.popleft()
+            selected: int | None = None
+            for index, candidate in enumerate(pending):
+                resume = candidate.last_return
+                if resume is None or resume.caller is None:
+                    selected = index
+                    break
+                waiting = False
+                for peer_index, peer in enumerate(pending):
+                    if peer_index == index or peer.completed or peer.stack is None:
+                        continue
+                    if (peer.last_return is not None
+                            and peer.last_return.caller == resume.caller):
+                        continue
+                    if self.stack_table.is_strict_ancestor(resume.caller, peer.stack):
+                        waiting = True
+                        break
+                if not waiting:
+                    selected = index
+                    break
+            if selected is None:
+                raise ValueError("production return frontier has no runnable item")
+            item = pending[selected]
+            del pending[selected]
             if item.completed:
                 completed.append(item)
                 continue
@@ -2334,6 +2544,7 @@ class ProductionMachine:
                 lookahead_results=item.lookahead_results)
             return self._batch(tuple(replace(
                 item, active_guard=group.guard, control_answer=group,
+                source_paths=self._control_source_paths(item, group, resolution),
                 last_token=None, last_return=None)
                 for group in resolution.groups))
         if isinstance(effect, WriteSyntaxEffect):
@@ -2356,6 +2567,34 @@ class ProductionMachine:
                 item, stack=None, last_token=None, last_return=None,
                 control_answer=None, completed=True),))
         raise AssertionError("registered production effect has no machine route")
+
+    def _control_source_paths(
+        self, item: MachineWorkItem, group: ControlAnswerGroup,
+        resolution: ControlDemandResult,
+    ) -> tuple[tuple[SourceArmPathEntry, ...], ...]:
+        """Recover only source choices that actually split a control demand."""
+        if (len(resolution.groups) == 1
+                and self.guards.equivalent(group.guard, item.active_guard) is Proof.YES):
+            return item.source_paths
+        if not group.provenance:
+            return item.source_paths
+        result: list[tuple[SourceArmPathEntry, ...]] = []
+        for path in item.source_paths:
+            for provenance in group.provenance:
+                entries = list(path)
+                present = {entry.arm_id for entry in entries}
+                for step in provenance.steps:
+                    if step.arm_id not in present:
+                        entries.append(SourceArmPathEntry(step.arm_id, step.guard))
+                        present.add(step.arm_id)
+                domain = self.guards.and_(group.guard, *(entry.guard for entry in entries))
+                if self.guards.satisfiable(domain) is not Proof.NO:
+                    candidate = tuple(entries)
+                    if candidate not in result:
+                        result.append(candidate)
+        if not result:
+            raise ValueError("control answer has no compatible source provenance")
+        return tuple(result)
 
     def _scan_lookahead(
         self,
@@ -2418,60 +2657,113 @@ class ProductionMachine:
         return tuple(finished)
 
     def _scan_array_type_spec(self, item: MachineWorkItem) -> MachineEffectBatch:
-        pending: list[tuple[
-            BranchCursor, GuardID, tuple[tuple[SourceArmPathEntry, ...], ...], int,
-        ]] = [(item.cursor, item.active_guard, item.source_paths, 0)]
-        finished: list[tuple[
-            GuardID, tuple[tuple[SourceArmPathEntry, ...], ...], bool,
-        ]] = []
-        while pending:
-            cursor, guard, paths, depth = pending.pop()
-            token = cursor.peek()
-            if token is None:
-                finished.append((guard, paths, False))
+        # Each source arm is scanned only to its actual DAG return edge.
+        # Matching scanner depths reconverge there before scanning the suffix;
+        # a completed answer or a different depth remains explicitly guarded.
+        sinks: list[list[_ArrayScanOutcome]] = [[]]
+        actions: list[_ArrayScanStep | _ArrayScanJoin] = [
+            _ArrayScanStep(item.cursor, item.active_guard, item.source_paths,
+                           0, None, 0)]
+        while actions:
+            action = actions.pop()
+            if isinstance(action, _ArrayScanJoin):
+                reached: dict[int, list[_ArrayScanOutcome]] = {}
+                for outcome in sinks[action.child_sink]:
+                    if outcome.answer is None:
+                        reached.setdefault(outcome.depth, []).append(outcome)
+                    else:
+                        sinks[action.parent_sink].append(outcome)
+                for depth, outcomes in reached.items():
+                    guard = self.guards.or_(*(outcome.guard for outcome in outcomes))
+                    if self.guards.equivalent(guard, action.guard) is Proof.YES:
+                        guard, paths = action.guard, action.paths
+                    else:
+                        paths = tuple(dict.fromkeys(
+                            path for outcome in outcomes for path in outcome.paths))
+                    actions.append(_ArrayScanStep(
+                        action.suffix, guard, paths, depth,
+                        action.stop_key, action.parent_sink))
                 continue
-            if isinstance(token, CanonicalTokenChoice):
-                for alternative in reversed(token.alternatives):
-                    domain = self.guards.and_(
-                        guard, token.source_choice.source_guard, alternative.guard)
-                    if self.guards.satisfiable(domain) is Proof.NO:
-                        continue
-                    entry = SourceArmPathEntry(alternative.arm_id, alternative.guard)
-                    pending.append((
-                        cursor.select(alternative), domain,
-                        tuple(path + (entry,) for path in paths), depth))
-                continue
-            if type(token) is not ReadToken:
-                raise TypeError("array type-spec scanner saw an unregistered token")
-            if token.kind in (TokenKind.EOF, TokenKind.EOL):
-                finished.append((guard, paths, False))
-                continue
-            if token.kind is TokenKind.DELIMITER:
-                if token.value in ("(", "["):
-                    depth += 1
-                elif token.value in (")", "]"):
-                    if depth == 0:
-                        finished.append((guard, paths, False))
-                        continue
-                    depth -= 1
-                elif depth == 0:
-                    if token.value != ":":
-                        finished.append((guard, paths, False))
-                        continue
-                    probe = replace(
-                        item, cursor=cursor, active_guard=guard, source_paths=paths)
-                    pair = self._scan_fixed(probe, 2)
-                    for pair_guard, pair_paths, pair_tokens in pair:
-                        second = pair_tokens[1] if len(pair_tokens) > 1 else None
-                        found = (second is not None
-                                 and second.kind is TokenKind.DELIMITER
-                                 and second.value == ":")
-                        finished.append((pair_guard, pair_paths, found))
-                    continue
-            _read, advanced = cursor.advance()
-            pending.append((advanced, guard, paths, depth))
+
+            cursor, guard, paths, depth = (
+                action.cursor, action.guard, action.paths, action.depth)
+            while True:
+                normalized = _normalize_choice_return_cursor(cursor)
+                if (action.stop_key is not None
+                        and _branch_cursor_key(normalized) == action.stop_key):
+                    sinks[action.sink].append(_ArrayScanOutcome(
+                        normalized, guard, paths, depth, None))
+                    break
+                token = cursor.peek()
+                if token is None:
+                    sinks[action.sink].append(_ArrayScanOutcome(
+                        cursor, guard, paths, depth, False))
+                    break
+                if isinstance(token, CanonicalTokenChoice):
+                    branches: list[_ArrayScanStep] = []
+                    child_sink = len(sinks)
+                    sinks.append([])
+                    suffix: BranchCursor | None = None
+                    for alternative in token.alternatives:
+                        domain = self.guards.and_(
+                            guard, token.source_choice.source_guard, alternative.guard)
+                        if self.guards.satisfiable(domain) is Proof.NO:
+                            continue
+                        selected = cursor.select(alternative)
+                        if selected.returns is None:
+                            raise ValueError("array lookahead choice has no continuation edge")
+                        branch_suffix = _normalize_choice_return_cursor(BranchCursor(
+                            selected.returns.cursor, selected.returns.parent))
+                        if suffix is None:
+                            suffix = branch_suffix
+                        elif _branch_cursor_key(suffix) != _branch_cursor_key(branch_suffix):
+                            raise ValueError("array lookahead alternatives have different continuations")
+                        entry = SourceArmPathEntry(alternative.arm_id, alternative.guard)
+                        branches.append(_ArrayScanStep(
+                            selected, domain, tuple(path + (entry,) for path in paths),
+                            depth, _branch_cursor_key(branch_suffix), child_sink))
+                    if suffix is None:
+                        raise ValueError("array lookahead choice has no reachable arm")
+                    actions.append(_ArrayScanJoin(
+                        suffix, guard, paths, action.stop_key, child_sink, action.sink))
+                    actions.extend(reversed(branches))
+                    break
+                if type(token) is not ReadToken:
+                    raise TypeError("array type-spec scanner saw an unregistered token")
+                if token.kind in (TokenKind.EOF, TokenKind.EOL):
+                    sinks[action.sink].append(_ArrayScanOutcome(
+                        cursor, guard, paths, depth, False))
+                    break
+                if token.kind is TokenKind.DELIMITER:
+                    if token.value in ("(", "["):
+                        depth += 1
+                    elif token.value in (")", "]"):
+                        if depth == 0:
+                            sinks[action.sink].append(_ArrayScanOutcome(
+                                cursor, guard, paths, depth, False))
+                            break
+                        depth -= 1
+                    elif depth == 0:
+                        if token.value != ":":
+                            sinks[action.sink].append(_ArrayScanOutcome(
+                                cursor, guard, paths, depth, False))
+                        else:
+                            probe = replace(
+                                item, cursor=cursor, active_guard=guard, source_paths=paths)
+                            for pair_guard, pair_paths, pair_tokens in self._scan_fixed(probe, 2):
+                                second = pair_tokens[1] if len(pair_tokens) > 1 else None
+                                found = (second is not None
+                                         and second.kind is TokenKind.DELIMITER
+                                         and second.value == ":")
+                                sinks[action.sink].append(_ArrayScanOutcome(
+                                    cursor, pair_guard, pair_paths, depth, found))
+                        break
+                _read, cursor = cursor.advance()
+
+        finished = tuple((outcome.guard, outcome.paths, outcome.answer)
+                         for outcome in sinks[0] if outcome.answer is not None)
         return self._record_boolean_lookahead(
-            item, LookaheadID.ARRAY_CONSTRUCTOR_TYPE_SPEC, tuple(finished))
+            item, LookaheadID.ARRAY_CONSTRUCTOR_TYPE_SPEC, finished)
 
     def _record_boolean_lookahead(
         self,
@@ -2481,6 +2773,16 @@ class ProductionMachine:
             GuardID, tuple[tuple[SourceArmPathEntry, ...], ...], bool,
         ], ...],
     ) -> MachineEffectBatch:
+        if scanned and all(value is scanned[0][2] for _guard, _paths, value in scanned):
+            coverage = self.guards.or_(*(guard for guard, _paths, _value in scanned))
+            if self.guards.equivalent(coverage, item.active_guard) is Proof.YES:
+                previous = tuple(result for result in item.lookahead_results
+                                 if result.lookahead is not lookahead)
+                return MachineEffectBatch((replace(
+                    item, last_token=None, last_return=None, control_answer=None,
+                    lookahead_results=previous + (LookaheadObservation(
+                        lookahead, scanned[0][2]),),
+                ),))
         produced = []
         for guard, paths, value in scanned:
             observation = LookaheadObservation(lookahead, value)
@@ -2643,6 +2945,28 @@ class ProductionMachine:
             )
         return MachineEffectBatch(tuple(joined[key] for key in order))
 
+    def _factored_guard_union(self, guards: tuple[GuardID, ...]) -> GuardID:
+        """Factor shared conjunctions without configuration enumeration."""
+        relevant = tuple(guard for guard in guards if guard != self.guards.false())
+        if not relevant:
+            return self.guards.false()
+        if self.guards.true() in relevant:
+            return self.guards.true()
+        terms: list[set[GuardID]] = []
+        for guard in relevant:
+            if guard.expression_key[:1] == ("and",):
+                terms.append({GuardID(cast(tuple[Any, ...], part))
+                              for part in guard.expression_key[1:]})
+            else:
+                terms.append({guard})
+        common = set.intersection(*terms)
+        if not common:
+            return self.guards.or_(*relevant)
+        alternatives = tuple(self.guards.and_(*sorted(term - common, key=repr))
+                             for term in terms)
+        return self.guards.and_(
+            *sorted(common, key=repr), self.guards.or_(*alternatives))
+
     def _join_return_port_choices(
         self,
         items: tuple[MachineWorkItem, ...],
@@ -2725,10 +3049,11 @@ class ProductionMachine:
                     joined_item = replace(
                         first,
                         cursor=cursors[key],
-                        active_guard=self.guards.or_(
-                            *(item.active_guard for item in group)),
-                        source_paths=tuple(
-                            path for item in group for path in item.source_paths),
+                        active_guard=self._factored_guard_union(tuple(
+                            item.active_guard for item in group)),
+                        source_paths=tuple(dict.fromkeys(
+                            tuple(entry for entry in path if entry.arm_id not in arm_ids)
+                            for item in group for path in item.source_paths)),
                         last_token=None,
                         last_return=ProductionResume(
                             first.last_return.caller,

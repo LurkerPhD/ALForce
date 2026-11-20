@@ -1623,35 +1623,65 @@ def _normalize_expanded_source_items(
             reset = replace(normalizer, pending_text="", pending_sources=(), completed_lines=())
         return replace(state, normalizer=reset, physical_line=(), physical_fragment=True), emitted
 
+    def choice_boundary_line(
+        cursor: _NormalizationCursor,
+    ) -> tuple[tuple[MappedFixedLogicalLine | MappedFreeLogicalLine, ...],
+               MappedFreeLogicalLine, int] | None:
+        if cursor.physical_line or cursor.normalizer.completed_lines:
+            return None
+        prefix = cursor.pending_prefix
+        prefix_text = prefix.text if prefix is not None else ""
+        prefix_sources = prefix.character_sources if prefix is not None else ()
+        normalizer = cursor.normalizer
+        if isinstance(normalizer, FreeFormNormalizerState):
+            completed: tuple[MappedFixedLogicalLine | MappedFreeLogicalLine, ...] = ()
+            text = prefix_text + normalizer.pending_text
+            sources = (*prefix_sources, *normalizer.pending_sources)
+            free_format = True
+        else:
+            logical_lines = normalizer._flush_pending()
+            if logical_lines and not logical_lines[-1].text.endswith("\n"):
+                return None
+            if len(logical_lines) > 1:
+                first, *middle, suffix = logical_lines
+                if prefix is not None:
+                    first_line: MappedFixedLogicalLine | MappedFreeLogicalLine = MappedFreeLogicalLine(
+                        prefix.text + first.text,
+                        (*prefix.character_sources, *first.character_sources))
+                else:
+                    first_line = first
+                completed = (first_line, *middle)
+                text = suffix.text[:-1]
+                sources = suffix.character_sources[:-1]
+            else:
+                completed = ()
+                suffix = logical_lines[0] if logical_lines else None
+                text = prefix_text + (suffix.text[:-1] if suffix is not None else "")
+                sources = (*prefix_sources, *(suffix.character_sources[:-1] if suffix is not None else ()))
+            free_format = False
+        if not text:
+            return None
+        tokens = FortranLexer(text + "\n", free_format=free_format).tokenize()
+        commas = [token for token in tokens
+                  if token.kind is TokenKind.DELIMITER and token.value == ","]
+        comma_slices = [(start, end) for spelling, start, end in _lexemes(text)
+                        if spelling == ","]
+        if not commas or len(comma_slices) != len(commas):
+            return None
+        # The lexer's fixed/free preprocessing can change reported columns.
+        # Equal comma counts independently establish the last lexeme's offset;
+        # ambiguous Hollerith or comment contents stay on the unsplit path.
+        cut = comma_slices[-1][1] - 1
+        while cut < len(text) and text[cut].isspace():
+            cut += 1
+        return completed, MappedFreeLogicalLine(text, tuple(sources)), cut
+
     def can_factor_choice_boundary(state: _NormalizationState) -> bool:
         if isinstance(state, _ForkedNormalizationCursor):
             return bool(state.alternatives) and all(
                 can_factor_choice_boundary(branch.state)
                 for branch in state.alternatives)
-        if state.physical_line or state.pending_prefix is not None:
-            return False
-        normalizer = state.normalizer
-        if normalizer.completed_lines:
-            return False
-        if isinstance(normalizer, FreeFormNormalizerState):
-            pending = normalizer.pending_text
-            if not pending:
-                return False
-            free_format = True
-        else:
-            logical_lines = normalizer._flush_pending()
-            if (len(logical_lines) != 1
-                    or not logical_lines[0].text.endswith("\n")):
-                return False
-            pending = logical_lines[0].text[:-1]
-            if not pending:
-                return False
-            free_format = False
-        tokens = FortranLexer(pending + "\n", free_format=free_format).tokenize()
-        significant = [token for token in tokens
-                       if token.kind not in (TokenKind.EOL, TokenKind.EOF)]
-        return bool(significant and significant[-1].kind is TokenKind.DELIMITER
-                    and significant[-1].value == ",")
+        return choice_boundary_line(state) is not None
 
     def factor_choice_boundary(
         state: _NormalizationState,
@@ -1677,27 +1707,29 @@ def _normalize_expanded_source_items(
                 tuple(branches), tuple(outputs), state.continuation_key)
             return collapse(state.continuation_key, tuple(branches)), emitted
 
+        boundary = choice_boundary_line(state)
+        if boundary is None:
+            raise ValueError("choice boundary lost its mapped logical line")
+        completed, line, cut = boundary
+        emitted = (*tuple(item for complete in completed for item in line_items(complete)),
+                   *line_items(MappedFreeLogicalLine(
+                       line.text[:cut], line.character_sources[:cut])))
+        remaining = MappedFreeLogicalLine(
+            line.text[cut:], line.character_sources[cut:])
         normalizer = state.normalizer
         # This is a token-boundary cut, not a physical/logical line ending.
         # Keep the unfinished list open so the parser can continue it with
         # the selected arm and the following shared suffix.
         if isinstance(normalizer, FreeFormNormalizerState):
-            line = MappedFreeLogicalLine(
-                normalizer.pending_text, normalizer.pending_sources)
-            emitted = line_items(line)
-            reset = replace(normalizer, pending_text="", pending_sources=(),
+            reset = replace(normalizer, pending_text=remaining.text,
+                            pending_sources=remaining.character_sources,
                             completed_lines=())
+            prefix = None
         else:
-            logical_line, = normalizer._flush_pending()
-            # The fixed-form physical line ends here, but its continuation
-            # belongs to the selected dummy-list arm. Emit the mapped token
-            # prefix without the normalizer's synthetic logical EOL.
-            prefix = MappedFixedLogicalLine(
-                logical_line.text[:-1], logical_line.character_sources[:-1])
-            emitted = line_items(prefix)
             reset = replace(normalizer, pending_lines=(), completed_lines=(),
                             continuation_prefix_emitted=True)
-        return replace(state, normalizer=reset), emitted
+            prefix = remaining if remaining.text else None
+        return replace(state, normalizer=reset, pending_prefix=prefix), emitted
 
     def normalize_sequence(
         sequence: tuple[_NormalizationInputItem, ...], state: _NormalizationState,

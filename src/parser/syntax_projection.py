@@ -184,6 +184,9 @@ def _project_value(
                         kwargs[key] = child
                 if node.syntax_class is SourceSyntaxClass.LITERAL:
                     _project_literal_kind(fields, kwargs)
+                if (node.syntax_class is SourceSyntaxClass.DECLARATION
+                        and node.projection_source_file):
+                    kwargs["source_file"] = node.projection_source_file
                 projected = node_type(**kwargs)
                 if "parenthesized" in fields:
                     marker = fields["parenthesized"]
@@ -257,7 +260,8 @@ def _project_value(
                 allowed = (_AST_FIELDS[current.syntax_class]
                            | _AST_LOCATION_FIELDS | {"parenthesized"})
                 if current.syntax_class is SourceSyntaxClass.DECLARATION:
-                    allowed |= {"kind_selector", "length_selector"}
+                    allowed |= {"kind_selector", "length_selector", "derived_name",
+                                "type_parameters"}
                 if current.syntax_class is SourceSyntaxClass.LITERAL:
                     allowed |= {"kind_syntax", "character_kind_prefix"}
                 unknown = fields.keys() - allowed
@@ -327,6 +331,12 @@ def _project_literal_kind(
             raise SyntaxProjectionError("numeric kind syntax does not contain decimal digits")
         kwargs["kind"] = int(token.value)
         kwargs["kind_name"] = ""
+        literal_type = fields.get("lit_type")
+        if (isinstance(syntax, NumericKindSuffix)
+                and isinstance(literal_type, SyntaxScalar)
+                and literal_type.value in ("REAL", "DOUBLE")
+                and isinstance(kwargs.get("value"), str)):
+            kwargs["value"] += "_" + token.value
         return
     if isinstance(syntax, (NamedKindSuffix, NamedCharacterKindPrefix)):
         kwargs["kind"] = 0

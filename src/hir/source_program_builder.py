@@ -27,6 +27,8 @@ from src.hir.source_model import (
     SourceNameSyntax, SourceLiteralKindSyntax, SourceLiteralKindSite,
     SourceLiteralKindForm, SourceTypeSelectorSyntax,
     SourceTypeSelectorKind, SourceTypeSelectorSiteSyntax, SourceTokenSlice,
+    SourceTypeParameterSyntax, SourceTypeParameterKeywordSyntax,
+    SourceTypeParameterMarkerSyntax,
     SourceGuardedOrdinal, SourceGuardedOrdinalTerm,
     SourceActualValue,
     source_field_value_choice_path, macro_expansion_choice_key,
@@ -45,6 +47,7 @@ from src.parser.production_values import (
     SyntaxActualArgumentSequence,
     SyntaxNameSyntax, SyntaxNode, SyntaxScalar, SyntaxSequence,
     SyntaxTokenValue,
+    SyntaxTypeParameter, SyntaxTypeParameterKeyword, SyntaxMissingTypeParameterValue,
     NativeSyntaxProgram,
 )
 from src.parser.production_cursor import SourceArmPathEntry
@@ -134,6 +137,8 @@ _FIELD_NAMES: dict[str, SourceFieldName] = {
     "kind_selector": SourceFieldName.KIND_SELECTOR,
     "return_kind_selector": SourceFieldName.RETURN_KIND_SELECTOR,
     "length_selector": SourceFieldName.LENGTH_SELECTOR,
+    "derived_name": SourceFieldName.DERIVED_NAME,
+    "type_parameters": SourceFieldName.TYPE_PARAMETERS,
     "return_length_selector": SourceFieldName.RETURN_LENGTH_SELECTOR,
     "left": SourceFieldName.OPERANDS,
     "right": SourceFieldName.OPERANDS,
@@ -173,17 +178,20 @@ def _unit_body_phase_for_class_name(name: str) -> SourceUnitBodyPhase:
 def _unit_body_phase_for_root(
     item: SourceRootItem, node_map: Mapping[NodeID, SourceNode],
 ) -> SourceUnitBodyPhase:
-    if isinstance(item, SourceChild):
-        node = node_map.get(item.node_id)
-        if node is None:
-            raise ValueError("SourceUnitBody references a missing child node")
-        return _unit_body_phase_for_class_name(node.syntax_class.value)
-    phases = [
-        _unit_body_phase_for_root(child, node_map)
-        for alternative in item.alternatives
-        for child in alternative.items
-        if isinstance(child, (SourceChild, SourceChoice))
-    ]
+    phases: list[SourceUnitBodyPhase] = []
+    pending: list[SourceRootItem] = [item]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, SourceChild):
+            node = node_map.get(current.node_id)
+            if node is None:
+                raise ValueError("SourceUnitBody references a missing child node")
+            phases.append(_unit_body_phase_for_class_name(node.syntax_class.value))
+            continue
+        for alternative in reversed(current.alternatives):
+            for child in reversed(alternative.items):
+                if isinstance(child, (SourceChild, SourceChoice)):
+                    pending.append(child)
     if not phases:
         return SourceUnitBodyPhase.GUARDED
     if len(set(phases)) == 1:
@@ -198,8 +206,9 @@ def _selector_slice_parts(
     original_order = {
         id(token): index for index, token in enumerate(_tokens(dag.items))
     }
-
-    def visit(item: ProductionPortValue) -> None:
+    pending: list[ProductionPortValue] = [value]
+    while pending:
+        item = pending.pop()
         if isinstance(item, SyntaxTokenValue):
             if item.source_id != dag.source_id or not item.source_slices:
                 raise ValueError("selector token lacks canonical source lineage")
@@ -210,41 +219,34 @@ def _selector_slice_parts(
                         "selector token slice is outside the supplied SourceTokenDAG")
             found.extend(item.source_slices)
         elif isinstance(item, SyntaxNameSyntax):
-            visit(item.token)
+            pending.append(item.token)
         elif isinstance(item, SyntaxSequence):
-            for child in item.items:
-                visit(child)
+            pending.extend(reversed(item.items))
         elif isinstance(item, SyntaxNode):
-            for child in item.fields:
-                visit(child.value)
-            for token in item.source_tokens:
+            for token in reversed(item.source_tokens):
                 if token.spelling in {"(", ")", ","}:
                     found.append(SourceTokenSlice(token, 0, len(token.spelling)))
+            for child in reversed(item.fields):
+                pending.append(child.value)
         elif isinstance(item, SyntaxChoice):
-            for arm in item.alternatives:
-                visit(arm.value)
+            for arm in reversed(item.alternatives):
+                pending.append(arm.value)
         elif isinstance(item, SyntaxActualArgumentSequence):
-            for actual in item.items:
-                visit(actual.expression)
-                visit(actual.keyword)
+            for actual in reversed(item.items):
+                pending.append(actual.keyword)
+                pending.append(actual.expression)
         elif isinstance(item, SelectorProductionResult):
-            visit(item.syntax)
-        elif isinstance(item, (NoKindSuffix, NumericKindSuffix,
-                               NamedKindSuffix, NumericCharacterKindPrefix,
-                               NamedCharacterKindPrefix)):
-            if isinstance(item, (NumericKindSuffix,
-                                 NumericCharacterKindPrefix)):
-                visit(item.token)
-            elif isinstance(item, (NamedKindSuffix,
-                                   NamedCharacterKindPrefix)):
-                visit(item.name)
-        elif isinstance(item, SyntaxScalar | SyntaxAbsent):
-            return
+            pending.append(item.syntax)
+        elif isinstance(item, (NumericKindSuffix, NumericCharacterKindPrefix)):
+            pending.append(item.token)
+        elif isinstance(item, (NamedKindSuffix, NamedCharacterKindPrefix)):
+            pending.append(item.name)
+        elif isinstance(item, (NoKindSuffix, SyntaxScalar, SyntaxAbsent)):
+            continue
         else:
             raise TypeError(
                 f"unregistered selector token syntax {type(item).__name__}")
 
-    visit(value)
     unique: dict[tuple[int, int, int], SourceTokenSlice] = {}
     for part in found:
         unique[(id(part.token), part.start, part.end)] = part
@@ -381,43 +383,46 @@ def _native_syntax_values(
     def syntax_value_tokens(value: ProductionPortValue) -> tuple[SourceToken, ...]:
         """Collect exact native token owners in traversal order, without spelling lookup."""
         found: list[SourceToken] = []
-
-        def visit(item: ProductionPortValue) -> None:
+        pending: list[ProductionPortValue] = [value]
+        while pending:
+            item = pending.pop()
             if isinstance(item, SyntaxNode):
                 found.extend(item.source_tokens)
-                for field in item.fields:
-                    visit(field.value)
+                for field in reversed(item.fields):
+                    pending.append(field.value)
             elif isinstance(item, SyntaxTokenValue):
                 for part in item.source_slices:
                     found.append(part.token)
             elif isinstance(item, SyntaxNameSyntax):
-                visit(item.token)
+                pending.append(item.token)
+            elif isinstance(item, SyntaxTypeParameter):
+                pending.append(item.value)
+                pending.append(item.keyword_clause)
+            elif isinstance(item, SyntaxTypeParameterKeyword):
+                pending.append(item.equals)
+                pending.append(item.name)
             elif isinstance(item, SyntaxSequence):
-                for child in item.items:
-                    visit(child)
+                pending.extend(reversed(item.items))
             elif isinstance(item, SyntaxActualArgumentSequence):
-                for child in item.items:
-                    visit(child)
+                pending.extend(reversed(item.items))
             elif isinstance(item, ActualArgumentProductionResult):
-                visit(item.expression)
                 if isinstance(item.keyword, SyntaxNameSyntax):
-                    visit(item.keyword)
+                    pending.append(item.keyword)
+                pending.append(item.expression)
             elif isinstance(item, ExpressionProductionResult):
-                visit(item.expression)
+                pending.append(item.expression)
             elif isinstance(item, SelectorProductionResult):
-                visit(item.syntax)
-                visit(item.expression)
+                pending.append(item.expression)
+                pending.append(item.syntax)
             elif isinstance(item, SyntaxChoice):
-                for arm in item.alternatives:
-                    visit(arm.value)
+                for arm in reversed(item.alternatives):
+                    pending.append(arm.value)
             elif isinstance(item, (NumericKindSuffix, NamedKindSuffix,
                                    NumericCharacterKindPrefix,
                                    NamedCharacterKindPrefix)):
-                visit(item.token if isinstance(item, (NumericKindSuffix,
-                                                       NumericCharacterKindPrefix))
-                      else item.name)
-
-        visit(value)
+                pending.append(item.token if isinstance(item, (NumericKindSuffix,
+                                                               NumericCharacterKindPrefix))
+                               else item.name)
         unique: list[SourceToken] = []
         seen: set[int] = set()
         for token in found:
@@ -464,26 +469,23 @@ def _native_syntax_values(
         return matches[0]
 
     def root_items(value: SourceSyntaxValue) -> tuple[SourceRootItem, ...] | None:
-        if isinstance(value, (SourceChild, SourceChoice)):
-            return (value,)
-        if isinstance(value, SourceSequenceValue):
-            result: list[SourceRootItem] = []
-            for item in value.items:
-                nested = root_items(item)
-                if nested is None:
-                    return None
-                result.extend(nested)
-            return tuple(result)
-        return None
+        result: list[SourceRootItem] = []
+        pending: list[SourceSyntaxValue] = [value]
+        while pending:
+            current = pending.pop()
+            if isinstance(current, (SourceChild, SourceChoice)):
+                result.append(current)
+            elif isinstance(current, SourceSequenceValue):
+                pending.extend(reversed(current.items))
+            else:
+                return None
+        return tuple(result)
 
-    def convert_choice(
-        value: SyntaxChoice, guard: GuardID, path: tuple[str | int, ...],
+    def finish_choice(
+        value: SyntaxChoice,
+        source_choice: SourceChoice,
+        converted: list[SourceSyntaxValue],
     ) -> SourceSyntaxValue:
-        source_choice = source_choice_for(value)
-        converted: list[SourceSyntaxValue] = []
-        for index, arm in enumerate(value.alternatives):
-            converted.append(convert(
-                arm.value, arm.guard, (*path, "choice", index)))
         child_alternatives: list[tuple[SourceRootItem, ...]] = []
         all_child_values = True
         for arm_value in converted:
@@ -514,9 +516,20 @@ def _native_syntax_values(
                      if isinstance(source_arm.arm_id, MacroExpansionArmID) else None)
             if owner is None:
                 raise ValueError("native SyntaxChoice arm has no source origin owner")
+            diagnostic = source_arm.diagnostic
+            if isinstance(syntax_arm.value, SyntaxMissingTypeParameterValue):
+                following = syntax_arm.value.following
+                if len(following.source_slices) != 1:
+                    raise ValueError("missing parameter delimiter requires exact source")
+                diagnostic = SourceSyntaxDiagnostic(
+                    following.source_slices[0].token.origin,
+                    "Derived type parameter list contains an empty item")
+            if isinstance(converted_value, SourceTypeParameterMarkerSyntax):
+                diagnostic = converted_value.diagnostic
+                converted_value = NoSourceValue()
             arm_values.append(SourceFieldValueAlternative(
                 source_arm.arm_id, source_arm.guard, owner, exact_tokens,
-                converted_value, source_arm.diagnostic))
+                converted_value, diagnostic))
         origin = (source_choice.alternatives[0].arm_id.conditional_origin
                   if isinstance(source_choice.alternatives[0].arm_id, ArmID) else
                   source_choice.alternatives[0].arm_id.invocation_origin
@@ -531,149 +544,317 @@ def _native_syntax_values(
             identity, origin, value.continuation_key, value.source_guard,
             tuple(arm_values))
 
-    def convert(value: ProductionPortValue, guard: GuardID,
-                path: tuple[str | int, ...]) -> SourceSyntaxValue:
-        if isinstance(value, ExpressionProductionResult):
-            return convert(value.expression, guard, (*path, "expression"))
-        if isinstance(value, SelectorProductionResult):
-            return SourceMappingValue((
-                SourceMappingEntry("selector", SourceScalarValue(value.selector.value)),
-                SourceMappingEntry("syntax", convert(value.syntax, guard, (*path, "syntax"))),
-                SourceMappingEntry("expression", convert(value.expression, guard, (*path, "expression"))),
-            ))
-        if isinstance(value, ActualArgumentProductionResult):
-            keyword: SourceSyntaxValue = (name_value(value.keyword)
-                if isinstance(value.keyword, SyntaxNameSyntax) else NoSourceValue())
-            return SourceMappingValue((
-                SourceMappingEntry("expression", convert(value.expression, guard, (*path, "expression"))),
-                SourceMappingEntry("keyword", keyword),
-                SourceMappingEntry("parenthesized", SourceScalarValue(value.parenthesized)),
-            ))
-        if isinstance(value, SyntaxAbsent):
-            return NoSourceValue()
-        if isinstance(value, SyntaxScalar):
-            return SourceScalarValue(value.value)
-        if isinstance(value, SyntaxSequence):
-            return SourceSequenceValue(tuple(convert(item, guard, (*path, index))
-                                             for index, item in enumerate(value.items)))
-        if isinstance(value, SyntaxActualArgumentSequence):
-            return SourceSequenceValue(tuple(convert(item, guard, (*path, index))
-                                             for index, item in enumerate(value.items)))
-        if isinstance(value, SyntaxChoice):
-            return convert_choice(value, guard, path)
-        if isinstance(value, SyntaxTokenValue):
-            parts = slices(value)
-            if len(parts) == 1 and parts[0].start == 0 and parts[0].end == len(parts[0].token.spelling):
-                return parts[0].token
-            return SourceSequenceValue(tuple(parts))
-        if isinstance(value, SyntaxNameSyntax):
-            return name_value(value)
-        if isinstance(value, (NoKindSuffix, NumericKindSuffix, NamedKindSuffix,
-                              NumericCharacterKindPrefix, NamedCharacterKindPrefix)):
-            return kind_value(value, guard)
-        if isinstance(value, SyntaxNode):
-            if not value.source_tokens:
-                raise ValueError("native syntax node has no exact source token origin")
-            if any(id(token) not in original_ids for token in value.source_tokens):
-                raise ValueError("native syntax node references a token outside the supplied SourceTokenDAG")
-            origin_token = value.source_tokens[0]
-            if value.syntax_class in (
-                    SourceSyntaxClass.ARRAYREF,
-                    SourceSyntaxClass.FUNCTIONCALL):
-                name_field = next((field for field in value.fields
-                                   if field.key == "name"), None)
-                if (name_field is None
-                        or not isinstance(name_field.value, SyntaxNameSyntax)
-                        or not name_field.value.token.source_slices):
-                    raise ValueError(
-                        "native named expression has no exact designator token")
-                origin_token = name_field.value.token.source_slices[0].token
-            origin = origin_token.origin
-            node_id = NodeID(origin, ("native", value.syntax_class.value, *path))
-            node_kind = _node_kind(value.syntax_class)
-            # The expression kernel encodes an array-constructor type-spec as
-            # a compact Declaration-tagged node; preserve its actual role.
-            if (value.syntax_class is SourceSyntaxClass.DECLARATION
-                    and path[-1:] == ("type_spec",)
-                    and tuple(field.key for field in value.fields[:3])
-                    == ("var_type", "kind", "kind_name")):
-                node_kind = SourceNodeKind.TYPE_SPECIFICATION
-            fields_out: list[SourceField] = []
-            for field in value.fields:
-                item: SourceSyntaxValue
-                if (field.key == "args" and value.syntax_class in (
-                        SourceSyntaxClass.CALL, SourceSyntaxClass.FUNCTIONCALL)):
-                    if not isinstance(field.value, SyntaxActualArgumentSequence):
-                        raise TypeError(
-                            "native call actuals must use SyntaxActualArgumentSequence")
-                    item = actual_sequence(
-                        field.value, guard, (*path, "actuals"))
-                    fields_out.append(SourceField(
-                        ("actuals",), SourceFieldName.ACTUALS, (item,)))
-                    continue
-                if (value.syntax_class is SourceSyntaxClass.MEMBERARRAYREF
-                        and field.key == "indices"):
-                    if not isinstance(field.value, SyntaxSequence):
-                        raise TypeError("native MemberArrayRef indices must retain SyntaxSequence")
-                    item = convert(field.value, guard, (*path, "indices"))
-                    assert isinstance(item, SourceSequenceValue)
-                    fields_out.append(SourceField(
-                        ("indices",), _field_name("indices"), (item,)))
-                    continue
-                if (value.syntax_class is SourceSyntaxClass.MEMBERARRAYREF
-                        and field.key == "keyword_args"):
-                    if isinstance(field.value, SyntaxAbsent):
-                        item = NoSourceValue()
-                    elif isinstance(field.value, SyntaxActualArgumentSequence):
-                        item = actual_sequence(
-                            field.value, guard, (*path, "keyword_args"))
+    def convert(root_value: ProductionPortValue, root_guard: GuardID,
+                root_path: tuple[str | int, ...]) -> SourceSyntaxValue:
+        work: list[tuple[Any, ...]] = [("eval", root_value, root_guard, root_path)]
+        results: list[SourceSyntaxValue] = []
+        while work:
+            entry = work.pop()
+            step_kind = entry[0]
+            if step_kind == "const":
+                results.append(entry[1])
+                continue
+            if step_kind == "eval":
+                _, value, guard, path = entry
+                if isinstance(value, ExpressionProductionResult):
+                    work.append(("eval", value.expression, guard, (*path, "expression")))
+                elif isinstance(value, SelectorProductionResult):
+                    work.append(("finish_selector_result", value.selector.value))
+                    work.append(("eval", value.expression, guard, (*path, "expression")))
+                    work.append(("eval", value.syntax, guard, (*path, "syntax")))
+                elif isinstance(value, ActualArgumentProductionResult):
+                    keyword: SourceSyntaxValue = (
+                        name_value(value.keyword)
+                        if isinstance(value.keyword, SyntaxNameSyntax)
+                        else NoSourceValue())
+                    work.append(("finish_actual_arg", keyword, value.parenthesized))
+                    work.append(("eval", value.expression, guard, (*path, "expression")))
+                elif isinstance(value, SyntaxAbsent):
+                    results.append(NoSourceValue())
+                elif isinstance(value, SyntaxScalar):
+                    results.append(SourceScalarValue(value.value))
+                elif isinstance(value, SyntaxTypeParameterKeyword):
+                    equal_parts = slices(value.equals)
+                    if len(equal_parts) != 1:
+                        raise ValueError("type parameter equals must have one exact source slice")
+                    results.append(SourceTypeParameterKeywordSyntax(
+                        name_value(value.name), equal_parts[0]))
+                elif isinstance(value, SyntaxTypeParameter):
+                    tokens = syntax_value_tokens(value)
+                    if not tokens:
+                        raise ValueError("type parameter has no exact source token origin")
+                    work.append(("finish_type_param", tokens[0].origin, guard))
+                    work.append(("eval", value.value, guard, (*path, "value")))
+                    work.append(("eval", value.keyword_clause, guard, (*path, "keyword")))
+                elif isinstance(value, (SyntaxSequence, SyntaxActualArgumentSequence)):
+                    work.append(("finish_sequence", len(value.items)))
+                    for index in range(len(value.items) - 1, -1, -1):
+                        work.append(("eval", value.items[index], guard, (*path, index)))
+                elif isinstance(value, SyntaxChoice):
+                    source_choice = source_choice_for(value)
+                    work.append(("finish_choice", value, source_choice))
+                    for index in range(len(value.alternatives) - 1, -1, -1):
+                        arm = value.alternatives[index]
+                        if isinstance(arm.value, SyntaxMissingTypeParameterValue):
+                            work.append(("const", NoSourceValue()))
+                        else:
+                            work.append(("eval", arm.value, arm.guard, (*path, "choice", index)))
+                elif isinstance(value, SyntaxTokenValue):
+                    parts = slices(value)
+                    if "type_parameters" in path:
+                        if len(parts) != 1:
+                            raise ValueError("type parameter delimiter must have one exact source slice")
+                        part = parts[0]
+                        if part.spelling in ("*", ":"):
+                            results.append(SourceTypeParameterMarkerSyntax(
+                                part,
+                                SourceSyntaxDiagnostic(
+                                    part.token.origin,
+                                    f"{part.spelling!r} is not allowed as an array-constructor type parameter",
+                                ),
+                            ))
+                        else:
+                            results.append(parts[0])
+                    elif (len(parts) == 1 and parts[0].start == 0
+                          and parts[0].end == len(parts[0].token.spelling)):
+                        results.append(parts[0].token)
                     else:
-                        raise TypeError(
-                            "native MemberArrayRef keyword_args must be typed actuals or absent")
-                    fields_out.append(SourceField(
-                        ("keyword_args",), _field_name("keyword_args"), (item,)))
-                    continue
-                if isinstance(field.value, SelectorProductionResult):
-                    if node_kind is not SourceNodeKind.TYPE_SPECIFICATION:
-                        raise ValueError("nested selector requires a type-spec owner")
-                    selector = field.value
-                    exact_slices = _selector_slice_parts(selector.syntax, dag, original_ids)
-                    if not exact_slices:
-                        raise ValueError("native selector has no exact source token slices")
-                    item = SourceTypeSelectorSyntax(
-                        SourceTypeSelectorKind(selector.selector.value), exact_slices,
-                        convert(selector.syntax, guard, (*path, field.key, "syntax")),
-                        convert(selector.expression, guard, (*path, field.key, "expression")),
-                        guard)
-                elif field.key in ("kind_syntax", "character_kind_prefix"):
-                    item = kind_value(field.value, guard)
-                elif (value.syntax_class is SourceSyntaxClass.IDENTIFIER
-                      and field.key == "name") or (
-                        value.syntax_class in (SourceSyntaxClass.CALL,
-                                               SourceSyntaxClass.FUNCTIONCALL)
-                        and field.key == "name"):
-                    if not isinstance(field.value, SyntaxNameSyntax):
-                        raise TypeError(
-                            "native name field must retain SyntaxNameSyntax token lineage")
-                    item = name_value(field.value)
+                        results.append(SourceSequenceValue(tuple(parts)))
+                elif isinstance(value, SyntaxNameSyntax):
+                    results.append(name_value(value))
+                elif isinstance(value, (NoKindSuffix, NumericKindSuffix, NamedKindSuffix,
+                                      NumericCharacterKindPrefix, NamedCharacterKindPrefix)):
+                    results.append(kind_value(value, guard))
+                elif isinstance(value, SyntaxNode):
+                    if not value.source_tokens:
+                        raise ValueError("native syntax node has no exact source token origin")
+                    if any(id(token) not in original_ids for token in value.source_tokens):
+                        raise ValueError("native syntax node references a token outside the supplied SourceTokenDAG")
+                    origin_token = value.source_tokens[0]
+                    if value.syntax_class in (
+                            SourceSyntaxClass.ARRAYREF,
+                            SourceSyntaxClass.FUNCTIONCALL):
+                        name_field = next((field for field in value.fields
+                                           if field.key == "name"), None)
+                        if (name_field is None
+                                or not isinstance(name_field.value, SyntaxNameSyntax)
+                                or not name_field.value.token.source_slices):
+                            raise ValueError(
+                                "native named expression has no exact designator token")
+                        origin_token = name_field.value.token.source_slices[0].token
+                    origin = origin_token.origin
+                    node_id = NodeID(origin, ("native", value.syntax_class.value, *path))
+                    node_kind = _node_kind(value.syntax_class)
+                    # The expression kernel encodes an array-constructor type-spec as
+                    # a compact Declaration-tagged node; preserve its actual role.
+                    if (value.syntax_class is SourceSyntaxClass.DECLARATION
+                            and path[-1:] == ("type_spec",)
+                            and tuple(field.key for field in value.fields[:3])
+                            == ("var_type", "kind", "kind_name")):
+                        node_kind = SourceNodeKind.TYPE_SPECIFICATION
+                    field_plan: list[tuple[str, str, Any]] = []
+                    subtasks: list[tuple[Any, ...]] = []
+                    for field in value.fields:
+                        if (field.key == "args" and value.syntax_class in (
+                                SourceSyntaxClass.CALL, SourceSyntaxClass.FUNCTIONCALL)):
+                            if not isinstance(field.value, SyntaxActualArgumentSequence):
+                                raise TypeError(
+                                    "native call actuals must use SyntaxActualArgumentSequence")
+                            field_plan.append(("actuals", "actuals", None))
+                            subtasks.append(("actual_seq", field.value, guard, (*path, "actuals")))
+                            continue
+                        if (value.syntax_class is SourceSyntaxClass.MEMBERARRAYREF
+                                and field.key == "indices"):
+                            if not isinstance(field.value, SyntaxSequence):
+                                raise TypeError("native MemberArrayRef indices must retain SyntaxSequence")
+                            field_plan.append(("indices", "indices", None))
+                            subtasks.append(("eval", field.value, guard, (*path, "indices")))
+                            continue
+                        if (value.syntax_class is SourceSyntaxClass.MEMBERARRAYREF
+                                and field.key == "keyword_args"):
+                            if isinstance(field.value, SyntaxAbsent):
+                                field_plan.append(("static", "keyword_args", NoSourceValue()))
+                            elif isinstance(field.value, SyntaxActualArgumentSequence):
+                                field_plan.append(("keyword_actuals", "keyword_args", None))
+                                subtasks.append(("actual_seq", field.value, guard, (*path, "keyword_args")))
+                            else:
+                                raise TypeError(
+                                    "native MemberArrayRef keyword_args must be typed actuals or absent")
+                            continue
+                        if isinstance(field.value, SelectorProductionResult):
+                            if node_kind is not SourceNodeKind.TYPE_SPECIFICATION:
+                                raise ValueError("nested selector requires a type-spec owner")
+                            selector = field.value
+                            exact_slices = _selector_slice_parts(selector.syntax, dag, original_ids)
+                            if not exact_slices:
+                                raise ValueError("native selector has no exact source token slices")
+                            field_plan.append(("selector", field.key, (
+                                SourceTypeSelectorKind(selector.selector.value),
+                                exact_slices,
+                                guard,
+                            )))
+                            subtasks.append(("eval", selector.syntax, guard, (*path, field.key, "syntax")))
+                            subtasks.append(("eval", selector.expression, guard, (*path, field.key, "expression")))
+                        elif field.key in ("kind_syntax", "character_kind_prefix"):
+                            if not isinstance(field.value, (
+                                    NoKindSuffix, NumericKindSuffix, NamedKindSuffix,
+                                    NumericCharacterKindPrefix, NamedCharacterKindPrefix)):
+                                raise TypeError(
+                                    f"unregistered native literal kind value {type(field.value).__name__}")
+                            field_plan.append(("static", field.key, kind_value(field.value, guard)))
+                        elif (value.syntax_class is SourceSyntaxClass.IDENTIFIER
+                              and field.key == "name") or (
+                                value.syntax_class in (SourceSyntaxClass.CALL,
+                                                       SourceSyntaxClass.FUNCTIONCALL)
+                                and field.key == "name"):
+                            if not isinstance(field.value, SyntaxNameSyntax):
+                                raise TypeError(
+                                    "native name field must retain SyntaxNameSyntax token lineage")
+                            field_plan.append(("static", field.key, name_value(field.value)))
+                        else:
+                            field_plan.append(("eval", field.key, None))
+                            subtasks.append(("eval", field.value, guard, (*path, field.key)))
+                    work.append(("finish_node", node_id, node_kind, origin, guard,
+                                 value.syntax_class, tuple(field_plan)))
+                    work.extend(reversed(subtasks))
                 else:
-                    item = convert(field.value, guard, (*path, field.key))
-                items = item.items if isinstance(item, SourceSequenceValue) else (item,)
-                field_name = _field_name(field.key)
-                if node_kind is SourceNodeKind.TYPE_SPECIFICATION:
-                    field_name = {
-                        "var_type": SourceFieldName.CATEGORY,
-                        "kind": SourceFieldName.KIND_VALUE,
-                        "kind_name": SourceFieldName.KIND_NAME,
-                    }.get(field.key, field_name)
-                fields_out.append(SourceField((field.key,), field_name, items))
-            node = SourceNode(node_id, node_kind, origin,
-                              guard, tuple(fields_out), value.syntax_class)
-            if node_id in nodes:
-                raise ValueError("native syntax tree repeats a structural node identity")
-            nodes[node_id] = node
-            return SourceChild(node_id)
-        raise TypeError(f"unregistered native production value {type(value).__name__}")
+                    raise TypeError(f"unregistered native production value {type(value).__name__}")
+            elif step_kind == "actual_seq":
+                _, sequence, guard, seq_path = entry
+                work.append(("finish_actual_seq", sequence, seq_path))
+                for ordinal in range(len(sequence.items) - 1, -1, -1):
+                    actual = sequence.items[ordinal]
+                    if not isinstance(actual, ActualArgumentProductionResult):
+                        raise TypeError(
+                            "native actual sequence must retain ActualArgumentProductionResult")
+                    work.append(("eval", actual.expression, guard,
+                                 (*seq_path, ordinal, "expression")))
+            elif step_kind == "finish_actual_seq":
+                _, sequence, seq_path = entry
+                count = len(sequence.items)
+                expr_values = results[-count:] if count else []
+                if count:
+                    del results[-count:]
+                actuals_out: list[SourceSyntaxValue] = []
+                for ordinal, (actual, expression) in enumerate(zip(sequence.items, expr_values)):
+                    if not isinstance(expression, SourceChild):
+                        raise TypeError("native actual expression must project to a source node")
+                    expression_origin = nodes[expression.node_id].origin
+                    if isinstance(actual.keyword, SyntaxNameSyntax):
+                        keyword_syntax = name_value(actual.keyword)
+                        keyword_origin = keyword_syntax.source_slices[0].token.origin
+                        kw: ActualKeywordToken | NoActualKeyword = ActualKeywordToken(
+                            keyword_syntax.spelling, keyword_origin)
+                    else:
+                        kw = NoActualKeyword()
+                    actual_id = NodeID(
+                        expression_origin,
+                        ("source-actual", "native", *seq_path, ordinal))
+                    actuals_out.append(SourceActual(
+                        actual_id, ordinal, kw,
+                        ExpressionActual(expression.node_id), actual.parenthesized))
+                results.append(SourceSequenceValue(tuple(actuals_out)))
+            elif step_kind == "finish_selector_result":
+                _, selector_val = entry
+                expr_val = results.pop()
+                syntax_val = results.pop()
+                results.append(SourceMappingValue((
+                    SourceMappingEntry("selector", SourceScalarValue(selector_val)),
+                    SourceMappingEntry("syntax", syntax_val),
+                    SourceMappingEntry("expression", expr_val),
+                )))
+            elif step_kind == "finish_actual_arg":
+                _, kw_val, parenthesized = entry
+                expr_val = results.pop()
+                results.append(SourceMappingValue((
+                    SourceMappingEntry("expression", expr_val),
+                    SourceMappingEntry("keyword", kw_val),
+                    SourceMappingEntry("parenthesized", SourceScalarValue(parenthesized)),
+                )))
+            elif step_kind == "finish_type_param":
+                _, param_origin, param_guard = entry
+                expr_val = results.pop()
+                kw_val = results.pop()
+                if not isinstance(kw_val, (SourceTypeParameterKeywordSyntax,
+                                           SourceFieldValueChoice, NoSourceValue)):
+                    raise TypeError("type parameter keyword clause is not source syntax")
+                if not isinstance(expr_val, (SourceChild, SourceChoice,
+                                             SourceFieldValueChoice,
+                                             SourceTypeParameterMarkerSyntax)):
+                    raise TypeError("type parameter value is not source syntax")
+                results.append(SourceTypeParameterSyntax(
+                    NodeID(param_origin, ("type-parameter",)), kw_val, expr_val, param_guard))
+            elif step_kind == "finish_sequence":
+                _, count = entry
+                items = results[-count:] if count else []
+                if count:
+                    del results[-count:]
+                results.append(SourceSequenceValue(tuple(items)))
+            elif step_kind == "finish_choice":
+                _, syntax_choice, source_choice = entry
+                count = len(syntax_choice.alternatives)
+                converted = results[-count:] if count else []
+                if count:
+                    del results[-count:]
+                results.append(finish_choice(syntax_choice, source_choice, converted))
+            elif step_kind == "finish_node":
+                _, node_id, node_kind, origin, guard, syntax_class, field_plan = entry
+                needed = sum(2 if fkind == "selector" else 0 if fkind == "static" else 1
+                             for fkind, _, _ in field_plan)
+                consumed = results[-needed:] if needed else []
+                if needed:
+                    del results[-needed:]
+                pos = 0
+                fields_out: list[SourceField] = []
+                for fkind, fkey, fmeta in field_plan:
+                    if fkind == "actuals":
+                        item = consumed[pos]
+                        pos += 1
+                        fields_out.append(SourceField(
+                            ("actuals",), SourceFieldName.ACTUALS, (item,)))
+                    elif fkind == "indices":
+                        item = consumed[pos]
+                        pos += 1
+                        assert isinstance(item, SourceSequenceValue)
+                        fields_out.append(SourceField(
+                            ("indices",), _field_name("indices"), (item,)))
+                    elif fkind == "keyword_actuals":
+                        item = consumed[pos]
+                        pos += 1
+                        fields_out.append(SourceField(
+                            ("keyword_args",), _field_name("keyword_args"), (item,)))
+                    else:
+                        if fkind == "static":
+                            item = fmeta
+                        elif fkind == "selector":
+                            sel_syntax = consumed[pos]
+                            sel_expr = consumed[pos + 1]
+                            pos += 2
+                            sel_kind, exact_slices, sel_guard = fmeta
+                            item = SourceTypeSelectorSyntax(
+                                sel_kind, exact_slices, sel_syntax, sel_expr, sel_guard)
+                        else:
+                            item = consumed[pos]
+                            pos += 1
+                        items = (item.items if isinstance(item, SourceSequenceValue)
+                                 and fkey != "type_parameters" else (item,))
+                        field_name = _field_name(fkey)
+                        if node_kind is SourceNodeKind.TYPE_SPECIFICATION:
+                            field_name = {
+                                "var_type": SourceFieldName.CATEGORY,
+                                "kind": SourceFieldName.KIND_VALUE,
+                                "kind_name": SourceFieldName.KIND_NAME,
+                            }.get(fkey, field_name)
+                        fields_out.append(SourceField((fkey,), field_name, items))
+                node = SourceNode(node_id, node_kind, origin,
+                                  guard, tuple(fields_out), syntax_class)
+                if node_id in nodes:
+                    raise ValueError("native syntax tree repeats a structural node identity")
+                nodes[node_id] = node
+                results.append(SourceChild(node_id))
+        if len(results) != 1:
+            raise RuntimeError("iterative native syntax conversion left unmatched results")
+        return results[0]
 
     if root_paths is not None and len(root_paths) != len(values):
         raise ValueError("native syntax root paths do not match their result values")
@@ -908,21 +1089,19 @@ def build_source_program(
                     parent = matches[0].slot.projected
                     descendants: set[int] = set()
 
-                    def collect_ast_descendants(item: object) -> None:
+                    pending_ast: list[object] = [parent]
+                    while pending_ast:
+                        item = pending_ast.pop()
                         if isinstance(item, ASTNode):
                             if id(item) in descendants:
-                                return
+                                continue
                             descendants.add(id(item))
                             for field in fields(item):
-                                collect_ast_descendants(getattr(item, field.name))
+                                pending_ast.append(getattr(item, field.name))
                         elif isinstance(item, (list, tuple)):
-                            for child in item:
-                                collect_ast_descendants(child)
+                            pending_ast.extend(item)
                         elif isinstance(item, Mapping):
-                            for child in item.values():
-                                collect_ast_descendants(child)
-
-                    collect_ast_descendants(parent)
+                            pending_ast.extend(item.values())
                     serialized_descendants = tuple(
                         candidate for candidate in native_slots
                         if candidate is not matches[0]
@@ -2286,27 +2465,31 @@ def _percent_val_origin(prefix: tuple[SourceToken, ...]) -> OriginID | None:
 
 def _choice_index(items: tuple[object, ...]) -> dict[tuple[str | int, ...], list[SourceChoice]]:
     result: dict[tuple[str | int, ...], list[SourceChoice]] = {}
-    for item in items:
+    pending: list[object] = list(reversed(items))
+    while pending:
+        item = pending.pop()
         if isinstance(item, SourceChoice):
             result.setdefault(item.continuation_key, []).append(item)
-            for alternative in item.alternatives:
-                nested = _choice_index(alternative.items)
-                for key, choices in nested.items():
-                    result.setdefault(key, []).extend(choices)
+            for alternative in reversed(item.alternatives):
+                pending.extend(reversed(alternative.items))
     return result
 
 
 def _root_origin_files(item: SourceRootItem,
                        node_map: Mapping[NodeID, SourceNode]) -> set[object]:
-    if isinstance(item, SourceChild):
-        return {node_map[item.node_id].origin.file_id}
     result: set[object] = set()
-    for alternative in item.alternatives:
-        for child in alternative.items:
-            if isinstance(child, (SourceChild, SourceChoice)):
-                result.update(_root_origin_files(child, node_map))
-            else:
-                raise ValueError("SourceChoice root contains a non-syntax item")
+    pending: list[SourceRootItem] = [item]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, SourceChild):
+            result.add(node_map[current.node_id].origin.file_id)
+            continue
+        for alternative in current.alternatives:
+            for child in alternative.items:
+                if isinstance(child, (SourceChild, SourceChoice)):
+                    pending.append(child)
+                else:
+                    raise ValueError("SourceChoice root contains a non-syntax item")
     return result
 
 
@@ -2372,7 +2555,13 @@ def validate_source_program(program: SourceProgram, guard_domain: GuardDomainSna
         program.diagnostics, program.guard_domain), program.normalization)
     if canonical_dag.macro_invocations != program.macro_invocations:
         raise ValueError("source syntax macro invocations differ from independent source provenance")
-    canonical_tokens = frozenset(_tokens(canonical_dag.items))
+    canonical_order = tuple(_tokens(canonical_dag.items))
+    canonical_tokens = frozenset(canonical_order)
+    token_positions: dict[SourceToken, list[int]] = {}
+    origin_positions: dict[OriginID, list[int]] = {}
+    for position, token in enumerate(canonical_order):
+        token_positions.setdefault(token, []).append(position)
+        origin_positions.setdefault(token.origin, []).append(position)
     conditional_arms: dict[OriginID, list[tuple[ArmID, GuardID]]] = {}
     for source_file in program.files:
         for event in source_file.events:
@@ -2382,6 +2571,20 @@ def validate_source_program(program: SourceProgram, guard_domain: GuardDomainSna
                     arm_id.conditional_origin, []).append((arm_id, event.guard))
     for node in program.nodes:
         validate_source_node_schema(node)
+        if (node.kind is SourceNodeKind.TYPE_SPECIFICATION
+                and node.syntax_class is SourceSyntaxClass.DECLARATION
+                and node.node_id.structural_path[-1:] == ("type_spec",)):
+            derived = next((field for field in node.fields
+                            if field.field_key == ("derived_name",)), None)
+            parameters = next((field for field in node.fields
+                               if field.field_key == ("type_parameters",)), None)
+            if derived is not None and parameters is not None:
+                name, sequence = derived.items[0], parameters.items[0]
+                assert isinstance(name, SourceNameSyntax)
+                assert isinstance(sequence, SourceSequenceValue)
+                _validate_type_parameter_source_order(
+                    name, sequence, node.source_guard, arena,
+                    token_positions, origin_positions, node_map)
         if node.node_id.origin != node.origin:
             raise ValueError("SourceNode identity disagrees with its origin")
         for source_field in node.fields:
@@ -2433,54 +2636,62 @@ def validate_source_program(program: SourceProgram, guard_domain: GuardDomainSna
 
     visited_provenance: set[tuple[NodeID, GuardID]] = set()
 
-    def validate_provenance(value: SourceSyntaxValue, inherited_guard: GuardID) -> None:
-        if isinstance(value, SourceChild):
-            key = (value.node_id, inherited_guard)
-            if key in visited_provenance:
-                return
-            visited_provenance.add(key)
-            node = node_map[value.node_id]
-            if not _same_guard(arena, node.source_guard, inherited_guard):
-                raise ValueError("source node guard differs from its independent syntax context")
-            for field in node.fields:
-                for item in field.items:
-                    validate_provenance(item, inherited_guard)
-        elif isinstance(value, (SourceFieldValueChoice, SourceChoice)):
-            _validate_field_choice_provenance(
-                value, conditional_arms, macro_arms, inherited_guard, arena)
-            for alternative in value.alternatives:
-                if isinstance(value, SourceFieldValueChoice):
-                    assert isinstance(alternative, SourceFieldValueAlternative)
-                    validate_provenance(alternative.value, alternative.guard)
-                else:
-                    assert isinstance(alternative, SourceAlternative)
-                    for item in alternative.items:
-                        if isinstance(item, (SourceChild, SourceChoice)):
-                            validate_provenance(item, alternative.guard)
-        elif isinstance(value, SourceDummyArgument):
-            if not _same_guard(arena, value.source_guard, inherited_guard):
-                raise ValueError(
-                    "dummy argument guard differs from its independent syntax context")
-            validate_provenance(value.value, inherited_guard)
-        elif isinstance(value, SourceTypeSelectorSyntax):
-            if not _same_guard(arena, value.source_guard, inherited_guard):
-                raise ValueError(
-                    "type selector source guard differs from its owning syntax node")
-            validate_provenance(value.expression, inherited_guard)
-            validate_provenance(value.syntax, inherited_guard)
-        elif isinstance(value, SourceTypeSelectorSiteSyntax):
-            validate_provenance(value.selector, inherited_guard)
-        elif isinstance(value, SourceSequenceValue):
-            for item in value.items:
-                validate_provenance(item, inherited_guard)
-        elif isinstance(value, SourceMappingValue):
-            for entry in value.entries:
-                validate_provenance(entry.value, inherited_guard)
-        elif isinstance(value, SourceUnitBodySyntax):
-            for ordered in value.source_order:
-                validate_provenance(ordered.child, inherited_guard)
-        elif isinstance(value, SourceActual):
-            validate_provenance(SourceChild(value.value.expression_node), inherited_guard)
+    def validate_provenance(root_value: SourceSyntaxValue, root_guard: GuardID) -> None:
+        pending: list[tuple[SourceSyntaxValue, GuardID]] = [(root_value, root_guard)]
+        while pending:
+            value, inherited_guard = pending.pop()
+            if isinstance(value, SourceChild):
+                key = (value.node_id, inherited_guard)
+                if key in visited_provenance:
+                    continue
+                visited_provenance.add(key)
+                node = node_map[value.node_id]
+                if not _same_guard(arena, node.source_guard, inherited_guard):
+                    raise ValueError("source node guard differs from its independent syntax context")
+                for field in reversed(node.fields):
+                    for item in reversed(field.items):
+                        pending.append((item, inherited_guard))
+            elif isinstance(value, (SourceFieldValueChoice, SourceChoice)):
+                _validate_field_choice_provenance(
+                    value, conditional_arms, macro_arms, inherited_guard, arena)
+                for alternative in reversed(value.alternatives):
+                    if isinstance(value, SourceFieldValueChoice):
+                        assert isinstance(alternative, SourceFieldValueAlternative)
+                        pending.append((alternative.value, alternative.guard))
+                    else:
+                        assert isinstance(alternative, SourceAlternative)
+                        for item in reversed(alternative.items):
+                            if isinstance(item, (SourceChild, SourceChoice)):
+                                pending.append((item, alternative.guard))
+            elif isinstance(value, SourceDummyArgument):
+                if not _same_guard(arena, value.source_guard, inherited_guard):
+                    raise ValueError(
+                        "dummy argument guard differs from its independent syntax context")
+                pending.append((value.value, inherited_guard))
+            elif isinstance(value, SourceTypeSelectorSyntax):
+                if not _same_guard(arena, value.source_guard, inherited_guard):
+                    raise ValueError(
+                        "type selector source guard differs from its owning syntax node")
+                pending.append((value.syntax, inherited_guard))
+                pending.append((value.expression, inherited_guard))
+            elif isinstance(value, SourceTypeSelectorSiteSyntax):
+                pending.append((value.selector, inherited_guard))
+            elif isinstance(value, SourceTypeParameterSyntax):
+                if not _same_guard(arena, value.source_guard, inherited_guard):
+                    raise ValueError("type parameter guard differs from its syntax context")
+                pending.append((value.value, inherited_guard))
+                pending.append((value.keyword_clause, inherited_guard))
+            elif isinstance(value, SourceSequenceValue):
+                for item in reversed(value.items):
+                    pending.append((item, inherited_guard))
+            elif isinstance(value, SourceMappingValue):
+                for entry in reversed(value.entries):
+                    pending.append((entry.value, inherited_guard))
+            elif isinstance(value, SourceUnitBodySyntax):
+                for ordered in reversed(value.source_order):
+                    pending.append((ordered.child, inherited_guard))
+            elif isinstance(value, SourceActual):
+                pending.append((SourceChild(value.value.expression_node), inherited_guard))
 
     for file in program.files:
         for root in file.root_items:
@@ -2490,59 +2701,74 @@ def validate_source_program(program: SourceProgram, guard_domain: GuardDomainSna
 
 
 def _field_source_tokens(value: SourceSyntaxValue) -> Iterable[SourceToken]:
-    if isinstance(value, SourceToken):
-        yield value
-    elif isinstance(value, SourceTokenSlice):
-        yield value.token
-    elif isinstance(value, SourceNameSyntax):
-        for part in value.source_slices:
-            yield part.token
-    elif isinstance(value, SourceLiteralKindSyntax):
-        for part in value.source_slices:
-            yield part.token
-        if isinstance(value.name, SourceNameSyntax):
-            yield from _field_source_tokens(value.name)
-    elif isinstance(value, SourceTypeSelectorSyntax):
-        for part in value.source_slices:
-            yield part.token
-        yield from _field_source_tokens(value.syntax)
-        yield from _field_source_tokens(value.expression)
-    elif isinstance(value, SourceTypeSelectorSiteSyntax):
-        yield from _field_source_tokens(value.site_anchor)
-        yield from _field_source_tokens(value.selector)
-    elif isinstance(value, SourceDummyArgument):
-        yield from value.source_tokens
-        yield from _field_source_tokens(value.value)
-    elif isinstance(value, SourceFieldValueChoice):
-        for arm in value.alternatives:
-            yield from arm.source_tokens
-            yield from _field_source_tokens(arm.value)
-    elif isinstance(value, SourceSequenceValue):
-        for item in value.items:
-            yield from _field_source_tokens(item)
-    elif isinstance(value, SourceMappingValue):
-        for entry in value.entries:
-            yield from _field_source_tokens(entry.value)
+    pending: list[SourceSyntaxValue] = [value]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, SourceToken):
+            yield current
+        elif isinstance(current, SourceTokenSlice):
+            yield current.token
+        elif isinstance(current, SourceNameSyntax):
+            for part in current.source_slices:
+                yield part.token
+        elif isinstance(current, SourceLiteralKindSyntax):
+            for part in current.source_slices:
+                yield part.token
+            if isinstance(current.name, SourceNameSyntax):
+                pending.append(current.name)
+        elif isinstance(current, SourceTypeSelectorSyntax):
+            for part in current.source_slices:
+                yield part.token
+            pending.append(current.expression)
+            pending.append(current.syntax)
+        elif isinstance(current, SourceTypeSelectorSiteSyntax):
+            pending.append(current.selector)
+            pending.append(current.site_anchor)
+        elif isinstance(current, SourceTypeParameterSyntax):
+            pending.append(current.value)
+            pending.append(current.keyword_clause)
+        elif isinstance(current, SourceTypeParameterKeywordSyntax):
+            pending.append(current.equals)
+            pending.append(current.name)
+        elif isinstance(current, SourceTypeParameterMarkerSyntax):
+            pending.append(current.token)
+        elif isinstance(current, SourceDummyArgument):
+            yield from current.source_tokens
+            pending.append(current.value)
+        elif isinstance(current, SourceFieldValueChoice):
+            for arm in reversed(current.alternatives):
+                pending.append(arm.value)
+                pending.extend(reversed(arm.source_tokens))
+        elif isinstance(current, SourceSequenceValue):
+            pending.extend(reversed(current.items))
+        elif isinstance(current, SourceMappingValue):
+            for entry in reversed(current.entries):
+                pending.append(entry.value)
 
 
 def _field_value_choices(value: SourceSyntaxValue) -> Iterable[SourceFieldValueChoice]:
-    if isinstance(value, SourceFieldValueChoice):
-        yield value
-        for alternative in value.alternatives:
-            yield from _field_value_choices(alternative.value)
-    elif isinstance(value, SourceDummyArgument):
-        yield from _field_value_choices(value.value)
-    elif isinstance(value, SourceSequenceValue):
-        for item in value.items:
-            yield from _field_value_choices(item)
-    elif isinstance(value, SourceMappingValue):
-        for entry in value.entries:
-            yield from _field_value_choices(entry.value)
-    elif isinstance(value, SourceTypeSelectorSyntax):
-        yield from _field_value_choices(value.syntax)
-        yield from _field_value_choices(value.expression)
-    elif isinstance(value, SourceTypeSelectorSiteSyntax):
-        yield from _field_value_choices(value.selector)
+    pending: list[SourceSyntaxValue] = [value]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, SourceFieldValueChoice):
+            yield current
+            for alternative in reversed(current.alternatives):
+                pending.append(alternative.value)
+        elif isinstance(current, SourceDummyArgument):
+            pending.append(current.value)
+        elif isinstance(current, SourceSequenceValue):
+            pending.extend(reversed(current.items))
+        elif isinstance(current, SourceMappingValue):
+            for entry in reversed(current.entries):
+                pending.append(entry.value)
+        elif isinstance(current, SourceTypeSelectorSyntax):
+            pending.append(current.expression)
+            pending.append(current.syntax)
+        elif isinstance(current, SourceTypeSelectorSiteSyntax):
+            pending.append(current.selector)
+        elif isinstance(current, SourceTypeParameterSyntax):
+            pending.append(current.value)
+            pending.append(current.keyword_clause)
 
 
 def _apply_preceding_alt_return_profile(
@@ -2777,259 +3003,543 @@ def _validate_alt_return_values(
 
 
 def _guarded_ordinals(value: SourceSyntaxValue) -> Iterable[SourceGuardedOrdinal]:
-    if isinstance(value, SourceGuardedOrdinal):
-        yield value
-    elif isinstance(value, SourceDummyArgument):
-        yield from _guarded_ordinals(value.value)
-    elif isinstance(value, SourceSequenceValue):
-        for item in value.items:
-            yield from _guarded_ordinals(item)
-    elif isinstance(value, SourceMappingValue):
-        for entry in value.entries:
-            yield from _guarded_ordinals(entry.value)
-    elif isinstance(value, SourceFieldValueChoice):
-        for alternative in value.alternatives:
-            yield from _guarded_ordinals(alternative.value)
+    pending: list[SourceSyntaxValue] = [value]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, SourceGuardedOrdinal):
+            yield current
+        elif isinstance(current, SourceDummyArgument):
+            pending.append(current.value)
+        elif isinstance(current, SourceSequenceValue):
+            pending.extend(reversed(current.items))
+        elif isinstance(current, SourceMappingValue):
+            for entry in reversed(current.entries):
+                pending.append(entry.value)
+        elif isinstance(current, SourceFieldValueChoice):
+            for alternative in reversed(current.alternatives):
+                pending.append(alternative.value)
 
 
 def _validate_root_item(
     item: SourceRootItem, node_map: dict[NodeID, SourceNode], arena: GuardArena,
 ) -> None:
-    if isinstance(item, SourceChild):
-        if item.node_id not in node_map:
-            raise ValueError("SourceProgram root references a missing node")
-        return
-    guards = tuple(alternative.guard for alternative in item.alternatives)
-    if not guards:
-        raise ValueError("SourceFile root choice has no alternatives")
-    if any(arena.disjoint(guards[left], guards[right]) is not Proof.YES
-           for left in range(len(guards))
-           for right in range(left + 1, len(guards))):
-        raise ValueError("SourceFile root choice alternatives are not proven disjoint")
-    coverage = arena.or_(*guards)
-    if not _same_guard(arena, item.source_guard, coverage):
-        raise ValueError("SourceFile root choice does not cover its source guard")
-    for alternative in item.alternatives:
-        if arena.satisfiable(alternative.guard) is Proof.NO:
-            raise ValueError("SourceFile root choice contains an impossible guard")
-        for child in alternative.items:
-            if isinstance(child, (SourceChild, SourceChoice)):
-                _validate_root_item(child, node_map, arena)
-            else:
-                raise ValueError("SourceFile root choice contains a non-root item")
-
-
-def _validate_syntax_value(value: SourceSyntaxValue,
-                           node_map: dict[NodeID, SourceNode],
-                           arena: GuardArena,
-                           inherited_guard: GuardID | None = None) -> None:
-    if isinstance(value, SourceChild):
-        if value.node_id not in node_map:
-            raise ValueError("SourceField references a missing node")
-    elif isinstance(value, SourceTokenSlice):
-        if value.end > len(value.token.spelling):
-            raise ValueError("SourceTokenSlice exceeds its source token")
-    elif isinstance(value, SourceNameSyntax):
-        if not value.source_slices or "".join(part.spelling for part in value.source_slices) != value.spelling:
-            raise ValueError("SourceNameSyntax does not match its exact source slices")
-    elif isinstance(value, SourceLiteralKindSyntax):
-        if inherited_guard is not None and not _same_guard(
-                arena, value.source_guard, inherited_guard):
-            raise ValueError("literal kind source guard differs from its owning syntax node")
-        for part in value.source_slices:
-            _validate_syntax_value(part, node_map, arena, inherited_guard)
-        if isinstance(value.name, SourceNameSyntax):
-            _validate_syntax_value(value.name, node_map, arena, inherited_guard)
-    elif isinstance(value, SourceTypeSelectorSyntax):
-        if inherited_guard is not None and not _same_guard(
-                arena, value.source_guard, inherited_guard):
-            raise ValueError("type selector source guard differs from its owning syntax node")
-        for part in value.source_slices:
-            _validate_syntax_value(part, node_map, arena, inherited_guard)
-        _validate_syntax_value(value.syntax, node_map, arena, inherited_guard)
-        _validate_syntax_value(value.expression, node_map, arena, inherited_guard)
-    elif isinstance(value, SourceTypeSelectorSiteSyntax):
-        _validate_syntax_value(value.site_anchor, node_map, arena, inherited_guard)
-        _validate_syntax_value(value.selector, node_map, arena, inherited_guard)
-    elif isinstance(value, SourceChoice):
-        guards = tuple(alternative.guard for alternative in value.alternatives)
+    pending: list[SourceRootItem] = [item]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, SourceChild):
+            if current.node_id not in node_map:
+                raise ValueError("SourceProgram root references a missing node")
+            continue
+        guards = tuple(alternative.guard for alternative in current.alternatives)
         if not guards:
-            raise ValueError("SourceChoice has no alternatives")
+            raise ValueError("SourceFile root choice has no alternatives")
         if any(arena.disjoint(guards[left], guards[right]) is not Proof.YES
                for left in range(len(guards))
                for right in range(left + 1, len(guards))):
-            raise ValueError("SourceChoice alternatives are not proven disjoint")
-        if not _same_guard(arena, value.source_guard, arena.or_(*guards)):
-            raise ValueError("SourceChoice source guard differs from its alternatives")
-        if arena.satisfiable(value.source_guard) is Proof.NO:
-            raise ValueError("SourceChoice source guard is impossible")
-        for alternative in value.alternatives:
-            for item in alternative.items:
-                if isinstance(item, SourceChild):
-                    _validate_syntax_value(item, node_map, arena, alternative.guard)
-                elif isinstance(item, SourceChoice):
-                    _validate_syntax_value(item, node_map, arena, alternative.guard)
-    elif isinstance(value, SourceSequenceValue):
-        for sequence_item in value.items:
-            _validate_syntax_value(sequence_item, node_map, arena, inherited_guard)
-    elif isinstance(value, SourceMappingValue):
-        for entry in value.entries:
-            _validate_syntax_value(entry.value, node_map, arena, inherited_guard)
-    elif isinstance(value, SourceDummyArgument):
-        if value.node_id in node_map:
-            raise ValueError("SourceDummyArgument NodeID collides with a SourceNode")
-        if not value.source_tokens or value.node_id.origin != value.source_tokens[0].origin:
-            raise ValueError("SourceDummyArgument has no matching source token identity")
-        path = value.node_id.structural_path
-        if (len(path) != 4 or path[0] != "dummy-argument"
-                or not isinstance(path[1], int) or path[1] < 0
-                or path != source_dummy_argument_path(path[1], value.source_guard)):
-            raise ValueError("SourceDummyArgument has an invalid slot identity")
-        if arena.satisfiable(value.source_guard) is Proof.NO:
-            raise ValueError("SourceDummyArgument has an impossible source guard")
-        entries = {entry.key: entry.value.value
-                   for entry in value.value.entries
-                   if isinstance(entry.value, SourceScalarValue)}
-        source_spelling = "".join(token.spelling for token in value.source_tokens
-                                  if token.spelling.strip()).replace(" ", "").upper()
-        expected_spelling = ("*" if entries.get("type") == "alt_return"
-                             else str(entries.get("name", "")).replace(" ", "").upper())
-        if source_spelling != expected_spelling:
-            raise ValueError("SourceDummyArgument payload disagrees with its source tokens")
-        _validate_syntax_value(value.value, node_map, arena, inherited_guard)
-    elif isinstance(value, SourceFieldValueChoice):
-        if value.node_id in node_map:
-            raise ValueError("SourceFieldValueChoice NodeID collides with a SourceNode")
-        if value.node_id.origin != value.origin:
-            raise ValueError("SourceFieldValueChoice identity disagrees with its origin")
-        if value.node_id.structural_path != source_field_value_choice_path(
-                value.continuation_key, value.source_guard):
-            raise ValueError("SourceFieldValueChoice identity disagrees with its key")
-        arm_ids = tuple(alternative.arm_id for alternative in value.alternatives)
-        if len(arm_ids) != len(set(arm_ids)):
-            raise ValueError("SourceFieldValueChoice repeats an alternative identity")
-        guards = tuple(alternative.guard for alternative in value.alternatives)
-        if not guards:
-            raise ValueError("SourceFieldValueChoice has no source alternatives")
-        pairwise_disjoint = all(
-            arena.disjoint(guards[left], guards[right]) is Proof.YES
-            for left in range(len(guards))
-            for right in range(left + 1, len(guards)))
-        if not pairwise_disjoint:
-            raise ValueError(
-                "SourceFieldValueChoice guards are not proven disjoint")
+            raise ValueError("SourceFile root choice alternatives are not proven disjoint")
         coverage = arena.or_(*guards)
-        if not _same_guard(arena, value.source_guard, coverage):
-            raise ValueError(
-                "SourceFieldValueChoice arms do not cover its source guard")
-        if any(arena.implies(guard, value.source_guard) is not Proof.YES
-               for guard in guards):
-            raise ValueError(
-                "SourceFieldValueChoice arm escapes its source guard")
-        if arena.satisfiable(value.source_guard) is Proof.NO:
-            raise ValueError("SourceFieldValueChoice source guard is impossible")
-        arm_origins = tuple(
-            arm_id.conditional_origin if isinstance(arm_id, ArmID)
-            else arm_id.invocation_origin
-            if isinstance(arm_id, MacroExpansionArmID) else None
-            for arm_id in arm_ids)
-        if any(origin != arm_origins[0] for origin in arm_origins):
-            raise ValueError("SourceFieldValueChoice arms have mixed source owners")
-        for alternative in value.alternatives:
-            if (alternative.source_tokens
-                    and alternative.origin != alternative.source_tokens[0].origin
-                    and alternative.origin not in
-                    _leading_field_choice_origins(alternative.value)):
-                raise ValueError("field-value arm origin differs from its first token")
+        if not _same_guard(arena, current.source_guard, coverage):
+            raise ValueError("SourceFile root choice does not cover its source guard")
+        for alternative in reversed(current.alternatives):
             if arena.satisfiable(alternative.guard) is Proof.NO:
-                raise ValueError("SourceFieldValueChoice contains an impossible guard")
-            if isinstance(alternative.diagnostic, SourceSyntaxDiagnostic):
-                if not isinstance(alternative.value, NoSourceValue):
-                    raise ValueError(
-                        "diagnostic field-choice arm must have NoSourceValue payload")
-            elif isinstance(alternative.diagnostic, NoSourceDiagnostic):
-                if isinstance(alternative.value, NoSourceValue):
-                    raise ValueError(
-                        "NoSourceDiagnostic field-choice arm must have parsed payload")
+                raise ValueError("SourceFile root choice contains an impossible guard")
+            for child in reversed(alternative.items):
+                if isinstance(child, (SourceChild, SourceChoice)):
+                    pending.append(child)
+                else:
+                    raise ValueError("SourceFile root choice contains a non-root item")
+
+
+def _type_parameter_initial_origin(
+    value: SourceSyntaxValue,
+) -> OriginID | None:
+    """Find the first written source owner in a parameter syntax value."""
+    pending: list[SourceSyntaxValue] = [value]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, SourceTypeParameterKeywordSyntax):
+            return current.name.source_slices[0].token.origin
+        if isinstance(current, SourceTypeParameterMarkerSyntax):
+            return current.token.token.origin
+        if isinstance(current, SourceChild):
+            return current.node_id.origin
+        if isinstance(current, SourceChoice):
+            for alternative in reversed(current.alternatives):
+                for item in reversed(alternative.items):
+                    if isinstance(item, (SourceChild, SourceChoice)):
+                        pending.append(item)
+        elif isinstance(current, SourceFieldValueChoice):
+            for alternative in reversed(current.alternatives):
+                if (isinstance(alternative.diagnostic, SourceSyntaxDiagnostic)
+                        and alternative.source_tokens):
+                    return alternative.diagnostic.origin
+                pending.append(alternative.value)
+        elif isinstance(current, SourceSequenceValue):
+            pending.extend(reversed(current.items))
+    return None
+
+
+def _validate_type_parameter_source_order(
+    name: SourceNameSyntax, sequence: SourceSequenceValue, guard: GuardID,
+    arena: GuardArena, token_positions: Mapping[SourceToken, list[int]],
+    origin_positions: Mapping[OriginID, list[int]],
+    node_map: Mapping[NodeID, SourceNode],
+) -> None:
+    """Check parameter anchors and punctuation against the normalized DAG."""
+    def token_position(part: SourceTokenSlice) -> tuple[int, int]:
+        positions = token_positions.get(part.token, [])
+        if len(positions) != 1:
+            raise ValueError("type parameter token has no unique canonical position")
+        return positions[0], part.start
+
+    def add(frontier: dict[tuple[int, int], GuardID], position: tuple[int, int],
+            current_guard: GuardID) -> None:
+        previous = frontier.get(position)
+        frontier[position] = (current_guard if previous is None else
+                              arena.or_(previous, current_guard))
+
+    def value_anchors(value: SourceSyntaxValue, current_guard: GuardID
+                      ) -> Iterable[tuple[tuple[int, int], GuardID]]:
+        pending: list[tuple[SourceSyntaxValue, GuardID]] = [(value, current_guard)]
+        while pending:
+            current, active_guard = pending.pop()
+            if isinstance(current, SourceChild):
+                positions = origin_positions.get(current.node_id.origin, [])
+                if len(positions) != 1:
+                    raise ValueError("type parameter expression has no unique source position")
+                yield (positions[0], 0), active_guard
+            elif isinstance(current, SourceTypeParameterMarkerSyntax):
+                yield token_position(current.token), active_guard
+            elif isinstance(current, SourceChoice):
+                for alternative in reversed(current.alternatives):
+                    branch_guard = arena.and_(active_guard, alternative.guard)
+                    if arena.satisfiable(branch_guard) is Proof.NO:
+                        continue
+                    for child in alternative.items:
+                        if isinstance(child, (SourceChild, SourceChoice)):
+                            pending.append((child, branch_guard))
+                            break
+            elif isinstance(current, SourceFieldValueChoice):
+                for alternative in reversed(current.alternatives):
+                    branch_guard = arena.and_(active_guard, alternative.guard)
+                    if arena.satisfiable(branch_guard) is not Proof.NO:
+                        pending.append((alternative.value, branch_guard))
+            elif isinstance(current, SourceSequenceValue):
+                for child in reversed(current.items):
+                    pending.append((child, active_guard))
+
+    def owned_positions(value: object, current_guard: GuardID,
+                        visited: set[tuple[NodeID, GuardID]]) -> Iterable[tuple[tuple[int, int], GuardID]]:
+        pending: list[tuple[object, GuardID]] = [(value, current_guard)]
+        while pending:
+            current, active_guard = pending.pop()
+            if isinstance(current, SourceChild):
+                key = (current.node_id, active_guard)
+                if key in visited:
+                    continue
+                visited.add(key)
+                node = node_map.get(current.node_id)
+                if node is None:
+                    raise ValueError("type parameter expression references a missing source node")
+                positions = origin_positions.get(node.origin, [])
+                if len(positions) != 1:
+                    raise ValueError("type parameter expression node has no unique source position")
+                yield (positions[0], 0), active_guard
+                if node.syntax_class is SourceSyntaxClass.BINARYOP:
+                    operands = {field.field_key: field.items for field in node.fields}
+                    left = tuple(value_anchors(SourceSequenceValue(operands[("left",)]), active_guard))
+                    right = tuple(value_anchors(SourceSequenceValue(operands[("right",)]), active_guard))
+                    for left_position, left_guard in left:
+                        for right_position, right_guard in right:
+                            if (left_position >= right_position and arena.satisfiable(
+                                    arena.and_(left_guard, right_guard)) is not Proof.NO):
+                                raise ValueError("binary operands are out of source order")
+                pending.append((node.fields, active_guard))
+            elif isinstance(current, SourceActual):
+                pending.append((SourceChild(current.value.expression_node), active_guard))
+            elif isinstance(current, SourceTokenSlice):
+                yield token_position(current), active_guard
+            elif isinstance(current, SourceToken):
+                positions = token_positions.get(current, [])
+                if len(positions) != 1:
+                    raise ValueError("type parameter expression token has no unique source position")
+                yield (positions[0], 0), active_guard
+            elif isinstance(current, SourceChoice):
+                for alternative in reversed(current.alternatives):
+                    arm_guard = arena.and_(active_guard, alternative.guard)
+                    if arena.satisfiable(arm_guard) is not Proof.NO:
+                        pending.append((alternative.items, arm_guard))
+            elif isinstance(current, SourceFieldValueChoice):
+                for alternative in reversed(current.alternatives):
+                    arm_guard = arena.and_(active_guard, alternative.guard)
+                    if arena.satisfiable(arm_guard) is not Proof.NO:
+                        pending.append((alternative.value, arm_guard))
+                        pending.append((alternative.source_tokens, arm_guard))
+            elif isinstance(current, (tuple, list)):
+                for child in reversed(current):
+                    pending.append((child, active_guard))
+            elif (is_dataclass(current) and not isinstance(current, type)
+                  and not isinstance(current, (NodeID, OriginID, GuardID, SourceSyntaxDiagnostic))):
+                for field in reversed(fields(current)):
+                    pending.append((getattr(current, field.name), active_guard))
+
+    def keyword_clauses(value: SourceSyntaxValue, current_guard: GuardID
+                        ) -> Iterable[tuple[SourceTypeParameterKeywordSyntax, GuardID]]:
+        pending: list[tuple[SourceSyntaxValue, GuardID]] = [(value, current_guard)]
+        while pending:
+            current, active_guard = pending.pop()
+            if isinstance(current, SourceTypeParameterKeywordSyntax):
+                yield current, active_guard
+            elif isinstance(current, SourceFieldValueChoice):
+                for alternative in reversed(current.alternatives):
+                    branch_guard = arena.and_(active_guard, alternative.guard)
+                    if arena.satisfiable(branch_guard) is not Proof.NO:
+                        pending.append((alternative.value, branch_guard))
+            elif isinstance(current, SourceSequenceValue):
+                for child in reversed(current.items):
+                    pending.append((child, active_guard))
+
+    def following_delimiters(items: tuple[SourceSyntaxValue, ...], current_guard: GuardID
+                             ) -> Iterable[tuple[SourceTokenSlice, GuardID]]:
+        pending: list[tuple[tuple[SourceSyntaxValue, ...], GuardID]] = [(items, current_guard)]
+        while pending:
+            current_items, active_guard = pending.pop()
+            if not current_items:
+                continue
+            first, rest = current_items[0], current_items[1:]
+            if isinstance(first, SourceTokenSlice):
+                if first.spelling not in (",", ")"):
+                    raise ValueError("missing type parameter is not followed by a delimiter")
+                yield first, active_guard
+            elif isinstance(first, SourceFieldValueChoice):
+                for alternative in reversed(first.alternatives):
+                    branch_guard = arena.and_(active_guard, alternative.guard)
+                    if arena.satisfiable(branch_guard) is Proof.NO:
+                        continue
+                    if not isinstance(alternative.value, SourceSequenceValue):
+                        raise ValueError("type parameter delimiter choice requires a sequence")
+                    pending.append(((*alternative.value.items, *rest), branch_guard))
             else:
-                raise ValueError("field-choice arm has an invalid diagnostic tag")
-            _validate_syntax_value(alternative.value, node_map, arena, alternative.guard)
-    elif isinstance(value, SourceGuardedOrdinal):
-        if value.base < 1:
-            raise ValueError("SourceGuardedOrdinal base must be positive")
-        by_choice: dict[tuple[str | int, ...], list[GuardID]] = {}
-        for term in value.increments:
-            if not term.source_choice_key or term.increment <= 0:
-                raise ValueError("SourceGuardedOrdinal has an invalid increment")
-            if arena.satisfiable(term.guard) is Proof.NO:
-                raise ValueError("SourceGuardedOrdinal term guard is impossible")
-            by_choice.setdefault(term.source_choice_key, []).append(term.guard)
-        for term_guards in by_choice.values():
-            if any(arena.disjoint(term_guards[left], term_guards[right]) is not Proof.YES
-                   for left in range(len(term_guards))
-                   for right in range(left + 1, len(term_guards))):
+                raise ValueError("missing type parameter has no following delimiter")
+
+    def walk(items: tuple[SourceSyntaxValue, ...],
+             frontier: dict[tuple[int, int], GuardID],
+             following: tuple[SourceSyntaxValue, ...] = ()) -> dict[tuple[int, int], GuardID]:
+        current = frontier
+        for index, item in enumerate(items):
+            if isinstance(item, SourceFieldValueChoice):
+                joined: dict[tuple[int, int], GuardID] = {}
+                for alternative in item.alternatives:
+                    if not isinstance(alternative.value, SourceSequenceValue):
+                        raise ValueError("type parameter choice must contain a sequence")
+                    arm_frontier: dict[tuple[int, int], GuardID] = {}
+                    for position, current_guard in current.items():
+                        arm_guard = arena.and_(current_guard, alternative.guard)
+                        if arena.satisfiable(arm_guard) is not Proof.NO:
+                            add(arm_frontier, position, arm_guard)
+                    for position, arm_guard in walk(
+                            alternative.value.items, arm_frontier,
+                            (*items[index + 1:], *following)).items():
+                        add(joined, position, arm_guard)
+                current = joined
+                continue
+            if isinstance(item, SourceTokenSlice):
+                position = token_position(item)
+            elif isinstance(item, SourceTypeParameterSyntax):
+                for choice in _field_value_choices(item.value):
+                    for alternative in choice.alternatives:
+                        if (not alternative.source_tokens
+                                and isinstance(alternative.diagnostic, SourceSyntaxDiagnostic)):
+                            matches = [delimiter_guard for delimiter, delimiter_guard in
+                                       following_delimiters((*items[index + 1:], *following),
+                                                            alternative.guard)
+                                       if delimiter.token.origin == alternative.diagnostic.origin]
+                            if not matches or arena.implies(
+                                    alternative.guard, arena.or_(*matches)) is not Proof.YES:
+                                raise ValueError("missing type parameter diagnostic does not identify its following delimiter")
+                positions = origin_positions.get(item.node_id.origin, [])
+                if len(positions) != 1:
+                    raise ValueError("type parameter identity has no unique canonical position")
+                position = (positions[0], 0)
+                delimiters = tuple(following_delimiters(
+                    (*items[index + 1:], *following), item.source_guard))
+                for value_position, value_guard in owned_positions(item.value, item.source_guard, set()):
+                    matching = [delimiter_guard for delimiter, delimiter_guard in delimiters
+                                if position <= value_position < token_position(delimiter)]
+                    if not matching or arena.implies(
+                            value_guard, arena.or_(*matching)) is not Proof.YES:
+                        raise ValueError("type parameter value escapes its source delimiter")
+                for clause, clause_guard in keyword_clauses(item.keyword_clause, item.source_guard):
+                    if not clause.name.source_slices:
+                        raise ValueError("type parameter keyword has no source name")
+                    keyword_end = token_position(clause.name.source_slices[-1])
+                    equals = token_position(clause.equals)
+                    if keyword_end >= equals:
+                        raise ValueError("type parameter equals precedes its keyword")
+                    for value_position, value_guard in value_anchors(item.value, item.source_guard):
+                        overlap = arena.and_(clause_guard, value_guard)
+                        if arena.satisfiable(overlap) is not Proof.NO and equals >= value_position:
+                            raise ValueError("type parameter equals does not precede its value")
+            else:
+                raise ValueError("type parameter list contains unregistered source syntax")
+            next_frontier: dict[tuple[int, int], GuardID] = {}
+            for previous, current_guard in current.items():
+                if previous >= position:
+                    raise ValueError("type parameter source items are out of order")
+                add(next_frontier, position, current_guard)
+            current = next_frontier
+        return current
+
+    if not name.source_slices:
+        raise ValueError("derived type name has no source token")
+    start = token_position(name.source_slices[-1])
+    if not walk(sequence.items, {start: guard}):
+        raise ValueError("type parameter sequence has no reachable source path")
+
+
+def _validate_type_parameter_keyword_choice(choice: SourceFieldValueChoice) -> None:
+    for arm in choice.alternatives:
+        if not isinstance(arm.value, SourceSequenceValue):
+            raise ValueError("type parameter keyword choice must contain sequence fragments")
+        if (len(arm.value.items) > 1 or any(
+                not isinstance(item, SourceTypeParameterKeywordSyntax)
+                for item in arm.value.items)):
+            raise ValueError("type parameter keyword arm must contain one complete clause or be empty")
+
+
+def _validate_syntax_value(root_value: SourceSyntaxValue,
+                           node_map: dict[NodeID, SourceNode],
+                           arena: GuardArena,
+                           root_guard: GuardID | None = None) -> None:
+    pending: list[tuple[SourceSyntaxValue, GuardID | None]] = [(root_value, root_guard)]
+    while pending:
+        value, inherited_guard = pending.pop()
+        if isinstance(value, SourceChild):
+            if value.node_id not in node_map:
+                raise ValueError("SourceField references a missing node")
+        elif isinstance(value, SourceTokenSlice):
+            if value.end > len(value.token.spelling):
+                raise ValueError("SourceTokenSlice exceeds its source token")
+        elif isinstance(value, SourceNameSyntax):
+            if not value.source_slices or "".join(part.spelling for part in value.source_slices) != value.spelling:
+                raise ValueError("SourceNameSyntax does not match its exact source slices")
+        elif isinstance(value, SourceLiteralKindSyntax):
+            if inherited_guard is not None and not _same_guard(
+                    arena, value.source_guard, inherited_guard):
+                raise ValueError("literal kind source guard differs from its owning syntax node")
+            if isinstance(value.name, SourceNameSyntax):
+                pending.append((value.name, inherited_guard))
+            pending.extend((part, inherited_guard) for part in reversed(value.source_slices))
+        elif isinstance(value, SourceTypeSelectorSyntax):
+            if inherited_guard is not None and not _same_guard(
+                    arena, value.source_guard, inherited_guard):
+                raise ValueError("type selector source guard differs from its owning syntax node")
+            pending.append((value.expression, inherited_guard))
+            pending.append((value.syntax, inherited_guard))
+            pending.extend((part, inherited_guard) for part in reversed(value.source_slices))
+        elif isinstance(value, SourceTypeSelectorSiteSyntax):
+            pending.append((value.selector, inherited_guard))
+            pending.append((value.site_anchor, inherited_guard))
+        elif isinstance(value, SourceTypeParameterSyntax):
+            if value.node_id in node_map:
+                raise ValueError("type parameter identity collides with a source node")
+            expected_origin = (_type_parameter_initial_origin(value.keyword_clause)
+                               or _type_parameter_initial_origin(value.value))
+            if (value.node_id.structural_path != ("type-parameter",)
+                    or expected_origin is None or value.node_id.origin != expected_origin):
+                raise ValueError("type parameter identity disagrees with its first source owner")
+            if inherited_guard is not None and not _same_guard(
+                    arena, value.source_guard, inherited_guard):
+                raise ValueError("type parameter guard differs from its owning syntax")
+            if arena.satisfiable(value.source_guard) is Proof.NO:
+                raise ValueError("type parameter guard is impossible")
+            if isinstance(value.keyword_clause, SourceFieldValueChoice):
+                _validate_type_parameter_keyword_choice(value.keyword_clause)
+            pending.append((value.value, inherited_guard))
+            pending.append((value.keyword_clause, inherited_guard))
+        elif isinstance(value, SourceTypeParameterKeywordSyntax):
+            pending.append((value.equals, inherited_guard))
+            pending.append((value.name, inherited_guard))
+        elif isinstance(value, SourceTypeParameterMarkerSyntax):
+            pending.append((value.token, inherited_guard))
+        elif isinstance(value, SourceChoice):
+            guards = tuple(alternative.guard for alternative in value.alternatives)
+            if not guards:
+                raise ValueError("SourceChoice has no alternatives")
+            if any(arena.disjoint(guards[left], guards[right]) is not Proof.YES
+                   for left in range(len(guards))
+                   for right in range(left + 1, len(guards))):
+                raise ValueError("SourceChoice alternatives are not proven disjoint")
+            if not _same_guard(arena, value.source_guard, arena.or_(*guards)):
+                raise ValueError("SourceChoice source guard differs from its alternatives")
+            if arena.satisfiable(value.source_guard) is Proof.NO:
+                raise ValueError("SourceChoice source guard is impossible")
+            for alternative in reversed(value.alternatives):
+                for item in reversed(alternative.items):
+                    if isinstance(item, (SourceChild, SourceChoice)):
+                        pending.append((item, alternative.guard))
+        elif isinstance(value, SourceSequenceValue):
+            pending.extend((sequence_item, inherited_guard)
+                           for sequence_item in reversed(value.items))
+        elif isinstance(value, SourceMappingValue):
+            pending.extend((entry.value, inherited_guard)
+                           for entry in reversed(value.entries))
+        elif isinstance(value, SourceDummyArgument):
+            if value.node_id in node_map:
+                raise ValueError("SourceDummyArgument NodeID collides with a SourceNode")
+            if not value.source_tokens or value.node_id.origin != value.source_tokens[0].origin:
+                raise ValueError("SourceDummyArgument has no matching source token identity")
+            path = value.node_id.structural_path
+            if (len(path) != 4 or path[0] != "dummy-argument"
+                    or not isinstance(path[1], int) or path[1] < 0
+                    or path != source_dummy_argument_path(path[1], value.source_guard)):
+                raise ValueError("SourceDummyArgument has an invalid slot identity")
+            if arena.satisfiable(value.source_guard) is Proof.NO:
+                raise ValueError("SourceDummyArgument has an impossible source guard")
+            entries = {entry.key: entry.value.value
+                       for entry in value.value.entries
+                       if isinstance(entry.value, SourceScalarValue)}
+            source_spelling = "".join(token.spelling for token in value.source_tokens
+                                      if token.spelling.strip()).replace(" ", "").upper()
+            expected_spelling = ("*" if entries.get("type") == "alt_return"
+                                 else str(entries.get("name", "")).replace(" ", "").upper())
+            if source_spelling != expected_spelling:
+                raise ValueError("SourceDummyArgument payload disagrees with its source tokens")
+            pending.append((value.value, inherited_guard))
+        elif isinstance(value, SourceFieldValueChoice):
+            if value.node_id in node_map:
+                raise ValueError("SourceFieldValueChoice NodeID collides with a SourceNode")
+            if value.node_id.origin != value.origin:
+                raise ValueError("SourceFieldValueChoice identity disagrees with its origin")
+            if value.node_id.structural_path != source_field_value_choice_path(
+                    value.continuation_key, value.source_guard):
+                raise ValueError("SourceFieldValueChoice identity disagrees with its key")
+            arm_ids = tuple(alternative.arm_id for alternative in value.alternatives)
+            if len(arm_ids) != len(set(arm_ids)):
+                raise ValueError("SourceFieldValueChoice repeats an alternative identity")
+            guards = tuple(alternative.guard for alternative in value.alternatives)
+            if not guards:
+                raise ValueError("SourceFieldValueChoice has no source alternatives")
+            pairwise_disjoint = all(
+                arena.disjoint(guards[left], guards[right]) is Proof.YES
+                for left in range(len(guards))
+                for right in range(left + 1, len(guards)))
+            if not pairwise_disjoint:
                 raise ValueError(
-                    "SourceGuardedOrdinal terms overlap within a source choice")
-    elif isinstance(value, SourceActual):
-        if value.value.expression_node not in node_map:
-            raise ValueError("SourceActual references a missing expression node")
-        expression_origin = node_map[value.value.expression_node].origin
-        if isinstance(value.value, ExpressionActual) and value.actual_id.origin != expression_origin:
-            raise ValueError("expression actual identity disagrees with its expression origin")
-        if isinstance(value.value, PercentValueActual) \
-                and value.actual_id.origin != value.value.introducer_origin:
-            raise ValueError("%VAL actual identity disagrees with its introducer origin")
-        if value.source_ordinal < 0:
-            raise ValueError("SourceActual source ordinal must be nonnegative")
-    elif isinstance(value, SourceUnitBodySyntax):
-        category_items = (value.specification_items + value.execution_items
-                          + value.contained_units + value.source_directives)
-        if len(category_items) != len(set(category_items)):
-            raise ValueError("SourceUnitBody child appears in more than one phase")
-        if len(value.source_order) != len(set(item.child for item in value.source_order)):
-            raise ValueError("SourceUnitBody source order duplicates a child")
-        guarded_items = {item.child for item in value.source_order
-                         if item.phase is SourceUnitBodyPhase.GUARDED}
-        if len(value.source_order) != len(category_items) + len(guarded_items):
-            raise ValueError("SourceUnitBody source order does not cover every child")
-        if {item.child for item in value.source_order} != (
-                set(category_items) | guarded_items):
-            raise ValueError("SourceUnitBody source order disagrees with phase lists")
-        phase_members = {
-            SourceUnitBodyPhase.SPECIFICATION: set(value.specification_items),
-            SourceUnitBodyPhase.EXECUTION: set(value.execution_items),
-            SourceUnitBodyPhase.CONTAINED_UNIT: set(value.contained_units),
-            SourceUnitBodyPhase.SOURCE_DIRECTIVE: set(value.source_directives),
-        }
-        for ordered in value.source_order:
-            if ordered.phase is SourceUnitBodyPhase.GUARDED:
-                if not isinstance(ordered.child, SourceChoice):
-                    raise ValueError("guarded body phase requires SourceChoice")
-                if len(ordered.alternative_phases) != len(ordered.child.alternatives):
-                    raise ValueError("guarded body phases do not cover each choice arm")
-                for alternative, phase in zip(
-                        ordered.child.alternatives, ordered.alternative_phases):
-                    if alternative.guard != phase.guard:
-                        raise ValueError("guarded body phase guard differs from choice arm")
-                    if len(alternative.items) != len(phase.item_phases):
-                        raise ValueError("guarded body phase does not cover arm item order")
-                    for arm_item, recorded_phase in zip(
-                            alternative.items, phase.item_phases):
-                        if not isinstance(arm_item, (SourceChild, SourceChoice)):
-                            raise ValueError(
-                                "guarded body alternative contains a non-root item")
-                        actual_phase = _unit_body_phase_for_root(arm_item, node_map)
-                        if recorded_phase is not actual_phase:
-                            raise ValueError(
-                                "guarded body phase does not match syntax item")
-                if ordered.child in category_items:
-                    raise ValueError("guarded SourceChoice duplicated in a phase list")
-            else:
-                if ordered.alternative_phases:
-                    raise ValueError("ordinary body item has guarded phase alternatives")
-                if ordered.child not in phase_members[ordered.phase]:
-                    raise ValueError("SourceUnitBody item phase disagrees with its owner list")
-            _validate_root_syntax_item(ordered.child, node_map)
+                    "SourceFieldValueChoice guards are not proven disjoint")
+            coverage = arena.or_(*guards)
+            if not _same_guard(arena, value.source_guard, coverage):
+                raise ValueError(
+                    "SourceFieldValueChoice arms do not cover its source guard")
+            if any(arena.implies(guard, value.source_guard) is not Proof.YES
+                   for guard in guards):
+                raise ValueError(
+                    "SourceFieldValueChoice arm escapes its source guard")
+            if arena.satisfiable(value.source_guard) is Proof.NO:
+                raise ValueError("SourceFieldValueChoice source guard is impossible")
+            arm_origins = tuple(
+                arm_id.conditional_origin if isinstance(arm_id, ArmID)
+                else arm_id.invocation_origin
+                if isinstance(arm_id, MacroExpansionArmID) else None
+                for arm_id in arm_ids)
+            if any(origin != arm_origins[0] for origin in arm_origins):
+                raise ValueError("SourceFieldValueChoice arms have mixed source owners")
+            for alternative in value.alternatives:
+                if (alternative.source_tokens
+                        and alternative.origin != alternative.source_tokens[0].origin
+                        and alternative.origin not in
+                        _leading_field_choice_origins(alternative.value)):
+                    raise ValueError("field-value arm origin differs from its first token")
+                if arena.satisfiable(alternative.guard) is Proof.NO:
+                    raise ValueError("SourceFieldValueChoice contains an impossible guard")
+                if isinstance(alternative.diagnostic, SourceSyntaxDiagnostic):
+                    if not isinstance(alternative.value, NoSourceValue):
+                        raise ValueError(
+                            "diagnostic field-choice arm must have NoSourceValue payload")
+                elif isinstance(alternative.diagnostic, NoSourceDiagnostic):
+                    if isinstance(alternative.value, NoSourceValue):
+                        raise ValueError(
+                            "NoSourceDiagnostic field-choice arm must have parsed payload")
+                else:
+                    raise ValueError("field-choice arm has an invalid diagnostic tag")
+            pending.extend((alternative.value, alternative.guard)
+                           for alternative in reversed(value.alternatives))
+        elif isinstance(value, SourceGuardedOrdinal):
+            if value.base < 1:
+                raise ValueError("SourceGuardedOrdinal base must be positive")
+            by_choice: dict[tuple[str | int, ...], list[GuardID]] = {}
+            for term in value.increments:
+                if not term.source_choice_key or term.increment <= 0:
+                    raise ValueError("SourceGuardedOrdinal has an invalid increment")
+                if arena.satisfiable(term.guard) is Proof.NO:
+                    raise ValueError("SourceGuardedOrdinal term guard is impossible")
+                by_choice.setdefault(term.source_choice_key, []).append(term.guard)
+            for term_guards in by_choice.values():
+                if any(arena.disjoint(term_guards[left], term_guards[right]) is not Proof.YES
+                       for left in range(len(term_guards))
+                       for right in range(left + 1, len(term_guards))):
+                    raise ValueError(
+                        "SourceGuardedOrdinal terms overlap within a source choice")
+        elif isinstance(value, SourceActual):
+            if value.value.expression_node not in node_map:
+                raise ValueError("SourceActual references a missing expression node")
+            expression_origin = node_map[value.value.expression_node].origin
+            if isinstance(value.value, ExpressionActual) and value.actual_id.origin != expression_origin:
+                raise ValueError("expression actual identity disagrees with its expression origin")
+            if isinstance(value.value, PercentValueActual) \
+                    and value.actual_id.origin != value.value.introducer_origin:
+                raise ValueError("%VAL actual identity disagrees with its introducer origin")
+            if value.source_ordinal < 0:
+                raise ValueError("SourceActual source ordinal must be nonnegative")
+        elif isinstance(value, SourceUnitBodySyntax):
+            category_items = (value.specification_items + value.execution_items
+                              + value.contained_units + value.source_directives)
+            if len(category_items) != len(set(category_items)):
+                raise ValueError("SourceUnitBody child appears in more than one phase")
+            if len(value.source_order) != len(set(item.child for item in value.source_order)):
+                raise ValueError("SourceUnitBody source order duplicates a child")
+            guarded_items = {item.child for item in value.source_order
+                             if item.phase is SourceUnitBodyPhase.GUARDED}
+            if len(value.source_order) != len(category_items) + len(guarded_items):
+                raise ValueError("SourceUnitBody source order does not cover every child")
+            if {item.child for item in value.source_order} != (
+                    set(category_items) | guarded_items):
+                raise ValueError("SourceUnitBody source order disagrees with phase lists")
+            phase_members = {
+                SourceUnitBodyPhase.SPECIFICATION: set(value.specification_items),
+                SourceUnitBodyPhase.EXECUTION: set(value.execution_items),
+                SourceUnitBodyPhase.CONTAINED_UNIT: set(value.contained_units),
+                SourceUnitBodyPhase.SOURCE_DIRECTIVE: set(value.source_directives),
+            }
+            for ordered in value.source_order:
+                if ordered.phase is SourceUnitBodyPhase.GUARDED:
+                    if not isinstance(ordered.child, SourceChoice):
+                        raise ValueError("guarded body phase requires SourceChoice")
+                    if len(ordered.alternative_phases) != len(ordered.child.alternatives):
+                        raise ValueError("guarded body phases do not cover each choice arm")
+                    for alternative, phase in zip(
+                            ordered.child.alternatives, ordered.alternative_phases):
+                        if alternative.guard != phase.guard:
+                            raise ValueError("guarded body phase guard differs from choice arm")
+                        if len(alternative.items) != len(phase.item_phases):
+                            raise ValueError("guarded body phase does not cover arm item order")
+                        for arm_item, recorded_phase in zip(
+                                alternative.items, phase.item_phases):
+                            if not isinstance(arm_item, (SourceChild, SourceChoice)):
+                                raise ValueError(
+                                    "guarded body alternative contains a non-root item")
+                            actual_phase = _unit_body_phase_for_root(arm_item, node_map)
+                            if recorded_phase is not actual_phase:
+                                raise ValueError(
+                                    "guarded body phase does not match syntax item")
+                    if ordered.child in category_items:
+                        raise ValueError("guarded SourceChoice duplicated in a phase list")
+                else:
+                    if ordered.alternative_phases:
+                        raise ValueError("ordinary body item has guarded phase alternatives")
+                    if ordered.child not in phase_members[ordered.phase]:
+                        raise ValueError("SourceUnitBody item phase disagrees with its owner list")
+                _validate_root_syntax_item(ordered.child, node_map)
 
 
 def _leading_field_choice_origins(value: SourceSyntaxValue) -> set[OriginID]:
@@ -3055,76 +3565,86 @@ def _leading_field_choice_origins(value: SourceSyntaxValue) -> set[OriginID]:
 
 def _validate_root_syntax_item(item: SourceRootItem,
                                node_map: dict[NodeID, SourceNode]) -> None:
-    if isinstance(item, SourceChild):
-        if item.node_id not in node_map:
-            raise ValueError("SourceUnitBody references a missing child node")
-    elif isinstance(item, SourceChoice):
-        for alternative in item.alternatives:
-            for child in alternative.items:
-                if not isinstance(child, (SourceChild, SourceChoice)):
-                    raise ValueError("SourceUnitBody choice contains a non-root syntax item")
-                _validate_root_syntax_item(child, node_map)
+    pending: list[SourceRootItem] = [item]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, SourceChild):
+            if current.node_id not in node_map:
+                raise ValueError("SourceUnitBody references a missing child node")
+        elif isinstance(current, SourceChoice):
+            for alternative in reversed(current.alternatives):
+                for child in reversed(alternative.items):
+                    if not isinstance(child, (SourceChild, SourceChoice)):
+                        raise ValueError("SourceUnitBody choice contains a non-root syntax item")
+                    pending.append(child)
 
 
 def _source_actual_ids(value: SourceSyntaxValue,
                        node_map: Mapping[NodeID, SourceNode],
                        visited_nodes: set[NodeID]) -> list[NodeID]:
-    if isinstance(value, SourceActual):
-        return [value.actual_id]
-    if isinstance(value, SourceChild):
-        if value.node_id in visited_nodes:
-            return []
-        visited_nodes.add(value.node_id)
-        node = node_map.get(value.node_id)
-        if node is None:
-            return []
-        return [node_id for field in node.fields for item in field.items
-                for node_id in _source_actual_ids(item, node_map, visited_nodes)]
-    if isinstance(value, SourceChoice):
-        return [node_id for alternative in value.alternatives
-                for child in alternative.items
-                if isinstance(child, (SourceChild, SourceChoice))
-                for node_id in _source_actual_ids(child, node_map, visited_nodes)]
-    if isinstance(value, SourceSequenceValue):
-        return [node_id for item in value.items
-                for node_id in _source_actual_ids(item, node_map, visited_nodes)]
-    if isinstance(value, SourceMappingValue):
-        return [node_id for entry in value.entries
-                for node_id in _source_actual_ids(entry.value, node_map, visited_nodes)]
-    if isinstance(value, SourceDummyArgument):
-        return _source_actual_ids(value.value, node_map, visited_nodes)
-    if isinstance(value, SourceFieldValueChoice):
-        return [node_id for alternative in value.alternatives
-                for node_id in _source_actual_ids(
-                    alternative.value, node_map, visited_nodes)]
-    if isinstance(value, SourceUnitBodySyntax):
-        return [node_id for ordered in value.source_order
-                for node_id in _source_actual_ids(
-                    ordered.child, node_map, visited_nodes)]
-    return []
+    found: list[NodeID] = []
+    pending: list[SourceSyntaxValue] = [value]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, SourceActual):
+            found.append(current.actual_id)
+        elif isinstance(current, SourceChild):
+            if current.node_id in visited_nodes:
+                continue
+            visited_nodes.add(current.node_id)
+            node = node_map.get(current.node_id)
+            if node is None:
+                continue
+            for field in reversed(node.fields):
+                pending.extend(reversed(field.items))
+        elif isinstance(current, SourceChoice):
+            for alternative in reversed(current.alternatives):
+                for child in reversed(alternative.items):
+                    if isinstance(child, (SourceChild, SourceChoice)):
+                        pending.append(child)
+        elif isinstance(current, SourceSequenceValue):
+            pending.extend(reversed(current.items))
+        elif isinstance(current, SourceMappingValue):
+            for entry in reversed(current.entries):
+                pending.append(entry.value)
+        elif isinstance(current, SourceDummyArgument):
+            pending.append(current.value)
+        elif isinstance(current, SourceFieldValueChoice):
+            for alternative in reversed(current.alternatives):
+                pending.append(alternative.value)
+        elif isinstance(current, SourceUnitBodySyntax):
+            for ordered in reversed(current.source_order):
+                pending.append(ordered.child)
+    return found
 
 
 def _source_field_identity_ids(value: SourceSyntaxValue) -> list[NodeID]:
-    if isinstance(value, (SourceDummyArgument, SourceFieldValueChoice)):
-        identity = value.node_id
-        if isinstance(value, SourceDummyArgument):
-            nested = _source_field_identity_ids(value.value)
-        else:
-            nested = [node_id for alternative in value.alternatives
-                      for node_id in _source_field_identity_ids(alternative.value)]
-        return [identity, *nested]
-    if isinstance(value, SourceSequenceValue):
-        return [node_id for item in value.items
-                for node_id in _source_field_identity_ids(item)]
-    if isinstance(value, SourceMappingValue):
-        return [node_id for entry in value.entries
-                for node_id in _source_field_identity_ids(entry.value)]
-    if isinstance(value, SourceTypeSelectorSyntax):
-        return [*_source_field_identity_ids(value.syntax),
-                *_source_field_identity_ids(value.expression)]
-    if isinstance(value, SourceTypeSelectorSiteSyntax):
-        return _source_field_identity_ids(value.selector)
-    return []
+    found: list[NodeID] = []
+    pending: list[SourceSyntaxValue] = [value]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, SourceTypeParameterSyntax):
+            found.append(current.node_id)
+            pending.append(current.value)
+            pending.append(current.keyword_clause)
+        elif isinstance(current, SourceDummyArgument):
+            found.append(current.node_id)
+            pending.append(current.value)
+        elif isinstance(current, SourceFieldValueChoice):
+            found.append(current.node_id)
+            for alternative in reversed(current.alternatives):
+                pending.append(alternative.value)
+        elif isinstance(current, SourceSequenceValue):
+            pending.extend(reversed(current.items))
+        elif isinstance(current, SourceMappingValue):
+            for entry in reversed(current.entries):
+                pending.append(entry.value)
+        elif isinstance(current, SourceTypeSelectorSyntax):
+            pending.append(current.expression)
+            pending.append(current.syntax)
+        elif isinstance(current, SourceTypeSelectorSiteSyntax):
+            pending.append(current.selector)
+    return found
 
 
 def source_program_to_data(program: SourceProgram) -> dict[str, object]:

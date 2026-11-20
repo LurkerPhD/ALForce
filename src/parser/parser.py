@@ -34,6 +34,7 @@ from src.ast_nodes import (
 from src.parser._expr_mixin import (
     _ExprMixin, NativeExpressionSlot, NativeTypeSelectorSlot,
 )
+from src.parser.errors import ParseError as ParseError
 from src.parser.production_cursor import (
     AstOnlyTokenInput, BranchCursor, CanonicalTokenChoice, ProductionCursor, ReadToken,
 )
@@ -186,13 +187,6 @@ def char_token_value(token_text: str) -> str:
         quote = s[0]
         return s[1:-1].replace(quote * 2, quote)
     return s
-
-
-class ParseError(Exception):
-    def __init__(self, msg: str, token: Optional[Token] = None) -> None:
-        if token:
-            msg = f"{msg} at line {token.line}, col {token.col}: '{token.value}'"
-        super().__init__(msg)
 
 
 class FortranParser(_ExprMixin):

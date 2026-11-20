@@ -12,6 +12,7 @@ from typing import cast
 from src.hir.semantic_values import GuardID
 from src.hir.source_model import SourceChoice, SourceSyntaxClass, SourceToken
 from src.lexer.lexer import TokenKind, is_defined_operator
+from src.parser.errors import ParseError
 from src.parser.production_cursor import (
     BranchCursor, CanonicalSourceInput, CanonicalTokenChoice, ReadToken,
 )
@@ -27,6 +28,8 @@ from src.parser.production_machine import (
     ExpressionListPhase,
     TypeSpecFrame,
     TypeSpecPhase,
+    TypeParameterKeywordFrame,
+    TypeParameterKeywordPhase,
     LengthValueFrame,
     LengthValuePhase,
     LiteralFrame,
@@ -68,6 +71,9 @@ from src.parser.production_values import (
     SyntaxChoice,
     SyntaxScalar,
     SyntaxSequence,
+    SyntaxTypeParameter,
+    SyntaxTypeParameterKeyword,
+    SyntaxMissingTypeParameterValue,
     SelectorProductionResult,
     SelectorResultKind,
 )
@@ -127,6 +133,8 @@ class ExpressionKernel:
             return self._step_character_length(machine, item, frame)
         if type(frame) is ExpressionListFrame:
             return self._step_expression_list(machine, item, frame)
+        if type(frame) is TypeParameterKeywordFrame:
+            return self._step_type_parameter_keyword(item, frame)
         if type(frame) is TypeSpecFrame:
             return self._step_type_spec(machine, item, frame)
         raise TypeError("expression kernel received an unregistered frame")
@@ -257,11 +265,14 @@ class ExpressionKernel:
         item: MachineWorkItem,
         frame: LengthValueFrame,
     ) -> ProductionEffect:
+        derived_parameter = frame.identity.call_site is CallSiteID.DERIVED_TYPE_PARAMETER_VALUE
         if frame.phase is LengthValuePhase.ENTER:
             if frame.marker is not None:
                 if (item.last_token is not None
                         and _read_matches_syntax_token(item.last_token, frame.marker)):
                     marker = frame.marker
+                    if derived_parameter:
+                        return ReturnValueEffect(marker)
                     return ReturnValueEffect(SelectorProductionResult(
                         SelectorResultKind.LENGTH_VALUE,
                         SyntaxSequence((marker,)), SyntaxAbsent()))
@@ -270,11 +281,21 @@ class ExpressionKernel:
             if isinstance(observation, CanonicalTokenChoice):
                 return ReadTokenEffect(consume=False)
             if observation is None:
+                if derived_parameter:
+                    return ReturnValueEffect(SyntaxAbsent())
                 return ReturnValueEffect(SelectorProductionResult(
                     SelectorResultKind.LENGTH_VALUE,
                     SyntaxAbsent(), SyntaxAbsent()))
+            if derived_parameter and observation.value in (")", ","):
+                if not observation.is_canonical:
+                    raise ParseError("Derived type parameter list contains an empty item", observation)
+                return ReturnValueEffect(SyntaxMissingTypeParameterValue(
+                    SyntaxTokenValue.from_read_token(observation)))
             if ((observation.kind is TokenKind.OPERATOR and observation.value == "*")
                     or (observation.kind is TokenKind.DELIMITER and observation.value == ":")):
+                if derived_parameter and not observation.is_canonical:
+                    raise ParseError(
+                        "Invalid array-constructor type parameter", observation)
                 marker = SyntaxTokenValue.from_read_token(observation)
                 return ContinueProductionEffect(replace(frame, marker=marker))
             return _call_expression(
@@ -288,9 +309,54 @@ class ExpressionKernel:
             if item.last_return.return_port is not ReturnPortID.SELECTOR_VALUE:
                 raise ValueError("length expression returned through the wrong port")
             expression = _syntax_return(item.last_return.value)
+            if derived_parameter:
+                return ReturnValueEffect(expression)
             return ReturnValueEffect(SelectorProductionResult(
                 SelectorResultKind.LENGTH_VALUE, expression, expression))
         raise NotImplementedError(f"length-value phase {frame.phase.value} is not migrated")
+
+    def _step_type_parameter_keyword(
+        self, item: MachineWorkItem, frame: TypeParameterKeywordFrame,
+    ) -> ProductionEffect:
+        observation = item.cursor.peek()
+        if frame.phase is TypeParameterKeywordPhase.ENTER:
+            if isinstance(observation, CanonicalTokenChoice):
+                return ReadTokenEffect(consume=False)
+            if not isinstance(observation, ReadToken):
+                raise ValueError("derived type parameter list is incomplete")
+            if observation.value in (")", ","):
+                if not observation.is_canonical:
+                    raise ParseError("Derived type parameter list contains an empty item", observation)
+                return ReturnValueEffect(SyntaxSequence(()))
+            if observation.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                lookahead = next((result for result in item.lookahead_results
+                                  if result.lookahead is LookaheadID.NAME_FOLLOWED_BY_EQUALS), None)
+                if lookahead is None:
+                    return ScanLookaheadEffect(LookaheadID.NAME_FOLLOWED_BY_EQUALS)
+                if lookahead.value is True:
+                    return ContinueProductionEffect(replace(
+                        frame, phase=TypeParameterKeywordPhase.NAME,
+                        name=SyntaxNameSyntax(SyntaxTokenValue.from_read_token(observation))))
+            return ReturnValueEffect(SyntaxSequence(()))
+        if frame.phase is TypeParameterKeywordPhase.NAME:
+            if frame.name is None:
+                raise ValueError("type parameter keyword lost its name")
+            if item.last_token is None or not _read_matches_syntax_token(item.last_token, frame.name.token):
+                return ReadTokenEffect(consume=True)
+            return ContinueProductionEffect(replace(frame, phase=TypeParameterKeywordPhase.EQUALS))
+        if frame.phase is TypeParameterKeywordPhase.EQUALS:
+            if isinstance(observation, CanonicalTokenChoice):
+                return ReadTokenEffect(consume=False)
+            if not isinstance(observation, ReadToken) or observation.value != "=":
+                raise ValueError("type parameter keyword has no equals token")
+            return ContinueProductionEffect(replace(
+                frame, phase=TypeParameterKeywordPhase.FINISH,
+                equals=SyntaxTokenValue.from_read_token(observation)))
+        if frame.name is None or frame.equals is None:
+            raise ValueError("type parameter keyword is incomplete")
+        if item.last_token is None or not _read_matches_syntax_token(item.last_token, frame.equals):
+            return ReadTokenEffect(consume=True)
+        return ReturnValueEffect(SyntaxSequence((SyntaxTypeParameterKeyword(frame.name, frame.equals),)))
 
     def _step_type_spec(
         self,
@@ -299,6 +365,71 @@ class ExpressionKernel:
         frame: TypeSpecFrame,
     ) -> ProductionEffect:
         """Read the R702 type-spec prefix used by an array constructor."""
+        observation = item.cursor.peek()
+        if frame.phase in (TypeSpecPhase.PARAM_OPEN, TypeSpecPhase.PARAM_WAIT_COMMA,
+                           TypeSpecPhase.PARAM_WAIT_CLOSE):
+            token = frame.parameter_items[-1]
+            if (not isinstance(token, SyntaxTokenValue) or item.last_token is None
+                    or not _read_matches_syntax_token(item.last_token, token)):
+                if not isinstance(observation, ReadToken):
+                    raise ValueError("type parameter punctuation was not consumed")
+                return ReadTokenEffect(consume=True)
+            phase = (TypeSpecPhase.ENTER if frame.phase is TypeSpecPhase.PARAM_WAIT_CLOSE
+                     else TypeSpecPhase.PARAM_ITEM)
+            return ContinueProductionEffect(replace(frame, phase=phase))
+        if frame.phase is TypeSpecPhase.PARAM_ITEM:
+            identity = machine.child_identity_at_cursor(
+                item, ProductionID.PARSE_TYPE_PARAMETER_KEYWORD,
+                CallSiteID.DERIVED_TYPE_PARAMETER_KEYWORD)
+            return CallProductionEffect(
+                TypeParameterKeywordFrame(identity, TypeParameterKeywordPhase.ENTER),
+                identity.return_port, replace(frame, phase=TypeSpecPhase.PARAM_WAIT_KEYWORD))
+        if frame.phase is TypeSpecPhase.PARAM_WAIT_KEYWORD:
+            if item.last_return is None or item.last_return.return_port is not ReturnPortID.SELECTOR_VALUE:
+                raise ValueError("type parameter keyword returned through the wrong port")
+            clause = _syntax_return(item.last_return.value)
+            if isinstance(clause, SyntaxSequence):
+                if len(clause.items) > 1:
+                    raise ValueError("type parameter keyword has too many elements")
+                clause = clause.items[0] if clause.items else SyntaxAbsent()
+            if not isinstance(clause, (SyntaxTypeParameterKeyword, SyntaxAbsent, SyntaxChoice)):
+                raise TypeError("type parameter keyword returned invalid syntax")
+            return ContinueProductionEffect(replace(
+                frame, phase=TypeSpecPhase.PARAM_VALUE_READY, parameter_clause=clause))
+        if frame.phase is TypeSpecPhase.PARAM_VALUE_READY:
+            if isinstance(observation, CanonicalTokenChoice):
+                return ReadTokenEffect(consume=False)
+            if not isinstance(observation, ReadToken):
+                raise ValueError("type parameter value is missing")
+            identity = machine.child_identity(
+                item, ProductionID.PARSE_LEN_VALUE,
+                CallSiteID.DERIVED_TYPE_PARAMETER_VALUE, observation)
+            return CallProductionEffect(
+                LengthValueFrame(identity, LengthValuePhase.ENTER), identity.return_port,
+                replace(frame, phase=TypeSpecPhase.PARAM_WAIT_EXPRESSION))
+        if frame.phase is TypeSpecPhase.PARAM_WAIT_EXPRESSION:
+            if item.last_return is None or item.last_return.return_port is not ReturnPortID.SELECTOR_VALUE:
+                raise ValueError("type parameter expression returned through the wrong port")
+            value = _syntax_return(item.last_return.value)
+            if isinstance(value, SyntaxAbsent):
+                raise ValueError("type parameter expression is missing")
+            keyword = frame.parameter_clause
+            if not isinstance(keyword, (SyntaxTypeParameterKeyword, SyntaxAbsent, SyntaxChoice)):
+                raise ValueError("type parameter keyword clause is missing")
+            return ContinueProductionEffect(replace(
+                frame, phase=TypeSpecPhase.PARAM_SEPARATOR,
+                parameter_items=(*frame.parameter_items, SyntaxTypeParameter(keyword, value)),
+                parameter_clause=None, parameter_keyword=None, parameter_equals=None))
+        if frame.phase is TypeSpecPhase.PARAM_SEPARATOR:
+            if isinstance(observation, CanonicalTokenChoice):
+                return ReadTokenEffect(consume=False)
+            if not isinstance(observation, ReadToken) or observation.value not in (",", ")"):
+                raise ValueError("type parameter requires a comma or closing parenthesis")
+            return ContinueProductionEffect(replace(
+                frame, phase=(TypeSpecPhase.PARAM_WAIT_COMMA if observation.value == ","
+                              else TypeSpecPhase.PARAM_WAIT_CLOSE),
+                parameter_items=(*frame.parameter_items,
+                                 SyntaxTokenValue.from_read_token(observation))))
         if frame.phase is TypeSpecPhase.WAIT_SELECTOR:
             if item.last_return is None:
                 return ReadTokenEffect(consume=False)
@@ -315,19 +446,31 @@ class ExpressionKernel:
                 type_tokens = tokens[:-1]
                 if not type_tokens:
                     return ReturnValueEffect(SyntaxAbsent())
-                return ReturnValueEffect(_array_constructor_type_spec(type_tokens, frame.selector))
+                return ReturnValueEffect(_array_constructor_type_spec(
+                    type_tokens, frame.selector, frame.parameter_items))
             if token.value == "::":
                 if not tokens:
                     return ReturnValueEffect(SyntaxAbsent())
-                return ReturnValueEffect(_array_constructor_type_spec(tokens, frame.selector))
+                return ReturnValueEffect(_array_constructor_type_spec(
+                    tokens, frame.selector, frame.parameter_items))
             tokens = (*tokens, token)
             return ContinueProductionEffect(replace(frame, base_tokens=tokens))
 
-        observation = item.cursor.peek()
         if isinstance(observation, CanonicalTokenChoice):
             return ReadTokenEffect(consume=False)
         if observation is None or observation.kind is TokenKind.EOF:
             return ReturnValueEffect(SyntaxAbsent())
+        intrinsic_names = {"INTEGER", "REAL", "COMPLEX", "LOGICAL", "CHARACTER",
+                           "DOUBLE", "TYPE", "CLASS"}
+        is_derived_prefix = (
+            len(tokens) == 1 and tokens[0].value.upper() not in intrinsic_names
+            or len(tokens) == 3 and tokens[0].value.upper() in ("TYPE", "CLASS")
+            and tokens[1].value == "(" and tokens[2].value.isidentifier())
+        if (not frame.parameter_items and is_derived_prefix
+                and observation.kind is TokenKind.DELIMITER and observation.value == "("):
+            return ContinueProductionEffect(replace(
+                frame, phase=TypeSpecPhase.PARAM_OPEN,
+                parameter_items=(SyntaxTokenValue.from_read_token(observation),)))
         if (frame.selector is None and len(tokens) == 1
                 and tokens[0].value.upper() in
                 ("INTEGER", "REAL", "COMPLEX", "LOGICAL", "CHARACTER")
@@ -2871,12 +3014,15 @@ def _node(
     tokens: tuple[SyntaxTokenValue, ...] = (),
 ) -> SyntaxNode:
     source_tokens: list[SourceToken] = []
+    seen_ids: set[int] = set()
     pending = list(reversed(children))
     while pending:
         child = pending.pop()
         if type(child) is SyntaxNode:
             for source_token in child.source_tokens:
-                if all(source_token is not existing for existing in source_tokens):
+                token_id = id(source_token)
+                if token_id not in seen_ids:
+                    seen_ids.add(token_id)
                     source_tokens.append(source_token)
         elif type(child) is SyntaxSequence:
             pending.extend(reversed(child.items))
@@ -2885,12 +3031,15 @@ def _node(
                 pending.append(actual.expression)
                 if isinstance(actual.keyword, SyntaxNameSyntax):
                     for source_slice in actual.keyword.token.source_slices:
-                        if all(source_slice.token is not existing
-                               for existing in source_tokens):
+                        token_id = id(source_slice.token)
+                        if token_id not in seen_ids:
+                            seen_ids.add(token_id)
                             source_tokens.append(source_slice.token)
     for token in tokens:
         for part in token.source_slices:
-            if all(part.token is not existing for existing in source_tokens):
+            token_id = id(part.token)
+            if token_id not in seen_ids:
+                seen_ids.add(token_id)
                 source_tokens.append(part.token)
     return SyntaxNode(syntax_class, fields, tuple(source_tokens))
 
@@ -2912,6 +3061,7 @@ def _member_access(
 def _array_constructor_type_spec(
     tokens: tuple[SyntaxTokenValue, ...],
     selector: SelectorProductionResult | SyntaxChoice | None,
+    parameter_items: tuple[SyntaxBuildValue, ...] = (),
 ) -> SyntaxNode:
     """Build the intrinsic/derived type-spec value preceding an ac-spec."""
     if not tokens:
@@ -2964,13 +3114,19 @@ def _array_constructor_type_spec(
         SyntaxField("kind", SyntaxScalar(kind)),
         SyntaxField("kind_name", SyntaxScalar(kind_name)),
     )
+    if base.startswith("TYPE(") and base.endswith(")"):
+        name_token = tokens[2] if tokens[0].value.upper() in ("TYPE", "CLASS") else tokens[0]
+        fields = (*fields, SyntaxField("derived_name", SyntaxNameSyntax(name_token)))
+        if parameter_items:
+            fields = (*fields, SyntaxField("type_parameters", SyntaxSequence(parameter_items)))
     if isinstance(selector, SelectorProductionResult):
         key = ("length_selector" if selector.selector is SelectorResultKind.CHARACTER_LENGTH
                else "kind_selector")
         fields = (*fields, SyntaxField(key, selector))
     elif selector is not None:
         raise ValueError("array type-spec selector must retain its typed production result")
-    return _node(SourceSyntaxClass.DECLARATION, fields, tokens=tokens)
+    return replace(_node(SourceSyntaxClass.DECLARATION, fields, tokens=tokens),
+                   projection_source_file=tokens[0].source_file)
 
 
 def _inside_array_constructor_item(
@@ -3136,15 +3292,19 @@ def _parenthesized(
     else:
         fields[marker_index] = marker
     source_tokens = list(value.source_tokens)
+    seen_ids = {id(token) for token in source_tokens}
     for token in (introducer, closing):
         if token is not None:
             for part in token.source_slices:
-                if all(part.token is not existing for existing in source_tokens):
+                token_id = id(part.token)
+                if token_id not in seen_ids:
+                    seen_ids.add(token_id)
                     source_tokens.append(part.token)
     return SyntaxNode(
         value.syntax_class,
         tuple(fields),
         tuple(source_tokens),
+        value.projection_source_file,
     )
 
 

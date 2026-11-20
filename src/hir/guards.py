@@ -450,11 +450,15 @@ class GuardArena:
                 Proof.UNKNOWN: Proof.UNKNOWN}[counterexample]
 
     def disjoint(self, left: GuardID, right: GuardID) -> Proof:
+        if left == self.not_(right):
+            return Proof.YES
         return {Proof.YES: Proof.NO, Proof.NO: Proof.YES,
                 Proof.UNKNOWN: Proof.UNKNOWN}[
                     self.satisfiable(self.and_(left, right))]
 
     def equivalent(self, left: GuardID, right: GuardID) -> Proof:
+        if left == right:
+            return Proof.YES
         left_right = self.implies(left, right)
         right_left = self.implies(right, left)
         if left_right is Proof.YES and right_left is Proof.YES:

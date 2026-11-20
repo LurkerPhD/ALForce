@@ -81,8 +81,11 @@ class SyntaxNode(SyntaxValue):
     syntax_class: SourceSyntaxClass
     fields: tuple[SyntaxField, ...]
     source_tokens: tuple[SourceToken, ...] = ()
+    projection_source_file: str = ""
 
     def __post_init__(self) -> None:
+        if type(self.projection_source_file) is not str:
+            raise TypeError("syntax projection source file must be text")
         if type(self.syntax_class) is not SourceSyntaxClass:
             raise TypeError("syntax node class must be a registered source syntax tag")
         if type(self.fields) is not tuple or type(self.source_tokens) is not tuple:
@@ -324,11 +327,51 @@ class SelectorProductionResult(SyntaxValue):
         _require_syntax_value(self.expression)
 
 
+@dataclass(frozen=True, slots=True)
+class SyntaxMissingTypeParameterValue(SyntaxValue):
+    """A missing value diagnosed at the following punctuation without consuming it."""
+
+    following: SyntaxTokenValue
+
+    def __post_init__(self) -> None:
+        if type(self.following) is not SyntaxTokenValue or self.following.value not in (")", ","):
+            raise ValueError("missing type parameter must identify its following delimiter")
+
+
+@dataclass(frozen=True, slots=True)
+class SyntaxTypeParameterKeyword(SyntaxValue):
+    """A type parameter's written keyword and its equals token."""
+
+    name: SyntaxNameSyntax
+    equals: SyntaxTokenValue
+
+    def __post_init__(self) -> None:
+        if type(self.name) is not SyntaxNameSyntax:
+            raise TypeError("type parameter keyword requires source name syntax")
+        if type(self.equals) is not SyntaxTokenValue or self.equals.value != "=":
+            raise ValueError("type parameter keyword requires its equals token")
+
+
+@dataclass(frozen=True, slots=True)
+class SyntaxTypeParameter(SyntaxValue):
+    """An ordered type parameter with an optional guarded keyword clause."""
+
+    keyword_clause: SyntaxTypeParameterKeyword | SyntaxAbsent | SyntaxChoice
+    value: "SyntaxBuildValue"
+
+    def __post_init__(self) -> None:
+        if type(self.keyword_clause) not in (
+                SyntaxTypeParameterKeyword, SyntaxAbsent, SyntaxChoice):
+            raise TypeError("type parameter keyword clause requires typed syntax")
+        _require_syntax_value(self.value)
+
+
 SyntaxBuildValue: TypeAlias = (
     SyntaxAbsent | SyntaxScalar | SyntaxSequence | SyntaxNode | SyntaxChoice
     | SyntaxTokenValue | SyntaxNameSyntax | NoKindSuffix | NumericKindSuffix
     | NamedKindSuffix | NumericCharacterKindPrefix | NamedCharacterKindPrefix
-    | SyntaxActualArgumentSequence
+    | SyntaxActualArgumentSequence | SyntaxTypeParameterKeyword | SyntaxTypeParameter
+    | SyntaxMissingTypeParameterValue
 )
 
 ProductionPortValue: TypeAlias = (
@@ -370,7 +413,8 @@ def _require_syntax_value(value: SyntaxBuildValue) -> None:
             SyntaxAbsent, SyntaxScalar, SyntaxSequence, SyntaxNode, SyntaxChoice,
             SyntaxTokenValue, SyntaxNameSyntax, NoKindSuffix, NumericKindSuffix,
             NamedKindSuffix, NumericCharacterKindPrefix, NamedCharacterKindPrefix,
-            SyntaxActualArgumentSequence):
+            SyntaxActualArgumentSequence, SyntaxTypeParameterKeyword, SyntaxTypeParameter,
+            SyntaxMissingTypeParameterValue):
         raise TypeError("unregistered syntax build value")
 
 
@@ -407,4 +451,4 @@ def replace_syntax_field(node: SyntaxNode, key: str, value: SyntaxBuildValue) ->
         raise ValueError(f"{node.syntax_class.value} has no syntax field {key!r}")
     return SyntaxNode(node.syntax_class, tuple(
         SyntaxField(field.key, value if field.key == key else field.value)
-        for field in node.fields), node.source_tokens)
+        for field in node.fields), node.source_tokens, node.projection_source_file)

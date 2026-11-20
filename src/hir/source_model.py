@@ -439,6 +439,7 @@ class SourceFieldName(Enum):
     PROC_RETURN_KIND_SELECTORS = "proc_return_kind_selectors"
     LENGTH_SELECTOR = "length_selector"
     DERIVED_NAME = "derived_name"
+    TYPE_PARAMETERS = "type_parameters"
     POLYMORPHIC = "polymorphic"
     PROCEDURES = "procedures"
     MODULE_NAME = "module_name"
@@ -836,6 +837,55 @@ class NoSourceValue:
     """Explicitly absent optional syntax payload."""
 
 
+@dataclass(frozen=True, slots=True)
+class SourceTypeParameterKeywordSyntax:
+    """The name and equals token written together on a type parameter."""
+
+    name: SourceNameSyntax
+    equals: SourceTokenSlice
+
+    def __post_init__(self) -> None:
+        if type(self.name) is not SourceNameSyntax:
+            raise TypeError("type parameter keyword requires source name syntax")
+        if type(self.equals) is not SourceTokenSlice or self.equals.spelling != "=":
+            raise ValueError("type parameter keyword requires its source equals token")
+
+
+@dataclass(frozen=True, slots=True)
+class SourceTypeParameterMarkerSyntax:
+    """An asterisk or colon retained with its array-constructor diagnostic."""
+
+    token: SourceTokenSlice
+    diagnostic: SourceSyntaxDiagnostic
+
+    def __post_init__(self) -> None:
+        if type(self.token) is not SourceTokenSlice or self.token.spelling not in ("*", ":"):
+            raise ValueError("type parameter marker must retain an asterisk or colon token")
+        if (type(self.diagnostic) is not SourceSyntaxDiagnostic
+                or self.diagnostic.origin != self.token.token.origin):
+            raise ValueError("type parameter marker diagnostic must identify its source token")
+
+
+@dataclass(frozen=True, slots=True)
+class SourceTypeParameterSyntax:
+    """One source-scoped type parameter and its guarded written value."""
+
+    node_id: NodeID
+    keyword_clause: SourceTypeParameterKeywordSyntax | SourceFieldValueChoice | NoSourceValue
+    value: SourceChild | SourceChoice | SourceFieldValueChoice | SourceTypeParameterMarkerSyntax
+    source_guard: GuardID
+
+    def __post_init__(self) -> None:
+        if type(self.node_id) is not NodeID or type(self.source_guard) is not GuardID:
+            raise TypeError("type parameter requires source-scoped identity and guard")
+        if type(self.keyword_clause) not in (
+                SourceTypeParameterKeywordSyntax, SourceFieldValueChoice, NoSourceValue):
+            raise TypeError("type parameter keyword clause must retain source syntax")
+        if type(self.value) not in (
+                SourceChild, SourceChoice, SourceFieldValueChoice, SourceTypeParameterMarkerSyntax):
+            raise TypeError("type parameter value must retain its source syntax")
+
+
 def _source_slice_spelling(slices: tuple[SourceTokenSlice, ...]) -> str:
     return "".join(part.spelling for part in slices)
 
@@ -889,7 +939,8 @@ SourceSyntaxValue = (
     | SourceActual | SourceUnitBodySyntax | SourceFieldValueChoice
     | SourceDummyArgument | SourceGuardedOrdinal | SourceNameSyntax
     | SourceLiteralKindSyntax | SourceTypeSelectorSyntax | SourceTokenSlice
-    | SourceTypeSelectorSiteSyntax
+    | SourceTypeSelectorSiteSyntax | SourceTypeParameterSyntax
+    | SourceTypeParameterKeywordSyntax | SourceTypeParameterMarkerSyntax
 )
 
 SourceRootItem = SourceChild | SourceChoice
@@ -1146,6 +1197,7 @@ SOURCE_NODE_REGISTRY = MappingProxyType({
         SourceFieldName.CATEGORY, SourceFieldName.KIND_VALUE,
         SourceFieldName.KIND_NAME, SourceFieldName.KIND_SELECTOR,
         SourceFieldName.LENGTH_SELECTOR, SourceFieldName.DERIVED_NAME,
+        SourceFieldName.TYPE_PARAMETERS,
         SourceFieldName.POLYMORPHIC, SourceFieldName.DIMENSION,
     ),
     SourceNodeKind.INTERFACE_BLOCK: (
@@ -1184,6 +1236,41 @@ SOURCE_EVENT_PAYLOAD_REGISTRY = frozenset({
     SourceMacroEnvironmentEvent,
     SourceIncludeEvent,
 })
+
+
+def _validate_type_parameter_sequence(sequence: SourceSequenceValue) -> None:
+    """Check every guarded list fragment without enumerating configurations."""
+    def advance(items: tuple[SourceSyntaxValue, ...], states: set[str]) -> set[str]:
+        current = states
+        for item in items:
+            if isinstance(item, SourceFieldValueChoice):
+                merged: set[str] = set()
+                for arm in item.alternatives:
+                    if not isinstance(arm.value, SourceSequenceValue):
+                        raise ValueError("type parameter list choice must contain sequence fragments")
+                    merged.update(advance(arm.value.items, current))
+                current = merged
+                continue
+            next_states: set[str] = set()
+            for state in current:
+                if isinstance(item, SourceTokenSlice):
+                    if state == "start" and item.spelling == "(":
+                        next_states.add("item")
+                    elif state == "separator" and item.spelling == ",":
+                        next_states.add("item")
+                    elif state == "separator" and item.spelling == ")":
+                        next_states.add("done")
+                    else:
+                        raise ValueError("type parameter punctuation is missing or out of order")
+                elif isinstance(item, SourceTypeParameterSyntax) and state == "item":
+                    next_states.add("separator")
+                else:
+                    raise ValueError("type parameter item is missing or out of order")
+            current = next_states
+        return current
+
+    if advance(sequence.items, {"start"}) != {"done"}:
+        raise ValueError("type parameter list is incomplete")
 
 
 def validate_source_node_schema(node: SourceNode) -> None:
@@ -1229,7 +1316,8 @@ def validate_source_node_schema(node: SourceNode) -> None:
             and node.syntax_class is SourceSyntaxClass.DECLARATION
             and node.node_id.structural_path[-1:] == ("type_spec",)
             and actual[:3] == ("var_type", "kind", "kind_name")):
-        if actual[3:] not in ((), ("kind_selector",), ("length_selector",)):
+        if actual[3:] not in ((), ("kind_selector",), ("length_selector",),
+                              ("derived_name",), ("derived_name", "type_parameters")):
             raise ValueError("native array-constructor type-spec has invalid selector fields")
         expected_values = (str, int, str)
         expected_names = (SourceFieldName.CATEGORY, SourceFieldName.KIND_VALUE,
@@ -1243,7 +1331,27 @@ def validate_source_node_schema(node: SourceNode) -> None:
                     or type(field.items[0].value) is not value_type):
                 raise ValueError(
                     "native array-constructor type-spec requires exact scalar fields")
-        if actual[3:]:
+        if actual[3:] and actual[3] == "derived_name":
+            name_field = node.fields[3]
+            category = node.fields[0].items[0]
+            assert isinstance(category, SourceScalarValue)
+            if (not isinstance(category.value, str)
+                    or not category.value.startswith("TYPE(")
+                    or not category.value.endswith(")")
+                    or name_field.name is not SourceFieldName.DERIVED_NAME
+                    or len(name_field.items) != 1
+                    or type(name_field.items[0]) is not SourceNameSyntax
+                    or category.value[5:-1].casefold()
+                    != name_field.items[0].spelling.casefold()):
+                raise ValueError("array-constructor derived type name disagrees with its category")
+            if len(node.fields) == 5:
+                parameters = node.fields[4]
+                if (parameters.name is not SourceFieldName.TYPE_PARAMETERS
+                        or len(parameters.items) != 1
+                        or type(parameters.items[0]) is not SourceSequenceValue):
+                    raise ValueError("derived type parameters require an ordered source sequence")
+                _validate_type_parameter_sequence(parameters.items[0])
+        elif actual[3:]:
             field = node.fields[3]
             selector_field_name, selector_kind = (
                 (SourceFieldName.KIND_SELECTOR, SourceTypeSelectorKind.TYPE_KIND)

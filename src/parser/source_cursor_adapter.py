@@ -89,10 +89,13 @@ def _adapt_fragment(
                 "source fragment does not have one exact inherited arm path")
     canonical_items: list[ReadToken | CanonicalTokenChoice] = []
     run: list[SourceToken] = []
+    logical_fragment = bool(source_arm_path)
 
     def flush() -> None:
         if run:
-            canonical_items.extend(_lex_run(tuple(run), dag, source_path, normalization))
+            canonical_items.extend(_lex_run(
+                tuple(run), dag, source_path, normalization,
+                logical_fragment=logical_fragment))
             run.clear()
 
     for item in source_items:
@@ -113,6 +116,7 @@ def _adapt_fragment(
             alternatives.append(CanonicalTokenAlternative(
                 source_arm.arm_id, source_arm.guard, arm_input))
         canonical_items.append(CanonicalTokenChoice(item, tuple(alternatives)))
+        logical_fragment = True
     flush()
     if include_eof:
         canonical_items.append(_eof_token(dag, source_path))
@@ -142,20 +146,32 @@ def _lex_run(
     dag: SourceTokenDAG,
     source_path: str,
     normalization: SourceNormalizationConfig,
+    *, logical_fragment: bool = False,
 ) -> tuple[ReadToken, ...]:
     mapped = _mapped_run(source_tokens)
+    padding = ""
+    if normalization.form is SourceForm.FIXED and logical_fragment:
+        first = next((index for index, char in enumerate(mapped.text)
+                      if char not in " \t"), None)
+        if (first is not None and first < 6 and mapped.text[first] not in "\r\n"
+                and mapped.character_sources[first][0].origin.source_span.start_column > 6):
+            # A DAG choice may split an already-normalized fixed-form logical
+            # line. Supply only the missing card prefix to the existing lexer;
+            # it is excluded from every returned source slice.
+            padding = "      "
+    lexer_text = padding + mapped.text
     lexer = FortranLexer(
-        mapped.text, source_path,
+        lexer_text, source_path,
         free_format=normalization.form is SourceForm.FREE)
     lexical_tokens = lexer.tokenize()
-    line_starts = _line_starts(mapped.text)
+    line_starts = _line_starts(lexer_text)
     result: list[ReadToken] = []
     previous_end = -1
     for token in lexical_tokens:
         if token.kind is TokenKind.EOF:
             continue
         offsets = _token_character_offsets(
-            token, mapped.text, line_starts,
+            token, lexer_text, line_starts,
             fixed_form=normalization.form is SourceForm.FIXED)
         if not offsets:
             # The lexer emits an EOL for a final unterminated line as a parser
@@ -167,7 +183,9 @@ def _lex_run(
         if start < previous_end:
             raise ValueError("lexer token spans overlap or have ambiguous source order")
         previous_end = end
-        slices = _source_slices(mapped, offsets)
+        if any(offset < len(padding) for offset in offsets):
+            raise ValueError("lexer token overlaps the synthetic fixed-form prefix")
+        slices = _source_slices(mapped, (offset - len(padding) for offset in offsets))
         if not slices:
             raise ValueError("lexer token has no mapped original source slices")
         lexeme = "".join(part.spelling for part in slices)

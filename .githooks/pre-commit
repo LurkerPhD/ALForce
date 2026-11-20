@@ -35,8 +35,10 @@ set -u
 #     6. TYPE_CHECKING    names bound only under `if TYPE_CHECKING:` must not be
 #                         used at runtime (a NameError mypy cannot see, because
 #                         mypy evaluates the flag as True)
+#     7. staged index import check (when src/ is staged): export staged src/
+#                         and verify parse steps + create_full_pipeline() import
 #   tests (only when scripts_v2/ is staged):
-#     7. the scripts_v2 test suite + synthetic flow E2E
+#     8. the scripts_v2 test suite + synthetic flow E2E
 find_tool() {
     local name="$1"
     if [ -x ".venv/bin/$name" ]; then
@@ -109,6 +111,25 @@ if [ -n "$src_changed" ]; then
             exit 1
         fi
     fi
+
+    echo "[pre-commit] staged index import check: exporting staged src/ ..."
+    index_tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/precommit-index.XXXXXX")
+    py_bin=$(find_tool python)
+    if [ -z "$py_bin" ]; then
+        py_bin=$(find_tool python3)
+    fi
+    py_bin="${py_bin:-python3}"
+    if ! (
+        git ls-files -z -- src | git checkout-index -z --stdin --prefix="$index_tmpdir/" &&
+        ln -s "$(pwd)/ALCorpora" "$index_tmpdir/ALCorpora" &&
+        "$py_bin" -I -c "import sys; sys.path.insert(0, '$index_tmpdir'); from src.steps import step2_preproc, step3_parse; from src.passes.pipeline_def import create_full_pipeline; create_full_pipeline(); print('[pre-commit] staged index import check: IMPORT_OK')"
+    ); then
+        rm -rf "$index_tmpdir"
+        echo "[pre-commit] FAILED: staged index cannot import parse steps or create_full_pipeline()."
+        echo "[pre-commit] (override with: git commit --no-verify)"
+        exit 1
+    fi
+    rm -rf "$index_tmpdir"
 fi
 
 # ── scripts_v2 test suite (only when scripts_v2/ changed) ──

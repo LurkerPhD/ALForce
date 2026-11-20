@@ -45,6 +45,33 @@ def test_cpp_build_fail_old_format():
         'alpha': runner.CPP_BUILD_FAIL}
 
 
+def test_macro_matrix_compile_failures_are_attributed():
+    assert _stages('FAILED: [code=1] '
+                   'CMakeFiles/f2c_alpha_matrix_wide_cpp.dir/gen/alpha/alpha.cpp.o\n') == {
+        'alpha': runner.CPP_BUILD_FAIL}
+    assert _stages('FAILED: [code=1] '
+                   'CMakeFiles/f2c_beta_matrix_wide_ref.dir/ref.f90.o\n') == {
+        'beta': runner.FORTRAN_BUILD_FAIL}
+    assert _stages('FAILED: [code=1] '
+                   'gen/alpha/f2c_alpha_matrix_wide_cpp\n') == {
+        'alpha': runner.CPP_BUILD_FAIL}
+    assert _stages('FAILED: [code=1] '
+                   'gen/beta/f2c_beta_matrix_wide_ref\n') == {
+        'beta': runner.FORTRAN_BUILD_FAIL}
+
+
+def test_nested_e2e_multi_matrix_compile_failures_are_attributed():
+    """e2e_multi object outputs include the per-stem CMake binary dir."""
+    assert _stages('FAILED: [code=1] '
+                   'cmake/alpha/CMakeFiles/'
+                   'f2c_alpha_matrix_wide_cpp.dir/__/__/gen/alpha/consumer.cpp.o\n') == {
+        'alpha': runner.CPP_BUILD_FAIL}
+    assert _stages('FAILED: [code=1] '
+                   'cmake/beta/CMakeFiles/'
+                   'f2c_beta_matrix_wide_ref.dir/provider.F90.o\n') == {
+        'beta': runner.FORTRAN_BUILD_FAIL}
+
+
 def test_fortran_build_fail_new_and_old_format():
     assert _stages('FAILED: [code=1] '
                    'CMakeFiles/f2c_beta_gfortran.dir/x.o\n') == {

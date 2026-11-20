@@ -489,11 +489,105 @@ function(flow_add_e2e NAME FORT_SRCS CPP_SRCS)
     target_include_directories(f2c_${NAME}_cpp PRIVATE ${PROJ}/src)
     target_link_libraries(f2c_${NAME}_cpp PRIVATE m stdc++ ${F2C_BLAS_LINK_FLAGS})
     target_compile_definitions(f2c_${NAME}_cpp PRIVATE ${F2C_BLAS_DEFS})
+
+    # Optional branch-aware macro matrix.  The transpiler output above is
+    # deliberately shared by every row: only the reference and generated C++
+    # compilation environments vary.  A sidecar next to one source declares
+    # additional rows as `label|-DMACRO[=VALUE] -UOTHER`.
+    set(_matrix_file "")
+    foreach(_s ${FORT_SRCS} ${CPP_SRCS})
+        if(EXISTS "${_s}.branch")
+            if(_matrix_file AND NOT _matrix_file STREQUAL "${_s}.branch")
+                message(FATAL_ERROR
+                    "${NAME}: only one .branch matrix per e2e test is supported")
+            endif()
+            set(_matrix_file "${_s}.branch")
+        endif()
+    endforeach()
+    set(_matrix_args "")
+    set(_matrix_deps "")
+    set(_matrix_lines "")
+    if(_matrix_file)
+        file(STRINGS "${_matrix_file}" _matrix_lines)
+        set(_matrix_row_count 0)
+        set(_matrix_labels "")
+        foreach(_line IN LISTS _matrix_lines)
+            string(STRIP "${_line}" _line)
+            if(NOT _line OR _line MATCHES "^#")
+                continue()
+            endif()
+            if(NOT _line MATCHES "^([A-Za-z][A-Za-z0-9_]*)\\|(.+)$")
+                message(FATAL_ERROR
+                    "${_matrix_file}: expected label|FLAGS, got '${_line}'")
+            endif()
+            set(_label "${CMAKE_MATCH_1}")
+            set(_flag_text "${CMAKE_MATCH_2}")
+            if(_label IN_LIST _matrix_labels)
+                message(FATAL_ERROR
+                    "${_matrix_file}: duplicate matrix label '${_label}'")
+            endif()
+            list(APPEND _matrix_labels "${_label}")
+            math(EXPR _matrix_row_count "${_matrix_row_count} + 1")
+            separate_arguments(_matrix_flags UNIX_COMMAND "${_flag_text}")
+            foreach(_flag IN LISTS _matrix_flags)
+                if(NOT _flag MATCHES "^-D[A-Za-z_][A-Za-z0-9_]*(\\([^()]*\\))?(=.*)?$"
+                   AND NOT _flag MATCHES "^-U[A-Za-z_][A-Za-z0-9_]*$")
+                    message(FATAL_ERROR
+                        "${_matrix_file}: unsupported macro flag '${_flag}'")
+                endif()
+            endforeach()
+
+            set(_ref_target "f2c_${NAME}_matrix_${_label}_ref")
+            add_executable(${_ref_target} ${FORT_SRCS} ${CPP_SRCS})
+            set_target_properties(${_ref_target} PROPERTIES
+                RUNTIME_OUTPUT_DIRECTORY "${G}"
+                Fortran_MODULE_DIRECTORY "${G}/modules/ref_${_label}")
+            target_compile_options(${_ref_target} PRIVATE ${_matrix_flags})
+            set(_ref "${G}/matrix/${_label}/ref.txt")
+            set(_ref_status "${G}/matrix/${_label}/ref_status.txt")
+            add_custom_command(
+                OUTPUT "${_ref}" "${_ref_status}"
+                COMMAND ${Python3_EXECUTABLE} ${HELPERS}/emit_out.py
+                        $<TARGET_FILE:${_ref_target}> "${_ref}"
+                        "${_ref_status}"
+                DEPENDS ${_ref_target} ${HELPERS}/emit_out.py
+                COMMENT "[ref:${_label}] ${NAME}")
+
+            set(_cpp_target "f2c_${NAME}_matrix_${_label}_cpp")
+            add_executable(${_cpp_target} ${_cpp} ${_native})
+            set_target_properties(${_cpp_target} PROPERTIES
+                RUNTIME_OUTPUT_DIRECTORY "${G}"
+                Fortran_MODULE_DIRECTORY "${G}/modules/cpp_${_label}"
+                LINKER_LANGUAGE Fortran)
+            target_include_directories(${_cpp_target} PRIVATE ${PROJ}/src)
+            target_link_libraries(${_cpp_target} PRIVATE
+                m stdc++ ${F2C_BLAS_LINK_FLAGS})
+            target_compile_definitions(${_cpp_target} PRIVATE ${F2C_BLAS_DEFS})
+            target_compile_options(${_cpp_target} PRIVATE ${_matrix_flags})
+            list(APPEND _matrix_args "${_label}"
+                "$<TARGET_FILE:${_cpp_target}>" "${_ref}" "${_ref_status}")
+            list(APPEND _matrix_deps ${_cpp_target} "${_ref}" "${_ref_status}")
+        endforeach()
+        if(_matrix_row_count EQUAL 0)
+            message(FATAL_ERROR "${_matrix_file}: macro matrix has no rows")
+        endif()
+    endif()
+
+    if(_matrix_file)
+        set(_verify_command
+            COMMAND ${Python3_EXECUTABLE} ${HELPERS}/verify_matrix.py
+                    "${NAME}" "${G}/verdict.txt" ${HELPERS}/verify.py
+                    $<TARGET_FILE:f2c_${NAME}_cpp> "${G}/ref.txt"
+                    "${G}/ref_status.txt" ${_matrix_args})
+    else()
+        set(_verify_command
+            COMMAND ${Python3_EXECUTABLE} ${HELPERS}/verify.py
+                    "${NAME}" $<TARGET_FILE:f2c_${NAME}_cpp>
+                    ${G}/ref.txt ${G}/verdict.txt ${G}/ref_status.txt)
+    endif()
     add_custom_command(
         OUTPUT  ${G}/verdict.txt
-        COMMAND ${Python3_EXECUTABLE} ${HELPERS}/verify.py
-                "${NAME}" $<TARGET_FILE:f2c_${NAME}_cpp> ${G}/ref.txt ${G}/verdict.txt
-                ${G}/ref_status.txt
+        ${_verify_command}
         # The generated .cpp and the sources it is compared against are
         # dependencies of the VERDICT too, exactly as on the codegen_check
         # edge above — a verdict that does not name the file its conversion
@@ -504,6 +598,8 @@ function(flow_add_e2e NAME FORT_SRCS CPP_SRCS)
         # exits non-zero when a source the pipeline accepted produced no C++.
         DEPENDS f2c_${NAME}_cpp ${G}/ref.txt ${G}/ref_status.txt
                 ${CONVERT_OUT} ${CPP_SRCS}
+                ${_matrix_file} ${_matrix_deps}
+                ${HELPERS}/verify_matrix.py
                 ${HELPERS}/verify.py ${PROJ}/scripts_v2/util/f2c_diff.py
         COMMENT "[diff] ${NAME}")
     add_custom_target(f2c_${NAME}_verdict ALL DEPENDS ${G}/verdict.txt)

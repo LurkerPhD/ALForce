@@ -58,6 +58,14 @@ and no fingerprint table is needed.
 * `flow_add_runtime` — compile a probe; its exit status is the verdict
 * `flow_convert` — the conversion edge, content-aware
 
+An e2e source may have a sibling `<source>.branch` file containing additional
+macro rows (`label|-DNAME[=VALUE] -DNAME(args)=replacement -UOTHER`). The flow
+converts once, compiles that same generated C++ under every row, builds and runs
+a matching Fortran reference per row, then aggregates all comparisons into the
+stem's one verdict.
+The sidecar participates in both configure and result fingerprints, so changing
+the matrix cannot reuse a stale target graph or cached PASS.
+
 `tests/cmake/alforce_test.cmake` includes the same `flow_cmake.cmake` module
 this flow does, which provides the API the 297 `tests/e2e_multi/<name>/CMakeLists.txt`
 directories call (`alforce_add_convert`, `alforce_setup`, `F2C_PROJ_ROOT`, …).

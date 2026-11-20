@@ -108,6 +108,9 @@ def _cmake_fingerprint(cfg_args: list[str], tests_root: Path) -> str:
     for base in (tests_root, HERE):
         files += list(base.rglob('CMakeLists.txt'))
         files += list(base.rglob('*.cmake'))
+    # Per-e2e macro matrices change the generated target graph without
+    # changing a Fortran source or CMake list; they are configure inputs too.
+    files += list(tests_root.rglob('*.branch'))
     for f in sorted(set(files)):
         try:
             st = f.stat()
@@ -164,11 +167,25 @@ def _failed_stages(ninja_out: str, tests: list[str], fc: str) -> dict[str, str]:
                 # e2e_multi directory builds its own and calls it f2c_<t>_cpp.
                 elif out in (f'gen/{t}/{t}_cpp', f'gen/{t}/f2c_{t}_cpp') \
                         or out.startswith(f'CMakeFiles/{t}_cpp.dir/') \
-                        or out.startswith(f'CMakeFiles/f2c_{t}_cpp.dir/'):
+                        or out.startswith(f'CMakeFiles/f2c_{t}_cpp.dir/') \
+                        or re.match(
+                            rf'(?:.*/)?CMakeFiles/'
+                            rf'f2c_{re.escape(t)}_matrix_.+_cpp\.dir/',
+                            out) \
+                        or re.match(
+                            rf'gen/{re.escape(t)}/f2c_{re.escape(t)}_'
+                            rf'matrix_[^/]+_cpp$', out):
                     fail.setdefault(t, runner.CPP_BUILD_FAIL)
                 elif out in (f'gen/{t}/{t}_ref', f'gen/{t}/f2c_{t}_{fc}') \
                         or out.startswith(f'CMakeFiles/{t}_ref.dir/') \
-                        or out.startswith(f'CMakeFiles/f2c_{t}_{fc}.dir/'):
+                        or out.startswith(f'CMakeFiles/f2c_{t}_{fc}.dir/') \
+                        or re.match(
+                            rf'(?:.*/)?CMakeFiles/'
+                            rf'f2c_{re.escape(t)}_matrix_.+_ref\.dir/',
+                            out) \
+                        or re.match(
+                            rf'gen/{re.escape(t)}/f2c_{re.escape(t)}_'
+                            rf'matrix_[^/]+_ref$', out):
                     fail.setdefault(t, runner.FORTRAN_BUILD_FAIL)
     return fail
 

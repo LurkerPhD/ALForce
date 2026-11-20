@@ -596,6 +596,16 @@ class ExpressionKernel:
                     return ContinueProductionEffect(replace(
                         frame, phase=CharacterLengthPhase.WAIT_KEYWORD,
                         keyword=name, category=category))
+            if frame.length_value is not None and frame.kind_value is None:
+                return _call_expression(
+                    machine, item,
+                    replace(
+                        frame,
+                        phase=CharacterLengthPhase.WAIT_VALUE,
+                        category="KIND",
+                    ),
+                    cast(ReadToken, observation), CallSiteID.SELECTOR_EXPRESSION,
+                    False, 0)
             return _call_len_value(
                 machine, item,
                 replace(frame, category="POSITIONAL"),

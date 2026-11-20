@@ -8684,6 +8684,19 @@ class FortranParser(_ExprMixin):
             return None
         self.advance()
         self.advance()
+        from src.parser.production_values import SyntaxAbsent, SyntaxSequence
+
+        matching = [index for index in range(selector_start, len(selector_slots))
+                    if selector_slots[index].native_result.selector.value
+                    == "character_length"]
+        if len(matching) != 1:
+            raise ValueError(
+                "ALLOCATE CHARACTER type-spec did not produce one native selector slot")
+        slot_expr = selector_slots[matching[0]].native_result.expression
+        if not isinstance(slot_expr, SyntaxSequence) or not slot_expr.items:
+            raise ValueError(
+                "ALLOCATE CHARACTER type-spec selector lost its length slot")
+        length_slot_item = slot_expr.items[0]
         if length_expr is not None:
             compatibility_length = length_expr
         elif length_name and length_inquiry:
@@ -8693,13 +8706,9 @@ class FortranParser(_ExprMixin):
             compatibility_length = Identifier(name=length_name)
         else:
             compatibility_length = Literal(
-                value=0 if length < 0 else length, lit_type="INTEGER")
-        matching = [index for index in range(selector_start, len(selector_slots))
-                    if selector_slots[index].native_result.selector.value
-                    == "character_length"]
-        if len(matching) != 1:
-            raise ValueError(
-                "ALLOCATE CHARACTER type-spec did not produce one native selector slot")
+                value=0 if length < 0 else (
+                    1 if type(length_slot_item) is SyntaxAbsent else length),
+                lit_type="INTEGER")
         return compatibility_length, matching[0]
 
     def _parens_followed_by_member(self) -> bool:

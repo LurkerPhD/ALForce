@@ -113,8 +113,8 @@ def test_pipeline_def_has_purge_enabled():
     assert pipeline.purge_ast_after_n_passes == 8, (
         "AST purge must be enabled (purge_ast_after_n_passes=8)"
     )
-    assert pipeline.passes[7].name == "entry-expander", (
-        "Phase 1 must have exactly 8 passes (indices 0-7)"
+    assert pipeline.passes[7].name == "collection-validation", (
+        "Phase 1 must have exactly 8 passes (indices 0-7)"
     )
 
 

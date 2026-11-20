@@ -659,6 +659,37 @@ def test_type_parameter_rejects_swapped_expression_source():
     with pytest.raises(ValueError):
         source_program_from_data(encoded)
 
+
+def test_type_parameter_rejects_swapped_nested_expression_source():
+    program = _parse_source(
+        "program p\n"
+        "type t(k)\ninteger, kind :: k\ninteger(kind=k) :: x\nend type\n"
+        "type(t(4)) :: a\nprint *, [t(k=1+2)::a]\nprint *, 5\nend program\n",
+        "/src/swapped-nested-parameter-expression.F90",
+    )
+    encoded = source_program_to_data(program)
+
+    def records(value):
+        if isinstance(value, dict):
+            yield value
+            for child in value.values():
+                yield from records(child)
+        elif isinstance(value, list):
+            for child in value:
+                yield from records(child)
+
+    all_records = tuple(records(encoded))
+    literals = [item for item in all_records
+                if item.get("record") == "SourceNode"
+                and item.get("syntax_class", {}).get("value") == "Literal"]
+    second, third = (deepcopy(node["node_id"]) for node in literals[1:])
+    references = [item for item in all_records if item.get("record") == "SourceChild"]
+    nested, = (ref for ref in references if ref["node_id"] == second)
+    later, = (ref for ref in references if ref["node_id"] == third)
+    nested["node_id"], later["node_id"] = third, second
+    with pytest.raises(ValueError):
+        source_program_from_data(encoded)
+
 def test_independent_guarded_derived_parameters_share_one_type_spec():
     from src.hir import source_model
 

@@ -973,6 +973,17 @@ def test_array_constructor_type_spec_projects_to_declaration() -> None:
     assert expression.type_spec.kind == 8
 
 
+
+def test_array_constructor_type_spec_retains_source_file() -> None:
+    source_path = "/src/array-constructor-source.f90"
+    result = parse_file(
+        "program p\nprint *, [character(1) :: 'a']\nend program\n",
+        source_path, True,
+    )
+    assert result["status"] == "ok"
+    type_spec = result["units"][0]["body"][0]["io_list"][0]["type_spec"]
+    assert type_spec["source_file"] == source_path
+
 def test_array_constructor_parses_single_body_implied_do() -> None:
     expression = _parse_expression("[(i, i=1, n)]")
 

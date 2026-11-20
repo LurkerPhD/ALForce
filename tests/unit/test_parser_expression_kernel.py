@@ -4,6 +4,7 @@ import pytest
 
 from src.ast_nodes import (
     ASTNode,
+    Allocate,
     Assignment,
     ArrayRef,
     ArrayConstructor,
@@ -1155,6 +1156,40 @@ def test_character_length_kernel_preserves_positional_star_and_deferred_forms() 
     assert inquiry.length == 0
     assert inquiry.length_name == "s"
     assert inquiry.length_inquiry
+
+
+def test_character_length_preserves_positional_kind_and_allocate_default() -> None:
+    decl_source = "program p\ncharacter(10, ck) :: s\nend program p\n"
+    decl_parser = FortranParser(
+        FortranLexer(decl_source, "char-positional-kind.f90", free_format=True).tokenize(),
+        "char-positional-kind.f90",
+    )
+    decl = next(
+        item for item in decl_parser.parse()[0].body if isinstance(item, Declaration))
+    assert decl.length == 10
+    assert decl.length_specified
+    assert decl.length_name == ""
+    assert decl.length_expr is None
+    assert decl.kind_name == "ck"
+
+    alloc_source = (
+        "program p\n"
+        "allocate(character(kind=ck) :: a)\n"
+        "allocate(character(10, ck) :: b)\n"
+        "allocate(character(*) :: c)\n"
+        "allocate(character(0) :: d)\n"
+        "end program p\n"
+    )
+    alloc_parser = FortranParser(
+        FortranLexer(alloc_source, "allocate-char-default.f90", free_format=True).tokenize(),
+        "allocate-char-default.f90",
+    )
+    allocs = [
+        item for item in alloc_parser.parse()[0].body if isinstance(item, Allocate)]
+    assert [
+        (item.allocations[0]["char_len"].value, item.allocations[0]["char_len"].lit_type)
+        for item in allocs
+    ] == [(1, "INTEGER"), (10, "INTEGER"), (0, "INTEGER"), (0, "INTEGER")]
 
 
 def test_closed_expression_component_has_no_legacy_grammar_helpers() -> None:

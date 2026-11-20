@@ -177,7 +177,7 @@ class _NativeSlotCollector:
     type_selector_slots: list[GuardedNativeTypeSelectorSlot]
     expression_list_slots: list[GuardedNativeExpressionListSlot]
     source_choice_arm_ids: dict[
-        tuple[str | int, ...], tuple[ArmID | MacroExpansionArmID, ...]
+        tuple[str | int, ...], tuple[SourceArmPathEntry, ...]
     ]
 
     def __call__(
@@ -722,7 +722,7 @@ def _parse_unit_body_dag(
     if suffix:
         branch_deltas = [(*delta, *tail)
                          for delta, tail in zip(branch_deltas, suffix_items)]
-    common_suffix = _common_ast_suffix(branch_deltas)
+    common_suffix = _common_ast_suffix(branch_deltas, source_choice_arm_ids)
     alternatives = tuple(
         GuardedSyntaxAlternative(guard, delta[:len(delta) - len(common_suffix)]
                                  if common_suffix else delta, diagnostic)
@@ -736,14 +736,16 @@ def _parse_unit_body_dag(
     # branch checkpoint only as the local continuation token.
     if divergent_trailing:
         canonical_trailing = divergent_trailing[0]
-        if any(not _ast_sequences_equal(canonical_trailing, other)
+        if any(not _ast_sequences_equal(
+                canonical_trailing, other, source_choice_arm_ids)
                for other in divergent_trailing[1:]):
             raise GuardedParseError(
                 "context-divergent unit arms leave different top-level syntax "
                 "after the shared unit boundary")
         canonical_contains = tuple(getattr(divergent_units[0], "contains", ()))
         if any(not _ast_sequences_equal(
-                canonical_contains, tuple(getattr(unit, "contains", ())))
+                canonical_contains, tuple(getattr(unit, "contains", ())),
+                source_choice_arm_ids)
                for unit in divergent_units[1:]):
             raise GuardedParseError(
                 "context-divergent unit arms leave different contained-unit syntax")
@@ -778,6 +780,13 @@ def _parse_unit_body_dag(
             native_expression_list_slots,
             [ranges[2] for ranges in divergent_slot_ranges],
             branch_shared_contexts, "projected")
+        rebound_suffix = _rebind_converged_syntax(
+            common_suffix, inherited_guard, arena, source_choice_arm_ids)
+        final_unit.body = [*base_body, syntax_choice, *rebound_suffix]
+        canonical_contains = cast(tuple[ASTNode, ...], _rebind_converged_syntax(
+            canonical_contains, inherited_guard, arena, source_choice_arm_ids))
+        canonical_trailing = cast(tuple[ASTNode, ...], _rebind_converged_syntax(
+            canonical_trailing, inherited_guard, arena, source_choice_arm_ids))
         if hasattr(final_unit := active, "contains"):
             final_unit.contains = list(canonical_contains)
     else:
@@ -785,27 +794,115 @@ def _parse_unit_body_dag(
     return final_unit, branch_checkpoints[0], canonical_trailing
 
 
-def _common_ast_suffix(branches: Sequence[Sequence[object]]) -> tuple[object, ...]:
+def _convergence_record_encoder(
+    source_choice_arm_ids: dict[
+        tuple[str | int, ...], tuple[SourceArmPathEntry, ...]
+    ] | None,
+) -> Callable[[Any], Any] | None:
+    if source_choice_arm_ids is None:
+        return None
+    from src.ast_nodes import ast_node_to_dict
+
+    def encode(node: Any) -> Any:
+        if isinstance(node, GuardedSyntaxChoice):
+            arm_entries = source_choice_arm_ids.get(node.continuation_key, ())
+            if len(arm_entries) != len(node.alternatives):
+                return node
+            return {
+                "__type__": "GuardedSyntaxChoice",
+                "continuation_key": node.continuation_key,
+                "alternatives": [
+                    {
+                        "arm_id": arm_entry.arm_id,
+                        "guard": arm_entry.guard.expression_key,
+                        "items": [
+                            ast_node_to_dict(child, encode)
+                            for child in alternative.items
+                        ],
+                        "diagnostic": ast_node_to_dict(alternative.diagnostic, encode),
+                    }
+                    for alternative, arm_entry in zip(node.alternatives, arm_entries)
+                ],
+            }
+        return node
+
+    return encode
+
+
+def _common_ast_suffix(
+    branches: Sequence[Sequence[object]],
+    source_choice_arm_ids: dict[
+        tuple[str | int, ...], tuple[SourceArmPathEntry, ...]
+    ] | None = None,
+) -> tuple[object, ...]:
     if not branches:
         return ()
     from src.ast_nodes import ast_node_to_dict
 
+    encoder = _convergence_record_encoder(source_choice_arm_ids)
     count = 0
     shortest = min(len(branch) for branch in branches)
     while count < shortest:
-        candidate = ast_node_to_dict(branches[0][-count - 1])
-        if any(ast_node_to_dict(branch[-count - 1]) != candidate
+        candidate = ast_node_to_dict(branches[0][-count - 1], encoder)
+        if any(ast_node_to_dict(branch[-count - 1], encoder) != candidate
                for branch in branches[1:]):
             break
         count += 1
     return tuple(branches[0][len(branches[0]) - count:]) if count else ()
 
 
+def _rebind_converged_syntax(
+    values: Sequence[object],
+    active_guard: GuardID,
+    arena: GuardArena | None,
+    source_choice_arm_ids: dict[
+        tuple[str | int, ...], tuple[SourceArmPathEntry, ...]
+    ],
+) -> tuple[object, ...]:
+    """Rebind nested choice guards inside converged syntax to parent context."""
+    def rebind_value(value: Any, guard: GuardID) -> Any:
+        if isinstance(value, GuardedSyntaxChoice):
+            arm_entries = source_choice_arm_ids.get(value.continuation_key, ())
+            if len(arm_entries) != len(value.alternatives):
+                raise GuardedParseError(
+                    "guarded syntax choice has no matching source arm identities")
+            alternatives: list[GuardedSyntaxAlternative] = []
+            for alternative, arm_entry in zip(value.alternatives, arm_entries):
+                arm_guard = (
+                    arena.and_(guard, arm_entry.guard)
+                    if arena is not None else arm_entry.guard)
+                rebound_items = cast(tuple[GuardedSyntaxItem, ...], _rebind_converged_syntax(
+                    alternative.items, arm_guard, arena, source_choice_arm_ids))
+                alternatives.append(GuardedSyntaxAlternative(
+                    arm_guard, rebound_items, alternative.diagnostic))
+            return GuardedSyntaxChoice(value.continuation_key, tuple(alternatives))
+        if isinstance(value, ASTNode):
+            for node_field in fields(value):
+                field_value = getattr(value, node_field.name)
+                if isinstance(field_value, list):
+                    field_value[:] = [
+                        rebind_value(child, guard) for child in field_value
+                    ]
+                elif isinstance(field_value, (tuple, GuardedSyntaxChoice, ASTNode)):
+                    updated = rebind_value(field_value, guard)
+                    if updated is not field_value:
+                        setattr(value, node_field.name, updated)
+            return value
+        if isinstance(value, list):
+            value[:] = [rebind_value(child, guard) for child in value]
+            return value
+        if isinstance(value, tuple):
+            return tuple(rebind_value(child, guard) for child in value)
+        return value
+
+    return tuple(rebind_value(item, active_guard) for item in values)
+
+
 def _ast_projection_contexts(
     values: Sequence[object], guard: GuardID,
     arm_path: tuple[SourceArmPathEntry, ...], arena: GuardArena | None,
     source_choice_arm_ids: dict[
-        tuple[str | int, ...], tuple[ArmID | MacroExpansionArmID, ...]
+        tuple[str | int, ...], tuple[SourceArmPathEntry, ...]
     ],
 ) -> dict[int, tuple[GuardID, tuple[SourceArmPathEntry, ...]]]:
     """Map converged AST identities to their actual nested guard contexts."""
@@ -815,16 +912,15 @@ def _ast_projection_contexts(
               active_arm_path: tuple[SourceArmPathEntry, ...]) -> None:
         if isinstance(value, GuardedSyntaxChoice):
             contexts[id(value)] = (active_guard, active_arm_path)
-            arm_ids = source_choice_arm_ids.get(value.continuation_key, ())
-            if len(arm_ids) != len(value.alternatives):
+            arm_entries = source_choice_arm_ids.get(value.continuation_key, ())
+            if len(arm_entries) != len(value.alternatives):
                 raise GuardedParseError(
                     "guarded syntax choice has no matching source arm identities")
-            for alternative, arm_id in zip(value.alternatives, arm_ids):
+            for alternative, arm_entry in zip(value.alternatives, arm_entries):
                 alternative_guard = (
-                    arena.and_(active_guard, alternative.guard)
-                    if arena is not None else alternative.guard)
-                alternative_path = active_arm_path + (SourceArmPathEntry(
-                    arm_id, alternative.guard),)
+                    arena.and_(active_guard, arm_entry.guard)
+                    if arena is not None else arm_entry.guard)
+                alternative_path = active_arm_path + (arm_entry,)
                 for child in alternative.items:
                     visit(child, alternative_guard, alternative_path)
             return
@@ -854,20 +950,23 @@ def _ast_projection_contexts(
 def _source_choice_arm_ids(
     items: Sequence[object],
 ) -> dict[
-    tuple[str | int, ...], tuple[ArmID | MacroExpansionArmID, ...]
+    tuple[str | int, ...], tuple[SourceArmPathEntry, ...]
 ]:
     """Index source arm identities by the continuation key retained by Parser."""
     choices: dict[
-        tuple[str | int, ...], tuple[ArmID | MacroExpansionArmID, ...]
+        tuple[str | int, ...], tuple[SourceArmPathEntry, ...]
     ] = {}
 
     def visit(sequence: Sequence[object]) -> None:
         for item in sequence:
             if not isinstance(item, SourceChoice):
                 continue
-            arm_ids = tuple(alternative.arm_id for alternative in item.alternatives)
-            previous = choices.setdefault(item.continuation_key, arm_ids)
-            if previous != arm_ids:
+            arm_entries = tuple(
+                SourceArmPathEntry(alternative.arm_id, alternative.guard)
+                for alternative in item.alternatives
+            )
+            previous = choices.setdefault(item.continuation_key, arm_entries)
+            if previous != arm_entries:
                 raise GuardedParseError(
                     "source continuation key identifies different arm identities")
             for alternative in item.alternatives:
@@ -910,10 +1009,17 @@ def _normalize_converged_slots(
     ]
 
 
-def _ast_sequences_equal(left: tuple[object, ...], right: tuple[object, ...]) -> bool:
+def _ast_sequences_equal(
+    left: tuple[object, ...],
+    right: tuple[object, ...],
+    source_choice_arm_ids: dict[
+        tuple[str | int, ...], tuple[SourceArmPathEntry, ...]
+    ] | None = None,
+) -> bool:
     from src.ast_nodes import ast_node_to_dict
-    return tuple(ast_node_to_dict(item) for item in left) == tuple(
-        ast_node_to_dict(item) for item in right)
+    encoder = _convergence_record_encoder(source_choice_arm_ids)
+    return tuple(ast_node_to_dict(item, encoder) for item in left) == tuple(
+        ast_node_to_dict(item, encoder) for item in right)
 
 
 def _make_unit_work_item(guard: GuardID, unit: ParserUnitNode,

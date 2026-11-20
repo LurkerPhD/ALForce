@@ -1332,6 +1332,7 @@ def build_source_program(
 
     def native_selector_values(
         owner: object, guard: GuardID,
+        structural_path: tuple[str | int, ...],
         arm_path: tuple[SourceArmPathEntry, ...],
         selected: GuardedNativeTypeSelectorSlot | None = None,
     ) -> dict[str, SourceTypeSelectorSyntax]:
@@ -1380,7 +1381,8 @@ def build_source_program(
                         raise ValueError(
                             "native type selector contains a foreign source arm path")
             projected, selector_nodes = _native_syntax_values(
-                (slot.native_result,), dag, guarded_slot.outer_guard, proof_arena)
+                (slot.native_result,), dag, guarded_slot.outer_guard, proof_arena,
+                root_paths=((*structural_path, field_key),))
             for selector_node in selector_nodes:
                 existing = nodes.get(selector_node.node_id)
                 if existing is not None and existing != selector_node:
@@ -1408,32 +1410,37 @@ def build_source_program(
 
     def native_selector_value(
         owner: object, guard: GuardID,
+        structural_path: tuple[str | int, ...],
         arm_path: tuple[SourceArmPathEntry, ...],
         selected: GuardedNativeTypeSelectorSlot | None = None,
     ) -> SourceTypeSelectorSyntax | None:
         if selected is not None:
-            owner_values = native_selector_values(owner, guard, arm_path, selected)
+            owner_values = native_selector_values(
+                owner, guard, structural_path, arm_path, selected)
             return owner_values.get(selected.slot.field_key or "")
-        values = native_selector_values(owner, guard, arm_path)
+        values = native_selector_values(owner, guard, structural_path, arm_path)
         if len(values) > 1:
             raise ValueError("InterfaceBlock has multiple selector slots without site anchors")
         return next(iter(values.values()), None)
 
     def interface_selector_sites(
         owner: object, guard: GuardID,
+        structural_path: tuple[str | int, ...],
         arm_path: tuple[SourceArmPathEntry, ...],
     ) -> tuple[tuple[GuardedNativeTypeSelectorSlot, SourceTypeSelectorSiteSyntax], ...]:
         matches = tuple(slot for slot in native_selector_slots
                         if slot.slot.owner is owner)
         sites: list[tuple[GuardedNativeTypeSelectorSlot,
                           SourceTypeSelectorSiteSyntax]] = []
-        for guarded_slot in matches:
+        for site_index, guarded_slot in enumerate(matches):
             if guarded_slot.slot.field_key != "proc_return_kind_selector":
                 raise ValueError("InterfaceBlock has an unregistered selector slot")
             if guarded_slot.slot.site_anchor is None:
                 raise ValueError("interface selector lacks its exact procedure-name token anchor")
             selector = native_selector_value(
-                owner, guard, arm_path, selected=guarded_slot)
+                owner, guard,
+                (*structural_path, "proc_return_kind_selectors", site_index),
+                arm_path, selected=guarded_slot)
             if selector is None:
                 raise ValueError("interface selector slot was not converted")
             anchor_token = guarded_slot.slot.site_anchor.token
@@ -1583,14 +1590,16 @@ def build_source_program(
                 if same_expansion and following.spelling.startswith("_"):
                     raise ValueError(
                         "lightweight literal dropped a written KIND suffix")
-        selector_syntaxes = (native_selector_values(value, guard, arm_path)
+        selector_syntaxes = (native_selector_values(
+            value, guard, structural_path, arm_path)
             if syntax_class in (SourceSyntaxClass.DECLARATION,
                                 SourceSyntaxClass.FUNCTION,
                                 SourceSyntaxClass.VARIABLEINFO,
                                 SourceSyntaxClass.ALLOCATE)
             or syntax_class is SourceSyntaxClass.TYPEMEMBER
             else {})
-        interface_selectors = (interface_selector_sites(value, guard, arm_path)
+        interface_selectors = (interface_selector_sites(
+            value, guard, structural_path, arm_path)
             if syntax_class is SourceSyntaxClass.INTERFACEBLOCK else ())
         native_lists: dict[str, SourceSequenceValue] = {}
         native_owned_fields = {
@@ -2090,7 +2099,7 @@ def build_source_program(
                 if syntax_index is not None:
                     alternative = item.alternatives[syntax_index]
                     nested_arm_path = (*arm_path, SourceArmPathEntry(
-                        raw_alternative.arm_id, effective_guard))
+                        raw_alternative.arm_id, arm_guard))
                     for child_index, child in enumerate(alternative.items):
                         root_child = item_to_root(
                             child, effective_guard,

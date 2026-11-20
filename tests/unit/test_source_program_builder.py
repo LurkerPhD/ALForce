@@ -721,6 +721,100 @@ def test_type_parameter_rejects_swapped_binary_operand_sources():
     with pytest.raises(ValueError):
         source_program_from_data(encoded)
 
+
+def test_deep_type_parameter_source_order_validation_is_iterative():
+    from dataclasses import replace
+    from src.hir.semantic_values import NodeID
+    from src.hir.source_model import (
+        SourceField,
+        SourceFieldName,
+        SourceNode,
+    )
+    from src.hir.source_program_builder import (
+        _tokens,
+        _validate_type_parameter_source_order,
+    )
+
+    depth = 1050
+    chunks = ["-(" * 30 + " &\n  &" for _ in range(depth // 30)]
+    if depth % 30:
+        chunks.append("-(" * (depth % 30) + " &\n  &")
+    closes = [")" * 60 + " &\n  &" for _ in range(depth // 60)]
+    if depth % 60:
+        closes.append(")" * (depth % 60))
+    source = (
+        "program p\n"
+        "type t(k)\ninteger, kind :: k\ninteger(kind=k) :: x\nend type\n"
+        "type(t(4)) :: a\n"
+        "print *, [t(k= &\n  &"
+        + "".join(chunks)
+        + "4"
+        + "".join(closes)
+        + ")::a]\n"
+        "print *, 5\n"
+        "end program\n"
+    )
+    path = "/src/deep-type-parameter.F90"
+    bundle = build_source_event_bundle(source, path, lambda *_: None, lambda *_: None)
+    dag = token_dag_from_source_bundle(bundle)
+    program = build_source_program(
+        parse_token_dag(dag, source_path=path, free_format=True), bundle, dag)
+    round_tripped = source_program_from_data(source_program_to_data(program))
+    assert round_tripped == program
+
+    spec = next(
+        node for node in program.nodes
+        if node.kind is SourceNodeKind.TYPE_SPECIFICATION
+        and node.node_id.structural_path[-1:] == ("type_spec",))
+    name = next(field.items[0] for field in spec.fields
+                if field.field_key == ("derived_name",))
+    sequence = next(field.items[0] for field in spec.fields
+                    if field.field_key == ("type_parameters",))
+    assert isinstance(name, SourceNameSyntax)
+    assert isinstance(sequence, SourceSequenceValue)
+    token_positions: dict = {}
+    origin_positions: dict = {}
+    for index, token in enumerate(_tokens(dag.items)):
+        token_positions.setdefault(token, []).append(index)
+        origin_positions.setdefault(token.origin, []).append(index)
+    nodes = {node.node_id: node for node in program.nodes}
+    arena = GuardArena.from_snapshot(program.guard_domain)
+    _validate_type_parameter_source_order(
+        name, sequence, spec.source_guard, arena,
+        token_positions, origin_positions, nodes)
+
+    later_literal = next(
+        node for node in program.nodes
+        if node.syntax_class is SourceSyntaxClass.LITERAL
+        and any(field.field_key == ("value",) and field.items[0].value == 5
+                for field in node.fields))
+    param_item = sequence.items[1]
+    assert hasattr(param_item, "value") and isinstance(param_item.value, SourceChild)
+    current = nodes[param_item.value.node_id]
+    while True:
+        operand_field = next(
+            (field for field in current.fields if field.field_key == ("operand",)),
+            None)
+        if operand_field is None:
+            break
+        child_ref = operand_field.items[0]
+        assert isinstance(child_ref, SourceChild)
+        child_node = nodes[child_ref.node_id]
+        if child_node.syntax_class is SourceSyntaxClass.LITERAL:
+            nodes[current.node_id] = replace(
+                current,
+                fields=tuple(
+                    SourceField(("operand",), SourceFieldName.OPERANDS,
+                                (SourceChild(later_literal.node_id),))
+                    if field.field_key == ("operand",) else field
+                    for field in current.fields))
+            break
+        current = child_node
+    with pytest.raises(ValueError, match="escapes its source delimiter"):
+        _validate_type_parameter_source_order(
+            name, sequence, spec.source_guard, arena,
+            token_positions, origin_positions, nodes)
+
 def test_independent_guarded_derived_parameters_share_one_type_spec():
     from src.hir import source_model
 

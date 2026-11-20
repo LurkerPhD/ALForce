@@ -149,6 +149,28 @@ def _first_choice(program) -> SourceChoice:
     raise AssertionError("missing SourceChoice in unit body")
 
 
+def test_guarded_choice_after_conditional_undef_keeps_arm_identity(
+    tmp_path: Path,
+) -> None:
+    program = _build_program(
+        tmp_path,
+        "undef_then_choice.F90",
+        "program p\n"
+        "#ifdef TOGGLE\n"
+        "#undef LOCAL_FLAG\n"
+        "#endif\n"
+        "#ifdef LOCAL_FLAG\n"
+        "  integer :: value\n"
+        "#else\n"
+        "  real :: value\n"
+        "#endif\n"
+        "end program p\n",
+    )
+
+    choice = _first_choice(program)
+    assert len(choice.alternatives) == 2
+
+
 def test_merge_source_guard_domains_coalesces_only_unmodified_external_macros(
     tmp_path: Path,
 ) -> None:

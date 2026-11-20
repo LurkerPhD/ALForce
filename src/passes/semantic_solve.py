@@ -196,7 +196,8 @@ def _apply_binary_const(op: str, lv: _CONST_VALUE, rv: _CONST_VALUE) -> _CONST_V
         if rv == 0:
             return None
         if isinstance(lv, int) and isinstance(rv, int):
-            return int(lv / rv)
+            quotient = abs(lv) // abs(rv)
+            return -quotient if (lv < 0) != (rv < 0) else quotient
         return lv / rv
     if op == "**":
         return lv ** rv

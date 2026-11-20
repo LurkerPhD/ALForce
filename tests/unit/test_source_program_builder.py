@@ -568,6 +568,35 @@ def test_invalid_guarded_type_parameter_diagnoses_marker_and_keeps_valid_arm():
     assert source_program_from_data(source_program_to_data(program)) == program
 
 
+
+def test_empty_guarded_type_parameter_diagnoses_bad_arm_and_keeps_valid_arm():
+    program = _parse_source(
+        "program p\n"
+        "type t(n)\ninteger, kind :: n\ninteger(kind=n) :: x\nend type\n"
+        "type(t(4)) :: a\n"
+        "print *, [t( &\n#if A\n 4 &\n#else\n#endif\n )::a]\n"
+        "end program\n",
+        "/src/empty-guarded-type-parameter.F90",
+    )
+
+    def syntax_diagnostics(value):
+        if isinstance(value, SourceSyntaxDiagnostic):
+            yield value
+        elif is_dataclass(value):
+            for field in fields(value):
+                yield from syntax_diagnostics(getattr(value, field.name))
+        elif isinstance(value, tuple):
+            for child in value:
+                yield from syntax_diagnostics(child)
+
+    diagnostic, = tuple(syntax_diagnostics(program.nodes))
+    assert diagnostic.origin.file_id.key == ("/src/empty-guarded-type-parameter.F90",)
+    assert diagnostic.origin.source_span.start_line == 12
+    assert any(node.syntax_class is SourceSyntaxClass.LITERAL
+               and node.origin.source_span.start_line == 9
+               for node in program.nodes)
+    assert source_program_from_data(source_program_to_data(program)) == program
+
 def test_independent_guarded_derived_parameters_share_one_type_spec():
     from src.hir import source_model
 

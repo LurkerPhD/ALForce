@@ -597,6 +597,33 @@ def test_empty_guarded_type_parameter_diagnoses_bad_arm_and_keeps_valid_arm():
                for node in program.nodes)
     assert source_program_from_data(source_program_to_data(program)) == program
 
+
+def test_empty_guarded_type_parameter_rejects_retargeted_diagnostic():
+    program = _parse_source(
+        "program p\n"
+        "type t(n)\ninteger, kind :: n\ninteger(kind=n) :: x\nend type\n"
+        "type(t(4)) :: a\n"
+        "print *, [t( &\n#if A\n#else\n 4 &\n#endif\n )::a]\n"
+        "end program\n",
+        "/src/empty-guarded-diagnostic-origin.F90",
+    )
+    encoded = source_program_to_data(program)
+
+    def diagnostics(value):
+        if isinstance(value, dict):
+            if value.get("record") == "SourceSyntaxDiagnostic":
+                yield value
+            for child in value.values():
+                yield from diagnostics(child)
+        elif isinstance(value, list):
+            for child in value:
+                yield from diagnostics(child)
+
+    diagnostic, = tuple(diagnostics(encoded))
+    diagnostic["origin"] = encoded["files"][0]["origins"][0]
+    with pytest.raises(ValueError):
+        source_program_from_data(encoded)
+
 def test_independent_guarded_derived_parameters_share_one_type_spec():
     from src.hir import source_model
 

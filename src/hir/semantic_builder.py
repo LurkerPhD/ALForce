@@ -426,7 +426,9 @@ def make_guarded_value(
     covered = arena.or_(*(case.guard for case in cases)) if cases else arena.false()
     missing_raw = arena.and_(domain, arena.not_(covered))
     missing = (
-        missing_raw
+        arena.false()
+        if covered == domain
+        else missing_raw
         if arena.satisfiable(missing_raw) is not Proof.NO
         else arena.false()
     )

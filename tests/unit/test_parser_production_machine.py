@@ -914,3 +914,35 @@ def test_named_kind_suffix_can_end_with_underscore() -> None:
     assert literal["__type__"] == "Literal"
     assert literal["value"] == 1
     assert literal["kind_name"] == "i8_"
+
+
+def test_deep_syntax_node_hash_is_non_recursive_and_cursor_caches_ast_read_tokens() -> None:
+    dag = token_dag_from_source_file(build_source_event_file("1\n", "/src/hash.f90"))
+    leaf_tokens = tuple(item for item in dag.items if type(item) is SourceToken)
+    assert leaf_tokens
+
+    def build_deep_unary(depth: int) -> SyntaxNode:
+        node = SyntaxNode(
+            SourceSyntaxClass.LITERAL,
+            (SyntaxField("value", SyntaxScalar(1)),),
+            leaf_tokens,
+        )
+        for _ in range(depth):
+            node = SyntaxNode(
+                SourceSyntaxClass.UNARYOP,
+                (
+                    SyntaxField("op", SyntaxScalar("+")),
+                    SyntaxField("operand", node),
+                ),
+            )
+        return node
+
+    first_deep_node = build_deep_unary(1500)
+    second_deep_node = build_deep_unary(1500)
+
+    assert hash(first_deep_node) == hash(second_deep_node)
+
+    tokens = tuple(FortranLexer("x = 1\n", free_format=True).tokenize())
+    cursor = ProductionCursor(AstOnlyTokenInput(tokens, "cache.f90"))
+    assert cursor.peek() is cursor.peek()
+

@@ -18,6 +18,7 @@ from src.hir.source_model import (
     SourceScalarValue,
     SourceSequenceValue,
     SourceSyntaxClass,
+    SourceSyntaxDiagnostic,
     SourceNodeKind,
     SourceNameSyntax,
     SourceFieldValueChoice,
@@ -468,6 +469,36 @@ def test_guarded_derived_type_parameter_keeps_choice_inside_shared_spec():
     first, second = (arm.guard for arm in choice.alternatives)
     assert arena.disjoint(first, second) is Proof.YES
     assert arena.equivalent(arena.or_(first, second), choice.source_guard) is Proof.YES
+    assert source_program_from_data(source_program_to_data(program)) == program
+
+
+def test_invalid_guarded_type_parameter_diagnoses_marker_and_keeps_valid_arm():
+    program = _parse_source(
+        "program p\n"
+        "type t(n)\ninteger, kind :: n\ninteger(kind=n) :: x\nend type\n"
+        "type(t(4)) :: a\n"
+        "print *, [t(n= &\n#ifdef BAD\n  * &\n#else\n4 &\n#endif\n)::a]\n"
+        "end program\n",
+        "/src/invalid-derived-parameter.F90",
+    )
+
+    def syntax_diagnostics(value):
+        if isinstance(value, SourceSyntaxDiagnostic):
+            yield value
+        elif is_dataclass(value):
+            for field in fields(value):
+                yield from syntax_diagnostics(getattr(value, field.name))
+        elif isinstance(value, tuple):
+            for child in value:
+                yield from syntax_diagnostics(child)
+
+    diagnostic, = tuple(syntax_diagnostics(program.nodes))
+    assert diagnostic.origin.file_id.key == ("/src/invalid-derived-parameter.F90",)
+    assert diagnostic.origin.source_span.start_line == 9
+    assert diagnostic.origin.source_span.start_column == 3
+    assert any(node.syntax_class is SourceSyntaxClass.LITERAL
+               and node.origin.source_span.start_line == 11
+               for node in program.nodes)
     assert source_program_from_data(source_program_to_data(program)) == program
 
 

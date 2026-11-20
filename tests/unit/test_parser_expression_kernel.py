@@ -19,7 +19,7 @@ from src.ast_nodes import (
 )
 from src.hir.guards import GuardArena
 from src.hir.semantic_values import SourceID
-from src.hir.source_model import GuardDomainSnapshot, SourceTokenDAG, SourceToken
+from src.hir.source_model import GuardDomainSnapshot, SourceChoice, SourceTokenDAG, SourceToken
 from src.hir.source_event_builder import build_source_event_bundle, token_dag_from_source_bundle
 from src.lexer.lexer import FortranLexer, Token, TokenKind
 from src.parser.expression_kernel import ExpressionKernel
@@ -573,10 +573,14 @@ def test_guarded_type_kind_selector_choice_joins_with_source_arms() -> None:
     assert len(syntax.native_type_selector_slots) == 1
     slot = syntax.native_type_selector_slots[0].slot
     assert slot.field_key == "kind_selector"
-    assert type(slot.native_result.expression) is SyntaxChoice
-    assert len(slot.native_result.expression.alternatives) == 2
-    assert len(slot.source_paths) == 2
-    assert len({path[-1].arm_id for path in slot.source_paths}) == 2
+    choice = slot.native_result.expression
+    assert type(choice) is SyntaxChoice
+    source_choice, = (item for item in dag.items if isinstance(item, SourceChoice))
+    assert choice.continuation_key == source_choice.continuation_key
+    assert choice.source_guard == source_choice.source_guard
+    assert tuple((arm.arm_id, arm.guard) for arm in choice.alternatives) == tuple(
+        (arm.arm_id, arm.guard) for arm in source_choice.alternatives)
+    assert slot.source_paths == ((),)
 
 
 def test_type_kind_lookahead_choice_keeps_correlated_arm_paths() -> None:

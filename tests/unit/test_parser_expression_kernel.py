@@ -950,6 +950,19 @@ def test_native_expression_machine_parses_slash_array_constructor() -> None:
     assert [value.value for value in expression.values] == [1, 2]
 
 
+
+@pytest.mark.parametrize("spelling,expected_value,kind", [
+    ("1.9_8", "1.9_8", 8),
+    ("1.0e0_4", "1.0e0_4", 4),
+])
+def test_real_literal_projection_preserves_numeric_kind_spelling(
+    spelling: str, expected_value: str, kind: int,
+) -> None:
+    literal = _parse_expression(spelling)
+    assert isinstance(literal, Literal)
+    assert literal.value == expected_value
+    assert literal.kind == kind
+
 def test_array_constructor_type_spec_is_a_native_declaration_value() -> None:
     _, completed = _run_expression("[integer(kind=8) :: 1, 2]")
 

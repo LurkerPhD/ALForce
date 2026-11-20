@@ -2355,9 +2355,10 @@ def test_step3_publishes_typed_source_program_for_guarded_default_input(tmp_path
 
     result = _parse_file_worker(preproc_file)
 
-    assert result["status"] == "error"
+    assert result["status"] == "ok"
+    assert result["errors"] == []
     assert result["units"] == []
-    assert result["source_model_required"] is True
+    assert "source_model_required" not in result
     assert result["source_program"]["record"] == "SourceProgram"
     decoded = source_program_from_data(result["source_program"])
     assert isinstance(decoded.files[0].root_items[0], SourceChoice)
@@ -4122,3 +4123,65 @@ def test_read_pos_component_expression_has_exact_io_source_owner(tmp_path):
     program = source_program_from_data(result["source_program"])
     assert any(node.syntax_class is SourceSyntaxClass.MEMBERACCESS
                for node in program.nodes)
+
+
+def test_sequential_choices_after_param_divergent_choice_preserve_arm_paths(tmp_path):
+    from src.hir.source_event_builder import (
+        source_event_bundle_from_data,
+        source_token_dag_from_data,
+    )
+    from src.hir.source_model import SourceFieldName, SourceUnitBodySyntax
+    from src.steps.step2_preproc import _build_preproc_file_record
+
+    source_path = tmp_path / "sequential-choices-after-param.F90"
+    source_path.write_text(
+        "program p\n"
+        "  implicit none\n"
+        "#ifdef USE_WIDE_ARM\n"
+        "  integer, parameter :: rk = 8\n"
+        "  integer, parameter :: bias = 400\n"
+        "  real(8) :: x\n"
+        "#else\n"
+        "  integer, parameter :: rk = 4\n"
+        "  integer, parameter :: bias = 100\n"
+        "  real(4) :: x\n"
+        "#endif\n"
+        "  integer(rk) :: acc\n"
+        "  double precision :: scale\n"
+        "  logical :: ok\n"
+        "  scale = 2.5d0\n"
+        "#ifdef EXTRA_STEP\n"
+        "  acc = bias + 25\n"
+        "  x = 12.5\n"
+        "#else\n"
+        "  acc = bias + 5\n"
+        "  x = 3.5\n"
+        "#endif\n"
+        "  ok = (acc > 200) .and. .true.\n"
+        "  print *, acc, ok\n"
+        "  write(*, '(I6,1X,F6.1)') acc, x + scale\n"
+        "end program p\n",
+        encoding="utf-8",
+    )
+    preproc = _build_preproc_file_record(
+        {"id": "sequential-choices-after-param", "path": str(source_path), "flags": {}},
+        [], "gfortran",
+    )
+    dag = source_token_dag_from_data(preproc["source_token_dag"])
+    bundle = source_event_bundle_from_data(preproc["source_event_bundle"])
+    syntax = parse_token_dag(dag, source_path=str(source_path), free_format=True)
+    program = build_source_program(syntax, bundle, dag)
+
+    root_ref = program.files[0].root_items[0]
+    assert isinstance(root_ref, SourceChild)
+    unit_node = next(node for node in program.nodes if node.node_id == root_ref.node_id)
+    unit_body = next(
+        field.items[0] for field in unit_node.fields
+        if field.name is SourceFieldName.UNIT_BODY
+    )
+    assert isinstance(unit_body, SourceUnitBodySyntax)
+    choices = [
+        body_item.child for body_item in unit_body.source_order
+        if isinstance(body_item.child, SourceChoice)
+    ]
+    assert len(choices) == 2

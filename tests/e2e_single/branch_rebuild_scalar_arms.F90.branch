@@ -1,0 +1,4 @@
+wide|-DUSE_WIDE_ARM
+extra|-DEXTRA_STEP
+wide_extra|-DUSE_WIDE_ARM -DEXTRA_STEP
+narrow_plain|-UUSE_WIDE_ARM -UEXTRA_STEP

@@ -1224,6 +1224,57 @@ def test_parenthesized_len_call_remains_length_expression() -> None:
     assert plain_len_decl.length_expr is None
 
 
+def test_array_constructor_type_spec_projects_character_and_kind_selectors() -> None:
+    def parse_spec(text: str) -> Declaration:
+        parser = FortranParser(
+            FortranLexer(text, "ac-spec.f90", free_format=True).tokenize(),
+            "ac-spec.f90",
+        )
+        ctor = parser.parse_expression()
+        assert isinstance(ctor, ArrayConstructor)
+        assert isinstance(ctor.type_spec, Declaration)
+        return ctor.type_spec
+
+    named_len = parse_spec("[character(len=ii) :: 'a']")
+    assert named_len.length == 0
+    assert named_len.length_specified is True
+    assert named_len.length_name == "ii"
+    assert named_len.length_inquiry is False
+    assert named_len.length_expr is None
+
+    int_len = parse_spec("[character(1) :: 'a']")
+    assert int_len.length == 1
+    assert int_len.length_specified is True
+    assert int_len.length_name == ""
+    assert int_len.length_expr is None
+
+    inquiry_len = parse_spec("[character(len=len(s)) :: 'a']")
+    assert inquiry_len.length == 0
+    assert inquiry_len.length_specified is True
+    assert inquiry_len.length_name == "s"
+    assert inquiry_len.length_inquiry is True
+    assert inquiry_len.length_expr is None
+
+    paren_len = parse_spec("[character(kind=ck, len=(len(s))) :: 'a']")
+    assert paren_len.kind_name == "ck"
+    assert paren_len.length == 0
+    assert paren_len.length_specified is True
+    assert paren_len.length_inquiry is False
+    assert isinstance(paren_len.length_expr, FunctionCall)
+
+    star_len = parse_spec("[character(*) :: 'a']")
+    assert star_len.length == -1
+
+    deferred_len = parse_spec("[character(:) :: 'a']")
+    assert deferred_len.length == 0
+    assert deferred_len.length_deferred is True
+
+    pos_kind = parse_spec("[integer(4) :: 1]")
+    assert pos_kind.kind == 4
+    assert pos_kind.kind_name == ""
+    assert pos_kind.kind_expr is None
+
+
 def test_closed_expression_component_has_no_legacy_grammar_helpers() -> None:
     legacy_helpers = (
         (FortranParser, (

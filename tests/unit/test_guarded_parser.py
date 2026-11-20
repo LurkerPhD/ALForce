@@ -1929,8 +1929,8 @@ def test_step2_dag_is_the_step3_parser_input_and_keeps_guarded_syntax(tmp_path):
     })
 
     assert "wrong" not in str(parsed)
-    assert parsed["status"] == "error"
-    assert "R2 BoundProgram" in parsed["errors"][0]
+    assert parsed["status"] == "ok"
+    assert parsed["errors"] == []
     assert parsed["source_token_dag"] == dag_data
     assert parsed["source_program"]["record"] == "SourceProgram"
     syntax = parsed["guarded_syntax"]

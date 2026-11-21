@@ -172,37 +172,36 @@ def test_pipeline_purge_fires():
         "Without purge, the data must flow through unchanged")
 
 
-def test_pipeline_runs_reset_lowering_temp_counters():
-    """Two runs of the shared pipeline must emit byte-identical CppIR.
+def test_pipeline_runs_emit_deterministic_cppir(tmp_path):
+    """Two shared-pipeline runs must emit identical supported M2 output.
 
-    ``create_full_pipeline()`` returns a module-level pass list whose
-    ``LowerToCppIRPass`` instance is SHARED across calls (the _PHASE4_PASSES
-    list is built at import).  Audit round 6 A1: the pass resets its
-    synthesized-temp counter authority (_temp_do_trip_counter /
-    _temp_char_ret_counter) at run() entry, but before the fix the STALE
-    per-unit LowerContext cache from a prior run survived, so the first
-    _invalidate_lctx() of the new run _harvest_lctx_counters() re-seeded the
-    prior run's final counter values — two runs on one instance produced
-    drifting _do_step_<n>/_f2c_desc_<n> suffixes, breaking 铁律 10
-    determinism.  run() must clear the stale cache BEFORE resetting the
-    counters so the new run's first harvest is a no-op.
+    The old fixture targeted LowerToCppIRPass's DO temporary counters. The
+    canonical M2 pipeline now lowers a sealed BoundProgram through
+    BoundLoweringPass, and DO constructs are outside its support contract.
+    Exercise the current production path instead and compare both non-empty
+    CppIR and emitted C++ across runs on the module-shared pass instances.
     """
     from src.passes.pipeline_def import create_full_pipeline
     from src.passes.infrastructure import PassContext
-    from src.steps.step3_parse import parse_file
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import _parse_file_worker
 
-    # Runtime-step counted DO (forces _do_step_<n>/_do_trip_<n>/_do_it_<n>).
-    src_text = """      SUBROUTINE S(N)
-      INTEGER N, I, K
-      K = 2
-      DO I = 1, N, K
-        PRINT *, I
-      END DO
-      END
-"""
-    parse_result = {"step": "parse", "files": [parse_file(
-        src_text, "a1.f", free_format=False)]}
-    parse_result["files"][0]["id"] = "a1"
+    source = tmp_path / "repeat.f90"
+    source.write_text(
+        "program repeat\n"
+        "  implicit none\n"
+        "  integer :: value\n"
+        "  value = 7\n"
+        "  print *, value\n"
+        "end program repeat\n"
+    )
+    preproc = _build_preproc_file_record(
+        {"id": "repeat", "path": str(source), "flags": {}},
+        [str(tmp_path)], "gfortran")
+    parsed = _parse_file_worker(preproc)
+    assert parsed["status"] == "ok", parsed.get("errors")
+    assert "source_program" in parsed
+    parse_result = {"step": "parse", "files": [parsed]}
 
     def _run_once():
         ctx = PassContext.from_config({
@@ -211,11 +210,12 @@ def test_pipeline_runs_reset_lowering_temp_counters():
         })
         res = create_full_pipeline().run(ctx, parse_result, fail_fast=False)
         assert res.ok, [d.message for d in res.diagnostics.errors()]
-        return repr(getattr(ctx, "_cpp_units", None))
+        assert ctx._cpp_units, "the production pipeline must lower this fixture"
+        assert ctx._emitted, "the production pipeline must emit this fixture"
+        return repr(ctx._cpp_units), repr(ctx._emitted)
 
     first = _run_once()
-    second = _run_once()  # shared module-level LowerToCppIRPass instance
+    second = _run_once()  # shared module-level pass instances
     assert first == second, (
-        "Two runs of the shared pipeline must emit byte-identical CppIR — "
-        "a stale LowerContext cache re-seeding the prior run's temp counters "
-        "into the new run breaks 铁律 10 determinism (audit round 6 A1)")
+        "Two runs of the shared M2 pipeline must emit byte-identical CppIR "
+        "and C++")

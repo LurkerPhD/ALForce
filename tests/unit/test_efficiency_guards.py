@@ -1,10 +1,10 @@
 """
-Efficiency regression guards.
+Efficiency guards for merged-symbol scans.
 
-Locks down the two quadratic anti-patterns that made the NASTRAN-95-scale
-conversion (1800+ files) slow, WITHOUT depending on wall-clock time (the
-assertions use call counts / code structure, so they are stable across
-machines and CI load):
+The structural check covers the legacy lowering sites where project-wide
+merged-view scans caused quadratic work. The dynamic check measures the
+current M2 production pipeline on supported scalar main programs. It avoids
+wall-clock thresholds so results are stable across machines and CI load:
 
   1. The lowering layer must not re-scan the project-wide merged symbol
      view.  ``ScopedSymbolTable.items()/values()/copy()/keys()`` all
@@ -12,8 +12,8 @@ machines and CI load):
      unit is O(total symbols) per file, quadratic over a large project
      (the decl_hir / _add_unit_safe_name_decls regression class).
 
-  2. ``_merged()`` invocations in a full conversion must stay constant
-     with respect to the number of files, not grow linearly per file.
+  2. ``_merged()`` invocations in the exercised M2 production path must stay
+     bounded as source files are added, not grow once per file.
 """
 
 import ast
@@ -22,7 +22,8 @@ import pathlib
 from src.symbol_table import ScopedSymbolTable
 from src.passes.infrastructure import PassContext
 from src.passes.pipeline_def import create_full_pipeline
-from src.steps.step3_parse import parse_file
+from src.steps.step2_preproc import _build_preproc_file_record
+from src.steps.step3_parse import _parse_file_worker
 
 
 _LOWERING_FILES = [
@@ -82,33 +83,31 @@ class TestLoweringDoesNotScanMergedView:
 
 # ── Dynamic guard: _merged() call count must not scale with files ──
 
-_FIXED_FORM_SUB = """      SUBROUTINE SUB%(n)d(A, B)
-      COMMON /BLK/ X(10), Y
-      DATA X(1)/5/, Y/3/
-      INTEGER I
-      DO 10 I = 1, 10
-        X(I) = A + B * I
-   10 CONTINUE
-      Y = X(1)
-      RETURN
-      END
-"""
-
-
-def _parse_files(n):
-    """Build an ``n``-file parse_result (COMMON + DATA included)."""
+def _parse_files(n, tmp_path):
+    """Build ``n`` SourceProgram-backed files accepted by the M2 pipeline."""
     files = []
     for i in range(n):
-        r = parse_file(_FIXED_FORM_SUB % {"n": i}, f"f{i}.f",
-                       free_format=False)
-        r["id"] = f"f{i}"
-        r["source_path"] = f"f{i}.f"
-        files.append(r)
+        path = tmp_path / f"f{i}.f90"
+        path.write_text(
+            f"program p{i}\n"
+            "  implicit none\n"
+            "  integer :: x\n"
+            f"  x = {i}\n"
+            "  print *, x\n"
+            f"end program p{i}\n"
+        )
+        preproc = _build_preproc_file_record(
+            {"id": path.stem, "path": str(path), "flags": {}},
+            [str(tmp_path)], "gfortran")
+        parsed = _parse_file_worker(preproc)
+        assert parsed["status"] == "ok", parsed.get("errors")
+        assert "source_program" in parsed
+        files.append(parsed)
     return {"step": "parse", "files": files}
 
 
 def _merged_call_count(parse_result, monkeypatch) -> int:
-    """Run the full 39-pass pipeline, counting _merged() invocations."""
+    """Run the default pipeline, counting _merged() invocations."""
     calls = 0
     orig = ScopedSymbolTable._merged
 
@@ -128,18 +127,20 @@ def _merged_call_count(parse_result, monkeypatch) -> int:
 
 
 class TestMergedViewDoesNotScaleWithFiles:
-    def test_merged_view_rebuilds_do_not_scale_with_files(self, monkeypatch):
-        """``_merged()`` calls must stay constant, not grow per file.
+    def test_merged_view_rebuilds_do_not_scale_with_files(self, monkeypatch, tmp_path):
+        """``_merged()`` calls must stay bounded, not grow per file.
 
-        Before the fix, decl_hir re-derived the Cray sets from the merged
-        view once per unit: 2 files -> 14 calls, 8 files -> 32 calls.
-        After the fix the count is a constant 8 regardless of file count.
+        Each fixture follows the production SourceProgram contract and exercises
+        the currently supported scalar main-program path. The canonical M2
+        pipeline uses BoundLoweringPass rather than the legacy LowerToCppIRPass;
+        this measurement covers only the path exercised by these fixtures.
+        The count must stay bounded as files are added.
         """
-        small = _merged_call_count(_parse_files(2), monkeypatch)
-        large = _merged_call_count(_parse_files(8), monkeypatch)
+        small = _merged_call_count(_parse_files(2, tmp_path), monkeypatch)
+        large = _merged_call_count(_parse_files(8, tmp_path), monkeypatch)
         assert large < 20, (
             f"_merged() called {large}x at 8 files — merged-view rebuild "
-            f"per unit resurfaces (was 8 after fix, 32 before)")
+            f"count exceeds the supported-path budget")
         assert large - small < 5, (
             f"_merged() grows with file count: 2 files={small}, "
             f"8 files={large} — a per-file merged-view scan was "

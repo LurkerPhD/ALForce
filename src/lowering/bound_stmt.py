@@ -350,6 +350,15 @@ def lower_bound_stmt(
         ]
 
     if tag == "Stop":
-        return [CppExprStmt(expr_obj=CppFunctionCall(name=runtime_name("stop"), args=[]))]
+        stop_code = source_single_field(syntax, "message")
+        if not isinstance(stop_code, SourceChild):
+            stop_code = source_single_field(syntax, "code_expr")
+        args = (
+            [lower_bound_expr(program, stop_code.node_id, int_width, real_width)]
+            if isinstance(stop_code, SourceChild)
+            else []
+        )
+        return [CppExprStmt(expr_obj=CppFunctionCall(
+            name=runtime_name("stop"), args=args))]
 
     raise ValueError(f"unsupported statement in M2 bound lowering: {tag!r}")

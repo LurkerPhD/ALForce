@@ -9,6 +9,7 @@ from src.cpp_ir.expressions import (
     CppFunctionCall,
     CppLiteral,
     CppParenExpr,
+    CppStringLiteral,
     CppUnaryOp,
     CppVariableRef,
 )
@@ -27,6 +28,7 @@ from src.hir.source_model import (
     SourceScalarValue,
 )
 from src.intrinsics import runtime_name
+from src.type_mapping import literal_to_cpp
 
 _BINARY_OP_MAP: dict[str, str] = {
     "+": " + ",
@@ -91,6 +93,12 @@ def _lower_literal_node(
 
     if lit_type in ("DOUBLE", "DOUBLE PRECISION"):
         return CppLiteral(value=_format_real_value(raw_value, 8), lit_type="DOUBLE")
+
+    if lit_type in ("CHARACTER", "STRING"):
+        cpp_value = literal_to_cpp("CHARACTER", raw_value)
+        if cpp_value is None:
+            raise ValueError(f"cannot lower CHARACTER literal value {raw_value!r}")
+        return CppStringLiteral(value=cpp_value)
 
     if lit_type == "REAL":
         width = kw if kw is not None else real_width

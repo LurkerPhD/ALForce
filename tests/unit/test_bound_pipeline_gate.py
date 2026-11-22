@@ -348,3 +348,143 @@ def test_bound_program_guards_trace_through_lowering_and_emit_all_arms() -> None
     assert "100" in cpp_text
     assert "25" in cpp_text
     assert "5" in cpp_text
+
+
+def test_control_constructs_and_labels_compile_through_bound_pipeline(tmp_path: Path) -> None:
+    src = tmp_path / "control_flow_gate.F90"
+    src.write_text(
+        "program ctrl\n"
+        "  integer :: s, x, idx, n, st\n"
+        "  real :: rv\n"
+        "  logical :: ok\n"
+        "  s = 0\n"
+        "  n = 6\n"
+        "  st = 2\n"
+        "  ok = .true.\n"
+        "  if (ok) then\n"
+        "#ifdef STEP_BIG\n"
+        "    s = s + 10\n"
+        "#else\n"
+        "    s = s + 1\n"
+        "#endif\n"
+        "  else if (s > 100) then\n"
+        "    s = -1\n"
+        "  else\n"
+        "    s = -2\n"
+        "  end if\n"
+        "  outer: do i = 1, 9, 2\n"
+        "    if (i == 3) cycle outer\n"
+        "    if (i == 7) exit outer\n"
+        "    s = s + i\n"
+        "  end do outer\n"
+        "  do 10 j = n, 1, -st\n"
+        "    if (j == 2) goto 10\n"
+        "    s = s + j\n"
+        "10 continue\n"
+        "  do k = 1, n, -1\n"
+        "    s = s + 1000\n"
+        "  end do\n"
+        "  do rv = 0.5, 1.5, 0.5\n"
+        "    s = s + 1\n"
+        "  end do\n"
+        "  do while (s < 50)\n"
+        "    s = s + 20\n"
+        "  end do\n"
+        "  do\n"
+        "    s = s + 1\n"
+        "    if (s >= 51) exit\n"
+        "  end do\n"
+        "  select case (s)\n"
+        "  case (1, 2:5)\n"
+        "    x = 1\n"
+        "  case (60:)\n"
+        "    x = 2\n"
+        "    print *, x\n"
+        "  case (:0)\n"
+        "    x = 3\n"
+        "  case default\n"
+        "    x = 4\n"
+        "  end select\n"
+        "  idx = 2\n"
+        "  goto (100, 200), idx\n"
+        "100 x = x + 10\n"
+        "200 if (x - 4) 300, 310, 310\n"
+        "300 x = x + 100\n"
+        "310 print *, s, x\n"
+        "  return\n"
+        "end program ctrl\n",
+        encoding="utf-8",
+    )
+    ctx, result, _ = _run_bound_pipeline(src, fail_fast=False)
+    assert result.ok, [d.message for d in result.diagnostics.errors()]
+    assert ctx.bound_program is not None
+    cpp_text = ctx._emitted[str(src)]["cpp"]
+    assert "#ifdef STEP_BIG" in cpp_text
+    assert "f2c_continue_outer:" in cpp_text
+    assert "goto f2c_exit_outer;" in cpp_text
+    assert "label_10:;" in cpp_text
+    assert "label_310:;" in cpp_text
+    assert "arith_if_neg" in cpp_text or "< 0" in cpp_text
+    assert "return;" in cpp_text
+
+
+def test_control_constructs_semantic_rejections_and_implicit_do_var(tmp_path: Path) -> None:
+    bad_if = tmp_path / "bad_if_cond.f90"
+    bad_if.write_text(
+        "program bad_if\n"
+        "  implicit none\n"
+        "  integer :: x\n"
+        "  x = 1\n"
+        "  if (x) then\n"
+        "    x = 2\n"
+        "  end if\n"
+        "end program bad_if\n",
+        encoding="utf-8",
+    )
+    _ctx1, res1, _ = _run_bound_pipeline(bad_if, fail_fast=False)
+    assert not res1.ok
+    assert res1.diagnostics.errors()
+
+    bad_do_param = tmp_path / "bad_do_param.f90"
+    bad_do_param.write_text(
+        "program bad_param_do\n"
+        "  implicit none\n"
+        "  integer, parameter :: k = 1\n"
+        "  do k = 1, 3\n"
+        "  end do\n"
+        "end program bad_param_do\n",
+        encoding="utf-8",
+    )
+    _ctx2, res2, _ = _run_bound_pipeline(bad_do_param, fail_fast=False)
+    assert not res2.ok
+    assert any("parameter" in d.message.lower() for d in res2.diagnostics.errors())
+
+    undecl_do = tmp_path / "undecl_do.f90"
+    undecl_do.write_text(
+        "program undecl_do\n"
+        "  implicit none\n"
+        "  do i = 1, 3\n"
+        "  end do\n"
+        "end program undecl_do\n",
+        encoding="utf-8",
+    )
+    _ctx3, res3, _ = _run_bound_pipeline(undecl_do, fail_fast=False)
+    assert not res3.ok
+    assert any("undeclared" in d.message.lower() or "i" in d.message.lower() for d in res3.diagnostics.errors())
+
+    bad_while = tmp_path / "bad_while_cond.f90"
+    bad_while.write_text(
+        "program bad_while\n"
+        "  implicit none\n"
+        "  integer :: x\n"
+        "  x = 1\n"
+        "  do while (x)\n"
+        "    x = 0\n"
+        "  end do\n"
+        "end program bad_while\n",
+        encoding="utf-8",
+    )
+    _ctx4, res4, _ = _run_bound_pipeline(bad_while, fail_fast=False)
+    assert not res4.ok
+    assert res4.diagnostics.errors()
+

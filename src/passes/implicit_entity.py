@@ -17,11 +17,14 @@ from src.hir.semantic_builder import (
 )
 from src.hir.semantic_values import EntityID, EntityKind, GuardID, NodeID
 from src.hir.source_model import (
+    SourceActual,
     SourceChild,
     SourceChoice,
     SourceFieldValueChoice,
     SourceNode,
     SourceNodeKind,
+    SourceSequenceValue,
+    SourceTypeSelectorSyntax,
     SourceUnitBodyPhase,
 )
 from src.passes.infrastructure import (
@@ -48,6 +51,118 @@ _SUPPORTED_ASTNODE_TYPES = frozenset({
     int(NodeType.EXIT.value),
 })
 _SUPPORTED_EXPR_TAGS = frozenset({"Literal", "Identifier", "BinaryOp", "UnaryOp"})
+_SUPPORTED_INTRINSIC_FUNCTIONS = frozenset({
+    "KIND",
+    "SELECTED_INT_KIND",
+    "SELECTED_REAL_KIND",
+    "SELECTED_CHAR_KIND",
+    "LEN",
+    "LEN_TRIM",
+    "TRIM",
+    "REPEAT",
+    "CHAR",
+    "ACHAR",
+    "ICHAR",
+    "IACHAR",
+    "INDEX",
+    "SCAN",
+    "VERIFY",
+    "ADJUSTL",
+    "ADJUSTR",
+    "INT",
+    "REAL",
+    "DBLE",
+    "SNGL",
+    "FLOAT",
+    "IFIX",
+    "IDINT",
+    "CMPLX",
+    "DCMPLX",
+    "AIMAG",
+    "DIMAG",
+    "CONJG",
+    "DCONJG",
+    "ABS",
+    "IABS",
+    "DABS",
+    "CABS",
+    "CDABS",
+    "MOD",
+    "MODULO",
+    "MIN",
+    "MAX",
+    "MIN0",
+    "MAX0",
+    "AMIN1",
+    "AMAX1",
+    "DMIN1",
+    "DMAX1",
+    "SIGN",
+    "DIM",
+    "DPROD",
+    "FLOOR",
+    "CEILING",
+    "NINT",
+    "ANINT",
+    "DNINT",
+    "SQRT",
+    "DSQRT",
+    "CSQRT",
+    "EXP",
+    "DEXP",
+    "CEXP",
+    "LOG",
+    "ALOG",
+    "DLOG",
+    "CLOG",
+    "LOG10",
+    "ALOG10",
+    "DLOG10",
+    "SIN",
+    "DSIN",
+    "CSIN",
+    "COS",
+    "DCOS",
+    "CCOS",
+    "TAN",
+    "DTAN",
+    "ASIN",
+    "ACOS",
+    "ATAN",
+    "ATAN2",
+    "SINH",
+    "COSH",
+    "TANH",
+    "IAND",
+    "IOR",
+    "IEOR",
+    "ISHFT",
+    "ISHFTC",
+    "IBSET",
+    "IBCLR",
+    "BTEST",
+    "IBITS",
+    "NOT",
+    "POPCNT",
+    "POPPAR",
+    "LEADZ",
+    "TRAILZ",
+    "SHIFTL",
+    "SHIFTR",
+    "SHIFTA",
+    "MERGE",
+    "HUGE",
+    "TINY",
+    "EPSILON",
+    "DIGITS",
+    "PRECISION",
+    "RANGE",
+    "RADIX",
+    "MINEXPONENT",
+    "MAXEXPONENT",
+    "BIT_SIZE",
+    "NEW_LINE",
+})
 
 
 def _collect_designators_in_node(
@@ -113,6 +228,13 @@ def _collect_designators_in_node(
         return
 
     if node.kind is SourceNodeKind.EXPRESSION and tag not in _SUPPORTED_EXPR_TAGS:
+        if tag == "FunctionCall":
+            fn_name = (
+                source_scalar_str(node, "name") or source_scalar_str(node, "base_name")
+            ).strip().upper()
+            if fn_name in _SUPPORTED_INTRINSIC_FUNCTIONS:
+                _walk_source_fields(builder, node, dc, out, seen)
+                return
         family = "R5" if "Call" in tag else "R3" if "Array" in tag else "R2"
         err = builder.mark_unsupported(
             CellKey(node_id, family, "expr"),
@@ -196,6 +318,10 @@ def _walk_source_fields(
     def visit(val: object) -> None:
         if isinstance(val, SourceChild):
             _collect_designators_in_node(builder, val.node_id, dc, out, seen)
+        elif isinstance(val, SourceActual):
+            visit(val.value)
+        elif hasattr(val, "expression_node") and isinstance(getattr(val, "expression_node"), NodeID):
+            _collect_designators_in_node(builder, getattr(val, "expression_node"), dc, out, seen)
         elif isinstance(val, SourceChoice):
             for alt in val.alternatives:
                 for sub in alt.items:
@@ -216,6 +342,24 @@ def _walk_source_fields(
     for fld in node.fields:
         for item in fld.items:
             visit(item)
+
+
+def _collect_selector_designators(
+    builder: SemanticBuilder,
+    sel: object,
+    dc: DiagnosticCollector,
+    out: list[tuple[NodeID, str]],
+    seen: set[NodeID],
+) -> None:
+    if not isinstance(sel, SourceTypeSelectorSyntax):
+        return
+    expr = sel.expression
+    if isinstance(expr, SourceChild):
+        _collect_designators_in_node(builder, expr.node_id, dc, out, seen)
+    elif isinstance(expr, SourceSequenceValue):
+        for sub in expr.items:
+            if isinstance(sub, SourceChild):
+                _collect_designators_in_node(builder, sub.node_id, dc, out, seen)
 
 
 def _default_implicit_type(name: str, ctx: PassContext) -> tuple[str, int]:
@@ -252,20 +396,18 @@ class ImplicitEntityPass(Pass):
                 if phase is SourceUnitBodyPhase.SPECIFICATION:
                     child = builder.source_node(child_id)
                     if child.kind is SourceNodeKind.DECLARATION:
-                        ks = source_single_field(child, "kind_selector")
-                        if hasattr(ks, "expression") and isinstance(
-                            getattr(ks, "expression"), SourceChild
-                        ):
-                            _collect_designators_in_node(
-                                builder,
-                                getattr(ks, "expression").node_id,
-                                dc,
-                                designators,
-                                seen_nodes,
-                            )
+                        _collect_selector_designators(
+                            builder, source_single_field(child, "kind_selector"), dc, designators, seen_nodes
+                        )
+                        _collect_selector_designators(
+                            builder, source_single_field(child, "length_selector"), dc, designators, seen_nodes
+                        )
                         for var_item in source_field(child, "variables"):
                             if isinstance(var_item, SourceChild):
                                 vnode = builder.source_node(var_item.node_id)
+                                _collect_selector_designators(
+                                    builder, source_single_field(vnode, "length_selector"), dc, designators, seen_nodes
+                                )
                                 init_v = source_single_field(vnode, "initial_value")
                                 if isinstance(init_v, SourceChild):
                                     _collect_designators_in_node(
@@ -283,6 +425,7 @@ class ImplicitEntityPass(Pass):
                 for name, arms in existing.items()
             }
             none_guard = builder.implicit_none_guard(unit.unit_scope)
+            custom_rules = builder.implicit_rules_for_scope(unit.unit_scope)
             implicit_seen: dict[str, tuple[EntityID, str]] = {}
 
             for desig_id, raw_name in designators:
@@ -310,24 +453,63 @@ class ImplicitEntityPass(Pass):
                     implicit_seen[key_name] = (entity_id, raw_name)
                     builder.set_entity_name(entity_id, raw_name)
 
-                var_type, kind_w = _default_implicit_type(raw_name, ctx)
-                builder.add_decl_arm(
-                    CollectedDeclArm(
-                        entity_id=entity_id,
-                        scope_id=unit.unit_scope,
-                        var_name=key_name,
-                        guard=implicit_allowed,
-                        var_type=var_type,
-                        kind_value=kind_w,
-                        kind_name="",
-                        kind_selector_node=None,
-                        kind_selector_token="",
-                        is_parameter=False,
-                        initializer_node=None,
-                        decl_node_id=desig_id,
-                        origin=builder.source_node(desig_id).origin,
+                desig_origin = builder.source_node(desig_id).origin
+                first_char = key_name[:1]
+                matching_rules = [r for r in custom_rules if r.letter == first_char]
+                covered_custom = arena.false()
+                for rule in matching_rules:
+                    rule_guard = arena.and_(implicit_allowed, rule.guard)
+                    if arena.satisfiable(rule_guard) is Proof.NO:
+                        continue
+                    covered_custom = arena.or_(covered_custom, rule_guard)
+                    is_char = rule.var_type == "CHARACTER"
+                    r_kind = rule.kind_or_len if (not is_char and rule.kind_or_len > 0) else 0
+                    r_clen = (
+                        rule.kind_or_len
+                        if (is_char and rule.kind_or_len > 0)
+                        else (1 if (is_char and not rule.length_name) else 0)
                     )
-                )
+                    builder.add_decl_arm(
+                        CollectedDeclArm(
+                            entity_id=entity_id,
+                            scope_id=unit.unit_scope,
+                            var_name=key_name,
+                            guard=rule_guard,
+                            var_type=rule.var_type,
+                            kind_value=r_kind,
+                            kind_name="",
+                            kind_selector_node=None,
+                            kind_selector_token="",
+                            is_parameter=False,
+                            initializer_node=None,
+                            decl_node_id=desig_id,
+                            origin=desig_origin,
+                            char_len_value=r_clen,
+                            char_len_name=rule.length_name,
+                            char_len_inquiry=rule.length_inquiry,
+                        )
+                    )
+
+                remaining = arena.and_(implicit_allowed, arena.not_(covered_custom))
+                if arena.satisfiable(remaining) is not Proof.NO:
+                    var_type, kind_w = _default_implicit_type(raw_name, ctx)
+                    builder.add_decl_arm(
+                        CollectedDeclArm(
+                            entity_id=entity_id,
+                            scope_id=unit.unit_scope,
+                            var_name=key_name,
+                            guard=remaining,
+                            var_type=var_type,
+                            kind_value=kind_w,
+                            kind_name="",
+                            kind_selector_node=None,
+                            kind_selector_token="",
+                            is_parameter=False,
+                            initializer_node=None,
+                            decl_node_id=desig_id,
+                            origin=desig_origin,
+                        )
+                    )
                 prev = covered_explicit.get(key_name, arena.false())
                 covered_explicit[key_name] = arena.or_(prev, implicit_allowed)
 

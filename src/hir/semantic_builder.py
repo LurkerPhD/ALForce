@@ -480,6 +480,20 @@ class CollectedUnitRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class CollectedImplicitRule:
+    """One guarded IMPLICIT letter rule collected for a unit scope."""
+
+    scope_id: ScopeID
+    letter: str
+    guard: GuardID
+    var_type: str
+    kind_or_len: int
+    length_name: str = ""
+    length_inquiry: bool = False
+    origin: OriginID | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class CollectedDeclArm:
     """One guarded declaration arm collected for a variable or PARAMETER."""
 
@@ -496,6 +510,11 @@ class CollectedDeclArm:
     initializer_node: NodeID | None
     decl_node_id: NodeID
     origin: OriginID
+    char_len_value: int = 0
+    char_len_name: str = ""
+    char_len_inquiry: bool = False
+    char_len_expr_node: NodeID | None = None
+    char_len_is_assumed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -518,7 +537,7 @@ class SolvedExprFact:
     node_id: NodeID
     guard: GuardID
     type_expr: IntrinsicTypeExpr | None
-    const_value: int | float | bool | None = None
+    const_value: int | float | bool | str | complex | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -572,13 +591,16 @@ class SemanticBuilder:
     _conditional_groups: dict[OriginID, list[tuple[ArmID, GuardID]]] = field(default_factory=dict)
     _units: list[CollectedUnitRecord] = field(default_factory=list)
     _implicit_none: dict[ScopeID, GuardID] = field(default_factory=dict)
+    _implicit_rules: dict[ScopeID, list[CollectedImplicitRule]] = field(default_factory=dict)
     _decl_arms: dict[tuple[ScopeID, str], list[CollectedDeclArm]] = field(default_factory=dict)
     _entity_names: dict[EntityID, str] = field(default_factory=dict)
     _ref_records: list[CollectedRefRecord] = field(default_factory=list)
     _node_ref_ids: dict[NodeID, ReferenceID] = field(default_factory=dict)
     _node_record_ids: dict[NodeID, list[BoundRecordID]] = field(default_factory=dict)
     _solved_exprs: dict[NodeID, SolvedExprFact] = field(default_factory=dict)
-    _param_values: dict[EntityID, GuardedValue[int | float | bool]] = field(default_factory=dict)
+    _expr_types: dict[NodeID, IntrinsicTypeExpr] = field(default_factory=dict)
+    _expr_constants: dict[NodeID, int | float | bool | str | complex] = field(default_factory=dict)
+    _param_values: dict[EntityID, GuardedValue[int | float | bool | str | complex]] = field(default_factory=dict)
     _write_plans: dict[PlanID, WritePlanRecord] = field(default_factory=dict)
     _bound_declarations: dict[EntityID, list[BoundDeclaration]] = field(default_factory=dict)
 
@@ -1084,6 +1106,14 @@ class SemanticBuilder:
         none_guard = self._implicit_none.get(scope_id, self._arena.false())
         return self._arena.implies(guard, none_guard) is Proof.YES
 
+    def add_implicit_rule(self, rule: CollectedImplicitRule) -> None:
+        self._require_open_write("entities")
+        self._implicit_rules.setdefault(rule.scope_id, []).append(rule)
+
+    def implicit_rules_for_scope(self, scope_id: ScopeID) -> tuple[CollectedImplicitRule, ...]:
+        self._require_open_read()
+        return tuple(self._implicit_rules.get(scope_id, ()))
+
     def add_decl_arm(self, arm: CollectedDeclArm) -> None:
         self._require_open_write("entities")
         self._decl_arms.setdefault((arm.scope_id, arm.var_name), []).append(arm)
@@ -1130,20 +1160,42 @@ class SemanticBuilder:
     def set_solved_expr(self, fact: SolvedExprFact) -> None:
         self._require_open_write("types")
         self._solved_exprs[fact.node_id] = fact
+        if fact.type_expr is not None:
+            self._expr_types[fact.node_id] = fact.type_expr
+        if fact.const_value is not None:
+            self._expr_constants[fact.node_id] = fact.const_value
 
     def solved_expr(self, node_id: NodeID) -> SolvedExprFact | None:
         self._require_open_read()
         return self._solved_exprs.get(node_id)
 
     def set_param_value(
-        self, entity_id: EntityID, value: GuardedValue[int | float | bool]
+        self, entity_id: EntityID, value: GuardedValue[int | float | bool | str | complex]
     ) -> None:
         self._require_open_write("values")
         self._param_values[entity_id] = value
 
-    def param_value(self, entity_id: EntityID) -> GuardedValue[int | float | bool] | None:
+    def param_value(
+        self, entity_id: EntityID
+    ) -> GuardedValue[int | float | bool | str | complex] | None:
         self._require_open_read()
         return self._param_values.get(entity_id)
+
+    def param_values(
+        self,
+    ) -> tuple[tuple[EntityID, GuardedValue[int | float | bool | str | complex]], ...]:
+        self._require_open_read()
+        return tuple(self._param_values.items())
+
+    def expr_types(self) -> tuple[tuple[NodeID, IntrinsicTypeExpr], ...]:
+        self._require_open_read()
+        return tuple(self._expr_types.items())
+
+    def expr_constants(
+        self,
+    ) -> tuple[tuple[NodeID, int | float | bool | str | complex], ...]:
+        self._require_open_read()
+        return tuple(self._expr_constants.items())
 
     def add_bound_declaration(self, entity_id: EntityID, decl: BoundDeclaration) -> None:
         self._require_open_write("entities")

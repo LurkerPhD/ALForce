@@ -12,11 +12,14 @@ from src.hir.semantic_builder import (
 )
 from src.hir.semantic_values import NodeID, ReferenceID, ScopeID
 from src.hir.source_model import (
+    SourceActual,
     SourceChild,
     SourceChoice,
     SourceFieldValueChoice,
     SourceNode,
     SourceNodeKind,
+    SourceSequenceValue,
+    SourceTypeSelectorSyntax,
     SourceUnitBodyPhase,
 )
 from src.passes.infrastructure import (
@@ -88,6 +91,10 @@ def _collect_refs_recursive(
     def visit(val: object) -> None:
         if isinstance(val, SourceChild):
             _collect_refs_recursive(builder, scope_id, val.node_id, dc, seen)
+        elif isinstance(val, SourceActual):
+            visit(val.value)
+        elif hasattr(val, "expression_node") and isinstance(getattr(val, "expression_node"), NodeID):
+            _collect_refs_recursive(builder, scope_id, getattr(val, "expression_node"), dc, seen)
         elif isinstance(val, SourceChoice):
             for alt in val.alternatives:
                 for sub in alt.items:
@@ -108,6 +115,24 @@ def _collect_refs_recursive(
     for fld in node.fields:
         for item in fld.items:
             visit(item)
+
+
+def _collect_selector_refs(
+    builder: SemanticBuilder,
+    scope_id: ScopeID,
+    sel: object,
+    dc: DiagnosticCollector,
+    seen: set[NodeID],
+) -> None:
+    if not isinstance(sel, SourceTypeSelectorSyntax):
+        return
+    expr = sel.expression
+    if isinstance(expr, SourceChild):
+        _collect_refs_recursive(builder, scope_id, expr.node_id, dc, seen)
+    elif isinstance(expr, SourceSequenceValue):
+        for sub in expr.items:
+            if isinstance(sub, SourceChild):
+                _collect_refs_recursive(builder, scope_id, sub.node_id, dc, seen)
 
 
 class ReferenceInventoryPass(Pass):
@@ -134,20 +159,22 @@ class ReferenceInventoryPass(Pass):
                 if phase is SourceUnitBodyPhase.SPECIFICATION:
                     child = builder.source_node(child_id)
                     if child.kind is SourceNodeKind.DECLARATION:
-                        ks = source_single_field(child, "kind_selector")
-                        if hasattr(ks, "expression") and isinstance(
-                            getattr(ks, "expression"), SourceChild
-                        ):
-                            _collect_refs_recursive(
-                                builder,
-                                unit.unit_scope,
-                                getattr(ks, "expression").node_id,
-                                dc,
-                                seen_nodes,
-                            )
+                        _collect_selector_refs(
+                            builder, unit.unit_scope, source_single_field(child, "kind_selector"), dc, seen_nodes
+                        )
+                        _collect_selector_refs(
+                            builder, unit.unit_scope, source_single_field(child, "length_selector"), dc, seen_nodes
+                        )
                         for var_item in source_field(child, "variables"):
                             if isinstance(var_item, SourceChild):
                                 vnode = builder.source_node(var_item.node_id)
+                                _collect_selector_refs(
+                                    builder,
+                                    unit.unit_scope,
+                                    source_single_field(vnode, "length_selector"),
+                                    dc,
+                                    seen_nodes,
+                                )
                                 init_v = source_single_field(vnode, "initial_value")
                                 if isinstance(init_v, SourceChild):
                                     _collect_refs_recursive(

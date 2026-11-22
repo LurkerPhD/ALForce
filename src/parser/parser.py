@@ -6901,6 +6901,9 @@ class FortranParser(_ExprMixin):
         length (``LEN=*``, carried as the ``-1`` marker exactly as a
         declaration carries it and resolved per entity), stay as they were.
         """
+        selector_slot_start = len(self._native_type_selector_slots)
+        expr_slot_start = len(self._native_expression_slots)
+        expr_res_start = len(self._native_expression_results)
         if var_type == "CHARACTER":
             char_len, length_name, length_inquiry, length_expr, char_kind, \
                 char_kind_name = self._parse_paren_length() or (0, "", False,
@@ -6925,6 +6928,10 @@ class FortranParser(_ExprMixin):
                             "inquiry": bool(length_inquiry),
                             "expr": length_expr}
                 char_len = -1
+            del self._native_type_selector_slots[selector_slot_start:]
+            if len_spec is None or len_spec.get("expr") is None:
+                del self._native_expression_slots[expr_slot_start:]
+                del self._native_expression_results[expr_res_start:]
             if char_kind_name or (char_kind and char_kind != KIND_CHARACTER):
                 self._reject_implicit_selector(
                     "a non-default CHARACTER kind selector", sel_tok)
@@ -6932,6 +6939,9 @@ class FortranParser(_ExprMixin):
         # Non-character type: ``(KIND=N)`` / ``(N)`` — the same suffix
         # ``_parse_type_kind`` reads on a declaration.
         kind, kind_name, _kind_inquiry, _kind_expr = self._parse_type_kind(var_type)
+        del self._native_type_selector_slots[selector_slot_start:]
+        del self._native_expression_slots[expr_slot_start:]
+        del self._native_expression_results[expr_res_start:]
         if kind_name:
             self._reject_implicit_selector(
                 f"a kind selector that is not a constant at parse time "

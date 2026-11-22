@@ -2,7 +2,16 @@
 
 from __future__ import annotations
 
-from src.abi.names import default_int_type_name, default_logical_type_name
+from collections.abc import Sequence
+
+from src.abi.names import (
+    complex_ctor_name,
+    default_int_type_name,
+    default_logical_type_name,
+    default_real_type_name,
+    int_cast_type_name,
+    real_cast_type_name,
+)
 from src.cpp_ir.expressions import (
     CppBinaryOp,
     CppExpression,
@@ -13,21 +22,42 @@ from src.cpp_ir.expressions import (
     CppUnaryOp,
     CppVariableRef,
 )
+from src.cpp_ir.transform import constant_fold_string_concat
 from src.hir.bound_program import BoundProgram
-from src.hir.semantic_builder import source_scalar_bool, source_scalar_str, source_single_field
+from src.hir.semantic_builder import (
+    source_field,
+    source_scalar_bool,
+    source_scalar_str,
+    source_single_field,
+)
 from src.hir.semantic_values import (
     EntityID,
+    ExplicitKind,
+    IntegerLiteral,
+    IntrinsicCategory,
+    IntrinsicTypeExpr,
     NodeID,
     ReferenceID,
+    TypeExpr,
 )
 from src.hir.source_model import (
+    ActualKeywordToken,
+    SourceActual,
     SourceChild,
     SourceLiteralKindForm,
     SourceLiteralKindSite,
     SourceLiteralKindSyntax,
+    SourceNode,
     SourceScalarValue,
+    SourceSequenceValue,
 )
-from src.intrinsics import runtime_name
+from src.intrinsics import (
+    OPERAND_KIND_INTRINSICS,
+    complex_ctor_for_kind,
+    conversion_cast_width,
+    runtime_name,
+    type_directed_runtime_name,
+)
 from src.type_mapping import literal_to_cpp
 
 _BINARY_OP_MAP: dict[str, str] = {
@@ -67,20 +97,57 @@ def _format_real_value(raw: object, kind_width: int) -> str:
     return text
 
 
+def _explicit_kind_width(type_expr: TypeExpr | None) -> int | None:
+    if (
+        isinstance(type_expr, IntrinsicTypeExpr)
+        and isinstance(type_expr.kind, ExplicitKind)
+        and isinstance(type_expr.kind.expression, IntegerLiteral)
+    ):
+        return type_expr.kind.expression.value
+    return None
+
+
+def _type_key_from_expr_type(
+    type_expr: TypeExpr | None,
+    int_width: int,
+    real_width: int,
+) -> str | None:
+    if not isinstance(type_expr, IntrinsicTypeExpr):
+        return None
+    kw = _explicit_kind_width(type_expr)
+    if type_expr.category is IntrinsicCategory.INTEGER:
+        return "int"
+    if type_expr.category is IntrinsicCategory.REAL:
+        w = kw if kw is not None else real_width
+        return default_real_type_name(w)
+    if type_expr.category is IntrinsicCategory.COMPLEX:
+        w = kw if kw is not None else real_width
+        return complex_ctor_name(w)
+    if type_expr.category is IntrinsicCategory.CHARACTER:
+        return "char"
+    _ = int_width
+    return None
+
+
+def _integer_operand_width(
+    type_exprs: Sequence[TypeExpr | None],
+    int_width: int,
+) -> int:
+    best: int | None = None
+    for texpr in type_exprs:
+        if isinstance(texpr, IntrinsicTypeExpr) and texpr.category is IntrinsicCategory.INTEGER:
+            kw = _explicit_kind_width(texpr) or int_width
+            if best is None or kw > best:
+                best = kw
+    return best if best is not None else int_width
+
+
 def _lower_literal_node(
     raw_value: object,
     lit_type: str,
-    kind_syn: object,
+    kw: int | None,
     real_width: int,
 ) -> CppExpression:
-    kw: int | None = None
-    if (
-        isinstance(kind_syn, SourceLiteralKindSyntax)
-        and kind_syn.form is SourceLiteralKindForm.NUMERIC
-        and kind_syn.site is SourceLiteralKindSite.SUFFIX
-    ):
-        kw = int(kind_syn.spelling[1:])
-
     if lit_type == "LOGICAL":
         val = "true" if bool(raw_value) else "false"
         if kw is not None and kw != 4:
@@ -92,7 +159,8 @@ def _lower_literal_node(
         return CppLiteral(value=val, lit_type="LOGICAL")
 
     if lit_type in ("DOUBLE", "DOUBLE PRECISION"):
-        return CppLiteral(value=_format_real_value(raw_value, 8), lit_type="DOUBLE")
+        width = kw if kw is not None else 8
+        return CppLiteral(value=_format_real_value(raw_value, width), lit_type="DOUBLE")
 
     if lit_type in ("CHARACTER", "STRING"):
         cpp_value = literal_to_cpp("CHARACTER", raw_value)
@@ -113,6 +181,56 @@ def _lower_literal_node(
     return CppLiteral(value=str(raw_value), lit_type="INTEGER")
 
 
+def _lower_const_value(
+    val: int | float | bool | str | complex,
+    type_expr: TypeExpr | None,
+    real_width: int,
+) -> CppExpression:
+    kw = _explicit_kind_width(type_expr)
+    if isinstance(val, bool):
+        return _lower_literal_node(val, "LOGICAL", kw, real_width)
+    if isinstance(val, int):
+        return _lower_literal_node(val, "INTEGER", kw, real_width)
+    if isinstance(val, float):
+        return _lower_literal_node(repr(val), "REAL", kw or real_width, real_width)
+    if isinstance(val, str):
+        quoted = "'" + val.replace("'", "''") + "'"
+        return _lower_literal_node(quoted, "CHARACTER", kw, real_width)
+    w = kw if kw is not None else real_width
+    return CppFunctionCall(
+        name=complex_ctor_for_kind(w),
+        args=[
+            CppLiteral(value=_format_real_value(repr(val.real), w), lit_type="DOUBLE" if w >= 8 else "REAL"),
+            CppLiteral(value=_format_real_value(repr(val.imag), w), lit_type="DOUBLE" if w >= 8 else "REAL"),
+        ],
+        is_intrinsic=True,
+    )
+
+
+def _extract_call_actuals(syntax: SourceNode) -> list[tuple[str | None, NodeID]]:
+    actuals: list[tuple[str | None, NodeID]] = []
+
+    def collect(item: object) -> None:
+        if isinstance(item, SourceActual):
+            kw = (
+                item.keyword.spelling.strip().lower()
+                if isinstance(item.keyword, ActualKeywordToken)
+                else None
+            )
+            val = item.value
+            if hasattr(val, "expression_node") and isinstance(getattr(val, "expression_node"), NodeID):
+                actuals.append((kw, getattr(val, "expression_node")))
+        elif isinstance(item, SourceSequenceValue):
+            for sub in item.items:
+                collect(sub)
+        elif isinstance(item, SourceChild):
+            actuals.append((None, item.node_id))
+
+    for fld_item in source_field(syntax, "actuals"):
+        collect(fld_item)
+    return actuals
+
+
 def lower_bound_expr(
     program: BoundProgram,
     node_id: NodeID,
@@ -120,7 +238,6 @@ def lower_bound_expr(
     real_width: int,
 ) -> CppExpression:
     """Lower a sealed BoundNode expression/designator into a CppExpression."""
-    _ = int_width
     bound_node = program.node(node_id)
     syntax = bound_node.syntax.source
     st = syntax.node_id.structural_path
@@ -140,11 +257,34 @@ def lower_bound_expr(
         return CppVariableRef(name=raw_name, safe_name=safe_name)
 
     if tag == "Literal":
-        val_item = source_single_field(syntax, "value")
-        raw_val = val_item.value if isinstance(val_item, SourceScalarValue) else 0
         lit_type = source_scalar_str(syntax, "lit_type").strip().upper()
-        kind_syn = source_single_field(syntax, "kind_syntax")
-        expr = _lower_literal_node(raw_val, lit_type, kind_syn, real_width)
+        solved_t = program.expr_type(node_id)
+        kw = _explicit_kind_width(solved_t)
+        if lit_type in ("COMPLEX", "DOUBLE_COMPLEX"):
+            comp_nodes = [
+                it.node_id for it in source_field(syntax, "value") if isinstance(it, SourceChild)
+            ]
+            assert len(comp_nodes) == 2
+            r_expr = lower_bound_expr(program, comp_nodes[0], int_width, real_width)
+            i_expr = lower_bound_expr(program, comp_nodes[1], int_width, real_width)
+            w = kw if kw is not None else (8 if lit_type == "DOUBLE_COMPLEX" else real_width)
+            expr: CppExpression = CppFunctionCall(
+                name=complex_ctor_for_kind(w),
+                args=[r_expr, i_expr],
+                is_intrinsic=True,
+            )
+        else:
+            if kw is None:
+                kind_syn = source_single_field(syntax, "kind_syntax")
+                if (
+                    isinstance(kind_syn, SourceLiteralKindSyntax)
+                    and kind_syn.form is SourceLiteralKindForm.NUMERIC
+                    and kind_syn.site is SourceLiteralKindSite.SUFFIX
+                ):
+                    kw = int(kind_syn.spelling[1:])
+            val_item = source_single_field(syntax, "value")
+            raw_val = val_item.value if isinstance(val_item, SourceScalarValue) else 0
+            expr = _lower_literal_node(raw_val, lit_type, kw, real_width)
         if source_scalar_bool(syntax, "parenthesized", False):
             return CppParenExpr(inner=expr)
         return expr
@@ -167,8 +307,11 @@ def lower_bound_expr(
         assert isinstance(lc, SourceChild) and isinstance(rc, SourceChild)
         left = lower_bound_expr(program, lc.node_id, int_width, real_width)
         right = lower_bound_expr(program, rc.node_id, int_width, real_width)
-        if op == "**":
-            res_b: CppExpression = CppFunctionCall(
+        if op == "//":
+            folded = constant_fold_string_concat(left, right, "//")
+            res_b = folded if folded is not None else CppBinaryOp(left=left, op=" + ", right=right)
+        elif op == "**":
+            res_b = CppFunctionCall(
                 name=runtime_name("pow"),
                 args=[left, right],
                 is_intrinsic=True,
@@ -183,5 +326,139 @@ def lower_bound_expr(
         if source_scalar_bool(syntax, "parenthesized", False):
             return CppParenExpr(inner=res_b)
         return res_b
+
+    if tag == "FunctionCall":
+        const_val = program.expr_constant(node_id)
+        if const_val is not None:
+            res_c = _lower_const_value(const_val, program.expr_type(node_id), real_width)
+            if source_scalar_bool(syntax, "parenthesized", False):
+                return CppParenExpr(inner=res_c)
+            return res_c
+
+        fn_name = (
+            source_scalar_str(syntax, "name") or source_scalar_str(syntax, "base_name")
+        ).strip().upper()
+        actuals = _extract_call_actuals(syntax)
+        kind_idx: int | None = None
+        for idx, (act_kw, _nid) in enumerate(actuals):
+            if act_kw == "kind":
+                kind_idx = idx
+                break
+        if kind_idx is None:
+            if fn_name == "CMPLX" and len(actuals) == 3:
+                kind_idx = 2
+            elif fn_name in (
+                "INT",
+                "REAL",
+                "LEN",
+                "LEN_TRIM",
+                "ICHAR",
+                "IACHAR",
+                "CHAR",
+                "ACHAR",
+                "FLOOR",
+                "CEILING",
+                "NINT",
+            ) and len(actuals) == 2:
+                kind_idx = 1
+
+        value_nodes = [nid for idx, (_kw, nid) in enumerate(actuals) if idx != kind_idx]
+        lowered_args = [
+            lower_bound_expr(program, nid, int_width, real_width) for nid in value_nodes
+        ]
+        arg_types = [program.expr_type(nid) for nid in value_nodes]
+        res_type = program.expr_type(node_id)
+        res_kw = _explicit_kind_width(res_type)
+
+        if fn_name in ("CMPLX", "DCMPLX"):
+            w = 8 if fn_name == "DCMPLX" else (res_kw if res_kw is not None else real_width)
+            res_fn: CppExpression = CppFunctionCall(
+                name=complex_ctor_for_kind(w),
+                args=lowered_args,
+                is_intrinsic=True,
+            )
+        elif fn_name in ("INT", "IFIX", "IDINT"):
+            if res_kw is not None:
+                res_fn = CppFunctionCall(
+                    name=f"static_cast<{int_cast_type_name(res_kw)}>",
+                    args=lowered_args,
+                    is_intrinsic=True,
+                )
+            else:
+                res_fn = CppFunctionCall(
+                    name=runtime_name(fn_name, int_width, real_width),
+                    args=lowered_args,
+                    is_intrinsic=True,
+                )
+        elif fn_name in ("REAL", "FLOAT"):
+            if res_kw is not None and not (
+                arg_types
+                and isinstance(arg_types[0], IntrinsicTypeExpr)
+                and arg_types[0].category is IntrinsicCategory.COMPLEX
+            ):
+                res_fn = CppFunctionCall(
+                    name=f"static_cast<{real_cast_type_name(res_kw)}>",
+                    args=lowered_args,
+                    is_intrinsic=True,
+                )
+            else:
+                op_tkey = _type_key_from_expr_type(arg_types[0] if arg_types else None, int_width, real_width)
+                op_cpp_name = "int" if op_tkey == "int" else op_tkey
+                cast_w = conversion_cast_width(fn_name, op_cpp_name, real_width)
+                if cast_w is not None and not (
+                    arg_types
+                    and isinstance(arg_types[0], IntrinsicTypeExpr)
+                    and arg_types[0].category is IntrinsicCategory.COMPLEX
+                ):
+                    res_fn = CppFunctionCall(
+                        name=f"static_cast<{real_cast_type_name(cast_w)}>",
+                        args=lowered_args,
+                        is_intrinsic=True,
+                    )
+                else:
+                    res_fn = CppFunctionCall(
+                        name=runtime_name(fn_name, int_width, real_width),
+                        args=lowered_args,
+                        is_intrinsic=True,
+                    )
+        elif fn_name in ("LEN", "LEN_TRIM", "ICHAR", "IACHAR", "FLOOR", "CEILING", "NINT"):
+            iw = res_kw if res_kw is not None else int_width
+            res_fn = CppFunctionCall(
+                name=runtime_name(fn_name, iw, real_width),
+                args=lowered_args,
+                is_intrinsic=True,
+            )
+        elif fn_name in OPERAND_KIND_INTRINSICS:
+            iw = _integer_operand_width(arg_types, int_width)
+            res_fn = CppFunctionCall(
+                name=runtime_name(fn_name, iw, real_width),
+                args=lowered_args,
+                is_intrinsic=True,
+            )
+        else:
+            rank_order = {"int": 1, "real": 2, "complex": 3, "char": 0}
+            best_key: str | None = None
+            best_rank: tuple[int, int] | None = None
+            for at in arg_types:
+                tkey = _type_key_from_expr_type(at, int_width, real_width)
+                if tkey is None or not isinstance(at, IntrinsicTypeExpr):
+                    continue
+                if tkey == "int":
+                    cls_key = "int"
+                elif tkey.startswith("f2c_r"):
+                    cls_key = "real"
+                elif tkey.startswith("f2c_c"):
+                    cls_key = "complex"
+                else:
+                    cls_key = "char"
+                rank = (rank_order[cls_key], _explicit_kind_width(at) or 0)
+                if best_rank is None or rank > best_rank:
+                    best_rank, best_key = rank, tkey
+            td_name = type_directed_runtime_name(fn_name, best_key) if best_key is not None else None
+            cname = td_name or runtime_name(fn_name, int_width, real_width)
+            res_fn = CppFunctionCall(name=cname, args=lowered_args, is_intrinsic=True)
+        if source_scalar_bool(syntax, "parenthesized", False):
+            return CppParenExpr(inner=res_fn)
+        return res_fn
 
     raise ValueError(f"unsupported expression syntax in M2 bound lowering: {tag!r}")

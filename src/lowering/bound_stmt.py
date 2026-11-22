@@ -6,18 +6,25 @@ from dataclasses import dataclass
 import re
 
 from src.abi.names import (
+    complex_ctor_name,
     default_int_type_name,
     default_logical_type_name,
     default_real_type_name,
 )
 from src.ast_nodes import NodeType
 from src.cpp_ir.analysis import body_defines_label, body_has_goto_to
-from src.cpp_ir.cpp_types import CppFundamentalType
+from src.cpp_ir.cpp_types import (
+    CppFundamentalType,
+    CppStringType,
+    CppType,
+    is_complex_cpp_type,
+)
 from src.cpp_ir.expressions import (
     CppBinaryOp,
     CppExpression,
     CppFunctionCall,
     CppLiteral,
+    CppStringLiteral,
     CppUnaryOp,
     CppVariableRef,
 )
@@ -52,6 +59,7 @@ from src.hir.semantic_builder import (
 from src.hir.semantic_plans import Initializer, NoInitializer
 from src.hir.semantic_values import (
     EntityID,
+    ExplicitCharacterLength,
     ExplicitKind,
     GuardID,
     IntegerLiteral,
@@ -72,8 +80,9 @@ from src.hir.source_model import (
     SourceNode,
     SourceSequenceValue,
 )
-from src.intrinsics import runtime_name
+from src.intrinsics import complex_ctor_for_kind, runtime_name
 from src.lowering.bound_expr import lower_bound_expr
+from src.type_mapping import literal_to_cpp
 
 
 @dataclass(slots=True)
@@ -207,7 +216,7 @@ def _fortran_fmt_to_cpp(fmt: str) -> str:
     return f'"{escaped}"'
 
 
-def _type_expr_to_cpp(type_expr: TypeExpr, int_width: int, real_width: int) -> CppFundamentalType:
+def _type_expr_to_cpp(type_expr: TypeExpr, int_width: int, real_width: int) -> CppType:
     if not isinstance(type_expr, IntrinsicTypeExpr):
         raise ValueError(f"unsupported TypeExpr in M2 bound lowering: {type_expr!r}")
     kw = (
@@ -222,8 +231,81 @@ def _type_expr_to_cpp(type_expr: TypeExpr, int_width: int, real_width: int) -> C
     if type_expr.category is IntrinsicCategory.REAL:
         w = kw if kw > 0 else real_width
         return CppFundamentalType(name=default_real_type_name(w), size=w)
+    if type_expr.category is IntrinsicCategory.COMPLEX:
+        w = kw if kw > 0 else real_width
+        return CppFundamentalType(name=complex_ctor_name(w), size=w * 2)
+    if type_expr.category is IntrinsicCategory.CHARACTER:
+        n = (
+            type_expr.character_length.expression.value
+            if isinstance(type_expr.character_length, ExplicitCharacterLength)
+            and isinstance(type_expr.character_length.expression, IntegerLiteral)
+            else 1
+        )
+        char_kind = kw if kw > 0 else 1
+        return CppStringType(length=n, char_kind=char_kind)
     w = kw if kw > 0 else int_width
     return CppFundamentalType(name=default_logical_type_name(w), size=w)
+
+
+def _cpp_type_key(cpp_t: CppType) -> tuple[object, ...]:
+    if isinstance(cpp_t, CppStringType):
+        return ("string", cpp_t.length, cpp_t.char_kind)
+    if isinstance(cpp_t, CppFundamentalType):
+        return ("fund", cpp_t.name, cpp_t.size)
+    return ("other", repr(cpp_t))
+
+
+def _const_value_to_cpp(
+    val: int | float | bool | str | complex,
+    type_expr: TypeExpr,
+    real_width: int,
+) -> CppExpression:
+    if isinstance(val, bool):
+        return CppLiteral(value="true" if val else "false", lit_type="LOGICAL")
+    if isinstance(val, int):
+        kw = (
+            type_expr.kind.expression.value
+            if isinstance(type_expr, IntrinsicTypeExpr)
+            and isinstance(type_expr.kind, ExplicitKind)
+            and isinstance(type_expr.kind.expression, IntegerLiteral)
+            else 0
+        )
+        if kw == 8:
+            return CppLiteral(value=f"{default_int_type_name(kw)}({val})", lit_type="INTEGER", explicit_type=True)
+        return CppLiteral(value=str(val), lit_type="INTEGER")
+    if isinstance(val, float):
+        kw = (
+            type_expr.kind.expression.value
+            if isinstance(type_expr, IntrinsicTypeExpr)
+            and isinstance(type_expr.kind, ExplicitKind)
+            and isinstance(type_expr.kind.expression, IntegerLiteral)
+            else real_width
+        )
+        text = repr(val)
+        if kw <= 4 and not text.lower().endswith("f"):
+            text = f"{text}f"
+        return CppLiteral(value=text, lit_type="REAL")
+    if isinstance(val, str):
+        quoted = "'" + val.replace("'", "''") + "'"
+        cpp_str = literal_to_cpp("CHARACTER", quoted) or f'"{val}"'
+        return CppStringLiteral(value=cpp_str)
+    if isinstance(val, complex):
+        kw = (
+            type_expr.kind.expression.value
+            if isinstance(type_expr, IntrinsicTypeExpr)
+            and isinstance(type_expr.kind, ExplicitKind)
+            and isinstance(type_expr.kind.expression, IntegerLiteral)
+            else real_width
+        )
+        return CppFunctionCall(
+            name=complex_ctor_for_kind(kw),
+            args=[
+                CppLiteral(value=repr(val.real), lit_type="DOUBLE"),
+                CppLiteral(value=repr(val.imag), lit_type="DOUBLE"),
+            ],
+            is_intrinsic=True,
+        )
+    raise ValueError(f"unsupported constant value in bound lowering: {val!r}")
 
 
 def _matching_conditional_group(
@@ -279,6 +361,100 @@ def _matching_conditional_group_cover(
     return tuple(groups)
 
 
+def _make_cpp_var_decl(
+    emitted_name: str,
+    cpp_t: CppType,
+    init_expr: CppExpression | None,
+    is_param: bool,
+) -> CppVarDecl:
+    use_constexpr = (
+        is_param
+        and not isinstance(cpp_t, CppStringType)
+        and not is_complex_cpp_type(cpp_t)
+    )
+    use_const = is_param and not use_constexpr
+    return CppVarDecl(
+        name=emitted_name,
+        type=cpp_t,
+        init_expr=init_expr,
+        is_constexpr=use_constexpr,
+        is_const=use_const,
+    )
+
+
+def _emit_guarded_var_decls(
+    program: BoundProgram,
+    arena: GuardArena,
+    decl_node_id: NodeID,
+    emitted_name: str,
+    entries: list[tuple[GuardID, CppType, CppExpression | None]],
+    is_param: bool,
+) -> list[CppStatement]:
+    distinct_keys = {
+        (_cpp_type_key(cpp_t), init_e.render() if init_e is not None else "")
+        for _g, cpp_t, init_e in entries
+    }
+    if len(distinct_keys) <= 1:
+        return [_make_cpp_var_decl(emitted_name, entries[0][1], entries[0][2], is_param)]
+
+    entry_guards = tuple(g for g, _t, _i in entries)
+    group = _matching_conditional_group(program, arena, entry_guards)
+    stmts: list[CppStatement] = []
+    if group is not None:
+        origin, arms = group
+        for arm_id, arm_guard in arms:
+            _mg, matched_type, matched_init = next(
+                (g, cpp_t, init_e)
+                for g, cpp_t, init_e in entries
+                if arena.equivalent(g, arm_guard) is Proof.YES
+            )
+            stmts.append(CppPreprocDirective(text=program.arm_directive(arm_id)))
+            stmts.append(_make_cpp_var_decl(emitted_name, matched_type, matched_init, is_param))
+        stmts.append(CppPreprocDirective(text=program.end_directive(origin)))
+        return stmts
+
+    group_cover = _matching_conditional_group_cover(program, arena, entry_guards)
+    if group_cover is None:
+        raise UnsupportedConstructError(
+            "R2",
+            "guarded declaration types do not map to source conditional groups",
+            node_id=decl_node_id,
+        )
+
+    def emit_type_cases(
+        group_index: int, case_indices: tuple[int, ...]
+    ) -> list[CppStatement]:
+        if not case_indices:
+            return []
+        if group_index == len(group_cover):
+            leaf_keys = {
+                (_cpp_type_key(cpp_t), init_e.render() if init_e is not None else "")
+                for _g, cpp_t, init_e in (entries[idx] for idx in case_indices)
+            }
+            if len(leaf_keys) != 1:
+                raise UnsupportedConstructError(
+                    "R2",
+                    "source group product leaves overlapping declaration types",
+                    node_id=decl_node_id,
+                )
+            _, cpp_t, init_e = entries[case_indices[0]]
+            return [_make_cpp_var_decl(emitted_name, cpp_t, init_e, is_param)]
+
+        origin, arms, selected_arm_ids = group_cover[group_index]
+        result: list[CppStatement] = []
+        for arm_id, _arm_guard in arms:
+            result.append(CppPreprocDirective(text=program.arm_directive(arm_id)))
+            arm_cases = tuple(
+                index for index in case_indices
+                if selected_arm_ids[index] == arm_id
+            )
+            result.extend(emit_type_cases(group_index + 1, arm_cases))
+        result.append(CppPreprocDirective(text=program.end_directive(origin)))
+        return result
+
+    return emit_type_cases(0, tuple(range(len(entries))))
+
+
 def _lower_declaration(
     program: BoundProgram,
     arena: GuardArena,
@@ -313,14 +489,15 @@ def _lower_declaration(
             c for c in bdecl.type.cases
             if arena.satisfiable(arena.and_(var_guard, c.guard)) is not Proof.NO
         ]
-        cpp_types = [_type_expr_to_cpp(c.value, int_width, real_width) for c in active_cases]
-        distinct_type_names = {t.name for t in cpp_types}
+        if not active_cases:
+            continue
 
         is_param = any(
             c.value.parameter
             for c in bdecl.role.cases
             if arena.satisfiable(arena.and_(var_guard, c.guard)) is not Proof.NO
         )
+        const_gv = program.constant_value(eid) if is_param else None
         init_expr: CppExpression | None = None
         for ic in bdecl.initializer.cases:
             if (
@@ -333,88 +510,34 @@ def _lower_declaration(
                 )
                 break
 
-        if len(distinct_type_names) <= 1:
-            stmts.append(
-                CppVarDecl(
-                    name=emitted_name,
-                    type=cpp_types[0],
-                    init_expr=init_expr,
-                    is_constexpr=is_param,
-                )
-            )
-            continue
-
-        group = _matching_conditional_group(
-            program, arena, tuple(c.guard for c in active_cases)
-        )
-        if group is not None:
-            origin, arms = group
-            for arm_id, arm_guard in arms:
-                matched_type = next(
-                    _type_expr_to_cpp(c.value, int_width, real_width)
-                    for c in active_cases
-                    if arena.equivalent(c.guard, arm_guard) is Proof.YES
-                )
-                stmts.append(CppPreprocDirective(text=program.arm_directive(arm_id)))
-                stmts.append(
-                    CppVarDecl(
-                        name=emitted_name,
-                        type=matched_type,
-                        init_expr=init_expr,
-                        is_constexpr=is_param,
-                    )
-                )
-            stmts.append(CppPreprocDirective(text=program.end_directive(origin)))
-        else:
-            group_cover = _matching_conditional_group_cover(
-                program, arena, tuple(c.guard for c in active_cases)
-            )
-            if group_cover is None:
-                raise UnsupportedConstructError(
-                    "R2",
-                    "guarded declaration types do not map to source conditional groups",
-                    node_id=decl_node_id,
-                )
-            case_types = [
-                _type_expr_to_cpp(c.value, int_width, real_width)
-                for c in active_cases
+        decl_entries: list[tuple[GuardID, CppType, CppExpression | None]] = []
+        if is_param and const_gv is not None:
+            active_consts = [
+                cc for cc in const_gv.cases
+                if arena.satisfiable(arena.and_(var_guard, cc.guard)) is not Proof.NO
             ]
-
-            def emit_type_cases(
-                group_index: int, case_indices: tuple[int, ...]
-            ) -> list[CppStatement]:
-                if not case_indices:
-                    return []
-                if group_index == len(group_cover):
-                    leaf_types = {case_types[index].name for index in case_indices}
-                    if len(leaf_types) != 1:
-                        raise UnsupportedConstructError(
-                            "R2",
-                            "source group product leaves overlapping declaration types",
-                            node_id=decl_node_id,
+            for tc in active_cases:
+                cpp_t = _type_expr_to_cpp(tc.value, int_width, real_width)
+                matched_const = False
+                for cc in active_consts:
+                    inter = arena.and_(var_guard, arena.and_(tc.guard, cc.guard))
+                    if arena.satisfiable(inter) is not Proof.NO:
+                        matched_const = True
+                        decl_entries.append(
+                            (inter, cpp_t, _const_value_to_cpp(cc.value, tc.value, real_width))
                         )
-                    return [CppVarDecl(
-                        name=emitted_name,
-                        type=case_types[case_indices[0]],
-                        init_expr=init_expr,
-                        is_constexpr=is_param,
-                    )]
+                if not matched_const:
+                    decl_entries.append((arena.and_(var_guard, tc.guard), cpp_t, init_expr))
+        else:
+            for tc in active_cases:
+                cpp_t = _type_expr_to_cpp(tc.value, int_width, real_width)
+                decl_entries.append((arena.and_(var_guard, tc.guard), cpp_t, init_expr))
 
-                origin, arms, selected_arm_ids = group_cover[group_index]
-                result: list[CppStatement] = []
-                for arm_id, _arm_guard in arms:
-                    result.append(CppPreprocDirective(
-                        text=program.arm_directive(arm_id)))
-                    arm_cases = tuple(
-                        index for index in case_indices
-                        if selected_arm_ids[index] == arm_id
-                    )
-                    result.extend(emit_type_cases(group_index + 1, arm_cases))
-                result.append(CppPreprocDirective(
-                    text=program.end_directive(origin)))
-                return result
-
-            stmts.extend(emit_type_cases(0, tuple(range(len(active_cases)))))
+        stmts.extend(
+            _emit_guarded_var_decls(
+                program, arena, decl_node_id, emitted_name, decl_entries, is_param
+            )
+        )
     return stmts
 
 
@@ -427,6 +550,7 @@ def lower_bound_implicit_decls(
 ) -> list[CppStatement]:
     """Emit CppVarDecls for implicit scalar entities not covered by an explicit Declaration."""
     _ = unit_node_id
+    arena = GuardArena.from_snapshot(program.guard_domain)
     stmts: list[CppStatement] = []
     for entity in program.entities:
         eid = entity.entity_id
@@ -439,9 +563,22 @@ def lower_bound_implicit_decls(
             for ic in bdecl.initializer.cases
         ):
             pass
-        cpp_t = _type_expr_to_cpp(bdecl.type.cases[0].value, int_width, real_width)
         emitted_name = program.names_for(eid)[0].emitted_name
-        stmts.append(CppVarDecl(name=emitted_name, type=cpp_t))
+        entries: list[tuple[GuardID, CppType, CppExpression | None]] = [
+            (
+                c.guard,
+                _type_expr_to_cpp(c.value, int_width, real_width),
+                None,
+            )
+            for c in bdecl.type.cases
+        ]
+        if not entries:
+            continue
+        stmts.extend(
+            _emit_guarded_var_decls(
+                program, arena, eid.declaration_node, emitted_name, entries, False
+            )
+        )
     return stmts
 
 
@@ -640,10 +777,15 @@ def _lower_do_loop(
         isinstance(loop_type_expr, IntrinsicTypeExpr)
         and loop_type_expr.category is IntrinsicCategory.REAL
     )
+    loop_var_size = (
+        loop_cpp_type.size
+        if isinstance(loop_cpp_type, CppFundamentalType) and loop_cpp_type.size
+        else int_width
+    )
     if (
         step_cls == "runtime"
         or is_real_var
-        or _do_end_can_reach_model(end_s, step_s, loop_cpp_type.size or int_width)
+        or _do_end_can_reach_model(end_s, step_s, loop_var_size)
     ):
         state.do_trip_counter += 1
         uniq = state.do_trip_counter
@@ -735,6 +877,9 @@ def _lower_do_loop(
 
 
 def _node_is_character_expr(program: BoundProgram, node_id: NodeID) -> bool:
+    texpr = program.expr_type(node_id)
+    if isinstance(texpr, IntrinsicTypeExpr) and texpr.category is IntrinsicCategory.CHARACTER:
+        return True
     bnode = program.node(node_id)
     if isinstance(bnode.records, tuple):
         ref_id = next((rec for rec in bnode.records if isinstance(rec, ReferenceID)), None)

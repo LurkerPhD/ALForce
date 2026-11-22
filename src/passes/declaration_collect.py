@@ -5,6 +5,7 @@ from __future__ import annotations
 from src.hir.semantic_builder import (
     CellKey,
     CollectedDeclArm,
+    CollectedImplicitRule,
     SemanticBuilder,
     StageToken,
     source_field,
@@ -17,6 +18,7 @@ from src.hir.semantic_values import EntityID, EntityKind, NodeID
 from src.hir.source_model import (
     NoSourceValue,
     SourceChild,
+    SourceMappingEntry,
     SourceMappingValue,
     SourceNode,
     SourceNodeKind,
@@ -33,7 +35,15 @@ from src.passes.infrastructure import (
 )
 from src.passes.scope_collect import iter_unit_body_nodes
 
-_SUPPORTED_DECL_TYPES = frozenset({"INTEGER", "REAL", "DOUBLE PRECISION", "LOGICAL"})
+_SUPPORTED_DECL_TYPES = frozenset({
+    "INTEGER",
+    "REAL",
+    "DOUBLE PRECISION",
+    "LOGICAL",
+    "CHARACTER",
+    "COMPLEX",
+    "DOUBLE COMPLEX",
+})
 _SUPPORTED_ATTRS = frozenset({"PARAMETER"})
 
 
@@ -124,11 +134,69 @@ class DeclarationCollectPass(Pass):
                     rules = source_single_field(child, "implicit_rules")
                     if isinstance(rules, SourceMappingValue) and not rules.entries:
                         builder.set_implicit_none(unit.unit_scope, decl_guard)
+                    elif isinstance(rules, SourceMappingValue):
+                        for entry in rules.entries:
+                            if not isinstance(entry, SourceMappingEntry):
+                                continue
+                            letter = str(entry.key).strip().lower()
+                            val = entry.value
+                            if not isinstance(val, SourceSequenceValue) or not val.items:
+                                continue
+                            items = val.items
+                            r_type = (
+                                str(items[0].value).strip().upper()
+                                if isinstance(items[0], SourceScalarValue)
+                                else ""
+                            )
+                            if r_type not in _SUPPORTED_DECL_TYPES:
+                                family = "R3" if r_type in ("TYPE", "CLASS") else "R2"
+                                err = builder.mark_unsupported(
+                                    CellKey(child_id, family, "implicit_rules"),
+                                    family,
+                                    f"unsupported IMPLICIT type '{r_type}'",
+                                    child_id,
+                                ).error
+                                dc.error("E_UNSUP", str(err))
+                                continue
+                            k_or_l = 0
+                            if len(items) >= 2 and isinstance(items[1], SourceScalarValue):
+                                raw_kl = items[1].value
+                                if isinstance(raw_kl, int) and not isinstance(raw_kl, bool):
+                                    k_or_l = raw_kl
+                            len_name = ""
+                            len_inq = False
+                            if len(items) >= 3 and isinstance(items[2], SourceMappingValue):
+                                for sub_entry in items[2].entries:
+                                    if sub_entry.key == "name" and isinstance(sub_entry.value, SourceScalarValue):
+                                        len_name = str(sub_entry.value.value).strip().lower()
+                                    elif sub_entry.key == "inquiry" and isinstance(sub_entry.value, SourceScalarValue):
+                                        len_inq = bool(sub_entry.value.value)
+                            if r_type == "CHARACTER" and k_or_l == -1 and not len_name:
+                                err = builder.mark_unsupported(
+                                    CellKey(child_id, "R3", "implicit_char_len"),
+                                    "R3",
+                                    "assumed-length IMPLICIT CHARACTER(*) is not supported in PROGRAM",
+                                    child_id,
+                                ).error
+                                dc.error("E_UNSUP", str(err))
+                                continue
+                            builder.add_implicit_rule(
+                                CollectedImplicitRule(
+                                    scope_id=unit.unit_scope,
+                                    letter=letter,
+                                    guard=decl_guard,
+                                    var_type=r_type,
+                                    kind_or_len=k_or_l,
+                                    length_name=len_name,
+                                    length_inquiry=len_inq,
+                                    origin=child.origin,
+                                )
+                            )
                     else:
                         err = builder.mark_unsupported(
                             CellKey(child_id, "R2", "implicit_rules"),
                             "R2",
-                            "custom IMPLICIT rules are not supported in M2 (use IMPLICIT NONE or default rules)",
+                            "unsupported IMPLICIT statement payload",
                             child_id,
                         ).error
                         dc.error("E_UNSUP", str(err))
@@ -201,6 +269,45 @@ class DeclarationCollectPass(Pass):
                     elif isinstance(ks_field.expression, SourceToken):
                         kind_selector_token = ks_field.expression.spelling.strip()
 
+                decl_len_val = 0
+                decl_len_name = ""
+                decl_len_inq = False
+                decl_len_spec = False
+                decl_len_expr_node: NodeID | None = None
+                if var_type == "CHARACTER":
+                    if source_scalar_bool(child, "length_deferred", False):
+                        err = builder.mark_unsupported(
+                            CellKey(child_id, "R3", "length_deferred"),
+                            "R3",
+                            "deferred-length CHARACTER(LEN=:) is not supported in M5.b",
+                            child_id,
+                        ).error
+                        dc.error("E_UNSUP", str(err))
+                        continue
+                    decl_len_val = source_scalar_int(child, "length", 0)
+                    decl_len_name = source_scalar_str(child, "length_name").strip().lower()
+                    decl_len_inq = source_scalar_bool(child, "length_inquiry", False)
+                    decl_len_spec = source_scalar_bool(child, "length_specified", False)
+                    ls_field = source_single_field(child, "length_selector")
+                    if isinstance(ls_field, SourceTypeSelectorSyntax):
+                        ls_expr = ls_field.expression
+                        if isinstance(ls_expr, SourceSequenceValue) and ls_expr.items:
+                            len_part = ls_expr.items[0]
+                            if isinstance(len_part, SourceChild):
+                                decl_len_expr_node = len_part.node_id
+                            elif isinstance(len_part, SourceToken) and len_part.spelling.strip().isdigit():
+                                decl_len_val = int(len_part.spelling.strip())
+                            if len(ls_expr.items) >= 2:
+                                kind_part = ls_expr.items[1]
+                                if isinstance(kind_part, SourceChild) and kind_selector_node is None:
+                                    kind_selector_node = kind_part.node_id
+                                elif isinstance(kind_part, SourceToken) and not kind_selector_token:
+                                    kind_selector_token = kind_part.spelling.strip()
+                        elif isinstance(ls_expr, SourceChild):
+                            decl_len_expr_node = ls_expr.node_id
+                        elif isinstance(ls_expr, SourceToken) and ls_expr.spelling.strip().isdigit():
+                            decl_len_val = int(ls_expr.spelling.strip())
+
                 var_items = source_field(child, "variables")
                 for pos, var_item in enumerate(var_items):
                     if not isinstance(var_item, SourceChild):
@@ -226,7 +333,54 @@ class DeclarationCollectPass(Pass):
                         ).error
                         dc.error("E_UNSUP", str(err))
                         continue
-                    if source_scalar_int(var_node, "char_len", 0) != 0:
+                    v_len_val = 0
+                    v_len_name = ""
+                    v_len_inq = False
+                    v_len_expr: NodeID | None = None
+                    v_is_assumed = False
+                    if var_type == "CHARACTER":
+                        var_ls = source_single_field(var_node, "length_selector")
+                        var_cl = source_scalar_int(var_node, "char_len", 0)
+                        if isinstance(var_ls, SourceTypeSelectorSyntax):
+                            v_ls_expr = var_ls.expression
+                            first = (
+                                v_ls_expr.items[0]
+                                if isinstance(v_ls_expr, SourceSequenceValue) and v_ls_expr.items
+                                else v_ls_expr
+                            )
+                            if isinstance(first, SourceChild):
+                                v_len_expr = first.node_id
+                            elif isinstance(first, SourceToken) and first.spelling.strip().isdigit():
+                                v_len_val = int(first.spelling.strip())
+                            elif (
+                                var_cl == -1
+                                or (isinstance(first, SourceToken) and first.spelling.strip() == "*")
+                                or isinstance(first, NoSourceValue)
+                            ):
+                                v_is_assumed = True
+                        elif var_cl > 0 and (var_cl != decl_len_val or decl_len_val == 0):
+                            v_len_val = var_cl
+                        else:
+                            v_len_expr = decl_len_expr_node
+                            v_len_name = decl_len_name
+                            v_len_inq = decl_len_inq
+                            if decl_len_val > 0:
+                                v_len_val = decl_len_val
+                            elif decl_len_val == -1 or var_cl == -1:
+                                if v_len_expr is None and not v_len_name:
+                                    v_is_assumed = True
+                            elif not decl_len_spec and v_len_expr is None and not v_len_name:
+                                v_len_val = 1
+                        if v_is_assumed and not is_parameter:
+                            err = builder.mark_unsupported(
+                                CellKey(var_item.node_id, "R3", "assumed_char_len"),
+                                "R3",
+                                f"assumed-length CHARACTER(LEN=*) is only supported for PARAMETER in PROGRAM: '{raw_name}'",
+                                var_item.node_id,
+                            ).error
+                            dc.error("E_UNSUP", str(err))
+                            continue
+                    elif source_scalar_int(var_node, "char_len", 0) != 0:
                         err = builder.mark_unsupported(
                             CellKey(var_item.node_id, "R3", "char_len"),
                             "R3",
@@ -280,6 +434,11 @@ class DeclarationCollectPass(Pass):
                         initializer_node=init_node,
                         decl_node_id=child_id,
                         origin=var_node.origin,
+                        char_len_value=v_len_val,
+                        char_len_name=v_len_name,
+                        char_len_inquiry=v_len_inq,
+                        char_len_expr_node=v_len_expr,
+                        char_len_is_assumed=v_is_assumed,
                     )
                     builder.add_decl_arm(arm)
                     builder.associate_node_record(var_item.node_id, entity_id)

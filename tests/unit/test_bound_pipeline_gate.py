@@ -657,8 +657,8 @@ def test_m5c_parameter_stmt_pause_substrings_and_char_intrinsics_compile(tmp_pat
         "  k2 = index(s, '34', .true., kind=8)\n"
         "  k3 = scan(s, '89', back=.true.)\n"
         "  k4 = verify(s, '012')\n"
-        "  t = adjustl(msg)\n"
-        "  t = adjustr(msg)\n"
+        "  t = adjustl(s)\n"
+        "  t = adjustr(s)\n"
         "  if (m < 0 .and. k1 < 0 .and. k2 < 0 .and. k3 < 0 .and. k4 < 0) then\n"
         "    pause\n"
         "    pause 7\n"
@@ -748,6 +748,42 @@ def test_m5c_semantic_rejections(tmp_path: Path) -> None:
         ("E_TYPE" in d.code) or ("[R3]" in d.message)
         for d in r5.diagnostics.errors()
     )
+
+
+def test_repeated_macro_divergent_parameter_and_converged_stop_parse(tmp_path: Path) -> None:
+    src = tmp_path / "repeated_macro_param_stop.F90"
+    src.write_text(
+        "program repeated_macro_param_stop\n"
+        "  implicit none\n"
+        "  integer :: n, m\n"
+        "#ifdef USE_ALT\n"
+        "  parameter (n = 5, m = n + 2)\n"
+        "#else\n"
+        "  parameter (n = 4, m = n + 2)\n"
+        "#endif\n"
+        "  character(len=8) :: s\n"
+        "#ifdef USE_ALT\n"
+        "  if (n /= 5 .or. m /= 7) stop 1\n"
+        "#else\n"
+        "  if (n /= 4 .or. m /= 6) stop 1\n"
+        "#endif\n"
+        "  s = 'abcdefgh'\n"
+        "  if (len_trim(s) /= 8) stop 'len'\n"
+        "#ifdef USE_ALT\n"
+        "  if (s(1:2) /= 'ab') stop 2\n"
+        "#else\n"
+        "  if (s(1:2) /= 'ab') stop 2\n"
+        "#endif\n"
+        "  print *, n, m, s\n"
+        "end program repeated_macro_param_stop\n",
+        encoding="utf-8",
+    )
+    ctx, result, _ = _run_bound_pipeline(src, fail_fast=False)
+    assert result.ok, [d.message for d in result.diagnostics.errors()]
+    assert ctx.bound_program is not None
+    cpp_text = ctx._emitted[str(src)]["cpp"]
+    assert "#ifdef USE_ALT" in cpp_text
+
 
 
 

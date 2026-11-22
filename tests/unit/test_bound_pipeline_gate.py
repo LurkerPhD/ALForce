@@ -622,3 +622,132 @@ def test_character_complex_rejections(tmp_path: Path) -> None:
     assert any("[R3]" in d.message for d in r2.diagnostics.errors())
 
 
+def test_m5c_parameter_stmt_pause_substrings_and_char_intrinsics_compile(tmp_path: Path) -> None:
+    src = tmp_path / "m5c_spec_substr.F90"
+    src.write_text(
+        "program m5c_spec_substr\n"
+        "  integer :: n\n"
+        "  character(len=*) :: msg\n"
+        "#ifdef USE_ALT\n"
+        "  parameter (n = 5, m = n + 1)\n"
+        "#else\n"
+        "  parameter (n = 4, m = n + 2)\n"
+        "#endif\n"
+        "  parameter (msg = '  hello world  ')\n"
+        "  character(len=*), parameter :: p_sub = msg(3:7)\n"
+        "  character(len=*), parameter :: p_adjl = adjustl(msg)\n"
+        "  character(len=*), parameter :: p_adjr = adjustr(msg)\n"
+        "  integer, parameter :: p_idx = index(msg, 'world')\n"
+        "  integer, parameter :: p_sc = scan(msg, 'ol', back=.true.)\n"
+        "  integer, parameter :: p_vf = verify('aaab', 'a')\n"
+        "  character(len=10) :: s, t\n"
+        "  integer :: k1, k3, k4\n"
+        "  integer(8) :: k2\n"
+        "  s = 'abcdefghij'\n"
+        "  s(2:n) = 'XYZ'\n"
+        "  s(:2) = 'AB'\n"
+        "  s(8:) = '!'\n"
+        "  t = s(2:5)\n"
+        "  t = s(:3)\n"
+        "  t = s(4:)\n"
+        "  t = s(:)\n"
+        "  t = 'abcdef'(2:4)\n"
+        "  s(:) = '0123456789'\n"
+        "  k1 = index(s, '34')\n"
+        "  k2 = index(s, '34', .true., kind=8)\n"
+        "  k3 = scan(s, '89', back=.true.)\n"
+        "  k4 = verify(s, '012')\n"
+        "  t = adjustl(msg)\n"
+        "  t = adjustr(msg)\n"
+        "  if (m < 0 .and. k1 < 0 .and. k2 < 0 .and. k3 < 0 .and. k4 < 0) then\n"
+        "    pause\n"
+        "    pause 7\n"
+        "    pause 'hold'\n"
+        "  end if\n"
+        "  print *, p_sub, p_adjl, p_adjr, p_idx, p_sc, p_vf, t\n"
+        "end program m5c_spec_substr\n",
+        encoding="utf-8",
+    )
+    ctx, result, _ = _run_bound_pipeline(src, fail_fast=False)
+    assert result.ok, [d.message for d in result.diagnostics.errors()]
+    assert ctx.bound_program is not None
+    cpp_text = ctx._emitted[str(src)]["cpp"]
+    assert "#ifdef USE_ALT" in cpp_text
+    assert "f2c::index<" in cpp_text
+    assert "f2c::scan<" in cpp_text
+    assert "f2c::verify<" in cpp_text
+    assert "f2c::adjustl(" in cpp_text
+    assert "f2c::adjstr(" in cpp_text
+
+
+def test_m5c_semantic_rejections(tmp_path: Path) -> None:
+    unbound_param = tmp_path / "unbound_param.f90"
+    unbound_param.write_text(
+        "program p_unbound\n"
+        "  implicit none\n"
+        "  parameter (m = 4)\n"
+        "end program p_unbound\n",
+        encoding="utf-8",
+    )
+    _c1, r1, _ = _run_bound_pipeline(unbound_param, fail_fast=False)
+    assert not r1.ok
+    assert any("E_UNBOUND" in d.code for d in r1.diagnostics.errors())
+
+    overlap_param = tmp_path / "overlap_param.f90"
+    overlap_param.write_text(
+        "program p_overlap\n"
+        "  integer :: n\n"
+        "  parameter (n = 4)\n"
+        "  parameter (n = 5)\n"
+        "end program p_overlap\n",
+        encoding="utf-8",
+    )
+    _c2, r2, _ = _run_bound_pipeline(overlap_param, fail_fast=False)
+    assert not r2.ok
+    assert any("E_CONFLICT" in d.code for d in r2.diagnostics.errors())
+
+    write_param = tmp_path / "write_param.f90"
+    write_param.write_text(
+        "program p_write\n"
+        "  character(len=4) :: msg\n"
+        "  parameter (msg = 'abcd')\n"
+        "  msg(1:2) = 'xy'\n"
+        "end program p_write\n",
+        encoding="utf-8",
+    )
+    _c3, r3, _ = _run_bound_pipeline(write_param, fail_fast=False)
+    assert not r3.ok
+    assert any("E_CONFLICT" in d.code for d in r3.diagnostics.errors())
+
+    bad_bound = tmp_path / "bad_bound.f90"
+    bad_bound.write_text(
+        "program p_bound\n"
+        "  character(len=4) :: s\n"
+        "  character(len=2) :: t\n"
+        "  s = 'abcd'\n"
+        "  t = s(.true.:3)\n"
+        "end program p_bound\n",
+        encoding="utf-8",
+    )
+    _c4, r4, _ = _run_bound_pipeline(bad_bound, fail_fast=False)
+    assert not r4.ok
+    assert any("E_TYPE" in d.code for d in r4.diagnostics.errors())
+
+    scalar_substr = tmp_path / "scalar_substr.f90"
+    scalar_substr.write_text(
+        "program p_scalar_sub\n"
+        "  integer :: n, m\n"
+        "  n = 1\n"
+        "  m = n(1:2)\n"
+        "end program p_scalar_sub\n",
+        encoding="utf-8",
+    )
+    _c5, r5, _ = _run_bound_pipeline(scalar_substr, fail_fast=False)
+    assert not r5.ok
+    assert any(
+        ("E_TYPE" in d.code) or ("[R3]" in d.message)
+        for d in r5.diagnostics.errors()
+    )
+
+
+

@@ -147,6 +147,29 @@ def test_injected_legacy_table_read_in_post_seal_consumer_is_rejected() -> None:
             assert_no_legacy_post_seal_access(forbidden_snippet)
 
 
+def test_bound_validation_scans_any_new_bound_lowering_module(tmp_path: Path) -> None:
+    from src.hir.semantic_builder import BoundValidationError
+    from src.passes.bound_validation import (
+        assert_no_legacy_post_seal_access,
+        iter_post_seal_consumer_paths,
+    )
+
+    passes_dir = tmp_path / "passes"
+    lowering_dir = tmp_path / "lowering"
+    passes_dir.mkdir()
+    lowering_dir.mkdir()
+    (passes_dir / "bound_lowering.py").write_text("# clean\n", encoding="utf-8")
+    (lowering_dir / "bound_unit.py").write_text("# clean\n", encoding="utf-8")
+    added = lowering_dir / "bound_array.py"
+    added.write_text("from src.lowering.decl_hir import lower_decl\n", encoding="utf-8")
+
+    discovered = iter_post_seal_consumer_paths(tmp_path)
+    assert added in discovered
+    with pytest.raises(BoundValidationError):
+        for rel in discovered:
+            assert_no_legacy_post_seal_access(rel.read_text(encoding="utf-8"))
+
+
 def test_missing_reference_or_plan_id_and_foreign_compilation_id_raise_missing_bound_record() -> None:
     from src.hir.bound_program import MissingBoundRecord
     from src.passes.bound_validation import validate_bound_program

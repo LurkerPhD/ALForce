@@ -785,5 +785,134 @@ def test_repeated_macro_divergent_parameter_and_converged_stop_parse(tmp_path: P
     assert "#ifdef USE_ALT" in cpp_text
 
 
+def test_m5d_explicit_shape_arrays_constructors_sections_and_intrinsics_compile() -> None:
+    from src.hir.semantic_plans import AccessKind, ShapeForm, ShapeSpec
+
+    src = REPO_ROOT / "tests" / "e2e_single" / "gap_branch_rebuild_arrays.F90"
+    ctx, result, _ = _run_bound_pipeline(src, fail_fast=False)
+    assert result.ok, [d.message for d in result.diagnostics.errors()]
+    assert ctx.bound_program is not None
+
+    has_explicit_shape = False
+    for entity in ctx.bound_program.entities:
+        for case in entity.declarations[0].shape.cases:
+            if isinstance(case.value, ShapeSpec) and case.value.form is ShapeForm.EXPLICIT_SHAPE:
+                has_explicit_shape = True
+    assert has_explicit_shape
+
+    access_kinds = {
+        rec.kind
+        for _pid, rec in ctx.bound_program.operations
+        if hasattr(rec, "kind") and isinstance(rec.kind, AccessKind)
+    }
+    assert AccessKind.ARRAY in access_kinds
+    assert AccessKind.SECTION in access_kinds
+
+    cpp_text = ctx._emitted[str(src)]["cpp"]
+    assert "#ifdef USE_ALT" in cpp_text
+    assert "f2c::array<" in cpp_text
+    assert "f2c::sum(" in cpp_text
+    assert "f2c::matmul(" in cpp_text
+    assert "f2c::dot_product(" in cpp_text
+    assert "f2c::reshape<" in cpp_text
+    assert "f2c::ido" in cpp_text
+
+
+def test_m5d_array_semantic_rejections(tmp_path: Path) -> None:
+    cases: list[tuple[str, str, tuple[str, ...]]] = [
+        (
+            "bad_subscript_type.f90",
+            "program bad_sub\n"
+            "  integer :: a(3)\n"
+            "  a = 1\n"
+            "  print *, a(.true.)\n"
+            "end program bad_sub\n",
+            ("E_TYPE",),
+        ),
+        (
+            "rank_mismatch.f90",
+            "program rank_mm\n"
+            "  integer :: a1d(4), b2d(2, 2)\n"
+            "  b2d = 1\n"
+            "  a1d = b2d\n"
+            "end program rank_mm\n",
+            ("E_TYPE",),
+        ),
+        (
+            "wrong_subscript_count.f90",
+            "program wrong_sc\n"
+            "  integer :: a1d(4)\n"
+            "  a1d = 0\n"
+            "  a1d(1, 2) = 3\n"
+            "end program wrong_sc\n",
+            ("E_TYPE",),
+        ),
+        (
+            "write_param_array.f90",
+            "program wr_pa\n"
+            "  integer, parameter :: p(2) = [1, 2]\n"
+            "  p(1) = 3\n"
+            "end program wr_pa\n",
+            ("E_CONFLICT",),
+        ),
+        (
+            "dup_dimension.f90",
+            "program dup_dim\n"
+            "  integer :: a(3)\n"
+            "  dimension :: a(3)\n"
+            "end program dup_dim\n",
+            ("E_CONFLICT",),
+        ),
+        (
+            "unbound_dimension.f90",
+            "program unb_dim\n"
+            "  implicit none\n"
+            "  dimension :: u(3)\n"
+            "end program unb_dim\n",
+            ("E_UNBOUND",),
+        ),
+        (
+            "deferred_shape.f90",
+            "program def_sh\n"
+            "  integer :: a(:)\n"
+            "end program def_sh\n",
+            ("[R3]",),
+        ),
+        (
+            "assumed_size.f90",
+            "program asm_sz\n"
+            "  integer :: a(*)\n"
+            "end program asm_sz\n",
+            ("[R3]",),
+        ),
+        (
+            "nonconst_bound.f90",
+            "program nc_bd\n"
+            "  integer :: n\n"
+            "  integer :: a(n)\n"
+            "end program nc_bd\n",
+            ("[R3]",),
+        ),
+        (
+            "allocatable_attr.f90",
+            "program alloc_p\n"
+            "  integer, allocatable :: a(:)\n"
+            "end program alloc_p\n",
+            ("[R3]",),
+        ),
+    ]
+    for fname, body, expected_tokens in cases:
+        fp = tmp_path / fname
+        fp.write_text(body, encoding="utf-8")
+        _ctx, res, _ = _run_bound_pipeline(fp, fail_fast=False)
+        assert not res.ok, f"expected failure for {fname}"
+        msgs = [f"{d.code}:{d.message}" for d in res.diagnostics.errors()]
+        assert any(
+            any(tok in m for tok in expected_tokens)
+            for m in msgs
+        ), f"{fname} expected one of {expected_tokens}, got {msgs}"
+
+
+
 
 

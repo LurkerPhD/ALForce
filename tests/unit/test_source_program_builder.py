@@ -4331,3 +4331,171 @@ def test_sequential_choices_after_param_divergent_choice_preserve_arm_paths(tmp_
         if isinstance(body_item.child, SourceChoice)
     ]
     assert len(choices) == 2
+
+
+def test_not_line_origin_stays_in_inherited_statement_before_later_procedure():
+    from src.parser.guarded import parse_token_dag
+
+    source = (
+        "module m_alloc\n"
+        "  type :: box\n"
+        "    integer, allocatable :: val(:)\n"
+        "  end type box\n"
+        "contains\n"
+        "  subroutine first_sub(n)\n"
+        "    integer, intent(in) :: n\n"
+        "    type(box) :: obj\n"
+        "    allocate(obj%val(n))\n"
+        "  end subroutine first_sub\n"
+        "  subroutine second_sub(val)\n"
+        "    integer, intent(in) :: val\n"
+        "  end subroutine second_sub\n"
+        "end module m_alloc\n"
+    )
+    path = "/src/alloc-origin-cursor.f90"
+    bundle = build_source_event_bundle(source, path, lambda _n, _f: None, lambda _p: None)
+    dag = token_dag_from_source_bundle(bundle)
+    syntax = parse_token_dag(dag, source_path=path, free_format=True)
+    program = build_source_program(syntax, bundle, dag)
+    sub_nodes = [node for node in program.nodes
+                 if node.syntax_class is SourceSyntaxClass.SUBROUTINE]
+    assert len(sub_nodes) == 2
+    assert sub_nodes[1].origin.source_span.start_line == 11
+    second_params = next(field.items for field in sub_nodes[1].fields
+                         if field.field_key == ("params",))
+    assert len(second_params) == 1
+    assert isinstance(second_params[0], SourceDummyArgument)
+    assert second_params[0].source_tokens[0].spelling.casefold() == "val"
+
+
+def test_module_procedure_resolves_interface_dummy_headers_and_deepcopies_dim_slots():
+    from src.parser.guarded import parse_token_dag
+
+    source = (
+        "module m_modproc\n"
+        "  interface\n"
+        "    module function compute(a, n, b) result(res)\n"
+        "      integer, intent(in) :: n\n"
+        "      integer :: a(n + 1), b(n)\n"
+        "      integer :: res\n"
+        "    end function compute\n"
+        "  end interface\n"
+        "contains\n"
+        "  module procedure compute\n"
+        "    res = a(1) + b(1)\n"
+        "  end procedure compute\n"
+        "end module m_modproc\n"
+    )
+    path = "/src/mod-proc-shape.f90"
+    bundle = build_source_event_bundle(source, path, lambda _n, _f: None, lambda _p: None)
+    dag = token_dag_from_source_bundle(bundle)
+    syntax = parse_token_dag(dag, source_path=path, free_format=True)
+    program = build_source_program(syntax, bundle, dag)
+    fn_nodes = [
+        node for node in program.nodes
+        if node.syntax_class is SourceSyntaxClass.FUNCTION
+        and any(field.field_key == ("name",)
+                and isinstance(field.items[0], SourceScalarValue)
+                and isinstance(field.items[0].value, str)
+                and field.items[0].value.casefold() == "compute"
+                for field in node.fields)
+    ]
+    assert len(fn_nodes) == 1
+    params = next(field.items for field in fn_nodes[0].fields
+                  if field.field_key == ("params",))
+    assert [item.source_tokens[0].spelling.casefold()
+            for item in params] == ["a", "n", "b"]
+
+
+def test_call_actual_keyword_resolves_type_bound_and_subscripted_designators():
+    from src.parser.guarded import parse_token_dag
+
+    source = (
+        "module m_tbp\n"
+        "  type :: holder\n"
+        "  contains\n"
+        "    procedure :: set => set_impl\n"
+        "  end type holder\n"
+        "contains\n"
+        "  subroutine set_impl(this, key)\n"
+        "    class(holder), intent(inout) :: this\n"
+        "    integer, intent(in) :: key\n"
+        "  end subroutine set_impl\n"
+        "  subroutine caller(arr, single)\n"
+        "    type(holder), intent(inout) :: arr(:), single\n"
+        "    call single%set(key=1)\n"
+        "    call arr(1)%set(key=2)\n"
+        "  end subroutine caller\n"
+        "end module m_tbp\n"
+    )
+    path = "/src/tbp-keyword-call.f90"
+    bundle = build_source_event_bundle(source, path, lambda _n, _f: None, lambda _p: None)
+    dag = token_dag_from_source_bundle(bundle)
+    syntax = parse_token_dag(dag, source_path=path, free_format=True)
+    program = build_source_program(syntax, bundle, dag)
+    calls = [node for node in program.nodes
+             if node.syntax_class is SourceSyntaxClass.CALL]
+    assert len(calls) == 2
+    for call_node in calls:
+        args_field = next(field for field in call_node.fields
+                          if field.field_key in (("args",), ("actuals",)))
+        assert len(args_field.items) == 1
+        seq = args_field.items[0]
+        assert isinstance(seq, SourceSequenceValue)
+        assert len(seq.items) == 1
+        actual = seq.items[0]
+        assert isinstance(actual, SourceActual)
+        assert isinstance(actual.keyword, ActualKeywordToken)
+        assert actual.keyword.spelling == "key"
+
+
+def test_unit_body_syntax_projects_guarded_contained_procedure_phase():
+    from src.hir.source_model import SourceUnitBodyPhase
+    from src.parser.guarded import parse_token_dag
+
+    source = (
+        "module m_phase\n"
+        "contains\n"
+        "  logical function outer_fn(x)\n"
+        "    real, intent(in) :: x\n"
+        "#ifdef FAST\n"
+        "    outer_fn = .true.\n"
+        "#else\n"
+        "    outer_fn = inner_fn(x)\n"
+        "  contains\n"
+        "    logical function inner_fn(y)\n"
+        "      real, intent(in) :: y\n"
+        "      inner_fn = (y == y)\n"
+        "    end function inner_fn\n"
+        "#endif\n"
+        "  end function outer_fn\n"
+        "end module m_phase\n"
+    )
+    path = "/src/guarded-contained-phase.F90"
+    bundle = build_source_event_bundle(source, path, lambda _n, _f: None, lambda _p: None)
+    dag = token_dag_from_source_bundle(bundle)
+    syntax = parse_token_dag(dag, source_path=path, free_format=True)
+    program = build_source_program(syntax, bundle, dag)
+    fn_nodes = [
+        node for node in program.nodes
+        if node.syntax_class is SourceSyntaxClass.FUNCTION
+        and any(field.field_key == ("name",)
+                and isinstance(field.items[0], SourceScalarValue)
+                and isinstance(field.items[0].value, str)
+                and field.items[0].value.casefold() == "outer_fn"
+                for field in node.fields)
+    ]
+    assert len(fn_nodes) == 1
+    body_syntax = next(field.items[0] for field in fn_nodes[0].fields
+                       if field.field_key == ("body",))
+    assert isinstance(body_syntax, SourceUnitBodySyntax)
+    guarded_items = [item for item in body_syntax.source_order
+                     if item.phase is SourceUnitBodyPhase.GUARDED]
+    assert len(guarded_items) == 1
+    alt_phases = guarded_items[0].alternative_phases
+    assert len(alt_phases) == 2
+    assert alt_phases[0].item_phases == (SourceUnitBodyPhase.EXECUTION,)
+    assert alt_phases[1].item_phases == (
+        SourceUnitBodyPhase.EXECUTION,
+        SourceUnitBodyPhase.CONTAINED_UNIT,
+    )

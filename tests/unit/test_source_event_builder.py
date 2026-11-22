@@ -1104,3 +1104,41 @@ def test_source_token_dag_decoder_rejects_unregistered_or_malformed_records():
     domain["unexpected"] = "not allowed"
     with pytest.raises(ValueError, match="extra=.*unexpected"):
         source_token_dag_from_data(malformed)
+
+
+def test_token_dag_preserves_continuation_guard_after_conditional_without_else(tmp_path):
+    source = (
+        "subroutine sample(x)\n"
+        "  real :: x\n"
+        "#ifdef FEATURE_A\n"
+        "  use mod_a\n"
+        "#elif defined(FEATURE_B)\n"
+        "  use mod_b\n"
+        "#endif\n"
+        "#ifdef FEATURE_A\n"
+        "  x = 1.0\n"
+        "#elif defined(FEATURE_B)\n"
+        "  x = 2.0\n"
+        "#else\n"
+        "  x = 3.0\n"
+        "#endif\n"
+        "end subroutine sample\n"
+    )
+    src_path = tmp_path / "seq_cond.F90"
+    src_path.write_text(source)
+    dag = token_dag_from_source_file(build_source_event_file(source, str(src_path)))
+    choices = [item for item in dag.items if isinstance(item, SourceChoice)]
+    assert len(choices) == 2
+    arena = GuardArena.from_snapshot(dag.guard_domain)
+    second_guards = [arm.guard for arm in choices[1].alternatives]
+    assert len(second_guards) == 3
+    assert all(arena.satisfiable(guard) is Proof.YES for guard in second_guards)
+    assert arena.implies(arena.true(), arena.or_(*second_guards)) is Proof.YES
+
+    from src.steps.step2_preproc import _build_preproc_file_record
+    from src.steps.step3_parse import _parse_file_worker
+
+    pre = _build_preproc_file_record({"id": str(src_path), "path": str(src_path)}, [], "gfortran")
+    res = _parse_file_worker(pre)
+    assert res["status"] == "ok"
+    assert res["errors"] == []

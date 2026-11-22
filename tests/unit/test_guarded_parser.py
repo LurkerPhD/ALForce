@@ -2190,3 +2190,64 @@ def test_openmp_directive_source_span_precedes_following_do(tmp_path):
         if node.syntax_class.value == "DoLoop")
     assert directive.origin.source_span.start_line == 4
     assert loop.origin.source_span.start_line == 5
+
+
+def test_module_contains_procedures_support_branch_contains_and_subsequent_unit(tmp_path):
+    from src.ast_nodes import Function
+
+    source = (
+        "module sample_mod\n"
+        "contains\n"
+        "  logical function first_fn(x)\n"
+        "    real, intent(in) :: x\n"
+        "#ifdef USE_IEEE\n"
+        "    use, intrinsic :: ieee_arithmetic\n"
+        "#elif USE_INTRINSIC\n"
+        "    intrinsic :: isnan\n"
+        "#endif\n"
+        "#ifdef USE_IEEE\n"
+        "    first_fn = ieee_is_nan(x)\n"
+        "#elif USE_INTRINSIC\n"
+        "    first_fn = isnan(x)\n"
+        "#else\n"
+        "    first_fn = helper(x)\n"
+        "  contains\n"
+        "    logical function helper(y)\n"
+        "      real, intent(in) :: y\n"
+        "      helper = (y /= y)\n"
+        "    end function helper\n"
+        "#endif\n"
+        "  end function first_fn\n"
+        "  logical function second_fn(x)\n"
+        "    double precision, intent(in) :: x\n"
+        "#ifdef USE_IEEE\n"
+        "    second_fn = (x /= x)\n"
+        "#else\n"
+        "    second_fn = .false.\n"
+        "#endif\n"
+        "  end function second_fn\n"
+        "end module sample_mod\n"
+    )
+    src_path = tmp_path / "mod_contains_choice.F90"
+    src_path.write_text(source)
+    dag = token_dag_from_source_file(build_source_event_file(source, str(src_path)))
+    parsed = parse_token_dag(dag, source_path=str(src_path), free_format=True)
+
+    assert len(parsed.items) == 1
+    mod = parsed.items[0]
+    assert [unit.name for unit in mod.contains] == ["first_fn", "second_fn"]
+    first_choices = [item for item in mod.contains[0].body
+                     if isinstance(item, GuardedSyntaxChoice)]
+    assert len(first_choices) == 2
+    assert len(first_choices[1].alternatives) == 3
+    assert any(isinstance(node, Function) and node.name == "helper"
+               for node in first_choices[1].alternatives[2].items)
+    assert mod.contains[0].contains == []
+    second_choices = [item for item in mod.contains[1].body
+                      if isinstance(item, GuardedSyntaxChoice)]
+    assert len(second_choices) == 1
+
+    pre = _build_preproc_file_record({"id": str(src_path), "path": str(src_path)}, [], "gfortran")
+    res = _parse_file_worker(pre)
+    assert res["status"] == "ok"
+    assert res["errors"] == []

@@ -9,6 +9,7 @@ from src.hir.semantic_builder import (
     source_field,
     source_scalar_str,
     source_single_field,
+    source_substring_parts,
 )
 from src.hir.semantic_values import NodeID, ReferenceID, ScopeID
 from src.hir.source_model import (
@@ -50,7 +51,23 @@ def _collect_refs_recursive(
     if tag == "VariableInfo":
         return
 
-    if node.kind is SourceNodeKind.DESIGNATOR:
+    if tag in ("ArrayRef", "SubstringRef"):
+        sub_parts = source_substring_parts(node)
+        if sub_parts is not None and sub_parts[0]:
+            raw_name = sub_parts[0]
+            ref_id = ReferenceID(owner=scope_id, node_id=node_id, field_path=("name",))
+            rec = CollectedRefRecord(
+                reference_id=ref_id,
+                scope_id=scope_id,
+                node_id=node_id,
+                name=raw_name.lower(),
+                guard=builder.node_guard(node_id),
+                origin=node.origin,
+                is_write=(str(st[-1]) == "target"),
+            )
+            builder.add_ref_record(rec)
+            builder.associate_node_record(node_id, ref_id)
+    elif node.kind is SourceNodeKind.DESIGNATOR:
         if source_field(node, "subscripts") or source_field(node, "components"):
             return
         raw_name = source_scalar_str(node, "name").strip()
@@ -156,34 +173,36 @@ class ReferenceInventoryPass(Pass):
             unit_node: SourceNode = builder.source_node(unit.unit_node_id)
             seen_nodes: set[NodeID] = set()
             for phase, child_id in iter_unit_body_nodes(builder, unit_node):
-                if phase is SourceUnitBodyPhase.SPECIFICATION:
-                    child = builder.source_node(child_id)
-                    if child.kind is SourceNodeKind.DECLARATION:
-                        _collect_selector_refs(
-                            builder, unit.unit_scope, source_single_field(child, "kind_selector"), dc, seen_nodes
-                        )
-                        _collect_selector_refs(
-                            builder, unit.unit_scope, source_single_field(child, "length_selector"), dc, seen_nodes
-                        )
-                        for var_item in source_field(child, "variables"):
-                            if isinstance(var_item, SourceChild):
-                                vnode = builder.source_node(var_item.node_id)
-                                _collect_selector_refs(
+                child = builder.source_node(child_id)
+                if child.kind is SourceNodeKind.DECLARATION and phase in (
+                    SourceUnitBodyPhase.SPECIFICATION,
+                    SourceUnitBodyPhase.GUARDED,
+                ):
+                    _collect_selector_refs(
+                        builder, unit.unit_scope, source_single_field(child, "kind_selector"), dc, seen_nodes
+                    )
+                    _collect_selector_refs(
+                        builder, unit.unit_scope, source_single_field(child, "length_selector"), dc, seen_nodes
+                    )
+                    for var_item in source_field(child, "variables"):
+                        if isinstance(var_item, SourceChild):
+                            vnode = builder.source_node(var_item.node_id)
+                            _collect_selector_refs(
+                                builder,
+                                unit.unit_scope,
+                                source_single_field(vnode, "length_selector"),
+                                dc,
+                                seen_nodes,
+                            )
+                            init_v = source_single_field(vnode, "initial_value")
+                            if isinstance(init_v, SourceChild):
+                                _collect_refs_recursive(
                                     builder,
                                     unit.unit_scope,
-                                    source_single_field(vnode, "length_selector"),
+                                    init_v.node_id,
                                     dc,
                                     seen_nodes,
                                 )
-                                init_v = source_single_field(vnode, "initial_value")
-                                if isinstance(init_v, SourceChild):
-                                    _collect_refs_recursive(
-                                        builder,
-                                        unit.unit_scope,
-                                        init_v.node_id,
-                                        dc,
-                                        seen_nodes,
-                                    )
                     continue
                 if phase in (SourceUnitBodyPhase.EXECUTION, SourceUnitBodyPhase.GUARDED):
                     _collect_refs_recursive(builder, unit.unit_scope, child_id, dc, seen_nodes)

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import re
 
 from src.abi.names import (
@@ -24,7 +24,10 @@ from src.cpp_ir.expressions import (
     CppExpression,
     CppFunctionCall,
     CppLiteral,
+    CppMethodCall,
     CppStringLiteral,
+    CppSubstringRef,
+    CppSubstringWrite,
     CppUnaryOp,
     CppVariableRef,
 )
@@ -93,6 +96,7 @@ class BoundLoweringState:
     is_function: bool = False
     do_trip_counter: int = 0
     select_counter: int = 0
+    emitted_guards: dict[EntityID, GuardID] = field(default_factory=dict)
 
 
 def lower_bound_body_item(
@@ -462,6 +466,7 @@ def _lower_declaration(
     int_width: int,
     real_width: int,
     emitted_entities: set[EntityID],
+    state: BoundLoweringState,
 ) -> list[CppStatement]:
     decl_node = program.node(decl_node_id)
     syntax = decl_node.syntax.source
@@ -484,54 +489,67 @@ def _lower_declaration(
         bdecl = entity.declarations[0]
         emitted_name = program.names_for(eid)[0].emitted_name
         var_guard = var_bnode.source_guard
+        already_emitted = state.emitted_guards.get(eid, arena.false())
+        emit_guard = arena.and_(var_guard, arena.not_(already_emitted))
+        if arena.satisfiable(emit_guard) is Proof.NO:
+            continue
 
         active_cases = [
             c for c in bdecl.type.cases
-            if arena.satisfiable(arena.and_(var_guard, c.guard)) is not Proof.NO
+            if arena.satisfiable(arena.and_(emit_guard, c.guard)) is not Proof.NO
         ]
         if not active_cases:
             continue
+        state.emitted_guards[eid] = arena.or_(already_emitted, emit_guard)
 
         is_param = any(
             c.value.parameter
             for c in bdecl.role.cases
-            if arena.satisfiable(arena.and_(var_guard, c.guard)) is not Proof.NO
+            if arena.satisfiable(arena.and_(emit_guard, c.guard)) is not Proof.NO
         )
         const_gv = program.constant_value(eid) if is_param else None
-        init_expr: CppExpression | None = None
-        for ic in bdecl.initializer.cases:
-            if (
-                isinstance(ic.value, Initializer)
-                and ic.value.source_nodes
-                and arena.satisfiable(arena.and_(var_guard, ic.guard)) is not Proof.NO
-            ):
-                init_expr = lower_bound_expr(
-                    program, ic.value.source_nodes[0], int_width, real_width
-                )
-                break
+        cached_init: list[CppExpression | None] = []
+
+        def _get_init_expr() -> CppExpression | None:
+            if cached_init:
+                return cached_init[0]
+            resolved_init: CppExpression | None = None
+            for ic in bdecl.initializer.cases:
+                if (
+                    isinstance(ic.value, Initializer)
+                    and ic.value.source_nodes
+                    and arena.satisfiable(arena.and_(emit_guard, ic.guard)) is not Proof.NO
+                ):
+                    resolved_init = lower_bound_expr(
+                        program, ic.value.source_nodes[0], int_width, real_width
+                    )
+                    break
+            cached_init.append(resolved_init)
+            return resolved_init
 
         decl_entries: list[tuple[GuardID, CppType, CppExpression | None]] = []
         if is_param and const_gv is not None:
             active_consts = [
                 cc for cc in const_gv.cases
-                if arena.satisfiable(arena.and_(var_guard, cc.guard)) is not Proof.NO
+                if arena.satisfiable(arena.and_(emit_guard, cc.guard)) is not Proof.NO
             ]
             for tc in active_cases:
                 cpp_t = _type_expr_to_cpp(tc.value, int_width, real_width)
                 matched_const = False
                 for cc in active_consts:
-                    inter = arena.and_(var_guard, arena.and_(tc.guard, cc.guard))
+                    inter = arena.and_(emit_guard, arena.and_(tc.guard, cc.guard))
                     if arena.satisfiable(inter) is not Proof.NO:
                         matched_const = True
                         decl_entries.append(
                             (inter, cpp_t, _const_value_to_cpp(cc.value, tc.value, real_width))
                         )
                 if not matched_const:
-                    decl_entries.append((arena.and_(var_guard, tc.guard), cpp_t, init_expr))
+                    decl_entries.append((arena.and_(emit_guard, tc.guard), cpp_t, _get_init_expr()))
         else:
+            init_expr = _get_init_expr()
             for tc in active_cases:
                 cpp_t = _type_expr_to_cpp(tc.value, int_width, real_width)
-                decl_entries.append((arena.and_(var_guard, tc.guard), cpp_t, init_expr))
+                decl_entries.append((arena.and_(emit_guard, tc.guard), cpp_t, init_expr))
 
         stmts.extend(
             _emit_guarded_var_decls(
@@ -1059,7 +1077,13 @@ def lower_bound_stmt(
 
     if tag == "Declaration":
         return _lower_declaration(
-            program, arena, node_id, int_width, real_width, emitted_entities
+            program,
+            arena,
+            node_id,
+            int_width,
+            real_width,
+            emitted_entities,
+            active_state,
         )
 
     stmt_label = source_scalar_int(syntax, "stmt_label" if tag == "DoLoop" else "label", 0)
@@ -1071,7 +1095,35 @@ def lower_bound_stmt(
         assert isinstance(tgt, SourceChild) and isinstance(val, SourceChild)
         lhs = lower_bound_expr(program, tgt.node_id, int_width, real_width)
         rhs = lower_bound_expr(program, val.node_id, int_width, real_width)
-        stmts = [CppExprStmt(expr_obj=CppBinaryOp(left=lhs, op=" = ", right=rhs))]
+        if isinstance(lhs, CppSubstringRef):
+            lo_w = lhs.lo if lhs.lo is not None else CppLiteral(value="1", lit_type="INTEGER")
+            hi_w = (
+                lhs.hi
+                if lhs.hi is not None
+                else CppFunctionCall(
+                    name="static_cast<int>",
+                    args=[
+                        CppMethodCall(
+                            target=CppVariableRef(name=lhs.name, safe_name=lhs.safe_name),
+                            method="len",
+                        )
+                    ],
+                    is_intrinsic=True,
+                )
+            )
+            stmts = [
+                CppExprStmt(
+                    expr_obj=CppSubstringWrite(
+                        name=lhs.name,
+                        safe_name=lhs.safe_name,
+                        lo=lo_w,
+                        hi=hi_w,
+                        value=rhs,
+                    )
+                )
+            ]
+        else:
+            stmts = [CppExprStmt(expr_obj=CppBinaryOp(left=lhs, op=" = ", right=rhs))]
 
     elif tag == "IoStatement":
         plan_id = next(
@@ -1213,7 +1265,7 @@ def lower_bound_stmt(
     elif tag == "ASTNode":
         nt = source_scalar_int(syntax, "node_type", -1)
         loop_name = source_scalar_str(syntax, "loop_name").strip()
-        if nt == NodeType.CONTINUE.value:
+        if nt in (NodeType.CONTINUE.value, NodeType.PAUSE.value):
             stmts = []
         elif nt == NodeType.CYCLE.value:
             stmts = (

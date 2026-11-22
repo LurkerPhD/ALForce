@@ -12,6 +12,7 @@ from src.hir.semantic_builder import (
     source_field,
     source_scalar_int,
     source_scalar_str,
+    source_substring_parts,
 )
 from src.hir.semantic_values import (
     CoverageEvidenceKind,
@@ -161,11 +162,16 @@ class OperationPlanPass(Pass):
                 kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
                 input_ids=(plan_id,),
             )
+            op_kind = (
+                AccessKind.SUBSTRING
+                if source_substring_parts(builder.source_node(ref.node_id)) is not None
+                else AccessKind.SCALAR
+            )
             plan = AccessPlan(
                 plan_id=plan_id,
                 entity=eid_gv,
                 guard=ref.guard,
-                kind=AccessKind.SCALAR,
+                kind=op_kind,
                 component_path=(),
                 rank=rank_gv,
                 dimensions=(),

@@ -2226,7 +2226,10 @@ def build_source_program(
                 candidate_guard = proof_arena.and_(guard, candidate.source_guard)
                 if proof_arena.satisfiable(candidate_guard) is Proof.NO:
                     continue
-                if not projection_guard_implies(candidate.source_guard, guard):
+                if not (
+                    projection_guard_implies(candidate.source_guard, guard)
+                    or projection_guard_implies(guard, candidate.source_guard)
+                ):
                     continue
                 candidate_groups.setdefault(
                     source_choice_signature(candidate), []).append(candidate)
@@ -2280,10 +2283,19 @@ def build_source_program(
                     f"candidates={len(source_choice_candidates)}")
             source_choice, matched_alternatives, selected_group = matches[0]
             selected_ids = {id(candidate) for candidate in selected_group}
-            source_choice_candidates[:] = [
-                candidate for candidate in source_choice_candidates
-                if id(candidate) not in selected_ids
-            ]
+            updated_candidates: list[SourceChoice] = []
+            for candidate in source_choice_candidates:
+                if id(candidate) not in selected_ids:
+                    updated_candidates.append(candidate)
+                    continue
+                remaining_guard = proof_arena.and_(
+                    candidate.source_guard, proof_arena.not_(guard)
+                )
+                if proof_arena.satisfiable(remaining_guard) is not Proof.NO:
+                    updated_candidates.append(
+                        replace(candidate, source_guard=remaining_guard)
+                    )
+            source_choice_candidates[:] = updated_candidates
             alternatives: list[SourceAlternative] = []
             for source_index, raw_alternative in enumerate(
                     source_choice.alternatives):

@@ -1054,6 +1054,8 @@ def _normalize_converged_slots(
             guarded_slot = collection[slot_index]
             target = getattr(guarded_slot.slot, projection)
             context = branch_contexts.get(id(target))
+            if context is None and hasattr(guarded_slot.slot, "owner"):
+                context = branch_contexts.get(id(guarded_slot.slot.owner))
             if context is None:
                 continue
             if branch_index:

@@ -202,6 +202,78 @@ class DeclarationCollectPass(Pass):
                         dc.error("E_UNSUP", str(err))
                     continue
 
+                if var_type == "PARAMETER":
+                    for pos, var_item in enumerate(source_field(child, "variables")):
+                        if not isinstance(var_item, SourceChild):
+                            err = builder.mark_unsupported(
+                                CellKey(child_id, "R2", f"var_{pos}"),
+                                "R2",
+                                "split declarator list choice requires normalization before M2 collection",
+                                child_id,
+                            ).error
+                            dc.error("E_UNSUP", str(err))
+                            continue
+                        var_node = builder.source_node(var_item.node_id)
+                        raw_name = source_scalar_str(var_node, "name").strip()
+                        var_name = raw_name.lower()
+                        if not var_name:
+                            continue
+                        if _has_nonempty_dimension(var_node):
+                            err = builder.mark_unsupported(
+                                CellKey(var_item.node_id, "R3", "shape"),
+                                "R3",
+                                f"array declarations are not supported in M2: '{raw_name}'",
+                                var_item.node_id,
+                            ).error
+                            dc.error("E_UNSUP", str(err))
+                            continue
+                        param_init_node: NodeID | None = None
+                        init_val = source_single_field(var_node, "initial_value")
+                        if isinstance(init_val, SourceChild):
+                            param_init_node = init_val.node_id
+                        if param_init_node is None:
+                            err = builder.mark_unsupported(
+                                CellKey(var_item.node_id, "R2", "param_init"),
+                                "R2",
+                                f"PARAMETER '{raw_name}' requires an initializer expression",
+                                var_item.node_id,
+                            ).error
+                            dc.error("E_UNSUP", str(err))
+                            continue
+                        key = (unit.unit_scope, var_name)
+                        if key in entity_counter:
+                            entity_id, _preferred = entity_counter[key]
+                        else:
+                            entity_id = EntityID(
+                                kind=EntityKind.DATA,
+                                scope=unit.unit_scope,
+                                declaration_node=var_item.node_id,
+                                item_position=pos,
+                            )
+                            entity_counter[key] = (entity_id, raw_name)
+                            builder.set_entity_name(entity_id, raw_name)
+                        arm = CollectedDeclArm(
+                            entity_id=entity_id,
+                            scope_id=unit.unit_scope,
+                            var_name=var_name,
+                            guard=builder.guard_arena().and_(
+                                decl_guard, builder.node_guard(var_item.node_id)
+                            ),
+                            var_type="PARAMETER",
+                            kind_value=0,
+                            kind_name="",
+                            kind_selector_node=None,
+                            kind_selector_token="",
+                            is_parameter=True,
+                            initializer_node=param_init_node,
+                            decl_node_id=child_id,
+                            origin=var_node.origin,
+                        )
+                        builder.add_decl_arm(arm)
+                        builder.associate_node_record(var_item.node_id, entity_id)
+                        builder.associate_node_record(child_id, entity_id)
+                    continue
+
                 if var_type not in _SUPPORTED_DECL_TYPES:
                     family = _unsupported_family_for_type(var_type)
                     err = builder.mark_unsupported(
@@ -371,15 +443,6 @@ class DeclarationCollectPass(Pass):
                                     v_is_assumed = True
                             elif not decl_len_spec and v_len_expr is None and not v_len_name:
                                 v_len_val = 1
-                        if v_is_assumed and not is_parameter:
-                            err = builder.mark_unsupported(
-                                CellKey(var_item.node_id, "R3", "assumed_char_len"),
-                                "R3",
-                                f"assumed-length CHARACTER(LEN=*) is only supported for PARAMETER in PROGRAM: '{raw_name}'",
-                                var_item.node_id,
-                            ).error
-                            dc.error("E_UNSUP", str(err))
-                            continue
                     elif source_scalar_int(var_node, "char_len", 0) != 0:
                         err = builder.mark_unsupported(
                             CellKey(var_item.node_id, "R3", "char_len"),

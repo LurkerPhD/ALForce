@@ -59,11 +59,13 @@ from src.hir.source_model import (
     SourceMacroDefineEvent,
     SourceMacroEnvironmentEvent,
     SourceMacroUndefEvent,
+    SourceMappingValue,
     SourceNameSyntax,
     SourceNode,
     SourceNodeKind,
     SourceProgram,
     SourceScalarValue,
+    SourceSequenceValue,
     SourceSyntaxValue,
     SourceTextEvent,
     SourceUnitBodySyntax,
@@ -412,6 +414,81 @@ def source_scalar_bool(node: SourceNode, field_name: str, default: bool = False)
     if isinstance(item, SourceScalarValue) and isinstance(item.value, bool):
         return item.value
     return default
+
+
+def source_substring_parts(
+    node: SourceNode,
+) -> tuple[str | None, NodeID | None, NodeID | None, NodeID | None] | None:
+    """Decode a CHARACTER substring SourceNode (ArrayRef range or SubstringRef).
+
+    Returns ``(base_name, base_target_node_id, lo_node_id, hi_node_id)`` when *node*
+    represents a substring slice ``parent(lo:hi)``, or ``None`` otherwise.
+    """
+    st = node.node_id.structural_path
+    tag = str(st[1]) if len(st) > 1 else ""
+    if tag == "SubstringRef":
+        base_name = (
+            source_scalar_str(node, "name") or source_scalar_str(node, "base_name")
+        ).strip() or None
+        tgt = source_single_field(node, "target")
+        base_target_id = tgt.node_id if isinstance(tgt, SourceChild) else None
+        st_f = source_single_field(node, "start")
+        en_f = source_single_field(node, "end")
+        if not (
+            isinstance(st_f, (SourceChild, NoSourceValue))
+            and isinstance(en_f, (SourceChild, NoSourceValue))
+        ):
+            return None
+        if base_name is None and base_target_id is None:
+            return None
+        return (
+            base_name,
+            base_target_id,
+            st_f.node_id if isinstance(st_f, SourceChild) else None,
+            en_f.node_id if isinstance(en_f, SourceChild) else None,
+        )
+    if tag == "ArrayRef":
+        base_name = (
+            source_scalar_str(node, "name") or source_scalar_str(node, "base_name")
+        ).strip() or None
+        if base_name is None:
+            return None
+        idx_field = source_field(node, "indices")
+        idx_items = (
+            idx_field[0].items
+            if (len(idx_field) == 1 and isinstance(idx_field[0], SourceSequenceValue))
+            else idx_field
+        )
+        if len(idx_items) == 2 and all(
+            isinstance(x, (SourceChild, NoSourceValue)) for x in idx_items
+        ):
+            lo_item, hi_item = idx_items[0], idx_items[1]
+            return (
+                base_name,
+                None,
+                lo_item.node_id if isinstance(lo_item, SourceChild) else None,
+                hi_item.node_id if isinstance(hi_item, SourceChild) else None,
+            )
+        if len(idx_items) == 1 and isinstance(idx_items[0], SourceMappingValue):
+            for entry in idx_items[0].entries:
+                if (
+                    entry.key == "expression"
+                    and isinstance(entry.value, SourceSequenceValue)
+                    and len(entry.value.items) == 2
+                    and all(
+                        isinstance(x, (SourceChild, NoSourceValue))
+                        for x in entry.value.items
+                    )
+                ):
+                    lo_item, hi_item = entry.value.items[0], entry.value.items[1]
+                    return (
+                        base_name,
+                        None,
+                        lo_item.node_id if isinstance(lo_item, SourceChild) else None,
+                        hi_item.node_id if isinstance(hi_item, SourceChild) else None,
+                    )
+        return None
+    return None
 
 
 def make_guarded_value(
@@ -1129,6 +1206,15 @@ class SemanticBuilder:
     def scope_decls_by_key(self) -> dict[tuple[ScopeID, str], tuple[CollectedDeclArm, ...]]:
         self._require_open_read()
         return {k: tuple(v) for k, v in self._decl_arms.items()}
+
+    def replace_decl_arms(
+        self,
+        scope_id: ScopeID,
+        var_name: str,
+        arms: Sequence[CollectedDeclArm],
+    ) -> None:
+        self._require_open_write("entities")
+        self._decl_arms[(scope_id, var_name)] = list(arms)
 
     def set_entity_name(self, entity_id: EntityID, name: str) -> None:
         self._require_open_write("entities")

@@ -19,6 +19,7 @@ from src.cpp_ir.expressions import (
     CppLiteral,
     CppParenExpr,
     CppStringLiteral,
+    CppSubstringRef,
     CppUnaryOp,
     CppVariableRef,
 )
@@ -29,6 +30,7 @@ from src.hir.semantic_builder import (
     source_scalar_bool,
     source_scalar_str,
     source_single_field,
+    source_substring_parts,
 )
 from src.hir.semantic_values import (
     EntityID,
@@ -231,6 +233,24 @@ def _extract_call_actuals(syntax: SourceNode) -> list[tuple[str | None, NodeID]]
     return actuals
 
 
+def _bind_call_args(
+    actuals: list[tuple[str | None, NodeID]],
+    param_names: tuple[str, ...],
+) -> dict[str, NodeID]:
+    bound: dict[str, NodeID] = {}
+    pos_idx = 0
+    for kw, nid in actuals:
+        if kw is not None:
+            bound[kw] = nid
+            continue
+        while pos_idx < len(param_names) and param_names[pos_idx] in bound:
+            pos_idx += 1
+        if pos_idx < len(param_names):
+            bound[param_names[pos_idx]] = nid
+            pos_idx += 1
+    return bound
+
+
 def lower_bound_expr(
     program: BoundProgram,
     node_id: NodeID,
@@ -242,6 +262,68 @@ def lower_bound_expr(
     syntax = bound_node.syntax.source
     st = syntax.node_id.structural_path
     tag = str(st[1]) if len(st) > 1 else ""
+
+    if tag in ("ArrayRef", "SubstringRef"):
+        sub_parts = source_substring_parts(syntax)
+        if sub_parts is None:
+            raise ValueError(f"unsupported {tag} syntax in M5.c bound lowering: {node_id}")
+        base_name, base_target_id, lo_id, hi_id = sub_parts
+
+        def _lower_bound(bid: NodeID) -> CppExpression:
+            be = lower_bound_expr(program, bid, int_width, real_width)
+            if (_explicit_kind_width(program.expr_type(bid)) or int_width) > int_width:
+                return CppFunctionCall(
+                    name="static_cast<int>",
+                    args=[be],
+                    is_intrinsic=True,
+                )
+            return be
+
+        if base_name is not None:
+            ref_id = next(
+                (rec for rec in bound_node.records if isinstance(rec, ReferenceID)),
+                None,
+            ) if isinstance(bound_node.records, tuple) else None
+            if ref_id is None:
+                raise ValueError(f"substring node missing ReferenceID: {node_id}")
+            bref = program.reference(ref_id)
+            sub_target_eid: EntityID = bref.targets.cases[0].value
+            safe_name = program.names_for(sub_target_eid)[0].emitted_name
+            lo_e = _lower_bound(lo_id) if lo_id is not None else CppLiteral(value="1", lit_type="INTEGER")
+            hi_e = _lower_bound(hi_id) if hi_id is not None else None
+            return CppSubstringRef(name=base_name, safe_name=safe_name, lo=lo_e, hi=hi_e)
+
+        assert base_target_id is not None
+        const_sub = program.expr_constant(node_id)
+        if const_sub is not None:
+            return _lower_const_value(const_sub, program.expr_type(node_id), real_width)
+        parent = lower_bound_expr(program, base_target_id, int_width, real_width)
+        if (
+            isinstance(parent, CppStringLiteral)
+            and len(parent.value) >= 2
+            and parent.value[0] == '"'
+            and parent.value[-1] == '"'
+        ):
+            parent = CppFunctionCall(
+                name=runtime_name("CHAR_VALUE", int_width, real_width),
+                args=[
+                    parent,
+                    CppLiteral(value=str(len(parent.value) - 2), lit_type="INTEGER"),
+                ],
+                is_intrinsic=True,
+            )
+        lo_val = _lower_bound(lo_id) if lo_id is not None else CppLiteral(value="1", lit_type="INTEGER")
+        if hi_id is None:
+            return CppFunctionCall(
+                name=runtime_name("SUBSTRING_FROM_VALUE", int_width, real_width),
+                args=[parent, lo_val],
+                is_intrinsic=True,
+            )
+        return CppFunctionCall(
+            name=runtime_name("SUBSTRING_VALUE", int_width, real_width),
+            args=[parent, lo_val, _lower_bound(hi_id)],
+            is_intrinsic=True,
+        )
 
     if tag == "Identifier":
         ref_id = next(
@@ -339,30 +421,39 @@ def lower_bound_expr(
             source_scalar_str(syntax, "name") or source_scalar_str(syntax, "base_name")
         ).strip().upper()
         actuals = _extract_call_actuals(syntax)
-        kind_idx: int | None = None
-        for idx, (act_kw, _nid) in enumerate(actuals):
-            if act_kw == "kind":
-                kind_idx = idx
-                break
-        if kind_idx is None:
-            if fn_name == "CMPLX" and len(actuals) == 3:
-                kind_idx = 2
-            elif fn_name in (
-                "INT",
-                "REAL",
-                "LEN",
-                "LEN_TRIM",
-                "ICHAR",
-                "IACHAR",
-                "CHAR",
-                "ACHAR",
-                "FLOOR",
-                "CEILING",
-                "NINT",
-            ) and len(actuals) == 2:
-                kind_idx = 1
+        if fn_name in ("INDEX", "SCAN", "VERIFY"):
+            sec_key = "substring" if fn_name == "INDEX" else "set"
+            bound_isv = _bind_call_args(actuals, ("string", sec_key, "back", "kind"))
+            value_nodes = [
+                bound_isv[k]
+                for k in ("string", sec_key, "back")
+                if k in bound_isv
+            ]
+        else:
+            kind_idx: int | None = None
+            for idx, (act_kw, _nid) in enumerate(actuals):
+                if act_kw == "kind":
+                    kind_idx = idx
+                    break
+            if kind_idx is None:
+                if fn_name == "CMPLX" and len(actuals) == 3:
+                    kind_idx = 2
+                elif fn_name in (
+                    "INT",
+                    "REAL",
+                    "LEN",
+                    "LEN_TRIM",
+                    "ICHAR",
+                    "IACHAR",
+                    "CHAR",
+                    "ACHAR",
+                    "FLOOR",
+                    "CEILING",
+                    "NINT",
+                ) and len(actuals) == 2:
+                    kind_idx = 1
 
-        value_nodes = [nid for idx, (_kw, nid) in enumerate(actuals) if idx != kind_idx]
+            value_nodes = [nid for idx, (_kw, nid) in enumerate(actuals) if idx != kind_idx]
         lowered_args = [
             lower_bound_expr(program, nid, int_width, real_width) for nid in value_nodes
         ]
@@ -374,6 +465,13 @@ def lower_bound_expr(
             w = 8 if fn_name == "DCMPLX" else (res_kw if res_kw is not None else real_width)
             res_fn: CppExpression = CppFunctionCall(
                 name=complex_ctor_for_kind(w),
+                args=lowered_args,
+                is_intrinsic=True,
+            )
+        elif fn_name in ("INDEX", "SCAN", "VERIFY"):
+            iw = res_kw if res_kw is not None else int_width
+            res_fn = CppFunctionCall(
+                name=runtime_name(fn_name, iw, real_width),
                 args=lowered_args,
                 is_intrinsic=True,
             )

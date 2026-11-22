@@ -14,6 +14,7 @@ from src.hir.semantic_builder import (
     source_field,
     source_scalar_str,
     source_single_field,
+    source_substring_parts,
 )
 from src.hir.semantic_values import (
     DefaultCharacterLength,
@@ -83,7 +84,6 @@ def collect_node_ref_names(
         name = source_scalar_str(node, "name") or source_scalar_str(node, "base_name")
         if name:
             out.add(name.strip().lower())
-        return
 
     def visit_val(val: object) -> None:
         if isinstance(val, SourceChild):
@@ -667,6 +667,71 @@ class GuardConstEvaluator:
                     if res_t is not None:
                         out_bt.append((ig, res_t, (*lp, *rp, node.origin)))
             return out_bt
+        sub_parts = source_substring_parts(node)
+        if sub_parts is not None:
+            base_name, base_target_id, lo_id, hi_id = sub_parts
+            base_cases: list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]] = []
+            if base_name is not None:
+                arms = self.decls_by_key.get((scope_id, base_name.lower()), ())
+                for arm in arms:
+                    cat = intrinsic_category(arm.var_type)
+                    kcases = self.resolve_arm_kind_cases(arm, scope_id, active_guard)
+                    if cat is IntrinsicCategory.CHARACTER:
+                        lcases = self.resolve_arm_char_len_cases(arm, scope_id, active_guard)
+                        for kg, kw, kp in kcases:
+                            for lg, lw, lp in lcases:
+                                ig = self.arena.and_(kg, lg)
+                                if self.arena.satisfiable(ig) is not Proof.NO:
+                                    base_cases.append((ig, make_intrinsic_type(cat, kw, lw), (*kp, *lp, node.origin)))
+                    else:
+                        for kg, kw, kp in kcases:
+                            base_cases.append((kg, make_intrinsic_type(cat, kw), (*kp, node.origin)))
+            elif base_target_id is not None:
+                base_cases = self.infer_expr_type_under_guard(base_target_id, scope_id, active_guard)
+            out_sub: list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]] = []
+            for bg, bt, bprov in base_cases:
+                if bt.category is not IntrinsicCategory.CHARACTER:
+                    continue
+                kw_sub = (
+                    bt.kind.expression.value
+                    if isinstance(bt.kind, ExplicitKind) and isinstance(bt.kind.expression, IntegerLiteral)
+                    else None
+                )
+                lo_cases = (
+                    self.eval_const_under_guard(lo_id, scope_id, bg)
+                    if lo_id is not None
+                    else [(bg, 1, (node.origin,))]
+                )
+                parent_clen = char_len_value(bt)
+                hi_cases = (
+                    self.eval_const_under_guard(hi_id, scope_id, bg)
+                    if hi_id is not None
+                    else ([(bg, parent_clen, bprov)] if parent_clen is not None else [])
+                )
+                static_covered = self.arena.false()
+                if lo_cases and hi_cases:
+                    for lg, lv, lp in lo_cases:
+                        if not isinstance(lv, int) or isinstance(lv, bool):
+                            continue
+                        for hg, hv, hp in hi_cases:
+                            if not isinstance(hv, int) or isinstance(hv, bool):
+                                continue
+                            ig = self.arena.and_(lg, hg)
+                            if self.arena.satisfiable(ig) is not Proof.NO:
+                                static_covered = self.arena.or_(static_covered, ig)
+                                out_sub.append((
+                                    ig,
+                                    make_intrinsic_type(IntrinsicCategory.CHARACTER, kw_sub, max(0, hv - lv + 1)),
+                                    (*bprov, *lp, *hp, node.origin),
+                                ))
+                rem_bg = self.arena.and_(bg, self.arena.not_(static_covered))
+                if self.arena.satisfiable(rem_bg) is not Proof.NO:
+                    out_sub.append((
+                        rem_bg,
+                        make_intrinsic_type(IntrinsicCategory.CHARACTER, kw_sub, None),
+                        (*bprov, node.origin),
+                    ))
+            return out_sub
         if tag == "FunctionCall":
             solved = self.builder.solved_expr(node_id)
             if solved is not None:
@@ -691,9 +756,6 @@ class GuardConstEvaluator:
             "SELECTED_INT_KIND",
             "SELECTED_REAL_KIND",
             "SELECTED_CHAR_KIND",
-            "INDEX",
-            "SCAN",
-            "VERIFY",
             "BIT_SIZE",
             "DIGITS",
             "PRECISION",
@@ -704,6 +766,17 @@ class GuardConstEvaluator:
             "IFIX",
             "IDINT",
         ):
+            return [(active_guard, make_intrinsic_type(IntrinsicCategory.INTEGER, None), (origin,))]
+        if fn_name in ("INDEX", "SCAN", "VERIFY"):
+            sec_key = "substring" if fn_name == "INDEX" else "set"
+            bound, _ = bind_intrinsic_args(actuals, ("string", sec_key, "back", "kind"))
+            if "kind" in bound:
+                kvals = self.eval_const_under_guard(bound["kind"], scope_id, active_guard)
+                return [
+                    (kg, make_intrinsic_type(IntrinsicCategory.INTEGER, kv), (*kp, origin))
+                    for kg, kv, kp in kvals
+                    if isinstance(kv, int) and not isinstance(kv, bool)
+                ]
             return [(active_guard, make_intrinsic_type(IntrinsicCategory.INTEGER, None), (origin,))]
         if fn_name in ("LEN", "LEN_TRIM", "ICHAR", "IACHAR", "INT", "FLOOR", "CEILING", "NINT"):
             bound, _ = bind_intrinsic_args(actuals, ("x", "kind"))
@@ -1264,6 +1337,54 @@ class GuardConstEvaluator:
                 if isinstance(mv, bool):
                     out_mg.append((cg, tv if mv else fv, (*cp, node.origin)))
             return out_mg
+        if fn_name in ("ADJUSTL", "ADJUSTR"):
+            bound, _ = bind_intrinsic_args(actuals, ("string",))
+            if "string" not in bound:
+                return []
+            out_adj: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
+            for cg, (sv,), cp in self._cross_eval((bound["string"],), scope_id, active_guard):
+                if isinstance(sv, str):
+                    res_adj = (
+                        sv.lstrip(" ").ljust(len(sv), " ")
+                        if fn_name == "ADJUSTL"
+                        else sv.rstrip(" ").rjust(len(sv), " ")
+                    )
+                    out_adj.append((cg, res_adj, (*cp, node.origin)))
+            return out_adj
+        if fn_name in ("INDEX", "SCAN", "VERIFY"):
+            sec_key = "substring" if fn_name == "INDEX" else "set"
+            bound, _ = bind_intrinsic_args(actuals, ("string", sec_key, "back", "kind"))
+            if "string" not in bound or sec_key not in bound:
+                return []
+            eval_nodes: tuple[NodeID, ...] = (
+                (bound["string"], bound[sec_key], bound["back"])
+                if "back" in bound
+                else (bound["string"], bound[sec_key])
+            )
+            out_isv: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
+            for cg, vals, cp in self._cross_eval(eval_nodes, scope_id, active_guard):
+                sv, pv = vals[0], vals[1]
+                if not isinstance(sv, str) or not isinstance(pv, str):
+                    continue
+                back_flag = False
+                if len(vals) >= 3:
+                    if not isinstance(vals[2], bool):
+                        continue
+                    back_flag = vals[2]
+                if fn_name == "INDEX":
+                    if pv == "":
+                        res_pos = len(sv) + 1 if back_flag else 1
+                    else:
+                        pos0 = sv.rfind(pv) if back_flag else sv.find(pv)
+                        res_pos = pos0 + 1 if pos0 >= 0 else 0
+                elif fn_name == "SCAN":
+                    indices = [i + 1 for i, ch in enumerate(sv) if ch in pv]
+                    res_pos = (indices[-1] if back_flag else indices[0]) if indices else 0
+                else:
+                    indices = [i + 1 for i, ch in enumerate(sv) if ch not in pv]
+                    res_pos = (indices[-1] if back_flag else indices[0]) if indices else 0
+                out_isv.append((cg, res_pos, (*cp, node.origin)))
+            return out_isv
         return []
 
     def eval_const_under_guard(
@@ -1302,6 +1423,51 @@ class GuardConstEvaluator:
             if val is None:
                 return []
             return [(active_guard, val, (node.origin,))]
+        sub_parts = source_substring_parts(node)
+        if sub_parts is not None:
+            base_name, base_target_id, lo_id, hi_id = sub_parts
+            str_cases: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
+            if base_name is not None:
+                dep_eid = self.param_entities_by_key.get((scope_id, base_name.lower()))
+                pv = self.builder.param_value(dep_eid) if dep_eid is not None else None
+                if pv is not None:
+                    for case in pv.cases:
+                        inter = self.arena.and_(active_guard, case.guard)
+                        if self.arena.satisfiable(inter) is not Proof.NO:
+                            str_cases.append((inter, case.value, (*case.provenance, node.origin)))
+            elif base_target_id is not None:
+                str_cases = self.eval_const_under_guard(base_target_id, scope_id, active_guard)
+            out_sub_c: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
+            for sg, sv, sprov in str_cases:
+                if not isinstance(sv, str):
+                    continue
+                lcases = (
+                    self.eval_const_under_guard(lo_id, scope_id, sg)
+                    if lo_id is not None
+                    else [(sg, 1, (node.origin,))]
+                )
+                hcases = (
+                    self.eval_const_under_guard(hi_id, scope_id, sg)
+                    if hi_id is not None
+                    else [(sg, len(sv), sprov)]
+                )
+                for lg, lv, lp in lcases:
+                    if not isinstance(lv, int) or isinstance(lv, bool):
+                        continue
+                    for hg, hv, hp in hcases:
+                        if not isinstance(hv, int) or isinstance(hv, bool):
+                            continue
+                        ig = self.arena.and_(lg, hg)
+                        if self.arena.satisfiable(ig) is Proof.NO:
+                            continue
+                        if lv > hv:
+                            sub_val = ""
+                        elif 1 <= lv and hv <= len(sv):
+                            sub_val = sv[lv - 1 : hv]
+                        else:
+                            continue
+                        out_sub_c.append((ig, sub_val, (*sprov, *lp, *hp, node.origin)))
+            return out_sub_c
         if tag == "Identifier":
             raw = source_scalar_str(node, "name") or source_scalar_str(node, "base_name")
             dep_eid = self.param_entities_by_key.get((scope_id, raw.strip().lower()))

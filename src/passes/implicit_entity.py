@@ -14,6 +14,7 @@ from src.hir.semantic_builder import (
     source_scalar_int,
     source_scalar_str,
     source_single_field,
+    source_substring_parts,
 )
 from src.hir.semantic_values import EntityID, EntityKind, GuardID, NodeID
 from src.hir.source_model import (
@@ -49,6 +50,7 @@ _SUPPORTED_ASTNODE_TYPES = frozenset({
     int(NodeType.CONTINUE.value),
     int(NodeType.CYCLE.value),
     int(NodeType.EXIT.value),
+    int(NodeType.PAUSE.value),
 })
 _SUPPORTED_EXPR_TAGS = frozenset({"Literal", "Identifier", "BinaryOp", "UnaryOp"})
 _SUPPORTED_INTRINSIC_FUNCTIONS = frozenset({
@@ -199,6 +201,25 @@ def _collect_designators_in_node(
             if loop_var:
                 out.append((node_id, loop_var))
         _walk_source_fields(builder, node, dc, out, seen)
+        return
+
+    if tag in ("ArrayRef", "SubstringRef"):
+        sub_parts = source_substring_parts(node)
+        if sub_parts is None:
+            err = builder.mark_unsupported(
+                CellKey(node_id, "R3", "subscript"),
+                "R3",
+                "array subscripts are not supported in M2",
+                node_id,
+            ).error
+            dc.error("E_UNSUP", str(err))
+            return
+        base_name, base_target_id, lo_id, hi_id = sub_parts
+        if base_name:
+            out.append((node_id, base_name))
+        for cid in (base_target_id, lo_id, hi_id):
+            if cid is not None:
+                _collect_designators_in_node(builder, cid, dc, out, seen)
         return
 
     if node.kind is SourceNodeKind.DESIGNATOR:
@@ -393,36 +414,45 @@ class ImplicitEntityPass(Pass):
             designators: list[tuple[NodeID, str]] = []
             seen_nodes: set[NodeID] = set()
             for phase, child_id in iter_unit_body_nodes(builder, unit_node):
-                if phase is SourceUnitBodyPhase.SPECIFICATION:
-                    child = builder.source_node(child_id)
-                    if child.kind is SourceNodeKind.DECLARATION:
-                        _collect_selector_designators(
-                            builder, source_single_field(child, "kind_selector"), dc, designators, seen_nodes
-                        )
-                        _collect_selector_designators(
-                            builder, source_single_field(child, "length_selector"), dc, designators, seen_nodes
-                        )
-                        for var_item in source_field(child, "variables"):
-                            if isinstance(var_item, SourceChild):
-                                vnode = builder.source_node(var_item.node_id)
-                                _collect_selector_designators(
-                                    builder, source_single_field(vnode, "length_selector"), dc, designators, seen_nodes
+                child = builder.source_node(child_id)
+                if child.kind is SourceNodeKind.DECLARATION and phase in (
+                    SourceUnitBodyPhase.SPECIFICATION,
+                    SourceUnitBodyPhase.GUARDED,
+                ):
+                    _collect_selector_designators(
+                        builder, source_single_field(child, "kind_selector"), dc, designators, seen_nodes
+                    )
+                    _collect_selector_designators(
+                        builder, source_single_field(child, "length_selector"), dc, designators, seen_nodes
+                    )
+                    for var_item in source_field(child, "variables"):
+                        if isinstance(var_item, SourceChild):
+                            vnode = builder.source_node(var_item.node_id)
+                            _collect_selector_designators(
+                                builder, source_single_field(vnode, "length_selector"), dc, designators, seen_nodes
+                            )
+                            init_v = source_single_field(vnode, "initial_value")
+                            if isinstance(init_v, SourceChild):
+                                _collect_designators_in_node(
+                                    builder, init_v.node_id, dc, designators, seen_nodes
                                 )
-                                init_v = source_single_field(vnode, "initial_value")
-                                if isinstance(init_v, SourceChild):
-                                    _collect_designators_in_node(
-                                        builder, init_v.node_id, dc, designators, seen_nodes
-                                    )
-                    elif child.kind is not SourceNodeKind.DIRECTIVE:
+                    continue
+                if phase is SourceUnitBodyPhase.SPECIFICATION:
+                    if child.kind is not SourceNodeKind.DIRECTIVE:
                         _collect_designators_in_node(builder, child_id, dc, designators, seen_nodes)
                     continue
                 if phase in (SourceUnitBodyPhase.EXECUTION, SourceUnitBodyPhase.GUARDED):
                     _collect_designators_in_node(builder, child_id, dc, designators, seen_nodes)
 
             existing = builder.decl_arms_for_scope(unit.unit_scope)
+            for arms in existing.values():
+                for arm in arms:
+                    if arm.var_type == "PARAMETER":
+                        designators.append((arm.decl_node_id, builder.entity_name(arm.entity_id)))
             covered_explicit: dict[str, GuardID] = {
-                name: arena.or_(*(arm.guard for arm in arms))
+                name: arena.or_(*(arm.guard for arm in arms if arm.var_type != "PARAMETER"))
                 for name, arms in existing.items()
+                if any(arm.var_type != "PARAMETER" for arm in arms)
             }
             none_guard = builder.implicit_none_guard(unit.unit_scope)
             custom_rules = builder.implicit_rules_for_scope(unit.unit_scope)

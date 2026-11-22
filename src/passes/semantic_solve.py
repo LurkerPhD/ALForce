@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from src.hir.bound_program import BoundEntity
 from src.hir.guards import GuardArena, Proof
 from src.hir.semantic_builder import (
@@ -16,6 +18,7 @@ from src.hir.semantic_builder import (
     source_scalar_int,
     source_scalar_str,
     source_single_field,
+    source_substring_parts,
 )
 from src.hir.semantic_plans import BoundDeclaration, Initializer, NoInitializer, NoShape, NoStorage, StorageBinding
 from src.hir.semantic_values import (
@@ -115,10 +118,89 @@ class SemanticSolvePass(Pass):
         int_w = int(ctx.int_width)
         real_w = int(ctx.real_width)
 
+        raw_decls_by_key = builder.scope_decls_by_key()
+        for (scope_id, name), raw_arms in raw_decls_by_key.items():
+            type_arms = [a for a in raw_arms if a.var_type != "PARAMETER"]
+            param_arms = [a for a in raw_arms if a.var_type == "PARAMETER"]
+            if param_arms:
+                eid_p = raw_arms[0].entity_id
+                param_def_arms = [
+                    *param_arms,
+                    *(a for a in type_arms if a.is_parameter or a.initializer_node is not None),
+                ]
+                has_param_overlap = False
+                for idx1, a1 in enumerate(param_def_arms):
+                    for a2 in param_def_arms[idx1 + 1:]:
+                        inter_ov = arena.and_(a1.guard, a2.guard)
+                        if arena.satisfiable(inter_ov) is not Proof.NO:
+                            has_param_overlap = True
+                            cell_ov = builder.mark_conflict(
+                                CellKey(eid_p, "R2", "param_overlap"),
+                                f"conflicting PARAMETER definitions for '{name}' across overlapping guards",
+                                subject=eid_p,
+                                guard=inter_ov,
+                                node_id=a2.decl_node_id,
+                            )
+                            if cell_ov.error is not None:
+                                dc.error("E_CONFLICT", str(cell_ov.error))
+                covered_type = (
+                    arena.or_(*(ta.guard for ta in type_arms))
+                    if type_arms
+                    else arena.false()
+                )
+                unbound_param = False
+                for pa in param_arms:
+                    if arena.implies(pa.guard, covered_type) is not Proof.YES:
+                        unbound_param = True
+                        msg_up = f"PARAMETER '{name}' has no explicit or implicit type covering its guard"
+                        builder.record_unbound_reference(
+                            ReferenceID(scope_id, pa.decl_node_id, ("parameter",)),
+                            pa.guard,
+                            msg_up,
+                            node_id=pa.decl_node_id,
+                        )
+                        dc.error("E_UNBOUND", msg_up)
+                if type_arms and not has_param_overlap and not unbound_param:
+                    merged_arms: list[CollectedDeclArm] = []
+                    covered_param = arena.or_(*(pa.guard for pa in param_arms))
+                    for ta in type_arms:
+                        for pa in param_arms:
+                            inter_tp = arena.and_(ta.guard, pa.guard)
+                            if arena.satisfiable(inter_tp) is not Proof.NO:
+                                merged_arms.append(
+                                    replace(
+                                        ta,
+                                        guard=inter_tp,
+                                        is_parameter=True,
+                                        initializer_node=pa.initializer_node,
+                                        origin=pa.origin,
+                                    )
+                                )
+                        rem = arena.and_(ta.guard, arena.not_(covered_param))
+                        if arena.satisfiable(rem) is not Proof.NO:
+                            merged_arms.append(replace(ta, guard=rem))
+                    builder.replace_decl_arms(scope_id, name, merged_arms)
+                else:
+                    builder.replace_decl_arms(scope_id, name, type_arms)
+
         decls_by_key = builder.scope_decls_by_key()
+        for (_scope_id, _name), check_arms in decls_by_key.items():
+            for check_arm in check_arms:
+                if check_arm.char_len_is_assumed and not check_arm.is_parameter:
+                    cell_al = builder.mark_unsupported(
+                        CellKey(check_arm.decl_node_id, "R3", "assumed_char_len"),
+                        "R3",
+                        f"assumed-length CHARACTER(LEN=*) is only supported for PARAMETER in PROGRAM: '{check_arm.var_name}'",
+                        check_arm.decl_node_id,
+                    )
+                    if cell_al.error is not None:
+                        dc.error("E_UNSUP", str(cell_al.error))
+
         arms_by_entity: dict[EntityID, list[CollectedDeclArm]] = {}
         param_entities_by_key: dict[tuple[ScopeID, str], EntityID] = {}
         for (scope_id, name), arms in decls_by_key.items():
+            if not arms:
+                continue
             eid = arms[0].entity_id
             arms_by_entity[eid] = list(arms)
             if any(arm.is_parameter for arm in arms):
@@ -273,6 +355,8 @@ class SemanticSolvePass(Pass):
         entity_type_gvs: dict[EntityID, GuardedValue[TypeExpr]] = {}
 
         for (scope_id, var_name), arms in decls_by_key.items():
+            if not arms:
+                continue
             eid = arms[0].entity_id
             type_cases: list[GuardedCase[TypeExpr]] = []
             role_cases: list[GuardedCase[Role]] = []
@@ -472,6 +556,8 @@ class SemanticSolvePass(Pass):
             )
             builder.solve_cell(CellKey(eid, "R2", "type"), type_gv, domain="types")
 
+        resolved_refs: dict[ReferenceID, BoundReference] = {}
+
         for ref in builder.ref_records():
             arms = decls_by_key.get((ref.scope_id, ref.name), ())
             if not arms:
@@ -520,21 +606,23 @@ class SemanticSolvePass(Pass):
                 OperationID(ref.node_id, OperationKind.EXPRESSION, 0),
                 PlanFamily.ACCESS,
             )
-            builder.add_reference(
-                ref.reference_id,
-                BoundReference(
-                    reference_id=ref.reference_id,
-                    source_domain=ref.guard,
-                    targets=target_gv,
-                    association_path=(),
-                    access_plan_id=access_plan_id if ref.node_id else NoPlan(PlanFamily.ACCESS),
-                    value_type=val_type_gv,
-                    object_type=val_type_gv,
-                ),
+            bref = BoundReference(
+                reference_id=ref.reference_id,
+                source_domain=ref.guard,
+                targets=target_gv,
+                association_path=(),
+                access_plan_id=access_plan_id if ref.node_id else NoPlan(PlanFamily.ACCESS),
+                value_type=val_type_gv,
+                object_type=val_type_gv,
             )
+            builder.add_reference(ref.reference_id, bref)
+            resolved_refs[ref.reference_id] = bref
             builder.associate_node_record(ref.node_id, access_plan_id)
             first_type = ref_type_cases[0].value if ref_type_cases else None
-            if isinstance(first_type, IntrinsicTypeExpr):
+            if (
+                isinstance(first_type, IntrinsicTypeExpr)
+                and source_substring_parts(builder.source_node(ref.node_id)) is None
+            ):
                 builder.set_solved_expr(
                     SolvedExprFact(ref.node_id, ref.guard, first_type)
                 )
@@ -611,12 +699,51 @@ class SemanticSolvePass(Pass):
                         node_id=node_id,
                     )
                     return None
-            elif fn_name in ("LEN", "LEN_TRIM", "TRIM", "ICHAR", "IACHAR", "REPEAT"):
+            elif fn_name in ("LEN", "LEN_TRIM", "TRIM", "ICHAR", "IACHAR", "REPEAT", "ADJUSTL", "ADJUSTR"):
                 if not val_types or val_types[0][1].category is not IntrinsicCategory.CHARACTER:
                     _emit_conf(
                         CellKey(node_id, "R2", "call_type"),
                         "E_TYPE",
                         f"intrinsic '{fn_name}' requires CHARACTER operand",
+                        node_id=node_id,
+                    )
+                    return None
+            elif fn_name in ("INDEX", "SCAN", "VERIFY"):
+                sec_key = "substring" if fn_name == "INDEX" else "set"
+                bound_isv, _ = bind_intrinsic_args(actuals, ("string", sec_key, "back", "kind"))
+                if "string" not in bound_isv or sec_key not in bound_isv:
+                    _emit_conf(
+                        CellKey(node_id, "R2", "call_type"),
+                        "E_TYPE",
+                        f"intrinsic '{fn_name}' requires two CHARACTER operands",
+                        node_id=node_id,
+                    )
+                    return None
+                type_map = {aid: at for _kw, aid, at in arg_types}
+                if (
+                    type_map[bound_isv["string"]].category is not IntrinsicCategory.CHARACTER
+                    or type_map[bound_isv[sec_key]].category is not IntrinsicCategory.CHARACTER
+                ):
+                    _emit_conf(
+                        CellKey(node_id, "R2", "call_type"),
+                        "E_TYPE",
+                        f"intrinsic '{fn_name}' requires CHARACTER operands",
+                        node_id=node_id,
+                    )
+                    return None
+                if "back" in bound_isv and type_map[bound_isv["back"]].category is not IntrinsicCategory.LOGICAL:
+                    _emit_conf(
+                        CellKey(node_id, "R2", "call_type"),
+                        "E_TYPE",
+                        f"intrinsic '{fn_name}' BACK argument must have LOGICAL type",
+                        node_id=node_id,
+                    )
+                    return None
+                if "kind" in bound_isv and type_map[bound_isv["kind"]].category is not IntrinsicCategory.INTEGER:
+                    _emit_conf(
+                        CellKey(node_id, "R2", "call_type"),
+                        "E_TYPE",
+                        f"intrinsic '{fn_name}' KIND argument must have INTEGER type",
                         node_id=node_id,
                     )
                     return None
@@ -640,27 +767,32 @@ class SemanticSolvePass(Pass):
                     return None
 
             kind_param_node: NodeID | None = None
-            bound_k, _ = bind_intrinsic_args(
-                actuals,
-                ("x", "y", "kind")
-                if fn_name in ("CMPLX",)
-                else ("a", "kind"),
-            )
-            if "kind" in bound_k and fn_name in (
-                "INT",
-                "REAL",
-                "CMPLX",
-                "LEN",
-                "LEN_TRIM",
-                "ICHAR",
-                "IACHAR",
-                "CHAR",
-                "ACHAR",
-                "FLOOR",
-                "CEILING",
-                "NINT",
-            ):
-                kind_param_node = bound_k["kind"]
+            if fn_name in ("INDEX", "SCAN", "VERIFY"):
+                sec_key2 = "substring" if fn_name == "INDEX" else "set"
+                bound_isv2, _ = bind_intrinsic_args(actuals, ("string", sec_key2, "back", "kind"))
+                kind_param_node = bound_isv2.get("kind")
+            else:
+                bound_k, _ = bind_intrinsic_args(
+                    actuals,
+                    ("x", "y", "kind")
+                    if fn_name in ("CMPLX",)
+                    else ("a", "kind"),
+                )
+                if "kind" in bound_k and fn_name in (
+                    "INT",
+                    "REAL",
+                    "CMPLX",
+                    "LEN",
+                    "LEN_TRIM",
+                    "ICHAR",
+                    "IACHAR",
+                    "CHAR",
+                    "ACHAR",
+                    "FLOOR",
+                    "CEILING",
+                    "NINT",
+                ):
+                    kind_param_node = bound_k["kind"]
 
             tcases = evaluator.infer_call_type_cases(fn_name, actuals, scope_id, guard, node.origin)
             res_t = tcases[0][1] if tcases else None
@@ -886,6 +1018,58 @@ class SemanticSolvePass(Pass):
                 b_val = unique_const_if_covered(arena, guard, b_cases)
                 builder.set_solved_expr(SolvedExprFact(node_id, guard, res_t, b_val))
                 return res_t
+            if tag in ("ArrayRef", "SubstringRef"):
+                sub_parts = source_substring_parts(node)
+                if sub_parts is not None:
+                    base_name, base_target_id, lo_id, hi_id = sub_parts
+                    for bid in (lo_id, hi_id):
+                        if bid is not None:
+                            bt = solve_expr_type(bid, scope_id)
+                            if bt is None:
+                                return None
+                            if bt.category is not IntrinsicCategory.INTEGER:
+                                _emit_conf(
+                                    CellKey(bid, "R3", "substr_bound_type"),
+                                    "E_TYPE",
+                                    "substring bound must have INTEGER type",
+                                    node_id=bid,
+                                )
+                                return None
+                    base_t: IntrinsicTypeExpr | None = None
+                    if base_name is not None:
+                        ref_id = builder.ref_id_for_node(node_id)
+                        bref = resolved_refs.get(ref_id) if ref_id is not None else None
+                        if bref is not None and bref.targets.cases:
+                            t_gv = entity_type_gvs.get(bref.targets.cases[0].value)
+                            if (
+                                t_gv is not None
+                                and t_gv.cases
+                                and isinstance(t_gv.cases[0].value, IntrinsicTypeExpr)
+                            ):
+                                base_t = t_gv.cases[0].value
+                    elif base_target_id is not None:
+                        base_t = solve_expr_type(base_target_id, scope_id)
+                    if base_t is None:
+                        return None
+                    if base_t.category is not IntrinsicCategory.CHARACTER:
+                        _emit_conf(
+                            CellKey(node_id, "R3", "substr_parent_type"),
+                            "E_TYPE",
+                            "substring parent must be of type CHARACTER",
+                            node_id=node_id,
+                        )
+                        return None
+                    scases = evaluator.infer_expr_type_under_guard(node_id, scope_id, guard)
+                    res_sub = (
+                        scases[0][1]
+                        if scases
+                        else make_intrinsic_type(IntrinsicCategory.CHARACTER, None, None)
+                    )
+                    sub_const_cases = evaluator.eval_const_under_guard(node_id, scope_id, guard)
+                    sub_const_val = unique_const_if_covered(arena, guard, sub_const_cases)
+                    builder.set_solved_expr(SolvedExprFact(node_id, guard, res_sub, sub_const_val))
+                    return res_sub
+                return None
             if tag == "FunctionCall":
                 return _solve_call_expr(node, node_id, scope_id, guard)
             return None

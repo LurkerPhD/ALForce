@@ -37,6 +37,8 @@ def _run_bound_pipeline(
     source_path: Path,
     *,
     fail_fast: bool = False,
+    int_width: int = 4,
+    real_width: int = 4,
 ) -> tuple[PassContext, PassResult, dict]:
     from src.passes.pipeline_def import create_full_pipeline
 
@@ -49,8 +51,8 @@ def _run_bound_pipeline(
     assert parsed["status"] == "ok", parsed.get("errors")
     parse_result = {"step": "parse", "files": [parsed]}
     ctx = PassContext.from_config({
-        "int_width": 4,
-        "real_width": 4,
+        "int_width": int_width,
+        "real_width": real_width,
         "name_suffix": "_",
         "fortran_compiler": "gfortran",
         "saveall": False,
@@ -913,6 +915,500 @@ def test_m5d_array_semantic_rejections(tmp_path: Path) -> None:
             any(tok in m for tok in expected_tokens)
             for m in msgs
         ), f"{fname} expected one of {expected_tokens}, got {msgs}"
+
+
+def test_m6a_procedure_definitions_publish_procedure_plans_and_headers() -> None:
+    from src.hir.semantic_plans import (
+        HiddenSlotKind,
+        LinkageKind,
+        NameKind,
+        NoResult,
+        PassingKind,
+        PresenceRule,
+        ProcedurePlan,
+        ResultKind,
+        ResultProtocol,
+        Visibility,
+    )
+    from src.hir.semantic_values import IntentMode
+
+    src = REPO_ROOT / "tests" / "e2e_single" / "gap_branch_rebuild_proc_def.F90"
+    ctx, result, _ = _run_bound_pipeline(src, fail_fast=False)
+    assert result.ok, [d.message for d in result.diagnostics.errors()]
+    program = ctx.bound_program
+    assert program is not None
+
+    proc_plans = {
+        plan.fixed_abi_name: plan
+        for _pid, plan in program.operations
+        if isinstance(plan, ProcedurePlan)
+    }
+    expected_abis = {
+        "sub_all_",
+        "sub_ash2_",
+        "sub_imp_",
+        "sub_pure_",
+        "sub_char_arr_",
+        "fn_prefix_",
+        "fn_body_",
+        "fn_imp_",
+        "fn_dp_",
+        "fn_dc_",
+        "cfn_fixed_",
+        "cfn_star_",
+        "afn_vec_",
+        "afn_lb_",
+        "fn_rec_",
+    }
+    assert expected_abis <= set(proc_plans)
+
+    sub_all = proc_plans["sub_all_"]
+    assert sub_all.linkage is LinkageKind.FORTRAN_ABI
+    assert any(isinstance(c.value, NoResult) for c in sub_all.result.cases)
+    slots_by_pos = {
+        c.value.source_position: c.value
+        for fs in sub_all.formal_slots
+        for c in fs.cases
+    }
+    assert slots_by_pos[0].intent is IntentMode.IN
+    assert slots_by_pos[1].value_mode is True
+    assert slots_by_pos[1].representation is PassingKind.BY_VALUE
+    assert slots_by_pos[2].optional is True
+    assert slots_by_pos[2].intent is IntentMode.INOUT
+    assert slots_by_pos[2].presence_rule is PresenceRule.OPTIONAL_PRESENCE
+    assert slots_by_pos[3].intent is IntentMode.OUT
+    assert slots_by_pos[4].optional is True
+    assert slots_by_pos[10].representation is PassingKind.DESCRIPTOR
+    assert any(
+        c.value.kind is HiddenSlotKind.CHARACTER_LENGTH
+        for hs in sub_all.hidden_slots
+        for c in hs.cases
+    )
+
+    fn_prefix = proc_plans["fn_prefix_"]
+    assert any(
+        isinstance(c.value, ResultProtocol) and c.value.kind is ResultKind.VALUE
+        for c in fn_prefix.result.cases
+    )
+    for cname in ("cfn_fixed_", "cfn_star_"):
+        assert any(
+            isinstance(c.value, ResultProtocol) and c.value.kind is ResultKind.CHARACTER_BUFFER
+            for c in proc_plans[cname].result.cases
+        )
+    afn_vec = proc_plans["afn_vec_"]
+    assert any(
+        isinstance(c.value, ResultProtocol) and c.value.kind is ResultKind.ARRAY_BUFFER
+        for c in afn_vec.result.cases
+    )
+
+    for plan in proc_plans.values():
+        nplans = program.names_for(plan.procedure)
+        assert nplans
+        assert nplans[0].name_kind is NameKind.FIXED_ABI
+        assert nplans[0].emitted_name == plan.fixed_abi_name
+        assert all(vc.value is Visibility.EXPORTED for vc in nplans[0].visibility.cases)
+        ep = program.export_plan(
+            next(
+                pid
+                for pid, exp in program.exports
+                if exp.owner == plan.owner
+            )
+        )
+        assert plan.plan_id in ep.prototypes
+        assert plan.plan_id in ep.definitions
+
+    emitted_h = ctx._emitted[str(src)]["h"]
+    assert 'extern "C"' in emitted_h
+    assert "sub_all_(" in emitted_h
+    assert "fn_prefix_(" in emitted_h
+
+
+def test_m6a_procedure_definitions_match_gfortran_abi_at_runtime(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+
+    gfortran = shutil.which("gfortran")
+    gxx = shutil.which("g++")
+    if gfortran is None or gxx is None:
+        pytest.skip("requires gfortran and g++")
+
+    procs_src = tmp_path / "procs.F90"
+    procs_src.write_text(
+        "subroutine sub_ops(a, b, c, d, s_fix, s_star, arr_p, arr_adj, arr_asz, arr_ash, dv, opt_u)\n"
+        "  implicit none\n"
+        "#ifdef USE_ALT\n"
+        "  integer, parameter :: np = 4\n"
+        "  real(8), intent(inout) :: dv\n"
+        "#else\n"
+        "  integer, parameter :: np = 3\n"
+        "  real(4), intent(inout) :: dv\n"
+        "#endif\n"
+        "  integer, intent(in) :: a\n"
+        "  integer, value :: b\n"
+        "  integer, intent(inout), optional :: c\n"
+        "  integer :: d\n"
+        "  intent(out) :: d\n"
+        "  character(len=4), intent(in) :: s_fix\n"
+        "  character(len=*), intent(in) :: s_star\n"
+        "  integer, intent(inout) :: arr_p(0:np-1)\n"
+        "  integer, intent(in) :: arr_adj(a)\n"
+        "  integer, intent(in) :: arr_asz(2, *)\n"
+        "  integer, intent(in) :: arr_ash(:)\n"
+        "  integer :: opt_u\n"
+        "  optional :: opt_u\n"
+        "  b = b + 100\n"
+        "  if (a < 0) then\n"
+        "    d = -99\n"
+        "    return\n"
+        "  end if\n"
+        "  d = a + b + arr_adj(a) + arr_asz(2, 1) + size(arr_ash) + arr_ash(2) + lbound(arr_ash, 1)\n"
+        "  d = d + len(s_fix) * 10 + len(s_star) + ichar(s_fix(2:2)) + ichar(s_star(len(s_star):len(s_star)))\n"
+        "  if (present(c)) c = c + b\n"
+        "  if (present(opt_u)) opt_u = a + 7\n"
+        "  arr_p(np - 1) = arr_p(0) + d\n"
+        "  dv = dv * 2 + 1\n"
+        "end subroutine sub_ops\n\n"
+        "subroutine sub_ash_lb(ash2, out_lb)\n"
+        "  implicit none\n"
+        "  integer, intent(inout) :: ash2(0:, 2:)\n"
+        "  integer, intent(out) :: out_lb\n"
+        "  out_lb = lbound(ash2, 1) * 100 + lbound(ash2, 2) * 10 + ubound(ash2, 1) + ubound(ash2, 2)\n"
+        "  ash2(0, 2) = ash2(0, 2) + 50\n"
+        "end subroutine sub_ash_lb\n\n"
+        "subroutine sub_opt_extra(res_code, ov, oa, os)\n"
+        "  implicit none\n"
+        "  integer, intent(out) :: res_code\n"
+        "  integer, value, optional :: ov\n"
+        "  integer, intent(inout), optional :: oa(:)\n"
+        "  character(len=*), intent(in), optional :: os\n"
+        "  res_code = 0\n"
+        "  if (present(ov)) then\n"
+        "    ov = ov + 50\n"
+        "    res_code = res_code + ov\n"
+        "  end if\n"
+        "  if (present(oa)) then\n"
+        "    res_code = res_code + 100 * size(oa) + oa(2)\n"
+        "    oa(1) = oa(1) + 5\n"
+        "  end if\n"
+        "  if (present(os)) then\n"
+        "    res_code = res_code + 1000 * len(os) + ichar(os(1:1))\n"
+        "  end if\n"
+        "end subroutine sub_opt_extra\n\n"
+        "subroutine sub_char_arr(sa, sb, tot)\n"
+        "  implicit none\n"
+        "  character(len=*), intent(in) :: sa(2)\n"
+        "  character(len=*), intent(in) :: sb(:)\n"
+        "  integer, intent(out) :: tot\n"
+        "  tot = len(sa) * 100 + len(sb) * 10 + size(sa) + size(sb) + ichar(sa(2)(1:1)) + ichar(sb(size(sb))(1:1))\n"
+        "end subroutine sub_char_arr\n\n"
+        "integer(8) function fn_prefix(x) result(res)\n"
+        "  implicit none\n"
+        "  integer(8), intent(in) :: x\n"
+        "  if (x == 0_8) then\n"
+        "    res = -1_8\n"
+        "    return\n"
+        "  end if\n"
+        "  res = x + 10_8\n"
+        "end function fn_prefix\n\n"
+        "double precision function fn_dp(x)\n"
+        "  implicit none\n"
+        "  double precision, intent(in) :: x\n"
+        "  fn_dp = x * 2.5d0\n"
+        "end function fn_dp\n\n"
+        "double complex function fn_dc(z)\n"
+        "  implicit none\n"
+        "  double complex, intent(in) :: z\n"
+        "  fn_dc = z + (1.5d0, -2.5d0)\n"
+        "end function fn_dc\n\n"
+        "character(len=4) function cfn_fixed(s)\n"
+        "  implicit none\n"
+        "  character(len=*), intent(in) :: s\n"
+        "  cfn_fixed = s\n"
+        "end function cfn_fixed\n\n"
+        "character(len=*) function cfn_star(s) result(out_s)\n"
+        "  implicit none\n"
+        "  character(len=*), intent(in) :: s\n"
+        "  out_s = s // '!'\n"
+        "end function cfn_star\n\n"
+        "function afn_vec(n) result(out_v)\n"
+        "  implicit none\n"
+        "  integer, intent(in) :: n\n"
+        "  integer :: out_v(2)\n"
+        "  out_v = [n * 3, n * 4]\n"
+        "end function afn_vec\n",
+        encoding="utf-8",
+    )
+
+    drv_src = tmp_path / "driver.F90"
+    drv_src.write_text(
+        "program drv\n"
+        "  implicit none\n"
+        "  interface\n"
+        "    subroutine sub_ops(a, b, c, d, s_fix, s_star, arr_p, arr_adj, arr_asz, arr_ash, dv, opt_u)\n"
+        "#ifdef USE_ALT\n"
+        "      integer, parameter :: np = 4\n"
+        "      real(8), intent(inout) :: dv\n"
+        "#else\n"
+        "      integer, parameter :: np = 3\n"
+        "      real(4), intent(inout) :: dv\n"
+        "#endif\n"
+        "      integer, intent(in) :: a\n"
+        "      integer, value :: b\n"
+        "      integer, intent(inout), optional :: c\n"
+        "      integer, intent(out) :: d\n"
+        "      character(len=4), intent(in) :: s_fix\n"
+        "      character(len=*), intent(in) :: s_star\n"
+        "      integer, intent(inout) :: arr_p(0:np-1)\n"
+        "      integer, intent(in) :: arr_adj(a)\n"
+        "      integer, intent(in) :: arr_asz(2, *)\n"
+        "      integer, intent(in) :: arr_ash(:)\n"
+        "      integer, optional :: opt_u\n"
+        "    end subroutine sub_ops\n"
+        "    subroutine sub_ash_lb(ash2, out_lb)\n"
+        "      integer, intent(inout) :: ash2(0:, 2:)\n"
+        "      integer, intent(out) :: out_lb\n"
+        "    end subroutine sub_ash_lb\n"
+        "    subroutine sub_opt_extra(res_code, ov, oa, os)\n"
+        "      integer, intent(out) :: res_code\n"
+        "      integer, value, optional :: ov\n"
+        "      integer, intent(inout), optional :: oa(:)\n"
+        "      character(len=*), intent(in), optional :: os\n"
+        "    end subroutine sub_opt_extra\n"
+        "    subroutine sub_char_arr(sa, sb, tot)\n"
+        "      character(len=*), intent(in) :: sa(2), sb(:)\n"
+        "      integer, intent(out) :: tot\n"
+        "    end subroutine sub_char_arr\n"
+        "    integer(8) function fn_prefix(x) result(res)\n"
+        "      integer(8), intent(in) :: x\n"
+        "    end function fn_prefix\n"
+        "    double precision function fn_dp(x)\n"
+        "      double precision, intent(in) :: x\n"
+        "    end function fn_dp\n"
+        "    double complex function fn_dc(z)\n"
+        "      double complex, intent(in) :: z\n"
+        "    end function fn_dc\n"
+        "    function afn_vec(n) result(out_v)\n"
+        "      integer, intent(in) :: n\n"
+        "      integer :: out_v(2)\n"
+        "    end function afn_vec\n"
+        "  end interface\n"
+        "  character(len=4), external :: cfn_fixed\n"
+        "  character(len=5), external :: cfn_star\n"
+        "  integer :: b_keep, c_val, d1, d2, opt1, out_lb, r_pres, r_miss, tot_ca, ov_val\n"
+        "  integer :: adj(3), asz(2, 2), ash(6), m2(2, 3), oa(3), avec(2)\n"
+        "  character(len=3) :: sa(2)\n"
+        "  character(len=4) :: sb(3)\n"
+        "#ifdef USE_ALT\n"
+        "  integer :: arr_p(0:3)\n"
+        "  real(8) :: dv\n"
+        "#else\n"
+        "  integer :: arr_p(0:2)\n"
+        "  real(4) :: dv\n"
+        "#endif\n"
+        "  b_keep = 20\n"
+        "  c_val = 5\n"
+        "  opt1 = -1\n"
+        "  adj = [10, 20, 30]\n"
+        "  asz = reshape([1, 2, 3, 4], [2, 2])\n"
+        "  ash = [11, 22, 33, 44, 55, 66]\n"
+        "  arr_p = 1\n"
+        "#ifdef USE_ALT\n"
+        "  dv = 3.0d0\n"
+        "#else\n"
+        "  dv = 3.0\n"
+        "#endif\n"
+        "  call sub_ops(3, b_keep, c_val, d1, 'wxyz', 'hello', arr_p, adj, asz, ash(1:6:2), dv, opt1)\n"
+        "  call sub_ops(-1, b_keep, d=d2, s_fix='abcd', s_star='hi', arr_p=arr_p, arr_adj=adj, arr_asz=asz, arr_ash=ash(1:6:2), dv=dv)\n"
+        "  m2 = reshape([1, 2, 3, 4, 5, 6], [2, 3])\n"
+        "  call sub_ash_lb(m2, out_lb)\n"
+        "  ov_val = 9\n"
+        "  oa = [100, 200, 300]\n"
+        "  call sub_opt_extra(r_pres, ov_val, oa, 'Z9')\n"
+        "  call sub_opt_extra(r_miss)\n"
+        "  sa = ['ab ', 'cde']\n"
+        "  sb = ['1234', '5678', 'Qrst']\n"
+        "  call sub_char_arr(sa, sb(1:3:2), tot_ca)\n"
+        "  avec = afn_vec(7)\n"
+        "  print *, b_keep, c_val, d1, d2, opt1, arr_p, int(dv)\n"
+        "  print *, out_lb, m2(1, 1), ov_val, oa(1), r_pres, r_miss, tot_ca\n"
+        "  print *, fn_prefix(0_8), fn_prefix(5_8), fn_dp(4.0d0), fn_dc((2.0d0, 5.0d0))\n"
+        "  print *, cfn_fixed('abcdef'), cfn_star('abcd'), avec\n"
+        "end program drv\n",
+        encoding="utf-8",
+    )
+
+    for int_width, fc_extra in ((4, []), (8, ["-fdefault-integer-8"])):
+        ctx, result, _ = _run_bound_pipeline(procs_src, fail_fast=False, int_width=int_width)
+        assert result.ok, (int_width, [d.message for d in result.diagnostics.errors()])
+        assert ctx.mixed_build is True
+        cpp_file = tmp_path / f"procs_i{int_width}.cpp"
+        cpp_file.write_text(ctx._emitted[str(procs_src)]["cpp"], encoding="utf-8")
+
+        for arm_name, cpp_def in (("base", "-UUSE_ALT"), ("alt", "-DUSE_ALT")):
+            tag = f"i{int_width}_{arm_name}"
+            ref_exe = tmp_path / f"ref_{tag}"
+            r_ref = subprocess.run(
+                [gfortran, "-cpp", cpp_def, *fc_extra, str(procs_src), str(drv_src), "-o", str(ref_exe)],
+                capture_output=True,
+                text=True,
+            )
+            assert r_ref.returncode == 0, f"gfortran ref failed ({tag}): {r_ref.stderr}"
+            ref_out = subprocess.run([str(ref_exe)], capture_output=True, text=True, check=True)
+
+            cpp_obj = tmp_path / f"procs_{tag}.o"
+            r_cxx = subprocess.run(
+                [
+                    gxx,
+                    "-std=c++17",
+                    "-fno-strict-aliasing",
+                    "-DF2C_NO_BLAS",
+                    cpp_def,
+                    f"-I{REPO_ROOT / 'src'}",
+                    "-c",
+                    str(cpp_file),
+                    "-o",
+                    str(cpp_obj),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            assert r_cxx.returncode == 0, f"g++ failed ({tag}): {r_cxx.stderr}\n{cpp_file.read_text()}"
+
+            drv_obj = tmp_path / f"drv_{tag}.o"
+            r_drv = subprocess.run(
+                [gfortran, "-cpp", cpp_def, *fc_extra, "-c", str(drv_src), "-o", str(drv_obj)],
+                capture_output=True,
+                text=True,
+            )
+            assert r_drv.returncode == 0, f"gfortran driver failed ({tag}): {r_drv.stderr}"
+
+            dut_exe = tmp_path / f"dut_{tag}"
+            r_lnk = subprocess.run(
+                [gfortran, str(drv_obj), str(cpp_obj), "-lstdc++", "-lm", "-o", str(dut_exe)],
+                capture_output=True,
+                text=True,
+            )
+            assert r_lnk.returncode == 0, f"link failed ({tag}): {r_lnk.stderr}"
+            dut_out = subprocess.run([str(dut_exe)], capture_output=True, text=True, check=True)
+            assert dut_out.stdout == ref_out.stdout, f"ABI parity mismatch ({tag}):\nDUT:\n{dut_out.stdout}\nREF:\n{ref_out.stdout}"
+
+
+def test_m6a_procedure_semantic_rejections(tmp_path: Path) -> None:
+    cases: list[tuple[str, str, tuple[str, ...]]] = [
+        (
+            "intent_local.f90",
+            "program p\n  integer, intent(in) :: x\nend program p\n",
+            ("E_CONFLICT",),
+        ),
+        (
+            "write_intent_in.f90",
+            "subroutine s(x)\n  integer, intent(in) :: x\n  x = 1\nend subroutine s\n",
+            ("E_CONFLICT",),
+        ),
+        (
+            "optional_local.f90",
+            "program p\n  integer, optional :: x\nend program p\n",
+            ("E_CONFLICT",),
+        ),
+        (
+            "value_local.f90",
+            "program p\n  integer, value :: x\nend program p\n",
+            ("E_CONFLICT",),
+        ),
+        (
+            "value_intent_out.f90",
+            "subroutine s(x)\n  integer, value, intent(out) :: x\nend subroutine s\n",
+            ("E_CONFLICT",),
+        ),
+        (
+            "value_assumed_size.f90",
+            "subroutine s(a)\n  integer, value :: a(*)\nend subroutine s\n",
+            ("E_CONFLICT",),
+        ),
+        (
+            "present_non_opt.f90",
+            "subroutine s(x)\n  integer :: x\n  logical :: ok\n  ok = present(x)\nend subroutine s\n",
+            ("E_TYPE", "E_CONFLICT"),
+        ),
+        (
+            "result_same_name.f90",
+            "function f(x) result(f)\n  integer :: x, f\n  f = x\nend function f\n",
+            ("E_CONFLICT",),
+        ),
+        (
+            "result_shadow_decl.f90",
+            "function f(x) result(r)\n  integer :: x, r, f\n  r = x\nend function f\n",
+            ("E_CONFLICT",),
+        ),
+        (
+            "dup_prefix_body_ret.f90",
+            "integer function f(x)\n  integer :: x, f\n  f = x\nend function f\n",
+            ("E_CONFLICT",),
+        ),
+        (
+            "unbound_dummy.f90",
+            "subroutine s(x)\n  implicit none\nend subroutine s\n",
+            ("E_UNBOUND",),
+        ),
+        (
+            "unbound_result.f90",
+            "function f(x)\n  implicit none\n  integer :: x\n  f = x\nend function f\n",
+            ("E_UNBOUND",),
+        ),
+        (
+            "bind_c_unsup.f90",
+            "subroutine s() bind(c)\nend subroutine s\n",
+            ("[R5]",),
+        ),
+        (
+            "elemental_unsup.f90",
+            "elemental integer function f(x)\n  integer, intent(in) :: x\n  f = x\nend function f\n",
+            ("[R5]",),
+        ),
+        (
+            "entry_unsup.f90",
+            "subroutine s(x)\n  integer :: x\nentry e(x)\nend subroutine s\n",
+            ("[R5]",),
+        ),
+        (
+            "alt_ret_dummy_unsup.f90",
+            "subroutine s(*)\nend subroutine s\n",
+            ("[R5]",),
+        ),
+        (
+            "alt_ret_stmt_unsup.f90",
+            "subroutine s()\n  return 1\nend subroutine s\n",
+            ("[R5]",),
+        ),
+        (
+            "contains_sub_unsup.f90",
+            "subroutine s()\ncontains\n  subroutine inner()\n  end subroutine inner\nend subroutine s\n",
+            ("[R5]",),
+        ),
+        (
+            "divergent_ret_abi.F90",
+            "function f(x)\n"
+            "#ifdef USE_ALT\n"
+            "  real(8) :: f, x\n"
+            "#else\n"
+            "  real(4) :: f, x\n"
+            "#endif\n"
+            "  f = x\n"
+            "end function f\n",
+            ("[R4]", "[R5]"),
+        ),
+    ]
+    for fname, body, expected_tokens in cases:
+        fp = tmp_path / fname
+        fp.write_text(body, encoding="utf-8")
+        _ctx, res, _ = _run_bound_pipeline(fp, fail_fast=False)
+        assert not res.ok, f"expected failure for {fname}"
+        msgs = [f"{d.code}:{d.message}" for d in res.diagnostics.errors()]
+        assert any(
+            any(tok in m for tok in expected_tokens)
+            for m in msgs
+        ), f"{fname} expected one of {expected_tokens}, got {msgs}"
+
 
 
 

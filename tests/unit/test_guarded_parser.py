@@ -2275,3 +2275,55 @@ def test_divergent_ifdef_converges_array_dimension_variable_info(tmp_path: Path)
     res = _parse_file_worker(pre)
     assert res["status"] == "ok", res.get("errors")
     assert res["errors"] == []
+
+
+def test_context_divergent_unit_resets_guard_for_trailing_units_with_same_macro(tmp_path: Path) -> None:
+    prog_before_sub = (
+        "program p_first\n"
+        "#ifdef USE_ALT\n"
+        "  integer, parameter :: m = 2\n"
+        "#else\n"
+        "  integer, parameter :: m = 1\n"
+        "#endif\n"
+        "  print *, m\n"
+        "end program p_first\n\n"
+        "subroutine s_after(x)\n"
+        "#ifdef USE_ALT\n"
+        "  real(8), intent(inout) :: x\n"
+        "#else\n"
+        "  real(4), intent(inout) :: x\n"
+        "#endif\n"
+        "  x = x + 1\n"
+        "end subroutine s_after\n"
+    )
+    sub_before_prog = (
+        "subroutine s_first(x)\n"
+        "#ifdef USE_ALT\n"
+        "  real(8), intent(inout) :: x\n"
+        "#else\n"
+        "  real(4), intent(inout) :: x\n"
+        "#endif\n"
+        "  x = x + 1\n"
+        "end subroutine s_first\n\n"
+        "program p_after\n"
+        "#ifdef USE_ALT\n"
+        "  integer, parameter :: m = 2\n"
+        "#else\n"
+        "  integer, parameter :: m = 1\n"
+        "#endif\n"
+        "  print *, m\n"
+        "end program p_after\n"
+    )
+    for label, src in (("prog_before_sub", prog_before_sub), ("sub_before_prog", sub_before_prog)):
+        src_path = tmp_path / f"{label}.F90"
+        src_path.write_text(src, encoding="utf-8")
+        pre = _build_preproc_file_record({"id": label, "path": str(src_path)}, [], "gfortran")
+        res = _parse_file_worker(pre)
+        assert res["status"] == "ok", (label, res.get("errors"))
+        assert res["errors"] == [], (label, res["errors"])
+        assert len(res["units"]) == 2
+        for unit in res["units"]:
+            assert any(
+                isinstance(stmt, dict) and stmt.get("__type__") == "GuardedSyntaxChoice"
+                for stmt in unit["body"]
+            ), (label, unit)

@@ -2510,6 +2510,7 @@ class FortranParser(_ExprMixin):
             self._parse_one_contained(func)
         # Consume the END [FUNCTION] [name]
         if self.match(TokenKind.KEYWORD, "END"):
+            self._production_closed = True
             self.advance()
             if self.peek().kind == TokenKind.KEYWORD:
                 self.advance()
@@ -2518,6 +2519,8 @@ class FortranParser(_ExprMixin):
             self.skip_to_eol()
             while self.peek().kind == TokenKind.IDENTIFIER:
                 self.advance()
+        else:
+            self._production_closed = False
         return True
 
     def _parse_one_contained(self, func: _HasContains) -> None:
@@ -2825,9 +2828,9 @@ class FortranParser(_ExprMixin):
                     upper_t = "TYPE(" + upper_t[len("CLASS("):]
                 _shape = pdims.get(dname)
                 if isinstance(_shape, list):
-                    dim = list(_shape)
+                    dim = [deepcopy(item) for item in _shape]
                 elif _shape is not None:
-                    dim = [_shape]
+                    dim = [deepcopy(_shape)]
                 else:
                     dim = [None] * int(pranks.get(dname, 0) or 0)
                 var = VariableInfo(name=dname, dimension=dim)

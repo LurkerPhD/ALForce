@@ -6,7 +6,7 @@ from dataclasses import fields, is_dataclass, replace
 from enum import Enum
 from typing import Any, Iterable, Mapping, cast
 
-from src.ast_nodes import ArrayRef, ASTNode, Identifier, InterfaceBlock, IoStatement, Literal, Stop, UnaryOp, ast_node_to_dict
+from src.ast_nodes import ArrayRef, ASTNode, Identifier, InterfaceBlock, IoStatement, Literal, Stop, TypeBoundProcedure, TypeMember, UnaryOp, ast_node_to_dict
 from src.hir.semantic_values import FileID, GuardID, NodeID, OriginID, SourceID
 from src.hir.guards import GuardArena, Proof
 from src.hir.source_macro_provenance import (
@@ -1524,10 +1524,46 @@ def build_source_program(
                         or getattr(value, "raw", None)
                         or getattr(value, "value", None))
             if isinstance(text, str) and text:
+                needle = text.strip().casefold()
+                if (inherited is not None
+                        and not isinstance(value, (TypeMember, TypeBoundProcedure))):
+                    inherited_indices = [
+                        index for index, origin in enumerate(token_origins)
+                        if origin == inherited
+                    ]
+                    if inherited_indices:
+                        before = [
+                            index for index in inherited_indices
+                            if index <= token_cursor
+                        ]
+                        anchor = before[-1] if before else inherited_indices[0]
+                        stmt_start = anchor
+                        while (stmt_start > 0
+                               and "\n" not in source_tokens[stmt_start - 1].spelling):
+                            stmt_start -= 1
+                        stmt_end = anchor + 1
+                        while (stmt_end < len(source_tokens)
+                               and "\n" not in source_tokens[stmt_end].spelling):
+                            stmt_end += 1
+                        forward_start = max(token_cursor, stmt_start)
+                        forward_matches = [
+                            index for index in range(forward_start, stmt_end)
+                            if source_tokens[index].spelling.strip().casefold() == needle
+                        ]
+                        if forward_matches:
+                            token_cursor = forward_matches[0]
+                            return token_origins[token_cursor]
+                        backward_end = min(token_cursor, stmt_end)
+                        backward_matches = [
+                            index for index in range(stmt_start, backward_end)
+                            if source_tokens[index].spelling.strip().casefold() == needle
+                        ]
+                        if backward_matches:
+                            return token_origins[backward_matches[-1]]
+                    return inherited
                 token_matches = [
                     index for index in range(token_cursor, len(source_tokens))
-                    if source_tokens[index].spelling.strip().casefold()
-                    == text.strip().casefold()
+                    if source_tokens[index].spelling.strip().casefold() == needle
                 ]
                 if token_matches:
                     token_cursor = token_matches[0]
@@ -1546,14 +1582,43 @@ def build_source_program(
                         "Function": "function", "BlockData": "block",
                         "Module": "module", "Submodule": "submodule",
                     }[syntax_name]
+
+                    def _is_unit_header_token(index: int) -> bool:
+                        token = source_tokens[index]
+                        if token.origin.source_span.start_line != line:
+                            return False
+                        folded = token.spelling.casefold()
+                        if folded == keyword:
+                            return True
+                        if (syntax_name in {"Subroutine", "Function"}
+                                and folded == "procedure"):
+                            cursor = index - 1
+                            while cursor >= 0:
+                                prev = source_tokens[cursor]
+                                if "\n" in prev.spelling or prev.spelling.strip() == ";":
+                                    break
+                                if prev.spelling.strip():
+                                    return prev.spelling.casefold() == "module"
+                                cursor -= 1
+                        return False
+
                     token_matches = [
                         index for index in range(token_cursor, len(source_tokens))
-                        if source_tokens[index].origin.source_span.start_line == line
-                        and source_tokens[index].spelling.casefold() == keyword
+                        if _is_unit_header_token(index)
                     ]
                     if token_matches:
                         token_cursor = token_matches[0]
                         return source_tokens[token_cursor].origin
+                    fallback_matches = [
+                        index for index in range(len(source_tokens))
+                        if _is_unit_header_token(index)
+                        and (inherited is None
+                             or (source_tokens[index].origin.file_id == inherited.file_id
+                                 and source_tokens[index].origin.expansion_id
+                                 == inherited.expansion_id))
+                    ]
+                    if len(fallback_matches) == 1:
+                        return source_tokens[fallback_matches[0]].origin
                 if col:
                     exact = [origin for origin in candidates
                              if origin.source_span.start_column == col]
@@ -1574,6 +1639,17 @@ def build_source_program(
                     if token_matches:
                         token_cursor = token_matches[0]
                         return token_origins[token_cursor]
+                    fallback_matches = [
+                        index for index in range(len(token_origins))
+                        if token_origins[index] in candidates
+                        and (col != 0 or not source_tokens[index].spelling.isspace())
+                        and (inherited is None
+                             or (token_origins[index].file_id == inherited.file_id
+                                 and token_origins[index].expansion_id
+                                 == inherited.expansion_id))
+                    ]
+                    if len(fallback_matches) == 1:
+                        return token_origins[fallback_matches[0]]
                 return candidates[0]
         if inherited is not None:
             return inherited
@@ -1841,9 +1917,9 @@ def build_source_program(
             # a later parenthesis (for example an array declaration).
             return SourceSequenceValue(())
         header_keywords = (
-            {"subroutine", "entry"}
+            {"subroutine", "entry", "procedure"}
             if syntax_class is SourceSyntaxClass.SUBROUTINE
-            else {"function", "entry"})
+            else {"function", "entry", "procedure"})
         header_tokens = {
             id(token): token for token in _tokens(dag.items)
             if token.origin == inherited
@@ -1853,6 +1929,47 @@ def build_source_program(
             raise ValueError("procedure header has no exact SourceToken identity")
         keyword = next(iter(header_tokens.values())).spelling.casefold()
         header_groups = _dummy_header_groups(dag.items, inherited, keyword)
+        if keyword == "procedure" and not header_groups and raw_params:
+            proc_name = getattr(unit, "name", "")
+            if isinstance(proc_name, str) and proc_name:
+                target_kw = (
+                    "subroutine"
+                    if syntax_class is SourceSyntaxClass.SUBROUTINE
+                    else "function")
+                stream = tuple(_tokens(dag.items))
+                folded_name = proc_name.casefold()
+                for index, candidate in enumerate(stream):
+                    if candidate.spelling.casefold() != target_kw:
+                        continue
+                    next_nonws: SourceToken | None = None
+                    for pos in range(index + 1, len(stream)):
+                        after = stream[pos]
+                        if "\n" in after.spelling or after.spelling.strip() == ";":
+                            break
+                        if after.spelling.strip():
+                            next_nonws = after
+                            break
+                    if (next_nonws is None
+                            or next_nonws.spelling.casefold() != folded_name):
+                        continue
+                    stmt_prefix: list[SourceToken] = []
+                    cursor = index - 1
+                    while cursor >= 0:
+                        prev = stream[cursor]
+                        if "\n" in prev.spelling or prev.spelling.strip() == ";":
+                            break
+                        if prev.spelling.strip():
+                            stmt_prefix.append(prev)
+                        cursor -= 1
+                    prefix_words = [tok.spelling.casefold()
+                                    for tok in reversed(stmt_prefix)]
+                    if (prefix_words
+                            and prefix_words[0] != "end"
+                            and "module" in prefix_words):
+                        header_groups = _dummy_header_groups(
+                            dag.items, candidate.origin, target_kw)
+                        if len(header_groups) == len(raw_params):
+                            break
         if len(header_groups) != len(raw_params):
             raise ValueError(
                 "procedure dummy slots do not match the source header groups")
@@ -1972,15 +2089,18 @@ def build_source_program(
             if phase is SourceUnitBodyPhase.GUARDED:
                 if not isinstance(child_value, GuardedSyntaxChoice):
                     raise ValueError("guarded phase requires a syntax choice")
-                alternatives = tuple(
-                    SourceUnitBodyAlternativePhase(
-                        alternative.guard,
-                        tuple(body_phase(arm_item)
-                              for arm_item in alternative.items))
-                    for alternative in child_value.alternatives)
-                ordered.append(SourceUnitBodyItem(
-                    phase, child, alternatives))
-                continue
+                if not isinstance(child, SourceChoice):
+                    phase = _unit_body_phase_for_root(child, nodes)
+                else:
+                    alternatives = tuple(
+                        SourceUnitBodyAlternativePhase(
+                            alternative.guard,
+                            tuple(_unit_body_phase_for_root(arm_item, nodes)
+                                  for arm_item in alternative.items))
+                        for alternative in child.alternatives)
+                    ordered.append(SourceUnitBodyItem(
+                        phase, child, alternatives))
+                    continue
             ordered.append(SourceUnitBodyItem(phase, child))
             if phase is SourceUnitBodyPhase.SPECIFICATION:
                 spec_items.append(child)
@@ -2366,9 +2486,12 @@ def _dummy_header_groups(
     open_index = None
     for index in range(header_index + 1, len(sequence)):
         candidate = sequence[index]
-        if isinstance(candidate, SourceToken) and candidate.spelling == "(":
-            open_index = index
-            break
+        if isinstance(candidate, SourceToken):
+            if "\n" in candidate.spelling or candidate.spelling.strip() == ";":
+                break
+            if candidate.spelling == "(":
+                open_index = index
+                break
     if open_index is None:
         return ()
 
@@ -2473,6 +2596,62 @@ def _actual_keyword(prefix: tuple[SourceToken, ...]) -> ActualKeywordToken | Non
     return ActualKeywordToken(spelling, name.origin)
 
 
+def _call_designator_index(
+    tokens: tuple[SourceToken, ...], call_index: int,
+) -> int | None:
+    """Return the final identifier token index of a CALL procedure designator."""
+    cursor = call_index + 1
+    last_ident: int | None = None
+    while cursor < len(tokens):
+        while cursor < len(tokens) and not tokens[cursor].spelling.strip():
+            if "\n" in tokens[cursor].spelling:
+                return last_ident
+            cursor += 1
+        if cursor >= len(tokens):
+            return last_ident
+        spelling = tokens[cursor].spelling.strip()
+        if "\n" in spelling or spelling == ";":
+            return last_ident
+        last_ident = cursor
+        cursor += 1
+        while cursor < len(tokens) and not tokens[cursor].spelling.strip():
+            if "\n" in tokens[cursor].spelling:
+                return last_ident
+            cursor += 1
+        if cursor >= len(tokens):
+            return last_ident
+        sep = tokens[cursor].spelling.strip()
+        if sep == "%":
+            cursor += 1
+            continue
+        if sep == "(":
+            depth = 0
+            while cursor < len(tokens):
+                text = tokens[cursor].spelling
+                if "\n" in text:
+                    return last_ident
+                for ch in text:
+                    if ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                cursor += 1
+                if depth == 0:
+                    break
+            while cursor < len(tokens) and not tokens[cursor].spelling.strip():
+                if "\n" in tokens[cursor].spelling:
+                    return last_ident
+                cursor += 1
+            if cursor < len(tokens) and tokens[cursor].spelling.strip() == "%":
+                cursor += 1
+                continue
+            return last_ident
+        return last_ident
+    return last_ident
+
+
 def _actual_keyword_from_call(
         tokens: tuple[SourceToken, ...], call_origin: OriginID,
         call_name: str, ordinal: int) -> ActualKeywordToken | None:
@@ -2494,8 +2673,7 @@ def _actual_keyword_from_call(
                          if token.origin == call_origin
                          and token.spelling.strip().casefold() == "call"]
         for index in call_keywords:
-            designator = next((cursor for cursor in range(index + 1, len(tokens))
-                               if tokens[cursor].spelling.strip()), None)
+            designator = _call_designator_index(tokens, index)
             if (designator is not None
                     and tokens[designator].spelling.strip().casefold()
                     == call_name.casefold()):

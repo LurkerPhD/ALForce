@@ -1279,6 +1279,8 @@ def _normalize_expanded_source_items(
             for state in concrete[1:]
         ):
             guard = arena.or_(*(branch.guard for branch in branches))
+            if arena.implies(arena.true(), guard) is Proof.YES:
+                guard = arena.true()
             cursor = concrete[0]
             return _NormalizationCursor(
                 guard, replace(cursor.normalizer, guard=guard),
@@ -1769,6 +1771,7 @@ def _normalize_expanded_source_items(
                 state = collapse(state.continuation_key, tuple(branches))
                 continue
 
+            entry_state = state
             alternatives: list[SourceAlternative] = []
             branches = []
             for alternative in item.alternatives:
@@ -1782,6 +1785,16 @@ def _normalize_expanded_source_items(
                 branches.append(_NormalizationBranch(
                     alternative.arm_id, branch_guard, branch_state))
             state = collapse(item.continuation_key, tuple(branches))
+            if isinstance(state, _NormalizationCursor) and (
+                state_signature(state) == state_signature(entry_state)
+                or arena.implies(entry_state.guard, state.guard) is Proof.YES
+            ):
+                state = replace(
+                    state,
+                    guard=entry_state.guard,
+                    normalizer=replace(
+                        state.normalizer, guard=entry_state.guard),
+                )
             if (not isinstance(state, _ForkedNormalizationCursor)
                     or any(alternative.items for alternative in alternatives)):
                 output.extend(factor_branch_outputs(

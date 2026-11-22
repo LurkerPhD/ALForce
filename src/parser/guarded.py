@@ -457,15 +457,37 @@ def parse_token_dag(
                                                  BlockData, Module, Submodule))
                             and not checkpoint.production_closed), None)
         if active_unit is not None and _has_parsed_contained_units(active_unit):
-            # Once CONTAINS has been entered, the prefix parser owns an open
-            # contained-unit production. The external header recognizer
-            # declines these choices; do not reinterpret their tokens as
-            # statements in the host unit body.
             choice = dag.items[first_choice]
             assert isinstance(choice, SourceChoice)
-            raise GuardedParseError(_choice_unsupported_message(
-                choice, arena,
-                "guarded choice in a CONTAINS procedure is not supported"))
+            if (checkpoint.open_construct_stack
+                    or _has_unclosed_dummy_header(
+                        prefix, source_path, free_format)):
+                raise GuardedParseError(_choice_unsupported_message(
+                    choice, arena,
+                    "guarded choice in a CONTAINS procedure is not supported"))
+            assert isinstance(active_unit, (Program, Subroutine, Function,
+                                            Module, Submodule))
+            contained = active_unit.contains[-1]
+            assert isinstance(contained, (Program, Subroutine, Function,
+                                          BlockData, Module, Submodule))
+            completed_contained, _tail_checkpoint, trailing_units = (
+                _parse_unit_body_dag(
+                    dag.items[first_choice:],
+                    _make_unit_work_item(arena.true(), contained, checkpoint),
+                    arena, source_path, free_format, retain_native_slots, dag))
+            active_unit.contains[-1] = completed_contained
+            before_host_end = True
+            for trailing in trailing_units:
+                if before_host_end and isinstance(trailing, (Subroutine, Function)):
+                    active_unit.contains.append(trailing)
+                else:
+                    before_host_end = False
+                    prefix_units.append(trailing)
+            return GuardedSyntaxProgram(
+                dag.source_id, tuple(prefix_units), dag.guard_domain,
+                tuple(native_expression_slots),
+                tuple(native_type_selector_slots),
+                tuple(native_expression_list_slots))
         if (active_unit is not None
                 and checkpoint.open_construct_stack == ("DO",)
                 and not isinstance(active_unit, (Module, Submodule))
@@ -604,19 +626,50 @@ def _parse_unit_body_dag(
                 parser._parse_module_scope_body(active)
             else:
                 parser._parse_remaining_into_body(_unit_body(active))
+                if (isinstance(active, (Program, Subroutine, Function))
+                        and not parser._production_closed
+                        and parser.match(TokenKind.KEYWORD, "CONTAINS")):
+                    parser._parse_contains_section(active)
         except ParseError as error:
             raise GuardedParseError(str(error)) from error
         if parser.errors:
             raise GuardedParseError("; ".join(parser.errors))
+        active_closed = parser._production_closed
         trailing_units: tuple[ASTNode, ...] = ()
         if parser._production_closed and parser.peek().kind is not TokenKind.EOF:
             trailing_units = tuple(parser.parse())
     else:
+        active_closed = False
         trailing_units = ()
     retain_slots(parser, inherited_guard, work_item.source_arm_path)
     current_checkpoint = parser.continuation_checkpoint()
     if choice_index is None:
         return active, current_checkpoint, trailing_units
+    if (active_closed
+            and trailing_units
+            and not current_checkpoint.production_closed
+            and isinstance(trailing_units[-1], (
+                Program, Subroutine, Function, BlockData, Module, Submodule))):
+        choice = items[choice_index]
+        assert isinstance(choice, SourceChoice)
+        if (current_checkpoint.open_construct_stack
+                or _has_unclosed_dummy_header(
+                    prefix, source_path, free_format)):
+            raise GuardedParseError(_choice_unsupported_message(
+                choice, arena,
+                "guarded choice in a CONTAINS procedure is not supported"))
+        last_unit = trailing_units[-1]
+        completed_last, tail_checkpoint, outer_trailing = _parse_unit_body_dag(
+            items[choice_index:],
+            _make_unit_work_item(
+                inherited_guard, deepcopy(last_unit), current_checkpoint,
+                work_item.source_arm_path),
+            arena, source_path, free_format, retain_slots, dag)
+        return (
+            active,
+            tail_checkpoint,
+            (*trailing_units[:-1], completed_last, *outer_trailing),
+        )
     if current_checkpoint.open_construct_stack:
         choice = items[choice_index]
         assert isinstance(choice, SourceChoice)
@@ -633,6 +686,7 @@ def _parse_unit_body_dag(
     suffix = items[choice_index + 1:]
     base_body = list(_unit_body(active))
     base_count = len(base_body)
+    base_contains_count = len(getattr(active, "contains", []) or [])
     branch_units: list[ParserUnitNode] = []
     branch_checkpoints: list[ParserContinuation] = []
     branch_guards: list[GuardID] = []
@@ -662,6 +716,11 @@ def _parse_unit_body_dag(
                     "guarded unit-body arm closes its unit before the choice "
                     "continuation; top-level alternatives must start at the "
                     "unit boundary")
+            extra_contains = getattr(branch_unit, "contains", None)
+            if isinstance(extra_contains, list) and len(extra_contains) > base_contains_count:
+                moved = list(extra_contains[base_contains_count:])
+                del extra_contains[base_contains_count:]
+                _unit_body(branch_unit).extend(moved)
         except GuardedParseError as error:
             branch_unit = deepcopy(active)
             branch_checkpoint = current_checkpoint
@@ -1641,6 +1700,56 @@ def _raise_parser_diagnostics(parser: FortranParser, context: str) -> None:
         if diagnostic.severity is DiagnosticSeverity.ERROR)
     if messages:
         raise GuardedParseError(f"{context}: {'; '.join(messages)}")
+
+
+def _has_unclosed_dummy_header(
+    items: tuple[object, ...], source_path: str, free_format: bool,
+) -> bool:
+    """Return True when `items` ends inside an open procedure dummy list."""
+    start = 0
+    for index, item in enumerate(items):
+        if not isinstance(item, SourceToken):
+            start = index + 1
+    tail = items[start:]
+    if not tail:
+        return False
+    tokens = _lex_source_tokens(
+        cast(tuple[SourceToken, ...], tail), source_path, free_format)
+    current_kind: str | None = None
+    depth = 0
+    opened = False
+    prev_non_eol: Token | None = None
+    for token in tokens:
+        if token.kind is TokenKind.EOF:
+            break
+        if (token.kind is TokenKind.KEYWORD
+                and token.value.upper() in ("SUBROUTINE", "FUNCTION")
+                and not (prev_non_eol is not None
+                         and prev_non_eol.kind is TokenKind.KEYWORD
+                         and prev_non_eol.value.upper() == "END")):
+            current_kind = token.value.upper()
+            depth = 0
+            opened = False
+            prev_non_eol = token
+            continue
+        if current_kind is not None:
+            if token.kind is TokenKind.DELIMITER and token.value == "(":
+                depth += 1
+                opened = True
+            elif token.kind is TokenKind.DELIMITER and token.value == ")" and opened:
+                depth -= 1
+                if depth <= 0:
+                    current_kind = None
+                    depth = 0
+                    opened = False
+            elif ((token.kind is TokenKind.EOL
+                   or (token.kind is TokenKind.DELIMITER and token.value == ";"))
+                  and (not opened or depth == 0)):
+                current_kind = None
+                opened = False
+        if token.kind is not TokenKind.EOL:
+            prev_non_eol = token
+    return bool(current_kind is not None and opened and depth > 0)
 
 
 def _choice_dummy_list_kind(

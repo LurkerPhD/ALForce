@@ -6,7 +6,7 @@ from dataclasses import fields, is_dataclass, replace
 from enum import Enum
 from typing import Any, Iterable, Mapping, cast
 
-from src.ast_nodes import ASTNode, Identifier, Literal, UnaryOp, ast_node_to_dict
+from src.ast_nodes import ArrayRef, ASTNode, Identifier, InterfaceBlock, IoStatement, Literal, Stop, UnaryOp, ast_node_to_dict
 from src.hir.semantic_values import FileID, GuardID, NodeID, OriginID, SourceID
 from src.hir.guards import GuardArena, Proof
 from src.hir.source_macro_provenance import (
@@ -82,6 +82,39 @@ _UNIT_SYNTAX_CLASSES = frozenset({
 
 def _same_guard(arena: GuardArena, left: GuardID, right: GuardID) -> bool:
     return left == right or arena.equivalent(left, right) is Proof.YES
+
+
+def _symbolically_equivalent_guards(
+    arena: GuardArena, left: GuardID, right: GuardID,
+) -> bool:
+    """Prove Boolean identity while treating opaque predicates as variables.
+
+    GuardArena intentionally returns UNKNOWN for satisfiability queries that
+    contain unresolved CPP conditions. For projection matching, the same
+    opaque condition may still appear positively and negatively across
+    duplicated source-choice contexts; Boolean equivalence can be proven
+    without deciding that condition's value.
+    """
+    symbolic_arena = GuardArena(max_atoms=arena.max_atoms)
+
+    def abstract(guard: GuardID) -> GuardID:
+        key = guard.expression_key
+        tag = key[0]
+        if tag == "bool":
+            return symbolic_arena.true() if key[1] else symbolic_arena.false()
+        if tag == "atom":
+            return GuardID(("atom", key[1]))
+        if tag == "unknown":
+            return GuardID(("atom", f"opaque:{key[1]}"))
+        if tag == "not":
+            return symbolic_arena.not_(abstract(GuardID(key[1])))
+        if tag == "and":
+            return symbolic_arena.and_(*(abstract(GuardID(item)) for item in key[1:]))
+        if tag == "or":
+            return symbolic_arena.or_(*(abstract(GuardID(item)) for item in key[1:]))
+        raise ValueError(f"unsupported guard expression tag {tag!r}")
+
+    return symbolic_arena.equivalent(abstract(left), abstract(right)) is Proof.YES
 
 
 # These parser-owned expressions are sometimes carried as lightweight tagged
@@ -1023,6 +1056,14 @@ def build_source_program(
         return any(same_guard(source_guard, entry.guard)
                    for source_guard in source_arm_path_guards.get(entry.arm_id, ()))
 
+    def canonical_arm_path(
+        path: tuple[SourceArmPathEntry, ...],
+    ) -> tuple[SourceArmPathEntry, ...]:
+        """Compare parser paths using each arm's source-event guard context."""
+        return tuple(SourceArmPathEntry(
+            entry.arm_id, source_arm_guards.get(entry.arm_id, entry.guard))
+            for entry in path)
+
     def native_expression_value(
         value: object, guard: GuardID, structural_path: tuple[str | int, ...],
         arm_path: tuple[SourceArmPathEntry, ...],
@@ -1058,7 +1099,7 @@ def build_source_program(
                         id(token): index for index, token in enumerate(source_tokens)}
 
                     def source_start(candidate: GuardedNativeExpressionSlot) -> int:
-                        if (candidate.outer_arm_path != arm_path
+                        if (canonical_arm_path(candidate.outer_arm_path) != arm_path
                                 or proof_arena.equivalent(candidate.outer_guard, guard)
                                 is not Proof.YES
                                 or proof_arena.equivalent(candidate.slot.active_guard, guard)
@@ -1111,7 +1152,7 @@ def build_source_program(
         if len(matches) != 1:
             raise ValueError("native expression projection has multiple exact field slots")
         slot = matches[0]
-        if slot.outer_arm_path != arm_path:
+        if canonical_arm_path(slot.outer_arm_path) != arm_path:
             raise ValueError("native expression field slot has a different inherited arm path")
         if (not same_guard(slot.outer_guard, guard)
                 or not same_guard(slot.slot.active_guard, guard)):
@@ -1152,7 +1193,7 @@ def build_source_program(
         native_slot_values[id(slot)] = projected[0]
         consumed_native_slots.append(slot)
         for descendant in serialized_descendants:
-            if descendant.outer_arm_path != arm_path:
+            if canonical_arm_path(descendant.outer_arm_path) != arm_path:
                 raise ValueError(
                     "serialized I/O expression child slot has a different arm path")
             if (proof_arena.equivalent(descendant.outer_guard, guard) is not Proof.YES
@@ -1196,7 +1237,7 @@ def build_source_program(
                 expected_value: object
                 if (field_name == "dimension"
                         or field_name == "proc_param_dims"
-                        and type(owner).__name__ == "InterfaceBlock"):
+                        and isinstance(owner, InterfaceBlock)):
                     if isinstance(slot.projected, Literal) and slot.projected.lit_type == "INTEGER":
                         expected_value = int(slot.projected.value)
                     elif isinstance(slot.projected, Identifier):
@@ -1210,7 +1251,7 @@ def build_source_program(
                     else:
                         raise ValueError(
                             "dimension native slot has no scalar compatibility value")
-                elif field_name == "message" and type(owner).__name__ == "Stop":
+                elif field_name == "message" and isinstance(owner, Stop):
                     if not isinstance(slot.projected, Literal):
                         raise ValueError("STOP message native slot is not a literal")
                     literal_type = (slot.projected.lit_type or "").upper()
@@ -1229,7 +1270,7 @@ def build_source_program(
                             quote + quote, quote)
                     else:
                         raise ValueError("STOP message slot has an unsupported literal type")
-                elif (type(owner).__name__ == "IoStatement"
+                elif (isinstance(owner, IoStatement)
                       and field_name in owner.__dataclass_fields__
                       and isinstance(slot.projected, ASTNode)):
                     expected_value = ast_node_to_dict(slot.projected)
@@ -1240,7 +1281,7 @@ def build_source_program(
                         f"native expression differs from its exact AST field {field_name}")
                 if any(consumed is guarded_slot for consumed in consumed_native_slots):
                     raise ValueError("native expression field slot was consumed more than once")
-                if guarded_slot.outer_arm_path != arm_path:
+                if canonical_arm_path(guarded_slot.outer_arm_path) != arm_path:
                     raise ValueError(
                         "native expression field slot has a different inherited arm path")
                 if (not same_guard(guarded_slot.outer_guard, guard)
@@ -1301,11 +1342,11 @@ def build_source_program(
         if any(consumed is guarded_slot for consumed in consumed_native_list_slots):
             raise ValueError("native expression-list slot was consumed more than once")
         expected_owner_field = (
-            isinstance(owner, ASTNode) and type(owner).__name__ == "ArrayRef"
+            isinstance(owner, ArrayRef)
             or type(owner) is dict and owner.get("__type__") == "MemberArrayRef")
         if field_key != "indices" or not expected_owner_field:
             raise ValueError("native expression-list slot has an unregistered owner field")
-        if guarded_slot.outer_arm_path != arm_path:
+        if canonical_arm_path(guarded_slot.outer_arm_path) != arm_path:
             raise ValueError("native expression-list slot has a different inherited arm path")
         if (not same_guard(guarded_slot.outer_guard, guard)
                 or not same_guard(slot.active_guard, guard)):
@@ -1365,7 +1406,7 @@ def build_source_program(
                 raise ValueError("AST selector owner has duplicate native selector fields")
             if any(consumed is guarded_slot for consumed in consumed_native_selector_slots):
                 raise ValueError("native type selector slot was consumed more than once")
-            if guarded_slot.outer_arm_path != arm_path:
+            if canonical_arm_path(guarded_slot.outer_arm_path) != arm_path:
                 raise ValueError("native type selector slot has a different inherited arm path")
             if (not same_guard(guarded_slot.outer_guard, guard)
                     or not same_guard(slot.active_guard, guard)):
@@ -2032,26 +2073,67 @@ def build_source_program(
             source_choice_candidates = choices.get(item.continuation_key, ())
             if not source_choice_candidates:
                 raise ValueError(f"syntax choice {item.continuation_key!r} has no token-DAG owner")
-            matches: list[tuple[SourceChoice, dict[int, int]]] = []
+            matches: list[
+                tuple[SourceChoice, dict[int, int], tuple[SourceChoice, ...]]
+            ] = []
             syntax_domain = proof_arena.or_(
                 *(alternative.guard for alternative in item.alternatives))
+
+            def projection_guards_match(left: GuardID, right: GuardID) -> bool:
+                relation = proof_arena.equivalent(left, right)
+                return (relation is Proof.YES
+                        or relation is Proof.UNKNOWN
+                        and _symbolically_equivalent_guards(
+                            proof_arena, left, right))
+
+            def projection_guard_implies(left: GuardID, right: GuardID) -> bool:
+                relation = proof_arena.implies(left, right)
+                return (relation is Proof.YES
+                        or relation is Proof.UNKNOWN
+                        and _symbolically_equivalent_guards(
+                            proof_arena, left,
+                            proof_arena.and_(left, right)))
+
+            def source_choice_signature(candidate: SourceChoice) -> tuple[object, ...]:
+                return tuple((
+                    alternative.arm_id,
+                    tuple((token.spelling, token.origin)
+                          for token in _tokens(alternative.items)),
+                ) for alternative in candidate.alternatives)
+
+            candidate_groups: dict[tuple[object, ...], list[SourceChoice]] = {}
             for candidate in source_choice_candidates:
+                candidate_guard = proof_arena.and_(guard, candidate.source_guard)
+                if proof_arena.satisfiable(candidate_guard) is Proof.NO:
+                    continue
+                if not projection_guard_implies(candidate.source_guard, guard):
+                    continue
+                candidate_groups.setdefault(
+                    source_choice_signature(candidate), []).append(candidate)
+
+            for group in candidate_groups.values():
+                representative = group[0]
+                effective_arm_guards = tuple(
+                    proof_arena.or_(*(proof_arena.and_(
+                        guard, candidate.alternatives[index].guard)
+                        for candidate in group))
+                    for index in range(len(representative.alternatives)))
+                choice_domain = proof_arena.or_(*effective_arm_guards)
+                if (proof_arena.satisfiable(syntax_domain) is Proof.NO
+                        or not projection_guards_match(
+                            choice_domain, syntax_domain)):
+                    continue
+
                 matched_alternatives: dict[int, int] = {}
                 used_source_alternatives: set[int] = set()
                 for syntax_index, syntax_alternative in enumerate(
                         item.alternatives):
-                    matching_indices: list[int] = []
-                    for index, source_alternative in enumerate(
-                            candidate.alternatives):
-                        effective_guard = proof_arena.and_(
-                            guard, source_alternative.guard)
-                        if proof_arena.satisfiable(effective_guard) is Proof.NO:
-                            continue
-                        if (effective_guard == syntax_alternative.guard
-                                or proof_arena.equivalent(
-                                    effective_guard,
-                                    syntax_alternative.guard) is Proof.YES):
-                            matching_indices.append(index)
+                    matching_indices = [
+                        index for index, effective_guard in enumerate(
+                            effective_arm_guards)
+                        if projection_guards_match(
+                            effective_guard, syntax_alternative.guard)
+                    ]
                     if len(matching_indices) != 1:
                         break
                     index = matching_indices[0]
@@ -2061,17 +2143,14 @@ def build_source_program(
                     matched_alternatives[index] = syntax_index
 
                 active_indices = {
-                    index for index, source_alternative in enumerate(
-                        candidate.alternatives)
-                    if proof_arena.satisfiable(proof_arena.and_(
-                        guard, source_alternative.guard)) is not Proof.NO
+                    index for index, effective_guard in enumerate(
+                        effective_arm_guards)
+                    if proof_arena.satisfiable(effective_guard) is not Proof.NO
                 }
                 if (len(matched_alternatives) != len(item.alternatives)
-                        or used_source_alternatives != active_indices
-                        or proof_arena.satisfiable(syntax_domain) is Proof.NO):
+                        or used_source_alternatives != active_indices):
                     continue
-                matches.append((candidate, matched_alternatives))
-
+                matches.append((representative, matched_alternatives, tuple(group)))
             if len(matches) != 1:
                 raise ValueError(
                     "guarded syntax choice has no unique exact token-DAG arm match: "
@@ -2079,8 +2158,12 @@ def build_source_program(
                     f"inherited={guard.expression_key!r}, "
                     f"syntax={[alt.guard.expression_key for alt in item.alternatives]!r}, "
                     f"candidates={len(source_choice_candidates)}")
-            source_choice, matched_alternatives = matches[0]
-            source_choice_candidates.remove(source_choice)
+            source_choice, matched_alternatives, selected_group = matches[0]
+            selected_ids = {id(candidate) for candidate in selected_group}
+            source_choice_candidates[:] = [
+                candidate for candidate in source_choice_candidates
+                if id(candidate) not in selected_ids
+            ]
             alternatives: list[SourceAlternative] = []
             for source_index, raw_alternative in enumerate(
                     source_choice.alternatives):

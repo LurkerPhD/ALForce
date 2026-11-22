@@ -158,8 +158,9 @@ def source_checkpoint_from_data(data: dict[str, Any], expected_root: type) -> An
             if value is None and type(None) in args:
                 return None
             if isinstance(value, dict):
+                union_record_type = _RECORDS.get(str(value.get("record", "")))
                 union_candidates = [candidate for candidate in args if isinstance(candidate, type)
-                              and candidate.__name__ == value.get("record")]
+                              and candidate is union_record_type]
                 if len(union_candidates) == 1:
                     return decode(value, union_candidates[0])
             else:

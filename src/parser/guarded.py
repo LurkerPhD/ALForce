@@ -18,7 +18,8 @@ from src.hir.source_model import (
     NoSourceValue, SourceAlternativeID, SourceChoice, SourceDummyArgument,
     SourceFieldValueAlternative, SourceFieldValueChoice,
     SourceMappingEntry, SourceMappingValue, SourceScalarValue, SourceSequenceValue,
-    SourceSyntaxDiagnostic, SourceSyntaxValue, SourceToken, SourceTokenDAG,
+    SourceConditionalArmEvent, SourceSyntaxDiagnostic, SourceSyntaxValue,
+    SourceToken, SourceTokenDAG,
     SourceUnitBodyPhase, source_field_value_choice_path,
     source_dummy_argument_path,
 )
@@ -33,6 +34,7 @@ from src.parser.source_cursor_adapter import _adapt_fragment
 from src.parser._expr_mixin import (
     NativeExpressionListSlot, NativeExpressionSlot, NativeTypeSelectorSlot,
 )
+from src.parser.production_values import SyntaxChoice
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,8 +217,14 @@ def parse_token_dag(
     once after all alternative continuations prove equivalent.
     """
     arena = GuardArena.from_snapshot(dag.guard_domain)
+    source_arm_guards: dict[SourceAlternativeID, GuardID] = {
+        event.payload.arm_id: event.guard
+        for source_file in dag.source_bundle.files
+        for event in source_file.events
+        if isinstance(event.payload, SourceConditionalArmEvent)
+    }
     slot_collector = _NativeSlotCollector(
-        [], [], [], _source_choice_arm_ids(dag.items))
+        [], [], [], _source_choice_arm_ids(dag.items, source_arm_guards))
     native_expression_slots = slot_collector.expression_slots
     native_type_selector_slots = slot_collector.type_selector_slots
     native_expression_list_slots = slot_collector.expression_list_slots
@@ -264,6 +272,7 @@ def parse_token_dag(
         items: tuple[object, ...], checkpoint: ParserContinuation,
         inherited_guard: GuardID,
         inherited_arm_path: tuple[SourceArmPathEntry, ...] = (),
+        terminal_file_context: bool = False,
     ) -> tuple[tuple[GuardedSyntaxItem, ...], ParserContinuation]:
         choice_index = next((index for index, item in enumerate(items)
                              if isinstance(item, SourceChoice)), None)
@@ -337,13 +346,15 @@ def parse_token_dag(
         canonical = _checkpoint_context(end_checkpoints[0])
         if any(_checkpoint_context(item) != canonical
                for item in end_checkpoints[1:]):
-            raise GuardedParseError(
-                "guarded alternatives leave different parser contexts; "
-                "no shared grammar continuation is available")
+            if suffix or not terminal_file_context:
+                raise GuardedParseError(
+                    "guarded alternatives leave different parser contexts; "
+                    "no shared grammar continuation is available")
         choice_node = GuardedSyntaxChoice(
             choice.continuation_key, tuple(alternatives))
         suffix_ast, final_checkpoint = parse_items(
-            suffix, end_checkpoints[0], inherited_guard, inherited_arm_path)
+            suffix, end_checkpoints[0], inherited_guard, inherited_arm_path,
+            terminal_file_context)
         return (*prefix_ast, choice_node, *suffix_ast), final_checkpoint
 
     if first_choice_index is not None and dummy_kind is None:
@@ -382,7 +393,7 @@ def parse_token_dag(
             and cursor_at_end.token.kind is TokenKind.EOF)
         parser_slots = tuple(getattr(native_parser, "_native_expression_slots", ()))
         native_choice_result = any(
-            type(slot.native_result.expression).__name__ == "SyntaxChoice"
+            isinstance(slot.native_result.expression, SyntaxChoice)
             for slot in parser_slots if type(slot) is NativeExpressionSlot)
         if complete_source and not native_parser.errors:
             retain_native_slots(native_parser, arena.true(), ())
@@ -541,7 +552,7 @@ def parse_token_dag(
                 tuple(native_expression_list_slots))
 
     parsed_items, _final_checkpoint = parse_items(
-        dag.items, initial_checkpoint, arena.true())
+        dag.items, initial_checkpoint, arena.true(), terminal_file_context=True)
     return GuardedSyntaxProgram(
         dag.source_id, parsed_items, dag.guard_domain,
         tuple(native_expression_slots), tuple(native_type_selector_slots),
@@ -627,11 +638,15 @@ def _parse_unit_body_dag(
     branch_guards: list[GuardID] = []
     branch_paths: list[tuple[SourceArmPathEntry, ...]] = []
     branch_diagnostics: list[NoSourceDiagnostic | SourceSyntaxDiagnostic] = []
+    branch_slot_starts: list[tuple[int, int, int]] = []
 
     for alternative in choice.alternatives:
         branch_guard = arena.and_(inherited_guard, alternative.guard)
         if arena.satisfiable(branch_guard) is Proof.NO:
             continue
+        branch_slot_starts.append((
+            len(native_expression_slots), len(native_type_selector_slots),
+            len(native_expression_list_slots)))
         branch_path = work_item.source_arm_path + (SourceArmPathEntry(
             alternative.arm_id, alternative.guard),)
         diagnostic: NoSourceDiagnostic | SourceSyntaxDiagnostic = NoSourceDiagnostic()
@@ -695,9 +710,8 @@ def _parse_unit_body_dag(
         for branch, branch_checkpoint, branch_guard, branch_path in zip(
                 branch_units, branch_checkpoints, branch_guards, branch_paths):
             branch_start_count = len(_unit_body(branch))
-            expression_start = len(native_expression_slots)
-            selector_start = len(native_type_selector_slots)
-            expression_list_start = len(native_expression_list_slots)
+            expression_start, selector_start, expression_list_start = (
+                branch_slot_starts[len(suffix_items)])
             completed, _completed_checkpoint, completed_trailing = _parse_unit_body_dag(
                 suffix, _make_unit_work_item(
                     branch_guard, deepcopy(branch), branch_checkpoint,
@@ -716,6 +730,12 @@ def _parse_unit_body_dag(
             divergent_trailing.append(completed_trailing)
     else:
         suffix_items = [() for _ in branch_units]
+        for expression_start, selector_start, expression_list_start in branch_slot_starts:
+            divergent_slot_ranges.append((
+                (expression_start, len(native_expression_slots)),
+                (selector_start, len(native_type_selector_slots)),
+                (expression_list_start, len(native_expression_list_slots)),
+            ))
 
     branch_deltas = [tuple(_unit_body(branch)[base_count:])
                      for branch in branch_units]
@@ -731,24 +751,32 @@ def _parse_unit_body_dag(
     syntax_choice = GuardedSyntaxChoice(choice.continuation_key, alternatives)
     final_unit = active
     final_unit.body = [*base_body, syntax_choice, *common_suffix]
+    canonical_trailing = divergent_trailing[0] if divergent_trailing else trailing_units
     # The syntax retains all divergent guard contexts. After the containing
     # unit closes, the next unit parser resets unit-local registries; retain a
     # branch checkpoint only as the local continuation token.
-    if divergent_trailing:
-        canonical_trailing = divergent_trailing[0]
-        if any(not _ast_sequences_equal(
-                canonical_trailing, other, source_choice_arm_ids)
-               for other in divergent_trailing[1:]):
-            raise GuardedParseError(
-                "context-divergent unit arms leave different top-level syntax "
-                "after the shared unit boundary")
-        canonical_contains = tuple(getattr(divergent_units[0], "contains", ()))
-        if any(not _ast_sequences_equal(
-                canonical_contains, tuple(getattr(unit, "contains", ())),
-                source_choice_arm_ids)
-               for unit in divergent_units[1:]):
-            raise GuardedParseError(
-                "context-divergent unit arms leave different contained-unit syntax")
+    if divergent_trailing or common_suffix:
+        if divergent_trailing:
+            canonical_trailing = divergent_trailing[0]
+            if any(not _ast_sequences_equal(
+                    canonical_trailing, other, source_choice_arm_ids)
+                   for other in divergent_trailing[1:]):
+                raise GuardedParseError(
+                    "context-divergent unit arms leave different top-level syntax "
+                    "after the shared unit boundary")
+            canonical_contains = tuple(getattr(divergent_units[0], "contains", ()))
+            if any(not _ast_sequences_equal(
+                    canonical_contains, tuple(getattr(unit, "contains", ())),
+                    source_choice_arm_ids)
+                   for unit in divergent_units[1:]):
+                raise GuardedParseError(
+                    "context-divergent unit arms leave different contained-unit syntax")
+
+        # Syntax and native slots from each arm must be rebound together when
+        # a converged suffix is represented once outside the source choice.
+        if divergent_trailing:
+            canonical_trailing = divergent_trailing[0]
+            canonical_contains = tuple(getattr(divergent_units[0], "contains", ()))
 
         # The parser has to resume a changed context separately for each arm.
         # Once those parses converge to the same AST, the common suffix,
@@ -761,8 +789,9 @@ def _parse_unit_body_dag(
         ] = []
         for branch_index, _ranges in enumerate(divergent_slot_ranges):
             branch_contains = tuple(getattr(
-                divergent_units[branch_index], "contains", ()))
-            branch_tail = divergent_trailing[branch_index]
+                divergent_units[branch_index], "contains", ())) if divergent_units else ()
+            branch_tail = (divergent_trailing[branch_index]
+                           if divergent_trailing else ())
             branch_common_suffix = (
                 branch_deltas[branch_index][-len(common_suffix):]
                 if common_suffix else ())
@@ -783,14 +812,13 @@ def _parse_unit_body_dag(
         rebound_suffix = _rebind_converged_syntax(
             common_suffix, inherited_guard, arena, source_choice_arm_ids)
         final_unit.body = [*base_body, syntax_choice, *rebound_suffix]
-        canonical_contains = cast(tuple[ASTNode, ...], _rebind_converged_syntax(
-            canonical_contains, inherited_guard, arena, source_choice_arm_ids))
-        canonical_trailing = cast(tuple[ASTNode, ...], _rebind_converged_syntax(
-            canonical_trailing, inherited_guard, arena, source_choice_arm_ids))
-        if hasattr(final_unit := active, "contains"):
-            final_unit.contains = list(canonical_contains)
-    else:
-        canonical_trailing = trailing_units
+        if divergent_trailing:
+            canonical_contains = cast(tuple[ASTNode, ...], _rebind_converged_syntax(
+                canonical_contains, inherited_guard, arena, source_choice_arm_ids))
+            canonical_trailing = cast(tuple[ASTNode, ...], _rebind_converged_syntax(
+                canonical_trailing, inherited_guard, arena, source_choice_arm_ids))
+            if hasattr(final_unit := active, "contains"):
+                final_unit.contains = list(canonical_contains)
     return final_unit, branch_checkpoints[0], canonical_trailing
 
 
@@ -949,6 +977,7 @@ def _ast_projection_contexts(
 
 def _source_choice_arm_ids(
     items: Sequence[object],
+    source_arm_guards: dict[SourceAlternativeID, GuardID],
 ) -> dict[
     tuple[str | int, ...], tuple[SourceArmPathEntry, ...]
 ]:
@@ -962,7 +991,9 @@ def _source_choice_arm_ids(
             if not isinstance(item, SourceChoice):
                 continue
             arm_entries = tuple(
-                SourceArmPathEntry(alternative.arm_id, alternative.guard)
+                SourceArmPathEntry(
+                    alternative.arm_id,
+                    source_arm_guards.get(alternative.arm_id, alternative.guard))
                 for alternative in item.alternatives
             )
             previous = choices.setdefault(item.continuation_key, arm_entries)

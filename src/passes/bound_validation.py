@@ -145,6 +145,15 @@ def validate_bound_program(
             program.entity(case.value)
 
 
+def iter_post_seal_consumer_paths(src_root: Path) -> list[Path]:
+    """Return every post-seal consumer Python module that must obey legacy isolation."""
+    paths = [src_root / "passes" / "bound_lowering.py"]
+    lowering_dir = src_root / "lowering"
+    if lowering_dir.is_dir():
+        paths.extend(sorted(lowering_dir.glob("bound_*.py")))
+    return paths
+
+
 class BoundValidationPass(Pass):
     """Validate sealed BoundProgram invariants before post-seal BoundLoweringPass."""
 
@@ -167,12 +176,7 @@ class BoundValidationPass(Pass):
         try:
             validate_bound_program(program, expected_compilation_id=builder.compilation_id)
             repo_src = Path(__file__).resolve().parents[1]
-            for rel in (
-                repo_src / "passes" / "bound_lowering.py",
-                repo_src / "lowering" / "bound_unit.py",
-                repo_src / "lowering" / "bound_stmt.py",
-                repo_src / "lowering" / "bound_expr.py",
-            ):
+            for rel in iter_post_seal_consumer_paths(repo_src):
                 if rel.is_file():
                     assert_no_legacy_post_seal_access(rel.read_text(encoding="utf-8"))
         except (MissingBoundRecord, BoundValidationError) as exc:

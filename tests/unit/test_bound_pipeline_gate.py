@@ -488,3 +488,114 @@ def test_control_constructs_semantic_rejections_and_implicit_do_var(tmp_path: Pa
     assert not res4.ok
     assert res4.diagnostics.errors()
 
+
+def test_implicit_rules_and_kind_inquiry_parameter_chains_compile(tmp_path: Path) -> None:
+    src = tmp_path / "intrinsic_kind_implicit.F90"
+    src.write_text(
+        "program m5b_kinds\n"
+        "#ifdef WIDE_IMPLICIT\n"
+        "  implicit double precision (a-b, d-h, o-z), integer(8) (i-n)\n"
+        "#else\n"
+        "  implicit real(4) (a-b, d-h, o-z), integer(4) (i-n)\n"
+        "#endif\n"
+        "  implicit character*4 (c)\n"
+        "  integer, parameter :: ik = selected_int_kind(12)\n"
+        "  integer, parameter :: rk = selected_real_kind(15, 307)\n"
+        "  integer, parameter :: ck = selected_char_kind('DEFAULT')\n"
+        "  integer, parameter :: qk = kind(1.0d0)\n"
+        "  integer, parameter :: k8 = kind(0_8)\n"
+        "  character(len=*), parameter :: tag = 'ab' // 'cde'\n"
+        "  integer, parameter :: tlen = len(tag)\n"
+        "  integer(ik), parameter :: big = 10_ik + int(2.7d0, kind=ik)\n"
+        "  real(rk), parameter :: scale = dble(tlen) + merge(1.0d0, 2.0d0, tlen == 5)\n"
+        "  ival = big\n"
+        "  aval = scale\n"
+        "  cval = 'xyzt'\n"
+        "  print *, ival, aval, cval, qk, k8, ck\n"
+        "end program m5b_kinds\n",
+        encoding="utf-8",
+    )
+    ctx, result, _ = _run_bound_pipeline(src, fail_fast=False)
+    assert result.ok, [d.message for d in result.diagnostics.errors()]
+    assert ctx.bound_program is not None
+    cpp_text = ctx._emitted[str(src)]["cpp"]
+    assert "f2c_r8" in cpp_text
+    assert "f2c_i8" in cpp_text
+    assert "f2c::fstring<4>" in cpp_text
+    assert "#ifdef WIDE_IMPLICIT" in cpp_text
+
+
+def test_character_scalar_and_complex_scalar_compile_through_bound_pipeline(tmp_path: Path) -> None:
+    src = tmp_path / "char_complex.f90"
+    src.write_text(
+        "program m5b_cc\n"
+        "  implicit none\n"
+        "  character(len=*), parameter :: pfx = 'hi'\n"
+        "  character(len=*), parameter :: msg = repeat(pfx, 2) // achar(33)\n"
+        "  integer, parameter :: mlen = len(msg)\n"
+        "  character(len=mlen) :: s1\n"
+        "  character*8 :: s2\n"
+        "  character :: s3*6, s4\n"
+        "  integer, parameter :: code_a = ichar('A')\n"
+        "  integer, parameter :: ck = kind(1.0d0)\n"
+        "  complex :: z1\n"
+        "  complex(8) :: z2\n"
+        "  double complex :: z3\n"
+        "  z1 = (1.5, -2.5)\n"
+        "  z2 = cmplx(1.0d0, 2.0d0, kind=ck)\n"
+        "  z3 = (z1 + z2) * conjg(z2)\n"
+        "  s1 = msg\n"
+        "  s2 = s1 // '!'\n"
+        "  s3 = 'abc   '\n"
+        "  s4 = 'z'\n"
+        "  select case (s4)\n"
+        "  case ('a':'y')\n"
+        "    s4 = 'L'\n"
+        "  case ('z')\n"
+        "    s4 = 'Z'\n"
+        "  case default\n"
+        "    s4 = '?'\n"
+        "  end select\n"
+        "  write(*, '(A,1X,2F8.2)') s2, aimag(z3), real(z3)\n"
+        "  print *, len_trim(s3), code_a\n"
+        "end program m5b_cc\n",
+        encoding="utf-8",
+    )
+    ctx, result, _ = _run_bound_pipeline(src, fail_fast=False)
+    assert result.ok, [d.message for d in result.diagnostics.errors()]
+    assert ctx.bound_program is not None
+    cpp_text = ctx._emitted[str(src)]["cpp"]
+    assert "f2c::fstring<5>" in cpp_text
+    assert "f2c::fstring<8>" in cpp_text
+    assert "f2c::fstring<6>" in cpp_text
+    assert "f2c_c8" in cpp_text
+    assert "f2c_c16" in cpp_text
+
+
+def test_character_complex_rejections(tmp_path: Path) -> None:
+    bad_assign = tmp_path / "bad_char_assign.f90"
+    bad_assign.write_text(
+        "program bad_ca\n"
+        "  implicit none\n"
+        "  integer :: n\n"
+        "  n = 'abc'\n"
+        "end program bad_ca\n",
+        encoding="utf-8",
+    )
+    _c1, r1, _ = _run_bound_pipeline(bad_assign, fail_fast=False)
+    assert not r1.ok
+    assert r1.diagnostics.errors()
+
+    bad_deferred = tmp_path / "bad_deferred_char.f90"
+    bad_deferred.write_text(
+        "program bad_dc\n"
+        "  implicit none\n"
+        "  character(len=:) :: s\n"
+        "end program bad_dc\n",
+        encoding="utf-8",
+    )
+    _c2, r2, _ = _run_bound_pipeline(bad_deferred, fail_fast=False)
+    assert not r2.ok
+    assert any("[R3]" in d.message for d in r2.diagnostics.errors())
+
+

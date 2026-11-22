@@ -6,6 +6,7 @@ from dataclasses import fields, is_dataclass
 import pytest
 
 import src.ast_nodes as ast_nodes
+import src.hir.source_program_builder as source_program_builder
 from src.hir.source_event_builder import build_source_event_bundle, token_dag_from_source_bundle
 from src.hir.source_model import (
     SOURCE_AST_DYNAMIC_FIELD_REGISTRY,
@@ -110,6 +111,151 @@ def test_native_constructor_syntax_uses_its_registered_source_fields(
     node = next(node for node in program.nodes
                 if node.syntax_class is syntax_class)
     assert tuple(field.field_key[0] for field in node.fields) == native_fields
+
+
+def test_repeated_projection_choices_union_distinct_opaque_guards(monkeypatch):
+    from itertools import product
+
+    from src.hir.semantic_values import GuardID
+    from src.hir.source_model import SourceChoice
+
+    source = (
+        "      PROGRAM P\n"
+        "      INTEGER V,W,U\n"
+        "#define LOCAL_SET\n"
+        "#ifdef LOCAL_SET\n"
+        "      V=42\n"
+        "#else\n"
+        "      V=7\n"
+        "#endif\n"
+        "#if OUTER_NUM > 1\n"
+        "      W=11\n"
+        "#else\n"
+        "      W=12\n"
+        "#endif\n"
+        "#if INNER_NUM > 1\n"
+        "      U=5\n"
+        "#else\n"
+        "      U=6\n"
+        "#endif\n"
+        "      END\n"
+    )
+    source_path = "/src/repeated-projection-opaque-guards.F"
+
+    bundle = build_source_event_bundle(
+        source, source_path, lambda *_: None, lambda *_: None)
+    dag = token_dag_from_source_bundle(bundle)
+    arena = GuardArena.from_snapshot(bundle.guard_domain)
+    candidates = source_program_builder._choice_index(dag.items)
+    target_key = next(key for key in candidates
+                      if "start_line=14" in repr(key))
+    signatures = {}
+    for candidate in candidates[target_key]:
+        signature = tuple((
+            alternative.arm_id,
+            tuple((token.spelling, token.origin)
+                  for token in _tokens(alternative.items)),
+        ) for alternative in candidate.alternatives)
+        signatures.setdefault(signature, []).append(candidate)
+    repeated_group = max(signatures.values(), key=len)
+    assert len(repeated_group) >= 2
+    active_group = [candidate for candidate in repeated_group
+                    if arena.satisfiable(candidate.source_guard) is not Proof.NO]
+    assert len(active_group) == 2
+
+    def opaque_predicates(guard):
+        key = guard.expression_key
+        if key[0] == "unknown":
+            return {key[1]}
+        if key[0] in ("and", "or"):
+            return set().union(*(opaque_predicates(GuardID(part))
+                                 for part in key[1:]))
+        if key[0] == "not":
+            return opaque_predicates(GuardID(key[1]))
+        return set()
+
+    assert len(set().union(*(opaque_predicates(candidate.source_guard)
+                             for candidate in active_group))) == 2
+
+    def variables(guard):
+        key = guard.expression_key
+        if key[0] in ("atom", "unknown"):
+            return {tuple(key)}
+        if key[0] in ("and", "or"):
+            return set().union(*(variables(GuardID(part))
+                                 for part in key[1:]))
+        if key[0] == "not":
+            return variables(GuardID(key[1]))
+        return set()
+
+    def evaluate(guard, assignment):
+        key = guard.expression_key
+        if key[0] == "bool":
+            return bool(key[1])
+        if key[0] in ("atom", "unknown"):
+            return assignment[tuple(key)]
+        if key[0] == "not":
+            return not evaluate(GuardID(key[1]), assignment)
+        if key[0] == "and":
+            return all(evaluate(GuardID(part), assignment)
+                       for part in key[1:])
+        if key[0] == "or":
+            return any(evaluate(GuardID(part), assignment)
+                       for part in key[1:])
+        raise AssertionError(f"unexpected guard expression {key!r}")
+
+    helper_outcomes = []
+    original_equivalence = source_program_builder._symbolically_equivalent_guards
+
+    def observe_equivalence(arena, left, right):
+        result = original_equivalence(arena, left, right)
+        variables_for_pair = sorted(variables(left) | variables(right),
+                                    key=repr)
+        truth_table_result = all(
+            evaluate(left, dict(zip(variables_for_pair, values)))
+            == evaluate(right, dict(zip(variables_for_pair, values)))
+            for values in product((False, True), repeat=len(variables_for_pair)))
+        assert result is truth_table_result
+        opaque_count = sum(variable[0] == "unknown"
+                           for variable in variables_for_pair)
+        if opaque_count >= 2:
+            helper_outcomes.append(result)
+        return result
+
+    monkeypatch.setattr(source_program_builder,
+                        "_symbolically_equivalent_guards", observe_equivalence)
+    program = _parse_source(source, source_path)
+
+    assert sum(outcome is True for outcome in helper_outcomes) >= 1
+    assert sum(outcome is False for outcome in helper_outcomes) >= 1
+
+    projected_choices = []
+    pending = [program]
+    seen = set()
+    while pending:
+        value = pending.pop()
+        if id(value) in seen:
+            continue
+        seen.add(id(value))
+        if isinstance(value, SourceChoice):
+            if value.continuation_key == target_key:
+                projected_choices.append(value)
+        if is_dataclass(value):
+            pending.extend(getattr(value, field.name) for field in fields(value))
+        elif isinstance(value, (list, tuple)):
+            pending.extend(value)
+        elif isinstance(value, dict):
+            pending.extend(value.values())
+
+    assert len(projected_choices) == 1
+    projected = projected_choices[0]
+    source_arena = GuardArena.from_snapshot(program.guard_domain)
+    assert source_arena.equivalent(
+        projected.source_guard, source_arena.true()) is Proof.YES
+    union_guard = source_arena.or_(*(alternative.guard
+                                     for alternative in projected.alternatives))
+    assert source_arena.equivalent(
+        union_guard, projected.source_guard) is Proof.YES
 
 
 def test_data_repeat_count_dictionary_is_registered_source_syntax():

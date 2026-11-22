@@ -189,6 +189,54 @@ def test_top_level_guarded_choice_can_end_with_an_empty_arm():
     assert len(program.body) == 1
 
 
+def test_divergent_top_level_context_is_allowed_only_at_eof(monkeypatch):
+    from dataclasses import replace
+
+    import pytest
+
+    from src.parser.parser import FortranParser
+
+    source = (
+        "#if LEFT\n"
+        "program left\nend program left\n"
+        "#else\n"
+        "program right\nend program right\n"
+        "#endif\n"
+    )
+    original_checkpoint = FortranParser.continuation_checkpoint
+    branch_context = 0
+
+    def add_branch_local_context(parser):
+        nonlocal branch_context
+        checkpoint = original_checkpoint(parser)
+        if getattr(parser, "_production_active_guard", None) is not None:
+            branch_context += 1
+            checkpoint = replace(
+                checkpoint,
+                param_values=(*checkpoint.param_values,
+                              ("test_branch_context", branch_context)))
+        return checkpoint
+
+    monkeypatch.setattr(FortranParser, "continuation_checkpoint",
+                        add_branch_local_context)
+
+    eof_path = "/src/divergent-top-level-at-eof.F90"
+    eof_dag = token_dag_from_source_file(
+        build_source_event_file(source, eof_path))
+    parsed = parse_token_dag(eof_dag, source_path=eof_path, free_format=True)
+    assert len(parsed.items) == 1
+    assert isinstance(parsed.items[0], GuardedSyntaxChoice)
+
+    suffix_path = "/src/divergent-top-level-with-suffix.F90"
+    suffix_source = source + "subroutine shared\nend subroutine shared\n"
+    suffix_dag = token_dag_from_source_file(
+        build_source_event_file(suffix_source, suffix_path))
+    with pytest.raises(
+            GuardedParseError,
+            match="guarded alternatives leave different parser contexts"):
+        parse_token_dag(suffix_dag, source_path=suffix_path, free_format=True)
+
+
 def test_ast_serialization_accepts_guarded_choice_slots_dataclass():
     source = (
         "program sample\n"

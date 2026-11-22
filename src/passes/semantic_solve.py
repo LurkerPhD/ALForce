@@ -21,6 +21,7 @@ from src.hir.semantic_plans import BoundDeclaration, Initializer, NoInitializer,
 from src.hir.semantic_values import (
     BoundReference,
     CoverageEvidenceKind,
+    DefaultCharacterLength,
     DefaultKind,
     EntityID,
     EntityKind,
@@ -50,12 +51,15 @@ from src.hir.semantic_values import (
 from src.hir.source_model import (
     SourceChild,
     SourceChoice,
+    SourceFieldValueChoice,
     SourceLiteralKindForm,
     SourceLiteralKindSite,
     SourceLiteralKindSyntax,
+    SourceMappingValue,
     SourceNode,
     SourceNodeKind,
     SourceScalarValue,
+    SourceSequenceValue,
     SourceUnitBodyPhase,
 )
 from src.passes.infrastructure import (
@@ -128,7 +132,8 @@ def _make_intrinsic_type(category: IntrinsicCategory, kind_val: int | None) -> I
         if kind_val is not None and kind_val > 0
         else DefaultKind()
     )
-    return IntrinsicTypeExpr(category=category, kind=selector, character_length=NoCharacterLength())
+    char_len = DefaultCharacterLength() if category is IntrinsicCategory.CHARACTER else NoCharacterLength()
+    return IntrinsicTypeExpr(category=category, kind=selector, character_length=char_len)
 
 
 def _is_numeric(cat: IntrinsicCategory) -> bool:
@@ -654,6 +659,8 @@ class SemanticSolvePass(Pass):
                     texpr = _make_intrinsic_type(IntrinsicCategory.REAL, kw or 8)
                 elif lit_type == "REAL":
                     texpr = _make_intrinsic_type(IntrinsicCategory.REAL, kw)
+                elif lit_type in ("CHARACTER", "STRING"):
+                    texpr = _make_intrinsic_type(IntrinsicCategory.CHARACTER, kw)
                 else:
                     texpr = _make_intrinsic_type(IntrinsicCategory.INTEGER, kw)
                 builder.set_solved_expr(SolvedExprFact(node_id, guard, texpr, val))
@@ -715,36 +722,200 @@ class SemanticSolvePass(Pass):
                 return res_t
             return None
 
+        def solve_select_case_item(
+            scope_id: ScopeID,
+            case_item: object,
+            sel_t: IntrinsicTypeExpr | None,
+            seen_stmts: set[NodeID],
+        ) -> None:
+            if isinstance(case_item, SourceChoice):
+                for alt in case_item.alternatives:
+                    for sub in alt.items:
+                        solve_select_case_item(scope_id, sub, sel_t, seen_stmts)
+                return
+            if isinstance(case_item, SourceFieldValueChoice):
+                for val_alt in case_item.alternatives:
+                    solve_select_case_item(scope_id, val_alt.value, sel_t, seen_stmts)
+                return
+            if not isinstance(case_item, SourceSequenceValue) or len(case_item.items) < 2:
+                return
+            selectors_val, body_val = case_item.items[0], case_item.items[1]
+            sel_items = selectors_val.items if isinstance(selectors_val, SourceSequenceValue) else (selectors_val,)
+            seen_bounds: set[NodeID] = set()
+            for sel_mapping in sel_items:
+                if not isinstance(sel_mapping, SourceMappingValue):
+                    continue
+                for entry in sel_mapping.entries:
+                    if entry.key in ("low", "high") and isinstance(entry.value, SourceChild):
+                        bid = entry.value.node_id
+                        if bid in seen_bounds:
+                            continue
+                        seen_bounds.add(bid)
+                        bt = solve_expr_type(bid)
+                        if sel_t is not None and bt is not None and sel_t.category is not bt.category:
+                            _emit_conf(
+                                CellKey(bid, "R2", "select_case_bound_type"),
+                                "E_TYPE",
+                                f"SELECT CASE bound type {bt.category.value} does not match selector type {sel_t.category.value}",
+                                node_id=bid,
+                            )
+            solve_stmt_field_value(scope_id, body_val, seen_stmts)
+
+        def solve_stmt_field_value(
+            scope_id: ScopeID,
+            val: object,
+            seen_stmts: set[NodeID],
+        ) -> None:
+            if isinstance(val, SourceChild):
+                solve_stmt_node(scope_id, val.node_id, seen_stmts)
+            elif isinstance(val, SourceChoice):
+                for alt in val.alternatives:
+                    for sub in alt.items:
+                        solve_stmt_field_value(scope_id, sub, seen_stmts)
+            elif isinstance(val, SourceFieldValueChoice):
+                for val_alt in val.alternatives:
+                    solve_stmt_field_value(scope_id, val_alt.value, seen_stmts)
+            elif isinstance(val, SourceSequenceValue):
+                for seq_sub in val.items:
+                    solve_stmt_field_value(scope_id, seq_sub, seen_stmts)
+
+        def solve_stmt_node(
+            scope_id: ScopeID,
+            child_id: NodeID,
+            seen_stmts: set[NodeID],
+        ) -> None:
+            if child_id in seen_stmts or not builder.has_source_node(child_id):
+                return
+            seen_stmts.add(child_id)
+            stmt = builder.source_node(child_id)
+            st = stmt.node_id.structural_path
+            tag = str(st[1]) if len(st) > 1 else ""
+            if tag == "Assignment":
+                tgt = source_single_field(stmt, "target")
+                val = source_single_field(stmt, "value")
+                if isinstance(tgt, SourceChild) and isinstance(val, SourceChild):
+                    lt = solve_expr_type(tgt.node_id)
+                    rt = solve_expr_type(val.node_id)
+                    if lt is not None and rt is not None:
+                        ok = (
+                            (lt.category is IntrinsicCategory.LOGICAL)
+                            == (rt.category is IntrinsicCategory.LOGICAL)
+                        )
+                        if not ok:
+                            _emit_conf(
+                                CellKey(child_id, "R2", "assign_type"),
+                                "E_TYPE",
+                                "incompatible LOGICAL/numeric assignment",
+                                node_id=child_id,
+                            )
+            elif tag == "IoStatement":
+                for item in source_field(stmt, "io_list"):
+                    if isinstance(item, SourceChild):
+                        solve_expr_type(item.node_id)
+            elif tag == "IfBlock":
+                cond = source_single_field(stmt, "condition")
+                if isinstance(cond, SourceChild):
+                    ct = solve_expr_type(cond.node_id)
+                    if ct is not None and ct.category is not IntrinsicCategory.LOGICAL:
+                        _emit_conf(
+                            CellKey(child_id, "R2", "if_cond_type"),
+                            "E_TYPE",
+                            "IF condition must have LOGICAL type",
+                            node_id=child_id,
+                        )
+                for fld_name in ("then_body", "else_if_blocks", "else_body"):
+                    for item in source_field(stmt, fld_name):
+                        solve_stmt_field_value(scope_id, item, seen_stmts)
+            elif tag == "DoLoop":
+                if source_scalar_bool(stmt, "is_do_while", False):
+                    wcond = source_single_field(stmt, "while_condition")
+                    if isinstance(wcond, SourceChild):
+                        wt = solve_expr_type(wcond.node_id)
+                        if wt is not None and wt.category is not IntrinsicCategory.LOGICAL:
+                            _emit_conf(
+                                CellKey(child_id, "R2", "do_while_cond"),
+                                "E_TYPE",
+                                "DO WHILE condition must have LOGICAL type",
+                                node_id=child_id,
+                            )
+                else:
+                    loop_var = source_scalar_str(stmt, "var_name").strip().lower()
+                    if loop_var:
+                        arms = decls_by_key.get((scope_id, loop_var), ())
+                        if arms:
+                            type_gv = entity_type_gvs[arms[0].entity_id]
+                            if any(
+                                isinstance(c.value, IntrinsicTypeExpr)
+                                and c.value.category not in (IntrinsicCategory.INTEGER, IntrinsicCategory.REAL)
+                                for c in type_gv.cases
+                            ):
+                                _emit_conf(
+                                    CellKey(child_id, "R2", "do_var_type"),
+                                    "E_TYPE",
+                                    f"DO loop variable '{loop_var}' must be INTEGER or REAL",
+                                    node_id=child_id,
+                                )
+                    for bfld_name in ("start", "end", "step"):
+                        bfld = source_single_field(stmt, bfld_name)
+                        if isinstance(bfld, SourceChild):
+                            bt = solve_expr_type(bfld.node_id)
+                            if bt is not None and not _is_numeric(bt.category):
+                                _emit_conf(
+                                    CellKey(child_id, "R2", f"do_{bfld_name}_type"),
+                                    "E_TYPE",
+                                    f"DO loop {bfld_name} must be numeric",
+                                    node_id=child_id,
+                                )
+                for item in source_field(stmt, "body"):
+                    solve_stmt_field_value(scope_id, item, seen_stmts)
+            elif tag == "SelectCase":
+                expr_f = source_single_field(stmt, "expression")
+                sel_t = solve_expr_type(expr_f.node_id) if isinstance(expr_f, SourceChild) else None
+                if sel_t is not None and sel_t.category not in (
+                    IntrinsicCategory.INTEGER,
+                    IntrinsicCategory.LOGICAL,
+                    IntrinsicCategory.CHARACTER,
+                ):
+                    _emit_conf(
+                        CellKey(child_id, "R3", "select_case_type"),
+                        "E_TYPE",
+                        f"SELECT CASE expression cannot have type {sel_t.category.value}",
+                        node_id=child_id,
+                    )
+                for case_item in source_field(stmt, "cases"):
+                    solve_select_case_item(scope_id, case_item, sel_t, seen_stmts)
+                for item in source_field(stmt, "default_body"):
+                    solve_stmt_field_value(scope_id, item, seen_stmts)
+            elif tag == "ComputedGoto":
+                expr_f = source_single_field(stmt, "expression")
+                if isinstance(expr_f, SourceChild):
+                    et = solve_expr_type(expr_f.node_id)
+                    if et is not None and et.category is not IntrinsicCategory.INTEGER:
+                        _emit_conf(
+                            CellKey(child_id, "R2", "computed_goto_type"),
+                            "E_TYPE",
+                            "computed GOTO index must have INTEGER type",
+                            node_id=child_id,
+                        )
+            elif tag == "ArithmeticIf":
+                expr_f = source_single_field(stmt, "expression")
+                if isinstance(expr_f, SourceChild):
+                    et = solve_expr_type(expr_f.node_id)
+                    if et is not None and not _is_numeric(et.category):
+                        _emit_conf(
+                            CellKey(child_id, "R2", "arith_if_type"),
+                            "E_TYPE",
+                            "arithmetic IF expression must be numeric",
+                            node_id=child_id,
+                        )
+
         for unit in builder.units():
             unit_node = builder.source_node(unit.unit_node_id)
+            seen_stmts: set[NodeID] = set()
             for phase, child_id in iter_unit_body_nodes(builder, unit_node):
                 if phase not in (SourceUnitBodyPhase.EXECUTION, SourceUnitBodyPhase.GUARDED):
                     continue
-                stmt = builder.source_node(child_id)
-                st = stmt.node_id.structural_path
-                tag = str(st[1]) if len(st) > 1 else ""
-                if tag == "Assignment":
-                    tgt = source_single_field(stmt, "target")
-                    val = source_single_field(stmt, "value")
-                    if isinstance(tgt, SourceChild) and isinstance(val, SourceChild):
-                        lt = solve_expr_type(tgt.node_id)
-                        rt = solve_expr_type(val.node_id)
-                        if lt is not None and rt is not None:
-                            ok = (
-                                (lt.category is IntrinsicCategory.LOGICAL)
-                                == (rt.category is IntrinsicCategory.LOGICAL)
-                            )
-                            if not ok:
-                                _emit_conf(
-                                    CellKey(child_id, "R2", "assign_type"),
-                                    "E_TYPE",
-                                    "incompatible LOGICAL/numeric assignment",
-                                    node_id=child_id,
-                                )
-                elif tag == "IoStatement":
-                    for item in source_field(stmt, "io_list"):
-                        if isinstance(item, SourceChild):
-                            solve_expr_type(item.node_id)
+                solve_stmt_node(unit.unit_scope, child_id, seen_stmts)
 
         for domain_name in ("entities", "references", "types", "values"):
             builder.freeze_domain(domain_name, stage_name="semantic-solve", completed_pass=self.name)

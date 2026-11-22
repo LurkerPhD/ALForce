@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from src.ast_nodes import NodeType
 from src.hir.guards import GuardArena, Proof
 from src.hir.semantic_builder import (
     CellKey,
@@ -9,6 +10,8 @@ from src.hir.semantic_builder import (
     SemanticBuilder,
     StageToken,
     source_field,
+    source_scalar_bool,
+    source_scalar_int,
     source_scalar_str,
     source_single_field,
 )
@@ -16,6 +19,7 @@ from src.hir.semantic_values import EntityID, EntityKind, GuardID, NodeID
 from src.hir.source_model import (
     SourceChild,
     SourceChoice,
+    SourceFieldValueChoice,
     SourceNode,
     SourceNodeKind,
     SourceUnitBodyPhase,
@@ -28,7 +32,21 @@ from src.passes.infrastructure import (
 )
 from src.passes.scope_collect import iter_unit_body_nodes
 
-_SUPPORTED_EXEC_STATEMENTS = frozenset({"Assignment", "IoStatement", "Stop"})
+_SUPPORTED_CONSTRUCT_TAGS = frozenset({"IfBlock", "DoLoop", "SelectCase"})
+_SUPPORTED_EXEC_STATEMENTS = frozenset({
+    "Assignment",
+    "IoStatement",
+    "Stop",
+    "Goto",
+    "ComputedGoto",
+    "ArithmeticIf",
+    "Return",
+})
+_SUPPORTED_ASTNODE_TYPES = frozenset({
+    int(NodeType.CONTINUE.value),
+    int(NodeType.CYCLE.value),
+    int(NodeType.EXIT.value),
+})
 _SUPPORTED_EXPR_TAGS = frozenset({"Literal", "Identifier", "BinaryOp", "UnaryOp"})
 
 
@@ -37,7 +55,12 @@ def _collect_designators_in_node(
     node_id: NodeID,
     dc: DiagnosticCollector,
     out: list[tuple[NodeID, str]],
+    seen: set[NodeID] | None = None,
 ) -> None:
+    if seen is not None:
+        if node_id in seen:
+            return
+        seen.add(node_id)
     if not builder.has_source_node(node_id):
         return
     node = builder.source_node(node_id)
@@ -47,13 +70,20 @@ def _collect_designators_in_node(
         return
 
     if node.kind is SourceNodeKind.CONSTRUCT:
-        err = builder.mark_unsupported(
-            CellKey(node_id, "R5" if "Call" in tag else "R2", "construct"),
-            "R2",
-            f"control-flow construct '{tag or node.kind.value}' is not supported in M2",
-            node_id,
-        ).error
-        dc.error("E_UNSUP", str(err))
+        if tag not in _SUPPORTED_CONSTRUCT_TAGS:
+            err = builder.mark_unsupported(
+                CellKey(node_id, "R5" if "Call" in tag else "R2", "construct"),
+                "R2",
+                f"control-flow construct '{tag or node.kind.value}' is not supported in M2",
+                node_id,
+            ).error
+            dc.error("E_UNSUP", str(err))
+            return
+        if tag == "DoLoop":
+            loop_var = source_scalar_str(node, "var_name").strip()
+            if loop_var:
+                out.append((node_id, loop_var))
+        _walk_source_fields(builder, node, dc, out, seen)
         return
 
     if node.kind is SourceNodeKind.DESIGNATOR:
@@ -93,43 +123,67 @@ def _collect_designators_in_node(
         dc.error("E_UNSUP", str(err))
         return
 
-    if node.kind is SourceNodeKind.STATEMENT and tag not in _SUPPORTED_EXEC_STATEMENTS:
-        if "Call" in tag or tag in ("ExternalStmt", "IntrinsicStmt", "EntryStmt"):
-            family = "R5"
-        elif tag in (
-            "DataStmt",
-            "EquivalenceStmt",
-            "SaveStmt",
-            "CommonStmt",
-            "AllocateStmt",
-            "DeallocateStmt",
-            "NullifyStmt",
-            "PointerAssignment",
+    if node.kind is SourceNodeKind.STATEMENT:
+        if tag == "ASTNode" and source_scalar_int(node, "node_type", -1) in _SUPPORTED_ASTNODE_TYPES:
+            return
+        if tag == "Goto" and source_scalar_bool(node, "is_assigned", False):
+            err = builder.mark_unsupported(
+                CellKey(node_id, "R3", "stmt"),
+                "R3",
+                "assigned GOTO is not supported in M5.a",
+                node_id,
+            ).error
+            dc.error("E_UNSUP", str(err))
+            return
+        if tag == "Return" and (
+            source_scalar_int(node, "alternate_index", 0) != 0
+            or source_scalar_str(node, "alternate_var").strip()
         ):
-            family = "R3"
-        elif tag in (
-            "FormatStmt",
-            "NamelistStmt",
-            "OpenStmt",
-            "CloseStmt",
-            "InquireStmt",
-            "RewindStmt",
-            "BackspaceStmt",
-            "EndfileStmt",
-        ):
-            family = "R7"
-        else:
-            family = "R2"
-        err = builder.mark_unsupported(
-            CellKey(node_id, family, "stmt"),
-            family,
-            f"statement '{tag or node.kind.value}' is not supported in M2",
-            node_id,
-        ).error
-        dc.error("E_UNSUP", str(err))
-        return
+            err = builder.mark_unsupported(
+                CellKey(node_id, "R5", "stmt"),
+                "R5",
+                "alternate RETURN is not supported in M5.a",
+                node_id,
+            ).error
+            dc.error("E_UNSUP", str(err))
+            return
+        if tag not in _SUPPORTED_EXEC_STATEMENTS:
+            if "Call" in tag or tag in ("ExternalStmt", "IntrinsicStmt", "EntryStmt"):
+                family = "R5"
+            elif tag in (
+                "DataStmt",
+                "EquivalenceStmt",
+                "SaveStmt",
+                "CommonStmt",
+                "AllocateStmt",
+                "DeallocateStmt",
+                "NullifyStmt",
+                "PointerAssignment",
+            ):
+                family = "R3"
+            elif tag in (
+                "FormatStmt",
+                "NamelistStmt",
+                "OpenStmt",
+                "CloseStmt",
+                "InquireStmt",
+                "RewindStmt",
+                "BackspaceStmt",
+                "EndfileStmt",
+            ):
+                family = "R7"
+            else:
+                family = "R2"
+            err = builder.mark_unsupported(
+                CellKey(node_id, family, "stmt"),
+                family,
+                f"statement '{tag or node.kind.value}' is not supported in M2",
+                node_id,
+            ).error
+            dc.error("E_UNSUP", str(err))
+            return
 
-    _walk_source_fields(builder, node, dc, out)
+    _walk_source_fields(builder, node, dc, out, seen)
 
 
 def _walk_source_fields(
@@ -137,14 +191,22 @@ def _walk_source_fields(
     node: SourceNode,
     dc: DiagnosticCollector,
     out: list[tuple[NodeID, str]],
+    seen: set[NodeID] | None = None,
 ) -> None:
     def visit(val: object) -> None:
         if isinstance(val, SourceChild):
-            _collect_designators_in_node(builder, val.node_id, dc, out)
+            _collect_designators_in_node(builder, val.node_id, dc, out, seen)
         elif isinstance(val, SourceChoice):
             for alt in val.alternatives:
                 for sub in alt.items:
                     visit(sub)
+        elif isinstance(val, SourceFieldValueChoice):
+            for val_alt in val.alternatives:
+                visit(val_alt.value)
+        elif hasattr(val, "entries") and isinstance(getattr(val, "entries"), tuple):
+            for entry in getattr(val, "entries"):
+                if hasattr(entry, "value"):
+                    visit(getattr(entry, "value"))
         elif hasattr(val, "items") and isinstance(getattr(val, "items"), tuple):
             for sub in getattr(val, "items"):
                 visit(sub)
@@ -185,6 +247,7 @@ class ImplicitEntityPass(Pass):
         for unit in builder.units():
             unit_node = builder.source_node(unit.unit_node_id)
             designators: list[tuple[NodeID, str]] = []
+            seen_nodes: set[NodeID] = set()
             for phase, child_id in iter_unit_body_nodes(builder, unit_node):
                 if phase is SourceUnitBodyPhase.SPECIFICATION:
                     child = builder.source_node(child_id)
@@ -194,7 +257,11 @@ class ImplicitEntityPass(Pass):
                             getattr(ks, "expression"), SourceChild
                         ):
                             _collect_designators_in_node(
-                                builder, getattr(ks, "expression").node_id, dc, designators
+                                builder,
+                                getattr(ks, "expression").node_id,
+                                dc,
+                                designators,
+                                seen_nodes,
                             )
                         for var_item in source_field(child, "variables"):
                             if isinstance(var_item, SourceChild):
@@ -202,13 +269,13 @@ class ImplicitEntityPass(Pass):
                                 init_v = source_single_field(vnode, "initial_value")
                                 if isinstance(init_v, SourceChild):
                                     _collect_designators_in_node(
-                                        builder, init_v.node_id, dc, designators
+                                        builder, init_v.node_id, dc, designators, seen_nodes
                                     )
                     elif child.kind is not SourceNodeKind.DIRECTIVE:
-                        _collect_designators_in_node(builder, child_id, dc, designators)
+                        _collect_designators_in_node(builder, child_id, dc, designators, seen_nodes)
                     continue
                 if phase in (SourceUnitBodyPhase.EXECUTION, SourceUnitBodyPhase.GUARDED):
-                    _collect_designators_in_node(builder, child_id, dc, designators)
+                    _collect_designators_in_node(builder, child_id, dc, designators, seen_nodes)
 
             existing = builder.decl_arms_for_scope(unit.unit_scope)
             covered_explicit: dict[str, GuardID] = {

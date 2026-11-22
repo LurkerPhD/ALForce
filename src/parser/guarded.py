@@ -488,59 +488,19 @@ def parse_token_dag(
                 tuple(native_expression_slots),
                 tuple(native_type_selector_slots),
                 tuple(native_expression_list_slots))
-        if (active_unit is not None
-                and checkpoint.open_construct_stack == ("DO",)
-                and not isinstance(active_unit, (Module, Submodule))
-                and _last_unit_do_loop(active_unit) is not None):
-            parsed_unit, _do_checkpoint, trailing_units = _parse_open_do_choice(
-                dag.items[first_choice:], active_unit, checkpoint,
-                arena, source_path, free_format, arena.true(),
-                dag, retain_native_slots)
-            prefix_units = [item for item in prefix_units if item is not active_unit]
-            prefix_units.extend((parsed_unit, *trailing_units))
-            return GuardedSyntaxProgram(
-                dag.source_id, tuple(prefix_units), dag.guard_domain,
-                tuple(native_expression_slots), tuple(native_type_selector_slots),
-                tuple(native_expression_list_slots))
-        if (active_unit is not None
-                and checkpoint.open_construct_stack == ("IF",)
-                and checkpoint.if_branch_stack == ("THEN",)
-                and not isinstance(active_unit, (Module, Submodule))
-                and _last_unit_then_if(active_unit) is not None):
-            parsed_unit, _if_checkpoint, trailing_units = _parse_open_if_choice(
-                dag.items[first_choice:], active_unit, checkpoint,
-                arena, source_path, free_format, arena.true(),
-                dag, retain_native_slots)
-            prefix_units = [item for item in prefix_units if item is not active_unit]
-            prefix_units.extend((parsed_unit, *trailing_units))
-            return GuardedSyntaxProgram(
-                dag.source_id, tuple(prefix_units), dag.guard_domain,
-                tuple(native_expression_slots), tuple(native_type_selector_slots),
-                tuple(native_expression_list_slots))
-        if (active_unit is not None
-                and checkpoint.open_construct_stack == ("IF",)
-                and checkpoint.if_branch_stack == ("ELSE",)
-                and not isinstance(active_unit, (Module, Submodule))
-                and _last_unit_else_if(active_unit) is not None):
-            parsed_unit, _if_checkpoint, trailing_units = _parse_open_if_else_choice(
-                dag.items[first_choice:], active_unit, checkpoint,
-                arena, source_path, free_format, arena.true(),
-                dag, retain_native_slots)
-            prefix_units = [item for item in prefix_units if item is not active_unit]
-            prefix_units.extend((parsed_unit, *trailing_units))
-            return GuardedSyntaxProgram(
-                dag.source_id, tuple(prefix_units), dag.guard_domain,
-                tuple(native_expression_slots), tuple(native_type_selector_slots),
-                tuple(native_expression_list_slots))
-        if (active_unit is not None
-                and checkpoint.open_construct_stack == ("IF",)
-                and checkpoint.if_branch_stack == ("ELSEIF",)
-                and not isinstance(active_unit, (Module, Submodule))
-                and _last_unit_elseif_branch(active_unit) is not None):
-            parsed_unit, _if_checkpoint, trailing_units = _parse_open_if_elseif_choice(
-                dag.items[first_choice:], active_unit, checkpoint,
-                arena, source_path, free_format, arena.true(),
-                dag, retain_native_slots)
+        dispatched = _dispatch_open_construct_choice(
+            dag.items[first_choice:],
+            active_unit,
+            checkpoint,
+            arena,
+            source_path,
+            free_format,
+            arena.true(),
+            dag,
+            retain_native_slots,
+        )
+        if dispatched is not None:
+            parsed_unit, _construct_checkpoint, trailing_units = dispatched
             prefix_units = [item for item in prefix_units if item is not active_unit]
             prefix_units.extend((parsed_unit, *trailing_units))
             return GuardedSyntaxProgram(
@@ -671,6 +631,20 @@ def _parse_unit_body_dag(
             (*trailing_units[:-1], completed_last, *outer_trailing),
         )
     if current_checkpoint.open_construct_stack:
+        dispatched = _dispatch_open_construct_choice(
+            items[choice_index:],
+            active,
+            current_checkpoint,
+            arena,
+            source_path,
+            free_format,
+            inherited_guard,
+            dag,
+            retain_slots,
+            work_item.source_arm_path,
+        )
+        if dispatched is not None:
+            return dispatched
         choice = items[choice_index]
         assert isinstance(choice, SourceChoice)
         origin = _first_origin(choice)
@@ -1186,7 +1160,7 @@ def _parse_open_if_elseif_choice(
     checkpoint: ParserContinuation, arena: GuardArena,
     source_path: str, free_format: bool, inherited_guard: GuardID,
     dag: SourceTokenDAG,
-    retain_slots: Callable[[FortranParser, GuardID, tuple[SourceArmPathEntry, ...]], None],
+    retain_slots: _NativeSlotCollector,
     inherited_arm_path: tuple[SourceArmPathEntry, ...] = (),
     *, allow_open_end: bool = False,
 ) -> tuple[ParserUnitNode, ParserContinuation, tuple[ASTNode, ...]]:
@@ -1345,7 +1319,7 @@ def _parse_open_if_else_choice(
     checkpoint: ParserContinuation, arena: GuardArena,
     source_path: str, free_format: bool, inherited_guard: GuardID,
     dag: SourceTokenDAG,
-    retain_slots: Callable[[FortranParser, GuardID, tuple[SourceArmPathEntry, ...]], None],
+    retain_slots: _NativeSlotCollector,
     inherited_arm_path: tuple[SourceArmPathEntry, ...] = (),
     *, allow_open_end: bool = False,
 ) -> tuple[ParserUnitNode, ParserContinuation, tuple[ASTNode, ...]]:
@@ -1385,6 +1359,19 @@ def _parse_open_if_else_choice(
         retain_slots(parser, inherited_guard, inherited_arm_path)
         return common_unit, parser.continuation_checkpoint(), trailing
 
+    if not allow_open_end and not current.open_construct_stack:
+        return _resume_after_closed_open_construct(
+            parser,
+            common_unit,
+            items[choice_index:],
+            arena,
+            source_path,
+            free_format,
+            inherited_guard,
+            dag,
+            retain_slots,
+            inherited_arm_path,
+        )
     if (current.open_construct_stack != ("IF",)
             or current.if_branch_stack != ("ELSE",)):
         raise GuardedParseError(
@@ -1462,7 +1449,7 @@ def _parse_open_if_choice(
     checkpoint: ParserContinuation, arena: GuardArena,
     source_path: str, free_format: bool, inherited_guard: GuardID,
     dag: SourceTokenDAG,
-    retain_slots: Callable[[FortranParser, GuardID, tuple[SourceArmPathEntry, ...]], None],
+    retain_slots: _NativeSlotCollector,
     inherited_arm_path: tuple[SourceArmPathEntry, ...] = (),
     *, allow_open_end: bool = False,
 ) -> tuple[ParserUnitNode, ParserContinuation, tuple[ASTNode, ...]]:
@@ -1505,6 +1492,37 @@ def _parse_open_if_choice(
         retain_slots(parser, inherited_guard, inherited_arm_path)
         return common_unit, parser.continuation_checkpoint(), trailing
 
+    if not allow_open_end:
+        if not current.open_construct_stack:
+            return _resume_after_closed_open_construct(
+                parser,
+                common_unit,
+                items[choice_index:],
+                arena,
+                source_path,
+                free_format,
+                inherited_guard,
+                dag,
+                retain_slots,
+                inherited_arm_path,
+            )
+        if (current.open_construct_stack == ("IF",)
+                and current.if_branch_stack in (("ELSEIF",), ("ELSE",))):
+            retain_slots(parser, inherited_guard, inherited_arm_path)
+            dispatched = _dispatch_open_construct_choice(
+                items[choice_index:],
+                common_unit,
+                current,
+                arena,
+                source_path,
+                free_format,
+                inherited_guard,
+                dag,
+                retain_slots,
+                inherited_arm_path,
+            )
+            if dispatched is not None:
+                return dispatched
     if (current.open_construct_stack != ("IF",)
             or current.if_branch_stack != ("THEN",)):
         raise GuardedParseError(
@@ -1577,12 +1595,82 @@ def _parse_open_if_choice(
         inherited_arm_path, allow_open_end=allow_open_end)
 
 
+def _dispatch_open_construct_choice(
+    items: tuple[object, ...],
+    active_unit: ParserUnitNode | None,
+    checkpoint: ParserContinuation,
+    arena: GuardArena,
+    source_path: str,
+    free_format: bool,
+    inherited_guard: GuardID,
+    dag: SourceTokenDAG,
+    retain_slots: _NativeSlotCollector,
+    inherited_arm_path: tuple[SourceArmPathEntry, ...] = (),
+) -> tuple[ParserUnitNode, ParserContinuation, tuple[ASTNode, ...]] | None:
+    """Route a direct unit-body open construct continuation before a SourceChoice."""
+    if active_unit is None or isinstance(active_unit, (Module, Submodule)):
+        return None
+    if (checkpoint.open_construct_stack == ("DO",)
+            and _last_unit_do_loop(active_unit) is not None):
+        return _parse_open_do_choice(
+            items, active_unit, checkpoint, arena, source_path, free_format,
+            inherited_guard, dag, retain_slots, inherited_arm_path)
+    if checkpoint.open_construct_stack == ("IF",):
+        if (checkpoint.if_branch_stack == ("THEN",)
+                and _last_unit_then_if(active_unit) is not None):
+            return _parse_open_if_choice(
+                items, active_unit, checkpoint, arena, source_path, free_format,
+                inherited_guard, dag, retain_slots, inherited_arm_path)
+        if (checkpoint.if_branch_stack == ("ELSE",)
+                and _last_unit_else_if(active_unit) is not None):
+            return _parse_open_if_else_choice(
+                items, active_unit, checkpoint, arena, source_path, free_format,
+                inherited_guard, dag, retain_slots, inherited_arm_path)
+        if (checkpoint.if_branch_stack == ("ELSEIF",)
+                and _last_unit_elseif_branch(active_unit) is not None):
+            return _parse_open_if_elseif_choice(
+                items, active_unit, checkpoint, arena, source_path, free_format,
+                inherited_guard, dag, retain_slots, inherited_arm_path)
+    return None
+
+
+def _resume_after_closed_open_construct(
+    parser: FortranParser,
+    common_unit: ParserUnitNode,
+    remaining_items: tuple[object, ...],
+    arena: GuardArena,
+    source_path: str,
+    free_format: bool,
+    inherited_guard: GuardID,
+    dag: SourceTokenDAG,
+    retain_slots: _NativeSlotCollector,
+    inherited_arm_path: tuple[SourceArmPathEntry, ...],
+) -> tuple[ParserUnitNode, ParserContinuation, tuple[ASTNode, ...]]:
+    """Advance from a closed open-construct prefix to the next unit-body choice."""
+    if not parser._production_closed:
+        parser._parse_remaining_into_body(_unit_body(common_unit))
+    _raise_parser_diagnostics(parser, "statements following construct")
+    retain_slots(parser, inherited_guard, inherited_arm_path)
+    next_checkpoint = parser.continuation_checkpoint()
+    return _parse_unit_body_dag(
+        remaining_items,
+        _make_unit_work_item(
+            inherited_guard, common_unit, next_checkpoint, inherited_arm_path
+        ),
+        arena,
+        source_path,
+        free_format,
+        retain_slots,
+        dag,
+    )
+
+
 def _parse_open_do_choice(
     items: tuple[object, ...], unit: ParserUnitNode,
     checkpoint: ParserContinuation, arena: GuardArena,
     source_path: str, free_format: bool, inherited_guard: GuardID,
     dag: SourceTokenDAG,
-    retain_slots: Callable[[FortranParser, GuardID, tuple[SourceArmPathEntry, ...]], None],
+    retain_slots: _NativeSlotCollector,
     inherited_arm_path: tuple[SourceArmPathEntry, ...] = (),
     *, allow_open_end: bool = False,
 ) -> tuple[ParserUnitNode, ParserContinuation, tuple[ASTNode, ...]]:
@@ -1627,6 +1715,19 @@ def _parse_open_do_choice(
         retain_slots(parser, inherited_guard, inherited_arm_path)
         return common_unit, parser.continuation_checkpoint(), trailing
 
+    if not allow_open_end and not current.open_construct_stack:
+        return _resume_after_closed_open_construct(
+            parser,
+            common_unit,
+            items[choice_index:],
+            arena,
+            source_path,
+            free_format,
+            inherited_guard,
+            dag,
+            retain_slots,
+            inherited_arm_path,
+        )
     if current.open_construct_stack != ("DO",):
         raise GuardedParseError(
             "DO continuation prefix closes or changes the active construct "

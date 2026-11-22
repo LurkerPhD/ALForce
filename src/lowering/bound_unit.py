@@ -6,7 +6,6 @@ from src.cpp_ir.cpp_types import CppFundamentalType
 from src.cpp_ir.nodes import (
     CppExternBlock,
     CppFunction,
-    CppPreprocDirective,
     CppStatement,
     CppTranslationUnit,
 )
@@ -16,57 +15,15 @@ from src.hir.guards import GuardArena
 from src.hir.semantic_builder import source_scalar_str, source_single_field
 from src.hir.semantic_values import EntityID, FileID, NodeID
 from src.hir.source_model import (
-    ArmID,
-    SourceChild,
-    SourceChoice,
     SourceUnitBodyPhase,
     SourceUnitBodySyntax,
 )
 from src.lowering.bound_context import EmissionContext
-from src.lowering.bound_stmt import lower_bound_implicit_decls, lower_bound_stmt
-
-
-def _lower_body_item(
-    program: BoundProgram,
-    arena: GuardArena,
-    item: object,
-    int_width: int,
-    real_width: int,
-    emitted_entities: set[EntityID],
-    body_stmts: list[CppStatement],
-) -> None:
-    if isinstance(item, SourceChild):
-        body_stmts.extend(
-            lower_bound_stmt(
-                program,
-                arena,
-                item.node_id,
-                int_width,
-                real_width,
-                emitted_entities,
-            )
-        )
-        return
-    if isinstance(item, SourceChoice):
-        if not item.alternatives:
-            return
-        first_arm = item.alternatives[0].arm_id
-        assert isinstance(first_arm, ArmID)
-        origin = first_arm.conditional_origin
-        for alt in item.alternatives:
-            assert isinstance(alt.arm_id, ArmID)
-            body_stmts.append(CppPreprocDirective(text=program.arm_directive(alt.arm_id)))
-            for sub in alt.items:
-                _lower_body_item(
-                    program,
-                    arena,
-                    sub,
-                    int_width,
-                    real_width,
-                    emitted_entities,
-                    body_stmts,
-                )
-        body_stmts.append(CppPreprocDirective(text=program.end_directive(origin)))
+from src.lowering.bound_stmt import (
+    BoundLoweringState,
+    lower_bound_body_item,
+    lower_bound_implicit_decls,
+)
 
 
 def lower_bound_program(
@@ -95,6 +52,7 @@ def lower_bound_program(
             unit_name = source_scalar_str(unit_syntax, "name", "main").lower()
             spec_stmts: list[CppStatement] = []
             exec_stmts: list[CppStatement] = []
+            state = BoundLoweringState(unit_name=unit_name, is_function=False)
 
             body = source_single_field(unit_syntax, "unit_body")
             if isinstance(body, SourceUnitBodySyntax):
@@ -104,7 +62,7 @@ def lower_bound_program(
                         if body_item.phase is SourceUnitBodyPhase.SPECIFICATION
                         else exec_stmts
                     )
-                    _lower_body_item(
+                    lower_bound_body_item(
                         program,
                         arena,
                         body_item.child,
@@ -112,11 +70,12 @@ def lower_bound_program(
                         real_width,
                         emitted_entities,
                         target,
+                        state=state,
                     )
             else:
                 for fname, target in (("specification", spec_stmts), ("execution", exec_stmts)):
                     fld_val = source_single_field(unit_syntax, fname)
-                    _lower_body_item(
+                    lower_bound_body_item(
                         program,
                         arena,
                         fld_val,
@@ -124,6 +83,7 @@ def lower_bound_program(
                         real_width,
                         emitted_entities,
                         target,
+                        state=state,
                     )
 
             implicit_stmts = lower_bound_implicit_decls(

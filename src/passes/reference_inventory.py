@@ -14,6 +14,7 @@ from src.hir.semantic_values import NodeID, ReferenceID, ScopeID
 from src.hir.source_model import (
     SourceChild,
     SourceChoice,
+    SourceFieldValueChoice,
     SourceNode,
     SourceNodeKind,
     SourceUnitBodyPhase,
@@ -32,7 +33,12 @@ def _collect_refs_recursive(
     scope_id: ScopeID,
     node_id: NodeID,
     dc: DiagnosticCollector,
+    seen: set[NodeID] | None = None,
 ) -> None:
+    if seen is not None:
+        if node_id in seen:
+            return
+        seen.add(node_id)
     if not builder.has_source_node(node_id):
         return
     node = builder.source_node(node_id)
@@ -63,13 +69,36 @@ def _collect_refs_recursive(
         builder.associate_node_record(node_id, ref_id)
         return
 
+    if node.kind is SourceNodeKind.CONSTRUCT and tag == "DoLoop":
+        loop_var = source_scalar_str(node, "var_name").strip()
+        if loop_var:
+            ref_id = ReferenceID(owner=scope_id, node_id=node_id, field_path=("var_name",))
+            rec = CollectedRefRecord(
+                reference_id=ref_id,
+                scope_id=scope_id,
+                node_id=node_id,
+                name=loop_var.lower(),
+                guard=builder.node_guard(node_id),
+                origin=node.origin,
+                is_write=True,
+            )
+            builder.add_ref_record(rec)
+            builder.associate_node_record(node_id, ref_id)
+
     def visit(val: object) -> None:
         if isinstance(val, SourceChild):
-            _collect_refs_recursive(builder, scope_id, val.node_id, dc)
+            _collect_refs_recursive(builder, scope_id, val.node_id, dc, seen)
         elif isinstance(val, SourceChoice):
             for alt in val.alternatives:
                 for sub in alt.items:
                     visit(sub)
+        elif isinstance(val, SourceFieldValueChoice):
+            for val_alt in val.alternatives:
+                visit(val_alt.value)
+        elif hasattr(val, "entries") and isinstance(getattr(val, "entries"), tuple):
+            for entry in getattr(val, "entries"):
+                if hasattr(entry, "value"):
+                    visit(getattr(entry, "value"))
         elif hasattr(val, "items") and isinstance(getattr(val, "items"), tuple):
             for sub in getattr(val, "items"):
                 visit(sub)
@@ -100,6 +129,7 @@ class ReferenceInventoryPass(Pass):
 
         for unit in builder.units():
             unit_node: SourceNode = builder.source_node(unit.unit_node_id)
+            seen_nodes: set[NodeID] = set()
             for phase, child_id in iter_unit_body_nodes(builder, unit_node):
                 if phase is SourceUnitBodyPhase.SPECIFICATION:
                     child = builder.source_node(child_id)
@@ -113,6 +143,7 @@ class ReferenceInventoryPass(Pass):
                                 unit.unit_scope,
                                 getattr(ks, "expression").node_id,
                                 dc,
+                                seen_nodes,
                             )
                         for var_item in source_field(child, "variables"):
                             if isinstance(var_item, SourceChild):
@@ -120,11 +151,15 @@ class ReferenceInventoryPass(Pass):
                                 init_v = source_single_field(vnode, "initial_value")
                                 if isinstance(init_v, SourceChild):
                                     _collect_refs_recursive(
-                                        builder, unit.unit_scope, init_v.node_id, dc
+                                        builder,
+                                        unit.unit_scope,
+                                        init_v.node_id,
+                                        dc,
+                                        seen_nodes,
                                     )
                     continue
                 if phase in (SourceUnitBodyPhase.EXECUTION, SourceUnitBodyPhase.GUARDED):
-                    _collect_refs_recursive(builder, unit.unit_scope, child_id, dc)
+                    _collect_refs_recursive(builder, unit.unit_scope, child_id, dc, seen_nodes)
 
         ctx.reference_inventory = tuple(rec.reference_id for rec in builder.ref_records())
         if dc.has_errors:

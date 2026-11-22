@@ -35,7 +35,14 @@ from src.hir.semantic_plans import (
     ListDirectedFormat,
     LiteralFormat,
 )
-from src.hir.source_model import SourceChild, SourceNodeKind, SourceUnitBodyPhase
+from src.hir.source_model import (
+    SourceChild,
+    SourceChoice,
+    SourceFieldValueChoice,
+    SourceNodeKind,
+    SourceSequenceValue,
+    SourceUnitBodyPhase,
+)
 from src.passes.infrastructure import (
     DiagnosticCollector,
     Pass,
@@ -43,6 +50,52 @@ from src.passes.infrastructure import (
     PassResult,
 )
 from src.passes.scope_collect import iter_unit_body_nodes
+
+
+def _iter_nested_stmt_ids(builder: SemanticBuilder, item: object, out: list[NodeID]) -> None:
+    if isinstance(item, SourceChild):
+        nid = item.node_id
+        if not builder.has_source_node(nid):
+            return
+        out.append(nid)
+        node = builder.source_node(nid)
+        st = node.node_id.structural_path
+        tag = str(st[1]) if len(st) > 1 else ""
+        if tag == "IfBlock":
+            for fld_name in ("then_body", "else_if_blocks", "else_body"):
+                for sub in source_field(node, fld_name):
+                    _iter_nested_stmt_ids(builder, sub, out)
+        elif tag == "DoLoop":
+            for sub in source_field(node, "body"):
+                _iter_nested_stmt_ids(builder, sub, out)
+        elif tag == "SelectCase":
+            for case_item in source_field(node, "cases"):
+                _iter_select_case_bodies(builder, case_item, out)
+            for sub in source_field(node, "default_body"):
+                _iter_nested_stmt_ids(builder, sub, out)
+        return
+    if isinstance(item, SourceChoice):
+        for alt in item.alternatives:
+            for sub in alt.items:
+                _iter_nested_stmt_ids(builder, sub, out)
+    elif isinstance(item, SourceFieldValueChoice):
+        for val_alt in item.alternatives:
+            _iter_nested_stmt_ids(builder, val_alt.value, out)
+    elif isinstance(item, SourceSequenceValue):
+        for seq_sub in item.items:
+            _iter_nested_stmt_ids(builder, seq_sub, out)
+
+
+def _iter_select_case_bodies(builder: SemanticBuilder, item: object, out: list[NodeID]) -> None:
+    if isinstance(item, SourceChoice):
+        for alt in item.alternatives:
+            for sub in alt.items:
+                _iter_select_case_bodies(builder, sub, out)
+    elif isinstance(item, SourceFieldValueChoice):
+        for val_alt in item.alternatives:
+            _iter_select_case_bodies(builder, val_alt.value, out)
+    elif isinstance(item, SourceSequenceValue) and len(item.items) >= 2:
+        _iter_nested_stmt_ids(builder, item.items[1], out)
 
 
 class OperationPlanPass(Pass):
@@ -125,9 +178,12 @@ class OperationPlanPass(Pass):
 
         for unit in builder.units():
             unit_node = builder.source_node(unit.unit_node_id)
-            for phase, child_id in iter_unit_body_nodes(builder, unit_node):
+            stmt_ids: list[NodeID] = []
+            for phase, top_child_id in iter_unit_body_nodes(builder, unit_node):
                 if phase not in (SourceUnitBodyPhase.EXECUTION, SourceUnitBodyPhase.GUARDED):
                     continue
+                _iter_nested_stmt_ids(builder, SourceChild(top_child_id), stmt_ids)
+            for child_id in stmt_ids:
                 stmt = builder.source_node(child_id)
                 if stmt.kind is not SourceNodeKind.IO_STATEMENT:
                     continue

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from itertools import product
 import math
 
 from src.abi.names import default_int_type_name, default_real_type_name
@@ -11,17 +12,24 @@ from src.hir.guards import GuardArena, Proof
 from src.hir.semantic_builder import (
     CollectedDeclArm,
     SemanticBuilder,
+    source_array_subscripts,
     source_field,
+    source_implied_do_parts,
+    source_scalar_bool,
+    source_scalar_int,
     source_scalar_str,
     source_single_field,
     source_substring_parts,
 )
+from src.hir.semantic_plans import NoShape, ShapeSpec
 from src.hir.semantic_values import (
+    ConstArrayValue,
     DefaultCharacterLength,
     DefaultKind,
     EntityID,
     ExplicitCharacterLength,
     ExplicitKind,
+    GuardedValue,
     GuardID,
     IntegerLiteral,
     IntrinsicCategory,
@@ -29,10 +37,13 @@ from src.hir.semantic_values import (
     NoCharacterLength,
     NodeID,
     OriginID,
+    ScalarConstValue,
     ScopeID,
+    SemanticConstValue,
 )
 from src.hir.source_model import (
     ActualKeywordToken,
+    NoSourceValue,
     SourceActual,
     SourceChild,
     SourceChoice,
@@ -45,8 +56,13 @@ from src.hir.source_model import (
     SourceNodeKind,
     SourceScalarValue,
     SourceSequenceValue,
+    SourceTypeSelectorSyntax,
 )
-from src.intrinsics import intrinsic_module_kind
+from src.intrinsics import (
+    ARRAY_TRANSFORM_DUMMY_NAMES,
+    KEYWORD_DUMMY_ORDER,
+    intrinsic_module_kind,
+)
 from src.kind_defaults import (
     KIND_CHARACTER,
     KIND_DOUBLE,
@@ -54,6 +70,25 @@ from src.kind_defaults import (
     select_kind_from_precision,
 )
 from src.param_expr import _MODEL_BY_TYPE
+from src.passes.solve_array_const import (
+    MAX_CONST_ARRAY_ELEMENTS,
+    apply_binary_semantic_const,
+    apply_unary_semantic_const,
+    coerce_scalar_to_type,
+    default_scalar_for_type,
+    eval_const_array_subscript,
+    eval_cshift_const,
+    eval_dot_product_const,
+    eval_eoshift_const,
+    eval_matmul_const,
+    eval_merge_const,
+    eval_pack_const,
+    eval_reduction_const,
+    eval_reshape_const,
+    eval_spread_const,
+    eval_transpose_const,
+    eval_unpack_const,
+)
 from src.type_mapping import character_literal_payload
 
 ALLOWED_KINDS: dict[IntrinsicCategory, frozenset[int]] = {
@@ -64,7 +99,8 @@ ALLOWED_KINDS: dict[IntrinsicCategory, frozenset[int]] = {
     IntrinsicCategory.CHARACTER: frozenset({KIND_CHARACTER, 4}),
 }
 
-CONST_VALUE = int | float | bool | str | complex
+CONST_VALUE = SemanticConstValue
+SCALAR_VALUE = ScalarConstValue
 
 
 def collect_node_ref_names(
@@ -72,32 +108,82 @@ def collect_node_ref_names(
     node_id: NodeID,
     out: set[str],
     seen: set[NodeID] | None = None,
+    *,
+    local_vars: frozenset[str] = frozenset(),
+    in_array_ctor: bool = False,
 ) -> None:
     """Collect all identifier and named-kind names referenced under *node_id*."""
     if seen is None:
         seen = set()
-    if node_id in seen or not builder.has_source_node(node_id):
+    if (not local_vars and not in_array_ctor and node_id in seen) or not builder.has_source_node(node_id):
         return
-    seen.add(node_id)
+    if not local_vars and not in_array_ctor:
+        seen.add(node_id)
     node = builder.source_node(node_id)
+    st = node.node_id.structural_path
+    tag = str(st[1]) if len(st) > 1 else ""
+
+    if tag == "ArrayConstructor":
+        for fld in node.fields:
+            for item in fld.items:
+                if isinstance(item, SourceChild):
+                    collect_node_ref_names(
+                        builder, item.node_id, out, seen, local_vars=local_vars, in_array_ctor=True
+                    )
+                elif isinstance(item, SourceSequenceValue):
+                    for sub in item.items:
+                        if isinstance(sub, SourceChild):
+                            collect_node_ref_names(
+                                builder, sub.node_id, out, seen, local_vars=local_vars, in_array_ctor=True
+                            )
+        return
+
+    if tag == "ImpliedDo":
+        ido = source_implied_do_parts(node)
+        if ido is not None:
+            var_name, body_id, start_id, end_id, step_id = ido
+            for cid in (start_id, end_id, step_id):
+                if cid is not None:
+                    collect_node_ref_names(
+                        builder, cid, out, seen, local_vars=local_vars, in_array_ctor=False
+                    )
+            next_locals = (local_vars | {var_name.lower()}) if in_array_ctor else local_vars
+            collect_node_ref_names(
+                builder, body_id, out, seen, local_vars=next_locals, in_array_ctor=in_array_ctor
+            )
+            return
+
     if node.kind is SourceNodeKind.DESIGNATOR:
-        name = source_scalar_str(node, "name") or source_scalar_str(node, "base_name")
-        if name:
-            out.add(name.strip().lower())
+        raw_desig = source_scalar_str(node, "name") or source_scalar_str(node, "base_name")
+        low_desig = raw_desig.strip().lower()
+        if low_desig and low_desig not in local_vars:
+            out.add(low_desig)
+    elif tag == "FunctionCall":
+        raw_fn = source_scalar_str(node, "name") or source_scalar_str(node, "base_name")
+        low_fn = raw_fn.strip().lower()
+        if low_fn and low_fn not in local_vars:
+            out.add(low_fn)
 
     def visit_val(val: object) -> None:
         if isinstance(val, SourceChild):
-            collect_node_ref_names(builder, val.node_id, out, seen)
+            collect_node_ref_names(
+                builder, val.node_id, out, seen, local_vars=local_vars, in_array_ctor=False
+            )
         elif isinstance(val, SourceActual):
             visit_val(val.value)
         elif hasattr(val, "expression_node") and isinstance(getattr(val, "expression_node"), NodeID):
-            collect_node_ref_names(builder, getattr(val, "expression_node"), out, seen)
+            collect_node_ref_names(
+                builder, getattr(val, "expression_node"), out, seen,
+                local_vars=local_vars, in_array_ctor=False,
+            )
         elif isinstance(val, SourceLiteralKindSyntax):
             if (
                 val.form is SourceLiteralKindForm.NAMED
                 and isinstance(val.name, SourceNameSyntax)
             ):
-                out.add(val.name.spelling.strip().lower())
+                klow = val.name.spelling.strip().lower()
+                if klow not in local_vars:
+                    out.add(klow)
         elif isinstance(val, SourceChoice):
             for alt in val.alternatives:
                 for sub in alt.items:
@@ -120,7 +206,7 @@ def collect_node_ref_names(
             visit_val(item)
 
 
-def eval_literal_value(node: SourceNode) -> tuple[CONST_VALUE | None, str]:
+def eval_literal_value(node: SourceNode) -> tuple[SCALAR_VALUE | None, str]:
     """Decode a scalar literal AST node into its Python constant value and raw lit_type."""
     val_item = source_single_field(node, "value")
     lit_type = source_scalar_str(node, "lit_type").strip().upper()
@@ -261,7 +347,7 @@ def promote_numeric(
     return make_intrinsic_type(IntrinsicCategory.INTEGER, max(lw, rw))
 
 
-def apply_unary_const(op: str, val: CONST_VALUE) -> CONST_VALUE | None:
+def apply_unary_const(op: str, val: SCALAR_VALUE) -> SCALAR_VALUE | None:
     """Evaluate a unary constant operator."""
     if op == "+":
         return +val if isinstance(val, (int, float, complex)) and not isinstance(val, bool) else None
@@ -272,7 +358,7 @@ def apply_unary_const(op: str, val: CONST_VALUE) -> CONST_VALUE | None:
     return None
 
 
-def apply_binary_const(op: str, lv: CONST_VALUE, rv: CONST_VALUE) -> CONST_VALUE | None:
+def apply_binary_const(op: str, lv: SCALAR_VALUE, rv: SCALAR_VALUE) -> SCALAR_VALUE | None:
     """Evaluate a binary constant operator including Fortran integer division and string ops."""
     if op == "//":
         if isinstance(lv, str) and isinstance(rv, str):
@@ -413,9 +499,9 @@ def bind_intrinsic_args(
 def unique_const_if_covered(
     arena: GuardArena,
     domain: GuardID,
-    cases: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]],
+    cases: Sequence[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]],
 ) -> CONST_VALUE | None:
-    """Return the scalar constant iff *cases* cover *domain* with a single unique value."""
+    """Return the constant iff *cases* cover *domain* with a single unique value."""
     if not cases:
         return None
     covered = arena.or_(*(g for g, _v, _p in cases))
@@ -437,6 +523,9 @@ class GuardConstEvaluator:
     param_entities_by_key: Mapping[tuple[ScopeID, str], EntityID]
     int_w: int
     real_w: int
+    entity_shapes: dict[EntityID, GuardedValue[ShapeSpec | NoShape]] = field(
+        default_factory=dict
+    )
 
     def named_kind_cases(
         self, kname: str, scope_id: ScopeID, active_guard: GuardID
@@ -594,8 +683,95 @@ class GuardConstEvaluator:
             return [(inter, arm.char_len_value, (arm.origin,))]
         return [(inter, 1, (arm.origin,))]
 
+    def resolve_type_spec_under_guard(
+        self, type_spec_id: NodeID, scope_id: ScopeID, active_guard: GuardID
+    ) -> list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]]:
+        if not self.builder.has_source_node(type_spec_id):
+            return []
+        ts_node = self.builder.source_node(type_spec_id)
+        vt = (
+            source_scalar_str(ts_node, "var_type")
+            or source_scalar_str(ts_node, "category")
+        ).strip().upper()
+        if not vt:
+            return []
+        cat = intrinsic_category(vt)
+        k_val = source_scalar_int(ts_node, "kind", 0) or source_scalar_int(ts_node, "kind_value", 0)
+        k_name = source_scalar_str(ts_node, "kind_name").strip().lower()
+        k_sel = source_single_field(ts_node, "kind_selector")
+        k_cases: list[tuple[GuardID, int | None, tuple[OriginID, ...]]]
+        if vt in ("DOUBLE PRECISION", "DOUBLE COMPLEX"):
+            k_cases = [(active_guard, KIND_DOUBLE, (ts_node.origin,))]
+        elif isinstance(k_sel, SourceTypeSelectorSyntax) and isinstance(k_sel.expression, SourceChild):
+            kvals = self.eval_const_under_guard(k_sel.expression.node_id, scope_id, active_guard)
+            k_cases = [
+                (kg, kv, (*kp, ts_node.origin))
+                for kg, kv, kp in kvals
+                if isinstance(kv, int) and not isinstance(kv, bool)
+            ]
+        elif k_name:
+            k_cases = [
+                (kg, kv, (*kp, ts_node.origin))
+                for kg, kv, kp in self.named_kind_cases(k_name, scope_id, active_guard)
+            ]
+        elif k_val > 0:
+            k_cases = [(active_guard, k_val, (ts_node.origin,))]
+        else:
+            k_cases = [(active_guard, None, (ts_node.origin,))]
+
+        if cat is not IntrinsicCategory.CHARACTER:
+            return [(kg, make_intrinsic_type(cat, kw), kp) for kg, kw, kp in k_cases]
+
+        ls_field = source_single_field(ts_node, "length_selector")
+        if isinstance(ls_field, SourceTypeSelectorSyntax):
+            ls_expr = ls_field.expression
+            len_part = (
+                ls_expr.items[0]
+                if isinstance(ls_expr, SourceSequenceValue) and ls_expr.items
+                else ls_expr
+            )
+            if isinstance(len_part, SourceChild):
+                lvals = self.eval_const_under_guard(len_part.node_id, scope_id, active_guard)
+                out_ch: list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]] = []
+                for kg, kw, kp in k_cases:
+                    for lg, lv, lp in lvals:
+                        if isinstance(lv, int) and not isinstance(lv, bool):
+                            ig = self.arena.and_(kg, lg)
+                            if self.arena.satisfiable(ig) is not Proof.NO:
+                                out_ch.append((
+                                    ig,
+                                    make_intrinsic_type(cat, kw, max(0, lv)),
+                                    (*kp, *lp),
+                                ))
+                if out_ch:
+                    return out_ch
+        l_static = source_scalar_int(ts_node, "length", 0)
+        return [
+            (kg, make_intrinsic_type(cat, kw, l_static if l_static > 0 else None), kp)
+            for kg, kw, kp in k_cases
+        ]
+
+    def _entity_is_array(self, scope_id: ScopeID, low_name: str, guard: GuardID) -> bool:
+        arms = self.decls_by_key.get((scope_id, low_name), ())
+        if not arms:
+            return False
+        eid = arms[0].entity_id
+        shp = self.entity_shapes.get(eid)
+        if shp is not None:
+            return any(
+                isinstance(c.value, ShapeSpec)
+                and self.arena.satisfiable(self.arena.and_(guard, c.guard)) is not Proof.NO
+                for c in shp.cases
+            )
+        return any(bool(a.dim_specs) for a in arms)
+
     def infer_expr_type_under_guard(
-        self, node_id: NodeID, scope_id: ScopeID, active_guard: GuardID
+        self,
+        node_id: NodeID,
+        scope_id: ScopeID,
+        active_guard: GuardID,
+        *,
+        local_types: Mapping[str, IntrinsicTypeExpr] | None = None,
     ) -> list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]]:
         if self.arena.satisfiable(active_guard) is Proof.NO or not self.builder.has_source_node(node_id):
             return []
@@ -615,9 +791,13 @@ class GuardConstEvaluator:
             ]
         if tag == "Identifier":
             raw = (source_scalar_str(node, "name") or source_scalar_str(node, "base_name")).strip().lower()
+            if local_types is not None and raw in local_types:
+                return [(active_guard, local_types[raw], (node.origin,))]
             arms = self.decls_by_key.get((scope_id, raw), ())
             out_id: list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]] = []
             for arm in arms:
+                if arm.var_type in ("PARAMETER", "DIMENSION"):
+                    continue
                 cat = intrinsic_category(arm.var_type)
                 kcases = self.resolve_arm_kind_cases(arm, scope_id, active_guard)
                 if cat is IntrinsicCategory.CHARACTER:
@@ -631,10 +811,36 @@ class GuardConstEvaluator:
                     for kg, kw, kp in kcases:
                         out_id.append((kg, make_intrinsic_type(cat, kw), (*kp, node.origin)))
             return out_id
+        if tag == "ArrayConstructor":
+            ts = source_single_field(node, "type_spec")
+            if isinstance(ts, SourceChild):
+                ts_types = self.resolve_type_spec_under_guard(ts.node_id, scope_id, active_guard)
+                if ts_types:
+                    return ts_types
+            for val_item in source_field(node, "values"):
+                if isinstance(val_item, SourceChild):
+                    t_elem = self.infer_expr_type_under_guard(
+                        val_item.node_id, scope_id, active_guard, local_types=local_types
+                    )
+                    if t_elem:
+                        return t_elem
+            return []
+        if tag == "ImpliedDo":
+            ido = source_implied_do_parts(node)
+            if ido is not None:
+                var_name, body_id, _s, _e, _st = ido
+                merged_locals = dict(local_types) if local_types else {}
+                merged_locals[var_name.lower()] = make_intrinsic_type(IntrinsicCategory.INTEGER, None)
+                return self.infer_expr_type_under_guard(
+                    body_id, scope_id, active_guard, local_types=merged_locals
+                )
+            return []
         if tag == "UnaryOp":
             op_child = source_single_field(node, "operand")
             if isinstance(op_child, SourceChild):
-                return self.infer_expr_type_under_guard(op_child.node_id, scope_id, active_guard)
+                return self.infer_expr_type_under_guard(
+                    op_child.node_id, scope_id, active_guard, local_types=local_types
+                )
             return []
         if tag == "BinaryOp":
             op = source_scalar_str(node, "op").strip().upper()
@@ -642,8 +848,8 @@ class GuardConstEvaluator:
             rc = source_single_field(node, "right")
             if not (isinstance(lc, SourceChild) and isinstance(rc, SourceChild)):
                 return []
-            lts = self.infer_expr_type_under_guard(lc.node_id, scope_id, active_guard)
-            rts = self.infer_expr_type_under_guard(rc.node_id, scope_id, active_guard)
+            lts = self.infer_expr_type_under_guard(lc.node_id, scope_id, active_guard, local_types=local_types)
+            rts = self.infer_expr_type_under_guard(rc.node_id, scope_id, active_guard, local_types=local_types)
             out_bt: list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]] = []
             for lg, lt, lp in lts:
                 for rg, rt, rp in rts:
@@ -667,6 +873,25 @@ class GuardConstEvaluator:
                     if res_t is not None:
                         out_bt.append((ig, res_t, (*lp, *rp, node.origin)))
             return out_bt
+        if tag == "ArrayRef":
+            arr_parts = source_array_subscripts(node)
+            if arr_parts is not None and arr_parts[0] is not None:
+                bname = arr_parts[0].lower()
+                if self._entity_is_array(scope_id, bname, active_guard):
+                    out_arr: list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]] = []
+                    for arm in self.decls_by_key.get((scope_id, bname), ()):
+                        if arm.var_type in ("PARAMETER", "DIMENSION"):
+                            continue
+                        cat = intrinsic_category(arm.var_type)
+                        kcases = self.resolve_arm_kind_cases(arm, scope_id, active_guard)
+                        if cat is IntrinsicCategory.CHARACTER:
+                            for kg, kw, kp in kcases:
+                                for lg, lw, lp in self.resolve_arm_char_len_cases(arm, scope_id, kg):
+                                    out_arr.append((lg, make_intrinsic_type(cat, kw, lw), (*kp, *lp, node.origin)))
+                        else:
+                            for kg, kw, kp in kcases:
+                                out_arr.append((kg, make_intrinsic_type(cat, kw), (*kp, node.origin)))
+                    return out_arr
         sub_parts = source_substring_parts(node)
         if sub_parts is not None:
             base_name, base_target_id, lo_id, hi_id = sub_parts
@@ -674,6 +899,8 @@ class GuardConstEvaluator:
             if base_name is not None:
                 arms = self.decls_by_key.get((scope_id, base_name.lower()), ())
                 for arm in arms:
+                    if arm.var_type in ("PARAMETER", "DIMENSION"):
+                        continue
                     cat = intrinsic_category(arm.var_type)
                     kcases = self.resolve_arm_kind_cases(arm, scope_id, active_guard)
                     if cat is IntrinsicCategory.CHARACTER:
@@ -687,7 +914,9 @@ class GuardConstEvaluator:
                         for kg, kw, kp in kcases:
                             base_cases.append((kg, make_intrinsic_type(cat, kw), (*kp, node.origin)))
             elif base_target_id is not None:
-                base_cases = self.infer_expr_type_under_guard(base_target_id, scope_id, active_guard)
+                base_cases = self.infer_expr_type_under_guard(
+                    base_target_id, scope_id, active_guard, local_types=local_types
+                )
             out_sub: list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]] = []
             for bg, bt, bprov in base_cases:
                 if bt.category is not IntrinsicCategory.CHARACTER:
@@ -734,13 +963,29 @@ class GuardConstEvaluator:
             return out_sub
         if tag == "FunctionCall":
             solved = self.builder.solved_expr(node_id)
-            if solved is not None:
+            if solved is not None and solved.type_expr is not None:
                 return [(active_guard, solved.type_expr, (node.origin,))]
-            fn_name = (
+            raw_fn = (
                 source_scalar_str(node, "name") or source_scalar_str(node, "base_name")
-            ).strip().upper()
+            ).strip()
+            low_fn = raw_fn.lower()
+            if (scope_id, low_fn) in self.decls_by_key:
+                out_fa: list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]] = []
+                for arm in self.decls_by_key[(scope_id, low_fn)]:
+                    if arm.var_type in ("PARAMETER", "DIMENSION"):
+                        continue
+                    cat = intrinsic_category(arm.var_type)
+                    for kg, kw, kp in self.resolve_arm_kind_cases(arm, scope_id, active_guard):
+                        if cat is IntrinsicCategory.CHARACTER:
+                            for lg, lw, lp in self.resolve_arm_char_len_cases(arm, scope_id, kg):
+                                out_fa.append((lg, make_intrinsic_type(cat, kw, lw), (*kp, *lp, node.origin)))
+                        else:
+                            out_fa.append((kg, make_intrinsic_type(cat, kw), (*kp, node.origin)))
+                return out_fa
             actuals = extract_call_actuals(node)
-            return self.infer_call_type_cases(fn_name, actuals, scope_id, active_guard, node.origin)
+            return self.infer_call_type_cases(
+                raw_fn.upper(), actuals, scope_id, active_guard, node.origin, local_types=local_types
+            )
         return []
 
     def infer_call_type_cases(
@@ -750,7 +995,96 @@ class GuardConstEvaluator:
         scope_id: ScopeID,
         active_guard: GuardID,
         origin: OriginID,
+        *,
+        local_types: Mapping[str, IntrinsicTypeExpr] | None = None,
     ) -> list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]]:
+        if fn_name in ("SIZE", "SHAPE", "LBOUND", "UBOUND", "COUNT", "MAXLOC", "MINLOC", "RANK"):
+            if fn_name in ("SIZE", "LBOUND", "UBOUND", "COUNT", "SHAPE"):
+                pnames = (
+                    ("array", "dim", "kind")
+                    if fn_name in ("SIZE", "LBOUND", "UBOUND")
+                    else ("mask", "dim", "kind")
+                    if fn_name == "COUNT"
+                    else ("source", "kind")
+                )
+                bound_i, _ = bind_intrinsic_args(actuals, pnames)
+                if "kind" in bound_i:
+                    kvals = self.eval_const_under_guard(bound_i["kind"], scope_id, active_guard)
+                    return [
+                        (kg, make_intrinsic_type(IntrinsicCategory.INTEGER, kv), (*kp, origin))
+                        for kg, kv, kp in kvals
+                        if isinstance(kv, int) and not isinstance(kv, bool)
+                    ]
+            return [(active_guard, make_intrinsic_type(IntrinsicCategory.INTEGER, None), (origin,))]
+        if fn_name in ("ANY", "ALL"):
+            return [(active_guard, make_intrinsic_type(IntrinsicCategory.LOGICAL, None), (origin,))]
+        if fn_name in ("DOT_PRODUCT", "MATMUL"):
+            if len(actuals) >= 2:
+                t0s = self.infer_expr_type_under_guard(
+                    actuals[0][1], scope_id, active_guard, local_types=local_types
+                )
+                t1s = self.infer_expr_type_under_guard(
+                    actuals[1][1], scope_id, active_guard, local_types=local_types
+                )
+                out_dm: list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]] = []
+                for g0, ty0, p0 in t0s:
+                    for g1, ty1, p1 in t1s:
+                        ig = self.arena.and_(g0, g1)
+                        if self.arena.satisfiable(ig) is Proof.NO:
+                            continue
+                        if ty0.category is IntrinsicCategory.LOGICAL and ty1.category is IntrinsicCategory.LOGICAL:
+                            out_dm.append((ig, make_intrinsic_type(IntrinsicCategory.LOGICAL, None), (*p0, *p1, origin)))
+                        else:
+                            pt = promote_numeric(ty0, ty1, self.int_w, self.real_w)
+                            if pt is not None:
+                                out_dm.append((ig, pt, (*p0, *p1, origin)))
+                return out_dm
+            return []
+        if fn_name in (
+            "SUM",
+            "PRODUCT",
+            "MINVAL",
+            "MAXVAL",
+            "RESHAPE",
+            "TRANSPOSE",
+            "PACK",
+            "UNPACK",
+            "CSHIFT",
+            "EOSHIFT",
+            "SPREAD",
+        ):
+            dnames = ARRAY_TRANSFORM_DUMMY_NAMES.get(fn_name, ("array",))
+            bound_at, _ = bind_intrinsic_args(actuals, tuple(d.lower() for d in dnames))
+            key_arg = (
+                "vector"
+                if fn_name == "UNPACK"
+                else "matrix"
+                if fn_name == "TRANSPOSE"
+                else "source"
+                if fn_name in ("RESHAPE", "SPREAD")
+                else "array"
+            )
+            src_node = bound_at.get(key_arg) or (actuals[0][1] if actuals else None)
+            if src_node is not None:
+                return self.infer_expr_type_under_guard(
+                    src_node, scope_id, active_guard, local_types=local_types
+                )
+            return []
+        if fn_name in ("SQRT", "DSQRT", "CSQRT", "EXP", "DEXP", "CEXP", "LOG", "ALOG", "DLOG", "CLOG", "LOG10", "ALOG10", "DLOG10", "SIN", "DSIN", "CSIN", "COS", "DCOS", "CCOS", "TAN", "DTAN", "ASIN", "ACOS", "ATAN", "ATAN2", "SINH", "COSH", "TANH"):
+            if actuals:
+                acases = self.infer_expr_type_under_guard(
+                    actuals[0][1], scope_id, active_guard, local_types=local_types
+                )
+                return [
+                    (
+                        ag,
+                        at if at.category in (IntrinsicCategory.REAL, IntrinsicCategory.COMPLEX)
+                        else make_intrinsic_type(IntrinsicCategory.REAL, None),
+                        (*ap, origin),
+                    )
+                    for ag, at, ap in acases
+                ]
+            return [(active_guard, make_intrinsic_type(IntrinsicCategory.REAL, None), (origin,))]
         if fn_name in (
             "KIND",
             "SELECTED_INT_KIND",
@@ -952,7 +1286,9 @@ class GuardConstEvaluator:
                 cur = merged
             return cur
         if actuals:
-            return self.infer_expr_type_under_guard(actuals[0][1], scope_id, active_guard)
+            return self.infer_expr_type_under_guard(
+                actuals[0][1], scope_id, active_guard, local_types=local_types
+            )
         return []
 
     def _cross_eval(
@@ -960,12 +1296,16 @@ class GuardConstEvaluator:
         nodes: tuple[NodeID, ...],
         scope_id: ScopeID,
         active_guard: GuardID,
+        *,
+        local_env: Mapping[str, ScalarConstValue] | None = None,
     ) -> list[tuple[GuardID, tuple[CONST_VALUE, ...], tuple[OriginID, ...]]]:
         combos: list[tuple[GuardID, tuple[CONST_VALUE, ...], tuple[OriginID, ...]]] = [
             (active_guard, (), ())
         ]
         for nid in nodes:
-            vcases = self.eval_const_under_guard(nid, scope_id, active_guard)
+            vcases = self.eval_const_under_guard(
+                nid, scope_id, active_guard, local_env=local_env
+            )
             nxt: list[tuple[GuardID, tuple[CONST_VALUE, ...], tuple[OriginID, ...]]] = []
             for cg, cvals, cprov in combos:
                 for vg, vval, vprov in vcases:
@@ -977,16 +1317,401 @@ class GuardConstEvaluator:
                 break
         return combos
 
+    def _eval_entity_shape_cases(
+        self, node_id: NodeID, scope_id: ScopeID, active_guard: GuardID
+    ) -> list[tuple[GuardID, tuple[int, ...], tuple[int, ...], tuple[OriginID, ...]]]:
+        """Return (guard, shape_extents, lower_bounds, provenance) for an inquiry operand."""
+        node = self.builder.source_node(node_id)
+        st = node.node_id.structural_path
+        tag = str(st[1]) if len(st) > 1 else ""
+        if tag == "Identifier":
+            raw = (source_scalar_str(node, "name") or source_scalar_str(node, "base_name")).strip().lower()
+            arms = self.decls_by_key.get((scope_id, raw), ())
+            if arms:
+                eid = arms[0].entity_id
+                shp = self.entity_shapes.get(eid)
+                if shp is not None:
+                    out_es: list[tuple[GuardID, tuple[int, ...], tuple[int, ...], tuple[OriginID, ...]]] = []
+                    for case in shp.cases:
+                        ig = self.arena.and_(active_guard, case.guard)
+                        if self.arena.satisfiable(ig) is Proof.NO:
+                            continue
+                        if isinstance(case.value, NoShape):
+                            out_es.append((ig, (), (), (*case.provenance, node.origin)))
+                        elif isinstance(case.value, ShapeSpec):
+                            lbs = tuple(
+                                dim.lower_value.cases[0].value if dim.lower_value.cases else 1
+                                for dim in case.value.dimensions
+                            )
+                            exts = tuple(
+                                max(
+                                    0,
+                                    (dim.upper_value.cases[0].value if dim.upper_value.cases else 0)
+                                    - (dim.lower_value.cases[0].value if dim.lower_value.cases else 1)
+                                    + 1,
+                                )
+                                for dim in case.value.dimensions
+                            )
+                            eff_lbs = tuple(
+                                1 if ex == 0 else lb for ex, lb in zip(exts, lbs)
+                            )
+                            out_es.append((ig, exts, eff_lbs, (*case.provenance, node.origin)))
+                    if out_es:
+                        return out_es
+        folded = self.eval_const_under_guard(node_id, scope_id, active_guard)
+        out_f: list[tuple[GuardID, tuple[int, ...], tuple[int, ...], tuple[OriginID, ...]]] = []
+        for fg, fv, fp in folded:
+            if isinstance(fv, ConstArrayValue):
+                out_f.append((fg, fv.shape, (1,) * len(fv.shape), (*fp, node.origin)))
+            else:
+                out_f.append((fg, (), (), (*fp, node.origin)))
+        return out_f
+
+    def _eval_elemental_call(
+        self,
+        fn_name: str,
+        node: SourceNode,
+        actuals: list[tuple[str | None, NodeID]],
+        scope_id: ScopeID,
+        active_guard: GuardID,
+        local_env: Mapping[str, ScalarConstValue] | None,
+    ) -> list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]]:
+        """Lift a scalar intrinsic call element-wise when any operand is a ConstArrayValue."""
+        arg_nodes = tuple(nid for _kw, nid in actuals)
+        if not arg_nodes:
+            return []
+        combos = self._cross_eval(arg_nodes, scope_id, active_guard, local_env=local_env)
+        if not any(isinstance(v, ConstArrayValue) for _g, vals, _p in combos for v in vals):
+            return []
+        out_el: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
+        for cg, vals, cp in combos:
+            arrays = [v for v in vals if isinstance(v, ConstArrayValue)]
+            if not arrays:
+                continue
+            ref_shape = arrays[0].shape
+            if any(a.shape != ref_shape for a in arrays):
+                continue
+            total = len(arrays[0].elements)
+            res_elems: list[ScalarConstValue] = []
+            failed = False
+            for elem_i in range(total):
+                s_vals = tuple(
+                    v.elements[elem_i] if isinstance(v, ConstArrayValue) else v
+                    for v in vals
+                )
+                s_res = self._eval_scalar_intrinsic_vals(
+                    fn_name, s_vals, node, actuals, scope_id, cg
+                )
+                if s_res is None:
+                    failed = True
+                    break
+                res_elems.append(s_res)
+            if not failed:
+                out_el.append((
+                    cg,
+                    ConstArrayValue(
+                        shape=ref_shape,
+                        elements=tuple(res_elems),
+                        lower_bounds=(1,) * len(ref_shape),
+                    ),
+                    (*cp, node.origin),
+                ))
+        return out_el
+
+    def _eval_scalar_intrinsic_vals(
+        self,
+        fn_name: str,
+        vals: tuple[ScalarConstValue, ...],
+        node: SourceNode,
+        actuals: list[tuple[str | None, NodeID]],
+        scope_id: ScopeID,
+        active_guard: GuardID,
+    ) -> ScalarConstValue | None:
+        if fn_name in ("ABS", "IABS", "DABS", "CABS", "CDABS") and len(vals) == 1:
+            v0 = vals[0]
+            return abs(v0) if not isinstance(v0, bool) and isinstance(v0, (int, float, complex)) else None
+        if fn_name in ("INT", "IFIX", "IDINT", "REAL", "DBLE", "SNGL", "FLOAT") and vals:
+            v0 = vals[0]
+            if isinstance(v0, bool) or not isinstance(v0, (int, float, complex)):
+                return None
+            sr = v0.real if isinstance(v0, complex) else v0
+            return int(sr) if fn_name in ("INT", "IFIX", "IDINT") else float(sr)
+        if fn_name in ("SQRT", "DSQRT") and len(vals) == 1:
+            v0 = vals[0]
+            if not isinstance(v0, bool) and isinstance(v0, (int, float)) and float(v0) >= 0.0:
+                return math.sqrt(float(v0))
+            return None
+        if fn_name in ("EXP", "DEXP") and len(vals) == 1:
+            v0 = vals[0]
+            if not isinstance(v0, bool) and isinstance(v0, (int, float)):
+                return math.exp(float(v0))
+            return None
+        if fn_name in ("LOG", "ALOG", "DLOG") and len(vals) == 1:
+            v0 = vals[0]
+            if not isinstance(v0, bool) and isinstance(v0, (int, float)) and float(v0) > 0.0:
+                return math.log(float(v0))
+            return None
+        if fn_name in ("LOG10", "ALOG10", "DLOG10") and len(vals) == 1:
+            v0 = vals[0]
+            if not isinstance(v0, bool) and isinstance(v0, (int, float)) and float(v0) > 0.0:
+                return math.log10(float(v0))
+            return None
+        if fn_name in ("SIN", "DSIN", "COS", "DCOS", "TAN", "DTAN") and len(vals) == 1:
+            v0 = vals[0]
+            if not isinstance(v0, bool) and isinstance(v0, (int, float)):
+                if fn_name in ("SIN", "DSIN"):
+                    return math.sin(float(v0))
+                if fn_name in ("COS", "DCOS"):
+                    return math.cos(float(v0))
+                return math.tan(float(v0))
+            return None
+        if fn_name in ("ADJUSTL", "ADJUSTR") and len(vals) == 1:
+            v0 = vals[0]
+            if isinstance(v0, str):
+                return (
+                    v0.lstrip(" ").ljust(len(v0), " ")
+                    if fn_name == "ADJUSTL"
+                    else v0.rstrip(" ").rjust(len(v0), " ")
+                )
+            return None
+        if fn_name in ("LEN_TRIM", "TRIM") and vals:
+            v0 = vals[0]
+            if isinstance(v0, str):
+                trimmed = v0.rstrip(" ")
+                return len(trimmed) if fn_name == "LEN_TRIM" else trimmed
+            return None
+        if fn_name in ("CHAR", "ACHAR") and vals:
+            v0 = vals[0]
+            if isinstance(v0, int) and not isinstance(v0, bool) and 0 <= v0 <= 255:
+                return chr(v0)
+            return None
+        if fn_name in ("ICHAR", "IACHAR") and vals:
+            v0 = vals[0]
+            if isinstance(v0, str) and v0:
+                return ord(v0[0])
+            return None
+        if fn_name in ("FLOOR", "CEILING", "NINT", "ANINT", "DNINT") and vals:
+            v0 = vals[0]
+            if isinstance(v0, bool) or not isinstance(v0, (int, float)):
+                return None
+            x = float(v0)
+            if fn_name == "FLOOR":
+                return math.floor(x)
+            if fn_name == "CEILING":
+                return math.ceil(x)
+            n = int(x + 0.5) if x >= 0 else int(x - 0.5)
+            return float(n) if fn_name in ("ANINT", "DNINT") else n
+        if fn_name == "MOD" and len(vals) == 2:
+            lv, rv = vals[0], vals[1]
+            if isinstance(lv, bool) or isinstance(rv, bool) or rv == 0:
+                return None
+            if isinstance(lv, int) and isinstance(rv, int):
+                q = abs(lv) // abs(rv)
+                t = -q if (lv < 0) != (rv < 0) else q
+                return lv - t * rv
+            if isinstance(lv, (int, float)) and isinstance(rv, (int, float)):
+                return math.fmod(float(lv), float(rv))
+        _ = (node, actuals, scope_id, active_guard)
+        return None
+
     def _eval_intrinsic_call(
         self,
         node: SourceNode,
         scope_id: ScopeID,
         active_guard: GuardID,
+        *,
+        local_env: Mapping[str, ScalarConstValue] | None = None,
     ) -> list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]]:
         fn_name = (
             source_scalar_str(node, "name") or source_scalar_str(node, "base_name")
         ).strip().upper()
         actuals = extract_call_actuals(node)
+        if fn_name in ("SIZE", "SHAPE", "LBOUND", "UBOUND", "RANK"):
+            if fn_name == "RANK":
+                bound_rk, _ = bind_intrinsic_args(actuals, ("array",))
+                if "array" not in bound_rk:
+                    return []
+                scases = self._eval_entity_shape_cases(bound_rk["array"], scope_id, active_guard)
+                return [(sg, len(ext), (*sp, node.origin)) for sg, ext, _lb, sp in scases]
+            if fn_name == "SHAPE":
+                bound_sh, _ = bind_intrinsic_args(actuals, ("source", "kind"))
+                if "source" not in bound_sh:
+                    return []
+                scases = self._eval_entity_shape_cases(bound_sh["source"], scope_id, active_guard)
+                return [
+                    (
+                        sg,
+                        ConstArrayValue(shape=(len(ext),), elements=ext, lower_bounds=(1,)),
+                        (*sp, node.origin),
+                    )
+                    for sg, ext, _lb, sp in scases
+                ]
+            bound_iq, _ = bind_intrinsic_args(actuals, ("array", "dim", "kind"))
+            if "array" not in bound_iq:
+                return []
+            scases = self._eval_entity_shape_cases(bound_iq["array"], scope_id, active_guard)
+            out_iq: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
+            if "dim" in bound_iq:
+                dcases = self.eval_const_under_guard(
+                    bound_iq["dim"], scope_id, active_guard, local_env=local_env
+                )
+                for sg, ext, lbs, sp in scases:
+                    for dg, dv, dp in dcases:
+                        if not isinstance(dv, int) or isinstance(dv, bool):
+                            continue
+                        ig = self.arena.and_(sg, dg)
+                        if self.arena.satisfiable(ig) is Proof.NO:
+                            continue
+                        if not (1 <= dv <= len(ext)):
+                            continue
+                        di = dv - 1
+                        if fn_name == "SIZE":
+                            out_iq.append((ig, ext[di], (*sp, *dp, node.origin)))
+                        elif fn_name == "LBOUND":
+                            out_iq.append((ig, lbs[di], (*sp, *dp, node.origin)))
+                        else:
+                            ub_v = 0 if ext[di] == 0 else (lbs[di] + ext[di] - 1)
+                            out_iq.append((ig, ub_v, (*sp, *dp, node.origin)))
+                return out_iq
+            for sg, ext, lbs, sp in scases:
+                if fn_name == "SIZE":
+                    tot = 1
+                    for d in ext:
+                        tot *= d
+                    out_iq.append((sg, tot, (*sp, node.origin)))
+                elif fn_name == "LBOUND":
+                    out_iq.append((
+                        sg,
+                        ConstArrayValue(shape=(len(ext),), elements=lbs, lower_bounds=(1,)),
+                        (*sp, node.origin),
+                    ))
+                else:
+                    ubs = tuple(0 if e == 0 else (lb + e - 1) for e, lb in zip(ext, lbs))
+                    out_iq.append((
+                        sg,
+                        ConstArrayValue(shape=(len(ext),), elements=ubs, lower_bounds=(1,)),
+                        (*sp, node.origin),
+                    ))
+            return out_iq
+        if fn_name == "RESHAPE":
+            bound_r, _ = bind_intrinsic_args(actuals, ("source", "shape", "pad", "order"))
+            if "source" not in bound_r or "shape" not in bound_r:
+                return []
+            order_keys = [k for k in ("source", "shape", "pad", "order") if k in bound_r]
+            out_rs: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
+            for cg, vals, cp in self._cross_eval(
+                tuple(bound_r[k] for k in order_keys), scope_id, active_guard, local_env=local_env
+            ):
+                kmap = dict(zip(order_keys, vals))
+                sv, shv = kmap["source"], kmap["shape"]
+                pv = kmap.get("pad")
+                ov = kmap.get("order")
+                if not isinstance(sv, ConstArrayValue) or not isinstance(shv, ConstArrayValue):
+                    continue
+                if pv is not None and not isinstance(pv, ConstArrayValue):
+                    continue
+                if ov is not None and not isinstance(ov, ConstArrayValue):
+                    continue
+                rval = eval_reshape_const(sv, shv, pv, ov)
+                if rval is not None:
+                    out_rs.append((cg, rval, (*cp, node.origin)))
+            return out_rs
+        if fn_name == "TRANSPOSE":
+            bound_tr, _ = bind_intrinsic_args(actuals, ("matrix",))
+            if "matrix" not in bound_tr:
+                return []
+            return [
+                (cg, res_tr, (*cp, node.origin))
+                for cg, (mv,), cp in self._cross_eval((bound_tr["matrix"],), scope_id, active_guard, local_env=local_env)
+                if isinstance(mv, ConstArrayValue) and (res_tr := eval_transpose_const(mv)) is not None
+            ]
+        if fn_name in ("SUM", "PRODUCT", "MINVAL", "MAXVAL", "ANY", "ALL", "COUNT"):
+            kw_map = KEYWORD_DUMMY_ORDER[fn_name][0]
+            bound_red, _ = bind_intrinsic_args(actuals, kw_map)
+            arr_k = "mask" if fn_name in ("ANY", "ALL", "COUNT") else "array"
+            if arr_k not in bound_red:
+                return []
+            # Keep distinct order: array_node, optional dim, optional mask (when arr_k != 'mask')
+            eval_keys: list[str] = [arr_k]
+            if "dim" in bound_red:
+                eval_keys.append("dim")
+            if arr_k != "mask" and "mask" in bound_red:
+                eval_keys.append("mask")
+            out_red: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
+            for cg, vals, cp in self._cross_eval(
+                tuple(bound_red[k] for k in eval_keys), scope_id, active_guard, local_env=local_env
+            ):
+                red_map: dict[str, CONST_VALUE] = dict(zip(eval_keys, vals))
+                av = red_map[arr_k]
+                if not isinstance(av, ConstArrayValue):
+                    continue
+                dv_raw = red_map.get("dim")
+                dim_red_val: int | None = None
+                if dv_raw is not None:
+                    if not isinstance(dv_raw, int) or isinstance(dv_raw, bool):
+                        continue
+                    dim_red_val = dv_raw
+                mv = red_map.get("mask") if arr_k != "mask" else None
+                folded_r = eval_reduction_const(fn_name, av, dim_red_val, mv)
+                if folded_r is not None:
+                    out_red.append((cg, folded_r, (*cp, node.origin)))
+            return out_red
+        if fn_name in ("DOT_PRODUCT", "MATMUL"):
+            dnames = ("vector_a", "vector_b") if fn_name == "DOT_PRODUCT" else ("matrix_a", "matrix_b")
+            bound_dm, _ = bind_intrinsic_args(actuals, dnames)
+            if dnames[0] not in bound_dm or dnames[1] not in bound_dm:
+                return []
+            out_dm_c: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
+            for cg, (v0, v1), cp in self._cross_eval(
+                (bound_dm[dnames[0]], bound_dm[dnames[1]]), scope_id, active_guard, local_env=local_env
+            ):
+                if isinstance(v0, ConstArrayValue) and isinstance(v1, ConstArrayValue):
+                    res_dm = (
+                        eval_dot_product_const(v0, v1)
+                        if fn_name == "DOT_PRODUCT"
+                        else eval_matmul_const(v0, v1)
+                    )
+                    if res_dm is not None:
+                        out_dm_c.append((cg, res_dm, (*cp, node.origin)))
+            return out_dm_c
+        if fn_name in ("PACK", "UNPACK", "CSHIFT", "EOSHIFT", "SPREAD"):
+            pnames = tuple(d.lower() for d in ARRAY_TRANSFORM_DUMMY_NAMES.get(fn_name, ("source", "dim", "ncopies")))
+            if fn_name == "SPREAD":
+                pnames = ("source", "dim", "ncopies")
+            bound_tr2, _ = bind_intrinsic_args(actuals, pnames)
+            present_k = [k for k in pnames if k in bound_tr2]
+            out_tr2: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
+            for cg, vals, cp in self._cross_eval(
+                tuple(bound_tr2[k] for k in present_k), scope_id, active_guard, local_env=local_env
+            ):
+                tr_map: dict[str, CONST_VALUE] = dict(zip(present_k, vals))
+                res_tr2: CONST_VALUE | None = None
+                if fn_name == "PACK" and isinstance(tr_map.get("array"), ConstArrayValue) and "mask" in tr_map:
+                    vv = tr_map.get("vector")
+                    if vv is None or isinstance(vv, ConstArrayValue):
+                        res_tr2 = eval_pack_const(tr_map["array"], tr_map["mask"], vv)  # type: ignore[arg-type]
+                elif fn_name == "UNPACK" and isinstance(tr_map.get("vector"), ConstArrayValue) and isinstance(tr_map.get("mask"), ConstArrayValue) and "field" in tr_map:
+                    res_tr2 = eval_unpack_const(tr_map["vector"], tr_map["mask"], tr_map["field"])  # type: ignore[arg-type]
+                elif fn_name == "CSHIFT" and isinstance(tr_map.get("array"), ConstArrayValue) and "shift" in tr_map:
+                    dv_cs = tr_map.get("dim", 1)
+                    if isinstance(dv_cs, int) and not isinstance(dv_cs, bool):
+                        res_tr2 = eval_cshift_const(tr_map["array"], tr_map["shift"], dv_cs)  # type: ignore[arg-type]
+                elif fn_name == "EOSHIFT" and isinstance(tr_map.get("array"), ConstArrayValue) and "shift" in tr_map:
+                    arr_eo = tr_map["array"]
+                    dv_eo = tr_map.get("dim", 1)
+                    if isinstance(dv_eo, int) and not isinstance(dv_eo, bool):
+                        tcases_eo = self.infer_expr_type_under_guard(bound_tr2["array"], scope_id, cg)
+                        def_el = default_scalar_for_type(tcases_eo[0][1]) if tcases_eo else 0
+                        res_tr2 = eval_eoshift_const(
+                            arr_eo, tr_map["shift"], tr_map.get("boundary"), dv_eo, def_el  # type: ignore[arg-type]
+                        )
+                elif fn_name == "SPREAD" and "source" in tr_map and "dim" in tr_map and "ncopies" in tr_map:
+                    dm_sp, nc_sp = tr_map["dim"], tr_map["ncopies"]
+                    if isinstance(dm_sp, int) and not isinstance(dm_sp, bool) and isinstance(nc_sp, int) and not isinstance(nc_sp, bool):
+                        res_tr2 = eval_spread_const(tr_map["source"], dm_sp, nc_sp)
+                if res_tr2 is not None:
+                    out_tr2.append((cg, res_tr2, (*cp, node.origin)))
+            return out_tr2
         if fn_name == "KIND":
             if len(actuals) != 1:
                 return []
@@ -1332,17 +2057,39 @@ class GuardConstEvaluator:
                 return []
             out_mg: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
             for cg, (tv, fv, mv), cp in self._cross_eval(
-                (bound["tsource"], bound["fsource"], bound["mask"]), scope_id, active_guard
+                (bound["tsource"], bound["fsource"], bound["mask"]),
+                scope_id,
+                active_guard,
+                local_env=local_env,
             ):
-                if isinstance(mv, bool):
-                    out_mg.append((cg, tv if mv else fv, (*cp, node.origin)))
+                res_mg = eval_merge_const(tv, fv, mv)
+                if res_mg is not None:
+                    out_mg.append((cg, res_mg, (*cp, node.origin)))
             return out_mg
+        if fn_name in ("SQRT", "DSQRT", "EXP", "DEXP", "LOG", "ALOG", "DLOG", "LOG10", "ALOG10", "DLOG10", "SIN", "DSIN", "COS", "DCOS", "TAN", "DTAN"):
+            el_m = self._eval_elemental_call(fn_name, node, actuals, scope_id, active_guard, local_env)
+            if el_m:
+                return el_m
+            if len(actuals) == 1:
+                out_mth: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
+                for cg, (v0,), cp in self._cross_eval((actuals[0][1],), scope_id, active_guard, local_env=local_env):
+                    if not isinstance(v0, ConstArrayValue):
+                        r_mth = self._eval_scalar_intrinsic_vals(fn_name, (v0,), node, actuals, scope_id, cg)
+                        if r_mth is not None:
+                            out_mth.append((cg, r_mth, (*cp, node.origin)))
+                return out_mth
+            return []
+        el_lift = self._eval_elemental_call(fn_name, node, actuals, scope_id, active_guard, local_env)
+        if el_lift:
+            return el_lift
         if fn_name in ("ADJUSTL", "ADJUSTR"):
             bound, _ = bind_intrinsic_args(actuals, ("string",))
             if "string" not in bound:
                 return []
             out_adj: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
-            for cg, (sv,), cp in self._cross_eval((bound["string"],), scope_id, active_guard):
+            for cg, (sv,), cp in self._cross_eval(
+                (bound["string"],), scope_id, active_guard, local_env=local_env
+            ):
                 if isinstance(sv, str):
                     res_adj = (
                         sv.lstrip(" ").ljust(len(sv), " ")
@@ -1362,7 +2109,9 @@ class GuardConstEvaluator:
                 else (bound["string"], bound[sec_key])
             )
             out_isv: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
-            for cg, vals, cp in self._cross_eval(eval_nodes, scope_id, active_guard):
+            for cg, vals, cp in self._cross_eval(
+                eval_nodes, scope_id, active_guard, local_env=local_env
+            ):
                 sv, pv = vals[0], vals[1]
                 if not isinstance(sv, str) or not isinstance(pv, str):
                     continue
@@ -1387,8 +2136,184 @@ class GuardConstEvaluator:
             return out_isv
         return []
 
+    def _expand_ctor_item(
+        self,
+        item_id: NodeID,
+        scope_id: ScopeID,
+        active_guard: GuardID,
+        local_env: Mapping[str, ScalarConstValue] | None,
+    ) -> list[tuple[GuardID, tuple[ScalarConstValue, ...], tuple[OriginID, ...]]]:
+        if not self.builder.has_source_node(item_id):
+            return []
+        item_node = self.builder.source_node(item_id)
+        ist = item_node.node_id.structural_path
+        itag = str(ist[1]) if len(ist) > 1 else ""
+        if itag == "ImpliedDo":
+            ido = source_implied_do_parts(item_node)
+            if ido is None:
+                return []
+            var_name, body_id, start_id, end_id, step_id = ido
+            b_nodes: tuple[NodeID, ...] = (
+                (start_id, end_id, step_id) if step_id is not None else (start_id, end_id)
+            )
+            out_ido: list[tuple[GuardID, tuple[ScalarConstValue, ...], tuple[OriginID, ...]]] = []
+            for cg, bvals, cp in self._cross_eval(b_nodes, scope_id, active_guard, local_env=local_env):
+                sv, ev = bvals[0], bvals[1]
+                stv: CONST_VALUE = bvals[2] if len(bvals) == 3 else 1
+                if (
+                    isinstance(sv, bool)
+                    or isinstance(ev, bool)
+                    or isinstance(stv, bool)
+                    or not (isinstance(sv, int) and isinstance(ev, int) and isinstance(stv, int))
+                    or stv == 0
+                ):
+                    continue
+                loop_combos: list[tuple[GuardID, tuple[ScalarConstValue, ...], tuple[OriginID, ...]]] = [
+                    (cg, (), (*cp, item_node.origin))
+                ]
+                cur_idx = sv
+                low_v = var_name.lower()
+                base_env = dict(local_env) if local_env else {}
+                total_steps = 0
+                while (stv > 0 and cur_idx <= ev) or (stv < 0 and cur_idx >= ev):
+                    total_steps += 1
+                    if total_steps > MAX_CONST_ARRAY_ELEMENTS:
+                        loop_combos = []
+                        break
+                    step_env = {**base_env, low_v: cur_idx}
+                    nxt_loop: list[tuple[GuardID, tuple[ScalarConstValue, ...], tuple[OriginID, ...]]] = []
+                    for lg, l_elems, lp in loop_combos:
+                        for bg, b_elems, bp in self._expand_ctor_item(body_id, scope_id, lg, step_env):
+                            if len(l_elems) + len(b_elems) > MAX_CONST_ARRAY_ELEMENTS:
+                                continue
+                            ig = self.arena.and_(lg, bg)
+                            if self.arena.satisfiable(ig) is not Proof.NO:
+                                nxt_loop.append((ig, (*l_elems, *b_elems), (*lp, *bp)))
+                    loop_combos = nxt_loop
+                    if not loop_combos:
+                        break
+                    cur_idx += stv
+                out_ido.extend(loop_combos)
+            return out_ido
+        v_cases = self.eval_const_under_guard(item_id, scope_id, active_guard, local_env=local_env)
+        out_v: list[tuple[GuardID, tuple[ScalarConstValue, ...], tuple[OriginID, ...]]] = []
+        for vg, vv, vp in v_cases:
+            if isinstance(vv, ConstArrayValue):
+                out_v.append((vg, vv.elements, vp))
+            else:
+                out_v.append((vg, (vv,), vp))
+        return out_v
+
+    def _eval_array_element_or_section_const(
+        self,
+        base_name: str,
+        raw_specs: tuple[
+            tuple[bool, NodeID | None, NodeID | None, NodeID | None, NodeID | None], ...
+        ],
+        node_origin: OriginID,
+        scope_id: ScopeID,
+        active_guard: GuardID,
+        local_env: Mapping[str, ScalarConstValue] | None,
+    ) -> list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]]:
+        dep_eid = self.param_entities_by_key.get((scope_id, base_name.lower()))
+        if dep_eid is None:
+            return []
+        pv = self.builder.param_value(dep_eid)
+        if pv is None:
+            return []
+        out_as: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
+        for case in pv.cases:
+            ig = self.arena.and_(active_guard, case.guard)
+            if self.arena.satisfiable(ig) is Proof.NO or not isinstance(case.value, ConstArrayValue):
+                continue
+            arr = case.value
+            combo_specs: list[
+                tuple[
+                    GuardID,
+                    tuple[int | ConstArrayValue | tuple[int | None, int | None, int | None], ...],
+                    tuple[OriginID, ...],
+                ]
+            ] = [(ig, (), (*case.provenance, node_origin))]
+            for is_rng, expr_id, lo_id, hi_id, step_id in raw_specs:
+                if not is_rng:
+                    if expr_id is None:
+                        combo_specs = []
+                        break
+                    s_cases = self.eval_const_under_guard(
+                        expr_id, scope_id, ig, local_env=local_env
+                    )
+                    nxt: list[
+                        tuple[
+                            GuardID,
+                            tuple[int | ConstArrayValue | tuple[int | None, int | None, int | None], ...],
+                            tuple[OriginID, ...],
+                        ]
+                    ] = []
+                    for cg, specs_t, cp in combo_specs:
+                        for sg, sv, sp in s_cases:
+                            if isinstance(sv, ConstArrayValue) or (isinstance(sv, int) and not isinstance(sv, bool)):
+                                mg = self.arena.and_(cg, sg)
+                                if self.arena.satisfiable(mg) is not Proof.NO:
+                                    nxt.append((mg, (*specs_t, sv), (*cp, *sp)))
+                    combo_specs = nxt
+                else:
+                    lo_cases: list[tuple[GuardID, int | None, tuple[OriginID, ...]]] = (
+                        [
+                            (g, v, p)
+                            for g, v, p in self.eval_const_under_guard(lo_id, scope_id, ig, local_env=local_env)
+                            if isinstance(v, int) and not isinstance(v, bool)
+                        ]
+                        if lo_id is not None
+                        else [(ig, None, (node_origin,))]
+                    )
+                    hi_cases: list[tuple[GuardID, int | None, tuple[OriginID, ...]]] = (
+                        [
+                            (g, v, p)
+                            for g, v, p in self.eval_const_under_guard(hi_id, scope_id, ig, local_env=local_env)
+                            if isinstance(v, int) and not isinstance(v, bool)
+                        ]
+                        if hi_id is not None
+                        else [(ig, None, (node_origin,))]
+                    )
+                    st_cases: list[tuple[GuardID, int | None, tuple[OriginID, ...]]] = (
+                        [
+                            (g, v, p)
+                            for g, v, p in self.eval_const_under_guard(step_id, scope_id, ig, local_env=local_env)
+                            if isinstance(v, int) and not isinstance(v, bool)
+                        ]
+                        if step_id is not None
+                        else [(ig, None, (node_origin,))]
+                    )
+                    nxt_r: list[
+                        tuple[
+                            GuardID,
+                            tuple[int | ConstArrayValue | tuple[int | None, int | None, int | None], ...],
+                            tuple[OriginID, ...],
+                        ]
+                    ] = []
+                    for cg, specs_t, cp in combo_specs:
+                        for lg, lv, lp in lo_cases:
+                            for hg, hv, hp in hi_cases:
+                                for stg, stv, stp in st_cases:
+                                    mg = self.arena.and_(cg, lg, hg, stg)
+                                    if self.arena.satisfiable(mg) is not Proof.NO:
+                                        nxt_r.append((mg, (*specs_t, (lv, hv, stv)), (*cp, *lp, *hp, *stp)))
+                    combo_specs = nxt_r
+                if not combo_specs:
+                    break
+            for cg, resolved_specs, cp in combo_specs:
+                sub_res = eval_const_array_subscript(arr, resolved_specs)
+                if sub_res is not None:
+                    out_as.append((cg, sub_res, cp))
+        return out_as
+
     def eval_const_under_guard(
-        self, node_id: NodeID, scope_id: ScopeID, active_guard: GuardID
+        self,
+        node_id: NodeID,
+        scope_id: ScopeID,
+        active_guard: GuardID,
+        *,
+        local_env: Mapping[str, ScalarConstValue] | None = None,
     ) -> list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]]:
         """Evaluate *node_id* to guarded compile-time constant cases under *active_guard*."""
         if self.arena.satisfiable(active_guard) is Proof.NO:
@@ -1404,8 +2329,8 @@ class GuardConstEvaluator:
                 ]
                 if len(comp_nodes) != 2:
                     return []
-                rcases = self.eval_const_under_guard(comp_nodes[0], scope_id, active_guard)
-                icases = self.eval_const_under_guard(comp_nodes[1], scope_id, active_guard)
+                rcases = self.eval_const_under_guard(comp_nodes[0], scope_id, active_guard, local_env=local_env)
+                icases = self.eval_const_under_guard(comp_nodes[1], scope_id, active_guard, local_env=local_env)
                 out_cx: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
                 for rg, rv, rp in rcases:
                     for ig, iv, ip in icases:
@@ -1423,6 +2348,72 @@ class GuardConstEvaluator:
             if val is None:
                 return []
             return [(active_guard, val, (node.origin,))]
+        if tag == "ArrayConstructor":
+            ts = source_single_field(node, "type_spec")
+            ts_cases: list[tuple[GuardID, IntrinsicTypeExpr | None, tuple[OriginID, ...]]] = (
+                [
+                    (tg, tt, tp)
+                    for tg, tt, tp in self.resolve_type_spec_under_guard(ts.node_id, scope_id, active_guard)
+                ]
+                if isinstance(ts, SourceChild)
+                else [(active_guard, None, (node.origin,))]
+            )
+            combos_ac: list[tuple[GuardID, list[ScalarConstValue], tuple[OriginID, ...]]] = [
+                (active_guard, [], (node.origin,))
+            ]
+            for val_item in source_field(node, "values"):
+                if not isinstance(val_item, SourceChild):
+                    continue
+                nxt_ac: list[tuple[GuardID, list[ScalarConstValue], tuple[OriginID, ...]]] = []
+                for cg, elems, cp in combos_ac:
+                    for ig, i_elems, ip in self._expand_ctor_item(
+                        val_item.node_id, scope_id, cg, local_env
+                    ):
+                        mg = self.arena.and_(cg, ig)
+                        if self.arena.satisfiable(mg) is not Proof.NO:
+                            if len(elems) + len(i_elems) <= MAX_CONST_ARRAY_ELEMENTS:
+                                nxt_ac.append((mg, [*elems, *i_elems], (*cp, *ip)))
+                combos_ac = nxt_ac
+                if not combos_ac:
+                    return []
+            out_ac: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
+            for cg, elems, cp in combos_ac:
+                for tg, tspec, tp in ts_cases:
+                    mg = self.arena.and_(cg, tg)
+                    if self.arena.satisfiable(mg) is Proof.NO:
+                        continue
+                    if tspec is not None:
+                        converted: list[ScalarConstValue] = []
+                        bad_cv = False
+                        for el in elems:
+                            c_el = coerce_scalar_to_type(el, tspec)
+                            if c_el is None:
+                                bad_cv = True
+                                break
+                            converted.append(c_el)
+                        if bad_cv:
+                            continue
+                        final_els = tuple(converted)
+                    else:
+                        final_els = tuple(elems)
+                    out_ac.append((
+                        mg,
+                        ConstArrayValue(shape=(len(final_els),), elements=final_els, lower_bounds=(1,)),
+                        (*cp, *tp),
+                    ))
+            return out_ac
+        if tag == "ArrayRef":
+            arr_parts = source_array_subscripts(node)
+            if arr_parts is not None and arr_parts[0] is not None:
+                raw_specs = tuple(
+                    (s.is_range, s.expr_node, s.lower_node, s.upper_node, s.step_node)
+                    for s in arr_parts[1]
+                )
+                arr_c = self._eval_array_element_or_section_const(
+                    arr_parts[0], raw_specs, node.origin, scope_id, active_guard, local_env
+                )
+                if arr_c:
+                    return arr_c
         sub_parts = source_substring_parts(node)
         if sub_parts is not None:
             base_name, base_target_id, lo_id, hi_id = sub_parts
@@ -1436,18 +2427,18 @@ class GuardConstEvaluator:
                         if self.arena.satisfiable(inter) is not Proof.NO:
                             str_cases.append((inter, case.value, (*case.provenance, node.origin)))
             elif base_target_id is not None:
-                str_cases = self.eval_const_under_guard(base_target_id, scope_id, active_guard)
+                str_cases = self.eval_const_under_guard(base_target_id, scope_id, active_guard, local_env=local_env)
             out_sub_c: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
             for sg, sv, sprov in str_cases:
                 if not isinstance(sv, str):
                     continue
                 lcases = (
-                    self.eval_const_under_guard(lo_id, scope_id, sg)
+                    self.eval_const_under_guard(lo_id, scope_id, sg, local_env=local_env)
                     if lo_id is not None
                     else [(sg, 1, (node.origin,))]
                 )
                 hcases = (
-                    self.eval_const_under_guard(hi_id, scope_id, sg)
+                    self.eval_const_under_guard(hi_id, scope_id, sg, local_env=local_env)
                     if hi_id is not None
                     else [(sg, len(sv), sprov)]
                 )
@@ -1470,7 +2461,10 @@ class GuardConstEvaluator:
             return out_sub_c
         if tag == "Identifier":
             raw = source_scalar_str(node, "name") or source_scalar_str(node, "base_name")
-            dep_eid = self.param_entities_by_key.get((scope_id, raw.strip().lower()))
+            low = raw.strip().lower()
+            if local_env is not None and low in local_env:
+                return [(active_guard, local_env[low], (node.origin,))]
+            dep_eid = self.param_entities_by_key.get((scope_id, low))
             if dep_eid is None:
                 return []
             pv = self.builder.param_value(dep_eid)
@@ -1487,10 +2481,10 @@ class GuardConstEvaluator:
             op_child = source_single_field(node, "operand")
             if not isinstance(op_child, SourceChild):
                 return []
-            inner = self.eval_const_under_guard(op_child.node_id, scope_id, active_guard)
+            inner = self.eval_const_under_guard(op_child.node_id, scope_id, active_guard, local_env=local_env)
             out_u: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
             for g, v, prov in inner:
-                res = apply_unary_const(op, v)
+                res = apply_unary_semantic_const(op, v, apply_unary_const)
                 if res is not None:
                     out_u.append((g, res, (*prov, node.origin)))
             return out_u
@@ -1500,18 +2494,26 @@ class GuardConstEvaluator:
             rc = source_single_field(node, "right")
             if not (isinstance(lc, SourceChild) and isinstance(rc, SourceChild)):
                 return []
-            lcases = self.eval_const_under_guard(lc.node_id, scope_id, active_guard)
-            rcases = self.eval_const_under_guard(rc.node_id, scope_id, active_guard)
+            lcases = self.eval_const_under_guard(lc.node_id, scope_id, active_guard, local_env=local_env)
+            rcases = self.eval_const_under_guard(rc.node_id, scope_id, active_guard, local_env=local_env)
             out_b: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
             for lg, lv, lprov in lcases:
                 for rg, rv, rprov in rcases:
                     inter = self.arena.and_(lg, rg)
                     if self.arena.satisfiable(inter) is Proof.NO:
                         continue
-                    res = apply_binary_const(op, lv, rv)
+                    res = apply_binary_semantic_const(op, lv, rv, apply_binary_const)
                     if res is not None:
                         out_b.append((inter, res, (*lprov, *rprov, node.origin)))
             return out_b
         if tag == "FunctionCall":
-            return self._eval_intrinsic_call(node, scope_id, active_guard)
+            raw_fn = (source_scalar_str(node, "name") or source_scalar_str(node, "base_name")).strip()
+            low_fn = raw_fn.lower()
+            if (scope_id, low_fn) in self.param_entities_by_key:
+                actuals_f = extract_call_actuals(node)
+                raw_specs_f = tuple((False, aid, None, None, None) for _kw, aid in actuals_f)
+                return self._eval_array_element_or_section_const(
+                    raw_fn, raw_specs_f, node.origin, scope_id, active_guard, local_env
+                )
+            return self._eval_intrinsic_call(node, scope_id, active_guard, local_env=local_env)
         return []

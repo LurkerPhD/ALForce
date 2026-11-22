@@ -9,7 +9,10 @@ from src.hir.semantic_builder import (
     CollectedDeclArm,
     SemanticBuilder,
     StageToken,
+    source_array_subscripts,
+    source_decl_dimensions,
     source_field,
+    source_implied_do_parts,
     source_scalar_bool,
     source_scalar_int,
     source_scalar_str,
@@ -164,6 +167,29 @@ _SUPPORTED_INTRINSIC_FUNCTIONS = frozenset({
     "MAXEXPONENT",
     "BIT_SIZE",
     "NEW_LINE",
+    "SIZE",
+    "SHAPE",
+    "LBOUND",
+    "UBOUND",
+    "RANK",
+    "SUM",
+    "PRODUCT",
+    "MINVAL",
+    "MAXVAL",
+    "ANY",
+    "ALL",
+    "COUNT",
+    "DOT_PRODUCT",
+    "MATMUL",
+    "RESHAPE",
+    "TRANSPOSE",
+    "PACK",
+    "UNPACK",
+    "CSHIFT",
+    "EOSHIFT",
+    "SPREAD",
+    "MAXLOC",
+    "MINLOC",
 })
 
 
@@ -173,8 +199,12 @@ def _collect_designators_in_node(
     dc: DiagnosticCollector,
     out: list[tuple[NodeID, str]],
     seen: set[NodeID] | None = None,
+    *,
+    known_names: frozenset[str] = frozenset(),
+    local_vars: frozenset[str] = frozenset(),
+    in_array_ctor: bool = False,
 ) -> None:
-    if seen is not None:
+    if seen is not None and not local_vars and not in_array_ctor:
         if node_id in seen:
             return
         seen.add(node_id)
@@ -198,28 +228,98 @@ def _collect_designators_in_node(
             return
         if tag == "DoLoop":
             loop_var = source_scalar_str(node, "var_name").strip()
-            if loop_var:
+            if loop_var and loop_var.lower() not in local_vars:
                 out.append((node_id, loop_var))
-        _walk_source_fields(builder, node, dc, out, seen)
+        _walk_source_fields(
+            builder, node, dc, out, seen,
+            known_names=known_names, local_vars=local_vars, in_array_ctor=in_array_ctor,
+        )
         return
 
-    if tag in ("ArrayRef", "SubstringRef"):
+    if tag == "SubstringRef":
         sub_parts = source_substring_parts(node)
         if sub_parts is None:
             err = builder.mark_unsupported(
                 CellKey(node_id, "R3", "subscript"),
                 "R3",
-                "array subscripts are not supported in M2",
+                "unsupported substring reference in M5.d",
                 node_id,
             ).error
             dc.error("E_UNSUP", str(err))
             return
         base_name, base_target_id, lo_id, hi_id = sub_parts
-        if base_name:
+        if base_name and base_name.lower() not in local_vars:
             out.append((node_id, base_name))
         for cid in (base_target_id, lo_id, hi_id):
             if cid is not None:
-                _collect_designators_in_node(builder, cid, dc, out, seen)
+                _collect_designators_in_node(
+                    builder, cid, dc, out, seen,
+                    known_names=known_names, local_vars=local_vars, in_array_ctor=in_array_ctor,
+                )
+        return
+
+    if tag == "ArrayRef":
+        arr_parts = source_array_subscripts(node)
+        if arr_parts is None:
+            err = builder.mark_unsupported(
+                CellKey(node_id, "R3", "subscript"),
+                "R3",
+                "unsupported array subscript syntax in M5.d",
+                node_id,
+            ).error
+            dc.error("E_UNSUP", str(err))
+            return
+        base_name, specs = arr_parts
+        if base_name and base_name.lower() not in local_vars:
+            out.append((node_id, base_name))
+        for spec in specs:
+            for cid in (spec.expr_node, spec.lower_node, spec.upper_node, spec.step_node):
+                if cid is not None:
+                    _collect_designators_in_node(
+                        builder, cid, dc, out, seen,
+                        known_names=known_names, local_vars=local_vars, in_array_ctor=in_array_ctor,
+                    )
+        return
+
+    if tag == "ArrayConstructor":
+        _walk_source_fields(
+            builder, node, dc, out, seen,
+            known_names=known_names, local_vars=local_vars, in_array_ctor=True,
+        )
+        return
+
+    if tag == "ImpliedDo":
+        ido = source_implied_do_parts(node)
+        if ido is None:
+            err = builder.mark_unsupported(
+                CellKey(node_id, "R3", "implied_do"),
+                "R3",
+                "unsupported implied-DO construct in M5.d",
+                node_id,
+            ).error
+            dc.error("E_UNSUP", str(err))
+            return
+        var_name, body_id, start_id, end_id, step_id = ido
+        for cid in (start_id, end_id, step_id):
+            if cid is not None:
+                _collect_designators_in_node(
+                    builder, cid, dc, out, seen,
+                    known_names=known_names, local_vars=local_vars, in_array_ctor=False,
+                )
+        if in_array_ctor:
+            _collect_designators_in_node(
+                builder, body_id, dc, out, seen,
+                known_names=known_names,
+                local_vars=local_vars | {var_name.lower()},
+                in_array_ctor=True,
+            )
+        else:
+            if var_name.lower() not in local_vars:
+                out.append((node_id, var_name))
+            _collect_designators_in_node(
+                builder, body_id, dc, out, seen,
+                known_names=known_names, local_vars=local_vars, in_array_ctor=False,
+            )
         return
 
     if node.kind is SourceNodeKind.DESIGNATOR:
@@ -241,20 +341,32 @@ def _collect_designators_in_node(
             ).error
             dc.error("E_UNSUP", str(err))
             return
-        name = source_scalar_str(node, "name").strip()
-        if not name:
-            name = source_scalar_str(node, "base_name").strip()
-        if name:
-            out.append((node_id, name))
+        ident_name = source_scalar_str(node, "name").strip()
+        if not ident_name:
+            ident_name = source_scalar_str(node, "base_name").strip()
+        if ident_name and ident_name.lower() not in local_vars:
+            out.append((node_id, ident_name))
         return
 
     if node.kind is SourceNodeKind.EXPRESSION and tag not in _SUPPORTED_EXPR_TAGS:
         if tag == "FunctionCall":
-            fn_name = (
+            raw_fn = (
                 source_scalar_str(node, "name") or source_scalar_str(node, "base_name")
-            ).strip().upper()
-            if fn_name in _SUPPORTED_INTRINSIC_FUNCTIONS:
-                _walk_source_fields(builder, node, dc, out, seen)
+            ).strip()
+            fn_upper = raw_fn.upper()
+            if fn_upper in _SUPPORTED_INTRINSIC_FUNCTIONS:
+                _walk_source_fields(
+                    builder, node, dc, out, seen,
+                    known_names=known_names, local_vars=local_vars, in_array_ctor=False,
+                )
+                return
+            if raw_fn and (raw_fn.lower() in known_names or raw_fn.lower() in local_vars):
+                if raw_fn.lower() not in local_vars:
+                    out.append((node_id, raw_fn))
+                _walk_source_fields(
+                    builder, node, dc, out, seen,
+                    known_names=known_names, local_vars=local_vars, in_array_ctor=False,
+                )
                 return
         family = "R5" if "Call" in tag else "R3" if "Array" in tag else "R2"
         err = builder.mark_unsupported(
@@ -326,7 +438,10 @@ def _collect_designators_in_node(
             dc.error("E_UNSUP", str(err))
             return
 
-    _walk_source_fields(builder, node, dc, out, seen)
+    _walk_source_fields(
+        builder, node, dc, out, seen,
+        known_names=known_names, local_vars=local_vars, in_array_ctor=in_array_ctor,
+    )
 
 
 def _walk_source_fields(
@@ -335,14 +450,24 @@ def _walk_source_fields(
     dc: DiagnosticCollector,
     out: list[tuple[NodeID, str]],
     seen: set[NodeID] | None = None,
+    *,
+    known_names: frozenset[str] = frozenset(),
+    local_vars: frozenset[str] = frozenset(),
+    in_array_ctor: bool = False,
 ) -> None:
     def visit(val: object) -> None:
         if isinstance(val, SourceChild):
-            _collect_designators_in_node(builder, val.node_id, dc, out, seen)
+            _collect_designators_in_node(
+                builder, val.node_id, dc, out, seen,
+                known_names=known_names, local_vars=local_vars, in_array_ctor=in_array_ctor,
+            )
         elif isinstance(val, SourceActual):
             visit(val.value)
         elif hasattr(val, "expression_node") and isinstance(getattr(val, "expression_node"), NodeID):
-            _collect_designators_in_node(builder, getattr(val, "expression_node"), dc, out, seen)
+            _collect_designators_in_node(
+                builder, getattr(val, "expression_node"), dc, out, seen,
+                known_names=known_names, local_vars=local_vars, in_array_ctor=in_array_ctor,
+            )
         elif isinstance(val, SourceChoice):
             for alt in val.alternatives:
                 for sub in alt.items:
@@ -371,16 +496,22 @@ def _collect_selector_designators(
     dc: DiagnosticCollector,
     out: list[tuple[NodeID, str]],
     seen: set[NodeID],
+    *,
+    known_names: frozenset[str] = frozenset(),
 ) -> None:
     if not isinstance(sel, SourceTypeSelectorSyntax):
         return
     expr = sel.expression
     if isinstance(expr, SourceChild):
-        _collect_designators_in_node(builder, expr.node_id, dc, out, seen)
+        _collect_designators_in_node(
+            builder, expr.node_id, dc, out, seen, known_names=known_names
+        )
     elif isinstance(expr, SourceSequenceValue):
         for sub in expr.items:
             if isinstance(sub, SourceChild):
-                _collect_designators_in_node(builder, sub.node_id, dc, out, seen)
+                _collect_designators_in_node(
+                    builder, sub.node_id, dc, out, seen, known_names=known_names
+                )
 
 
 def _default_implicit_type(name: str, ctx: PassContext) -> tuple[str, int]:
@@ -411,6 +542,8 @@ class ImplicitEntityPass(Pass):
 
         for unit in builder.units():
             unit_node = builder.source_node(unit.unit_node_id)
+            existing = builder.decl_arms_for_scope(unit.unit_scope)
+            known_names = frozenset(existing.keys())
             designators: list[tuple[NodeID, str]] = []
             seen_nodes: set[NodeID] = set()
             for phase, child_id in iter_unit_body_nodes(builder, unit_node):
@@ -420,39 +553,85 @@ class ImplicitEntityPass(Pass):
                     SourceUnitBodyPhase.GUARDED,
                 ):
                     _collect_selector_designators(
-                        builder, source_single_field(child, "kind_selector"), dc, designators, seen_nodes
+                        builder,
+                        source_single_field(child, "kind_selector"),
+                        dc,
+                        designators,
+                        seen_nodes,
+                        known_names=known_names,
                     )
                     _collect_selector_designators(
-                        builder, source_single_field(child, "length_selector"), dc, designators, seen_nodes
+                        builder,
+                        source_single_field(child, "length_selector"),
+                        dc,
+                        designators,
+                        seen_nodes,
+                        known_names=known_names,
                     )
                     for var_item in source_field(child, "variables"):
                         if isinstance(var_item, SourceChild):
                             vnode = builder.source_node(var_item.node_id)
                             _collect_selector_designators(
-                                builder, source_single_field(vnode, "length_selector"), dc, designators, seen_nodes
+                                builder,
+                                source_single_field(vnode, "length_selector"),
+                                dc,
+                                designators,
+                                seen_nodes,
+                                known_names=known_names,
                             )
+                            for dspec in source_decl_dimensions(vnode, child):
+                                for cid in (dspec.lower_node, dspec.upper_node):
+                                    if cid is not None:
+                                        _collect_designators_in_node(
+                                            builder,
+                                            cid,
+                                            dc,
+                                            designators,
+                                            seen_nodes,
+                                            known_names=known_names,
+                                        )
                             init_v = source_single_field(vnode, "initial_value")
                             if isinstance(init_v, SourceChild):
                                 _collect_designators_in_node(
-                                    builder, init_v.node_id, dc, designators, seen_nodes
+                                    builder,
+                                    init_v.node_id,
+                                    dc,
+                                    designators,
+                                    seen_nodes,
+                                    known_names=known_names,
                                 )
                     continue
                 if phase is SourceUnitBodyPhase.SPECIFICATION:
                     if child.kind is not SourceNodeKind.DIRECTIVE:
-                        _collect_designators_in_node(builder, child_id, dc, designators, seen_nodes)
+                        _collect_designators_in_node(
+                            builder,
+                            child_id,
+                            dc,
+                            designators,
+                            seen_nodes,
+                            known_names=known_names,
+                        )
                     continue
                 if phase in (SourceUnitBodyPhase.EXECUTION, SourceUnitBodyPhase.GUARDED):
-                    _collect_designators_in_node(builder, child_id, dc, designators, seen_nodes)
+                    _collect_designators_in_node(
+                        builder,
+                        child_id,
+                        dc,
+                        designators,
+                        seen_nodes,
+                        known_names=known_names,
+                    )
 
-            existing = builder.decl_arms_for_scope(unit.unit_scope)
             for arms in existing.values():
                 for arm in arms:
-                    if arm.var_type == "PARAMETER":
+                    if arm.var_type in ("PARAMETER", "DIMENSION"):
                         designators.append((arm.decl_node_id, builder.entity_name(arm.entity_id)))
             covered_explicit: dict[str, GuardID] = {
-                name: arena.or_(*(arm.guard for arm in arms if arm.var_type != "PARAMETER"))
+                name: arena.or_(
+                    *(arm.guard for arm in arms if arm.var_type not in ("PARAMETER", "DIMENSION"))
+                )
                 for name, arms in existing.items()
-                if any(arm.var_type != "PARAMETER" for arm in arms)
+                if any(arm.var_type not in ("PARAMETER", "DIMENSION") for arm in arms)
             }
             none_guard = builder.implicit_none_guard(unit.unit_scope)
             custom_rules = builder.implicit_rules_for_scope(unit.unit_scope)

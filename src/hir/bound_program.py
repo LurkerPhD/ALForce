@@ -33,6 +33,7 @@ from src.hir.semantic_values import (
     PlanFamily,
     PlanID,
     ReferenceID,
+    SemanticConstValue,
     StorageID,
     TypeID,
 )
@@ -195,9 +196,10 @@ class BoundProgram:
     guard_domain: GuardDomainSnapshot = field(
         default_factory=lambda: GuardDomainSnapshot(14, (), (), (), ())
     )
-    constant_values: tuple[tuple[EntityID, GuardedValue[int | float | bool | str | complex]], ...] = ()
+    constant_values: tuple[tuple[EntityID, GuardedValue[SemanticConstValue]], ...] = ()
     expr_types: tuple[tuple[NodeID, IntrinsicTypeExpr], ...] = ()
-    expr_constants: tuple[tuple[NodeID, int | float | bool | str | complex], ...] = ()
+    expr_constants: tuple[tuple[NodeID, SemanticConstValue], ...] = ()
+    expr_ranks: tuple[tuple[NodeID, int], ...] = ()
     _node_map: dict[NodeID, BoundNode] = field(init=False, repr=False, compare=False)
     _entity_map: dict[EntityID, BoundEntity] = field(init=False, repr=False, compare=False)
     _reference_map: dict[ReferenceID, BoundReference] = field(init=False, repr=False, compare=False)
@@ -209,13 +211,14 @@ class BoundProgram:
     _file_path_map: dict[FileID, str] = field(init=False, repr=False, compare=False)
     _arm_directive_map: dict[ArmID, str] = field(init=False, repr=False, compare=False)
     _end_directive_map: dict[OriginID, str] = field(init=False, repr=False, compare=False)
-    _constant_value_map: dict[EntityID, GuardedValue[int | float | bool | str | complex]] = field(
+    _constant_value_map: dict[EntityID, GuardedValue[SemanticConstValue]] = field(
         init=False, repr=False, compare=False
     )
     _expr_type_map: dict[NodeID, IntrinsicTypeExpr] = field(init=False, repr=False, compare=False)
-    _expr_constant_map: dict[NodeID, int | float | bool | str | complex] = field(
+    _expr_constant_map: dict[NodeID, SemanticConstValue] = field(
         init=False, repr=False, compare=False
     )
+    _expr_rank_map: dict[NodeID, int] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         node_map: dict[NodeID, BoundNode] = {}
@@ -251,6 +254,7 @@ class BoundProgram:
         object.__setattr__(self, "_constant_value_map", dict(self.constant_values))
         object.__setattr__(self, "_expr_type_map", dict(self.expr_types))
         object.__setattr__(self, "_expr_constant_map", dict(self.expr_constants))
+        object.__setattr__(self, "_expr_rank_map", dict(self.expr_ranks))
 
     def node(self, node_id: NodeID) -> BoundNode:
         found = self._node_map.get(node_id)
@@ -323,7 +327,7 @@ class BoundProgram:
 
     def constant_value(
         self, entity_id: EntityID
-    ) -> GuardedValue[int | float | bool | str | complex] | None:
+    ) -> GuardedValue[SemanticConstValue] | None:
         return self._constant_value_map.get(entity_id)
 
     def expr_type(self, node_id: NodeID) -> IntrinsicTypeExpr | None:
@@ -331,8 +335,11 @@ class BoundProgram:
 
     def expr_constant(
         self, node_id: NodeID
-    ) -> int | float | bool | str | complex | None:
+    ) -> SemanticConstValue | None:
         return self._expr_constant_map.get(node_id)
+
+    def expr_rank(self, node_id: NodeID) -> int:
+        return self._expr_rank_map.get(node_id, 0)
 
 
 def validate_and_seal(builder: Any) -> BoundProgram:
@@ -368,6 +375,9 @@ def validate_and_seal(builder: Any) -> BoundProgram:
     expr_constants = (
         copy.deepcopy(builder.expr_constants()) if hasattr(builder, "expr_constants") else ()
     )
+    expr_ranks = (
+        copy.deepcopy(builder.expr_ranks()) if hasattr(builder, "expr_ranks") else ()
+    )
     guard_domain = copy.deepcopy(builder.guard_domain)
     builder.seal()
     return BoundProgram(
@@ -389,4 +399,5 @@ def validate_and_seal(builder: Any) -> BoundProgram:
         constant_values=constant_values,
         expr_types=expr_types,
         expr_constants=expr_constants,
+        expr_ranks=expr_ranks,
     )

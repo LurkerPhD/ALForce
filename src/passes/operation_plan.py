@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from src.hir.guards import GuardArena
+from src.hir.guards import GuardArena, Proof
 from src.hir.semantic_builder import (
     CellKey,
     SemanticBuilder,
@@ -27,6 +27,7 @@ from src.hir.semantic_values import (
 from src.hir.semantic_plans import (
     AccessKind,
     AccessPlan,
+    DimensionPlan,
     IOControl,
     IOControlKind,
     IODirection,
@@ -35,6 +36,7 @@ from src.hir.semantic_plans import (
     IOPlan,
     ListDirectedFormat,
     LiteralFormat,
+    ShapeSpec,
 )
 from src.hir.source_model import (
     SourceChild,
@@ -140,10 +142,23 @@ class OperationPlanPass(Pass):
                 kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
                 input_ids=(ref.reference_id, plan_id),
             )
+            solved_f = builder.solved_expr(ref.node_id)
+            ref_rank = solved_f.rank if solved_f is not None else 0
+            b_decls = builder.bound_declarations(eid)
+            shape_specs = (
+                [
+                    c.value
+                    for c in b_decls[0].shape.cases
+                    if isinstance(c.value, ShapeSpec)
+                    and arena.satisfiable(arena.and_(ref.guard, c.guard)) is not Proof.NO
+                ]
+                if b_decls
+                else []
+            )
             rank_gv = make_guarded_value(
                 arena,
                 ref.guard,
-                (GuardedCase(ref.guard, 0, (ref.origin,)),),
+                (GuardedCase(ref.guard, ref_rank, (ref.origin,)),),
                 kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
                 input_ids=(plan_id,),
             )
@@ -162,11 +177,25 @@ class OperationPlanPass(Pass):
                 kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
                 input_ids=(plan_id,),
             )
-            op_kind = (
-                AccessKind.SUBSTRING
-                if source_substring_parts(builder.source_node(ref.node_id)) is not None
-                else AccessKind.SCALAR
-            )
+            ref_node = builder.source_node(ref.node_id)
+            st = ref_node.node_id.structural_path
+            ref_tag = str(st[1]) if len(st) > 1 else ""
+            dims: tuple[DimensionPlan, ...] = ()
+            if ref_tag == "SubstringRef":
+                op_kind = AccessKind.SUBSTRING
+            elif ref_tag in ("ArrayRef", "FunctionCall"):
+                if shape_specs:
+                    op_kind = AccessKind.SECTION if ref_rank > 0 else AccessKind.ARRAY
+                    dims = shape_specs[0].dimensions if ref_tag == "Identifier" or ref_rank == 0 else ()
+                elif source_substring_parts(ref_node) is not None:
+                    op_kind = AccessKind.SUBSTRING
+                else:
+                    op_kind = AccessKind.SCALAR
+            elif shape_specs:
+                op_kind = AccessKind.ARRAY
+                dims = shape_specs[0].dimensions
+            else:
+                op_kind = AccessKind.SCALAR
             plan = AccessPlan(
                 plan_id=plan_id,
                 entity=eid_gv,
@@ -174,7 +203,7 @@ class OperationPlanPass(Pass):
                 kind=op_kind,
                 component_path=(),
                 rank=rank_gv,
-                dimensions=(),
+                dimensions=dims,
                 descriptor=desc_gv,
                 writable=writ_gv,
                 aliases=(),

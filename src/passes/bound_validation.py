@@ -133,6 +133,12 @@ def validate_bound_program(
                 raise BoundValidationError(f"entity {entity.entity_id} has conflicting types")
             if arena.satisfiable(decl.type.missing) is not Proof.NO:
                 raise BoundValidationError(f"entity {entity.entity_id} has uncovered type domain")
+            if not decl.shape.cases:
+                raise BoundValidationError(f"entity {entity.entity_id} has empty shape cases")
+            if arena.satisfiable(decl.shape.conflict) is not Proof.NO:
+                raise BoundValidationError(f"entity {entity.entity_id} has conflicting shapes")
+            if arena.satisfiable(decl.shape.missing) is not Proof.NO:
+                raise BoundValidationError(f"entity {entity.entity_id} has uncovered shape domain")
 
     for _ref_id, bref in program.references:
         if not isinstance(bref.access_plan_id, NoPlan):

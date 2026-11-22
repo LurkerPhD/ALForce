@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 from src.hir.semantic_builder import (
+    CollectedDeclArm,
     CollectedRefRecord,
     SemanticBuilder,
     StageToken,
+    source_array_subscripts,
+    source_decl_dimensions,
     source_field,
+    source_implied_do_parts,
     source_scalar_str,
     source_single_field,
     source_substring_parts,
@@ -38,8 +44,13 @@ def _collect_refs_recursive(
     node_id: NodeID,
     dc: DiagnosticCollector,
     seen: set[NodeID] | None = None,
+    *,
+    decls_by_key: Mapping[tuple[ScopeID, str], tuple[CollectedDeclArm, ...]] = (),  # type: ignore[assignment]
+    local_vars: frozenset[str] = frozenset(),
+    in_array_ctor: bool = False,
+    is_write_ctx: bool = False,
 ) -> None:
-    if seen is not None:
+    if seen is not None and not local_vars and not in_array_ctor:
         if node_id in seen:
             return
         seen.add(node_id)
@@ -51,19 +62,125 @@ def _collect_refs_recursive(
     if tag == "VariableInfo":
         return
 
-    if tag in ("ArrayRef", "SubstringRef"):
+    if tag == "SubstringRef":
         sub_parts = source_substring_parts(node)
-        if sub_parts is not None and sub_parts[0]:
-            raw_name = sub_parts[0]
+        write_here = is_write_ctx or (str(st[-1]) == "target")
+        if sub_parts is not None:
+            base_name, base_target_id, lo_id, hi_id = sub_parts
+            if base_name and base_name.lower() not in local_vars:
+                ref_id = ReferenceID(owner=scope_id, node_id=node_id, field_path=("name",))
+                rec = CollectedRefRecord(
+                    reference_id=ref_id,
+                    scope_id=scope_id,
+                    node_id=node_id,
+                    name=base_name.lower(),
+                    guard=builder.node_guard(node_id),
+                    origin=node.origin,
+                    is_write=write_here,
+                )
+                builder.add_ref_record(rec)
+                builder.associate_node_record(node_id, ref_id)
+            if base_target_id is not None:
+                _collect_refs_recursive(
+                    builder, scope_id, base_target_id, dc, seen,
+                    decls_by_key=decls_by_key, local_vars=local_vars,
+                    in_array_ctor=in_array_ctor, is_write_ctx=write_here,
+                )
+            for cid in (lo_id, hi_id):
+                if cid is not None:
+                    _collect_refs_recursive(
+                        builder, scope_id, cid, dc, seen,
+                        decls_by_key=decls_by_key, local_vars=local_vars,
+                        in_array_ctor=in_array_ctor, is_write_ctx=False,
+                    )
+        return
+
+    if tag == "ArrayRef":
+        arr_parts = source_array_subscripts(node)
+        write_here = is_write_ctx or (str(st[-1]) == "target")
+        if arr_parts is not None:
+            base_name, specs = arr_parts
+            if base_name and base_name.lower() not in local_vars:
+                ref_id = ReferenceID(owner=scope_id, node_id=node_id, field_path=("name",))
+                rec = CollectedRefRecord(
+                    reference_id=ref_id,
+                    scope_id=scope_id,
+                    node_id=node_id,
+                    name=base_name.lower(),
+                    guard=builder.node_guard(node_id),
+                    origin=node.origin,
+                    is_write=write_here,
+                )
+                builder.add_ref_record(rec)
+                builder.associate_node_record(node_id, ref_id)
+            for spec in specs:
+                for cid in (spec.expr_node, spec.lower_node, spec.upper_node, spec.step_node):
+                    if cid is not None:
+                        _collect_refs_recursive(
+                            builder, scope_id, cid, dc, seen,
+                            decls_by_key=decls_by_key, local_vars=local_vars,
+                            in_array_ctor=in_array_ctor, is_write_ctx=False,
+                        )
+        return
+
+    if tag == "ArrayConstructor":
+        next_in_ac = True
+        next_local = local_vars
+    elif tag == "ImpliedDo":
+        ido = source_implied_do_parts(node)
+        if ido is not None:
+            var_name, body_id, start_id, end_id, step_id = ido
+            for cid in (start_id, end_id, step_id):
+                if cid is not None:
+                    _collect_refs_recursive(
+                        builder, scope_id, cid, dc, seen,
+                        decls_by_key=decls_by_key, local_vars=local_vars,
+                        in_array_ctor=False, is_write_ctx=False,
+                    )
+            if in_array_ctor:
+                _collect_refs_recursive(
+                    builder, scope_id, body_id, dc, seen,
+                    decls_by_key=decls_by_key,
+                    local_vars=local_vars | {var_name.lower()},
+                    in_array_ctor=True,
+                    is_write_ctx=False,
+                )
+            else:
+                if var_name.lower() not in local_vars:
+                    ref_id = ReferenceID(owner=scope_id, node_id=node_id, field_path=("var",))
+                    rec = CollectedRefRecord(
+                        reference_id=ref_id,
+                        scope_id=scope_id,
+                        node_id=node_id,
+                        name=var_name.lower(),
+                        guard=builder.node_guard(node_id),
+                        origin=node.origin,
+                        is_write=True,
+                    )
+                    builder.add_ref_record(rec)
+                    builder.associate_node_record(node_id, ref_id)
+                _collect_refs_recursive(
+                    builder, scope_id, body_id, dc, seen,
+                    decls_by_key=decls_by_key, local_vars=local_vars,
+                    in_array_ctor=False, is_write_ctx=False,
+                )
+        return
+    elif tag == "FunctionCall":
+        next_in_ac = False
+        next_local = local_vars
+        fn_name = (
+            source_scalar_str(node, "name") or source_scalar_str(node, "base_name")
+        ).strip()
+        if fn_name and fn_name.lower() not in local_vars and (scope_id, fn_name.lower()) in decls_by_key:
             ref_id = ReferenceID(owner=scope_id, node_id=node_id, field_path=("name",))
             rec = CollectedRefRecord(
                 reference_id=ref_id,
                 scope_id=scope_id,
                 node_id=node_id,
-                name=raw_name.lower(),
+                name=fn_name.lower(),
                 guard=builder.node_guard(node_id),
                 origin=node.origin,
-                is_write=(str(st[-1]) == "target"),
+                is_write=is_write_ctx or (str(st[-1]) == "target"),
             )
             builder.add_ref_record(rec)
             builder.associate_node_record(node_id, ref_id)
@@ -73,7 +190,7 @@ def _collect_refs_recursive(
         raw_name = source_scalar_str(node, "name").strip()
         if not raw_name:
             raw_name = source_scalar_str(node, "base_name").strip()
-        if not raw_name:
+        if not raw_name or raw_name.lower() in local_vars:
             return
         ref_id = ReferenceID(owner=scope_id, node_id=node_id, field_path=("name",))
         rec = CollectedRefRecord(
@@ -83,15 +200,18 @@ def _collect_refs_recursive(
             name=raw_name.lower(),
             guard=builder.node_guard(node_id),
             origin=node.origin,
-            is_write=(str(st[-1]) == "target"),
+            is_write=is_write_ctx or (str(st[-1]) == "target"),
         )
         builder.add_ref_record(rec)
         builder.associate_node_record(node_id, ref_id)
         return
+    else:
+        next_in_ac = in_array_ctor
+        next_local = local_vars
 
     if node.kind is SourceNodeKind.CONSTRUCT and tag == "DoLoop":
         loop_var = source_scalar_str(node, "var_name").strip()
-        if loop_var:
+        if loop_var and loop_var.lower() not in local_vars:
             ref_id = ReferenceID(owner=scope_id, node_id=node_id, field_path=("var_name",))
             rec = CollectedRefRecord(
                 reference_id=ref_id,
@@ -107,11 +227,17 @@ def _collect_refs_recursive(
 
     def visit(val: object) -> None:
         if isinstance(val, SourceChild):
-            _collect_refs_recursive(builder, scope_id, val.node_id, dc, seen)
+            _collect_refs_recursive(
+                builder, scope_id, val.node_id, dc, seen,
+                decls_by_key=decls_by_key, local_vars=next_local, in_array_ctor=next_in_ac,
+            )
         elif isinstance(val, SourceActual):
             visit(val.value)
         elif hasattr(val, "expression_node") and isinstance(getattr(val, "expression_node"), NodeID):
-            _collect_refs_recursive(builder, scope_id, getattr(val, "expression_node"), dc, seen)
+            _collect_refs_recursive(
+                builder, scope_id, getattr(val, "expression_node"), dc, seen,
+                decls_by_key=decls_by_key, local_vars=next_local, in_array_ctor=next_in_ac,
+            )
         elif isinstance(val, SourceChoice):
             for alt in val.alternatives:
                 for sub in alt.items:
@@ -140,16 +266,21 @@ def _collect_selector_refs(
     sel: object,
     dc: DiagnosticCollector,
     seen: set[NodeID],
+    decls_by_key: Mapping[tuple[ScopeID, str], tuple[CollectedDeclArm, ...]],
 ) -> None:
     if not isinstance(sel, SourceTypeSelectorSyntax):
         return
     expr = sel.expression
     if isinstance(expr, SourceChild):
-        _collect_refs_recursive(builder, scope_id, expr.node_id, dc, seen)
+        _collect_refs_recursive(
+            builder, scope_id, expr.node_id, dc, seen, decls_by_key=decls_by_key
+        )
     elif isinstance(expr, SourceSequenceValue):
         for sub in expr.items:
             if isinstance(sub, SourceChild):
-                _collect_refs_recursive(builder, scope_id, sub.node_id, dc, seen)
+                _collect_refs_recursive(
+                    builder, scope_id, sub.node_id, dc, seen, decls_by_key=decls_by_key
+                )
 
 
 class ReferenceInventoryPass(Pass):
@@ -169,6 +300,7 @@ class ReferenceInventoryPass(Pass):
             dc.error("E060", "reference-inventory missing semantic_builder")
             return PassResult.failure(dc, partial_output=input_data)
 
+        decls_by_key = builder.scope_decls_by_key()
         for unit in builder.units():
             unit_node: SourceNode = builder.source_node(unit.unit_node_id)
             seen_nodes: set[NodeID] = set()
@@ -179,10 +311,20 @@ class ReferenceInventoryPass(Pass):
                     SourceUnitBodyPhase.GUARDED,
                 ):
                     _collect_selector_refs(
-                        builder, unit.unit_scope, source_single_field(child, "kind_selector"), dc, seen_nodes
+                        builder,
+                        unit.unit_scope,
+                        source_single_field(child, "kind_selector"),
+                        dc,
+                        seen_nodes,
+                        decls_by_key,
                     )
                     _collect_selector_refs(
-                        builder, unit.unit_scope, source_single_field(child, "length_selector"), dc, seen_nodes
+                        builder,
+                        unit.unit_scope,
+                        source_single_field(child, "length_selector"),
+                        dc,
+                        seen_nodes,
+                        decls_by_key,
                     )
                     for var_item in source_field(child, "variables"):
                         if isinstance(var_item, SourceChild):
@@ -193,7 +335,19 @@ class ReferenceInventoryPass(Pass):
                                 source_single_field(vnode, "length_selector"),
                                 dc,
                                 seen_nodes,
+                                decls_by_key,
                             )
+                            for dspec in source_decl_dimensions(vnode, child):
+                                for cid in (dspec.lower_node, dspec.upper_node):
+                                    if cid is not None:
+                                        _collect_refs_recursive(
+                                            builder,
+                                            unit.unit_scope,
+                                            cid,
+                                            dc,
+                                            seen_nodes,
+                                            decls_by_key=decls_by_key,
+                                        )
                             init_v = source_single_field(vnode, "initial_value")
                             if isinstance(init_v, SourceChild):
                                 _collect_refs_recursive(
@@ -202,10 +356,18 @@ class ReferenceInventoryPass(Pass):
                                     init_v.node_id,
                                     dc,
                                     seen_nodes,
+                                    decls_by_key=decls_by_key,
                                 )
                     continue
                 if phase in (SourceUnitBodyPhase.EXECUTION, SourceUnitBodyPhase.GUARDED):
-                    _collect_refs_recursive(builder, unit.unit_scope, child_id, dc, seen_nodes)
+                    _collect_refs_recursive(
+                        builder,
+                        unit.unit_scope,
+                        child_id,
+                        dc,
+                        seen_nodes,
+                        decls_by_key=decls_by_key,
+                    )
 
         ctx.reference_inventory = tuple(rec.reference_id for rec in builder.ref_records())
         if dc.has_errors:

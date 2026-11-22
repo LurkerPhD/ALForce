@@ -7,7 +7,9 @@ from src.hir.semantic_builder import (
     CollectedDeclArm,
     CollectedImplicitRule,
     SemanticBuilder,
+    SourceDimSpec,
     StageToken,
+    source_decl_dimensions,
     source_field,
     source_scalar_bool,
     source_scalar_int,
@@ -44,7 +46,7 @@ _SUPPORTED_DECL_TYPES = frozenset({
     "COMPLEX",
     "DOUBLE COMPLEX",
 })
-_SUPPORTED_ATTRS = frozenset({"PARAMETER"})
+_SUPPORTED_ATTRS = frozenset({"PARAMETER", "DIMENSION"})
 
 
 def _unsupported_family_for_type(var_type: str) -> str:
@@ -63,12 +65,34 @@ def _unsupported_family_for_attr(attr: str) -> str:
     return "R3"
 
 
-def _has_nonempty_dimension(node: SourceNode) -> bool:
-    dim_val = source_single_field(node, "dimension")
-    if isinstance(dim_val, NoSourceValue):
+def _validate_decl_dims(
+    builder: SemanticBuilder,
+    dim_specs: tuple[SourceDimSpec, ...],
+    err_node_id: NodeID,
+    raw_name: str,
+    dc: DiagnosticCollector,
+) -> bool:
+    if not dim_specs:
+        return True
+    if len(dim_specs) > 7:
+        err = builder.mark_unsupported(
+            CellKey(err_node_id, "R3", "shape"),
+            "R3",
+            f"array rank {len(dim_specs)} > 7 is not supported in M5.d: '{raw_name}'",
+            err_node_id,
+        ).error
+        dc.error("E_UNSUP", str(err))
         return False
-    if isinstance(dim_val, SourceSequenceValue):
-        return len(dim_val.items) > 0
+    for spec in dim_specs:
+        if spec.form_hint != "explicit":
+            err = builder.mark_unsupported(
+                CellKey(err_node_id, "R3", "shape"),
+                "R3",
+                f"non-explicit ({spec.form_hint}) array shape is not supported in M5.d: '{raw_name}'",
+                err_node_id,
+            ).error
+            dc.error("E_UNSUP", str(err))
+            return False
     return True
 
 
@@ -218,14 +242,8 @@ class DeclarationCollectPass(Pass):
                         var_name = raw_name.lower()
                         if not var_name:
                             continue
-                        if _has_nonempty_dimension(var_node):
-                            err = builder.mark_unsupported(
-                                CellKey(var_item.node_id, "R3", "shape"),
-                                "R3",
-                                f"array declarations are not supported in M2: '{raw_name}'",
-                                var_item.node_id,
-                            ).error
-                            dc.error("E_UNSUP", str(err))
+                        dim_specs = source_decl_dimensions(var_node, child)
+                        if not _validate_decl_dims(builder, dim_specs, var_item.node_id, raw_name, dc):
                             continue
                         param_init_node: NodeID | None = None
                         init_val = source_single_field(var_node, "initial_value")
@@ -268,6 +286,91 @@ class DeclarationCollectPass(Pass):
                             initializer_node=param_init_node,
                             decl_node_id=child_id,
                             origin=var_node.origin,
+                            dim_specs=dim_specs,
+                        )
+                        builder.add_decl_arm(arm)
+                        builder.associate_node_record(var_item.node_id, entity_id)
+                        builder.associate_node_record(child_id, entity_id)
+                    continue
+
+                attrs = _extract_attributes(child)
+                is_standalone_dim = var_type == "DIMENSION" or (
+                    var_type == ""
+                    and not attrs
+                    and any(
+                        isinstance(vi, SourceChild)
+                        and bool(source_decl_dimensions(builder.source_node(vi.node_id), child))
+                        for vi in source_field(child, "variables")
+                    )
+                )
+                if is_standalone_dim:
+                    bad_dim_attrs = [a for a in attrs if a != "DIMENSION"]
+                    if bad_dim_attrs:
+                        family = _unsupported_family_for_attr(bad_dim_attrs[0])
+                        err = builder.mark_unsupported(
+                            CellKey(child_id, family, "attribute"),
+                            family,
+                            f"declaration attribute '{bad_dim_attrs[0]}' is not supported in M2",
+                            child_id,
+                        ).error
+                        dc.error("E_UNSUP", str(err))
+                        continue
+                    for pos, var_item in enumerate(source_field(child, "variables")):
+                        if not isinstance(var_item, SourceChild):
+                            err = builder.mark_unsupported(
+                                CellKey(child_id, "R2", f"var_{pos}"),
+                                "R2",
+                                "split declarator list choice requires normalization before M2 collection",
+                                child_id,
+                            ).error
+                            dc.error("E_UNSUP", str(err))
+                            continue
+                        var_node = builder.source_node(var_item.node_id)
+                        raw_name = source_scalar_str(var_node, "name").strip()
+                        var_name = raw_name.lower()
+                        if not var_name:
+                            continue
+                        dim_specs = source_decl_dimensions(var_node, child)
+                        if not dim_specs:
+                            err = builder.mark_unsupported(
+                                CellKey(var_item.node_id, "R3", "shape"),
+                                "R3",
+                                f"DIMENSION statement entry '{raw_name}' requires dimensions",
+                                var_item.node_id,
+                            ).error
+                            dc.error("E_UNSUP", str(err))
+                            continue
+                        if not _validate_decl_dims(builder, dim_specs, var_item.node_id, raw_name, dc):
+                            continue
+                        key = (unit.unit_scope, var_name)
+                        if key in entity_counter:
+                            entity_id, _preferred = entity_counter[key]
+                        else:
+                            entity_id = EntityID(
+                                kind=EntityKind.DATA,
+                                scope=unit.unit_scope,
+                                declaration_node=var_item.node_id,
+                                item_position=pos,
+                            )
+                            entity_counter[key] = (entity_id, raw_name)
+                            builder.set_entity_name(entity_id, raw_name)
+                        arm = CollectedDeclArm(
+                            entity_id=entity_id,
+                            scope_id=unit.unit_scope,
+                            var_name=var_name,
+                            guard=builder.guard_arena().and_(
+                                decl_guard, builder.node_guard(var_item.node_id)
+                            ),
+                            var_type="DIMENSION",
+                            kind_value=0,
+                            kind_name="",
+                            kind_selector_node=None,
+                            kind_selector_token="",
+                            is_parameter=False,
+                            initializer_node=None,
+                            decl_node_id=child_id,
+                            origin=var_node.origin,
+                            dim_specs=dim_specs,
                         )
                         builder.add_decl_arm(arm)
                         builder.associate_node_record(var_item.node_id, entity_id)
@@ -306,17 +409,6 @@ class DeclarationCollectPass(Pass):
                     dc.error("E_UNSUP", str(err))
                     continue
 
-                if _has_nonempty_dimension(child):
-                    err = builder.mark_unsupported(
-                        CellKey(child_id, "R3", "dimension"),
-                        "R3",
-                        "array declarations are not supported in M2",
-                        child_id,
-                    ).error
-                    dc.error("E_UNSUP", str(err))
-                    continue
-
-                attrs = _extract_attributes(child)
                 bad_attrs = [attr for attr in attrs if attr not in _SUPPORTED_ATTRS]
                 if bad_attrs:
                     family = _unsupported_family_for_attr(bad_attrs[0])
@@ -396,14 +488,8 @@ class DeclarationCollectPass(Pass):
                     var_name = raw_name.lower()
                     if not var_name:
                         continue
-                    if _has_nonempty_dimension(var_node):
-                        err = builder.mark_unsupported(
-                            CellKey(var_item.node_id, "R3", "shape"),
-                            "R3",
-                            f"array declarations are not supported in M2: '{raw_name}'",
-                            var_item.node_id,
-                        ).error
-                        dc.error("E_UNSUP", str(err))
+                    dim_specs = source_decl_dimensions(var_node, child)
+                    if not _validate_decl_dims(builder, dim_specs, var_item.node_id, raw_name, dc):
                         continue
                     v_len_val = 0
                     v_len_name = ""
@@ -502,6 +588,7 @@ class DeclarationCollectPass(Pass):
                         char_len_inquiry=v_len_inq,
                         char_len_expr_node=v_len_expr,
                         char_len_is_assumed=v_is_assumed,
+                        dim_specs=dim_specs,
                     )
                     builder.add_decl_arm(arm)
                     builder.associate_node_record(var_item.node_id, entity_id)

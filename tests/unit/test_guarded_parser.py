@@ -1,5 +1,6 @@
 from copy import deepcopy
 from dataclasses import fields, is_dataclass
+from pathlib import Path
 
 from src.ast_nodes import NodeType, Program, Subroutine, ast_node_to_dict
 from src.hir.source_event_builder import (
@@ -2250,4 +2251,27 @@ def test_module_contains_procedures_support_branch_contains_and_subsequent_unit(
     pre = _build_preproc_file_record({"id": str(src_path), "path": str(src_path)}, [], "gfortran")
     res = _parse_file_worker(pre)
     assert res["status"] == "ok"
+    assert res["errors"] == []
+
+
+def test_divergent_ifdef_converges_array_dimension_variable_info(tmp_path: Path) -> None:
+    source = (
+        "program divergent_dims\n"
+        "#ifdef USE_ALT\n"
+        "  integer, parameter :: n = 4\n"
+        "  integer, parameter :: p1(4) = [10, 20, 30, 40]\n"
+        "#else\n"
+        "  integer, parameter :: n = 3\n"
+        "  integer, parameter :: p1(3) = (/ 10, 20, 30 /)\n"
+        "#endif\n"
+        "  integer, parameter :: p_ido(4) = [(i * 2, i = 1, 4)]\n"
+        "  integer, parameter :: p_mat(2, 2) = reshape([1, 2, 3, 4], [2, 2])\n"
+        "  print *, n, p1, p_ido, p_mat\n"
+        "end program divergent_dims\n"
+    )
+    src_path = tmp_path / "divergent_dims.F90"
+    src_path.write_text(source, encoding="utf-8")
+    pre = _build_preproc_file_record({"id": str(src_path), "path": str(src_path)}, [], "gfortran")
+    res = _parse_file_worker(pre)
+    assert res["status"] == "ok", res.get("errors")
     assert res["errors"] == []

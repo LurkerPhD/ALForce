@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from src.abi.names import (
     complex_ctor_name,
@@ -19,7 +19,6 @@ from src.cpp_ir.expressions import (
     CppLiteral,
     CppParenExpr,
     CppStringLiteral,
-    CppSubstringRef,
     CppUnaryOp,
     CppVariableRef,
 )
@@ -30,16 +29,16 @@ from src.hir.semantic_builder import (
     source_scalar_bool,
     source_scalar_str,
     source_single_field,
-    source_substring_parts,
 )
 from src.hir.semantic_values import (
+    ConstArrayValue,
     EntityID,
-    ExplicitKind,
-    IntegerLiteral,
     IntrinsicCategory,
     IntrinsicTypeExpr,
     NodeID,
     ReferenceID,
+    ScalarConstValue,
+    SemanticConstValue,
     TypeExpr,
 )
 from src.hir.source_model import (
@@ -59,6 +58,14 @@ from src.intrinsics import (
     conversion_cast_width,
     runtime_name,
     type_directed_runtime_name,
+)
+from src.lowering.bound_array import (
+    const_array_to_cpp,
+    explicit_kind_width,
+    lower_array_constructor,
+    lower_array_or_elemental_call,
+    lower_array_ref_or_call,
+    lower_implied_do,
 )
 from src.type_mapping import literal_to_cpp
 
@@ -100,13 +107,7 @@ def _format_real_value(raw: object, kind_width: int) -> str:
 
 
 def _explicit_kind_width(type_expr: TypeExpr | None) -> int | None:
-    if (
-        isinstance(type_expr, IntrinsicTypeExpr)
-        and isinstance(type_expr.kind, ExplicitKind)
-        and isinstance(type_expr.kind.expression, IntegerLiteral)
-    ):
-        return type_expr.kind.expression.value
-    return None
+    return explicit_kind_width(type_expr)
 
 
 def _type_key_from_expr_type(
@@ -183,11 +184,12 @@ def _lower_literal_node(
     return CppLiteral(value=str(raw_value), lit_type="INTEGER")
 
 
-def _lower_const_value(
-    val: int | float | bool | str | complex,
+def lower_scalar_const_value(
+    val: ScalarConstValue,
     type_expr: TypeExpr | None,
     real_width: int,
 ) -> CppExpression:
+    """Lower a folded scalar constant into a CppExpression."""
     kw = _explicit_kind_width(type_expr)
     if isinstance(val, bool):
         return _lower_literal_node(val, "LOGICAL", kw, real_width)
@@ -207,6 +209,28 @@ def _lower_const_value(
         ],
         is_intrinsic=True,
     )
+
+
+def _lower_const_value(
+    val: SemanticConstValue,
+    type_expr: TypeExpr | None,
+    int_width: int,
+    real_width: int,
+    *,
+    for_var_decl: bool = False,
+) -> CppExpression:
+    if isinstance(val, ConstArrayValue):
+        if type_expr is None:
+            raise ValueError("folded ConstArrayValue missing resolved TypeExpr")
+        return const_array_to_cpp(
+            val,
+            type_expr,
+            int_width,
+            real_width,
+            lower_scalar_const_value,
+            for_var_decl=for_var_decl,
+        )
+    return lower_scalar_const_value(val, type_expr, real_width)
 
 
 def _extract_call_actuals(syntax: SourceNode) -> list[tuple[str | None, NodeID]]:
@@ -256,6 +280,10 @@ def lower_bound_expr(
     node_id: NodeID,
     int_width: int,
     real_width: int,
+    local_vars: Mapping[str, str] | None = None,
+    *,
+    is_lhs: bool = False,
+    in_io_list: bool = False,
 ) -> CppExpression:
     """Lower a sealed BoundNode expression/designator into a CppExpression."""
     bound_node = program.node(node_id)
@@ -264,68 +292,47 @@ def lower_bound_expr(
     tag = str(st[1]) if len(st) > 1 else ""
 
     if tag in ("ArrayRef", "SubstringRef"):
-        sub_parts = source_substring_parts(syntax)
-        if sub_parts is None:
-            raise ValueError(f"unsupported {tag} syntax in M5.c bound lowering: {node_id}")
-        base_name, base_target_id, lo_id, hi_id = sub_parts
+        return lower_array_ref_or_call(
+            program,
+            node_id,
+            syntax,
+            tag,
+            int_width,
+            real_width,
+            lambda p, nid, iw, rw, lv: lower_bound_expr(p, nid, iw, rw, lv),
+            lower_scalar_const_value,
+            local_vars,
+            is_lhs=is_lhs,
+        )
 
-        def _lower_bound(bid: NodeID) -> CppExpression:
-            be = lower_bound_expr(program, bid, int_width, real_width)
-            if (_explicit_kind_width(program.expr_type(bid)) or int_width) > int_width:
-                return CppFunctionCall(
-                    name="static_cast<int>",
-                    args=[be],
-                    is_intrinsic=True,
-                )
-            return be
+    if tag == "ArrayConstructor":
+        return lower_array_constructor(
+            program,
+            node_id,
+            syntax,
+            int_width,
+            real_width,
+            lambda p, nid, iw, rw, lv: lower_bound_expr(p, nid, iw, rw, lv),
+            local_vars,
+        )
 
-        if base_name is not None:
-            ref_id = next(
-                (rec for rec in bound_node.records if isinstance(rec, ReferenceID)),
-                None,
-            ) if isinstance(bound_node.records, tuple) else None
-            if ref_id is None:
-                raise ValueError(f"substring node missing ReferenceID: {node_id}")
-            bref = program.reference(ref_id)
-            sub_target_eid: EntityID = bref.targets.cases[0].value
-            safe_name = program.names_for(sub_target_eid)[0].emitted_name
-            lo_e = _lower_bound(lo_id) if lo_id is not None else CppLiteral(value="1", lit_type="INTEGER")
-            hi_e = _lower_bound(hi_id) if hi_id is not None else None
-            return CppSubstringRef(name=base_name, safe_name=safe_name, lo=lo_e, hi=hi_e)
-
-        assert base_target_id is not None
-        const_sub = program.expr_constant(node_id)
-        if const_sub is not None:
-            return _lower_const_value(const_sub, program.expr_type(node_id), real_width)
-        parent = lower_bound_expr(program, base_target_id, int_width, real_width)
-        if (
-            isinstance(parent, CppStringLiteral)
-            and len(parent.value) >= 2
-            and parent.value[0] == '"'
-            and parent.value[-1] == '"'
-        ):
-            parent = CppFunctionCall(
-                name=runtime_name("CHAR_VALUE", int_width, real_width),
-                args=[
-                    parent,
-                    CppLiteral(value=str(len(parent.value) - 2), lit_type="INTEGER"),
-                ],
-                is_intrinsic=True,
-            )
-        lo_val = _lower_bound(lo_id) if lo_id is not None else CppLiteral(value="1", lit_type="INTEGER")
-        if hi_id is None:
-            return CppFunctionCall(
-                name=runtime_name("SUBSTRING_FROM_VALUE", int_width, real_width),
-                args=[parent, lo_val],
-                is_intrinsic=True,
-            )
-        return CppFunctionCall(
-            name=runtime_name("SUBSTRING_VALUE", int_width, real_width),
-            args=[parent, lo_val, _lower_bound(hi_id)],
-            is_intrinsic=True,
+    if tag == "ImpliedDo":
+        return lower_implied_do(
+            program,
+            node_id,
+            syntax,
+            int_width,
+            real_width,
+            lambda p, nid, iw, rw, lv: lower_bound_expr(p, nid, iw, rw, lv),
+            local_vars,
+            in_io_list=in_io_list,
         )
 
     if tag == "Identifier":
+        raw_name = source_scalar_str(syntax, "name") or source_scalar_str(syntax, "base_name")
+        low_ident = raw_name.strip().lower()
+        if local_vars is not None and low_ident in local_vars:
+            return CppVariableRef(name=raw_name, safe_name=local_vars[low_ident])
         ref_id = next(
             (rec for rec in bound_node.records if isinstance(rec, ReferenceID)),
             None,
@@ -335,7 +342,7 @@ def lower_bound_expr(
         bref = program.reference(ref_id)
         target_eid: EntityID = bref.targets.cases[0].value
         safe_name = program.names_for(target_eid)[0].emitted_name
-        raw_name = source_scalar_str(syntax, "name") or source_scalar_str(syntax, "base_name") or safe_name
+        raw_name = raw_name or safe_name
         return CppVariableRef(name=raw_name, safe_name=safe_name)
 
     if tag == "Literal":
@@ -347,8 +354,8 @@ def lower_bound_expr(
                 it.node_id for it in source_field(syntax, "value") if isinstance(it, SourceChild)
             ]
             assert len(comp_nodes) == 2
-            r_expr = lower_bound_expr(program, comp_nodes[0], int_width, real_width)
-            i_expr = lower_bound_expr(program, comp_nodes[1], int_width, real_width)
+            r_expr = lower_bound_expr(program, comp_nodes[0], int_width, real_width, local_vars)
+            i_expr = lower_bound_expr(program, comp_nodes[1], int_width, real_width, local_vars)
             w = kw if kw is not None else (8 if lit_type == "DOUBLE_COMPLEX" else real_width)
             expr: CppExpression = CppFunctionCall(
                 name=complex_ctor_for_kind(w),
@@ -376,7 +383,7 @@ def lower_bound_expr(
         cpp_op = _UNARY_OP_MAP[op]
         op_child = source_single_field(syntax, "operand")
         assert isinstance(op_child, SourceChild)
-        inner = lower_bound_expr(program, op_child.node_id, int_width, real_width)
+        inner = lower_bound_expr(program, op_child.node_id, int_width, real_width, local_vars)
         res: CppExpression = CppUnaryOp(op=cpp_op, operand=inner)
         if source_scalar_bool(syntax, "parenthesized", False):
             return CppParenExpr(inner=res)
@@ -387,8 +394,8 @@ def lower_bound_expr(
         lc = source_single_field(syntax, "left")
         rc = source_single_field(syntax, "right")
         assert isinstance(lc, SourceChild) and isinstance(rc, SourceChild)
-        left = lower_bound_expr(program, lc.node_id, int_width, real_width)
-        right = lower_bound_expr(program, rc.node_id, int_width, real_width)
+        left = lower_bound_expr(program, lc.node_id, int_width, real_width, local_vars)
+        right = lower_bound_expr(program, rc.node_id, int_width, real_width, local_vars)
         if op == "//":
             folded = constant_fold_string_concat(left, right, "//")
             res_b = folded if folded is not None else CppBinaryOp(left=left, op=" + ", right=right)
@@ -410,9 +417,30 @@ def lower_bound_expr(
         return res_b
 
     if tag == "FunctionCall":
+        has_entity_ref = (
+            isinstance(bound_node.records, tuple)
+            and any(isinstance(rec, ReferenceID) for rec in bound_node.records)
+        )
+        if has_entity_ref:
+            arr_call = lower_array_ref_or_call(
+                program,
+                node_id,
+                syntax,
+                tag,
+                int_width,
+                real_width,
+                lambda p, nid, iw, rw, lv: lower_bound_expr(p, nid, iw, rw, lv),
+                lower_scalar_const_value,
+                local_vars,
+                is_lhs=is_lhs,
+            )
+            if source_scalar_bool(syntax, "parenthesized", False):
+                return CppParenExpr(inner=arr_call)
+            return arr_call
+
         const_val = program.expr_constant(node_id)
         if const_val is not None:
-            res_c = _lower_const_value(const_val, program.expr_type(node_id), real_width)
+            res_c = _lower_const_value(const_val, program.expr_type(node_id), int_width, real_width)
             if source_scalar_bool(syntax, "parenthesized", False):
                 return CppParenExpr(inner=res_c)
             return res_c
@@ -421,6 +449,21 @@ def lower_bound_expr(
             source_scalar_str(syntax, "name") or source_scalar_str(syntax, "base_name")
         ).strip().upper()
         actuals = _extract_call_actuals(syntax)
+        arr_or_el = lower_array_or_elemental_call(
+            program,
+            node_id,
+            syntax,
+            fn_name,
+            actuals,
+            int_width,
+            real_width,
+            lambda p, nid, iw, rw, lv: lower_bound_expr(p, nid, iw, rw, lv),
+            local_vars,
+        )
+        if arr_or_el is not None:
+            if source_scalar_bool(syntax, "parenthesized", False):
+                return CppParenExpr(inner=arr_or_el)
+            return arr_or_el
         if fn_name in ("INDEX", "SCAN", "VERIFY"):
             sec_key = "substring" if fn_name == "INDEX" else "set"
             bound_isv = _bind_call_args(actuals, ("string", sec_key, "back", "kind"))
@@ -455,7 +498,7 @@ def lower_bound_expr(
 
             value_nodes = [nid for idx, (_kw, nid) in enumerate(actuals) if idx != kind_idx]
         lowered_args = [
-            lower_bound_expr(program, nid, int_width, real_width) for nid in value_nodes
+            lower_bound_expr(program, nid, int_width, real_width, local_vars) for nid in value_nodes
         ]
         arg_types = [program.expr_type(nid) for nid in value_nodes]
         res_type = program.expr_type(node_id)

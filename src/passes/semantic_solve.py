@@ -11,18 +11,35 @@ from src.hir.semantic_builder import (
     CollectedDeclArm,
     SemanticBuilder,
     SolvedExprFact,
+    SourceDimSpec,
     StageToken,
     make_guarded_value,
+    source_array_subscripts,
     source_field,
+    source_implied_do_parts,
     source_scalar_bool,
     source_scalar_int,
     source_scalar_str,
     source_single_field,
     source_substring_parts,
 )
-from src.hir.semantic_plans import BoundDeclaration, Initializer, NoInitializer, NoShape, NoStorage, StorageBinding
+from src.hir.semantic_plans import (
+    BoundDeclaration,
+    BoundExpression,
+    DimensionPlan,
+    Initializer,
+    NoBoundExpression,
+    NoInitializer,
+    NoShape,
+    NoStorage,
+    ShapeForm,
+    ShapeSpec,
+    ShapeState,
+    StorageBinding,
+)
 from src.hir.semantic_values import (
     BoundReference,
+    ConstArrayValue,
     CoverageEvidenceKind,
     DefaultKind,
     EntityID,
@@ -63,6 +80,7 @@ from src.hir.source_model import (
     SourceSequenceValue,
     SourceUnitBodyPhase,
 )
+from src.intrinsics import ARRAY_TRANSFORM_DUMMY_NAMES, ELEMENTAL_INTRINSICS, KEYWORD_DUMMY_ORDER
 from src.kind_defaults import KIND_DOUBLE
 from src.passes.infrastructure import (
     DiagnosticCollector,
@@ -71,6 +89,7 @@ from src.passes.infrastructure import (
     PassResult,
 )
 from src.passes.scope_collect import iter_unit_body_nodes
+from src.passes.solve_array_const import coerce_const_for_decl
 from src.passes.solve_const import (
     ALLOWED_KINDS,
     CONST_VALUE,
@@ -120,8 +139,65 @@ class SemanticSolvePass(Pass):
 
         raw_decls_by_key = builder.scope_decls_by_key()
         for (scope_id, name), raw_arms in raw_decls_by_key.items():
-            type_arms = [a for a in raw_arms if a.var_type != "PARAMETER"]
             param_arms = [a for a in raw_arms if a.var_type == "PARAMETER"]
+            dim_arms = [a for a in raw_arms if a.var_type == "DIMENSION"]
+            type_arms = [a for a in raw_arms if a.var_type not in ("PARAMETER", "DIMENSION")]
+
+            eid_d = raw_arms[0].entity_id
+            all_dim_arms = [a for a in raw_arms if a.dim_specs]
+            has_dim_overlap = False
+            for idx1, a1 in enumerate(all_dim_arms):
+                for a2 in all_dim_arms[idx1 + 1 :]:
+                    inter_d = arena.and_(a1.guard, a2.guard)
+                    if arena.satisfiable(inter_d) is not Proof.NO:
+                        has_dim_overlap = True
+                        cell_d = builder.mark_conflict(
+                            CellKey(eid_d, "R3", "dim_overlap"),
+                            f"conflicting DIMENSION declarations for '{name}' across overlapping guards",
+                            subject=eid_d,
+                            guard=inter_d,
+                            node_id=a2.decl_node_id,
+                        )
+                        if cell_d.error is not None:
+                            dc.error("E_CONFLICT", str(cell_d.error))
+
+            covered_type_only = (
+                arena.or_(*(ta.guard for ta in type_arms))
+                if type_arms
+                else arena.false()
+            )
+            unbound_dim = False
+            for da in dim_arms:
+                if arena.implies(da.guard, covered_type_only) is not Proof.YES:
+                    unbound_dim = True
+                    msg_ud = f"DIMENSION '{name}' has no explicit or implicit type covering its guard"
+                    builder.record_unbound_reference(
+                        ReferenceID(scope_id, da.decl_node_id, ("dimension",)),
+                        da.guard,
+                        msg_ud,
+                        node_id=da.decl_node_id,
+                    )
+                    dc.error("E_UNBOUND", msg_ud)
+
+            if dim_arms and type_arms and not has_dim_overlap and not unbound_dim:
+                covered_dim = arena.or_(*(da.guard for da in dim_arms))
+                merged_dim_type_arms: list[CollectedDeclArm] = []
+                for ta in type_arms:
+                    for da in dim_arms:
+                        inter_td = arena.and_(ta.guard, da.guard)
+                        if arena.satisfiable(inter_td) is not Proof.NO:
+                            merged_dim_type_arms.append(
+                                replace(ta, guard=inter_td, dim_specs=da.dim_specs)
+                            )
+                    rem_td = arena.and_(ta.guard, arena.not_(covered_dim))
+                    if arena.satisfiable(rem_td) is not Proof.NO:
+                        merged_dim_type_arms.append(replace(ta, guard=rem_td))
+                type_arms = merged_dim_type_arms
+                if not param_arms:
+                    builder.replace_decl_arms(scope_id, name, type_arms)
+            elif dim_arms and not param_arms:
+                builder.replace_decl_arms(scope_id, name, type_arms)
+
             if param_arms:
                 eid_p = raw_arms[0].entity_id
                 param_def_arms = [
@@ -174,6 +250,7 @@ class SemanticSolvePass(Pass):
                                         is_parameter=True,
                                         initializer_node=pa.initializer_node,
                                         origin=pa.origin,
+                                        dim_specs=ta.dim_specs or pa.dim_specs,
                                     )
                                 )
                         rem = arena.and_(ta.guard, arena.not_(covered_param))
@@ -216,6 +293,14 @@ class SemanticSolvePass(Pass):
             real_w=real_w,
         )
 
+        def _collect_dim_spec_refs(dspec: SourceDimSpec, target_set: set[str]) -> None:
+            for bnode in (dspec.lower_node, dspec.upper_node):
+                if bnode is not None:
+                    collect_node_ref_names(builder, bnode, target_set)
+            for bsc in (dspec.lower_scalar, dspec.upper_scalar):
+                if isinstance(bsc, str) and bsc.strip():
+                    target_set.add(bsc.strip().lower())
+
         def _expand_dep_names(scope_id: ScopeID, names: set[str]) -> set[str]:
             visited_names: set[str] = set()
             pending = list(names)
@@ -238,6 +323,10 @@ class SemanticSolvePass(Pass):
                             sub_refs2: set[str] = set()
                             collect_node_ref_names(builder, d_arm.char_len_expr_node, sub_refs2)
                             pending.extend(sub_refs2)
+                        for ds in d_arm.dim_specs:
+                            dim_refs: set[str] = set()
+                            _collect_dim_spec_refs(ds, dim_refs)
+                            pending.extend(dim_refs)
             return visited_names
 
         for (scope_id, _name), eid in param_entities_by_key.items():
@@ -253,9 +342,11 @@ class SemanticSolvePass(Pass):
                     raw_deps.add(arm.char_len_name)
                 if arm.char_len_expr_node is not None:
                     collect_node_ref_names(builder, arm.char_len_expr_node, raw_deps)
+                for ds in arm.dim_specs:
+                    _collect_dim_spec_refs(ds, raw_deps)
             for dep_name in _expand_dep_names(scope_id, raw_deps):
                 dep_eid = param_entities_by_key.get((scope_id, dep_name))
-                if dep_eid is not None:
+                if dep_eid is not None and dep_eid != eid:
                     builder.add_dependency(
                         CellKey(eid, "R2", "param_value"),
                         CellKey(dep_eid, "R2", "param_value"),
@@ -283,6 +374,191 @@ class SemanticSolvePass(Pass):
             if cell.error is not None:
                 dc.error(code, str(cell.error))
 
+        def _eval_dim_bound_cases(
+            bnode: NodeID | None,
+            bsc: int | str | None,
+            arm: CollectedDeclArm,
+            active_g: GuardID,
+        ) -> list[tuple[GuardID, int, tuple[OriginID, ...]]]:
+            if bnode is not None:
+                tcases = evaluator.infer_expr_type_under_guard(bnode, arm.scope_id, active_g)
+                for _tg, tt, _tp in tcases:
+                    if tt.category is not IntrinsicCategory.INTEGER:
+                        _emit_conf(
+                            CellKey(bnode, "R3", "dim_bound_type"),
+                            "E_TYPE",
+                            f"array dimension bound for '{arm.var_name}' must have INTEGER type",
+                            node_id=bnode,
+                        )
+                        return []
+                vals = evaluator.eval_const_under_guard(bnode, arm.scope_id, active_g)
+                int_vals = [
+                    (vg, vv, vp)
+                    for vg, vv, vp in vals
+                    if isinstance(vv, int) and not isinstance(vv, bool)
+                ]
+                cov = arena.or_(*(vg for vg, _vv, _vp in int_vals)) if int_vals else arena.false()
+                if arena.implies(active_g, cov) is not Proof.YES:
+                    _emit_unsup(
+                        CellKey(bnode, "R3", "dim_bound"),
+                        "R3",
+                        f"array dimension bound for '{arm.var_name}' is not a constant INTEGER expression in M5.d",
+                        bnode,
+                    )
+                    return []
+                return int_vals
+            if isinstance(bsc, int) and not isinstance(bsc, bool):
+                return [(active_g, bsc, (arm.origin,))]
+            if isinstance(bsc, str) and bsc.strip():
+                low_b = bsc.strip().lower()
+                if (arm.scope_id, low_b) in param_entities_by_key:
+                    nk = evaluator.named_kind_cases(low_b, arm.scope_id, active_g)
+                    cov = arena.or_(*(vg for vg, _vv, _vp in nk)) if nk else arena.false()
+                    if arena.implies(active_g, cov) is Proof.YES:
+                        return nk
+                if (arm.scope_id, low_b) in decls_by_key:
+                    _emit_unsup(
+                        CellKey(arm.decl_node_id, "R3", "dim_bound"),
+                        "R3",
+                        f"non-constant array dimension bound '{bsc}' for '{arm.var_name}' is not supported in M5.d",
+                        arm.decl_node_id,
+                    )
+                    return []
+                msg_b = f"unbound array dimension bound '{bsc}' for '{arm.var_name}'"
+                builder.record_unbound_reference(
+                    ReferenceID(arm.scope_id, arm.decl_node_id, ("dimension",)),
+                    active_g,
+                    msg_b,
+                    node_id=arm.decl_node_id,
+                )
+                dc.error("E_UNBOUND", msg_b)
+                return []
+            return []
+
+        def _solve_entity_shape(
+            eid: EntityID,
+            var_name: str,
+            arms: list[CollectedDeclArm],
+        ) -> GuardedValue[ShapeState]:
+            domain = arena.or_(*(arm.guard for arm in arms))
+            if not any(arm.dim_specs for arm in arms):
+                return make_guarded_value(
+                    arena,
+                    domain,
+                    (GuardedCase(domain, NoShape(), (arms[0].origin,)),),
+                    kind=CoverageEvidenceKind.SCOPE_RESOLUTION,
+                    input_ids=(eid,),
+                )
+            shape_cases: list[GuardedCase[ShapeState]] = []
+            for arm in arms:
+                if not arm.dim_specs:
+                    shape_cases.append(GuardedCase(arm.guard, NoShape(), (arm.origin,)))
+                    continue
+                dim_combos: list[
+                    tuple[
+                        GuardID,
+                        tuple[tuple[NodeID | None, NodeID | None, int, int], ...],
+                        tuple[OriginID, ...],
+                    ]
+                ] = [(arm.guard, (), (arm.origin,))]
+                failed_arm = False
+                for dspec in arm.dim_specs:
+                    lbs = _eval_dim_bound_cases(dspec.lower_node, dspec.lower_scalar, arm, arm.guard)
+                    ubs = _eval_dim_bound_cases(dspec.upper_node, dspec.upper_scalar, arm, arm.guard)
+                    if not lbs or not ubs:
+                        failed_arm = True
+                        break
+                    nxt_combos: list[
+                        tuple[
+                            GuardID,
+                            tuple[tuple[NodeID | None, NodeID | None, int, int], ...],
+                            tuple[OriginID, ...],
+                        ]
+                    ] = []
+                    for cg, cur_dims, cp in dim_combos:
+                        for lg, lv, lp in lbs:
+                            for ug, uv, up in ubs:
+                                ig = arena.and_(cg, lg, ug)
+                                if arena.satisfiable(ig) is not Proof.NO:
+                                    nxt_combos.append(
+                                        (ig, (*cur_dims, (dspec.lower_node, dspec.upper_node, lv, uv)), (*cp, *lp, *up))
+                                    )
+                    dim_combos = nxt_combos
+                    if not dim_combos:
+                        failed_arm = True
+                        break
+                if failed_arm:
+                    continue
+                for cg, dim_tuples, cp in dim_combos:
+                    d_plans: list[DimensionPlan] = []
+                    for lnode, unode, lv, uv in dim_tuples:
+                        d_plans.append(
+                            DimensionPlan(
+                                lower_expression=BoundExpression(lnode) if lnode is not None else NoBoundExpression(),
+                                upper_expression=BoundExpression(unode) if unode is not None else NoBoundExpression(),
+                                lower_value=make_guarded_value(
+                                    arena, cg, (GuardedCase(cg, lv, cp),),
+                                    kind=CoverageEvidenceKind.SCOPE_RESOLUTION, input_ids=(eid,),
+                                ),
+                                upper_value=make_guarded_value(
+                                    arena, cg, (GuardedCase(cg, uv, cp),),
+                                    kind=CoverageEvidenceKind.SCOPE_RESOLUTION, input_ids=(eid,),
+                                ),
+                            )
+                        )
+                    spec = ShapeSpec(
+                        form=make_guarded_value(
+                            arena, cg, (GuardedCase(cg, ShapeForm.EXPLICIT_SHAPE, cp),),
+                            kind=CoverageEvidenceKind.SCOPE_RESOLUTION, input_ids=(eid,),
+                        ),
+                        rank=make_guarded_value(
+                            arena, cg, (GuardedCase(cg, len(d_plans), cp),),
+                            kind=CoverageEvidenceKind.SCOPE_RESOLUTION, input_ids=(eid,),
+                        ),
+                        dimensions=tuple(d_plans),
+                        codimensions=(),
+                    )
+                    shape_cases.append(GuardedCase(cg, spec, cp))
+            if not shape_cases:
+                return make_guarded_value(
+                    arena,
+                    domain,
+                    (GuardedCase(domain, NoShape(), (arms[0].origin,)),),
+                    kind=CoverageEvidenceKind.SCOPE_RESOLUTION,
+                    input_ids=(eid,),
+                )
+            gv_s = make_guarded_value(
+                arena,
+                domain,
+                tuple(shape_cases),
+                kind=CoverageEvidenceKind.SCOPE_RESOLUTION,
+                input_ids=(eid,),
+            )
+            if gv_s.conflict != arena.false():
+                _emit_conf(
+                    CellKey(eid, "R3", "shape"),
+                    "E_CONFLICT",
+                    f"conflicting array shapes for '{var_name}' across overlapping guards",
+                    subject=eid,
+                    guard=gv_s.conflict,
+                    node_id=eid.declaration_node,
+                )
+            return gv_s
+
+        def _param_arm_type_cases(arm: CollectedDeclArm) -> list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]]:
+            cat = intrinsic_category(arm.var_type)
+            kcases = evaluator.resolve_arm_kind_cases(arm, arm.scope_id, arm.guard)
+            if cat is IntrinsicCategory.CHARACTER and not arm.char_len_is_assumed:
+                lcases = evaluator.resolve_arm_char_len_cases(arm, arm.scope_id, arm.guard)
+                out_c: list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]] = []
+                for kg, kw, kp in kcases:
+                    for lg, lw, lp in lcases:
+                        ig = arena.and_(kg, lg)
+                        if arena.satisfiable(ig) is not Proof.NO:
+                            out_c.append((ig, make_intrinsic_type(cat, kw, lw), (*kp, *lp)))
+                return out_c
+            return [(kg, make_intrinsic_type(cat, kw), kp) for kg, kw, kp in kcases]
+
         def evaluate_param_scc(scc_group: tuple[CellKey, ...]) -> None:
             if len(scc_group) > 1:
                 for key in scc_group:
@@ -298,6 +574,9 @@ class SemanticSolvePass(Pass):
             if not isinstance(eid, EntityID):
                 return
             arms = arms_by_entity[eid]
+            shape_gv = _solve_entity_shape(eid, arms[0].var_name, arms)
+            evaluator.entity_shapes[eid] = shape_gv
+
             cases: list[GuardedCase[CONST_VALUE]] = []
             for arm in arms:
                 if not arm.is_parameter or arm.initializer_node is None:
@@ -312,24 +591,47 @@ class SemanticSolvePass(Pass):
                         arm.decl_node_id,
                     )
                     return
-                if arm.var_type == "CHARACTER" and not arm.char_len_is_assumed:
-                    for fg, fval, fprov in folded:
-                        if not isinstance(fval, str):
-                            _emit_conf(
-                                key,
-                                "E_TYPE",
-                                f"CHARACTER PARAMETER '{arm.var_name}' requires character initializer",
-                                subject=eid,
-                                guard=fg,
-                                node_id=arm.decl_node_id,
+                arm_tcases = _param_arm_type_cases(arm)
+                for fg, fval, fprov in folded:
+                    matched_shapes = [
+                        sc
+                        for sc in shape_gv.cases
+                        if arena.satisfiable(arena.and_(fg, sc.guard)) is not Proof.NO
+                    ]
+                    for sc in matched_shapes:
+                        sg = arena.and_(fg, sc.guard)
+                        shape_tuple: tuple[int, ...] | None = None
+                        lbs_tuple: tuple[int, ...] = ()
+                        if isinstance(sc.value, ShapeSpec):
+                            lbs_tuple = tuple(
+                                dim.lower_value.cases[0].value if dim.lower_value.cases else 1
+                                for dim in sc.value.dimensions
                             )
-                            return
-                        lcases = evaluator.resolve_arm_char_len_cases(arm, arm.scope_id, fg)
-                        for lg, clen, lprov in lcases:
-                            cases.append(GuardedCase(guard=lg, value=fval.ljust(clen)[:clen], provenance=(*fprov, *lprov)))
-                else:
-                    for fg, fval, fprov in folded:
-                        cases.append(GuardedCase(guard=fg, value=fval, provenance=fprov))
+                            shape_tuple = tuple(
+                                max(
+                                    0,
+                                    (dim.upper_value.cases[0].value if dim.upper_value.cases else 0)
+                                    - (dim.lower_value.cases[0].value if dim.lower_value.cases else 1)
+                                    + 1,
+                                )
+                                for dim in sc.value.dimensions
+                            )
+                        for tg, tt, tp in arm_tcases:
+                            ig = arena.and_(sg, tg)
+                            if arena.satisfiable(ig) is Proof.NO:
+                                continue
+                            coerced = coerce_const_for_decl(fval, tt, shape_tuple, lbs_tuple)
+                            if coerced is None:
+                                _emit_conf(
+                                    key,
+                                    "E_TYPE",
+                                    f"PARAMETER '{arm.var_name}' initializer type/shape is incompatible with declaration",
+                                    subject=eid,
+                                    guard=ig,
+                                    node_id=arm.decl_node_id,
+                                )
+                                return
+                            cases.append(GuardedCase(guard=ig, value=coerced, provenance=(*fprov, *sc.provenance, *tp)))
             domain = arena.or_(*(c.guard for c in cases)) if cases else arena.false()
             gv = make_guarded_value(
                 arena,
@@ -505,6 +807,11 @@ class SemanticSolvePass(Pass):
                     for kg, k_val, kp in kind_cases:
                         type_cases.append(GuardedCase(kg, make_intrinsic_type(cat, k_val), kp))
 
+            shape_gv = evaluator.entity_shapes.get(eid)
+            if shape_gv is None:
+                shape_gv = _solve_entity_shape(eid, var_name, arms)
+                evaluator.entity_shapes[eid] = shape_gv
+
             domain = arena.or_(*arm_guards)
             type_gv = make_guarded_value(
                 arena, domain, tuple(type_cases),
@@ -512,10 +819,6 @@ class SemanticSolvePass(Pass):
             )
             role_gv = make_guarded_value(
                 arena, domain, tuple(role_cases),
-                kind=CoverageEvidenceKind.SCOPE_RESOLUTION, input_ids=(eid,),
-            )
-            shape_gv = make_guarded_value(
-                arena, domain, (GuardedCase(domain, NoShape(), (arms[0].origin,)),),
                 kind=CoverageEvidenceKind.SCOPE_RESOLUTION, input_ids=(eid,),
             )
             init_gv = make_guarded_value(
@@ -619,32 +922,286 @@ class SemanticSolvePass(Pass):
             resolved_refs[ref.reference_id] = bref
             builder.associate_node_record(ref.node_id, access_plan_id)
             first_type = ref_type_cases[0].value if ref_type_cases else None
-            if (
-                isinstance(first_type, IntrinsicTypeExpr)
-                and source_substring_parts(builder.source_node(ref.node_id)) is None
-            ):
+            ref_src = builder.source_node(ref.node_id)
+            ref_st = ref_src.node_id.structural_path
+            ref_tag = str(ref_st[1]) if len(ref_st) > 1 else ""
+            if isinstance(first_type, IntrinsicTypeExpr) and ref_tag == "Identifier":
+                ent_sgv = evaluator.entity_shapes.get(eid)
+                ent_r = 0
+                if ent_sgv is not None:
+                    for sc in ent_sgv.cases:
+                        if (
+                            isinstance(sc.value, ShapeSpec)
+                            and arena.satisfiable(arena.and_(ref.guard, sc.guard)) is not Proof.NO
+                        ):
+                            ent_r = len(sc.value.dimensions)
+                            break
                 builder.set_solved_expr(
-                    SolvedExprFact(ref.node_id, ref.guard, first_type)
+                    SolvedExprFact(ref.node_id, ref.guard, first_type, rank=ent_r)
                 )
+
+        _NON_FOLDED_ARRAY_INTRINSICS = frozenset({
+            "SIZE",
+            "SHAPE",
+            "LBOUND",
+            "UBOUND",
+            "SUM",
+            "PRODUCT",
+            "MINVAL",
+            "MAXVAL",
+            "ANY",
+            "ALL",
+            "COUNT",
+            "DOT_PRODUCT",
+            "MATMUL",
+            "TRANSPOSE",
+            "MERGE",
+            "PACK",
+            "UNPACK",
+            "CSHIFT",
+            "EOSHIFT",
+            "SPREAD",
+            "RESHAPE",
+            "MAXLOC",
+            "MINLOC",
+        })
+
+        def _entity_rank_under_guard(eid: EntityID, guard: GuardID) -> int:
+            sgv = evaluator.entity_shapes.get(eid)
+            if sgv is None:
+                return 0
+            for sc in sgv.cases:
+                if (
+                    isinstance(sc.value, ShapeSpec)
+                    and arena.satisfiable(arena.and_(guard, sc.guard)) is not Proof.NO
+                ):
+                    return len(sc.value.dimensions)
+            return 0
+
+        def _shape_arg_extent(
+            shape_nid: NodeID,
+            scope_id: ScopeID,
+            guard: GuardID,
+            local_types: dict[str, tuple[IntrinsicTypeExpr, int]] | None,
+        ) -> int | None:
+            sc_cases = evaluator.eval_const_under_guard(shape_nid, scope_id, guard)
+            if sc_cases and isinstance(sc_cases[0][1], ConstArrayValue):
+                return len(sc_cases[0][1].elements)
+            s_node = builder.source_node(shape_nid)
+            s_st = s_node.node_id.structural_path
+            s_tag = str(s_st[1]) if len(s_st) > 1 else ""
+            if s_tag == "ArrayConstructor":
+                vals = [it for it in source_field(s_node, "values") if isinstance(it, SourceChild)]
+                if all(
+                    str(builder.source_node(v.node_id).node_id.structural_path[1]) != "ImpliedDo"
+                    for v in vals
+                    if len(builder.source_node(v.node_id).node_id.structural_path) > 1
+                ):
+                    total = 0
+                    for v in vals:
+                        vt_r = solve_expr_fact(v.node_id, scope_id, local_types)
+                        if vt_r is not None and vt_r[1] == 0:
+                            total += 1
+                    return total
+            if s_tag == "Identifier":
+                ref_id = builder.ref_id_for_node(shape_nid)
+                bref = resolved_refs.get(ref_id) if ref_id is not None else None
+                if bref is not None and bref.targets.cases:
+                    seid = bref.targets.cases[0].value
+                    ssgv = evaluator.entity_shapes.get(seid)
+                    if ssgv is not None:
+                        for sc in ssgv.cases:
+                            if isinstance(sc.value, ShapeSpec) and len(sc.value.dimensions) == 1:
+                                dim0 = sc.value.dimensions[0]
+                                lb0 = dim0.lower_value.cases[0].value if dim0.lower_value.cases else 1
+                                ub0 = dim0.upper_value.cases[0].value if dim0.upper_value.cases else 0
+                                return max(0, ub0 - lb0 + 1)
+            if s_tag == "FunctionCall":
+                fn_s = (source_scalar_str(s_node, "name") or source_scalar_str(s_node, "base_name")).strip().upper()
+                if fn_s == "SHAPE":
+                    acts = extract_call_actuals(s_node)
+                    if acts:
+                        arg_fr = solve_expr_fact(acts[0][1], scope_id, local_types)
+                        if arg_fr is not None:
+                            return arg_fr[1]
+            return None
+
+        def _solve_substring_fact(
+            node: SourceNode,
+            node_id: NodeID,
+            scope_id: ScopeID,
+            guard: GuardID,
+            local_types: dict[str, tuple[IntrinsicTypeExpr, int]] | None,
+        ) -> tuple[IntrinsicTypeExpr, int] | None:
+            sub_parts = source_substring_parts(node)
+            if sub_parts is None:
+                return None
+            base_name, base_target_id, lo_id, hi_id = sub_parts
+            for bid in (lo_id, hi_id):
+                if bid is not None:
+                    bf = solve_expr_fact(bid, scope_id, local_types)
+                    if bf is None:
+                        return None
+                    if bf[0].category is not IntrinsicCategory.INTEGER or bf[1] != 0:
+                        _emit_conf(
+                            CellKey(bid, "R3", "substr_bound_type"),
+                            "E_TYPE",
+                            "substring bound must be scalar INTEGER",
+                            node_id=bid,
+                        )
+                        return None
+            base_t: IntrinsicTypeExpr | None = None
+            base_r = 0
+            if base_name is not None:
+                ref_id = builder.ref_id_for_node(node_id)
+                bref = resolved_refs.get(ref_id) if ref_id is not None else None
+                if bref is not None and bref.targets.cases:
+                    teid = bref.targets.cases[0].value
+                    t_gv = entity_type_gvs.get(teid)
+                    if t_gv is not None and t_gv.cases and isinstance(t_gv.cases[0].value, IntrinsicTypeExpr):
+                        base_t = t_gv.cases[0].value
+                    base_r = _entity_rank_under_guard(teid, guard)
+            elif base_target_id is not None:
+                bf_t = solve_expr_fact(base_target_id, scope_id, local_types)
+                if bf_t is not None:
+                    base_t, base_r = bf_t
+            if base_t is None:
+                return None
+            if base_t.category is not IntrinsicCategory.CHARACTER:
+                _emit_conf(
+                    CellKey(node_id, "R3", "substr_parent_type"),
+                    "E_TYPE",
+                    "substring parent must be of type CHARACTER",
+                    node_id=node_id,
+                )
+                return None
+            scases = evaluator.infer_expr_type_under_guard(node_id, scope_id, guard)
+            res_sub = (
+                scases[0][1]
+                if scases
+                else make_intrinsic_type(IntrinsicCategory.CHARACTER, None, None)
+            )
+            sub_const_cases = evaluator.eval_const_under_guard(node_id, scope_id, guard)
+            sub_const_val = unique_const_if_covered(arena, guard, sub_const_cases) if base_r == 0 else None
+            builder.set_solved_expr(SolvedExprFact(node_id, guard, res_sub, sub_const_val, rank=base_r))
+            return res_sub, base_r
+
+        def _solve_array_subscript(
+            node: SourceNode,
+            node_id: NodeID,
+            scope_id: ScopeID,
+            guard: GuardID,
+            sub_items: tuple[tuple[bool, NodeID | None, NodeID | None, NodeID | None, NodeID | None], ...],
+            local_types: dict[str, tuple[IntrinsicTypeExpr, int]] | None,
+        ) -> tuple[IntrinsicTypeExpr, int] | None:
+            ref_id = builder.ref_id_for_node(node_id)
+            bref = resolved_refs.get(ref_id) if ref_id is not None else None
+            if bref is None or not bref.targets.cases:
+                return None
+            eid = bref.targets.cases[0].value
+            ent_rank = _entity_rank_under_guard(eid, guard)
+            t_gv = entity_type_gvs.get(eid)
+            ent_type = (
+                t_gv.cases[0].value
+                if t_gv is not None and t_gv.cases and isinstance(t_gv.cases[0].value, IntrinsicTypeExpr)
+                else None
+            )
+            if ent_type is None:
+                return None
+            if ent_rank == 0:
+                if (
+                    ent_type.category is IntrinsicCategory.CHARACTER
+                    and str(node.node_id.structural_path[1]) == "ArrayRef"
+                    and len(sub_items) == 1
+                    and sub_items[0][0]
+                    and sub_items[0][4] is None
+                ):
+                    return _solve_substring_fact(node, node_id, scope_id, guard, local_types)
+                _emit_conf(
+                    CellKey(node_id, "R3", "subscript_scalar"),
+                    "E_TYPE",
+                    "cannot apply array subscript to scalar variable",
+                    node_id=node_id,
+                )
+                return None
+            if len(sub_items) != ent_rank:
+                _emit_conf(
+                    CellKey(node_id, "R3", "subscript_count"),
+                    "E_TYPE",
+                    f"expected {ent_rank} subscript(s), got {len(sub_items)}",
+                    node_id=node_id,
+                )
+                return None
+            res_rank = 0
+            for is_rng, expr_id, lo_id, hi_id, step_id in sub_items:
+                if is_rng:
+                    for bid in (lo_id, hi_id, step_id):
+                        if bid is not None:
+                            bf = solve_expr_fact(bid, scope_id, local_types)
+                            if bf is None:
+                                return None
+                            if bf[0].category is not IntrinsicCategory.INTEGER or bf[1] != 0:
+                                _emit_conf(
+                                    CellKey(bid, "R3", "section_bound_type"),
+                                    "E_TYPE",
+                                    "array section bound/stride must be scalar INTEGER",
+                                    node_id=bid,
+                                )
+                                return None
+                    res_rank += 1
+                else:
+                    if expr_id is None:
+                        return None
+                    ef = solve_expr_fact(expr_id, scope_id, local_types)
+                    if ef is None:
+                        return None
+                    if ef[0].category is not IntrinsicCategory.INTEGER or ef[1] > 1:
+                        _emit_conf(
+                            CellKey(expr_id, "R3", "subscript_type"),
+                            "E_TYPE",
+                            "array subscript must have INTEGER type and rank <= 1",
+                            node_id=expr_id,
+                        )
+                        return None
+                    res_rank += ef[1]
+            builder.set_solved_expr(SolvedExprFact(node_id, guard, ent_type, None, rank=res_rank))
+            return ent_type, res_rank
 
         def _solve_call_expr(
             node: SourceNode,
             node_id: NodeID,
             scope_id: ScopeID,
             guard: GuardID,
-        ) -> IntrinsicTypeExpr | None:
-            fn_name = (
+            local_types: dict[str, tuple[IntrinsicTypeExpr, int]] | None = None,
+        ) -> tuple[IntrinsicTypeExpr, int] | None:
+            raw_fn = (
                 source_scalar_str(node, "name") or source_scalar_str(node, "base_name")
-            ).strip().upper()
+            ).strip()
+            low_fn = raw_fn.lower()
             actuals = extract_call_actuals(node)
-            arg_types: list[tuple[str | None, NodeID, IntrinsicTypeExpr]] = []
-            for kw, aid in actuals:
-                at = solve_expr_type(aid, scope_id)
-                if at is None:
+            if (local_types is None or low_fn not in local_types) and (scope_id, low_fn) in decls_by_key:
+                if any(kw is not None for kw, _aid in actuals):
+                    _emit_conf(
+                        CellKey(node_id, "R3", "subscript_keyword"),
+                        "E_TYPE",
+                        f"keyword argument not allowed in subscript of '{raw_fn}'",
+                        node_id=node_id,
+                    )
                     return None
-                arg_types.append((kw, aid, at))
+                sub_items = tuple((False, aid, None, None, None) for _kw, aid in actuals)
+                return _solve_array_subscript(node, node_id, scope_id, guard, sub_items, local_types)
 
-            val_types = [(aid, at) for kw, aid, at in arg_types if kw != "kind"]
+            fn_name = raw_fn.upper()
+            arg_facts: list[tuple[str | None, NodeID, IntrinsicTypeExpr, int]] = []
+            for kw, aid in actuals:
+                af = solve_expr_fact(aid, scope_id, local_types)
+                if af is None:
+                    return None
+                arg_facts.append((kw, aid, af[0], af[1]))
+
+            arg_map_t = {aid: at for _kw, aid, at, _ar in arg_facts}
+            arg_map_r = {aid: ar for _kw, aid, _at, ar in arg_facts}
+            val_types = [(aid, at) for kw, aid, at, _ar in arg_facts if kw != "kind"]
             if fn_name in ("ABS", "IABS", "DABS", "CABS", "CDABS", "INT", "IFIX", "IDINT", "REAL", "DBLE", "SNGL", "FLOAT", "AIMAG", "DIMAG", "CONJG", "DCONJG", "CMPLX", "DCMPLX", "FLOOR", "CEILING", "NINT", "ANINT", "DNINT"):
                 if not val_types or not all(is_numeric(at.category) for _id, at in val_types):
                     _emit_conf(
@@ -719,10 +1276,9 @@ class SemanticSolvePass(Pass):
                         node_id=node_id,
                     )
                     return None
-                type_map = {aid: at for _kw, aid, at in arg_types}
                 if (
-                    type_map[bound_isv["string"]].category is not IntrinsicCategory.CHARACTER
-                    or type_map[bound_isv[sec_key]].category is not IntrinsicCategory.CHARACTER
+                    arg_map_t[bound_isv["string"]].category is not IntrinsicCategory.CHARACTER
+                    or arg_map_t[bound_isv[sec_key]].category is not IntrinsicCategory.CHARACTER
                 ):
                     _emit_conf(
                         CellKey(node_id, "R2", "call_type"),
@@ -731,7 +1287,7 @@ class SemanticSolvePass(Pass):
                         node_id=node_id,
                     )
                     return None
-                if "back" in bound_isv and type_map[bound_isv["back"]].category is not IntrinsicCategory.LOGICAL:
+                if "back" in bound_isv and arg_map_t[bound_isv["back"]].category is not IntrinsicCategory.LOGICAL:
                     _emit_conf(
                         CellKey(node_id, "R2", "call_type"),
                         "E_TYPE",
@@ -739,7 +1295,7 @@ class SemanticSolvePass(Pass):
                         node_id=node_id,
                     )
                     return None
-                if "kind" in bound_isv and type_map[bound_isv["kind"]].category is not IntrinsicCategory.INTEGER:
+                if "kind" in bound_isv and arg_map_t[bound_isv["kind"]].category is not IntrinsicCategory.INTEGER:
                     _emit_conf(
                         CellKey(node_id, "R2", "call_type"),
                         "E_TYPE",
@@ -765,18 +1321,76 @@ class SemanticSolvePass(Pass):
                         node_id=node_id,
                     )
                     return None
+            elif fn_name in ("ANY", "ALL", "COUNT"):
+                kw_m = KEYWORD_DUMMY_ORDER[fn_name][0]
+                bm, _ = bind_intrinsic_args(actuals, kw_m)
+                if "mask" not in bm or arg_map_t[bm["mask"]].category is not IntrinsicCategory.LOGICAL or arg_map_r[bm["mask"]] < 1:
+                    _emit_conf(
+                        CellKey(node_id, "R3", "call_type"),
+                        "E_TYPE",
+                        f"intrinsic '{fn_name}' requires a LOGICAL array MASK",
+                        node_id=node_id,
+                    )
+                    return None
+            elif fn_name in ("DOT_PRODUCT", "MATMUL"):
+                if len(actuals) < 2:
+                    _emit_conf(
+                        CellKey(node_id, "R3", "call_type"),
+                        "E_TYPE",
+                        f"intrinsic '{fn_name}' requires two array arguments",
+                        node_id=node_id,
+                    )
+                    return None
+                t0, r0 = arg_map_t[actuals[0][1]], arg_map_r[actuals[0][1]]
+                t1, r1 = arg_map_t[actuals[1][1]], arg_map_r[actuals[1][1]]
+                both_ok = (
+                    (t0.category is IntrinsicCategory.LOGICAL and t1.category is IntrinsicCategory.LOGICAL)
+                    or (is_numeric(t0.category) and is_numeric(t1.category))
+                )
+                if not both_ok:
+                    _emit_conf(
+                        CellKey(node_id, "R3", "call_type"),
+                        "E_TYPE",
+                        f"intrinsic '{fn_name}' incompatible operand types",
+                        node_id=node_id,
+                    )
+                    return None
+                if fn_name == "DOT_PRODUCT" and (r0 != 1 or r1 != 1):
+                    _emit_conf(
+                        CellKey(node_id, "R3", "call_type"),
+                        "E_TYPE",
+                        "DOT_PRODUCT requires two rank-1 vectors",
+                        node_id=node_id,
+                    )
+                    return None
+                if fn_name == "MATMUL" and (r0 not in (1, 2) or r1 not in (1, 2) or (r0 == 1 and r1 == 1)):
+                    _emit_conf(
+                        CellKey(node_id, "R3", "call_type"),
+                        "E_TYPE",
+                        f"invalid ranks ({r0}, {r1}) for MATMUL",
+                        node_id=node_id,
+                    )
+                    return None
 
             kind_param_node: NodeID | None = None
             if fn_name in ("INDEX", "SCAN", "VERIFY"):
                 sec_key2 = "substring" if fn_name == "INDEX" else "set"
                 bound_isv2, _ = bind_intrinsic_args(actuals, ("string", sec_key2, "back", "kind"))
                 kind_param_node = bound_isv2.get("kind")
+            elif fn_name in ("SIZE", "LBOUND", "UBOUND", "COUNT", "SHAPE"):
+                pnames = (
+                    ("array", "dim", "kind")
+                    if fn_name in ("SIZE", "LBOUND", "UBOUND")
+                    else ("mask", "dim", "kind")
+                    if fn_name == "COUNT"
+                    else ("source", "kind")
+                )
+                bound_aq, _ = bind_intrinsic_args(actuals, pnames)
+                kind_param_node = bound_aq.get("kind")
             else:
                 bound_k, _ = bind_intrinsic_args(
                     actuals,
-                    ("x", "y", "kind")
-                    if fn_name in ("CMPLX",)
-                    else ("a", "kind"),
+                    ("x", "y", "kind") if fn_name == "CMPLX" else ("a", "kind"),
                 )
                 if "kind" in bound_k and fn_name in (
                     "INT",
@@ -794,7 +1408,14 @@ class SemanticSolvePass(Pass):
                 ):
                     kind_param_node = bound_k["kind"]
 
-            tcases = evaluator.infer_call_type_cases(fn_name, actuals, scope_id, guard, node.origin)
+            local_elem_types = (
+                {k: v[0] for k, v in local_types.items()}
+                if local_types is not None
+                else None
+            )
+            tcases = evaluator.infer_call_type_cases(
+                fn_name, actuals, scope_id, guard, node.origin, local_types=local_elem_types
+            )
             res_t = tcases[0][1] if tcases else None
             if res_t is None:
                 _emit_unsup(
@@ -816,29 +1437,104 @@ class SemanticSolvePass(Pass):
                     )
                     return None
 
-            const_cases = evaluator.eval_const_under_guard(node_id, scope_id, guard)
-            const_val = unique_const_if_covered(arena, guard, const_cases)
-            if (
-                res_t.category is IntrinsicCategory.CHARACTER
-                and isinstance(const_val, str)
-                and not isinstance(res_t.character_length, ExplicitCharacterLength)
-            ):
-                res_t = make_intrinsic_type(
-                    IntrinsicCategory.CHARACTER,
-                    res_t.kind.expression.value if isinstance(res_t.kind, ExplicitKind) and isinstance(res_t.kind.expression, IntegerLiteral) else None,
-                    len(const_val),
+            res_rank = 0
+            if fn_name in ("SIZE", "RANK", "DOT_PRODUCT"):
+                res_rank = 0
+            elif fn_name in ("SHAPE", "PACK"):
+                res_rank = 1
+            elif fn_name == "TRANSPOSE":
+                res_rank = 2
+            elif fn_name in ("LBOUND", "UBOUND"):
+                biq, _ = bind_intrinsic_args(actuals, ("array", "dim", "kind"))
+                res_rank = 0 if "dim" in biq else 1
+            elif fn_name in ("SUM", "PRODUCT", "MINVAL", "MAXVAL", "ANY", "ALL", "COUNT", "MAXLOC", "MINLOC"):
+                b_rd, _ = bind_intrinsic_args(actuals, KEYWORD_DUMMY_ORDER[fn_name][0])
+                ak = "mask" if fn_name in ("ANY", "ALL", "COUNT") else "array"
+                src_r = arg_map_r[b_rd[ak]] if ak in b_rd else 0
+                if "dim" in b_rd:
+                    res_rank = max(0, src_r - 1)
+                else:
+                    res_rank = 1 if fn_name in ("MAXLOC", "MINLOC") else 0
+            elif fn_name == "MATMUL":
+                r0, r1 = arg_map_r[actuals[0][1]], arg_map_r[actuals[1][1]]
+                res_rank = 2 if (r0 == 2 and r1 == 2) else 1
+            elif fn_name == "UNPACK":
+                bu, _ = bind_intrinsic_args(actuals, ("vector", "mask", "field"))
+                res_rank = arg_map_r[bu["mask"]] if "mask" in bu else 0
+            elif fn_name in ("CSHIFT", "EOSHIFT"):
+                bsh, _ = bind_intrinsic_args(
+                    actuals, tuple(d.lower() for d in ARRAY_TRANSFORM_DUMMY_NAMES[fn_name])
                 )
-            builder.set_solved_expr(SolvedExprFact(node_id, guard, res_t, const_val))
-            return res_t
+                res_rank = arg_map_r[bsh["array"]] if "array" in bsh else 0
+            elif fn_name == "SPREAD":
+                bsp, _ = bind_intrinsic_args(actuals, ("source", "dim", "ncopies"))
+                res_rank = (arg_map_r[bsp["source"]] + 1) if "source" in bsp else 1
+                if res_rank > 7:
+                    _emit_unsup(
+                        CellKey(node_id, "R3", "rank"),
+                        "R3",
+                        "SPREAD result rank > 7 is not supported",
+                        node_id,
+                    )
+                    return None
+            elif fn_name == "RESHAPE":
+                brs, _ = bind_intrinsic_args(actuals, ("source", "shape", "pad", "order"))
+                sh_ext = (
+                    _shape_arg_extent(brs["shape"], scope_id, guard, local_types)
+                    if "shape" in brs
+                    else None
+                )
+                if sh_ext is None or not (1 <= sh_ext <= 7):
+                    _emit_unsup(
+                        CellKey(node_id, "R3", "reshape_rank"),
+                        "R3",
+                        "RESHAPE requires a constant-rank 1..7 SHAPE argument in M5.d",
+                        node_id,
+                    )
+                    return None
+                res_rank = sh_ext
+            elif fn_name == "MERGE":
+                res_rank = max((ar for _k, _id, _t, ar in arg_facts), default=0)
+            elif fn_name in ELEMENTAL_INTRINSICS or any(ar > 0 for _k, _id, _t, ar in arg_facts):
+                res_rank = max((ar for kw, _id, _t, ar in arg_facts if kw != "kind"), default=0)
 
-        def solve_expr_type(node_id: NodeID, scope_id: ScopeID) -> IntrinsicTypeExpr | None:
-            existing_fact = builder.solved_expr(node_id)
-            if existing_fact is not None:
-                return existing_fact.type_expr
+            const_val: CONST_VALUE | None = None
+            if fn_name == "RANK" and actuals:
+                const_val = arg_map_r[actuals[0][1]]
+            elif res_rank == 0 and fn_name not in _NON_FOLDED_ARRAY_INTRINSICS:
+                const_cases = evaluator.eval_const_under_guard(node_id, scope_id, guard)
+                const_val = unique_const_if_covered(arena, guard, const_cases)
+                if (
+                    res_t.category is IntrinsicCategory.CHARACTER
+                    and isinstance(const_val, str)
+                    and not isinstance(res_t.character_length, ExplicitCharacterLength)
+                ):
+                    res_t = make_intrinsic_type(
+                        IntrinsicCategory.CHARACTER,
+                        res_t.kind.expression.value if isinstance(res_t.kind, ExplicitKind) and isinstance(res_t.kind.expression, IntegerLiteral) else None,
+                        len(const_val),
+                    )
+            builder.set_solved_expr(SolvedExprFact(node_id, guard, res_t, const_val, rank=res_rank))
+            return res_t, res_rank
+
+        def solve_expr_fact(
+            node_id: NodeID,
+            scope_id: ScopeID,
+            local_types: dict[str, tuple[IntrinsicTypeExpr, int]] | None = None,
+        ) -> tuple[IntrinsicTypeExpr, int] | None:
             node = builder.source_node(node_id)
             guard = builder.node_guard(node_id)
             st = node.node_id.structural_path
             tag = str(st[1]) if len(st) > 1 else ""
+            if tag == "Identifier":
+                raw = (source_scalar_str(node, "name") or source_scalar_str(node, "base_name")).strip().lower()
+                if local_types is not None and raw in local_types:
+                    lt_info = local_types[raw]
+                    builder.set_solved_expr(SolvedExprFact(node_id, guard, lt_info[0], rank=lt_info[1]))
+                    return lt_info
+            existing_fact = builder.solved_expr(node_id)
+            if existing_fact is not None and existing_fact.type_expr is not None:
+                return existing_fact.type_expr, existing_fact.rank
             if tag == "Literal":
                 lit_type = source_scalar_str(node, "lit_type").strip().upper()
                 cat = intrinsic_category(lit_type)
@@ -893,10 +1589,11 @@ class SemanticSolvePass(Pass):
                     ]
                     if len(comp_nodes) != 2:
                         return None
-                    ct0 = solve_expr_type(comp_nodes[0], scope_id)
-                    ct1 = solve_expr_type(comp_nodes[1], scope_id)
-                    if ct0 is None or ct1 is None:
+                    cf0 = solve_expr_fact(comp_nodes[0], scope_id, local_types)
+                    cf1 = solve_expr_fact(comp_nodes[1], scope_id, local_types)
+                    if cf0 is None or cf1 is None:
                         return None
+                    ct0, ct1 = cf0[0], cf1[0]
                     if ct0.category not in (IntrinsicCategory.INTEGER, IntrinsicCategory.REAL) or ct1.category not in (IntrinsicCategory.INTEGER, IntrinsicCategory.REAL):
                         _emit_conf(
                             CellKey(node_id, "R2", "complex_literal_component"),
@@ -919,8 +1616,8 @@ class SemanticSolvePass(Pass):
                     texpr = make_intrinsic_type(IntrinsicCategory.COMPLEX, kw)
                     ccases = evaluator.eval_const_under_guard(node_id, scope_id, guard)
                     cval = unique_const_if_covered(arena, guard, ccases)
-                    builder.set_solved_expr(SolvedExprFact(node_id, guard, texpr, cval))
-                    return texpr
+                    builder.set_solved_expr(SolvedExprFact(node_id, guard, texpr, cval, rank=0))
+                    return texpr, 0
 
                 val, _lt = eval_literal_value(node)
                 if lit_type == "LOGICAL":
@@ -934,16 +1631,78 @@ class SemanticSolvePass(Pass):
                     texpr = make_intrinsic_type(IntrinsicCategory.CHARACTER, kw, clen)
                 else:
                     texpr = make_intrinsic_type(IntrinsicCategory.INTEGER, kw)
-                builder.set_solved_expr(SolvedExprFact(node_id, guard, texpr, val))
-                return texpr
+                builder.set_solved_expr(SolvedExprFact(node_id, guard, texpr, val, rank=0))
+                return texpr, 0
+            if tag == "ArrayConstructor":
+                ts = source_single_field(node, "type_spec")
+                ts_type: IntrinsicTypeExpr | None = None
+                if isinstance(ts, SourceChild):
+                    ts_cases = evaluator.resolve_type_spec_under_guard(ts.node_id, scope_id, guard)
+                    if ts_cases:
+                        ts_type = ts_cases[0][1]
+                elem_types: list[IntrinsicTypeExpr] = []
+                for val_item in source_field(node, "values"):
+                    if isinstance(val_item, SourceChild):
+                        vf = solve_expr_fact(val_item.node_id, scope_id, local_types)
+                        if vf is None:
+                            return None
+                        elem_types.append(vf[0])
+                res_ac_t = ts_type
+                if res_ac_t is None and elem_types:
+                    cur_t = elem_types[0]
+                    for nt in elem_types[1:]:
+                        if is_numeric(cur_t.category) and is_numeric(nt.category):
+                            pt = promote_numeric(cur_t, nt, int_w, real_w)
+                            if pt is not None:
+                                cur_t = pt
+                    res_ac_t = cur_t
+                if res_ac_t is None:
+                    return None
+                builder.set_solved_expr(SolvedExprFact(node_id, guard, res_ac_t, None, rank=1))
+                return res_ac_t, 1
+            if tag == "ImpliedDo":
+                ido = source_implied_do_parts(node)
+                if ido is None:
+                    return None
+                var_name, body_id, start_id, end_id, step_id = ido
+                for b_id in (start_id, end_id, step_id):
+                    if b_id is not None:
+                        bf = solve_expr_fact(b_id, scope_id, local_types)
+                        if bf is None:
+                            return None
+                        if bf[0].category is not IntrinsicCategory.INTEGER or bf[1] != 0:
+                            _emit_conf(
+                                CellKey(b_id, "R3", "implied_do_bound"),
+                                "E_TYPE",
+                                "implied-DO start/end/step must be scalar INTEGER",
+                                node_id=b_id,
+                            )
+                            return None
+                ref_id = builder.ref_id_for_node(node_id)
+                nxt_locals: dict[str, tuple[IntrinsicTypeExpr, int]] | None
+                if ref_id is None:
+                    nxt_locals = dict(local_types) if local_types else {}
+                    nxt_locals[var_name.lower()] = (
+                        make_intrinsic_type(IntrinsicCategory.INTEGER, None),
+                        0,
+                    )
+                else:
+                    nxt_locals = local_types
+                body_f = solve_expr_fact(body_id, scope_id, nxt_locals)
+                if body_f is None:
+                    return None
+                res_ido_r = 1 if body_f[1] == 0 else body_f[1]
+                builder.set_solved_expr(SolvedExprFact(node_id, guard, body_f[0], None, rank=res_ido_r))
+                return body_f[0], res_ido_r
             if tag == "UnaryOp":
                 op = source_scalar_str(node, "op").strip().upper()
                 op_child = source_single_field(node, "operand")
                 if not isinstance(op_child, SourceChild):
                     return None
-                inner = solve_expr_type(op_child.node_id, scope_id)
-                if inner is None:
+                inner_f = solve_expr_fact(op_child.node_id, scope_id, local_types)
+                if inner_f is None:
                     return None
+                inner, inner_r = inner_f
                 if op == ".NOT." and inner.category is not IntrinsicCategory.LOGICAL:
                     _emit_conf(
                         CellKey(node_id, "R2", "unary_type"),
@@ -960,20 +1719,33 @@ class SemanticSolvePass(Pass):
                         node_id=node_id,
                     )
                     return None
-                u_cases = evaluator.eval_const_under_guard(node_id, scope_id, guard)
-                u_val = unique_const_if_covered(arena, guard, u_cases)
-                builder.set_solved_expr(SolvedExprFact(node_id, guard, inner, u_val))
-                return inner
+                u_val: CONST_VALUE | None = None
+                if inner_r == 0:
+                    u_cases = evaluator.eval_const_under_guard(node_id, scope_id, guard)
+                    u_val = unique_const_if_covered(arena, guard, u_cases)
+                builder.set_solved_expr(SolvedExprFact(node_id, guard, inner, u_val, rank=inner_r))
+                return inner, inner_r
             if tag == "BinaryOp":
                 op = source_scalar_str(node, "op").strip().upper()
                 lc = source_single_field(node, "left")
                 rc = source_single_field(node, "right")
                 if not (isinstance(lc, SourceChild) and isinstance(rc, SourceChild)):
                     return None
-                lt = solve_expr_type(lc.node_id, scope_id)
-                rt = solve_expr_type(rc.node_id, scope_id)
-                if lt is None or rt is None:
+                lf = solve_expr_fact(lc.node_id, scope_id, local_types)
+                rf = solve_expr_fact(rc.node_id, scope_id, local_types)
+                if lf is None or rf is None:
                     return None
+                lt, lr = lf
+                rt, rr = rf
+                if lr > 0 and rr > 0 and lr != rr:
+                    _emit_conf(
+                        CellKey(node_id, "R3", "bin_rank"),
+                        "E_TYPE",
+                        f"non-conformable array ranks ({lr} vs {rr}) for operator '{op}'",
+                        node_id=node_id,
+                    )
+                    return None
+                res_r = max(lr, rr)
                 res_t: IntrinsicTypeExpr | None = None
                 if op == "//":
                     if lt.category is IntrinsicCategory.CHARACTER and rt.category is IntrinsicCategory.CHARACTER:
@@ -1014,65 +1786,32 @@ class SemanticSolvePass(Pass):
                         node_id=node_id,
                     )
                     return None
-                b_cases = evaluator.eval_const_under_guard(node_id, scope_id, guard)
-                b_val = unique_const_if_covered(arena, guard, b_cases)
-                builder.set_solved_expr(SolvedExprFact(node_id, guard, res_t, b_val))
-                return res_t
-            if tag in ("ArrayRef", "SubstringRef"):
-                sub_parts = source_substring_parts(node)
-                if sub_parts is not None:
-                    base_name, base_target_id, lo_id, hi_id = sub_parts
-                    for bid in (lo_id, hi_id):
-                        if bid is not None:
-                            bt = solve_expr_type(bid, scope_id)
-                            if bt is None:
-                                return None
-                            if bt.category is not IntrinsicCategory.INTEGER:
-                                _emit_conf(
-                                    CellKey(bid, "R3", "substr_bound_type"),
-                                    "E_TYPE",
-                                    "substring bound must have INTEGER type",
-                                    node_id=bid,
-                                )
-                                return None
-                    base_t: IntrinsicTypeExpr | None = None
-                    if base_name is not None:
-                        ref_id = builder.ref_id_for_node(node_id)
-                        bref = resolved_refs.get(ref_id) if ref_id is not None else None
-                        if bref is not None and bref.targets.cases:
-                            t_gv = entity_type_gvs.get(bref.targets.cases[0].value)
-                            if (
-                                t_gv is not None
-                                and t_gv.cases
-                                and isinstance(t_gv.cases[0].value, IntrinsicTypeExpr)
-                            ):
-                                base_t = t_gv.cases[0].value
-                    elif base_target_id is not None:
-                        base_t = solve_expr_type(base_target_id, scope_id)
-                    if base_t is None:
-                        return None
-                    if base_t.category is not IntrinsicCategory.CHARACTER:
-                        _emit_conf(
-                            CellKey(node_id, "R3", "substr_parent_type"),
-                            "E_TYPE",
-                            "substring parent must be of type CHARACTER",
-                            node_id=node_id,
-                        )
-                        return None
-                    scases = evaluator.infer_expr_type_under_guard(node_id, scope_id, guard)
-                    res_sub = (
-                        scases[0][1]
-                        if scases
-                        else make_intrinsic_type(IntrinsicCategory.CHARACTER, None, None)
+                b_val: CONST_VALUE | None = None
+                if res_r == 0:
+                    b_cases = evaluator.eval_const_under_guard(node_id, scope_id, guard)
+                    b_val = unique_const_if_covered(arena, guard, b_cases)
+                builder.set_solved_expr(SolvedExprFact(node_id, guard, res_t, b_val, rank=res_r))
+                return res_t, res_r
+            if tag == "ArrayRef":
+                arr_parts = source_array_subscripts(node)
+                if arr_parts is not None:
+                    sub_items = tuple(
+                        (s.is_range, s.expr_node, s.lower_node, s.upper_node, s.step_node)
+                        for s in arr_parts[1]
                     )
-                    sub_const_cases = evaluator.eval_const_under_guard(node_id, scope_id, guard)
-                    sub_const_val = unique_const_if_covered(arena, guard, sub_const_cases)
-                    builder.set_solved_expr(SolvedExprFact(node_id, guard, res_sub, sub_const_val))
-                    return res_sub
-                return None
+                    return _solve_array_subscript(
+                        node, node_id, scope_id, guard, sub_items, local_types
+                    )
+                return _solve_substring_fact(node, node_id, scope_id, guard, local_types)
+            if tag == "SubstringRef":
+                return _solve_substring_fact(node, node_id, scope_id, guard, local_types)
             if tag == "FunctionCall":
-                return _solve_call_expr(node, node_id, scope_id, guard)
+                return _solve_call_expr(node, node_id, scope_id, guard, local_types)
             return None
+
+        def solve_expr_type(node_id: NodeID, scope_id: ScopeID) -> IntrinsicTypeExpr | None:
+            res_f = solve_expr_fact(node_id, scope_id)
+            return res_f[0] if res_f is not None else None
 
         def solve_select_case_item(
             scope_id: ScopeID,
@@ -1146,9 +1885,11 @@ class SemanticSolvePass(Pass):
                 tgt = source_single_field(stmt, "target")
                 val = source_single_field(stmt, "value")
                 if isinstance(tgt, SourceChild) and isinstance(val, SourceChild):
-                    lt = solve_expr_type(tgt.node_id, scope_id)
-                    rt = solve_expr_type(val.node_id, scope_id)
-                    if lt is not None and rt is not None:
+                    lf = solve_expr_fact(tgt.node_id, scope_id)
+                    rf = solve_expr_fact(val.node_id, scope_id)
+                    if lf is not None and rf is not None:
+                        lt, lr = lf
+                        rt, rr = rf
                         ok_log = (
                             (lt.category is IntrinsicCategory.LOGICAL)
                             == (rt.category is IntrinsicCategory.LOGICAL)
@@ -1162,6 +1903,13 @@ class SemanticSolvePass(Pass):
                                 CellKey(child_id, "R2", "assign_type"),
                                 "E_TYPE",
                                 f"incompatible assignment types {lt.category.value} = {rt.category.value}",
+                                node_id=child_id,
+                            )
+                        elif rr > 0 and lr != rr:
+                            _emit_conf(
+                                CellKey(child_id, "R3", "assign_rank"),
+                                "E_TYPE",
+                                f"incompatible assignment array ranks ({lr} = {rr})",
                                 node_id=child_id,
                             )
             elif tag == "IoStatement":
@@ -1266,6 +2014,11 @@ class SemanticSolvePass(Pass):
                             "arithmetic IF expression must be INTEGER or REAL",
                             node_id=child_id,
                         )
+
+        for arms in decls_by_key.values():
+            for arm in arms:
+                if not arm.is_parameter and arm.initializer_node is not None:
+                    solve_expr_type(arm.initializer_node, arm.scope_id)
 
         for unit in builder.units():
             unit_node = builder.source_node(unit.unit_node_id)

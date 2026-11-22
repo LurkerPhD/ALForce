@@ -2138,12 +2138,12 @@ def _expand_macro_tokens(
 
 _NON_MACRO_DECLARATION_PREFIXES = frozenset({
     "integer", "real", "logical", "character", "complex", "type",
-    "class", "procedure", "double", "doubleprecision",
+    "class", "procedure", "double", "doubleprecision", "doublecomplex",
     # F2018 access, import, and attribute specification statements may start
     # with these keywords before an optional `::` and a name list.
     "public", "private", "import", "allocatable", "asynchronous",
-    "codimension", "contiguous", "external", "intrinsic", "optional",
-    "pointer", "protected", "save", "target", "value", "volatile",
+    "codimension", "contiguous", "dimension", "external", "intrinsic",
+    "optional", "pointer", "protected", "save", "target", "value", "volatile",
     # Other specification statements with the same leading `keyword ::`
     # shape, including type-bound procedure and enumeration statements.
     "use", "generic", "final", "enumerator",

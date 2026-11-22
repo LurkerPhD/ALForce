@@ -999,7 +999,10 @@ def _ast_projection_contexts(
             contexts[id(value)] = (active_guard, active_arm_path)
             for child in value.values():
                 visit(child, active_guard, active_arm_path)
-        elif is_dataclass(value):
+        elif is_dataclass(value) and not isinstance(value, type):
+            if id(value) in contexts:
+                return
+            contexts[id(value)] = (active_guard, active_arm_path)
             for field in fields(value):
                 visit(getattr(value, field.name), active_guard, active_arm_path)
 

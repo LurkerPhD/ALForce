@@ -45,6 +45,7 @@ from src.hir.semantic_values import (
     PlanID,
     ReferenceID,
     ScopeID,
+    SemanticConstValue,
 )
 from src.hir.source_model import (
     ArmID,
@@ -491,6 +492,217 @@ def source_substring_parts(
     return None
 
 
+@dataclass(frozen=True, slots=True)
+class SourceDimSpec:
+    """Decoded single dimension from a Fortran declaration."""
+
+    lower_node: NodeID | None = None
+    upper_node: NodeID | None = None
+    lower_scalar: int | str | None = None
+    upper_scalar: int | str | None = None
+    form_hint: str = "explicit"
+
+
+@dataclass(frozen=True, slots=True)
+class SourceSubscriptSpec:
+    """Decoded single subscript or section triplet from an ArrayRef."""
+
+    is_range: bool
+    expr_node: NodeID | None = None
+    lower_node: NodeID | None = None
+    upper_node: NodeID | None = None
+    step_node: NodeID | None = None
+
+
+def _decode_dim_bound_slot(
+    part: object,
+    fallback: object | None,
+) -> tuple[NodeID | None, int | str | None, str]:
+    if isinstance(part, SourceChild):
+        return part.node_id, None, "explicit"
+    if isinstance(fallback, SourceChild):
+        return fallback.node_id, None, "explicit"
+    if isinstance(part, SourceScalarValue) and not isinstance(part.value, bool):
+        if part.value == ":":
+            return None, None, "deferred"
+        if part.value == "*":
+            return None, None, "assumed_size"
+        if part.value == "..":
+            return None, None, "assumed_rank"
+        if isinstance(part.value, (int, str)):
+            return None, part.value, "explicit"
+    if isinstance(part, NoSourceValue):
+        return None, None, "deferred"
+    return None, None, "unsupported"
+
+
+def source_decl_dimensions(
+    var_node: SourceNode,
+    decl_node: SourceNode | None = None,
+) -> tuple[SourceDimSpec, ...]:
+    """Decode declared array dimensions from VariableInfo and/or Declaration."""
+    var_dims = source_field(var_node, "dimension")
+    decl_dims = source_field(decl_node, "dimension") if decl_node is not None else ()
+    raw_dims = var_dims if var_dims else decl_dims
+    if not raw_dims:
+        return ()
+    use_decl_fallback = (
+        bool(var_dims)
+        and len(var_dims) == len(decl_dims)
+    )
+    specs: list[SourceDimSpec] = []
+    for idx, item in enumerate(raw_dims):
+        parts = item.items if isinstance(item, SourceSequenceValue) else (item,)
+        fb_raw = decl_dims[idx] if (use_decl_fallback and idx < len(decl_dims)) else None
+        fb_parts = (
+            fb_raw.items
+            if isinstance(fb_raw, SourceSequenceValue)
+            else ((fb_raw,) if fb_raw is not None else ())
+        )
+        if not parts:
+            specs.append(SourceDimSpec(form_hint="unsupported"))
+            continue
+        if len(parts) == 1:
+            fb0 = fb_parts[0] if len(fb_parts) == 1 else None
+            u_node, u_scalar, hint = _decode_dim_bound_slot(parts[0], fb0)
+            if hint != "explicit":
+                specs.append(SourceDimSpec(form_hint=hint))
+            else:
+                specs.append(
+                    SourceDimSpec(
+                        lower_scalar=1,
+                        upper_node=u_node,
+                        upper_scalar=u_scalar,
+                        form_hint="explicit",
+                    )
+                )
+            continue
+        if len(parts) == 2:
+            p0, p1 = parts[0], parts[1]
+            if isinstance(p1, NoSourceValue) or (
+                isinstance(p1, SourceScalarValue) and p1.value == ":"
+            ):
+                specs.append(SourceDimSpec(form_hint="deferred"))
+                continue
+            if isinstance(p1, SourceScalarValue) and p1.value == "*":
+                specs.append(SourceDimSpec(form_hint="assumed_size"))
+                continue
+            fb0 = fb_parts[0] if len(fb_parts) == 2 else None
+            fb1 = fb_parts[1] if len(fb_parts) == 2 else None
+            l_node, l_scalar, l_hint = _decode_dim_bound_slot(p0, fb0)
+            u_node, u_scalar, u_hint = _decode_dim_bound_slot(p1, fb1)
+            if l_hint != "explicit":
+                specs.append(SourceDimSpec(form_hint=l_hint))
+            elif u_hint != "explicit":
+                specs.append(SourceDimSpec(form_hint=u_hint))
+            else:
+                specs.append(
+                    SourceDimSpec(
+                        lower_node=l_node,
+                        upper_node=u_node,
+                        lower_scalar=l_scalar,
+                        upper_scalar=u_scalar,
+                        form_hint="explicit",
+                    )
+                )
+            continue
+        specs.append(SourceDimSpec(form_hint="unsupported"))
+    return tuple(specs)
+
+
+def _decode_triplet_items(
+    items: tuple[SourceSyntaxValue, ...],
+) -> SourceSubscriptSpec | None:
+    if len(items) not in (2, 3) or not all(
+        isinstance(sub, (SourceChild, NoSourceValue)) for sub in items
+    ):
+        return None
+    lo = items[0].node_id if isinstance(items[0], SourceChild) else None
+    hi = items[1].node_id if isinstance(items[1], SourceChild) else None
+    step = items[2].node_id if (len(items) == 3 and isinstance(items[2], SourceChild)) else None
+    return SourceSubscriptSpec(
+        is_range=True,
+        lower_node=lo,
+        upper_node=hi,
+        step_node=step,
+    )
+
+
+def source_array_subscripts(
+    node: SourceNode,
+) -> tuple[str | None, tuple[SourceSubscriptSpec, ...]] | None:
+    """Decode an ArrayRef SourceNode into (base_name, subscript_specs)."""
+    st = node.node_id.structural_path
+    tag = str(st[1]) if len(st) > 1 else ""
+    if tag != "ArrayRef":
+        return None
+    base_name = (
+        source_scalar_str(node, "name") or source_scalar_str(node, "base_name")
+    ).strip() or None
+    if base_name is None:
+        return None
+    idx_field = source_field(node, "indices")
+    if (
+        len(idx_field) == 1
+        and isinstance(idx_field[0], SourceSequenceValue)
+        and idx_field[0].items
+        and all(isinstance(it, SourceMappingValue) for it in idx_field[0].items)
+    ):
+        raw_items = idx_field[0].items
+    else:
+        raw_items = idx_field
+    specs: list[SourceSubscriptSpec] = []
+    for item in raw_items:
+        if isinstance(item, SourceChild):
+            specs.append(SourceSubscriptSpec(is_range=False, expr_node=item.node_id))
+        elif isinstance(item, SourceSequenceValue):
+            tri = _decode_triplet_items(item.items)
+            if tri is None:
+                return None
+            specs.append(tri)
+        elif isinstance(item, SourceMappingValue):
+            expr_val = next(
+                (entry.value for entry in item.entries if entry.key == "expression"),
+                None,
+            )
+            if isinstance(expr_val, SourceChild):
+                specs.append(SourceSubscriptSpec(is_range=False, expr_node=expr_val.node_id))
+            elif isinstance(expr_val, SourceSequenceValue):
+                tri = _decode_triplet_items(expr_val.items)
+                if tri is None:
+                    return None
+                specs.append(tri)
+            else:
+                return None
+        else:
+            return None
+    return base_name, tuple(specs)
+
+
+def source_implied_do_parts(
+    node: SourceNode,
+) -> tuple[str, NodeID, NodeID, NodeID, NodeID | None] | None:
+    """Decode a native or ast ImpliedDo into (var_name, body, start, end, step)."""
+    st = node.node_id.structural_path
+    tag = str(st[1]) if len(st) > 1 else ""
+    if tag != "ImpliedDo":
+        return None
+    var_name = source_scalar_str(node, "var").strip()
+    body_f = source_single_field(node, "body")
+    start_f = source_single_field(node, "start")
+    end_f = source_single_field(node, "end")
+    step_f = source_single_field(node, "step")
+    if (
+        not var_name
+        or not isinstance(body_f, SourceChild)
+        or not isinstance(start_f, SourceChild)
+        or not isinstance(end_f, SourceChild)
+    ):
+        return None
+    step_id = step_f.node_id if isinstance(step_f, SourceChild) else None
+    return var_name, body_f.node_id, start_f.node_id, end_f.node_id, step_id
+
+
 def make_guarded_value(
     arena: GuardArena,
     domain: GuardID,
@@ -592,6 +804,7 @@ class CollectedDeclArm:
     char_len_inquiry: bool = False
     char_len_expr_node: NodeID | None = None
     char_len_is_assumed: bool = False
+    dim_specs: tuple[SourceDimSpec, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -609,12 +822,13 @@ class CollectedRefRecord:
 
 @dataclass(frozen=True, slots=True)
 class SolvedExprFact:
-    """Solved scalar type and optional constant value for an expression node."""
+    """Solved type, rank, and optional constant value for an expression node."""
 
     node_id: NodeID
     guard: GuardID
     type_expr: IntrinsicTypeExpr | None
-    const_value: int | float | bool | str | complex | None = None
+    const_value: SemanticConstValue | None = None
+    rank: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -676,8 +890,9 @@ class SemanticBuilder:
     _node_record_ids: dict[NodeID, list[BoundRecordID]] = field(default_factory=dict)
     _solved_exprs: dict[NodeID, SolvedExprFact] = field(default_factory=dict)
     _expr_types: dict[NodeID, IntrinsicTypeExpr] = field(default_factory=dict)
-    _expr_constants: dict[NodeID, int | float | bool | str | complex] = field(default_factory=dict)
-    _param_values: dict[EntityID, GuardedValue[int | float | bool | str | complex]] = field(default_factory=dict)
+    _expr_ranks: dict[NodeID, int] = field(default_factory=dict)
+    _expr_constants: dict[NodeID, SemanticConstValue] = field(default_factory=dict)
+    _param_values: dict[EntityID, GuardedValue[SemanticConstValue]] = field(default_factory=dict)
     _write_plans: dict[PlanID, WritePlanRecord] = field(default_factory=dict)
     _bound_declarations: dict[EntityID, list[BoundDeclaration]] = field(default_factory=dict)
 
@@ -1248,6 +1463,8 @@ class SemanticBuilder:
         self._solved_exprs[fact.node_id] = fact
         if fact.type_expr is not None:
             self._expr_types[fact.node_id] = fact.type_expr
+        if fact.rank:
+            self._expr_ranks[fact.node_id] = fact.rank
         if fact.const_value is not None:
             self._expr_constants[fact.node_id] = fact.const_value
 
@@ -1256,20 +1473,20 @@ class SemanticBuilder:
         return self._solved_exprs.get(node_id)
 
     def set_param_value(
-        self, entity_id: EntityID, value: GuardedValue[int | float | bool | str | complex]
+        self, entity_id: EntityID, value: GuardedValue[SemanticConstValue]
     ) -> None:
         self._require_open_write("values")
         self._param_values[entity_id] = value
 
     def param_value(
         self, entity_id: EntityID
-    ) -> GuardedValue[int | float | bool | str | complex] | None:
+    ) -> GuardedValue[SemanticConstValue] | None:
         self._require_open_read()
         return self._param_values.get(entity_id)
 
     def param_values(
         self,
-    ) -> tuple[tuple[EntityID, GuardedValue[int | float | bool | str | complex]], ...]:
+    ) -> tuple[tuple[EntityID, GuardedValue[SemanticConstValue]], ...]:
         self._require_open_read()
         return tuple(self._param_values.items())
 
@@ -1277,9 +1494,13 @@ class SemanticBuilder:
         self._require_open_read()
         return tuple(self._expr_types.items())
 
+    def expr_ranks(self) -> tuple[tuple[NodeID, int], ...]:
+        self._require_open_read()
+        return tuple(self._expr_ranks.items())
+
     def expr_constants(
         self,
-    ) -> tuple[tuple[NodeID, int | float | bool | str | complex], ...]:
+    ) -> tuple[tuple[NodeID, SemanticConstValue], ...]:
         self._require_open_read()
         return tuple(self._expr_constants.items())
 

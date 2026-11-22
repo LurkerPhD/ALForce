@@ -337,6 +337,20 @@ ConstExpr = (
     | StructureConstructor
 )
 
+ScalarConstValue: TypeAlias = int | float | bool | str | complex
+
+
+@dataclass(frozen=True, slots=True)
+class ConstArrayValue:
+    """Folded constant array value with Fortran column-major elements."""
+
+    shape: tuple[int, ...]
+    elements: tuple[ScalarConstValue, ...]
+    lower_bounds: tuple[int, ...] = ()
+
+
+SemanticConstValue: TypeAlias = ScalarConstValue | ConstArrayValue
+
 
 @dataclass(frozen=True, slots=True)
 class DefaultCharacterLength:

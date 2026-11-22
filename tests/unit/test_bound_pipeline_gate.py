@@ -252,7 +252,7 @@ def test_out_of_scope_array_declaration_reports_family_tagged_unsupported(tmp_pa
     src.write_text(
         "program arr_unsup\n"
         "  implicit none\n"
-        "  integer :: a(4)\n"
+        "  integer :: a(1, 1, 1, 1, 1, 1, 1, 1)\n"
         "end program arr_unsup\n",
         encoding="utf-8",
     )
@@ -796,7 +796,9 @@ def test_m5d_explicit_shape_arrays_constructors_sections_and_intrinsics_compile(
     has_explicit_shape = False
     for entity in ctx.bound_program.entities:
         for case in entity.declarations[0].shape.cases:
-            if isinstance(case.value, ShapeSpec) and case.value.form is ShapeForm.EXPLICIT_SHAPE:
+            if isinstance(case.value, ShapeSpec) and any(
+                fc.value is ShapeForm.EXPLICIT_SHAPE for fc in case.value.form.cases
+            ):
                 has_explicit_shape = True
     assert has_explicit_shape
 

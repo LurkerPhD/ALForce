@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from src.hir.guards import GuardArena
+from src.hir.guards import GuardArena, Proof
 from src.hir.semantic_builder import SemanticBuilder, StageToken, make_guarded_value
 from src.hir.semantic_plans import (
     NoAliasAnchor,
+    ShapeSpec,
     StorageLifetime,
     StorageMember,
     StoragePlan,
@@ -13,6 +14,7 @@ from src.hir.semantic_plans import (
 )
 from src.hir.semantic_values import (
     CoverageEvidenceKind,
+    ExplicitCharacterLength,
     ExplicitKind,
     GuardedCase,
     IntegerLiteral,
@@ -31,18 +33,36 @@ from src.passes.infrastructure import (
 
 
 def _scalar_size_bytes(texpr: IntrinsicTypeExpr, int_w: int, real_w: int) -> int:
+    if texpr.category is IntrinsicCategory.CHARACTER:
+        if (
+            isinstance(texpr.character_length, ExplicitCharacterLength)
+            and isinstance(texpr.character_length.expression, IntegerLiteral)
+        ):
+            return max(1, int(texpr.character_length.expression.value))
+        return 1
     if isinstance(texpr.kind, ExplicitKind) and isinstance(texpr.kind.expression, IntegerLiteral):
         return int(texpr.kind.expression.value)
     if texpr.category is IntrinsicCategory.REAL:
         return real_w
+    if texpr.category is IntrinsicCategory.COMPLEX:
+        return real_w * 2
     return int_w
 
 
+def _shape_element_count(shape: ShapeSpec) -> int:
+    total = 1
+    for dim in shape.dimensions:
+        lb = dim.lower_value.cases[0].value if dim.lower_value.cases else 1
+        ub = dim.upper_value.cases[0].value if dim.upper_value.cases else 0
+        total *= max(0, ub - lb + 1)
+    return total
+
+
 class StorageLifecyclePlanPass(Pass):
-    """Emit scalar TypeLayout and local StoragePlan records for solved entities."""
+    """Emit TypeLayout and local StoragePlan records for solved entities."""
 
     name = "storage-lifecycle-plan"
-    description = "Compute scalar storage layouts and lifecycle plans"
+    description = "Compute scalar and array storage layouts and lifecycle plans"
     input_type = dict
     output_type = dict
     requires = {"semantic_builder", "planned_program"}
@@ -69,20 +89,36 @@ class StorageLifecyclePlanPass(Pass):
                 continue
 
             type_id = TypeID(defining_entity=eid, declaration_node=eid.declaration_node)
-            size_cases = tuple(
-                GuardedCase(
-                    c.guard,
-                    _scalar_size_bytes(c.value, int_w, real_w)
-                    if isinstance(c.value, IntrinsicTypeExpr)
-                    else int_w,
-                    c.provenance,
+            size_cases: list[GuardedCase[int]] = []
+            align_cases: list[GuardedCase[int]] = []
+            for tc in bdecl.type.cases:
+                elem_sz = (
+                    _scalar_size_bytes(tc.value, int_w, real_w)
+                    if isinstance(tc.value, IntrinsicTypeExpr)
+                    else int_w
                 )
-                for c in bdecl.type.cases
-            )
+                for sc in bdecl.shape.cases:
+                    inter = arena.and_(tc.guard, sc.guard)
+                    if arena.satisfiable(inter) is Proof.NO:
+                        continue
+                    count = _shape_element_count(sc.value) if isinstance(sc.value, ShapeSpec) else 1
+                    size_cases.append(
+                        GuardedCase(inter, elem_sz * count, (*tc.provenance, *sc.provenance))
+                    )
+                    align_cases.append(
+                        GuardedCase(inter, elem_sz, (*tc.provenance, *sc.provenance))
+                    )
             size_gv = make_guarded_value(
                 arena,
                 bdecl.guard,
-                size_cases,
+                tuple(size_cases),
+                kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                input_ids=(eid, type_id),
+            )
+            align_gv = make_guarded_value(
+                arena,
+                bdecl.guard,
+                tuple(align_cases),
                 kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
                 input_ids=(eid, type_id),
             )
@@ -103,7 +139,7 @@ class StorageLifecyclePlanPass(Pass):
                     generics=(),
                     finals=(),
                     size=size_gv,
-                    alignment=size_gv,
+                    alignment=align_gv,
                 )
             )
             storage_id = StorageID(
@@ -118,7 +154,7 @@ class StorageLifecyclePlanPass(Pass):
                 shape=bdecl.shape,
                 byte_size=size_gv,
                 byte_offset=offset_gv,
-                alignment=size_gv,
+                alignment=align_gv,
                 alias_anchor=NoAliasAnchor(),
             )
             builder.add_storage(
@@ -129,7 +165,7 @@ class StorageLifecyclePlanPass(Pass):
                     members=(member,),
                     lifetime=StorageLifetime.AUTOMATIC,
                     byte_size=size_gv,
-                    alignment=size_gv,
+                    alignment=align_gv,
                     initialization=(),
                 )
             )

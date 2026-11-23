@@ -35,6 +35,7 @@ from src.hir.semantic_builder import (
 from src.hir.semantic_values import (
     ConstArrayValue,
     EntityID,
+    EntityKind,
     GuardID,
     IntrinsicCategory,
     IntrinsicTypeExpr,
@@ -351,9 +352,62 @@ def lower_bound_expr(
             raise ValueError(f"identifier node missing ReferenceID: {node_id}")
         bref = program.reference(ref_id)
         target_eid: EntityID = bref.targets.cases[0].value
-        safe_name = program.names_for(target_eid)[0].emitted_name
+        np = program.names_for(target_eid)[0]
+        if target_eid.kind is EntityKind.SYNTHETIC or any(
+            role.value.parameter
+            for decl in program.entity(target_eid).declarations
+            for role in decl.role.cases
+        ):
+            cv = program.constant_value(target_eid)
+            if (
+                cv is not None
+                and cv.cases
+                and all(not isinstance(c.value, ConstArrayValue) for c in cv.cases)
+                and (target_eid.kind is EntityKind.SYNTHETIC or bool(np.module_name))
+            ):
+                def _const_lit(cval: object) -> CppExpression | None:
+                    if isinstance(cval, bool):
+                        return CppLiteral(value="true" if cval else "false", lit_type="LOGICAL")
+                    if isinstance(cval, int):
+                        return CppLiteral(value=str(cval), lit_type="INTEGER")
+                    if isinstance(cval, float):
+                        return CppLiteral(value=repr(cval), lit_type="REAL")
+                    if isinstance(cval, str):
+                        return CppStringLiteral(value=cval)
+                    return None
+
+                if len(cv.cases) == 1:
+                    lit = _const_lit(cv.cases[0].value)
+                    if lit is not None:
+                        return lit
+                else:
+                    from src.cpp_ir.expressions import CppIifeExpr
+                    from src.cpp_ir.nodes import CppReturn, CppStatement
+                    from src.hir.guards import GuardArena, Proof
+                    from src.lowering.bound_guards import guarded_statements
+
+                    arena = GuardArena.from_snapshot(program.guard_domain)
+                    param_branches: list[tuple[GuardID, list[CppStatement]]] = []
+                    for ccase in cv.cases:
+                        active = arena.and_(bound_node.source_guard, ccase.guard)
+                        if arena.satisfiable(active) is Proof.NO:
+                            continue
+                        lit = _const_lit(ccase.value)
+                        if lit is not None:
+                            param_branches.append((active, [CppReturn(value_expr=lit)]))
+                    if param_branches:
+                        return CppIifeExpr(
+                            stmts=guarded_statements(
+                                program, arena, bound_node.source_guard, param_branches
+                            )
+                        )
+        safe_name = np.emitted_name
         raw_name = raw_name or safe_name
-        return CppVariableRef(name=raw_name, safe_name=safe_name)
+        return CppVariableRef(
+            name=safe_name if np.module_name else raw_name,
+            safe_name=safe_name,
+            module_name=np.module_name,
+        )
 
     if tag == "Literal":
         lit_type = source_scalar_str(syntax, "lit_type").strip().upper()

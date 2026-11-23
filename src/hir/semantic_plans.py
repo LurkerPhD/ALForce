@@ -308,6 +308,8 @@ class ProcedurePlan:
     linkage: LinkageKind
     fixed_abi_name: str
     alternate_return_count: int = 0
+    module_name: str = ""
+    is_recursive_internal: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -648,6 +650,7 @@ class NamePlan:
     namespace_scope: ScopeID
     visibility: GuardedValue[Visibility]
     name_kind: NameKind
+    module_name: str = ""
 
 
 @dataclass(frozen=True, slots=True)

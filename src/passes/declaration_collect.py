@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from src.hir.associations import (
+    CollectedAccessibilityRecord,
+    CollectedImportRecord,
+    CollectedUseRecord,
+)
 from src.hir.guards import Proof
 from src.hir.semantic_builder import (
     CellKey,
@@ -23,6 +28,7 @@ from src.hir.semantic_values import EntityID, EntityKind, NodeID, ScopeID, Scope
 from src.hir.source_model import (
     NoSourceValue,
     SourceChild,
+    SourceChoice,
     SourceMappingEntry,
     SourceMappingValue,
     SourceNode,
@@ -31,6 +37,7 @@ from src.hir.source_model import (
     SourceSequenceValue,
     SourceToken,
     SourceTypeSelectorSyntax,
+    SourceUnitBodySyntax,
 )
 from src.passes.infrastructure import (
     DiagnosticCollector,
@@ -55,6 +62,8 @@ _SUPPORTED_ATTRS = frozenset({
     "OPTIONAL",
     "VALUE",
     "EXTERNAL",
+    "PUBLIC",
+    "PRIVATE",
     "INTENT(IN)",
     "INTENT(OUT)",
     "INTENT(INOUT)",
@@ -167,6 +176,57 @@ def _classify_decl_attrs(attrs: list[str]) -> tuple[str, bool, bool, bool]:
     return intent, is_opt, is_val, conflict
 
 
+def _extract_str_list(node: SourceNode, field_name: str) -> tuple[str, ...]:
+    out: list[str] = []
+    for item in source_field(node, field_name):
+        if isinstance(item, SourceSequenceValue):
+            for sub in item.items:
+                if isinstance(sub, SourceScalarValue) and sub.value is not None:
+                    s = str(sub.value).strip().lower()
+                    if s:
+                        out.append(s)
+        elif isinstance(item, SourceScalarValue) and item.value is not None:
+            s = str(item.value).strip().lower()
+            if s:
+                out.append(s)
+    return tuple(out)
+
+
+def _extract_rename_pairs(node: SourceNode) -> tuple[tuple[str, str], ...]:
+    pairs: list[tuple[str, str]] = []
+    for item in source_field(node, "rename_pairs"):
+        if isinstance(item, SourceSequenceValue) and len(item.items) >= 2:
+            a, b = item.items[0], item.items[1]
+            if isinstance(a, SourceScalarValue) and isinstance(b, SourceScalarValue):
+                pairs.append((str(a.value).strip().lower(), str(b.value).strip().lower()))
+        elif isinstance(item, SourceScalarValue) and item.value is not None:
+            s = str(item.value).strip().lower()
+            pairs.append((s, s))
+    return tuple(pairs)
+
+
+def _iter_block_body_node_ids(builder: SemanticBuilder, block_node: SourceNode) -> list[NodeID]:
+    out: list[NodeID] = []
+
+    def walk(item: object) -> None:
+        if isinstance(item, SourceChild):
+            out.append(item.node_id)
+        elif isinstance(item, SourceChoice):
+            for alt in item.alternatives:
+                for sub in alt.items:
+                    walk(sub)
+        elif isinstance(item, SourceUnitBodySyntax):
+            for bi in item.source_order:
+                walk(bi.child)
+        elif isinstance(item, SourceSequenceValue):
+            for seq_item in item.items:
+                walk(seq_item)
+
+    for item in source_field(block_node, "unit_body"):
+        walk(item)
+    return out
+
+
 class DeclarationCollectPass(Pass):
     """Collect IMPLICIT NONE, scalar declarations, and PARAMETER declarations."""
 
@@ -230,28 +290,56 @@ class DeclarationCollectPass(Pass):
                             is_from_function_header=True,
                         )
                     )
-            for _phase, child_id in iter_unit_body_nodes(builder, unit_node):
+            def _collect_node_decl(child_id: NodeID, target_scope: ScopeID) -> None:
+                nonlocal seen_header_char_decl
                 child = builder.source_node(child_id)
                 if child.kind is SourceNodeKind.USE_STATEMENT:
-                    err = builder.mark_unsupported(
-                        CellKey(child_id, "R6", "use"),
-                        "R6",
-                        "USE statements are not supported in M2",
-                        child_id,
-                    ).error
-                    dc.error("E_UNSUP", str(err))
-                    continue
+                    builder.add_use_record(
+                        CollectedUseRecord(
+                            scope_id=target_scope,
+                            node_id=child_id,
+                            module_name=source_scalar_str(child, "module_name").strip().lower(),
+                            module_nature=source_scalar_str(child, "module_nature").strip().upper(),
+                            only_flag=source_scalar_bool(child, "only_flag", False),
+                            rename_pairs=_extract_rename_pairs(child),
+                            guard=builder.node_guard(child_id),
+                        )
+                    )
+                    return
                 if child.kind is SourceNodeKind.INTERFACE_BLOCK:
                     err = builder.mark_unsupported(
                         CellKey(child_id, "R5", "interface"),
                         "R5",
-                        "interface blocks are not supported in M2",
+                        "interface blocks are not supported yet",
                         child_id,
                     ).error
                     dc.error("E_UNSUP", str(err))
-                    continue
+                    return
                 if child.kind is not SourceNodeKind.DECLARATION:
-                    continue
+                    return
+                tag = child.node_id.structural_path[1] if len(child.node_id.structural_path) > 1 else ""
+                if tag == "AccessibilityStmt":
+                    builder.add_accessibility_record(
+                        CollectedAccessibilityRecord(
+                            scope_id=target_scope,
+                            node_id=child_id,
+                            access=source_scalar_str(child, "access").strip().upper(),
+                            names=_extract_str_list(child, "names"),
+                            guard=builder.node_guard(child_id),
+                        )
+                    )
+                    return
+                if tag == "ImportStmt":
+                    builder.add_import_record(
+                        CollectedImportRecord(
+                            scope_id=target_scope,
+                            node_id=child_id,
+                            mode=source_scalar_str(child, "mode", "ALL").strip().upper(),
+                            names=_extract_str_list(child, "names"),
+                            guard=builder.node_guard(child_id),
+                        )
+                    )
+                    return
 
                 var_type = source_scalar_str(child, "var_type").strip().upper()
                 decl_guard = builder.node_guard(child_id)
@@ -259,7 +347,7 @@ class DeclarationCollectPass(Pass):
                 if var_type == "IMPLICIT":
                     rules = source_single_field(child, "implicit_rules")
                     if isinstance(rules, SourceMappingValue) and not rules.entries:
-                        builder.set_implicit_none(unit.unit_scope, decl_guard)
+                        builder.set_implicit_none(target_scope, decl_guard)
                     elif isinstance(rules, SourceMappingValue):
                         for entry in rules.entries:
                             if not isinstance(entry, SourceMappingEntry):
@@ -308,7 +396,7 @@ class DeclarationCollectPass(Pass):
                                 continue
                             builder.add_implicit_rule(
                                 CollectedImplicitRule(
-                                    scope_id=unit.unit_scope,
+                                    scope_id=target_scope,
                                     letter=letter,
                                     guard=decl_guard,
                                     var_type=r_type,
@@ -326,7 +414,7 @@ class DeclarationCollectPass(Pass):
                             child_id,
                         ).error
                         dc.error("E_UNSUP", str(err))
-                    continue
+                    return
 
                 if var_type == "PARAMETER":
                     for pos, var_item in enumerate(source_field(child, "variables")):
@@ -367,13 +455,13 @@ class DeclarationCollectPass(Pass):
                             ).error
                             dc.error("E_UNSUP", str(err))
                             continue
-                        key = (unit.unit_scope, var_name)
+                        key = (target_scope, var_name)
                         if key in entity_counter:
                             entity_id, _preferred = entity_counter[key]
                         else:
                             entity_id = EntityID(
                                 kind=EntityKind.DATA,
-                                scope=unit.unit_scope,
+                                scope=target_scope,
                                 declaration_node=var_item.node_id,
                                 item_position=pos,
                             )
@@ -381,7 +469,7 @@ class DeclarationCollectPass(Pass):
                             builder.set_entity_name(entity_id, raw_name)
                         arm = CollectedDeclArm(
                             entity_id=entity_id,
-                            scope_id=unit.unit_scope,
+                            scope_id=target_scope,
                             var_name=var_name,
                             guard=builder.guard_arena().and_(
                                 decl_guard, builder.node_guard(var_item.node_id)
@@ -400,7 +488,7 @@ class DeclarationCollectPass(Pass):
                         builder.add_decl_arm(arm)
                         builder.associate_node_record(var_item.node_id, entity_id)
                         builder.associate_node_record(child_id, entity_id)
-                    continue
+                    return
 
                 attrs = _extract_attributes(child)
                 is_attr_stmt = (
@@ -418,7 +506,7 @@ class DeclarationCollectPass(Pass):
                             node_id=child_id,
                         ).error
                         dc.error("E_CONFLICT", str(cerr))
-                        continue
+                        return
                     for pos, var_item in enumerate(source_field(child, "variables")):
                         if not isinstance(var_item, SourceChild):
                             continue
@@ -427,14 +515,14 @@ class DeclarationCollectPass(Pass):
                         var_name = raw_name.lower()
                         if not var_name:
                             continue
-                        key = (unit.unit_scope, var_name)
+                        key = (target_scope, var_name)
                         if key in entity_counter:
                             entity_id, _preferred = entity_counter[key]
                         else:
                             entity_id = EntityID(
                                 kind=(EntityKind.PROCEDURE if var_type == "EXTERNAL" or "EXTERNAL" in attrs
                                       else EntityKind.DATA),
-                                scope=unit.unit_scope,
+                                scope=target_scope,
                                 declaration_node=var_item.node_id,
                                 item_position=pos,
                             )
@@ -443,7 +531,7 @@ class DeclarationCollectPass(Pass):
                         builder.add_decl_arm(
                             CollectedDeclArm(
                                 entity_id=entity_id,
-                                scope_id=unit.unit_scope,
+                                scope_id=target_scope,
                                 var_name=var_name,
                                 guard=builder.guard_arena().and_(
                                     decl_guard, builder.node_guard(var_item.node_id)
@@ -466,7 +554,7 @@ class DeclarationCollectPass(Pass):
                         )
                         builder.associate_node_record(var_item.node_id, entity_id)
                         builder.associate_node_record(child_id, entity_id)
-                    continue
+                    return
 
                 is_standalone_dim = var_type == "DIMENSION" or (
                     var_type == ""
@@ -488,7 +576,7 @@ class DeclarationCollectPass(Pass):
                             child_id,
                         ).error
                         dc.error("E_UNSUP", str(err))
-                        continue
+                        return
                     for pos, var_item in enumerate(source_field(child, "variables")):
                         if not isinstance(var_item, SourceChild):
                             err = builder.mark_unsupported(
@@ -517,13 +605,13 @@ class DeclarationCollectPass(Pass):
                         if not _validate_decl_dims(builder, dim_specs, var_item.node_id, raw_name, dc,
                                                    is_dummy=var_name in dummy_set):
                             continue
-                        key = (unit.unit_scope, var_name)
+                        key = (target_scope, var_name)
                         if key in entity_counter:
                             entity_id, _preferred = entity_counter[key]
                         else:
                             entity_id = EntityID(
                                 kind=EntityKind.DATA,
-                                scope=unit.unit_scope,
+                                scope=target_scope,
                                 declaration_node=var_item.node_id,
                                 item_position=pos,
                             )
@@ -531,7 +619,7 @@ class DeclarationCollectPass(Pass):
                             builder.set_entity_name(entity_id, raw_name)
                         arm = CollectedDeclArm(
                             entity_id=entity_id,
-                            scope_id=unit.unit_scope,
+                            scope_id=target_scope,
                             var_name=var_name,
                             guard=builder.guard_arena().and_(
                                 decl_guard, builder.node_guard(var_item.node_id)
@@ -550,7 +638,7 @@ class DeclarationCollectPass(Pass):
                         builder.add_decl_arm(arm)
                         builder.associate_node_record(var_item.node_id, entity_id)
                         builder.associate_node_record(child_id, entity_id)
-                    continue
+                    return
 
                 if var_type not in _SUPPORTED_DECL_TYPES:
                     family = _unsupported_family_for_type(var_type)
@@ -561,7 +649,7 @@ class DeclarationCollectPass(Pass):
                         child_id,
                     ).error
                     dc.error("E_UNSUP", str(err))
-                    continue
+                    return
 
                 common_name = source_scalar_str(child, "common_name")
                 if common_name:
@@ -572,7 +660,7 @@ class DeclarationCollectPass(Pass):
                         child_id,
                     ).error
                     dc.error("E_UNSUP", str(err))
-                    continue
+                    return
 
                 if source_scalar_bool(child, "is_polymorphic", False):
                     err = builder.mark_unsupported(
@@ -582,7 +670,7 @@ class DeclarationCollectPass(Pass):
                         child_id,
                     ).error
                     dc.error("E_UNSUP", str(err))
-                    continue
+                    return
 
                 bad_attrs = [attr for attr in attrs if attr not in _SUPPORTED_ATTRS]
                 if bad_attrs:
@@ -594,7 +682,7 @@ class DeclarationCollectPass(Pass):
                         child_id,
                     ).error
                     dc.error("E_UNSUP", str(err))
-                    continue
+                    return
                 is_parameter = "PARAMETER" in attrs
                 intent_val, is_opt_attr, is_val_attr, intent_conflict = _classify_decl_attrs(attrs)
                 if intent_conflict:
@@ -604,7 +692,7 @@ class DeclarationCollectPass(Pass):
                         node_id=child_id,
                     ).error
                     dc.error("E_CONFLICT", str(cerr))
-                    continue
+                    return
 
                 kind_value = source_scalar_int(child, "kind", 0)
                 kind_name = source_scalar_str(child, "kind_name").strip().lower()
@@ -631,7 +719,7 @@ class DeclarationCollectPass(Pass):
                             child_id,
                         ).error
                         dc.error("E_UNSUP", str(err))
-                        continue
+                        return
                     decl_len_val = source_scalar_int(child, "length", 0)
                     decl_len_name = source_scalar_str(child, "length_name").strip().lower()
                     decl_len_inq = source_scalar_bool(child, "length_inquiry", False)
@@ -785,13 +873,13 @@ class DeclarationCollectPass(Pass):
                         dc.error("E_UNSUP", str(err))
                         continue
 
-                    key = (unit.unit_scope, var_name)
+                    key = (target_scope, var_name)
                     if key in entity_counter:
                         entity_id, preferred = entity_counter[key]
                     else:
                         entity_id = EntityID(
                             kind=EntityKind.DATA,
-                            scope=unit.unit_scope,
+                            scope=target_scope,
                             declaration_node=var_item.node_id,
                             item_position=pos,
                         )
@@ -801,7 +889,7 @@ class DeclarationCollectPass(Pass):
 
                     arm = CollectedDeclArm(
                         entity_id=entity_id,
-                        scope_id=unit.unit_scope,
+                        scope_id=target_scope,
                         var_name=var_name,
                         guard=builder.guard_arena().and_(
                             decl_guard, builder.node_guard(var_item.node_id)
@@ -828,8 +916,39 @@ class DeclarationCollectPass(Pass):
                         is_external="EXTERNAL" in attrs,
                     )
                     builder.add_decl_arm(arm)
+                    if "PUBLIC" in attrs:
+                        builder.add_accessibility_record(
+                            CollectedAccessibilityRecord(
+                                scope_id=target_scope,
+                                node_id=var_item.node_id,
+                                access="PUBLIC",
+                                names=(var_name,),
+                                guard=arm.guard,
+                            )
+                        )
+                    if "PRIVATE" in attrs:
+                        builder.add_accessibility_record(
+                            CollectedAccessibilityRecord(
+                                scope_id=target_scope,
+                                node_id=var_item.node_id,
+                                access="PRIVATE",
+                                names=(var_name,),
+                                guard=arm.guard,
+                            )
+                        )
                     builder.associate_node_record(var_item.node_id, entity_id)
                     builder.associate_node_record(child_id, entity_id)
+
+            for _phase, child_id in iter_unit_body_nodes(builder, unit_node):
+                _collect_node_decl(child_id, unit.unit_scope)
+
+            pending_blocks = list(builder.blocks_in_scope(unit.unit_scope))
+            while pending_blocks:
+                blk = pending_blocks.pop(0)
+                blk_node = builder.source_node(blk.block_node_id)
+                for b_nid in _iter_block_body_node_ids(builder, blk_node):
+                    _collect_node_decl(b_nid, blk.block_scope)
+                pending_blocks.extend(builder.blocks_in_scope(blk.block_scope))
 
             # Statement functions occur in the specification portion, before
             # the first executable statement, and have their own dummy scope.

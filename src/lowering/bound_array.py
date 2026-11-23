@@ -275,8 +275,15 @@ def lower_array_ref_or_call(
             if ref_id is None:
                 raise ValueError(f"substring node missing ReferenceID: {node_id}")
             eid = program.reference(ref_id).targets.cases[0].value
-            safe_name = program.names_for(eid)[0].emitted_name
-            return CppSubstringRef(name=base_name, safe_name=safe_name, lo=lo_e, hi=hi_e)
+            np = program.names_for(eid)[0]
+            safe_name = np.emitted_name
+            return CppSubstringRef(
+                name=safe_name if np.module_name else base_name,
+                safe_name=safe_name,
+                lo=lo_e,
+                hi=hi_e,
+                module_name=np.module_name,
+            )
 
         assert base_target_id is not None
         tgt_bnode = program.node(base_target_id)
@@ -291,11 +298,16 @@ def lower_array_ref_or_call(
             )
             if tgt_ref_id is not None:
                 eid = program.reference(tgt_ref_id).targets.cases[0].value
-                safe_name = program.names_for(eid)[0].emitted_name
+                np = program.names_for(eid)[0]
+                safe_name = np.emitted_name
                 arr_base = (
-                    source_scalar_str(tgt_syn, "name")
-                    or source_scalar_str(tgt_syn, "base_name")
-                    or safe_name
+                    safe_name
+                    if np.module_name
+                    else (
+                        source_scalar_str(tgt_syn, "name")
+                        or source_scalar_str(tgt_syn, "base_name")
+                        or safe_name
+                    )
                 )
                 if tgt_tag == "ArrayRef":
                     ap = source_array_subscripts(tgt_syn)
@@ -313,6 +325,7 @@ def lower_array_ref_or_call(
                     hi=hi_e,
                     indices=idx_exprs,
                     fortran_style_indices=True,
+                    module_name=np.module_name,
                 )
 
         const_sub = program.expr_constant(node_id)
@@ -354,9 +367,17 @@ def lower_array_ref_or_call(
     if ref_id is None:
         raise ValueError(f"{tag} missing ReferenceID: {node_id}")
     eid = program.reference(ref_id).targets.cases[0].value
-    safe_name = program.names_for(eid)[0].emitted_name
+    np = program.names_for(eid)[0]
+    safe_name = np.emitted_name
+    mod_name = np.module_name
     raw_base = (
-        source_scalar_str(syntax, "name") or source_scalar_str(syntax, "base_name") or safe_name
+        safe_name
+        if mod_name
+        else (
+            source_scalar_str(syntax, "name")
+            or source_scalar_str(syntax, "base_name")
+            or safe_name
+        )
     )
     shape = _entity_shape_for_node(program, node_id)
 
@@ -375,7 +396,13 @@ def lower_array_ref_or_call(
             if hi_id is not None
             else None
         )
-        return CppSubstringRef(name=raw_base, safe_name=safe_name, lo=lo_e, hi=hi_e)
+        return CppSubstringRef(
+            name=raw_base,
+            safe_name=safe_name,
+            lo=lo_e,
+            hi=hi_e,
+            module_name=mod_name,
+        )
 
     if tag == "ArrayRef":
         arr_parts = source_array_subscripts(syntax)
@@ -401,9 +428,14 @@ def lower_array_ref_or_call(
             for _ir, expr_id, _lo, _hi, _st in specs
             if expr_id is not None
         ]
-        return CppFortranArrayRef(name=raw_base, safe_name=safe_name, indices=indices)
+        return CppFortranArrayRef(
+            name=raw_base,
+            safe_name=safe_name,
+            indices=indices,
+            module_name=mod_name,
+        )
 
-    base_ref = CppVariableRef(name=raw_base, safe_name=safe_name)
+    base_ref = CppVariableRef(name=raw_base, safe_name=safe_name, module_name=mod_name)
 
     def _resolved_bound(
         dim_idx: int,
@@ -562,13 +594,20 @@ def lower_implied_do(
             == var_name.lower()
         ):
             target_eid = program.reference(ref_id).targets.cases[0].value
-            var_safe = program.names_for(target_eid)[0].emitted_name
+            var_np = program.names_for(target_eid)[0]
+            var_safe = var_np.emitted_name
             s_c = cast_to_c_int_if_wide(program, start_id, start_e, int_width)
             e_c = cast_to_c_int_if_wide(program, end_id, end_e, int_width)
             ref_args: list[CppExpression] = [s_c, e_c]
             if step_e is not None and step_id is not None:
                 ref_args.append(cast_to_c_int_if_wide(program, step_id, step_e, int_width))
-            ref_args.append(CppVariableRef(name=var_name, safe_name=var_safe))
+            ref_args.append(
+                CppVariableRef(
+                    name=var_safe if var_np.module_name else var_name,
+                    safe_name=var_safe,
+                    module_name=var_np.module_name,
+                )
+            )
             return CppFunctionCall(name=runtime_name("IDO_REF"), args=ref_args, is_intrinsic=True)
 
     param_name = f"_ido_{var_name.lower()}_{len(local_vars or {})}"

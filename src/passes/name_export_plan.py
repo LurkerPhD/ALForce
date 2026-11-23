@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from src.abi.target import AbiTarget, DEFAULT_TARGET
-from src.hir.guards import GuardArena
+from src.hir.bound_program import BoundEntity
+from src.hir.guards import GuardArena, Proof
 from src.hir.semantic_builder import SemanticBuilder, StageToken, make_guarded_value
-from src.hir.semantic_plans import (BoundProcedureTarget, CallPlan, ExportPlan, NameKind,
-                                    NamePlan, ProcedurePlan, Visibility)
+from src.hir.semantic_plans import (BoundProcedureTarget, CallPlan, ExportPlan, LinkageKind,
+                                    NameKind, NamePlan, ProcedurePlan, Visibility)
 from src.hir.semantic_values import (
     CoverageEvidenceKind,
     EntityKind,
@@ -15,6 +16,7 @@ from src.hir.semantic_values import (
     OperationKind,
     PlanFamily,
     PlanID,
+    ScopeKind,
 )
 from src.passes.infrastructure import (
     DiagnosticCollector,
@@ -44,20 +46,74 @@ class NameExportPlanPass(Pass):
         abi: AbiTarget = ctx.abi_target or DEFAULT_TARGET
         arena: GuardArena = builder.guard_arena()
         unit_decls: dict[object, list] = {}
+        units_by_scope = {u.unit_scope: u for u in builder.units()}
         procedures = {plan.procedure: plan for _, plan in builder.operations()
                       if isinstance(plan, ProcedurePlan)}
 
+        for spec in builder.intrinsic_module_entities():
+            eid = spec.entity_id
+            vis_gv = make_guarded_value(
+                arena,
+                arena.true(),
+                (GuardedCase(arena.true(), Visibility.INTERNAL, ()),),
+                kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                input_ids=(eid,),
+            )
+            builder.add_name_plan(
+                NamePlan(
+                    entity=eid,
+                    guard=arena.true(),
+                    emitted_name=spec.cpp_runtime_ref or spec.entity_name.lower(),
+                    namespace_scope=eid.scope,
+                    visibility=vis_gv,
+                    name_kind=NameKind.ALLOCATED,
+                )
+            )
+
         for entity in builder.entities():
             eid = entity.entity_id
+            if eid.kind is EntityKind.SYNTHETIC:
+                continue
             decls = entity.declarations
             proc = procedures.get(eid)
             domain = proc.guard if proc is not None else decls[0].guard if decls else arena.true()
             raw_name = builder.entity_name(eid)
-            emitted_name = proc.fixed_abi_name if proc is not None else abi.safe_ident(raw_name.lower())
+            mod_name = ""
+            if proc is not None and proc.module_name:
+                mod_name = proc.module_name
+                emitted_name = raw_name.lower()
+                name_kind = NameKind.FIXED_ABI
+                vis_cases = [GuardedCase(domain, Visibility.EXPORTED, ())]
+            elif proc is not None and proc.linkage is LinkageKind.INTERNAL:
+                emitted_name = abi.safe_ident(raw_name.lower())
+                name_kind = NameKind.ALLOCATED
+                vis_cases = [GuardedCase(domain, Visibility.INTERNAL, ())]
+            elif proc is not None:
+                emitted_name = proc.fixed_abi_name
+                name_kind = NameKind.FIXED_ABI
+                vis_cases = [GuardedCase(domain, Visibility.EXPORTED, ())]
+            elif eid.scope.kind is ScopeKind.MODULE and eid.scope in units_by_scope:
+                mod_unit = units_by_scope[eid.scope]
+                mod_name = mod_unit.name
+                emitted_name = raw_name.lower()
+                name_kind = NameKind.FIXED_ABI
+                g_pub = arena.and_(domain, builder.module_export_guard(eid.scope, raw_name.lower()))
+                g_priv = arena.and_(domain, arena.not_(g_pub))
+                vis_cases = []
+                if arena.satisfiable(g_pub) is not Proof.NO:
+                    vis_cases.append(GuardedCase(g_pub, Visibility.EXPORTED, ()))
+                if arena.satisfiable(g_priv) is not Proof.NO:
+                    vis_cases.append(GuardedCase(g_priv, Visibility.PRIVATE, ()))
+                if not vis_cases:
+                    vis_cases = [GuardedCase(domain, Visibility.PRIVATE, ())]
+            else:
+                emitted_name = abi.safe_ident(raw_name.lower())
+                name_kind = NameKind.ALLOCATED
+                vis_cases = [GuardedCase(domain, Visibility.INTERNAL, ())]
             vis_gv = make_guarded_value(
                 arena,
                 domain,
-                (GuardedCase(domain, Visibility.EXPORTED if proc is not None else Visibility.INTERNAL, ()),),
+                tuple(vis_cases),
                 kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
                 input_ids=(eid,),
             )
@@ -68,7 +124,8 @@ class NameExportPlanPass(Pass):
                     emitted_name=emitted_name,
                     namespace_scope=eid.scope,
                     visibility=vis_gv,
-                    name_kind=NameKind.FIXED_ABI if proc is not None else NameKind.ALLOCATED,
+                    name_kind=name_kind,
+                    module_name=mod_name,
                 )
             )
             is_stmt_func = any(role.value.statement_function
@@ -95,6 +152,25 @@ class NameExportPlanPass(Pass):
                 for target in (case.value.target,)
                 if isinstance(target, BoundProcedureTarget) and target.entity.scope.file_id != unit.file_id
             }
+            for dep_scope in builder.module_dependencies(unit.unit_scope):
+                dep_unit = units_by_scope.get(dep_scope)
+                if dep_unit is not None and dep_unit.file_id != unit.file_id:
+                    header_deps.add(dep_unit.file_id)
+            for blk in builder.blocks_in_scope(unit.unit_scope):
+                for dep_scope in builder.module_dependencies(blk.block_scope):
+                    dep_unit = units_by_scope.get(dep_scope)
+                    if dep_unit is not None and dep_unit.file_id != unit.file_id:
+                        header_deps.add(dep_unit.file_id)
+            if unit.unit_kind in ("Module", "Submodule"):
+                mod_procs = tuple(
+                    p.plan_id for p in builder.procedure_plans()
+                    if p.owner.parent == unit.unit_scope
+                )
+                prototypes = mod_procs
+                definitions = mod_procs if mod_procs else (exp_plan_id,)
+            else:
+                prototypes = (proc.plan_id,) if proc is not None else ()
+                definitions = (proc.plan_id,) if proc is not None else (exp_plan_id,)
             builder.add_export_plan(
                 exp_plan_id,
                 ExportPlan(
@@ -102,8 +178,8 @@ class NameExportPlanPass(Pass):
                     owner=unit.unit_scope,
                     guard=unit_guard,
                     declarations=tuple(unit_decls.get(unit.unit_scope, ())),
-                    prototypes=(proc.plan_id,) if proc is not None else (),
-                    definitions=(proc.plan_id,) if proc is not None else (exp_plan_id,),
+                    prototypes=prototypes,
+                    definitions=definitions,
                     header_dependencies=tuple(sorted(header_deps, key=lambda file_id: repr(file_id.key))),
                     source_event_slice=(),
                 ),

@@ -42,7 +42,7 @@ from src.passes.infrastructure import (
 )
 from src.passes.scope_collect import iter_unit_body_nodes
 
-_SUPPORTED_CONSTRUCT_TAGS = frozenset({"IfBlock", "DoLoop", "SelectCase"})
+_SUPPORTED_CONSTRUCT_TAGS = frozenset({"IfBlock", "DoLoop", "SelectCase", "BlockConstruct"})
 _SUPPORTED_EXEC_STATEMENTS = frozenset({
     "Assignment",
     "IoStatement",
@@ -546,7 +546,11 @@ class ImplicitEntityPass(Pass):
 
         arena: GuardArena = builder.guard_arena()
 
-        for unit in builder.units():
+        ordered_units = sorted(
+            builder.solve_unit_order(),
+            key=lambda u: 1 if (u.is_internal_procedure or u.is_module_procedure) else 0,
+        )
+        for unit in ordered_units:
             unit_node = builder.source_node(unit.unit_node_id)
             existing = builder.decl_arms_for_scope(unit.unit_scope)
             known_names = frozenset(existing.keys())
@@ -698,6 +702,26 @@ class ImplicitEntityPass(Pass):
                 arms = existing.get(name, ())
                 explicit_external = any(arm.is_external for arm in arms)
                 is_array = any(arm.dim_specs for arm in arms) and not explicit_external
+                if not is_array and not explicit_external:
+                    resolved = builder.resolve_name_in_scope(
+                        unit.unit_scope, name, builder.node_guard(nid)
+                    )
+                    for case in resolved.cases:
+                        target_eid = case.entity_id
+                        orig_name = (
+                            case.edge.original_name.lower()
+                            if case.edge is not None
+                            else name
+                        )
+                        target_arms = builder.decl_arms_for_scope(target_eid.scope).get(
+                            orig_name, ()
+                        )
+                        if any(
+                            arm.entity_id == target_eid and arm.dim_specs
+                            for arm in target_arms
+                        ):
+                            is_array = True
+                            break
                 is_data_dummy = name in unit.dummy_names and not explicit_external
                 is_user = (tag == "Call" or explicit_external or name in stmt_func_names
                            or (not is_array and not is_data_dummy
@@ -735,7 +759,13 @@ class ImplicitEntityPass(Pass):
                 )
             }
             none_guard = builder.implicit_none_guard(unit.unit_scope)
-            custom_rules = builder.implicit_rules_for_scope(unit.unit_scope)
+            custom_rules = list(builder.implicit_rules_for_scope(unit.unit_scope))
+            parent_walk = builder.parent_scope_of(unit.unit_scope)
+            while parent_walk is not None:
+                none_guard = arena.or_(none_guard, builder.implicit_none_guard(parent_walk))
+                if not custom_rules:
+                    custom_rules = list(builder.implicit_rules_for_scope(parent_walk))
+                parent_walk = builder.parent_scope_of(parent_walk)
             implicit_seen: dict[str, tuple[EntityID, str]] = {}
             next_pos_by_decl: dict[NodeID, int] = {}
 
@@ -744,6 +774,10 @@ class ImplicitEntityPass(Pass):
                 ref_guard = builder.node_guard(desig_id)
                 explicit_guard = covered_explicit.get(key_name, arena.false())
                 uncovered = arena.and_(ref_guard, arena.not_(explicit_guard))
+                if arena.satisfiable(uncovered) is Proof.NO:
+                    continue
+                resolved_assoc = builder.resolve_name_in_scope(unit.unit_scope, key_name, uncovered)
+                uncovered = resolved_assoc.unresolved_guard
                 if arena.satisfiable(uncovered) is Proof.NO:
                     continue
                 implicit_allowed = arena.and_(uncovered, arena.not_(none_guard))
@@ -826,6 +860,7 @@ class ImplicitEntityPass(Pass):
                     )
                 prev = covered_explicit.get(key_name, arena.false())
                 covered_explicit[key_name] = arena.or_(prev, implicit_allowed)
+                builder.register_local_entity(unit.unit_scope, key_name, entity_id, implicit_allowed)
 
             # Statement-function dummy names have local identities but inherit
             # the type of the same name in the enclosing scoping unit.
@@ -879,6 +914,10 @@ class ImplicitEntityPass(Pass):
                     missing = arena.and_(sf.guard, arena.not_(covered_dummy), none_guard)
                     if arena.satisfiable(missing) is not Proof.NO:
                         dc.error("E_UNBOUND", f"statement-function dummy '{dummy_name}' has no type")
+                    else:
+                        builder.register_local_entity(
+                            dummy_entity.scope, dummy_name, dummy_entity, sf.guard
+                        )
 
         ctx.implicit_entities_collected = StageToken("implicit-entity", self.name, ())
         if dc.has_errors:

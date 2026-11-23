@@ -6,6 +6,8 @@ import hashlib
 import re
 from collections.abc import Sequence
 
+from src.hir.associations import CollectedBlockRecord
+from src.hir.guards import Proof
 from src.hir.semantic_builder import (
     CellKey,
     CollectedUnitRecord,
@@ -19,7 +21,7 @@ from src.hir.semantic_builder import (
     source_scalar_str,
     source_single_field,
 )
-from src.hir.semantic_values import CompilationID, EntityID, EntityKind, NodeID, ScopeID, ScopeKind
+from src.hir.semantic_values import CompilationID, EntityID, EntityKind, FileID, NodeID, ScopeID, ScopeKind
 from src.hir.source_model import (
     NoSourceValue,
     SourceChild,
@@ -105,11 +107,324 @@ def _compute_compilation_id(
     )
 
 
+def _collect_block_scopes(
+    builder: SemanticBuilder,
+    file_id: FileID,
+    enclosing_scope: ScopeID,
+    item: object,
+) -> None:
+    """Recursively register BlockConstruct lexical scopes inside execution bodies."""
+    if isinstance(item, SourceChild):
+        nid = item.node_id
+        if not builder.has_source_node(nid):
+            return
+        node = builder.source_node(nid)
+        tag = node.node_id.structural_path[1] if len(node.node_id.structural_path) > 1 else ""
+        if tag == "BlockConstruct":
+            blk_scope = ScopeID(
+                file_id=file_id,
+                parent=enclosing_scope,
+                kind=ScopeKind.BLOCK,
+                owner_node=nid,
+            )
+            builder.add_scope(blk_scope)
+            cname = source_scalar_str(node, "name", "").strip().lower()
+            rec = CollectedBlockRecord(
+                block_node_id=nid,
+                block_scope=blk_scope,
+                parent_scope=enclosing_scope,
+                construct_name=cname,
+                guard=builder.node_guard(nid),
+            )
+            builder.add_block(rec)
+            builder.associate_node_record(nid, blk_scope)
+            for b_item in source_field(node, "unit_body"):
+                _collect_block_scopes(builder, file_id, blk_scope, b_item)
+            return
+        for fld in node.fields:
+            for sub in fld.items:
+                _collect_block_scopes(builder, file_id, enclosing_scope, sub)
+        return
+    if isinstance(item, SourceChoice):
+        for alt in item.alternatives:
+            for sub in alt.items:
+                _collect_block_scopes(builder, file_id, enclosing_scope, sub)
+        return
+    if isinstance(item, SourceUnitBodySyntax):
+        for body_item in item.source_order:
+            _collect_block_scopes(builder, file_id, enclosing_scope, body_item.child)
+        return
+    if isinstance(item, SourceSequenceValue):
+        for sub in item.items:
+            _collect_block_scopes(builder, file_id, enclosing_scope, sub)
+        return
+
+
+def _collect_unit_node(
+    builder: SemanticBuilder,
+    prog_idx: int,
+    file_id: FileID,
+    node: SourceNode,
+    dc: DiagnosticCollector,
+    *,
+    parent_scope: ScopeID | None = None,
+    is_module_procedure: bool = False,
+    is_internal_procedure: bool = False,
+    enclosing_module_name: str = "",
+) -> CollectedUnitRecord | None:
+    unit_tag = node.node_id.structural_path[1] if len(node.node_id.structural_path) > 1 else ""
+    if unit_tag not in ("Program", "Subroutine", "Function", "Module", "Submodule"):
+        err = builder.mark_unsupported(
+            CellKey(node.node_id, "R5", "unit_kind"),
+            "R5",
+            f"{unit_tag or 'non-program'} unit is not supported",
+            node.node_id,
+        ).error
+        dc.error("E_UNSUP", str(err))
+        return None
+
+    raw_unit_name = source_scalar_str(node, "name", "main").strip()
+    unit_name = raw_unit_name.lower()
+    scope_kind = (
+        ScopeKind.PROGRAM
+        if unit_tag == "Program"
+        else ScopeKind.MODULE
+        if unit_tag == "Module"
+        else ScopeKind.SUBMODULE
+        if unit_tag == "Submodule"
+        else ScopeKind.PROCEDURE
+    )
+    scope_id = ScopeID(
+        file_id=file_id,
+        parent=parent_scope,
+        kind=scope_kind,
+        owner_node=node.node_id,
+    )
+    builder.add_scope(scope_id)
+
+    ancestor_mod = ""
+    parent_sub = ""
+    if unit_tag == "Submodule":
+        ancestor_mod = source_scalar_str(node, "ancestor_module", "").strip().lower()
+        parent_sub = source_scalar_str(node, "parent_submodule", "").strip().lower()
+
+    proc_eid: EntityID | None = None
+    dummy_names: list[str] = []
+    dummy_node_ids: list[NodeID] = []
+    raw_res = ""
+    has_explicit_res = False
+    res_name = ""
+    pr_type = ""
+    pr_kind = 0
+    pr_kind_name = ""
+    pr_kind_node: NodeID | None = None
+    pr_len = 0
+    pr_len_node: NodeID | None = None
+    pr_len_assumed = False
+    is_pure = False
+    is_recursive = False
+    alt_return_count = 0
+
+    if unit_tag in ("Subroutine", "Function"):
+        decl_scope = parent_scope if parent_scope is not None else scope_id
+        proc_eid = EntityID(
+            kind=EntityKind.PROCEDURE,
+            scope=decl_scope,
+            declaration_node=node.node_id,
+            item_position=0,
+        )
+        builder.set_entity_name(proc_eid, raw_unit_name)
+        if source_scalar_bool(node, "is_bind_c", False):
+            err = builder.mark_unsupported(
+                CellKey(node.node_id, "R5", "bind_c"),
+                "R5",
+                f"BIND(C) procedure '{raw_unit_name}' is not supported yet",
+                node.node_id,
+            ).error
+            dc.error("E_UNSUP", str(err))
+            return None
+        if source_scalar_bool(node, "is_elemental", False):
+            err = builder.mark_unsupported(
+                CellKey(node.node_id, "R5", "elemental"),
+                "R5",
+                f"ELEMENTAL procedure '{raw_unit_name}' is not supported yet",
+                node.node_id,
+            ).error
+            dc.error("E_UNSUP", str(err))
+            return None
+        if source_field(node, "entries"):
+            err = builder.mark_unsupported(
+                CellKey(node.node_id, "R5", "entry"),
+                "R5",
+                f"ENTRY inside '{raw_unit_name}' is not supported yet",
+                node.node_id,
+            ).error
+            dc.error("E_UNSUP", str(err))
+            return None
+        dummies, has_guarded_dummy = source_dummy_arguments(node)
+        alt_return_count = sum(is_alt for _, _, is_alt in dummies)
+        if alt_return_count and unit_tag == "Function":
+            err = builder.mark_conflict(
+                CellKey(node.node_id, "R4", "alt_return"),
+                "alternate return dummy is not permitted in a FUNCTION",
+                node_id=node.node_id,
+            ).error
+            dc.error("E_CONFLICT", str(err))
+            return None
+        if has_guarded_dummy:
+            err = builder.mark_unsupported(
+                CellKey(node.node_id, "R5", "guarded_dummy"),
+                "R5",
+                f"guarded dummy parameter list in '{raw_unit_name}' is not supported yet",
+                node.node_id,
+            ).error
+            dc.error("E_UNSUP", str(err))
+            return None
+        seen_dummies: set[str] = set()
+        dup_dummy = False
+        for d_nid, raw_d, is_alt in dummies:
+            if is_alt:
+                continue
+            low_d = raw_d.lower()
+            if low_d in seen_dummies:
+                cerr = builder.mark_conflict(
+                    CellKey(d_nid, "R4", "dummy"),
+                    f"duplicate dummy argument '{raw_d}' in '{raw_unit_name}'",
+                    subject=proc_eid,
+                    node_id=d_nid,
+                ).error
+                dc.error("E_CONFLICT", str(cerr))
+                dup_dummy = True
+            seen_dummies.add(low_d)
+            dummy_names.append(low_d)
+            dummy_node_ids.append(d_nid)
+        if dup_dummy:
+            return None
+        is_pure = source_scalar_bool(node, "is_pure", False)
+        is_recursive = source_scalar_bool(node, "is_recursive", False)
+        if unit_tag == "Function":
+            raw_res = source_scalar_str(node, "result_name").strip()
+            has_explicit_res = bool(raw_res)
+            res_name = raw_res.lower() if has_explicit_res else unit_name
+            if has_explicit_res and res_name == unit_name:
+                cerr = builder.mark_conflict(
+                    CellKey(node.node_id, "R4", "result"),
+                    f"FUNCTION '{raw_unit_name}' RESULT('{raw_res}') cannot match function name",
+                    subject=proc_eid,
+                    node_id=node.node_id,
+                ).error
+                dc.error("E_CONFLICT", str(cerr))
+                return None
+            pr_type = source_scalar_str(node, "return_type").strip().upper()
+            if re.fullmatch(r"CHARACTER\s*\*\s*\(\s*\*\s*\)", pr_type):
+                pr_type = "CHARACTER"
+                pr_len_assumed = True
+            pr_kind = source_scalar_int(node, "return_kind", 0)
+            rks = source_single_field(node, "return_kind_selector")
+            if isinstance(rks, SourceTypeSelectorSyntax):
+                if isinstance(rks.expression, SourceChild):
+                    pr_kind_node = rks.expression.node_id
+                elif isinstance(rks.expression, SourceToken):
+                    tok_s = rks.expression.spelling.strip()
+                    if tok_s.isdigit():
+                        pr_kind = int(tok_s)
+                    elif tok_s:
+                        pr_kind_name = tok_s.lower()
+            rls = source_single_field(node, "return_length_selector")
+            if isinstance(rls, SourceTypeSelectorSyntax):
+                ls_expr = rls.expression
+                first = (
+                    ls_expr.items[0]
+                    if isinstance(ls_expr, SourceSequenceValue) and ls_expr.items
+                    else ls_expr
+                )
+                if isinstance(first, SourceChild):
+                    pr_len_node = first.node_id
+                elif isinstance(first, SourceToken) and first.spelling.strip().isdigit():
+                    pr_len = int(first.spelling.strip())
+                elif isinstance(first, SourceToken) and first.spelling.strip() == "*":
+                    pr_len_assumed = True
+                elif isinstance(first, NoSourceValue):
+                    pr_len_assumed = any(
+                        sl.token.spelling.strip() == "*"
+                        for sl in rls.source_slices
+                    )
+
+    rec = CollectedUnitRecord(
+        program_index=prog_idx,
+        file_id=file_id,
+        unit_node_id=node.node_id,
+        unit_scope=scope_id,
+        name=unit_name,
+        unit_kind=unit_tag,
+        proc_entity_id=proc_eid,
+        dummy_names=tuple(dummy_names),
+        dummy_node_ids=tuple(dummy_node_ids),
+        result_name=res_name,
+        has_explicit_result_clause=has_explicit_res,
+        prefix_return_type=pr_type,
+        prefix_return_kind=pr_kind,
+        prefix_return_kind_name=pr_kind_name,
+        prefix_return_kind_node=pr_kind_node,
+        prefix_return_len=pr_len,
+        prefix_return_len_node=pr_len_node,
+        prefix_return_len_is_assumed=pr_len_assumed,
+        is_pure=is_pure,
+        is_recursive=is_recursive,
+        alt_return_count=alt_return_count,
+        parent_scope=parent_scope,
+        enclosing_module_name=enclosing_module_name,
+        ancestor_module_name=ancestor_mod,
+        parent_submodule_name=parent_sub,
+        is_module_procedure=is_module_procedure,
+        is_internal_procedure=is_internal_procedure,
+    )
+    builder.add_unit(rec)
+    if proc_eid is not None:
+        builder.associate_node_record(node.node_id, proc_eid)
+
+    body_val = source_single_field(node, "unit_body")
+    if isinstance(body_val, SourceUnitBodySyntax):
+        for body_item in body_val.source_order:
+            if body_item.phase is SourceUnitBodyPhase.EXECUTION:
+                _collect_block_scopes(builder, file_id, scope_id, body_item.child)
+
+    child_is_mod_proc = unit_tag in ("Module", "Submodule")
+    child_mod_name = (
+        unit_name if unit_tag == "Module"
+        else ancestor_mod if unit_tag == "Submodule"
+        else ""
+    )
+    for phase, child_id in iter_unit_body_nodes(builder, node):
+        if phase is SourceUnitBodyPhase.CONTAINED_UNIT:
+            if is_internal_procedure:
+                err = builder.mark_conflict(
+                    CellKey(child_id, "R3", "nested_contains"),
+                    f"internal procedure '{raw_unit_name}' cannot contain nested CONTAINS procedures",
+                    node_id=child_id,
+                ).error
+                dc.error("E_CONFLICT", str(err))
+                continue
+            child_node = builder.source_node(child_id)
+            _collect_unit_node(
+                builder,
+                prog_idx,
+                file_id,
+                child_node,
+                dc,
+                parent_scope=scope_id,
+                is_module_procedure=child_is_mod_proc,
+                is_internal_procedure=not child_is_mod_proc,
+                enclosing_module_name=child_mod_name,
+            )
+    return rec
+
+
 class ScopeCollectPass(Pass):
-    """Build compilation GuardArena, initialize SemanticBuilder, and collect top-level scopes."""
+    """Build compilation GuardArena, initialize SemanticBuilder, and collect unit/block scopes."""
 
     name = "scope-collect"
-    description = "Merge source guard domains and collect top-level PROGRAM/procedure scopes"
+    description = "Merge source guard domains and collect program/module/procedure/block scopes"
     input_type = dict
     output_type = dict
     requires = {"source_programs", "source_file_paths", "source_validated"}
@@ -133,6 +448,8 @@ class ScopeCollectPass(Pass):
             file_paths=ctx.source_file_paths,
         )
         ctx.semantic_builder = builder
+        arena = builder.guard_arena()
+        seen_modules: dict[str, list[CollectedUnitRecord]] = {}
 
         for prog_idx, prog in enumerate(programs):
             for sf in prog.files:
@@ -145,217 +462,24 @@ class ScopeCollectPass(Pass):
                         err = builder.mark_unsupported(
                             CellKey(node.node_id, "R5", "unit"),
                             "R5",
-                            f"unsupported root node kind {node.kind.value} in M2",
+                            f"unsupported root node kind {node.kind.value}",
                             node.node_id,
                         ).error
                         dc.error("E_UNSUP", str(err))
                         continue
-                    unit_tag = (
-                        node.node_id.structural_path[1]
-                        if len(node.node_id.structural_path) > 1
-                        else ""
-                    )
-                    if unit_tag not in ("Program", "Subroutine", "Function"):
-                        family = "R6" if unit_tag == "Module" else "R5"
-                        err = builder.mark_unsupported(
-                            CellKey(node.node_id, family, "unit_kind"),
-                            family,
-                            f"{unit_tag or 'non-program'} unit is not supported in M6.a",
-                            node.node_id,
-                        ).error
-                        dc.error("E_UNSUP", str(err))
-                        continue
-                    raw_unit_name = source_scalar_str(node, "name", "main").strip()
-                    unit_name = raw_unit_name.lower()
-                    scope_kind = (
-                        ScopeKind.PROGRAM
-                        if unit_tag == "Program"
-                        else ScopeKind.PROCEDURE
-                    )
-                    scope_id = ScopeID(
-                        file_id=sf.file_id,
-                        parent=None,
-                        kind=scope_kind,
-                        owner_node=node.node_id,
-                    )
-                    builder.add_scope(scope_id)
-
-                    proc_eid: EntityID | None = None
-                    dummy_names: list[str] = []
-                    dummy_node_ids: list[NodeID] = []
-                    raw_res = ""
-                    has_explicit_res = False
-                    res_name = ""
-                    pr_type = ""
-                    pr_kind = 0
-                    pr_kind_name = ""
-                    pr_kind_node: NodeID | None = None
-                    pr_len = 0
-                    pr_len_node: NodeID | None = None
-                    pr_len_assumed = False
-                    is_pure = False
-                    is_recursive = False
-                    alt_return_count = 0
-
-                    if unit_tag in ("Subroutine", "Function"):
-                        proc_eid = EntityID(
-                            kind=EntityKind.PROCEDURE,
-                            scope=scope_id,
-                            declaration_node=node.node_id,
-                            item_position=0,
-                        )
-                        builder.set_entity_name(proc_eid, raw_unit_name)
-                        if source_scalar_bool(node, "is_bind_c", False):
-                            err = builder.mark_unsupported(
-                                CellKey(node.node_id, "R5", "bind_c"),
-                                "R5",
-                                f"BIND(C) procedure '{raw_unit_name}' is not supported in M6.a",
-                                node.node_id,
-                            ).error
-                            dc.error("E_UNSUP", str(err))
-                            continue
-                        if source_scalar_bool(node, "is_elemental", False):
-                            err = builder.mark_unsupported(
-                                CellKey(node.node_id, "R5", "elemental"),
-                                "R5",
-                                f"ELEMENTAL procedure '{raw_unit_name}' is not supported in M6.a",
-                                node.node_id,
-                            ).error
-                            dc.error("E_UNSUP", str(err))
-                            continue
-                        if source_field(node, "entries"):
-                            err = builder.mark_unsupported(
-                                CellKey(node.node_id, "R5", "entry"),
-                                "R5",
-                                f"ENTRY inside '{raw_unit_name}' is not supported in M6.a",
-                                node.node_id,
-                            ).error
-                            dc.error("E_UNSUP", str(err))
-                            continue
-                        dummies, has_guarded_dummy = source_dummy_arguments(node)
-                        alt_return_count = sum(is_alt for _, _, is_alt in dummies)
-                        if alt_return_count and unit_tag == "Function":
-                            err = builder.mark_conflict(
-                                CellKey(node.node_id, "R4", "alt_return"),
-                                "alternate return dummy is not permitted in a FUNCTION",
-                                node_id=node.node_id).error
-                            dc.error("E_CONFLICT", str(err))
-                            continue
-                        if has_guarded_dummy:
-                            err = builder.mark_unsupported(
-                                CellKey(node.node_id, "R5", "guarded_dummy"),
-                                "R5",
-                                f"guarded dummy parameter list in '{raw_unit_name}' is not supported in M6.a",
-                                node.node_id,
-                            ).error
-                            dc.error("E_UNSUP", str(err))
-                            continue
-                        seen_dummies: set[str] = set()
-                        dup_dummy = False
-                        for d_nid, raw_d, is_alt in dummies:
-                            if is_alt:
-                                continue
-                            low_d = raw_d.lower()
-                            if low_d in seen_dummies:
+                    rec = _collect_unit_node(builder, prog_idx, sf.file_id, node, dc)
+                    if rec is not None and rec.unit_kind == "Module":
+                        g_new = builder.node_guard(rec.unit_node_id)
+                        for prev in seen_modules.get(rec.name, ()):
+                            g_prev = builder.node_guard(prev.unit_node_id)
+                            if arena.satisfiable(arena.and_(g_prev, g_new)) is not Proof.NO:
                                 cerr = builder.mark_conflict(
-                                    CellKey(d_nid, "R4", "dummy"),
-                                    f"duplicate dummy argument '{raw_d}' in '{raw_unit_name}'",
-                                    subject=proc_eid,
-                                    node_id=d_nid,
+                                    CellKey(rec.unit_node_id, "R3", "dup_module"),
+                                    f"duplicate MODULE '{rec.name}' under overlapping guards",
+                                    node_id=rec.unit_node_id,
                                 ).error
                                 dc.error("E_CONFLICT", str(cerr))
-                                dup_dummy = True
-                            seen_dummies.add(low_d)
-                            dummy_names.append(low_d)
-                            dummy_node_ids.append(d_nid)
-                        if dup_dummy:
-                            continue
-                        is_pure = source_scalar_bool(node, "is_pure", False)
-                        is_recursive = source_scalar_bool(node, "is_recursive", False)
-                        if unit_tag == "Function":
-                            raw_res = source_scalar_str(node, "result_name").strip()
-                            has_explicit_res = bool(raw_res)
-                            res_name = raw_res.lower() if has_explicit_res else unit_name
-                            if has_explicit_res and res_name == unit_name:
-                                cerr = builder.mark_conflict(
-                                    CellKey(node.node_id, "R4", "result"),
-                                    f"FUNCTION '{raw_unit_name}' RESULT('{raw_res}') cannot match function name",
-                                    subject=proc_eid,
-                                    node_id=node.node_id,
-                                ).error
-                                dc.error("E_CONFLICT", str(cerr))
-                                continue
-                            pr_type = source_scalar_str(node, "return_type").strip().upper()
-                            if re.fullmatch(r"CHARACTER\s*\*\s*\(\s*\*\s*\)", pr_type):
-                                pr_type = "CHARACTER"
-                                pr_len_assumed = True
-                            pr_kind = source_scalar_int(node, "return_kind", 0)
-                            rks = source_single_field(node, "return_kind_selector")
-                            if isinstance(rks, SourceTypeSelectorSyntax):
-                                if isinstance(rks.expression, SourceChild):
-                                    pr_kind_node = rks.expression.node_id
-                                elif isinstance(rks.expression, SourceToken):
-                                    tok_s = rks.expression.spelling.strip()
-                                    if tok_s.isdigit():
-                                        pr_kind = int(tok_s)
-                                    elif tok_s:
-                                        pr_kind_name = tok_s.lower()
-                            rls = source_single_field(node, "return_length_selector")
-                            if isinstance(rls, SourceTypeSelectorSyntax):
-                                ls_expr = rls.expression
-                                first = (
-                                    ls_expr.items[0]
-                                    if isinstance(ls_expr, SourceSequenceValue) and ls_expr.items
-                                    else ls_expr
-                                )
-                                if isinstance(first, SourceChild):
-                                    pr_len_node = first.node_id
-                                elif isinstance(first, SourceToken) and first.spelling.strip().isdigit():
-                                    pr_len = int(first.spelling.strip())
-                                elif isinstance(first, SourceToken) and first.spelling.strip() == "*":
-                                    pr_len_assumed = True
-                                elif isinstance(first, NoSourceValue):
-                                    pr_len_assumed = any(
-                                        sl.token.spelling.strip() == "*"
-                                        for sl in rls.source_slices
-                                    )
-
-                    builder.add_unit(
-                        CollectedUnitRecord(
-                            program_index=prog_idx,
-                            file_id=sf.file_id,
-                            unit_node_id=node.node_id,
-                            unit_scope=scope_id,
-                            name=unit_name,
-                            unit_kind=unit_tag,
-                            proc_entity_id=proc_eid,
-                            dummy_names=tuple(dummy_names),
-                            dummy_node_ids=tuple(dummy_node_ids),
-                            result_name=res_name,
-                            has_explicit_result_clause=has_explicit_res,
-                            prefix_return_type=pr_type,
-                            prefix_return_kind=pr_kind,
-                            prefix_return_kind_name=pr_kind_name,
-                            prefix_return_kind_node=pr_kind_node,
-                            prefix_return_len=pr_len,
-                            prefix_return_len_node=pr_len_node,
-                            prefix_return_len_is_assumed=pr_len_assumed,
-                            is_pure=is_pure,
-                            is_recursive=is_recursive,
-                            alt_return_count=alt_return_count,
-                        )
-                    )
-                    if proc_eid is not None:
-                        builder.associate_node_record(node.node_id, proc_eid)
-                    for phase, child_id in iter_unit_body_nodes(builder, node):
-                        if phase is SourceUnitBodyPhase.CONTAINED_UNIT:
-                            err = builder.mark_unsupported(
-                                CellKey(child_id, "R5", "contained_unit"),
-                                "R5",
-                                "contained procedures are not supported in M6.a",
-                                child_id,
-                            ).error
-                            dc.error("E_UNSUP", str(err))
+                        seen_modules.setdefault(rec.name, []).append(rec)
 
         ctx.mixed_build = not any(u.unit_kind == "Program" for u in builder.units())
         ctx.scopes_collected = StageToken("scope-collect", self.name, ())

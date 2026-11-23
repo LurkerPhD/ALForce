@@ -1129,9 +1129,18 @@ def lower_bound_stmt(
         if isinstance(lhs, CppSubstringRef):
             lo_w = lhs.lo if lhs.lo is not None else CppLiteral(value="1", lit_type="INTEGER")
             len_target: CppExpression = (
-                CppFortranArrayRef(name=lhs.name, safe_name=lhs.safe_name, indices=lhs.indices)
+                CppFortranArrayRef(
+                    name=lhs.name,
+                    safe_name=lhs.safe_name,
+                    indices=lhs.indices,
+                    module_name=lhs.module_name,
+                )
                 if lhs.indices
-                else CppVariableRef(name=lhs.name, safe_name=lhs.safe_name)
+                else CppVariableRef(
+                    name=lhs.name,
+                    safe_name=lhs.safe_name,
+                    module_name=lhs.module_name,
+                )
             )
             hi_w = (
                 lhs.hi
@@ -1336,6 +1345,28 @@ def lower_bound_stmt(
             stmts = [CppReturn(value=ret_name, value_expr=CppVariableRef(name=ret_name))]
         else:
             stmts = [CppReturn(value="")]
+
+    elif tag in ("UseStmt", "AccessibilityStmt", "ImportStmt", "Subroutine", "Function"):
+        stmts = []
+
+    elif tag == "BlockConstruct":
+        blk_name = source_scalar_str(syntax, "name", "").strip().lower()
+        blk_emitted: set[EntityID] = set()
+        blk_stmts: list[CppStatement] = []
+        for b_item in source_field(syntax, "unit_body"):
+            lower_bound_body_item(
+                program,
+                arena,
+                b_item,
+                int_width,
+                real_width,
+                blk_emitted,
+                blk_stmts,
+                state=active_state,
+            )
+        stmts = [CppCompound(stmts=blk_stmts)]
+        if blk_name:
+            stmts.append(CppLabel(name=f"f2c_exit_{blk_name}"))
 
     else:
         raise ValueError(f"unsupported statement in bound lowering: {tag!r}")

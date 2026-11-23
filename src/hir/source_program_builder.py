@@ -63,7 +63,8 @@ _TYPE_CLASSES = frozenset({"FortranType", "ScalarType", "CharacterType", "ArrayT
 _EXPR_CLASSES = frozenset({"BinaryOp", "UnaryOp", "Literal", "Identifier", "ArrayRef", "SubstringRef", "MemberAccess", "MemberArrayRef", "FunctionCall", "ArrayConstructor", "ImpliedDo"})
 _CONSTRUCT_CLASSES = frozenset({"IfBlock", "BlockConstruct", "AssociateConstruct", "DoLoop", "SelectCase", "SelectType", "WhereConstruct", "ForallConstruct"})
 _SPECIFICATION_CLASSES = frozenset({
-    "Declaration", "UseStmt", "DataStmt", "TypeDeclaration",
+    "Declaration", "UseStmt", "AccessibilityStmt", "ImportStmt",
+    "DataStmt", "TypeDeclaration",
     "StructureDeclaration", "InterfaceBlock", "Equivalence", "PointerStmt",
 })
 _SOURCE_DIRECTIVE_CLASSES = frozenset({"CppDirective", "OmpDirective"})
@@ -141,7 +142,7 @@ def _node_kind(syntax_class: SourceSyntaxClass) -> SourceNodeKind:
     name = syntax_class.value
     if name in _UNIT_CLASSES:
         return SourceNodeKind.PROGRAM_UNIT
-    if name == "Declaration":
+    if name in {"Declaration", "AccessibilityStmt", "ImportStmt"}:
         return SourceNodeKind.DECLARATION
     if name in _TYPE_CLASSES:
         return SourceNodeKind.TYPE_SPECIFICATION

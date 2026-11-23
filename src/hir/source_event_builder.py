@@ -1292,10 +1292,21 @@ def _normalize_expanded_source_items(
         branches: tuple[_NormalizationBranch, ...],
         outputs: tuple[tuple[SourceItem, ...], ...],
         key: tuple[str | int, ...],
+        enclosing_guard: GuardID | None = None,
     ) -> tuple[SourceItem, ...]:
         """Hoist identical token prefixes/suffixes outside a guarded choice."""
         if not outputs:
             return ()
+        covered = arena.or_(*(branch.guard for branch in branches))
+        if (enclosing_guard is not None
+                and bool(key) and key[0] == "after-conditional"
+                and arena.implies(enclosing_guard, covered) is not Proof.YES):
+            if all(not output for output in outputs):
+                return ()
+            return (SourceChoice(tuple(
+                SourceAlternative(branch.arm_id, branch.guard, output)
+                for branch, output in zip(branches, outputs, strict=True)),
+                key, covered),)
         prefix_count = 0
         prefix_limit = min(map(len, outputs))
         while (prefix_count < prefix_limit
@@ -1767,7 +1778,8 @@ def _normalize_expanded_source_items(
                         branch.arm_id, branch.guard, child_state))
                 output.extend(factor_branch_outputs(
                     tuple(branches), tuple(branch_outputs),
-                    state.continuation_key))
+                    state.continuation_key,
+                    arena.or_(*(branch.guard for branch in branches))))
                 state = collapse(state.continuation_key, tuple(branches))
                 continue
 
@@ -1797,10 +1809,16 @@ def _normalize_expanded_source_items(
                 )
             if (not isinstance(state, _ForkedNormalizationCursor)
                     or any(alternative.items for alternative in alternatives)):
+                sole_toplevel = (
+                    not output
+                    and position + 1 == len(items)
+                    and entry_state.guard == arena.true()
+                )
                 output.extend(factor_branch_outputs(
                     tuple(branches),
                     tuple(alternative.items for alternative in alternatives),
-                    item.continuation_key))
+                    item.continuation_key,
+                    None if sole_toplevel else entry_state.guard))
         return tuple(output), state
 
     output, state = normalize_sequence(items, initial_state(arena.true()))

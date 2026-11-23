@@ -448,10 +448,16 @@ def _call_parts(
     if isinstance(variant.target, StatementFunctionTarget):
         expr: CppExpression = CppFunctionCall(name=program.names_for(variant.target.entity)[0].emitted_name, args=args)
     else:
-        from src.hir.semantic_plans import BoundProcedureTarget, ProcedurePlan
+        from src.hir.semantic_plans import BoundProcedureTarget, LinkageKind, ProcedurePlan
         if isinstance(variant.target, BoundProcedureTarget):
             proc_plan = program.operation(variant.target.procedure_plan)
             assert isinstance(proc_plan, ProcedurePlan)
+            if proc_plan.linkage is LinkageKind.INTERNAL:
+                expr = CppFunctionCall(
+                    name=program.names_for(variant.target.entity)[0].emitted_name,
+                    args=[*args, *flags, *lengths],
+                )
+                return before, expr, after
             abi_symbol = proc_plan.fixed_abi_name
         else:
             abi_symbol = variant.target.fixed_abi_name

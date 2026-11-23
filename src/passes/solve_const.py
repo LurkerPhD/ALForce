@@ -530,24 +530,36 @@ class GuardConstEvaluator:
         default_factory=dict
     )
 
+    def _resolve_param_eids(
+        self, scope_id: ScopeID, low: str, active_guard: GuardID
+    ) -> list[tuple[GuardID, EntityID]]:
+        dep_eid = self.param_entities_by_key.get((scope_id, low))
+        if dep_eid is not None:
+            return [(active_guard, dep_eid)]
+        resolved = self.builder.resolve_name_in_scope(scope_id, low, active_guard)
+        return [(c.guard, c.entity_id) for c in resolved.cases]
+
     def named_kind_cases(
         self, kname: str, scope_id: ScopeID, active_guard: GuardID
     ) -> list[tuple[GuardID, int, tuple[OriginID, ...]]]:
         low = kname.strip().lower()
-        dep_eid = self.param_entities_by_key.get((scope_id, low))
-        if dep_eid is not None:
+        out_nk: list[tuple[GuardID, int, tuple[OriginID, ...]]] = []
+        for c_guard, dep_eid in self._resolve_param_eids(scope_id, low, active_guard):
             pv = self.builder.param_value(dep_eid)
-            if pv is None:
-                return []
-            out_nk: list[tuple[GuardID, int, tuple[OriginID, ...]]] = []
-            for case in pv.cases:
-                inter = self.arena.and_(active_guard, case.guard)
-                if (
-                    self.arena.satisfiable(inter) is not Proof.NO
-                    and isinstance(case.value, int)
-                    and not isinstance(case.value, bool)
-                ):
-                    out_nk.append((inter, case.value, case.provenance))
+            if pv is not None:
+                for case in pv.cases:
+                    inter = self.arena.and_(c_guard, case.guard)
+                    if (
+                        self.arena.satisfiable(inter) is not Proof.NO
+                        and isinstance(case.value, int)
+                        and not isinstance(case.value, bool)
+                    ):
+                        out_nk.append((inter, case.value, case.provenance))
+                continue
+            spec = self.builder.intrinsic_module_entity(dep_eid)
+            if spec is not None and spec.kind_category == "kind_param" and isinstance(spec.const_value, int) and not isinstance(spec.const_value, bool):
+                out_nk.append((c_guard, spec.const_value, ()))
+        if out_nk:
             return out_nk
         mod_k = intrinsic_module_kind(low)
         if mod_k is not None:
@@ -2513,17 +2525,18 @@ class GuardConstEvaluator:
             low = raw.strip().lower()
             if local_env is not None and low in local_env:
                 return [(active_guard, local_env[low], (node.origin,))]
-            dep_eid = self.param_entities_by_key.get((scope_id, low))
-            if dep_eid is None:
-                return []
-            pv = self.builder.param_value(dep_eid)
-            if pv is None:
-                return []
             out: list[tuple[GuardID, CONST_VALUE, tuple[OriginID, ...]]] = []
-            for case in pv.cases:
-                inter = self.arena.and_(active_guard, case.guard)
-                if self.arena.satisfiable(inter) is not Proof.NO:
-                    out.append((inter, case.value, (*case.provenance, node.origin)))
+            for c_guard, dep_eid in self._resolve_param_eids(scope_id, low, active_guard):
+                pv = self.builder.param_value(dep_eid)
+                if pv is not None:
+                    for case in pv.cases:
+                        inter = self.arena.and_(c_guard, case.guard)
+                        if self.arena.satisfiable(inter) is not Proof.NO:
+                            out.append((inter, case.value, (*case.provenance, node.origin)))
+                    continue
+                spec = self.builder.intrinsic_module_entity(dep_eid)
+                if spec is not None and not spec.is_width_only and isinstance(spec.const_value, (int, float, bool, str)):
+                    out.append((c_guard, spec.const_value, (node.origin,)))
             return out
         if tag == "UnaryOp":
             op = source_scalar_str(node, "op").strip().upper()

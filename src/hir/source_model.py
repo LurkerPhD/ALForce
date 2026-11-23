@@ -259,6 +259,8 @@ class SourceSyntaxClass(Enum):
     ARRAYCONSTRUCTOR = "ArrayConstructor"
     IMPLIEDDO = "ImpliedDo"
     USESTMT = "UseStmt"
+    ACCESSIBILITYSTMT = "AccessibilityStmt"
+    IMPORTSTMT = "ImportStmt"
     BINARYOP = "BinaryOp"
     UNARYOP = "UnaryOp"
     LITERAL = "Literal"
@@ -316,7 +318,9 @@ SOURCE_AST_FIELD_REGISTRY = MappingProxyType({
     SourceSyntaxClass.NULLIFYSTMT: ('node_type', 'line', 'col', 'source_file', 'label', 'targets'),
     SourceSyntaxClass.ARRAYCONSTRUCTOR: ('node_type', 'line', 'col', 'source_file', 'label', 'values', 'type_spec'),
     SourceSyntaxClass.IMPLIEDDO: ('node_type', 'line', 'col', 'source_file', 'label', 'body', 'var', 'start', 'end', 'step'),
-    SourceSyntaxClass.USESTMT: ('node_type', 'line', 'col', 'source_file', 'label', 'module_name', 'only_flag', 'rename_pairs'),
+    SourceSyntaxClass.USESTMT: ('node_type', 'line', 'col', 'source_file', 'label', 'module_name', 'only_flag', 'rename_pairs', 'module_nature'),
+    SourceSyntaxClass.ACCESSIBILITYSTMT: ('node_type', 'line', 'col', 'source_file', 'label', 'access', 'names'),
+    SourceSyntaxClass.IMPORTSTMT: ('node_type', 'line', 'col', 'source_file', 'label', 'mode', 'names'),
     SourceSyntaxClass.BINARYOP: ('node_type', 'line', 'col', 'source_file', 'label', 'op', 'left', 'right'),
     SourceSyntaxClass.UNARYOP: ('node_type', 'line', 'col', 'source_file', 'label', 'op', 'operand'),
     SourceSyntaxClass.LITERAL: ('node_type', 'line', 'col', 'source_file', 'label', 'value', 'lit_type', 'raw', 'kind', 'kind_name'),

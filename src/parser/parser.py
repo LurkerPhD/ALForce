@@ -762,7 +762,9 @@ class FortranParser(_ExprMixin):
         if self.peek().kind == TokenKind.IDENTIFIER:
             saved = self.pos
             name = self.advance().value
-            if self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":":
+            if (self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":"
+                    and not (self._peek_next_kind() == TokenKind.DELIMITER
+                             and self._peek_next_value() == ":")):
                 self.advance()  # consume ':'
                 return name
             self.pos = saved  # not a construct name, restore
@@ -1715,6 +1717,8 @@ class FortranParser(_ExprMixin):
                 stmt.label = label
         if construct_name and isinstance(stmt, DoLoop):
             stmt.construct_name = construct_name
+        elif construct_name and isinstance(stmt, BlockConstruct):
+            stmt.name = construct_name
 
     def _parse_do_body(self, body: list, end_label: int = 0, *,
                        already_open: bool = False) -> None:
@@ -3059,6 +3063,7 @@ class FortranParser(_ExprMixin):
         if self.peek().kind != TokenKind.KEYWORD or \
            self.peek().value.upper() not in ("PRIVATE", "PUBLIC"):
             return False
+        start_tok = self.peek()
         vis_kw = self.advance().value.upper()
         vis_names = []
         # optional `::`
@@ -3083,6 +3088,10 @@ class FortranParser(_ExprMixin):
                 mod.private_default = True
             else:
                 mod.private_default = False
+        from src.ast_nodes import AccessibilityStmt
+        acc_stmt = AccessibilityStmt(access=vis_kw, names=list(vis_names))
+        self._stamp_source_position(acc_stmt, start_tok)
+        mod.body.append(acc_stmt)
         return True
 
     def parse_module(self) -> Module:
@@ -3212,6 +3221,7 @@ class FortranParser(_ExprMixin):
     def parse_type_block(self) -> ASTNode:
         """Parse TYPE [, attr-spec-list] :: name ... END TYPE block."""
         self.advance()  # consume TYPE
+        self._push_open_construct("TYPE")
         parent_name, access_spec = self._skip_type_attr_list()
         self._skip_type_colons()
         name = ""
@@ -3339,20 +3349,14 @@ class FortranParser(_ExprMixin):
             if self.peek().kind == TokenKind.IDENTIFIER:
                 self.advance()  # optional type name
             self.skip_to_eol()
+            self._pop_open_construct("TYPE")
             return False
-        # The single-token spelling ``ENDTYPE`` (F2018 6.3.2 allows every
-        # END statement to be written without a space).  It is not in the
-        # lexer's keyword table — Fortran keywords are not reserved, so it
-        # arrives as an IDENTIFIER and must be matched on TEXT, exactly like
-        # GENERIC/FINAL below.  Unrecognised, it fell into the member branch
-        # and the block never ended: every following declaration became a
-        # member of the type (gap_dg_alloc_comp_auto_array_1's ``list_size``
-        # and two ``vocab_swap`` locals).
         if str(self.peek().value or "").upper() == "ENDTYPE":
             self.advance()
             if self.peek().kind == TokenKind.IDENTIFIER:
                 self.advance()  # optional type name
             self.skip_to_eol()
+            self._pop_open_construct("TYPE")
             return False
         if self.peek().kind == TokenKind.KEYWORD \
                 and self.peek().value.upper() == "SEQUENCE":
@@ -4974,13 +4978,14 @@ class FortranParser(_ExprMixin):
         # (USE, INTRINSIC :: IEEE_ARITHMETIC, ONLY: ...).  Only a comma
         # immediately followed by INTRINSIC/NON_INTRINSIC belongs to the
         # module-nature form; any other comma starts the rename/ONLY list.
+        module_nature = ""
         if self.match(TokenKind.DELIMITER, ","):
             nk = self._peek_next_kind()
             nv = self._peek_next_value()
             if nk in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) \
                     and (nv or "").upper() in ("INTRINSIC", "NON_INTRINSIC"):
                 self.advance()  # consume ','
-                self.advance()  # consume module-nature keyword
+                module_nature = self.advance().value.upper()  # consume module-nature keyword
                 # Optional '::' separator (lexed as two ':' delimiter tokens).
                 if (self.match(TokenKind.DELIMITER, ":")
                         and self._peek_next_kind() == TokenKind.DELIMITER
@@ -5002,23 +5007,56 @@ class FortranParser(_ExprMixin):
         node = UseStmt(
             module_name=module_name,
             only_flag=only_flag,
-            rename_pairs=rename_pairs
+            rename_pairs=rename_pairs,
+            module_nature=module_nature,
         )
         return node
+
+    def parse_import(self) -> Any:
+        """Parse an F2018 8.8 IMPORT statement."""
+        from src.ast_nodes import ImportStmt
+        self.advance()  # consume IMPORT
+        mode = "ALL"
+        names: List[str] = []
+        if self.match(TokenKind.DELIMITER, ","):
+            self.advance()  # consume ','
+            if self.match(TokenKind.KEYWORD, "ONLY"):
+                self.advance()  # consume ONLY
+                if self.match(TokenKind.DELIMITER, ":"):
+                    self.advance()
+                mode = "ONLY"
+            elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) \
+                    and self.peek().value.upper() in ("NONE", "ALL"):
+                mode = self.advance().value.upper()
+                self.skip_to_eol()
+                return ImportStmt(mode=mode, names=[])
+        elif self.match(TokenKind.DELIMITER, ":"):
+            self.advance()
+            if self.match(TokenKind.DELIMITER, ":"):
+                self.advance()
+            mode = "ADD"
+        elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+            mode = "ADD"
+        if mode in ("ADD", "ONLY"):
+            while self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                names.append(self.advance().value.lower())
+                if not self.match(TokenKind.DELIMITER, ","):
+                    break
+                self.advance()
+        self.skip_to_eol()
+        return ImportStmt(mode=mode, names=names)
 
     def _parse_use_rename_list(self) -> tuple:
         """Parse a USE comma-clause (rename/ONLY list); returns (only, pairs)."""
         only_flag = False
         rename_pairs = []
         self.advance()  # consume ','
-        self.skip_eol()
         # Check for ONLY:
         if self.match(TokenKind.KEYWORD, "ONLY"):
             self.advance()  # consume ONLY
             if self.match(TokenKind.DELIMITER, ":"):
                 self.advance()  # consume ':'
             only_flag = True
-        self.skip_eol()
         # Parse rename/only list.
         while True:
             if self.peek().kind in (TokenKind.EOL, TokenKind.EOF):
@@ -5172,6 +5210,8 @@ class FortranParser(_ExprMixin):
         """
         if name and isinstance(stmt, DoLoop):
             stmt.construct_name = name
+        elif name and isinstance(stmt, BlockConstruct):
+            stmt.name = name
 
     def parse_statement(self) -> Optional[ASTNode]:
         """Parse a single statement (stamping source position onto the node).
@@ -5416,6 +5456,14 @@ class FortranParser(_ExprMixin):
                 and self.tokens[self.pos + 1].kind == TokenKind.DELIMITER \
                 and self.tokens[self.pos + 1].value == ",":
             return self._parse_enum_block()
+
+        if tok.kind == TokenKind.IDENTIFIER and tok.value.upper() == "IMPORT" \
+                and (self.pos + 1 >= len(self.tokens)
+                     or self.tokens[self.pos + 1].kind in (
+                         TokenKind.EOL, TokenKind.EOF, TokenKind.IDENTIFIER, TokenKind.KEYWORD)
+                     or (self.tokens[self.pos + 1].kind == TokenKind.DELIMITER
+                         and self.tokens[self.pos + 1].value in (",", ":"))):
+            return self.parse_import()
 
         # Assignments: handle both IDENTIFIER and KEYWORD-as-identifier (e.g., FMT, UNIT, STAT)
         if tok.kind == TokenKind.IDENTIFIER:

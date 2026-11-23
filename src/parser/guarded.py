@@ -512,6 +512,18 @@ def parse_token_dag(
         if checkpoint.open_construct_stack:
             choice = dag.items[first_choice]
             assert isinstance(choice, SourceChoice)
+            if (checkpoint.open_construct_stack[-1] == "TYPE"
+                    and len(choice.alternatives) == 1):
+                new_items = (
+                    *dag.items[:first_choice],
+                    *choice.alternatives[0].items,
+                    *dag.items[first_choice + 1:],
+                )
+                return parse_token_dag(
+                    replace(dag, items=new_items),
+                    source_path=source_path,
+                    free_format=free_format,
+                )
             origin = _first_origin(choice)
             guard = choice.alternatives[0].guard
             raise GuardedParseError(
@@ -582,6 +594,12 @@ def _parse_unit_body_dag(
     # prefix parser. Branch callers provide their own deep copy when isolation
     # is needed, so retain this object as the common-prefix owner.
     active = unit
+    entry_active_snapshot = deepcopy(active) if choice_index is not None else None
+    pre_prefix_slots = (
+        len(native_expression_slots),
+        len(native_type_selector_slots),
+        len(native_expression_list_slots),
+    )
     parser = FortranParser([], source_path)
     _set_parser_active_context(parser, work_item.guard, work_item.source_arm_path)
     parser.restore_continuation(replace(checkpoint, token_position=0))
@@ -644,7 +662,7 @@ def _parse_unit_body_dag(
         completed_last, tail_checkpoint, outer_trailing = _parse_unit_body_dag(
             items[choice_index:],
             _make_unit_work_item(
-                entry_guard, deepcopy(last_unit), current_checkpoint,
+                entry_guard, last_unit, current_checkpoint,
                 entry_arm_path,
                 unit_entry_guard=entry_guard,
                 unit_entry_arm_path=entry_arm_path),
@@ -654,6 +672,38 @@ def _parse_unit_body_dag(
             tail_checkpoint,
             (*trailing_units[:-1], completed_last, *outer_trailing),
         )
+    if not active_closed and _has_parsed_contained_units(active):
+        choice = items[choice_index]
+        assert isinstance(choice, SourceChoice)
+        if (current_checkpoint.open_construct_stack
+                or _has_unclosed_dummy_header(
+                    prefix, source_path, free_format)):
+            raise GuardedParseError(_choice_unsupported_message(
+                choice, arena,
+                "guarded choice in a CONTAINS procedure is not supported"))
+        assert isinstance(active, (Program, Subroutine, Function,
+                                   Module, Submodule))
+        contained = active.contains[-1]
+        assert isinstance(contained, (Program, Subroutine, Function,
+                                      BlockData, Module, Submodule))
+        completed_contained, tail_checkpoint, outer_trailing = _parse_unit_body_dag(
+            items[choice_index:],
+            _make_unit_work_item(
+                inherited_guard, contained, current_checkpoint,
+                work_item.source_arm_path,
+                unit_entry_guard=entry_guard,
+                unit_entry_arm_path=entry_arm_path),
+            arena, source_path, free_format, retain_slots, dag)
+        active.contains[-1] = completed_contained
+        before_host_end = True
+        unit_trailing: list[ASTNode] = []
+        for trailing in outer_trailing:
+            if before_host_end and isinstance(trailing, (Subroutine, Function)):
+                active.contains.append(trailing)
+            else:
+                before_host_end = False
+                unit_trailing.append(trailing)
+        return active, tail_checkpoint, tuple(unit_trailing)
     if current_checkpoint.open_construct_stack:
         dispatched = _dispatch_open_construct_choice(
             items[choice_index:],
@@ -671,6 +721,28 @@ def _parse_unit_body_dag(
             return dispatched
         choice = items[choice_index]
         assert isinstance(choice, SourceChoice)
+        if (current_checkpoint.open_construct_stack[-1] == "TYPE"
+                and len(choice.alternatives) == 1
+                and entry_active_snapshot is not None):
+            del native_expression_slots[pre_prefix_slots[0]:]
+            del native_type_selector_slots[pre_prefix_slots[1]:]
+            del native_expression_list_slots[pre_prefix_slots[2]:]
+            return _parse_unit_body_dag(
+                (*prefix, *choice.alternatives[0].items, *items[choice_index + 1:]),
+                _make_unit_work_item(
+                    inherited_guard,
+                    entry_active_snapshot,
+                    checkpoint,
+                    work_item.source_arm_path,
+                    unit_entry_guard=entry_guard,
+                    unit_entry_arm_path=entry_arm_path,
+                ),
+                arena,
+                source_path,
+                free_format,
+                retain_slots,
+                dag,
+            )
         origin = _first_origin(choice)
         raise GuardedParseError(
             "unsupported guarded choice inside open construct "
@@ -690,7 +762,7 @@ def _parse_unit_body_dag(
     branch_guards: list[GuardID] = []
     branch_paths: list[tuple[SourceArmPathEntry, ...]] = []
     branch_diagnostics: list[NoSourceDiagnostic | SourceSyntaxDiagnostic] = []
-    branch_slot_starts: list[tuple[int, int, int]] = []
+    branch_slot_starts: list[tuple[int, int, int] | None] = []
 
     for alternative in choice.alternatives:
         branch_guard = arena.and_(inherited_guard, alternative.guard)
@@ -738,10 +810,18 @@ def _parse_unit_body_dag(
     divergent_trailing: list[tuple[ASTNode, ...]] = []
     divergent_units: list[ParserUnitNode] = []
     divergent_slot_ranges: list[tuple[tuple[int, int], tuple[int, int], tuple[int, int]]] = []
+    covered = arena.or_(*branch_guards)
+    uncovered = arena.and_(inherited_guard, arena.not_(covered))
+    has_implicit_fallthrough = arena.satisfiable(uncovered) is not Proof.NO
     if suffix:
+        all_checkpoints = (
+            [*branch_checkpoints, current_checkpoint]
+            if has_implicit_fallthrough
+            else branch_checkpoints
+        )
         contexts_equal = all(
-            _checkpoint_context(item) == _checkpoint_context(branch_checkpoints[0])
-            for item in branch_checkpoints[1:])
+            _checkpoint_context(item) == _checkpoint_context(all_checkpoints[0])
+            for item in all_checkpoints[1:])
         if contexts_equal:
             suffix_base = deepcopy(active)
             suffix_base.body = list(base_body)
@@ -768,11 +848,23 @@ def _parse_unit_body_dag(
                                                 Module, Submodule))
                 final_unit.contains = list(common_unit.contains)
             return final_unit, common_checkpoint, common_trailing
+        if has_implicit_fallthrough:
+            branch_units.append(deepcopy(active))
+            branch_checkpoints.append(current_checkpoint)
+            branch_guards.append(uncovered)
+            branch_paths.append(work_item.source_arm_path)
+            branch_diagnostics.append(NoSourceDiagnostic())
+            branch_slot_starts.append(None)
         for branch, branch_checkpoint, branch_guard, branch_path in zip(
                 branch_units, branch_checkpoints, branch_guards, branch_paths):
             branch_start_count = len(_unit_body(branch))
-            expression_start, selector_start, expression_list_start = (
-                branch_slot_starts[len(suffix_items)])
+            slot_start = branch_slot_starts[len(suffix_items)]
+            if slot_start is None:
+                expression_start = len(native_expression_slots)
+                selector_start = len(native_type_selector_slots)
+                expression_list_start = len(native_expression_list_slots)
+            else:
+                expression_start, selector_start, expression_list_start = slot_start
             completed, _completed_checkpoint, completed_trailing = _parse_unit_body_dag(
                 suffix, _make_unit_work_item(
                     branch_guard, deepcopy(branch), branch_checkpoint,
@@ -793,7 +885,13 @@ def _parse_unit_body_dag(
             divergent_trailing.append(completed_trailing)
     else:
         suffix_items = [() for _ in branch_units]
-        for expression_start, selector_start, expression_list_start in branch_slot_starts:
+        for slot_start in branch_slot_starts:
+            if slot_start is None:
+                expression_start = len(native_expression_slots)
+                selector_start = len(native_type_selector_slots)
+                expression_list_start = len(native_expression_list_slots)
+            else:
+                expression_start, selector_start, expression_list_start = slot_start
             divergent_slot_ranges.append((
                 (expression_start, len(native_expression_slots)),
                 (selector_start, len(native_type_selector_slots)),

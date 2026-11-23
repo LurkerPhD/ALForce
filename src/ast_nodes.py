@@ -205,6 +205,9 @@ class NodeType(Enum):
     # It shares the MODULE body machinery but is not a MODULE — no USE names
     # it, and its entities belong to a scope of its own.
     SUBMODULE = auto()
+    # Appended last: module PUBLIC/PRIVATE accessibility statement and F2018 IMPORT.
+    ACCESSIBILITY_STMT = auto()
+    IMPORT_STMT = auto()
 
 
 # ── AST Node base ──────────────────────────────────────────────────
@@ -1046,9 +1049,30 @@ class UseStmt(ASTNode):
     module_name: str = ""
     only_flag: bool = False      # True if ONLY: clause present
     rename_pairs: list = field(default_factory=list)  # [(local_name, original_name), ...]
+    module_nature: str = ""      # "", "INTRINSIC", or "NON_INTRINSIC"
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.USE
+
+
+@dataclass
+class AccessibilityStmt(ASTNode):
+    """Module PUBLIC/PRIVATE accessibility statement (bare or with entity list)."""
+    access: str = ""             # "PUBLIC" or "PRIVATE"
+    names: list = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.node_type = NodeType.ACCESSIBILITY_STMT
+
+
+@dataclass
+class ImportStmt(ASTNode):
+    """F2018 8.8 IMPORT statement (ALL, ADD, ONLY, NONE)."""
+    mode: str = "ALL"            # "ALL", "ADD", "ONLY", or "NONE"
+    names: list = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.node_type = NodeType.IMPORT_STMT
 
 
 # ── Expressions ────────────────────────────────────────────────────

@@ -413,6 +413,8 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
     body = source_single_field(unit, 'unit_body')
     if isinstance(body, SourceUnitBodySyntax):
         for item in body.source_order:
+            if item.phase is SourceUnitBodyPhase.CONTAINED_UNIT:
+                continue
             dest: list[CppStatement] = []
             lower_bound_body_item(program, arena, item.child, int_width, real_width,
                                   emitted, dest, state=state)
@@ -434,11 +436,78 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
             (sf.guard, [lower_bound_stmt_func_decl(program, arena, sf, int_width, real_width, optional)]),
             (arena.and_(domain, arena.not_(sf.guard)), []),
         ]))
+    stmt_funcs.extend(lower_bound_internal_lambdas(program, arena, unit_node_id, int_width, real_width, source_path))
     if return_name is not None:
         execution.append(CppReturn(value=return_name, value_expr=CppVariableRef(name=return_name)))
     elif proc_plan.alternate_return_count:
         execution.append(CppReturn(value_expr=CppLiteral(value='0', lit_type='INTEGER')))
-    return CppFunction(name=unit_name, return_type=return_type, guarded_return_type=guarded_return_type, params=params,
+    return CppFunction(name=unit_name, module_name=proc_plan.module_name,
+                       return_type=return_type, guarded_return_type=guarded_return_type, params=params,
                        body=[*scalar_bindings, *array_bindings, *result_bindings,
                              *spec, *implicit, *stmt_funcs, *execution], early_decls=early,
                        is_program=False, source_file=source_path, source_unit=unit_name)
+
+
+def lower_bound_internal_lambdas(
+    program: BoundProgram,
+    arena: GuardArena,
+    host_root_id: NodeID,
+    int_width: int,
+    real_width: int,
+    source_path: str,
+) -> list[CppStatement]:
+    """Lower internal CONTAINS procedures as capturing C++ lambdas."""
+    from src.cpp_ir.nodes import CppLambda
+    from src.hir.source_model import SourceChild, SourceChoice
+    host_syntax = program.node(host_root_id).syntax.source
+    body = source_single_field(host_syntax, 'unit_body')
+    if not isinstance(body, SourceUnitBodySyntax):
+        return []
+    contained_ids: list[NodeID] = []
+
+    def _collect(item: object) -> None:
+        if isinstance(item, SourceChild):
+            contained_ids.append(item.node_id)
+        elif isinstance(item, SourceChoice):
+            for alt in item.alternatives:
+                for sub in alt.items:
+                    _collect(sub)
+
+    for item in body.source_order:
+        if item.phase is SourceUnitBodyPhase.CONTAINED_UNIT:
+            _collect(item.child)
+    if not contained_ids:
+        return []
+
+    fwd_decls: list[CppStatement] = []
+    defs: list[CppStatement] = []
+    for cid in contained_ids:
+        proc = program.procedure_plan_for_node(cid)
+        if proc is None:
+            continue
+        fn = lower_bound_procedure(program, arena, cid, proc, int_width, real_width, source_path)
+        lname = program.names_for(proc.procedure)[0].emitted_name
+        if proc.is_recursive_internal:
+            fwd_decls.append(
+                CppLambda(
+                    name=lname,
+                    params=fn.params,
+                    body=[],
+                    return_type=fn.return_type,
+                    capture="&",
+                    is_recursive=True,
+                    declare_only=True,
+                )
+            )
+        defs.append(
+            CppLambda(
+                name=lname,
+                params=fn.params,
+                body=fn.body,
+                return_type=fn.return_type,
+                capture="&",
+                is_recursive=proc.is_recursive_internal,
+                declare_only=False,
+            )
+        )
+    return [*fwd_decls, *defs]

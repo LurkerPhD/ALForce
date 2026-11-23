@@ -6,12 +6,14 @@ from pathlib import Path
 
 from src.abi.calling import param_void_ptr_name
 from src.cpp_ir.emitter import emit_fwd_decl
-from src.cpp_ir.cpp_types import CppFundamentalType
+from src.cpp_ir.cpp_types import CppArrayType, CppFundamentalType
 from src.cpp_ir.nodes import (
     CppExternBlock,
     CppFunction,
+    CppGlobalVar,
     CppStatement,
     CppTranslationUnit,
+    CppVarDecl,
 )
 from src.cpp_ir.validation import validate_translation_unit
 from src.hir.bound_program import BoundProgram
@@ -19,13 +21,13 @@ from src.hir.guards import GuardArena
 from src.hir.semantic_builder import source_scalar_str, source_single_field
 from src.hir.semantic_values import EntityID, FileID, NodeID
 from src.hir.semantic_values import OperationID
-from src.hir.semantic_plans import CallPlan
+from src.hir.semantic_plans import CallPlan, LinkageKind
 from src.hir.source_model import (
     SourceUnitBodyPhase,
     SourceUnitBodySyntax,
 )
 from src.lowering.bound_context import EmissionContext
-from src.lowering.bound_proc import lower_bound_procedure
+from src.lowering.bound_proc import lower_bound_internal_lambdas, lower_bound_procedure
 from src.lowering.bound_stmt import (
     BoundLoweringState,
     lower_bound_body_item,
@@ -50,13 +52,61 @@ def lower_bound_program(
     for file_id, root_ids in by_file.items():
         source_path = program.source_path(file_id)
         functions: list[CppFunction] = []
+        global_vars: list[CppGlobalVar] = []
+        has_module_unit = False
         for root_id in root_ids:
             emitted_entities: set[EntityID] = set()
             bnode = program.node(root_id)
             emit_ctx.emitted_nodes.add(root_id)
             emit_ctx.node_position = root_id
+            unit_tag = bnode.node_id.structural_path[1] if len(bnode.node_id.structural_path) > 1 else ""
+            if unit_tag in ("Module", "Submodule"):
+                has_module_unit = True
+                unit_syntax = bnode.syntax.source
+                mod_name = source_scalar_str(unit_syntax, "name", "").lower()
+                mod_state = BoundLoweringState(unit_name=mod_name, is_function=False)
+                mod_body = source_single_field(unit_syntax, "unit_body")
+                if isinstance(mod_body, SourceUnitBodySyntax):
+                    for body_item in mod_body.source_order:
+                        if body_item.phase is SourceUnitBodyPhase.SPECIFICATION:
+                            mod_stmts: list[CppStatement] = []
+                            lower_bound_body_item(
+                                program, arena, body_item.child,
+                                int_width, real_width, emitted_entities, mod_stmts,
+                                state=mod_state,
+                            )
+                            for ms in mod_stmts:
+                                if isinstance(ms, CppVarDecl) and not ms.is_constexpr:
+                                    gv_init = ms.init
+                                    if not gv_init:
+                                        if ms.init_expr is not None:
+                                            rendered_init = ms.init_expr.render()
+                                            if (
+                                                isinstance(ms.type, CppArrayType)
+                                                and not ms.init_is_scalar_fill
+                                                and "{" in rendered_init
+                                                and not rendered_init.startswith("{")
+                                            ):
+                                                gv_init = rendered_init[rendered_init.index("{"):]
+                                            else:
+                                                gv_init = rendered_init
+                                        else:
+                                            gv_init = "{}"
+                                    global_vars.append(
+                                        CppGlobalVar(
+                                            name=ms.name,
+                                            type=ms.type,
+                                            is_extern=(unit_tag != "Submodule"),
+                                            is_static=(unit_tag == "Submodule"),
+                                            module_name="" if unit_tag == "Submodule" else mod_name,
+                                            init=gv_init,
+                                        )
+                                    )
+                continue
             proc = program.procedure_plan_for_node(root_id)
             if proc is not None:
+                if proc.linkage is LinkageKind.INTERNAL:
+                    continue
                 functions.append(lower_bound_procedure(program, arena, root_id, proc,
                                                        int_width, real_width, source_path))
                 continue
@@ -69,6 +119,8 @@ def lower_bound_program(
             body = source_single_field(unit_syntax, "unit_body")
             if isinstance(body, SourceUnitBodySyntax):
                 for body_item in body.source_order:
+                    if body_item.phase is SourceUnitBodyPhase.CONTAINED_UNIT:
+                        continue
                     target = (
                         spec_stmts
                         if body_item.phase is SourceUnitBodyPhase.SPECIFICATION
@@ -112,12 +164,15 @@ def lower_bound_program(
                         (sf.guard, [lower_bound_stmt_func_decl(program, arena, sf, int_width, real_width)]),
                         (arena.and_(export.guard, arena.not_(sf.guard)), []),
                     ]))
+            internal_lambdas = lower_bound_internal_lambdas(
+                program, arena, root_id, int_width, real_width, source_path
+            )
             functions.append(
                 CppFunction(
                     name=unit_name,
                     return_type=CppFundamentalType(name="void", size=0),
                     params=[],
-                    body=[*spec_stmts, *implicit_stmts, *stmt_funcs, *exec_stmts],
+                    body=[*spec_stmts, *implicit_stmts, *stmt_funcs, *internal_lambdas, *exec_stmts],
                     early_decls=[],
                     is_program=True,
                     source_file=source_path,
@@ -126,11 +181,11 @@ def lower_bound_program(
             )
         tu = CppTranslationUnit(
             source_path=source_path,
-            header_name=f"{Path(source_path).stem}.h" if any(not fn.is_program for fn in functions) else "",
+            header_name=f"{Path(source_path).stem}.h" if (has_module_unit or any(not fn.is_program for fn in functions)) else "",
             includes=[],
             cpp_includes=[],
-            extern_c_blocks=[CppExternBlock(functions=functions)],
-            global_vars=[],
+            extern_c_blocks=[CppExternBlock(functions=functions)] if functions else [],
+            global_vars=global_vars,
             common_blocks=[],
             forward_decls=[emit_fwd_decl(fn, param_void_ptr_name) for fn in functions if not fn.is_program],
             constructor_functions=[],

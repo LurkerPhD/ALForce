@@ -181,17 +181,18 @@ class OperationPlanPass(Pass):
         op_index: dict[PlanID, AccessPlan | CallPlan | IOPlan] = {}
         write_index: dict[PlanID, WritePlanRecord] = {}
 
+        references = dict(builder.references())
         for ref in builder.ref_records():
-            arms = decls_by_key.get((ref.scope_id, ref.name), ())
-            if not arms:
+            bref = references.get(ref.reference_id)
+            if bref is None or not bref.targets.cases:
                 continue
-            eid = arms[0].entity_id
+            eid = bref.targets.cases[0].value
             op_id = OperationID(ref.node_id, OperationKind.EXPRESSION, 0)
             plan_id = PlanID(op_id, PlanFamily.ACCESS)
             eid_gv = make_guarded_value(
                 arena,
                 ref.guard,
-                (GuardedCase(ref.guard, eid, (ref.origin,)),),
+                bref.targets.cases,
                 kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
                 input_ids=(ref.reference_id, plan_id),
             )
@@ -224,7 +225,9 @@ class OperationPlanPass(Pass):
                 kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
                 input_ids=(plan_id,),
             )
-            writable_flag = ref.is_write and not any(a.is_parameter for a in arms)
+            writable_flag = ref.is_write and not any(
+                role.value.parameter for decl in b_decls for role in decl.role.cases
+            )
             writ_gv = make_guarded_value(
                 arena,
                 ref.guard,
@@ -356,10 +359,31 @@ class OperationPlanPass(Pass):
                 hidden_slots.append(guarded(arena.or_(*(c.guard for c in result_hidden)), result_hidden))
             hidden_slots.extend(presence_slots)
             hidden_slots.extend(char_slots)
+            abi = ctx.abi_target or DEFAULT_TARGET
+            if unit.is_module_procedure:
+                linkage = LinkageKind.FORTRAN_ABI
+                fixed_abi_name = abi.module_symbol(unit.enclosing_module_name, unit.name)
+                mod_name = unit.enclosing_module_name
+                is_rec_int = False
+            elif unit.is_internal_procedure:
+                linkage = LinkageKind.INTERNAL
+                fixed_abi_name = abi.safe_ident(unit.name)
+                mod_name = ""
+                is_rec_int = (
+                    unit.parent_scope is not None
+                    and builder.is_recursive_internal_proc(unit.unit_scope, unit.parent_scope)
+                )
+            else:
+                linkage = LinkageKind.FORTRAN_ABI
+                fixed_abi_name = abi.mangle(unit.name)
+                mod_name = ""
+                is_rec_int = False
             proc_plan = ProcedurePlan(proc_id, unit.proc_entity_id, unit.unit_scope, unit_guard, (),
                                  tuple(formal_slots), tuple(hidden_slots), (), guarded(unit_guard, result_cases),
-                                 LinkageKind.FORTRAN_ABI, (ctx.abi_target or DEFAULT_TARGET).mangle(unit.name),
-                                 alternate_return_count=unit.alt_return_count)
+                                 linkage, fixed_abi_name,
+                                 alternate_return_count=unit.alt_return_count,
+                                 module_name=mod_name,
+                                 is_recursive_internal=is_rec_int)
             builder.add_procedure_plan(proc_id, proc_plan)
             builder.associate_node_record(unit.unit_node_id, proc_id)
 
@@ -413,9 +437,18 @@ class OperationPlanPass(Pass):
                               if isinstance(plan, StatementFunctionPlan)
                               and plan.owner == call.scope_id
                               and builder.entity_name(plan.entity).lower() == call.callee_name), None)
-            target_unit = builder.resolve_procedure_unit(call.scope_id, call.callee_name)
-            procedure = (builder.procedure_plan_for_scope(target_unit.unit_scope)
-                         if sf_target is None and target_unit is not None else None)
+            procedure: ProcedurePlan | None = None
+            if sf_target is None:
+                res = builder.resolve_name_in_scope(call.scope_id, call.callee_name, call.guard)
+                proc_plans_by_eid = {p.procedure: p for p in builder.procedure_plans()}
+                for rc in res.cases:
+                    if rc.entity_id in proc_plans_by_eid:
+                        procedure = proc_plans_by_eid[rc.entity_id]
+                        break
+                if procedure is None:
+                    target_unit = builder.resolve_procedure_unit(call.scope_id, call.callee_name)
+                    if target_unit is not None:
+                        procedure = builder.procedure_plan_for_scope(target_unit.unit_scope)
             labels = alternate_labels(call.node_id)
             if procedure and len(labels) != procedure.alternate_return_count:
                 dc.error("E_CONFLICT", f"alternate-return count differs for '{call.callee_name}'")

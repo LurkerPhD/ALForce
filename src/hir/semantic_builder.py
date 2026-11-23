@@ -48,6 +48,7 @@ from src.hir.semantic_values import (
     PlanID,
     ReferenceID,
     ScopeID,
+    ScopeKind,
     SemanticConstValue,
     TypeExpr,
 )
@@ -909,6 +910,13 @@ class CollectedUnitRecord:
     is_pure: bool = False
     is_recursive: bool = False
     alt_return_count: int = 0
+    parent_scope: ScopeID | None = None
+    enclosing_module_name: str = ""
+    ancestor_module_name: str = ""
+    parent_submodule_name: str = ""
+    is_module_procedure: bool = False
+    is_internal_procedure: bool = False
+    is_separate_module_procedure: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1073,6 +1081,22 @@ class SemanticBuilder:
     _write_plans: dict[PlanID, WritePlanRecord] = field(default_factory=dict)
     _bound_declarations: dict[EntityID, list[BoundDeclaration]] = field(default_factory=dict)
     _procedure_plans: dict[ScopeID, ProcedurePlan] = field(default_factory=dict)
+    _blocks: list[Any] = field(default_factory=list)
+    _blocks_by_node: dict[NodeID, Any] = field(default_factory=dict)
+    _use_records: dict[ScopeID, list[Any]] = field(default_factory=dict)
+    _accessibility_records: dict[ScopeID, list[Any]] = field(default_factory=dict)
+    _import_records: dict[ScopeID, list[Any]] = field(default_factory=dict)
+    _submodule_parents: dict[ScopeID, ScopeID] = field(default_factory=dict)
+    _module_topo_scopes: list[ScopeID] = field(default_factory=list)
+    _module_exports: dict[ScopeID, dict[str, tuple[tuple[EntityID, GuardID, tuple[EntityID, ...]], ...]]] = field(default_factory=dict)
+    _scope_use_visible: dict[ScopeID, dict[str, tuple[tuple[EntityID, GuardID, tuple[EntityID, ...]], ...]]] = field(default_factory=dict)
+    _scope_use_ambiguous: dict[ScopeID, dict[str, GuardID]] = field(default_factory=dict)
+    _scope_local_entities: dict[ScopeID, dict[str, list[tuple[EntityID, GuardID]]]] = field(default_factory=dict)
+    _intrinsic_module_entities: dict[EntityID, Any] = field(default_factory=dict)
+    _host_captures: dict[ScopeID, list[tuple[EntityID, GuardID]]] = field(default_factory=dict)
+    _internal_proc_topo: dict[ScopeID, tuple[ScopeID, ...]] = field(default_factory=dict)
+    _internal_proc_recursive: dict[ScopeID, frozenset[ScopeID]] = field(default_factory=dict)
+    _module_deps: dict[ScopeID, tuple[ScopeID, ...]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self._arena = GuardArena.from_snapshot(self.guard_domain)
@@ -1589,14 +1613,18 @@ class SemanticBuilder:
         return {unit.unit_scope: unit for unit in self._units if unit.proc_entity_id is not None}
 
     def resolve_procedure_unit(self, caller_scope: ScopeID, name: str) -> CollectedUnitRecord | None:
-        """Resolve a compilation-local procedure by file, then nearest source tree."""
+        """Resolve a compilation-local external procedure by file, then nearest source tree."""
         self._require_open_read()
         caller = next((unit for unit in self._units if unit.unit_scope == caller_scope), None)
         if caller is None:
             return None
         caller_parts = Path(self._file_paths.get(caller.file_id, "")).parent.parts
-        candidates = [unit for unit in self._units
-                      if unit.proc_entity_id is not None and unit.name == name.lower()]
+        candidates = [
+            unit for unit in self._units
+            if unit.proc_entity_id is not None
+            and unit.parent_scope is None
+            and unit.name == name.lower()
+        ]
 
         def order(unit: CollectedUnitRecord) -> tuple[int, int, str]:
             path = self._file_paths.get(unit.file_id, "")
@@ -1613,6 +1641,293 @@ class SemanticBuilder:
     def procedure_plans(self) -> tuple[ProcedurePlan, ...]:
         self._require_open_read()
         return tuple(plan for plan in self._operations.values() if isinstance(plan, ProcedurePlan))
+
+    def add_block(self, record: Any) -> None:
+        self._require_open_write("entities")
+        self._blocks.append(record)
+        self._blocks_by_node[record.block_node_id] = record
+
+    def blocks(self) -> tuple[Any, ...]:
+        self._require_open_read()
+        return tuple(self._blocks)
+
+    def block_for_node(self, node_id: NodeID) -> Any:
+        self._require_open_read()
+        return self._blocks_by_node.get(node_id)
+
+    def blocks_in_scope(self, scope_id: ScopeID) -> tuple[Any, ...]:
+        self._require_open_read()
+        return tuple(b for b in self._blocks if b.parent_scope == scope_id)
+
+    def add_use_record(self, record: Any) -> None:
+        self._require_open_write("entities")
+        self._use_records.setdefault(record.scope_id, []).append(record)
+
+    def use_records(self, scope_id: ScopeID) -> tuple[Any, ...]:
+        self._require_open_read()
+        return tuple(self._use_records.get(scope_id, ()))
+
+    def all_use_records(self) -> tuple[Any, ...]:
+        self._require_open_read()
+        return tuple(rec for recs in self._use_records.values() for rec in recs)
+
+    def add_accessibility_record(self, record: Any) -> None:
+        self._require_open_write("entities")
+        self._accessibility_records.setdefault(record.scope_id, []).append(record)
+
+    def accessibility_records(self, scope_id: ScopeID) -> tuple[Any, ...]:
+        self._require_open_read()
+        return tuple(self._accessibility_records.get(scope_id, ()))
+
+    def add_import_record(self, record: Any) -> None:
+        self._require_open_write("entities")
+        self._import_records.setdefault(record.scope_id, []).append(record)
+
+    def import_records(self, scope_id: ScopeID) -> tuple[Any, ...]:
+        self._require_open_read()
+        return tuple(self._import_records.get(scope_id, ()))
+
+    def set_submodule_parent(self, sub_scope: ScopeID, parent_scope: ScopeID) -> None:
+        self._require_open_write("entities")
+        self._submodule_parents[sub_scope] = parent_scope
+
+    def parent_scope_of(self, scope_id: ScopeID) -> ScopeID | None:
+        self._require_open_read()
+        if scope_id in self._submodule_parents:
+            return self._submodule_parents[scope_id]
+        return scope_id.parent
+
+    def set_module_topo_order(self, order: Sequence[ScopeID]) -> None:
+        self._require_open_write("entities")
+        self._module_topo_scopes = list(order)
+
+    def solve_unit_order(self) -> list[CollectedUnitRecord]:
+        self._require_open_read()
+        rank = {sid: idx for idx, sid in enumerate(self._module_topo_scopes)}
+        modules: list[CollectedUnitRecord] = []
+        submodules: list[CollectedUnitRecord] = []
+        others: list[CollectedUnitRecord] = []
+        for u in self._units:
+            if u.unit_kind == "Module":
+                modules.append(u)
+            elif u.unit_kind == "Submodule":
+                submodules.append(u)
+            else:
+                others.append(u)
+        modules.sort(key=lambda u: rank.get(u.unit_scope, len(rank)))
+        submodules.sort(key=lambda u: rank.get(u.unit_scope, len(rank)))
+        return [*modules, *submodules, *others]
+
+    def register_intrinsic_module_entity(self, spec: Any) -> None:
+        self._require_open_write("entities")
+        self._intrinsic_module_entities[spec.entity_id] = spec
+
+    def intrinsic_module_entity(self, entity_id: EntityID) -> Any:
+        self._require_open_read()
+        return self._intrinsic_module_entities.get(entity_id)
+
+    def intrinsic_module_entities(self) -> tuple[Any, ...]:
+        self._require_open_read()
+        return tuple(self._intrinsic_module_entities.values())
+
+    def set_association_tables(
+        self,
+        *,
+        local_entities: dict[ScopeID, dict[str, list[tuple[EntityID, GuardID]]]],
+        module_exports: dict[ScopeID, dict[str, tuple[tuple[EntityID, GuardID, tuple[EntityID, ...]], ...]]],
+        use_visible: dict[ScopeID, dict[str, tuple[tuple[EntityID, GuardID, tuple[EntityID, ...]], ...]]],
+        use_ambiguous: dict[ScopeID, dict[str, GuardID]],
+        module_deps: dict[ScopeID, tuple[ScopeID, ...]],
+    ) -> None:
+        self._require_open_write("entities")
+        self._scope_local_entities = local_entities
+        self._module_exports = module_exports
+        self._scope_use_visible = use_visible
+        self._scope_use_ambiguous = use_ambiguous
+        self._module_deps = module_deps
+
+    def register_local_entity(self, scope_id: ScopeID, name: str, entity_id: EntityID, guard: GuardID) -> None:
+        self._require_open_write("entities")
+        self._scope_local_entities.setdefault(scope_id, {}).setdefault(name.lower(), []).append((entity_id, guard))
+
+    def module_dependencies(self, scope_id: ScopeID) -> tuple[ScopeID, ...]:
+        self._require_open_read()
+        return self._module_deps.get(scope_id, ())
+
+    def module_export_guard(self, mod_scope: ScopeID, name: str) -> GuardID:
+        self._require_open_read()
+        entries = self._module_exports.get(mod_scope, {}).get(name.lower(), ())
+        if not entries:
+            return self._arena.false()
+        return self._arena.or_(*(g for _, g, _ in entries))
+
+    def record_host_capture(self, child_scope: ScopeID, host_eid: EntityID, guard: GuardID) -> None:
+        self._require_open_write("references")
+        self._host_captures.setdefault(child_scope, []).append((host_eid, guard))
+
+    def host_captures(self, child_scope: ScopeID) -> tuple[tuple[EntityID, GuardID], ...]:
+        self._require_open_read()
+        return tuple(self._host_captures.get(child_scope, ()))
+
+    def set_internal_proc_scc_info(
+        self,
+        host_scope: ScopeID,
+        topo_order: tuple[ScopeID, ...],
+        recursive_scopes: frozenset[ScopeID],
+    ) -> None:
+        self._require_open_write("entities")
+        self._internal_proc_topo[host_scope] = topo_order
+        self._internal_proc_recursive[host_scope] = recursive_scopes
+
+    def internal_proc_topo_order(self, host_scope: ScopeID) -> tuple[ScopeID, ...]:
+        self._require_open_read()
+        return self._internal_proc_topo.get(host_scope, ())
+
+    def is_recursive_internal_proc(self, proc_scope: ScopeID, host_scope: ScopeID) -> bool:
+        self._require_open_read()
+        return proc_scope in self._internal_proc_recursive.get(host_scope, frozenset())
+
+    def resolve_name_in_scope(
+        self,
+        scope_id: ScopeID,
+        name: str,
+        ref_guard: GuardID,
+    ) -> Any:
+        """Resolve *name* in *scope_id* under *ref_guard* with complement-guard shadowing."""
+        from src.hir.associations import (
+            AssociationEdge,
+            AssociationStepKind,
+            ResolvedBindingCase,
+            ResolvedNameResult,
+        )
+
+        self._require_open_read()
+        arena = self._arena
+        low = name.lower()
+        cases: list[ResolvedBindingCase] = []
+        ambig_guards: list[GuardID] = []
+
+        def _import_allowed_guard(sid: ScopeID) -> GuardID:
+            imps = self._import_records.get(sid, ())
+            if not imps:
+                if sid.kind is ScopeKind.INTERFACE:
+                    return arena.false()
+                return arena.true()
+            allowed = arena.true() if sid.kind is not ScopeKind.INTERFACE else arena.false()
+            none_g = arena.false()
+            only_g = arena.false()
+            only_allows = arena.false()
+            add_g = arena.false()
+            for imp in imps:
+                if imp.mode == "NONE":
+                    none_g = arena.or_(none_g, imp.guard)
+                elif imp.mode == "ONLY":
+                    only_g = arena.or_(only_g, imp.guard)
+                    if low in imp.names:
+                        only_allows = arena.or_(only_allows, imp.guard)
+                elif imp.mode == "ALL":
+                    if sid.kind is ScopeKind.INTERFACE:
+                        allowed = arena.or_(allowed, imp.guard)
+                elif imp.mode == "ADD":
+                    if low in imp.names:
+                        add_g = arena.or_(add_g, imp.guard)
+            if sid.kind is ScopeKind.INTERFACE:
+                return arena.and_(
+                    arena.or_(allowed, add_g, only_allows),
+                    arena.not_(none_g),
+                )
+            return arena.and_(
+                arena.or_(
+                    arena.and_(allowed, arena.not_(only_g)),
+                    only_allows,
+                    add_g,
+                ),
+                arena.not_(none_g),
+            )
+
+        def _walk(cur_scope: ScopeID, g_rem: GuardID, via_host: bool) -> GuardID:
+            if arena.satisfiable(g_rem) is Proof.NO:
+                return g_rem
+            # 1. Local declarations in cur_scope
+            local_entries = self._scope_local_entities.get(cur_scope, {}).get(low, [])
+            g_local_total = arena.false()
+            for eid, g_decl in local_entries:
+                g_hit = arena.and_(g_rem, g_decl)
+                if arena.satisfiable(g_hit) is not Proof.NO:
+                    edge = (
+                        AssociationEdge(
+                            kind=AssociationStepKind.HOST_ASSOCIATION,
+                            source_scope=cur_scope,
+                            target_entity=eid,
+                            local_name=low,
+                            original_name=low,
+                            guard=g_hit,
+                            site_node=eid.declaration_node,
+                            path=(eid,),
+                        )
+                        if via_host
+                        else None
+                    )
+                    cases.append(ResolvedBindingCase(guard=g_hit, entity_id=eid, edge=edge))
+                    g_local_total = arena.or_(g_local_total, g_decl)
+            g_rem = arena.and_(g_rem, arena.not_(g_local_total))
+            if arena.satisfiable(g_rem) is Proof.NO:
+                return g_rem
+
+            # 2. USE-associated entities in cur_scope
+            g_amb = self._scope_use_ambiguous.get(cur_scope, {}).get(low, arena.false())
+            g_amb_hit = arena.and_(g_rem, g_amb)
+            if arena.satisfiable(g_amb_hit) is not Proof.NO:
+                ambig_guards.append(g_amb_hit)
+            use_entries = self._scope_use_visible.get(cur_scope, {}).get(low, ())
+            g_use_total = arena.false()
+            for eid, g_u, path in use_entries:
+                g_hit = arena.and_(g_rem, g_u, arena.not_(g_amb))
+                if arena.satisfiable(g_hit) is not Proof.NO:
+                    kind = (
+                        AssociationStepKind.HOST_ASSOCIATION
+                        if via_host
+                        else AssociationStepKind.USE_ASSOCIATION
+                    )
+                    cases.append(
+                        ResolvedBindingCase(
+                            guard=g_hit,
+                            entity_id=eid,
+                            edge=AssociationEdge(
+                                kind=kind,
+                                source_scope=cur_scope,
+                                target_entity=eid,
+                                local_name=low,
+                                original_name=low,
+                                guard=g_hit,
+                                site_node=eid.declaration_node,
+                                path=path,
+                            ),
+                        )
+                    )
+                    g_use_total = arena.or_(g_use_total, g_u)
+            g_rem = arena.and_(g_rem, arena.not_(arena.or_(g_use_total, g_amb_hit)))
+            if arena.satisfiable(g_rem) is Proof.NO:
+                return g_rem
+
+            # 3. Host association to parent scope
+            parent = self.parent_scope_of(cur_scope)
+            if parent is not None:
+                allowed = _import_allowed_guard(cur_scope)
+                g_host = arena.and_(g_rem, allowed)
+                if arena.satisfiable(g_host) is not Proof.NO:
+                    g_host_rem = _walk(parent, g_host, True)
+                    g_bound_in_host = arena.and_(g_host, arena.not_(g_host_rem))
+                    g_rem = arena.and_(g_rem, arena.not_(g_bound_in_host))
+            return g_rem
+
+        unresolved = _walk(scope_id, ref_guard, False)
+        ambiguous = arena.or_(*ambig_guards) if ambig_guards else arena.false()
+        return ResolvedNameResult(
+            cases=tuple(cases),
+            ambiguous_guard=ambiguous,
+            unresolved_guard=unresolved,
+        )
 
     def set_implicit_none(self, scope_id: ScopeID, guard: GuardID) -> None:
         self._require_open_write("entities")

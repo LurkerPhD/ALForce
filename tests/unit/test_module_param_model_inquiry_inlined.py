@@ -166,57 +166,48 @@ def _convert(tmp_path):
               str(src), "-o", str(out)])
     return out, r
 def test_the_imported_constant_set_keeps_every_constant(tmp_path):
-    """机理那条：`external_module_use` 要记下**全部**被导入的常数。
-
-    只有进了这张表，消费者才知道该内联什么、include 决策才有判据。
-
-    **表里记的是消费者的本地名**，不是声明处的原名：消费侧写的是
-    ``sbig=>ssbig``，lowering 在调用点看到的是 `sbig`，所以这张表必须以
-    `sbig` 为键 —— 原名归 `module_rename_owner` 管。断言原名会永远失败
-    （实际记的是 `sbig/ssml/tbig/tsml`），那是测试写错了对象，不是缺陷。
+    """Verify the branch-aware BoundProgram resolves and folds every imported
+    PARAMETER alias (`sbig => ssbig`, `ssml => sssml`, `tbig => stbig`,
+    `tsml => stsml`) across `la_constants.f90` -> `slassq.f90`.
     """
     sys.path.insert(0, str(ROOT))
     src = _fixture(tmp_path)
-    subprocess.run(
-        [sys.executable, str(ROOT / "scripts_v2" / "run_pipeline.py"),
-         str(src), "-o", str(tmp_path / "out"),
-         "--to-step", "fallback"], capture_output=True, text=True, timeout=600)
 
-    from src.steps.step6_transpile import _run_pipeline_and_report
-    from src.pipeline_utils import read_json
-    work = str(tmp_path / "out" / ".f2c_work")
-    parse = read_json(work, "parse.json")
-    srcs = [f["source_path"] for f in parse.get("files", [])]
-    ctx, _dc = _run_pipeline_and_report(
-        work_dir=work, output_dir=str(tmp_path / "po"), parse_result=parse,
-        source_paths=srcs, int8=False, real8=False, fc="gfortran",
-        fno_automatic=False, stop_after="module-use",
-        tree_roots=[str(src)])
+    from src.hir.semantic_values import EntityKind
+    from tests.unit.test_bound_pipeline_gate import _run_bound_pipeline
 
-    # 消费者的本地别名 —— 表就是按它建的。
-    local = ("sbig", "ssml", "tbig", "tsml")
-    got = set()
-    for (_fid, unit), names in (ctx.external_module_use or {}).items():
-        if unit == "slassq":
-            got |= set(names)
-    missing = [p for p in local if p not in got]
-    assert not missing, (
-        f"SLASSQ 的 ONLY: 列表里有 {list(local)}（本地名），"
-        f"但导入集合里没有 {missing}（实际 {sorted(got)}）。"
-        "渲染不出来的常数被 `continue` 掉，于是消费者既不知道该内联什么，"
-        "include 决策也看不到它 —— 无声消失。")
+    ctx, res, _ = _run_bound_pipeline(
+        src / "slassq.f90",
+        fail_fast=False,
+        extra_sources=[src / "la_constants.f90"],
+    )
+    assert res.ok, [d.message for d in res.diagnostics.errors()]
+    bp = ctx.bound_program
+    assert bp is not None
 
-    # 本地名必须能反查到原名 —— 内联用的是**声明处**的值，所以那张重命名表
-    # 是"本地名 → 声明处名字"的唯一来源（`module_rename_owner` 再给出所属模块）。
-    rename = {}
-    for (_fid, unit), m in (ctx.module_rename_map or {}).items():
-        if unit == "slassq":
-            rename.update(m)
-    for loc, orig in (("sbig", "ssbig"), ("ssml", "sssml"),
-                      ("tbig", "stbig"), ("tsml", "stsml")):
-        assert rename.get(loc) == orig, (
-            f"本地名 {loc} 必须能反查到原名 {orig}（内联取的是声明处的值）："
-            f"实际 {rename.get(loc)!r}")
+    # Resolve original module entities (`ssbig`, `sssml`, `stbig`, `stsml`) and
+    # confirm each has a folded float constant value in BoundProgram.
+    mod_entities = {}
+    for ent in bp.entities:
+        eid = ent.entity_id
+        if eid.kind is not EntityKind.DATA:
+            continue
+        for np in bp.names_for(eid):
+            if np.module_name.lower() == "la_constants":
+                mod_entities[np.emitted_name.lower()] = eid
+
+    expected_orig = {"sbig": "ssbig", "ssml": "sssml", "tbig": "stbig", "tsml": "stsml"}
+    for loc, orig in expected_orig.items():
+        assert orig in mod_entities, f"missing module parameter {orig!r} for local alias {loc!r}"
+        cv = bp.constant_value(mod_entities[orig])
+        assert cv is not None and len(cv.cases) == 1, f"unfolded module parameter {orig!r}"
+        assert isinstance(cv.cases[0].value, float), (orig, cv.cases[0].value)
+
+    slassq_cpp = ctx._emitted[str(src / "slassq.f90")]["cpp"]
+    for loc in expected_orig:
+        assert re.search(rf"\b{loc}\b", slassq_cpp) is None, (
+            f"local alias {loc!r} should be inlined in slassq.cpp"
+        )
 
 
 def test_model_inquiry_must_not_guess_when_the_type_is_unknown():

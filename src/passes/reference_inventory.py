@@ -63,6 +63,37 @@ def _collect_refs_recursive(
     if tag == "VariableInfo":
         return
 
+    if tag == "BlockConstruct":
+        blk = builder.block_for_node(node_id)
+        target_scope = blk.block_scope if blk is not None else scope_id
+        from src.hir.source_model import SourceUnitBodySyntax
+
+        def _visit_block_item(item: object) -> None:
+            if isinstance(item, SourceChild):
+                cnode = builder.source_node(item.node_id)
+                if cnode.kind in (SourceNodeKind.USE_STATEMENT, SourceNodeKind.DECLARATION):
+                    return
+                _collect_refs_recursive(
+                    builder, target_scope, item.node_id, dc, seen,
+                    decls_by_key=decls_by_key, local_vars=local_vars,
+                    in_array_ctor=in_array_ctor, is_write_ctx=is_write_ctx,
+                    stmt_func_dummies=stmt_func_dummies,
+                )
+            elif isinstance(item, SourceChoice):
+                for alt in item.alternatives:
+                    for sub in alt.items:
+                        _visit_block_item(sub)
+            elif isinstance(item, SourceUnitBodySyntax):
+                for bi in item.source_order:
+                    _visit_block_item(bi.child)
+            elif isinstance(item, SourceSequenceValue):
+                for seq_item in item.items:
+                    _visit_block_item(seq_item)
+
+        for fld_item in source_field(node, "unit_body"):
+            _visit_block_item(fld_item)
+        return
+
     if tag == "Return":
         alternate_var = source_scalar_str(node, "alternate_var").strip().lower()
         if alternate_var:
@@ -190,7 +221,12 @@ def _collect_refs_recursive(
         ).strip()
         is_user_call = any(call.node_id == node_id and call.scope_id == scope_id
                            for call in builder.calls())
-        if fn_name and not is_user_call and fn_name.lower() not in local_vars and (scope_id, fn_name.lower()) in decls_by_key:
+        has_visible_decl = (scope_id, fn_name.lower()) in decls_by_key or bool(
+            builder.resolve_name_in_scope(
+                scope_id, fn_name.lower(), builder.node_guard(node_id)
+            ).cases
+        )
+        if fn_name and not is_user_call and fn_name.lower() not in local_vars and has_visible_decl:
             ref_id = ReferenceID(owner=scope_id, node_id=node_id, field_path=("name",))
             rec = CollectedRefRecord(
                 reference_id=ref_id,

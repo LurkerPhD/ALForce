@@ -62,6 +62,9 @@ _FORBIDDEN_LEGACY_MODULE_PREFIXES = (
     "src.passes.call_arg_count",
     "src.passes.forward_decls",
     "src.passes.stmt_func_detect",
+    "src.passes.module_use_pass",
+    "src.passes.cross_file_map",
+    "src.passes.cross_file",
 )
 
 

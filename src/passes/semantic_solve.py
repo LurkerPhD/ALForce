@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 
 from src.hir.bound_program import BoundEntity
+from src.hir.associations import AssociationStepKind
 from src.hir.guards import GuardArena, Proof
 from src.hir.semantic_builder import (
     CellKey,
@@ -417,6 +418,14 @@ class SemanticSolvePass(Pass):
                         CellKey(eid, "R2", "param_value"),
                         CellKey(dep_eid, "R2", "param_value"),
                     )
+                elif dep_eid is None:
+                    res = builder.resolve_name_in_scope(scope_id, dep_name, builder.node_guard(eid.declaration_node))
+                    for rc in res.cases:
+                        if rc.entity_id != eid and CellKey(rc.entity_id, "R2", "param_value") in builder._cells:
+                            builder.add_dependency(
+                                CellKey(eid, "R2", "param_value"),
+                                CellKey(rc.entity_id, "R2", "param_value"),
+                            )
 
         def _emit_unsup(
             key: CellKey, family: str, message: str, node_id: NodeID | None = None
@@ -963,56 +972,86 @@ class SemanticSolvePass(Pass):
         resolved_refs: dict[ReferenceID, BoundReference] = {}
 
         for ref in builder.ref_records():
-            arms = decls_by_key.get((ref.scope_id, ref.name), ())
-            if not arms:
-                continue
-            eid = arms[0].entity_id
-            type_gv = entity_type_gvs[eid]
-            if ref.is_write and any(arm.is_parameter for arm in arms):
-                inter_p = arena.and_(
-                    ref.guard,
-                    arena.or_(*(arm.guard for arm in arms if arm.is_parameter)),
+            res = builder.resolve_name_in_scope(ref.scope_id, ref.name, ref.guard)
+            if arena.satisfiable(res.ambiguous_guard) is not Proof.NO:
+                _emit_conf(
+                    CellKey(ref.node_id, "R3", "use_ambiguous"),
+                    "E_USE_AMBIGUOUS",
+                    f"ambiguous USE reference to '{ref.name}'",
+                    guard=res.ambiguous_guard,
+                    node_id=ref.node_id,
                 )
-                if arena.satisfiable(inter_p) is not Proof.NO:
-                    _emit_conf(
-                        CellKey(ref.node_id, "R2", "param_write"),
-                        "E_CONFLICT",
-                        f"cannot assign to PARAMETER '{ref.name}'",
-                        subject=eid,
-                        guard=inter_p,
-                        node_id=ref.node_id,
+            if not res.cases:
+                continue
+            target_cases: list[GuardedCase[EntityID]] = []
+            ref_type_cases: list[GuardedCase[TypeExpr]] = []
+            assoc_path: tuple[EntityID, ...] = ()
+            for rc in res.cases:
+                eid = rc.entity_id
+                if rc.edge is not None:
+                    if not assoc_path and rc.edge.path:
+                        assoc_path = rc.edge.path
+                    if rc.edge.kind is AssociationStepKind.HOST_ASSOCIATION:
+                        builder.record_host_capture(ref.scope_id, eid, rc.guard)
+                target_cases.append(GuardedCase(rc.guard, eid, (ref.origin,)))
+                arms = arms_by_entity.get(eid, ())
+                if ref.is_write and any(arm.is_parameter for arm in arms):
+                    inter_p = arena.and_(
+                        rc.guard,
+                        arena.or_(*(arm.guard for arm in arms if arm.is_parameter)),
                     )
-            if ref.is_write:
-                in_guards = [arm.guard for arm in arms if arm.intent.upper() == "IN"]
-                if in_guards:
-                    overlap = arena.and_(ref.guard, arena.or_(*in_guards))
-                    if arena.satisfiable(overlap) is not Proof.NO:
+                    if arena.satisfiable(inter_p) is not Proof.NO:
                         _emit_conf(
-                            CellKey(ref.node_id, "R4", "intent_in_write"),
-                            "E_CONFLICT", f"cannot assign to INTENT(IN) dummy '{ref.name}'",
-                            subject=eid, guard=overlap, node_id=ref.node_id,
+                            CellKey(ref.node_id, "R2", "param_write"),
+                            "E_CONFLICT",
+                            f"cannot assign to PARAMETER '{ref.name}'",
+                            subject=eid,
+                            guard=inter_p,
+                            node_id=ref.node_id,
                         )
+                if ref.is_write:
+                    in_guards = [arm.guard for arm in arms if arm.intent.upper() == "IN"]
+                    if in_guards:
+                        overlap = arena.and_(rc.guard, arena.or_(*in_guards))
+                        if arena.satisfiable(overlap) is not Proof.NO:
+                            _emit_conf(
+                                CellKey(ref.node_id, "R4", "intent_in_write"),
+                                "E_CONFLICT",
+                                f"cannot assign to INTENT(IN) dummy '{ref.name}'",
+                                subject=eid,
+                                guard=overlap,
+                                node_id=ref.node_id,
+                            )
+                type_gv = entity_type_gvs.get(eid)
+                if type_gv is None:
+                    spec = builder.intrinsic_module_entity(eid)
+                    if spec is not None:
+                        if spec.is_width_only:
+                            _emit_unsup(
+                                CellKey(ref.node_id, "R3", "width_only_intrinsic_const"),
+                                "R3",
+                                f"intrinsic module kind '{spec.entity_name}' cannot be used as a value",
+                                ref.node_id,
+                            )
+                        ref_type_cases.append(GuardedCase(rc.guard, spec.fortran_type, (ref.origin,)))
+                else:
+                    for c in type_gv.cases:
+                        inter_t = arena.and_(rc.guard, c.guard)
+                        if arena.satisfiable(inter_t) is not Proof.NO:
+                            ref_type_cases.append(GuardedCase(inter_t, c.value, c.provenance))
 
+            eid = res.cases[0].entity_id
             target_gv = make_guarded_value(
                 arena,
                 ref.guard,
-                (GuardedCase(ref.guard, eid, (ref.origin,)),),
+                tuple(target_cases),
                 kind=CoverageEvidenceKind.SCOPE_RESOLUTION,
                 input_ids=(ref.reference_id, eid),
-            )
-            ref_type_cases = tuple(
-                GuardedCase(
-                    arena.and_(ref.guard, c.guard),
-                    c.value,
-                    c.provenance,
-                )
-                for c in type_gv.cases
-                if arena.satisfiable(arena.and_(ref.guard, c.guard)) is not Proof.NO
             )
             val_type_gv = make_guarded_value(
                 arena,
                 ref.guard,
-                ref_type_cases,
+                tuple(ref_type_cases),
                 kind=CoverageEvidenceKind.SCOPE_RESOLUTION,
                 input_ids=(ref.reference_id, eid),
             )
@@ -1024,7 +1063,7 @@ class SemanticSolvePass(Pass):
                 reference_id=ref.reference_id,
                 source_domain=ref.guard,
                 targets=target_gv,
-                association_path=(),
+                association_path=assoc_path,
                 access_plan_id=access_plan_id if ref.node_id else NoPlan(PlanFamily.ACCESS),
                 value_type=val_type_gv,
                 object_type=val_type_gv,
@@ -1355,7 +1394,18 @@ class SemanticSolvePass(Pass):
                                 _emit_conf(CellKey(node_id, "R4", "stmt_func_actual_type"), "E_TYPE",
                                            "statement-function actual has incompatible type", node_id=actual_id)
                                 return None
-                target = builder.resolve_procedure_unit(scope_id, low_fn) if stmt_func is None else None
+                target = None
+                if stmt_func is None:
+                    proc_units_by_eid = {
+                        u.proc_entity_id: u for u in builder.units() if u.proc_entity_id is not None
+                    }
+                    res_fn = builder.resolve_name_in_scope(scope_id, low_fn, guard)
+                    for rc in res_fn.cases:
+                        if rc.entity_id in proc_units_by_eid:
+                            target = proc_units_by_eid[rc.entity_id]
+                            break
+                    if target is None:
+                        target = builder.resolve_procedure_unit(scope_id, low_fn)
                 if target is not None and target.unit_kind != "Function":
                     _emit_conf(CellKey(node_id, "R4", "call_kind"), "E_CONFLICT",
                                f"SUBROUTINE '{raw_fn}' cannot be used as a function", node_id=node_id)
@@ -2739,9 +2789,14 @@ class SemanticSolvePass(Pass):
             if unit.proc_entity_id is not None:
                 builder.add_entity(BoundEntity(entity_id=unit.proc_entity_id, declarations=()))
 
+        known_entities = {entity.entity_id for entity in builder.entities()}
+        for spec in builder.intrinsic_module_entities():
+            if spec.entity_id not in known_entities:
+                builder.add_entity(BoundEntity(entity_id=spec.entity_id, declarations=()))
+                known_entities.add(spec.entity_id)
+
         # An untyped EXTERNAL used only as a subroutine has identity and
         # linkage but no data type or storage declaration.
-        known_entities = {entity.entity_id for entity in builder.entities()}
         for arms in raw_decls_by_key.values():
             for arm in arms:
                 if arm.is_external and arm.entity_id not in known_entities:

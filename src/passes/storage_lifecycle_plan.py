@@ -21,6 +21,7 @@ from src.hir.semantic_values import (
     IntegerLiteral,
     IntrinsicCategory,
     IntrinsicTypeExpr,
+    ScopeKind,
     StorageID,
     StorageKind,
     TypeID,
@@ -84,7 +85,7 @@ class StorageLifecyclePlanPass(Pass):
 
         for entity in builder.entities():
             eid = entity.entity_id
-            if eid.kind is EntityKind.PROCEDURE:
+            if eid.kind in (EntityKind.PROCEDURE, EntityKind.SYNTHETIC):
                 continue
             decls = entity.declarations
             if not decls:
@@ -149,9 +150,10 @@ class StorageLifecyclePlanPass(Pass):
             )
             if any(c.value.dummy for c in bdecl.role.cases):
                 continue
+            is_mod_storage = eid.scope.kind in (ScopeKind.MODULE, ScopeKind.SUBMODULE)
             storage_id = StorageID(
                 owner=bdecl.owner,
-                kind=StorageKind.LOCAL,
+                kind=StorageKind.MODULE if is_mod_storage else StorageKind.LOCAL,
                 declaration_node=eid.declaration_node,
             )
             member = StorageMember(
@@ -170,7 +172,7 @@ class StorageLifecyclePlanPass(Pass):
                     owner=bdecl.owner,
                     guard=bdecl.guard,
                     members=(member,),
-                    lifetime=StorageLifetime.AUTOMATIC,
+                    lifetime=StorageLifetime.MODULE if is_mod_storage else StorageLifetime.AUTOMATIC,
                     byte_size=size_gv,
                     alignment=align_gv,
                     initialization=(),

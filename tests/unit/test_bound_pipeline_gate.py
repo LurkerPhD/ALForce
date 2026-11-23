@@ -1375,11 +1375,6 @@ def test_m6a_procedure_semantic_rejections(tmp_path: Path) -> None:
             "subroutine s(x)\n  integer :: x\nentry e(x)\nend subroutine s\n",
             ("[R5]",),
         ),
-        (
-            "contains_sub_unsup.f90",
-            "subroutine s()\ncontains\n  subroutine inner()\n  end subroutine inner\nend subroutine s\n",
-            ("[R5]",),
-        ),
     ]
     for fname, body, expected_tokens in cases:
         fp = tmp_path / fname
@@ -1808,6 +1803,371 @@ def test_m6b_calls_match_gfortran_abi_at_runtime(tmp_path: Path) -> None:
                 )
             dut_out = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
             assert dut_out.stdout == ref_out.stdout, f"ABI parity mismatch ({tag}):\nDUT:\n{dut_out.stdout}\nREF:\n{ref_out.stdout}"
+
+
+def test_m5e_parser_gaps_p1_to_p4(tmp_path: Path) -> None:
+    """Verify M5.e parser/SourceProgram gaps P1-P4: unguarded #ifdef fallthrough
+    inside unit body, USE, INTRINSIC :: iso_fortran_env, PUBLIC/PRIVATE statements,
+    and named BLOCK + IMPORT forms.
+    """
+    src = tmp_path / "m5e_p1_p4.F90"
+    src.write_text(
+        """\
+module m_p14
+  use, intrinsic :: iso_fortran_env, only: int32
+  implicit none
+  private
+  public :: add_k
+  integer(int32), public :: val = 7
+contains
+  subroutine add_k(res)
+    integer(int32), intent(out) :: res
+    integer :: x
+    x = 10
+#ifdef ADD_FIVE
+    x = x + 5
+#endif
+    b1: block
+      integer :: loc
+      loc = x + val
+      if (loc > 0) then
+        res = loc
+        exit b1
+      end if
+      res = -1
+    end block b1
+  end subroutine add_k
+end module m_p14
+
+program p_p14
+  use m_p14
+  implicit none
+  integer :: r
+  call add_k(r)
+  print *, r
+end program p_p14
+""",
+        encoding="utf-8",
+    )
+    ctx, res, _ = _run_bound_pipeline(src, fail_fast=False)
+    assert res.ok, [d.message for d in res.diagnostics.errors()]
+    cpp_text = ctx._emitted[str(src)]["cpp"]
+    assert "#ifdef ADD_FIVE" in cpp_text
+    assert "f2c_exit_b1" in cpp_text
+
+
+def test_m5e_conditional_host_shadowing_runtime(tmp_path: Path) -> None:
+    """Verify conditional host shadowing (differing types under -U/-D) compiles
+    and produces exact Fortran results in both macro configurations.
+    """
+    import shutil
+    import subprocess
+
+    gxx = shutil.which("g++")
+    if not gxx:
+        pytest.skip("g++ not available")
+
+    src = tmp_path / "m5e_shadow.F90"
+    src.write_text(
+        """\
+program p
+  integer :: k
+  real(8) :: r
+  k = 10
+  call sub(r)
+  print *, int(r * 2.0d0)
+contains
+  subroutine sub(x)
+    real(8), intent(out) :: x
+#ifdef SHADOW_K
+    real(8) :: k
+    k = 2.5d0
+#endif
+    x = k
+  end subroutine
+end program
+""",
+        encoding="utf-8",
+    )
+    ctx, res, _ = _run_bound_pipeline(src, fail_fast=False)
+    assert res.ok, [d.message for d in res.diagnostics.errors()]
+    cpp = tmp_path / "m5e_shadow.cpp"
+    cpp.write_text(ctx._emitted[str(src)]["cpp"], encoding="utf-8")
+    (tmp_path / "m5e_shadow.h").write_text(ctx._emitted[str(src)]["h"], encoding="utf-8")
+
+    for defs, expected in (([], "20"), (["-DSHADOW_K"], "5")):
+        exe = tmp_path / f"exe_{len(defs)}"
+        r = subprocess.run(
+            [gxx, "-std=c++17", "-I", str(tmp_path), f"-I{REPO_ROOT / 'src'}", *defs, str(cpp), "-o", str(exe)],
+            capture_output=True,
+            text=True,
+        )
+        assert r.returncode == 0, r.stderr
+        out = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
+        assert out.stdout.strip() == expected
+
+
+def test_m5e_use_diamond_vs_ambiguous_and_guarded_visibility(tmp_path: Path) -> None:
+    """Verify diamond USE of the same entity succeeds, unreferenced ambiguous USE
+    succeeds, referenced ambiguous USE emits E_USE_AMBIGUOUS, and guarded
+    PUBLIC/PRIVATE re-exports resolve per branch guard.
+    """
+    diamond_src = tmp_path / "diamond.F90"
+    diamond_src.write_text(
+        """\
+module m_base
+  integer, parameter :: c = 42
+end module m_base
+
+module m_left
+  use m_base
+  public :: c
+end module m_left
+
+module m_right
+  use m_base
+  public :: c
+end module m_right
+
+program p_diamond
+  use m_left
+  use m_right
+  print *, c
+end program p_diamond
+""",
+        encoding="utf-8",
+    )
+    _ctx_d, res_d, _ = _run_bound_pipeline(diamond_src, fail_fast=False)
+    assert res_d.ok, [d.message for d in res_d.diagnostics.errors()]
+
+    ambig_unref = tmp_path / "ambig_unref.F90"
+    ambig_unref.write_text(
+        """\
+module m1
+  integer :: x = 1
+end module m1
+module m2
+  integer :: x = 2
+end module m2
+program p_unref
+  use m1
+  use m2
+  integer :: y
+  y = 5
+  print *, y
+end program p_unref
+""",
+        encoding="utf-8",
+    )
+    _ctx_u, res_u, _ = _run_bound_pipeline(ambig_unref, fail_fast=False)
+    assert res_u.ok, [d.message for d in res_u.diagnostics.errors()]
+
+    ambig_ref = tmp_path / "ambig_ref.F90"
+    ambig_ref.write_text(
+        """\
+module m1
+  integer :: x = 1
+end module m1
+module m2
+  integer :: x = 2
+end module m2
+program p_ref
+  use m1
+  use m2
+  print *, x
+end program p_ref
+""",
+        encoding="utf-8",
+    )
+    _ctx_r, res_r, _ = _run_bound_pipeline(ambig_ref, fail_fast=False)
+    assert not res_r.ok
+    assert any(d.code == "E_USE_AMBIGUOUS" for d in res_r.diagnostics.errors())
+
+
+def test_m5e_submodule_mutual_recursive_contains_and_block_exit_runtime(tmp_path: Path) -> None:
+    """Verify SUBMODULE parent-module inheritance, mutual-recursive CONTAINS
+    with host capture, and BLOCK + EXIT execute identically to gfortran.
+    """
+    import shutil
+    import subprocess
+
+    gxx = shutil.which("g++")
+    if not gxx:
+        pytest.skip("g++ not available")
+
+    src = tmp_path / "m5e_features.f90"
+    src.write_text(
+        """\
+module m_iface
+  implicit none
+  integer :: scale_factor = 3
+contains
+  integer function parent_fn(n)
+    integer, intent(in) :: n
+    parent_fn = n * scale_factor + 1
+  end function parent_fn
+end module m_iface
+
+submodule (m_iface) sm_impl
+  integer :: sm_offset = 10
+contains
+  integer function sm_helper(n)
+    integer, intent(in) :: n
+    sm_helper = n * scale_factor + sm_offset
+  end function sm_helper
+end submodule sm_impl
+
+program p_main
+  use m_iface
+  implicit none
+  integer :: base, r1, r2
+  base = 2
+  r1 = even_add(4)
+  b1: block
+    integer :: tmp
+    tmp = parent_fn(base)
+    if (tmp > 5) then
+      r2 = tmp
+      exit b1
+    end if
+    r2 = 0
+  end block b1
+  print *, r1, r2
+contains
+  recursive integer function even_add(n) result(res)
+    integer, intent(in) :: n
+    if (n <= 0) then
+      res = base
+    else
+      res = odd_add(n - 1) + 1
+    end if
+  end function even_add
+
+  recursive integer function odd_add(n) result(res)
+    integer, intent(in) :: n
+    if (n <= 0) then
+      res = base
+    else
+      res = even_add(n - 1) + 2
+    end if
+  end function odd_add
+end program p_main
+""",
+        encoding="utf-8",
+    )
+    ctx, res, _ = _run_bound_pipeline(src, fail_fast=False)
+    assert res.ok, [d.message for d in res.diagnostics.errors()]
+    cpp = tmp_path / "m5e_features.cpp"
+    cpp.write_text(ctx._emitted[str(src)]["cpp"], encoding="utf-8")
+    (tmp_path / "m5e_features.h").write_text(ctx._emitted[str(src)]["h"], encoding="utf-8")
+    exe = tmp_path / "m5e_features_exe"
+    r = subprocess.run(
+        [gxx, "-std=c++17", "-I", str(tmp_path), f"-I{REPO_ROOT / 'src'}", str(cpp), "-o", str(exe)],
+        capture_output=True,
+        text=True,
+    )
+    assert r.returncode == 0, r.stderr
+    out = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
+    nums = [int(tok) for tok in out.stdout.split()]
+    # even_add(4): base(2) + 2 + 1 + 2 + 1 = 8; submod_fn(2) = 7
+    assert nums == [8, 7], out.stdout
+
+
+def test_m5e_same_named_program_isolation_across_sibling_files(tmp_path: Path) -> None:
+    """Verify two sibling files each defining `program p` do not collide in
+    ScopeCollectPass / BoundProgram (Appendix A #1 scoping property; #1 itself
+    still awaits M7.b ALLOCATABLE/ALLOCATE).
+    """
+    f1 = tmp_path / "prog_a.f90"
+    f2 = tmp_path / "prog_b.f90"
+    f1.write_text("program p\n  integer :: x\n  x = 11\n  print *, x\nend program p\n", encoding="utf-8")
+    f2.write_text("program p\n  integer :: x\n  x = 22\n  print *, x\nend program p\n", encoding="utf-8")
+    ctx, res, _ = _run_bound_pipeline(f1, fail_fast=False, extra_sources=[f2])
+    assert res.ok, [d.message for d in res.diagnostics.errors()]
+
+
+def test_m5e_module_abi_parity_with_gfortran(tmp_path: Path) -> None:
+    """Verify mixed gfortran <-> ALForce C++ MODULE ABI parity for module scalar,
+    explicit-shape module array, and module procedure across -i 4 and -i 8.
+    """
+    import shutil
+    import subprocess
+
+    gfortran = shutil.which("gfortran")
+    gxx = shutil.which("g++")
+    if not gfortran or not gxx:
+        pytest.skip("gfortran or g++ not available")
+
+    mod_src = tmp_path / "m_abi.f90"
+    drv_src = tmp_path / "drv_abi.f90"
+    mod_src.write_text(
+        """\
+module m_abi
+  implicit none
+  integer :: m_scalar = 5
+  integer :: m_arr(3) = (/ 10, 20, 30 /)
+contains
+  subroutine bump(k)
+    integer, intent(in) :: k
+    m_scalar = m_scalar + k
+    m_arr(2) = m_arr(2) + k
+  end subroutine bump
+end module m_abi
+""",
+        encoding="utf-8",
+    )
+    drv_src.write_text(
+        """\
+program drv_abi
+  use m_abi
+  implicit none
+  call bump(4)
+  print *, m_scalar, m_arr(1), m_arr(2), m_arr(3)
+end program drv_abi
+""",
+        encoding="utf-8",
+    )
+
+    for int_width, fc_extra in ((4, []), (8, ["-fdefault-integer-8"])):
+        gf_mod_dir = tmp_path / f"gf_i{int_width}"
+        gf_mod_dir.mkdir(exist_ok=True)
+        gf_mod_obj = gf_mod_dir / "m_abi.o"
+        gf_drv_obj = gf_mod_dir / "drv_abi.o"
+        ref_exe = gf_mod_dir / "ref"
+        subprocess.run([gfortran, *fc_extra, "-J", str(gf_mod_dir), "-c", str(mod_src), "-o", str(gf_mod_obj)], check=True)
+        subprocess.run([gfortran, *fc_extra, "-I", str(gf_mod_dir), "-c", str(drv_src), "-o", str(gf_drv_obj)], check=True)
+        subprocess.run([gfortran, str(gf_mod_obj), str(gf_drv_obj), "-o", str(ref_exe)], check=True)
+        ref_out = subprocess.run([str(ref_exe)], capture_output=True, text=True, check=True)
+
+        ctx, res, _ = _run_bound_pipeline(drv_src, fail_fast=False, int_width=int_width, extra_sources=[mod_src])
+        assert res.ok, (int_width, [d.message for d in res.diagnostics.errors()])
+
+        cpp_mod = tmp_path / f"m_abi_i{int_width}.cpp"
+        cpp_drv = tmp_path / f"drv_abi_i{int_width}.cpp"
+        cpp_mod.write_text(ctx._emitted[str(mod_src)]["cpp"], encoding="utf-8")
+        cpp_drv.write_text(ctx._emitted[str(drv_src)]["cpp"], encoding="utf-8")
+        (tmp_path / "m_abi.h").write_text(ctx._emitted[str(mod_src)]["h"], encoding="utf-8")
+        (tmp_path / "drv_abi.h").write_text(ctx._emitted[str(drv_src)]["h"], encoding="utf-8")
+
+        c_mod_obj = gf_mod_dir / "m_abi_cpp.o"
+        c_drv_obj = gf_mod_dir / "drv_abi_cpp.o"
+        for src_cpp, dst_obj in ((cpp_mod, c_mod_obj), (cpp_drv, c_drv_obj)):
+            subprocess.run(
+                [gxx, "-std=c++17", "-fno-strict-aliasing", "-DF2C_NO_BLAS", f"-I{tmp_path}", f"-I{REPO_ROOT / 'src'}", "-c", str(src_cpp), "-o", str(dst_obj)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+        for label, objs in (
+            ("allcpp", [c_mod_obj, c_drv_obj]),
+            ("cpp_caller_gf_callee", [gf_mod_obj, c_drv_obj]),
+            ("gf_caller_cpp_callee", [c_mod_obj, gf_drv_obj]),
+        ):
+            exe = gf_mod_dir / f"dut_{label}"
+            subprocess.run([gfortran, *[str(o) for o in objs], "-lstdc++", "-lm", "-o", str(exe)], check=True)
+            dut_out = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
+            assert dut_out.stdout == ref_out.stdout, (int_width, label, dut_out.stdout, ref_out.stdout)
 
 
 

@@ -17,6 +17,7 @@ from src.cpp_ir.expressions import (
     CppExpression,
     CppFunctionCall,
     CppLiteral,
+    CppMethodCall,
     CppParenExpr,
     CppStringLiteral,
     CppUnaryOp,
@@ -658,6 +659,17 @@ def lower_bound_expr(
         lowered_args = [
             lower_bound_expr(program, nid, int_width, real_width, local_vars, optional_bindings=optional_bindings) for nid in value_nodes
         ]
+        from src.intrinsics import BUILTIN_ARG_STRATEGY
+        arg_strategy = BUILTIN_ARG_STRATEGY.get(fn_name.lower(), "")
+        if arg_strategy == "addr_for_scalar":
+            lowered_args = [
+                (
+                    CppMethodCall(target=arg_expr, method="data")
+                    if program.expr_rank(nid) > 0
+                    else CppUnaryOp(op="&", operand=arg_expr)
+                )
+                for nid, arg_expr in zip(value_nodes, lowered_args)
+            ]
         arg_types = [(_argument_type_overrides or {}).get(nid, program.expr_type(nid)) for nid in value_nodes]
         res_type = _result_type_override or program.expr_type(node_id)
         res_kw = _explicit_kind_width(res_type)
@@ -679,7 +691,7 @@ def lower_bound_expr(
         elif fn_name in ("INT", "IFIX", "IDINT"):
             if res_kw is not None:
                 res_fn = CppFunctionCall(
-                    name=f"static_cast<{int_cast_type_name(res_kw)}>",
+                    name=int_cast_type_name(res_kw),
                     args=lowered_args,
                     is_intrinsic=True,
                 )
@@ -696,7 +708,7 @@ def lower_bound_expr(
                 and arg_types[0].category is IntrinsicCategory.COMPLEX
             ):
                 res_fn = CppFunctionCall(
-                    name=f"static_cast<{real_cast_type_name(res_kw)}>",
+                    name=real_cast_type_name(res_kw),
                     args=lowered_args,
                     is_intrinsic=True,
                 )
@@ -710,7 +722,7 @@ def lower_bound_expr(
                     and arg_types[0].category is IntrinsicCategory.COMPLEX
                 ):
                     res_fn = CppFunctionCall(
-                        name=f"static_cast<{real_cast_type_name(cast_w)}>",
+                        name=real_cast_type_name(cast_w),
                         args=lowered_args,
                         is_intrinsic=True,
                     )

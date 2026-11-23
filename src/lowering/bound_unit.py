@@ -109,6 +109,24 @@ def lower_bound_program(
                     continue
                 functions.append(lower_bound_procedure(program, arena, root_id, proc,
                                                        int_width, real_width, source_path))
+                if proc.entry_entities:
+                    from src.hir.source_model import SourceChild
+                    from src.hir.semantic_builder import source_field as _sf
+                    for e_idx, e_item in enumerate(_sf(bnode.syntax.source, "entries")):
+                        if not isinstance(e_item, SourceChild):
+                            continue
+                        ep = program.procedure_plan_for_node(e_item.node_id)
+                        if ep is None:
+                            continue
+                        enode = program.node(e_item.node_id).syntax.source
+                        ename = source_scalar_str(enode, "name").strip().lower()
+                        functions.append(
+                            lower_bound_procedure(
+                                program, arena, root_id, proc,
+                                int_width, real_width, source_path,
+                                entry_plan=ep, entry_index=e_idx, entry_name=ename,
+                            )
+                        )
                 continue
             unit_syntax = bnode.syntax.source
             unit_name = source_scalar_str(unit_syntax, "name", "main").lower()

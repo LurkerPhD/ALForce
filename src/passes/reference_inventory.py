@@ -71,7 +71,11 @@ def _collect_refs_recursive(
         def _visit_block_item(item: object) -> None:
             if isinstance(item, SourceChild):
                 cnode = builder.source_node(item.node_id)
-                if cnode.kind in (SourceNodeKind.USE_STATEMENT, SourceNodeKind.DECLARATION):
+                if cnode.kind in (
+                    SourceNodeKind.USE_STATEMENT,
+                    SourceNodeKind.DECLARATION,
+                    SourceNodeKind.INTERFACE_BLOCK,
+                ):
                     return
                 _collect_refs_recursive(
                     builder, target_scope, item.node_id, dc, seen,
@@ -221,10 +225,16 @@ def _collect_refs_recursive(
         ).strip()
         is_user_call = any(call.node_id == node_id and call.scope_id == scope_id
                            for call in builder.calls())
-        has_visible_decl = (scope_id, fn_name.lower()) in decls_by_key or bool(
-            builder.resolve_name_in_scope(
-                scope_id, fn_name.lower(), builder.node_guard(node_id)
-            ).cases
+        is_intrinsic_decl = any(
+            arm.is_intrinsic for arm in decls_by_key.get((scope_id, fn_name.lower()), ())
+        )
+        has_visible_decl = not is_intrinsic_decl and (
+            (scope_id, fn_name.lower()) in decls_by_key
+            or bool(
+                builder.resolve_name_in_scope(
+                    scope_id, fn_name.lower(), builder.node_guard(node_id)
+                ).cases
+            )
         )
         if fn_name and not is_user_call and fn_name.lower() not in local_vars and has_visible_decl:
             ref_id = ReferenceID(owner=scope_id, node_id=node_id, field_path=("name",))

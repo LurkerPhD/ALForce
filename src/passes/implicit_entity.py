@@ -52,6 +52,7 @@ _SUPPORTED_EXEC_STATEMENTS = frozenset({
     "ArithmeticIf",
     "Return",
     "Call",
+    "EntryStmt",
 })
 _SUPPORTED_ASTNODE_TYPES = frozenset({
     int(NodeType.CONTINUE.value),
@@ -195,6 +196,47 @@ _SUPPORTED_INTRINSIC_FUNCTIONS = frozenset({
     "MAXLOC",
     "MINLOC",
     "PRESENT",
+    "ETIME",
+    "SECOND",
+    "DSECND",
+    "ISNAN",
+    "HYPOT",
+    "ERFC_SCALED",
+    "BESSEL_J0",
+    "BESSEL_J1",
+    "BESSEL_JN",
+    "BESSEL_Y0",
+    "BESSEL_Y1",
+    "BESSEL_YN",
+    "C_LOC",
+    "C_FUNLOC",
+    "C_ASSOCIATED",
+    "C_SIZEOF",
+    "SIZEOF",
+    "STORAGE_SIZE",
+    "TRANSFER",
+    "LOC",
+    "MVBITS",
+})
+_SUPPORTED_INTRINSIC_SUBROUTINES = frozenset({
+    "ETIME",
+    "SECOND",
+    "CPU_TIME",
+    "RANDOM_NUMBER",
+    "RANDOM_SEED",
+    "RANDOM_INIT",
+    "SYSTEM_CLOCK",
+    "DATE_AND_TIME",
+    "MVBITS",
+    "ITIME",
+    "IDATE",
+    "FLUSH",
+    "ABORT",
+    "GETENV",
+    "GET_ENVIRONMENT_VARIABLE",
+    "GETARG",
+    "GET_COMMAND_ARGUMENT",
+    "EXIT",
 })
 
 
@@ -218,7 +260,7 @@ def _collect_designators_in_node(
     node = builder.source_node(node_id)
     st = node.node_id.structural_path
     tag = str(st[1]) if len(st) > 1 else ""
-    if tag == "VariableInfo":
+    if tag in ("VariableInfo", "InterfaceBlock") or node.kind is SourceNodeKind.INTERFACE_BLOCK:
         return
 
     if node.kind is SourceNodeKind.CONSTRUCT:
@@ -700,7 +742,11 @@ class ImplicitEntityPass(Pass):
                     continue
                 name = (source_scalar_str(source, "name") or source_scalar_str(source, "base_name")).strip().lower()
                 arms = existing.get(name, ())
-                explicit_external = any(arm.is_external for arm in arms)
+                explicit_external = any(arm.is_external or arm.is_procedure for arm in arms)
+                explicit_intrinsic = any(arm.is_intrinsic for arm in arms)
+                all_dummy_names = set(unit.dummy_names)
+                for ent in unit.entries:
+                    all_dummy_names.update(ent.dummy_names)
                 is_array = any(arm.dim_specs for arm in arms) and not explicit_external
                 if not is_array and not explicit_external:
                     resolved = builder.resolve_name_in_scope(
@@ -722,10 +768,23 @@ class ImplicitEntityPass(Pass):
                         ):
                             is_array = True
                             break
-                is_data_dummy = name in unit.dummy_names and not explicit_external
-                is_user = (tag == "Call" or explicit_external or name in stmt_func_names
-                           or (not is_array and not is_data_dummy
-                               and name.upper() not in _SUPPORTED_INTRINSIC_FUNCTIONS))
+                is_data_dummy = name in all_dummy_names and not explicit_external
+                is_builtin_sub = (
+                    tag == "Call"
+                    and not explicit_external
+                    and (name.upper() in _SUPPORTED_INTRINSIC_SUBROUTINES or explicit_intrinsic)
+                )
+                is_user = (
+                    (tag == "Call" and not is_builtin_sub)
+                    or explicit_external
+                    or name in stmt_func_names
+                    or (
+                        not is_array
+                        and not is_data_dummy
+                        and not explicit_intrinsic
+                        and name.upper() not in _SUPPORTED_INTRINSIC_FUNCTIONS
+                    )
+                )
                 if name and is_user:
                     builder.add_call(CollectedCallRecord(nid, unit.unit_scope, builder.node_guard(nid),
                                                          name, tag == "Call", source.origin))
@@ -744,17 +803,24 @@ class ImplicitEntityPass(Pass):
                 designators.append((unit.unit_node_id, raw_d))
             if unit.unit_kind == "Function" and unit.result_name:
                 designators.append((unit.unit_node_id, unit.result_name))
+            for ent in unit.entries:
+                for raw_d in ent.dummy_names:
+                    designators.append((ent.node_id, raw_d))
+                if unit.unit_kind == "Function" and ent.result_name:
+                    designators.append((ent.node_id, ent.result_name))
             covered_explicit: dict[str, GuardID] = {
                 name: arena.or_(
                     *(
                         arm.guard
                         for arm in arms
-                        if not arm.is_attr_only and arm.var_type not in ("PARAMETER", "DIMENSION")
+                        if (not arm.is_attr_only or arm.is_procedure)
+                        and arm.var_type not in ("PARAMETER", "DIMENSION")
                     )
                 )
                 for name, arms in existing.items()
                 if any(
-                    not arm.is_attr_only and arm.var_type not in ("PARAMETER", "DIMENSION")
+                    (not arm.is_attr_only or arm.is_procedure)
+                    and arm.var_type not in ("PARAMETER", "DIMENSION")
                     for arm in arms
                 )
             }

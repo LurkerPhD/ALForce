@@ -11,16 +11,17 @@ from src.cpp_ir.emitter import emit_type
 from src.cpp_ir.expressions import (CppBinaryOp, CppConditional, CppExpression, CppFunctionCall,
                                     CppInitializerList, CppLiteral, CppMethodCall, CppPtrDeref,
                                     CppStaticCast, CppTemplateInstantiation, CppVariableRef)
-from src.cpp_ir.nodes import (CppExprStmt, CppFunction, CppIf, CppParam, CppPreprocDirective,
-                              CppReturn, CppStatement, CppVarDecl)
+from src.cpp_ir.nodes import (CppExprStmt, CppFunction, CppGoto, CppIf, CppLabel, CppParam,
+                              CppPreprocDirective, CppReturn, CppStatement, CppVarDecl)
 from src.hir.bound_program import BoundProgram
 from src.hir.guards import GuardArena, Proof
-from src.hir.semantic_builder import source_scalar_str, source_single_field
-from src.hir.semantic_plans import (BoundExpression, NoResult, PassingKind, ProcedurePlan,
-                                    ResultKind, ResultProtocol, ShapeForm, ShapeSpec)
+from src.hir.semantic_builder import source_field, source_scalar_int, source_scalar_str, source_single_field
+from src.hir.semantic_plans import (BoundExpression, LinkageKind, NoResult, PassingKind,
+                                    ProcedurePlan, ResultKind, ResultProtocol, ShapeForm,
+                                    ShapeSpec)
 from src.hir.semantic_values import (AssumedCharacterLength, EntityID, ExplicitCharacterLength,
                                      GuardID, IntegerLiteral, IntentMode, NodeID)
-from src.hir.source_model import SourceUnitBodyPhase, SourceUnitBodySyntax
+from src.hir.source_model import SourceChild, SourceUnitBodyPhase, SourceUnitBodySyntax
 from src.lowering.bound_array import type_expr_to_cpp
 from src.lowering.bound_context import OptionalBindings
 from src.lowering.bound_expr import lower_bound_expr
@@ -30,7 +31,8 @@ from src.lowering.bound_stmt import (
     lower_bound_implicit_decls,
 )
 from src.type_mapping import (ARR_TEMPLATE, array_result_data_name, arr_type_name,
-                              f2c_len_type_name, fortran_descriptor_type_name, fstring_type_name,
+                              bind_c_interop_element_type, f2c_len_type_name,
+                              fortran_descriptor_type_name, fstring_type_name,
                               fstring_view_type_name, fstrs_view_type_name)
 
 
@@ -90,10 +92,14 @@ def _array_arg(values: list[CppExpression]) -> CppExpression:
 def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id: NodeID,
                           proc_plan: ProcedurePlan, int_width: int, real_width: int,
                           source_path: str, *, _selected_result: object | None = None,
-                          _selected_guard: GuardID | None = None) -> CppFunction:
-    """Lower one external procedure from its sealed semantic plans."""
+                          _selected_guard: GuardID | None = None,
+                          entry_plan: ProcedurePlan | None = None,
+                          entry_index: int = -1,
+                          entry_name: str = '') -> CppFunction:
+    """Lower one external procedure (or ENTRY point) from its sealed semantic plans."""
     unit = program.node(unit_node_id).syntax.source
-    unit_name = source_scalar_str(unit, 'name').lower()
+    unit_name = entry_name or source_scalar_str(unit, 'name').lower()
+    active_plan = entry_plan or proc_plan
     params: list[CppParam] = []
     scalar_bindings: list[CppStatement] = []
     array_bindings: list[CppStatement] = []
@@ -106,23 +112,25 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
     from src.lowering.bound_guards import guarded_function, guarded_parameter, guarded_statements
     if _selected_result is None:
         grouped: dict[object, GuardID] = {}
-        for result_guard_case in proc_plan.result.cases:
+        for result_guard_case in active_plan.result.cases:
             grouped[result_guard_case.value] = arena.or_(
                 grouped.get(result_guard_case.value, arena.false()), result_guard_case.guard)
         if len(grouped) > 1:
             choices = [(guard, lower_bound_procedure(program, arena, unit_node_id, proc_plan,
-                        int_width, real_width, source_path, _selected_result=result, _selected_guard=guard))
+                        int_width, real_width, source_path, _selected_result=result, _selected_guard=guard,
+                        entry_plan=entry_plan, entry_index=entry_index, entry_name=entry_name))
                        for result, guard in grouped.items()]
-            function = guarded_function(program, arena, proc_plan.guard, choices)
+            function = guarded_function(program, arena, active_plan.guard, choices)
             if function is None:
                 raise ValueError('procedure result has no covered ABI')
             return function
-    result_case = _selected_result or proc_plan.result.cases[0].value
-    domain = _selected_guard or proc_plan.guard
+    result_case = _selected_result or active_plan.result.cases[0].value
+    domain = _selected_guard or active_plan.guard
+    is_bind_c = active_plan.linkage is LinkageKind.BIND_C
     return_name: str | None = None
     return_type: CppType = CppFundamentalType('void', 0)
     guarded_return_type: CppParam | None = None
-    if proc_plan.alternate_return_count:
+    if active_plan.alternate_return_count:
         return_type = CppFundamentalType(default_int_type_name(4), 4)
     if isinstance(result_case, ResultProtocol):
         result_name = program.names_for(result_case.entity)[0].emitted_name
@@ -213,8 +221,15 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
             if slot.optional:
                 optional.optional_value_flags[slot.dummy_entity] = hidden_present_param_name(name)
         else:
-            param = CppParam(name=name, cpp_name=name, type=CppFundamentalType('void', 0),
-                             is_void_ptr=True)
+            c_abi = bind_c_interop_element_type(first_type) if is_bind_c else None
+            param = CppParam(
+                name=name,
+                cpp_name=name,
+                type=CppFundamentalType('void', 0),
+                is_void_ptr=True,
+                is_bind_c_byaddr=is_bind_c,
+                bind_c_abi_type=c_abi,
+            )
             ptr = param_void_ptr_name(param)
             entries: list[tuple[GuardID, CppType, CppExpression | None, bool]] = []
             absent_entries: list[tuple[GuardID, CppType, CppExpression | None, bool]] = []
@@ -304,17 +319,28 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                                     ctor_args=[addr, _array_arg(extents), _array_arg(lbs)])
                             entries.append((guard, CppNamedType(name=array_type), init, False))
                     else:
-                        deref = CppPtrDeref(ptr_name=ptr, target_type=emit_type(cpp_type))
-                        if slot.optional:
-                            absent = f'_f2c_absent_{name}'
-                            absent_entries.append((guard, cpp_type, CppInitializerList(elements=[]), False))
-                            init = CppConditional(condition=CppVariableRef(name=ptr), when_true=deref,
-                                                  when_false=CppVariableRef(name=absent))
+                        if any(rc.value.external for rc in declaration.role.cases):
+                            ret_t_str = emit_type(cpp_type)
+                            init = CppLiteral(
+                                value=(
+                                    f"[{ptr}](auto... _args) -> {ret_t_str} {{\n"
+                                    f"        return reinterpret_cast<{ret_t_str}(*)(decltype(_args)...)>({ptr})(_args...);\n"
+                                    f"    }}"
+                                )
+                            )
+                            entries.append((guard, CppFundamentalType('auto', 0), init, False))
                         else:
-                            init = deref
-                        bind_type = (cpp_type if slot.intent is IntentMode.IN and not slot.optional
-                                     else CppReferenceType(pointee_type=cpp_type))
-                        entries.append((guard, bind_type, init, False))
+                            deref = CppPtrDeref(ptr_name=ptr, target_type=emit_type(cpp_type))
+                            if slot.optional:
+                                absent = f'_f2c_absent_{name}'
+                                absent_entries.append((guard, cpp_type, CppInitializerList(elements=[]), False))
+                                init = CppConditional(condition=CppVariableRef(name=ptr), when_true=deref,
+                                                      when_false=CppVariableRef(name=absent))
+                            else:
+                                init = deref
+                            bind_type = (cpp_type if slot.intent is IntentMode.IN and not slot.optional
+                                         else CppReferenceType(pointee_type=cpp_type))
+                            entries.append((guard, bind_type, init, False))
                     post_cases.append((guard, post_case))
             if absent_entries:
                 slot_bindings.extend(guarded_statements(program, arena, formal_guard, [
@@ -343,7 +369,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
         is_array = any(isinstance(case.value, ShapeSpec) for case in declaration.shape.cases)
         return param, slot_bindings, is_array
 
-    for slot_group in proc_plan.formal_slots:
+    for slot_group in active_plan.formal_slots:
         signature_cases: list[tuple[GuardID, CppParam | None]] = []
         body_cases: list[tuple[GuardID, list[CppStatement]]] = []
         is_array = False
@@ -374,47 +400,120 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
             guarded_statements(program, arena, domain, body_cases))
         emitted.add(slot_group.cases[0].value.dummy_entity)
 
-    # Presence flags precede all character lengths, both in source order.
-    for slot_group in proc_plan.formal_slots:
-        presence_cases: list[tuple[GuardID, CppParam | None]] = []
-        for presence_case in slot_group.cases:
-            slot = presence_case.value
-            name = program.names_for(slot.dummy_entity)[0].emitted_name
-            flag = hidden_present_param_name(name)
-            presence_param = (CppParam(name=flag, cpp_name=flag, type=CppFundamentalType('bool', 1),
-                              is_void_ptr=False) if slot.optional and slot.value_mode else None)
-            presence_cases.append((presence_case.guard, presence_param))
-        parameter = guarded_parameter(program, arena, domain, presence_cases)
-        if parameter is not None:
-            params.append(parameter)
+    if proc_plan.entry_entities:
+        all_entry_plans: list[ProcedurePlan] = [proc_plan]
+        for e_item in source_field(unit, "entries"):
+            if isinstance(e_item, SourceChild):
+                ep = program.procedure_plan_for_node(e_item.node_id)
+                if ep is not None:
+                    all_entry_plans.append(ep)
+        for sibling_plan in all_entry_plans:
+            if return_name is not None:
+                for res_case in sibling_plan.result.cases:
+                    if not isinstance(res_case.value, ResultProtocol):
+                        continue
+                    sib_reid = res_case.value.entity
+                    if sib_reid in emitted:
+                        continue
+                    sib_res_name = program.names_for(sib_reid)[0].emitted_name
+                    sib_t_expr = res_case.value.type.cases[0].value if res_case.value.type.cases else None
+                    if sib_t_expr is not None:
+                        sib_cpp_t = type_expr_to_cpp(sib_t_expr, int_width, real_width)
+                        if sib_cpp_t == return_type:
+                            emitted.add(sib_reid)
+                            result_bindings.append(
+                                CppVarDecl(
+                                    name=sib_res_name,
+                                    type=CppReferenceType(pointee_type=return_type),
+                                    init_expr=CppVariableRef(name=return_name),
+                                )
+                            )
+            for slot_group in sibling_plan.formal_slots:
+                for slot_case in slot_group.cases:
+                    s_slot = slot_case.value
+                    s_ent = program.entity(s_slot.dummy_entity)
+                    is_arr_dummy = any(
+                        isinstance(sc.value, ShapeSpec)
+                        for d in s_ent.declarations
+                        for sc in d.shape.cases
+                    )
+                    if s_slot.dummy_entity in emitted or is_arr_dummy:
+                        continue
+                    emitted.add(s_slot.dummy_entity)
+                    d_name = program.names_for(s_slot.dummy_entity)[0].emitted_name
+                    t_expr = s_slot.type.cases[0].value if s_slot.type.cases else None
+                    cpp_t = (
+                        type_expr_to_cpp(t_expr, int_width, real_width)
+                        if t_expr is not None
+                        else CppFundamentalType(default_int_type_name(int_width), int_width)
+                    )
+                    is_int_scalar = (
+                        isinstance(cpp_t, CppFundamentalType) and "int" in cpp_t.name
+                    )
+                    init_lit = (
+                        CppLiteral(value="1", lit_type="INTEGER")
+                        if is_int_scalar
+                        else CppLiteral(value="{}", lit_type="OTHER")
+                    )
+                    scalar_bindings.append(
+                        CppVarDecl(name=d_name, type=cpp_t, init_expr=init_lit)
+                    )
 
-    for slot_group in proc_plan.formal_slots:
-        length_cases: list[tuple[GuardID, CppParam | None]] = []
-        for formal_case in slot_group.cases:
-            slot = formal_case.value
-            name = program.names_for(slot.dummy_entity)[0].emitted_name
-            length_name = hidden_len_param_name(name)
-            for type_case in slot.type.cases:
-                guard = arena.and_(formal_case.guard, type_case.guard)
-                if arena.satisfiable(guard) is Proof.NO:
-                    continue
-                is_character = isinstance(type_expr_to_cpp(type_case.value, int_width, real_width), CppStringType)
-                length_param = (CppParam(name=length_name, cpp_name=length_name,
-                                  type=CppNamedType(name=f2c_len_type_name()), is_void_ptr=False)
-                         if is_character else None)
-                length_cases.append((guard, length_param))
-        parameter = guarded_parameter(program, arena, domain, length_cases)
-        if parameter is not None:
-            params.append(parameter)
+    if not is_bind_c:
+        # Presence flags precede all character lengths, both in source order.
+        for slot_group in active_plan.formal_slots:
+            presence_cases: list[tuple[GuardID, CppParam | None]] = []
+            for presence_case in slot_group.cases:
+                slot = presence_case.value
+                name = program.names_for(slot.dummy_entity)[0].emitted_name
+                flag = hidden_present_param_name(name)
+                presence_param = (CppParam(name=flag, cpp_name=flag, type=CppFundamentalType('bool', 1),
+                                  is_void_ptr=False) if slot.optional and slot.value_mode else None)
+                presence_cases.append((presence_case.guard, presence_param))
+            parameter = guarded_parameter(program, arena, domain, presence_cases)
+            if parameter is not None:
+                params.append(parameter)
+
+        for slot_group in active_plan.formal_slots:
+            length_cases: list[tuple[GuardID, CppParam | None]] = []
+            for formal_case in slot_group.cases:
+                slot = formal_case.value
+                name = program.names_for(slot.dummy_entity)[0].emitted_name
+                length_name = hidden_len_param_name(name)
+                for type_case in slot.type.cases:
+                    guard = arena.and_(formal_case.guard, type_case.guard)
+                    if arena.satisfiable(guard) is Proof.NO:
+                        continue
+                    is_character = isinstance(type_expr_to_cpp(type_case.value, int_width, real_width), CppStringType)
+                    length_param = (CppParam(name=length_name, cpp_name=length_name,
+                                      type=CppNamedType(name=f2c_len_type_name()), is_void_ptr=False)
+                             if is_character else None)
+                    length_cases.append((guard, length_param))
+            parameter = guarded_parameter(program, arena, domain, length_cases)
+            if parameter is not None:
+                params.append(parameter)
 
     state = BoundLoweringState(unit_name=unit_name, is_function=return_name is not None,
                                return_var_name=return_name, optional_bindings=optional,
-                               has_alternate_returns=bool(proc_plan.alternate_return_count))
+                               has_alternate_returns=bool(active_plan.alternate_return_count))
+    entry_start_map: dict[int, list[int]] = {}
+    for e_idx, e_item in enumerate(source_field(unit, 'entries')):
+        if not isinstance(e_item, SourceChild):
+            continue
+        enode = program.node(e_item.node_id).syntax.source
+        bpos = source_scalar_int(enode, 'body_pos', -1)
+        corrected = max(0, bpos - e_idx) if bpos >= 0 else 0
+        entry_start_map.setdefault(corrected, []).append(e_idx)
     body = source_single_field(unit, 'unit_body')
     if isinstance(body, SourceUnitBodySyntax):
+        non_contained_idx = 0
         for item in body.source_order:
             if item.phase is SourceUnitBodyPhase.CONTAINED_UNIT:
                 continue
+            if non_contained_idx in entry_start_map:
+                for e_idx in entry_start_map.pop(non_contained_idx):
+                    execution.append(CppLabel(name=f'_f2c_entry_{e_idx}'))
+            non_contained_idx += 1
             dest: list[CppStatement] = []
             lower_bound_body_item(program, arena, item.child, int_width, real_width,
                                   emitted, dest, state=state)
@@ -426,12 +525,17 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                 early.extend(dest)
             else:
                 spec.extend(dest)
+        for _, e_indices in sorted(entry_start_map.items()):
+            for e_idx in e_indices:
+                execution.append(CppLabel(name=f'_f2c_entry_{e_idx}'))
+        if entry_index >= 0:
+            execution.insert(0, CppGoto(name=f'_f2c_entry_{entry_index}'))
     else:
         raise ValueError('procedure has no source-order body')
     implicit = lower_bound_implicit_decls(program, unit_node_id, int_width, real_width, emitted)
     from src.lowering.bound_call import lower_bound_stmt_func_decl
     stmt_funcs: list[CppStatement] = []
-    for sf in program.stmt_func_plans_for_scope(proc_plan.owner):
+    for sf in program.stmt_func_plans_for_scope(active_plan.owner):
         stmt_funcs.extend(guarded_statements(program, arena, domain, [
             (sf.guard, [lower_bound_stmt_func_decl(program, arena, sf, int_width, real_width, optional)]),
             (arena.and_(domain, arena.not_(sf.guard)), []),
@@ -439,13 +543,15 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
     stmt_funcs.extend(lower_bound_internal_lambdas(program, arena, unit_node_id, int_width, real_width, source_path))
     if return_name is not None:
         execution.append(CppReturn(value=return_name, value_expr=CppVariableRef(name=return_name)))
-    elif proc_plan.alternate_return_count:
+    elif active_plan.alternate_return_count:
         execution.append(CppReturn(value_expr=CppLiteral(value='0', lit_type='INTEGER')))
-    return CppFunction(name=unit_name, module_name=proc_plan.module_name,
+    return CppFunction(name=active_plan.fixed_abi_name if is_bind_c else unit_name,
+                       module_name=active_plan.module_name,
                        return_type=return_type, guarded_return_type=guarded_return_type, params=params,
                        body=[*scalar_bindings, *array_bindings, *result_bindings,
                              *spec, *implicit, *stmt_funcs, *execution], early_decls=early,
-                       is_program=False, source_file=source_path, source_unit=unit_name)
+                       is_program=False, is_bind_c=is_bind_c,
+                       source_file=source_path, source_unit=unit_name)
 
 
 def lower_bound_internal_lambdas(

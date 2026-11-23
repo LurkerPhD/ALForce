@@ -65,6 +65,10 @@ _FORBIDDEN_LEGACY_MODULE_PREFIXES = (
     "src.passes.module_use_pass",
     "src.passes.cross_file_map",
     "src.passes.cross_file",
+    "src.passes.generic_interface_resolve",
+    "src.passes.entry_expander",
+    "src.passes.char_len",
+    "src.passes.array_result_pass",
 )
 
 

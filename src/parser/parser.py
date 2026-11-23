@@ -2290,7 +2290,9 @@ class FortranParser(_ExprMixin):
             func.body.insert(0, rdecl)
             func.return_type = ""
         self._parse_remaining_into_body(func.body)
-        self._parse_contains_section(func)
+        self._extract_entries(func)
+        if self._parse_contains_section(func):
+            self._extract_entries(func)
         return func
 
     def _parse_return_type_suffix(self, return_type: str) -> tuple:

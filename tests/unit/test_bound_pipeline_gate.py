@@ -1360,21 +1360,6 @@ def test_m6a_procedure_semantic_rejections(tmp_path: Path) -> None:
             "function f(x)\n  implicit none\n  integer :: x\n  f = x\nend function f\n",
             ("E_UNBOUND",),
         ),
-        (
-            "bind_c_unsup.f90",
-            "subroutine s() bind(c)\nend subroutine s\n",
-            ("[R5]",),
-        ),
-        (
-            "elemental_unsup.f90",
-            "elemental integer function f(x)\n  integer, intent(in) :: x\n  f = x\nend function f\n",
-            ("[R5]",),
-        ),
-        (
-            "entry_unsup.f90",
-            "subroutine s(x)\n  integer :: x\nentry e(x)\nend subroutine s\n",
-            ("[R5]",),
-        ),
     ]
     for fname, body, expected_tokens in cases:
         fp = tmp_path / fname
@@ -2168,6 +2153,165 @@ end program drv_abi
             subprocess.run([gfortran, *[str(o) for o in objs], "-lstdc++", "-lm", "-o", str(exe)], check=True)
             dut_out = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
             assert dut_out.stdout == ref_out.stdout, (int_width, label, dut_out.stdout, ref_out.stdout)
+
+
+def test_m6c_interface_bindc_elemental_entry_intrinsic_runtime(tmp_path: Path) -> None:
+    """Verify M6.c runtime parity with gfortran for INTRINSIC, INTERFACE,
+    PROCEDURE(iface), BIND(C), ELEMENTAL, and ENTRY (subroutine, function, alt return).
+    """
+    import shutil
+    import subprocess
+
+    gfortran = shutil.which("gfortran")
+    gxx = shutil.which("g++")
+    if not gfortran or not gxx:
+        pytest.skip("gfortran or g++ not available")
+
+    src = tmp_path / "m6c_runtime.f90"
+    src.write_text(
+        """\
+module m6c_mod
+  use iso_c_binding, only: c_int
+  implicit none
+
+  abstract interface
+    integer function unary_fn(x)
+      integer, intent(in) :: x
+    end function unary_fn
+  end interface
+
+  interface gen_op
+    module procedure op_i, op_r
+  end interface gen_op
+
+contains
+  integer function op_i(x)
+    integer, intent(in) :: x
+    op_i = x + 10
+  end function op_i
+
+  real function op_r(x)
+    real, intent(in) :: x
+    op_r = x + 0.5
+  end function op_r
+
+  integer function apply_fn(fn, v)
+    procedure(unary_fn) :: fn
+    integer, intent(in) :: v
+    apply_fn = fn(v)
+  end function apply_fn
+
+  integer function triple(x)
+    integer, intent(in) :: x
+    triple = x * 3
+  end function triple
+
+  elemental subroutine el_inc(x, delta)
+    integer, intent(inout) :: x
+    integer, intent(in) :: delta
+    x = x + delta
+  end subroutine el_inc
+
+  elemental integer function el_dbl(x)
+    integer, intent(in) :: x
+    el_dbl = x * 2
+  end function el_dbl
+end module m6c_mod
+
+integer(c_int) function m6c_c_scale(a, b) bind(c, name="m6c_c_scale")
+  use iso_c_binding, only: c_int
+  implicit none
+  integer(c_int), value :: a
+  integer(c_int), intent(in) :: b
+  m6c_c_scale = a * b
+end function m6c_c_scale
+
+integer function fn_entry_base(x)
+  implicit none
+  integer, intent(in) :: x
+  integer :: fn_entry_alt
+  fn_entry_base = x + 1
+  return
+  entry fn_entry_alt(x)
+  fn_entry_alt = x + 100
+end function fn_entry_base
+
+subroutine sub_alt_entry(x)
+  implicit none
+  integer, intent(in) :: x
+  print *, "base", x
+  return
+  entry sub_alt_go(*, *, x)
+  print *, "alt", x
+  return x
+end subroutine sub_alt_entry
+
+program m6c_runtime
+  use m6c_mod
+  use iso_c_binding, only: c_int
+  implicit none
+  intrinsic :: abs
+  interface
+    integer(c_int) function m6c_c_scale(a, b) bind(c, name="m6c_c_scale")
+      import :: c_int
+      integer(c_int), value :: a
+      integer(c_int), intent(in) :: b
+    end function m6c_c_scale
+    integer function fn_entry_base(x)
+      integer, intent(in) :: x
+    end function fn_entry_base
+    integer function fn_entry_alt(x)
+      integer, intent(in) :: x
+    end function fn_entry_alt
+  end interface
+  integer :: a(3), s
+  integer(c_int) :: bv
+
+  a = (/ 1, 2, 3 /)
+  call el_inc(a, 5)
+  a = el_dbl(a)
+  s = 4
+  call el_inc(s, 2)
+  bv = 6_c_int
+
+  print *, abs(-7), gen_op(3), gen_op(1.5), apply_fn(triple, 7)
+  print *, a(1), a(2), a(3), s, el_dbl(5), m6c_c_scale(7_c_int, bv)
+  print *, fn_entry_base(5), fn_entry_alt(5)
+
+  call sub_alt_entry(9)
+  call sub_alt_go(*10, *20, 2)
+10 continue
+  print *, "label10"
+  goto 30
+20 continue
+  print *, "label20"
+30 continue
+end program m6c_runtime
+""",
+        encoding="utf-8",
+    )
+
+    ref_exe = tmp_path / "ref"
+    subprocess.run([gfortran, str(src), "-o", str(ref_exe)], check=True)
+    ref_out = subprocess.run([str(ref_exe)], capture_output=True, text=True, check=True)
+
+    ctx, res, _ = _run_bound_pipeline(src, fail_fast=False)
+    assert res.ok, [d.message for d in res.diagnostics.errors()]
+
+    cpp_path = tmp_path / "m6c_runtime.cpp"
+    h_path = tmp_path / "m6c_runtime.h"
+    cpp_path.write_text(ctx._emitted[str(src)]["cpp"], encoding="utf-8")
+    h_path.write_text(ctx._emitted[str(src)]["h"], encoding="utf-8")
+    dut_exe = tmp_path / "dut"
+    subprocess.run(
+        [gxx, "-std=c++17", "-fno-strict-aliasing", "-DF2C_NO_BLAS", f"-I{tmp_path}", f"-I{REPO_ROOT / 'src'}", str(cpp_path), "-lm", "-o", str(dut_exe)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    dut_out = subprocess.run([str(dut_exe)], capture_output=True, text=True, check=True)
+    assert dut_out.stdout == ref_out.stdout, (dut_out.stdout, ref_out.stdout)
+
 
 
 

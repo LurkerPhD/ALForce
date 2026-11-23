@@ -1037,8 +1037,35 @@ class GuardConstEvaluator:
         *,
         local_types: Mapping[str, IntrinsicTypeExpr] | None = None,
     ) -> list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]]:
-        if fn_name == "PRESENT":
+        if fn_name in ("PRESENT", "ISNAN", "C_ASSOCIATED"):
             return [(active_guard, make_intrinsic_type(IntrinsicCategory.LOGICAL, None), (origin,))]
+        if fn_name == "ETIME" or fn_name == "SECOND":
+            return [(active_guard, make_intrinsic_type(IntrinsicCategory.REAL, 4), (origin,))]
+        if fn_name == "DSECND":
+            return [(active_guard, make_intrinsic_type(IntrinsicCategory.REAL, 8), (origin,))]
+        if fn_name in ("C_SIZEOF", "SIZEOF", "C_LOC", "C_FUNLOC", "LOC"):
+            return [(active_guard, make_intrinsic_type(IntrinsicCategory.INTEGER, 8), (origin,))]
+        if fn_name == "STORAGE_SIZE":
+            return [(active_guard, make_intrinsic_type(IntrinsicCategory.INTEGER, None), (origin,))]
+        if fn_name in ("HYPOT", "ERFC_SCALED", "BESSEL_J0", "BESSEL_J1", "BESSEL_Y0", "BESSEL_Y1"):
+            if actuals:
+                return self.infer_expr_type_under_guard(
+                    actuals[0][1], scope_id, active_guard, local_types=local_types
+                )
+            return []
+        if fn_name in ("BESSEL_JN", "BESSEL_YN"):
+            x_idx = 1 if len(actuals) >= 2 else 0
+            if actuals:
+                return self.infer_expr_type_under_guard(
+                    actuals[x_idx][1], scope_id, active_guard, local_types=local_types
+                )
+            return []
+        if fn_name == "TRANSFER":
+            if len(actuals) >= 2:
+                return self.infer_expr_type_under_guard(
+                    actuals[1][1], scope_id, active_guard, local_types=local_types
+                )
+            return []
         if fn_name in ("SIZE", "SHAPE", "LBOUND", "UBOUND", "COUNT", "MAXLOC", "MINLOC", "RANK"):
             if fn_name in ("SIZE", "LBOUND", "UBOUND", "COUNT", "SHAPE"):
                 pnames = (

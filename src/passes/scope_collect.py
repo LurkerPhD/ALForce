@@ -10,6 +10,7 @@ from src.hir.associations import CollectedBlockRecord
 from src.hir.guards import Proof
 from src.hir.semantic_builder import (
     CellKey,
+    CollectedEntryRecord,
     CollectedUnitRecord,
     SemanticBuilder,
     StageToken,
@@ -225,6 +226,12 @@ def _collect_unit_node(
     is_recursive = False
     alt_return_count = 0
 
+    is_bind_c = False
+    bind_c_name = ""
+    is_elemental = False
+
+    entry_records: list[CollectedEntryRecord] = []
+
     if unit_tag in ("Subroutine", "Function"):
         decl_scope = parent_scope if parent_scope is not None else scope_id
         proc_eid = EntityID(
@@ -234,33 +241,43 @@ def _collect_unit_node(
             item_position=0,
         )
         builder.set_entity_name(proc_eid, raw_unit_name)
-        if source_scalar_bool(node, "is_bind_c", False):
-            err = builder.mark_unsupported(
-                CellKey(node.node_id, "R5", "bind_c"),
-                "R5",
-                f"BIND(C) procedure '{raw_unit_name}' is not supported yet",
-                node.node_id,
-            ).error
-            dc.error("E_UNSUP", str(err))
-            return None
-        if source_scalar_bool(node, "is_elemental", False):
-            err = builder.mark_unsupported(
-                CellKey(node.node_id, "R5", "elemental"),
-                "R5",
-                f"ELEMENTAL procedure '{raw_unit_name}' is not supported yet",
-                node.node_id,
-            ).error
-            dc.error("E_UNSUP", str(err))
-            return None
-        if source_field(node, "entries"):
-            err = builder.mark_unsupported(
-                CellKey(node.node_id, "R5", "entry"),
-                "R5",
-                f"ENTRY inside '{raw_unit_name}' is not supported yet",
-                node.node_id,
-            ).error
-            dc.error("E_UNSUP", str(err))
-            return None
+        is_bind_c = source_scalar_bool(node, "is_bind_c", False)
+        bind_c_name = source_scalar_str(node, "bind_c_name").strip()
+        is_elemental = source_scalar_bool(node, "is_elemental", False)
+        for e_idx, entry_item in enumerate(source_field(node, "entries")):
+            if not isinstance(entry_item, SourceChild) or not builder.has_source_node(entry_item.node_id):
+                continue
+            enode = builder.source_node(entry_item.node_id)
+            raw_ename = source_scalar_str(enode, "name").strip()
+            ename = raw_ename.lower()
+            if not ename:
+                continue
+            entry_eid = EntityID(
+                kind=EntityKind.PROCEDURE,
+                scope=decl_scope,
+                declaration_node=enode.node_id,
+                item_position=e_idx + 1,
+            )
+            builder.set_entity_name(entry_eid, raw_ename)
+            e_dummies, _ = source_dummy_arguments(enode)
+            e_alt_ret = sum(ia for _, _, ia in e_dummies)
+            e_dnames = tuple(rd.lower() for _, rd, ia in e_dummies if not ia)
+            e_dnids = tuple(dn for dn, _, ia in e_dummies if not ia)
+            e_res_raw = source_scalar_str(enode, "result_name").strip().lower()
+            e_res_name = e_res_raw or (ename if unit_tag == "Function" else "")
+            entry_records.append(
+                CollectedEntryRecord(
+                    name=ename,
+                    proc_entity_id=entry_eid,
+                    node_id=enode.node_id,
+                    body_pos=source_scalar_int(enode, "body_pos", -1),
+                    dummy_names=e_dnames,
+                    dummy_node_ids=e_dnids,
+                    alt_return_count=e_alt_ret,
+                    result_name=e_res_name,
+                    guard=builder.node_guard(enode.node_id),
+                )
+            )
         dummies, has_guarded_dummy = source_dummy_arguments(node)
         alt_return_count = sum(is_alt for _, _, is_alt in dummies)
         if alt_return_count and unit_tag == "Function":
@@ -372,6 +389,10 @@ def _collect_unit_node(
         is_pure=is_pure,
         is_recursive=is_recursive,
         alt_return_count=alt_return_count,
+        is_bind_c=is_bind_c,
+        bind_c_name=bind_c_name,
+        is_elemental=is_elemental,
+        entries=tuple(entry_records),
         parent_scope=parent_scope,
         enclosing_module_name=enclosing_module_name,
         ancestor_module_name=ancestor_mod,

@@ -908,7 +908,9 @@ def lower_array_or_elemental_call(
             is_intrinsic=True,
         )
 
-    if fn_name in ELEMENTAL_INTRINSICS or any(argument_rank(aid) > 0 for aid in value_nodes):
+    if res_rank > 0 and (
+        fn_name in ELEMENTAL_INTRINSICS or any(argument_rank(aid) > 0 for aid in value_nodes)
+    ):
         arr_indices = [i for i, nid in enumerate(value_nodes) if argument_rank(nid) > 0]
         first_arr_idx = arr_indices[0]
         arg_types = [argument_type(nid) for nid in value_nodes]

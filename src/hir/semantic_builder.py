@@ -38,11 +38,18 @@ from src.hir.semantic_values import (
     CoverageInput,
     CoverageState,
     EntityID,
+    ExplicitCharacterLength,
+    ExplicitKind,
     FileID,
     GuardedCase,
     GuardedValue,
     GuardID,
+    IntegerLiteral,
+    IntrinsicCategory,
     IntrinsicTypeExpr,
+    DefaultCharacterLength,
+    DefaultKind,
+    AssumedCharacterLength,
     NodeID,
     OriginID,
     PlanID,
@@ -886,6 +893,57 @@ def source_dummy_arguments(
 
 
 @dataclass(frozen=True, slots=True)
+class CollectedEntryRecord:
+    """One ENTRY statement collected inside a SUBROUTINE or FUNCTION unit."""
+
+    name: str
+    proc_entity_id: EntityID
+    node_id: NodeID
+    body_pos: int
+    dummy_names: tuple[str, ...]
+    dummy_node_ids: tuple[NodeID, ...]
+    alt_return_count: int
+    result_name: str
+    guard: GuardID
+
+
+@dataclass(frozen=True, slots=True)
+class CollectedInterfaceProcedure:
+    """One explicit or abstract procedure signature inside an InterfaceBlock."""
+
+    scope_id: ScopeID
+    node_id: NodeID
+    proc_name: str
+    is_module_procedure: bool
+    bind_c_name: str
+    return_type: str
+    result_name: str
+    param_names: tuple[str, ...]
+    param_types: dict[str, str]
+    param_ranks: dict[str, int]
+    param_lengths: dict[str, int]
+    param_dims: dict[str, tuple[str, ...]]
+    param_attrs: dict[str, tuple[str, ...]]
+    bind_c_params: tuple[tuple[str, str, bool], ...]
+    bind_c_result: str
+    guard: GuardID
+
+
+@dataclass(frozen=True, slots=True)
+class CollectedInterfaceRecord:
+    """One INTERFACE / ABSTRACT INTERFACE / generic INTERFACE block."""
+
+    scope_id: ScopeID
+    node_id: NodeID
+    generic_name: str
+    procedures: tuple[str, ...]
+    module_procedures: tuple[str, ...]
+    entries: tuple[CollectedInterfaceProcedure, ...]
+    guard: GuardID
+    origin: OriginID
+
+
+@dataclass(frozen=True, slots=True)
 class CollectedUnitRecord:
     """Collected top-level program unit before semantic solving."""
 
@@ -917,6 +975,10 @@ class CollectedUnitRecord:
     is_module_procedure: bool = False
     is_internal_procedure: bool = False
     is_separate_module_procedure: bool = False
+    is_bind_c: bool = False
+    bind_c_name: str = ""
+    is_elemental: bool = False
+    entries: tuple[CollectedEntryRecord, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -962,6 +1024,52 @@ class CollectedDeclArm:
     is_attr_only: bool = False
     is_from_function_header: bool = False
     is_external: bool = False
+    is_intrinsic: bool = False
+    is_procedure: bool = False
+    procedure_interface: str = ""
+    is_pointer: bool = False
+
+
+def interface_type_str_to_expr(raw_type: str, char_len: int = 0) -> IntrinsicTypeExpr | None:
+    """Parse an InterfaceBlock type string (e.g. 'INTEGER', 'REAL(8)', 'CHARACTER') into IntrinsicTypeExpr."""
+    t = raw_type.strip().upper()
+    if not t:
+        return None
+    kind_val: int | None = None
+    base = t
+    if "(" in t and t.endswith(")"):
+        base_part, inner = t.split("(", 1)
+        base = base_part.strip()
+        inner = inner[:-1].strip()
+        if inner.isdigit():
+            kind_val = int(inner)
+    cat_map = {
+        "INTEGER": IntrinsicCategory.INTEGER,
+        "REAL": IntrinsicCategory.REAL,
+        "DOUBLE PRECISION": IntrinsicCategory.REAL,
+        "DOUBLE_PRECISION": IntrinsicCategory.REAL,
+        "LOGICAL": IntrinsicCategory.LOGICAL,
+        "CHARACTER": IntrinsicCategory.CHARACTER,
+        "COMPLEX": IntrinsicCategory.COMPLEX,
+        "DOUBLE COMPLEX": IntrinsicCategory.COMPLEX,
+        "DOUBLE_COMPLEX": IntrinsicCategory.COMPLEX,
+    }
+    cat = cat_map.get(base)
+    if cat is None:
+        return None
+    if base in ("DOUBLE PRECISION", "DOUBLE_PRECISION", "DOUBLE COMPLEX", "DOUBLE_COMPLEX") and kind_val is None:
+        kind_val = 8
+    kind_spec = ExplicitKind(IntegerLiteral(kind_val)) if kind_val is not None else DefaultKind()
+    if cat is IntrinsicCategory.CHARACTER:
+        if char_len == -1:
+            clen: Any = AssumedCharacterLength()
+        elif char_len > 0:
+            clen = ExplicitCharacterLength(IntegerLiteral(char_len))
+        else:
+            clen = DefaultCharacterLength()
+        return IntrinsicTypeExpr(cat, kind_spec, clen)
+    from src.hir.semantic_values import NoCharacterLength
+    return IntrinsicTypeExpr(cat, kind_spec, NoCharacterLength())
 
 
 @dataclass(frozen=True, slots=True)
@@ -1097,6 +1205,8 @@ class SemanticBuilder:
     _internal_proc_topo: dict[ScopeID, tuple[ScopeID, ...]] = field(default_factory=dict)
     _internal_proc_recursive: dict[ScopeID, frozenset[ScopeID]] = field(default_factory=dict)
     _module_deps: dict[ScopeID, tuple[ScopeID, ...]] = field(default_factory=dict)
+    _interfaces: dict[ScopeID, list[CollectedInterfaceRecord]] = field(default_factory=dict)
+    _generic_use_map: dict[ScopeID, dict[str, list[tuple[CollectedInterfaceRecord, GuardID]]]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self._arena = GuardArena.from_snapshot(self.guard_domain)
@@ -1754,6 +1864,194 @@ class SemanticBuilder:
         self._require_open_read()
         return self._module_deps.get(scope_id, ())
 
+    def add_interface_record(self, record: CollectedInterfaceRecord) -> None:
+        self._require_open_write("entities")
+        self._interfaces.setdefault(record.scope_id, []).append(record)
+
+    def interfaces_in_scope(self, scope_id: ScopeID) -> tuple[CollectedInterfaceRecord, ...]:
+        self._require_open_read()
+        return tuple(self._interfaces.get(scope_id, ()))
+
+    def all_interfaces(self) -> tuple[CollectedInterfaceRecord, ...]:
+        self._require_open_read()
+        return tuple(rec for recs in self._interfaces.values() for rec in recs)
+
+    def find_interface_proc(
+        self, scope_id: ScopeID, proc_name: str
+    ) -> CollectedInterfaceProcedure | None:
+        self._require_open_read()
+        low = proc_name.strip().lower()
+        walk: ScopeID | None = scope_id
+        visited: set[ScopeID] = set()
+        while walk is not None and walk not in visited:
+            visited.add(walk)
+            for rec in self._interfaces.get(walk, ()):
+                for ent in rec.entries:
+                    if ent.proc_name == low:
+                        return ent
+            for rec, _g in self._generic_use_map.get(walk, {}).get("*", ()):
+                for ent in rec.entries:
+                    if ent.proc_name == low:
+                        return ent
+            for recs in self._generic_use_map.get(walk, {}).values():
+                for rec, _g in recs:
+                    for ent in rec.entries:
+                        if ent.proc_name == low:
+                            return ent
+            walk = self.parent_scope_of(walk)
+        return None
+
+    def register_generic_use(
+        self, scope_id: ScopeID, generic_name: str, record: CollectedInterfaceRecord, guard: GuardID
+    ) -> None:
+        self._require_open_write("entities")
+        self._generic_use_map.setdefault(scope_id, {}).setdefault(generic_name.lower(), []).append(
+            (record, guard)
+        )
+
+    def visible_generics_in_scope(
+        self, scope_id: ScopeID, generic_name: str
+    ) -> tuple[tuple[CollectedInterfaceRecord, GuardID], ...]:
+        self._require_open_read()
+        low = generic_name.strip().lower()
+        out: list[tuple[CollectedInterfaceRecord, GuardID]] = []
+        walk: ScopeID | None = scope_id
+        visited: set[ScopeID] = set()
+        while walk is not None and walk not in visited:
+            visited.add(walk)
+            for rec in self._interfaces.get(walk, ()):
+                if rec.generic_name == low:
+                    out.append((rec, rec.guard))
+            for rec, g in self._generic_use_map.get(walk, {}).get(low, ()):
+                out.append((rec, g))
+            walk = self.parent_scope_of(walk)
+        return tuple(out)
+
+    def resolve_generic_specific(
+        self,
+        scope_id: ScopeID,
+        generic_name: str,
+        actual_facts: Sequence[tuple[str | None, IntrinsicTypeExpr | None, int]],
+        is_subroutine: bool,
+        guard: GuardID,
+        entity_type_gvs: Mapping[EntityID, Any] | None = None,
+        entity_shapes: Mapping[EntityID, Any] | None = None,
+    ) -> tuple[str, CollectedUnitRecord | None, CollectedInterfaceProcedure | None] | None:
+        """Resolve a call to a generic interface name against visible specific procedures."""
+        generics = self.visible_generics_in_scope(scope_id, generic_name)
+        if not generics:
+            return None
+        decls_by_key = self.scope_decls_by_key()
+        units_by_eid = {u.proc_entity_id: u for u in self._units if u.proc_entity_id is not None}
+        candidates: list[tuple[str, CollectedUnitRecord | None, CollectedInterfaceProcedure | None]] = []
+        seen_names: set[str] = set()
+        for irec, ig in generics:
+            if self._arena.satisfiable(self._arena.and_(guard, ig)) is Proof.NO:
+                continue
+            entry_by_name = {e.proc_name: e for e in irec.entries}
+            for sp_name in (*irec.module_procedures, *irec.procedures):
+                if sp_name in seen_names:
+                    continue
+                seen_names.add(sp_name)
+                target_unit: CollectedUnitRecord | None = None
+                res = self.resolve_name_in_scope(scope_id, sp_name, guard)
+                for rc in res.cases:
+                    if rc.entity_id in units_by_eid:
+                        target_unit = units_by_eid[rc.entity_id]
+                        break
+                if target_unit is None:
+                    target_unit = self.resolve_procedure_unit(scope_id, sp_name)
+                iface_proc = entry_by_name.get(sp_name) or self.find_interface_proc(scope_id, sp_name)
+                if target_unit is not None or iface_proc is not None:
+                    candidates.append((sp_name, target_unit, iface_proc))
+
+        def _types_match(act_t: IntrinsicTypeExpr | None, dum_t: IntrinsicTypeExpr | None) -> bool:
+            if act_t is None or dum_t is None:
+                return True
+            if act_t.category is not dum_t.category:
+                return False
+            ak = act_t.kind.expression.value if isinstance(act_t.kind, ExplicitKind) and isinstance(act_t.kind.expression, IntegerLiteral) else 4
+            dk = dum_t.kind.expression.value if isinstance(dum_t.kind, ExplicitKind) and isinstance(dum_t.kind.expression, IntegerLiteral) else 4
+            return ak == dk
+
+        for sp_name, u_rec, i_proc in candidates:
+            if u_rec is not None:
+                if is_subroutine and u_rec.unit_kind == "Function":
+                    continue
+                if not is_subroutine and u_rec.unit_kind != "Function":
+                    continue
+                dnames = list(u_rec.dummy_names)
+                d_opt: dict[str, bool] = {}
+                d_type: dict[str, IntrinsicTypeExpr | None] = {}
+                d_rank: dict[str, int] = {}
+                for dn in dnames:
+                    arms = decls_by_key.get((u_rec.unit_scope, dn), ())
+                    d_opt[dn] = any(a.is_optional for a in arms)
+                    dt: IntrinsicTypeExpr | None = None
+                    if arms and entity_type_gvs and arms[0].entity_id in entity_type_gvs:
+                        gv = entity_type_gvs[arms[0].entity_id]
+                        if gv.cases and isinstance(gv.cases[0].value, IntrinsicTypeExpr):
+                            dt = gv.cases[0].value
+                    elif arms:
+                        dt = interface_type_str_to_expr(arms[0].var_type, arms[0].char_len_value)
+                    d_type[dn] = dt
+                    dr = 0
+                    if arms and entity_shapes and arms[0].entity_id in entity_shapes:
+                        sgv = entity_shapes[arms[0].entity_id]
+                        if sgv.cases and hasattr(sgv.cases[0].value, "dimensions"):
+                            dr = len(sgv.cases[0].value.dimensions)
+                    elif arms:
+                        dr = max((len(a.dim_specs) for a in arms if a.dim_specs), default=0)
+                    d_rank[dn] = dr
+                is_elem = u_rec.is_elemental
+            elif i_proc is not None:
+                if is_subroutine and bool(i_proc.return_type):
+                    continue
+                if not is_subroutine and not i_proc.return_type:
+                    continue
+                dnames = list(i_proc.param_names)
+                d_opt = {dn: "OPTIONAL" in i_proc.param_attrs.get(dn, ()) for dn in dnames}
+                d_type = {
+                    dn: interface_type_str_to_expr(i_proc.param_types.get(dn, ""), i_proc.param_lengths.get(dn, 0))
+                    for dn in dnames
+                }
+                d_rank = {dn: i_proc.param_ranks.get(dn, 0) for dn in dnames}
+                is_elem = False
+            else:
+                continue
+
+            if len(actual_facts) > len(dnames):
+                continue
+            matched: dict[str, tuple[IntrinsicTypeExpr | None, int]] = {}
+            pos = 0
+            ok = True
+            for kw, act_t, act_r in actual_facts:
+                if kw is not None:
+                    k_low = kw.lower()
+                    if k_low not in dnames or k_low in matched:
+                        ok = False
+                        break
+                    dn = k_low
+                else:
+                    if pos >= len(dnames):
+                        ok = False
+                        break
+                    dn = dnames[pos]
+                    pos += 1
+                matched[dn] = (act_t, act_r)
+                if not _types_match(act_t, d_type[dn]):
+                    ok = False
+                    break
+                if act_r != d_rank[dn] and not (is_elem and d_rank[dn] == 0 and act_r > 0):
+                    ok = False
+                    break
+            if not ok:
+                continue
+            if any(dn not in matched and not d_opt.get(dn, False) for dn in dnames):
+                continue
+            return (sp_name, u_rec, i_proc)
+        return None
+
     def module_export_guard(self, mod_scope: ScopeID, name: str) -> GuardID:
         self._require_open_read()
         entries = self._module_exports.get(mod_scope, {}).get(name.lower(), ())
@@ -2077,7 +2375,8 @@ class SemanticBuilder:
     def add_procedure_plan(self, plan_id: PlanID, plan: ProcedurePlan) -> None:
         self._require_open_write("operations")
         self._operations[plan_id] = plan
-        self._procedure_plans[plan.owner] = plan
+        if plan.owner not in self._procedure_plans:
+            self._procedure_plans[plan.owner] = plan
 
     def procedure_plan_for_scope(self, scope_id: ScopeID) -> ProcedurePlan | None:
         self._require_open_read()

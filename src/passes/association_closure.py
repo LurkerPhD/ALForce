@@ -41,7 +41,8 @@ def _collect_local_entity_map(
     for (scope_id, var_name), arms in builder.scope_decls_by_key().items():
         typed_arms = [
             arm for arm in arms
-            if not arm.is_attr_only and arm.var_type not in ("PARAMETER", "DIMENSION")
+            if (not arm.is_attr_only or arm.is_procedure or arm.is_external)
+            and arm.var_type not in ("PARAMETER", "DIMENSION")
         ]
         if not typed_arms:
             continue
@@ -53,6 +54,10 @@ def _collect_local_entity_map(
             local.setdefault(unit.parent_scope, {}).setdefault(unit.name, []).append(
                 (unit.proc_entity_id, g)
             )
+            for ent in unit.entries:
+                local.setdefault(unit.parent_scope, {}).setdefault(ent.name, []).append(
+                    (ent.proc_entity_id, arena.and_(g, ent.guard))
+                )
     return local
 
 
@@ -316,6 +321,11 @@ class AssociationClosurePass(Pass):
                     if arena.satisfiable(g_prov) is Proof.NO:
                         continue
                     exports = module_exports.get(prov.unit_scope, {})
+                    prov_generics = {
+                        irec.generic_name: irec
+                        for irec in builder.interfaces_in_scope(prov.unit_scope)
+                        if irec.generic_name
+                    }
                     if use_rec.only_flag:
                         for loc_name, orig_name in use_rec.rename_pairs:
                             cands = exports.get(orig_name, ())
@@ -329,6 +339,11 @@ class AssociationClosurePass(Pass):
                                         arena.or_(prev[0], g_eff) if prev else g_eff,
                                         path,
                                     )
+                            if orig_name in prov_generics:
+                                matched = True
+                                builder.register_generic_use(
+                                    scope_id, loc_name, prov_generics[orig_name], g_prov
+                                )
                             if not matched:
                                 cerr = builder.mark_conflict(
                                     CellKey(use_rec.node_id, "R3", f"use_priv_{orig_name}"),
@@ -345,13 +360,19 @@ class AssociationClosurePass(Pass):
                             if not any(
                                 arena.satisfiable(arena.and_(g_prov, g_exp)) is not Proof.NO
                                 for _, g_exp, _ in cands
-                            ):
+                            ) and orig_name not in prov_generics:
                                 cerr = builder.mark_conflict(
                                     CellKey(use_rec.node_id, "R3", f"use_priv_{orig_name}"),
                                     f"'{orig_name}' is PRIVATE or missing in MODULE '{prov.name}'",
                                     node_id=use_rec.node_id,
                                 ).error
                                 dc.error("E_CONFLICT", str(cerr))
+                        for gname_orig, irec in prov_generics.items():
+                            for loc_name in rename_map.get(gname_orig, [gname_orig]):
+                                builder.register_generic_use(scope_id, loc_name, irec, g_prov)
+                        for irec in builder.interfaces_in_scope(prov.unit_scope):
+                            if not irec.generic_name:
+                                builder.register_generic_use(scope_id, "*", irec, g_prov)
                         for orig_name, cands in exports.items():
                             targets = rename_map.get(orig_name, [orig_name])
                             for loc_name in targets:

@@ -459,8 +459,13 @@ def _lower_declaration(
             continue
         emitted_entities.add(eid)
         entity = program.entity(eid)
+        if not entity.declarations:
+            continue
         bdecl = entity.declarations[0]
-        if any(case.value.external or case.value.statement_function for case in bdecl.role.cases):
+        if any(
+            case.value.external or case.value.intrinsic or case.value.statement_function
+            for case in bdecl.role.cases
+        ):
             continue
         emitted_name = program.names_for(eid)[0].emitted_name
         var_guard = var_bnode.source_guard
@@ -1116,9 +1121,45 @@ def lower_bound_stmt(
         from src.lowering.bound_call import lower_bound_call_stmt
         call_plan = program.call_plan_for_node(node_id)
         if call_plan is None:
-            raise ValueError("CALL statement has no sealed call plan")
-        stmts = lower_bound_call_stmt(program, arena, node_id, call_plan,
-                                      int_width, real_width, active_state)
+            from src.intrinsics import BUILTIN_ARG_STRATEGY, FORTRAN_INTRINSIC_TO_C
+            from src.hir.semantic_builder import source_actual_nodes
+            fn_name = source_scalar_str(syntax, "name").strip().upper()
+            if fn_name in FORTRAN_INTRINSIC_TO_C or fn_name.lower() in BUILTIN_ARG_STRATEGY:
+                actual_nodes = [
+                    nid
+                    for act in source_field(syntax, "args")
+                    for nid in source_actual_nodes(act)
+                ]
+                call_args: list[CppExpression] = [
+                    lower_bound_expr(
+                        program, nid, int_width, real_width,
+                        optional_bindings=active_state.optional_bindings,
+                    )
+                    for nid in actual_nodes
+                ]
+                if BUILTIN_ARG_STRATEGY.get(fn_name.lower()) == "addr_for_scalar":
+                    call_args = [
+                        (
+                            CppMethodCall(target=a, method="data")
+                            if program.expr_rank(nid) > 0
+                            else CppUnaryOp(op="&", operand=a)
+                        )
+                        for nid, a in zip(actual_nodes, call_args)
+                    ]
+                stmts = [
+                    CppExprStmt(
+                        expr_obj=CppFunctionCall(
+                            name=runtime_name(fn_name, int_width, real_width),
+                            args=call_args,
+                            is_intrinsic=True,
+                        )
+                    )
+                ]
+            else:
+                raise ValueError("CALL statement has no sealed call plan")
+        else:
+            stmts = lower_bound_call_stmt(program, arena, node_id, call_plan,
+                                          int_width, real_width, active_state)
 
     elif tag == "Assignment":
         tgt = source_single_field(syntax, "target")
@@ -1327,8 +1368,12 @@ def lower_bound_stmt(
         alt_index = source_scalar_int(syntax, "alternate_index", 0)
         alt_var = source_scalar_str(syntax, "alternate_var").strip()
         if alt_index:
-            stmts = [CppReturn(value_expr=CppStaticCast(
-                target_type=default_int_type_name(4), inner=CppLiteral(value=str(alt_index))))]
+            stmts = (
+                [CppReturn(value_expr=CppStaticCast(
+                    target_type=default_int_type_name(4), inner=CppLiteral(value=str(alt_index))))]
+                if active_state.has_alternate_returns
+                else [CppReturn(value="")]
+            )
         elif alt_var:
             refs = bnode.records if isinstance(bnode.records, tuple) else ()
             ref = next((program.reference(r) for r in refs if isinstance(r, ReferenceID)
@@ -1336,8 +1381,12 @@ def lower_bound_stmt(
             if ref is None or not ref.targets.cases:
                 raise ValueError("alternate RETURN variable has no bound reference")
             name = program.names_for(ref.targets.cases[0].value)[0].emitted_name
-            stmts = [CppReturn(value_expr=CppStaticCast(
-                target_type=default_int_type_name(4), inner=CppVariableRef(name=name)))]
+            stmts = (
+                [CppReturn(value_expr=CppStaticCast(
+                    target_type=default_int_type_name(4), inner=CppVariableRef(name=name)))]
+                if active_state.has_alternate_returns
+                else [CppReturn(value="")]
+            )
         elif active_state.has_alternate_returns:
             stmts = [CppReturn(value_expr=CppLiteral(value="0", lit_type="INTEGER"))]
         elif active_state.return_var_name:
@@ -1346,7 +1395,14 @@ def lower_bound_stmt(
         else:
             stmts = [CppReturn(value="")]
 
-    elif tag in ("UseStmt", "AccessibilityStmt", "ImportStmt", "Subroutine", "Function"):
+    elif tag in (
+        "UseStmt",
+        "AccessibilityStmt",
+        "ImportStmt",
+        "InterfaceBlock",
+        "Subroutine",
+        "Function",
+    ):
         stmts = []
 
     elif tag == "BlockConstruct":

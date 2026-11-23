@@ -9,9 +9,11 @@ from src.abi.target import DEFAULT_TARGET
 from src.hir.guards import GuardArena, Proof
 from src.hir.semantic_builder import (
     CellKey,
+    CollectedInterfaceProcedure,
     SemanticBuilder,
     StageToken,
     WritePlanRecord,
+    interface_type_str_to_expr,
     make_guarded_value,
     source_actual_nodes,
     source_field,
@@ -25,6 +27,7 @@ from src.hir.semantic_values import (
     IntrinsicCategory,
     IntrinsicTypeExpr,
     EntityID,
+    EntityKind,
     AssumedCharacterLength,
     ExplicitCharacterLength,
     GuardedValue,
@@ -315,14 +318,15 @@ class OperationPlanPass(Pass):
                             optional_cases.append(GuardedCase(active, HiddenSlot(
                                 HiddenSlotKind.OPTIONAL_PRESENCE, position, decl.type,
                                 unit.dummy_node_ids[position]), (origin,)))
-                        for type_case in decl.type.cases:
-                            g = arena.and_(active, type_case.guard)
-                            if (arena.satisfiable(g) is not Proof.NO
-                                    and isinstance(type_case.value, IntrinsicTypeExpr)
-                                    and type_case.value.category is IntrinsicCategory.CHARACTER):
-                                char_cases.append(GuardedCase(g, HiddenSlot(
-                                    HiddenSlotKind.CHARACTER_LENGTH, position, decl.type,
-                                    unit.dummy_node_ids[position]), (origin,)))
+                        if not unit.is_bind_c:
+                            for type_case in decl.type.cases:
+                                g = arena.and_(active, type_case.guard)
+                                if (arena.satisfiable(g) is not Proof.NO
+                                        and isinstance(type_case.value, IntrinsicTypeExpr)
+                                        and type_case.value.category is IntrinsicCategory.CHARACTER):
+                                    char_cases.append(GuardedCase(g, HiddenSlot(
+                                        HiddenSlotKind.CHARACTER_LENGTH, position, decl.type,
+                                        unit.dummy_node_ids[position]), (origin,)))
                 formal_slots.append(guarded(unit_guard, slot_cases))
                 if optional_cases:
                     presence_slots.append(guarded(arena.or_(*(c.guard for c in optional_cases)), optional_cases))
@@ -360,7 +364,12 @@ class OperationPlanPass(Pass):
             hidden_slots.extend(presence_slots)
             hidden_slots.extend(char_slots)
             abi = ctx.abi_target or DEFAULT_TARGET
-            if unit.is_module_procedure:
+            if unit.is_bind_c:
+                linkage = LinkageKind.BIND_C
+                fixed_abi_name = unit.bind_c_name or unit.name.lower()
+                mod_name = ""
+                is_rec_int = False
+            elif unit.is_module_procedure:
                 linkage = LinkageKind.FORTRAN_ABI
                 fixed_abi_name = abi.module_symbol(unit.enclosing_module_name, unit.name)
                 mod_name = unit.enclosing_module_name
@@ -378,14 +387,120 @@ class OperationPlanPass(Pass):
                 fixed_abi_name = abi.mangle(unit.name)
                 mod_name = ""
                 is_rec_int = False
-            proc_plan = ProcedurePlan(proc_id, unit.proc_entity_id, unit.unit_scope, unit_guard, (),
+            entry_entity_gv = tuple(
+                guarded(arena.and_(unit_guard, ent.guard), [GuardedCase(arena.and_(unit_guard, ent.guard), ent.proc_entity_id, (origin,))])
+                for ent in unit.entries
+            )
+            proc_plan = ProcedurePlan(proc_id, unit.proc_entity_id, unit.unit_scope, unit_guard, entry_entity_gv,
                                  tuple(formal_slots), tuple(hidden_slots), (), guarded(unit_guard, result_cases),
                                  linkage, fixed_abi_name,
                                  alternate_return_count=unit.alt_return_count,
                                  module_name=mod_name,
-                                 is_recursive_internal=is_rec_int)
+                                 is_recursive_internal=is_rec_int,
+                                 is_elemental=unit.is_elemental)
             builder.add_procedure_plan(proc_id, proc_plan)
             builder.associate_node_record(unit.unit_node_id, proc_id)
+
+            for e_idx, ent in enumerate(unit.entries):
+                ent_guard = arena.and_(unit_guard, ent.guard)
+                if arena.satisfiable(ent_guard) is Proof.NO:
+                    continue
+                ent_proc_id = PlanID(OperationID(ent.node_id, OperationKind.PROCEDURE, e_idx + 1), PlanFamily.PROCEDURE)
+                ent_formal_slots = []
+                ent_presence_slots = []
+                ent_char_slots = []
+                for pos, dname in enumerate(ent.dummy_names):
+                    earms = decls_by_key.get((unit.unit_scope, dname), ())
+                    if not earms:
+                        continue
+                    eeid = earms[0].entity_id
+                    edecls = builder.bound_declarations(eeid)
+                    if not edecls:
+                        continue
+                    edecl = edecls[0]
+                    e_slot_cases = []
+                    e_opt_cases = []
+                    e_char_cases = []
+                    for rc in edecl.role.cases:
+                        for sc in edecl.shape.cases:
+                            act = arena.and_(rc.guard, sc.guard, ent_guard)
+                            if arena.satisfiable(act) is Proof.NO:
+                                continue
+                            rl = rc.value
+                            desc = (isinstance(sc.value, ShapeSpec) and any(
+                                fm.value is ShapeForm.ASSUMED_SHAPE for fm in sc.value.form.cases))
+                            ps = (PassingKind.BY_VALUE if rl.value else
+                                  PassingKind.DESCRIPTOR if desc else PassingKind.BY_REFERENCE)
+                            eslot = FormalSlot(eeid, pos, ps, rl.intent, rl.optional,
+                                               rl.value, PresenceRule.OPTIONAL_PRESENCE if rl.optional
+                                               else PresenceRule.REQUIRED, edecl.type, ())
+                            e_slot_cases.append(GuardedCase(act, eslot, (origin,)))
+                            if rl.optional and rl.value:
+                                e_opt_cases.append(GuardedCase(act, HiddenSlot(
+                                    HiddenSlotKind.OPTIONAL_PRESENCE, pos, edecl.type,
+                                    ent.dummy_node_ids[pos]), (origin,)))
+                            if not unit.is_bind_c:
+                                for tc in edecl.type.cases:
+                                    cg = arena.and_(act, tc.guard)
+                                    if (arena.satisfiable(cg) is not Proof.NO
+                                            and isinstance(tc.value, IntrinsicTypeExpr)
+                                            and tc.value.category is IntrinsicCategory.CHARACTER):
+                                        e_char_cases.append(GuardedCase(cg, HiddenSlot(
+                                            HiddenSlotKind.CHARACTER_LENGTH, pos, edecl.type,
+                                            ent.dummy_node_ids[pos]), (origin,)))
+                    if e_slot_cases:
+                        ent_formal_slots.append(guarded(ent_guard, e_slot_cases))
+                    if e_opt_cases:
+                        ent_presence_slots.append(guarded(arena.or_(*(c.guard for c in e_opt_cases)), e_opt_cases))
+                    if e_char_cases:
+                        ent_char_slots.append(guarded(arena.or_(*(c.guard for c in e_char_cases)), e_char_cases))
+                ent_result_cases: list[GuardedCase[ProcedureResult]] = []
+                ent_result_hidden = []
+                if unit.unit_kind == "Subroutine":
+                    ent_result_cases.append(GuardedCase(ent_guard, NoResult(), (origin,)))
+                else:
+                    res_key = ent.result_name or unit.result_name
+                    rarms = decls_by_key.get((unit.unit_scope, res_key), ()) or decls_by_key.get((unit.unit_scope, unit.result_name), ())
+                    if rarms and builder.bound_declarations(rarms[0].entity_id):
+                        reid = rarms[0].entity_id
+                        rdecl = builder.bound_declarations(reid)[0]
+                        for tc in rdecl.type.cases:
+                            for sc in rdecl.shape.cases:
+                                rg = arena.and_(tc.guard, sc.guard, ent_guard)
+                                if arena.satisfiable(rg) is Proof.NO:
+                                    continue
+                                rtyp = tc.value
+                                rkind = (ResultKind.ARRAY_BUFFER if isinstance(sc.value, ShapeSpec)
+                                         else ResultKind.CHARACTER_BUFFER if isinstance(rtyp, IntrinsicTypeExpr)
+                                         and rtyp.category is IntrinsicCategory.CHARACTER else ResultKind.VALUE)
+                                rhidden: tuple[HiddenSlot, ...] = ()
+                                if rkind is not ResultKind.VALUE:
+                                    skind = (HiddenSlotKind.ARRAY_RESULT if rkind is ResultKind.ARRAY_BUFFER
+                                             else HiddenSlotKind.CHARACTER_LENGTH)
+                                    rhidden = (HiddenSlot(skind, 0, rdecl.type, NoHiddenSource()),)
+                                    ent_result_hidden.append(GuardedCase(rg, rhidden[0], (origin,)))
+                                ent_result_cases.append(GuardedCase(rg, ResultProtocol(rkind, reid, rdecl.type, rhidden), (origin,)))
+                ent_hidden = []
+                if ent_result_hidden:
+                    ent_hidden.append(guarded(arena.or_(*(c.guard for c in ent_result_hidden)), ent_result_hidden))
+                ent_hidden.extend(ent_presence_slots)
+                ent_hidden.extend(ent_char_slots)
+                ent_fixed_abi = (
+                    abi.module_symbol(unit.enclosing_module_name, ent.name)
+                    if unit.is_module_procedure
+                    else abi.mangle(ent.name)
+                )
+                ent_plan = ProcedurePlan(
+                    ent_proc_id, ent.proc_entity_id, unit.unit_scope, ent_guard, (),
+                    tuple(ent_formal_slots), tuple(ent_hidden), (), guarded(ent_guard, ent_result_cases),
+                    linkage, ent_fixed_abi,
+                    alternate_return_count=ent.alt_return_count,
+                    module_name=mod_name,
+                    is_recursive_internal=is_rec_int,
+                    is_elemental=unit.is_elemental,
+                )
+                builder.add_procedure_plan(ent_proc_id, ent_plan)
+                builder.associate_node_record(ent.node_id, ent_proc_id)
 
         for sf in builder.stmt_funcs():
             result_decls = builder.bound_declarations(sf.entity_id)
@@ -438,17 +553,56 @@ class OperationPlanPass(Pass):
                               and plan.owner == call.scope_id
                               and builder.entity_name(plan.entity).lower() == call.callee_name), None)
             procedure: ProcedurePlan | None = None
+            iface_proc: CollectedInterfaceProcedure | None = None
+            resolved_callee = call.callee_name
             if sf_target is None:
-                res = builder.resolve_name_in_scope(call.scope_id, call.callee_name, call.guard)
-                proc_plans_by_eid = {p.procedure: p for p in builder.procedure_plans()}
-                for rc in res.cases:
-                    if rc.entity_id in proc_plans_by_eid:
-                        procedure = proc_plans_by_eid[rc.entity_id]
-                        break
-                if procedure is None:
-                    target_unit = builder.resolve_procedure_unit(call.scope_id, call.callee_name)
+                actual_facts_op: list[tuple[str | None, IntrinsicTypeExpr | None, int]] = []
+                for act_item in actuals:
+                    kw_s = act_item.keyword.spelling.lower() if isinstance(act_item.keyword, ActualKeywordToken) else None
+                    anodes = source_actual_nodes(act_item)
+                    f_op = builder.solved_expr(anodes[0]) if anodes else None
+                    actual_facts_op.append((
+                        kw_s,
+                        f_op.type_expr if f_op is not None else None,
+                        f_op.rank if f_op is not None else 0,
+                    ))
+                gen_match = builder.resolve_generic_specific(
+                    call.scope_id, call.callee_name, actual_facts_op, call.is_subroutine_call, call.guard
+                )
+                if gen_match is not None:
+                    resolved_callee, target_unit, iface_proc = gen_match
                     if target_unit is not None:
                         procedure = builder.procedure_plan_for_scope(target_unit.unit_scope)
+                else:
+                    res = builder.resolve_name_in_scope(call.scope_id, call.callee_name, call.guard)
+                    proc_plans_by_eid = {p.procedure: p for p in builder.procedure_plans()}
+                    for rc in res.cases:
+                        if rc.entity_id in proc_plans_by_eid:
+                            procedure = proc_plans_by_eid[rc.entity_id]
+                            break
+                    if procedure is None:
+                        target_unit = builder.resolve_procedure_unit(call.scope_id, call.callee_name)
+                        if target_unit is not None:
+                            procedure = builder.procedure_plan_for_scope(target_unit.unit_scope)
+                    if procedure is None:
+                        for cand_u in builder.units():
+                            for cand_e in cand_u.entries:
+                                if cand_e.name == call.callee_name.lower():
+                                    procedure = proc_plans_by_eid.get(cand_e.proc_entity_id)
+                                    break
+                            if procedure is not None:
+                                break
+                    if procedure is None:
+                        iface_proc = builder.find_interface_proc(call.scope_id, call.callee_name)
+                        if iface_proc is None:
+                            for ca in decls_by_key.get((call.scope_id, call.callee_name), ()):
+                                if ca.is_procedure and ca.procedure_interface:
+                                    iface_proc = builder.find_interface_proc(call.scope_id, ca.procedure_interface)
+                                    if iface_proc is None:
+                                        t_u = builder.resolve_procedure_unit(call.scope_id, ca.procedure_interface)
+                                        if t_u is not None:
+                                            procedure = builder.procedure_plan_for_scope(t_u.unit_scope)
+                                    break
             labels = alternate_labels(call.node_id)
             if procedure and len(labels) != procedure.alternate_return_count:
                 dc.error("E_CONFLICT", f"alternate-return count differs for '{call.callee_name}'")
@@ -460,6 +614,9 @@ class OperationPlanPass(Pass):
             elif sf_target:
                 formal_groups = ()
                 formal_names = [builder.entity_name(entity).lower() for entity in sf_target.dummy_entities]
+            elif iface_proc is not None:
+                formal_groups = ()
+                formal_names = list(iface_proc.param_names)
             else:
                 formal_groups = ()
                 formal_names = [str(index) for index in range(len(actuals))]
@@ -470,7 +627,7 @@ class OperationPlanPass(Pass):
                 if isinstance(actual.keyword, ActualKeywordToken):
                     saw_keyword = True
                     keyword = actual.keyword.spelling.lower()
-                    if keyword not in formal_names or not (procedure or sf_target):
+                    if keyword not in formal_names or not (procedure or sf_target or iface_proc):
                         dc.error("E_CONFLICT", f"unknown keyword '{keyword}' for '{call.callee_name}'")
                         continue
                     position = formal_names.index(keyword)
@@ -587,10 +744,19 @@ class OperationPlanPass(Pass):
                                             case_rank = (len(actual_shape.dimensions)
                                                          if actual_tag == "Identifier" and isinstance(actual_shape, ShapeSpec)
                                                          else selected_rank)
-                                            is_section = (actual_tag in ("ArrayRef", "FunctionCall")
-                                                          and bound_ref is not None and case_rank > 0)
-                                            needs_pack = ((is_section or descriptor)
-                                                          and form is PassingKind.BY_REFERENCE)
+                                            is_elem_slot = bool(
+                                                procedure is not None and procedure.is_elemental and case_rank > 0
+                                            )
+                                            is_section = (
+                                                not is_elem_slot
+                                                and actual_tag in ("ArrayRef", "FunctionCall")
+                                                and bound_ref is not None and case_rank > 0
+                                            )
+                                            needs_pack = (
+                                                not is_elem_slot
+                                                and (is_section or descriptor)
+                                                and form is PassingKind.BY_REFERENCE
+                                            )
                                             copy_out = bool(needs_pack and definable and dummy_intent is not IntentMode.IN)
                                             steps = ((AdaptationKind.COPY_IN, AdaptationKind.COPY_OUT) if copy_out else
                                                      (AdaptationKind.COPY_IN,) if needs_pack or binding.parenthesized else ())
@@ -667,9 +833,24 @@ class OperationPlanPass(Pass):
                         result = replace(result, type=caller_decls[0].type)
                 dependencies = (procedure.plan_id,)
             else:
-                target = ExternalContract(LinkageKind.FORTRAN_ABI,
-                                          (ctx.abi_target or DEFAULT_TARGET).mangle(call.callee_name),
-                                          NoKnownProcedure())
+                caller_arms_t = decls_by_key.get((call.scope_id, call.callee_name), ())
+                caller_decls_t = builder.bound_declarations(caller_arms_t[0].entity_id) if caller_arms_t else ()
+                is_dummy_proc = bool(
+                    caller_decls_t
+                    and any(rc.value.dummy and rc.value.external for rc in caller_decls_t[0].role.cases)
+                )
+                if is_dummy_proc:
+                    target = ExternalContract(LinkageKind.INTERNAL, resolved_callee, caller_arms_t[0].entity_id)
+                else:
+                    is_iface_bind_c = bool(iface_proc is not None and (iface_proc.bind_c_name or iface_proc.bind_c_params))
+                    contract_linkage = LinkageKind.BIND_C if is_iface_bind_c else LinkageKind.FORTRAN_ABI
+                    contract_abi_name = (
+                        iface_proc.bind_c_name
+                        if iface_proc is not None and iface_proc.bind_c_name
+                        else resolved_callee if is_iface_bind_c
+                        else (ctx.abi_target or DEFAULT_TARGET).mangle(resolved_callee)
+                    )
+                    target = ExternalContract(contract_linkage, contract_abi_name, NoKnownProcedure())
                 result = NoResult()
                 if not call.is_subroutine_call:
                     caller_arms = decls_by_key.get((call.scope_id, call.callee_name), ())
@@ -679,6 +860,25 @@ class OperationPlanPass(Pass):
                             isinstance(c.value, IntrinsicTypeExpr) and c.value.category is IntrinsicCategory.CHARACTER
                             for c in decl.type.cases) else ResultKind.VALUE)
                         result = ResultProtocol(result_kind, decl.entity, decl.type, ())
+                    elif iface_proc is not None and iface_proc.return_type:
+                        iface_ret_t = interface_type_str_to_expr(iface_proc.return_type)
+                        if iface_ret_t is not None:
+                            ret_eid = caller_arms[0].entity_id if caller_arms else EntityID(
+                                EntityKind.PROCEDURE, call.scope_id, call.node_id, 0
+                            )
+                            ret_gv = make_guarded_value(
+                                arena,
+                                call.guard,
+                                (GuardedCase(call.guard, iface_ret_t, (source.origin,)),),
+                                kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                                input_ids=(call_id,),
+                            )
+                            result_kind = (
+                                ResultKind.CHARACTER_BUFFER
+                                if iface_ret_t.category is IntrinsicCategory.CHARACTER
+                                else ResultKind.VALUE
+                            )
+                            result = ResultProtocol(result_kind, ret_eid, ret_gv, ())
                 dependencies = ()
             result_alternatives: list[tuple[GuardID, ProcedureResult]] = [(call.guard, result)]
             if procedure is not None:
@@ -718,9 +918,19 @@ class OperationPlanPass(Pass):
                             break
                     else:
                         result_alternatives.append((guard, selected))
+            is_elem_call = bool(
+                procedure is not None
+                and procedure.is_elemental
+                and any(
+                    c.value.actual_rank > 0
+                    for g in slot_values
+                    for c in g.cases
+                )
+            )
             variant_cases = tuple(GuardedCase(guard, CallVariant(
                 target, tuple(bindings), (), NoPassedObject(), selected, DispatchKind.DIRECT, dependencies,
-                AlternateReturnContinuation(labels) if labels else NormalContinuation()), (source.origin,))
+                AlternateReturnContinuation(labels) if labels else NormalContinuation(),
+                is_elemental_call=is_elem_call), (source.origin,))
                 for guard, selected in result_alternatives)
             call_plan = CallPlan(call_id, call.guard, make_guarded_value(
                 arena, call.guard, variant_cases,

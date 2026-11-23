@@ -310,6 +310,7 @@ class ProcedurePlan:
     alternate_return_count: int = 0
     module_name: str = ""
     is_recursive_internal: bool = False
+    is_elemental: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -454,6 +455,7 @@ class CallVariant:
     dispatch: DispatchKind
     dependencies: tuple[PlanID, ...]
     continuation: CallContinuation = NormalContinuation()
+    is_elemental_call: bool = False
 
 
 @dataclass(frozen=True, slots=True)

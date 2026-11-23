@@ -12,6 +12,8 @@ from src.hir.semantic_builder import (
     CellKey,
     CollectedDeclArm,
     CollectedImplicitRule,
+    CollectedInterfaceProcedure,
+    CollectedInterfaceRecord,
     CollectedStmtFuncRecord,
     SemanticBuilder,
     SourceDimSpec,
@@ -55,6 +57,8 @@ _SUPPORTED_DECL_TYPES = frozenset({
     "CHARACTER",
     "COMPLEX",
     "DOUBLE COMPLEX",
+    "INTRINSIC",
+    "PROCEDURE",
 })
 _SUPPORTED_ATTRS = frozenset({
     "PARAMETER",
@@ -62,6 +66,7 @@ _SUPPORTED_ATTRS = frozenset({
     "OPTIONAL",
     "VALUE",
     "EXTERNAL",
+    "INTRINSIC",
     "PUBLIC",
     "PRIVATE",
     "INTENT(IN)",
@@ -205,6 +210,119 @@ def _extract_rename_pairs(node: SourceNode) -> tuple[tuple[str, str], ...]:
     return tuple(pairs)
 
 
+def _collect_interface_block(
+    builder: SemanticBuilder,
+    node: SourceNode,
+    target_scope: ScopeID,
+) -> None:
+    """Extract CollectedInterfaceRecord (and nested blocks) from an InterfaceBlock node."""
+    def _mapping_entries(val: object) -> dict[str, object]:
+        if isinstance(val, SourceMappingValue):
+            return {e.key.lower(): e.value for e in val.entries}
+        return {}
+
+    def _scalar(val: object, default: str = "") -> str:
+        if isinstance(val, SourceScalarValue) and val.value is not None:
+            return str(val.value)
+        return default
+
+    gname = source_scalar_str(node, "name").strip().lower()
+    procs = _extract_str_list(node, "procedures")
+    mod_procs = _extract_str_list(node, "module_procedures")
+    mod_proc_set = set(mod_procs)
+    guard = builder.node_guard(node.node_id)
+
+    bind_c_names = _mapping_entries(source_single_field(node, "bind_c_names"))
+    ret_types = _mapping_entries(source_single_field(node, "proc_return_types"))
+    res_names = _mapping_entries(source_single_field(node, "proc_result_names"))
+    param_types_map = _mapping_entries(source_single_field(node, "proc_param_types"))
+    param_ranks_map = _mapping_entries(source_single_field(node, "proc_param_ranks"))
+    param_lens_map = _mapping_entries(source_single_field(node, "proc_param_lengths"))
+    param_dims_map = _mapping_entries(source_single_field(node, "proc_param_dims"))
+    bind_c_params_map = _mapping_entries(source_single_field(node, "bind_c_params"))
+    bind_c_res_map = _mapping_entries(source_single_field(node, "bind_c_result"))
+    proc_params_map = _mapping_entries(source_single_field(node, "proc_params"))
+
+    seen_procs: list[str] = []
+    for p in (*procs, *mod_procs):
+        if p not in seen_procs:
+            seen_procs.append(p)
+
+    entries: list[CollectedInterfaceProcedure] = []
+    for pname in seen_procs:
+        ptypes = {k: _scalar(v).upper() for k, v in _mapping_entries(param_types_map.get(pname)).items()}
+        pranks: dict[str, int] = {}
+        for k, v in _mapping_entries(param_ranks_map.get(pname)).items():
+            if isinstance(v, SourceScalarValue) and isinstance(v.value, int):
+                pranks[k] = v.value
+        plens: dict[str, int] = {}
+        for k, v in _mapping_entries(param_lens_map.get(pname)).items():
+            if isinstance(v, SourceScalarValue) and isinstance(v.value, int):
+                plens[k] = v.value
+        pdims: dict[str, tuple[str, ...]] = {}
+        for k, v in _mapping_entries(param_dims_map.get(pname)).items():
+            if isinstance(v, SourceSequenceValue):
+                pdims[k] = tuple(_scalar(sub) for sub in v.items)
+        pattrs: dict[str, tuple[str, ...]] = {}
+        pnames: list[str] = []
+        raw_pp = proc_params_map.get(pname)
+        if isinstance(raw_pp, SourceSequenceValue):
+            for pair in raw_pp.items:
+                if isinstance(pair, SourceSequenceValue) and len(pair.items) >= 2:
+                    dn = _scalar(pair.items[0]).strip().lower()
+                    if not dn:
+                        continue
+                    pnames.append(dn)
+                    attr_seq = pair.items[1]
+                    if isinstance(attr_seq, SourceSequenceValue):
+                        pattrs[dn] = tuple(_scalar(a).upper() for a in attr_seq.items if _scalar(a))
+        bc_params: list[tuple[str, str, bool]] = []
+        raw_bcp = bind_c_params_map.get(pname)
+        if isinstance(raw_bcp, SourceSequenceValue):
+            for tup in raw_bcp.items:
+                if isinstance(tup, SourceSequenceValue) and len(tup.items) >= 3:
+                    dn = _scalar(tup.items[0]).strip().lower()
+                    ct = _scalar(tup.items[1])
+                    iv = bool(isinstance(tup.items[2], SourceScalarValue) and tup.items[2].value)
+                    bc_params.append((dn, ct, iv))
+        entries.append(
+            CollectedInterfaceProcedure(
+                scope_id=target_scope,
+                node_id=node.node_id,
+                proc_name=pname,
+                is_module_procedure=pname in mod_proc_set,
+                bind_c_name=_scalar(bind_c_names.get(pname)),
+                return_type=_scalar(ret_types.get(pname)).upper(),
+                result_name=_scalar(res_names.get(pname)).strip().lower(),
+                param_names=tuple(pnames),
+                param_types=ptypes,
+                param_ranks=pranks,
+                param_lengths=plens,
+                param_dims=pdims,
+                param_attrs=pattrs,
+                bind_c_params=tuple(bc_params),
+                bind_c_result=_scalar(bind_c_res_map.get(pname)),
+                guard=guard,
+            )
+        )
+
+    builder.add_interface_record(
+        CollectedInterfaceRecord(
+            scope_id=target_scope,
+            node_id=node.node_id,
+            generic_name=gname,
+            procedures=procs,
+            module_procedures=mod_procs,
+            entries=tuple(entries),
+            guard=guard,
+            origin=node.origin,
+        )
+    )
+    for nested_item in source_field(node, "nested"):
+        if isinstance(nested_item, SourceChild) and builder.has_source_node(nested_item.node_id):
+            _collect_interface_block(builder, builder.source_node(nested_item.node_id), target_scope)
+
+
 def _iter_block_body_node_ids(builder: SemanticBuilder, block_node: SourceNode) -> list[NodeID]:
     out: list[NodeID] = []
 
@@ -248,7 +366,9 @@ class DeclarationCollectPass(Pass):
 
         for unit in builder.units():
             unit_node = builder.source_node(unit.unit_node_id)
-            dummy_set = frozenset(unit.dummy_names)
+            dummy_set = frozenset(unit.dummy_names) | frozenset(
+                dn for e in unit.entries for dn in e.dummy_names
+            )
             seen_header_char_decl = False
             if unit.unit_kind == "Function" and unit.prefix_return_type:
                 if unit.prefix_return_type not in _SUPPORTED_DECL_TYPES:
@@ -306,14 +426,9 @@ class DeclarationCollectPass(Pass):
                         )
                     )
                     return
-                if child.kind is SourceNodeKind.INTERFACE_BLOCK:
-                    err = builder.mark_unsupported(
-                        CellKey(child_id, "R5", "interface"),
-                        "R5",
-                        "interface blocks are not supported yet",
-                        child_id,
-                    ).error
-                    dc.error("E_UNSUP", str(err))
+                tag = child.node_id.structural_path[1] if len(child.node_id.structural_path) > 1 else ""
+                if child.kind is SourceNodeKind.INTERFACE_BLOCK or tag == "InterfaceBlock":
+                    _collect_interface_block(builder, child, target_scope)
                     return
                 if child.kind is not SourceNodeKind.DECLARATION:
                     return
@@ -491,13 +606,37 @@ class DeclarationCollectPass(Pass):
                     return
 
                 attrs = _extract_attributes(child)
+                is_proc_decl = var_type == "PROCEDURE"
+                proc_iface = ""
+                if is_proc_decl:
+                    for a in attrs:
+                        au = a.upper()
+                        if au.startswith("PROCEDURE(") and au.endswith(")"):
+                            proc_iface = a[10:-1].strip().lower()
                 is_attr_stmt = (
-                    var_type == "EXTERNAL" or (
+                    var_type in ("EXTERNAL", "INTRINSIC", "PROCEDURE") or (
                         var_type == "" and bool(attrs) and all(
-                            a in ("OPTIONAL", "VALUE", "EXTERNAL", "INTENT(IN)", "INTENT(OUT)", "INTENT(INOUT)")
+                            a in ("OPTIONAL", "VALUE", "EXTERNAL", "INTRINSIC", "INTENT(IN)", "INTENT(OUT)", "INTENT(INOUT)")
                             for a in attrs))
                 )
                 if is_attr_stmt:
+                    if is_proc_decl:
+                        bad_proc_attrs = [
+                            a for a in attrs
+                            if a not in _SUPPORTED_ATTRS
+                            and a != "POINTER"
+                            and not (a.upper().startswith("PROCEDURE(") and a.endswith(")"))
+                        ]
+                        if bad_proc_attrs:
+                            family = _unsupported_family_for_attr(bad_proc_attrs[0])
+                            err = builder.mark_unsupported(
+                                CellKey(child_id, family, "attribute"),
+                                family,
+                                f"declaration attribute '{bad_proc_attrs[0]}' is not supported in M2",
+                                child_id,
+                            ).error
+                            dc.error("E_UNSUP", str(err))
+                            return
                     intent_val, is_opt_attr, is_val_attr, intent_conflict = _classify_decl_attrs(attrs)
                     if intent_conflict:
                         cerr = builder.mark_conflict(
@@ -507,6 +646,9 @@ class DeclarationCollectPass(Pass):
                         ).error
                         dc.error("E_CONFLICT", str(cerr))
                         return
+                    is_ext_flag = var_type == "EXTERNAL" or "EXTERNAL" in attrs
+                    is_intr_flag = var_type == "INTRINSIC" or "INTRINSIC" in attrs
+                    is_ptr_flag = is_proc_decl and "POINTER" in attrs
                     for pos, var_item in enumerate(source_field(child, "variables")):
                         if not isinstance(var_item, SourceChild):
                             continue
@@ -520,7 +662,7 @@ class DeclarationCollectPass(Pass):
                             entity_id, _preferred = entity_counter[key]
                         else:
                             entity_id = EntityID(
-                                kind=(EntityKind.PROCEDURE if var_type == "EXTERNAL" or "EXTERNAL" in attrs
+                                kind=(EntityKind.PROCEDURE if (is_ext_flag or is_intr_flag or is_proc_decl)
                                       else EntityKind.DATA),
                                 scope=target_scope,
                                 declaration_node=var_item.node_id,
@@ -549,7 +691,11 @@ class DeclarationCollectPass(Pass):
                                 is_optional=is_opt_attr,
                                 is_value=is_val_attr,
                                 is_attr_only=True,
-                                is_external=var_type == "EXTERNAL" or "EXTERNAL" in attrs,
+                                is_external=is_ext_flag,
+                                is_intrinsic=is_intr_flag,
+                                is_procedure=is_proc_decl,
+                                procedure_interface=proc_iface,
+                                is_pointer=is_ptr_flag,
                             )
                         )
                         builder.associate_node_record(var_item.node_id, entity_id)

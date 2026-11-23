@@ -14,6 +14,7 @@ from src.hir.semantic_builder import (
     SolvedExprFact,
     SourceDimSpec,
     StageToken,
+    interface_type_str_to_expr,
     make_guarded_value,
     source_actual_nodes,
     source_actual_variants,
@@ -271,6 +272,39 @@ class SemanticSolvePass(Pass):
 
         # Attribute-only declarations refine typed arms over their guard intersection.
         for (scope_id, name), original in raw_decls_by_key.items():
+            has_non_attr = any(not a.is_attr_only for a in original)
+            promoted_original: list[CollectedDeclArm] = []
+            for a in original:
+                if a.is_procedure or (a.is_external and not has_non_attr):
+                    vt = "INTEGER"
+                    kw = ctx.int_width
+                    if a.procedure_interface:
+                        ip = builder.find_interface_proc(scope_id, a.procedure_interface)
+                        if ip is not None and ip.return_type:
+                            raw_rt = ip.return_type.strip().upper()
+                            if "*" in raw_rt:
+                                p_base, p_k = raw_rt.split("*", 1)
+                                vt = p_base.strip()
+                                kw = int(p_k.strip()) if p_k.strip().isdigit() else 0
+                            elif "(" in raw_rt:
+                                vt = raw_rt.split("(", 1)[0].strip()
+                                kw = 0
+                            else:
+                                vt = raw_rt
+                                kw = 0
+                        else:
+                            tu = builder.resolve_procedure_unit(scope_id, a.procedure_interface)
+                            if tu is not None and tu.prefix_return_type:
+                                vt = tu.prefix_return_type.strip().upper()
+                                kw = 0
+                    promoted_original.append(
+                        replace(a, var_type=vt, kind_value=kw, is_attr_only=False, is_external=True)
+                    )
+                else:
+                    promoted_original.append(a)
+            if promoted_original != list(original):
+                builder.replace_decl_arms(scope_id, name, promoted_original)
+                original = tuple(promoted_original)
             attrs = [arm for arm in original if arm.is_attr_only]
             if not attrs:
                 continue
@@ -279,7 +313,7 @@ class SemanticSolvePass(Pass):
             covered = arena.or_(*(arm.guard for arm in typed)) if typed else arena.false()
             for attr in attrs:
                 if arena.implies(attr.guard, covered) is not Proof.YES:
-                    if not attr.is_external:
+                    if not attr.is_external and not attr.is_intrinsic and not attr.is_procedure:
                         dc.error("E_UNBOUND", f"attributes of '{name}' have no type covering their guard")
                     continue
                 refined: list[CollectedDeclArm] = []
@@ -764,8 +798,21 @@ class SemanticSolvePass(Pass):
                 continue
             eid = arms[0].entity_id
             unit = units_by_scope.get(scope_id)
-            is_dummy = (unit is not None and var_name in unit.dummy_names) or eid in stmt_func_dummies
-            is_result = unit is not None and unit.unit_kind == "Function" and var_name == unit.result_name
+            is_dummy = (
+                unit is not None
+                and (
+                    var_name in unit.dummy_names
+                    or any(var_name in e.dummy_names for e in unit.entries)
+                )
+            ) or eid in stmt_func_dummies
+            is_result = (
+                unit is not None
+                and unit.unit_kind == "Function"
+                and (
+                    var_name == unit.result_name
+                    or any(var_name == e.result_name for e in unit.entries)
+                )
+            )
             type_cases: list[GuardedCase[TypeExpr]] = []
             role_cases: list[GuardedCase[Role]] = []
             init_cases: list[GuardedCase[Initializer | NoInitializer]] = []
@@ -1395,23 +1442,78 @@ class SemanticSolvePass(Pass):
                                            "statement-function actual has incompatible type", node_id=actual_id)
                                 return None
                 target = None
+                iface_proc = None
                 if stmt_func is None:
-                    proc_units_by_eid = {
-                        u.proc_entity_id: u for u in builder.units() if u.proc_entity_id is not None
-                    }
-                    res_fn = builder.resolve_name_in_scope(scope_id, low_fn, guard)
-                    for rc in res_fn.cases:
-                        if rc.entity_id in proc_units_by_eid:
-                            target = proc_units_by_eid[rc.entity_id]
-                            break
-                    if target is None:
-                        target = builder.resolve_procedure_unit(scope_id, low_fn)
+                    actual_facts_gen: list[tuple[str | None, IntrinsicTypeExpr | None, int]] = []
+                    for g_kw, g_nodes in grouped_actuals:
+                        g_fact = builder.solved_expr(g_nodes[0]) if g_nodes else None
+                        g_t = g_fact.type_expr if g_fact is not None else None
+                        g_r = g_fact.rank if g_fact is not None else 0
+                        actual_facts_gen.append((g_kw, g_t, g_r))
+                    gen_match = builder.resolve_generic_specific(
+                        scope_id, low_fn, actual_facts_gen, False, guard,
+                        entity_type_gvs=entity_type_gvs, entity_shapes=evaluator.entity_shapes,
+                    )
+                    if gen_match is not None:
+                        _sp_name, target, iface_proc = gen_match
+                    else:
+                        proc_units_by_eid = {
+                            u.proc_entity_id: u for u in builder.units() if u.proc_entity_id is not None
+                        }
+                        res_fn = builder.resolve_name_in_scope(scope_id, low_fn, guard)
+                        for rc in res_fn.cases:
+                            if rc.entity_id in proc_units_by_eid:
+                                target = proc_units_by_eid[rc.entity_id]
+                                break
+                        if target is None:
+                            target = builder.resolve_procedure_unit(scope_id, low_fn)
+                        matched_entry = None
+                        if target is None:
+                            for cand_u in builder.units():
+                                for cand_e in cand_u.entries:
+                                    if cand_e.name == low_fn:
+                                        target = cand_u
+                                        matched_entry = cand_e
+                                        break
+                                if target is not None:
+                                    break
+                        if target is None:
+                            iface_proc = builder.find_interface_proc(scope_id, low_fn)
+                            if iface_proc is None:
+                                for ca in decls_by_key.get((scope_id, low_fn), ()):
+                                    if ca.is_procedure and ca.procedure_interface:
+                                        iface_proc = builder.find_interface_proc(scope_id, ca.procedure_interface)
+                                        if iface_proc is None:
+                                            target = builder.resolve_procedure_unit(scope_id, ca.procedure_interface)
+                                        break
                 if target is not None and target.unit_kind != "Function":
                     _emit_conf(CellKey(node_id, "R4", "call_kind"), "E_CONFLICT",
                                f"SUBROUTINE '{raw_fn}' cannot be used as a function", node_id=node_id)
                     return None
-                result_arms = (decls_by_key.get((target.unit_scope, target.result_name), ())
-                               if target is not None else decls_by_key.get((scope_id, low_fn), ()))
+                target_res_key = (
+                    (matched_entry.result_name or target.result_name)
+                    if target is not None and "matched_entry" in locals() and matched_entry is not None
+                    else target.result_name if target is not None else low_fn
+                )
+                result_arms = (
+                    (decls_by_key.get((target.unit_scope, target_res_key), ())
+                     or decls_by_key.get((target.unit_scope, target.result_name), ()))
+                    if target is not None else decls_by_key.get((scope_id, low_fn), ())
+                )
+                if target is None and iface_proc is not None and iface_proc.return_type:
+                    iface_res_t = interface_type_str_to_expr(iface_proc.return_type)
+                    if iface_res_t is not None:
+                        guarded_iface_t = make_guarded_value(
+                            arena, guard, (GuardedCase(guard, iface_res_t, (node.origin,)),), input_ids=(node_id,)
+                        )
+                        guarded_iface_r = make_guarded_value(
+                            arena, guard, (GuardedCase(guard, 0, (node.origin,)),), input_ids=(node_id,)
+                        )
+                        builder.set_solved_expr(
+                            SolvedExprFact(node_id, guard, iface_res_t, None, rank=0,
+                                           guarded_type=guarded_iface_t, guarded_rank=guarded_iface_r)
+                        )
+                        return iface_res_t, 0
                 if not result_arms:
                     _emit_conf(CellKey(node_id, "R4", "call_result"), "E_UNBOUND",
                                f"function '{raw_fn}' has no known result type", node_id=node_id)
@@ -1491,6 +1593,10 @@ class SemanticSolvePass(Pass):
                     len(case.value.dimensions) if isinstance(case.value, ShapeSpec) else 0, case.provenance)
                     for case in shape.cases if arena.satisfiable(arena.and_(guard, case.guard)) is not Proof.NO]
                     if shape else [GuardedCase(guard, 0, (node.origin,))])
+                if target is not None and target.is_elemental:
+                    elem_rank = max((gf[2] for gf in actual_facts_gen), default=0)
+                    if elem_rank > 0:
+                        rank_cases = [GuardedCase(guard, elem_rank, (node.origin,))]
                 guarded_type = make_guarded_value(arena, guard, tuple(type_cases), input_ids=(node_id,))
                 guarded_rank = make_guarded_value(arena, guard, tuple(rank_cases), input_ids=(node_id,))
                 if (arena.satisfiable(guarded_type.missing) is not Proof.NO
@@ -1870,7 +1976,22 @@ class SemanticSolvePass(Pass):
                     return None
 
             res_rank = 0
-            if fn_name in ("SIZE", "RANK", "DOT_PRODUCT", "LEN", "PRESENT"):
+            if fn_name in (
+                "SIZE",
+                "RANK",
+                "DOT_PRODUCT",
+                "LEN",
+                "PRESENT",
+                "ETIME",
+                "SECOND",
+                "DSECND",
+                "C_SIZEOF",
+                "SIZEOF",
+                "STORAGE_SIZE",
+                "C_LOC",
+                "C_FUNLOC",
+                "LOC",
+            ):
                 res_rank = 0
             elif fn_name in ("SHAPE", "PACK"):
                 res_rank = 1
@@ -2446,8 +2567,11 @@ class SemanticSolvePass(Pass):
                 alt_index = source_scalar_int(stmt, "alternate_index", 0)
                 alt_var = source_scalar_str(stmt, "alternate_var").strip()
                 unit = units_by_scope.get(scope_id)
-                if (alt_index or alt_var) and (unit is None or unit.unit_kind != "Subroutine"
-                                               or not unit.alt_return_count):
+                if (alt_index or alt_var) and (
+                    unit is None
+                    or unit.unit_kind != "Subroutine"
+                    or (not unit.alt_return_count and not any(e.alt_return_count for e in unit.entries))
+                ):
                     _emit_conf(CellKey(child_id, "R4", "alternate_return"), "E_CONFLICT",
                                "alternate RETURN requires a SUBROUTINE with alternate-return dummies",
                                node_id=child_id)
@@ -2788,6 +2912,8 @@ class SemanticSolvePass(Pass):
         for unit in builder.units():
             if unit.proc_entity_id is not None:
                 builder.add_entity(BoundEntity(entity_id=unit.proc_entity_id, declarations=()))
+            for ent in unit.entries:
+                builder.add_entity(BoundEntity(entity_id=ent.proc_entity_id, declarations=()))
 
         known_entities = {entity.entity_id for entity in builder.entities()}
         for spec in builder.intrinsic_module_entities():
@@ -2799,7 +2925,7 @@ class SemanticSolvePass(Pass):
         # linkage but no data type or storage declaration.
         for arms in raw_decls_by_key.values():
             for arm in arms:
-                if arm.is_external and arm.entity_id not in known_entities:
+                if (arm.is_external or arm.is_intrinsic or arm.is_procedure) and arm.entity_id not in known_entities:
                     builder.add_entity(BoundEntity(entity_id=arm.entity_id, declarations=()))
                     known_entities.add(arm.entity_id)
 

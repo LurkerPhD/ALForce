@@ -32,7 +32,10 @@ edd/tdd gates call — runs the unit tests in-process via `_run_unit_test`, and
 hands only the build tests to this flow.
 
 The driver (`run.py`) therefore never *judges* anything: it builds, then reads the
-artifacts. A repeat run re-runs Ninja, which does nothing, and re-reads the same
+artifacts. The full graph is configured once per compiler/width/test-root
+combination; a subset run asks Ninja for only the selected per-test verdict
+targets. It does not reconfigure CMake or change which tests the graph knows
+about. A repeat run re-runs Ninja, which does nothing, and re-reads the same
 files. That is the whole of "repeat `test.py run` does not re-run the Fortran
 build/run".
 

@@ -157,9 +157,11 @@ else()
     set(F2C_BLAS_DEFS "F2C_NO_BLAS")
 endif()
 
-# The converter's true inputs: the pipeline sources under `src/` plus the
-# runtime headers it includes.  Re-globbed at configure time, so adding a pass
-# needs no reconfigure.
+# The converter's true inputs are the pipeline sources under `src/`.
+# Runtime headers are inputs of the C++ compile edges, which track them through
+# compiler depfiles; they cannot affect emitted C++ and must not dirty every
+# conversion when a runtime header changes. Re-globbed at configure time, so
+# adding a pass needs no reconfigure.
 #
 # NOT `${PROJ}/scripts_v2/*.py`.  That glob was here, and it made every `.cpp`
 # in every corpus stale whenever anything under `scripts_v2/` was touched —
@@ -173,8 +175,7 @@ endif()
 #
 # `run_pipeline.py` itself stays: it is the entry point the edge names.
 file(GLOB_RECURSE PIPELINE_DEPS CONFIGURE_DEPENDS
-     ${PROJ}/src/*.py ${PROJ}/src/runtime/*.h
-     ${PROJ}/scripts_v2/run_pipeline.py)
+     ${PROJ}/src/*.py ${PROJ}/scripts_v2/run_pipeline.py)
 # The helper the edge actually executes — a change to IT does invalidate the
 # output, and it was not covered by the glob above (it lives in flow/, not at
 # scripts_v2's root).

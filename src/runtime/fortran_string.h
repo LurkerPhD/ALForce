@@ -1599,6 +1599,20 @@ public:
     // the end of the shape.
     int rank() const { return _ndim; }
 
+    // Descriptor-backed views retain the caller's byte strides, including
+    // negative strides. Flat buffers and owning views compute contiguous
+    // strides from their current shape and element length.
+    void set_byte_strides(const ptrdiff_t* strides, int count) {
+        for (int k = 0; k < count && k < MAX_RANK; ++k) _byte_strides[k] = strides[k];
+        _has_byte_strides = true;
+    }
+    ptrdiff_t stride_bytes(int dim) const {
+        if (_has_byte_strides) return _byte_strides[dim];
+        ptrdiff_t stride = static_cast<ptrdiff_t>(size());
+        for (int k = 0; k < dim; ++k) stride *= static_cast<ptrdiff_t>(extent(k));
+        return stride;
+    }
+
     // The Fortran element JCARD(i) — 1-based, mutable, so ``jcard(i) = word``
     // and ``jcard(i)(1:6)`` both work through the returned view.  The
     // iteration order is Fortran's: the FIRST subscript varies fastest, so
@@ -1609,20 +1623,17 @@ public:
     // the bound the body's subscripts are relative to, whatever the actual's
     // own indexing is).  Using ``i - 1`` here read one element early.
     fstring_view operator()(int i) const {
-        return fstring_view(data() + static_cast<size_t>(i - lbound(0))
-                            * size(), size());
+        return fstring_view(data() + (i - lbound(0)) * stride_bytes(0), size());
     }
     template<typename... I,
              std::enable_if_t<(sizeof...(I) >= 2), int> = 0>
     fstring_view operator()(I... idx) const {
         ptrdiff_t is[] = {static_cast<ptrdiff_t>(idx)...};
         constexpr int n = static_cast<int>(sizeof...(I));
-        size_t off = 0;
-        for (int d = n - 1; d >= 0; --d) {
-            off = off * extent(d)
-                + static_cast<size_t>(is[d] - lbound(d));
-        }
-        return fstring_view(data() + off * size(), size());
+        ptrdiff_t off = 0;
+        for (int d = 0; d < n; ++d)
+            off += (is[d] - lbound(d)) * stride_bytes(d);
+        return fstring_view(data() + off, size());
     }
 
     // The 0-based FLAT element accessor — the interface every array
@@ -1631,7 +1642,15 @@ public:
     // for.  The element COUNT is ``count()``: on this view ``size()`` is the
     // ELEMENT LENGTH (the hidden ABI argument).
     fstring_view flat_elem(int i) const {
-        return fstring_view(data() + static_cast<size_t>(i) * size(), size());
+        ptrdiff_t off = 0;
+        ptrdiff_t remaining = i;
+        for (int d = 0; d < rank(); ++d) {
+            const ptrdiff_t n = static_cast<ptrdiff_t>(extent(d));
+            if (n == 0) break;
+            off += (remaining % n) * stride_bytes(d);
+            remaining /= n;
+        }
+        return fstring_view(data() + off, size());
     }
 
     // A section of elements — the Fortran ``X(1:N) = 'ab'``, which assigns the
@@ -1646,8 +1665,9 @@ public:
         char* _start;
         size_t _elem;
         int _count;
-        section(char* start, size_t elem, int count)
-            : _start(start), _elem(elem), _count(count > 0 ? count : 0) {}
+        ptrdiff_t _step;
+        section(char* start, size_t elem, int count, ptrdiff_t step)
+            : _start(start), _elem(elem), _count(count > 0 ? count : 0), _step(step) {}
         int size() const { return _count; }
         // The element length every element of the section shares — the
         // parent's, which is what LEN of the section answers.
@@ -1657,26 +1677,26 @@ public:
         // walks (``elem_substr``, ``write_substr_all``) reach a section by
         // the same member they reach ``arr`` and the descriptor by.
         fstring_view flat_elem(int i) const {
-            return fstring_view(_start + static_cast<size_t>(i) * _elem, _elem);
+            return fstring_view(_start + static_cast<ptrdiff_t>(i) * _step, _elem);
         }
 
         // Every element gets the same CHARACTER, space-padded to the element
         // length — Fortran's scalar broadcast over a CHARACTER array.
         section& operator=(const char* s) {
             for (int i = 0; i < _count; ++i) {
-                fstring_view(_start + static_cast<size_t>(i) * _elem, _elem) = s;
+                flat_elem(i) = s;
             }
             return *this;
         }
         section& operator=(char c) {
             for (int i = 0; i < _count; ++i) {
-                fstring_view(_start + static_cast<size_t>(i) * _elem, _elem) = c;
+                flat_elem(i) = c;
             }
             return *this;
         }
         section& operator=(const std::string& s) {
             for (int i = 0; i < _count; ++i) {
-                fstring_view(_start + static_cast<size_t>(i) * _elem, _elem) = s;
+                flat_elem(i) = s;
             }
             return *this;
         }
@@ -1687,7 +1707,7 @@ public:
                  std::enable_if_t<is_fstring_like_v<std::decay_t<S>>, int> = 0>
         section& operator=(const S& s) {
             for (int i = 0; i < _count; ++i) {
-                fstring_view(_start + static_cast<size_t>(i) * _elem, _elem) = s;
+                flat_elem(i) = s;
             }
             return *this;
         }
@@ -1706,10 +1726,10 @@ public:
         // elements), so a whole-array section of an assumed-length CHARACTER
         // dummy was empty (measured: gap_dg_associate_70's
         // ``associate (t => x(1:)(:))``).
-        if (lo == sec_elided) lo = 1;
-        if (hi == sec_elided) hi = static_cast<int>(count());
-        return section(data() + static_cast<size_t>(lo - 1) * size(), size(),
-                       hi - lo + 1);
+        if (lo == sec_elided) lo = static_cast<int>(lbound(0));
+        if (hi == sec_elided) hi = static_cast<int>(lbound(0) + extent(0) - 1);
+        return section(data() + (lo - lbound(0)) * stride_bytes(0), size(),
+                       hi - lo + 1, stride_bytes(0));
     }
 
     // ── Whole-array surface ──
@@ -1734,7 +1754,7 @@ public:
         const int m = static_cast<int>(v.capacity());
         const int k = n < m ? n : m;
         for (int i = 0; i < k; ++i) {
-            fstring_view e(data() + static_cast<size_t>(i) * size(), size());
+            fstring_view e = flat_elem(i);
             e = v.data()[i];
         }
         return *this;
@@ -1789,6 +1809,9 @@ public:
     void own(void* desc, const fstrs_owner_ops* ops) {
         _desc = desc;
         _ops = ops;
+        // An allocatable may be resized after binding; compute its contiguous
+        // strides from the live descriptor instead of the old snapshot.
+        _has_byte_strides = false;
     }
 
     // Fortran ALLOCATE of the dummy: the storage and the shape belong to the
@@ -1864,6 +1887,8 @@ private:
     int _ndim;
     ptrdiff_t _dims[MAX_RANK];
     ptrdiff_t _lbs[MAX_RANK] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+    ptrdiff_t _byte_strides[MAX_RANK] = {};
+    bool _has_byte_strides = false;
     // The owning face: the caller's descriptor and its operation table, or
     // null/null for a view over storage this object does not own.
     void* _desc;
@@ -1920,7 +1945,9 @@ inline fstrs_view as_char_array(fortran_array<fstring<0>, Rank>& d,
                                 std::initializer_list<ptrdiff_t> lbs = {}) {
     ptrdiff_t extents[Rank > 0 ? Rank : 1];
     for (int k = 0; k < Rank; ++k) extents[k] = static_cast<ptrdiff_t>(d.extent(k));
-    d.set_elem_len(elem);
+    ptrdiff_t byte_strides[Rank > 0 ? Rank : 1];
+    for (int k = 0; k < Rank; ++k)
+        byte_strides[k] = d._stride_elems(k) * d.elem_len_bytes();
     // The buffer is the descriptor's own base pointer — not ``d.base()[0]``,
     // whose element type carries no width and whose expression is not even
     // well-formed for a wider element.
@@ -1928,8 +1955,10 @@ inline fstrs_view as_char_array(fortran_array<fstring<0>, Rank>& d,
     // 1-based however the actual is indexed, unless the declaration wrote a
     // bound (``a(3:)``), and LBOUND of the dummy reports the declared one
     // (F2018 8.5.3.3).  The actual's own bounds are never consulted.
-    return fstrs_view(reinterpret_cast<char*>(d.base()), elem, extents, Rank,
+    fstrs_view result(reinterpret_cast<char*>(d.base()), elem, extents, Rank,
                       lbs.begin(), static_cast<int>(lbs.size()));
+    result.set_byte_strides(byte_strides, Rank);
+    return result;
 }
 
 // The per-rank operation table ``fstrs_view``'s owning face needs, built over
@@ -1980,12 +2009,13 @@ inline const fstrs_owner_ops fstrs_owner_ops_v = {
 // face (ALLOCATE / DEALLOCATE / ALLOCATED are legal on it by declaration), so
 // the view keeps the descriptor — see ``fstrs_owner_ops`` for why that face
 // cannot live in a separate type.  The descriptor's element length is recorded
-// by ``as_char_array`` (``set_elem_len``), before the view can be resized, so
+// here before the view can be resized, so
 // the ALLOCATE that the callee performs sizes its block off the lengths the
 // caller's array really has.
 template <int Rank>
 inline fstrs_view as_alloc_char_array(fortran_array<fstring<0>, Rank>& d,
                                       size_t elem) {
+    d.set_elem_len(elem);
     fstrs_view v = as_char_array(d, elem);
     v.own(&d, &fstrs_owner_ops_v<Rank>);
     return v;
@@ -2573,12 +2603,11 @@ inline fstring_view& fstring_view::operator=(const fstring_dyn& rhs) {
 inline arr<fstring_dyn, 1> fstrs_view::to_arr() const {
     const int n = static_cast<int>(count());
     const size_t elem = size();
-    char* p = data();
     arr<fstring_dyn, 1> r(std::array<int, 1>{n});
     r.resize_each(elem);
     fstring_dyn* dst = r.data();
     for (int i = 0; i < n; ++i)
-        dst[i] = fstring_view(p + static_cast<size_t>(i) * elem, elem);
+        dst[i] = flat_elem(i);
     return r;
 }
 
@@ -2590,7 +2619,7 @@ inline fstrs_view& fstrs_view::operator=(const fstrs_view& x) {
     const int m = static_cast<int>(v.capacity());
     const int k = n < m ? n : m;
     for (int i = 0; i < k; ++i) {
-        fstring_view e(data() + static_cast<size_t>(i) * size(), size());
+        fstring_view e = flat_elem(i);
         e = v.data()[i];
     }
     return *this;

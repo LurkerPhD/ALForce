@@ -21,8 +21,9 @@ from src.hir.semantic_builder import (
     source_single_field,
     source_substring_parts,
 )
-from src.hir.semantic_plans import NoShape, ShapeSpec
+from src.hir.semantic_plans import NoShape, ShapeForm, ShapeSpec
 from src.hir.semantic_values import (
+    AssumedCharacterLength,
     ConstArrayValue,
     DefaultCharacterLength,
     DefaultKind,
@@ -796,11 +797,30 @@ class GuardConstEvaluator:
             arms = self.decls_by_key.get((scope_id, raw), ())
             out_id: list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]] = []
             for arm in arms:
-                if arm.var_type in ("PARAMETER", "DIMENSION"):
+                if arm.is_attr_only or arm.var_type in ("PARAMETER", "DIMENSION"):
                     continue
                 cat = intrinsic_category(arm.var_type)
                 kcases = self.resolve_arm_kind_cases(arm, scope_id, active_guard)
                 if cat is IntrinsicCategory.CHARACTER:
+                    if arm.char_len_is_assumed and not arm.is_parameter:
+                        for kg, kw, kp in kcases:
+                            k_sel = (
+                                ExplicitKind(IntegerLiteral(kw, DefaultKind()))
+                                if kw is not None and kw > 0
+                                else DefaultKind()
+                            )
+                            out_id.append(
+                                (
+                                    kg,
+                                    IntrinsicTypeExpr(
+                                        category=cat,
+                                        kind=k_sel,
+                                        character_length=AssumedCharacterLength(),
+                                    ),
+                                    (*kp, arm.origin, node.origin),
+                                )
+                            )
+                        continue
                     lcases = self.resolve_arm_char_len_cases(arm, scope_id, active_guard)
                     for kg, kw, kp in kcases:
                         for lg, lw, lp in lcases:
@@ -998,6 +1018,8 @@ class GuardConstEvaluator:
         *,
         local_types: Mapping[str, IntrinsicTypeExpr] | None = None,
     ) -> list[tuple[GuardID, IntrinsicTypeExpr, tuple[OriginID, ...]]]:
+        if fn_name == "PRESENT":
+            return [(active_guard, make_intrinsic_type(IntrinsicCategory.LOGICAL, None), (origin,))]
         if fn_name in ("SIZE", "SHAPE", "LBOUND", "UBOUND", "COUNT", "MAXLOC", "MINLOC", "RANK"):
             if fn_name in ("SIZE", "LBOUND", "UBOUND", "COUNT", "SHAPE"):
                 pnames = (
@@ -1318,7 +1340,12 @@ class GuardConstEvaluator:
         return combos
 
     def _eval_entity_shape_cases(
-        self, node_id: NodeID, scope_id: ScopeID, active_guard: GuardID
+        self,
+        node_id: NodeID,
+        scope_id: ScopeID,
+        active_guard: GuardID,
+        *,
+        require_const_bounds: bool = True,
     ) -> list[tuple[GuardID, tuple[int, ...], tuple[int, ...], tuple[OriginID, ...]]]:
         """Return (guard, shape_extents, lower_bounds, provenance) for an inquiry operand."""
         node = self.builder.source_node(node_id)
@@ -1339,6 +1366,19 @@ class GuardConstEvaluator:
                         if isinstance(case.value, NoShape):
                             out_es.append((ig, (), (), (*case.provenance, node.origin)))
                         elif isinstance(case.value, ShapeSpec):
+                            if not require_const_bounds:
+                                rnk = len(case.value.dimensions)
+                                out_es.append((ig, (0,) * rnk, (1,) * rnk, (*case.provenance, node.origin)))
+                                continue
+                            if any(
+                                fc.value is not ShapeForm.EXPLICIT_SHAPE
+                                for fc in case.value.form.cases
+                                if self.arena.satisfiable(self.arena.and_(ig, fc.guard)) is not Proof.NO
+                            ) or any(
+                                not dim.lower_value.cases or not dim.upper_value.cases
+                                for dim in case.value.dimensions
+                            ):
+                                continue
                             lbs = tuple(
                                 dim.lower_value.cases[0].value if dim.lower_value.cases else 1
                                 for dim in case.value.dimensions
@@ -1531,7 +1571,9 @@ class GuardConstEvaluator:
                 bound_rk, _ = bind_intrinsic_args(actuals, ("array",))
                 if "array" not in bound_rk:
                     return []
-                scases = self._eval_entity_shape_cases(bound_rk["array"], scope_id, active_guard)
+                scases = self._eval_entity_shape_cases(
+                    bound_rk["array"], scope_id, active_guard, require_const_bounds=False
+                )
                 return [(sg, len(ext), (*sp, node.origin)) for sg, ext, _lb, sp in scases]
             if fn_name == "SHAPE":
                 bound_sh, _ = bind_intrinsic_args(actuals, ("source", "kind"))

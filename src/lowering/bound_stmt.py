@@ -66,6 +66,7 @@ from src.hir.semantic_values import (
     NodeID,
     OriginID,
     PlanID,
+    PlanFamily,
     ReferenceID,
     SemanticConstValue,
     TypeExpr,
@@ -86,6 +87,7 @@ from src.lowering.bound_array import (
     type_expr_to_cpp,
 )
 from src.lowering.bound_expr import lower_bound_expr, lower_scalar_const_value
+from src.lowering.bound_context import OptionalBindings
 
 
 @dataclass(slots=True)
@@ -94,6 +96,8 @@ class BoundLoweringState:
 
     unit_name: str = ""
     is_function: bool = False
+    return_var_name: str | None = None
+    optional_bindings: OptionalBindings | None = None
     do_trip_counter: int = 0
     select_counter: int = 0
     emitted_guards: dict[EntityID, GuardID] = field(default_factory=dict)
@@ -448,6 +452,8 @@ def _lower_declaration(
         eid = next((rec for rec in var_bnode.records if isinstance(rec, EntityID)), None)
         if eid is None:
             continue
+        if eid in emitted_entities and eid not in state.emitted_guards:
+            continue
         emitted_entities.add(eid)
         entity = program.entity(eid)
         bdecl = entity.declarations[0]
@@ -491,7 +497,7 @@ def _lower_declaration(
                 ):
                     init_nid = ic.value.source_nodes[0]
                     resolved_init = lower_bound_expr(
-                        program, init_nid, int_width, real_width
+                        program, init_nid, int_width, real_width, optional_bindings=state.optional_bindings
                     )
                     is_scalar_fill = program.expr_rank(init_nid) == 0
                     break
@@ -564,10 +570,16 @@ def lower_bound_implicit_decls(
     emitted_entities: set[EntityID],
 ) -> list[CppStatement]:
     """Emit CppVarDecls for implicit entities not covered by an explicit Declaration."""
-    _ = unit_node_id
     arena = GuardArena.from_snapshot(program.guard_domain)
     stmts: list[CppStatement] = []
-    for entity in program.entities:
+    unit = program.node(unit_node_id)
+    export_id = (next((record for record in unit.records
+                       if isinstance(record, PlanID) and record.family is PlanFamily.EXPORT), None)
+                 if isinstance(unit.records, tuple) else None)
+    if export_id is None:
+        raise ValueError(f"unit has no export plan: {unit_node_id}")
+    for entity_id in program.export_plan(export_id).declarations:
+        entity = program.entity(entity_id)
         eid = entity.entity_id
         if eid in emitted_entities:
             continue
@@ -692,7 +704,7 @@ def _lower_if_block(
 ) -> list[CppStatement]:
     cond_fld = source_single_field(syntax, "condition")
     assert isinstance(cond_fld, SourceChild)
-    cond = lower_bound_expr(program, cond_fld.node_id, int_width, real_width)
+    cond = lower_bound_expr(program, cond_fld.node_id, int_width, real_width, optional_bindings=state.optional_bindings)
     then_body = _lower_body_fields(
         program, arena, source_field(syntax, "then_body"), int_width, real_width, emitted_entities, state
     )
@@ -706,7 +718,7 @@ def _lower_if_block(
         eif_syntax = program.node(eif_item.node_id).syntax.source
         eif_cond_fld = source_single_field(eif_syntax, "condition")
         assert isinstance(eif_cond_fld, SourceChild)
-        eif_cond = lower_bound_expr(program, eif_cond_fld.node_id, int_width, real_width)
+        eif_cond = lower_bound_expr(program, eif_cond_fld.node_id, int_width, real_width, optional_bindings=state.optional_bindings)
         eif_body = _lower_body_fields(
             program, arena, source_field(eif_syntax, "then_body"), int_width, real_width, emitted_entities, state
         )
@@ -749,7 +761,7 @@ def _lower_do_loop(
     if is_while:
         wcond_fld = source_single_field(syntax, "while_condition")
         cond_expr = (
-            lower_bound_expr(program, wcond_fld.node_id, int_width, real_width)
+            lower_bound_expr(program, wcond_fld.node_id, int_width, real_width, optional_bindings=state.optional_bindings)
             if isinstance(wcond_fld, SourceChild)
             else CppLiteral(value="true")
         )
@@ -776,18 +788,18 @@ def _lower_do_loop(
     end_fld = source_single_field(syntax, "end")
     step_fld = source_single_field(syntax, "step")
     start_s = (
-        lower_bound_expr(program, start_fld.node_id, int_width, real_width).render()
+        lower_bound_expr(program, start_fld.node_id, int_width, real_width, optional_bindings=state.optional_bindings).render()
         if isinstance(start_fld, SourceChild)
         else "1"
     )
     end_expr = (
-        lower_bound_expr(program, end_fld.node_id, int_width, real_width)
+        lower_bound_expr(program, end_fld.node_id, int_width, real_width, optional_bindings=state.optional_bindings)
         if isinstance(end_fld, SourceChild)
         else CppLiteral(value="1")
     )
     end_s = end_expr.render()
     step_s = (
-        lower_bound_expr(program, step_fld.node_id, int_width, real_width).render()
+        lower_bound_expr(program, step_fld.node_id, int_width, real_width, optional_bindings=state.optional_bindings).render()
         if isinstance(step_fld, SourceChild)
         else None
     )
@@ -960,7 +972,7 @@ def _lower_select_case(
 ) -> list[CppStatement]:
     expr_fld = source_single_field(syntax, "expression")
     assert isinstance(expr_fld, SourceChild)
-    expr_obj = lower_bound_expr(program, expr_fld.node_id, int_width, real_width)
+    expr_obj = lower_bound_expr(program, expr_fld.node_id, int_width, real_width, optional_bindings=state.optional_bindings)
     case_pairs = _unpack_case_pairs(source_field(syntax, "cases"))
     default_items = source_field(syntax, "default_body")
 
@@ -1001,12 +1013,12 @@ def _lower_select_case(
             clauses: list[CppExpression] = []
             for low_id, high_id in sels:
                 lo = (
-                    lower_bound_expr(program, low_id, int_width, real_width)
+                    lower_bound_expr(program, low_id, int_width, real_width, optional_bindings=state.optional_bindings)
                     if low_id is not None
                     else None
                 )
                 hi = (
-                    lower_bound_expr(program, high_id, int_width, real_width)
+                    lower_bound_expr(program, high_id, int_width, real_width, optional_bindings=state.optional_bindings)
                     if high_id is not None
                     else None
                 )
@@ -1042,8 +1054,8 @@ def _lower_select_case(
             labels: list[str] = []
             for low_id, high_id in sels:
                 assert low_id is not None and high_id is not None
-                lo_txt = lower_bound_expr(program, low_id, int_width, real_width).render()
-                hi_txt = lower_bound_expr(program, high_id, int_width, real_width).render()
+                lo_txt = lower_bound_expr(program, low_id, int_width, real_width, optional_bindings=state.optional_bindings).render()
+                hi_txt = lower_bound_expr(program, high_id, int_width, real_width, optional_bindings=state.optional_bindings).render()
                 labels.append(lo_txt if hi_txt == lo_txt else f"{lo_txt} ... {hi_txt}")
             if labels:
                 cpp_cases.append(CppCase(value=labels[0], body=body_stmts, extra_labels=labels[1:]))
@@ -1095,8 +1107,8 @@ def lower_bound_stmt(
         tgt = source_single_field(syntax, "target")
         val = source_single_field(syntax, "value")
         assert isinstance(tgt, SourceChild) and isinstance(val, SourceChild)
-        lhs = lower_bound_expr(program, tgt.node_id, int_width, real_width, is_lhs=True)
-        rhs = lower_bound_expr(program, val.node_id, int_width, real_width)
+        lhs = lower_bound_expr(program, tgt.node_id, int_width, real_width, is_lhs=True, optional_bindings=active_state.optional_bindings)
+        rhs = lower_bound_expr(program, val.node_id, int_width, real_width, optional_bindings=active_state.optional_bindings)
         if isinstance(lhs, CppSubstringRef):
             lo_w = lhs.lo if lhs.lo is not None else CppLiteral(value="1", lit_type="INTEGER")
             len_target: CppExpression = (
@@ -1141,7 +1153,7 @@ def lower_bound_stmt(
         raw_fmt = source_scalar_str(syntax, "fmt", "*").strip()
         cpp_fmt = "*" if raw_fmt in ("", "*") else _fortran_fmt_to_cpp(raw_fmt)
         item_exprs = [
-            lower_bound_expr(program, item.node_id, int_width, real_width, in_io_list=True)
+            lower_bound_expr(program, item.node_id, int_width, real_width, in_io_list=True, optional_bindings=active_state.optional_bindings)
             for item in source_field(syntax, "io_list")
             if isinstance(item, SourceChild)
         ]
@@ -1161,7 +1173,7 @@ def lower_bound_stmt(
         if not isinstance(stop_code, SourceChild):
             stop_code = source_single_field(syntax, "code_expr")
         args = (
-            [lower_bound_expr(program, stop_code.node_id, int_width, real_width)]
+            [lower_bound_expr(program, stop_code.node_id, int_width, real_width, optional_bindings=active_state.optional_bindings)]
             if isinstance(stop_code, SourceChild)
             else []
         )
@@ -1197,7 +1209,7 @@ def lower_bound_stmt(
     elif tag == "ComputedGoto":
         expr_fld = source_single_field(syntax, "expression")
         assert isinstance(expr_fld, SourceChild)
-        idx_expr = lower_bound_expr(program, expr_fld.node_id, int_width, real_width)
+        idx_expr = lower_bound_expr(program, expr_fld.node_id, int_width, real_width, optional_bindings=active_state.optional_bindings)
         lbl_vals = [
             item.value
             for item in source_field(syntax, "labels")
@@ -1215,7 +1227,7 @@ def lower_bound_stmt(
     elif tag == "ArithmeticIf":
         expr_fld = source_single_field(syntax, "expression")
         assert isinstance(expr_fld, SourceChild)
-        cond_expr = lower_bound_expr(program, expr_fld.node_id, int_width, real_width)
+        cond_expr = lower_bound_expr(program, expr_fld.node_id, int_width, real_width, optional_bindings=active_state.optional_bindings)
         neg_label = source_scalar_int(syntax, "neg_label", 0)
         zero_label = source_scalar_int(syntax, "zero_label", 0)
         pos_label = source_scalar_int(syntax, "pos_label", 0)
@@ -1286,8 +1298,8 @@ def lower_bound_stmt(
             raise ValueError(f"unsupported ASTNode statement type in bound lowering: {nt!r}")
 
     elif tag == "Return":
-        if active_state.is_function and active_state.unit_name:
-            ret_name = f"_ret_{active_state.unit_name}_"
+        if active_state.return_var_name:
+            ret_name = active_state.return_var_name
             stmts = [CppReturn(value=ret_name, value_expr=CppVariableRef(name=ret_name))]
         else:
             stmts = [CppReturn(value="")]

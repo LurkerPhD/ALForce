@@ -190,6 +190,7 @@ _SUPPORTED_INTRINSIC_FUNCTIONS = frozenset({
     "SPREAD",
     "MAXLOC",
     "MINLOC",
+    "PRESENT",
 })
 
 
@@ -546,6 +547,17 @@ class ImplicitEntityPass(Pass):
             known_names = frozenset(existing.keys())
             designators: list[tuple[NodeID, str]] = []
             seen_nodes: set[NodeID] = set()
+            if unit.unit_kind == "Function":
+                for hdr_nid in (unit.prefix_return_kind_node, unit.prefix_return_len_node):
+                    if hdr_nid is not None:
+                        _collect_designators_in_node(
+                            builder,
+                            hdr_nid,
+                            dc,
+                            designators,
+                            seen_nodes,
+                            known_names=known_names,
+                        )
             for phase, child_id in iter_unit_body_nodes(builder, unit_node):
                 child = builder.source_node(child_id)
                 if child.kind is SourceNodeKind.DECLARATION and phase in (
@@ -626,16 +638,28 @@ class ImplicitEntityPass(Pass):
                 for arm in arms:
                     if arm.var_type in ("PARAMETER", "DIMENSION"):
                         designators.append((arm.decl_node_id, builder.entity_name(arm.entity_id)))
+            for raw_d in unit.dummy_names:
+                designators.append((unit.unit_node_id, raw_d))
+            if unit.unit_kind == "Function" and unit.result_name:
+                designators.append((unit.unit_node_id, unit.result_name))
             covered_explicit: dict[str, GuardID] = {
                 name: arena.or_(
-                    *(arm.guard for arm in arms if arm.var_type not in ("PARAMETER", "DIMENSION"))
+                    *(
+                        arm.guard
+                        for arm in arms
+                        if not arm.is_attr_only and arm.var_type not in ("PARAMETER", "DIMENSION")
+                    )
                 )
                 for name, arms in existing.items()
-                if any(arm.var_type not in ("PARAMETER", "DIMENSION") for arm in arms)
+                if any(
+                    not arm.is_attr_only and arm.var_type not in ("PARAMETER", "DIMENSION")
+                    for arm in arms
+                )
             }
             none_guard = builder.implicit_none_guard(unit.unit_scope)
             custom_rules = builder.implicit_rules_for_scope(unit.unit_scope)
             implicit_seen: dict[str, tuple[EntityID, str]] = {}
+            next_pos_by_decl: dict[NodeID, int] = {}
 
             for desig_id, raw_name in designators:
                 key_name = raw_name.lower()
@@ -653,11 +677,13 @@ class ImplicitEntityPass(Pass):
                 elif key_name in implicit_seen:
                     entity_id = implicit_seen[key_name][0]
                 else:
+                    decl_pos = next_pos_by_decl.get(desig_id, 0)
+                    next_pos_by_decl[desig_id] = decl_pos + 1
                     entity_id = EntityID(
                         kind=EntityKind.DATA,
                         scope=unit.unit_scope,
                         declaration_node=desig_id,
-                        item_position=0,
+                        item_position=decl_pos,
                     )
                     implicit_seen[key_name] = (entity_id, raw_name)
                     builder.set_entity_name(entity_id, raw_name)

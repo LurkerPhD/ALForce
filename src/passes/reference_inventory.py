@@ -48,7 +48,7 @@ def _collect_refs_recursive(
     decls_by_key: Mapping[tuple[ScopeID, str], tuple[CollectedDeclArm, ...]] = (),  # type: ignore[assignment]
     local_vars: frozenset[str] = frozenset(),
     in_array_ctor: bool = False,
-    is_write_ctx: bool = False,
+    is_write_ctx: bool | None = None,
 ) -> None:
     if seen is not None and not local_vars and not in_array_ctor:
         if node_id in seen:
@@ -64,7 +64,7 @@ def _collect_refs_recursive(
 
     if tag == "SubstringRef":
         sub_parts = source_substring_parts(node)
-        write_here = is_write_ctx or (str(st[-1]) == "target")
+        write_here = is_write_ctx if is_write_ctx is not None else (str(st[-1]) == "target")
         if sub_parts is not None:
             base_name, base_target_id, lo_id, hi_id = sub_parts
             if base_name and base_name.lower() not in local_vars:
@@ -97,7 +97,7 @@ def _collect_refs_recursive(
 
     if tag == "ArrayRef":
         arr_parts = source_array_subscripts(node)
-        write_here = is_write_ctx or (str(st[-1]) == "target")
+        write_here = is_write_ctx if is_write_ctx is not None else (str(st[-1]) == "target")
         if arr_parts is not None:
             base_name, specs = arr_parts
             if base_name and base_name.lower() not in local_vars:
@@ -180,7 +180,7 @@ def _collect_refs_recursive(
                 name=fn_name.lower(),
                 guard=builder.node_guard(node_id),
                 origin=node.origin,
-                is_write=is_write_ctx or (str(st[-1]) == "target"),
+                is_write=is_write_ctx if is_write_ctx is not None else (str(st[-1]) == "target"),
             )
             builder.add_ref_record(rec)
             builder.associate_node_record(node_id, ref_id)
@@ -200,7 +200,7 @@ def _collect_refs_recursive(
             name=raw_name.lower(),
             guard=builder.node_guard(node_id),
             origin=node.origin,
-            is_write=is_write_ctx or (str(st[-1]) == "target"),
+            is_write=is_write_ctx if is_write_ctx is not None else (str(st[-1]) == "target"),
         )
         builder.add_ref_record(rec)
         builder.associate_node_record(node_id, ref_id)
@@ -304,6 +304,17 @@ class ReferenceInventoryPass(Pass):
         for unit in builder.units():
             unit_node: SourceNode = builder.source_node(unit.unit_node_id)
             seen_nodes: set[NodeID] = set()
+            if unit.unit_kind == "Function":
+                for hdr_nid in (unit.prefix_return_kind_node, unit.prefix_return_len_node):
+                    if hdr_nid is not None:
+                        _collect_refs_recursive(
+                            builder,
+                            unit.unit_scope,
+                            hdr_nid,
+                            dc,
+                            seen_nodes,
+                            decls_by_key=decls_by_key,
+                        )
             for phase, child_id in iter_unit_body_nodes(builder, unit_node):
                 child = builder.source_node(child_id)
                 if child.kind is SourceNodeKind.DECLARATION and phase in (

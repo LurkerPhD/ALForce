@@ -356,6 +356,7 @@ class CppVarDecl(CppStatement):
     type: CppType = field(default_factory=lambda: CppFundamentalType(F2C_INTEGER_CTOR, 4))
     init: Optional[str] = None           # raw string (auto-converted to init_expr)
     init_expr: Optional['CppExpression'] = None  # canonical typed initializer
+    init_direct: bool = False           # direct construction from initializer arguments
     is_static: bool = False
     is_const: bool = False
     is_constexpr: bool = False

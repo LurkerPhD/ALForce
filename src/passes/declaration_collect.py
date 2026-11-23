@@ -46,7 +46,15 @@ _SUPPORTED_DECL_TYPES = frozenset({
     "COMPLEX",
     "DOUBLE COMPLEX",
 })
-_SUPPORTED_ATTRS = frozenset({"PARAMETER", "DIMENSION"})
+_SUPPORTED_ATTRS = frozenset({
+    "PARAMETER",
+    "DIMENSION",
+    "OPTIONAL",
+    "VALUE",
+    "INTENT(IN)",
+    "INTENT(OUT)",
+    "INTENT(INOUT)",
+})
 
 
 def _unsupported_family_for_type(var_type: str) -> str:
@@ -71,6 +79,8 @@ def _validate_decl_dims(
     err_node_id: NodeID,
     raw_name: str,
     dc: DiagnosticCollector,
+    *,
+    is_dummy: bool = False,
 ) -> bool:
     if not dim_specs:
         return True
@@ -78,33 +88,79 @@ def _validate_decl_dims(
         err = builder.mark_unsupported(
             CellKey(err_node_id, "R3", "shape"),
             "R3",
-            f"array rank {len(dim_specs)} > 7 is not supported in M5.d: '{raw_name}'",
+            f"array rank {len(dim_specs)} > 7 is not supported in M6.a: '{raw_name}'",
             err_node_id,
         ).error
         dc.error("E_UNSUP", str(err))
         return False
-    for spec in dim_specs:
-        if spec.form_hint != "explicit":
-            err = builder.mark_unsupported(
-                CellKey(err_node_id, "R3", "shape"),
-                "R3",
-                f"non-explicit ({spec.form_hint}) array shape is not supported in M5.d: '{raw_name}'",
-                err_node_id,
-            ).error
-            dc.error("E_UNSUP", str(err))
-            return False
+    for idx, spec in enumerate(dim_specs):
+        if is_dummy:
+            if spec.form_hint in ("explicit", "assumed_shape", "deferred"):
+                continue
+            if spec.form_hint == "assumed_size" and idx == len(dim_specs) - 1:
+                continue
+        elif spec.form_hint == "explicit":
+            continue
+        err = builder.mark_unsupported(
+            CellKey(err_node_id, "R3", "shape"),
+            "R3",
+            f"non-explicit ({spec.form_hint}) array shape is not supported for '{raw_name}'",
+            err_node_id,
+        ).error
+        dc.error("E_UNSUP", str(err))
+        return False
     return True
+
+
+def _split_attrs_top_level(raw: str) -> list[str]:
+    parts: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    for ch in raw:
+        if ch == "(":
+            depth += 1
+            cur.append(ch)
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            cur.append(ch)
+        elif (ch == "," or (ch.isspace() and depth == 0)) and depth == 0:
+            if cur:
+                parts.append("".join(cur))
+                cur.clear()
+        else:
+            cur.append(ch)
+    if cur:
+        parts.append("".join(cur))
+    return parts
 
 
 def _extract_attributes(decl_node: SourceNode) -> list[str]:
     out: list[str] = []
     for item in source_field(decl_node, "attributes"):
         if isinstance(item, SourceScalarValue) and isinstance(item.value, str):
-            for part in item.value.replace(",", " ").split():
-                tok = part.strip().upper()
+            for part in _split_attrs_top_level(item.value):
+                tok = "".join(part.split()).upper()
                 if tok:
                     out.append(tok)
     return out
+
+
+def _classify_decl_attrs(attrs: list[str]) -> tuple[str, bool, bool, bool]:
+    intent = ""
+    is_opt = False
+    is_val = False
+    conflict = False
+    for attr in attrs:
+        if attr in ("INTENT(IN)", "INTENT(OUT)", "INTENT(INOUT)"):
+            cur = attr[7:-1]
+            if intent and intent != cur:
+                conflict = True
+            intent = cur
+        elif attr == "OPTIONAL":
+            is_opt = True
+        elif attr == "VALUE":
+            is_val = True
+    return intent, is_opt, is_val, conflict
 
 
 class DeclarationCollectPass(Pass):
@@ -128,6 +184,48 @@ class DeclarationCollectPass(Pass):
 
         for unit in builder.units():
             unit_node = builder.source_node(unit.unit_node_id)
+            dummy_set = frozenset(unit.dummy_names)
+            seen_header_char_decl = False
+            if unit.unit_kind == "Function" and unit.prefix_return_type:
+                if unit.prefix_return_type not in _SUPPORTED_DECL_TYPES:
+                    family = _unsupported_family_for_type(unit.prefix_return_type)
+                    err = builder.mark_unsupported(
+                        CellKey(unit.unit_node_id, family, "return_type"),
+                        family,
+                        f"function return type '{unit.prefix_return_type}' is not supported",
+                        unit.unit_node_id,
+                    ).error
+                    dc.error("E_UNSUP", str(err))
+                else:
+                    res_eid = EntityID(
+                        kind=EntityKind.DATA,
+                        scope=unit.unit_scope,
+                        declaration_node=unit.unit_node_id,
+                        item_position=0,
+                    )
+                    entity_counter[(unit.unit_scope, unit.result_name)] = (
+                        res_eid,
+                        unit.result_name,
+                    )
+                    builder.set_entity_name(res_eid, unit.result_name)
+                    builder.add_decl_arm(
+                        CollectedDeclArm(
+                            entity_id=res_eid,
+                            scope_id=unit.unit_scope,
+                            var_name=unit.result_name,
+                            guard=builder.node_guard(unit.unit_node_id),
+                            var_type=unit.prefix_return_type,
+                            kind_value=unit.prefix_return_kind,
+                            kind_name=unit.prefix_return_kind_name,
+                            kind_selector_node=unit.prefix_return_kind_node,
+                            kind_selector_token="",
+                            is_parameter=False,
+                            initializer_node=None,
+                            decl_node_id=unit.unit_node_id,
+                            origin=unit_node.origin,
+                            is_from_function_header=True,
+                        )
+                    )
             for _phase, child_id in iter_unit_body_nodes(builder, unit_node):
                 child = builder.source_node(child_id)
                 if child.kind is SourceNodeKind.USE_STATEMENT:
@@ -243,7 +341,14 @@ class DeclarationCollectPass(Pass):
                         if not var_name:
                             continue
                         dim_specs = source_decl_dimensions(var_node, child)
-                        if not _validate_decl_dims(builder, dim_specs, var_item.node_id, raw_name, dc):
+                        if not _validate_decl_dims(
+                            builder,
+                            dim_specs,
+                            var_item.node_id,
+                            raw_name,
+                            dc,
+                            is_dummy=var_name in dummy_set,
+                        ):
                             continue
                         param_init_node: NodeID | None = None
                         init_val = source_single_field(var_node, "initial_value")
@@ -294,6 +399,71 @@ class DeclarationCollectPass(Pass):
                     continue
 
                 attrs = _extract_attributes(child)
+                is_attr_stmt = (
+                    var_type == ""
+                    and bool(attrs)
+                    and all(
+                        a in ("OPTIONAL", "VALUE", "INTENT(IN)", "INTENT(OUT)", "INTENT(INOUT)")
+                        for a in attrs
+                    )
+                )
+                if is_attr_stmt:
+                    intent_val, is_opt_attr, is_val_attr, intent_conflict = _classify_decl_attrs(attrs)
+                    if intent_conflict:
+                        cerr = builder.mark_conflict(
+                            CellKey(child_id, "R4", "intent"),
+                            "conflicting INTENT attributes in statement",
+                            node_id=child_id,
+                        ).error
+                        dc.error("E_CONFLICT", str(cerr))
+                        continue
+                    for pos, var_item in enumerate(source_field(child, "variables")):
+                        if not isinstance(var_item, SourceChild):
+                            continue
+                        var_node = builder.source_node(var_item.node_id)
+                        raw_name = source_scalar_str(var_node, "name").strip()
+                        var_name = raw_name.lower()
+                        if not var_name:
+                            continue
+                        key = (unit.unit_scope, var_name)
+                        if key in entity_counter:
+                            entity_id, _preferred = entity_counter[key]
+                        else:
+                            entity_id = EntityID(
+                                kind=EntityKind.DATA,
+                                scope=unit.unit_scope,
+                                declaration_node=var_item.node_id,
+                                item_position=pos,
+                            )
+                            entity_counter[key] = (entity_id, raw_name)
+                            builder.set_entity_name(entity_id, raw_name)
+                        builder.add_decl_arm(
+                            CollectedDeclArm(
+                                entity_id=entity_id,
+                                scope_id=unit.unit_scope,
+                                var_name=var_name,
+                                guard=builder.guard_arena().and_(
+                                    decl_guard, builder.node_guard(var_item.node_id)
+                                ),
+                                var_type="",
+                                kind_value=0,
+                                kind_name="",
+                                kind_selector_node=None,
+                                kind_selector_token="",
+                                is_parameter=False,
+                                initializer_node=None,
+                                decl_node_id=child_id,
+                                origin=var_node.origin,
+                                intent=intent_val,
+                                is_optional=is_opt_attr,
+                                is_value=is_val_attr,
+                                is_attr_only=True,
+                            )
+                        )
+                        builder.associate_node_record(var_item.node_id, entity_id)
+                        builder.associate_node_record(child_id, entity_id)
+                    continue
+
                 is_standalone_dim = var_type == "DIMENSION" or (
                     var_type == ""
                     and not attrs
@@ -421,6 +591,15 @@ class DeclarationCollectPass(Pass):
                     dc.error("E_UNSUP", str(err))
                     continue
                 is_parameter = "PARAMETER" in attrs
+                intent_val, is_opt_attr, is_val_attr, intent_conflict = _classify_decl_attrs(attrs)
+                if intent_conflict:
+                    cerr = builder.mark_conflict(
+                        CellKey(child_id, "R4", "intent"),
+                        "conflicting INTENT attributes in declaration",
+                        node_id=child_id,
+                    ).error
+                    dc.error("E_CONFLICT", str(cerr))
+                    continue
 
                 kind_value = source_scalar_int(child, "kind", 0)
                 kind_name = source_scalar_str(child, "kind_name").strip().lower()
@@ -488,9 +667,41 @@ class DeclarationCollectPass(Pass):
                     var_name = raw_name.lower()
                     if not var_name:
                         continue
-                    dim_specs = source_decl_dimensions(var_node, child)
-                    if not _validate_decl_dims(builder, dim_specs, var_item.node_id, raw_name, dc):
+                    if (
+                        unit.unit_kind == "Function"
+                        and unit.has_explicit_result_clause
+                        and var_name == unit.name
+                    ):
+                        cerr = builder.mark_conflict(
+                            CellKey(var_item.node_id, "R4", "result_shadow"),
+                            f"function name '{raw_name}' cannot be declared when RESULT('{unit.result_name}') is specified",
+                            subject=unit.proc_entity_id,
+                            guard=decl_guard,
+                            node_id=var_item.node_id,
+                        ).error
+                        dc.error("E_CONFLICT", str(cerr))
                         continue
+                    dim_specs = source_decl_dimensions(var_node, child)
+                    if not _validate_decl_dims(
+                        builder,
+                        dim_specs,
+                        var_item.node_id,
+                        raw_name,
+                        dc,
+                        is_dummy=var_name in dummy_set,
+                    ):
+                        continue
+                    from_fn_hdr = False
+                    if (
+                        unit.unit_kind == "Function"
+                        and var_type == "CHARACTER"
+                        and var_name == unit.result_name
+                        and not seen_header_char_decl
+                        and child.origin.file_id == unit_node.origin.file_id
+                        and child.origin.source_span.start_line == unit_node.origin.source_span.start_line
+                    ):
+                        from_fn_hdr = True
+                        seen_header_char_decl = True
                     v_len_val = 0
                     v_len_name = ""
                     v_len_inq = False
@@ -527,6 +738,22 @@ class DeclarationCollectPass(Pass):
                             elif decl_len_val == -1 or var_cl == -1:
                                 if v_len_expr is None and not v_len_name:
                                     v_is_assumed = True
+                            elif (
+                                from_fn_hdr
+                                and v_len_expr is None
+                                and not v_len_name
+                                and (
+                                    unit.prefix_return_len_is_assumed
+                                    or unit.prefix_return_len_node is not None
+                                    or unit.prefix_return_len > 0
+                                )
+                            ):
+                                if unit.prefix_return_len_is_assumed:
+                                    v_is_assumed = True
+                                elif unit.prefix_return_len_node is not None:
+                                    v_len_expr = unit.prefix_return_len_node
+                                elif unit.prefix_return_len > 0:
+                                    v_len_val = unit.prefix_return_len
                             elif not decl_len_spec and v_len_expr is None and not v_len_name:
                                 v_len_val = 1
                     elif source_scalar_int(var_node, "char_len", 0) != 0:
@@ -589,6 +816,10 @@ class DeclarationCollectPass(Pass):
                         char_len_expr_node=v_len_expr,
                         char_len_is_assumed=v_is_assumed,
                         dim_specs=dim_specs,
+                        intent=intent_val,
+                        is_optional=is_opt_attr,
+                        is_value=is_val_attr,
+                        is_from_function_header=from_fn_hdr,
                     )
                     builder.add_decl_arm(arm)
                     builder.associate_node_record(var_item.node_id, entity_id)

@@ -405,6 +405,19 @@ class CppBinaryOp(CppExpression):
 
 
 @dataclass
+class CppConditional(CppExpression):
+    """C++ conditional expression, preserving the value category of its arms."""
+    condition: Optional[CppExpression] = None
+    when_true: Optional[CppExpression] = None
+    when_false: Optional[CppExpression] = None
+
+    def render(self, emit_type: Optional[EmitTypeFn] = None) -> str:
+        assert self.condition is not None and self.when_true is not None and self.when_false is not None
+        return (f"({self.condition.render(emit_type)} ? "
+                f"{self.when_true.render(emit_type)} : {self.when_false.render(emit_type)})")
+
+
+@dataclass
 class CppUnaryOp(CppExpression):
     """Unary operation: OP operand."""
     op: str = ""

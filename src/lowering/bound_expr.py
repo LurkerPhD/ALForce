@@ -59,6 +59,7 @@ from src.intrinsics import (
     runtime_name,
     type_directed_runtime_name,
 )
+from src.lowering.bound_context import OptionalBindings
 from src.lowering.bound_array import (
     const_array_to_cpp,
     explicit_kind_width,
@@ -284,6 +285,7 @@ def lower_bound_expr(
     *,
     is_lhs: bool = False,
     in_io_list: bool = False,
+    optional_bindings: OptionalBindings | None = None,
 ) -> CppExpression:
     """Lower a sealed BoundNode expression/designator into a CppExpression."""
     bound_node = program.node(node_id)
@@ -299,7 +301,7 @@ def lower_bound_expr(
             tag,
             int_width,
             real_width,
-            lambda p, nid, iw, rw, lv: lower_bound_expr(p, nid, iw, rw, lv),
+            lambda p, nid, iw, rw, lv: lower_bound_expr(p, nid, iw, rw, lv, optional_bindings=optional_bindings),
             lower_scalar_const_value,
             local_vars,
             is_lhs=is_lhs,
@@ -312,7 +314,7 @@ def lower_bound_expr(
             syntax,
             int_width,
             real_width,
-            lambda p, nid, iw, rw, lv: lower_bound_expr(p, nid, iw, rw, lv),
+            lambda p, nid, iw, rw, lv: lower_bound_expr(p, nid, iw, rw, lv, optional_bindings=optional_bindings),
             local_vars,
         )
 
@@ -323,7 +325,7 @@ def lower_bound_expr(
             syntax,
             int_width,
             real_width,
-            lambda p, nid, iw, rw, lv: lower_bound_expr(p, nid, iw, rw, lv),
+            lambda p, nid, iw, rw, lv: lower_bound_expr(p, nid, iw, rw, lv, optional_bindings=optional_bindings),
             local_vars,
             in_io_list=in_io_list,
         )
@@ -354,8 +356,8 @@ def lower_bound_expr(
                 it.node_id for it in source_field(syntax, "value") if isinstance(it, SourceChild)
             ]
             assert len(comp_nodes) == 2
-            r_expr = lower_bound_expr(program, comp_nodes[0], int_width, real_width, local_vars)
-            i_expr = lower_bound_expr(program, comp_nodes[1], int_width, real_width, local_vars)
+            r_expr = lower_bound_expr(program, comp_nodes[0], int_width, real_width, local_vars, optional_bindings=optional_bindings)
+            i_expr = lower_bound_expr(program, comp_nodes[1], int_width, real_width, local_vars, optional_bindings=optional_bindings)
             w = kw if kw is not None else (8 if lit_type == "DOUBLE_COMPLEX" else real_width)
             expr: CppExpression = CppFunctionCall(
                 name=complex_ctor_for_kind(w),
@@ -383,7 +385,7 @@ def lower_bound_expr(
         cpp_op = _UNARY_OP_MAP[op]
         op_child = source_single_field(syntax, "operand")
         assert isinstance(op_child, SourceChild)
-        inner = lower_bound_expr(program, op_child.node_id, int_width, real_width, local_vars)
+        inner = lower_bound_expr(program, op_child.node_id, int_width, real_width, local_vars, optional_bindings=optional_bindings)
         res: CppExpression = CppUnaryOp(op=cpp_op, operand=inner)
         if source_scalar_bool(syntax, "parenthesized", False):
             return CppParenExpr(inner=res)
@@ -394,8 +396,8 @@ def lower_bound_expr(
         lc = source_single_field(syntax, "left")
         rc = source_single_field(syntax, "right")
         assert isinstance(lc, SourceChild) and isinstance(rc, SourceChild)
-        left = lower_bound_expr(program, lc.node_id, int_width, real_width, local_vars)
-        right = lower_bound_expr(program, rc.node_id, int_width, real_width, local_vars)
+        left = lower_bound_expr(program, lc.node_id, int_width, real_width, local_vars, optional_bindings=optional_bindings)
+        right = lower_bound_expr(program, rc.node_id, int_width, real_width, local_vars, optional_bindings=optional_bindings)
         if op == "//":
             folded = constant_fold_string_concat(left, right, "//")
             res_b = folded if folded is not None else CppBinaryOp(left=left, op=" + ", right=right)
@@ -429,7 +431,7 @@ def lower_bound_expr(
                 tag,
                 int_width,
                 real_width,
-                lambda p, nid, iw, rw, lv: lower_bound_expr(p, nid, iw, rw, lv),
+                lambda p, nid, iw, rw, lv: lower_bound_expr(p, nid, iw, rw, lv, optional_bindings=optional_bindings),
                 lower_scalar_const_value,
                 local_vars,
                 is_lhs=is_lhs,
@@ -449,6 +451,21 @@ def lower_bound_expr(
             source_scalar_str(syntax, "name") or source_scalar_str(syntax, "base_name")
         ).strip().upper()
         actuals = _extract_call_actuals(syntax)
+        if fn_name == "PRESENT":
+            if optional_bindings is None or len(actuals) != 1:
+                raise ValueError("PRESENT requires optional argument bindings")
+            arg_node = program.node(actuals[0][1])
+            ref_id = (next((rec for rec in arg_node.records if isinstance(rec, ReferenceID)), None)
+                      if isinstance(arg_node.records, tuple) else None)
+            if ref_id is None:
+                raise ValueError("PRESENT argument has no bound reference")
+            eid = program.reference(ref_id).targets.cases[0].value
+            if eid in optional_bindings.optional_value_flags:
+                return CppVariableRef(name=optional_bindings.optional_value_flags[eid])
+            if eid in optional_bindings.optional_ptr_names:
+                return CppFunctionCall(name=runtime_name("PRESENT"), args=[
+                    CppVariableRef(name=optional_bindings.optional_ptr_names[eid])], is_intrinsic=True)
+            raise ValueError("PRESENT argument is not an optional dummy")
         arr_or_el = lower_array_or_elemental_call(
             program,
             node_id,
@@ -457,7 +474,7 @@ def lower_bound_expr(
             actuals,
             int_width,
             real_width,
-            lambda p, nid, iw, rw, lv: lower_bound_expr(p, nid, iw, rw, lv),
+            lambda p, nid, iw, rw, lv: lower_bound_expr(p, nid, iw, rw, lv, optional_bindings=optional_bindings),
             local_vars,
         )
         if arr_or_el is not None:
@@ -498,7 +515,7 @@ def lower_bound_expr(
 
             value_nodes = [nid for idx, (_kw, nid) in enumerate(actuals) if idx != kind_idx]
         lowered_args = [
-            lower_bound_expr(program, nid, int_width, real_width, local_vars) for nid in value_nodes
+            lower_bound_expr(program, nid, int_width, real_width, local_vars, optional_bindings=optional_bindings) for nid in value_nodes
         ]
         arg_types = [program.expr_type(nid) for nid in value_nodes]
         res_type = program.expr_type(node_id)

@@ -6,7 +6,15 @@ from dataclasses import dataclass, field
 
 from src.abi.target import AbiTarget
 from src.hir.bound_program import BoundProgram
-from src.hir.semantic_values import NodeID
+from src.hir.semantic_values import EntityID, NodeID
+
+
+@dataclass(slots=True)
+class OptionalBindings:
+    """Names of the ABI slots used to query optional dummy presence."""
+
+    optional_value_flags: dict[EntityID, str] = field(default_factory=dict)
+    optional_ptr_names: dict[EntityID, str] = field(default_factory=dict)
 
 
 @dataclass(slots=True)

@@ -341,6 +341,17 @@ class BoundProgram:
     def expr_rank(self, node_id: NodeID) -> int:
         return self._expr_rank_map.get(node_id, 0)
 
+    def procedure_plan_for_node(self, unit_node_id: NodeID) -> ProcedurePlan | None:
+        bnode = self.node(unit_node_id)
+        if not isinstance(bnode.records, tuple):
+            return None
+        for rec_id in bnode.records:
+            if isinstance(rec_id, PlanID) and rec_id.family is PlanFamily.PROCEDURE:
+                rec = self.operation(rec_id)
+                if isinstance(rec, ProcedurePlan):
+                    return rec
+        return None
+
 
 def validate_and_seal(builder: Any) -> BoundProgram:
     """Deep-copy immutable semantic artifacts from *builder*, seal it, and return BoundProgram."""

@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+from typing import Any
 
 from src.hir.bound_program import BoundProgram, MissingBoundRecord
 from src.hir.guards import GuardArena, Proof
+from src.hir.semantic_plans import ProcedurePlan
 from src.hir.semantic_builder import BoundValidationError
 from src.hir.semantic_values import (
     CompilationID,
     EntityID,
+    GuardedValue,
     NoPlan,
     PlanFamily,
     PlanID,
@@ -124,6 +127,19 @@ def validate_bound_program(
                     program.operation(rec_id)
 
     arena = GuardArena.from_snapshot(program.guard_domain)
+    for _plan_id, plan in program.operations:
+        if not isinstance(plan, ProcedurePlan):
+            continue
+        program.entity(plan.procedure)
+        values: tuple[GuardedValue[Any], ...] = (plan.result, *plan.formal_slots, *plan.hidden_slots)
+        for value in values:
+            if (arena.satisfiable(value.missing) is not Proof.NO
+                    or arena.satisfiable(value.conflict) is not Proof.NO):
+                raise BoundValidationError(f"incomplete or conflicting procedure plan {plan.plan_id}")
+    for _plan_id, export in program.exports:
+        for prototype in export.prototypes:
+            if not isinstance(program.operation(prototype), ProcedurePlan):
+                raise BoundValidationError(f"prototype is not a procedure plan: {prototype}")
     for entity in program.entities:
         program.names_for(entity.entity_id)
         for decl in entity.declarations:

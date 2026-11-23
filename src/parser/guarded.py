@@ -171,6 +171,8 @@ class _UnitParserWorkItem:
     body_phase: SourceUnitBodyPhase
     open_construct_stack: tuple[str, ...]
     source_arm_path: tuple[SourceArmPathEntry, ...] = ()
+    unit_entry_guard: GuardID | None = None
+    unit_entry_arm_path: tuple[SourceArmPathEntry, ...] = ()
 
 
 @dataclass(slots=True)
@@ -561,6 +563,16 @@ def _parse_unit_body_dag(
     source_choice_arm_ids = retain_slots.source_choice_arm_ids
     checkpoint = work_item.continuation
     inherited_guard = work_item.guard
+    entry_guard = (
+        work_item.unit_entry_guard
+        if work_item.unit_entry_guard is not None
+        else work_item.guard
+    )
+    entry_arm_path = (
+        work_item.unit_entry_arm_path
+        if work_item.unit_entry_guard is not None
+        else work_item.source_arm_path
+    )
     if work_item.open_construct_stack != checkpoint.open_construct_stack:
         raise GuardedParseError("parser work item construct stack is inconsistent")
     choice_index = next((index for index, item in enumerate(items)
@@ -594,14 +606,24 @@ def _parse_unit_body_dag(
             raise GuardedParseError(str(error)) from error
         if parser.errors:
             raise GuardedParseError("; ".join(parser.errors))
+        retain_slots(parser, inherited_guard, work_item.source_arm_path)
+        parser._native_expression_slots = []
+        parser._native_type_selector_slots = []
+        parser._native_expression_list_slots = []
         active_closed = parser._production_closed
         trailing_units: tuple[ASTNode, ...] = ()
         if parser._production_closed and parser.peek().kind is not TokenKind.EOF:
-            trailing_units = tuple(parser.parse())
+            _set_parser_active_context(parser, entry_guard, entry_arm_path)
+            try:
+                trailing_units = tuple(parser.parse())
+            except ParseError as error:
+                raise GuardedParseError(str(error)) from error
+            if parser.errors:
+                raise GuardedParseError("; ".join(parser.errors))
+            retain_slots(parser, entry_guard, entry_arm_path)
     else:
         active_closed = False
         trailing_units = ()
-    retain_slots(parser, inherited_guard, work_item.source_arm_path)
     current_checkpoint = parser.continuation_checkpoint()
     if choice_index is None:
         return active, current_checkpoint, trailing_units
@@ -622,8 +644,10 @@ def _parse_unit_body_dag(
         completed_last, tail_checkpoint, outer_trailing = _parse_unit_body_dag(
             items[choice_index:],
             _make_unit_work_item(
-                inherited_guard, deepcopy(last_unit), current_checkpoint,
-                work_item.source_arm_path),
+                entry_guard, deepcopy(last_unit), current_checkpoint,
+                entry_arm_path,
+                unit_entry_guard=entry_guard,
+                unit_entry_arm_path=entry_arm_path),
             arena, source_path, free_format, retain_slots, dag)
         return (
             active,
@@ -682,8 +706,10 @@ def _parse_unit_body_dag(
             branch_unit, branch_checkpoint, branch_trailing = _parse_unit_body_dag(
                 alternative.items,
                 _make_unit_work_item(
-                branch_guard, deepcopy(active), current_checkpoint,
-                    branch_path),
+                    branch_guard, deepcopy(active), current_checkpoint,
+                    branch_path,
+                    unit_entry_guard=entry_guard,
+                    unit_entry_arm_path=entry_arm_path),
                 arena, source_path, free_format, retain_slots, dag)
             if branch_trailing:
                 raise GuardedParseError(
@@ -722,7 +748,9 @@ def _parse_unit_body_dag(
             common_unit, common_checkpoint, common_trailing = _parse_unit_body_dag(
                 suffix, _make_unit_work_item(
                     inherited_guard, suffix_base, branch_checkpoints[0],
-                    work_item.source_arm_path),
+                    work_item.source_arm_path,
+                    unit_entry_guard=entry_guard,
+                    unit_entry_arm_path=entry_arm_path),
                 arena, source_path, free_format, retain_slots, dag)
             added = tuple(_unit_body(common_unit)[base_count:])
             syntax_choice = GuardedSyntaxChoice(
@@ -748,7 +776,9 @@ def _parse_unit_body_dag(
             completed, _completed_checkpoint, completed_trailing = _parse_unit_body_dag(
                 suffix, _make_unit_work_item(
                     branch_guard, deepcopy(branch), branch_checkpoint,
-                    branch_path),
+                    branch_path,
+                    unit_entry_guard=entry_guard,
+                    unit_entry_arm_path=entry_arm_path),
                 arena, source_path, free_format, retain_slots, dag)
             expression_end = len(native_expression_slots)
             selector_end = len(native_type_selector_slots)
@@ -828,10 +858,15 @@ def _parse_unit_body_dag(
             branch_common_suffix = (
                 branch_deltas[branch_index][-len(common_suffix):]
                 if common_suffix else ())
-            branch_shared_contexts.append(_ast_projection_contexts(
-                (*branch_common_suffix, *branch_contains, *branch_tail),
+            shared_ctx = _ast_projection_contexts(
+                (*branch_common_suffix, *branch_contains),
                 inherited_guard, work_item.source_arm_path, arena,
-                source_choice_arm_ids))
+                source_choice_arm_ids)
+            if branch_tail:
+                shared_ctx.update(_ast_projection_contexts(
+                    branch_tail, entry_guard, entry_arm_path, arena,
+                    source_choice_arm_ids))
+            branch_shared_contexts.append(shared_ctx)
         _normalize_converged_slots(
             native_expression_slots, [ranges[0] for ranges in divergent_slot_ranges],
             branch_shared_contexts, "projected")
@@ -849,7 +884,7 @@ def _parse_unit_body_dag(
             canonical_contains = cast(tuple[ASTNode, ...], _rebind_converged_syntax(
                 canonical_contains, inherited_guard, arena, source_choice_arm_ids))
             canonical_trailing = cast(tuple[ASTNode, ...], _rebind_converged_syntax(
-                canonical_trailing, inherited_guard, arena, source_choice_arm_ids))
+                canonical_trailing, entry_guard, arena, source_choice_arm_ids))
             if hasattr(final_unit := active, "contains"):
                 final_unit.contains = list(canonical_contains)
     return final_unit, branch_checkpoints[0], canonical_trailing
@@ -1094,6 +1129,9 @@ def _ast_sequences_equal(
 def _make_unit_work_item(guard: GuardID, unit: ParserUnitNode,
                          continuation: ParserContinuation,
                          source_arm_path: tuple[SourceArmPathEntry, ...] = (),
+                         *,
+                         unit_entry_guard: GuardID | None = None,
+                         unit_entry_arm_path: tuple[SourceArmPathEntry, ...] = (),
                          ) -> _UnitParserWorkItem:
     body = getattr(unit, "body", ())
     last = body[-1] if isinstance(body, list) and body else None
@@ -1110,7 +1148,9 @@ def _make_unit_work_item(guard: GuardID, unit: ParserUnitNode,
     else:
         phase = SourceUnitBodyPhase.EXECUTION
     return _UnitParserWorkItem(guard, continuation, unit, phase,
-                               continuation.open_construct_stack, source_arm_path)
+                               continuation.open_construct_stack, source_arm_path,
+                               unit_entry_guard=unit_entry_guard,
+                               unit_entry_arm_path=unit_entry_arm_path)
 
 
 def _arm_diagnostic(error: GuardedParseError, items: tuple[object, ...],

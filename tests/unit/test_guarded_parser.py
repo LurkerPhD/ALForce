@@ -2324,6 +2324,6 @@ def test_context_divergent_unit_resets_guard_for_trailing_units_with_same_macro(
         assert len(res["units"]) == 2
         for unit in res["units"]:
             assert any(
-                isinstance(stmt, dict) and stmt.get("__type__") == "GuardedSyntaxChoice"
+                isinstance(stmt, dict) and "choice_key" in stmt
                 for stmt in unit["body"]
             ), (label, unit)

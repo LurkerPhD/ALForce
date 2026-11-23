@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from typing import Any
+
+from src.abi.target import DEFAULT_TARGET
 from src.hir.guards import GuardArena, Proof
 from src.hir.semantic_builder import (
     CellKey,
@@ -16,7 +19,10 @@ from src.hir.semantic_builder import (
 )
 from src.hir.semantic_values import (
     CoverageEvidenceKind,
+    IntrinsicCategory,
+    IntrinsicTypeExpr,
     EntityID,
+    GuardID,
     GuardedCase,
     NodeID,
     OperationID,
@@ -27,6 +33,19 @@ from src.hir.semantic_values import (
 from src.hir.semantic_plans import (
     AccessKind,
     AccessPlan,
+    FormalSlot,
+    HiddenSlot,
+    HiddenSlotKind,
+    LinkageKind,
+    NoHiddenSource,
+    NoResult,
+    PassingKind,
+    PresenceRule,
+    ProcedurePlan,
+    ResultKind,
+    ResultProtocol,
+    ProcedureResult,
+    ShapeForm,
     DimensionPlan,
     IOControl,
     IOControlKind,
@@ -108,7 +127,7 @@ class OperationPlanPass(Pass):
     description = "Build AccessPlan and IOPlan records from solved BoundReferences"
     input_type = dict
     output_type = dict
-    requires = {"semantic_builder", "solved_program"}
+    requires = {"semantic_builder", "solved_program", "abi_target"}
     produces = {
         "operation_plan_index",
         "call_plan_store",
@@ -165,7 +184,9 @@ class OperationPlanPass(Pass):
             desc_gv = make_guarded_value(
                 arena,
                 ref.guard,
-                (GuardedCase(ref.guard, False, (ref.origin,)),),
+                (GuardedCase(ref.guard, any(
+                    any(form.value is ShapeForm.ASSUMED_SHAPE for form in shape.form.cases)
+                    for shape in shape_specs), (ref.origin,)),),
                 kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
                 input_ids=(plan_id,),
             )
@@ -210,6 +231,109 @@ class OperationPlanPass(Pass):
             )
             builder.add_operation(plan_id, plan)
             op_index[plan_id] = plan
+
+        for unit in builder.units():
+            if unit.unit_kind not in ("Subroutine", "Function") or unit.proc_entity_id is None:
+                continue
+            unit_guard = builder.node_guard(unit.unit_node_id)
+            origin = builder.source_node(unit.unit_node_id).origin
+            proc_id = PlanID(OperationID(unit.unit_node_id, OperationKind.PROCEDURE, 0),
+                             PlanFamily.PROCEDURE)
+
+            def guarded(domain: GuardID, cases: Any) -> Any:
+                return make_guarded_value(arena, domain, tuple(cases),
+                                          kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                                          input_ids=(proc_id,))
+
+            formal_slots = []
+            presence_slots = []
+            char_slots = []
+            for position, name in enumerate(unit.dummy_names):
+                arms = decls_by_key.get((unit.unit_scope, name), ())
+                if not arms:
+                    continue
+                eid = arms[0].entity_id
+                decls = builder.bound_declarations(eid)
+                if not decls:
+                    continue
+                decl = decls[0]
+                slot_cases = []
+                optional_cases = []
+                char_cases = []
+                for role_case in decl.role.cases:
+                    for shape_case in decl.shape.cases:
+                        active = arena.and_(role_case.guard, shape_case.guard, unit_guard)
+                        if arena.satisfiable(active) is Proof.NO:
+                            continue
+                        role = role_case.value
+                        descriptor = (isinstance(shape_case.value, ShapeSpec) and any(
+                            form.value is ShapeForm.ASSUMED_SHAPE for form in shape_case.value.form.cases))
+                        passing = (PassingKind.BY_VALUE if role.value else
+                                   PassingKind.DESCRIPTOR if descriptor else PassingKind.BY_REFERENCE)
+                        slot = FormalSlot(eid, position, passing, role.intent, role.optional,
+                                          role.value, PresenceRule.OPTIONAL_PRESENCE if role.optional
+                                          else PresenceRule.REQUIRED, decl.type, ())
+                        slot_cases.append(GuardedCase(active, slot, (origin,)))
+                        if role.optional and role.value:
+                            optional_cases.append(GuardedCase(active, HiddenSlot(
+                                HiddenSlotKind.OPTIONAL_PRESENCE, position, decl.type,
+                                unit.dummy_node_ids[position]), (origin,)))
+                        for type_case in decl.type.cases:
+                            g = arena.and_(active, type_case.guard)
+                            if (arena.satisfiable(g) is not Proof.NO
+                                    and isinstance(type_case.value, IntrinsicTypeExpr)
+                                    and type_case.value.category is IntrinsicCategory.CHARACTER):
+                                char_cases.append(GuardedCase(g, HiddenSlot(
+                                    HiddenSlotKind.CHARACTER_LENGTH, position, decl.type,
+                                    unit.dummy_node_ids[position]), (origin,)))
+                formal_slots.append(guarded(unit_guard, slot_cases))
+                if optional_cases:
+                    presence_slots.append(guarded(arena.or_(*(c.guard for c in optional_cases)), optional_cases))
+                if char_cases:
+                    char_slots.append(guarded(arena.or_(*(c.guard for c in char_cases)), char_cases))
+
+            result_cases: list[GuardedCase[ProcedureResult]] = []
+            result_hidden = []
+            if unit.unit_kind == "Subroutine":
+                result_cases.append(GuardedCase(unit_guard, NoResult(), (origin,)))
+            else:
+                arms = decls_by_key.get((unit.unit_scope, unit.result_name), ())
+                if arms and builder.bound_declarations(arms[0].entity_id):
+                    eid = arms[0].entity_id
+                    decl = builder.bound_declarations(eid)[0]
+                    signatures = set()
+                    for type_case in decl.type.cases:
+                        for shape_case in decl.shape.cases:
+                            g = arena.and_(type_case.guard, shape_case.guard, unit_guard)
+                            if arena.satisfiable(g) is Proof.NO:
+                                continue
+                            typ = type_case.value
+                            kind = (ResultKind.ARRAY_BUFFER if isinstance(shape_case.value, ShapeSpec)
+                                    else ResultKind.CHARACTER_BUFFER if isinstance(typ, IntrinsicTypeExpr)
+                                    and typ.category is IntrinsicCategory.CHARACTER else ResultKind.VALUE)
+                            signatures.add((kind, typ if kind is ResultKind.VALUE else None))
+                            hidden: tuple[HiddenSlot, ...] = ()
+                            if kind is not ResultKind.VALUE:
+                                slot_kind = (HiddenSlotKind.ARRAY_RESULT if kind is ResultKind.ARRAY_BUFFER
+                                             else HiddenSlotKind.CHARACTER_LENGTH)
+                                hidden = (HiddenSlot(slot_kind, 0, decl.type, NoHiddenSource()),)
+                                result_hidden.append(GuardedCase(g, hidden[0], (origin,)))
+                            result_cases.append(GuardedCase(g, ResultProtocol(kind, eid, decl.type, hidden), (origin,)))
+                    if len(signatures) > 1:
+                        err = builder.mark_unsupported(CellKey(unit.unit_node_id, "R4", "result_abi"),
+                                                       "R4", "function result ABI varies by guard",
+                                                       unit.unit_node_id).error
+                        dc.error("E_UNSUP", str(err))
+            hidden_slots = []
+            if result_hidden:
+                hidden_slots.append(guarded(arena.or_(*(c.guard for c in result_hidden)), result_hidden))
+            hidden_slots.extend(presence_slots)
+            hidden_slots.extend(char_slots)
+            proc_plan = ProcedurePlan(proc_id, unit.proc_entity_id, unit.unit_scope, unit_guard, (),
+                                 tuple(formal_slots), tuple(hidden_slots), (), guarded(unit_guard, result_cases),
+                                 LinkageKind.FORTRAN_ABI, (ctx.abi_target or DEFAULT_TARGET).mangle(unit.name))
+            builder.add_operation(proc_id, proc_plan)
+            builder.associate_node_record(unit.unit_node_id, proc_id)
 
         for unit in builder.units():
             unit_node = builder.source_node(unit.unit_node_id)

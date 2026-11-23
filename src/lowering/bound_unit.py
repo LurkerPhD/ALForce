@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
+from src.abi.calling import param_void_ptr_name
+from src.cpp_ir.emitter import emit_fwd_decl
 from src.cpp_ir.cpp_types import CppFundamentalType
 from src.cpp_ir.nodes import (
     CppExternBlock,
@@ -19,6 +23,7 @@ from src.hir.source_model import (
     SourceUnitBodySyntax,
 )
 from src.lowering.bound_context import EmissionContext
+from src.lowering.bound_proc import lower_bound_procedure
 from src.lowering.bound_stmt import (
     BoundLoweringState,
     lower_bound_body_item,
@@ -43,11 +48,16 @@ def lower_bound_program(
     for file_id, root_ids in by_file.items():
         source_path = program.source_path(file_id)
         functions: list[CppFunction] = []
-        emitted_entities: set[EntityID] = set()
         for root_id in root_ids:
+            emitted_entities: set[EntityID] = set()
             bnode = program.node(root_id)
             emit_ctx.emitted_nodes.add(root_id)
             emit_ctx.node_position = root_id
+            proc = program.procedure_plan_for_node(root_id)
+            if proc is not None:
+                functions.append(lower_bound_procedure(program, arena, root_id, proc,
+                                                       int_width, real_width, source_path))
+                continue
             unit_syntax = bnode.syntax.source
             unit_name = source_scalar_str(unit_syntax, "name", "main").lower()
             spec_stmts: list[CppStatement] = []
@@ -103,13 +113,13 @@ def lower_bound_program(
             )
         tu = CppTranslationUnit(
             source_path=source_path,
-            header_name="",
+            header_name=f"{Path(source_path).stem}.h" if any(not fn.is_program for fn in functions) else "",
             includes=[],
             cpp_includes=[],
             extern_c_blocks=[CppExternBlock(functions=functions)],
             global_vars=[],
             common_blocks=[],
-            forward_decls=[],
+            forward_decls=[emit_fwd_decl(fn, param_void_ptr_name) for fn in functions if not fn.is_program],
             constructor_functions=[],
             struct_defs=[],
         )

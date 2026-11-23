@@ -14,6 +14,7 @@ from src.hir.semantic_plans import (
 )
 from src.hir.semantic_values import (
     CoverageEvidenceKind,
+    EntityKind,
     ExplicitCharacterLength,
     ExplicitKind,
     GuardedCase,
@@ -52,8 +53,10 @@ def _scalar_size_bytes(texpr: IntrinsicTypeExpr, int_w: int, real_w: int) -> int
 def _shape_element_count(shape: ShapeSpec) -> int:
     total = 1
     for dim in shape.dimensions:
-        lb = dim.lower_value.cases[0].value if dim.lower_value.cases else 1
-        ub = dim.upper_value.cases[0].value if dim.upper_value.cases else 0
+        if not dim.lower_value.cases or not dim.upper_value.cases:
+            return 0
+        lb = dim.lower_value.cases[0].value
+        ub = dim.upper_value.cases[0].value
         total *= max(0, ub - lb + 1)
     return total
 
@@ -81,6 +84,8 @@ class StorageLifecyclePlanPass(Pass):
 
         for entity in builder.entities():
             eid = entity.entity_id
+            if eid.kind is EntityKind.PROCEDURE:
+                continue
             decls = entity.declarations
             if not decls:
                 continue
@@ -142,6 +147,8 @@ class StorageLifecyclePlanPass(Pass):
                     alignment=align_gv,
                 )
             )
+            if any(c.value.dummy for c in bdecl.role.cases):
+                continue
             storage_id = StorageID(
                 owner=bdecl.owner,
                 kind=StorageKind.LOCAL,

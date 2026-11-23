@@ -311,6 +311,7 @@ def lower_array_ref_or_call(
                     lo=lo_e,
                     hi=hi_e,
                     indices=idx_exprs,
+                    fortran_style_indices=True,
                 )
 
         const_sub = program.expr_constant(node_id)
@@ -720,6 +721,8 @@ def lower_array_or_elemental_call(
     local_vars: Mapping[str, str] | None = None,
 ) -> CppExpression | None:
     """Lower array-transform/reduction/inquiry calls and array-argument elemental calls."""
+    if fn_name in ("LEN", "PRESENT"):
+        return None
     res_type = program.expr_type(node_id)
     res_kw = explicit_kind_width(res_type)
     res_rank = program.expr_rank(node_id)

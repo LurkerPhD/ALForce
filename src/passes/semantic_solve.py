@@ -38,6 +38,7 @@ from src.hir.semantic_plans import (
     StorageBinding,
 )
 from src.hir.semantic_values import (
+    AssumedCharacterLength,
     BoundReference,
     ConstArrayValue,
     CoverageEvidenceKind,
@@ -141,7 +142,7 @@ class SemanticSolvePass(Pass):
         for (scope_id, name), raw_arms in raw_decls_by_key.items():
             param_arms = [a for a in raw_arms if a.var_type == "PARAMETER"]
             dim_arms = [a for a in raw_arms if a.var_type == "DIMENSION"]
-            type_arms = [a for a in raw_arms if a.var_type not in ("PARAMETER", "DIMENSION")]
+            type_arms = [a for a in raw_arms if a.var_type not in ("PARAMETER", "DIMENSION") and not a.is_attr_only]
 
             eid_d = raw_arms[0].entity_id
             all_dim_arms = [a for a in raw_arms if a.dim_specs]
@@ -260,10 +261,66 @@ class SemanticSolvePass(Pass):
                 else:
                     builder.replace_decl_arms(scope_id, name, type_arms)
 
+        # Attribute-only declarations refine typed arms over their guard intersection.
+        for (scope_id, name), original in raw_decls_by_key.items():
+            attrs = [arm for arm in original if arm.is_attr_only]
+            if not attrs:
+                continue
+            typed = list(builder.scope_decls_by_key().get((scope_id, name), ()))
+            typed = [arm for arm in typed if not arm.is_attr_only]
+            covered = arena.or_(*(arm.guard for arm in typed)) if typed else arena.false()
+            for attr in attrs:
+                if arena.implies(attr.guard, covered) is not Proof.YES:
+                    dc.error("E_UNBOUND", f"attributes of '{name}' have no type covering their guard")
+                    continue
+                refined: list[CollectedDeclArm] = []
+                for arm in typed:
+                    inter = arena.and_(arm.guard, attr.guard)
+                    rest = arena.and_(arm.guard, arena.not_(attr.guard))
+                    if arena.satisfiable(rest) is not Proof.NO:
+                        refined.append(replace(arm, guard=rest))
+                    if arena.satisfiable(inter) is not Proof.NO:
+                        if arm.intent and attr.intent and arm.intent != attr.intent:
+                            dc.error("E_CONFLICT", f"conflicting INTENT declarations for '{name}'")
+                        refined.append(replace(
+                            arm, guard=inter, intent=attr.intent or arm.intent,
+                            is_optional=arm.is_optional or attr.is_optional,
+                            is_value=arm.is_value or attr.is_value))
+                typed = refined
+            builder.replace_decl_arms(scope_id, name, typed)
+
         decls_by_key = builder.scope_decls_by_key()
+        units_by_scope = {unit.unit_scope: unit for unit in builder.units()}
+        for unit in builder.units():
+            names = list(unit.dummy_names)
+            if unit.unit_kind == "Function" and unit.result_name:
+                names.append(unit.result_name)
+            for name in names:
+                arms = decls_by_key.get((unit.unit_scope, name), ())
+                covered = arena.or_(*(arm.guard for arm in arms)) if arms else arena.false()
+                if arena.implies(builder.node_guard(unit.unit_node_id), covered) is not Proof.YES:
+                    dc.error("E_UNBOUND", f"dummy or result '{name}' has no type covering its unit")
+            if unit.unit_kind == "Function" and unit.prefix_return_type:
+                result_arms = decls_by_key.get((unit.unit_scope, unit.result_name), ())
+                for i, first in enumerate(result_arms):
+                    for second in result_arms[i + 1:]:
+                        if (first.is_from_function_header != second.is_from_function_header
+                                and arena.satisfiable(arena.and_(first.guard, second.guard)) is not Proof.NO):
+                            dc.error("E_CONFLICT", f"duplicate result type declaration for '{unit.result_name}'")
         for (_scope_id, _name), check_arms in decls_by_key.items():
+            unit = units_by_scope.get(_scope_id)
+            is_dummy = unit is not None and _name in unit.dummy_names
+            is_result = unit is not None and unit.unit_kind == "Function" and _name == unit.result_name
             for check_arm in check_arms:
-                if check_arm.char_len_is_assumed and not check_arm.is_parameter:
+                if not is_dummy and (check_arm.intent or check_arm.is_optional or check_arm.is_value):
+                    dc.error("E_CONFLICT", f"dummy-only attributes on non-dummy '{_name}'")
+                if check_arm.is_value and check_arm.intent.upper() in ("OUT", "INOUT"):
+                    dc.error("E_CONFLICT", f"VALUE conflicts with INTENT({check_arm.intent}) for '{_name}'")
+                if check_arm.is_value and any(
+                        dim.form_hint in ("assumed_size", "assumed_shape", "deferred")
+                        for dim in check_arm.dim_specs):
+                    dc.error("E_CONFLICT", f"VALUE conflicts with assumed shape for '{_name}'")
+                if check_arm.char_len_is_assumed and not (check_arm.is_parameter or is_dummy or is_result):
                     cell_al = builder.mark_unsupported(
                         CellKey(check_arm.decl_node_id, "R3", "assumed_char_len"),
                         "R3",
@@ -379,7 +436,9 @@ class SemanticSolvePass(Pass):
             bsc: int | str | None,
             arm: CollectedDeclArm,
             active_g: GuardID,
-        ) -> list[tuple[GuardID, int, tuple[OriginID, ...]]]:
+        ) -> list[tuple[GuardID, int | None, tuple[OriginID, ...]]]:
+            unit = units_by_scope.get(arm.scope_id)
+            is_dummy = unit is not None and arm.var_name in unit.dummy_names
             if bnode is not None:
                 tcases = evaluator.infer_expr_type_under_guard(bnode, arm.scope_id, active_g)
                 for _tg, tt, _tp in tcases:
@@ -392,13 +451,16 @@ class SemanticSolvePass(Pass):
                         )
                         return []
                 vals = evaluator.eval_const_under_guard(bnode, arm.scope_id, active_g)
-                int_vals = [
+                int_vals: list[tuple[GuardID, int | None, tuple[OriginID, ...]]] = [
                     (vg, vv, vp)
                     for vg, vv, vp in vals
                     if isinstance(vv, int) and not isinstance(vv, bool)
                 ]
                 cov = arena.or_(*(vg for vg, _vv, _vp in int_vals)) if int_vals else arena.false()
                 if arena.implies(active_g, cov) is not Proof.YES:
+                    if is_dummy and tcases:
+                        remaining = arena.and_(active_g, arena.not_(cov))
+                        return [*int_vals, (remaining, None, (arm.origin,))]
                     _emit_unsup(
                         CellKey(bnode, "R3", "dim_bound"),
                         "R3",
@@ -415,8 +477,10 @@ class SemanticSolvePass(Pass):
                     nk = evaluator.named_kind_cases(low_b, arm.scope_id, active_g)
                     cov = arena.or_(*(vg for vg, _vv, _vp in nk)) if nk else arena.false()
                     if arena.implies(active_g, cov) is Proof.YES:
-                        return nk
+                        return [(g, value, provenance) for g, value, provenance in nk]
                 if (arm.scope_id, low_b) in decls_by_key:
+                    if is_dummy:
+                        return [(active_g, None, (arm.origin,))]
                     _emit_unsup(
                         CellKey(arm.decl_node_id, "R3", "dim_bound"),
                         "R3",
@@ -454,24 +518,39 @@ class SemanticSolvePass(Pass):
                 if not arm.dim_specs:
                     shape_cases.append(GuardedCase(arm.guard, NoShape(), (arm.origin,)))
                     continue
+                unit = units_by_scope.get(arm.scope_id)
+                if (any(dim.form_hint in ("assumed_shape", "deferred", "assumed_size")
+                        for dim in arm.dim_specs)
+                        and (unit is None or arm.var_name not in unit.dummy_names)):
+                    _emit_unsup(CellKey(arm.decl_node_id, "R3", "shape_form"), "R3",
+                                f"assumed shape requires a dummy argument: '{var_name}'",
+                                arm.decl_node_id)
+                    continue
                 dim_combos: list[
                     tuple[
                         GuardID,
-                        tuple[tuple[NodeID | None, NodeID | None, int, int], ...],
+                        tuple[tuple[NodeID | None, NodeID | None, int | None, int | None], ...],
                         tuple[OriginID, ...],
                     ]
                 ] = [(arm.guard, (), (arm.origin,))]
                 failed_arm = False
                 for dspec in arm.dim_specs:
-                    lbs = _eval_dim_bound_cases(dspec.lower_node, dspec.lower_scalar, arm, arm.guard)
-                    ubs = _eval_dim_bound_cases(dspec.upper_node, dspec.upper_scalar, arm, arm.guard)
+                    lower_scalar = dspec.lower_scalar
+                    if dspec.form_hint in ("assumed_shape", "deferred", "assumed_size") and dspec.lower_node is None and lower_scalar is None:
+                        lower_scalar = 1
+                    lbs = _eval_dim_bound_cases(dspec.lower_node, lower_scalar, arm, arm.guard)
+                    ubs: list[tuple[GuardID, int | None, tuple[OriginID, ...]]]
+                    if dspec.form_hint in ("assumed_shape", "deferred", "assumed_size"):
+                        ubs = [(arm.guard, None, (arm.origin,))]
+                    else:
+                        ubs = _eval_dim_bound_cases(dspec.upper_node, dspec.upper_scalar, arm, arm.guard)
                     if not lbs or not ubs:
                         failed_arm = True
                         break
                     nxt_combos: list[
                         tuple[
                             GuardID,
-                            tuple[tuple[NodeID | None, NodeID | None, int, int], ...],
+                            tuple[tuple[NodeID | None, NodeID | None, int | None, int | None], ...],
                             tuple[OriginID, ...],
                         ]
                     ] = []
@@ -497,18 +576,22 @@ class SemanticSolvePass(Pass):
                                 lower_expression=BoundExpression(lnode) if lnode is not None else NoBoundExpression(),
                                 upper_expression=BoundExpression(unode) if unode is not None else NoBoundExpression(),
                                 lower_value=make_guarded_value(
-                                    arena, cg, (GuardedCase(cg, lv, cp),),
+                                    arena, cg, (GuardedCase(cg, lv, cp),) if lv is not None else (),
                                     kind=CoverageEvidenceKind.SCOPE_RESOLUTION, input_ids=(eid,),
                                 ),
                                 upper_value=make_guarded_value(
-                                    arena, cg, (GuardedCase(cg, uv, cp),),
+                                    arena, cg, (GuardedCase(cg, uv, cp),) if uv is not None else (),
                                     kind=CoverageEvidenceKind.SCOPE_RESOLUTION, input_ids=(eid,),
                                 ),
                             )
                         )
+                    hints = {dim.form_hint for dim in arm.dim_specs}
+                    shape_form = (ShapeForm.ASSUMED_SIZE if "assumed_size" in hints else
+                                  ShapeForm.ASSUMED_SHAPE if hints & {"assumed_shape", "deferred"} else
+                                  ShapeForm.EXPLICIT_SHAPE)
                     spec = ShapeSpec(
                         form=make_guarded_value(
-                            arena, cg, (GuardedCase(cg, ShapeForm.EXPLICIT_SHAPE, cp),),
+                            arena, cg, (GuardedCase(cg, shape_form, cp),),
                             kind=CoverageEvidenceKind.SCOPE_RESOLUTION, input_ids=(eid,),
                         ),
                         rank=make_guarded_value(
@@ -660,6 +743,9 @@ class SemanticSolvePass(Pass):
             if not arms:
                 continue
             eid = arms[0].entity_id
+            unit = units_by_scope.get(scope_id)
+            is_dummy = unit is not None and var_name in unit.dummy_names
+            is_result = unit is not None and unit.unit_kind == "Function" and var_name == unit.result_name
             type_cases: list[GuardedCase[TypeExpr]] = []
             role_cases: list[GuardedCase[Role]] = []
             init_cases: list[GuardedCase[Initializer | NoInitializer]] = []
@@ -673,12 +759,12 @@ class SemanticSolvePass(Pass):
                     entity_kind=EntityKind.DATA,
                     parameter=arm.is_parameter,
                     statement_function=False,
-                    dummy=False,
-                    result=False,
+                    dummy=is_dummy,
+                    result=is_result,
                     component=False,
-                    optional=False,
-                    value=False,
-                    intent=IntentMode.UNSPECIFIED,
+                    optional=arm.is_optional,
+                    value=arm.is_value,
+                    intent=IntentMode(arm.intent.lower()) if arm.intent else IntentMode.UNSPECIFIED,
                     allocatable=False,
                     pointer=False,
                     target=False,
@@ -699,7 +785,7 @@ class SemanticSolvePass(Pass):
                 init_cases.append(GuardedCase(arm.guard, init_val, (arm.origin,)))
                 storage_val: StorageBinding = (
                     NoStorage()
-                    if arm.is_parameter
+                    if arm.is_parameter or is_dummy
                     else StorageID(scope_id, StorageKind.LOCAL, eid.declaration_node)
                 )
                 storage_cases.append(GuardedCase(arm.guard, storage_val, (arm.origin,)))
@@ -783,7 +869,11 @@ class SemanticSolvePass(Pass):
                 else:
                     kind_cases.append((arm.guard, None, (arm.origin,)))
 
-                if cat is IntrinsicCategory.CHARACTER:
+                if cat is IntrinsicCategory.CHARACTER and arm.char_len_is_assumed and (is_dummy or is_result):
+                    for kg, k_val, kp in kind_cases:
+                        typ = replace(make_intrinsic_type(cat, k_val), character_length=AssumedCharacterLength())
+                        type_cases.append(GuardedCase(kg, typ, kp))
+                elif cat is IntrinsicCategory.CHARACTER:
                     len_cases = evaluator.resolve_arm_char_len_cases(arm, scope_id, arm.guard)
                     covered_l = arena.or_(*(lg for lg, _lv, _lp in len_cases)) if len_cases else arena.false()
                     if arena.implies(arm.guard, covered_l) is not Proof.YES:
@@ -881,6 +971,16 @@ class SemanticSolvePass(Pass):
                         guard=inter_p,
                         node_id=ref.node_id,
                     )
+            if ref.is_write:
+                in_guards = [arm.guard for arm in arms if arm.intent.upper() == "IN"]
+                if in_guards:
+                    overlap = arena.and_(ref.guard, arena.or_(*in_guards))
+                    if arena.satisfiable(overlap) is not Proof.NO:
+                        _emit_conf(
+                            CellKey(ref.node_id, "R4", "intent_in_write"),
+                            "E_CONFLICT", f"cannot assign to INTENT(IN) dummy '{ref.name}'",
+                            subject=eid, guard=overlap, node_id=ref.node_id,
+                        )
 
             target_gv = make_guarded_value(
                 arena,
@@ -1192,6 +1292,19 @@ class SemanticSolvePass(Pass):
                 return _solve_array_subscript(node, node_id, scope_id, guard, sub_items, local_types)
 
             fn_name = raw_fn.upper()
+            if fn_name == "PRESENT":
+                arg_node = builder.source_node(actuals[0][1]) if len(actuals) == 1 else None
+                arg_path = tuple(str(part) for part in arg_node.node_id.structural_path) if arg_node is not None else ()
+                name = source_scalar_str(arg_node, "name").lower() if arg_node is not None else ""
+                arg_arms = decls_by_key.get((scope_id, name), ())
+                optional_guards = [arm.guard for arm in arg_arms if arm.is_optional]
+                covered = arena.or_(*optional_guards) if optional_guards else arena.false()
+                unit = units_by_scope.get(scope_id)
+                if (len(arg_path) < 2 or arg_path[1] != "Identifier" or unit is None
+                        or name not in unit.dummy_names or arena.implies(guard, covered) is not Proof.YES):
+                    _emit_conf(CellKey(node_id, "R4", "present_argument"), "E_CONFLICT",
+                               "PRESENT requires an OPTIONAL dummy argument", node_id=node_id)
+                    return None
             arg_facts: list[tuple[str | None, NodeID, IntrinsicTypeExpr, int]] = []
             for kw, aid in actuals:
                 af = solve_expr_fact(aid, scope_id, local_types)
@@ -1438,7 +1551,7 @@ class SemanticSolvePass(Pass):
                     return None
 
             res_rank = 0
-            if fn_name in ("SIZE", "RANK", "DOT_PRODUCT"):
+            if fn_name in ("SIZE", "RANK", "DOT_PRODUCT", "LEN", "PRESENT"):
                 res_rank = 0
             elif fn_name in ("SHAPE", "PACK"):
                 res_rank = 1
@@ -1501,7 +1614,11 @@ class SemanticSolvePass(Pass):
             const_val: CONST_VALUE | None = None
             if fn_name == "RANK" and actuals:
                 const_val = arg_map_r[actuals[0][1]]
-            elif res_rank == 0 and fn_name not in _NON_FOLDED_ARRAY_INTRINSICS:
+            elif (res_rank == 0 and fn_name != "PRESENT"
+                  and fn_name not in _NON_FOLDED_ARRAY_INTRINSICS
+                  and not (fn_name == "LEN" and any(
+                      isinstance(t.character_length, AssumedCharacterLength)
+                      for _kw, _id, t, _rank in arg_facts))):
                 const_cases = evaluator.eval_const_under_guard(node_id, scope_id, guard)
                 const_val = unique_const_if_covered(arena, guard, const_cases)
                 if (
@@ -2017,6 +2134,20 @@ class SemanticSolvePass(Pass):
 
         for arms in decls_by_key.values():
             for arm in arms:
+                unit = units_by_scope.get(arm.scope_id)
+                if unit is not None and arm.var_name in unit.dummy_names:
+                    for dim in arm.dim_specs:
+                        for bound in (dim.lower_node, dim.upper_node):
+                            if bound is None:
+                                continue
+                            fact = solve_expr_fact(bound, arm.scope_id)
+                            if fact is not None and (fact[0].category is not IntrinsicCategory.INTEGER
+                                                     or fact[1] != 0):
+                                _emit_conf(
+                                    CellKey(bound, "R3", "dim_bound_rank"), "E_TYPE",
+                                    f"array dimension bound for '{arm.var_name}' must be scalar INTEGER",
+                                    node_id=bound,
+                                )
                 if not arm.is_parameter and arm.initializer_node is not None:
                     solve_expr_type(arm.initializer_node, arm.scope_id)
 
@@ -2027,6 +2158,10 @@ class SemanticSolvePass(Pass):
                 if phase not in (SourceUnitBodyPhase.EXECUTION, SourceUnitBodyPhase.GUARDED):
                     continue
                 solve_stmt_node(unit.unit_scope, child_id, seen_stmts)
+
+        for unit in builder.units():
+            if unit.proc_entity_id is not None:
+                builder.add_entity(BoundEntity(entity_id=unit.proc_entity_id, declarations=()))
 
         for domain_name in ("entities", "references", "types", "values"):
             builder.freeze_domain(domain_name, stage_name="semantic-solve", completed_pass=self.name)

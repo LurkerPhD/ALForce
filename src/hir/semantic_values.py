@@ -64,6 +64,7 @@ class ScopeKind(Enum):
 
 
 class OperationKind(Enum):
+    PROCEDURE = "procedure"
     CALL = "call"
     ASSIGNMENT = "assignment"
     EXPRESSION = "expression"

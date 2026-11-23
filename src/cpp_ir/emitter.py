@@ -35,7 +35,7 @@ from src.cpp_ir.nodes import (
     CppWhereStmt, CppForallStmt, CppCommonBlock,
 )
 from src.cpp_ir.expressions import (CppLiteral, CppVariableRef, CppExpression,
-                                    CppArrayRef, CppFortranArrayRef)
+                                    CppArrayRef, CppFortranArrayRef, CppTemplateInstantiation)
 from src.abi.names import default_int_type_name
 from src.abi.mangle import compiler_header_macros, safe_ident
 from src.abi.target import DEFAULT_TARGET
@@ -493,7 +493,9 @@ def _emit_scalar_var_decl(stmt: CppVarDecl, prefix: str, cpp_type_str: str,
         # CppLiteral whose value is ``"{0}"`` (raw ``init="{0}"`` strings
         # auto-convert to CppLiteral in __post_init__).  Test the value
         # directly, never the rendered text.
-        if is_string and isinstance(stmt.init_expr, CppLiteral) \
+        if stmt.init_direct and isinstance(stmt.init_expr, CppTemplateInstantiation):
+            init = "(" + ", ".join(arg.render(emit_type) for arg in stmt.init_expr.ctor_args) + ")"
+        elif is_string and isinstance(stmt.init_expr, CppLiteral) \
                 and stmt.init_expr.value == "{0}":
             init = ""  # CppStringType cannot be zero-initialized with {0}
         else:

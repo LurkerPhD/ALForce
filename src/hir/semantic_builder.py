@@ -23,6 +23,7 @@ from src.hir.semantic_plans import (
     IOPlan,
     LifecyclePlan,
     NamePlan,
+    ProcedurePlan,
     StoragePlan,
     TypeLayout,
 )
@@ -56,10 +57,12 @@ from src.hir.source_model import (
     SourceChild,
     SourceConditionalArmEvent,
     SourceConditionalEndEvent,
+    SourceDummyArgument,
     SourceFieldValueChoice,
     SourceMacroDefineEvent,
     SourceMacroEnvironmentEvent,
     SourceMacroUndefEvent,
+    SourceMappingEntry,
     SourceMappingValue,
     SourceNameSyntax,
     SourceNode,
@@ -565,7 +568,9 @@ def source_decl_dimensions(
         if len(parts) == 1:
             fb0 = fb_parts[0] if len(fb_parts) == 1 else None
             u_node, u_scalar, hint = _decode_dim_bound_slot(parts[0], fb0)
-            if hint != "explicit":
+            if hint == "assumed_size":
+                specs.append(SourceDimSpec(lower_scalar=1, form_hint="assumed_size"))
+            elif hint != "explicit":
                 specs.append(SourceDimSpec(form_hint=hint))
             else:
                 specs.append(
@@ -579,16 +584,36 @@ def source_decl_dimensions(
             continue
         if len(parts) == 2:
             p0, p1 = parts[0], parts[1]
+            fb0 = fb_parts[0] if len(fb_parts) == 2 else None
+            fb1 = fb_parts[1] if len(fb_parts) == 2 else None
             if isinstance(p1, NoSourceValue) or (
                 isinstance(p1, SourceScalarValue) and p1.value == ":"
             ):
-                specs.append(SourceDimSpec(form_hint="deferred"))
+                l_node, l_scalar, l_hint = _decode_dim_bound_slot(p0, fb0)
+                if l_hint == "explicit":
+                    specs.append(
+                        SourceDimSpec(
+                            lower_node=l_node,
+                            lower_scalar=l_scalar,
+                            form_hint="assumed_shape",
+                        )
+                    )
+                else:
+                    specs.append(SourceDimSpec(form_hint=l_hint))
                 continue
             if isinstance(p1, SourceScalarValue) and p1.value == "*":
-                specs.append(SourceDimSpec(form_hint="assumed_size"))
+                l_node, l_scalar, l_hint = _decode_dim_bound_slot(p0, fb0)
+                if l_hint == "explicit":
+                    specs.append(
+                        SourceDimSpec(
+                            lower_node=l_node,
+                            lower_scalar=l_scalar,
+                            form_hint="assumed_size",
+                        )
+                    )
+                else:
+                    specs.append(SourceDimSpec(form_hint=l_hint))
                 continue
-            fb0 = fb_parts[0] if len(fb_parts) == 2 else None
-            fb1 = fb_parts[1] if len(fb_parts) == 2 else None
             l_node, l_scalar, l_hint = _decode_dim_bound_slot(p0, fb0)
             u_node, u_scalar, u_hint = _decode_dim_bound_slot(p1, fb1)
             if l_hint != "explicit":
@@ -757,6 +782,40 @@ def make_guarded_value(
     )
 
 
+def source_dummy_arguments(
+    unit_node: SourceNode,
+) -> tuple[tuple[tuple[NodeID, str], ...], bool, bool]:
+    """Decode procedure header dummy arguments from SourceDummyArgument items."""
+    dummies: list[tuple[NodeID, str]] = []
+    has_alt_return = False
+    has_guarded_choice = False
+    for item in source_field(unit_node, "params"):
+        if isinstance(item, SourceFieldValueChoice):
+            has_guarded_choice = True
+            continue
+        if isinstance(item, SourceDummyArgument) and isinstance(item.value, SourceMappingValue):
+            entries = {
+                entry.key: entry.value
+                for entry in item.value.entries
+                if isinstance(entry, SourceMappingEntry)
+            }
+            arg_type_val = entries.get("type")
+            arg_type = (
+                str(arg_type_val.value).strip().lower()
+                if isinstance(arg_type_val, SourceScalarValue)
+                else ""
+            )
+            if arg_type == "alt_return":
+                has_alt_return = True
+                continue
+            name_val = entries.get("name")
+            if isinstance(name_val, SourceScalarValue) and isinstance(name_val.value, str):
+                raw_name = name_val.value.strip()
+                if raw_name:
+                    dummies.append((item.node_id, raw_name))
+    return tuple(dummies), has_alt_return, has_guarded_choice
+
+
 @dataclass(frozen=True, slots=True)
 class CollectedUnitRecord:
     """Collected top-level program unit before semantic solving."""
@@ -766,6 +825,21 @@ class CollectedUnitRecord:
     unit_node_id: NodeID
     unit_scope: ScopeID
     name: str
+    unit_kind: str = "Program"
+    proc_entity_id: EntityID | None = None
+    dummy_names: tuple[str, ...] = ()
+    dummy_node_ids: tuple[NodeID, ...] = ()
+    result_name: str = ""
+    has_explicit_result_clause: bool = False
+    prefix_return_type: str = ""
+    prefix_return_kind: int = 0
+    prefix_return_kind_name: str = ""
+    prefix_return_kind_node: NodeID | None = None
+    prefix_return_len: int = 0
+    prefix_return_len_node: NodeID | None = None
+    prefix_return_len_is_assumed: bool = False
+    is_pure: bool = False
+    is_recursive: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -805,6 +879,11 @@ class CollectedDeclArm:
     char_len_expr_node: NodeID | None = None
     char_len_is_assumed: bool = False
     dim_specs: tuple[SourceDimSpec, ...] = ()
+    intent: str = ""
+    is_optional: bool = False
+    is_value: bool = False
+    is_attr_only: bool = False
+    is_from_function_header: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -895,6 +974,7 @@ class SemanticBuilder:
     _param_values: dict[EntityID, GuardedValue[SemanticConstValue]] = field(default_factory=dict)
     _write_plans: dict[PlanID, WritePlanRecord] = field(default_factory=dict)
     _bound_declarations: dict[EntityID, list[BoundDeclaration]] = field(default_factory=dict)
+    _procedure_plans: dict[ScopeID, ProcedurePlan] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self._arena = GuardArena.from_snapshot(self.guard_domain)
@@ -1516,6 +1596,15 @@ class SemanticBuilder:
         self._require_open_write("operations")
         self._write_plans[record.plan_id] = record
         self._operations[record.plan_id] = record.io_plan
+
+    def add_procedure_plan(self, plan_id: PlanID, plan: ProcedurePlan) -> None:
+        self._require_open_write("operations")
+        self._operations[plan_id] = plan
+        self._procedure_plans[plan.owner] = plan
+
+    def procedure_plan_for_scope(self, scope_id: ScopeID) -> ProcedurePlan | None:
+        self._require_open_read()
+        return self._procedure_plans.get(scope_id)
 
     def write_plans(self) -> tuple[WritePlanRecord, ...]:
         self._require_open_read()

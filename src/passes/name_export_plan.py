@@ -5,9 +5,10 @@ from __future__ import annotations
 from src.abi.target import AbiTarget, DEFAULT_TARGET
 from src.hir.guards import GuardArena
 from src.hir.semantic_builder import SemanticBuilder, StageToken, make_guarded_value
-from src.hir.semantic_plans import ExportPlan, NameKind, NamePlan, Visibility
+from src.hir.semantic_plans import ExportPlan, NameKind, NamePlan, ProcedurePlan, Visibility
 from src.hir.semantic_values import (
     CoverageEvidenceKind,
+    EntityKind,
     GuardedCase,
     OperationID,
     OperationKind,
@@ -42,17 +43,20 @@ class NameExportPlanPass(Pass):
         abi: AbiTarget = ctx.abi_target or DEFAULT_TARGET
         arena: GuardArena = builder.guard_arena()
         unit_decls: dict[object, list] = {}
+        procedures = {plan.procedure: plan for _, plan in builder.operations()
+                      if isinstance(plan, ProcedurePlan)}
 
         for entity in builder.entities():
             eid = entity.entity_id
             decls = entity.declarations
-            domain = decls[0].guard if decls else arena.true()
+            proc = procedures.get(eid)
+            domain = proc.guard if proc is not None else decls[0].guard if decls else arena.true()
             raw_name = builder.entity_name(eid)
-            emitted_name = abi.safe_ident(raw_name.lower())
+            emitted_name = proc.fixed_abi_name if proc is not None else abi.safe_ident(raw_name.lower())
             vis_gv = make_guarded_value(
                 arena,
                 domain,
-                (GuardedCase(domain, Visibility.INTERNAL, ()),),
+                (GuardedCase(domain, Visibility.EXPORTED if proc is not None else Visibility.INTERNAL, ()),),
                 kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
                 input_ids=(eid,),
             )
@@ -63,13 +67,15 @@ class NameExportPlanPass(Pass):
                     emitted_name=emitted_name,
                     namespace_scope=eid.scope,
                     visibility=vis_gv,
-                    name_kind=NameKind.ALLOCATED,
+                    name_kind=NameKind.FIXED_ABI if proc is not None else NameKind.ALLOCATED,
                 )
             )
-            unit_decls.setdefault(eid.scope, []).append(eid)
+            if eid.kind is not EntityKind.PROCEDURE:
+                unit_decls.setdefault(eid.scope, []).append(eid)
 
         for unit in builder.units():
             unit_guard = builder.node_guard(unit.unit_node_id)
+            proc = procedures.get(unit.proc_entity_id)
             exp_plan_id = PlanID(
                 OperationID(unit.unit_node_id, OperationKind.LIFECYCLE, 0),
                 PlanFamily.EXPORT,
@@ -81,8 +87,8 @@ class NameExportPlanPass(Pass):
                     owner=unit.unit_scope,
                     guard=unit_guard,
                     declarations=tuple(unit_decls.get(unit.unit_scope, ())),
-                    prototypes=(),
-                    definitions=(exp_plan_id,),
+                    prototypes=(proc.plan_id,) if proc is not None else (),
+                    definitions=(proc.plan_id,) if proc is not None else (exp_plan_id,),
                     header_dependencies=(),
                     source_event_slice=(),
                 ),

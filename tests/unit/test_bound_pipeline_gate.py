@@ -1019,8 +1019,8 @@ def test_m6a_procedure_definitions_publish_procedure_plans_and_headers() -> None
 
     emitted_h = ctx._emitted[str(src)]["h"]
     assert 'extern "C"' in emitted_h
-    assert "sub_all_(" in emitted_h
-    assert "fn_prefix_(" in emitted_h
+    assert "F2C_ABI_PROC(sub_all)(" in emitted_h
+    assert "F2C_ABI_PROC(fn_prefix)(" in emitted_h
 
 
 def test_m6a_procedure_definitions_match_gfortran_abi_at_runtime(tmp_path: Path) -> None:
@@ -1243,6 +1243,7 @@ def test_m6a_procedure_definitions_match_gfortran_abi_at_runtime(tmp_path: Path)
         assert ctx.mixed_build is True
         cpp_file = tmp_path / f"procs_i{int_width}.cpp"
         cpp_file.write_text(ctx._emitted[str(procs_src)]["cpp"], encoding="utf-8")
+        (tmp_path / "procs.h").write_text(ctx._emitted[str(procs_src)]["h"], encoding="utf-8")
 
         for arm_name, cpp_def in (("base", "-UUSE_ALT"), ("alt", "-DUSE_ALT")):
             tag = f"i{int_width}_{arm_name}"

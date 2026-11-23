@@ -264,6 +264,19 @@ def hidden_len_safe_name(visible_safe_name: str) -> str:
     return f"{hidden_len_param_name(visible_safe_name)}_safe"
 
 
+ARRAY_RESULT_PARAM_NAME: str = "_f2c_array_result_"
+
+
+def result_var_name(safe_unit_name: str) -> str:
+    """Return the ABI-safe result variable / buffer slot identifier for a function."""
+    return f"_ret_{safe_unit_name}_"
+
+
+def hidden_present_param_name(visible_safe_name: str) -> str:
+    """Return the hidden ABI presence-flag slot name for an OPTIONAL + VALUE dummy."""
+    return f"_f2c_present_{visible_safe_name}"
+
+
 def param_void_ptr_name(p: CppParam,
                         used_names: Optional[Set[str]] = None) -> str:
     """Return the void* parameter name (with _p_ prefix)."""

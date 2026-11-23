@@ -45,13 +45,26 @@ def load_impact_policy(suites: Path, *, root: Path | None = None) -> tuple[set[s
     if not policy_path.exists():
         return core, runtime
     policy = json.loads(policy_path.read_text())
-    for rel in policy['core_upgrade_files']:
+    if not isinstance(policy, dict):
+        raise ValueError('impact policy must be a JSON object')
+    core_paths = policy.get('core_upgrade_files', [])
+    families = policy.get('runtime_family', {})
+    if not isinstance(core_paths, list) or not all(isinstance(p, str) for p in core_paths):
+        raise ValueError('core_upgrade_files must be a list of paths')
+    if not isinstance(families, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in families.items()):
+        raise ValueError('runtime_family must map header names to family names')
+    for rel in core_paths:
         if not (repo / rel).is_file():
             raise FileNotFoundError(repo / rel)
         core.add(rel)
-    for header, family in policy['runtime_family'].items():
+    for header, family in families.items():
+        if Path(header).name != header or Path(family).name != family or not family:
+            raise ValueError('runtime header and family must be plain names')
         if not (repo / 'src' / 'runtime' / header).is_file():
             raise FileNotFoundError(repo / 'src' / 'runtime' / header)
+        if not (suites / 'families' / f'{family}.txt').is_file():
+            raise FileNotFoundError(suites / 'families' / f'{family}.txt')
         runtime[header] = family
     return core, runtime
 

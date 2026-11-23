@@ -567,7 +567,7 @@ bisect_final_probe        # 仅 --all-cpp: 最终全 C++ 探测; 红→ABORT(不
 
 测试库保留全部发现的 stem；`tests/suites/families/` 是按**最高所需里程碑能力族**
 划分的非重叠解锁切片（外加正交的 `M10_branch_matrix`），
-`tests/suites/core.txt` 是由基线 `master (5f9125154)` 全流水线分支覆盖贪心集、
+`tests/suites/core.txt` 由所选基线的全流水线分支覆盖贪心集、
 去重语义断言矩阵、标准表面内建覆盖和高风险回归共同构成的快速门禁（排除 `common`
 黑名单）。通过 `test.py run --suite <name>` 执行清单时，
 每个 stem 都必须仍存在于当前测试发现结果中；缺项或重复项属于配置错误，
@@ -575,7 +575,7 @@ bisect_final_probe        # 仅 --all-cpp: 最终全 C++ 探测; 红→ABORT(不
 
 ```bash
 python3 scripts_v2/build_test_suites.py
-python3 scripts_v2/build_test_suites.py --core --rev 5f9125154 --jobs 24
+python3 scripts_v2/build_test_suites.py --core --jobs 24
 ```
 
 改动 `src/` 后，`build_impact_index.py` 为洁净基线（默认 `HEAD`）构建紧凑的

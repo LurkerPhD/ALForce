@@ -1,3 +1,5 @@
+from contextlib import closing
+import json
 import sqlite3
 import subprocess
 from pathlib import Path
@@ -134,7 +136,7 @@ def test_real_git_affected_selection_survives_dirty_src_and_rejects_base_drift(
     base_digest = impact_index._git_src_digest('HEAD', repo)
     inv_digest = impact_index._inventory_digest(impact_index._tracked_tests())
 
-    with sqlite3.connect(db_path) as db:
+    with closing(sqlite3.connect(db_path)) as db, db:
         impact_index._initialize(db)
         impact_index._store_case(
             db, 'affected_case', 'h1',
@@ -204,7 +206,7 @@ def test_changed_test_inventory_rejects_a_stale_index(tmp_path, monkeypatch):
 
     monkeypatch.setattr(impact_index.subprocess, 'run', git_result)
     db_path = tmp_path / 'stale.sqlite'
-    with sqlite3.connect(db_path) as db:
+    with closing(sqlite3.connect(db_path)) as db, db:
         impact_index._initialize(db)
         db.executemany('INSERT INTO meta VALUES(?,?)', [
             ('schema_version', impact_index.SCHEMA_VERSION),
@@ -221,7 +223,6 @@ def test_changed_test_inventory_rejects_a_stale_index(tmp_path, monkeypatch):
     {"core_upgrade_files": [], "runtime_family": {"missing.h": "family"}},
 ])
 def test_policy_rejects_missing_paths(tmp_path, policy):
-    import json
     (tmp_path / 'impact_policy.json').write_text(json.dumps(policy))
     with pytest.raises(FileNotFoundError):
         impact_index.load_impact_policy(tmp_path, root=tmp_path)
@@ -241,3 +242,31 @@ def test_runtime_without_policy_escalates_without_index(tmp_path, monkeypatch):
     selected, reason = impact_index.affected_selection('HEAD', tmp_path / 'missing.sqlite', suites)
     assert selected == ['core_case']
     assert reason.startswith('core:')
+
+
+def test_policy_allows_optional_keys_and_validates_family_manifest(tmp_path):
+    repo = tmp_path / 'repo'
+    suites = repo / 'tests' / 'suites'
+    suites.mkdir(parents=True)
+    header = repo / 'src' / 'runtime' / 'io.h'
+    header.parent.mkdir(parents=True)
+    header.write_text('')
+    policy_path = suites / 'impact_policy.json'
+    policy_path.write_text(json.dumps({'core_upgrade_files': []}))
+    assert impact_index.load_impact_policy(suites, root=repo)[1] == {}
+    policy_path.write_text(json.dumps({'runtime_family': {'io.h': 'io'}}))
+    with pytest.raises(FileNotFoundError, match='io.txt'):
+        impact_index.load_impact_policy(suites, root=repo)
+    (suites / 'families').mkdir()
+    (suites / 'families' / 'io.txt').write_text('case\n')
+    assert impact_index.load_impact_policy(suites, root=repo)[1] == {'io.h': 'io'}
+
+
+@pytest.mark.parametrize('policy', [
+    [], {'core_upgrade_files': 'src/a.py'}, {'core_upgrade_files': [1]},
+    {'runtime_family': []}, {'runtime_family': {'x.h': 1}},
+])
+def test_policy_rejects_wrong_types(tmp_path, policy):
+    (tmp_path / 'impact_policy.json').write_text(json.dumps(policy))
+    with pytest.raises(ValueError):
+        impact_index.load_impact_policy(tmp_path, root=tmp_path)

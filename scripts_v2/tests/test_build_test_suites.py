@@ -118,6 +118,7 @@ def test_matrix_row_supports_fast_conjunctive_patterns():
 
 def test_build_core_suite_prefers_distinct_semantic_stems_and_excludes_blacklist(
         tmp_path, monkeypatch):
+    monkeypatch.setattr(build_test_suites, 'ROOT', tmp_path)
     tests_dir = tmp_path / 'tests'
     (tests_dir / 'e2e_single').mkdir(parents=True)
     for stem, body in {
@@ -224,3 +225,32 @@ def test_present_matrix_without_candidate_fails_closed(tmp_path, monkeypatch):
         build_test_suites.build_core_suite(
             None, tmp_path / 'core.txt', matrix_path=matrix,
             coverage_data=({'sample': {('src/a.py', 1, 2)}}, set(), set(), 'HEAD'))
+
+
+def test_branch_family_requires_source_or_sidecar():
+    assert classify_sources('gap_branch_rebuild_plain', ['program p\nend\n']) == {
+        'M5_scalar_ctrl_array'}
+
+
+def test_core_rejects_unknown_pinned_stem(tmp_path, monkeypatch):
+    import json
+    import pytest
+
+    tests_dir = tmp_path / 'tests'
+    (tests_dir / 'e2e_single').mkdir(parents=True)
+    (tests_dir / 'e2e_single' / 'sample.f90').write_text('program sample\nend\n')
+    suites = tests_dir / 'suites'
+    suites.mkdir()
+    policy = suites / 'impact_policy.json'
+    policy.write_text(json.dumps({'pinned_high_risk': ['sampl']}))
+    monkeypatch.setattr(build_test_suites, 'ROOT', tmp_path)
+    monkeypatch.setattr(build_test_suites.runner, 'TEST_DIR', tests_dir)
+    monkeypatch.setattr(build_test_suites.runner, 'BLACKLIST_PATH', tests_dir / 'blacklist.json')
+    monkeypatch.setattr(build_test_suites.runner, 'discover_tests', lambda: ['sample'])
+    monkeypatch.setattr(build_test_suites.runner, 'classify_test', lambda _: 'e2e_single')
+    coverage = ({'sample': {('src/a.py', 1, 2)}}, set(), set(), 'HEAD')
+    with pytest.raises(ValueError, match='unknown pinned_high_risk stems: sampl'):
+        build_test_suites.build_core_suite(None, suites / 'core.txt', coverage_data=coverage)
+    policy.write_text(json.dumps({'pinned_high_risk': ['sample']}))
+    report = build_test_suites.build_core_suite(None, suites / 'core.txt', coverage_data=coverage)
+    assert report['high_risk_stems'] == 1

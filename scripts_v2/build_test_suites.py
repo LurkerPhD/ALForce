@@ -272,8 +272,7 @@ def classify_sources(stem: str, sources: list[str], *,
     highest = max(required, key=_FAMILY_RANK.__getitem__)
     result = {highest}
     if (has_branch
-            or re.search(r'^\s*#\s*(if|ifdef|ifndef)\b', '\n'.join(sources), re.M)
-            or re.match(r'^(?:gap_)?branch_rebuild_', stem)):
+            or re.search(r'^\s*#\s*(if|ifdef|ifndef)\b', '\n'.join(sources), re.M)):
         result.add('M10_branch_matrix')
     return result
 
@@ -647,7 +646,8 @@ def build_core_suite(db_path: Path | None, output: Path,
 
     from src.pipeline_utils import is_free_format
 
-    discovered = set(runner.discover_tests()) - blacklisted
+    all_discovered = set(runner.discover_tests())
+    discovered = all_discovered - blacklisted
     sources: dict[str, str] = {}
     branch_sidecar: set[str] = set()
     for stem in sorted(discovered):
@@ -715,8 +715,17 @@ def build_core_suite(db_path: Path | None, output: Path,
     if not policy_path.exists():
         policy_path = ROOT / 'tests' / 'suites' / 'impact_policy.json'
     policy = json.loads(policy_path.read_text()) if policy_path.exists() else {}
-    pinned = set(policy.get('pinned_high_risk', []))
-    prefixes = tuple(policy.get('high_risk_prefixes', []))
+    pinned_values = policy.get('pinned_high_risk', [])
+    prefix_values = policy.get('high_risk_prefixes', [])
+    if not isinstance(pinned_values, list) or not all(isinstance(v, str) for v in pinned_values):
+        raise ValueError('pinned_high_risk must be a list of stems')
+    if not isinstance(prefix_values, list) or not all(isinstance(v, str) and v for v in prefix_values):
+        raise ValueError('high_risk_prefixes must be a list of nonempty strings')
+    pinned = set(pinned_values)
+    missing_pinned = pinned - all_discovered
+    if missing_pinned:
+        raise ValueError('unknown pinned_high_risk stems: ' + ', '.join(sorted(missing_pinned)))
+    prefixes = tuple(prefix_values)
     high_risk = {stem for stem in discovered
                  if stem in pinned or stem.startswith(prefixes)}
     core = (coverage_selected | set(matrix_selected.values())

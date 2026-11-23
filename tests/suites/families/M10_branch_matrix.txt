@@ -1,4 +1,3 @@
-branch_rebuild_scalar
 branch_rebuild_scalar_arms
 common_in_a_dead_branch_does_not_lay_out_the_block
 compiler_identity_macro_selects_the_branch
@@ -11,7 +10,6 @@ gap_branch_rebuild_arrays
 gap_branch_rebuild_combined_kind
 gap_branch_rebuild_control_flow
 gap_branch_rebuild_intrinsic_types
-gap_branch_rebuild_large_integer_division
 gap_branch_rebuild_proc_def
 gap_branch_rebuild_sequential_choices
 gap_branch_rebuild_spec_substring

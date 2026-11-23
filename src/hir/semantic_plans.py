@@ -70,6 +70,7 @@ class AdaptationKind(Enum):
 class TemporaryLifetime(Enum):
     FULL_EXPRESSION = "full_expression"
     CALL = "call"
+    THROUGH_POST_CALL_ACTIONS = "through_post_call_actions"
     PROCEDURE = "procedure"
     STORAGE = "storage"
 
@@ -306,13 +307,38 @@ class ProcedurePlan:
     result: GuardedValue[ProcedureResult]
     linkage: LinkageKind
     fixed_abi_name: str
+    alternate_return_count: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class AbsentActual:
+    """An omitted optional actual argument."""
+
+
+@dataclass(frozen=True, slots=True)
+class NoDummyEntity:
+    """Explicitly marks an actual binding with no known dummy entity."""
+
+
+@dataclass(frozen=True, slots=True)
+class NoOptionalSource:
+    """Explicitly marks an actual binding not forwarded from an optional dummy."""
+
+
+@dataclass(frozen=True, slots=True)
+class NoTypeExpr:
+    """Explicitly marks an absent type expression on an argument slot."""
 
 
 @dataclass(frozen=True, slots=True)
 class ActualBinding:
-    actual: ReferenceID | NodeID
-    dummy_entity: EntityID
+    actual: ReferenceID | NodeID | AbsentActual
+    dummy_entity: EntityID | NoDummyEntity
     dummy_position: int
+    parenthesized: bool = False
+    by_val: bool = False
+    optional_source_entity: EntityID | NoOptionalSource = NoOptionalSource()
+    optional_source_is_value: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -325,6 +351,21 @@ class ArgumentPlan:
     expression_access: PlanID | NoPlan
     suffix_copyback: tuple[AdaptationKind, ...]
     temporary_lifetime: TemporaryLifetime
+    presence: PresenceRule = PresenceRule.REQUIRED
+    dummy_type: TypeExpr | NoTypeExpr = NoTypeExpr()
+    actual_type: TypeExpr | NoTypeExpr = NoTypeExpr()
+    dummy_rank: int = 0
+    actual_rank: int = 0
+    dummy_intent: IntentMode = IntentMode.UNSPECIFIED
+    actual_is_definable: bool = False
+    actual_is_noncontiguous: bool = False
+    actual_is_descriptor: bool = False
+    actual_is_char_array: bool = False
+    actual_is_substring: bool = False
+    hidden_presence_needed: bool = False
+    hidden_char_len_needed: bool = False
+    needs_char_pad_temp: bool = False
+    actual_is_section: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -368,14 +409,49 @@ class NoKnownProcedure:
 
 
 @dataclass(frozen=True, slots=True)
+class NormalContinuation:
+    """Continue at the statement following the call."""
+
+
+@dataclass(frozen=True, slots=True)
+class AlternateReturnContinuation:
+    """Dispatch the alternate return index to the corresponding label."""
+
+    labels: tuple[int, ...]
+
+
+CallContinuation = NormalContinuation | AlternateReturnContinuation
+
+
+@dataclass(frozen=True, slots=True)
+class StatementFunctionPlan:
+    plan_id: PlanID
+    entity: EntityID
+    owner: ScopeID
+    guard: GuardID
+    stmt_node_id: NodeID
+    body_node_id: NodeID
+    dummy_entities: tuple[EntityID, ...]
+    dummy_types: tuple[GuardedValue[TypeExpr], ...]
+    return_type: GuardedValue[TypeExpr]
+
+
+@dataclass(frozen=True, slots=True)
+class StatementFunctionTarget:
+    entity: EntityID
+    plan_id: PlanID
+
+
+@dataclass(frozen=True, slots=True)
 class CallVariant:
-    target: BoundProcedureTarget | ExternalContract
+    target: BoundProcedureTarget | ExternalContract | StatementFunctionTarget
     arguments: tuple[ActualBinding, ...]
     hidden_slots: tuple[GuardedValue[HiddenSlot], ...]
     passed_object: PassedObjectState
     result: ProcedureResult
     dispatch: DispatchKind
     dependencies: tuple[PlanID, ...]
+    continuation: CallContinuation = NormalContinuation()
 
 
 @dataclass(frozen=True, slots=True)

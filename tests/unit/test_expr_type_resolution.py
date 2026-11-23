@@ -153,8 +153,31 @@ class TestEndToEndFill:
         assert count == 19  # every hollerith.f expr typed at the gate
 
     def test_external_function_call_implicit_type(self):
-        res, _ = self._run(str(deck_path("call_grids3_para.f")), False)
-        assert res.ok, [d.message for d in res.diagnostics.errors()]
+        from src.hir.semantic_plans import CallPlan, StatementFunctionPlan
+        from src.passes.infrastructure import PassContext, PassPipeline
+        from src.passes.pipeline_def import create_full_pipeline
+        from src.steps.step2_preproc import _build_preproc_file_record
+        from src.steps.step3_parse import _parse_file_worker
+
+        src = deck_path("call_grids3_para.f")
+        preproc = _build_preproc_file_record(
+            {"id": src.stem, "path": str(src), "flags": {}},
+            [str(src.parent)],
+            "gfortran",
+        )
+        parsed = _parse_file_worker(preproc)
+        assert parsed["status"] == "ok", parsed.get("errors")
+        ctx = PassContext.from_config(
+            {"int_width": 4, "real_width": 4, "name_suffix": "_",
+             "fortran_compiler": "gfortran", "saveall": False}
+        )
+        pipe = create_full_pipeline()
+        result = pipe.run(ctx, {"step": "parse", "files": [parsed]}, fail_fast=False)
+        assert result.ok, [d.message for d in result.diagnostics.errors()]
+        bp = ctx.bound_program
+        assert bp is not None
+        assert any(isinstance(p, StatementFunctionPlan) for _, p in bp.operations)
+        assert any(isinstance(p, CallPlan) for _, p in bp.operations)
 
     def test_implicit_real8_kind_resolves_to_r8(self):
         """IMPLICIT REAL*8 (A-H,O-Z) must type X as f2c_r8, not f2c_r4.

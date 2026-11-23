@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, is_dataclass, replace
 from enum import Enum
+from itertools import product
+from pathlib import Path
 from typing import Any, TypeVar, cast
 
 from src.hir.bound_program import (
@@ -47,13 +49,17 @@ from src.hir.semantic_values import (
     ReferenceID,
     ScopeID,
     SemanticConstValue,
+    TypeExpr,
 )
 from src.hir.source_model import (
+    ActualKeywordToken,
     ArmID,
     ConditionalArmKind,
     GuardDomainSnapshot,
+    GuardedExpressionActual,
     NoSourceValue,
     SourceChoice,
+    SourceActual,
     SourceChild,
     SourceConditionalArmEvent,
     SourceConditionalEndEvent,
@@ -373,6 +379,69 @@ def remap_source_guard(
 
 
 _T = TypeVar("_T")
+
+
+def source_actual_nodes(actual: SourceActual) -> tuple[NodeID, ...]:
+    """Return each source expression alternative of one actual argument."""
+    if not isinstance(actual.value, GuardedExpressionActual):
+        return (actual.value.expression_node,)
+    nodes: list[NodeID] = []
+
+    def collect(choice: SourceChoice) -> None:
+        for alternative in choice.alternatives:
+            for item in alternative.items:
+                if isinstance(item, SourceChild):
+                    nodes.append(item.node_id)
+                elif isinstance(item, SourceChoice):
+                    collect(item)
+
+    collect(actual.value.choice)
+    return tuple(nodes)
+
+
+def source_actual_slots(node: SourceNode) -> tuple[tuple[str | None, tuple[NodeID, ...]], ...]:
+    """Read ordered actual slots while retaining each slot's source alternatives."""
+    slots: list[tuple[str | None, tuple[NodeID, ...]]] = []
+
+    def collect(item: object) -> None:
+        if isinstance(item, SourceActual):
+            keyword = item.keyword.spelling.strip().lower() if isinstance(item.keyword, ActualKeywordToken) else None
+            slots.append((keyword, source_actual_nodes(item)))
+        elif isinstance(item, SourceChild):
+            slots.append((None, (item.node_id,)))
+        elif isinstance(item, SourceSequenceValue):
+            for child in item.items:
+                collect(child)
+
+    for item in source_field(node, "actuals"):
+        collect(item)
+    return tuple(slots)
+
+
+def source_has_guarded_actuals(node: SourceNode) -> bool:
+    def contains(item: object) -> bool:
+        if isinstance(item, SourceActual):
+            return isinstance(item.value, GuardedExpressionActual)
+        if isinstance(item, SourceSequenceValue):
+            return any(contains(child) for child in item.items)
+        return False
+    return any(contains(item) for item in source_field(node, "actuals"))
+
+
+def source_actual_variants(node: SourceNode, arena: GuardArena, domain: GuardID,
+                           node_guard: Callable[[NodeID], GuardID]
+                           ) -> tuple[tuple[GuardID, tuple[tuple[str | None, NodeID], ...]], ...]:
+    """Project source alternatives for an intrinsic or array-designator expression.
+
+    Procedure CallPlan slots remain independent and do not use this projection.
+    """
+    slots = source_actual_slots(node)
+    result: list[tuple[GuardID, tuple[tuple[str | None, NodeID], ...]]] = []
+    for selected in product(*(nodes for _, nodes in slots)):
+        active = arena.and_(domain, *(node_guard(node_id) for node_id in selected))
+        if arena.satisfiable(active) is not Proof.NO:
+            result.append((active, tuple((slot[0], node_id) for slot, node_id in zip(slots, selected))))
+    return tuple(result)
 
 
 def source_field(node: SourceNode, field_name: str) -> tuple[SourceSyntaxValue, ...]:
@@ -784,10 +853,9 @@ def make_guarded_value(
 
 def source_dummy_arguments(
     unit_node: SourceNode,
-) -> tuple[tuple[tuple[NodeID, str], ...], bool, bool]:
+) -> tuple[tuple[tuple[NodeID, str, bool], ...], bool]:
     """Decode procedure header dummy arguments from SourceDummyArgument items."""
-    dummies: list[tuple[NodeID, str]] = []
-    has_alt_return = False
+    dummies: list[tuple[NodeID, str, bool]] = []
     has_guarded_choice = False
     for item in source_field(unit_node, "params"):
         if isinstance(item, SourceFieldValueChoice):
@@ -806,14 +874,14 @@ def source_dummy_arguments(
                 else ""
             )
             if arg_type == "alt_return":
-                has_alt_return = True
+                dummies.append((item.node_id, "*", True))
                 continue
             name_val = entries.get("name")
             if isinstance(name_val, SourceScalarValue) and isinstance(name_val.value, str):
                 raw_name = name_val.value.strip()
                 if raw_name:
-                    dummies.append((item.node_id, raw_name))
-    return tuple(dummies), has_alt_return, has_guarded_choice
+                    dummies.append((item.node_id, raw_name, False))
+    return tuple(dummies), has_guarded_choice
 
 
 @dataclass(frozen=True, slots=True)
@@ -840,6 +908,7 @@ class CollectedUnitRecord:
     prefix_return_len_is_assumed: bool = False
     is_pure: bool = False
     is_recursive: bool = False
+    alt_return_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -884,6 +953,31 @@ class CollectedDeclArm:
     is_value: bool = False
     is_attr_only: bool = False
     is_from_function_header: bool = False
+    is_external: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class CollectedStmtFuncRecord:
+    entity_id: EntityID
+    scope_id: ScopeID
+    name: str
+    guard: GuardID
+    stmt_node_id: NodeID
+    body_node_id: NodeID
+    dummy_names: tuple[str, ...]
+    dummy_node_ids: tuple[NodeID, ...]
+    dummy_entities: tuple[EntityID, ...]
+    origin: OriginID
+
+
+@dataclass(frozen=True, slots=True)
+class CollectedCallRecord:
+    node_id: NodeID
+    scope_id: ScopeID
+    guard: GuardID
+    callee_name: str
+    is_subroutine_call: bool
+    origin: OriginID
 
 
 @dataclass(frozen=True, slots=True)
@@ -908,6 +1002,8 @@ class SolvedExprFact:
     type_expr: IntrinsicTypeExpr | None
     const_value: SemanticConstValue | None = None
     rank: int = 0
+    guarded_type: GuardedValue[TypeExpr] | None = None
+    guarded_rank: GuardedValue[int] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -960,6 +1056,8 @@ class SemanticBuilder:
     _end_directives: dict[OriginID, str] = field(default_factory=dict)
     _conditional_groups: dict[OriginID, list[tuple[ArmID, GuardID]]] = field(default_factory=dict)
     _units: list[CollectedUnitRecord] = field(default_factory=list)
+    _stmt_funcs: list[CollectedStmtFuncRecord] = field(default_factory=list)
+    _calls: list[CollectedCallRecord] = field(default_factory=list)
     _implicit_none: dict[ScopeID, GuardID] = field(default_factory=dict)
     _implicit_rules: dict[ScopeID, list[CollectedImplicitRule]] = field(default_factory=dict)
     _decl_arms: dict[tuple[ScopeID, str], list[CollectedDeclArm]] = field(default_factory=dict)
@@ -1323,6 +1421,14 @@ class SemanticBuilder:
         elif isinstance(val, SourceUnitBodySyntax):
             for item in val.source_order:
                 self._scan_choice_guards(item.child, prog_idx)
+        elif isinstance(val, SourceActual) and isinstance(val.value, GuardedExpressionActual):
+            self._scan_choice_guards(val.value.choice, prog_idx)
+        elif isinstance(val, SourceSequenceValue):
+            for item in val.items:
+                self._scan_choice_guards(item, prog_idx)
+        elif isinstance(val, SourceMappingValue):
+            for entry in val.entries:
+                self._scan_choice_guards(entry.value, prog_idx)
 
     def register_source_programs(
         self,
@@ -1462,6 +1568,52 @@ class SemanticBuilder:
         self._require_open_read()
         return tuple(self._units)
 
+    def add_stmt_func(self, record: CollectedStmtFuncRecord) -> None:
+        self._require_open_write("entities")
+        self._stmt_funcs.append(record)
+
+    def stmt_funcs(self) -> tuple[CollectedStmtFuncRecord, ...]:
+        self._require_open_read()
+        return tuple(self._stmt_funcs)
+
+    def add_call(self, record: CollectedCallRecord) -> None:
+        self._require_open_write("references")
+        self._calls.append(record)
+
+    def calls(self) -> tuple[CollectedCallRecord, ...]:
+        self._require_open_read()
+        return tuple(self._calls)
+
+    def procedure_unit_by_scope(self) -> dict[ScopeID, CollectedUnitRecord]:
+        self._require_open_read()
+        return {unit.unit_scope: unit for unit in self._units if unit.proc_entity_id is not None}
+
+    def resolve_procedure_unit(self, caller_scope: ScopeID, name: str) -> CollectedUnitRecord | None:
+        """Resolve a compilation-local procedure by file, then nearest source tree."""
+        self._require_open_read()
+        caller = next((unit for unit in self._units if unit.unit_scope == caller_scope), None)
+        if caller is None:
+            return None
+        caller_parts = Path(self._file_paths.get(caller.file_id, "")).parent.parts
+        candidates = [unit for unit in self._units
+                      if unit.proc_entity_id is not None and unit.name == name.lower()]
+
+        def order(unit: CollectedUnitRecord) -> tuple[int, int, str]:
+            path = self._file_paths.get(unit.file_id, "")
+            common = 0
+            for left, right in zip(caller_parts, Path(path).parent.parts):
+                if left != right:
+                    break
+                common += 1
+            return (0 if unit.file_id == caller.file_id else 1, -common, path)
+
+        candidates.sort(key=order)
+        return candidates[0] if candidates else None
+
+    def procedure_plans(self) -> tuple[ProcedurePlan, ...]:
+        self._require_open_read()
+        return tuple(plan for plan in self._operations.values() if isinstance(plan, ProcedurePlan))
+
     def set_implicit_none(self, scope_id: ScopeID, guard: GuardID) -> None:
         self._require_open_write("entities")
         existing = self._implicit_none.get(scope_id)
@@ -1577,6 +1729,16 @@ class SemanticBuilder:
     def expr_ranks(self) -> tuple[tuple[NodeID, int], ...]:
         self._require_open_read()
         return tuple(self._expr_ranks.items())
+
+    def expr_guarded_types(self) -> tuple[tuple[NodeID, GuardedValue[TypeExpr]], ...]:
+        self._require_open_read()
+        return tuple((node, fact.guarded_type) for node, fact in self._solved_exprs.items()
+                     if fact.guarded_type is not None)
+
+    def expr_guarded_ranks(self) -> tuple[tuple[NodeID, GuardedValue[int]], ...]:
+        self._require_open_read()
+        return tuple((node, fact.guarded_rank) for node, fact in self._solved_exprs.items()
+                     if fact.guarded_rank is not None)
 
     def expr_constants(
         self,

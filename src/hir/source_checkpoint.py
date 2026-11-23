@@ -21,7 +21,7 @@ _RECORD_NAMES = (
     "NoSourceDiagnostic SourceSyntaxDiagnostic SourceScalarValue SourceSequenceValue "
     "SourceMappingEntry SourceMappingValue NoSourceValue SourceActual SourceDummyArgument "
     "SourceGuardedOrdinalTerm SourceGuardedOrdinal SourceFieldValueAlternative SourceFieldValueChoice "
-    "NoActualKeyword ActualKeywordToken ExpressionActual PercentValueActual SourceUnitBodyAlternativePhase "
+    "NoActualKeyword ActualKeywordToken ExpressionActual PercentValueActual GuardedExpressionActual SourceUnitBodyAlternativePhase "
     "SourceUnitBodyItem SourceUnitBodySyntax SourceEvent SourceEventDiagnostic SourceTextEvent "
     "SourceConditionalArmEvent SourceConditionalEndEvent SourceMacroDefineEvent SourceMacroUndefEvent "
     "SourceMacroEnvironmentEvent SourceIncludeEvent MacroEpochSnapshot GuardDomainSnapshot GuardAtomRecord "

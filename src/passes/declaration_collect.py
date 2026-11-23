@@ -2,21 +2,24 @@
 
 from __future__ import annotations
 
+from src.hir.guards import Proof
 from src.hir.semantic_builder import (
     CellKey,
     CollectedDeclArm,
     CollectedImplicitRule,
+    CollectedStmtFuncRecord,
     SemanticBuilder,
     SourceDimSpec,
     StageToken,
     source_decl_dimensions,
+    source_array_subscripts,
     source_field,
     source_scalar_bool,
     source_scalar_int,
     source_scalar_str,
     source_single_field,
 )
-from src.hir.semantic_values import EntityID, EntityKind, NodeID
+from src.hir.semantic_values import EntityID, EntityKind, NodeID, ScopeID, ScopeKind
 from src.hir.source_model import (
     NoSourceValue,
     SourceChild,
@@ -51,6 +54,7 @@ _SUPPORTED_ATTRS = frozenset({
     "DIMENSION",
     "OPTIONAL",
     "VALUE",
+    "EXTERNAL",
     "INTENT(IN)",
     "INTENT(OUT)",
     "INTENT(INOUT)",
@@ -400,12 +404,10 @@ class DeclarationCollectPass(Pass):
 
                 attrs = _extract_attributes(child)
                 is_attr_stmt = (
-                    var_type == ""
-                    and bool(attrs)
-                    and all(
-                        a in ("OPTIONAL", "VALUE", "INTENT(IN)", "INTENT(OUT)", "INTENT(INOUT)")
-                        for a in attrs
-                    )
+                    var_type == "EXTERNAL" or (
+                        var_type == "" and bool(attrs) and all(
+                            a in ("OPTIONAL", "VALUE", "EXTERNAL", "INTENT(IN)", "INTENT(OUT)", "INTENT(INOUT)")
+                            for a in attrs))
                 )
                 if is_attr_stmt:
                     intent_val, is_opt_attr, is_val_attr, intent_conflict = _classify_decl_attrs(attrs)
@@ -430,7 +432,8 @@ class DeclarationCollectPass(Pass):
                             entity_id, _preferred = entity_counter[key]
                         else:
                             entity_id = EntityID(
-                                kind=EntityKind.DATA,
+                                kind=(EntityKind.PROCEDURE if var_type == "EXTERNAL" or "EXTERNAL" in attrs
+                                      else EntityKind.DATA),
                                 scope=unit.unit_scope,
                                 declaration_node=var_item.node_id,
                                 item_position=pos,
@@ -458,6 +461,7 @@ class DeclarationCollectPass(Pass):
                                 is_optional=is_opt_attr,
                                 is_value=is_val_attr,
                                 is_attr_only=True,
+                                is_external=var_type == "EXTERNAL" or "EXTERNAL" in attrs,
                             )
                         )
                         builder.associate_node_record(var_item.node_id, entity_id)
@@ -510,7 +514,8 @@ class DeclarationCollectPass(Pass):
                             ).error
                             dc.error("E_UNSUP", str(err))
                             continue
-                        if not _validate_decl_dims(builder, dim_specs, var_item.node_id, raw_name, dc):
+                        if not _validate_decl_dims(builder, dim_specs, var_item.node_id, raw_name, dc,
+                                                   is_dummy=var_name in dummy_set):
                             continue
                         key = (unit.unit_scope, var_name)
                         if key in entity_counter:
@@ -820,10 +825,89 @@ class DeclarationCollectPass(Pass):
                         is_optional=is_opt_attr,
                         is_value=is_val_attr,
                         is_from_function_header=from_fn_hdr,
+                        is_external="EXTERNAL" in attrs,
                     )
                     builder.add_decl_arm(arm)
                     builder.associate_node_record(var_item.node_id, entity_id)
                     builder.associate_node_record(child_id, entity_id)
+
+            # Statement functions occur in the specification portion, before
+            # the first executable statement, and have their own dummy scope.
+            arena = builder.guard_arena()
+            executable_guard = arena.false()
+            for phase, stmt_id in iter_unit_body_nodes(builder, unit_node):
+                if phase.value not in ("execution", "guarded"):
+                    continue
+                stmt = builder.source_node(stmt_id)
+                if stmt.kind is SourceNodeKind.DECLARATION:
+                    continue
+                stmt_guard = builder.node_guard(stmt_id)
+                eligible_guard = arena.and_(stmt_guard, arena.not_(executable_guard))
+                if arena.satisfiable(eligible_guard) is Proof.NO:
+                    continue
+                path = stmt.node_id.structural_path
+                if len(path) < 2 or path[1] != "Assignment":
+                    executable_guard = arena.or_(executable_guard, stmt_guard)
+                    continue
+                target = source_single_field(stmt, "target")
+                value = source_single_field(stmt, "value")
+                if not isinstance(target, SourceChild) or not isinstance(value, SourceChild):
+                    executable_guard = arena.or_(executable_guard, stmt_guard)
+                    continue
+                parts = source_array_subscripts(builder.source_node(target.node_id))
+                if parts is None or not parts[0]:
+                    executable_guard = arena.or_(executable_guard, stmt_guard)
+                    continue
+                name, subscripts = parts
+                assert name is not None
+                key = (unit.unit_scope, name.lower())
+                arms = builder.scope_decls_by_key().get(key, ())
+                if any(arm.dim_specs and arena.satisfiable(arena.and_(eligible_guard, arm.guard)) is not Proof.NO
+                       for arm in arms):
+                    executable_guard = arena.or_(executable_guard, stmt_guard)
+                    continue
+                dummy_ids: list[NodeID] = []
+                dummy_names: list[str] = []
+                for sub in subscripts:
+                    if sub.is_range or sub.expr_node is None:
+                        break
+                    dummy = builder.source_node(sub.expr_node)
+                    dpath = dummy.node_id.structural_path
+                    if len(dpath) < 2 or dpath[1] != "Identifier":
+                        break
+                    dummy_name = source_scalar_str(dummy, "name").strip().lower()
+                    if not dummy_name:
+                        break
+                    dummy_ids.append(sub.expr_node)
+                    dummy_names.append(dummy_name)
+                if len(dummy_names) != len(subscripts):
+                    executable_guard = arena.or_(executable_guard, stmt_guard)
+                    continue
+                if arena.implies(stmt_guard, eligible_guard) is not Proof.YES:
+                    err = builder.mark_unsupported(CellKey(stmt_id, "R4", "stmt_func_phase"), "R4",
+                        "statement function and executable assignment share a source node under different guards",
+                        stmt_id).error
+                    dc.error("E_UNSUP", str(err))
+                    continue
+                if len(set(dummy_names)) != len(dummy_names):
+                    err = builder.mark_conflict(CellKey(stmt_id, "R4", "stmt_func_dummies"),
+                                                "duplicate statement-function dummy",
+                                                node_id=stmt_id).error
+                    dc.error("E_CONFLICT", str(err))
+                    continue
+                entity = entity_counter[key][0] if key in entity_counter else EntityID(
+                    EntityKind.PROCEDURE, unit.unit_scope, stmt_id, 0)
+                builder.set_entity_name(entity, name)
+                dummy_scope = ScopeID(unit.file_id, unit.unit_scope, ScopeKind.SYNTHETIC, stmt_id)
+                builder.add_scope(dummy_scope)
+                dummy_entities = tuple(EntityID(EntityKind.DATA, dummy_scope, nid, pos)
+                                       for pos, nid in enumerate(dummy_ids))
+                for entity_id, dummy_name in zip(dummy_entities, dummy_names):
+                    builder.set_entity_name(entity_id, dummy_name)
+                builder.add_stmt_func(CollectedStmtFuncRecord(
+                    entity, unit.unit_scope, name.lower(), eligible_guard,
+                    stmt_id, value.node_id, tuple(dummy_names), tuple(dummy_ids),
+                    dummy_entities, stmt.origin))
 
         ctx.declarations_collected = StageToken("declaration-collect", self.name, ())
         if dc.has_errors:

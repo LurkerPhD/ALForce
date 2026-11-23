@@ -8,7 +8,7 @@ a C++ language construct that can appear in the generated output.
 
 from __future__ import annotations
 from dataclasses import dataclass, field
-from typing import List, Optional, Any, Tuple, Union, TYPE_CHECKING
+from typing import Iterator, List, Optional, Any, Tuple, Union, TYPE_CHECKING
 if TYPE_CHECKING:
     from src.cpp_ir.expressions import CppExpression
 from src.cpp_ir.cpp_types import CppType, CppFundamentalType
@@ -204,6 +204,7 @@ class CppTranslationUnit:
     global_vars: List[CppGlobalVar] = field(default_factory=list)
     common_blocks: List[CppCommonBlock] = field(default_factory=list)
     forward_decls: List[str] = field(default_factory=list)  # extern "C" { void f_(); }
+    cpp_forward_decls: List[str] = field(default_factory=list)
     constructor_functions: List[CppFunction] = field(default_factory=list)
     struct_defs: List[CppStructDef] = field(default_factory=list)  # derived type definitions for header
 
@@ -217,6 +218,12 @@ class CppExternBlock:
 # ═══════════════════════════════════════════════════════════════════
 # Functions
 # ═══════════════════════════════════════════════════════════════════
+
+@dataclass
+class CppPreprocessorFunctionArm:
+    directive: str = ""
+    function: Optional['CppFunction'] = None
+
 
 @dataclass
 class CppFunction:
@@ -239,6 +246,25 @@ class CppFunction:
     #: producer did not record it.
     source_file: str = ""
     source_unit: str = ""
+    guarded_return_type: Optional['CppParam'] = None
+    guard_arms: List[CppPreprocessorFunctionArm] = field(default_factory=list)
+    guard_end_directive: str = "#endif"
+
+
+def cpp_function_leaves(func: CppFunction) -> Iterator[CppFunction]:
+    """Visit definitions in mutually exclusive function alternatives."""
+    if not func.guard_arms:
+        yield func
+    else:
+        for arm in func.guard_arms:
+            if arm.function is not None:
+                yield from cpp_function_leaves(arm.function)
+
+
+@dataclass
+class CppPreprocessorParamArm:
+    directive: str = ""
+    param: Optional['CppParam'] = None
 
 
 @dataclass
@@ -306,6 +332,8 @@ class CppParam:
     # the caller's pointer, as F2018 15.5.2.4 requires.  See
     # ``abi.calling._emit_proc_pointer_binding``.
     is_proc_pointer: bool = False
+    guard_arms: List[CppPreprocessorParamArm] = field(default_factory=list)
+    guard_end_directive: str = "#endif"
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -342,6 +370,18 @@ class CppStatement:
 class CppCompound(CppStatement):
     """A brace-enclosed block ``{ ... }``."""
     stmts: List[CppStatement] = field(default_factory=list)
+
+
+@dataclass
+class CppPreprocessorArm:
+    directive: str = ""
+    body: List[CppStatement] = field(default_factory=list)
+
+
+@dataclass
+class CppPreprocessorChoice(CppStatement):
+    arms: List[CppPreprocessorArm] = field(default_factory=list)
+    end_directive: str = "#endif"
 
 
 @dataclass
@@ -1113,6 +1153,8 @@ class CppElsewhere:
 # fails when a container class gains a body field that is not listed.
 _BODY_ATTRS_BY_CLASS = {
     "CppCompound": ('stmts',),
+    "CppPreprocessorChoice": ('arms',),
+    "CppPreprocessorArm": ('body',),
     "CppFor": ('body',),
     "CppWhile": ('body',),
     "CppForallStmt": ('body',),
@@ -1243,6 +1285,12 @@ def _register_aux_subclasses() -> None:
                 and hasattr(cls, '__dataclass_fields__'):
             if cls in _STMT_REGISTRY.values():
                 continue
+            _AUX_REGISTRY[cls.__name__] = cls
+    from src.cpp_ir import expressions as _e
+    for name in dir(_e):
+        cls = getattr(_e, name)
+        if (isinstance(cls, type) and cls.__module__ == _e.__name__
+                and hasattr(cls, '__dataclass_fields__') and cls not in _EXPR_REGISTRY.values()):
             _AUX_REGISTRY[cls.__name__] = cls
 
 

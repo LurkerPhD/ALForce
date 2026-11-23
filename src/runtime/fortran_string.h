@@ -13,6 +13,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <string>
+#include <vector>
 #include <algorithm>
 #include <cstdio>
 #include <cctype>
@@ -1612,6 +1613,9 @@ public:
         for (int k = 0; k < dim; ++k) stride *= static_cast<ptrdiff_t>(extent(k));
         return stride;
     }
+    ptrdiff_t elem_stride(int dim) const {
+        return size() ? stride_bytes(dim) / static_cast<ptrdiff_t>(size()) : 0;
+    }
 
     // The Fortran element JCARD(i) — 1-based, mutable, so ``jcard(i) = word``
     // and ``jcard(i)(1:6)`` both work through the returned view.  The
@@ -1669,6 +1673,12 @@ public:
         section(char* start, size_t elem, int count, ptrdiff_t step)
             : _start(start), _elem(elem), _count(count > 0 ? count : 0), _step(step) {}
         int size() const { return _count; }
+        int extent(int dim) const { return dim == 0 ? _count : 0; }
+        int rank() const { return 1; }
+        char* data() const { return _start; }
+        ptrdiff_t elem_stride(int dim) const {
+            return dim == 0 && _elem ? _step / static_cast<ptrdiff_t>(_elem) : 0;
+        }
         // The element length every element of the section shares — the
         // parent's, which is what LEN of the section answers.
         size_t elem_len() const { return _elem; }
@@ -1714,11 +1724,12 @@ public:
     };
 
     section operator()(std::initializer_list<int> il) const {
-        int lo = 1, hi = 0;
+        int lo = 1, hi = 0, step = 1;
         auto it = il.begin();
         if (it != il.end()) lo = *it++;
-        if (it != il.end()) hi = *it;
+        if (it != il.end()) hi = *it++;
         else hi = lo;
+        if (it != il.end()) step = *it;
         // An ELIDED bound is the runtime's marker, resolved against THIS
         // view's own span — the rule every other array container in this
         // runtime states (``arr::_sec_scan``, ``ptr_array``).  Taken
@@ -1726,10 +1737,13 @@ public:
         // elements), so a whole-array section of an assumed-length CHARACTER
         // dummy was empty (measured: gap_dg_associate_70's
         // ``associate (t => x(1:)(:))``).
-        if (lo == sec_elided) lo = static_cast<int>(lbound(0));
-        if (hi == sec_elided) hi = static_cast<int>(lbound(0) + extent(0) - 1);
-        return section(data() + (lo - lbound(0)) * stride_bytes(0), size(),
-                       hi - lo + 1, stride_bytes(0));
+        const int lower = static_cast<int>(lbound(0));
+        const int upper = lower + static_cast<int>(extent(0)) - 1;
+        if (lo == sec_elided) lo = step < 0 ? upper : lower;
+        if (hi == sec_elided) hi = step < 0 ? lower : upper;
+        const int count = section_count(lo, hi, step);
+        char* start = count ? data() + (lo - lbound(0)) * stride_bytes(0) : data();
+        return section(start, size(), count, stride_bytes(0) * step);
     }
 
     // ── Whole-array surface ──
@@ -2066,11 +2080,29 @@ template <typename T>
 struct has_base_member<T,
                        std::void_t<decltype(std::declval<const T&>().base())>>
     : std::true_type {};
+template <typename T, typename = void>
+struct has_assoc_base_member : std::false_type {};
+template <typename T>
+struct has_assoc_base_member<T,
+                            std::void_t<decltype(std::declval<const T&>().assoc_base())>>
+    : std::true_type {};
+template <typename T, typename = void>
+struct has_first_elem_member : std::false_type {};
+template <typename T>
+struct has_first_elem_member<T,
+                            std::void_t<decltype(std::declval<const T&>().first_elem())>>
+    : std::true_type {};
 }  // namespace detail
 
 template <typename Src>
 inline fstring<0>* char_array_elems(const Src& src) {
-    if constexpr (detail::has_data_member<Src>::value) {
+    if constexpr (detail::has_assoc_base_member<Src>::value) {
+        return reinterpret_cast<fstring<0>*>(
+            const_cast<void*>(static_cast<const volatile void*>(src.assoc_base())));
+    } else if constexpr (detail::has_first_elem_member<Src>::value) {
+        return reinterpret_cast<fstring<0>*>(
+            const_cast<void*>(static_cast<const volatile void*>(src.first_elem())));
+    } else if constexpr (detail::has_data_member<Src>::value) {
         return reinterpret_cast<fstring<0>*>(
             const_cast<void*>(static_cast<const volatile void*>(src.data())));
     } else if constexpr (detail::has_base_member<Src>::value) {
@@ -2413,6 +2445,7 @@ struct has_elem_len<A, std::void_t<
     decltype(std::declval<const A&>().elem_len())>> : std::true_type {};
 
 inline size_t char_array_elem_len(const fstrs_view& s) { return s.len(); }
+inline size_t char_array_elem_len(const fstrs_view::section& s) { return s.elem_len(); }
 
 template <size_t N>
 inline size_t char_array_elem_len(const fstring<N>&) { return N; }
@@ -2446,6 +2479,12 @@ template <size_t N>
 inline size_t char_array_elem_len_of_type(const fstring<N>*) { return N; }
 inline size_t char_array_elem_len_of_type(const fstring_dyn*) { return 0; }
 
+template<typename T, int Rank>
+inline size_t char_array_elem_len(const arrs_section<T, Rank>& a) {
+    return a.size() > 0 ? char_array_elem_len(a.flat_elem(0))
+                        : char_array_elem_len_of_type(static_cast<const T*>(nullptr));
+}
+
 // A CHARACTER array view of any kind — ``f2c::arr<fstring<N>>`` (owning or
 // non-owning), ``farrs`` inline storage, a slice proxy.  Its element answer
 // comes from element 0's own type, never from ``sizeof``: a CHARACTER
@@ -2461,6 +2500,44 @@ inline size_t char_array_elem_len(const T& a) {
         static_cast<const Elem*>(nullptr));
     return char_array_elem_len(a.data()[0]);
 }
+
+// A character-array ABI actual is a flat byte sequence, not an array of
+// owning fstring_dyn objects.  This call-scoped pack keeps that layout and
+// makes copy-back explicit so INTENT(IN) and parenthesized actuals stay read-only.
+class char_array_pack {
+public:
+    template<typename Src>
+    char_array_pack(const Src& src, std::initializer_list<ptrdiff_t> extents, size_t elem_len)
+        : _extents(extents), _count(1), _elem(elem_len) {
+        for (ptrdiff_t extent : _extents) _count *= static_cast<size_t>(extent > 0 ? extent : 0);
+        _bytes.resize(_count * _elem);
+        for (size_t i = 0; i < _count; ++i) {
+            auto&& element = src.flat_elem(static_cast<int>(i));
+            if (_elem) std::memcpy(_bytes.data() + i * _elem, element.data(), _elem);
+        }
+    }
+    char* data() { return _bytes.data(); }
+    const char* data() const { return _bytes.data(); }
+    size_t elem_len() const { return _elem; }
+    int extent(int dim) const {
+        return dim >= 0 && static_cast<size_t>(dim) < _extents.size() ? static_cast<int>(_extents[dim]) : 0;
+    }
+    template<typename Dst>
+    void copy_to(Dst& dst) const {
+        if (!_elem) return;
+        for (size_t i = 0; i < _count; ++i) {
+            auto&& element = dst.flat_elem(static_cast<int>(i));
+            element = fstring_view(const_cast<char*>(_bytes.data() + i * _elem), _elem);
+        }
+    }
+private:
+    std::vector<char> _bytes;
+    std::vector<ptrdiff_t> _extents;
+    size_t _count;
+    size_t _elem;
+};
+
+inline size_t char_array_elem_len(const char_array_pack& a) { return a.elem_len(); }
 
 // A CHARACTER SECTION VALUE — ``cc(1:0)``, a ``slice_view<R>`` over a
 // deferred-length array.  It is not one of the storage-shaped views above

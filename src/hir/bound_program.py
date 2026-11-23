@@ -17,6 +17,7 @@ from src.hir.semantic_plans import (
     LifecyclePlan,
     NamePlan,
     ProcedurePlan,
+    StatementFunctionPlan,
     StoragePlan,
     TypeLayout,
 )
@@ -33,9 +34,11 @@ from src.hir.semantic_values import (
     PlanFamily,
     PlanID,
     ReferenceID,
+    ScopeID,
     SemanticConstValue,
     StorageID,
     TypeID,
+    TypeExpr,
 )
 from src.hir.source_model import (
     ArmID,
@@ -174,7 +177,7 @@ def wrap_bound_syntax(source: SourceNode) -> BoundSyntax:
     return cls(source)
 
 
-PlanRecord: TypeAlias = AccessPlan | CallPlan | ExportPlan | IOPlan | LifecyclePlan | ProcedurePlan
+PlanRecord: TypeAlias = AccessPlan | CallPlan | ExportPlan | IOPlan | LifecyclePlan | ProcedurePlan | StatementFunctionPlan
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,6 +203,8 @@ class BoundProgram:
     expr_types: tuple[tuple[NodeID, IntrinsicTypeExpr], ...] = ()
     expr_constants: tuple[tuple[NodeID, SemanticConstValue], ...] = ()
     expr_ranks: tuple[tuple[NodeID, int], ...] = ()
+    expr_guarded_types: tuple[tuple[NodeID, GuardedValue[TypeExpr]], ...] = ()
+    expr_guarded_ranks: tuple[tuple[NodeID, GuardedValue[int]], ...] = ()
     _node_map: dict[NodeID, BoundNode] = field(init=False, repr=False, compare=False)
     _entity_map: dict[EntityID, BoundEntity] = field(init=False, repr=False, compare=False)
     _reference_map: dict[ReferenceID, BoundReference] = field(init=False, repr=False, compare=False)
@@ -219,6 +224,8 @@ class BoundProgram:
         init=False, repr=False, compare=False
     )
     _expr_rank_map: dict[NodeID, int] = field(init=False, repr=False, compare=False)
+    _expr_guarded_type_map: dict[NodeID, GuardedValue[TypeExpr]] = field(init=False, repr=False, compare=False)
+    _expr_guarded_rank_map: dict[NodeID, GuardedValue[int]] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         node_map: dict[NodeID, BoundNode] = {}
@@ -255,6 +262,8 @@ class BoundProgram:
         object.__setattr__(self, "_expr_type_map", dict(self.expr_types))
         object.__setattr__(self, "_expr_constant_map", dict(self.expr_constants))
         object.__setattr__(self, "_expr_rank_map", dict(self.expr_ranks))
+        object.__setattr__(self, "_expr_guarded_type_map", dict(self.expr_guarded_types))
+        object.__setattr__(self, "_expr_guarded_rank_map", dict(self.expr_guarded_ranks))
 
     def node(self, node_id: NodeID) -> BoundNode:
         found = self._node_map.get(node_id)
@@ -333,6 +342,9 @@ class BoundProgram:
     def expr_type(self, node_id: NodeID) -> IntrinsicTypeExpr | None:
         return self._expr_type_map.get(node_id)
 
+    def expr_guarded_type(self, node_id: NodeID) -> GuardedValue[TypeExpr] | None:
+        return self._expr_guarded_type_map.get(node_id)
+
     def expr_constant(
         self, node_id: NodeID
     ) -> SemanticConstValue | None:
@@ -340,6 +352,9 @@ class BoundProgram:
 
     def expr_rank(self, node_id: NodeID) -> int:
         return self._expr_rank_map.get(node_id, 0)
+
+    def expr_guarded_rank(self, node_id: NodeID) -> GuardedValue[int] | None:
+        return self._expr_guarded_rank_map.get(node_id)
 
     def procedure_plan_for_node(self, unit_node_id: NodeID) -> ProcedurePlan | None:
         bnode = self.node(unit_node_id)
@@ -351,6 +366,32 @@ class BoundProgram:
                 if isinstance(rec, ProcedurePlan):
                     return rec
         return None
+
+    def call_plan_for_node(self, node_id: NodeID) -> CallPlan | None:
+        records = self.node(node_id).records
+        if not isinstance(records, tuple):
+            return None
+        for rec_id in records:
+            if isinstance(rec_id, PlanID) and rec_id.family is PlanFamily.CALL:
+                rec = self.operation(rec_id)
+                if isinstance(rec, CallPlan):
+                    return rec
+        return None
+
+    def stmt_func_plan_for_node(self, node_id: NodeID) -> StatementFunctionPlan | None:
+        records = self.node(node_id).records
+        if not isinstance(records, tuple):
+            return None
+        for rec_id in records:
+            if isinstance(rec_id, PlanID) and rec_id.family is PlanFamily.PROCEDURE:
+                rec = self.operation(rec_id)
+                if isinstance(rec, StatementFunctionPlan):
+                    return rec
+        return None
+
+    def stmt_func_plans_for_scope(self, scope_id: ScopeID) -> tuple[StatementFunctionPlan, ...]:
+        return tuple(plan for _, plan in self.operations
+                     if isinstance(plan, StatementFunctionPlan) and plan.owner == scope_id)
 
 
 def validate_and_seal(builder: Any) -> BoundProgram:
@@ -389,6 +430,12 @@ def validate_and_seal(builder: Any) -> BoundProgram:
     expr_ranks = (
         copy.deepcopy(builder.expr_ranks()) if hasattr(builder, "expr_ranks") else ()
     )
+    expr_guarded_types = (
+        copy.deepcopy(builder.expr_guarded_types()) if hasattr(builder, "expr_guarded_types") else ()
+    )
+    expr_guarded_ranks = (
+        copy.deepcopy(builder.expr_guarded_ranks()) if hasattr(builder, "expr_guarded_ranks") else ()
+    )
     guard_domain = copy.deepcopy(builder.guard_domain)
     builder.seal()
     return BoundProgram(
@@ -411,4 +458,6 @@ def validate_and_seal(builder: Any) -> BoundProgram:
         expr_types=expr_types,
         expr_constants=expr_constants,
         expr_ranks=expr_ranks,
+        expr_guarded_types=expr_guarded_types,
+        expr_guarded_ranks=expr_guarded_ranks,
     )

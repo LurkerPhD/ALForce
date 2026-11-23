@@ -172,6 +172,8 @@ def collect_node_ref_names(
             )
         elif isinstance(val, SourceActual):
             visit_val(val.value)
+        elif hasattr(val, "choice") and isinstance(getattr(val, "choice"), SourceChoice):
+            visit_val(getattr(val, "choice"))
         elif hasattr(val, "expression_node") and isinstance(getattr(val, "expression_node"), NodeID):
             collect_node_ref_names(
                 builder, getattr(val, "expression_node"), out, seen,
@@ -983,6 +985,11 @@ class GuardConstEvaluator:
             return out_sub
         if tag == "FunctionCall":
             solved = self.builder.solved_expr(node_id)
+            if solved is not None and solved.guarded_type is not None:
+                return [(self.arena.and_(active_guard, case.guard), case.value, case.provenance)
+                        for case in solved.guarded_type.cases
+                        if isinstance(case.value, IntrinsicTypeExpr)
+                        and self.arena.satisfiable(self.arena.and_(active_guard, case.guard)) is not Proof.NO]
             if solved is not None and solved.type_expr is not None:
                 return [(active_guard, solved.type_expr, (node.origin,))]
             raw_fn = (

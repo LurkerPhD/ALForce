@@ -247,6 +247,7 @@ def lower_array_ref_or_call(
     local_vars: Mapping[str, str] | None = None,
     *,
     is_lhs: bool = False,
+    actuals_override: Sequence[tuple[str | None, NodeID]] | None = None,
 ) -> CppExpression:
     """Lower ArrayRef, SubstringRef, and array-entity FunctionCall nodes."""
     if tag == "SubstringRef":
@@ -385,7 +386,7 @@ def lower_array_ref_or_call(
             for s in arr_parts[1]
         ]
     else:
-        actuals = _extract_actuals(syntax)
+        actuals = list(actuals_override) if actuals_override is not None else _extract_actuals(syntax)
         specs = [(False, aid, None, None, None) for _kw, aid in actuals]
 
     has_vector = any(
@@ -719,13 +720,24 @@ def lower_array_or_elemental_call(
     real_width: int,
     lower_expr: LowerExprFn,
     local_vars: Mapping[str, str] | None = None,
+    *,
+    result_type_override: IntrinsicTypeExpr | None = None,
+    result_rank_override: int | None = None,
+    argument_type_overrides: Mapping[NodeID, IntrinsicTypeExpr] | None = None,
+    argument_rank_overrides: Mapping[NodeID, int] | None = None,
 ) -> CppExpression | None:
     """Lower array-transform/reduction/inquiry calls and array-argument elemental calls."""
     if fn_name in ("LEN", "PRESENT"):
         return None
-    res_type = program.expr_type(node_id)
+    res_type = result_type_override or program.expr_type(node_id)
     res_kw = explicit_kind_width(res_type)
-    res_rank = program.expr_rank(node_id)
+    res_rank = result_rank_override if result_rank_override is not None else program.expr_rank(node_id)
+
+    def argument_type(argument: NodeID) -> IntrinsicTypeExpr | None:
+        return (argument_type_overrides or {}).get(argument, program.expr_type(argument))
+
+    def argument_rank(argument: NodeID) -> int:
+        return (argument_rank_overrides or {}).get(argument, program.expr_rank(argument))
 
     if fn_name == "RESHAPE":
         bound_rs = _bind_dummy_order(actuals, ("source", "shape", "pad", "order"))
@@ -807,7 +819,7 @@ def lower_array_or_elemental_call(
             for k in ("matrix_a", "matrix_b")
             if k in bound_mm
         ]
-        t0 = program.expr_type(bound_mm["matrix_a"]) if "matrix_a" in bound_mm else None
+        t0 = argument_type(bound_mm["matrix_a"]) if "matrix_a" in bound_mm else None
         if isinstance(t0, IntrinsicTypeExpr) and t0.category is IntrinsicCategory.LOGICAL:
             mm_name = type_directed_runtime_name("MATMUL", "logical") or runtime_name("MATMUL", int_width, real_width)
         else:
@@ -839,7 +851,7 @@ def lower_array_or_elemental_call(
         )
 
     value_nodes = [aid for kw, aid in actuals if kw != "kind"]
-    if not any(program.expr_rank(aid) > 0 for aid in value_nodes):
+    if not any(argument_rank(aid) > 0 for aid in value_nodes):
         return None
 
     lowered_args = [
@@ -857,10 +869,10 @@ def lower_array_or_elemental_call(
             is_intrinsic=True,
         )
 
-    if fn_name in ELEMENTAL_INTRINSICS or any(program.expr_rank(aid) > 0 for aid in value_nodes):
-        arr_indices = [i for i, nid in enumerate(value_nodes) if program.expr_rank(nid) > 0]
+    if fn_name in ELEMENTAL_INTRINSICS or any(argument_rank(aid) > 0 for aid in value_nodes):
+        arr_indices = [i for i, nid in enumerate(value_nodes) if argument_rank(nid) > 0]
         first_arr_idx = arr_indices[0]
-        arg_types = [program.expr_type(nid) for nid in value_nodes]
+        arg_types = [argument_type(nid) for nid in value_nodes]
         scalar_fn = _resolve_scalar_intrinsic_callee(
             fn_name, arg_types, res_type, int_width, real_width
         )
@@ -874,7 +886,7 @@ def lower_array_or_elemental_call(
         setup_stmts: list[str] = []
         call_args: list[CppExpression] = []
         for idx, (nid, arg_e) in enumerate(zip(value_nodes, lowered_args)):
-            if program.expr_rank(nid) > 0:
+            if argument_rank(nid) > 0:
                 aname = f"_f2c_ea{idx}"
                 rendered = arg_e.render()
                 setup_stmts.append(f"auto {aname} = ({rendered}).to_arr();")

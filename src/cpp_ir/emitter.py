@@ -24,7 +24,7 @@ from src.cpp_ir.nodes import (
     CppStructMember,
     CppFunction,
     CppGlobalVar,
-    CppStatement, CppCompound, CppVarDecl, CppExprStmt, CppReturn, CppParam,
+    CppStatement, CppCompound, CppPreprocessorChoice, CppVarDecl, CppExprStmt, CppReturn, CppParam,
     CppPreprocDirective,
     CppOmpDirective,
     CppFor, CppIf, CppWhile, CppGoto, CppContinue, CppBreak, CppLabel, CppSwitch,
@@ -1771,6 +1771,14 @@ def _emit_statement(stmt: CppStatement, lines: List[str], indent: int) -> None:
         f"{type(stmt).__name__}")
 
 
+def _emit_preprocessor_choice(stmt: CppPreprocessorChoice, lines: List[str], indent: int) -> None:
+    for arm in stmt.arms:
+        lines.append(arm.directive)
+        for child in arm.body:
+            _emit_statement(child, lines, indent)
+    lines.append(stmt.end_directive)
+
+
 def _emit_compound(stmt: CppCompound, lines: List[str], indent: int) -> None:
     lines.append("    " * indent + "{")
     for s in stmt.stmts:
@@ -1836,16 +1844,60 @@ def _emit_label(stmt: CppLabel, lines: List[str], indent: int) -> None:
         lines.append("    " * (indent - 1) + f"label_{stmt.label}:;")
 
 
+def _render_guarded_params(params: List[CppParam], render: Callable[[CppParam, Set[str]], str]) -> str:
+    """Render independent guarded parameters without multiplying their arms."""
+    result = ""
+    used: Set[str] = set()
+    has_previous = False
+
+    def partial(param: CppParam) -> bool:
+        return any(arm.param is None or (arm.param.guard_arms and partial(arm.param))
+                   for arm in param.guard_arms)
+
+    def choice(param: CppParam, base_used: Set[str], *, comma: bool) -> tuple[str, Set[str]]:
+        lines: list[str] = []
+        branch_names: set[str] = set()
+        for arm in param.guard_arms:
+            lines.append(arm.directive)
+            if arm.param is None:
+                continue
+            branch_used = set(base_used)
+            if arm.param.guard_arms:
+                nested, branch_used = choice(arm.param, branch_used, comma=comma)
+                lines.append(nested.strip("\n"))
+            else:
+                lines.append((", " if comma else "") + render(arm.param, branch_used))
+            branch_names.update(branch_used)
+        lines.append(param.guard_end_directive)
+        return "\n" + "\n".join(lines) + "\n", branch_names
+
+    for param in params:
+        if not param.guard_arms:
+            if has_previous:
+                result += ", "
+            result += render(param, used)
+            has_previous = True
+            continue
+        optional = partial(param)
+        if optional and not has_previous:
+            raise ValueError("conditionally absent parameter requires a preceding parameter")
+        if not optional and has_previous:
+            result += ", "
+        rendered, arm_names = choice(param, used, comma=optional)
+        result += rendered
+        used.update(arm_names)
+        has_previous = True
+    return result
+
+
 def _lambda_params_text(stmt: CppLambda) -> str:
     """Render a lambda's parameter list (the ``(a, b)`` of its signature).
 
     Shared by the lambda form and the recursive form, so the two spellings
     of one procedure's signature cannot drift.
     """
-    return ", ".join(
-        f"void* {param_void_ptr_name(p)}" if p.is_void_ptr
-        else f"{emit_type(p.type)} {p.name}"
-        for p in stmt.params)
+    return _render_guarded_params(stmt.params, lambda p, _used:
+        f"void* {param_void_ptr_name(p)}" if p.is_void_ptr else f"{emit_type(p.type)} {p.name}")
 
 
 def _recursive_lambda_type(stmt: CppLambda) -> str:
@@ -1902,6 +1954,7 @@ def _emit_lambda(stmt: CppLambda, lines: List[str], indent: int) -> None:
 
 
 _EMIT_STMT_DISPATCH: Dict[type, Callable[[Any, List[str], int], None]] = {
+    CppPreprocessorChoice: _emit_preprocessor_choice,
     CppCompound: _emit_compound,
     CppVarDecl: _emit_var_decl,
     CppExprStmt: _emit_expr_stmt,
@@ -1934,17 +1987,44 @@ _EMIT_STMT_DISPATCH: Dict[type, Callable[[Any, List[str], int], None]] = {
 
 # ── Function emission ───────────────────────────────────────────
 
+def _render_function_return_type(func: CppFunction) -> str:
+    """Render a guarded return type without hiding preprocessor directives."""
+    if func.guarded_return_type is None:
+        return "void" if is_void_cpp_type(func.return_type) else emit_type(func.return_type)
+
+    def render(param: CppParam) -> str:
+        if not param.guard_arms:
+            return emit_type(param.type)
+        parts: list[str] = []
+        for arm in param.guard_arms:
+            if arm.param is None:
+                raise ValueError("function return type is missing under a source guard")
+            parts.extend((arm.directive, render(arm.param)))
+        parts.append(param.guard_end_directive)
+        return "\n".join(parts) + "\n"
+
+    return render(func.guarded_return_type)
+
+
 def _emit_function(func: CppFunction, lines: List[str], indent: int) -> None:
     """Emit a function definition."""
+    if func.guard_arms:
+        for arm in func.guard_arms:
+            lines.append(arm.directive)
+            if arm.function is not None:
+                _emit_function(arm.function, lines, indent)
+        lines.append(func.guard_end_directive)
+        return
     if func.comment:
         lines.append("    " * indent + f"// {func.comment}")
     if _emit_constructor_body(func, lines, indent):
         return
 
-    ret = emit_type(func.return_type)
+    ret = _render_function_return_type(func)
     params_str = _emit_function_params(func)
     fn = _emit_function_name(func)
-    lines.append("    " * indent + f"{ret} {fn}({params_str})" + " {")
+    prefix = "" if func.guarded_return_type is not None else "    " * indent
+    lines.append(prefix + f"{ret} {fn}({params_str})" + " {")
     i = indent + 1
 
     # Early decls (PARAMETER constants + COMMON bindings) before the void*
@@ -2048,8 +2128,7 @@ def _emit_function_params(func: CppFunction) -> str:
         # "default argument given for parameter" once the .h declares it.
         return f"{emit_type(p.type)} {p.name}"
 
-    used_names: Set[str] = set()
-    return ", ".join(_param_str(p, used_names) for p in func.params)
+    return _render_guarded_params(func.params, _param_str)
 
 
 def _emit_function_name(func: CppFunction) -> str:
@@ -2089,6 +2168,9 @@ def emit_header(tu: CppTranslationUnit) -> str:
     if tu.forward_decls:
         lines.append('extern "C" {')
         for fd in tu.forward_decls:
+            if fd.lstrip().startswith('#'):
+                lines.append(fd)
+                continue
             fds = fd if fd.endswith(';') else fd + ';'
             lines.append(f"    {fds}")
         lines.append("} // extern \"C\"")
@@ -3498,11 +3580,7 @@ def _emit_fwd_decls_for_funcs(cblock_funcs: List[CppFunction],
     from src.abi.calling import param_void_ptr_name as _pvn
     lines: List[str] = []
     for func in cblock_funcs:
-        used: Set[str] = set()
-        params = [_fmt_fwd_param(p, used, _pvn, func.is_bind_c)
-                  for p in func.params]
-        fn = _abi_fwd_decl_name(func)
-        fwd_text = f"{emit_type(func.return_type)} {fn}({', '.join(params)});"
+        fwd_text = emit_fwd_decl(func, _pvn)
         if fwd_text not in fwd_seen:
             lines.append(fwd_text)
             fwd_seen.add(fwd_text)
@@ -3542,7 +3620,12 @@ def emit_translation_unit(tu: CppTranslationUnit, compiler: str = "gfortran",
 
     # Collect all extern "C" content: forward decls + function definitions
     fwd_seen: Set[str] = set(tu.forward_decls) if tu.forward_decls else set()
-    extern_c_lines = _emit_fwd_decls_for_funcs(cblock_funcs, fwd_seen)
+    extern_c_lines = []
+    for decl in tu.cpp_forward_decls:
+        if decl not in fwd_seen:
+            extern_c_lines.append(decl)
+            fwd_seen.add(decl)
+    extern_c_lines.extend(_emit_fwd_decls_for_funcs(cblock_funcs, fwd_seen))
 
     if extern_c_lines or cblock_funcs:
         lines.append('extern "C" {')
@@ -3670,16 +3753,19 @@ def emit_fwd_decl(func: CppFunction,
 
     Pure function — no shared mutable state.
     """
-    ret = "void"
-    if not is_void_cpp_type(func.return_type):
-        ret = emit_type(func.return_type)
-    used_names: Set[str] = set()
-    params = []
-    for p in func.params:
-        params.append(_fmt_fwd_param(p, used_names, param_void_ptr_name,
-                                     func.is_bind_c))
+    if func.guard_arms:
+        parts: list[str] = []
+        for arm in func.guard_arms:
+            parts.append(arm.directive)
+            if arm.function is not None:
+                parts.append(emit_fwd_decl(arm.function, param_void_ptr_name))
+        parts.append(func.guard_end_directive)
+        return "\n".join(parts)
+    ret = _render_function_return_type(func)
+    params = _render_guarded_params(
+        func.params, lambda p, used: _fmt_fwd_param(p, used, param_void_ptr_name, func.is_bind_c))
     fname = _abi_fwd_decl_name(func)
-    return f"{ret} {fname}({', '.join(params)});"
+    return f"{ret} {fname}({params});"
 
 
 class CppEmitter:

@@ -39,17 +39,21 @@ def _run_bound_pipeline(
     fail_fast: bool = False,
     int_width: int = 4,
     real_width: int = 4,
+    extra_sources: tuple[Path, ...] | list[Path] = (),
 ) -> tuple[PassContext, PassResult, dict]:
     from src.passes.pipeline_def import create_full_pipeline
 
-    preproc = _build_preproc_file_record(
-        {"id": source_path.stem, "path": str(source_path), "flags": {}},
-        [str(source_path.parent)],
-        "gfortran",
-    )
-    parsed = _parse_file_worker(preproc)
-    assert parsed["status"] == "ok", parsed.get("errors")
-    parse_result = {"step": "parse", "files": [parsed]}
+    files = []
+    for path in (source_path, *extra_sources):
+        preproc = _build_preproc_file_record(
+            {"id": path.stem, "path": str(path), "flags": {}},
+            [str(path.parent)],
+            "gfortran",
+        )
+        parsed = _parse_file_worker(preproc)
+        assert parsed["status"] == "ok", parsed.get("errors")
+        files.append(parsed)
+    parse_result = {"step": "parse", "files": files}
     ctx = PassContext.from_config({
         "int_width": int_width,
         "real_width": real_width,
@@ -1372,31 +1376,9 @@ def test_m6a_procedure_semantic_rejections(tmp_path: Path) -> None:
             ("[R5]",),
         ),
         (
-            "alt_ret_dummy_unsup.f90",
-            "subroutine s(*)\nend subroutine s\n",
-            ("[R5]",),
-        ),
-        (
-            "alt_ret_stmt_unsup.f90",
-            "subroutine s()\n  return 1\nend subroutine s\n",
-            ("[R5]",),
-        ),
-        (
             "contains_sub_unsup.f90",
             "subroutine s()\ncontains\n  subroutine inner()\n  end subroutine inner\nend subroutine s\n",
             ("[R5]",),
-        ),
-        (
-            "divergent_ret_abi.F90",
-            "function f(x)\n"
-            "#ifdef USE_ALT\n"
-            "  real(8) :: f, x\n"
-            "#else\n"
-            "  real(4) :: f, x\n"
-            "#endif\n"
-            "  f = x\n"
-            "end function f\n",
-            ("[R4]", "[R5]"),
         ),
     ]
     for fname, body, expected_tokens in cases:
@@ -1409,6 +1391,423 @@ def test_m6a_procedure_semantic_rejections(tmp_path: Path) -> None:
             any(tok in m for tok in expected_tokens)
             for m in msgs
         ), f"{fname} expected one of {expected_tokens}, got {msgs}"
+
+
+def test_m6b_call_semantic_rejections(tmp_path: Path) -> None:
+    cases: list[tuple[str, str, tuple[str, ...]]] = [
+        (
+            "alt_ret_in_function.f90",
+            "integer function f(x)\n  integer :: x\n  f = x\n  return 1\nend function f\n",
+            ("E_CONFLICT",),
+        ),
+        (
+            "alt_ret_in_sub_without_star.f90",
+            "subroutine s()\n  return 1\nend subroutine s\n",
+            ("E_CONFLICT",),
+        ),
+        (
+            "alt_ret_in_program.f90",
+            "program p\n  return 1\nend program p\n",
+            ("E_CONFLICT",),
+        ),
+        (
+            "alt_ret_non_int_var.f90",
+            "subroutine s(*)\n  real :: r\n  r = 1.0\n  return r\nend subroutine s\n",
+            ("E_TYPE",),
+        ),
+        (
+            "unknown_keyword.f90",
+            "subroutine s(a)\n  integer :: a\nend subroutine s\n"
+            "program p\n  call s(bad=1)\nend program p\n",
+            ("E_CONFLICT",),
+        ),
+        (
+            "dup_keyword.f90",
+            "subroutine s(a, b)\n  integer :: a, b\nend subroutine s\n"
+            "program p\n  call s(a=1, a=2)\nend program p\n",
+            ("E_CONFLICT",),
+        ),
+        (
+            "pos_after_keyword.f90",
+            "subroutine s(a, b)\n  integer :: a, b\nend subroutine s\n"
+            "program p\n  call s(a=1, 2)\nend program p\n",
+            ("E_CONFLICT",),
+        ),
+        (
+            "missing_required.f90",
+            "subroutine s(a, b)\n  integer :: a, b\nend subroutine s\n"
+            "program p\n  call s(1)\nend program p\n",
+            ("E_CONFLICT",),
+        ),
+        (
+            "extra_actual.f90",
+            "subroutine s(a)\n  integer :: a\nend subroutine s\n"
+            "program p\n  call s(1, 2)\nend program p\n",
+            ("E_CONFLICT",),
+        ),
+        (
+            "param_to_intent_out.f90",
+            "subroutine s(a)\n  integer, intent(out) :: a\n  a = 1\nend subroutine s\n"
+            "program p\n  integer, parameter :: c = 5\n  call s(c)\nend program p\n",
+            ("E_CONFLICT",),
+        ),
+        (
+            "literal_to_intent_inout.f90",
+            "subroutine s(a)\n  integer, intent(inout) :: a\n  a = a + 1\nend subroutine s\n"
+            "program p\n  call s(5)\nend program p\n",
+            ("E_CONFLICT",),
+        ),
+        (
+            "unbound_external_fn_implicit_none.f90",
+            "program p\n  implicit none\n  integer :: x\n  x = extfn(1)\nend program p\n",
+            ("E_UNBOUND",),
+        ),
+        (
+            "stmt_func_dup_dummy.f90",
+            "program p\n  sf(a, a) = a + 1\nend program p\n",
+            ("E_CONFLICT",),
+        ),
+        (
+            "stmt_func_array_dummy.f90",
+            "program p\n  integer :: a(3)\n  sf(a) = 1\nend program p\n",
+            ("E_CONFLICT",),
+        ),
+        (
+            "stmt_func_as_actual.f90",
+            "subroutine s(f)\n  external :: f\nend subroutine s\n"
+            "program p\n  sf(x) = x + 1.0\n  call s(sf)\nend program p\n",
+            ("E_CONFLICT",),
+        ),
+    ]
+    for fname, body, expected_tokens in cases:
+        fp = tmp_path / fname
+        fp.write_text(body, encoding="utf-8")
+        _ctx, res, _ = _run_bound_pipeline(fp, fail_fast=False)
+        assert not res.ok, f"expected failure for {fname}"
+        msgs = [f"{d.code}:{d.message}" for d in res.diagnostics.errors()]
+        assert any(
+            any(tok in m for tok in expected_tokens)
+            for m in msgs
+        ), f"{fname} expected one of {expected_tokens}, got {msgs}"
+
+
+def test_m6b_call_plan_no_cartesian_product(tmp_path: Path) -> None:
+    from src.hir.semantic_plans import CallPlan
+
+    src = tmp_path / "linear_slots.F90"
+    decls: list[str] = []
+    args: list[str] = []
+    for k in range(1, 9):
+        decls.append(f"  integer :: x{k}(4)")
+        args.extend([
+            f"#ifdef M{k}",
+            f"  x{k}(1:4:2), &",
+            "#else",
+            f"  x{k}, &",
+            "#endif",
+        ])
+    src.write_text(
+        "program p\n"
+        "  implicit none\n"
+        "  integer :: tail\n"
+        + "\n".join(decls) + "\n"
+        "  tail = 0\n"
+        "  call target( &\n"
+        + "\n".join(args) + "\n"
+        "  tail)\n"
+        "end program p\n",
+        encoding="utf-8",
+    )
+    ctx, res, _ = _run_bound_pipeline(src, fail_fast=False)
+    assert res.ok, [d.message for d in res.diagnostics.errors()]
+    bp = ctx.bound_program
+    call_plans = [p for _, p in bp.operations if isinstance(p, CallPlan)]
+    assert len(call_plans) == 1
+    cp = call_plans[0]
+    assert len(cp.variant.cases) == 1
+    assert sum(len(slot.cases) for slot in cp.argument_slots) == 17
+    cpp_text = ctx._emitted[str(src)]["cpp"]
+    assert len(cpp_text.splitlines()) < 150
+
+
+def test_m6b_bound_validation_rejects_legacy_call_passes() -> None:
+    from src.passes.bound_validation import _FORBIDDEN_LEGACY_MODULE_PREFIXES
+
+    for mod in (
+        "src.passes.callee_signature_pass",
+        "src.passes.call_abi_classifier",
+        "src.passes.call_arg_count",
+        "src.passes.forward_decls",
+        "src.passes.stmt_func_detect",
+    ):
+        assert mod in _FORBIDDEN_LEGACY_MODULE_PREFIXES
+
+
+def test_m6b_calls_match_gfortran_abi_at_runtime(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+
+    gfortran = shutil.which("gfortran")
+    gxx = shutil.which("g++")
+    if gfortran is None or gxx is None:
+        pytest.skip("requires gfortran and g++")
+
+    callees_body = (
+        "subroutine req_inc(x)\n"
+        "  implicit none\n"
+        "  integer, intent(inout) :: x\n"
+        "  x = x + 7\n"
+        "end subroutine req_inc\n\n"
+        "subroutine opt_to_req(x)\n"
+        "  implicit none\n"
+        "  integer, optional, intent(inout) :: x\n"
+        "  if (present(x)) call req_inc(x)\n"
+        "end subroutine opt_to_req\n\n"
+        "subroutine fwd_chain(p_opt, v_opt, ash_opt, exp_opt)\n"
+        "  implicit none\n"
+        "  integer, optional, intent(inout) :: p_opt\n"
+        "  integer, optional, value :: v_opt\n"
+        "  integer, optional, intent(inout) :: ash_opt(:)\n"
+        "  integer, optional, intent(inout) :: exp_opt(2)\n"
+        "  call leaf(a=p_opt, b=v_opt, c=ash_opt, d=exp_opt)\n"
+        "end subroutine fwd_chain\n\n"
+        "subroutine leaf(a, b, c, d)\n"
+        "  implicit none\n"
+        "  integer, optional, intent(inout) :: a\n"
+        "  integer, optional, value :: b\n"
+        "  integer, optional, intent(inout) :: c(2)\n"
+        "  integer, optional, intent(inout) :: d(:)\n"
+        "  if (present(a)) a = a + 10\n"
+        "  if (present(b)) then\n"
+        "    if (present(a)) a = a + b\n"
+        "  end if\n"
+        "  if (present(c)) c(2) = c(2) + 100\n"
+        "  if (present(d)) d(1) = d(1) + 200\n"
+        "end subroutine leaf\n\n"
+        "subroutine str_show(s, out_len)\n"
+        "  implicit none\n"
+        "  character(len=*), intent(in) :: s\n"
+        "  integer, intent(out) :: out_len\n"
+        "  out_len = len(s) * 100 + ichar(s(len(s):len(s)))\n"
+        "end subroutine str_show\n\n"
+        "subroutine strided_io(a, ro)\n"
+        "  implicit none\n"
+        "  integer, intent(inout) :: a(3)\n"
+        "  integer, intent(in) :: ro(3)\n"
+        "  a(1) = a(1) + 1\n"
+        "  a(2) = a(2) + 2\n"
+        "  a(3) = a(3) + ro(2)\n"
+        "end subroutine strided_io\n\n"
+        "subroutine ext_paren(v)\n"
+        "  implicit none\n"
+        "  integer :: v\n"
+        "  v = v + 999\n"
+        "end subroutine ext_paren\n\n"
+        "subroutine alt_copy(k, arr, *, *)\n"
+        "  implicit none\n"
+        "  integer, intent(in) :: k\n"
+        "  integer, intent(inout) :: arr(2)\n"
+        "  arr(1) = arr(1) + 11\n"
+        "  arr(2) = arr(2) + 22\n"
+        "  if (k == 1) return 1\n"
+        "  if (k == 2) return k\n"
+        "end subroutine alt_copy\n\n"
+        "character(len=5) function cfn_pair(s)\n"
+        "  implicit none\n"
+        "  character(len=*), intent(in) :: s\n"
+        "  cfn_pair = s // '!'\n"
+        "end function cfn_pair\n\n"
+        "function afn_add(x) result(r)\n"
+        "  implicit none\n"
+        "  integer, intent(in) :: x\n"
+        "  integer :: r(3)\n"
+        "  integer :: i\n"
+        "  do i = 1, 3\n"
+        "    r(i) = x + i\n"
+        "  end do\n"
+        "end function afn_add\n"
+    )
+    callees_src = tmp_path / "callees.F90"
+    callees_src.write_text(callees_body, encoding="utf-8")
+
+    callees_gf_src = tmp_path / "callees_gf.F90"
+    callees_gf_src.write_text(
+        callees_body.replace(
+            "  call leaf(a=p_opt, b=v_opt, c=ash_opt, d=exp_opt)\n",
+            "  interface\n"
+            "    subroutine leaf(a, b, c, d)\n"
+            "      integer, optional, intent(inout) :: a\n"
+            "      integer, optional, value :: b\n"
+            "      integer, optional, intent(inout) :: c(2)\n"
+            "      integer, optional, intent(inout) :: d(:)\n"
+            "    end subroutine leaf\n"
+            "  end interface\n"
+            "  call leaf(a=p_opt, b=v_opt, c=ash_opt, d=exp_opt)\n",
+        ),
+        encoding="utf-8",
+    )
+
+    caller_body = (
+        "program drv\n"
+        "  implicit none\n"
+        "  integer :: x, p1, slen, alt_res\n"
+        "  integer :: arr(6), ro(6), ash(2), ex(2), av(3)\n"
+        "  character(len=8) :: cs\n"
+        "  integer :: sf1, y, a\n"
+        "  character(len=5) :: cfn_pair\n"
+        "  sf1(a) = a * 2 + x\n"
+        "  x = 5\n"
+        "  y = sf1(3)\n"
+        "  p1 = 10\n"
+        "  call opt_to_req(p1)\n"
+        "  call opt_to_req()\n"
+        "  ash = (/1, 2/)\n"
+        "  ex = (/3, 4/)\n"
+        "  call fwd_chain(p_opt=p1, v_opt=4, ash_opt=ash, exp_opt=ex)\n"
+        "  call fwd_chain()\n"
+        "  cs = 'abc     '\n"
+        "  call str_show(trim(cs), slen)\n"
+        "  arr = (/10, 20, 30, 40, 50, 60/)\n"
+        "  ro = (/1, 2, 3, 4, 5, 6/)\n"
+        "  call strided_io(arr(1:5:2), ro(1:5:2))\n"
+        "  call ext_paren((x))\n"
+        "  alt_res = 0\n"
+        "  call alt_copy(1, arr(2:4:2), *10, *20)\n"
+        "  alt_res = 99\n"
+        "  goto 30\n"
+        "10 alt_res = 10\n"
+        "  goto 30\n"
+        "20 alt_res = 20\n"
+        "30 continue\n"
+        "  av = afn_add(10)\n"
+        "  print *, y, x, p1, ash, ex, slen, arr, alt_res, av\n"
+        "  print *, trim(cfn_pair('hi'))\n"
+        "end program drv\n"
+    )
+    caller_src = tmp_path / "caller.F90"
+    caller_src.write_text(caller_body, encoding="utf-8")
+
+    caller_gf_src = tmp_path / "caller_gf.F90"
+    caller_gf_src.write_text(
+        caller_body.replace(
+            "  integer :: x, p1, slen, alt_res\n",
+            "  interface\n"
+            "    subroutine opt_to_req(x)\n"
+            "      integer, optional, intent(inout) :: x\n"
+            "    end subroutine opt_to_req\n"
+            "    subroutine fwd_chain(p_opt, v_opt, ash_opt, exp_opt)\n"
+            "      integer, optional, intent(inout) :: p_opt\n"
+            "      integer, optional, value :: v_opt\n"
+            "      integer, optional, intent(inout) :: ash_opt(:)\n"
+            "      integer, optional, intent(inout) :: exp_opt(2)\n"
+            "    end subroutine fwd_chain\n"
+            "    subroutine str_show(s, out_len)\n"
+            "      character(len=*), intent(in) :: s\n"
+            "      integer, intent(out) :: out_len\n"
+            "    end subroutine str_show\n"
+            "    subroutine strided_io(a, ro)\n"
+            "      integer, intent(inout) :: a(3)\n"
+            "      integer, intent(in) :: ro(3)\n"
+            "    end subroutine strided_io\n"
+            "    subroutine ext_paren(v)\n"
+            "      integer :: v\n"
+            "    end subroutine ext_paren\n"
+            "    subroutine alt_copy(k, arr, *, *)\n"
+            "      integer, intent(in) :: k\n"
+            "      integer, intent(inout) :: arr(2)\n"
+            "    end subroutine alt_copy\n"
+            "    character(len=5) function cfn_pair(s)\n"
+            "      character(len=*), intent(in) :: s\n"
+            "    end function cfn_pair\n"
+            "    function afn_add(x) result(r)\n"
+            "      integer, intent(in) :: x\n"
+            "      integer :: r(3)\n"
+            "    end function afn_add\n"
+            "  end interface\n"
+            "  integer :: x, p1, slen, alt_res\n",
+        ).replace(
+            "  character(len=5) :: cfn_pair\n",
+            "",
+        ),
+        encoding="utf-8",
+    )
+
+    for int_width, fc_extra in ((4, []), (8, ["-fdefault-integer-8"])):
+        # Compile native reference
+        ref_exe = tmp_path / f"ref_i{int_width}"
+        r_ref = subprocess.run(
+            [gfortran, *fc_extra, str(callees_gf_src), str(caller_gf_src), "-o", str(ref_exe)],
+            capture_output=True,
+            text=True,
+        )
+        assert r_ref.returncode == 0, f"gfortran ref failed (i{int_width}): {r_ref.stderr}"
+        ref_out = subprocess.run([str(ref_exe)], capture_output=True, text=True, check=True)
+
+        # Transpile both files together
+        ctx, res, _ = _run_bound_pipeline(
+            caller_src, fail_fast=False, int_width=int_width, extra_sources=[callees_src]
+        )
+        assert res.ok, (int_width, [d.message for d in res.diagnostics.errors()])
+
+        callees_cpp = tmp_path / f"callees_i{int_width}.cpp"
+        caller_cpp = tmp_path / f"caller_i{int_width}.cpp"
+        callees_cpp.write_text(ctx._emitted[str(callees_src)]["cpp"], encoding="utf-8")
+        caller_cpp.write_text(ctx._emitted[str(caller_src)]["cpp"], encoding="utf-8")
+        (tmp_path / "callees.h").write_text(ctx._emitted[str(callees_src)]["h"], encoding="utf-8")
+        (tmp_path / "caller.h").write_text(ctx._emitted[str(caller_src)]["h"], encoding="utf-8")
+
+        for mode in ("allcpp", "cpp_caller_gf_callee", "gf_caller_cpp_callee"):
+            tag = f"i{int_width}_{mode}"
+            if mode == "allcpp":
+                objs = []
+                for idx, cf in enumerate((callees_cpp, caller_cpp)):
+                    obj = tmp_path / f"{tag}_{idx}.o"
+                    r = subprocess.run(
+                        [gxx, "-std=c++17", "-fno-strict-aliasing", "-DF2C_NO_BLAS",
+                         f"-I{tmp_path}", f"-I{REPO_ROOT / 'src'}", "-c", str(cf), "-o", str(obj)],
+                        capture_output=True, text=True,
+                    )
+                    assert r.returncode == 0, f"g++ failed ({tag}): {r.stderr}"
+                    objs.append(str(obj))
+                exe = tmp_path / f"dut_{tag}"
+                r_lnk = subprocess.run([gxx, *objs, "-lm", "-o", str(exe)], capture_output=True, text=True)
+                assert r_lnk.returncode == 0, f"link failed ({tag}): {r_lnk.stderr}"
+            elif mode == "cpp_caller_gf_callee":
+                c_obj = tmp_path / f"{tag}_c.o"
+                f_obj = tmp_path / f"{tag}_f.o"
+                subprocess.run(
+                    [gxx, "-std=c++17", "-fno-strict-aliasing", "-DF2C_NO_BLAS",
+                     f"-I{tmp_path}", f"-I{REPO_ROOT / 'src'}", "-c", str(caller_cpp), "-o", str(c_obj)],
+                    check=True, capture_output=True, text=True,
+                )
+                subprocess.run(
+                    [gfortran, *fc_extra, "-c", str(callees_gf_src), "-o", str(f_obj)],
+                    check=True, capture_output=True, text=True,
+                )
+                exe = tmp_path / f"dut_{tag}"
+                subprocess.run(
+                    [gfortran, str(f_obj), str(c_obj), "-lstdc++", "-lm", "-o", str(exe)],
+                    check=True, capture_output=True, text=True,
+                )
+            else:
+                c_obj = tmp_path / f"{tag}_c.o"
+                f_obj = tmp_path / f"{tag}_f.o"
+                subprocess.run(
+                    [gxx, "-std=c++17", "-fno-strict-aliasing", "-DF2C_NO_BLAS",
+                     f"-I{tmp_path}", f"-I{REPO_ROOT / 'src'}", "-c", str(callees_cpp), "-o", str(c_obj)],
+                    check=True, capture_output=True, text=True,
+                )
+                subprocess.run(
+                    [gfortran, *fc_extra, "-c", str(caller_gf_src), "-o", str(f_obj)],
+                    check=True, capture_output=True, text=True,
+                )
+                exe = tmp_path / f"dut_{tag}"
+                subprocess.run(
+                    [gfortran, str(f_obj), str(c_obj), "-lstdc++", "-lm", "-o", str(exe)],
+                    check=True, capture_output=True, text=True,
+                )
+            dut_out = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
+            assert dut_out.stdout == ref_out.stdout, f"ABI parity mismatch ({tag}):\nDUT:\n{dut_out.stdout}\nREF:\n{ref_out.stdout}"
 
 
 

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from src.ast_nodes import NodeType
 from src.hir.guards import GuardArena, Proof
 from src.hir.semantic_builder import (
     CellKey,
     CollectedDeclArm,
+    CollectedCallRecord,
     SemanticBuilder,
     StageToken,
     source_array_subscripts,
@@ -48,6 +51,7 @@ _SUPPORTED_EXEC_STATEMENTS = frozenset({
     "ComputedGoto",
     "ArithmeticIf",
     "Return",
+    "Call",
 })
 _SUPPORTED_ASTNODE_TYPES = frozenset({
     int(NodeType.CONTINUE.value),
@@ -369,6 +373,13 @@ def _collect_designators_in_node(
                     known_names=known_names, local_vars=local_vars, in_array_ctor=False,
                 )
                 return
+            if raw_fn:
+                out.append((node_id, raw_fn))
+                _walk_source_fields(
+                    builder, node, dc, out, seen,
+                    known_names=known_names, local_vars=local_vars, in_array_ctor=False,
+                )
+                return
         family = "R5" if "Call" in tag else "R3" if "Array" in tag else "R2"
         err = builder.mark_unsupported(
             CellKey(node_id, family, "expr"),
@@ -391,18 +402,10 @@ def _collect_designators_in_node(
             ).error
             dc.error("E_UNSUP", str(err))
             return
-        if tag == "Return" and (
-            source_scalar_int(node, "alternate_index", 0) != 0
-            or source_scalar_str(node, "alternate_var").strip()
-        ):
-            err = builder.mark_unsupported(
-                CellKey(node_id, "R5", "stmt"),
-                "R5",
-                "alternate RETURN is not supported in M5.a",
-                node_id,
-            ).error
-            dc.error("E_UNSUP", str(err))
-            return
+        if tag == "Return":
+            alternate_var = source_scalar_str(node, "alternate_var").strip()
+            if alternate_var and alternate_var.lower() not in local_vars:
+                out.append((node_id, alternate_var))
         if tag not in _SUPPORTED_EXEC_STATEMENTS:
             if "Call" in tag or tag in ("ExternalStmt", "IntrinsicStmt", "EntryStmt"):
                 family = "R5"
@@ -464,6 +467,8 @@ def _walk_source_fields(
             )
         elif isinstance(val, SourceActual):
             visit(val.value)
+        elif hasattr(val, "choice") and isinstance(getattr(val, "choice"), SourceChoice):
+            visit(getattr(val, "choice"))
         elif hasattr(val, "expression_node") and isinstance(getattr(val, "expression_node"), NodeID):
             _collect_designators_in_node(
                 builder, getattr(val, "expression_node"), dc, out, seen,
@@ -560,6 +565,14 @@ class ImplicitEntityPass(Pass):
                         )
             for phase, child_id in iter_unit_body_nodes(builder, unit_node):
                 child = builder.source_node(child_id)
+                stmt_func = next((sf for sf in builder.stmt_funcs()
+                                  if sf.scope_id == unit.unit_scope and sf.stmt_node_id == child_id), None)
+                if stmt_func is not None:
+                    designators.append((child_id, stmt_func.name))
+                    _collect_designators_in_node(
+                        builder, stmt_func.body_node_id, dc, designators, seen_nodes,
+                        known_names=known_names, local_vars=frozenset(stmt_func.dummy_names))
+                    continue
                 if child.kind is SourceNodeKind.DECLARATION and phase in (
                     SourceUnitBodyPhase.SPECIFICATION,
                     SourceUnitBodyPhase.GUARDED,
@@ -638,6 +651,71 @@ class ImplicitEntityPass(Pass):
                 for arm in arms:
                     if arm.var_type in ("PARAMETER", "DIMENSION"):
                         designators.append((arm.decl_node_id, builder.entity_name(arm.entity_id)))
+            stmt_func_names = {sf.name for sf in builder.stmt_funcs() if sf.scope_id == unit.unit_scope}
+            function_call_names: set[str] = set()
+            # Discover calls independently of the designator walk: statement
+            # functions supply a local dummy-name environment and therefore
+            # intentionally do not enter its shared ``seen_nodes`` set.
+            call_nodes: set[NodeID] = set()
+            walked: set[NodeID] = set()
+            pending: list[object] = [SourceChild(child_id)
+                                     for _, child_id in iter_unit_body_nodes(builder, unit_node)]
+            while pending:
+                item = pending.pop()
+                if isinstance(item, SourceChild):
+                    nid = item.node_id
+                    if nid in walked or not builder.has_source_node(nid):
+                        continue
+                    walked.add(nid)
+                    n = builder.source_node(nid)
+                    path = n.node_id.structural_path
+                    if len(path) > 1 and path[1] in ("Call", "FunctionCall"):
+                        call_nodes.add(nid)
+                    for field in n.fields:
+                        pending.extend(field.items)
+                elif isinstance(item, SourceActual):
+                    pending.append(item.value)
+                elif hasattr(item, "choice") and isinstance(getattr(item, "choice"), SourceChoice):
+                    pending.append(getattr(item, "choice"))
+                elif hasattr(item, "expression_node") and isinstance(getattr(item, "expression_node"), NodeID):
+                    pending.append(SourceChild(getattr(item, "expression_node")))
+                elif isinstance(item, SourceChoice):
+                    for alternative in item.alternatives:
+                        pending.extend(alternative.items)
+                elif isinstance(item, SourceFieldValueChoice):
+                    pending.extend(alternative.value for alternative in item.alternatives)
+                elif hasattr(item, "entries") and isinstance(getattr(item, "entries"), tuple):
+                    pending.extend(entry.value for entry in getattr(item, "entries") if hasattr(entry, "value"))
+                elif hasattr(item, "items") and isinstance(getattr(item, "items"), tuple):
+                    pending.extend(getattr(item, "items"))
+            for nid in sorted(call_nodes, key=repr):
+                source = builder.source_node(nid)
+                path = source.node_id.structural_path
+                tag = str(path[1]) if len(path) > 1 else ""
+                if tag not in ("Call", "FunctionCall"):
+                    continue
+                name = (source_scalar_str(source, "name") or source_scalar_str(source, "base_name")).strip().lower()
+                arms = existing.get(name, ())
+                explicit_external = any(arm.is_external for arm in arms)
+                is_array = any(arm.dim_specs for arm in arms) and not explicit_external
+                is_data_dummy = name in unit.dummy_names and not explicit_external
+                is_user = (tag == "Call" or explicit_external or name in stmt_func_names
+                           or (not is_array and not is_data_dummy
+                               and name.upper() not in _SUPPORTED_INTRINSIC_FUNCTIONS))
+                if name and is_user:
+                    builder.add_call(CollectedCallRecord(nid, unit.unit_scope, builder.node_guard(nid),
+                                                         name, tag == "Call", source.origin))
+                    if tag == "FunctionCall" and name not in stmt_func_names:
+                        function_call_names.add(name)
+                        # EXTERNAL may override an intrinsic with no explicit
+                        # result type; implicit typing still applies to calls.
+                        if explicit_external:
+                            designators.append((nid, name))
+            for name in function_call_names:
+                if name in existing:
+                    updated = tuple(replace(arm, is_external=True) for arm in existing[name])
+                    builder.replace_decl_arms(unit.unit_scope, name, list(updated))
+                    existing[name] = updated
             for raw_d in unit.dummy_names:
                 designators.append((unit.unit_node_id, raw_d))
             if unit.unit_kind == "Function" and unit.result_name:
@@ -679,12 +757,11 @@ class ImplicitEntityPass(Pass):
                 else:
                     decl_pos = next_pos_by_decl.get(desig_id, 0)
                     next_pos_by_decl[desig_id] = decl_pos + 1
-                    entity_id = EntityID(
-                        kind=EntityKind.DATA,
-                        scope=unit.unit_scope,
-                        declaration_node=desig_id,
-                        item_position=decl_pos,
-                    )
+                    stmt_entity = next((sf.entity_id for sf in builder.stmt_funcs()
+                                        if sf.scope_id == unit.unit_scope and sf.name == key_name), None)
+                    entity_id = stmt_entity or EntityID(
+                        kind=EntityKind.DATA, scope=unit.unit_scope,
+                        declaration_node=desig_id, item_position=decl_pos)
                     implicit_seen[key_name] = (entity_id, raw_name)
                     builder.set_entity_name(entity_id, raw_name)
 
@@ -722,6 +799,7 @@ class ImplicitEntityPass(Pass):
                             char_len_value=r_clen,
                             char_len_name=rule.length_name,
                             char_len_inquiry=rule.length_inquiry,
+                            is_external=key_name in function_call_names,
                         )
                     )
 
@@ -743,10 +821,64 @@ class ImplicitEntityPass(Pass):
                             initializer_node=None,
                             decl_node_id=desig_id,
                             origin=desig_origin,
+                            is_external=key_name in function_call_names,
                         )
                     )
                 prev = covered_explicit.get(key_name, arena.false())
                 covered_explicit[key_name] = arena.or_(prev, implicit_allowed)
+
+            # Statement-function dummy names have local identities but inherit
+            # the type of the same name in the enclosing scoping unit.
+            outer_decls = builder.decl_arms_for_scope(unit.unit_scope)
+            for sf in builder.stmt_funcs():
+                if sf.scope_id != unit.unit_scope:
+                    continue
+                for dummy_name, dummy_id, dummy_entity in zip(
+                        sf.dummy_names, sf.dummy_node_ids, sf.dummy_entities):
+                    inherited = [arm for arm in outer_decls.get(dummy_name, ())
+                                 if not arm.is_attr_only and arm.var_type not in ("DIMENSION", "PARAMETER")]
+                    covered_dummy = arena.false()
+                    for arm in inherited:
+                        guard = arena.and_(sf.guard, arm.guard)
+                        if arena.satisfiable(guard) is Proof.NO:
+                            continue
+                        if arm.dim_specs:
+                            err = builder.mark_conflict(
+                                CellKey(dummy_id, "R4", "stmt_func_dummy_shape"),
+                                "statement-function dummy must be scalar", node_id=dummy_id).error
+                            dc.error("E_CONFLICT", str(err))
+                            continue
+                        builder.add_decl_arm(replace(
+                            arm, entity_id=dummy_entity, scope_id=dummy_entity.scope,
+                            guard=guard, decl_node_id=dummy_id, is_parameter=False,
+                            initializer_node=None, is_optional=False, is_value=False,
+                            intent="", is_external=False))
+                        covered_dummy = arena.or_(covered_dummy, guard)
+                    uncovered = arena.and_(sf.guard, arena.not_(covered_dummy), arena.not_(none_guard))
+                    for rule in custom_rules:
+                        if rule.letter != dummy_name[:1]:
+                            continue
+                        active = arena.and_(uncovered, rule.guard)
+                        if arena.satisfiable(active) is Proof.NO:
+                            continue
+                        is_char = rule.var_type == "CHARACTER"
+                        builder.add_decl_arm(CollectedDeclArm(
+                            dummy_entity, dummy_entity.scope, dummy_name, active, rule.var_type,
+                            rule.kind_or_len if not is_char and rule.kind_or_len > 0 else 0,
+                            "", None, "", False, None, dummy_id, sf.origin,
+                            char_len_value=(rule.kind_or_len if is_char and rule.kind_or_len > 0
+                                            else 1 if is_char and not rule.length_name else 0),
+                            char_len_name=rule.length_name, char_len_inquiry=rule.length_inquiry))
+                        covered_dummy = arena.or_(covered_dummy, active)
+                    remaining = arena.and_(sf.guard, arena.not_(covered_dummy), arena.not_(none_guard))
+                    if arena.satisfiable(remaining) is not Proof.NO:
+                        var_type, width = _default_implicit_type(dummy_name, ctx)
+                        builder.add_decl_arm(CollectedDeclArm(
+                            dummy_entity, dummy_entity.scope, dummy_name, remaining, var_type,
+                            width, "", None, "", False, None, dummy_id, sf.origin))
+                    missing = arena.and_(sf.guard, arena.not_(covered_dummy), none_guard)
+                    if arena.satisfiable(missing) is not Proof.NO:
+                        dc.error("E_UNBOUND", f"statement-function dummy '{dummy_name}' has no type")
 
         ctx.implicit_entities_collected = StageToken("implicit-entity", self.name, ())
         if dc.has_errors:

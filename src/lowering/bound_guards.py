@@ -1,0 +1,114 @@
+"""Emit independent guarded CppIR choices from sealed source guard domains."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import TypeVar
+
+from src.cpp_ir.cpp_types import CppFundamentalType
+from src.cpp_ir.expressions import CppExpression, CppPreprocessorArgArm, CppPreprocessorArgChoice
+from src.cpp_ir.nodes import (CppFunction, CppParam, CppPreprocessorArm, CppPreprocessorChoice,
+                              CppPreprocessorFunctionArm, CppPreprocessorParamArm, CppStatement)
+from src.hir.bound_program import BoundProgram
+from src.hir.guards import GuardArena, Proof
+from src.hir.semantic_values import GuardID, OriginID
+from src.hir.source_model import ArmID
+
+_T = TypeVar("_T")
+
+
+def _active_cases(arena: GuardArena, domain: GuardID, cases: Sequence[tuple[GuardID, _T]]) -> list[tuple[GuardID, _T]]:
+    return [(guard, value) for guard, value in cases if arena.satisfiable(arena.and_(domain, guard)) is not Proof.NO]
+
+
+def _uniform(arena: GuardArena, domain: GuardID, cases: Sequence[tuple[GuardID, _T]]) -> tuple[bool, _T | None]:
+    active = _active_cases(arena, domain, cases)
+    if not active:
+        return False, None
+    first = active[0][1]
+    if all(value == first for _, value in active) and arena.implies(domain, arena.or_(*(guard for guard, _ in active))) is Proof.YES:
+        return True, first
+    return False, None
+
+
+def _split(program: BoundProgram, arena: GuardArena, domain: GuardID,
+           cases: Sequence[tuple[GuardID, _T]], visited: frozenset[OriginID]
+           ) -> tuple[OriginID, list[tuple[ArmID, GuardID]]]:
+    for origin, arms in program.conditional_groups:
+        if origin in visited or arena.implies(domain, arena.or_(*(guard for _, guard in arms))) is not Proof.YES:
+            continue
+        active_arms = [(arm, arena.and_(domain, guard)) for arm, guard in arms]
+        signatures = [tuple(index for index, (guard, _) in enumerate(cases)
+                            if arena.satisfiable(arena.and_(active, guard)) is not Proof.NO)
+                      for _, active in active_arms if arena.satisfiable(active) is not Proof.NO]
+        if len(set(signatures)) > 1:
+            return origin, active_arms
+    raise ValueError("guarded CppIR cases cannot be represented by source conditional groups")
+
+
+def guarded_statements(program: BoundProgram, arena: GuardArena, domain: GuardID,
+                       cases: Sequence[tuple[GuardID, list[CppStatement]]],
+                       visited: frozenset[OriginID] = frozenset()) -> list[CppStatement]:
+    uniform, value = _uniform(arena, domain, cases)
+    if uniform:
+        return value or []
+    origin, arms = _split(program, arena, domain, cases, visited)
+    result = [CppPreprocessorArm(program.arm_directive(arm),
+              guarded_statements(program, arena, branch, cases, visited | {origin})
+              if arena.satisfiable(branch) is not Proof.NO else []) for arm, branch in arms]
+    return [CppPreprocessorChoice(arms=result, end_directive=program.end_directive(origin))]
+
+
+def guarded_parameter(program: BoundProgram, arena: GuardArena, domain: GuardID,
+                      cases: Sequence[tuple[GuardID, CppParam | None]],
+                      visited: frozenset[OriginID] = frozenset()) -> CppParam | None:
+    uniform, value = _uniform(arena, domain, cases)
+    if uniform:
+        return value
+    if not _active_cases(arena, domain, cases):
+        return None
+    origin, arms = _split(program, arena, domain, cases, visited)
+    result = [CppPreprocessorParamArm(program.arm_directive(arm),
+              guarded_parameter(program, arena, branch, cases, visited | {origin})
+              if arena.satisfiable(branch) is not Proof.NO else None) for arm, branch in arms]
+    return CppParam(type=CppFundamentalType("void", 0), is_void_ptr=False,
+                    guard_arms=result, guard_end_directive=program.end_directive(origin))
+
+
+def guarded_function(program: BoundProgram, arena: GuardArena, domain: GuardID,
+                     cases: Sequence[tuple[GuardID, CppFunction | None]],
+                     visited: frozenset[OriginID] = frozenset()) -> CppFunction | None:
+    uniform, value = _uniform(arena, domain, cases)
+    if uniform:
+        return value
+    active = _active_cases(arena, domain, cases)
+    if not active:
+        return None
+    origin, arms = _split(program, arena, domain, cases, visited)
+    template = next((value for _, value in active if value is not None), None)
+    if template is None:
+        return None
+    return CppFunction(name=template.name, is_program=template.is_program,
+        module_name=template.module_name, is_bind_c=template.is_bind_c,
+        source_file=template.source_file, source_unit=template.source_unit,
+        guard_arms=[CppPreprocessorFunctionArm(program.arm_directive(arm),
+            guarded_function(program, arena, branch, cases, visited | {origin})
+            if arena.satisfiable(branch) is not Proof.NO else None) for arm, branch in arms],
+        guard_end_directive=program.end_directive(origin))
+
+
+def guarded_argument(program: BoundProgram, arena: GuardArena, domain: GuardID,
+                     cases: Sequence[tuple[GuardID, CppExpression | None]],
+                     visited: frozenset[OriginID] = frozenset()) -> CppExpression | None:
+    uniform, value = _uniform(arena, domain, cases)
+    if uniform:
+        return value
+    if not _active_cases(arena, domain, cases):
+        return None
+    origin, arms = _split(program, arena, domain, cases, visited)
+    result = [CppPreprocessorArgArm(program.arm_directive(arm),
+              guarded_argument(program, arena, branch, cases, visited | {origin})
+              if arena.satisfiable(branch) is not Proof.NO else None) for arm, branch in arms]
+    if all(arm.expr is None for arm in result):
+        return None
+    return CppPreprocessorArgChoice(arms=result, end_directive=program.end_directive(origin))

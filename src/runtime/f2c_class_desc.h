@@ -1254,14 +1254,38 @@ template<typename A>
 struct poly_has_dim_stride<A, std::void_t<decltype(
     std::declval<const A&>().elem_stride(0))>> : std::true_type {};
 
+template<typename A, typename = void> struct poly_has_assoc_step : std::false_type {};
+template<typename A> struct poly_has_assoc_step<A, std::void_t<decltype(
+    std::declval<const A&>().assoc_step(0))>> : std::true_type {};
+template<typename A, typename = void> struct poly_has_section_step : std::false_type {};
+template<typename A> struct poly_has_section_step<A, std::void_t<decltype(
+    std::declval<const A&>().section_step(1))>> : std::true_type {};
+template<typename A, typename = void> struct poly_has_assoc_extent : std::false_type {};
+template<typename A> struct poly_has_assoc_extent<A, std::void_t<decltype(
+    std::declval<const A&>().assoc_extent(0))>> : std::true_type {};
+template<typename A, typename = void> struct poly_has_section_extent : std::false_type {};
+template<typename A> struct poly_has_section_extent<A, std::void_t<decltype(
+    std::declval<const A&>().section_extent(1))>> : std::true_type {};
+
+template<typename A>
+inline ptrdiff_t elem_extent_of(const A& a, int d) {
+    if constexpr (poly_has_assoc_extent<A>::value) return a.assoc_extent(d);
+    else if constexpr (poly_has_section_extent<A>::value) return a.section_extent(d + 1);
+    else return a.extent(d);
+}
+
 template<typename A>
 inline ptrdiff_t elem_stride_of(const A& a, int d) {
-    if constexpr (poly_has_dim_stride<A>::value) {
+    if constexpr (poly_has_assoc_step<A>::value) {
+        return a.assoc_step(d);
+    } else if constexpr (poly_has_section_step<A>::value) {
+        return a.section_step(d + 1);
+    } else if constexpr (poly_has_dim_stride<A>::value) {
         return a.elem_stride(d);
     } else {
         ptrdiff_t run = 1;
         for (int k = 0; k < d; ++k) {
-            const ptrdiff_t e = static_cast<ptrdiff_t>(a.extent(k));
+            const ptrdiff_t e = elem_extent_of(a, k);
             if (e <= 0) return 0;
             run *= e;
         }
@@ -1317,9 +1341,20 @@ inline const void* poly_data_of(const A& a) {
 // ``poly_has_base`` trait every other poly_ helper uses, so the answer is
 // decided by C++ overload resolution at compile time and no Python site can
 // disagree with it.
+template<typename A, typename = void> struct poly_has_assoc_base : std::false_type {};
+template<typename A> struct poly_has_assoc_base<A, std::void_t<decltype(
+    std::declval<const A&>().assoc_base())>> : std::true_type {};
+template<typename A, typename = void> struct poly_has_first_elem : std::false_type {};
+template<typename A> struct poly_has_first_elem<A, std::void_t<decltype(
+    std::declval<const A&>().first_elem())>> : std::true_type {};
+
 template<typename A>
 inline auto elem_ptr_of(A& a) {
-    if constexpr (poly_has_base<A>::value) {
+    if constexpr (poly_has_assoc_base<A>::value) {
+        return a.assoc_base();
+    } else if constexpr (poly_has_first_elem<A>::value) {
+        return a.first_elem();
+    } else if constexpr (poly_has_base<A>::value) {
         return a.base();
     } else {
         return a.data();
@@ -1327,7 +1362,11 @@ inline auto elem_ptr_of(A& a) {
 }
 template<typename A>
 inline auto elem_ptr_of(const A& a) {
-    if constexpr (poly_has_base<A>::value) {
+    if constexpr (poly_has_assoc_base<A>::value) {
+        return a.assoc_base();
+    } else if constexpr (poly_has_first_elem<A>::value) {
+        return a.first_elem();
+    } else if constexpr (poly_has_base<A>::value) {
         return a.base();
     } else {
         return a.data();

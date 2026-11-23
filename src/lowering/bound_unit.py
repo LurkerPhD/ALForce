@@ -18,6 +18,8 @@ from src.hir.bound_program import BoundProgram
 from src.hir.guards import GuardArena
 from src.hir.semantic_builder import source_scalar_str, source_single_field
 from src.hir.semantic_values import EntityID, FileID, NodeID
+from src.hir.semantic_values import OperationID
+from src.hir.semantic_plans import CallPlan
 from src.hir.source_model import (
     SourceUnitBodyPhase,
     SourceUnitBodySyntax,
@@ -99,12 +101,23 @@ def lower_bound_program(
             implicit_stmts = lower_bound_implicit_decls(
                 program, root_id, int_width, real_width, emitted_entities
             )
+            from src.lowering.bound_call import lower_bound_stmt_func_decl
+            from src.lowering.bound_guards import guarded_statements
+            stmt_funcs: list[CppStatement] = []
+            for _, export in program.exports:
+                if export.owner.owner_node != root_id:
+                    continue
+                for sf in program.stmt_func_plans_for_scope(export.owner):
+                    stmt_funcs.extend(guarded_statements(program, arena, export.guard, [
+                        (sf.guard, [lower_bound_stmt_func_decl(program, arena, sf, int_width, real_width)]),
+                        (arena.and_(export.guard, arena.not_(sf.guard)), []),
+                    ]))
             functions.append(
                 CppFunction(
                     name=unit_name,
                     return_type=CppFundamentalType(name="void", size=0),
                     params=[],
-                    body=[*spec_stmts, *implicit_stmts, *exec_stmts],
+                    body=[*spec_stmts, *implicit_stmts, *stmt_funcs, *exec_stmts],
                     early_decls=[],
                     is_program=True,
                     source_file=source_path,
@@ -123,6 +136,26 @@ def lower_bound_program(
             constructor_functions=[],
             struct_defs=[],
         )
+        from src.lowering.bound_call import build_external_contract_fwd_decl
+        from src.output_layout import assign_dirs
+        source_paths = [Path(path).resolve() for _, path in program.file_paths if path]
+        layout = assign_dirs(source_paths, None)
+        dependency_ids = {dependency for _, export in program.exports
+                          if export.owner.owner_node in root_ids
+                          for dependency in export.header_dependencies}
+        for dependency in sorted(dependency_ids, key=lambda item: repr(item.key)):
+            dependency_path = Path(program.source_path(dependency)).resolve()
+            directory = layout.get(dependency_path, "")
+            header = (Path(directory) / f"{dependency_path.stem}.h").as_posix()
+            if header not in tu.cpp_includes:
+                tu.cpp_includes.append(header)
+        for plan_id, operation in program.operations:
+            if (not isinstance(operation, CallPlan) or not isinstance(plan_id.owner, OperationID)
+                    or plan_id.owner.node_id.origin.file_id != file_id):
+                continue
+            declaration = build_external_contract_fwd_decl(program, operation, int_width, real_width)
+            if declaration and declaration not in tu.cpp_forward_decls and declaration not in tu.forward_decls:
+                tu.cpp_forward_decls.append(declaration)
         diags = validate_translation_unit(tu)
         if diags:
             raise ValueError("; ".join(d.message for d in diags))

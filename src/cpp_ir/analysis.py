@@ -18,7 +18,7 @@ from src.cpp_ir.expressions import (
     CppColRef, CppVoidPtrRef,
 )
 from src.cpp_ir.nodes import (
-    CppStatement, CppCompound, CppFor, CppWhile, CppIf,
+    CppStatement, CppCompound, CppPreprocessorChoice, CppFor, CppWhile, CppIf,
     CppGoto, CppLabel, CppSwitch, CppWriteStmt, CppReadStmt, CppOpenStmt,
     CppCloseStmt, CppInquireStmt, CppRewindStmt, CppBackspaceStmt,
     CppEndfileStmt, cpp_stmt_body_attrs,
@@ -46,6 +46,9 @@ def body_has_goto_to(stmts: List[CppStatement], target_label: int) -> bool:
     for s in stmts:
         if isinstance(s, CppGoto) and s.label == target_label:
             return True
+        if isinstance(s, CppPreprocessorChoice) and any(
+                body_has_goto_to(arm.body, target_label) for arm in s.arms):
+            return True
         for _attr in cpp_stmt_body_attrs(s):
             _block = getattr(s, _attr, None)
             if _block and body_has_goto_to(_block, target_label):
@@ -70,6 +73,9 @@ def body_defines_label(stmts: List[CppStatement], target_label: int) -> bool:
     """
     for s in stmts:
         if isinstance(s, CppLabel) and s.label == target_label:
+            return True
+        if isinstance(s, CppPreprocessorChoice) and any(
+                body_defines_label(arm.body, target_label) for arm in s.arms):
             return True
         for _attr in cpp_stmt_body_attrs(s):
             _block = getattr(s, _attr, None)

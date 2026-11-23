@@ -8,11 +8,13 @@ from typing import Any
 
 from src.hir.bound_program import BoundProgram, MissingBoundRecord
 from src.hir.guards import GuardArena, Proof
-from src.hir.semantic_plans import ProcedurePlan
+from src.hir.semantic_plans import (BoundProcedureTarget, CallPlan, ProcedurePlan,
+                                    StatementFunctionPlan, StatementFunctionTarget)
 from src.hir.semantic_builder import BoundValidationError
 from src.hir.semantic_values import (
     CompilationID,
     EntityID,
+    NodeID,
     GuardedValue,
     NoPlan,
     PlanFamily,
@@ -55,6 +57,11 @@ _FORBIDDEN_LEGACY_MODULE_PREFIXES = (
     "src.lowering.io_hir",
     "src.lowering.stmt_hir",
     "src.lowering.unit_hir",
+    "src.passes.callee_signature_pass",
+    "src.passes.call_abi_classifier",
+    "src.passes.call_arg_count",
+    "src.passes.forward_decls",
+    "src.passes.stmt_func_detect",
 )
 
 
@@ -127,15 +134,41 @@ def validate_bound_program(
                     program.operation(rec_id)
 
     arena = GuardArena.from_snapshot(program.guard_domain)
+    def validate_expr_facts(node_id: NodeID, value: GuardedValue[Any]) -> None:
+        program.node(node_id)
+        if (not value.cases or arena.satisfiable(value.missing) is not Proof.NO
+                or arena.satisfiable(value.conflict) is not Proof.NO
+                or arena.satisfiable(value.unknown) is not Proof.NO):
+            raise BoundValidationError(f"incomplete or conflicting expression facts {node_id}")
+    for node_id, type_facts in program.expr_guarded_types:
+        validate_expr_facts(node_id, type_facts)
+    for node_id, rank_facts in program.expr_guarded_ranks:
+        validate_expr_facts(node_id, rank_facts)
     for _plan_id, plan in program.operations:
-        if not isinstance(plan, ProcedurePlan):
+        if isinstance(plan, ProcedurePlan):
+            program.entity(plan.procedure)
+            values: tuple[GuardedValue[Any], ...] = (plan.result, *plan.formal_slots, *plan.hidden_slots)
+        elif isinstance(plan, StatementFunctionPlan):
+            program.entity(plan.entity)
+            for entity_id in plan.dummy_entities:
+                program.entity(entity_id)
+            values = (plan.return_type, *plan.dummy_types)
+        elif isinstance(plan, CallPlan):
+            values = (plan.variant, *plan.argument_slots)
+            for call_case in plan.variant.cases:
+                target = call_case.value.target
+                if isinstance(target, BoundProcedureTarget):
+                    if not isinstance(program.operation(target.procedure_plan), ProcedurePlan):
+                        raise BoundValidationError(f"invalid procedure call target {target.procedure_plan}")
+                elif isinstance(target, StatementFunctionTarget):
+                    if not isinstance(program.operation(target.plan_id), StatementFunctionPlan):
+                        raise BoundValidationError(f"invalid statement function target {target.plan_id}")
+        else:
             continue
-        program.entity(plan.procedure)
-        values: tuple[GuardedValue[Any], ...] = (plan.result, *plan.formal_slots, *plan.hidden_slots)
         for value in values:
-            if (arena.satisfiable(value.missing) is not Proof.NO
+            if (not value.cases or arena.satisfiable(value.missing) is not Proof.NO
                     or arena.satisfiable(value.conflict) is not Proof.NO):
-                raise BoundValidationError(f"incomplete or conflicting procedure plan {plan.plan_id}")
+                raise BoundValidationError(f"incomplete or conflicting plan {plan.plan_id}")
     for _plan_id, export in program.exports:
         for prototype in export.prototypes:
             if not isinstance(program.operation(prototype), ProcedurePlan):

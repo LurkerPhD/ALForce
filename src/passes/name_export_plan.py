@@ -5,7 +5,8 @@ from __future__ import annotations
 from src.abi.target import AbiTarget, DEFAULT_TARGET
 from src.hir.guards import GuardArena
 from src.hir.semantic_builder import SemanticBuilder, StageToken, make_guarded_value
-from src.hir.semantic_plans import ExportPlan, NameKind, NamePlan, ProcedurePlan, Visibility
+from src.hir.semantic_plans import (BoundProcedureTarget, CallPlan, ExportPlan, NameKind,
+                                    NamePlan, ProcedurePlan, Visibility)
 from src.hir.semantic_values import (
     CoverageEvidenceKind,
     EntityKind,
@@ -70,7 +71,11 @@ class NameExportPlanPass(Pass):
                     name_kind=NameKind.FIXED_ABI if proc is not None else NameKind.ALLOCATED,
                 )
             )
-            if eid.kind is not EntityKind.PROCEDURE:
+            is_stmt_func = any(role.value.statement_function
+                               for decl in decls for role in decl.role.cases)
+            is_external = any(role.value.external for decl in decls for role in decl.role.cases)
+            is_stmt_dummy = any(eid in sf.dummy_entities for sf in builder.stmt_funcs())
+            if eid.kind is not EntityKind.PROCEDURE and not (is_stmt_func or is_external or is_stmt_dummy):
                 unit_decls.setdefault(eid.scope, []).append(eid)
 
         for unit in builder.units():
@@ -80,6 +85,16 @@ class NameExportPlanPass(Pass):
                 OperationID(unit.unit_node_id, OperationKind.LIFECYCLE, 0),
                 PlanFamily.EXPORT,
             )
+            call_nodes = {call.node_id for call in builder.calls() if call.scope_id == unit.unit_scope}
+            header_deps = {
+                target.entity.scope.file_id
+                for _, call_plan in builder.operations() if isinstance(call_plan, CallPlan)
+                and isinstance(call_plan.plan_id.owner, OperationID)
+                and call_plan.plan_id.owner.node_id in call_nodes
+                for case in call_plan.variant.cases
+                for target in (case.value.target,)
+                if isinstance(target, BoundProcedureTarget) and target.entity.scope.file_id != unit.file_id
+            }
             builder.add_export_plan(
                 exp_plan_id,
                 ExportPlan(
@@ -89,7 +104,7 @@ class NameExportPlanPass(Pass):
                     declarations=tuple(unit_decls.get(unit.unit_scope, ())),
                     prototypes=(proc.plan_id,) if proc is not None else (),
                     definitions=(proc.plan_id,) if proc is not None else (exp_plan_id,),
-                    header_dependencies=(),
+                    header_dependencies=tuple(sorted(header_deps, key=lambda file_id: repr(file_id.key))),
                     source_event_slice=(),
                 ),
             )

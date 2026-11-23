@@ -1,0 +1,4 @@
+base|-UUSE_A -UUSE_B
+only_a|-DUSE_A -UUSE_B
+only_b|-UUSE_A -DUSE_B
+both|-DUSE_A -DUSE_B

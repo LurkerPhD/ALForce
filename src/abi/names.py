@@ -400,6 +400,31 @@ def elem_stride_of_fn_name(dim: Optional[int] = None) -> str:
     return "f2c::elem_stride_of"
 
 
+def elem_ptr_of_fn_name() -> str:
+    """Runtime adapter for the first element of an array association."""
+    return "f2c::elem_ptr_of"
+
+
+def elem_extent_of_fn_name() -> str:
+    """Runtime adapter for a section's retained dimension extent."""
+    return "f2c::elem_extent_of"
+
+
+def char_array_pack_type_name() -> str:
+    """Call-scoped contiguous byte storage for CHARACTER array actuals."""
+    return "f2c::char_array_pack"
+
+
+def copy_array_value_fn_name(rank: int) -> str:
+    """Runtime value materializer for a rank-specific array actual."""
+    return f"f2c::copy_array_value<{rank}>"
+
+
+def value_of_fn_name() -> str:
+    """Runtime adapter that materializes a non-definable value."""
+    return "f2c::value_of"
+
+
 def null_descriptor_slot_fn_name() -> str:
     """C++ name of the runtime helper that spells the slot a ``NULL()``
     actual hands to a POINTER/ALLOCATABLE dummy.

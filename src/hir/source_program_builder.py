@@ -14,7 +14,7 @@ from src.hir.source_macro_provenance import (
     validate_token_dag_sequence,
 )
 from src.hir.source_model import (
-    ActualKeywordToken, ExpressionActual, NoActualKeyword,
+    ActualKeywordToken, ExpressionActual, GuardedExpressionActual, NoActualKeyword,
     ArmID, GuardDomainSnapshot, MacroExpansionArmID, PercentValueActual,
     SourceActual, SourceAlternative, SourceAlternativeID, SourceChild, SourceChoice,
     SourceConditionalArmEvent, SourceEventBundle, SourceField, SourceFieldName,
@@ -2150,9 +2150,16 @@ def build_source_program(
             expr_value = syntax_value(
                 expression, guard, (*path, ordinal, "expression"), inherited,
                 arm_path)
-            if not isinstance(expr_value, SourceChild):
+            if not isinstance(expr_value, (SourceChild, SourceChoice)):
                 raise TypeError("call actual expression must have a SourceNode identity")
-            expression_origin = nodes[expr_value.node_id].origin
+            if isinstance(expr_value, SourceChild):
+                expression_origin = nodes[expr_value.node_id].origin
+            else:
+                first_child = next((item for alt in expr_value.alternatives
+                                    for item in alt.items if isinstance(item, SourceChild)), None)
+                if first_child is None:
+                    raise ValueError("guarded actual has no expression source node")
+                expression_origin = nodes[first_child.node_id].origin
             token_index = next((index for index, token in enumerate(source_tokens)
                                 if token.origin == expression_origin), None)
             prefix = _actual_prefix_tokens(source_tokens, token_index)
@@ -2171,11 +2178,15 @@ def build_source_program(
             actual_id_origin = expression_origin
             actual_value: SourceActualValue
             if ordinal in by_val_indices:
+                if not isinstance(expr_value, SourceChild):
+                    raise ValueError("guarded %VAL actual is not supported")
                 introducer = _percent_val_origin(prefix)
                 if introducer is None:
                     raise ValueError("%VAL sidecar has no source-token introducer")
                 actual_id_origin = introducer
                 actual_value = PercentValueActual(expr_value.node_id, introducer)
+            elif isinstance(expr_value, SourceChoice):
+                actual_value = GuardedExpressionActual(expr_value)
             else:
                 actual_value = ExpressionActual(expr_value.node_id)
             actual_id = NodeID(actual_id_origin,
@@ -2973,7 +2984,10 @@ def validate_source_program(program: SourceProgram, guard_domain: GuardDomainSna
                 for ordered in reversed(value.source_order):
                     pending.append((ordered.child, inherited_guard))
             elif isinstance(value, SourceActual):
-                pending.append((SourceChild(value.value.expression_node), inherited_guard))
+                if isinstance(value.value, GuardedExpressionActual):
+                    pending.append((value.value.choice, inherited_guard))
+                else:
+                    pending.append((SourceChild(value.value.expression_node), inherited_guard))
 
     for file in program.files:
         for root in file.root_items:
@@ -3438,7 +3452,10 @@ def _validate_type_parameter_source_order(
                                 raise ValueError("binary operands are out of source order")
                 pending.append((node.fields, active_guard))
             elif isinstance(current, SourceActual):
-                pending.append((SourceChild(current.value.expression_node), active_guard))
+                if isinstance(current.value, GuardedExpressionActual):
+                    pending.append((current.value.choice, active_guard))
+                else:
+                    pending.append((SourceChild(current.value.expression_node), active_guard))
             elif isinstance(current, SourceTokenSlice):
                 yield token_position(current), active_guard
             elif isinstance(current, SourceToken):
@@ -3763,14 +3780,17 @@ def _validate_syntax_value(root_value: SourceSyntaxValue,
                     raise ValueError(
                         "SourceGuardedOrdinal terms overlap within a source choice")
         elif isinstance(value, SourceActual):
-            if value.value.expression_node not in node_map:
-                raise ValueError("SourceActual references a missing expression node")
-            expression_origin = node_map[value.value.expression_node].origin
-            if isinstance(value.value, ExpressionActual) and value.actual_id.origin != expression_origin:
-                raise ValueError("expression actual identity disagrees with its expression origin")
-            if isinstance(value.value, PercentValueActual) \
-                    and value.actual_id.origin != value.value.introducer_origin:
-                raise ValueError("%VAL actual identity disagrees with its introducer origin")
+            if isinstance(value.value, GuardedExpressionActual):
+                pending.append((value.value.choice, inherited_guard))
+            else:
+                if value.value.expression_node not in node_map:
+                    raise ValueError("SourceActual references a missing expression node")
+                expression_origin = node_map[value.value.expression_node].origin
+                if isinstance(value.value, ExpressionActual) and value.actual_id.origin != expression_origin:
+                    raise ValueError("expression actual identity disagrees with its expression origin")
+                if isinstance(value.value, PercentValueActual) \
+                        and value.actual_id.origin != value.value.introducer_origin:
+                    raise ValueError("%VAL actual identity disagrees with its introducer origin")
             if value.source_ordinal < 0:
                 raise ValueError("SourceActual source ordinal must be nonnegative")
         elif isinstance(value, SourceUnitBodySyntax):

@@ -33,8 +33,8 @@ from src.cpp_ir.expressions import (
 from src.abi.names import F2C_INTEGER_CTOR, F2C_INTEGER_NAME, F2C_PTR_INT
 from src.abi.target import DEFAULT_TARGET
 from src.cpp_ir.nodes import (CppStatement, CppVarDecl, CppExprStmt,
-                               CppFor, CppWhile, CppIf, CppCompound,
-                               CppFunction, CppWriteStmt, CppSwitch,
+                               CppFor, CppWhile, CppIf, CppCompound, CppPreprocessorChoice,
+                               CppFunction, CppWriteStmt, CppSwitch, cpp_function_leaves,
                                CppForallStmt, CppGoto, CppLabel,
                                CppCommonBlock,
                                # The body-field authority for this layer.
@@ -418,8 +418,18 @@ def dedup_cpp_var_decls(body: List[CppStatement],
     """
     if _seen is None:
         _seen = set()
-    result = []
+    result: List[CppStatement] = []
     for s in body:
+        if isinstance(s, CppPreprocessorChoice):
+            branch_seen = []
+            for arm in s.arms:
+                seen_in_arm = set(_seen)
+                arm.body = dedup_cpp_var_decls(arm.body, seen_in_arm)
+                branch_seen.append(seen_in_arm)
+            if branch_seen:
+                _seen.update(set.intersection(*branch_seen))
+            result.append(s)
+            continue
         if (isinstance(s, CppVarDecl) and s.name.lower() in _seen
                 and not getattr(s, 'is_shadow', False)):
             # A deliberate inner-scope shadow (a SELECT TYPE branch's
@@ -804,7 +814,7 @@ def fixup_cray_pointers(cpp_units: list, gs: ScopedSymbolTable,
     """
     for tu in cpp_units:
         for block in tu.extern_c_blocks:
-            for func in block.functions:
+            for func in (leaf for root in block.functions for leaf in cpp_function_leaves(root)):
                 key = ((func.source_file, func.source_unit)
                        if func.source_unit else None)
                 entries = [(n, p) for (k, n, p) in cray_entries
@@ -1315,7 +1325,7 @@ def hoist_write_func_calls(cpp_units: list) -> None:
     tmp_counter = itertools.count()
     for tu in cpp_units:
         for block in tu.extern_c_blocks:
-            for func in block.functions:
+            for func in (leaf for root in block.functions for leaf in cpp_function_leaves(root)):
                 func.body = _process_write_hoist_body(func.body, tmp_counter)
 
 

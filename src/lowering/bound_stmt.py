@@ -23,6 +23,7 @@ from src.cpp_ir.expressions import (
     CppLiteral,
     CppMethodCall,
     CppStringLiteral,
+    CppStaticCast,
     CppSubstringRef,
     CppSubstringWrite,
     CppUnaryOp,
@@ -98,6 +99,8 @@ class BoundLoweringState:
     is_function: bool = False
     return_var_name: str | None = None
     optional_bindings: OptionalBindings | None = None
+    has_alternate_returns: bool = False
+    call_temp_counter: int = 0
     do_trip_counter: int = 0
     select_counter: int = 0
     emitted_guards: dict[EntityID, GuardID] = field(default_factory=dict)
@@ -439,7 +442,7 @@ def _lower_declaration(
     decl_node = program.node(decl_node_id)
     syntax = decl_node.syntax.source
     var_type = source_scalar_str(syntax, "var_type").strip().upper()
-    if var_type == "IMPLICIT":
+    if var_type in ("IMPLICIT", "EXTERNAL"):
         return []
 
     stmts: list[CppStatement] = []
@@ -457,6 +460,8 @@ def _lower_declaration(
         emitted_entities.add(eid)
         entity = program.entity(eid)
         bdecl = entity.declarations[0]
+        if any(case.value.external or case.value.statement_function for case in bdecl.role.cases):
+            continue
         emitted_name = program.names_for(eid)[0].emitted_name
         var_guard = var_bnode.source_guard
         already_emitted = state.emitted_guards.get(eid, arena.false())
@@ -926,6 +931,7 @@ def _node_is_character_expr(program: BoundProgram, node_id: NodeID) -> bool:
     syntax = bnode.syntax.source
     st = syntax.node_id.structural_path
     tag = str(st[1]) if len(st) > 1 else ""
+
     if tag == "Literal":
         return source_scalar_str(syntax, "lit_type").strip().upper() in ("CHARACTER", "STRING")
     return False
@@ -1089,6 +1095,9 @@ def lower_bound_stmt(
     st = syntax.node_id.structural_path
     tag = str(st[1]) if len(st) > 1 else ""
 
+    if tag == "Assignment" and program.stmt_func_plan_for_node(node_id) is not None:
+        return []
+
     if tag == "Declaration":
         return _lower_declaration(
             program,
@@ -1103,7 +1112,15 @@ def lower_bound_stmt(
     stmt_label = source_scalar_int(syntax, "stmt_label" if tag == "DoLoop" else "label", 0)
     stmts: list[CppStatement]
 
-    if tag == "Assignment":
+    if tag == "Call":
+        from src.lowering.bound_call import lower_bound_call_stmt
+        call_plan = program.call_plan_for_node(node_id)
+        if call_plan is None:
+            raise ValueError("CALL statement has no sealed call plan")
+        stmts = lower_bound_call_stmt(program, arena, node_id, call_plan,
+                                      int_width, real_width, active_state)
+
+    elif tag == "Assignment":
         tgt = source_single_field(syntax, "target")
         val = source_single_field(syntax, "value")
         assert isinstance(tgt, SourceChild) and isinstance(val, SourceChild)
@@ -1298,7 +1315,23 @@ def lower_bound_stmt(
             raise ValueError(f"unsupported ASTNode statement type in bound lowering: {nt!r}")
 
     elif tag == "Return":
-        if active_state.return_var_name:
+        alt_index = source_scalar_int(syntax, "alternate_index", 0)
+        alt_var = source_scalar_str(syntax, "alternate_var").strip()
+        if alt_index:
+            stmts = [CppReturn(value_expr=CppStaticCast(
+                target_type=default_int_type_name(4), inner=CppLiteral(value=str(alt_index))))]
+        elif alt_var:
+            refs = bnode.records if isinstance(bnode.records, tuple) else ()
+            ref = next((program.reference(r) for r in refs if isinstance(r, ReferenceID)
+                        and r.field_path == ("alternate_var",)), None)
+            if ref is None or not ref.targets.cases:
+                raise ValueError("alternate RETURN variable has no bound reference")
+            name = program.names_for(ref.targets.cases[0].value)[0].emitted_name
+            stmts = [CppReturn(value_expr=CppStaticCast(
+                target_type=default_int_type_name(4), inner=CppVariableRef(name=name)))]
+        elif active_state.has_alternate_returns:
+            stmts = [CppReturn(value_expr=CppLiteral(value="0", lit_type="INTEGER"))]
+        elif active_state.return_var_name:
             ret_name = active_state.return_var_name
             stmts = [CppReturn(value=ret_name, value_expr=CppVariableRef(name=ret_name))]
         else:

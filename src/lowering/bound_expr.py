@@ -26,6 +26,8 @@ from src.cpp_ir.transform import constant_fold_string_concat
 from src.hir.bound_program import BoundProgram
 from src.hir.semantic_builder import (
     source_field,
+    source_actual_variants,
+    source_has_guarded_actuals,
     source_scalar_bool,
     source_scalar_str,
     source_single_field,
@@ -33,6 +35,7 @@ from src.hir.semantic_builder import (
 from src.hir.semantic_values import (
     ConstArrayValue,
     EntityID,
+    GuardID,
     IntrinsicCategory,
     IntrinsicTypeExpr,
     NodeID,
@@ -286,6 +289,11 @@ def lower_bound_expr(
     is_lhs: bool = False,
     in_io_list: bool = False,
     optional_bindings: OptionalBindings | None = None,
+    _actuals_override: tuple[tuple[str | None, NodeID], ...] | None = None,
+    _result_type_override: IntrinsicTypeExpr | None = None,
+    _result_rank_override: int | None = None,
+    _argument_type_overrides: Mapping[NodeID, IntrinsicTypeExpr] | None = None,
+    _argument_rank_overrides: Mapping[NodeID, int] | None = None,
 ) -> CppExpression:
     """Lower a sealed BoundNode expression/designator into a CppExpression."""
     bound_node = program.node(node_id)
@@ -419,6 +427,80 @@ def lower_bound_expr(
         return res_b
 
     if tag == "FunctionCall":
+        call_plan = program.call_plan_for_node(node_id)
+        if call_plan is not None:
+            from src.hir.guards import GuardArena
+            from src.lowering.bound_call import lower_bound_user_func_call
+            return lower_bound_user_func_call(
+                program, GuardArena.from_snapshot(program.guard_domain), node_id, call_plan,
+                int_width, real_width, local_vars, optional_bindings)
+        result_type_facts = program.expr_guarded_type(node_id)
+        result_rank_facts = program.expr_guarded_rank(node_id)
+        if (_actuals_override is None and (source_has_guarded_actuals(syntax)
+                or (result_type_facts is not None and len(result_type_facts.cases) > 1)
+                or (result_rank_facts is not None and len(result_rank_facts.cases) > 1))):
+            from src.cpp_ir.cpp_types import CppNamedType
+            from src.cpp_ir.expressions import CppIifeExpr
+            from src.cpp_ir.nodes import CppReturn, CppStatement
+            from src.hir.guards import GuardArena, Proof
+            from src.lowering.bound_guards import guarded_statements
+            arena = GuardArena.from_snapshot(program.guard_domain)
+            type_facts = result_type_facts
+            rank_facts = result_rank_facts
+            branches: list[tuple[GuardID, list[CppStatement]]] = []
+            for actual_guard, selected in source_actual_variants(
+                    syntax, arena, bound_node.source_guard, lambda node: program.node(node).source_guard):
+                argument_states: list[tuple[GuardID, dict[NodeID, IntrinsicTypeExpr], dict[NodeID, int]]] = [
+                    (actual_guard, {}, {})]
+                for _keyword, argument_node in selected:
+                    argument_types = program.expr_guarded_type(argument_node)
+                    argument_ranks = program.expr_guarded_rank(argument_node)
+                    argument_bound = program.node(argument_node)
+                    ref_id = (next((record for record in argument_bound.records if isinstance(record, ReferenceID)), None)
+                              if isinstance(argument_bound.records, tuple) else None)
+                    reference = program.reference(ref_id) if ref_id is not None else None
+                    if argument_types is None and reference is not None:
+                        argument_types = reference.value_type
+                    typed = ([(case.guard, case.value) for case in argument_types.cases]
+                             if argument_types else [(actual_guard, program.expr_type(argument_node))])
+                    ranked = ([(case.guard, case.value) for case in argument_ranks.cases]
+                              if argument_ranks else [(actual_guard, program.expr_rank(argument_node))])
+                    next_states = []
+                    for state_guard, state_types, state_ranks in argument_states:
+                        for arg_type_guard, arg_type in typed:
+                            for arg_rank_guard, arg_rank in ranked:
+                                active = arena.and_(state_guard, arg_type_guard, arg_rank_guard)
+                                if arena.satisfiable(active) is Proof.NO:
+                                    continue
+                                if arg_type is not None and not isinstance(arg_type, IntrinsicTypeExpr):
+                                    raise ValueError("conditional intrinsic has unsupported argument type")
+                                next_types = dict(state_types)
+                                if arg_type is not None:
+                                    next_types[argument_node] = arg_type
+                                next_ranks = dict(state_ranks)
+                                next_ranks[argument_node] = arg_rank
+                                next_states.append((active, next_types, next_ranks))
+                    argument_states = next_states
+                types = ([(case.guard, case.value) for case in type_facts.cases]
+                         if type_facts else [(actual_guard, program.expr_type(node_id))])
+                ranks = ([(case.guard, case.value) for case in rank_facts.cases]
+                         if rank_facts else [(actual_guard, program.expr_rank(node_id))])
+                for state_guard, arg_types_map, arg_ranks_map in argument_states:
+                    for type_guard, selected_type in types:
+                        for rank_guard, selected_rank in ranks:
+                            active = arena.and_(state_guard, type_guard, rank_guard)
+                            if arena.satisfiable(active) is Proof.NO:
+                                continue
+                            if selected_type is not None and not isinstance(selected_type, IntrinsicTypeExpr):
+                                raise ValueError("conditional intrinsic has unsupported result type")
+                            branch = lower_bound_expr(program, node_id, int_width, real_width, local_vars,
+                                is_lhs=is_lhs, in_io_list=in_io_list, optional_bindings=optional_bindings,
+                                _actuals_override=selected, _result_type_override=selected_type,
+                                _result_rank_override=selected_rank, _argument_type_overrides=arg_types_map,
+                                _argument_rank_overrides=arg_ranks_map)
+                            branches.append((active, [CppReturn(value_expr=branch)]))
+            return CppIifeExpr(stmts=guarded_statements(program, arena, bound_node.source_guard, branches),
+                               return_type=CppNamedType("decltype(auto)") if is_lhs else None)
         has_entity_ref = (
             isinstance(bound_node.records, tuple)
             and any(isinstance(rec, ReferenceID) for rec in bound_node.records)
@@ -435,6 +517,7 @@ def lower_bound_expr(
                 lower_scalar_const_value,
                 local_vars,
                 is_lhs=is_lhs,
+                actuals_override=_actuals_override,
             )
             if source_scalar_bool(syntax, "parenthesized", False):
                 return CppParenExpr(inner=arr_call)
@@ -450,7 +533,7 @@ def lower_bound_expr(
         fn_name = (
             source_scalar_str(syntax, "name") or source_scalar_str(syntax, "base_name")
         ).strip().upper()
-        actuals = _extract_call_actuals(syntax)
+        actuals = list(_actuals_override) if _actuals_override is not None else _extract_call_actuals(syntax)
         if fn_name == "PRESENT":
             if optional_bindings is None or len(actuals) != 1:
                 raise ValueError("PRESENT requires optional argument bindings")
@@ -476,6 +559,10 @@ def lower_bound_expr(
             real_width,
             lambda p, nid, iw, rw, lv: lower_bound_expr(p, nid, iw, rw, lv, optional_bindings=optional_bindings),
             local_vars,
+            result_type_override=_result_type_override,
+            result_rank_override=_result_rank_override,
+            argument_type_overrides=_argument_type_overrides,
+            argument_rank_overrides=_argument_rank_overrides,
         )
         if arr_or_el is not None:
             if source_scalar_bool(syntax, "parenthesized", False):
@@ -517,8 +604,8 @@ def lower_bound_expr(
         lowered_args = [
             lower_bound_expr(program, nid, int_width, real_width, local_vars, optional_bindings=optional_bindings) for nid in value_nodes
         ]
-        arg_types = [program.expr_type(nid) for nid in value_nodes]
-        res_type = program.expr_type(node_id)
+        arg_types = [(_argument_type_overrides or {}).get(nid, program.expr_type(nid)) for nid in value_nodes]
+        res_type = _result_type_override or program.expr_type(node_id)
         res_kw = _explicit_kind_width(res_type)
 
         if fn_name in ("CMPLX", "DCMPLX"):

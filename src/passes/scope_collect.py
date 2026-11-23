@@ -195,6 +195,7 @@ class ScopeCollectPass(Pass):
                     pr_len_assumed = False
                     is_pure = False
                     is_recursive = False
+                    alt_return_count = 0
 
                     if unit_tag in ("Subroutine", "Function"):
                         proc_eid = EntityID(
@@ -231,15 +232,14 @@ class ScopeCollectPass(Pass):
                             ).error
                             dc.error("E_UNSUP", str(err))
                             continue
-                        dummies, has_alt_ret, has_guarded_dummy = source_dummy_arguments(node)
-                        if has_alt_ret:
-                            err = builder.mark_unsupported(
-                                CellKey(node.node_id, "R5", "alt_return"),
-                                "R5",
-                                f"alternate return '*' dummy in '{raw_unit_name}' is not supported in M6.a",
-                                node.node_id,
-                            ).error
-                            dc.error("E_UNSUP", str(err))
+                        dummies, has_guarded_dummy = source_dummy_arguments(node)
+                        alt_return_count = sum(is_alt for _, _, is_alt in dummies)
+                        if alt_return_count and unit_tag == "Function":
+                            err = builder.mark_conflict(
+                                CellKey(node.node_id, "R4", "alt_return"),
+                                "alternate return dummy is not permitted in a FUNCTION",
+                                node_id=node.node_id).error
+                            dc.error("E_CONFLICT", str(err))
                             continue
                         if has_guarded_dummy:
                             err = builder.mark_unsupported(
@@ -252,7 +252,9 @@ class ScopeCollectPass(Pass):
                             continue
                         seen_dummies: set[str] = set()
                         dup_dummy = False
-                        for d_nid, raw_d in dummies:
+                        for d_nid, raw_d, is_alt in dummies:
+                            if is_alt:
+                                continue
                             low_d = raw_d.lower()
                             if low_d in seen_dummies:
                                 cerr = builder.mark_conflict(
@@ -340,6 +342,7 @@ class ScopeCollectPass(Pass):
                             prefix_return_len_is_assumed=pr_len_assumed,
                             is_pure=is_pure,
                             is_recursive=is_recursive,
+                            alt_return_count=alt_return_count,
                         )
                     )
                     if proc_eid is not None:

@@ -2441,6 +2441,7 @@ struct arr {
         // array-shaped operand — without these a section had no candidate
         // for ``SIZE(a(1:3))`` (measured: gap_dg_char_length_5).
         int extent(int d) const { return d == 0 ? _count : 0; }
+        int elem_stride(int d) const { return d == 0 ? _stride : 0; }
         int lbound(int) const { return 1; }
         static constexpr int _f2c_rank = 1;
         T* data() { return _start; }
@@ -6894,5 +6895,16 @@ private:
 
 template<typename P>
 inline section_arg<P> arg_section(const P& p) { return section_arg<P>(p); }
+
+// Materialize an array expression into independent storage while retaining
+// its actual rank.  An arr copy can preserve a non-owning view, so a
+// parenthesized Fortran actual must not rely on its copy constructor.
+template<int Rank, typename Src>
+inline auto copy_array_value(const Src& src, const std::array<int, Rank>& extents) {
+    using Elem = std::decay_t<decltype(src.flat_elem(0))>;
+    arr<Elem, Rank> result(extents);
+    for (int i = 0; i < result.capacity(); ++i) result.flat_elem(i) = src.flat_elem(i);
+    return result;
+}
 
 } // namespace f2c

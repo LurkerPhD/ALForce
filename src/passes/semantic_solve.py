@@ -14,6 +14,9 @@ from src.hir.semantic_builder import (
     SourceDimSpec,
     StageToken,
     make_guarded_value,
+    source_actual_nodes,
+    source_actual_variants,
+    source_has_guarded_actuals,
     source_array_subscripts,
     source_field,
     source_implied_do_parts,
@@ -69,6 +72,9 @@ from src.hir.semantic_values import (
     TypeExpr,
 )
 from src.hir.source_model import (
+    ActualKeywordToken,
+    GuardedExpressionActual,
+    SourceActual,
     SourceChild,
     SourceChoice,
     SourceFieldValueChoice,
@@ -78,6 +84,7 @@ from src.hir.source_model import (
     SourceMappingValue,
     SourceNameSyntax,
     SourceNode,
+    SourceNodeKind,
     SourceSequenceValue,
     SourceUnitBodyPhase,
 )
@@ -271,7 +278,8 @@ class SemanticSolvePass(Pass):
             covered = arena.or_(*(arm.guard for arm in typed)) if typed else arena.false()
             for attr in attrs:
                 if arena.implies(attr.guard, covered) is not Proof.YES:
-                    dc.error("E_UNBOUND", f"attributes of '{name}' have no type covering their guard")
+                    if not attr.is_external:
+                        dc.error("E_UNBOUND", f"attributes of '{name}' have no type covering their guard")
                     continue
                 refined: list[CollectedDeclArm] = []
                 for arm in typed:
@@ -285,7 +293,8 @@ class SemanticSolvePass(Pass):
                         refined.append(replace(
                             arm, guard=inter, intent=attr.intent or arm.intent,
                             is_optional=arm.is_optional or attr.is_optional,
-                            is_value=arm.is_value or attr.is_value))
+                            is_value=arm.is_value or attr.is_value,
+                            is_external=arm.is_external or attr.is_external))
                 typed = refined
             builder.replace_decl_arms(scope_id, name, typed)
 
@@ -738,13 +747,15 @@ class SemanticSolvePass(Pass):
         builder.solve_sccs(evaluate_param_scc)
 
         entity_type_gvs: dict[EntityID, GuardedValue[TypeExpr]] = {}
+        stmt_func_entities = {sf.entity_id for sf in builder.stmt_funcs()}
+        stmt_func_dummies = {entity for sf in builder.stmt_funcs() for entity in sf.dummy_entities}
 
         for (scope_id, var_name), arms in decls_by_key.items():
             if not arms:
                 continue
             eid = arms[0].entity_id
             unit = units_by_scope.get(scope_id)
-            is_dummy = unit is not None and var_name in unit.dummy_names
+            is_dummy = (unit is not None and var_name in unit.dummy_names) or eid in stmt_func_dummies
             is_result = unit is not None and unit.unit_kind == "Function" and var_name == unit.result_name
             type_cases: list[GuardedCase[TypeExpr]] = []
             role_cases: list[GuardedCase[Role]] = []
@@ -756,9 +767,9 @@ class SemanticSolvePass(Pass):
                 arm_guards.append(arm.guard)
                 cat = intrinsic_category(arm.var_type)
                 role = Role(
-                    entity_kind=EntityKind.DATA,
+                    entity_kind=eid.kind,
                     parameter=arm.is_parameter,
-                    statement_function=False,
+                    statement_function=eid in stmt_func_entities,
                     dummy=is_dummy,
                     result=is_result,
                     component=False,
@@ -770,7 +781,7 @@ class SemanticSolvePass(Pass):
                     target=False,
                     polymorphic=False,
                     save=False,
-                    external=False,
+                    external=arm.is_external,
                     intrinsic=False,
                     contiguous=False,
                     volatile=False,
@@ -1273,12 +1284,211 @@ class SemanticSolvePass(Pass):
             scope_id: ScopeID,
             guard: GuardID,
             local_types: dict[str, tuple[IntrinsicTypeExpr, int]] | None = None,
+            *,
+            actuals_override: tuple[tuple[str | None, NodeID], ...] | None = None,
+            fact_overrides: dict[NodeID, tuple[IntrinsicTypeExpr, int]] | None = None,
         ) -> tuple[IntrinsicTypeExpr, int] | None:
             raw_fn = (
                 source_scalar_str(node, "name") or source_scalar_str(node, "base_name")
             ).strip()
             low_fn = raw_fn.lower()
-            actuals = extract_call_actuals(node)
+            actuals = list(actuals_override) if actuals_override is not None else extract_call_actuals(node)
+            collected_call = next((call for call in builder.calls()
+                                   if call.node_id == node_id and call.scope_id == scope_id), None)
+            if collected_call is not None:
+                grouped_actuals: list[tuple[str | None, list[NodeID]]] = []
+                def collect_actual(item: object) -> None:
+                    if isinstance(item, SourceActual):
+                        keyword = item.keyword.spelling.lower() if isinstance(item.keyword, ActualKeywordToken) else None
+                        grouped_actuals.append((keyword, list(source_actual_nodes(item))))
+                    elif isinstance(item, SourceSequenceValue):
+                        for sequence_item in item.items:
+                            collect_actual(sequence_item)
+                for actual_item in source_field(node, "actuals"):
+                    collect_actual(actual_item)
+                stmt_func = next((sf for sf in builder.stmt_funcs()
+                                  if sf.scope_id == scope_id and sf.name == low_fn), None)
+                if stmt_func is not None and (len(grouped_actuals) != len(stmt_func.dummy_entities)
+                                              or any(kw is not None for kw, _ in grouped_actuals)):
+                    _emit_conf(CellKey(node_id, "R4", "stmt_func_arguments"), "E_CONFLICT",
+                               "statement function requires positional arguments matching its dummies",
+                               node_id=node_id)
+                    return None
+                for position, (_kw, actual_nodes) in enumerate(grouped_actuals):
+                    for actual_id in actual_nodes:
+                        actual_source = builder.source_node(actual_id)
+                        actual_path = actual_source.node_id.structural_path
+                        actual_name = source_scalar_str(actual_source, "name").strip().lower()
+                        if (len(actual_path) > 1 and actual_path[1] == "Identifier"
+                                and any(sf.scope_id == scope_id and sf.name == actual_name
+                                        for sf in builder.stmt_funcs())):
+                            _emit_conf(CellKey(actual_id, "R4", "stmt_func_actual"), "E_CONFLICT",
+                                       "statement function cannot be passed as an actual argument",
+                                       node_id=actual_id)
+                            return None
+                        actual_fact = solve_expr_fact(actual_id, scope_id, local_types)
+                        if actual_fact is None:
+                            return None
+                        if stmt_func is not None:
+                            solved_actual = builder.solved_expr(actual_id)
+                            rank_cases = (solved_actual.guarded_rank.cases
+                                          if solved_actual and solved_actual.guarded_rank else
+                                          (GuardedCase(builder.node_guard(actual_id), actual_fact[1], (actual_source.origin,)),))
+                            if any(case.value != 0 and arena.satisfiable(
+                                    arena.and_(guard, case.guard)) is not Proof.NO for case in rank_cases):
+                                _emit_conf(CellKey(node_id, "R4", "stmt_func_actual_rank"), "E_TYPE",
+                                           "statement-function actual must be scalar", node_id=actual_id)
+                                return None
+                            dummy_types = entity_type_gvs.get(stmt_func.dummy_entities[position])
+                            actual_types: tuple[GuardedCase[TypeExpr], ...] = (
+                                solved_actual.guarded_type.cases if solved_actual and solved_actual.guarded_type else
+                                (GuardedCase(builder.node_guard(actual_id), actual_fact[0], (actual_source.origin,)),))
+                            if dummy_types and any(
+                                (not isinstance(dummy_case.value, IntrinsicTypeExpr)
+                                 or not isinstance(actual_case.value, IntrinsicTypeExpr)
+                                 or (dummy_case.value.category is IntrinsicCategory.CHARACTER)
+                                    != (actual_case.value.category is IntrinsicCategory.CHARACTER)
+                                 or (dummy_case.value.category is IntrinsicCategory.LOGICAL)
+                                    != (actual_case.value.category is IntrinsicCategory.LOGICAL))
+                                and arena.satisfiable(arena.and_(guard, dummy_case.guard, actual_case.guard)) is not Proof.NO
+                                for dummy_case in dummy_types.cases for actual_case in actual_types):
+                                _emit_conf(CellKey(node_id, "R4", "stmt_func_actual_type"), "E_TYPE",
+                                           "statement-function actual has incompatible type", node_id=actual_id)
+                                return None
+                target = builder.resolve_procedure_unit(scope_id, low_fn) if stmt_func is None else None
+                if target is not None and target.unit_kind != "Function":
+                    _emit_conf(CellKey(node_id, "R4", "call_kind"), "E_CONFLICT",
+                               f"SUBROUTINE '{raw_fn}' cannot be used as a function", node_id=node_id)
+                    return None
+                result_arms = (decls_by_key.get((target.unit_scope, target.result_name), ())
+                               if target is not None else decls_by_key.get((scope_id, low_fn), ()))
+                if not result_arms:
+                    _emit_conf(CellKey(node_id, "R4", "call_result"), "E_UNBOUND",
+                               f"function '{raw_fn}' has no known result type", node_id=node_id)
+                    return None
+                result_entity = result_arms[0].entity_id
+                result_types = entity_type_gvs.get(result_entity)
+                if result_types is None or not result_types.cases:
+                    return None
+                active_results = [case for case in result_types.cases
+                                  if arena.satisfiable(arena.and_(guard, case.guard)) is not Proof.NO]
+                if not active_results:
+                    return None
+                result_type = active_results[0].value
+                if not isinstance(result_type, IntrinsicTypeExpr):
+                    return None
+                if target is not None:
+                    caller_arms = decls_by_key.get((scope_id, low_fn), ())
+                    explicitly_typed = [arm for arm in caller_arms
+                                        if builder.has_source_node(arm.decl_node_id)
+                                        and builder.source_node(arm.decl_node_id).kind is SourceNodeKind.DECLARATION]
+                    caller_types = entity_type_gvs.get(explicitly_typed[0].entity_id) if explicitly_typed else None
+                    if caller_types is not None:
+                        for caller_case in caller_types.cases:
+                            for result_case in result_types.cases:
+                                if arena.satisfiable(arena.and_(guard, caller_case.guard, result_case.guard)) is Proof.NO:
+                                    continue
+                                left, right = caller_case.value, result_case.value
+                                if (isinstance(left, IntrinsicTypeExpr) and isinstance(right, IntrinsicTypeExpr)
+                                        and (left.category is not right.category or left.kind != right.kind)):
+                                    _emit_conf(CellKey(node_id, "R4", "call_result_type"), "E_CONFLICT",
+                                               f"caller declaration of '{raw_fn}' conflicts with its result type",
+                                               node_id=node_id)
+                explicit_cases: list[GuardedCase[TypeExpr]] = []
+                if target is not None and any(isinstance(case.value, IntrinsicTypeExpr)
+                        and case.value.category is IntrinsicCategory.CHARACTER
+                        and isinstance(case.value.character_length, AssumedCharacterLength)
+                        for case in active_results):
+                    caller_arms = decls_by_key.get((scope_id, low_fn), ())
+                    caller_types = entity_type_gvs.get(caller_arms[0].entity_id) if caller_arms else None
+                    assumed_domain = arena.or_(*(arena.and_(guard, case.guard) for case in active_results
+                        if isinstance(case.value, IntrinsicTypeExpr)
+                        and case.value.category is IntrinsicCategory.CHARACTER
+                        and isinstance(case.value.character_length, AssumedCharacterLength)))
+                    explicit_cases = [case for case in caller_types.cases
+                                      if isinstance(case.value, IntrinsicTypeExpr)
+                                      and case.value.category is IntrinsicCategory.CHARACTER
+                                      and isinstance(case.value.character_length, ExplicitCharacterLength)] if caller_types else []
+                    covered = arena.or_(*(case.guard for case in explicit_cases)) if explicit_cases else arena.false()
+                    if arena.implies(assumed_domain, covered) is not Proof.YES:
+                        _emit_conf(CellKey(node_id, "R4", "assumed_char_result"), "E_UNBOUND",
+                                   f"assumed-length function '{raw_fn}' requires a caller result length",
+                                   node_id=node_id)
+                        return None
+                    if (result_type.category is IntrinsicCategory.CHARACTER
+                            and isinstance(result_type.character_length, AssumedCharacterLength)):
+                        matching = next((case.value for case in explicit_cases
+                                         if arena.satisfiable(arena.and_(active_results[0].guard, case.guard))
+                                         is not Proof.NO), None)
+                        if not isinstance(matching, IntrinsicTypeExpr):
+                            return None
+                        result_type = matching
+                shape = evaluator.entity_shapes.get(result_entity)
+                type_cases: list[GuardedCase[TypeExpr]] = []
+                for result_case in active_results:
+                    active = arena.and_(guard, result_case.guard)
+                    if (isinstance(result_case.value, IntrinsicTypeExpr)
+                            and isinstance(result_case.value.character_length, AssumedCharacterLength)
+                            and target is not None):
+                        for caller_case in explicit_cases:
+                            overlap = arena.and_(active, caller_case.guard)
+                            if arena.satisfiable(overlap) is not Proof.NO:
+                                type_cases.append(GuardedCase(overlap, caller_case.value,
+                                                              (*result_case.provenance, *caller_case.provenance)))
+                    else:
+                        type_cases.append(GuardedCase(active, result_case.value, result_case.provenance))
+                rank_cases = ([GuardedCase(arena.and_(guard, case.guard),
+                    len(case.value.dimensions) if isinstance(case.value, ShapeSpec) else 0, case.provenance)
+                    for case in shape.cases if arena.satisfiable(arena.and_(guard, case.guard)) is not Proof.NO]
+                    if shape else [GuardedCase(guard, 0, (node.origin,))])
+                guarded_type = make_guarded_value(arena, guard, tuple(type_cases), input_ids=(node_id,))
+                guarded_rank = make_guarded_value(arena, guard, tuple(rank_cases), input_ids=(node_id,))
+                if (arena.satisfiable(guarded_type.missing) is not Proof.NO
+                        or arena.satisfiable(guarded_type.conflict) is not Proof.NO
+                        or arena.satisfiable(guarded_rank.missing) is not Proof.NO
+                        or arena.satisfiable(guarded_rank.conflict) is not Proof.NO):
+                    _emit_conf(CellKey(node_id, "R4", "call_result_coverage"), "E_UNBOUND",
+                               f"function '{raw_fn}' has incomplete or conflicting result facts", node_id=node_id)
+                    return None
+                result_rank = rank_cases[0].value
+                builder.set_solved_expr(SolvedExprFact(node_id, guard, result_type, None, rank=result_rank,
+                                                       guarded_type=guarded_type, guarded_rank=guarded_rank))
+                return result_type, result_rank
+            if actuals_override is None and source_has_guarded_actuals(node):
+                variant_types: list[GuardedCase[TypeExpr]] = []
+                variant_ranks: list[GuardedCase[int]] = []
+                for active, selected in source_actual_variants(node, arena, guard, builder.node_guard):
+                    solved = _solve_call_expr(node, node_id, scope_id, active, local_types,
+                                              actuals_override=selected)
+                    if solved is None:
+                        return None
+                    branch_fact = builder.solved_expr(node_id)
+                    if branch_fact is not None and branch_fact.guarded_type is not None:
+                        variant_types.extend(GuardedCase(arena.and_(active, case.guard), case.value, case.provenance)
+                                             for case in branch_fact.guarded_type.cases
+                                             if arena.satisfiable(arena.and_(active, case.guard)) is not Proof.NO)
+                    else:
+                        variant_types.append(GuardedCase(active, solved[0], (node.origin,)))
+                    if branch_fact is not None and branch_fact.guarded_rank is not None:
+                        variant_ranks.extend(GuardedCase(arena.and_(active, case.guard), case.value, case.provenance)
+                                             for case in branch_fact.guarded_rank.cases
+                                             if arena.satisfiable(arena.and_(active, case.guard)) is not Proof.NO)
+                    else:
+                        variant_ranks.append(GuardedCase(active, solved[1], (node.origin,)))
+                types = make_guarded_value(arena, guard, tuple(variant_types), input_ids=(node_id,))
+                ranks = make_guarded_value(arena, guard, tuple(variant_ranks), input_ids=(node_id,))
+                if (not variant_types or not variant_ranks or arena.satisfiable(types.missing) is not Proof.NO
+                        or arena.satisfiable(types.conflict) is not Proof.NO
+                        or arena.satisfiable(ranks.missing) is not Proof.NO
+                        or arena.satisfiable(ranks.conflict) is not Proof.NO):
+                    _emit_conf(CellKey(node_id, "R3", "guarded_actual_coverage"), "E_UNBOUND",
+                               f"conditional arguments of '{raw_fn}' are incomplete", node_id=node_id)
+                    return None
+                first_type, first_rank = variant_types[0].value, variant_ranks[0].value
+                assert isinstance(first_type, IntrinsicTypeExpr)
+                builder.set_solved_expr(SolvedExprFact(node_id, guard, first_type, rank=first_rank,
+                                                       guarded_type=types, guarded_rank=ranks))
+                return first_type, first_rank
             if (local_types is None or low_fn not in local_types) and (scope_id, low_fn) in decls_by_key:
                 if any(kw is not None for kw, _aid in actuals):
                     _emit_conf(
@@ -1305,9 +1515,68 @@ class SemanticSolvePass(Pass):
                     _emit_conf(CellKey(node_id, "R4", "present_argument"), "E_CONFLICT",
                                "PRESENT requires an OPTIONAL dummy argument", node_id=node_id)
                     return None
+            if fact_overrides is None:
+                states: list[tuple[GuardID, dict[NodeID, tuple[IntrinsicTypeExpr, int]]]] = [(guard, {})]
+                local_type_map = ({name: value[0] for name, value in local_types.items()}
+                                  if local_types is not None else None)
+                for _kw, argument_id in actuals:
+                    argument = solve_expr_fact(argument_id, scope_id, local_types)
+                    if argument is None:
+                        return None
+                    fact = builder.solved_expr(argument_id)
+                    if fact is not None and fact.guarded_type is not None:
+                        type_options = [(case.guard, case.value) for case in fact.guarded_type.cases]
+                    else:
+                        inferred = evaluator.infer_expr_type_under_guard(
+                            argument_id, scope_id, guard, local_types=local_type_map)
+                        type_options = ([(case_guard, typ) for case_guard, typ, _ in inferred]
+                                        if inferred else [(guard, argument[0])])
+                    rank_options = ([(case.guard, case.value) for case in fact.guarded_rank.cases]
+                                    if fact is not None and fact.guarded_rank is not None else [(guard, argument[1])])
+                    next_states: list[tuple[GuardID, dict[NodeID, tuple[IntrinsicTypeExpr, int]]]] = []
+                    for state_guard, selected_facts in states:
+                        for type_guard, selected_type in type_options:
+                            for rank_guard, selected_rank in rank_options:
+                                active = arena.and_(state_guard, type_guard, rank_guard)
+                                if arena.satisfiable(active) is Proof.NO:
+                                    continue
+                                if not isinstance(selected_type, IntrinsicTypeExpr):
+                                    _emit_conf(CellKey(node_id, "R5", "intrinsic_argument_type"), "E_TYPE",
+                                               f"unsupported argument type for intrinsic '{fn_name}'",
+                                               guard=active, node_id=argument_id)
+                                    return None
+                                facts = dict(selected_facts)
+                                facts[argument_id] = (selected_type, selected_rank)
+                                next_states.append((active, facts))
+                    states = next_states
+                if len(states) > 1:
+                    type_cases_intrinsic: list[GuardedCase[TypeExpr]] = []
+                    rank_cases_intrinsic: list[GuardedCase[int]] = []
+                    for active, selected_facts in states:
+                        selected_result = _solve_call_expr(node, node_id, scope_id, active, local_types,
+                            actuals_override=tuple(actuals), fact_overrides=selected_facts)
+                        if selected_result is None:
+                            return None
+                        type_cases_intrinsic.append(GuardedCase(active, selected_result[0], (node.origin,)))
+                        rank_cases_intrinsic.append(GuardedCase(active, selected_result[1], (node.origin,)))
+                    types = make_guarded_value(arena, guard, tuple(type_cases_intrinsic), input_ids=(node_id,))
+                    ranks = make_guarded_value(arena, guard, tuple(rank_cases_intrinsic), input_ids=(node_id,))
+                    if (arena.satisfiable(types.missing) is not Proof.NO or arena.satisfiable(types.conflict) is not Proof.NO
+                            or arena.satisfiable(ranks.missing) is not Proof.NO
+                            or arena.satisfiable(ranks.conflict) is not Proof.NO):
+                        _emit_conf(CellKey(node_id, "R5", "intrinsic_guard_coverage"), "E_UNBOUND",
+                                   f"conditional argument facts for '{fn_name}' are incomplete", node_id=node_id)
+                        return None
+                    first_type, first_rank = type_cases_intrinsic[0].value, rank_cases_intrinsic[0].value
+                    assert isinstance(first_type, IntrinsicTypeExpr)
+                    builder.set_solved_expr(SolvedExprFact(node_id, guard, first_type, rank=first_rank,
+                                                           guarded_type=types, guarded_rank=ranks))
+                    return first_type, first_rank
+                if states:
+                    fact_overrides = states[0][1]
             arg_facts: list[tuple[str | None, NodeID, IntrinsicTypeExpr, int]] = []
             for kw, aid in actuals:
-                af = solve_expr_fact(aid, scope_id, local_types)
+                af = (fact_overrides or {}).get(aid) or solve_expr_fact(aid, scope_id, local_types)
                 if af is None:
                     return None
                 arg_facts.append((kw, aid, af[0], af[1]))
@@ -1631,7 +1900,20 @@ class SemanticSolvePass(Pass):
                         res_t.kind.expression.value if isinstance(res_t.kind, ExplicitKind) and isinstance(res_t.kind.expression, IntegerLiteral) else None,
                         len(const_val),
                     )
-            builder.set_solved_expr(SolvedExprFact(node_id, guard, res_t, const_val, rank=res_rank))
+            guarded_result: GuardedValue[TypeExpr] | None = None
+            if actuals_override is not None or any(
+                    (fact := builder.solved_expr(aid)) is not None and fact.guarded_type is not None
+                    for _keyword, aid in actuals):
+                guarded_result = make_guarded_value(arena, guard, tuple(
+                    GuardedCase(case_guard, typ, provenance) for case_guard, typ, provenance in tcases),
+                    input_ids=(node_id,))
+                if (arena.satisfiable(guarded_result.missing) is not Proof.NO
+                        or arena.satisfiable(guarded_result.conflict) is not Proof.NO):
+                    _emit_conf(CellKey(node_id, "R5", "guarded_intrinsic_type"), "E_UNBOUND",
+                               f"conditional result type for '{fn_name}' is incomplete", node_id=node_id)
+                    return None
+            builder.set_solved_expr(SolvedExprFact(node_id, guard, res_t, const_val, rank=res_rank,
+                                                   guarded_type=guarded_result))
             return res_t, res_rank
 
         def solve_expr_fact(
@@ -1647,7 +1929,20 @@ class SemanticSolvePass(Pass):
                 raw = (source_scalar_str(node, "name") or source_scalar_str(node, "base_name")).strip().lower()
                 if local_types is not None and raw in local_types:
                     lt_info = local_types[raw]
-                    builder.set_solved_expr(SolvedExprFact(node_id, guard, lt_info[0], rank=lt_info[1]))
+                    ref_id = builder.ref_id_for_node(node_id)
+                    dummy = next((entity for sf in builder.stmt_funcs()
+                                  for name, entity in zip(sf.dummy_names, sf.dummy_entities)
+                                  if name == raw and ref_id is not None and entity.scope == ref_id.owner), None)
+                    dummy_types = entity_type_gvs.get(dummy) if dummy is not None else None
+                    guarded_type: GuardedValue[TypeExpr] | None = None
+                    if dummy_types is not None:
+                        guarded_type = make_guarded_value(arena, guard, tuple(
+                            GuardedCase(arena.and_(guard, case.guard), case.value, case.provenance)
+                            for case in dummy_types.cases
+                            if arena.satisfiable(arena.and_(guard, case.guard)) is not Proof.NO),
+                            input_ids=(node_id, dummy))
+                    builder.set_solved_expr(SolvedExprFact(node_id, guard, lt_info[0], rank=lt_info[1],
+                                                           guarded_type=guarded_type))
                     return lt_info
             existing_fact = builder.solved_expr(node_id)
             if existing_fact is not None and existing_fact.type_expr is not None:
@@ -1840,7 +2135,22 @@ class SemanticSolvePass(Pass):
                 if inner_r == 0:
                     u_cases = evaluator.eval_const_under_guard(node_id, scope_id, guard)
                     u_val = unique_const_if_covered(arena, guard, u_cases)
-                builder.set_solved_expr(SolvedExprFact(node_id, guard, inner, u_val, rank=inner_r))
+                operand_fact = builder.solved_expr(op_child.node_id)
+                guarded_type = operand_fact.guarded_type if operand_fact is not None else None
+                guarded_rank = operand_fact.guarded_rank if operand_fact is not None else None
+                if guarded_type is not None:
+                    for type_case in guarded_type.cases:
+                        typ = type_case.value
+                        invalid = (not isinstance(typ, IntrinsicTypeExpr)
+                                   or (op == ".NOT." and typ.category is not IntrinsicCategory.LOGICAL)
+                                   or (op in ("+", "-") and not is_numeric(typ.category)))
+                        if invalid and arena.satisfiable(arena.and_(guard, type_case.guard)) is not Proof.NO:
+                            _emit_conf(CellKey(node_id, "R2", "unary_guard_type"), "E_TYPE",
+                                       f"incompatible operand type for unary '{op}'", node_id=node_id,
+                                       guard=type_case.guard)
+                            return None
+                builder.set_solved_expr(SolvedExprFact(node_id, guard, inner, u_val, rank=inner_r,
+                                                       guarded_type=guarded_type, guarded_rank=guarded_rank))
                 return inner, inner_r
             if tag == "BinaryOp":
                 op = source_scalar_str(node, "op").strip().upper()
@@ -1854,6 +2164,90 @@ class SemanticSolvePass(Pass):
                     return None
                 lt, lr = lf
                 rt, rr = rf
+                left_fact = builder.solved_expr(lc.node_id)
+                right_fact = builder.solved_expr(rc.node_id)
+                guarded_operands = any(fact is not None and (fact.guarded_type is not None
+                                       or fact.guarded_rank is not None) for fact in (left_fact, right_fact))
+                if guarded_operands:
+                    local_type_map = ({name: value[0] for name, value in local_types.items()}
+                                      if local_types is not None else None)
+
+                    def operand_types(operand: NodeID, representative: IntrinsicTypeExpr) -> list[GuardedCase[TypeExpr]]:
+                        fact = builder.solved_expr(operand)
+                        if fact is not None and fact.guarded_type is not None:
+                            return list(fact.guarded_type.cases)
+                        inferred = evaluator.infer_expr_type_under_guard(
+                            operand, scope_id, guard, local_types=local_type_map)
+                        return ([GuardedCase(case_guard, typ, provenance) for case_guard, typ, provenance in inferred]
+                                if inferred else [GuardedCase(guard, representative, (node.origin,))])
+
+                    def operand_ranks(operand: NodeID, representative: int) -> list[GuardedCase[int]]:
+                        fact = builder.solved_expr(operand)
+                        return (list(fact.guarded_rank.cases) if fact is not None and fact.guarded_rank is not None
+                                else [GuardedCase(guard, representative, (node.origin,))])
+
+                    output_types: list[GuardedCase[TypeExpr]] = []
+                    for left_case in operand_types(lc.node_id, lt):
+                        for right_case in operand_types(rc.node_id, rt):
+                            active = arena.and_(guard, left_case.guard, right_case.guard)
+                            if arena.satisfiable(active) is Proof.NO:
+                                continue
+                            left_type, right_type = left_case.value, right_case.value
+                            selected: IntrinsicTypeExpr | None = None
+                            if isinstance(left_type, IntrinsicTypeExpr) and isinstance(right_type, IntrinsicTypeExpr):
+                                if op == "//" and left_type.category is IntrinsicCategory.CHARACTER and right_type.category is IntrinsicCategory.CHARACTER:
+                                    left_len, right_len = char_len_value(left_type), char_len_value(right_type)
+                                    selected = make_intrinsic_type(IntrinsicCategory.CHARACTER, None,
+                                        left_len + right_len if left_len is not None and right_len is not None else None)
+                                elif op in ("+", "-", "*", "/", "**"):
+                                    selected = promote_numeric(left_type, right_type, int_w, real_w)
+                                elif op in ("==", "/=", ".EQ.", ".NE.") and (
+                                        left_type.category is IntrinsicCategory.CHARACTER and right_type.category is IntrinsicCategory.CHARACTER
+                                        or is_numeric(left_type.category) and is_numeric(right_type.category)):
+                                    selected = make_intrinsic_type(IntrinsicCategory.LOGICAL, None)
+                                elif op in ("<", "<=", ">", ">=", ".LT.", ".LE.", ".GT.", ".GE.") and (
+                                        left_type.category is IntrinsicCategory.CHARACTER and right_type.category is IntrinsicCategory.CHARACTER
+                                        or is_numeric(left_type.category) and is_numeric(right_type.category)
+                                        and left_type.category is not IntrinsicCategory.COMPLEX
+                                        and right_type.category is not IntrinsicCategory.COMPLEX):
+                                    selected = make_intrinsic_type(IntrinsicCategory.LOGICAL, None)
+                                elif op in (".AND.", ".OR.", ".EQV.", ".NEQV.") and (
+                                        left_type.category is IntrinsicCategory.LOGICAL and right_type.category is IntrinsicCategory.LOGICAL):
+                                    selected = make_intrinsic_type(IntrinsicCategory.LOGICAL, None)
+                            if selected is None:
+                                _emit_conf(CellKey(node_id, "R2", "bin_guard_type"), "E_TYPE",
+                                           f"incompatible operand types for operator '{op}'", guard=active, node_id=node_id)
+                                return None
+                            output_types.append(GuardedCase(active, selected,
+                                (*left_case.provenance, *right_case.provenance, node.origin)))
+                    output_ranks: list[GuardedCase[int]] = []
+                    for left_rank_case in operand_ranks(lc.node_id, lr):
+                        for right_rank_case in operand_ranks(rc.node_id, rr):
+                            active = arena.and_(guard, left_rank_case.guard, right_rank_case.guard)
+                            if arena.satisfiable(active) is Proof.NO:
+                                continue
+                            if (left_rank_case.value > 0 and right_rank_case.value > 0
+                                    and left_rank_case.value != right_rank_case.value):
+                                _emit_conf(CellKey(node_id, "R3", "bin_guard_rank"), "E_TYPE",
+                                           f"non-conformable array ranks for operator '{op}'", guard=active, node_id=node_id)
+                                return None
+                            output_ranks.append(GuardedCase(active, max(left_rank_case.value, right_rank_case.value),
+                                (*left_rank_case.provenance, *right_rank_case.provenance, node.origin)))
+                    guarded_types = make_guarded_value(arena, guard, tuple(output_types), input_ids=(node_id,))
+                    guarded_ranks = make_guarded_value(arena, guard, tuple(output_ranks), input_ids=(node_id,))
+                    if (not output_types or not output_ranks
+                            or arena.satisfiable(guarded_types.missing) is not Proof.NO
+                            or arena.satisfiable(guarded_types.conflict) is not Proof.NO
+                            or arena.satisfiable(guarded_ranks.missing) is not Proof.NO
+                            or arena.satisfiable(guarded_ranks.conflict) is not Proof.NO):
+                        _emit_conf(CellKey(node_id, "R2", "bin_guard_coverage"), "E_UNBOUND",
+                                   f"incomplete operand facts for operator '{op}'", node_id=node_id)
+                        return None
+                    first_type, first_rank = output_types[0].value, output_ranks[0].value
+                    assert isinstance(first_type, IntrinsicTypeExpr)
+                    builder.set_solved_expr(SolvedExprFact(node_id, guard, first_type, rank=first_rank,
+                        guarded_type=guarded_types, guarded_rank=guarded_ranks))
+                    return first_type, first_rank
                 if lr > 0 and rr > 0 and lr != rr:
                     _emit_conf(
                         CellKey(node_id, "R3", "bin_rank"),
@@ -1998,7 +2392,88 @@ class SemanticSolvePass(Pass):
             stmt = builder.source_node(child_id)
             st = stmt.node_id.structural_path
             tag = str(st[1]) if len(st) > 1 else ""
-            if tag == "Assignment":
+            if tag == "Return":
+                alt_index = source_scalar_int(stmt, "alternate_index", 0)
+                alt_var = source_scalar_str(stmt, "alternate_var").strip()
+                unit = units_by_scope.get(scope_id)
+                if (alt_index or alt_var) and (unit is None or unit.unit_kind != "Subroutine"
+                                               or not unit.alt_return_count):
+                    _emit_conf(CellKey(child_id, "R4", "alternate_return"), "E_CONFLICT",
+                               "alternate RETURN requires a SUBROUTINE with alternate-return dummies",
+                               node_id=child_id)
+                if alt_var:
+                    ref_id = ReferenceID(scope_id, child_id, ("alternate_var",))
+                    ref = resolved_refs.get(ref_id)
+                    if ref is not None:
+                        stmt_guard = builder.node_guard(child_id)
+                        invalid_type = any(
+                            (not isinstance(case.value, IntrinsicTypeExpr)
+                             or case.value.category is not IntrinsicCategory.INTEGER)
+                            and arena.satisfiable(arena.and_(stmt_guard, case.guard)) is not Proof.NO
+                            for case in ref.value_type.cases)
+                        invalid_rank = any(
+                            isinstance(shape_case.value, ShapeSpec)
+                            for target in ref.targets.cases
+                            for decl in builder.bound_declarations(target.value)
+                            for shape_case in decl.shape.cases
+                            if arena.satisfiable(arena.and_(stmt_guard, target.guard, shape_case.guard)) is not Proof.NO)
+                        if invalid_type or invalid_rank:
+                            _emit_conf(CellKey(child_id, "R4", "alternate_return_type"), "E_TYPE",
+                                       "alternate RETURN selector must be scalar INTEGER",
+                                       node_id=child_id)
+            elif tag == "Call":
+                call = next((record for record in builder.calls()
+                             if record.node_id == child_id and record.scope_id == scope_id), None)
+                if call is not None:
+                    target_unit = builder.resolve_procedure_unit(scope_id, call.callee_name)
+                    if target_unit is not None and target_unit.unit_kind == "Function":
+                        _emit_conf(CellKey(child_id, "R4", "call_kind"), "E_CONFLICT",
+                                   f"FUNCTION '{call.callee_name}' cannot be invoked by CALL",
+                                   node_id=child_id)
+                    local_arms = decls_by_key.get((scope_id, call.callee_name), ())
+                    external_guard = arena.or_(*(arm.guard for arm in local_arms if arm.is_external)) if local_arms else arena.false()
+                    data_guard = arena.or_(*(arm.guard for arm in local_arms
+                                             if not arm.is_external and not arm.is_attr_only)) if local_arms else arena.false()
+                    invalid_data_guard = arena.and_(builder.node_guard(child_id), data_guard,
+                                                    arena.not_(external_guard))
+                    if arena.satisfiable(invalid_data_guard) is not Proof.NO:
+                        _emit_conf(CellKey(child_id, "R4", "call_data"), "E_CONFLICT",
+                                   f"data entity '{call.callee_name}' cannot be invoked by CALL",
+                                   guard=invalid_data_guard, node_id=child_id)
+                    if any(sf.scope_id == scope_id and sf.name == call.callee_name
+                           for sf in builder.stmt_funcs()):
+                        _emit_conf(CellKey(child_id, "R4", "stmt_func_call"), "E_CONFLICT",
+                                   "statement function cannot be invoked by CALL", node_id=child_id)
+                def solve_actual(item: object) -> None:
+                    if isinstance(item, SourceActual):
+                        if isinstance(item.value, GuardedExpressionActual):
+                            solve_actual(item.value.choice)
+                        else:
+                            solve_actual(SourceChild(item.value.expression_node))
+                    elif isinstance(item, SourceChild):
+                        actual_source = builder.source_node(item.node_id)
+                        actual_path = actual_source.node_id.structural_path
+                        actual_name = source_scalar_str(actual_source, "name").strip().lower()
+                        if (len(actual_path) > 1 and actual_path[1] == "Identifier"
+                                and any(sf.scope_id == scope_id and sf.name == actual_name
+                                        for sf in builder.stmt_funcs())):
+                            _emit_conf(CellKey(item.node_id, "R4", "stmt_func_actual"), "E_CONFLICT",
+                                       "statement function cannot be passed as an actual argument",
+                                       node_id=item.node_id)
+                            return
+                        solve_expr_fact(item.node_id, scope_id)
+                    elif isinstance(item, SourceChoice):
+                        for alternative in item.alternatives:
+                            for choice_item in alternative.items:
+                                solve_actual(choice_item)
+                    elif isinstance(item, SourceSequenceValue):
+                        for sequence_item in item.items:
+                            solve_actual(sequence_item)
+                for item in source_field(stmt, "actuals"):
+                    solve_actual(item)
+            elif tag == "Assignment":
+                if any(sf.stmt_node_id == child_id for sf in builder.stmt_funcs()):
+                    return
                 tgt = source_single_field(stmt, "target")
                 val = source_single_field(stmt, "value")
                 if isinstance(tgt, SourceChild) and isinstance(val, SourceChild):
@@ -2007,6 +2482,46 @@ class SemanticSolvePass(Pass):
                     if lf is not None and rf is not None:
                         lt, lr = lf
                         rt, rr = rf
+                        left_solved = builder.solved_expr(tgt.node_id)
+                        right_solved = builder.solved_expr(val.node_id)
+                        if any(fact is not None and (fact.guarded_type is not None or fact.guarded_rank is not None)
+                               for fact in (left_solved, right_solved)):
+                            stmt_guard = builder.node_guard(child_id)
+
+                            def assignment_types(node_id: NodeID, fallback: IntrinsicTypeExpr) -> list[tuple[GuardID, TypeExpr]]:
+                                fact = builder.solved_expr(node_id)
+                                if fact is not None and fact.guarded_type is not None:
+                                    return [(case.guard, case.value) for case in fact.guarded_type.cases]
+                                inferred = evaluator.infer_expr_type_under_guard(node_id, scope_id, stmt_guard)
+                                return ([(case_guard, typ) for case_guard, typ, _ in inferred]
+                                        if inferred else [(stmt_guard, fallback)])
+
+                            def assignment_ranks(node_id: NodeID, fallback: int) -> list[tuple[GuardID, int]]:
+                                fact = builder.solved_expr(node_id)
+                                return ([(case.guard, case.value) for case in fact.guarded_rank.cases]
+                                        if fact is not None and fact.guarded_rank is not None else [(stmt_guard, fallback)])
+
+                            for left_guard, left_type in assignment_types(tgt.node_id, lt):
+                                for right_guard, right_type in assignment_types(val.node_id, rt):
+                                    active = arena.and_(stmt_guard, left_guard, right_guard)
+                                    if arena.satisfiable(active) is Proof.NO:
+                                        continue
+                                    if (not isinstance(left_type, IntrinsicTypeExpr)
+                                            or not isinstance(right_type, IntrinsicTypeExpr)
+                                            or (left_type.category is IntrinsicCategory.LOGICAL)
+                                               != (right_type.category is IntrinsicCategory.LOGICAL)
+                                            or (left_type.category is IntrinsicCategory.CHARACTER)
+                                               != (right_type.category is IntrinsicCategory.CHARACTER)):
+                                        _emit_conf(CellKey(child_id, "R2", "assign_guard_type"), "E_TYPE",
+                                                   "incompatible assignment types", guard=active, node_id=child_id)
+                            for left_guard, left_rank in assignment_ranks(tgt.node_id, lr):
+                                for right_guard, right_rank in assignment_ranks(val.node_id, rr):
+                                    active = arena.and_(stmt_guard, left_guard, right_guard)
+                                    if (right_rank > 0 and left_rank != right_rank
+                                            and arena.satisfiable(active) is not Proof.NO):
+                                        _emit_conf(CellKey(child_id, "R3", "assign_guard_rank"), "E_TYPE",
+                                                   "incompatible assignment array ranks", guard=active, node_id=child_id)
+                            return
                         ok_log = (
                             (lt.category is IntrinsicCategory.LOGICAL)
                             == (rt.category is IntrinsicCategory.LOGICAL)
@@ -2037,7 +2552,14 @@ class SemanticSolvePass(Pass):
                 cond = source_single_field(stmt, "condition")
                 if isinstance(cond, SourceChild):
                     ct = solve_expr_type(cond.node_id, scope_id)
-                    if ct is not None and ct.category is not IntrinsicCategory.LOGICAL:
+                    condition_fact = builder.solved_expr(cond.node_id)
+                    condition_types: tuple[GuardedCase[TypeExpr], ...] = (
+                        condition_fact.guarded_type.cases if condition_fact and condition_fact.guarded_type else
+                        (GuardedCase(builder.node_guard(child_id), ct, (stmt.origin,)),) if ct is not None else ())
+                    if any((not isinstance(case.value, IntrinsicTypeExpr)
+                            or case.value.category is not IntrinsicCategory.LOGICAL)
+                           and arena.satisfiable(arena.and_(builder.node_guard(child_id), case.guard)) is not Proof.NO
+                           for case in condition_types):
                         _emit_conf(
                             CellKey(child_id, "R2", "if_cond_type"),
                             "E_TYPE",
@@ -2132,6 +2654,60 @@ class SemanticSolvePass(Pass):
                             node_id=child_id,
                         )
 
+        for sf in builder.stmt_funcs():
+            result_types = entity_type_gvs.get(sf.entity_id)
+            if result_types is None or not result_types.cases:
+                _emit_conf(CellKey(sf.stmt_node_id, "R4", "stmt_func_result"), "E_UNBOUND",
+                           f"statement function '{sf.name}' has no result type", node_id=sf.stmt_node_id)
+                continue
+            shape = evaluator.entity_shapes.get(sf.entity_id)
+            if shape and any(isinstance(case.value, ShapeSpec)
+                             and arena.satisfiable(arena.and_(sf.guard, case.guard)) is not Proof.NO
+                             for case in shape.cases):
+                _emit_conf(CellKey(sf.stmt_node_id, "R4", "stmt_func_result_shape"), "E_CONFLICT",
+                           "statement-function result must be scalar", node_id=sf.stmt_node_id)
+                continue
+            local_types: dict[str, tuple[IntrinsicTypeExpr, int]] = {}
+            for dummy_name, dummy_entity in zip(sf.dummy_names, sf.dummy_entities):
+                dummy_types = entity_type_gvs.get(dummy_entity)
+                if dummy_types is None or not dummy_types.cases:
+                    _emit_conf(CellKey(sf.stmt_node_id, "R4", "stmt_func_dummy"), "E_UNBOUND",
+                               f"statement-function dummy '{dummy_name}' has no type", node_id=sf.stmt_node_id)
+                    continue
+                dummy_type = dummy_types.cases[0].value
+                if isinstance(dummy_type, IntrinsicTypeExpr):
+                    local_types[dummy_name] = (dummy_type, 0)
+            body_fact = solve_expr_fact(sf.body_node_id, sf.scope_id, local_types)
+            if body_fact is None:
+                continue
+            body_type, body_rank = body_fact
+            solved_body = builder.solved_expr(sf.body_node_id)
+            body_types: tuple[GuardedCase[TypeExpr], ...] = (
+                solved_body.guarded_type.cases if solved_body and solved_body.guarded_type else
+                (GuardedCase(sf.guard, body_type, (sf.origin,)),))
+            body_ranks = (solved_body.guarded_rank.cases if solved_body and solved_body.guarded_rank else
+                          (GuardedCase(sf.guard, body_rank, (sf.origin,)),))
+            for rank_case in body_ranks:
+                if rank_case.value and arena.satisfiable(arena.and_(sf.guard, rank_case.guard)) is not Proof.NO:
+                    _emit_conf(CellKey(sf.stmt_node_id, "R4", "stmt_func_body_rank"), "E_TYPE",
+                               "statement-function body must be scalar", guard=rank_case.guard,
+                               node_id=sf.body_node_id)
+            for body_case in body_types:
+                for result_case in result_types.cases:
+                    active = arena.and_(sf.guard, body_case.guard, result_case.guard)
+                    if arena.satisfiable(active) is Proof.NO:
+                        continue
+                    left, right = body_case.value, result_case.value
+                    compatible = (isinstance(left, IntrinsicTypeExpr) and isinstance(right, IntrinsicTypeExpr)
+                                  and (left.category is IntrinsicCategory.CHARACTER)
+                                  == (right.category is IntrinsicCategory.CHARACTER)
+                                  and (left.category is IntrinsicCategory.LOGICAL)
+                                  == (right.category is IntrinsicCategory.LOGICAL))
+                    if not compatible:
+                        _emit_conf(CellKey(sf.stmt_node_id, "R4", "stmt_func_body_type"), "E_TYPE",
+                                   "statement-function body must be compatible with its result",
+                                   guard=active, node_id=sf.body_node_id)
+
         for arms in decls_by_key.values():
             for arm in arms:
                 unit = units_by_scope.get(arm.scope_id)
@@ -2162,6 +2738,15 @@ class SemanticSolvePass(Pass):
         for unit in builder.units():
             if unit.proc_entity_id is not None:
                 builder.add_entity(BoundEntity(entity_id=unit.proc_entity_id, declarations=()))
+
+        # An untyped EXTERNAL used only as a subroutine has identity and
+        # linkage but no data type or storage declaration.
+        known_entities = {entity.entity_id for entity in builder.entities()}
+        for arms in raw_decls_by_key.values():
+            for arm in arms:
+                if arm.is_external and arm.entity_id not in known_entities:
+                    builder.add_entity(BoundEntity(entity_id=arm.entity_id, declarations=()))
+                    known_entities.add(arm.entity_id)
 
         for domain_name in ("entities", "references", "types", "values"):
             builder.freeze_domain(domain_name, stage_name="semantic-solve", completed_pass=self.name)

@@ -11,9 +11,9 @@ from __future__ import annotations
 from typing import Any, List, Optional, Set
 
 from src.cpp_ir.nodes import (
-    CppTranslationUnit, CppCompound, CppVarDecl,
+    CppTranslationUnit, CppCompound, CppParam, CppPreprocessorChoice, CppVarDecl,
     CppFor, CppForallStmt, CppIf, CppGoto, CppLabel, CppLambda, CppSwitch,
-    CppStatement, CppWhereStmt, CppWhile,
+    CppStatement, CppWhereStmt, CppWhile, cpp_function_leaves,
 )
 from src.diagnostics import Diagnostic, SourceLocation
 
@@ -82,6 +82,8 @@ def _stmt_child_bodies(s: Any) -> List[List[Any]]:
     """
     if isinstance(s, CppCompound):
         return [s.stmts]
+    if isinstance(s, CppPreprocessorChoice):
+        return [arm.body for arm in s.arms]
     if isinstance(s, (CppFor, CppWhile, CppForallStmt, CppLambda)):
         return [s.body]
     if isinstance(s, CppIf):
@@ -118,8 +120,9 @@ def _validate_labels(tu: CppTranslationUnit) -> List[Diagnostic]:
                 _collect(child)
 
     for block in tu.extern_c_blocks:
-        for func in block.functions:
-            _collect(func.body)
+        for root in block.functions:
+            for func in cpp_function_leaves(root):
+                _collect(func.body)
 
     _fallback = _tu_loc(tu)
     for target, site in goto_sites.items():
@@ -135,8 +138,17 @@ def _validate_types(tu: CppTranslationUnit) -> List[Diagnostic]:
     """Check that all CppTypes are valid (no None type fields)."""
     diags: List[Diagnostic] = []
     _fallback = _tu_loc(tu)
+
+    def validate_parameter(param: CppParam, func_name: str) -> None:
+        if param.guard_arms:
+            for arm in param.guard_arms:
+                if arm.param is not None:
+                    validate_parameter(arm.param, func_name)
+        elif param.type is None:
+            diags.append(_diag("V003", f"Function {func_name} param {param.name} has None type", _fallback))
+
     for block in tu.extern_c_blocks:
-        for func in block.functions:
+        for func in (leaf for root in block.functions for leaf in cpp_function_leaves(root)):
             if func.return_type is None:
                 # CppFunction carries no source_loc of its own; the file is
                 # still the useful part ("which .f produced this").
@@ -144,11 +156,9 @@ def _validate_types(tu: CppTranslationUnit) -> List[Diagnostic]:
                                    f"Function {func.name} has None return type",
                                    _fallback))
             for p in func.params:
-                if p.type is None:
-                    diags.append(_diag(
-                        "V003",
-                        f"Function {func.name} param {p.name} has None type",
-                        _fallback))
+                validate_parameter(p, func.name)
+            if func.guarded_return_type is not None:
+                validate_parameter(func.guarded_return_type, func.name)
             diags.extend(_validate_stmt_types(func.body, func.name, _fallback))
     return diags
 
@@ -267,6 +277,7 @@ def _validate_recursive_lambda_binding(tu: CppTranslationUnit
                     _loc_of(site, fallback)))
 
     for block in tu.extern_c_blocks:
-        for func in block.functions:
-            _check(func.body)
+        for root in block.functions:
+            for func in cpp_function_leaves(root):
+                _check(func.body)
     return diags

@@ -751,6 +751,20 @@ public:
         return d;
     }
 
+    // A runtime-length CHARACTER marker needs its byte span and strides
+    // derived from the same element length, including for strided views.
+    static fortran_array from_strides(T* elems, const ptrdiff_t (&extents)[Rank],
+                                      const ptrdiff_t (&lbs)[Rank],
+                                      const ptrdiff_t (&steps)[Rank], size_t elem_len) {
+        fortran_array d = from_strides(elems, extents, lbs, steps);
+        d.set_elem_len(elem_len);
+#ifdef F2C_ABI_IFORT
+        for (int k = 0; k < Rank; ++k)
+            d.dim[k].stride_bytes = steps[k] * static_cast<ptrdiff_t>(elem_len);
+#endif
+        return d;
+    }
+
     // a CHARACTER array, whose element length is not a compile-time property
     // of the descriptor's element type (that type is the zero-length marker
     // ``fstring<0>``, so the three-argument form records 1).  Fortran's own

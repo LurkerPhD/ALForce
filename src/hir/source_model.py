@@ -480,7 +480,13 @@ class PercentValueActual:
     introducer_origin: OriginID
 
 
-SourceActualValue = ExpressionActual | PercentValueActual
+@dataclass(frozen=True, slots=True)
+class GuardedExpressionActual:
+    """A single argument whose expression differs across guarded source arms."""
+    choice: SourceChoice
+
+
+SourceActualValue = ExpressionActual | PercentValueActual | GuardedExpressionActual
 
 
 @dataclass(frozen=True, slots=True)

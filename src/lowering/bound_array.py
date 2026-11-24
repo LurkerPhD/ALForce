@@ -19,6 +19,7 @@ from src.cpp_ir.cpp_types import (
     CppArrayType,
     CppFundamentalType,
     CppNamedType,
+    CppPointerType,
     CppStringType,
     CppTemplateType,
     CppType,
@@ -60,6 +61,7 @@ from src.hir.semantic_values import (
     DeferredCharacterLength,
     DerivedTypeExpr,
     EntityID,
+    EntityKind,
     ExplicitCharacterLength,
     ExplicitKind,
     IntegerLiteral,
@@ -150,6 +152,8 @@ def type_expr_to_cpp(
         from src.type_mapping import unlimited_polymorphic_cpp_type
         return unlimited_polymorphic_cpp_type()
     if isinstance(type_expr, DerivedTypeExpr):
+        if type_expr.type_id.defining_entity.kind is EntityKind.SYNTHETIC:
+            return CppPointerType(pointee_type=CppFundamentalType("void", 0))
         if program is not None:
             names = program.names_for(type_expr.type_id.defining_entity)
             if names:

@@ -568,6 +568,40 @@ class StorageLifecyclePlanPass(Pass):
             layouts_by_tid[type_id] = dt_layout
             builder.add_layout(dt_layout)
 
+        for im_spec in builder.intrinsic_module_entities():
+            if getattr(im_spec, "kind_category", "") != "intrinsic_type":
+                continue
+            im_tid = TypeID(defining_entity=im_spec.entity_id, declaration_node=im_spec.entity_id.declaration_node)
+            if im_tid in layouts_by_tid:
+                continue
+            im_guard = arena.true()
+            im_orig = (im_spec.entity_id.declaration_node.origin,)
+            im_layout = TypeLayout(
+                type_id=im_tid,
+                guard=im_guard,
+                parent_types=(),
+                members=(),
+                bindings=(),
+                generics=(),
+                finals=(),
+                size=make_guarded_value(
+                    arena,
+                    im_guard,
+                    (GuardedCase(im_guard, StaticByteExtent(8), im_orig),),
+                    kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                    input_ids=(im_spec.entity_id,),
+                ),
+                alignment=make_guarded_value(
+                    arena,
+                    im_guard,
+                    (GuardedCase(im_guard, 8, im_orig),),
+                    kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                    input_ids=(im_spec.entity_id,),
+                ),
+            )
+            layouts_by_tid[im_tid] = im_layout
+            builder.add_layout(im_layout)
+
         for entity in builder.entities():
             eid = entity.entity_id
             if eid.kind in (EntityKind.PROCEDURE, EntityKind.SYNTHETIC, EntityKind.DERIVED_TYPE):

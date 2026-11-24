@@ -1881,8 +1881,62 @@ def lower_bound_stmt(
         if call_plan is None:
             from src.intrinsics import BUILTIN_ARG_STRATEGY, FORTRAN_INTRINSIC_TO_C
             from src.lowering.bound_expr import _extract_call_actuals
-            fn_name = source_scalar_str(syntax, "name").strip().upper()
-            if fn_name in FORTRAN_INTRINSIC_TO_C or fn_name.lower() in BUILTIN_ARG_STRATEGY:
+            called_via_fld = source_single_field(syntax, "called_via")
+            if isinstance(called_via_fld, SourceChild):
+                recv_expr = lower_bound_expr(
+                    program,
+                    called_via_fld.node_id,
+                    int_width,
+                    real_width,
+                    optional_bindings=active_state.optional_bindings,
+                    non_ptr_shadows=active_state.non_ptr_shadows,
+                )
+                member_name = (
+                    source_scalar_str(syntax, "base_name").strip().lower()
+                    or source_scalar_str(syntax, "name").strip().lower()
+                )
+                actual_pairs = _extract_call_actuals(syntax)
+                call_args_via = [
+                    lower_bound_expr(
+                        program,
+                        nid,
+                        int_width,
+                        real_width,
+                        optional_bindings=active_state.optional_bindings,
+                    )
+                    for _kw, nid in actual_pairs
+                ]
+                recv_type = program.expr_type(called_via_fld.node_id)
+                via_ptr = isinstance(recv_type, DerivedTypeExpr) and recv_type.polymorphic
+                if not via_ptr:
+                    recv_bnode = program.node(called_via_fld.node_id)
+                    recv_ref = (
+                        next((r for r in recv_bnode.records if isinstance(r, ReferenceID)), None)
+                        if isinstance(recv_bnode.records, tuple)
+                        else None
+                    )
+                    if recv_ref is not None and program.reference(recv_ref).targets.cases:
+                        r_eid = program.reference(recv_ref).targets.cases[0].value
+                        r_decls = program.entity(r_eid).declarations
+                        if r_decls and r_decls[0].role.cases:
+                            r_role = r_decls[0].role.cases[0].value
+                            via_ptr = bool(r_role.allocatable or r_role.pointer)
+                fn_acc = CppMemberAccess(target=recv_expr, member=member_name, via_pointer=via_ptr).render()
+                sig_args = ", ".join(["void*"] * len(call_args_via))
+                stmts = [
+                    CppExprStmt(
+                        expr_obj=CppFunctionCall(
+                            name=f"reinterpret_cast<void(*)({sig_args})>({fn_acc})",
+                            args=[CppF2CArg(inner=a) for a in call_args_via],
+                        )
+                    )
+                ]
+                fn_name = ""
+            else:
+                fn_name = source_scalar_str(syntax, "name").strip().upper()
+            if not fn_name:
+                pass
+            elif fn_name in FORTRAN_INTRINSIC_TO_C or fn_name.lower() in BUILTIN_ARG_STRATEGY:
                 actual_pairs = _extract_call_actuals(syntax)
                 actual_nodes = [nid for _kw, nid in actual_pairs]
                 call_args: list[CppExpression] = [

@@ -66,7 +66,7 @@ class IntrinsicModuleEntitySpec:
 
     module_name: str
     entity_name: str
-    kind_category: Literal["kind_param", "kind_array", "const_value", "const_ref", "intrinsic_proc"]
+    kind_category: Literal["kind_param", "kind_array", "const_value", "const_ref", "intrinsic_proc", "intrinsic_type"]
     fortran_type: IntrinsicTypeExpr
     const_value: SemanticConstValue | None
     cpp_runtime_ref: str | None
@@ -168,7 +168,7 @@ def build_intrinsic_module_specs() -> dict[str, dict[str, IntrinsicModuleEntityS
     def reg(
         mod_name: str,
         ent_name: str,
-        cat: Literal["kind_param", "kind_array", "const_value", "const_ref", "intrinsic_proc"],
+        cat: Literal["kind_param", "kind_array", "const_value", "const_ref", "intrinsic_proc", "intrinsic_type"],
         ftype: IntrinsicTypeExpr,
         cval: SemanticConstValue | None,
         cref: str | None,
@@ -243,6 +243,8 @@ def build_intrinsic_module_specs() -> dict[str, dict[str, IntrinsicModuleEntityS
     reg("ISO_C_BINDING", "c_null_ptr", "const_ref", int_default, None, "nullptr")
     reg("ISO_C_BINDING", "c_null_funptr", "const_ref", int_default, None, "nullptr")
     int64_t = IntrinsicTypeExpr(IntrinsicCategory.INTEGER, ExplicitKind(IntegerLiteral(8, DefaultKind())), NoCharacterLength())
+    reg("ISO_C_BINDING", "c_ptr", "intrinsic_type", int64_t, None, "void*")
+    reg("ISO_C_BINDING", "c_funptr", "intrinsic_type", int64_t, None, "void*")
     logical_default = IntrinsicTypeExpr(IntrinsicCategory.LOGICAL, DefaultKind(), NoCharacterLength())
     for proc_name, ptype in (
         ("c_loc", int64_t),

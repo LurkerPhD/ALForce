@@ -83,6 +83,7 @@ from src.hir.semantic_values import (
     StorageID,
     StorageKind,
     TypeExpr,
+    TypeID,
     UnlimitedPolymorphicTypeExpr,
 )
 from src.hir.source_model import (
@@ -858,6 +859,16 @@ class SemanticSolvePass(Pass):
             is_poly = upper.startswith("CLASS(")
             if (upper.startswith("TYPE(") or is_poly) and norm.endswith(")"):
                 inner = norm[5:-1].strip() if upper.startswith("TYPE(") else norm[6:-1].strip()
+                if inner.upper() in ("C_PTR", "C_FUNPTR"):
+                    res_ct = builder.resolve_name_in_scope(scope_id, inner.lower(), guard)
+                    for rc in res_ct.cases:
+                        im_ct = builder.intrinsic_module_entity(rc.entity_id)
+                        if im_ct is not None and im_ct.kind_category == "intrinsic_type":
+                            return DerivedTypeExpr(
+                                type_id=TypeID(defining_entity=rc.entity_id, declaration_node=rc.entity_id.declaration_node),
+                                polymorphic=False,
+                                parameters=(),
+                            )
                 dt_rec = builder.resolve_derived_type_in_scope(scope_id, inner, guard)
                 if dt_rec is not None:
                     return DerivedTypeExpr(
@@ -2195,7 +2206,7 @@ class SemanticSolvePass(Pass):
                     return None
             _POLYMORPHIC_ARG_INTRINSICS = frozenset({
                 "SIZE", "LBOUND", "UBOUND", "SHAPE", "RANK", "PRESENT",
-                "ALLOCATED", "ASSOCIATED", "IS_CONTIGUOUS", "TRANSFER",
+                "ALLOCATED", "ASSOCIATED", "C_ASSOCIATED", "IS_CONTIGUOUS", "TRANSFER",
                 "PACK", "UNPACK", "RESHAPE", "CSHIFT", "EOSHIFT",
                 "TRANSPOSE", "MERGE", "SPREAD", "LOC", "STORAGE_SIZE",
                 "C_SIZEOF", "SIZEOF", "C_LOC", "C_FUNLOC",
@@ -3758,6 +3769,10 @@ class SemanticSolvePass(Pass):
                                 )
                         elif not (
                             isinstance(lt, UnlimitedPolymorphicTypeExpr)
+                            or (
+                                isinstance(lt, DerivedTypeExpr)
+                                and lt.type_id.defining_entity.kind is EntityKind.SYNTHETIC
+                            )
                             or (
                                 isinstance(lt, DerivedTypeExpr)
                                 and isinstance(rt, DerivedTypeExpr)

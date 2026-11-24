@@ -664,6 +664,8 @@ def lower_bound_program(
             ordered_ext_deps.append(dep_fid)
 
         for dependency in sorted(dependency_ids, key=lambda item: repr(item.key)):
+            if dependency.key and dependency.key[0] == "intrinsic_module":
+                continue
             if dependency in external_file_set:
                 _collect_ext_closure(dependency)
                 continue

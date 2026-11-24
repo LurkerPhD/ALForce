@@ -2145,6 +2145,14 @@ class SemanticSolvePass(Pass):
                     _emit_conf(CellKey(node_id, "R4", "present_argument"), "E_CONFLICT",
                                "PRESENT requires an OPTIONAL dummy argument", node_id=node_id)
                     return None
+            _POLYMORPHIC_ARG_INTRINSICS = frozenset({
+                "SIZE", "LBOUND", "UBOUND", "SHAPE", "RANK", "PRESENT",
+                "ALLOCATED", "ASSOCIATED", "IS_CONTIGUOUS", "TRANSFER",
+                "PACK", "UNPACK", "RESHAPE", "CSHIFT", "EOSHIFT",
+                "TRANSPOSE", "MERGE", "SPREAD", "LOC", "STORAGE_SIZE",
+                "C_SIZEOF", "SIZEOF", "C_LOC", "C_FUNLOC",
+                "SAME_TYPE_AS", "EXTENDS_TYPE_OF",
+            })
             if fact_overrides is None:
                 states: list[tuple[GuardID, dict[NodeID, tuple[IntrinsicTypeExpr, int]]]] = [(guard, {})]
                 local_type_map = ({name: value[0] for name, value in local_types.items()}
@@ -2170,13 +2178,13 @@ class SemanticSolvePass(Pass):
                                 active = arena.and_(state_guard, type_guard, rank_guard)
                                 if arena.satisfiable(active) is Proof.NO:
                                     continue
-                                if not isinstance(selected_type, IntrinsicTypeExpr):
+                                if not isinstance(selected_type, IntrinsicTypeExpr) and fn_name not in _POLYMORPHIC_ARG_INTRINSICS:
                                     _emit_conf(CellKey(node_id, "R5", "intrinsic_argument_type"), "E_TYPE",
                                                f"unsupported argument type for intrinsic '{fn_name}'",
                                                guard=active, node_id=argument_id)
                                     return None
                                 facts = dict(selected_facts)
-                                facts[argument_id] = (selected_type, selected_rank)
+                                facts[argument_id] = (selected_type, selected_rank)  # type: ignore[assignment]
                                 next_states.append((active, facts))
                     states = next_states
                 if len(states) > 1:
@@ -2198,10 +2206,11 @@ class SemanticSolvePass(Pass):
                                    f"conditional argument facts for '{fn_name}' are incomplete", node_id=node_id)
                         return None
                     first_type, first_rank = type_cases_intrinsic[0].value, rank_cases_intrinsic[0].value
-                    assert isinstance(first_type, IntrinsicTypeExpr)
+                    if fn_name not in _POLYMORPHIC_ARG_INTRINSICS:
+                        assert isinstance(first_type, IntrinsicTypeExpr)
                     builder.set_solved_expr(SolvedExprFact(node_id, guard, first_type, rank=first_rank,
                                                            guarded_type=types, guarded_rank=ranks))
-                    return first_type, first_rank
+                    return first_type, first_rank  # type: ignore[return-value]
                 if states:
                     fact_overrides = states[0][1]
             arg_facts: list[tuple[str | None, NodeID, IntrinsicTypeExpr, int]] = []
@@ -2428,7 +2437,16 @@ class SemanticSolvePass(Pass):
             tcases = evaluator.infer_call_type_cases(
                 fn_name, actuals, scope_id, guard, node.origin, local_types=local_elem_types
             )
-            res_t = tcases[0][1] if tcases else None
+            res_t: TypeExpr | None = tcases[0][1] if tcases else None
+            if res_t is None and fn_name in _POLYMORPHIC_ARG_INTRINSICS:
+                if fn_name in ("PACK", "UNPACK", "RESHAPE", "CSHIFT", "EOSHIFT", "TRANSPOSE", "MERGE", "SPREAD") and arg_facts:
+                    res_t = arg_facts[0][2]
+                elif fn_name == "TRANSFER" and len(arg_facts) >= 2:
+                    res_t = arg_facts[1][2]
+                elif fn_name in ("SIZE", "LBOUND", "UBOUND", "SHAPE", "RANK", "STORAGE_SIZE", "C_SIZEOF", "SIZEOF", "LOC"):
+                    res_t = make_intrinsic_type(IntrinsicCategory.INTEGER, None)
+                elif fn_name in ("PRESENT", "ALLOCATED", "ASSOCIATED", "IS_CONTIGUOUS", "SAME_TYPE_AS", "EXTENDS_TYPE_OF"):
+                    res_t = make_intrinsic_type(IntrinsicCategory.LOGICAL, None)
             if res_t is None:
                 _emit_unsup(
                     CellKey(node_id, "R5", "call_type"),
@@ -2438,7 +2456,12 @@ class SemanticSolvePass(Pass):
                 )
                 return None
 
-            if kind_param_node is not None and isinstance(res_t.kind, ExplicitKind) and isinstance(res_t.kind.expression, IntegerLiteral):
+            if (
+                kind_param_node is not None
+                and isinstance(res_t, IntrinsicTypeExpr)
+                and isinstance(res_t.kind, ExplicitKind)
+                and isinstance(res_t.kind.expression, IntegerLiteral)
+            ):
                 kw_val = res_t.kind.expression.value
                 if kw_val not in ALLOWED_KINDS[res_t.category]:
                     _emit_unsup(
@@ -2539,7 +2562,8 @@ class SemanticSolvePass(Pass):
                 const_cases = evaluator.eval_const_under_guard(node_id, scope_id, guard)
                 const_val = unique_const_if_covered(arena, guard, const_cases)
                 if (
-                    res_t.category is IntrinsicCategory.CHARACTER
+                    isinstance(res_t, IntrinsicTypeExpr)
+                    and res_t.category is IntrinsicCategory.CHARACTER
                     and isinstance(const_val, str)
                     and not isinstance(res_t.character_length, ExplicitCharacterLength)
                 ):
@@ -2562,7 +2586,7 @@ class SemanticSolvePass(Pass):
                     return None
             builder.set_solved_expr(SolvedExprFact(node_id, guard, res_t, const_val, rank=res_rank,
                                                    guarded_type=guarded_result))
-            return res_t, res_rank
+            return res_t, res_rank  # type: ignore[return-value]
 
         def _resolve_proc_in_dt_scope(
             scope_id: ScopeID,

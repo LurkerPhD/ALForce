@@ -419,7 +419,7 @@ class NoHiddenSource:
 class ExternalContract:
     linkage: LinkageKind
     fixed_abi_name: str
-    known_procedure: PlanID | NoKnownProcedure
+    known_procedure: PlanID | EntityID | NoKnownProcedure
 
 
 @dataclass(frozen=True, slots=True)

@@ -1892,7 +1892,10 @@ def lower_bound_stmt(
                     )
                     for nid in actual_nodes
                 ]
-                if BUILTIN_ARG_STRATEGY.get(fn_name.lower()) == "addr_for_scalar":
+                strat = BUILTIN_ARG_STRATEGY.get(fn_name.lower())
+                if strat == "passthrough_zero" and not call_args:
+                    call_args = [CppLiteral(value="0", lit_type="INTEGER")]
+                elif strat == "addr_for_scalar":
                     call_args = [
                         (
                             CppMethodCall(target=a, method="data")

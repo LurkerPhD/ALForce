@@ -676,12 +676,39 @@ class OperationPlanPass(Pass):
                                             procedure = builder.procedure_plan_for_scope(t_u.unit_scope)
                                     break
             labels = alternate_labels(call.node_id)
+            _INTRINSIC_SUBROUTINES = frozenset({
+                "move_alloc",
+                "random_number",
+                "random_seed",
+                "cpu_time",
+                "abort",
+                "exit",
+                "getarg",
+                "itime",
+                "idate",
+                "get_environment_variable",
+            })
+            is_intr_sub = call.callee_name.lower() in _INTRINSIC_SUBROUTINES
+            if is_intr_sub:
+                resolved_intr_targets = builder.resolve_name_in_scope(
+                    call.scope_id, call.callee_name, call.guard
+                )
+                for _c in resolved_intr_targets.cases:
+                    for _bd in builder.bound_declarations(_c.entity_id):
+                        if any(
+                            rc.value.external or rc.value.dummy
+                            for rc in _bd.role.cases
+                        ):
+                            is_intr_sub = False
+                            break
+                    if not is_intr_sub:
+                        break
             if (
                 sf_target is None
                 and procedure is None
                 and iface_proc is None
                 and (
-                    call.callee_name.lower() == "move_alloc"
+                    is_intr_sub
                     or builder.resolve_derived_type_in_scope(call.scope_id, call.callee_name, call.guard) is not None
                 )
             ):
@@ -934,14 +961,28 @@ class OperationPlanPass(Pass):
                         result = replace(result, type=caller_decls[0].type)
                 dependencies = (procedure.plan_id,)
             else:
-                caller_arms_t = decls_by_key.get((call.scope_id, call.callee_name), ())
-                caller_decls_t = builder.bound_declarations(caller_arms_t[0].entity_id) if caller_arms_t else ()
-                is_dummy_proc = bool(
-                    caller_decls_t
-                    and any(rc.value.dummy and rc.value.external for rc in caller_decls_t[0].role.cases)
+                resolved_callee_entities = builder.resolve_name_in_scope(
+                    call.scope_id, call.callee_name, call.guard
                 )
-                if is_dummy_proc:
-                    target = ExternalContract(LinkageKind.INTERNAL, resolved_callee, caller_arms_t[0].entity_id)
+                dummy_target_eid: EntityID | None = None
+                for _rc in resolved_callee_entities.cases:
+                    _bds = builder.bound_declarations(_rc.entity_id)
+                    if _bds and any(
+                        rc.value.dummy and (rc.value.external or rc.value.entity_kind is EntityKind.PROCEDURE)
+                        for rc in _bds[0].role.cases
+                    ):
+                        dummy_target_eid = _rc.entity_id
+                        break
+                if dummy_target_eid is None:
+                    caller_arms_t = decls_by_key.get((call.scope_id, call.callee_name), ())
+                    caller_decls_t = builder.bound_declarations(caller_arms_t[0].entity_id) if caller_arms_t else ()
+                    if caller_decls_t and any(
+                        rc.value.dummy and (rc.value.external or rc.value.entity_kind is EntityKind.PROCEDURE)
+                        for rc in caller_decls_t[0].role.cases
+                    ):
+                        dummy_target_eid = caller_arms_t[0].entity_id
+                if dummy_target_eid is not None:
+                    target = ExternalContract(LinkageKind.INTERNAL, resolved_callee, dummy_target_eid)
                 else:
                     is_iface_bind_c = bool(iface_proc is not None and (iface_proc.bind_c_name or iface_proc.bind_c_params))
                     contract_linkage = LinkageKind.BIND_C if is_iface_bind_c else LinkageKind.FORTRAN_ABI

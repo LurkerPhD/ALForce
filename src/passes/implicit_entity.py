@@ -28,8 +28,10 @@ from src.hir.source_model import (
     SourceChild,
     SourceChoice,
     SourceFieldValueChoice,
+    SourceMappingValue,
     SourceNode,
     SourceNodeKind,
+    SourceScalarValue,
     SourceSequenceValue,
     SourceTypeSelectorSyntax,
     SourceUnitBodyPhase,
@@ -53,6 +55,10 @@ _SUPPORTED_EXEC_STATEMENTS = frozenset({
     "Return",
     "Call",
     "EntryStmt",
+    "Allocate",
+    "Deallocate",
+    "NullifyStmt",
+    "PointerAssignment",
 })
 _SUPPORTED_ASTNODE_TYPES = frozenset({
     int(NodeType.CONTINUE.value),
@@ -217,6 +223,9 @@ _SUPPORTED_INTRINSIC_FUNCTIONS = frozenset({
     "TRANSFER",
     "LOC",
     "MVBITS",
+    "ALLOCATED",
+    "ASSOCIATED",
+    "NULL",
 })
 _SUPPORTED_INTRINSIC_SUBROUTINES = frozenset({
     "ETIME",
@@ -237,6 +246,7 @@ _SUPPORTED_INTRINSIC_SUBROUTINES = frozenset({
     "GETARG",
     "GET_COMMAND_ARGUMENT",
     "EXIT",
+    "MOVE_ALLOC",
 })
 
 
@@ -450,6 +460,26 @@ def _collect_designators_in_node(
                 node_id,
             ).error
             dc.error("E_UNSUP", str(err))
+            return
+        if tag in ("Allocate", "Deallocate"):
+            for item in source_field(node, "allocations"):
+                if isinstance(item, SourceMappingValue):
+                    entries = {e.key: e.value for e in item.entries}
+                    tgt_v = entries.get("target")
+                    if not isinstance(tgt_v, SourceChild):
+                        name_v = entries.get("name")
+                        if isinstance(name_v, SourceScalarValue) and isinstance(name_v.value, str):
+                            aname = name_v.value.strip()
+                            if aname and "%" not in aname and "." not in aname and aname.lower() not in local_vars:
+                                out.append((node_id, aname))
+            for fname in ("stat_var", "errmsg"):
+                sval = source_scalar_str(node, fname).strip()
+                if sval and sval.lower() not in local_vars:
+                    out.append((node_id, sval))
+            _walk_source_fields(
+                builder, node, dc, out, seen,
+                known_names=known_names, local_vars=local_vars, in_array_ctor=False,
+            )
             return
         if tag == "Return":
             alternate_var = source_scalar_str(node, "alternate_var").strip()

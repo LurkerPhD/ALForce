@@ -50,6 +50,7 @@ from src.hir.semantic_values import (
     ConstArrayValue,
     CoverageEvidenceKind,
     DefaultKind,
+    DeferredCharacterLength,
     DerivedTypeExpr,
     EntityID,
     EntityKind,
@@ -92,6 +93,7 @@ from src.hir.source_model import (
     SourceNode,
     SourceNodeKind,
     SourceSequenceValue,
+    SourceTypeSelectorSyntax,
     SourceUnitBodyPhase,
 )
 from src.intrinsics import ARRAY_TRANSFORM_DUMMY_NAMES, ELEMENTAL_INTRINSICS, KEYWORD_DUMMY_ORDER
@@ -333,7 +335,12 @@ class SemanticSolvePass(Pass):
                             arm, guard=inter, intent=attr.intent or arm.intent,
                             is_optional=arm.is_optional or attr.is_optional,
                             is_value=arm.is_value or attr.is_value,
-                            is_external=arm.is_external or attr.is_external))
+                            is_external=arm.is_external or attr.is_external,
+                            is_pointer=arm.is_pointer or attr.is_pointer,
+                            is_allocatable=arm.is_allocatable or attr.is_allocatable,
+                            is_target=arm.is_target or attr.is_target,
+                            is_contiguous=arm.is_contiguous or attr.is_contiguous,
+                            dim_specs=attr.dim_specs or arm.dim_specs))
                 typed = refined
             builder.replace_decl_arms(scope_id, name, typed)
 
@@ -575,7 +582,10 @@ class SemanticSolvePass(Pass):
                     shape_cases.append(GuardedCase(arm.guard, NoShape(), (arm.origin,)))
                     continue
                 unit = units_by_scope.get(arm.scope_id)
-                if (any(dim.form_hint in ("assumed_shape", "deferred", "assumed_size")
+                is_dyn_attr = arm.is_allocatable or arm.is_pointer
+                if (any(
+                        dim.form_hint in ("assumed_shape", "assumed_size")
+                        or (dim.form_hint == "deferred" and not is_dyn_attr)
                         for dim in arm.dim_specs)
                         and (unit is None or arm.var_name not in unit.dummy_names)):
                     _emit_unsup(CellKey(arm.decl_node_id, "R3", "shape_form"), "R3",
@@ -643,6 +653,7 @@ class SemanticSolvePass(Pass):
                         )
                     hints = {dim.form_hint for dim in arm.dim_specs}
                     shape_form = (ShapeForm.ASSUMED_SIZE if "assumed_size" in hints else
+                                  ShapeForm.DEFERRED_SHAPE if ("deferred" in hints and (arm.is_allocatable or arm.is_pointer)) else
                                   ShapeForm.ASSUMED_SHAPE if hints & {"assumed_shape", "deferred"} else
                                   ShapeForm.EXPLICIT_SHAPE)
                     spec = ShapeSpec(
@@ -921,7 +932,11 @@ class SemanticSolvePass(Pass):
                 kind_cases.append((arm.guard, None, (arm.origin,)))
 
             out_cases: list[GuardedCase[TypeExpr]] = []
-            if cat is IntrinsicCategory.CHARACTER and arm.char_len_is_assumed and allow_assumed_char:
+            if cat is IntrinsicCategory.CHARACTER and arm.char_len_deferred:
+                for kg, k_val, kp in kind_cases:
+                    typ = replace(make_intrinsic_type(cat, k_val), character_length=DeferredCharacterLength())
+                    out_cases.append(GuardedCase(kg, typ, kp))
+            elif cat is IntrinsicCategory.CHARACTER and arm.char_len_is_assumed and allow_assumed_char:
                 for kg, k_val, kp in kind_cases:
                     typ = replace(make_intrinsic_type(cat, k_val), character_length=AssumedCharacterLength())
                     out_cases.append(GuardedCase(kg, typ, kp))
@@ -975,6 +990,8 @@ class SemanticSolvePass(Pass):
                     char_len_is_assumed=mem.char_len_assumed,
                     dim_specs=mem.dim_specs,
                     is_pointer=mem.is_pointer,
+                    is_allocatable=mem.is_allocatable,
+                    char_len_deferred=mem.char_len_deferred,
                 )
                 m_type_cases = _solve_arm_type_cases(mem_arm, dt.scope_id, mem.name, False)
                 m_type_gv = make_guarded_value(
@@ -1075,14 +1092,14 @@ class SemanticSolvePass(Pass):
                     optional=arm.is_optional,
                     value=arm.is_value,
                     intent=IntentMode(arm.intent.lower()) if arm.intent else IntentMode.UNSPECIFIED,
-                    allocatable=False,
-                    pointer=False,
-                    target=False,
+                    allocatable=arm.is_allocatable,
+                    pointer=arm.is_pointer,
+                    target=arm.is_target,
                     polymorphic=False,
                     save=False,
                     external=arm.is_external,
                     intrinsic=False,
-                    contiguous=False,
+                    contiguous=arm.is_contiguous,
                     volatile=False,
                     asynchronous=False,
                 )
@@ -1134,6 +1151,27 @@ class SemanticSolvePass(Pass):
                         guard=gv.conflict,
                         node_id=eid.declaration_node,
                     )
+            for tc in type_gv.cases:
+                if (
+                    isinstance(tc.value, IntrinsicTypeExpr)
+                    and tc.value.category is IntrinsicCategory.CHARACTER
+                    and isinstance(tc.value.character_length, DeferredCharacterLength)
+                ):
+                    for rc in role_gv.cases:
+                        overlap = arena.and_(tc.guard, rc.guard)
+                        if (
+                            arena.satisfiable(overlap) is not Proof.NO
+                            and not rc.value.allocatable
+                            and not rc.value.pointer
+                        ):
+                            _emit_conf(
+                                CellKey(eid, "R2", "deferred_char_role"),
+                                "E_CONFLICT",
+                                f"deferred-length CHARACTER '{var_name}' requires ALLOCATABLE or POINTER",
+                                subject=eid,
+                                guard=overlap,
+                                node_id=eid.declaration_node,
+                            )
 
             entity_type_gvs[eid] = type_gv
             bdecl = BoundDeclaration(
@@ -1862,7 +1900,11 @@ class SemanticSolvePass(Pass):
                 builder.set_solved_expr(SolvedExprFact(node_id, guard, first_type, rank=first_rank,
                                                        guarded_type=types, guarded_rank=ranks))
                 return first_type, first_rank
-            if (local_types is None or low_fn not in local_types) and (scope_id, low_fn) in decls_by_key:
+            ref_id_sub = builder.ref_id_for_node(node_id)
+            if (local_types is None or low_fn not in local_types) and (
+                (scope_id, low_fn) in decls_by_key
+                or (ref_id_sub is not None and ref_id_sub in resolved_refs)
+            ):
                 if any(kw is not None for kw, _aid in actuals):
                     _emit_conf(
                         CellKey(node_id, "R3", "subscript_keyword"),
@@ -1875,6 +1917,21 @@ class SemanticSolvePass(Pass):
                 return _solve_array_subscript(node, node_id, scope_id, guard, sub_items, local_types)
 
             fn_name = raw_fn.upper()
+            if fn_name in ("ALLOCATED", "ASSOCIATED"):
+                for _kw, aid in actuals:
+                    solve_expr_fact(aid, scope_id, local_types)
+                res_l = make_intrinsic_type(IntrinsicCategory.LOGICAL, None)
+                builder.set_solved_expr(SolvedExprFact(node_id, guard, res_l, rank=0))
+                return res_l, 0
+            if fn_name == "NULL":
+                if actuals:
+                    mf = solve_expr_fact(actuals[0][1], scope_id, local_types)
+                    if mf is not None:
+                        builder.set_solved_expr(SolvedExprFact(node_id, guard, mf[0], rank=mf[1]))
+                        return mf[0], mf[1]
+                res_n = make_intrinsic_type(IntrinsicCategory.INTEGER, None)
+                builder.set_solved_expr(SolvedExprFact(node_id, guard, res_n, rank=0))
+                return res_n, 0
             if fn_name == "PRESENT":
                 arg_node = builder.source_node(actuals[0][1]) if len(actuals) == 1 else None
                 arg_path = tuple(str(part) for part in arg_node.node_id.structural_path) if arg_node is not None else ()
@@ -2274,7 +2331,7 @@ class SemanticSolvePass(Pass):
             elif (res_rank == 0 and fn_name != "PRESENT"
                   and fn_name not in _NON_FOLDED_ARRAY_INTRINSICS
                   and not (fn_name == "LEN" and any(
-                      isinstance(t.character_length, AssumedCharacterLength)
+                      isinstance(t.character_length, (AssumedCharacterLength, DeferredCharacterLength))
                       for _kw, _id, t, _rank in arg_facts))):
                 const_cases = evaluator.eval_const_under_guard(node_id, scope_id, guard)
                 const_val = unique_const_if_covered(arena, guard, const_cases)
@@ -3070,6 +3127,42 @@ class SemanticSolvePass(Pass):
                 for item in source_field(stmt, "io_list"):
                     if isinstance(item, SourceChild):
                         solve_expr_type(item.node_id, scope_id)
+            elif tag in ("Allocate", "Deallocate"):
+                for item in source_field(stmt, "allocations"):
+                    if isinstance(item, SourceMappingValue):
+                        entries = {e.key: e.value for e in item.entries}
+                        for key_n in ("target", "char_len"):
+                            v = entries.get(key_n)
+                            if isinstance(v, SourceChild):
+                                solve_expr_fact(v.node_id, scope_id)
+                        shp = entries.get("shape")
+                        if isinstance(shp, SourceSequenceValue):
+                            for sp in shp.items:
+                                if isinstance(sp, SourceChild):
+                                    solve_expr_fact(sp.node_id, scope_id)
+                                elif isinstance(sp, SourceSequenceValue):
+                                    for bd in sp.items:
+                                        if isinstance(bd, SourceChild):
+                                            solve_expr_fact(bd.node_id, scope_id)
+                for fld_n in ("source", "mold", "length_selector"):
+                    fv = source_single_field(stmt, fld_n)
+                    if isinstance(fv, SourceChild):
+                        solve_expr_fact(fv.node_id, scope_id)
+                    elif isinstance(fv, SourceTypeSelectorSyntax):
+                        ex = fv.expression
+                        if isinstance(ex, SourceChild):
+                            solve_expr_fact(ex.node_id, scope_id)
+                        elif isinstance(ex, SourceSequenceValue) and ex.items and isinstance(ex.items[0], SourceChild):
+                            solve_expr_fact(ex.items[0].node_id, scope_id)
+            elif tag == "NullifyStmt":
+                for item in source_field(stmt, "targets"):
+                    if isinstance(item, SourceChild):
+                        solve_expr_fact(item.node_id, scope_id)
+            elif tag == "PointerAssignment":
+                for fld_n in ("target", "value", "pointer_lower_bound"):
+                    fv = source_single_field(stmt, fld_n)
+                    if isinstance(fv, SourceChild):
+                        solve_expr_fact(fv.node_id, scope_id)
             elif tag == "IfBlock":
                 cond = source_single_field(stmt, "condition")
                 if isinstance(cond, SourceChild):

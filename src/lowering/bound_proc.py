@@ -22,7 +22,7 @@ from src.hir.semantic_plans import (BoundExpression, LinkageKind, NoResult, Pass
 from src.hir.semantic_values import (AssumedCharacterLength, EntityID, ExplicitCharacterLength,
                                      GuardID, IntegerLiteral, IntentMode, NodeID)
 from src.hir.source_model import SourceChild, SourceUnitBodyPhase, SourceUnitBodySyntax
-from src.lowering.bound_array import type_expr_to_cpp
+from src.lowering.bound_array import decl_cpp_type, type_expr_to_cpp
 from src.lowering.bound_context import OptionalBindings
 from src.lowering.bound_expr import lower_bound_expr
 from src.lowering.bound_stmt import (
@@ -234,6 +234,11 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
             entries: list[tuple[GuardID, CppType, CppExpression | None, bool]] = []
             absent_entries: list[tuple[GuardID, CppType, CppExpression | None, bool]] = []
             init: CppExpression
+            slot_role = next(
+                (rc.value for rc in declaration.role.cases if arena.satisfiable(arena.and_(formal_guard, rc.guard)) is not Proof.NO),
+                None,
+            )
+            is_dyn_dummy = slot_role is not None and (slot_role.allocatable or slot_role.pointer)
             for case in types:
                 cpp_type = type_expr_to_cpp(case.value, int_width, real_width, program=program)
                 for shape_case in declaration.shape.cases:
@@ -244,7 +249,31 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                     shape = shape_case.value
                     if slot.optional:
                         optional.optional_ptr_names[slot.dummy_entity] = ptr
-                    if not isinstance(shape, ShapeSpec) and isinstance(cpp_type, CppStringType):
+                    if is_dyn_dummy and slot_role is not None:
+                        dyn_cpp = decl_cpp_type(case.value, shape, slot_role, int_width, real_width, program=program)
+                        if isinstance(shape, ShapeSpec) and slot_role.allocatable:
+                            rank = len(shape.dimensions)
+                            elem = fstring_type_name(0) if isinstance(cpp_type, CppStringType) else emit_type(cpp_type)
+                            desc_type = fortran_descriptor_type_name(elem, rank)
+                        else:
+                            desc_type = emit_type(dyn_cpp)
+                        deref = CppPtrDeref(ptr_name=ptr, target_type=desc_type)
+                        if slot.optional:
+                            absent = f'_f2c_absent_{name}'
+                            absent_entries.append((guard, CppNamedType(name=desc_type),
+                                                   CppInitializerList(elements=[]), False))
+                            init = CppConditional(condition=CppVariableRef(name=ptr), when_true=deref,
+                                                  when_false=CppVariableRef(name=absent))
+                        else:
+                            init = deref
+                        entries.append((guard, CppReferenceType(pointee_type=CppNamedType(name=desc_type)), init, False))
+                        if slot_role.allocatable and slot.intent is IntentMode.OUT:
+                            dealloc_stmt = CppExprStmt(expr_obj=CppMethodCall(target=CppVariableRef(name=name), method='deallocate', args=[]))
+                            if slot.optional:
+                                post_case.append(CppIf(cond_obj=CppVariableRef(name=ptr), then_body=[dealloc_stmt]))
+                            else:
+                                post_case.append(dealloc_stmt)
+                    elif not isinstance(shape, ShapeSpec) and isinstance(cpp_type, CppStringType):
                         addr: CppExpression = CppStaticCast(target_type='char*', inner=CppVariableRef(name=ptr))
                         length = _char_length(case.value, name)
                         if slot.optional:

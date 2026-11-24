@@ -26,6 +26,7 @@ from src.hir.source_model import (
     SourceMappingValue,
     SourceNode,
     SourceNodeKind,
+    SourceScalarValue,
     SourceSequenceValue,
     SourceTypeSelectorSyntax,
     SourceUnitBodyPhase,
@@ -255,6 +256,74 @@ def _collect_refs_recursive(
             )
             builder.add_ref_record(rec)
             builder.associate_node_record(node_id, ref_id)
+    elif tag in ("Allocate", "Deallocate"):
+        next_in_ac = False
+        next_local = local_vars
+        for idx_a, item in enumerate(source_field(node, "allocations")):
+            if isinstance(item, SourceMappingValue):
+                entries = {e.key: e.value for e in item.entries}
+                tgt_v = entries.get("target")
+                if not isinstance(tgt_v, SourceChild):
+                    name_v = entries.get("name")
+                    if isinstance(name_v, SourceScalarValue) and isinstance(name_v.value, str):
+                        aname = name_v.value.strip().lower()
+                        if aname and "%" not in aname and "." not in aname and aname not in local_vars:
+                            ref_id = ReferenceID(
+                                owner=scope_id,
+                                node_id=node_id,
+                                field_path=("allocations", str(idx_a), "name"),
+                            )
+                            builder.add_ref_record(
+                                CollectedRefRecord(
+                                    reference_id=ref_id,
+                                    scope_id=scope_id,
+                                    node_id=node_id,
+                                    name=aname,
+                                    guard=builder.node_guard(node_id),
+                                    origin=node.origin,
+                                    is_write=True,
+                                )
+                            )
+                            builder.associate_node_record(node_id, ref_id)
+        for fname in ("stat_var", "errmsg"):
+            sval = source_scalar_str(node, fname).strip().lower()
+            if sval and sval not in local_vars:
+                ref_id = ReferenceID(owner=scope_id, node_id=node_id, field_path=(fname,))
+                builder.add_ref_record(
+                    CollectedRefRecord(
+                        reference_id=ref_id,
+                        scope_id=scope_id,
+                        node_id=node_id,
+                        name=sval,
+                        guard=builder.node_guard(node_id),
+                        origin=node.origin,
+                        is_write=True,
+                    )
+                )
+                builder.associate_node_record(node_id, ref_id)
+    elif tag == "NullifyStmt":
+        next_in_ac = False
+        next_local = local_vars
+    elif tag == "PointerAssignment":
+        next_in_ac = False
+        next_local = local_vars
+        tgt_f = source_single_field(node, "target")
+        if isinstance(tgt_f, SourceChild):
+            _collect_refs_recursive(
+                builder, scope_id, tgt_f.node_id, dc, seen,
+                decls_by_key=decls_by_key, local_vars=local_vars,
+                in_array_ctor=False, is_write_ctx=True,
+                stmt_func_dummies=stmt_func_dummies,
+            )
+        val_f = source_single_field(node, "value")
+        if isinstance(val_f, SourceChild):
+            _collect_refs_recursive(
+                builder, scope_id, val_f.node_id, dc, seen,
+                decls_by_key=decls_by_key, local_vars=local_vars,
+                in_array_ctor=False, is_write_ctx=False,
+                stmt_func_dummies=stmt_func_dummies,
+            )
+        return
     elif tag in ("MemberAccess", "MemberArrayRef"):
         write_here = is_write_ctx if is_write_ctx is not None else (str(st[-1]) == "target")
         cur_node: SourceNode | None = node

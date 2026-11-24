@@ -535,6 +535,26 @@ def lower_bound_expr(
                 )
         if not isinstance(tgt_type, DerivedTypeExpr):
             raise ValueError(f"member access on non-derived type: {tgt_type!r}")
+        via_pointer = False
+        if tgt_rank == 0:
+            tgt_bnode = program.node(tgt_f.node_id)
+            tgt_ref_id = (
+                next((r for r in tgt_bnode.records if isinstance(r, ReferenceID)), None)
+                if isinstance(tgt_bnode.records, tuple)
+                else None
+            )
+            if tgt_ref_id is not None:
+                tgt_bref = program.reference(tgt_ref_id)
+                if tgt_bref.targets.cases:
+                    tgt_eid = tgt_bref.targets.cases[0].value
+                    tgt_decls = program.entity(tgt_eid).declarations
+                    if tgt_decls and tgt_decls[0].role.cases:
+                        tgt_role = tgt_decls[0].role.cases[0].value
+                        if (tgt_role.allocatable or tgt_role.pointer) and (
+                            not isinstance(tgt_bnode.syntax.source.node_id.structural_path, tuple)
+                            or str(tgt_bnode.syntax.source.node_id.structural_path[1]) == "Identifier"
+                        ):
+                            via_pointer = True
         layout = program.type_layout(tgt_type.type_id)
         comp = next(
             (
@@ -591,7 +611,7 @@ def lower_bound_expr(
             acc = f"[&](auto& _e) -> decltype(auto) {{ return {acc_node.render()}; }}"
             res_m: CppExpression = CppFunctionCall(name=runtime_name("PART_REF"), args=[tgt_expr, CppLiteral(value=acc)], is_intrinsic=True)
         else:
-            res_m = CppMemberAccess(target=tgt_expr, member=cpp_member, indices=use_indices)
+            res_m = CppMemberAccess(target=tgt_expr, member=cpp_member, indices=use_indices, via_pointer=via_pointer)
         if source_scalar_bool(syntax, "parenthesized", False):
             return CppParenExpr(inner=res_m)
         return res_m
@@ -750,6 +770,14 @@ def lower_bound_expr(
             source_scalar_str(syntax, "name") or source_scalar_str(syntax, "base_name")
         ).strip().upper()
         actuals = list(_actuals_override) if _actuals_override is not None else _extract_call_actuals(syntax)
+        if fn_name in ("ALLOCATED", "ASSOCIATED"):
+            dyn_args = [
+                lower_bound_expr(program, nid, int_width, real_width, local_vars, optional_bindings=optional_bindings)
+                for _kw, nid in actuals
+            ]
+            return CppFunctionCall(name=runtime_name(fn_name, int_width, real_width), args=dyn_args, is_intrinsic=True)
+        if fn_name == "NULL":
+            return CppLiteral(value="nullptr")
         if fn_name == "PRESENT":
             if optional_bindings is None or len(actuals) != 1:
                 raise ValueError("PRESENT requires optional argument bindings")

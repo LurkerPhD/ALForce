@@ -27,6 +27,7 @@ from src.hir.semantic_values import (
     ConstArrayValue,
     DefaultCharacterLength,
     DefaultKind,
+    DeferredCharacterLength,
     EntityID,
     ExplicitCharacterLength,
     ExplicitKind,
@@ -654,6 +655,8 @@ class GuardConstEvaluator:
         inter = self.arena.and_(active_guard, arm.guard)
         if self.arena.satisfiable(inter) is Proof.NO:
             return []
+        if arm.char_len_deferred:
+            return []
         if arm.char_len_is_assumed:
             pv = self.builder.param_value(arm.entity_id)
             if pv is None:
@@ -818,7 +821,8 @@ class GuardConstEvaluator:
                 cat = intrinsic_category(arm.var_type)
                 kcases = self.resolve_arm_kind_cases(arm, scope_id, active_guard)
                 if cat is IntrinsicCategory.CHARACTER:
-                    if arm.char_len_is_assumed and not arm.is_parameter:
+                    if (arm.char_len_is_assumed or arm.char_len_deferred) and not arm.is_parameter:
+                        clen_obj = DeferredCharacterLength() if arm.char_len_deferred else AssumedCharacterLength()
                         for kg, kw, kp in kcases:
                             k_sel = (
                                 ExplicitKind(IntegerLiteral(kw, DefaultKind()))
@@ -831,7 +835,7 @@ class GuardConstEvaluator:
                                     IntrinsicTypeExpr(
                                         category=cat,
                                         kind=k_sel,
-                                        character_length=AssumedCharacterLength(),
+                                        character_length=clen_obj,
                                     ),
                                     (*kp, arm.origin, node.origin),
                                 )

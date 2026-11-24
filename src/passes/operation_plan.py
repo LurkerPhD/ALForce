@@ -25,6 +25,7 @@ from src.hir.semantic_builder import (
 )
 from src.hir.semantic_values import (
     CoverageEvidenceKind,
+    DeferredCharacterLength,
     DerivedTypeExpr,
     IntrinsicCategory,
     IntrinsicTypeExpr,
@@ -339,8 +340,17 @@ class OperationPlanPass(Pass):
                         if arena.satisfiable(active) is Proof.NO:
                             continue
                         role = role_case.value
-                        descriptor = (isinstance(shape_case.value, ShapeSpec) and any(
-                            form.value is ShapeForm.ASSUMED_SHAPE for form in shape_case.value.form.cases))
+                        descriptor = (
+                            role.allocatable
+                            or role.pointer
+                            or (
+                                isinstance(shape_case.value, ShapeSpec)
+                                and any(
+                                    form.value in (ShapeForm.ASSUMED_SHAPE, ShapeForm.DEFERRED_SHAPE)
+                                    for form in shape_case.value.form.cases
+                                )
+                            )
+                        )
                         passing = (PassingKind.BY_VALUE if role.value else
                                    PassingKind.DESCRIPTOR if descriptor else PassingKind.BY_REFERENCE)
                         slot = FormalSlot(eid, position, passing, role.intent, role.optional,
@@ -356,7 +366,11 @@ class OperationPlanPass(Pass):
                                 g = arena.and_(active, type_case.guard)
                                 if (arena.satisfiable(g) is not Proof.NO
                                         and isinstance(type_case.value, IntrinsicTypeExpr)
-                                        and type_case.value.category is IntrinsicCategory.CHARACTER):
+                                        and type_case.value.category is IntrinsicCategory.CHARACTER
+                                        and not (
+                                            (role.allocatable or role.pointer)
+                                            and isinstance(type_case.value.character_length, DeferredCharacterLength)
+                                        )):
                                     char_cases.append(GuardedCase(g, HiddenSlot(
                                         HiddenSlotKind.CHARACTER_LENGTH, position, decl.type,
                                         unit.dummy_node_ids[position]), (origin,)))
@@ -641,7 +655,10 @@ class OperationPlanPass(Pass):
                 sf_target is None
                 and procedure is None
                 and iface_proc is None
-                and builder.resolve_derived_type_in_scope(call.scope_id, call.callee_name, call.guard) is not None
+                and (
+                    call.callee_name.lower() == "move_alloc"
+                    or builder.resolve_derived_type_in_scope(call.scope_id, call.callee_name, call.guard) is not None
+                )
             ):
                 continue
             if procedure and len(labels) != procedure.alternate_return_count:
@@ -779,8 +796,21 @@ class OperationPlanPass(Pass):
                                             if (formal and dummy_intent in (IntentMode.OUT, IntentMode.INOUT)
                                                     and actual_node and not definable):
                                                 dc.error("E_CONFLICT", f"non-definable argument for '{formal_names[position]}'")
-                                            descriptor = (isinstance(actual_shape, ShapeSpec) and any(
+                                            assumed_shape_actual = (isinstance(actual_shape, ShapeSpec) and any(
                                                 f.value is ShapeForm.ASSUMED_SHAPE for f in actual_shape.form.cases))
+                                            formal_alloc_or_ptr = bool(
+                                                formal_decls
+                                                and any(
+                                                    rc.value.allocatable or rc.value.pointer
+                                                    for fd in formal_decls
+                                                    for rc in fd.role.cases
+                                                )
+                                            )
+                                            descriptor = (
+                                                assumed_shape_actual
+                                                or (bool(role and role.allocatable) and actual_tag == "Identifier")
+                                                or formal_alloc_or_ptr
+                                            )
                                             case_rank = (len(actual_shape.dimensions)
                                                          if actual_tag == "Identifier" and isinstance(actual_shape, ShapeSpec)
                                                          else selected_rank)
@@ -794,7 +824,7 @@ class OperationPlanPass(Pass):
                                             )
                                             needs_pack = (
                                                 not is_elem_slot
-                                                and (is_section or descriptor)
+                                                and (is_section or assumed_shape_actual)
                                                 and form is PassingKind.BY_REFERENCE
                                             )
                                             copy_out = bool(needs_pack and definable and dummy_intent is not IntentMode.IN)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 import re
 
@@ -20,6 +21,7 @@ from src.cpp_ir.expressions import (
     CppExpression,
     CppFortranArrayRef,
     CppFunctionCall,
+    CppInitializerList,
     CppLiteral,
     CppMemberAccess,
     CppMethodCall,
@@ -58,9 +60,10 @@ from src.hir.semantic_builder import (
     source_scalar_str,
     source_single_field,
 )
-from src.hir.semantic_plans import Initializer, NoInitializer, ShapeSpec
+from src.hir.semantic_plans import Initializer, NoInitializer, ShapeForm, ShapeSpec
 from src.hir.semantic_values import (
     ConstArrayValue,
+    DeferredCharacterLength,
     DerivedTypeExpr,
     EntityID,
     GuardID,
@@ -71,6 +74,7 @@ from src.hir.semantic_values import (
     PlanID,
     PlanFamily,
     ReferenceID,
+    Role,
     SemanticConstValue,
     TypeExpr,
 )
@@ -82,10 +86,12 @@ from src.hir.source_model import (
     SourceMappingValue,
     SourceNode,
     SourceSequenceValue,
+    SourceTypeSelectorSyntax,
 )
 from src.intrinsics import runtime_name
 from src.lowering.bound_array import (
     const_array_to_cpp,
+    decl_cpp_type,
     shape_to_cpp_array_type,
     type_expr_to_cpp,
 )
@@ -557,19 +563,31 @@ def _lower_declaration(
                         decl_entries.append((ts_guard, cpp_t, ie, isinstance(cpp_t, CppArrayType) and isf))
         else:
             init_expr, is_scalar_fill = _get_init_expr()
+            decl_role = next(
+                (
+                    rc.value
+                    for rc in bdecl.role.cases
+                    if arena.satisfiable(arena.and_(emit_guard, rc.guard)) is not Proof.NO
+                ),
+                None,
+            )
             for tc in active_cases:
-                elem_cpp = _type_expr_to_cpp(tc.value, int_width, real_width, program=program)
                 for sc in active_shapes:
                     ts_guard = arena.and_(emit_guard, tc.guard, sc.guard)
                     if arena.satisfiable(ts_guard) is Proof.NO:
                         continue
-                    cpp_t = (
-                        shape_to_cpp_array_type(elem_cpp, sc.value)
-                        if isinstance(sc.value, ShapeSpec)
-                        else elem_cpp
+                    cpp_t = decl_cpp_type(
+                        tc.value, sc.value, decl_role, int_width, real_width, program=program
                     )
+                    use_init = init_expr
+                    is_decl_alloc = bool(decl_role and decl_role.allocatable)
+                    is_decl_ptr = bool(decl_role and decl_role.pointer)
+                    if is_decl_alloc and isinstance(cpp_t, CppArrayType):
+                        use_init = CppInitializerList(elements=[])
+                    elif is_decl_ptr or is_decl_alloc:
+                        use_init = None
                     decl_entries.append(
-                        (ts_guard, cpp_t, init_expr, isinstance(cpp_t, CppArrayType) and is_scalar_fill)
+                        (ts_guard, cpp_t, use_init, isinstance(cpp_t, CppArrayType) and is_scalar_fill)
                     )
 
         stmts.extend(
@@ -1091,6 +1109,407 @@ def _lower_select_case(
     return result
 
 
+def _resolve_stat_ref(
+    program: BoundProgram,
+    node_id: NodeID,
+    stat_name: str,
+) -> CppVariableRef | None:
+    if not stat_name:
+        return None
+    bnode = program.node(node_id)
+    if isinstance(bnode.records, tuple):
+        for rec in bnode.records:
+            if isinstance(rec, ReferenceID) and rec.field_path == ("stat_var",):
+                eid = program.reference(rec).targets.cases[0].value
+                np = program.names_for(eid)[0]
+                return CppVariableRef(name=np.emitted_name, module_name=np.module_name)
+    return CppVariableRef(name=stat_name.lower())
+
+
+def _resolve_alloc_item_target(
+    program: BoundProgram,
+    node_id: NodeID,
+    idx: int,
+    entries: Mapping[str, object],
+    int_width: int,
+    real_width: int,
+    state: BoundLoweringState,
+) -> tuple[CppExpression | None, CppType | None, Role | None]:
+    from src.hir.semantic_values import DerivedTypeExpr
+
+    tgt_v = entries.get("target")
+    if isinstance(tgt_v, SourceChild):
+        tgt_expr = lower_bound_expr(
+            program, tgt_v.node_id, int_width, real_width,
+            is_lhs=True, optional_bindings=state.optional_bindings,
+        )
+        t_node = program.node(tgt_v.node_id)
+        t_syn = t_node.syntax.source
+        t_st = t_syn.node_id.structural_path
+        t_tag = str(t_st[1]) if len(t_st) > 1 else ""
+        if t_tag in ("MemberAccess", "MemberArrayRef"):
+            base_f = source_single_field(t_syn, "target")
+            mem_name = source_scalar_str(t_syn, "member").strip().lower()
+            if isinstance(base_f, SourceChild):
+                base_t = program.expr_type(base_f.node_id)
+                if isinstance(base_t, DerivedTypeExpr):
+                    ly = program.type_layout(base_t.type_id)
+                    for mgv in ly.members:
+                        if not mgv.cases:
+                            continue
+                        comp = mgv.cases[0].value
+                        cname = source_scalar_str(
+                            program.node(comp.entity.declaration_node).syntax.source, "name"
+                        ).strip().lower()
+                        if cname == mem_name:
+                            cdecls = program.entity(comp.entity).declarations
+                            if cdecls:
+                                c_t = cdecls[0].type.cases[0].value
+                                c_s = cdecls[0].shape.cases[0].value
+                                c_r = cdecls[0].role.cases[0].value
+                                return tgt_expr, decl_cpp_type(c_t, c_s, c_r, int_width, real_width, program=program), c_r
+        if isinstance(t_node.records, tuple):
+            ref_id = next((r for r in t_node.records if isinstance(r, ReferenceID)), None)
+            if ref_id is not None:
+                eid = program.reference(ref_id).targets.cases[0].value
+                decls = program.entity(eid).declarations
+                if decls:
+                    e_t = decls[0].type.cases[0].value
+                    e_s = decls[0].shape.cases[0].value
+                    e_r = decls[0].role.cases[0].value
+                    return tgt_expr, decl_cpp_type(e_t, e_s, e_r, int_width, real_width, program=program), e_r
+        return tgt_expr, None, None
+
+    bnode = program.node(node_id)
+    if isinstance(bnode.records, tuple):
+        for rec in bnode.records:
+            if isinstance(rec, ReferenceID) and rec.field_path == ("allocations", str(idx), "name"):
+                eid = program.reference(rec).targets.cases[0].value
+                np = program.names_for(eid)[0]
+                decls = program.entity(eid).declarations
+                e_t = decls[0].type.cases[0].value
+                e_s = decls[0].shape.cases[0].value
+                e_r = decls[0].role.cases[0].value
+                return (
+                    CppVariableRef(name=np.emitted_name, module_name=np.module_name),
+                    decl_cpp_type(e_t, e_s, e_r, int_width, real_width, program=program),
+                    e_r,
+                )
+    return None, None, None
+
+
+def _lower_allocate(
+    program: BoundProgram,
+    node_id: NodeID,
+    syntax: SourceNode,
+    int_width: int,
+    real_width: int,
+    state: BoundLoweringState,
+) -> list[CppStatement]:
+    from src.abi.names import alloc_stat_scope_fn_name, resize_like_fn_name
+    from src.cpp_ir.cpp_types import is_scalar_ptr_like
+
+    stmts: list[CppStatement] = []
+    stat_ref = _resolve_stat_ref(program, node_id, source_scalar_str(syntax, "stat_var").strip())
+    stat_assigned = False
+
+    def _guarded(stmt: CppStatement) -> CppStatement:
+        if stat_ref is None:
+            return stmt
+        return CppIf(
+            cond_obj=CppBinaryOp(left=stat_ref, op=" == ", right=CppLiteral(value="0")),
+            then_body=[stmt],
+        )
+
+    def _emit_resize(expr: CppExpression) -> None:
+        nonlocal stat_assigned
+        if stat_ref is None:
+            stmts.append(CppExprStmt(expr_obj=expr))
+            return
+        scoped = CppBinaryOp(
+            left=CppFunctionCall(name=alloc_stat_scope_fn_name(), args=[CppLiteral(value="true")]),
+            op=", ",
+            right=expr,
+        )
+        assign = CppExprStmt(expr_obj=CppBinaryOp(left=stat_ref, op=" = ", right=scoped))
+        if not stat_assigned:
+            stat_assigned = True
+            stmts.append(assign)
+        else:
+            stmts.append(_guarded(assign))
+
+    src_f = source_single_field(syntax, "source")
+    mold_f = source_single_field(syntax, "mold")
+    opt_node = src_f.node_id if isinstance(src_f, SourceChild) else (mold_f.node_id if isinstance(mold_f, SourceChild) else None)
+    opt_cpp = (
+        lower_bound_expr(program, opt_node, int_width, real_width, optional_bindings=state.optional_bindings)
+        if opt_node is not None
+        else None
+    )
+    opt_is_array = opt_node is not None and program.expr_rank(opt_node) > 0
+    source_copy = isinstance(src_f, SourceChild) and opt_cpp is not None
+
+    # Statement-level length selector (e.g., ALLOCATE(CHARACTER(LEN=n) :: str))
+    stmt_len_expr: CppExpression | None = None
+    ls_f = source_single_field(syntax, "length_selector")
+    if isinstance(ls_f, SourceTypeSelectorSyntax):
+        ex = ls_f.expression
+        first = ex.items[0] if isinstance(ex, SourceSequenceValue) and ex.items else ex
+        if isinstance(first, SourceChild):
+            stmt_len_expr = lower_bound_expr(
+                program, first.node_id, int_width, real_width, optional_bindings=state.optional_bindings
+            )
+
+    for idx, item in enumerate(source_field(syntax, "allocations")):
+        if not isinstance(item, SourceMappingValue):
+            continue
+        entries = {e.key: e.value for e in item.entries}
+        tgt_expr, obj_cpp, obj_role = _resolve_alloc_item_target(
+            program, node_id, idx, entries, int_width, real_width, state
+        )
+        if tgt_expr is None:
+            continue
+
+        dim_exprs: list[CppExpression] = []
+        bound_sets: list[tuple[int, CppExpression]] = []
+        shp_v = entries.get("shape")
+        if isinstance(shp_v, SourceSequenceValue):
+            for dim_i, sp in enumerate(shp_v.items):
+                if isinstance(sp, SourceChild):
+                    dim_exprs.append(
+                        lower_bound_expr(program, sp.node_id, int_width, real_width, optional_bindings=state.optional_bindings)
+                    )
+                elif isinstance(sp, SourceSequenceValue) and len(sp.items) >= 2:
+                    lo_v, hi_v = sp.items[0], sp.items[1]
+                    lo_e = (
+                        lower_bound_expr(program, lo_v.node_id, int_width, real_width, optional_bindings=state.optional_bindings)
+                        if isinstance(lo_v, SourceChild)
+                        else CppLiteral(value="1", lit_type="INTEGER")
+                    )
+                    hi_e = (
+                        lower_bound_expr(program, hi_v.node_id, int_width, real_width, optional_bindings=state.optional_bindings)
+                        if isinstance(hi_v, SourceChild)
+                        else lo_e
+                    )
+                    dim_exprs.append(
+                        CppBinaryOp(
+                            left=CppBinaryOp(left=hi_e, op=" + ", right=CppLiteral(value="1", lit_type="INTEGER")),
+                            op=" - ",
+                            right=lo_e,
+                        )
+                    )
+                    bound_sets.append((dim_i, lo_e))
+
+        char_len_v = entries.get("char_len")
+        item_len_expr = (
+            lower_bound_expr(program, char_len_v.node_id, int_width, real_width, optional_bindings=state.optional_bindings)
+            if isinstance(char_len_v, SourceChild)
+            else stmt_len_expr
+        )
+        is_ptr = obj_role is not None and obj_role.pointer
+        is_alloc = obj_role is not None and obj_role.allocatable
+        is_scalar_char_desc = isinstance(obj_cpp, CppStringType) and obj_cpp.deferred and obj_cpp.allocatable
+
+        if item_len_expr is not None:
+            if dim_exprs:
+                _emit_resize(CppMethodCall(target=tgt_expr, method="resize", args=dim_exprs))
+                for d_i, lb_e in bound_sets:
+                    stmts.append(_guarded(CppExprStmt(expr_obj=CppMethodCall(
+                        target=tgt_expr, method="set_lbound", args=[CppLiteral(value=str(d_i)), lb_e]
+                    ))))
+                stmts.append(_guarded(CppExprStmt(expr_obj=CppMethodCall(
+                    target=tgt_expr, method="resize_each", args=[item_len_expr]
+                ))))
+            else:
+                _emit_resize(CppMethodCall(target=tgt_expr, method="resize", args=[item_len_expr]))
+        elif dim_exprs:
+            _emit_resize(CppMethodCall(target=tgt_expr, method="resize", args=dim_exprs))
+            for d_i, lb_e in bound_sets:
+                stmts.append(_guarded(CppExprStmt(expr_obj=CppMethodCall(
+                    target=tgt_expr, method="set_lbound", args=[CppLiteral(value=str(d_i)), lb_e]
+                ))))
+            if (
+                isinstance(obj_cpp, CppArrayType)
+                and isinstance(obj_cpp.element_type, CppStringType)
+                and obj_cpp.element_type.deferred
+                and opt_cpp is not None
+                and not opt_is_array
+            ):
+                stmts.append(_guarded(CppExprStmt(expr_obj=CppMethodCall(
+                    target=tgt_expr,
+                    method="resize_each",
+                    args=[CppFunctionCall(name=runtime_name("LEN", int_width, real_width), args=[opt_cpp], is_intrinsic=True)],
+                ))))
+        elif opt_cpp is not None and (opt_is_array or is_scalar_char_desc):
+            _emit_resize(CppFunctionCall(name=resize_like_fn_name(), args=[tgt_expr, opt_cpp]))
+        else:
+            if is_alloc and is_scalar_ptr_like(obj_cpp):
+                _emit_resize(CppMethodCall(target=tgt_expr, method="resize_alloc", args=[]))
+            elif is_ptr and is_scalar_ptr_like(obj_cpp):
+                _emit_resize(CppMethodCall(target=tgt_expr, method="resize_ptr", args=[]))
+            else:
+                _emit_resize(CppMethodCall(target=tgt_expr, method="resize", args=[]))
+
+        if source_copy and opt_cpp is not None:
+            stmts.append(_guarded(CppExprStmt(expr_obj=CppBinaryOp(left=tgt_expr, op=" = ", right=opt_cpp))))
+    return stmts
+
+
+def _lower_deallocate(
+    program: BoundProgram,
+    node_id: NodeID,
+    syntax: SourceNode,
+    int_width: int,
+    real_width: int,
+    state: BoundLoweringState,
+) -> list[CppStatement]:
+    stmts: list[CppStatement] = []
+    stat_ref = _resolve_stat_ref(program, node_id, source_scalar_str(syntax, "stat_var").strip())
+    stat_assigned = False
+
+    for idx, item in enumerate(source_field(syntax, "allocations")):
+        if not isinstance(item, SourceMappingValue):
+            continue
+        entries = {e.key: e.value for e in item.entries}
+        tgt_expr, _obj_cpp, _obj_role = _resolve_alloc_item_target(
+            program, node_id, idx, entries, int_width, real_width, state
+        )
+        if tgt_expr is None:
+            continue
+        call_expr = CppMethodCall(target=tgt_expr, method="deallocate", args=[])
+        if stat_ref is None:
+            stmts.append(CppExprStmt(expr_obj=call_expr))
+        else:
+            assign = CppExprStmt(expr_obj=CppBinaryOp(left=stat_ref, op=" = ", right=call_expr))
+            if not stat_assigned:
+                stat_assigned = True
+                stmts.append(assign)
+            else:
+                stmts.append(
+                    CppIf(
+                        cond_obj=CppBinaryOp(left=stat_ref, op=" == ", right=CppLiteral(value="0")),
+                        then_body=[assign],
+                    )
+                )
+    return stmts
+
+
+def _lower_nullify(
+    program: BoundProgram,
+    syntax: SourceNode,
+    int_width: int,
+    real_width: int,
+    state: BoundLoweringState,
+) -> list[CppStatement]:
+    stmts: list[CppStatement] = []
+    for item in source_field(syntax, "targets"):
+        if not isinstance(item, SourceChild):
+            continue
+        lhs = lower_bound_expr(
+            program, item.node_id, int_width, real_width,
+            is_lhs=True, optional_bindings=state.optional_bindings,
+        )
+        if program.expr_rank(item.node_id) > 0:
+            stmts.append(CppExprStmt(expr_obj=CppMethodCall(target=lhs, method="nullify", args=[])))
+        else:
+            stmts.append(CppExprStmt(expr_obj=CppBinaryOp(left=lhs, op=" = ", right=CppLiteral(value="nullptr"))))
+    return stmts
+
+
+def _lower_pointer_assignment(
+    program: BoundProgram,
+    syntax: SourceNode,
+    int_width: int,
+    real_width: int,
+    state: BoundLoweringState,
+) -> list[CppStatement]:
+    tgt_f = source_single_field(syntax, "target")
+    val_f = source_single_field(syntax, "value")
+    if not (isinstance(tgt_f, SourceChild) and isinstance(val_f, SourceChild)):
+        return []
+    lhs = lower_bound_expr(
+        program, tgt_f.node_id, int_width, real_width,
+        is_lhs=True, optional_bindings=state.optional_bindings,
+    )
+    lhs_rank = program.expr_rank(tgt_f.node_id)
+
+    val_node = program.node(val_f.node_id)
+    val_syn = val_node.syntax.source
+    val_st = val_syn.node_id.structural_path
+    val_tag = str(val_st[1]) if len(val_st) > 1 else ""
+    if val_tag == "FunctionCall" and (
+        source_scalar_str(val_syn, "name") or source_scalar_str(val_syn, "base_name")
+    ).strip().upper() == "NULL":
+        if lhs_rank > 0:
+            return [CppExprStmt(expr_obj=CppMethodCall(target=lhs, method="nullify", args=[]))]
+        return [CppExprStmt(expr_obj=CppBinaryOp(left=lhs, op=" = ", right=CppLiteral(value="nullptr")))]
+
+    rhs = lower_bound_expr(
+        program, val_f.node_id, int_width, real_width, optional_bindings=state.optional_bindings
+    )
+
+    if lhs_rank > 0:
+        from src.hir.semantic_builder import source_array_subscripts
+
+        if val_tag == "ArrayRef":
+            arr_parts = source_array_subscripts(val_syn)
+            if arr_parts is not None:
+                specs = arr_parts[1]
+                all_elided = all(
+                    s.is_range and s.lower_node is None and s.upper_node is None and s.step_node is None
+                    for s in specs
+                )
+                if all_elided and isinstance(val_node.records, tuple):
+                    ref_id = next((r for r in val_node.records if isinstance(r, ReferenceID)), None)
+                    if ref_id is not None:
+                        b_eid = program.reference(ref_id).targets.cases[0].value
+                        b_np = program.names_for(b_eid)[0]
+                        b_ref = CppVariableRef(name=b_np.emitted_name, module_name=b_np.module_name)
+                        return [CppExprStmt(expr_obj=CppFunctionCall(
+                            name=runtime_name("PTR_ARRAY_BIND_WHOLE"), args=[lhs, b_ref], is_intrinsic=True
+                        ))]
+                has_range = any(s.is_range for s in specs)
+                if has_range:
+                    is_desc = False
+                    if isinstance(val_node.records, tuple):
+                        ref_id = next((r for r in val_node.records if isinstance(r, ReferenceID)), None)
+                        if ref_id is not None:
+                            b_eid = program.reference(ref_id).targets.cases[0].value
+                            b_decls = program.entity(b_eid).declarations
+                            if b_decls:
+                                b_role = b_decls[0].role.cases[0].value
+                                b_shape = b_decls[0].shape.cases[0].value
+                                is_desc = b_role.allocatable or b_role.pointer or (
+                                    isinstance(b_shape, ShapeSpec)
+                                    and any(fc.value is ShapeForm.ASSUMED_SHAPE for fc in b_shape.form.cases)
+                                )
+                    fn_key = "PTR_ARRAY_BIND_SEC_DESIGNATOR" if is_desc else "PTR_ARRAY_BIND_SECTION"
+                    return [CppExprStmt(expr_obj=CppFunctionCall(
+                        name=runtime_name(fn_key), args=[lhs, rhs], is_intrinsic=True
+                    ))]
+        return [CppExprStmt(expr_obj=CppMethodCall(target=lhs, method="bind_to", args=[rhs]))]
+
+    # Scalar pointer assignment
+    lhs_t = program.expr_type(tgt_f.node_id)
+    if isinstance(lhs_t, IntrinsicTypeExpr) and lhs_t.category is IntrinsicCategory.CHARACTER:
+        if isinstance(lhs_t.character_length, DeferredCharacterLength):
+            return [CppExprStmt(expr_obj=CppMethodCall(target=lhs, method="bind_to", args=[rhs]))]
+        return [CppExprStmt(expr_obj=CppMethodCall(target=lhs, method="bind_address", args=[rhs]))]
+
+    rhs_is_ptr_obj = False
+    if val_tag == "Identifier" and isinstance(val_node.records, tuple):
+        ref_id = next((r for r in val_node.records if isinstance(r, ReferenceID)), None)
+        if ref_id is not None:
+            r_eid = program.reference(ref_id).targets.cases[0].value
+            r_decls = program.entity(r_eid).declarations
+            if r_decls and r_decls[0].role.cases:
+                r_role = r_decls[0].role.cases[0].value
+                rhs_is_ptr_obj = r_role.pointer or r_role.allocatable
+    if rhs_is_ptr_obj:
+        return [CppExprStmt(expr_obj=CppMethodCall(target=lhs, method="bind_ptr", args=[rhs]))]
+    return [CppExprStmt(expr_obj=CppBinaryOp(left=lhs, op=" = ", right=CppUnaryOp(op="&", operand=rhs)))]
+
+
 def lower_bound_stmt(
     program: BoundProgram,
     arena: GuardArena,
@@ -1133,14 +1552,11 @@ def lower_bound_stmt(
         call_plan = program.call_plan_for_node(node_id)
         if call_plan is None:
             from src.intrinsics import BUILTIN_ARG_STRATEGY, FORTRAN_INTRINSIC_TO_C
-            from src.hir.semantic_builder import source_actual_nodes
+            from src.lowering.bound_expr import _extract_call_actuals
             fn_name = source_scalar_str(syntax, "name").strip().upper()
             if fn_name in FORTRAN_INTRINSIC_TO_C or fn_name.lower() in BUILTIN_ARG_STRATEGY:
-                actual_nodes = [
-                    nid
-                    for act in source_field(syntax, "args")
-                    for nid in source_actual_nodes(act)
-                ]
+                actual_pairs = _extract_call_actuals(syntax)
+                actual_nodes = [nid for _kw, nid in actual_pairs]
                 call_args: list[CppExpression] = [
                     lower_bound_expr(
                         program, nid, int_width, real_width,
@@ -1435,6 +1851,18 @@ def lower_bound_stmt(
             stmts = [CppReturn(value=ret_name, value_expr=CppVariableRef(name=ret_name))]
         else:
             stmts = [CppReturn(value="")]
+
+    elif tag == "Allocate":
+        stmts = _lower_allocate(program, node_id, syntax, int_width, real_width, active_state)
+
+    elif tag == "Deallocate":
+        stmts = _lower_deallocate(program, node_id, syntax, int_width, real_width, active_state)
+
+    elif tag == "NullifyStmt":
+        stmts = _lower_nullify(program, syntax, int_width, real_width, active_state)
+
+    elif tag == "PointerAssignment":
+        stmts = _lower_pointer_assignment(program, syntax, int_width, real_width, active_state)
 
     elif tag in (
         "UseStmt",

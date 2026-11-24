@@ -20,7 +20,10 @@ from src.cpp_ir.cpp_types import (
     CppFundamentalType,
     CppNamedType,
     CppStringType,
+    CppTemplateType,
     CppType,
+    KIND_PTR_ARRAY,
+    KIND_SCALAR_PTR,
 )
 from src.cpp_ir.expressions import (
     CppAggregateInit,
@@ -49,9 +52,10 @@ from src.hir.semantic_builder import (
     source_single_field,
     source_substring_parts,
 )
-from src.hir.semantic_plans import ShapeSpec
+from src.hir.semantic_plans import ShapeSpec, ShapeState
 from src.hir.semantic_values import (
     ConstArrayValue,
+    DeferredCharacterLength,
     DerivedTypeExpr,
     EntityID,
     ExplicitCharacterLength,
@@ -61,6 +65,7 @@ from src.hir.semantic_values import (
     IntrinsicTypeExpr,
     NodeID,
     ReferenceID,
+    Role,
     ScalarConstValue,
     TypeExpr,
 )
@@ -85,7 +90,15 @@ from src.intrinsics import (
     runtime_name,
     type_directed_runtime_name,
 )
-from src.type_mapping import ARR_TEMPLATE, arr_type_name, fstring_type_name
+from src.type_mapping import (
+    ARR_TEMPLATE,
+    arr_type_name,
+    fstring_type_name,
+    ptr_array_element_char_len_deferred,
+    ptr_array_element_type,
+    ptr_array_type_name,
+    scalar_ptr_type_name,
+)
 
 LowerExprFn = Callable[
     [BoundProgram, NodeID, int, int, Mapping[str, str] | None],
@@ -176,6 +189,90 @@ def shape_to_cpp_array_type(elem_cpp: CppType, shape: ShapeSpec) -> CppArrayType
         extents=extents,
         lower_bounds=lower_bounds,
     )
+
+
+def decl_cpp_type(
+    type_expr: TypeExpr,
+    shape: ShapeState,
+    role: Role | None,
+    int_width: int,
+    real_width: int,
+    *,
+    program: BoundProgram | None = None,
+) -> CppType:
+    """Resolve the C++ declaration type for an entity or component from (TypeExpr, ShapeState, Role)."""
+    elem_cpp = type_expr_to_cpp(type_expr, int_width, real_width, program=program)
+    if (
+        isinstance(type_expr, IntrinsicTypeExpr)
+        and type_expr.category is IntrinsicCategory.CHARACTER
+        and isinstance(type_expr.character_length, DeferredCharacterLength)
+    ):
+        char_k = explicit_kind_width(type_expr) or 0
+        elem_cpp = CppStringType(length=0, deferred=True, char_kind=char_k)
+
+    is_ptr = bool(role and role.pointer)
+    is_alloc = bool(role and role.allocatable)
+
+    if isinstance(shape, ShapeSpec):
+        rank = len(shape.dimensions)
+        if is_ptr:
+            len_def = ptr_array_element_char_len_deferred(elem_cpp)
+            p_elem = ptr_array_element_type(elem_cpp)
+            return CppTemplateType(
+                kind=KIND_PTR_ARRAY,
+                name=ptr_array_type_name(type_to_string(p_elem)),
+                element_type=p_elem,
+                rank=rank,
+                char_len_deferred=len_def,
+            )
+        if is_alloc:
+            if isinstance(elem_cpp, CppStringType) and elem_cpp.deferred:
+                packed = CppStringType(
+                    length=0,
+                    deferred=True,
+                    allocatable=False,
+                    pointer_view=False,
+                    char_kind=elem_cpp.char_kind,
+                )
+                return CppArrayType(
+                    element_type=packed,
+                    extents=["0"] * rank,
+                    owning_descriptor=True,
+                )
+            return CppArrayType(
+                element_type=elem_cpp,
+                extents=["0"] * rank,
+                owning_descriptor=True,
+            )
+        return shape_to_cpp_array_type(elem_cpp, shape)
+
+    if is_alloc:
+        if isinstance(elem_cpp, CppStringType):
+            return CppStringType(
+                length=elem_cpp.length,
+                deferred=True,
+                allocatable=True,
+                char_kind=elem_cpp.char_kind,
+            )
+        return CppTemplateType(
+            kind=KIND_SCALAR_PTR,
+            name=scalar_ptr_type_name(type_to_string(elem_cpp)),
+            element_type=elem_cpp,
+        )
+    if is_ptr:
+        if isinstance(elem_cpp, CppStringType) and elem_cpp.deferred:
+            return CppStringType(
+                length=0,
+                deferred=True,
+                pointer_view=True,
+                char_kind=elem_cpp.char_kind,
+            )
+        return CppTemplateType(
+            kind=KIND_SCALAR_PTR,
+            name=scalar_ptr_type_name(type_to_string(elem_cpp)),
+            element_type=elem_cpp,
+        )
+    return elem_cpp
 
 
 def cast_to_c_int_if_wide(

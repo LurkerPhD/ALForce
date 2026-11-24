@@ -75,6 +75,10 @@ _SUPPORTED_ATTRS = frozenset({
     "INTENT(IN)",
     "INTENT(OUT)",
     "INTENT(INOUT)",
+    "ALLOCATABLE",
+    "POINTER",
+    "TARGET",
+    "CONTIGUOUS",
 })
 
 
@@ -159,6 +163,7 @@ def _collect_derived_type(
             m_clen_inq = source_scalar_str(mnode, "length_inquiry").strip().lower()
             m_clen_expr_node: NodeID | None = None
             m_clen_assumed = False
+            m_clen_deferred = source_scalar_bool(mnode, "length_deferred", False)
             ls_fld = source_single_field(mnode, "length_selector")
             if isinstance(ls_fld, SourceTypeSelectorSyntax):
                 ls_expr = ls_fld.expression
@@ -173,8 +178,12 @@ def _collect_derived_type(
                     tok_s = first.spelling.strip()
                     if tok_s == "*":
                         m_clen_assumed = True
+                    elif tok_s == ":":
+                        m_clen_deferred = True
                     elif tok_s.isdigit():
                         m_clen = int(tok_s)
+            if m_vtype == "CHARACTER" and source_scalar_bool(mnode, "is_allocatable", False) and m_clen <= 0 and m_clen_expr_node is None and not m_clen_name and not m_clen_inq and not m_clen_assumed:
+                m_clen_deferred = True
             cl_expr_fld = source_single_field(mnode, "length_expr")
             if m_clen_expr_node is None and isinstance(cl_expr_fld, SourceChild):
                 m_clen_expr_node = cl_expr_fld.node_id
@@ -217,6 +226,7 @@ def _collect_derived_type(
                     is_polymorphic=source_scalar_bool(mnode, "is_polymorphic", False),
                     nopass=source_scalar_bool(mnode, "nopass", False),
                     pass_arg=source_scalar_str(mnode, "pass_arg").strip().lower(),
+                    char_len_deferred=m_clen_deferred,
                     origin=mnode.origin,
                 )
             )
@@ -286,6 +296,8 @@ def _validate_decl_dims(
         dc.error("E_UNSUP", str(err))
         return False
     for idx, spec in enumerate(dim_specs):
+        if spec.form_hint == "deferred":
+            continue
         if is_dummy:
             if spec.form_hint in ("explicit", "assumed_shape", "deferred"):
                 continue
@@ -796,7 +808,7 @@ class DeclarationCollectPass(Pass):
                 is_attr_stmt = (
                     var_type in ("EXTERNAL", "INTRINSIC", "PROCEDURE") or (
                         var_type == "" and bool(attrs) and all(
-                            a in ("OPTIONAL", "VALUE", "EXTERNAL", "INTRINSIC", "INTENT(IN)", "INTENT(OUT)", "INTENT(INOUT)")
+                            a in ("OPTIONAL", "VALUE", "EXTERNAL", "INTRINSIC", "INTENT(IN)", "INTENT(OUT)", "INTENT(INOUT)", "ALLOCATABLE", "POINTER", "TARGET", "CONTIGUOUS")
                             for a in attrs))
                 )
                 if is_attr_stmt:
@@ -828,7 +840,10 @@ class DeclarationCollectPass(Pass):
                         return
                     is_ext_flag = var_type == "EXTERNAL" or "EXTERNAL" in attrs
                     is_intr_flag = var_type == "INTRINSIC" or "INTRINSIC" in attrs
-                    is_ptr_flag = is_proc_decl and "POINTER" in attrs
+                    is_ptr_flag = "POINTER" in attrs
+                    is_alloc_flag = "ALLOCATABLE" in attrs
+                    is_tgt_flag = "TARGET" in attrs
+                    is_contig_flag = "CONTIGUOUS" in attrs
                     for pos, var_item in enumerate(source_field(child, "variables")):
                         if not isinstance(var_item, SourceChild):
                             continue
@@ -876,6 +891,9 @@ class DeclarationCollectPass(Pass):
                                 is_procedure=is_proc_decl,
                                 procedure_interface=proc_iface,
                                 is_pointer=is_ptr_flag,
+                                is_allocatable=is_alloc_flag,
+                                is_target=is_tgt_flag,
+                                is_contiguous=is_contig_flag,
                             )
                         )
                         builder.associate_node_record(var_item.node_id, entity_id)
@@ -1035,17 +1053,10 @@ class DeclarationCollectPass(Pass):
                 decl_len_name = ""
                 decl_len_inq = False
                 decl_len_spec = False
+                decl_len_deferred = False
                 decl_len_expr_node: NodeID | None = None
                 if var_type == "CHARACTER":
-                    if source_scalar_bool(child, "length_deferred", False):
-                        err = builder.mark_unsupported(
-                            CellKey(child_id, "R3", "length_deferred"),
-                            "R3",
-                            "deferred-length CHARACTER(LEN=:) is not supported in M5.b",
-                            child_id,
-                        ).error
-                        dc.error("E_UNSUP", str(err))
-                        return
+                    decl_len_deferred = source_scalar_bool(child, "length_deferred", False)
                     decl_len_val = source_scalar_int(child, "length", 0)
                     decl_len_name = source_scalar_str(child, "length_name").strip().lower()
                     decl_len_inq = source_scalar_bool(child, "length_inquiry", False)
@@ -1126,6 +1137,7 @@ class DeclarationCollectPass(Pass):
                     v_len_inq = False
                     v_len_expr: NodeID | None = None
                     v_is_assumed = False
+                    v_is_deferred = decl_len_deferred
                     if var_type == "CHARACTER":
                         var_ls = source_single_field(var_node, "length_selector")
                         var_cl = source_scalar_int(var_node, "char_len", 0)
@@ -1138,6 +1150,8 @@ class DeclarationCollectPass(Pass):
                             )
                             if isinstance(first, SourceChild):
                                 v_len_expr = first.node_id
+                            elif isinstance(first, SourceToken) and first.spelling.strip() == ":":
+                                v_is_deferred = True
                             elif isinstance(first, SourceToken) and first.spelling.strip().isdigit():
                                 v_len_val = int(first.spelling.strip())
                             elif (
@@ -1240,6 +1254,11 @@ class DeclarationCollectPass(Pass):
                         is_value=is_val_attr,
                         is_from_function_header=from_fn_hdr,
                         is_external="EXTERNAL" in attrs,
+                        is_pointer="POINTER" in attrs,
+                        is_allocatable="ALLOCATABLE" in attrs,
+                        is_target="TARGET" in attrs,
+                        is_contiguous="CONTIGUOUS" in attrs,
+                        char_len_deferred=v_is_deferred,
                     )
                     builder.add_decl_arm(arm)
                     if "PUBLIC" in attrs:

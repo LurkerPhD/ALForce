@@ -963,6 +963,7 @@ class CollectedTypeMemberRecord:
     is_polymorphic: bool = False
     nopass: bool = False
     pass_arg: str = ""
+    char_len_deferred: bool = False
     origin: OriginID | None = None
 
 
@@ -1098,6 +1099,10 @@ class CollectedDeclArm:
     is_procedure: bool = False
     procedure_interface: str = ""
     is_pointer: bool = False
+    is_allocatable: bool = False
+    is_target: bool = False
+    is_contiguous: bool = False
+    char_len_deferred: bool = False
 
 
 def interface_type_str_to_expr(raw_type: str, char_len: int = 0) -> IntrinsicTypeExpr | None:

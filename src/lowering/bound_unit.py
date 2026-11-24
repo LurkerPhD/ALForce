@@ -21,13 +21,13 @@ from src.cpp_ir.validation import validate_translation_unit
 from src.hir.bound_program import BoundProgram
 from src.hir.guards import GuardArena
 from src.hir.semantic_builder import source_scalar_str, source_single_field
-from src.hir.semantic_values import DerivedTypeExpr, EntityID, EntityKind, FileID, NodeID, OperationID, ScalarConstValue, ScopeKind
-from src.hir.semantic_plans import CallPlan, Initializer, LinkageKind, ShapeSpec, TypeLayout
+from src.hir.semantic_values import DerivedTypeExpr, EntityID, EntityKind, FileID, NodeID, OperationID, Role, ScalarConstValue, ScopeKind
+from src.hir.semantic_plans import CallPlan, Initializer, LinkageKind, NoShape, ShapeSpec, TypeLayout
 from src.hir.source_model import (
     SourceUnitBodyPhase,
     SourceUnitBodySyntax,
 )
-from src.lowering.bound_array import shape_to_cpp_array_type, type_expr_to_cpp
+from src.lowering.bound_array import decl_cpp_type, type_expr_to_cpp
 from src.lowering.bound_context import EmissionContext
 from src.lowering.bound_expr import lower_bound_expr, lower_scalar_const_value
 from src.lowering.bound_proc import lower_bound_internal_lambdas, lower_bound_procedure
@@ -242,16 +242,28 @@ def lower_bound_program(
                 comp_t = comp.type.cases[0].value if comp.type.cases else None
                 if comp_t is None:
                     continue
-                elem_cpp = type_expr_to_cpp(comp_t, int_width, real_width, program=program)
-                comp_shape = comp.shape.cases[0].value if comp.shape.cases else None
-                m_cpp_type = (
-                    shape_to_cpp_array_type(elem_cpp, comp_shape)
-                    if isinstance(comp_shape, ShapeSpec)
-                    else elem_cpp
-                )
                 comp_decls = program.entity(comp.entity).declarations
+                comp_role = (
+                    comp_decls[0].role.cases[0].value
+                    if comp_decls and comp_decls[0].role.cases
+                    else None
+                )
+                comp_shape = comp.shape.cases[0].value if comp.shape.cases else NoShape()
+                m_cpp_type = decl_cpp_type(
+                    comp_t, comp_shape, comp_role, int_width, real_width, program=program
+                )
+                init_str: str | None = None
                 init_expr = None
-                if comp_decls and comp_decls[0].initializer.cases:
+                is_comp_alloc = bool(comp_role and comp_role.allocatable)
+                is_comp_ptr = bool(comp_role and comp_role.pointer)
+                if is_comp_alloc and isinstance(m_cpp_type, CppArrayType):
+                    init_str = "{}"
+                elif (
+                    not is_comp_alloc
+                    and not is_comp_ptr
+                    and comp_decls
+                    and comp_decls[0].initializer.cases
+                ):
                     init_val = comp_decls[0].initializer.cases[0].value
                     if isinstance(init_val, Initializer) and init_val.source_nodes:
                         init_nid = init_val.source_nodes[0]
@@ -266,6 +278,7 @@ def lower_bound_program(
                     CppStructMember(
                         name=comp_name,
                         type=m_cpp_type,
+                        init=init_str,
                         init_expr=init_expr,
                     )
                 )

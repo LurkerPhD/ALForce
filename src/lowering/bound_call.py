@@ -373,6 +373,7 @@ def _slot_parts(
     if arg.hidden_char_len_needed:
         length = _length(expr, arg)
     if (arg.representation is PassingKind.DESCRIPTOR
+            and arg.dummy_rank > 0
             and (not arg.actual_is_descriptor or arg.actual_is_section or binding.parenthesized)):
         value_name = slot + "_array"
         desc_name = slot + "_descriptor"

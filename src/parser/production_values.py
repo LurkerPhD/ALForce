@@ -508,17 +508,94 @@ class SyntaxTypeParameter(SyntaxValue):
         return self._hash
 
 
+class BoundaryKind(Enum):
+    ELSE_IF = "ElseIf"
+    ELSE = "Else"
+    CASE = "Case"
+    TYPE_IS = "TypeIs"
+    CLASS_IS = "ClassIs"
+    CLASS_DEFAULT = "ClassDefault"
+    RANK = "Rank"
+    ELSE_WHERE = "ElseWhere"
+    CONTAINS = "Contains"
+    CONSTRUCT_END = "ConstructEnd"
+    UNIT_END = "UnitEnd"
+    EOF = "EOF"
+
+
+@dataclass(frozen=True, slots=True)
+class SyntaxBoundary(SyntaxValue):
+    """Typed boundary marker returned by iterative statement/construct productions."""
+
+    kind: BoundaryKind
+    keyword_tokens: tuple[SyntaxTokenValue, ...] = ()
+    construct_name: SyntaxNameSyntax | SyntaxAbsent = field(default_factory=SyntaxAbsent)
+    label: int | None = None
+    _hash: int = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if type(self.kind) is not BoundaryKind:
+            raise TypeError("boundary marker requires a registered BoundaryKind")
+        if type(self.keyword_tokens) is not tuple or any(
+                type(tok) is not SyntaxTokenValue for tok in self.keyword_tokens):
+            raise TypeError("boundary keyword_tokens must retain typed source tokens")
+        if type(self.construct_name) not in (SyntaxNameSyntax, SyntaxAbsent):
+            raise TypeError("boundary construct_name requires a typed name or absence")
+        if self.label is not None and type(self.label) is not int:
+            raise TypeError("boundary label must be an integer or None")
+        object.__setattr__(
+            self,
+            "_hash",
+            hash((SyntaxBoundary, self.kind, self.keyword_tokens,
+                  self.construct_name, self.label)),
+        )
+
+    def __hash__(self) -> int:
+        return self._hash
+
+
+class StatementResultKind(Enum):
+    NO_STATEMENT = "NoStatement"
+    ONE_STATEMENT = "OneStatement"
+    STATEMENT_SEGMENT = "StatementSegment"
+    BOUNDARY = "Boundary"
+
+
+@dataclass(frozen=True, slots=True)
+class StatementProductionResult:
+    """Typed return payload of statement and construct productions."""
+
+    kind: StatementResultKind
+    value: "SyntaxBuildValue"
+    _hash: int = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if type(self.kind) is not StatementResultKind:
+            raise TypeError("statement result requires a registered StatementResultKind")
+        _require_syntax_value(self.value)
+        if self.kind is StatementResultKind.NO_STATEMENT and type(self.value) is not SyntaxAbsent:
+            raise TypeError("NO_STATEMENT result must carry SyntaxAbsent")
+        if self.kind is StatementResultKind.BOUNDARY and type(self.value) is not SyntaxBoundary:
+            raise TypeError("BOUNDARY result must carry SyntaxBoundary")
+        object.__setattr__(
+            self, "_hash", hash((StatementProductionResult, self.kind, self.value)))
+
+    def __hash__(self) -> int:
+        return self._hash
+
+
 SyntaxBuildValue: TypeAlias = (
     SyntaxAbsent | SyntaxScalar | SyntaxSequence | SyntaxNode | SyntaxChoice
     | SyntaxTokenValue | SyntaxNameSyntax | NoKindSuffix | NumericKindSuffix
     | NamedKindSuffix | NumericCharacterKindPrefix | NamedCharacterKindPrefix
     | SyntaxActualArgumentSequence | SyntaxTypeParameterKeyword | SyntaxTypeParameter
-    | SyntaxMissingTypeParameterValue
+    | SyntaxMissingTypeParameterValue | SyntaxBoundary
 )
 
 ProductionPortValue: TypeAlias = (
     SyntaxBuildValue | ExpressionProductionResult
     | ActualArgumentProductionResult | SelectorProductionResult
+    | StatementProductionResult
 )
 
 
@@ -556,7 +633,7 @@ def _require_syntax_value(value: SyntaxBuildValue) -> None:
             SyntaxTokenValue, SyntaxNameSyntax, NoKindSuffix, NumericKindSuffix,
             NamedKindSuffix, NumericCharacterKindPrefix, NamedCharacterKindPrefix,
             SyntaxActualArgumentSequence, SyntaxTypeParameterKeyword, SyntaxTypeParameter,
-            SyntaxMissingTypeParameterValue):
+            SyntaxMissingTypeParameterValue, SyntaxBoundary):
         raise TypeError("unregistered syntax build value")
 
 

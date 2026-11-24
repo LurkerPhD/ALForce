@@ -10494,22 +10494,22 @@ class FortranParser(_ExprMixin):
         self.expect(TokenKind.DELIMITER, ")")
         return labels
 
+    def _run_statement_kernel_leaf(self) -> Any:
+        from src.parser.statement_kernel import StatementKernel
+
+        machine, cursor, lexical_scope, active_guard = self._expression_machine_context()
+        results = StatementKernel().parse_simple_statement(
+            machine, cursor, lexical_scope, active_guard)
+        if len(results) != 1:
+            raise ValueError("ordinary statement parsing produced guarded branches")
+        self._production_cursor = results[0].cursor.current
+        self._production_branch_cursor = (
+            results[0].cursor if results[0].cursor.returns is not None else None)
+        return machine.project_completed_result(results[0])
+
     def parse_return(self) -> Return:
-        """Parse RETURN statement.
-        
-        Supports:
-          RETURN              → normal return
-          RETURN 1            → alternate return with integer literal index
-          RETURN var          → alternate return with variable expression
-        """
-        self.advance()
-        alt = 0
-        alt_var = ""
-        if self.peek().kind == TokenKind.INTEGER_LIT:
-            alt = int(self.advance().value)
-        elif self.peek().kind == TokenKind.IDENTIFIER:
-            alt_var = self.advance().value
-        return Return(alternate_index=alt, alternate_var=alt_var)
+        """Parse RETURN statement via StatementKernel."""
+        return self._run_statement_kernel_leaf()
 
     def parse_stop(self) -> Stop:
         """Parse STOP statement.
@@ -10545,33 +10545,12 @@ class FortranParser(_ExprMixin):
         return Stop(code_expr=code_expr)
 
     def parse_pause(self) -> ASTNode:
-        """Parse PAUSE statement."""
-        self.advance()
-        self.skip_to_eol()
-        node = ASTNode(NodeType.PAUSE)
-        node.__dict__["__type__"] = "PAUSE"
-        return node
+        """Parse PAUSE statement via StatementKernel."""
+        return self._run_statement_kernel_leaf()
 
     def parse_assign(self) -> ASTNode:
-        """Parse ASSIGN statement: ASSIGN label TO var"""
-        self.advance()  # ASSIGN
-        label_num = 0
-        if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.LABEL):
-            label_num = int(self.advance().value)
-        if self.peek().value.upper() == "TO":
-            self.advance()
-        var_name = ""
-        # Accept both IDENTIFIER and KEYWORD tokens (fixed-format Fortran
-        # ignores spaces in identifiers, e.g. GO BACK == GOBACK).
-        if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-            var_name = self.advance().value
-            # Concatenate consecutive keyword/identifier tokens
-            while self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                var_name += self.advance().value
-        self.skip_to_eol()
-        target = Identifier(name=var_name)
-        value = Literal(value=label_num, lit_type="INTEGER")
-        return Assignment(target=target, value=value, is_assign_stmt=True)
+        """Parse ASSIGN statement: ASSIGN label TO var via StatementKernel."""
+        return self._run_statement_kernel_leaf()
 
     # ── I/O ────────────────────────────────────────────────────
 

@@ -38,6 +38,7 @@ from src.parser.production_cursor import (
 )
 from src.parser.production_values import (
     ActualArgumentProductionResult,
+    BoundaryKind,
     ExpressionProductionResult,
     NamedCharacterKindPrefix,
     NamedKindSuffix,
@@ -47,6 +48,7 @@ from src.parser.production_values import (
     SyntaxAbsent,
     SyntaxActualArgumentSequence,
     SyntaxArm,
+    SyntaxBoundary,
     SyntaxBuildValue,
     SyntaxChoice,
     SyntaxField,
@@ -61,6 +63,8 @@ from src.parser.production_values import (
     ProductionPortValue,
     SelectorProductionResult,
     SelectorResultKind,
+    StatementProductionResult,
+    StatementResultKind,
     replace_syntax_field,
 )
 from src.parser.syntax_projection import project_production_result
@@ -100,6 +104,10 @@ class ProductionID(Enum):
     PARSE_EXPRESSION = "parse_expression"
     PARSE_LITERAL = "parse_literal"
     PARSE_PRIMARY = "parse_primary"
+    PARSE_SIMPLE_STATEMENT = "parse_simple_statement"
+    PARSE_IF_CONSTRUCT = "parse_if_construct"
+    PARSE_DO_CONSTRUCT = "parse_do_construct"
+    PARSE_STATEMENT_BODY = "parse_statement_body"
 
 
 class CallSiteID(Enum):
@@ -126,6 +134,16 @@ class CallSiteID(Enum):
     IMPLIED_DO_CONTROL = "implied_do_control"
     SELECTOR_EXPRESSION = "selector_expression"
     LOOKAHEAD = "lookahead"
+    IF_CONDITION = "if_condition"
+    IF_ELSEIF_CONDITION = "if_elseif_condition"
+    IF_BODY_STMT = "if_body_stmt"
+    IF_ELSE_BODY_STMT = "if_else_body_stmt"
+    DO_CONTROL_EXPR = "do_control_expr"
+    DO_BODY_STMT = "do_body_stmt"
+    ASSIGN_LHS = "assign_lhs"
+    ASSIGN_RHS = "assign_rhs"
+    STOP_CODE_EXPR = "stop_code_expr"
+    STMT_BODY_CHILD = "stmt_body_child"
 
 
 class ControlKind(Enum):
@@ -287,6 +305,7 @@ class ReturnPortID(Enum):
     SUBSTRING_SUFFIX = "substring_suffix"
     LIST_ITEM = "list_item"
     SELECTOR_VALUE = "selector_value"
+    STATEMENT_RESULT = "statement_result"
 
 
 _CALL_SITE_RETURN_PORT = {
@@ -313,6 +332,16 @@ _CALL_SITE_RETURN_PORT = {
     CallSiteID.IMPLIED_DO_CONTROL: ReturnPortID.SELECTOR_VALUE,
     CallSiteID.SELECTOR_EXPRESSION: ReturnPortID.SELECTOR_VALUE,
     CallSiteID.LOOKAHEAD: ReturnPortID.SELECTOR_VALUE,
+    CallSiteID.IF_CONDITION: ReturnPortID.EXPRESSION_PRIMARY,
+    CallSiteID.IF_ELSEIF_CONDITION: ReturnPortID.EXPRESSION_PRIMARY,
+    CallSiteID.IF_BODY_STMT: ReturnPortID.STATEMENT_RESULT,
+    CallSiteID.IF_ELSE_BODY_STMT: ReturnPortID.STATEMENT_RESULT,
+    CallSiteID.DO_CONTROL_EXPR: ReturnPortID.EXPRESSION_PRIMARY,
+    CallSiteID.DO_BODY_STMT: ReturnPortID.STATEMENT_RESULT,
+    CallSiteID.ASSIGN_LHS: ReturnPortID.EXPRESSION_PRIMARY,
+    CallSiteID.ASSIGN_RHS: ReturnPortID.EXPRESSION_PRIMARY,
+    CallSiteID.STOP_CODE_EXPR: ReturnPortID.EXPRESSION_PRIMARY,
+    CallSiteID.STMT_BODY_CHILD: ReturnPortID.STATEMENT_RESULT,
 }
 
 
@@ -793,9 +822,179 @@ class TypeSpecFrame(_EvolvableFrame):
             raise TypeError("type parameter equals must retain source token syntax")
 
 
+class SimpleStatementPhase(Enum):
+    ENTER = "enter"
+    WAIT_LEAF_END = "wait_leaf_end"
+    WAIT_STOP_EXPR = "wait_stop_expr"
+    WAIT_ASSIGN_LHS = "wait_assign_lhs"
+    AFTER_ASSIGN_LHS = "after_assign_lhs"
+    WAIT_ASSIGN_RHS = "wait_assign_rhs"
+    RETURN = "return"
+
+
+@dataclass(frozen=True, slots=True)
+class SimpleStatementFrame(_EvolvableFrame):
+    identity: FrameIdentity
+    phase: SimpleStatementPhase
+    stmt_label: int = 0
+    is_error_stop: bool = False
+    is_pointer_assign: bool = False
+    lhs: SyntaxBuildValue | None = None
+    leaf_kind: str = ""
+    leaf_name: str = ""
+    leaf_int: int = 0
+    consume_eol: bool = False
+    pending_result: SyntaxNode | None = None
+
+    def __post_init__(self) -> None:
+        if self.identity.production is not ProductionID.PARSE_SIMPLE_STATEMENT:
+            raise ValueError("SimpleStatementFrame has a non-statement identity")
+        if type(self.phase) is not SimpleStatementPhase:
+            raise TypeError("simple-statement phase must be registered")
+        if type(self.stmt_label) is not int or self.stmt_label < 0:
+            raise ValueError("statement label must be a non-negative integer")
+        if (type(self.is_error_stop) is not bool or type(self.is_pointer_assign) is not bool
+                or type(self.consume_eol) is not bool):
+            raise TypeError("simple-statement flags must be concrete booleans")
+        if self.lhs is not None and type(self.lhs) not in _SYNTAX_VALUE_TYPES:
+            raise TypeError("simple-statement lhs must retain typed syntax")
+        if self.pending_result is not None and type(self.pending_result) is not SyntaxNode:
+            raise TypeError("simple-statement pending_result must be a SyntaxNode")
+        if type(self.leaf_kind) is not str or type(self.leaf_name) is not str or type(self.leaf_int) is not int:
+            raise TypeError("simple-statement leaf locals must be concrete scalars")
+
+
+class IfConstructPhase(Enum):
+    ENTER = "enter"
+    WAIT_COND = "wait_cond"
+    AFTER_COND = "after_cond"
+    WAIT_SINGLE_STMT = "wait_single_stmt"
+    BODY_LOOP = "body_loop"
+    AFTER_BODY_CHILD = "after_body_child"
+    WAIT_ELSEIF_COND = "wait_elseif_cond"
+    AFTER_ELSEIF_COND = "after_elseif_cond"
+    ELSE_BODY_LOOP = "else_body_loop"
+    AFTER_ELSE_CHILD = "after_else_child"
+    RETURN = "return"
+
+
+@dataclass(frozen=True, slots=True)
+class IfConstructFrame(_EvolvableFrame):
+    identity: FrameIdentity
+    phase: IfConstructPhase
+    stmt_label: int = 0
+    construct_name: str = ""
+    condition: SyntaxBuildValue | None = None
+    then_body: tuple[SyntaxBuildValue, ...] = ()
+    elseif_branches: tuple[tuple[SyntaxBuildValue, tuple[SyntaxBuildValue, ...]], ...] = ()
+    current_elseif_cond: SyntaxBuildValue | None = None
+    current_elseif_body: tuple[SyntaxBuildValue, ...] = ()
+    else_body: tuple[SyntaxBuildValue, ...] = ()
+    in_else: bool = False
+    in_elseif: bool = False
+    endif_label: int = 0
+
+    def __post_init__(self) -> None:
+        if self.identity.production is not ProductionID.PARSE_IF_CONSTRUCT:
+            raise ValueError("IfConstructFrame has a non-IF identity")
+        if type(self.phase) is not IfConstructPhase:
+            raise TypeError("if-construct phase must be registered")
+        if type(self.stmt_label) is not int or self.stmt_label < 0:
+            raise ValueError("if-construct stmt_label must be non-negative")
+        if type(self.endif_label) is not int or self.endif_label < 0:
+            raise ValueError("if-construct endif_label must be non-negative")
+        if type(self.construct_name) is not str:
+            raise TypeError("if-construct name must be a string")
+        if type(self.in_else) is not bool or type(self.in_elseif) is not bool:
+            raise TypeError("if-construct branch state must be concrete")
+        for val in (self.condition, self.current_elseif_cond):
+            if val is not None and type(val) not in _SYNTAX_VALUE_TYPES:
+                raise TypeError("if-construct condition must retain typed syntax")
+        for seq in (self.then_body, self.current_elseif_body, self.else_body):
+            if type(seq) is not tuple or any(type(v) not in _SYNTAX_VALUE_TYPES for v in seq):
+                raise TypeError("if-construct body must retain typed syntax")
+        if type(self.elseif_branches) is not tuple:
+            raise TypeError("if-construct elseif_branches must be an immutable tuple")
+        for cond, body in self.elseif_branches:
+            if type(cond) not in _SYNTAX_VALUE_TYPES or type(body) is not tuple or any(
+                    type(v) not in _SYNTAX_VALUE_TYPES for v in body):
+                raise TypeError("if-construct elseif branch must retain typed syntax")
+
+
+class DoConstructPhase(Enum):
+    ENTER = "enter"
+    CONTROL = "control"
+    WAIT_START = "wait_start"
+    WAIT_END = "wait_end"
+    WAIT_STEP = "wait_step"
+    WAIT_WHILE_COND = "wait_while_cond"
+    BODY_LOOP = "body_loop"
+    AFTER_BODY_CHILD = "after_body_child"
+    RETURN = "return"
+
+
+@dataclass(frozen=True, slots=True)
+class DoConstructFrame(_EvolvableFrame):
+    identity: FrameIdentity
+    phase: DoConstructPhase
+    stmt_label: int = 0
+    end_label: int = 0
+    construct_name: str = ""
+    var_name: str = ""
+    start_expr: SyntaxBuildValue | None = None
+    end_expr: SyntaxBuildValue | None = None
+    step_expr: SyntaxBuildValue | None = None
+    is_do_while: bool = False
+    while_cond: SyntaxBuildValue | None = None
+    body: tuple[SyntaxBuildValue, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.identity.production is not ProductionID.PARSE_DO_CONSTRUCT:
+            raise ValueError("DoConstructFrame has a non-DO identity")
+        if type(self.phase) is not DoConstructPhase:
+            raise TypeError("do-construct phase must be registered")
+        if type(self.stmt_label) is not int or self.stmt_label < 0:
+            raise ValueError("do-construct stmt_label must be non-negative")
+        if type(self.end_label) is not int or self.end_label < 0:
+            raise ValueError("do-construct end_label must be non-negative")
+        if type(self.construct_name) is not str or type(self.var_name) is not str:
+            raise TypeError("do-construct names must be concrete strings")
+        if type(self.is_do_while) is not bool:
+            raise TypeError("do-construct while flag must be concrete")
+        for val in (self.start_expr, self.end_expr, self.step_expr, self.while_cond):
+            if val is not None and type(val) not in _SYNTAX_VALUE_TYPES:
+                raise TypeError("do-construct expression must retain typed syntax")
+        if type(self.body) is not tuple or any(
+                type(v) not in _SYNTAX_VALUE_TYPES for v in self.body):
+            raise TypeError("do-construct body must retain typed syntax")
+
+
+class StatementBodyPhase(Enum):
+    NEXT_STMT = "next_stmt"
+    AFTER_STMT = "after_stmt"
+    RETURN = "return"
+
+
+@dataclass(frozen=True, slots=True)
+class StatementBodyFrame(_EvolvableFrame):
+    identity: FrameIdentity
+    phase: StatementBodyPhase
+    items: tuple[SyntaxBuildValue, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.identity.production is not ProductionID.PARSE_STATEMENT_BODY:
+            raise ValueError("StatementBodyFrame has a non-body identity")
+        if type(self.phase) is not StatementBodyPhase:
+            raise TypeError("statement-body phase must be registered")
+        if type(self.items) is not tuple or any(
+                type(v) not in _SYNTAX_VALUE_TYPES for v in self.items):
+            raise TypeError("statement-body items must retain typed syntax")
+
+
 ProductionFrame: TypeAlias = (
     ExpressionFrame | PrimaryFrame | LiteralFrame | TypeKindFrame | LengthValueFrame
-    | CharacterLengthFrame | ExpressionListFrame | TypeSpecFrame | TypeParameterKeywordFrame)
+    | CharacterLengthFrame | ExpressionListFrame | TypeSpecFrame | TypeParameterKeywordFrame
+    | SimpleStatementFrame | IfConstructFrame | DoConstructFrame | StatementBodyFrame)
 
 _RECURSIVE_STATE_TYPES = (
     ExpressionFrame,
@@ -807,18 +1006,24 @@ _RECURSIVE_STATE_TYPES = (
     ExpressionListFrame,
     TypeSpecFrame,
     TypeParameterKeywordFrame,
+    SimpleStatementFrame,
+    IfConstructFrame,
+    DoConstructFrame,
+    StatementBodyFrame,
     SyntaxNode,
     SyntaxField,
     SyntaxSequence,
     SyntaxActualArgumentSequence,
     SyntaxChoice,
     SyntaxArm,
+    SyntaxBoundary,
     SyntaxTypeParameter,
     SyntaxTypeParameterKeyword,
     SyntaxMissingTypeParameterValue,
     SelectorProductionResult,
     ExpressionProductionResult,
     ActualArgumentProductionResult,
+    StatementProductionResult,
 )
 _RECURSIVE_STATE_FIELDS: dict[type, tuple[str, ...]] = {
     record_type: tuple(
@@ -969,16 +1174,11 @@ class CallProductionEffect:
     caller_continuation: ProductionFrame
 
     def __post_init__(self) -> None:
-        if type(self.child) not in (
-                ExpressionFrame, PrimaryFrame, LiteralFrame, TypeKindFrame,
-                LengthValueFrame, CharacterLengthFrame, ExpressionListFrame,
-                TypeSpecFrame, TypeParameterKeywordFrame):
+        if type(self.child) not in _PRODUCTION_FRAME_TYPES:
             raise TypeError("production call requires a registered typed frame")
         if type(self.return_port) is not ReturnPortID:
             raise TypeError("production call requires a registered return port")
-        if type(self.caller_continuation) not in (
-                ExpressionFrame, PrimaryFrame, TypeKindFrame, LengthValueFrame,
-                CharacterLengthFrame, ExpressionListFrame, TypeSpecFrame, TypeParameterKeywordFrame):
+        if type(self.caller_continuation) not in _PRODUCTION_FRAME_TYPES:
             raise TypeError("production call requires a typed caller continuation")
         if self.child.identity.return_port is not self.return_port:
             raise ValueError("production call return port disagrees with child frame identity")
@@ -989,10 +1189,7 @@ class ContinueProductionEffect:
     continuation: ProductionFrame
 
     def __post_init__(self) -> None:
-        if type(self.continuation) not in (
-                ExpressionFrame, PrimaryFrame, LiteralFrame, TypeKindFrame,
-                LengthValueFrame, CharacterLengthFrame, ExpressionListFrame,
-                TypeSpecFrame, TypeParameterKeywordFrame):
+        if type(self.continuation) not in _PRODUCTION_FRAME_TYPES:
             raise TypeError("production continuation requires a registered typed frame")
 
 
@@ -1091,7 +1288,7 @@ _SYNTAX_VALUE_TYPES: frozenset[type[Any]] = frozenset({
     SyntaxTokenValue, SyntaxNameSyntax, NoKindSuffix, NumericKindSuffix,
     NamedKindSuffix, NumericCharacterKindPrefix, NamedCharacterKindPrefix,
     SyntaxActualArgumentSequence, SyntaxTypeParameterKeyword, SyntaxTypeParameter,
-    SyntaxMissingTypeParameterValue,
+    SyntaxMissingTypeParameterValue, SyntaxBoundary,
 })
 
 _SELECTOR_PORT_VALUE_TYPES: frozenset[type[Any]] = _SYNTAX_VALUE_TYPES | frozenset({
@@ -1102,16 +1299,22 @@ _LIST_ITEM_PORT_VALUE_TYPES: frozenset[type[Any]] = _SYNTAX_VALUE_TYPES | frozen
     ActualArgumentProductionResult,
 })
 
+_STATEMENT_PORT_VALUE_TYPES: frozenset[type[Any]] = _SYNTAX_VALUE_TYPES | frozenset({
+    StatementProductionResult,
+})
+
 _PRODUCTION_PORT_VALUE_TYPES: frozenset[type[Any]] = _SYNTAX_VALUE_TYPES | frozenset({
     ExpressionProductionResult,
     ActualArgumentProductionResult,
     SelectorProductionResult,
+    StatementProductionResult,
 })
 
 _PRODUCTION_FRAME_TYPES: frozenset[type[Any]] = frozenset({
     ExpressionFrame, PrimaryFrame, LiteralFrame, TypeKindFrame,
     LengthValueFrame, CharacterLengthFrame, ExpressionListFrame,
     TypeSpecFrame, TypeParameterKeywordFrame,
+    SimpleStatementFrame, IfConstructFrame, DoConstructFrame, StatementBodyFrame,
 })
 
 
@@ -1704,9 +1907,15 @@ class ProductionResume:
             raise TypeError(
                 f"{self.return_port.value} return port rejects "
                 f"{val_t.__name__}")
+        if (self.return_port is ReturnPortID.STATEMENT_RESULT
+                and val_t not in _STATEMENT_PORT_VALUE_TYPES):
+            raise TypeError(
+                f"{self.return_port.value} return port rejects "
+                f"{val_t.__name__}")
         if (self.return_port not in (ReturnPortID.ROOT_RESULT,
                                      ReturnPortID.SELECTOR_VALUE,
-                                     ReturnPortID.LIST_ITEM)
+                                     ReturnPortID.LIST_ITEM,
+                                     ReturnPortID.STATEMENT_RESULT)
                 and val_t not in _SYNTAX_VALUE_TYPES):
             raise TypeError(
                 f"{self.return_port.value} return port rejects "
@@ -2387,6 +2596,117 @@ class ProductionMachine:
             ("root-character-length", *activation.structural_key),
         )
         root = CharacterLengthFrame(identity, CharacterLengthPhase.ENTER)
+        stack = self.stack_table.push(None, root)
+        return MachineWorkItem(
+            cursor, stack, active_guard, source_paths=self.initial_source_paths)
+
+    def _validate_start_inputs(
+        self,
+        cursor: BranchCursor,
+        lexical_scope: ParserScopeRef,
+        active_guard: GuardID,
+        label: str,
+    ) -> ActivationAnchor:
+        if type(cursor) is not BranchCursor:
+            raise TypeError(f"{label} root requires a branch cursor")
+        if type(lexical_scope) is not ParserScopeRef:
+            raise TypeError(f"{label} root requires a registered lexical scope")
+        if lexical_scope.source_scope != self.stack_table.scope:
+            raise ValueError(f"{label} lexical scope belongs to another machine")
+        if type(active_guard) is not GuardID:
+            raise TypeError(f"{label} root requires an active source guard")
+        cursor_input = cursor.current.input
+        if isinstance(cursor_input, AstOnlyTokenInput):
+            if self.stack_table.scope.source_id is not None:
+                raise ValueError("AST-only input cannot enter a canonical machine scope")
+            if self.stack_table.scope.ast_source_path != cursor_input.source_path:
+                raise ValueError("AST-only input path differs from its machine scope")
+        elif isinstance(cursor_input, CanonicalSourceInput):
+            if self.stack_table.scope.source_id != cursor_input.source_id:
+                raise ValueError("canonical input belongs to another machine source")
+        return activation_for_cursor(cursor.current)
+
+    def start_simple_statement(
+        self,
+        cursor: BranchCursor,
+        lexical_scope: ParserScopeRef,
+        active_guard: GuardID,
+        *,
+        stmt_label: int = 0,
+    ) -> MachineWorkItem:
+        """Create a typed simple-statement production root."""
+        activation = self._validate_start_inputs(
+            cursor, lexical_scope, active_guard, "statement")
+        identity = FrameIdentity(
+            ProductionID.PARSE_SIMPLE_STATEMENT, activation, lexical_scope, None,
+            CallSiteID.ROOT, ("root-simple-stmt", *activation.structural_key),
+        )
+        root = SimpleStatementFrame(
+            identity, SimpleStatementPhase.ENTER, stmt_label=stmt_label)
+        stack = self.stack_table.push(None, root)
+        return MachineWorkItem(
+            cursor, stack, active_guard, source_paths=self.initial_source_paths)
+
+    def start_if_construct(
+        self,
+        cursor: BranchCursor,
+        lexical_scope: ParserScopeRef,
+        active_guard: GuardID,
+        *,
+        stmt_label: int = 0,
+        construct_name: str = "",
+    ) -> MachineWorkItem:
+        """Create a typed IF-construct production root."""
+        activation = self._validate_start_inputs(
+            cursor, lexical_scope, active_guard, "if-construct")
+        identity = FrameIdentity(
+            ProductionID.PARSE_IF_CONSTRUCT, activation, lexical_scope, None,
+            CallSiteID.ROOT, ("root-if-construct", *activation.structural_key),
+        )
+        root = IfConstructFrame(
+            identity, IfConstructPhase.ENTER,
+            stmt_label=stmt_label, construct_name=construct_name)
+        stack = self.stack_table.push(None, root)
+        return MachineWorkItem(
+            cursor, stack, active_guard, source_paths=self.initial_source_paths)
+
+    def start_do_construct(
+        self,
+        cursor: BranchCursor,
+        lexical_scope: ParserScopeRef,
+        active_guard: GuardID,
+        *,
+        stmt_label: int = 0,
+        construct_name: str = "",
+    ) -> MachineWorkItem:
+        """Create a typed DO-construct production root."""
+        activation = self._validate_start_inputs(
+            cursor, lexical_scope, active_guard, "do-construct")
+        identity = FrameIdentity(
+            ProductionID.PARSE_DO_CONSTRUCT, activation, lexical_scope, None,
+            CallSiteID.ROOT, ("root-do-construct", *activation.structural_key),
+        )
+        root = DoConstructFrame(
+            identity, DoConstructPhase.ENTER,
+            stmt_label=stmt_label, construct_name=construct_name)
+        stack = self.stack_table.push(None, root)
+        return MachineWorkItem(
+            cursor, stack, active_guard, source_paths=self.initial_source_paths)
+
+    def start_statement_body(
+        self,
+        cursor: BranchCursor,
+        lexical_scope: ParserScopeRef,
+        active_guard: GuardID,
+    ) -> MachineWorkItem:
+        """Create a typed iterative statement-body production root."""
+        activation = self._validate_start_inputs(
+            cursor, lexical_scope, active_guard, "statement-body")
+        identity = FrameIdentity(
+            ProductionID.PARSE_STATEMENT_BODY, activation, lexical_scope, None,
+            CallSiteID.ROOT, ("root-stmt-body", *activation.structural_key),
+        )
+        root = StatementBodyFrame(identity, StatementBodyPhase.NEXT_STMT)
         stack = self.stack_table.push(None, root)
         return MachineWorkItem(
             cursor, stack, active_guard, source_paths=self.initial_source_paths)
@@ -3101,13 +3421,16 @@ class ProductionMachine:
             cursors: dict[tuple[object, ...], BranchCursor] = {}
             for index, item in enumerate(current):
                 resume = item.last_return
-                if (resume is None or resume.caller is None
-                        or type(resume.value) not in _SYNTAX_VALUE_TYPES):
+                if resume is None or resume.caller is None:
+                    continue
+                val_t = type(resume.value)
+                if val_t not in _SYNTAX_VALUE_TYPES and val_t is not StatementProductionResult:
                     continue
                 cursor = _normalize_choice_return_cursor(item.cursor)
                 key: tuple[object, ...] = (
                     resume.caller,
                     resume.return_port,
+                    (resume.value.kind if isinstance(resume.value, StatementProductionResult) else None),
                     item.stack,
                     _branch_cursor_key(cursor),
                     item.lookahead_results,
@@ -3150,23 +3473,50 @@ class ProductionMachine:
                     if not compatible or arm_ids != by_arm.keys():
                         continue
                     values: dict[object, SyntaxBuildValue] = {}
+                    stmt_kind: StatementResultKind | None = None
                     for arm in source_choice.alternatives:
                         branch_return = by_arm[arm.arm_id].last_return
-                        if (branch_return is None
-                                or type(branch_return.value) not in _SYNTAX_VALUE_TYPES):
+                        if branch_return is None:
                             compatible = False
                             break
-                        values[arm.arm_id] = cast(
-                            SyntaxBuildValue, branch_return.value)
+                        bval = branch_return.value
+                        if type(bval) is StatementProductionResult:
+                            if bval.kind not in (
+                                    StatementResultKind.ONE_STATEMENT,
+                                    StatementResultKind.NO_STATEMENT):
+                                compatible = False
+                                break
+                            if stmt_kind is None:
+                                stmt_kind = bval.kind
+                            elif stmt_kind is not bval.kind:
+                                compatible = False
+                                break
+                            values[arm.arm_id] = bval.value
+                        elif type(bval) in _SYNTAX_VALUE_TYPES and stmt_kind is None:
+                            values[arm.arm_id] = cast(SyntaxBuildValue, bval)
+                        else:
+                            compatible = False
+                            break
                     if not compatible:
                         continue
-                    syntax_choice = SyntaxChoice(
-                        source_choice.continuation_key,
-                        source_choice.source_guard,
-                        tuple(SyntaxArm(
-                            arm.arm_id, arm.guard, values[arm.arm_id])
-                            for arm in source_choice.alternatives),
-                    )
+                    joined_val: ProductionPortValue
+                    if stmt_kind is StatementResultKind.NO_STATEMENT:
+                        joined_val = StatementProductionResult(
+                            StatementResultKind.NO_STATEMENT, SyntaxAbsent())
+                    else:
+                        syntax_choice = SyntaxChoice(
+                            source_choice.continuation_key,
+                            source_choice.source_guard,
+                            tuple(SyntaxArm(
+                                arm.arm_id, arm.guard, values[arm.arm_id])
+                                for arm in source_choice.alternatives),
+                        )
+                        joined_val = (
+                            StatementProductionResult(
+                                StatementResultKind.ONE_STATEMENT, syntax_choice)
+                            if stmt_kind is StatementResultKind.ONE_STATEMENT
+                            else syntax_choice
+                        )
                     first = group[0]
                     assert first.last_return is not None
                     joined_item = first._clone(
@@ -3180,7 +3530,7 @@ class ProductionMachine:
                         last_return=ProductionResume(
                             first.last_return.caller,
                             first.last_return.return_port,
-                            syntax_choice,
+                            joined_val,
                         ),
                     )
                     replacement[indices[0]] = joined_item

@@ -7,14 +7,22 @@ from typing import Any, cast
 from src.ast_nodes import (
     ArrayConstructor,
     ArrayRef,
+    Assignment,
     ASTNode,
     BinaryOp,
     Declaration,
+    DoLoop,
     FunctionCall,
+    Goto,
     Identifier,
+    IfBlock,
     ImpliedDo,
     Literal,
     MemberAccess,
+    NodeType,
+    PointerAssignment,
+    Return,
+    Stop,
     SubstringRef,
     UnaryOp,
 )
@@ -28,6 +36,7 @@ from src.parser.production_values import (
     NoKindSuffix,
     NumericCharacterKindPrefix,
     NumericKindSuffix,
+    StatementProductionResult,
     SyntaxAbsent,
     SyntaxActualArgumentSequence,
     SyntaxBuildValue,
@@ -135,36 +144,59 @@ def _apply_length_selector(
         kwargs["length_expr"] = len_value
 
 
-_AST_NODE_TYPES: dict[SourceSyntaxClass, type[ASTNode]] = {
+_AST_NODE_TYPES: dict[SourceSyntaxClass, type[Any]] = {
+    SourceSyntaxClass.ASTNODE: ASTNode,
     SourceSyntaxClass.ARRAYCONSTRUCTOR: ArrayConstructor,
     SourceSyntaxClass.ARRAYREF: ArrayRef,
+    SourceSyntaxClass.ASSIGNMENT: Assignment,
     SourceSyntaxClass.BINARYOP: BinaryOp,
     SourceSyntaxClass.DECLARATION: Declaration,
+    SourceSyntaxClass.DOLOOP: DoLoop,
     SourceSyntaxClass.FUNCTIONCALL: FunctionCall,
+    SourceSyntaxClass.GOTO: Goto,
     SourceSyntaxClass.IDENTIFIER: Identifier,
+    SourceSyntaxClass.IFBLOCK: IfBlock,
     SourceSyntaxClass.IMPLIEDDO: ImpliedDo,
     SourceSyntaxClass.LITERAL: Literal,
     SourceSyntaxClass.MEMBERACCESS: MemberAccess,
+    SourceSyntaxClass.POINTERASSIGNMENT: PointerAssignment,
+    SourceSyntaxClass.RETURN: Return,
+    SourceSyntaxClass.STOP: Stop,
     SourceSyntaxClass.SUBSTRINGREF: SubstringRef,
     SourceSyntaxClass.UNARYOP: UnaryOp,
 }
 
 _AST_FIELDS: dict[SourceSyntaxClass, frozenset[str]] = {
+    SourceSyntaxClass.ASTNODE: frozenset({"node_type"}),
     SourceSyntaxClass.ARRAYCONSTRUCTOR: frozenset({"values", "type_spec"}),
     SourceSyntaxClass.ARRAYREF: frozenset({"name", "indices"}),
+    SourceSyntaxClass.ASSIGNMENT: frozenset({"target", "value", "is_assign_stmt"}),
     SourceSyntaxClass.BINARYOP: frozenset({"op", "left", "right"}),
     SourceSyntaxClass.DECLARATION: frozenset(
         SOURCE_AST_FIELD_REGISTRY[SourceSyntaxClass.DECLARATION]
     ) - frozenset({"node_type", "line", "col", "source_file", "label"}),
+    SourceSyntaxClass.DOLOOP: frozenset({
+        "var_name", "start", "end", "step", "body", "stmt_label",
+        "is_do_while", "while_condition", "construct_name",
+    }),
     SourceSyntaxClass.FUNCTIONCALL: frozenset({
         "name", "args", "is_intrinsic", "keyword_args", "paren_args",
     }),
+    SourceSyntaxClass.GOTO: frozenset({
+        "target_label", "is_assigned", "label_variable", "allowed_labels",
+    }),
     SourceSyntaxClass.IDENTIFIER: frozenset({"name"}),
+    SourceSyntaxClass.IFBLOCK: frozenset({
+        "condition", "then_body", "else_if_blocks", "else_body", "endif_label",
+    }),
     SourceSyntaxClass.IMPLIEDDO: frozenset({"body", "var", "start", "end", "step"}),
     SourceSyntaxClass.LITERAL: frozenset({
         "value", "lit_type", "raw", "kind", "kind_name",
     }),
     SourceSyntaxClass.MEMBERACCESS: frozenset({"target", "member"}),
+    SourceSyntaxClass.POINTERASSIGNMENT: frozenset({"target", "value"}),
+    SourceSyntaxClass.RETURN: frozenset({"alternate_index", "alternate_var"}),
+    SourceSyntaxClass.STOP: frozenset({"message", "code_expr"}),
     SourceSyntaxClass.SUBSTRINGREF: frozenset({"target", "start", "end"}),
     SourceSyntaxClass.UNARYOP: frozenset({"op", "operand"}),
 }
@@ -189,9 +221,11 @@ def project_production_result(value: ProductionPortValue) -> Any:
         return project_syntax(value.expression), keyword, value.parenthesized
     if type(value) is SelectorProductionResult:
         return project_syntax(value.syntax), project_syntax(value.expression)
+    if type(value) is StatementProductionResult:
+        return project_syntax(value.value)
     if type(value) in (
             ExpressionProductionResult, ActualArgumentProductionResult,
-            SelectorProductionResult):
+            SelectorProductionResult, StatementProductionResult):
         raise TypeError("unregistered production port result reached projection")
     return project_syntax(cast(SyntaxBuildValue, value))
 
@@ -275,10 +309,25 @@ def _project_value(
                     _apply_length_selector(kwargs, *length_selector_args)
                 if node.syntax_class is SourceSyntaxClass.LITERAL:
                     _project_literal_kind(fields, kwargs)
+                if node.syntax_class is SourceSyntaxClass.ASTNODE and isinstance(
+                        kwargs.get("node_type"), str):
+                    nt_name = kwargs["node_type"]
+                    kwargs["node_type"] = NodeType[nt_name]
+                if node.syntax_class is SourceSyntaxClass.IFBLOCK and "else_if_blocks" in kwargs:
+                    kwargs["else_if_blocks"] = [
+                        (b[0], b[1]) for b in kwargs["else_if_blocks"]
+                    ]
                 if (node.syntax_class is SourceSyntaxClass.DECLARATION
                         and node.projection_source_file):
                     kwargs["source_file"] = node.projection_source_file
                 projected = node_type(**kwargs)
+                if node.syntax_class is SourceSyntaxClass.ASTNODE:
+                    if kwargs.get("node_type") is NodeType.PAUSE:
+                        projected.__dict__["__type__"] = "PAUSE"
+                    if "loop_name" in fields:
+                        lname = fields["loop_name"]
+                        if isinstance(lname, SyntaxScalar) and isinstance(lname.value, str) and lname.value:
+                            projected.__dict__["loop_name"] = lname.value
                 if "parenthesized" in fields:
                     marker = fields["parenthesized"]
                     if type(marker) is not SyntaxScalar or type(marker.value) is not bool:
@@ -355,6 +404,8 @@ def _project_value(
                                 "type_parameters"}
                 if current.syntax_class is SourceSyntaxClass.LITERAL:
                     allowed |= {"kind_syntax", "character_kind_prefix"}
+                if current.syntax_class is SourceSyntaxClass.ASTNODE:
+                    allowed |= {"loop_name"}
                 unknown = fields.keys() - allowed
                 if unknown:
                     raise SyntaxProjectionError(

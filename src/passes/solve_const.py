@@ -231,6 +231,11 @@ def eval_literal_value(node: SourceNode) -> tuple[SCALAR_VALUE | None, str]:
             payload = character_literal_payload(raw)
             return (payload if payload is not None else raw), lit_type
         return str(raw), lit_type
+    if lit_type == "HOLLERITH":
+        from src.type_mapping import hollerith_chars
+        s = str(raw)
+        hc = hollerith_chars(s)
+        return (hc if hc is not None else s), lit_type
     if lit_type == "INTEGER":
         if isinstance(raw, int) and not isinstance(raw, bool):
             return raw, lit_type
@@ -248,7 +253,7 @@ def intrinsic_category(var_type: str) -> IntrinsicCategory:
         return IntrinsicCategory.REAL
     if vt in ("COMPLEX", "DOUBLE COMPLEX", "DOUBLE_COMPLEX"):
         return IntrinsicCategory.COMPLEX
-    if vt in ("CHARACTER", "STRING"):
+    if vt in ("CHARACTER", "STRING", "HOLLERITH"):
         return IntrinsicCategory.CHARACTER
     return IntrinsicCategory.LOGICAL
 

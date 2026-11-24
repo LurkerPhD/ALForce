@@ -102,6 +102,62 @@ def _collect_refs_recursive(
                 _visit_select_item(b_item)
         return
 
+    if tag == "ForallConstruct":
+        idx_names: set[str] = set()
+        for item in source_field(node, "indices"):
+            if isinstance(item, SourceSequenceValue):
+                parts = item.items
+                if parts and isinstance(parts[0], SourceScalarValue) and isinstance(parts[0].value, str):
+                    vname = parts[0].value.strip().lower()
+                    if vname:
+                        idx_names.add(vname)
+                for part in parts[1:]:
+                    if isinstance(part, SourceChild):
+                        _collect_refs_recursive(
+                            builder, scope_id, part.node_id, dc, seen,
+                            decls_by_key=decls_by_key, local_vars=local_vars,
+                            in_array_ctor=False, is_write_ctx=False,
+                            stmt_func_dummies=stmt_func_dummies,
+                        )
+        fa_local = local_vars | idx_names
+        for fld_name in ("mask", "body"):
+            for b_item in source_field(node, fld_name):
+                if isinstance(b_item, SourceChild):
+                    _collect_refs_recursive(
+                        builder, scope_id, b_item.node_id, dc, seen,
+                        decls_by_key=decls_by_key, local_vars=fa_local,
+                        in_array_ctor=False, is_write_ctx=None,
+                        stmt_func_dummies=stmt_func_dummies,
+                    )
+        return
+
+    if tag == "AssociateConstruct":
+        assoc_names: set[str] = set()
+        for item in source_field(node, "associations"):
+            if isinstance(item, SourceChild) and builder.has_source_node(item.node_id):
+                anode = builder.source_node(item.node_id)
+                aname = source_scalar_str(anode, "name").strip().lower()
+                if aname:
+                    assoc_names.add(aname)
+                tgt_f = source_single_field(anode, "target")
+                if isinstance(tgt_f, SourceChild):
+                    _collect_refs_recursive(
+                        builder, scope_id, tgt_f.node_id, dc, seen,
+                        decls_by_key=decls_by_key, local_vars=local_vars,
+                        in_array_ctor=False, is_write_ctx=False,
+                        stmt_func_dummies=stmt_func_dummies,
+                    )
+        assoc_local = local_vars | assoc_names
+        for b_item in source_field(node, "body"):
+            if isinstance(b_item, SourceChild):
+                _collect_refs_recursive(
+                    builder, scope_id, b_item.node_id, dc, seen,
+                    decls_by_key=decls_by_key, local_vars=assoc_local,
+                    in_array_ctor=False, is_write_ctx=None,
+                    stmt_func_dummies=stmt_func_dummies,
+                )
+        return
+
     if tag == "BlockConstruct":
         blk = builder.block_for_node(node_id)
         target_scope = blk.block_scope if blk is not None else scope_id

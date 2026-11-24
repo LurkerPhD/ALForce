@@ -571,30 +571,42 @@ def lower_array_ref_or_call(
             is_intrinsic=True,
         )
 
-    bnode = program.node(node_id)
-    ref_id = (
-        next((r for r in bnode.records if isinstance(r, ReferenceID)), None)
-        if isinstance(bnode.records, tuple)
-        else None
-    )
-    if ref_id is None:
-        raise ValueError(f"{tag} missing ReferenceID: {node_id}")
-    eid = program.reference(ref_id).targets.cases[0].value
-    np = program.names_for(eid)[0]
-    safe_name = np.emitted_name
-    mod_name = np.module_name
-    raw_base = (
-        safe_name
-        if mod_name
-        else (
-            source_scalar_str(syntax, "name")
-            or source_scalar_str(syntax, "base_name")
-            or safe_name
+    raw_ident = (
+        source_scalar_str(syntax, "name")
+        or source_scalar_str(syntax, "base_name")
+        or ""
+    ).strip()
+    low_ident = raw_ident.lower()
+    arr_eid: EntityID | None = None
+    if local_vars is not None and low_ident in local_vars:
+        safe_name = local_vars[low_ident]
+        mod_name = ""
+        raw_base = safe_name
+        shape = _entity_shape_for_node(program, node_id)
+    else:
+        bnode = program.node(node_id)
+        ref_id = (
+            next((r for r in bnode.records if isinstance(r, ReferenceID)), None)
+            if isinstance(bnode.records, tuple)
+            else None
         )
-    )
-    shape = _entity_shape_for_node(program, node_id)
+        if ref_id is None:
+            raise ValueError(f"{tag} missing ReferenceID: {node_id}")
+        arr_eid = program.reference(ref_id).targets.cases[0].value
+        np = program.names_for(arr_eid)[0]
+        safe_name = np.emitted_name
+        mod_name = np.module_name
+        raw_base = (
+            safe_name
+            if mod_name
+            else (
+                raw_ident
+                or safe_name
+            )
+        )
+        shape = _entity_shape_for_node(program, node_id)
 
-    if shape is None:
+    if shape is None and not (local_vars is not None and low_ident in local_vars and tag != "SubstringRef"):
         sub_parts = source_substring_parts(syntax)
         if sub_parts is None:
             raise ValueError(f"scalar {tag} without substring parts: {node_id}")
@@ -635,7 +647,7 @@ def lower_array_ref_or_call(
     )
     has_range = any(is_rng for is_rng, _e, _lo, _hi, _st in specs)
 
-    cray_view = cray_pointee_view_expr(program, eid, int_width, real_width)
+    cray_view = cray_pointee_view_expr(program, arr_eid, int_width, real_width) if arr_eid is not None else None
     if not has_vector and not has_range:
         indices = [
             _lower_bound_int(program, expr_id, int_width, real_width, lower_expr, local_vars)
@@ -643,7 +655,8 @@ def lower_array_ref_or_call(
             if expr_id is not None
         ]
         if cray_view is not None:
-            info = cray_pointee_info(program, eid)
+            assert arr_eid is not None
+            info = cray_pointee_info(program, arr_eid)
             if info is not None:
                 from src.cpp_ir.emitter import emit_type
                 from src.hir.semantic_plans import ShapeForm, ShapeSpec, StorageMember
@@ -699,7 +712,7 @@ def lower_array_ref_or_call(
     ) -> CppExpression:
         if bid is not None:
             return _lower_bound_int(program, bid, int_width, real_width, lower_expr, local_vars)
-        if dim_idx < len(shape.dimensions):
+        if shape is not None and dim_idx < len(shape.dimensions):
             dplan = shape.dimensions[dim_idx]
             val = (
                 dplan.lower_value.cases[0].value

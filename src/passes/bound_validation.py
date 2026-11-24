@@ -96,6 +96,9 @@ _FORBIDDEN_LEGACY_MODULE_PREFIXES = (
     "src.passes.format_collector",
     "src.passes.namelist_resolve_pass",
     "src.passes.write_hoist",
+    "src.passes.flow_analysis",
+    "src.passes.char_to_hollerith",
+    "src.passes.hollerith_resolve_pass",
 )
 
 

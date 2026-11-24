@@ -158,12 +158,37 @@ def _integer_operand_width(
     return best if best is not None else int_width
 
 
+def lower_hollerith_expr(
+    raw_val: object,
+    target_cpp_type: str | None = None,
+) -> CppExpression:
+    """Lower a Hollerith literal value to a string literal or ``f2c::hollerith<T>``."""
+    from src.type_mapping import hollerith_chars, hollerith_type_name
+
+    s = str(raw_val)
+    chars = hollerith_chars(s)
+    if chars is None:
+        chars = s
+    cpp_str = literal_to_cpp("CHARACTER", "'" + chars.replace("'", "''") + "'")
+    if cpp_str is None:
+        cpp_str = '""'
+    if target_cpp_type:
+        return CppFunctionCall(
+            name=hollerith_type_name(target_cpp_type),
+            args=[CppStringLiteral(value=cpp_str)],
+            is_intrinsic=True,
+        )
+    return CppStringLiteral(value=cpp_str)
+
+
 def _lower_literal_node(
     raw_value: object,
     lit_type: str,
     kw: int | None,
     real_width: int,
 ) -> CppExpression:
+    if lit_type == "HOLLERITH":
+        return lower_hollerith_expr(raw_value, None)
     if lit_type == "LOGICAL":
         val = "true" if bool(raw_value) else "false"
         if kw is not None and kw != 4:
@@ -211,6 +236,14 @@ def lower_scalar_const_value(
     if isinstance(val, float):
         return _lower_literal_node(repr(val), "REAL", kw or real_width, real_width)
     if isinstance(val, str):
+        if isinstance(type_expr, IntrinsicTypeExpr) and type_expr.category is not IntrinsicCategory.CHARACTER:
+            if type_expr.category is IntrinsicCategory.INTEGER:
+                tcpp = default_int_type_name(kw or 4)
+            elif type_expr.category is IntrinsicCategory.REAL:
+                tcpp = default_real_type_name(kw or real_width)
+            else:
+                tcpp = default_logical_type_name(kw or 4)
+            return lower_hollerith_expr(val, tcpp)
         quoted = "'" + val.replace("'", "''") + "'"
         return _lower_literal_node(quoted, "CHARACTER", kw, real_width)
     w = kw if kw is not None else real_width
@@ -729,6 +762,23 @@ def lower_bound_expr(
         return res_m
 
     if tag == "FunctionCall":
+        if local_vars is not None and source_scalar_str(syntax, "name").strip().lower() in local_vars:
+            arr_call = lower_array_ref_or_call(
+                program,
+                node_id,
+                syntax,
+                tag,
+                int_width,
+                real_width,
+                lambda p, nid, iw, rw, lv: lower_bound_expr(p, nid, iw, rw, lv, optional_bindings=optional_bindings),
+                lower_scalar_const_value,
+                local_vars,
+                is_lhs=is_lhs,
+                actuals_override=_actuals_override,
+            )
+            if source_scalar_bool(syntax, "parenthesized", False):
+                return CppParenExpr(inner=arr_call)
+            return arr_call
         call_plan = program.call_plan_for_node(node_id)
         if call_plan is not None:
             from src.hir.guards import GuardArena
@@ -816,7 +866,11 @@ def lower_bound_expr(
                 for rec in bound_node.records
             )
         )
-        if has_entity_ref:
+        has_local_array_ref = (
+            local_vars is not None
+            and source_scalar_str(syntax, "name").strip().lower() in local_vars
+        )
+        if has_entity_ref or has_local_array_ref:
             arr_call = lower_array_ref_or_call(
                 program,
                 node_id,

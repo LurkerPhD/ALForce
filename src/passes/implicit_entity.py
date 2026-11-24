@@ -44,7 +44,16 @@ from src.passes.infrastructure import (
 )
 from src.passes.scope_collect import iter_unit_body_nodes
 
-_SUPPORTED_CONSTRUCT_TAGS = frozenset({"IfBlock", "DoLoop", "SelectCase", "SelectType", "BlockConstruct"})
+_SUPPORTED_CONSTRUCT_TAGS = frozenset({
+    "IfBlock",
+    "DoLoop",
+    "SelectCase",
+    "SelectType",
+    "BlockConstruct",
+    "WhereConstruct",
+    "ForallConstruct",
+    "AssociateConstruct",
+})
 _SUPPORTED_EXEC_STATEMENTS = frozenset({
     "Assignment",
     "IoStatement",
@@ -322,6 +331,52 @@ def _collect_designators_in_node(
                 for item in source_field(node, fld_name):
                     _walk_sel_item(item)
             return
+        if tag == "ForallConstruct":
+            idx_names: set[str] = set()
+            for item in source_field(node, "indices"):
+                if isinstance(item, SourceSequenceValue):
+                    parts = item.items
+                    if parts and isinstance(parts[0], SourceScalarValue) and isinstance(parts[0].value, str):
+                        vname = parts[0].value.strip().lower()
+                        if vname:
+                            idx_names.add(vname)
+                    for part in parts[1:]:
+                        if isinstance(part, SourceChild):
+                            _collect_designators_in_node(
+                                builder, part.node_id, dc, out, seen,
+                                known_names=known_names, local_vars=local_vars, in_array_ctor=in_array_ctor,
+                            )
+            fa_locals = local_vars | idx_names
+            for fld_name in ("mask", "body"):
+                for item in source_field(node, fld_name):
+                    if isinstance(item, SourceChild):
+                        _collect_designators_in_node(
+                            builder, item.node_id, dc, out, seen,
+                            known_names=known_names, local_vars=fa_locals, in_array_ctor=in_array_ctor,
+                        )
+            return
+        if tag == "AssociateConstruct":
+            assoc_names: set[str] = set()
+            for item in source_field(node, "associations"):
+                if isinstance(item, SourceChild) and builder.has_source_node(item.node_id):
+                    anode = builder.source_node(item.node_id)
+                    aname = source_scalar_str(anode, "name").strip().lower()
+                    if aname:
+                        assoc_names.add(aname)
+                    tgt_f = source_single_field(anode, "target")
+                    if isinstance(tgt_f, SourceChild):
+                        _collect_designators_in_node(
+                            builder, tgt_f.node_id, dc, out, seen,
+                            known_names=known_names, local_vars=local_vars, in_array_ctor=in_array_ctor,
+                        )
+            assoc_locals = local_vars | assoc_names
+            for item in source_field(node, "body"):
+                if isinstance(item, SourceChild):
+                    _collect_designators_in_node(
+                        builder, item.node_id, dc, out, seen,
+                        known_names=known_names, local_vars=assoc_locals, in_array_ctor=in_array_ctor,
+                    )
+            return
         _walk_source_fields(
             builder, node, dc, out, seen,
             known_names=known_names, local_vars=local_vars, in_array_ctor=in_array_ctor,
@@ -589,13 +644,9 @@ def _collect_designators_in_node(
         if tag == "ASTNode" and source_scalar_int(node, "node_type", -1) in _SUPPORTED_ASTNODE_TYPES:
             return
         if tag == "Goto" and source_scalar_bool(node, "is_assigned", False):
-            err = builder.mark_unsupported(
-                CellKey(node_id, "R3", "stmt"),
-                "R3",
-                "assigned GOTO is not supported in M5.a",
-                node_id,
-            ).error
-            dc.error("E_UNSUP", str(err))
+            label_var = source_scalar_str(node, "label_variable").strip()
+            if label_var and label_var.lower() not in local_vars:
+                out.append((node_id, label_var))
             return
         if tag in ("Allocate", "Deallocate"):
             for item in source_field(node, "allocations"):

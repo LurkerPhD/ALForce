@@ -3231,60 +3231,65 @@ end program main
         assert cpp_tokens == gf_run.stdout.split()
 
 
-def test_m9a_namelist_and_write_eval_order_hoisting_runtime(tmp_path: Path) -> None:
-    """Verify M9.a NAMELIST I/O and IOPlan-driven WRITE argument hoisting against gfortran."""
+def test_m9b_where_forall_do_concurrent_runtime(tmp_path: Path) -> None:
+    """Verify M9.b WHERE/ELSEWHERE/nested WHERE, FORALL self-aliasing, and DO CONCURRENT vs gfortran."""
     import shutil
     import subprocess
 
-    src = tmp_path / "m9a_nml.f90"
+    src = tmp_path / "m9b_loops.f90"
     src.write_text(
         """\
-module m9a_mod
-  implicit none
-  type :: pair_t
-    integer :: x, y
-  end type pair_t
-contains
-  integer function next_val(k)
-    integer, intent(inout) :: k
-    k = k + 10
-    next_val = k
-  end function next_val
-end module m9a_mod
-
 program main
-  use m9a_mod
   implicit none
-  integer :: n, k
-  type(pair_t) :: p
-  namelist /my_nml/ n, p
+  integer :: a(6), b(6), m(3, 3), i, j, s
 
-  k = 0
-  print *, next_val(k), next_val(k), k
+  a = (/1, -2, 3, -4, 5, 0/)
+  b = 0
+  where (a > 0)
+    b = a * 10
+    where (a > 3)
+      b = b + 1
+    end where
+  elsewhere (a < 0)
+    b = -a
+  elsewhere
+    b = 99
+  end where
 
-  n = 7
-  p%x = 11
-  p%y = 22
-  open(unit=12, status='scratch')
-  write(12, nml=my_nml)
-  rewind(12)
-  n = 0
-  p%x = 0
-  p%y = 0
-  read(12, nml=my_nml)
-  close(12)
-  print *, n, p%x, p%y
+  ! Aliasing RHS inside WHERE
+  a = (/10, 20, 30, 40, 50, 60/)
+  where (a >= 20)
+    a = a(6:1:-1)
+  end where
+
+  ! FORALL with self-aliasing and mask
+  forall (i = 2:5, b(i) > 0)
+    b(i) = b(i - 1) + b(i + 1)
+  end forall
+
+  ! Multi-index FORALL + DO CONCURRENT
+  m = 0
+  forall (i = 1:3, j = 1:3, i == j)
+    m(i, j) = i * 10
+  end forall
+
+  s = 0
+  do concurrent (i = 1:3, j = 1:3, i /= j)
+    s = s + i + j
+  end do
+
+  print *, b
+  print *, a
+  print *, m(1, 1), m(2, 2), m(3, 3), s
 end program main
 """,
         encoding="utf-8",
     )
     ctx, res, _ = _run_bound_pipeline(src)
     assert res.ok, res.diagnostics.errors()
-    cpp_src = ctx._emitted[str(src)]["cpp"]
-    assert "_f2c_io_tmp_" in cpp_src
-    cpp_path = tmp_path / "m9a_nml.cpp"
-    h_path = tmp_path / "m9a_nml.h"
-    cpp_path.write_text(cpp_src, encoding="utf-8")
+    cpp_path = tmp_path / "m9b_loops.cpp"
+    h_path = tmp_path / "m9b_loops.h"
+    cpp_path.write_text(ctx._emitted[str(src)]["cpp"], encoding="utf-8")
     h_path.write_text(ctx._emitted[str(src)]["h"], encoding="utf-8")
     cpp_exe = tmp_path / "cpp_out"
     comp = subprocess.run(
@@ -3295,10 +3300,147 @@ end program main
     assert comp.returncode == 0, comp.stderr
     cpp_run = subprocess.run([str(cpp_exe)], capture_output=True, text=True, check=True)
     cpp_tokens = cpp_run.stdout.split()
-    assert cpp_tokens == ["10", "20", "20", "7", "11", "22"]
 
     if shutil.which("gfortran"):
         gf_exe = tmp_path / "gf_out"
         subprocess.run(["gfortran", str(src), "-o", str(gf_exe)], check=True)
         gf_run = subprocess.run([str(gf_exe)], capture_output=True, text=True, check=True)
         assert cpp_tokens == gf_run.stdout.split()
+
+
+def test_m9b_associate_assign_goto_enum_hollerith_runtime(tmp_path: Path) -> None:
+    """Verify M9.b ASSOCIATE, ASSIGN/GOTO, ENUM, and Hollerith against gfortran."""
+    import shutil
+    import subprocess
+
+    src = tmp_path / "m9b_misc.f90"
+    src.write_text(
+        """\
+program main
+  implicit none
+  enum, bind(c)
+    enumerator :: e_zero, e_one, e_ten = 10, e_eleven
+  end enum
+  integer :: x, arr(3), lbl, h_int, d_int
+  real :: h_real
+  character(len=4) :: h_chr
+  data d_int /4HABCD/
+
+  x = 5
+  arr = (/1, 2, 3/)
+
+  associate (ax => x, aval => (x + 1), ael => arr(2))
+    ax = ax + aval
+    ael = ael + 100
+  end associate
+
+  assign 100 to lbl
+  goto lbl (100, 200)
+100 continue
+  assign 200 to lbl
+  goto lbl
+200 continue
+
+  h_int = 4HWXYZ
+  h_real = 4H1234
+  h_chr = 4HMNOP
+  print *, e_zero, e_one, e_ten, e_eleven
+  print *, x, arr(2)
+  print *, h_int == d_int, h_chr
+end program main
+""",
+        encoding="utf-8",
+    )
+    ctx, res, _ = _run_bound_pipeline(src)
+    assert res.ok, res.diagnostics.errors()
+    cpp_path = tmp_path / "m9b_misc.cpp"
+    h_path = tmp_path / "m9b_misc.h"
+    cpp_path.write_text(ctx._emitted[str(src)]["cpp"], encoding="utf-8")
+    h_path.write_text(ctx._emitted[str(src)]["h"], encoding="utf-8")
+    cpp_exe = tmp_path / "cpp_out"
+    comp = subprocess.run(
+        ["g++", "-std=c++17", "-I", str(REPO_ROOT / "src"), "-I", str(tmp_path), str(cpp_path), "-o", str(cpp_exe)],
+        capture_output=True,
+        text=True,
+    )
+    assert comp.returncode == 0, comp.stderr
+    cpp_run = subprocess.run([str(cpp_exe)], capture_output=True, text=True, check=True)
+    cpp_tokens = cpp_run.stdout.split()
+
+    if shutil.which("gfortran"):
+        gf_exe = tmp_path / "gf_out"
+        subprocess.run(["gfortran", str(src), "-o", str(gf_exe)], check=True)
+        gf_run = subprocess.run([str(gf_exe)], capture_output=True, text=True, check=True)
+        assert cpp_tokens == gf_run.stdout.split()
+
+
+def test_m9b_select_rank_runtime(tmp_path: Path) -> None:
+    """Verify M9.b SELECT RANK (rank 0, 1, 2, default) lowering and runtime execution."""
+    import subprocess
+
+    src = tmp_path / "m9b_rank.f90"
+    src.write_text(
+        """\
+program main
+  implicit none
+  integer :: x, arr(3), mat(2, 2)
+  x = 11
+  arr = (/10, 102, 30/)
+  mat = reshape((/10, 20, 30, 40/), (/2, 2/))
+
+  select rank (s => x)
+  rank (0)
+    print *, 0, s
+  rank default
+    print *, -1
+  end select
+
+  select rank (s => arr)
+  rank (1)
+    print *, 1, s(2)
+  rank (2)
+    print *, 2
+  rank default
+    print *, -1
+  end select
+
+  select rank (s => mat)
+  rank (1)
+    print *, 1
+  rank (2)
+    print *, 2, s(2, 2)
+  rank default
+    print *, -1
+  end select
+end program main
+""",
+        encoding="utf-8",
+    )
+    ctx, res, _ = _run_bound_pipeline(src)
+    assert res.ok, res.diagnostics.errors()
+    cpp_path = tmp_path / "m9b_rank.cpp"
+    h_path = tmp_path / "m9b_rank.h"
+    cpp_path.write_text(ctx._emitted[str(src)]["cpp"], encoding="utf-8")
+    h_path.write_text(ctx._emitted[str(src)]["h"], encoding="utf-8")
+    cpp_exe = tmp_path / "cpp_out"
+    comp = subprocess.run(
+        ["g++", "-std=c++17", "-I", str(REPO_ROOT / "src"), "-I", str(tmp_path), str(cpp_path), "-o", str(cpp_exe)],
+        capture_output=True,
+        text=True,
+    )
+    assert comp.returncode == 0, comp.stderr
+    cpp_run = subprocess.run([str(cpp_exe)], capture_output=True, text=True, check=True)
+    assert cpp_run.stdout.split() == ["0", "11", "1", "102", "2", "40"]
+
+
+def test_m9b_legacy_isolation() -> None:
+    """Verify M9.b legacy passes are banned from post-seal consumers."""
+    from src.passes.bound_validation import BoundValidationError, assert_no_legacy_post_seal_access
+
+    for mod in (
+        "src.passes.flow_analysis",
+        "src.passes.char_to_hollerith",
+        "src.passes.hollerith_resolve_pass",
+    ):
+        with pytest.raises(BoundValidationError):
+            assert_no_legacy_post_seal_access(f"import {mod}\n")

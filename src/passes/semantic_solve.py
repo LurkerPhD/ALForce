@@ -2072,6 +2072,13 @@ class SemanticSolvePass(Pass):
                                 return None
                 target = None
                 iface_proc = None
+                if stmt_func is None and local_types is not None and low_fn in local_types:
+                    lt_type, lt_rank = local_types[low_fn]
+                    if lt_rank > 0:
+                        for _akw, aid in actuals:
+                            solve_expr_fact(aid, scope_id, local_types)
+                        builder.set_solved_expr(SolvedExprFact(node_id, guard, lt_type, None, rank=0))
+                        return lt_type, 0  # type: ignore[return-value]
                 if stmt_func is None:
                     actual_facts_gen: list[tuple[str | None, IntrinsicTypeExpr | None, int]] = []
                     for g_kw, g_nodes in grouped_actuals:
@@ -3076,7 +3083,7 @@ class SemanticSolvePass(Pass):
                     texpr = make_intrinsic_type(IntrinsicCategory.REAL, kw or KIND_DOUBLE)
                 elif lit_type == "REAL":
                     texpr = make_intrinsic_type(IntrinsicCategory.REAL, kw)
-                elif lit_type in ("CHARACTER", "STRING"):
+                elif lit_type in ("CHARACTER", "STRING", "HOLLERITH"):
                     clen = len(val) if isinstance(val, str) else None
                     texpr = make_intrinsic_type(IntrinsicCategory.CHARACTER, kw, clen)
                 else:
@@ -3835,6 +3842,10 @@ class SemanticSolvePass(Pass):
                                 )
                             )
                             return
+                        rhs_is_hollerith = (
+                            builder.has_source_node(val.node_id)
+                            and source_scalar_str(builder.source_node(val.node_id), "lit_type").strip().upper() == "HOLLERITH"
+                        )
                         left_solved = builder.solved_expr(tgt.node_id)
                         right_solved = builder.solved_expr(val.node_id)
                         if any(fact is not None and (fact.guarded_type is not None or fact.guarded_rank is not None)
@@ -3862,6 +3873,13 @@ class SemanticSolvePass(Pass):
                                         isinstance(left_type, IntrinsicTypeExpr)
                                         and isinstance(right_type, IntrinsicTypeExpr)
                                     ):
+                                        if rhs_is_hollerith and left_type.category in (
+                                            IntrinsicCategory.INTEGER,
+                                            IntrinsicCategory.REAL,
+                                            IntrinsicCategory.LOGICAL,
+                                            IntrinsicCategory.CHARACTER,
+                                        ):
+                                            continue
                                         if (
                                             (left_type.category is IntrinsicCategory.LOGICAL)
                                             != (right_type.category is IntrinsicCategory.LOGICAL)
@@ -3895,28 +3913,36 @@ class SemanticSolvePass(Pass):
                                                    "incompatible assignment array ranks", guard=active, node_id=child_id)
                             return
                         elif isinstance(lt, IntrinsicTypeExpr) and isinstance(rt, IntrinsicTypeExpr):
-                            ok_log = (
-                                (lt.category is IntrinsicCategory.LOGICAL)
-                                == (rt.category is IntrinsicCategory.LOGICAL)
-                            )
-                            ok_chr = (
-                                (lt.category is IntrinsicCategory.CHARACTER)
-                                == (rt.category is IntrinsicCategory.CHARACTER)
-                            )
-                            if not (ok_log and ok_chr):
-                                _emit_conf(
-                                    CellKey(child_id, "R2", "assign_type"),
-                                    "E_TYPE",
-                                    f"incompatible assignment types {lt.category.value} = {rt.category.value}",
-                                    node_id=child_id,
+                            if rhs_is_hollerith and lt.category in (
+                                IntrinsicCategory.INTEGER,
+                                IntrinsicCategory.REAL,
+                                IntrinsicCategory.LOGICAL,
+                                IntrinsicCategory.CHARACTER,
+                            ):
+                                pass
+                            else:
+                                ok_log = (
+                                    (lt.category is IntrinsicCategory.LOGICAL)
+                                    == (rt.category is IntrinsicCategory.LOGICAL)
                                 )
-                            elif rr > 0 and lr != rr:
-                                _emit_conf(
-                                    CellKey(child_id, "R3", "assign_rank"),
-                                    "E_TYPE",
-                                    f"incompatible assignment array ranks ({lr} = {rr})",
-                                    node_id=child_id,
+                                ok_chr = (
+                                    (lt.category is IntrinsicCategory.CHARACTER)
+                                    == (rt.category is IntrinsicCategory.CHARACTER)
                                 )
+                                if not (ok_log and ok_chr):
+                                    _emit_conf(
+                                        CellKey(child_id, "R2", "assign_type"),
+                                        "E_TYPE",
+                                        f"incompatible assignment types {lt.category.value} = {rt.category.value}",
+                                        node_id=child_id,
+                                    )
+                                elif rr > 0 and lr != rr:
+                                    _emit_conf(
+                                        CellKey(child_id, "R3", "assign_rank"),
+                                        "E_TYPE",
+                                        f"incompatible assignment array ranks ({lr} = {rr})",
+                                        node_id=child_id,
+                                    )
                         elif not (
                             isinstance(lt, UnlimitedPolymorphicTypeExpr)
                             or (
@@ -4120,6 +4146,14 @@ class SemanticSolvePass(Pass):
                                         )
                                 if br_t is not None:
                                     br_locals[assoc_name_st] = (br_t, sel_rank_st)  # type: ignore[assignment]
+                            elif g_kind == "rank" and sel_fact is not None:
+                                rank_v = g_entries.get("rank")
+                                rank_i = (
+                                    rank_v.value
+                                    if isinstance(rank_v, SourceScalarValue) and isinstance(rank_v.value, int)
+                                    else -1
+                                )
+                                br_locals[assoc_name_st] = (sel_fact[0], rank_i if rank_i >= 0 else 1)  # type: ignore[assignment]
                         if b_val is not None:
                             solve_stmt_field_value(scope_id, b_val, seen_stmts, br_locals or local_types)
                     elif isinstance(item, SourceSequenceValue):
@@ -4134,6 +4168,48 @@ class SemanticSolvePass(Pass):
                     _solve_select_type_branch(br_item)
                 for def_item in source_field(stmt, "default_body"):
                     solve_stmt_field_value(scope_id, def_item, seen_stmts, local_types)
+            elif tag == "WhereConstruct":
+                mask_f = source_single_field(stmt, "mask_expr")
+                if isinstance(mask_f, SourceChild):
+                    solve_expr_fact(mask_f.node_id, scope_id, local_types)
+                for item in source_field(stmt, "body"):
+                    solve_stmt_field_value(scope_id, item, seen_stmts, local_types)
+                for ew_item in source_field(stmt, "elsewhere_body"):
+                    if isinstance(ew_item, SourceSequenceValue) and len(ew_item.items) >= 2:
+                        cond_v, body_v = ew_item.items[0], ew_item.items[1]
+                        if isinstance(cond_v, SourceChild):
+                            solve_expr_fact(cond_v.node_id, scope_id, local_types)
+                        solve_stmt_field_value(scope_id, body_v, seen_stmts, local_types)
+            elif tag == "ForallConstruct":
+                fa_locals = dict(local_types) if local_types is not None else {}
+                for idx_item in source_field(stmt, "indices"):
+                    if isinstance(idx_item, SourceSequenceValue):
+                        parts = idx_item.items
+                        for part in parts[1:]:
+                            if isinstance(part, SourceChild):
+                                solve_expr_fact(part.node_id, scope_id, local_types)
+                        if parts and isinstance(parts[0], SourceScalarValue) and isinstance(parts[0].value, str):
+                            vname = parts[0].value.strip().lower()
+                            if vname:
+                                fa_locals[vname] = (make_intrinsic_type(IntrinsicCategory.INTEGER, None), 0)
+                mask_f = source_single_field(stmt, "mask")
+                if isinstance(mask_f, SourceChild):
+                    solve_expr_fact(mask_f.node_id, scope_id, fa_locals)
+                for item in source_field(stmt, "body"):
+                    solve_stmt_field_value(scope_id, item, seen_stmts, fa_locals)
+            elif tag == "AssociateConstruct":
+                assoc_locals = dict(local_types) if local_types is not None else {}
+                for assoc_item in source_field(stmt, "associations"):
+                    if isinstance(assoc_item, SourceChild) and builder.has_source_node(assoc_item.node_id):
+                        anode = builder.source_node(assoc_item.node_id)
+                        aname = source_scalar_str(anode, "name").strip().lower()
+                        tgt_f = source_single_field(anode, "target")
+                        if aname and isinstance(tgt_f, SourceChild):
+                            tf = solve_expr_fact(tgt_f.node_id, scope_id, local_types)
+                            if tf is not None:
+                                assoc_locals[aname] = tf  # type: ignore[assignment]
+                for item in source_field(stmt, "body"):
+                    solve_stmt_field_value(scope_id, item, seen_stmts, assoc_locals)
             elif tag == "ComputedGoto":
                 expr_f = source_single_field(stmt, "expression")
                 if isinstance(expr_f, SourceChild):

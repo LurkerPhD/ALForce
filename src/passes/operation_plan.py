@@ -618,7 +618,59 @@ class OperationPlanPass(Pass):
                 collect(item)
             return tuple(labels)
 
+        construct_assoc_names_by_origin: dict[object, set[str]] = {}
+        _seen_assoc_walk: set[NodeID] = set()
+
+        def _collect_assoc_names(val: object) -> None:
+            if isinstance(val, SourceChild):
+                if val.node_id in _seen_assoc_walk or not builder.has_source_node(val.node_id):
+                    return
+                _seen_assoc_walk.add(val.node_id)
+                _sn = builder.source_node(val.node_id)
+                _sp = _sn.node_id.structural_path
+                _stag = str(_sp[1]) if len(_sp) > 1 else ""
+                if _stag == "SelectType":
+                    _an = source_scalar_str(_sn, "name").strip().lower()
+                    if _an:
+                        construct_assoc_names_by_origin.setdefault(_sn.node_id.origin.file_id, set()).add(_an)
+                elif _stag == "AssociateConstruct":
+                    for _ai in source_field(_sn, "associations"):
+                        if isinstance(_ai, SourceChild) and builder.has_source_node(_ai.node_id):
+                            _an = source_scalar_str(builder.source_node(_ai.node_id), "name").strip().lower()
+                            if _an:
+                                construct_assoc_names_by_origin.setdefault(_sn.node_id.origin.file_id, set()).add(_an)
+                for _fld in _sn.fields:
+                    for _it in _fld.items:
+                        _collect_assoc_names(_it)
+            elif hasattr(val, "source_order"):
+                for _bi in getattr(val, "source_order"):
+                    if hasattr(_bi, "child"):
+                        _collect_assoc_names(getattr(_bi, "child"))
+            elif isinstance(val, SourceSequenceValue):
+                for _it in val.items:
+                    _collect_assoc_names(_it)
+            elif isinstance(val, SourceChoice):
+                for _alt in val.alternatives:
+                    for _it in _alt.items:
+                        _collect_assoc_names(_it)
+            elif isinstance(val, SourceFieldValueChoice):
+                for _valt in val.alternatives:
+                    _collect_assoc_names(_valt.value)
+            elif hasattr(val, "entries") and isinstance(getattr(val, "entries"), tuple):
+                for _ent in getattr(val, "entries"):
+                    if hasattr(_ent, "value"):
+                        _collect_assoc_names(getattr(_ent, "value"))
+
+        for _u in builder.units():
+            _collect_assoc_names(SourceChild(node_id=_u.unit_node_id))
+
         for call in builder.calls():
+            if (
+                call.callee_name in construct_assoc_names_by_origin.get(call.node_id.origin.file_id, ())
+                and builder.resolve_procedure_unit(call.scope_id, call.callee_name) is None
+                and builder.find_interface_proc(call.scope_id, call.callee_name) is None
+            ):
+                continue
             call_id = PlanID(OperationID(call.node_id, OperationKind.CALL, 0), PlanFamily.CALL)
             source = builder.source_node(call.node_id)
             actuals = source_actuals(call.node_id)

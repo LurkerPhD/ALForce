@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import re
 
@@ -51,9 +51,12 @@ from src.cpp_ir.nodes import (
     CppCloseStmt,
     CppCompound,
     CppContinue,
+    CppElsewhere,
     CppEndfileStmt,
     CppExprStmt,
     CppFor,
+    CppForallIndex,
+    CppForallStmt,
     CppGoto,
     CppIf,
     CppInquireStmt,
@@ -67,6 +70,7 @@ from src.cpp_ir.nodes import (
     CppStatement,
     CppSwitch,
     CppVarDecl,
+    CppWhereStmt,
     CppWhile,
     CppWriteStmt,
 )
@@ -74,6 +78,7 @@ from src.hir.bound_program import BoundProgram
 from src.hir.guards import GuardArena, Proof
 from src.hir.semantic_builder import (
     UnsupportedConstructError,
+    source_array_subscripts,
     source_field,
     source_scalar_bool,
     source_scalar_int,
@@ -156,9 +161,12 @@ class BoundLoweringState:
     select_counter: int = 0
     emitted_guards: dict[EntityID, GuardID] = field(default_factory=dict)
     non_ptr_shadows: frozenset[str] = frozenset()
+    local_vars: dict[str, str] = field(default_factory=dict)
     hoisted_save_entities: Mapping[EntityID, str] = field(default_factory=dict)
     is_module_scope: bool = False
     data_init_counter: int = 0
+    where_tmp_counter: int = 0
+    forall_tmp_counter: int = 0
 
 
 def lower_bound_body_item(
@@ -877,7 +885,7 @@ def _lower_if_block(
 ) -> list[CppStatement]:
     cond_fld = source_single_field(syntax, "condition")
     assert isinstance(cond_fld, SourceChild)
-    cond = lower_bound_expr(program, cond_fld.node_id, int_width, real_width, optional_bindings=state.optional_bindings)
+    cond = lower_bound_expr(program, cond_fld.node_id, int_width, real_width, local_vars=state.local_vars or None, optional_bindings=state.optional_bindings)
     then_body = _lower_body_fields(
         program, arena, source_field(syntax, "then_body"), int_width, real_width, emitted_entities, state
     )
@@ -891,7 +899,7 @@ def _lower_if_block(
         eif_syntax = program.node(eif_item.node_id).syntax.source
         eif_cond_fld = source_single_field(eif_syntax, "condition")
         assert isinstance(eif_cond_fld, SourceChild)
-        eif_cond = lower_bound_expr(program, eif_cond_fld.node_id, int_width, real_width, optional_bindings=state.optional_bindings)
+        eif_cond = lower_bound_expr(program, eif_cond_fld.node_id, int_width, real_width, local_vars=state.local_vars or None, optional_bindings=state.optional_bindings)
         eif_body = _lower_body_fields(
             program, arena, source_field(eif_syntax, "then_body"), int_width, real_width, emitted_entities, state
         )
@@ -934,7 +942,7 @@ def _lower_do_loop(
     if is_while:
         wcond_fld = source_single_field(syntax, "while_condition")
         cond_expr = (
-            lower_bound_expr(program, wcond_fld.node_id, int_width, real_width, optional_bindings=state.optional_bindings)
+            lower_bound_expr(program, wcond_fld.node_id, int_width, real_width, local_vars=state.local_vars or None, optional_bindings=state.optional_bindings)
             if isinstance(wcond_fld, SourceChild)
             else CppLiteral(value="true")
         )
@@ -961,18 +969,18 @@ def _lower_do_loop(
     end_fld = source_single_field(syntax, "end")
     step_fld = source_single_field(syntax, "step")
     start_s = (
-        lower_bound_expr(program, start_fld.node_id, int_width, real_width, optional_bindings=state.optional_bindings).render()
+        lower_bound_expr(program, start_fld.node_id, int_width, real_width, local_vars=state.local_vars or None, optional_bindings=state.optional_bindings).render()
         if isinstance(start_fld, SourceChild)
         else "1"
     )
     end_expr = (
-        lower_bound_expr(program, end_fld.node_id, int_width, real_width, optional_bindings=state.optional_bindings)
+        lower_bound_expr(program, end_fld.node_id, int_width, real_width, local_vars=state.local_vars or None, optional_bindings=state.optional_bindings)
         if isinstance(end_fld, SourceChild)
         else CppLiteral(value="1")
     )
     end_s = end_expr.render()
     step_s = (
-        lower_bound_expr(program, step_fld.node_id, int_width, real_width, optional_bindings=state.optional_bindings).render()
+        lower_bound_expr(program, step_fld.node_id, int_width, real_width, local_vars=state.local_vars or None, optional_bindings=state.optional_bindings).render()
         if isinstance(step_fld, SourceChild)
         else None
     )
@@ -1244,6 +1252,466 @@ def _lower_select_case(
     if end_label > 0:
         result.append(CppLabel(label=end_label))
     return result
+
+
+def _collect_expr_ident_names(program: BoundProgram, nid: NodeID, out: set[str]) -> None:
+    """Collect lowercased variable/array names referenced inside *nid*."""
+    syn = program.node(nid).syntax.source
+    sp = syn.node_id.structural_path
+    tag = str(sp[1]) if len(sp) > 1 else ""
+    if tag == "ArrayRef":
+        arr_parts = source_array_subscripts(syn)
+        if arr_parts is not None and arr_parts[0].strip():
+            out.add(arr_parts[0].strip().lower())
+    elif tag == "SubstringRef":
+        from src.hir.semantic_builder import source_substring_parts
+        sub_parts = source_substring_parts(syn)
+        if sub_parts is not None and sub_parts[0].strip():
+            out.add(sub_parts[0].strip().lower())
+    elif tag == "Identifier":
+        nm = (source_scalar_str(syn, "name") or source_scalar_str(syn, "base_name")).strip().lower()
+        if nm:
+            out.add(nm)
+    elif tag == "FunctionCall":
+        nm = source_scalar_str(syn, "name").strip().lower()
+        if nm:
+            out.add(nm)
+
+    def _visit(val: object) -> None:
+        if isinstance(val, SourceChild):
+            _collect_expr_ident_names(program, val.node_id, out)
+        elif isinstance(val, SourceChoice):
+            for alt in val.alternatives:
+                for sub in alt.items:
+                    _visit(sub)
+        elif isinstance(val, SourceFieldValueChoice):
+            for val_alt in val.alternatives:
+                _visit(val_alt.value)
+        elif isinstance(val, SourceSequenceValue):
+            for seq_sub in val.items:
+                _visit(seq_sub)
+        elif isinstance(val, SourceMappingValue):
+            for entry in val.entries:
+                _visit(entry.value)
+
+    for fld in syn.fields:
+        for it in fld.items:
+            _visit(it)
+
+
+def _lower_where_elem(
+    program: BoundProgram,
+    nid: NodeID,
+    loop_var: str,
+    prelude_stmts: list[CppStatement],
+    state: BoundLoweringState,
+    int_width: int,
+    real_width: int,
+    *,
+    force_hoist_names: frozenset[str] = frozenset(),
+) -> tuple[CppExpression, CppExpression | None]:
+    """Lower an expression inside WHERE to an element-wise expression and optional size owner."""
+    rank = program.expr_rank(nid)
+    lvars = state.local_vars or None
+    if rank == 0:
+        expr = lower_bound_expr(
+            program,
+            nid,
+            int_width,
+            real_width,
+            local_vars=lvars,
+            optional_bindings=state.optional_bindings,
+            non_ptr_shadows=state.non_ptr_shadows,
+        )
+        return expr, None
+
+    syn = program.node(nid).syntax.source
+    sp = syn.node_id.structural_path
+    tag = str(sp[1]) if len(sp) > 1 else ""
+
+    if tag == "UnaryOp":
+        from src.lowering.bound_expr import _UNARY_OP_MAP
+        op = source_scalar_str(syn, "op").strip().upper()
+        op_child = source_single_field(syn, "operand")
+        assert isinstance(op_child, SourceChild)
+        inner_e, owner = _lower_where_elem(
+            program, op_child.node_id, loop_var, prelude_stmts, state, int_width, real_width,
+            force_hoist_names=force_hoist_names,
+        )
+        return CppUnaryOp(op=_UNARY_OP_MAP[op], operand=inner_e), owner
+
+    if tag == "BinaryOp":
+        from src.lowering.bound_expr import _BINARY_OP_MAP
+        op = source_scalar_str(syn, "op").strip().upper()
+        lc = source_single_field(syn, "left")
+        rc = source_single_field(syn, "right")
+        assert isinstance(lc, SourceChild) and isinstance(rc, SourceChild)
+        le, lo = _lower_where_elem(
+            program, lc.node_id, loop_var, prelude_stmts, state, int_width, real_width,
+            force_hoist_names=force_hoist_names,
+        )
+        re_e, ro = _lower_where_elem(
+            program, rc.node_id, loop_var, prelude_stmts, state, int_width, real_width,
+            force_hoist_names=force_hoist_names,
+        )
+        owner = lo or ro
+        if op == "**":
+            return CppFunctionCall(name=runtime_name("POW"), args=[le, re_e], is_intrinsic=True), owner
+        return CppBinaryOp(left=le, op=_BINARY_OP_MAP[op], right=re_e), owner
+
+    arr_e = lower_bound_expr(
+        program,
+        nid,
+        int_width,
+        real_width,
+        local_vars=lvars,
+        optional_bindings=state.optional_bindings,
+        non_ptr_shadows=state.non_ptr_shadows,
+    )
+    flat_idx = CppBinaryOp(left=CppVariableRef(name=loop_var), op=" - ", right=CppLiteral(value="1", lit_type="INTEGER"))
+    ident_name = (source_scalar_str(syn, "name") or source_scalar_str(syn, "base_name")).strip().lower()
+    if tag == "Identifier" and ident_name not in force_hoist_names:
+        return CppMethodCall(target=arr_e, method="flat_elem", args=[flat_idx]), arr_e
+
+    state.where_tmp_counter += 1
+    tmp_name = f"_f2c_wtmp_{state.where_tmp_counter}"
+    nt = program.expr_type(nid)
+    if nt is not None:
+        from src.cpp_ir.emitter import emit_type
+        from src.type_mapping import arr_type_name
+        elem_cpp = emit_type(type_expr_to_cpp(nt, int_width, real_width, program=program))
+        tmp_type: CppType = CppNamedType(name=arr_type_name(elem_cpp, rank))
+    else:
+        tmp_type = CppFundamentalType("auto", 0)
+    prelude_stmts.append(
+        CppVarDecl(
+            name=tmp_name,
+            type=tmp_type,
+            init_expr=arr_e,
+        )
+    )
+    tmp_ref = CppVariableRef(name=tmp_name)
+    return CppMethodCall(target=tmp_ref, method="flat_elem", args=[flat_idx]), tmp_ref
+
+
+def _lower_where_branch_stmts(
+    program: BoundProgram,
+    arena: GuardArena,
+    items: Sequence[object],
+    loop_var: str,
+    prelude_stmts: list[CppStatement],
+    int_width: int,
+    real_width: int,
+    emitted_entities: set[EntityID],
+    state: BoundLoweringState,
+) -> list[CppStatement]:
+    """Lower statements inside a WHERE or ELSEWHERE branch."""
+    out: list[CppStatement] = []
+    flat_idx = CppBinaryOp(left=CppVariableRef(name=loop_var), op=" - ", right=CppLiteral(value="1", lit_type="INTEGER"))
+
+    def _visit(val: object) -> None:
+        if isinstance(val, SourceSequenceValue):
+            for s in val.items:
+                _visit(s)
+            return
+        if not isinstance(val, SourceChild):
+            return
+        bnode = program.node(val.node_id)
+        syn = bnode.syntax.source
+        sp = syn.node_id.structural_path
+        tag = str(sp[1]) if len(sp) > 1 else ""
+        if tag == "WhereConstruct":
+            out.extend(
+                _lower_where_construct(
+                    program, arena, syn, int_width, real_width, emitted_entities, state, nested=True
+                )
+            )
+            return
+        if tag == "Assignment":
+            tgt = source_single_field(syn, "target")
+            rhs_f = source_single_field(syn, "value")
+            assert isinstance(tgt, SourceChild) and isinstance(rhs_f, SourceChild)
+            lhs_syn = program.node(tgt.node_id).syntax.source
+            lhs_sp = lhs_syn.node_id.structural_path
+            lhs_tag = str(lhs_sp[1]) if len(lhs_sp) > 1 else ""
+            lhs_names: set[str] = set()
+            _collect_expr_ident_names(program, tgt.node_id, lhs_names)
+            rhs_names: set[str] = set()
+            _collect_expr_ident_names(program, rhs_f.node_id, rhs_names)
+            hoist_names = frozenset(lhs_names & rhs_names)
+            rhs_elem, _ = _lower_where_elem(
+                program, rhs_f.node_id, loop_var, prelude_stmts, state, int_width, real_width,
+                force_hoist_names=hoist_names,
+            )
+            lhs_arr = lower_bound_expr(
+                program,
+                tgt.node_id,
+                int_width,
+                real_width,
+                local_vars=state.local_vars or None,
+                is_lhs=True,
+                optional_bindings=state.optional_bindings,
+                non_ptr_shadows=state.non_ptr_shadows,
+            )
+            if lhs_tag == "Identifier":
+                lhs_elem: CppExpression = CppMethodCall(target=lhs_arr, method="flat_elem", args=[flat_idx])
+            else:
+                state.where_tmp_counter += 1
+                lhs_tmp = f"_f2c_wlhs_{state.where_tmp_counter}"
+                prelude_stmts.append(
+                    CppVarDecl(
+                        name=lhs_tmp,
+                        type=CppNamedType(name="auto&&"),
+                        init_expr=lhs_arr,
+                    )
+                )
+                lhs_elem = CppMethodCall(target=CppVariableRef(name=lhs_tmp), method="flat_elem", args=[flat_idx])
+            out.append(CppExprStmt(expr_obj=CppBinaryOp(left=lhs_elem, op=" = ", right=rhs_elem)))
+            return
+        lower_bound_body_item(program, arena, val, int_width, real_width, emitted_entities, out, state=state)
+
+    for it in items:
+        _visit(it)
+    return out
+
+
+def _lower_where_construct(
+    program: BoundProgram,
+    arena: GuardArena,
+    syntax: SourceNode,
+    int_width: int,
+    real_width: int,
+    emitted_entities: set[EntityID],
+    state: BoundLoweringState,
+    *,
+    nested: bool = False,
+) -> list[CppStatement]:
+    """Lower a WHERE / ELSEWHERE construct to CppWhereStmt."""
+    loop_var = "_f2c_wi"
+    prelude: list[CppStatement] = []
+    mask_f = source_single_field(syntax, "mask_expr")
+    assert isinstance(mask_f, SourceChild)
+    mask_elem, size_owner = _lower_where_elem(
+        program, mask_f.node_id, loop_var, prelude, state, int_width, real_width
+    )
+    body_stmts = _lower_where_branch_stmts(
+        program, arena, source_field(syntax, "body"), loop_var, prelude, int_width, real_width, emitted_entities, state
+    )
+    elsewhere_list: list[CppElsewhere] = []
+    for ew_item in source_field(syntax, "elsewhere_body"):
+        if isinstance(ew_item, SourceSequenceValue) and len(ew_item.items) >= 2:
+            cond_v, ew_body_v = ew_item.items[0], ew_item.items[1]
+            ew_mask_s: str | None = None
+            if isinstance(cond_v, SourceChild):
+                ew_mask_e, ew_owner = _lower_where_elem(
+                    program, cond_v.node_id, loop_var, prelude, state, int_width, real_width
+                )
+                ew_mask_s = ew_mask_e.render()
+                if size_owner is None:
+                    size_owner = ew_owner
+            ew_stmts = _lower_where_branch_stmts(
+                program, arena, (ew_body_v,), loop_var, prelude, int_width, real_width, emitted_entities, state
+            )
+            elsewhere_list.append(CppElsewhere(mask=ew_mask_s, body=ew_stmts))
+
+    loop_bound = ""
+    if not nested and size_owner is not None:
+        loop_bound = CppFunctionCall(
+            name="static_cast<int>",
+            args=[CppMethodCall(target=size_owner, method="size")],
+            is_intrinsic=True,
+        ).render()
+
+    return [
+        CppWhereStmt(
+            loop_bound=loop_bound,
+            mask_var=mask_elem.render(),
+            loop_var=loop_var,
+            prelude=prelude,
+            int_width=int_width,
+            body=body_stmts,
+            elsewhere=elsewhere_list,
+        )
+    ]
+
+
+def _lower_forall_construct(
+    program: BoundProgram,
+    arena: GuardArena,
+    syntax: SourceNode,
+    int_width: int,
+    real_width: int,
+    emitted_entities: set[EntityID],
+    state: BoundLoweringState,
+) -> list[CppStatement]:
+    """Lower a FORALL construct/statement to CppForallStmt with self-aliasing snapshot."""
+    from dataclasses import replace as _dc_replace_fa
+
+    indices: list[CppForallIndex] = []
+    fa_lvars = dict(state.local_vars)
+    for idx_item in source_field(syntax, "indices"):
+        if not isinstance(idx_item, SourceSequenceValue):
+            continue
+        parts = idx_item.items
+        if not parts or not isinstance(parts[0], SourceScalarValue) or not isinstance(parts[0].value, str):
+            continue
+        vname = parts[0].value.strip().lower()
+        start_s = (
+            lower_bound_expr(program, parts[1].node_id, int_width, real_width, local_vars=state.local_vars or None, optional_bindings=state.optional_bindings).render()
+            if len(parts) > 1 and isinstance(parts[1], SourceChild)
+            else "1"
+        )
+        end_s = (
+            lower_bound_expr(program, parts[2].node_id, int_width, real_width, local_vars=state.local_vars or None, optional_bindings=state.optional_bindings).render()
+            if len(parts) > 2 and isinstance(parts[2], SourceChild)
+            else "1"
+        )
+        step_s = (
+            lower_bound_expr(program, parts[3].node_id, int_width, real_width, local_vars=state.local_vars or None, optional_bindings=state.optional_bindings).render()
+            if len(parts) > 3 and isinstance(parts[3], SourceChild)
+            else "1"
+        )
+        indices.append(CppForallIndex(var=vname, start=start_s, end=end_s, step=step_s))
+        fa_lvars[vname] = vname
+
+    fa_state = _dc_replace_fa(state, local_vars=fa_lvars)
+    mask_s: str | None = None
+    mask_f = source_single_field(syntax, "mask")
+    if isinstance(mask_f, SourceChild):
+        mask_s = lower_bound_expr(
+            program, mask_f.node_id, int_width, real_width, local_vars=fa_lvars or None, optional_bindings=state.optional_bindings
+        ).render()
+
+    prelude_snaps: list[CppStatement] = []
+    snap_map: dict[str, str] = {}
+    body_stmts: list[CppStatement] = []
+    for item in source_field(syntax, "body"):
+        if isinstance(item, SourceChild):
+            sn = program.node(item.node_id).syntax.source
+            sp = sn.node_id.structural_path
+            stag = str(sp[1]) if len(sp) > 1 else ""
+            if stag == "Assignment":
+                tgt_f = source_single_field(sn, "target")
+                val_f = source_single_field(sn, "value")
+                if isinstance(tgt_f, SourceChild) and isinstance(val_f, SourceChild):
+                    lhs_names: set[str] = set()
+                    rhs_names: set[str] = set()
+                    _collect_expr_ident_names(program, tgt_f.node_id, lhs_names)
+                    _collect_expr_ident_names(program, val_f.node_id, rhs_names)
+                    alias_names = sorted(n for n in (lhs_names & rhs_names) if n not in snap_map and n not in fa_lvars)
+                    for aname in alias_names:
+                        state.forall_tmp_counter += 1
+                        sname = f"_f2c_fa_{aname}_{state.forall_tmp_counter}"
+                        snap_map[aname] = sname
+                        prelude_snaps.append(
+                            CppVarDecl(
+                                name=sname,
+                                type=CppFundamentalType("auto", 0),
+                                init_expr=CppVariableRef(name=aname),
+                            )
+                        )
+                    if snap_map:
+                        rhs_lvars = {**fa_lvars, **snap_map}
+                        lhs_e = lower_bound_expr(
+                            program, tgt_f.node_id, int_width, real_width,
+                            local_vars=fa_lvars or None, is_lhs=True,
+                            optional_bindings=state.optional_bindings,
+                        )
+                        rhs_e = lower_bound_expr(
+                            program, val_f.node_id, int_width, real_width,
+                            local_vars=rhs_lvars or None,
+                            optional_bindings=state.optional_bindings,
+                        )
+                        body_stmts.append(CppExprStmt(expr_obj=CppBinaryOp(left=lhs_e, op=" = ", right=rhs_e)))
+                        continue
+        lower_bound_body_item(program, arena, item, int_width, real_width, emitted_entities, body_stmts, state=fa_state)
+
+    fa_stmt = CppForallStmt(indices=indices, mask_var=mask_s, body=body_stmts, int_width=int_width)
+    if prelude_snaps:
+        return [CppCompound(stmts=[*prelude_snaps, fa_stmt])]
+    return [fa_stmt]
+
+
+def _is_associate_lvalue_target(program: BoundProgram, anode: SourceNode, tgt_id: NodeID) -> bool:
+    """Return True if an ASSOCIATE selector denotes a modifiable variable/element."""
+    if source_scalar_bool(anode, "selector_parenthesized", False):
+        return False
+    tsyn = program.node(tgt_id).syntax.source
+    tsp = tsyn.node_id.structural_path
+    ttag = str(tsp[1]) if len(tsp) > 1 else ""
+    if ttag == "Identifier":
+        return True
+    if ttag == "MemberAccess":
+        return True
+    if ttag == "ArrayRef":
+        arr_parts = source_array_subscripts(tsyn)
+        if arr_parts is not None and any(sub.is_range or sub.is_vector for sub in arr_parts[1]):
+            return False
+        return True
+    if ttag == "FunctionCall":
+        bnode = program.node(tgt_id)
+        if isinstance(bnode.records, tuple) and any(isinstance(r, ReferenceID) for r in bnode.records):
+            return program.expr_rank(tgt_id) == 0
+        return False
+    return False
+
+
+def _lower_associate_construct(
+    program: BoundProgram,
+    arena: GuardArena,
+    syntax: SourceNode,
+    int_width: int,
+    real_width: int,
+    emitted_entities: set[EntityID],
+    state: BoundLoweringState,
+) -> list[CppStatement]:
+    """Lower an ASSOCIATE ... END ASSOCIATE construct to a CppCompound scope."""
+    from dataclasses import replace as _dc_replace_as
+
+    decls: list[CppStatement] = []
+    assoc_lvars = dict(state.local_vars)
+    for assoc_item in source_field(syntax, "associations"):
+        if not isinstance(assoc_item, SourceChild):
+            continue
+        anode = program.node(assoc_item.node_id).syntax.source
+        aname = source_scalar_str(anode, "name").strip().lower()
+        tgt_f = source_single_field(anode, "target")
+        if not aname or not isinstance(tgt_f, SourceChild):
+            continue
+        tgt_expr = lower_bound_expr(
+            program,
+            tgt_f.node_id,
+            int_width,
+            real_width,
+            local_vars=state.local_vars or None,
+            optional_bindings=state.optional_bindings,
+            non_ptr_shadows=state.non_ptr_shadows,
+        )
+        is_lv = _is_associate_lvalue_target(program, anode, tgt_f.node_id)
+        decl_type: CppType = (
+            CppReferenceType(pointee_type=CppFundamentalType("auto", 0))
+            if is_lv
+            else CppFundamentalType("auto", 0)
+        )
+        decls.append(
+            CppVarDecl(
+                name=aname,
+                type=decl_type,
+                is_shadow=True,
+                init_expr=tgt_expr,
+            )
+        )
+        assoc_lvars[aname] = aname
+
+    assoc_state = _dc_replace_as(state, local_vars=assoc_lvars)
+    body_stmts = _lower_body_fields(
+        program, arena, source_field(syntax, "body"), int_width, real_width, emitted_entities, assoc_state
+    )
+    out: list[CppStatement] = [CppCompound(stmts=decls + body_stmts)]
+    end_label = source_scalar_int(syntax, "end_label", 0)
+    if end_label > 0:
+        out.append(CppLabel(label=end_label))
+    return out
 
 
 def _resolve_stat_ref(
@@ -1997,8 +2465,25 @@ def lower_bound_stmt(
             tgt = source_single_field(syntax, "target")
             val = source_single_field(syntax, "value")
             assert isinstance(tgt, SourceChild) and isinstance(val, SourceChild)
-            lhs = lower_bound_expr(program, tgt.node_id, int_width, real_width, is_lhs=True, optional_bindings=active_state.optional_bindings, non_ptr_shadows=active_state.non_ptr_shadows)
-            rhs = lower_bound_expr(program, val.node_id, int_width, real_width, optional_bindings=active_state.optional_bindings, non_ptr_shadows=active_state.non_ptr_shadows)
+            lhs = lower_bound_expr(
+                program,
+                tgt.node_id,
+                int_width,
+                real_width,
+                local_vars=active_state.local_vars or None,
+                is_lhs=True,
+                optional_bindings=active_state.optional_bindings,
+                non_ptr_shadows=active_state.non_ptr_shadows,
+            )
+            rhs = lower_bound_expr(
+                program,
+                val.node_id,
+                int_width,
+                real_width,
+                local_vars=active_state.local_vars or None,
+                optional_bindings=active_state.optional_bindings,
+                non_ptr_shadows=active_state.non_ptr_shadows,
+            )
             if isinstance(lhs, CppSubstringRef):
                 lo_w = lhs.lo if lhs.lo is not None else CppLiteral(value="1", lit_type="INTEGER")
                 len_target: CppExpression = (
@@ -2041,6 +2526,20 @@ def lower_bound_stmt(
                 rt_a = program.expr_type(val.node_id)
                 lr_a = program.expr_rank(tgt.node_id)
                 rr_a = program.expr_rank(val.node_id)
+                if (
+                    isinstance(lt_a, IntrinsicTypeExpr)
+                    and lt_a.category is not IntrinsicCategory.CHARACTER
+                ):
+                    val_syn = program.node(val.node_id).syntax.source
+                    val_st = val_syn.node_id.structural_path
+                    val_tag = str(val_st[1]) if len(val_st) > 1 else ""
+                    if val_tag == "Literal" and source_scalar_str(val_syn, "lit_type").strip().upper() == "HOLLERITH":
+                        from src.cpp_ir.emitter import emit_type
+                        from src.lowering.bound_expr import lower_hollerith_expr
+                        raw_hv = source_single_field(val_syn, "value")
+                        raw_hs = raw_hv.value if isinstance(raw_hv, SourceScalarValue) else ""
+                        tcpp = emit_type(type_expr_to_cpp(lt_a, int_width, real_width, program=program))
+                        rhs = lower_hollerith_expr(raw_hs, tcpp)
                 if (
                     isinstance(lt_a, DerivedTypeExpr)
                     and isinstance(rt_a, DerivedTypeExpr)
@@ -2383,6 +2882,7 @@ def lower_bound_stmt(
                         item.node_id,
                         int_width,
                         real_width,
+                        local_vars=active_state.local_vars or None,
                         in_io_list=True,
                         optional_bindings=active_state.optional_bindings,
                     )
@@ -2496,6 +2996,87 @@ def lower_bound_stmt(
             program, arena, syntax, int_width, real_width, emitted_entities, active_state
         )
 
+    elif tag == "SelectType" and source_scalar_bool(syntax, "is_rank", False):
+        sel_fld = source_single_field(syntax, "selector")
+        assert isinstance(sel_fld, SourceChild)
+        sel_expr = lower_bound_expr(
+            program,
+            sel_fld.node_id,
+            int_width,
+            real_width,
+            local_vars=active_state.local_vars or None,
+            optional_bindings=active_state.optional_bindings,
+        )
+        sel_rank = program.expr_rank(sel_fld.node_id)
+        assoc_name = source_scalar_str(syntax, "name").strip().lower()
+        if not assoc_name:
+            sel_src = program.node(sel_fld.node_id).syntax.source
+            if len(sel_src.node_id.structural_path) > 1 and sel_src.node_id.structural_path[1] == "Identifier":
+                assoc_name = source_scalar_str(sel_src, "name").strip().lower()
+        sr_branches_raw: list[SourceMappingValue] = []
+
+        def _collect_sr_branches(val: object) -> None:
+            if isinstance(val, SourceMappingValue):
+                sr_branches_raw.append(val)
+            elif isinstance(val, SourceSequenceValue):
+                for s in val.items:
+                    _collect_sr_branches(s)
+            elif isinstance(val, SourceChoice):
+                for alt in val.alternatives:
+                    for s in alt.items:
+                        _collect_sr_branches(s)
+
+        for br_item in source_field(syntax, "branches"):
+            _collect_sr_branches(br_item)
+
+        matched_body_val: object = None
+        star_body_val: object = None
+        for br_map in sr_branches_raw:
+            entries = {e.key: e.value for e in br_map.entries}
+            g_val = entries.get("guard")
+            b_val = entries.get("body")
+            if isinstance(g_val, SourceMappingValue):
+                g_entries = {ge.key: ge.value for ge in g_val.entries}
+                kv = g_entries.get("kind")
+                rv = g_entries.get("rank")
+                g_kind = str(kv.value).strip().lower() if isinstance(kv, SourceScalarValue) else ""
+                g_rank = rv.value if isinstance(rv, SourceScalarValue) and isinstance(rv.value, int) else -99
+                if g_kind == "rank":
+                    if g_rank == sel_rank:
+                        matched_body_val = b_val
+                        break
+                    if g_rank == -1 and star_body_val is None:
+                        star_body_val = b_val
+
+        chosen_val = matched_body_val if matched_body_val is not None else (
+            star_body_val if (star_body_val is not None and sel_rank > 0) else None
+        )
+        br_state = active_state
+        prelude_sr: list[CppStatement] = []
+        if assoc_name:
+            from dataclasses import replace as _dc_replace_sr
+            br_state = _dc_replace_sr(
+                active_state,
+                local_vars={**active_state.local_vars, assoc_name: assoc_name},
+            )
+            prelude_sr.append(
+                CppVarDecl(
+                    name=assoc_name,
+                    type=CppReferenceType(pointee_type=CppFundamentalType("auto", 0)),
+                    is_shadow=True,
+                    init_expr=sel_expr,
+                )
+            )
+        if chosen_val is not None:
+            body_sr = _lower_body_fields(
+                program, arena, (chosen_val,), int_width, real_width, emitted_entities, br_state
+            )
+        else:
+            body_sr = _lower_body_fields(
+                program, arena, source_field(syntax, "default_body"), int_width, real_width, emitted_entities, br_state
+            )
+        stmts = [CppCompound(stmts=prelude_sr + body_sr)]
+
     elif tag == "SelectType":
         sel_fld = source_single_field(syntax, "selector")
         assert isinstance(sel_fld, SourceChild)
@@ -2512,7 +3093,6 @@ def lower_bound_stmt(
         from src.abi.names import poly_class_is_fn_name, poly_type_is_fn_name
         from src.abi.types import type_to_string
         from src.cpp_ir.expressions import CppDeref, CppReinterpretCast
-        from src.lowering.bound_array import type_expr_to_cpp
         from src.type_mapping import poly_tag_for_cpp_type
 
         sel_tmp = f"_f2c_dynsel_{len(emitted_entities)}"
@@ -2649,9 +3229,61 @@ def lower_bound_stmt(
                 chain = br_body
         stmts = prelude + chain
 
+    elif tag == "WhereConstruct":
+        stmts = _lower_where_construct(
+            program, arena, syntax, int_width, real_width, emitted_entities, active_state, nested=False
+        )
+
+    elif tag == "ForallConstruct":
+        stmts = _lower_forall_construct(
+            program, arena, syntax, int_width, real_width, emitted_entities, active_state
+        )
+
+    elif tag == "AssociateConstruct":
+        stmts = _lower_associate_construct(
+            program, arena, syntax, int_width, real_width, emitted_entities, active_state
+        )
+
     elif tag == "Goto":
-        target_label = source_scalar_int(syntax, "target_label", 0)
-        stmts = [CppGoto(label=target_label)] if target_label > 0 else []
+        if source_scalar_bool(syntax, "is_assigned", False):
+            label_var = source_scalar_str(syntax, "label_variable").strip().lower()
+            lbl_vals: list[int] = [
+                int(item.value)
+                for item in source_field(syntax, "allowed_labels")
+                if isinstance(item, SourceScalarValue) and isinstance(item.value, int)
+            ]
+            if not lbl_vals:
+                target_origin = program.node(node_id).node_id.origin
+                seen_lbls: set[int] = set()
+                for bn in program.nodes:
+                    if bn.node_id.origin != target_origin:
+                        continue
+                    sn = bn.syntax.source
+                    sp = sn.node_id.structural_path
+                    stag = str(sp[1]) if len(sp) > 1 else ""
+                    if stag == "Assignment" and source_scalar_bool(sn, "is_assign_stmt", False):
+                        tf = source_single_field(sn, "target")
+                        vf = source_single_field(sn, "value")
+                        if isinstance(tf, SourceChild) and isinstance(vf, SourceChild):
+                            tn = program.node(tf.node_id).syntax.source
+                            vn = program.node(vf.node_id).syntax.source
+                            if source_scalar_str(tn, "name").strip().lower() == label_var:
+                                vv = source_single_field(vn, "value")
+                                if isinstance(vv, SourceScalarValue) and isinstance(vv.value, int):
+                                    if vv.value not in seen_lbls:
+                                        seen_lbls.add(vv.value)
+                                        lbl_vals.append(vv.value)
+            cases = [
+                CppCase(
+                    value=str(lbl),
+                    body=[CppGoto(label=lbl), CppExprStmt(expr_obj=CppLiteral(value="break"))],
+                )
+                for lbl in lbl_vals
+            ]
+            stmts = [CppSwitch(expr_obj=CppVariableRef(name=label_var), cases=cases)]
+        else:
+            target_label = source_scalar_int(syntax, "target_label", 0)
+            stmts = [CppGoto(label=target_label)] if target_label > 0 else []
 
     elif tag == "ComputedGoto":
         expr_fld = source_single_field(syntax, "expression")

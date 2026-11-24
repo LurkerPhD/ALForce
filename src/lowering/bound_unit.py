@@ -6,7 +6,7 @@ from pathlib import Path
 
 from src.abi.calling import param_void_ptr_name
 from src.cpp_ir.emitter import emit_fwd_decl
-from src.cpp_ir.cpp_types import CppArrayType, CppFundamentalType
+from src.cpp_ir.cpp_types import CppArrayType, CppFundamentalType, CppNamedType
 from src.cpp_ir.expressions import CppIifeExpr, CppLiteral
 from src.cpp_ir.nodes import (
     CppExternBlock,
@@ -25,8 +25,8 @@ from src.cpp_ir.validation import validate_translation_unit
 from src.hir.bound_program import BoundProgram
 from src.hir.guards import GuardArena
 from src.hir.semantic_builder import source_scalar_str, source_single_field
-from src.hir.semantic_values import DerivedTypeExpr, EntityID, EntityKind, FileID, NodeID, OperationID, Role, ScalarConstValue, ScopeKind
-from src.hir.semantic_plans import CallPlan, Initializer, LinkageKind, NoShape, ShapeSpec, StorageLifetime, TypeLayout
+from src.hir.semantic_values import DerivedTypeExpr, EntityID, EntityKind, FileID, NodeID, OperationID, Role, ScalarConstValue, ScopeKind, StorageKind
+from src.hir.semantic_plans import CallPlan, Initializer, LinkageKind, NoShape, ShapeSpec, StaticByteExtent, StorageLifetime, TypeLayout
 from src.hir.source_model import (
     SourceUnitBodyPhase,
     SourceUnitBodySyntax,
@@ -37,9 +37,11 @@ from src.lowering.bound_expr import lower_bound_expr, lower_scalar_const_value
 from src.lowering.bound_proc import lower_bound_internal_lambdas, lower_bound_procedure
 from src.lowering.bound_stmt import (
     BoundLoweringState,
+    common_abi_symbol,
     lower_bound_body_item,
     lower_bound_implicit_decls,
     lower_scope_data_initializations,
+    lower_scope_storage_bindings,
 )
 
 
@@ -118,6 +120,19 @@ def lower_bound_program(
     ext_fwd_decls: dict[FileID, list[str]] = {}
     ext_deps: dict[FileID, tuple[FileID, ...]] = {}
 
+    max_common_bytes: dict[str, int] = {}
+    for splan in program.storage:
+        if splan.storage_id.kind is StorageKind.COMMON:
+            sz = (
+                int(splan.byte_size.cases[0].value.byte_count)
+                if splan.byte_size.cases and isinstance(splan.byte_size.cases[0].value, StaticByteExtent)
+                else 1
+            )
+            max_common_bytes[splan.common_block_name] = max(
+                max_common_bytes.get(splan.common_block_name, 0),
+                max(1, sz),
+            )
+
     units: list[CppTranslationUnit] = []
     # Process external module files first so converted units can inline their externs/structs/fwd_decls.
     ordered_files = [
@@ -131,12 +146,84 @@ def lower_bound_program(
         functions: list[CppFunction] = []
         global_vars: list[CppGlobalVar] = []
         has_module_unit = False
+
+        if not is_ext_file and max_common_bytes:
+            proc_abi_syms: set[str] = set()
+            for rid in root_ids:
+                p_plan = program.procedure_plan_for_node(rid)
+                if p_plan is not None and not p_plan.module_name:
+                    proc_abi_syms.add(p_plan.fixed_abi_name)
+            tu_commons: dict[str, str] = {}
+            for splan in program.storage:
+                if splan.storage_id.kind is StorageKind.COMMON and splan.owner.file_id == file_id:
+                    sym = common_abi_symbol(splan.common_block_name)
+                    if sym not in proc_abi_syms:
+                        tu_commons.setdefault(sym, splan.common_block_name)
+            for sym, bname in sorted(tu_commons.items()):
+                cb_sz = max_common_bytes.get(bname, 1)
+                global_vars.append(
+                    CppGlobalVar(
+                        preproc_directive=(
+                            f"#ifndef F2C_COMMON_DEF_{sym}\n"
+                            f"#define F2C_COMMON_DEF_{sym}\n"
+                            f"#if defined(__GNUC__) || defined(__clang__)\n"
+                            f"#define F2C_ATTR_COMMON_BA __attribute__((common))\n"
+                            f"#else\n"
+                            f"#define F2C_ATTR_COMMON_BA\n"
+                            f"#endif\n"
+                            f'extern "C" {{ alignas(16) F2C_ATTR_COMMON_BA char {sym}[{cb_sz}]; }}\n'
+                            f"#endif"
+                        ),
+                        is_extern=False,
+                    )
+                )
         for root_id in root_ids:
             emitted_entities: set[EntityID] = set()
             bnode = program.node(root_id)
             emit_ctx.emitted_nodes.add(root_id)
             emit_ctx.node_position = root_id
             unit_tag = bnode.node_id.structural_path[1] if len(bnode.node_id.structural_path) > 1 else ""
+            if unit_tag == "BlockData":
+                if not is_ext_file:
+                    bd_scope = next(
+                        (sp.owner for sp in program.storage if sp.owner.owner_node == root_id),
+                        None,
+                    )
+                    if bd_scope is not None:
+                        bd_bindings = lower_scope_storage_bindings(
+                            program,
+                            arena,
+                            bd_scope,
+                            int_width,
+                            real_width,
+                            emitted_entities,
+                            include_entry_shared_results=False,
+                            iife_capture="&",
+                        )
+                        bd_data_stmts = lower_scope_data_initializations(
+                            program,
+                            arena,
+                            bd_scope,
+                            int_width,
+                            real_width,
+                            wrap_static_once=False,
+                        )
+                        if bd_data_stmts:
+                            bd_init_iife = CppIifeExpr(
+                                stmts=[*bd_bindings, *bd_data_stmts, CppReturn(value_expr=CppLiteral(value="true"))],
+                                return_type=CppFundamentalType("bool", 1),
+                                capture="",
+                            )
+                            global_vars.append(
+                                CppGlobalVar(
+                                    name=f"_f2c_bd_init_{len(global_vars)}",
+                                    type=CppFundamentalType("bool", 1),
+                                    is_extern=False,
+                                    is_static=True,
+                                    init=bd_init_iife.render(),
+                                )
+                            )
+                continue
             if unit_tag in ("Module", "Submodule"):
                 has_module_unit = True
                 unit_syntax = bnode.syntax.source
@@ -144,6 +231,34 @@ def lower_bound_program(
                 mod_state = BoundLoweringState(unit_name=mod_name, is_function=False, is_module_scope=True)
                 mod_body = source_single_field(unit_syntax, "unit_body")
                 mod_gvs: list[CppGlobalVar] = []
+                mod_scope_early = next(
+                    (sp.owner for sp in program.storage if sp.owner.owner_node == root_id),
+                    None,
+                )
+                if mod_scope_early is not None and not is_ext_file:
+                    for ms in lower_scope_storage_bindings(
+                        program,
+                        arena,
+                        mod_scope_early,
+                        int_width,
+                        real_width,
+                        emitted_entities,
+                        include_entry_shared_results=False,
+                        iife_capture="",
+                    ):
+                        if isinstance(ms, CppVarDecl):
+                            gv_init_m = ms.init_expr.render() if ms.init_expr is not None else "{}"
+                            mod_gvs.append(
+                                CppGlobalVar(
+                                    name=ms.name,
+                                    type=ms.type,
+                                    is_extern=False,
+                                    is_static=(unit_tag == "Submodule"),
+                                    module_name="" if unit_tag == "Submodule" else mod_name,
+                                    alignas=ms.alignas,
+                                    init=gv_init_m,
+                                )
+                            )
                 if isinstance(mod_body, SourceUnitBodySyntax):
                     for body_item in mod_body.source_order:
                         if body_item.phase is SourceUnitBodyPhase.SPECIFICATION:
@@ -247,10 +362,31 @@ def lower_bound_program(
                     )
                     continue
                 hoisted_map: dict[EntityID, str] = {}
+                hoisted_equiv_map: dict[object, str] = {}
                 if proc.entry_entities:
                     proc_lname = program.names_for(proc.procedure)[0].emitted_name
                     for splan in program.storage:
                         if splan.owner != proc.owner or splan.lifetime is not StorageLifetime.SAVED:
+                            continue
+                        if splan.storage_id.kind is StorageKind.EQUIVALENCE:
+                            eq_hname = f"_f2c_save_equiv_{proc_lname}_{len(hoisted_equiv_map)}"
+                            hoisted_equiv_map[splan.storage_id] = eq_hname
+                            eq_sz = (
+                                int(splan.byte_size.cases[0].value.byte_count)
+                                if splan.byte_size.cases and isinstance(splan.byte_size.cases[0].value, StaticByteExtent)
+                                else 1
+                            )
+                            eq_al = int(splan.alignment.cases[0].value) if splan.alignment.cases else 1
+                            global_vars.append(
+                                CppGlobalVar(
+                                    name=eq_hname,
+                                    type=CppNamedType(name=f"std::array<char, {max(1, eq_sz)}>"),
+                                    is_extern=False,
+                                    is_static=True,
+                                    alignas=str(eq_al) if eq_al > 1 else "",
+                                    init="{}",
+                                )
+                            )
                             continue
                         if not splan.members:
                             continue
@@ -283,7 +419,19 @@ def lower_bound_program(
                                 init=s_init,
                             )
                         )
-                    if hoisted_map:
+                    if hoisted_map or hoisted_equiv_map:
+                        hoisted_eq_emitted: set[EntityID] = set()
+                        hoisted_eq_bindings = lower_scope_storage_bindings(
+                            program,
+                            arena,
+                            proc.owner,
+                            int_width,
+                            real_width,
+                            hoisted_eq_emitted,
+                            hoisted_equiv_buffers=hoisted_equiv_map,
+                            include_entry_shared_results=False,
+                            iife_capture="&",
+                        )
                         entry_data_stmts = lower_scope_data_initializations(
                             program,
                             arena,
@@ -295,7 +443,7 @@ def lower_bound_program(
                         )
                         if entry_data_stmts:
                             entry_init_iife = CppIifeExpr(
-                                stmts=[*entry_data_stmts, CppReturn(value_expr=CppLiteral(value="true"))],
+                                stmts=[*hoisted_eq_bindings, *entry_data_stmts, CppReturn(value_expr=CppLiteral(value="true"))],
                                 return_type=CppFundamentalType("bool", 1),
                                 capture="",
                             )
@@ -318,6 +466,7 @@ def lower_bound_program(
                         real_width,
                         source_path,
                         hoisted_save_entities=hoisted_map,
+                        hoisted_equiv_buffers=hoisted_equiv_map,
                     )
                 )
                 if proc.entry_entities:
@@ -337,6 +486,7 @@ def lower_bound_program(
                                 int_width, real_width, source_path,
                                 entry_plan=ep, entry_index=e_idx, entry_name=ename,
                                 hoisted_save_entities=hoisted_map,
+                                hoisted_equiv_buffers=hoisted_equiv_map,
                             )
                         )
                 continue
@@ -345,6 +495,23 @@ def lower_bound_program(
             spec_stmts: list[CppStatement] = []
             exec_stmts: list[CppStatement] = []
             state = BoundLoweringState(unit_name=unit_name, is_function=False)
+            prog_scope = next(
+                (sp.owner for sp in program.storage if sp.owner.owner_node == root_id),
+                None,
+            )
+            if prog_scope is not None:
+                spec_stmts.extend(
+                    lower_scope_storage_bindings(
+                        program,
+                        arena,
+                        prog_scope,
+                        int_width,
+                        real_width,
+                        emitted_entities,
+                        include_entry_shared_results=False,
+                        iife_capture="&",
+                    )
+                )
 
             body = source_single_field(unit_syntax, "unit_body")
             if isinstance(body, SourceUnitBodySyntax):

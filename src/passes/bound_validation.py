@@ -14,6 +14,7 @@ from src.hir.semantic_builder import BoundValidationError
 from src.hir.semantic_values import (
     CompilationID,
     EntityID,
+    GuardID,
     NodeID,
     GuardedValue,
     NoPlan,
@@ -21,6 +22,7 @@ from src.hir.semantic_values import (
     PlanID,
     ReferenceID,
     StorageID,
+    StorageKind,
     TypeID,
 )
 from src.passes.infrastructure import (
@@ -240,10 +242,38 @@ def validate_bound_program(
                         f"derived type layout {layout.type_id} requires StaticByteExtent, got {sz_c.value!r}"
                     )
 
+    seen_entity_guards: dict[EntityID, list[tuple[StorageID, GuardID]]] = {}
     for splan in program.storage:
         assert isinstance(splan, StoragePlan)
+        if splan.storage_id.kind is StorageKind.COMMON:
+            for bc in splan.byte_size.cases:
+                if not isinstance(bc.value, StaticByteExtent):
+                    raise BoundValidationError(
+                        f"COMMON storage {splan.storage_id} requires StaticByteExtent, got {bc.value!r}"
+                    )
+        plan_static_sizes = [
+            bc.value.byte_count for bc in splan.byte_size.cases if isinstance(bc.value, StaticByteExtent)
+        ]
+        max_plan_bytes = max(plan_static_sizes) if plan_static_sizes else None
         for mem in splan.members:
             program.entity(mem.entity)
+            for prev_sid, prev_g in seen_entity_guards.get(mem.entity, ()):
+                if prev_sid != splan.storage_id and arena.satisfiable(arena.and_(prev_g, mem.guard)) is not Proof.NO:
+                    raise BoundValidationError(
+                        f"entity {mem.entity} owned by multiple StoragePlans ({prev_sid} and {splan.storage_id})"
+                    )
+            seen_entity_guards.setdefault(mem.entity, []).append((splan.storage_id, mem.guard))
+            for oc in mem.byte_offset.cases:
+                if oc.value < 0:
+                    raise BoundValidationError(
+                        f"storage member {mem.entity} in {splan.storage_id} has negative byte_offset {oc.value}"
+                    )
+                if max_plan_bytes is not None:
+                    for m_sz_c in mem.byte_size.cases:
+                        if isinstance(m_sz_c.value, StaticByteExtent) and oc.value + m_sz_c.value.byte_count > max_plan_bytes:
+                            raise BoundValidationError(
+                                f"storage member {mem.entity} exceeds StoragePlan {splan.storage_id} bounds"
+                            )
         for gv in (splan.byte_size, splan.alignment):
             if (
                 not gv.cases

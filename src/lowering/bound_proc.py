@@ -33,6 +33,7 @@ from src.lowering.bound_stmt import (
     lower_bound_body_item,
     lower_bound_implicit_decls,
     lower_scope_data_initializations,
+    lower_scope_storage_bindings,
 )
 from src.type_mapping import (ARR_TEMPLATE, array_result_data_name, arr_type_name,
                               bind_c_interop_element_type, f2c_len_type_name,
@@ -101,6 +102,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                           entry_index: int = -1,
                           entry_name: str = '',
                           hoisted_save_entities: Mapping[EntityID, str] | None = None,
+                          hoisted_equiv_buffers: Mapping[object, str] | None = None,
                           skip_body: bool = False) -> CppFunction:
     """Lower one external procedure (or ENTRY point) from its sealed semantic plans."""
     unit = program.node(unit_node_id).syntax.source
@@ -138,9 +140,9 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
     guarded_return_type: CppParam | None = None
     if active_plan.alternate_return_count:
         return_type = CppFundamentalType(default_int_type_name(4), 4)
+    has_hetero_entry_res = False
     if isinstance(result_case, ResultProtocol):
         result_name = program.names_for(result_case.entity)[0].emitted_name
-        emitted.add(result_case.entity)
         active_types = [case for case in result_case.type.cases
                         if arena.satisfiable(arena.and_(domain, case.guard)) is not Proof.NO]
         if not active_types:
@@ -155,28 +157,49 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
             else type_expr_to_cpp(active_types[0].value, int_width, real_width, program=program)
         )
         if result_case.kind is ResultKind.VALUE:
+            from src.hir.semantic_values import StorageID as _StorageID, StorageKind as _StorageKind
+            res_sids = [
+                sc.value for d in res_decls for sc in d.storage.cases
+                if isinstance(sc.value, _StorageID) and sc.value.kind is _StorageKind.ENTRY_SHARED
+            ]
+            if res_sids:
+                res_splan = program.storage_plan(res_sids[0])
+                if len(res_splan.members) >= 2:
+                    mem_types = {
+                        emit_type(type_expr_to_cpp(m.type.cases[0].value, int_width, real_width, program=program))
+                        for m in res_splan.members
+                        if m.type.cases
+                    }
+                    if len(mem_types) > 1:
+                        has_hetero_entry_res = True
+            if not has_hetero_entry_res:
+                emitted.add(result_case.entity)
+        else:
+            emitted.add(result_case.entity)
+        if result_case.kind is ResultKind.VALUE:
             return_type = result_type
             return_name = result_name
-            type_cases = [
-                (
-                    case.guard,
-                    decl_cpp_type(case.value, res_shape, res_role, int_width, real_width, program=program)
-                    if res_is_dyn
-                    else type_expr_to_cpp(case.value, int_width, real_width, program=program),
-                )
-                for case in active_types
-            ]
-            res_is_array_dyn = res_is_dyn and isinstance(res_shape, ShapeSpec)
-            res_scalar_dyn = res_is_dyn and not res_is_array_dyn
-            if any(typ != return_type for _, typ in type_cases):
-                guarded_return_type = guarded_parameter(program, arena, domain, [
-                    (guard, CppParam(type=typ, is_void_ptr=False)) for guard, typ in type_cases])
-                result_bindings.extend(guarded_statements(program, arena, domain, [
-                    (guard, [CppVarDecl(name=result_name, type=typ, init_expr=None if res_scalar_dyn else CppInitializerList(elements=[]))])
-                    for guard, typ in type_cases]))
-            else:
-                result_bindings.append(CppVarDecl(name=result_name, type=return_type,
-                                                  init_expr=None if res_scalar_dyn else CppInitializerList(elements=[])))
+            if not has_hetero_entry_res:
+                type_cases = [
+                    (
+                        case.guard,
+                        decl_cpp_type(case.value, res_shape, res_role, int_width, real_width, program=program)
+                        if res_is_dyn
+                        else type_expr_to_cpp(case.value, int_width, real_width, program=program),
+                    )
+                    for case in active_types
+                ]
+                res_is_array_dyn = res_is_dyn and isinstance(res_shape, ShapeSpec)
+                res_scalar_dyn = res_is_dyn and not res_is_array_dyn
+                if any(typ != return_type for _, typ in type_cases):
+                    guarded_return_type = guarded_parameter(program, arena, domain, [
+                        (guard, CppParam(type=typ, is_void_ptr=False)) for guard, typ in type_cases])
+                    result_bindings.extend(guarded_statements(program, arena, domain, [
+                        (guard, [CppVarDecl(name=result_name, type=typ, init_expr=None if res_scalar_dyn else CppInitializerList(elements=[]))])
+                        for guard, typ in type_cases]))
+                else:
+                    result_bindings.append(CppVarDecl(name=result_name, type=return_type,
+                                                      init_expr=None if res_scalar_dyn else CppInitializerList(elements=[])))
         elif result_case.kind is ResultKind.CHARACTER_BUFFER:
             slot_name = result_var_name(unit_name)
             params.append(CppParam(name=slot_name, cpp_name=slot_name,
@@ -471,7 +494,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                     if not isinstance(res_case.value, ResultProtocol):
                         continue
                     sib_reid = res_case.value.entity
-                    if sib_reid in emitted:
+                    if sib_reid in emitted or (isinstance(result_case, ResultProtocol) and sib_reid == result_case.entity):
                         continue
                     sib_res_name = program.names_for(sib_reid)[0].emitted_name
                     sib_t_expr = res_case.value.type.cases[0].value if res_case.value.type.cases else None
@@ -578,6 +601,18 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
         bpos = source_scalar_int(enode, 'body_pos', -1)
         corrected = max(0, bpos - e_idx) if bpos >= 0 else 0
         entry_start_map.setdefault(corrected, []).append(e_idx)
+    early.extend(
+        lower_scope_storage_bindings(
+            program,
+            arena,
+            active_plan.owner,
+            int_width,
+            real_width,
+            emitted,
+            hoisted_equiv_buffers=hoisted_equiv_buffers,
+            include_entry_shared_results=has_hetero_entry_res,
+        )
+    )
     body = source_single_field(unit, 'unit_body')
     if isinstance(body, SourceUnitBodySyntax):
         non_contained_idx = 0

@@ -1175,6 +1175,41 @@ class CollectedDataStmtRecord:
     origin: OriginID
 
 
+@dataclass(frozen=True, slots=True)
+class CollectedCommonBlockRecord:
+    """One COMMON block declaration statement collected in a scope."""
+
+    block_name: str
+    scope_id: ScopeID
+    node_id: NodeID
+    member_names: tuple[str, ...]
+    member_nodes: tuple[NodeID, ...]
+    guard: GuardID
+    origin: OriginID
+
+
+@dataclass(frozen=True, slots=True)
+class CollectedEquivalenceItem:
+    """One variable/array-element/substring designator in an EQUIVALENCE group."""
+
+    var_name: str
+    index_values: tuple[int | NodeID, ...]
+    substr_start: int | NodeID | None
+    substr_end: int | NodeID | None
+
+
+@dataclass(frozen=True, slots=True)
+class CollectedEquivalenceGroupRecord:
+    """One parenthesized EQUIVALENCE group collected in a scope."""
+
+    scope_id: ScopeID
+    node_id: NodeID
+    group_ordinal: int
+    items: tuple[CollectedEquivalenceItem, ...]
+    guard: GuardID
+    origin: OriginID
+
+
 def interface_type_str_to_expr(raw_type: str, char_len: int = 0) -> IntrinsicTypeExpr | None:
     """Parse an InterfaceBlock type string (e.g. 'INTEGER', 'REAL(8)', 'CHARACTER') into IntrinsicTypeExpr."""
     t = raw_type.strip().upper()
@@ -1321,6 +1356,8 @@ class SemanticBuilder:
     _names: list[NamePlan] = field(default_factory=list)
     _save_stmt_records: list[CollectedSaveStmtRecord] = field(default_factory=list)
     _data_stmt_records: list[CollectedDataStmtRecord] = field(default_factory=list)
+    _common_blocks: list[CollectedCommonBlockRecord] = field(default_factory=list)
+    _equivalence_groups: list[CollectedEquivalenceGroupRecord] = field(default_factory=list)
     _solved_data_actions: dict[EntityID, tuple[GuardedValue[StorageAction], ...]] = field(default_factory=dict)
     _save_evidence: dict[EntityID, tuple[GuardedValue[SaveEvidenceKind], ...]] = field(default_factory=dict)
     _exports: dict[PlanID, ExportPlan] = field(default_factory=dict)
@@ -1695,6 +1732,30 @@ class SemanticBuilder:
     def data_stmt_records_in_scope(self, scope_id: ScopeID) -> tuple[CollectedDataStmtRecord, ...]:
         self._require_open_read()
         return tuple(r for r in self._data_stmt_records if r.scope_id == scope_id)
+
+    def add_common_block(self, rec: CollectedCommonBlockRecord) -> None:
+        self._require_open_write("entities")
+        self._common_blocks.append(rec)
+
+    def common_blocks(self) -> tuple[CollectedCommonBlockRecord, ...]:
+        self._require_open_read()
+        return tuple(self._common_blocks)
+
+    def common_blocks_for_scope(self, scope_id: ScopeID) -> tuple[CollectedCommonBlockRecord, ...]:
+        self._require_open_read()
+        return tuple(r for r in self._common_blocks if r.scope_id == scope_id)
+
+    def add_equivalence_group(self, rec: CollectedEquivalenceGroupRecord) -> None:
+        self._require_open_write("entities")
+        self._equivalence_groups.append(rec)
+
+    def equivalence_groups(self) -> tuple[CollectedEquivalenceGroupRecord, ...]:
+        self._require_open_read()
+        return tuple(self._equivalence_groups)
+
+    def equivalence_groups_for_scope(self, scope_id: ScopeID) -> tuple[CollectedEquivalenceGroupRecord, ...]:
+        self._require_open_read()
+        return tuple(r for r in self._equivalence_groups if r.scope_id == scope_id)
 
     def set_solved_data_actions(
         self, entity_id: EntityID, actions: tuple[GuardedValue[StorageAction], ...]

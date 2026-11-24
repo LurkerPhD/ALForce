@@ -174,7 +174,7 @@ def _collect_unit_node(
     enclosing_module_name: str = "",
 ) -> CollectedUnitRecord | None:
     unit_tag = node.node_id.structural_path[1] if len(node.node_id.structural_path) > 1 else ""
-    if unit_tag not in ("Program", "Subroutine", "Function", "Module", "Submodule"):
+    if unit_tag not in ("Program", "Subroutine", "Function", "Module", "Submodule", "BlockData"):
         err = builder.mark_unsupported(
             CellKey(node.node_id, "R5", "unit_kind"),
             "R5",
@@ -184,11 +184,14 @@ def _collect_unit_node(
         dc.error("E_UNSUP", str(err))
         return None
 
-    raw_unit_name = source_scalar_str(node, "name", "main").strip()
+    default_name = f"_f2c_blockdata_{prog_idx}" if unit_tag == "BlockData" else "main"
+    raw_unit_name = source_scalar_str(node, "name", default_name).strip() or default_name
     unit_name = raw_unit_name.lower()
     scope_kind = (
         ScopeKind.PROGRAM
         if unit_tag == "Program"
+        else ScopeKind.BLOCK_DATA
+        if unit_tag == "BlockData"
         else ScopeKind.MODULE
         if unit_tag == "Module"
         else ScopeKind.SUBMODULE

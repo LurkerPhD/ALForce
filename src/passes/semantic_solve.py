@@ -1193,6 +1193,70 @@ class SemanticSolvePass(Pass):
                 for d_vn in collect_data_target_base_names(builder, dnode):
                     data_target_var_guards.setdefault((drec.scope_id, d_vn), []).append(drec.guard)
 
+        # Precompute StorageID assignment for COMMON, EQUIVALENCE, and ENTRY_SHARED
+        # so BoundDeclaration.storage matches StorageLifecyclePlanPass's StorageIDs.
+        scope_common_first_node: dict[tuple[ScopeID, str], NodeID] = {}
+        scope_var_common: dict[tuple[ScopeID, str], str] = {}
+        for cbrec in builder.common_blocks():
+            cb_key = (cbrec.scope_id, cbrec.block_name)
+            if cb_key not in scope_common_first_node:
+                scope_common_first_node[cb_key] = cbrec.node_id
+            for mname in cbrec.member_names:
+                scope_var_common.setdefault((cbrec.scope_id, mname), cbrec.block_name)
+
+        equiv_parent: dict[tuple[ScopeID, str], tuple[ScopeID, str]] = {}
+
+        def _eq_find(k: tuple[ScopeID, str]) -> tuple[ScopeID, str]:
+            while equiv_parent.get(k, k) != k:
+                equiv_parent[k] = equiv_parent.get(equiv_parent[k], equiv_parent[k])
+                k = equiv_parent[k]
+            return k
+
+        def _eq_union(a: tuple[ScopeID, str], b: tuple[ScopeID, str]) -> None:
+            ra, rb = _eq_find(a), _eq_find(b)
+            if ra != rb:
+                equiv_parent[rb] = ra
+
+        equiv_members_by_scope: dict[ScopeID, set[str]] = {}
+        for eqrec in builder.equivalence_groups():
+            if not eqrec.items:
+                continue
+            base_k = (eqrec.scope_id, eqrec.items[0].var_name)
+            equiv_members_by_scope.setdefault(eqrec.scope_id, set()).add(eqrec.items[0].var_name)
+            for eqit in eqrec.items[1:]:
+                equiv_members_by_scope.setdefault(eqrec.scope_id, set()).add(eqit.var_name)
+                _eq_union(base_k, (eqrec.scope_id, eqit.var_name))
+
+        comp_common: dict[tuple[ScopeID, str], str] = {}
+        for (sc_id, vname), bname in scope_var_common.items():
+            root = _eq_find((sc_id, vname))
+            comp_common.setdefault(root, bname)
+
+        comp_anchor_node: dict[tuple[ScopeID, str], NodeID] = {}
+        for (sc_id, vname), arms in decls_by_key.items():
+            if not arms:
+                continue
+            root = _eq_find((sc_id, vname))
+            if root not in comp_anchor_node:
+                comp_anchor_node[root] = arms[0].entity_id.declaration_node
+
+        entry_res_anchor_by_scope: dict[ScopeID, NodeID] = {}
+        for u in builder.units():
+            if u.unit_kind == "Function" and u.entries:
+                res_arms = decls_by_key.get((u.unit_scope, u.result_name))
+                if res_arms:
+                    entry_res_anchor_by_scope[u.unit_scope] = res_arms[0].entity_id.declaration_node
+
+        # Reject DATA or explicit initialization of blank COMMON members (F2023 8.10.2.5).
+        for (sc_id, vname) in list(scope_var_common.keys()):
+            root = _eq_find((sc_id, vname))
+            if comp_common.get(root) == "":
+                if (sc_id, vname) in data_target_var_guards:
+                    dc.error(
+                        "E_STORAGE_CONFLICT",
+                        f"blank COMMON member '{vname}' cannot be initialized by DATA",
+                    )
+
         fno_auto_scopes: set[ScopeID] = set()
         for unit in builder.units():
             if unit.unit_kind in ("Subroutine", "Function") and not unit.is_recursive:
@@ -1325,21 +1389,44 @@ class SemanticSolvePass(Pass):
                 if arena.satisfiable(unsaved_guard) is not Proof.NO:
                     role_cases.append(GuardedCase(unsaved_guard, _make_role(False), (arm.origin,)))
 
+                if arm.initializer_node is not None and comp_common.get(_eq_find((scope_id, var_name))) == "":
+                    dc.error(
+                        "E_STORAGE_CONFLICT",
+                        f"blank COMMON member '{var_name}' cannot have an explicit initializer",
+                    )
                 init_val: Initializer | NoInitializer = (
                     Initializer((arm.initializer_node,))
                     if arm.initializer_node is not None
                     else NoInitializer()
                 )
                 init_cases.append(GuardedCase(arm.guard, init_val, (arm.origin,)))
-                storage_val: StorageBinding = (
-                    NoStorage()
-                    if (
-                        arm.is_parameter
-                        or is_dummy
-                        or eid.kind in (EntityKind.PROCEDURE, EntityKind.SYNTHETIC, EntityKind.DERIVED_TYPE)
-                    )
-                    else StorageID(scope_id, st_kind, eid.declaration_node)
-                )
+                eq_root = _eq_find((scope_id, var_name))
+                if (
+                    arm.is_parameter
+                    or is_dummy
+                    or eid.kind in (EntityKind.PROCEDURE, EntityKind.SYNTHETIC, EntityKind.DERIVED_TYPE)
+                ):
+                    storage_val: StorageBinding = NoStorage()
+                elif eq_root in comp_common:
+                    cb_name = comp_common[eq_root]
+                    cb_nid = scope_common_first_node[(scope_id, cb_name)]
+                    storage_val = StorageID(scope_id, StorageKind.COMMON, cb_nid)
+                elif var_name in equiv_members_by_scope.get(scope_id, ()):
+                    anc_nid = comp_anchor_node.get(eq_root, eid.declaration_node)
+                    storage_val = StorageID(scope_id, StorageKind.EQUIVALENCE, anc_nid)
+                elif (
+                    is_result
+                    and scope_id in entry_res_anchor_by_scope
+                ):
+                    storage_val = StorageID(scope_id, StorageKind.ENTRY_SHARED, entry_res_anchor_by_scope[scope_id])
+                elif (
+                    unit is not None
+                    and bool(unit.entries)
+                    and arena.satisfiable(saved_guard) is not Proof.NO
+                ):
+                    storage_val = StorageID(scope_id, StorageKind.ENTRY_SHARED, eid.declaration_node)
+                else:
+                    storage_val = StorageID(scope_id, st_kind, eid.declaration_node)
                 storage_cases.append(GuardedCase(arm.guard, storage_val, (arm.origin,)))
 
             if save_ev_cases:
@@ -4146,6 +4233,33 @@ class SemanticSolvePass(Pass):
                 if (arm.is_external or arm.is_intrinsic or arm.is_procedure) and arm.entity_id not in known_entities:
                     builder.add_entity(BoundEntity(entity_id=arm.entity_id, declarations=()))
                     known_entities.add(arm.entity_id)
+
+        for eqrec in builder.equivalence_groups():
+            for eqit in eqrec.items:
+                eq_nids: list[NodeID] = [
+                    iv for iv in eqit.index_values if isinstance(iv, NodeID)
+                ]
+                if isinstance(eqit.substr_start, NodeID):
+                    eq_nids.append(eqit.substr_start)
+                if isinstance(eqit.substr_end, NodeID):
+                    eq_nids.append(eqit.substr_end)
+                for eq_nid in eq_nids:
+                    eq_fact = solve_expr_fact(eq_nid, eqrec.scope_id)
+                    if eq_fact is not None and eq_fact[1] == 0:
+                        eq_const_cases = evaluator.eval_const_under_guard(
+                            eq_nid, eqrec.scope_id, eqrec.guard
+                        )
+                        eq_cval = unique_const_if_covered(arena, eqrec.guard, eq_const_cases)
+                        if eq_cval is not None:
+                            builder.set_solved_expr(
+                                SolvedExprFact(
+                                    eq_nid,
+                                    eqrec.guard,
+                                    eq_fact[0],
+                                    eq_cval,
+                                    rank=0,
+                                )
+                            )
 
         for scope_id in builder.scopes():
             solve_scope_data_statements(builder, arena, scope_id, evaluator, dc)

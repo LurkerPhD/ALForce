@@ -2923,3 +2923,123 @@ end program main
     cpp = ctx._emitted[str(src)]["cpp"]
     assert "void*" in cpp
     assert "b.ppc" in cpp
+
+
+def test_m8b_common_blockdata_equivalence_and_entry_shared_runtime(tmp_path: Path) -> None:
+    """Verify M8.b COMMON, BLOCK DATA, EQUIVALENCE, and ENTRY shared locals against gfortran."""
+    import shutil
+    import subprocess
+
+    src = tmp_path / "m8b_storage_assoc.f"
+    src.write_text(
+        """\
+      block data bd
+      common /cb/ n, x(4), ch
+      integer n, k(4)
+      real x
+      character*4 ch
+      equivalence (x(2), k(2))
+      data n /7/, k(2) /123/, ch /"ABCD"/
+      end
+
+      block data
+      common /cb2/ p, q
+      integer p, q
+      data p /42/, q /99/
+      end
+
+      integer function f_i(v)
+      real f_r, v
+      save acc
+      integer acc, arr(2), brr(2)
+      equivalence (arr(1), brr(2))
+      data acc /10/
+      acc = acc + int(v)
+      arr(1) = acc
+      f_i = brr(2)
+      return
+      entry f_r(v)
+      f_r = v * 2.0
+      return
+      end
+
+      subroutine bump()
+      common /cb/ n2, y(4), s2
+      common // z
+      integer n2
+      real y, z
+      character*4 s2
+      n2 = n2 + 1
+      z = z + 1.0
+      end
+
+      program main
+      common /cb/ n, x(4), ch
+      common /cb2/ p, q
+      common // bval
+      integer n, k(4), p, q, a(3), b(2), iv, f_i
+      real x, bval, rv, f_r
+      character*4 ch
+      equivalence (x(2), k(2)), (a(2), b(1)), (iv, rv)
+      bval = 2.5
+      a = (/10, 20, 30/)
+      iv = 1065353216
+      call bump()
+      print *, n, k(2), ch, p, q, bval, b(1), b(2), rv
+      print *, f_i(5.0), f_r(3.5), f_i(2.0)
+      end
+""",
+        encoding="utf-8",
+    )
+    ctx, res, _ = _run_bound_pipeline(src)
+    assert res.ok, res.diagnostics.errors()
+    cpp_path = tmp_path / "m8b_storage_assoc.cpp"
+    h_path = tmp_path / "m8b_storage_assoc.h"
+    cpp_path.write_text(ctx._emitted[str(src)]["cpp"], encoding="utf-8")
+    h_path.write_text(ctx._emitted[str(src)]["h"], encoding="utf-8")
+    cpp_exe = tmp_path / "cpp_out"
+    comp = subprocess.run(
+        ["g++", "-std=c++17", "-I", str(REPO_ROOT / "src"), "-I", str(tmp_path), str(cpp_path), "-o", str(cpp_exe)],
+        capture_output=True,
+        text=True,
+    )
+    assert comp.returncode == 0, comp.stderr
+    cpp_run = subprocess.run([str(cpp_exe)], capture_output=True, text=True, check=True)
+    cpp_tokens = cpp_run.stdout.split()
+    assert cpp_tokens[:9] == ["8", "123", "ABCD", "42", "99", "3.50000000", "20", "30", "1.00000000"]
+    assert cpp_tokens[9:] == ["15", "7.00000000", "17"]
+
+    if shutil.which("gfortran"):
+        gf_exe = tmp_path / "gf_out"
+        subprocess.run(["gfortran", str(src), "-o", str(gf_exe)], check=True)
+        gf_run = subprocess.run([str(gf_exe)], capture_output=True, text=True, check=True)
+        gf_tokens = gf_run.stdout.split()
+        assert len(gf_tokens) == len(cpp_tokens)
+        assert cpp_tokens[0:5] == gf_tokens[0:5]
+        assert cpp_tokens[6:8] == gf_tokens[6:8]
+        assert abs(float(cpp_tokens[5]) - float(gf_tokens[5])) < 1e-6
+        assert abs(float(cpp_tokens[8]) - float(gf_tokens[8])) < 1e-6
+        assert int(cpp_tokens[9]) == int(gf_tokens[9])
+        assert abs(float(cpp_tokens[10]) - float(gf_tokens[10])) < 1e-6
+        assert int(cpp_tokens[11]) == int(gf_tokens[11])
+
+
+@pytest.mark.parametrize(
+    "fortran_src",
+    [
+        # Blank COMMON cannot be initialized by DATA (F2023 8.10.2.5)
+        "      program p\n      common // x\n      data x /1.0/\n      end\n",
+        # Contradictory EQUIVALENCE offsets
+        "      program p\n      integer a(2), b(2)\n      equivalence (a(1), b(1)), (a(2), b(1))\n      end\n",
+        # EQUIVALENCE extending COMMON before start
+        "      program p\n      common /c/ a(2)\n      integer a, b(3)\n      equivalence (a(1), b(2))\n      end\n",
+        # EQUIVALENCE associating two different COMMON blocks
+        "      program p\n      common /c1/ a\n      common /c2/ b\n      equivalence (a, b)\n      end\n",
+    ],
+)
+def test_m8b_storage_association_negative_rejections(tmp_path: Path, fortran_src: str) -> None:
+    """Verify M8.b rejects invalid blank COMMON init and illegal EQUIVALENCE constraints pre-seal."""
+    src = tmp_path / "m8b_neg.f"
+    src.write_text(fortran_src, encoding="utf-8")
+    _ctx, res, _ = _run_bound_pipeline(src, fail_fast=False)
+    assert not res.ok

@@ -10,11 +10,13 @@ from src.abi.names import default_int_type_name
 from src.ast_nodes import NodeType
 from src.cpp_ir.analysis import body_defines_label, body_has_goto_to
 from src.cpp_ir.cpp_types import (
+    KIND_COMMON_REF,
     CppArrayType,
     CppFundamentalType,
     CppNamedType,
     CppReferenceType,
     CppStringType,
+    CppTemplateType,
     CppType,
     is_complex_cpp_type,
 )
@@ -31,12 +33,14 @@ from src.cpp_ir.expressions import (
     CppLiteral,
     CppMemberAccess,
     CppMethodCall,
+    CppReinterpretCast,
     CppSliceRange,
     CppSliceRef,
     CppStringLiteral,
     CppStaticCast,
     CppSubstringRef,
     CppSubstringWrite,
+    CppTemplateInstantiation,
     CppUnaryOp,
     CppVariableRef,
 )
@@ -2456,6 +2460,9 @@ def lower_bound_stmt(
         if blk_name:
             stmts.append(CppLabel(name=f"f2c_exit_{blk_name}"))
 
+    elif tag == "Equivalence":
+        stmts = []
+
     else:
         raise ValueError(f"unsupported statement in bound lowering: {tag!r}")
 
@@ -2617,3 +2624,182 @@ def lower_scope_data_initializations(
         ),
         CppExprStmt(expr_obj=CppStaticCast(target_type="void", inner=CppVariableRef(name=flag_name))),
     ]
+
+
+def common_abi_symbol(block_name: str) -> str:
+    """Return the C ABI linker symbol for a named or blank COMMON block."""
+    from src.cpp_ir.emitter import emit_abi_func_name
+
+    if not block_name:
+        return "__BLNK__"
+    return emit_abi_func_name(block_name)
+
+
+def lower_storage_member_binding(
+    program: BoundProgram,
+    mem: object,
+    base_expr: str,
+    int_width: int,
+    real_width: int,
+    *,
+    iife_capture: str = "&",
+) -> CppVarDecl:
+    """Lower one StorageMember to a non-owning common_ref<T> or arr<T, R> view."""
+    from src.cpp_ir.emitter import emit_type
+    from src.hir.semantic_plans import NoShape, ShapeSpec, StorageMember
+    from src.lowering.bound_array import type_expr_to_cpp
+    from src.type_mapping import ARR_TEMPLATE, arr_type_name, common_ref_type_name
+
+    assert isinstance(mem, StorageMember)
+    name = program.names_for(mem.entity)[0].emitted_name
+    offset = int(mem.byte_offset.cases[0].value) if mem.byte_offset.cases else 0
+    texpr = mem.type.cases[0].value
+    shape = mem.shape.cases[0].value if mem.shape.cases else NoShape()
+    ptr_expr = f"(({base_expr}) + {offset})" if offset else base_expr
+
+    if isinstance(shape, ShapeSpec):
+        elem_cpp = emit_type(type_expr_to_cpp(texpr, int_width, real_width, program=program))
+        extents: list[int] = []
+        lbs: list[int] = []
+        for dim in shape.dimensions:
+            lo = int(dim.lower_value.cases[0].value) if dim.lower_value.cases else 1
+            hi = int(dim.upper_value.cases[0].value) if dim.upper_value.cases else 1
+            extents.append(max(0, hi - lo + 1))
+            lbs.append(lo)
+        rank = len(extents)
+        dims_arg = CppInitializerList(elements=[CppLiteral(value=str(e), lit_type="INTEGER") for e in extents])
+        lbs_arg = CppInitializerList(elements=[CppLiteral(value=str(lb), lit_type="INTEGER") for lb in lbs])
+        init_expr = CppTemplateInstantiation(
+            template_name=ARR_TEMPLATE,
+            template_args=[elem_cpp, str(rank)],
+            ctor_args=[
+                CppReinterpretCast(
+                    target_type=f"{elem_cpp}*",
+                    inner=CppLiteral(value=ptr_expr, lit_type="OTHER"),
+                ),
+                dims_arg,
+                lbs_arg,
+            ],
+        )
+        return CppVarDecl(
+            name=name,
+            type=CppNamedType(name=arr_type_name(elem_cpp, rank)),
+            init_expr=init_expr,
+        )
+
+    cpp_t = type_expr_to_cpp(texpr, int_width, real_width, program=program)
+    t_str = emit_type(cpp_t)
+    creftype = CppTemplateType(
+        kind=KIND_COMMON_REF,
+        name=common_ref_type_name(t_str),
+        element_type=cpp_t,
+    )
+    init_iife = CppIifeExpr(
+        stmts=[
+            CppVarDecl(name="_r", type=creftype),
+            CppExprStmt(
+                expr_obj=CppBinaryOp(
+                    left=CppLiteral(value="_r._ptr", lit_type="OTHER"),
+                    op=" = ",
+                    right=CppReinterpretCast(
+                        target_type=f"{t_str}*",
+                        inner=CppLiteral(value=ptr_expr, lit_type="OTHER"),
+                    ),
+                )
+            ),
+            CppReturn(value_expr=CppVariableRef(name="_r")),
+        ],
+        return_type=creftype,
+        capture=iife_capture,
+    )
+    return CppVarDecl(name=name, type=creftype, init_expr=init_iife)
+
+
+def lower_scope_storage_bindings(
+    program: BoundProgram,
+    arena: GuardArena,
+    scope_id: object,
+    int_width: int,
+    real_width: int,
+    emitted: set[EntityID],
+    *,
+    hoisted_equiv_buffers: Mapping[object, str] | None = None,
+    include_entry_shared_results: bool = True,
+    iife_capture: str = "&",
+) -> list[CppStatement]:
+    """Emit local COMMON, EQUIVALENCE, and multi-member ENTRY_SHARED bindings in *scope_id*."""
+    from src.hir.semantic_plans import StaticByteExtent, StorageLifetime
+    from src.hir.semantic_values import StorageKind
+
+    stmts: list[CppStatement] = []
+    eq_idx = 0
+    for splan in program.storage:
+        if splan.owner != scope_id:
+            continue
+        skind = splan.storage_id.kind
+        if skind is StorageKind.COMMON:
+            sym = common_abi_symbol(splan.common_block_name)
+            for mem in splan.members:
+                if mem.entity in emitted:
+                    continue
+                emitted.add(mem.entity)
+                stmts.append(
+                    lower_storage_member_binding(
+                        program, mem, f"::{sym}", int_width, real_width, iife_capture=iife_capture
+                    )
+                )
+        elif skind is StorageKind.EQUIVALENCE:
+            buf_name = (hoisted_equiv_buffers or {}).get(splan.storage_id)
+            if buf_name is None:
+                buf_name = f"_f2c_equiv_{eq_idx}"
+                eq_idx += 1
+                sz = (
+                    int(splan.byte_size.cases[0].value.byte_count)
+                    if splan.byte_size.cases and isinstance(splan.byte_size.cases[0].value, StaticByteExtent)
+                    else 1
+                )
+                align = int(splan.alignment.cases[0].value) if splan.alignment.cases else 1
+                stmts.append(
+                    CppVarDecl(
+                        name=buf_name,
+                        type=CppNamedType(name=f"std::array<char, {max(1, sz)}>"),
+                        is_static=(splan.lifetime is StorageLifetime.SAVED),
+                        alignas=str(align) if align > 1 else "",
+                        init_expr=CppInitializerList(elements=[]),
+                    )
+                )
+            for mem in splan.members:
+                if mem.entity in emitted:
+                    continue
+                emitted.add(mem.entity)
+                stmts.append(
+                    lower_storage_member_binding(
+                        program, mem, f"{buf_name}.data()", int_width, real_width, iife_capture=iife_capture
+                    )
+                )
+        elif skind is StorageKind.ENTRY_SHARED and len(splan.members) >= 2 and include_entry_shared_results:
+            buf_name = "_f2c_entry_res"
+            sz = (
+                int(splan.byte_size.cases[0].value.byte_count)
+                if splan.byte_size.cases and isinstance(splan.byte_size.cases[0].value, StaticByteExtent)
+                else 8
+            )
+            align = int(splan.alignment.cases[0].value) if splan.alignment.cases else 1
+            stmts.append(
+                CppVarDecl(
+                    name=buf_name,
+                    type=CppNamedType(name=f"std::array<char, {max(1, sz)}>"),
+                    alignas=str(align) if align > 1 else "",
+                    init_expr=CppInitializerList(elements=[]),
+                )
+            )
+            for mem in splan.members:
+                if mem.entity in emitted:
+                    continue
+                emitted.add(mem.entity)
+                stmts.append(
+                    lower_storage_member_binding(
+                        program, mem, f"{buf_name}.data()", int_width, real_width, iife_capture=iife_capture
+                    )
+                )
+    return stmts

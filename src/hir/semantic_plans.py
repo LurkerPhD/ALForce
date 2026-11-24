@@ -630,6 +630,7 @@ class StoragePlan:
     initialization: tuple[GuardedValue[StorageAction], ...]
     guarded_lifetime: GuardedLifetimeState = NoGuardedLifetime()
     save_evidence: tuple[GuardedValue[SaveEvidenceKind], ...] = ()
+    common_block_name: str = ""
 
 
 @dataclass(frozen=True, slots=True)

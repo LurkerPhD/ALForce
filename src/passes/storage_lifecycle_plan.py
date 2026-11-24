@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
+from typing import Any
 from src.hir.guards import GuardArena, Proof
 from src.hir.semantic_builder import (
     CollectedDerivedTypeRecord,
+    CollectedEquivalenceItem,
     SemanticBuilder,
     StageToken,
     make_guarded_value,
 )
 from src.hir.semantic_plans import (
+    BoundDeclaration,
     ByteExtent,
+    DataSubscriptStep,
+    DataSubstringStep,
+    DataWrite,
     DescriptorByteExtent,
     DynamicByteExtent,
     NoAliasAnchor,
@@ -21,6 +28,7 @@ from src.hir.semantic_plans import (
     ShapeSpec,
     ShapeState,
     StaticByteExtent,
+    StorageAction,
     StorageLifetime,
     StorageMember,
     StoragePlan,
@@ -45,8 +53,10 @@ from src.hir.semantic_values import (
     IntegerLiteral,
     IntrinsicCategory,
     IntrinsicTypeExpr,
+    NodeID,
     OriginID,
     Role,
+    ScopeID,
     ScopeKind,
     SpecificationCharacterLength,
     StorageID,
@@ -334,6 +344,131 @@ def _topo_sort_derived_types(
     return ordered
 
 
+def _resolve_int_operand(
+    builder: SemanticBuilder,
+    val: int | NodeID,
+) -> int | None:
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val
+    fact = builder.solved_expr(val)
+    if fact is not None and isinstance(fact.const_value, IntegerLiteral):
+        return int(fact.const_value.value)
+    return None
+
+
+def _elem_byte_size_from_decl(
+    bdecl: BoundDeclaration,
+    layouts_by_tid: dict[TypeID, TypeLayout],
+    int_w: int,
+    real_w: int,
+) -> int | None:
+    if not bdecl.type.cases:
+        return None
+    texpr = bdecl.type.cases[0].value
+    if isinstance(texpr, IntrinsicTypeExpr):
+        sz_al = _intrinsic_size_and_align(texpr, int_w, real_w, allow_dynamic_char=False)
+        return sz_al[0] if sz_al is not None else None
+    if isinstance(texpr, DerivedTypeExpr):
+        tl = layouts_by_tid.get(texpr.type_id)
+        if tl is not None and tl.size.cases and isinstance(tl.size.cases[0].value, StaticByteExtent):
+            return int(tl.size.cases[0].value.byte_count)
+    return None
+
+
+def _resolve_equiv_item_offset(
+    builder: SemanticBuilder,
+    item: CollectedEquivalenceItem,
+    bdecl: BoundDeclaration,
+    elem_size: int,
+) -> int | None:
+    offset = 0
+    if item.index_values:
+        if not bdecl.shape.cases or not isinstance(bdecl.shape.cases[0].value, ShapeSpec):
+            return None
+        dims = bdecl.shape.cases[0].value.dimensions
+        if len(item.index_values) != len(dims):
+            return None
+        flat = 0
+        stride = 1
+        for k, raw_idx in enumerate(item.index_values):
+            idx_val = _resolve_int_operand(builder, raw_idx)
+            if idx_val is None:
+                return None
+            dim = dims[k]
+            if not dim.lower_value.cases or not dim.upper_value.cases:
+                return None
+            lo = int(dim.lower_value.cases[0].value)
+            hi = int(dim.upper_value.cases[0].value)
+            ext = max(1, hi - lo + 1)
+            flat += (idx_val - lo) * stride
+            stride *= ext
+        offset += flat * elem_size
+    if item.substr_start is not None:
+        s_val = _resolve_int_operand(builder, item.substr_start)
+        if s_val is None or s_val < 1:
+            return None
+        offset += s_val - 1
+    return offset
+
+
+def _data_write_elem_offset(
+    wr: DataWrite,
+    bdecl: BoundDeclaration,
+    elem_size: int,
+) -> int:
+    offset = 0
+    for step in wr.target.steps:
+        if isinstance(step, DataSubscriptStep):
+            if bdecl.shape.cases and isinstance(bdecl.shape.cases[0].value, ShapeSpec):
+                dims = bdecl.shape.cases[0].value.dimensions
+                flat = 0
+                stride = 1
+                for k, idx_val in enumerate(step.indices):
+                    if k < len(dims) and dims[k].lower_value.cases and dims[k].upper_value.cases:
+                        lo = int(dims[k].lower_value.cases[0].value)
+                        hi = int(dims[k].upper_value.cases[0].value)
+                        ext = max(1, hi - lo + 1)
+                        flat += (idx_val - lo) * stride
+                        stride *= ext
+                offset += flat * elem_size
+        elif isinstance(step, DataSubstringStep):
+            offset += max(0, int(step.start) - 1)
+    return offset
+
+
+def _adjusted_entity_data_actions(
+    builder: SemanticBuilder,
+    arena: GuardArena,
+    eid: EntityID,
+    bdecl: BoundDeclaration,
+    member_offset: int,
+    elem_size: int,
+) -> tuple[GuardedValue[StorageAction], ...]:
+    raw_actions = builder.solved_data_actions(eid)
+    if not raw_actions:
+        return ()
+    out: list[GuardedValue[StorageAction]] = []
+    for act_gv in raw_actions:
+        new_cases: list[GuardedCase[StorageAction]] = []
+        for act_c in act_gv.cases:
+            act = act_c.value
+            new_writes = tuple(
+                replace(wr, byte_offset=member_offset + _data_write_elem_offset(wr, bdecl, elem_size))
+                for wr in act.writes
+            )
+            new_cases.append(GuardedCase(act_c.guard, replace(act, writes=new_writes), act_c.provenance))
+        out.append(
+            make_guarded_value(
+                arena,
+                act_gv.domain,
+                tuple(new_cases),
+                kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                input_ids=(eid,),
+            )
+        )
+    return tuple(out)
+
+
 class StorageLifecyclePlanPass(Pass):
     """Emit TypeLayout and local StoragePlan records for solved entities."""
 
@@ -602,6 +737,10 @@ class StorageLifecyclePlanPass(Pass):
             layouts_by_tid[im_tid] = im_layout
             builder.add_layout(im_layout)
 
+        ent_layout_info: dict[EntityID, tuple[BoundDeclaration, GuardedValue[ByteExtent], GuardedValue[int]]] = {}
+        scope_var_entities: dict[tuple[ScopeID, str], EntityID] = {}
+        units_by_scope = {u.unit_scope: u for u in builder.units()}
+
         for entity in builder.entities():
             eid = entity.entity_id
             if eid.kind in (EntityKind.PROCEDURE, EntityKind.SYNTHETIC, EntityKind.DERIVED_TYPE):
@@ -612,17 +751,28 @@ class StorageLifecyclePlanPass(Pass):
             bdecl = decls[0]
             if any(c.value.parameter or c.value.component for c in bdecl.role.cases):
                 continue
+            ent_name = builder.entity_name(eid).lower()
+            if ent_name:
+                scope_var_entities.setdefault((eid.scope, ent_name), eid)
 
             type_id = TypeID(defining_entity=eid, declaration_node=eid.declaration_node)
             is_mod_storage = eid.scope.kind in (ScopeKind.MODULE, ScopeKind.SUBMODULE)
             scope_kind = eid.scope.kind
+            has_common_or_equiv_storage = any(
+                isinstance(sc.value, StorageID)
+                and sc.value.kind in (StorageKind.COMMON, StorageKind.EQUIVALENCE)
+                for sc in bdecl.storage.cases
+            )
 
             def _role_allows_dynamic(
                 r: Role,
                 *,
                 _is_mod: bool = is_mod_storage,
                 _sk: ScopeKind = scope_kind,
+                _ce: bool = has_common_or_equiv_storage,
             ) -> bool:
+                if _ce:
+                    return False
                 return bool(r.dummy) or (
                     not _is_mod
                     and not r.save
@@ -671,13 +821,6 @@ class StorageLifecyclePlanPass(Pass):
                         "E_STORAGE_LAYOUT",
                         f"entity {eid} has incomplete or conflicting storage layout",
                     )
-            offset_gv = make_guarded_value(
-                arena,
-                bdecl.guard,
-                (GuardedCase(bdecl.guard, 0, ()),),
-                kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
-                input_ids=(eid, type_id),
-            )
             builder.add_layout(
                 TypeLayout(
                     type_id=type_id,
@@ -693,9 +836,443 @@ class StorageLifecyclePlanPass(Pass):
             )
             if any(c.value.dummy for c in bdecl.role.cases):
                 continue
+            ent_layout_info[eid] = (bdecl, size_gv, align_gv)
+
+        handled_entities: set[EntityID] = set()
+
+        for scope_id in builder.scopes():
+            cb_recs = builder.common_blocks_for_scope(scope_id)
+            eq_recs = builder.equivalence_groups_for_scope(scope_id)
+
+            # Build EQUIVALENCE weighted union-find: eid -> (root_eid, offset_from_root)
+            eq_parent: dict[EntityID, tuple[EntityID, int]] = {}
+
+            def _eq_find(e: EntityID) -> tuple[EntityID, int]:
+                if e not in eq_parent:
+                    eq_parent[e] = (e, 0)
+                    return (e, 0)
+                p, off = eq_parent[e]
+                if p == e:
+                    return (e, 0)
+                root, root_off = _eq_find(p)
+                eq_parent[e] = (root, off + root_off)
+                return eq_parent[e]
+
+            for eqrec in eq_recs:
+                if len(eqrec.items) < 2:
+                    continue
+                resolved_items: list[tuple[EntityID, int]] = []
+                ok_eq = True
+                for item in eqrec.items:
+                    eid_opt = scope_var_entities.get((scope_id, item.var_name))
+                    if eid_opt is None or eid_opt not in ent_layout_info:
+                        dc.error(
+                            "E_STORAGE_CONFLICT",
+                            f"EQUIVALENCE member '{item.var_name}' has no storage layout",
+                        )
+                        ok_eq = False
+                        break
+                    bdecl_i, _sz_i, _al_i = ent_layout_info[eid_opt]
+                    esz_i = _elem_byte_size_from_decl(bdecl_i, layouts_by_tid, int_w, real_w)
+                    if esz_i is None:
+                        dc.error(
+                            "E_STORAGE_LAYOUT",
+                            f"EQUIVALENCE member '{item.var_name}' requires static element size",
+                        )
+                        ok_eq = False
+                        break
+                    ioff = _resolve_equiv_item_offset(builder, item, bdecl_i, esz_i)
+                    if ioff is None:
+                        dc.error(
+                            "E_STORAGE_LAYOUT",
+                            f"EQUIVALENCE subscript/substring for '{item.var_name}' is not constant",
+                        )
+                        ok_eq = False
+                        break
+                    resolved_items.append((eid_opt, ioff))
+                if not ok_eq or len(resolved_items) < 2:
+                    continue
+                base_eid, base_off = resolved_items[0]
+                for other_eid, other_off in resolved_items[1:]:
+                    delta = base_off - other_off
+                    r_base, off_base = _eq_find(base_eid)
+                    r_other, off_other = _eq_find(other_eid)
+                    if r_base == r_other:
+                        if off_other - off_base != delta:
+                            dc.error(
+                                "E_STORAGE_CONFLICT",
+                                f"contradictory EQUIVALENCE offsets for {other_eid} and {base_eid}",
+                            )
+                    else:
+                        eq_parent[r_other] = (r_base, off_base + delta - off_other)
+
+            eq_components: dict[EntityID, list[tuple[EntityID, int]]] = {}
+            for e in list(eq_parent.keys()):
+                root, off = _eq_find(e)
+                eq_components.setdefault(root, []).append((e, off))
+
+            # Group COMMON records in this scope by canonical block name
+            cb_by_name: dict[str, list[Any]] = {}
+            for cbrec in cb_recs:
+                cb_by_name.setdefault(cbrec.block_name, []).append(cbrec)
+
+            entity_to_common: dict[EntityID, str] = {}
+            for bname, recs in cb_by_name.items():
+                cb_storage_id = StorageID(scope_id, StorageKind.COMMON, recs[0].node_id)
+                cb_guard = arena.or_(*(r.guard for r in recs))
+                cursor = 0
+                max_align = 1
+                cb_members: list[StorageMember] = []
+                cb_member_offsets: dict[EntityID, int] = {}
+                cb_inits: list[GuardedValue[StorageAction]] = []
+                cb_ok = True
+
+                for rec in recs:
+                    for mname in rec.member_names:
+                        meid = scope_var_entities.get((scope_id, mname))
+                        if meid is None or meid not in ent_layout_info:
+                            dc.error("E_STORAGE_LAYOUT", f"COMMON /{bname}/ member '{mname}' has no layout")
+                            cb_ok = False
+                            continue
+                        if meid in entity_to_common:
+                            dc.error(
+                                "E_STORAGE_CONFLICT",
+                                f"member '{mname}' declared in multiple COMMON blocks",
+                            )
+                            cb_ok = False
+                            continue
+                        entity_to_common[meid] = bname
+                        bdecl_m, sz_gv_m, al_gv_m = ent_layout_info[meid]
+                        if not isinstance(sz_gv_m.cases[0].value, StaticByteExtent):
+                            dc.error("E_STORAGE_LAYOUT", f"COMMON /{bname}/ member '{mname}' must have static size")
+                            cb_ok = False
+                            continue
+                        m_size = int(sz_gv_m.cases[0].value.byte_count)
+                        m_align = int(al_gv_m.cases[0].value)
+                        cursor = _align_up(cursor, m_align)
+                        m_off = cursor
+                        cursor += m_size
+                        max_align = max(max_align, m_align)
+                        cb_member_offsets[meid] = m_off
+                        off_gv = make_guarded_value(
+                            arena,
+                            bdecl_m.guard,
+                            (GuardedCase(bdecl_m.guard, m_off, ()),),
+                            kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                            input_ids=(meid, cb_storage_id),
+                        )
+                        cb_members.append(
+                            StorageMember(
+                                entity=meid,
+                                guard=bdecl_m.guard,
+                                type=bdecl_m.type,
+                                shape=bdecl_m.shape,
+                                byte_size=sz_gv_m,
+                                byte_offset=off_gv,
+                                alignment=al_gv_m,
+                                alias_anchor=NoAliasAnchor(),
+                            )
+                        )
+                        esz_m = _elem_byte_size_from_decl(bdecl_m, layouts_by_tid, int_w, real_w) or m_size
+                        cb_inits.extend(
+                            _adjusted_entity_data_actions(builder, arena, meid, bdecl_m, m_off, esz_m)
+                        )
+                        handled_entities.add(meid)
+
+                # Pull in EQUIVALENCE components connected to any member of this COMMON block
+                total_size = cursor
+                seen_roots: set[EntityID] = set()
+                for meid in list(cb_member_offsets.keys()):
+                    if meid not in eq_parent:
+                        continue
+                    root, m_rel = _eq_find(meid)
+                    if root in seen_roots:
+                        continue
+                    seen_roots.add(root)
+                    anchor_off = cb_member_offsets[meid]
+                    for eq_eid, eq_rel in eq_components.get(root, ()):
+                        eq_off = anchor_off + (eq_rel - m_rel)
+                        if eq_off < 0:
+                            dc.error(
+                                "E_STORAGE_CONFLICT",
+                                f"EQUIVALENCE extends COMMON /{bname}/ before start (offset {eq_off})",
+                            )
+                            cb_ok = False
+                            continue
+                        if eq_eid in cb_member_offsets:
+                            if cb_member_offsets[eq_eid] != eq_off:
+                                dc.error(
+                                    "E_STORAGE_CONFLICT",
+                                    f"EQUIVALENCE conflicts with COMMON /{bname}/ layout for {eq_eid}",
+                                )
+                                cb_ok = False
+                            continue
+                        if eq_eid in entity_to_common and entity_to_common[eq_eid] != bname:
+                            dc.error(
+                                "E_STORAGE_CONFLICT",
+                                f"EQUIVALENCE associates COMMON /{bname}/ with /{entity_to_common[eq_eid]}/",
+                            )
+                            cb_ok = False
+                            continue
+                        if eq_eid in handled_entities:
+                            continue
+                        bdecl_e, sz_gv_e, al_gv_e = ent_layout_info[eq_eid]
+                        if not isinstance(sz_gv_e.cases[0].value, StaticByteExtent):
+                            dc.error("E_STORAGE_LAYOUT", f"EQUIVALENCE member {eq_eid} must have static size")
+                            cb_ok = False
+                            continue
+                        e_size = int(sz_gv_e.cases[0].value.byte_count)
+                        e_align = int(al_gv_e.cases[0].value)
+                        max_align = max(max_align, e_align)
+                        total_size = max(total_size, eq_off + e_size)
+                        off_gv = make_guarded_value(
+                            arena,
+                            bdecl_e.guard,
+                            (GuardedCase(bdecl_e.guard, eq_off, ()),),
+                            kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                            input_ids=(eq_eid, cb_storage_id),
+                        )
+                        cb_members.append(
+                            StorageMember(
+                                entity=eq_eid,
+                                guard=bdecl_e.guard,
+                                type=bdecl_e.type,
+                                shape=bdecl_e.shape,
+                                byte_size=sz_gv_e,
+                                byte_offset=off_gv,
+                                alignment=al_gv_e,
+                                alias_anchor=meid,
+                            )
+                        )
+                        esz_e = _elem_byte_size_from_decl(bdecl_e, layouts_by_tid, int_w, real_w) or e_size
+                        cb_inits.extend(
+                            _adjusted_entity_data_actions(builder, arena, eq_eid, bdecl_e, eq_off, esz_e)
+                        )
+                        handled_entities.add(eq_eid)
+
+                if not cb_ok or not cb_members:
+                    continue
+                cb_size_gv = make_guarded_value(
+                    arena,
+                    cb_guard,
+                    (GuardedCase(cb_guard, StaticByteExtent(total_size), ()),),
+                    kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                    input_ids=(cb_storage_id,),
+                )
+                cb_align_gv = make_guarded_value(
+                    arena,
+                    cb_guard,
+                    (GuardedCase(cb_guard, max_align, ()),),
+                    kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                    input_ids=(cb_storage_id,),
+                )
+                builder.add_storage(
+                    StoragePlan(
+                        storage_id=cb_storage_id,
+                        owner=scope_id,
+                        guard=cb_guard,
+                        members=tuple(cb_members),
+                        lifetime=StorageLifetime.COMMON,
+                        byte_size=cb_size_gv,
+                        alignment=cb_align_gv,
+                        initialization=tuple(cb_inits),
+                        common_block_name=bname,
+                    )
+                )
+
+            # Non-COMMON EQUIVALENCE components
+            for root, comp_items in eq_components.items():
+                if any(e in handled_entities for e, _ in comp_items):
+                    continue
+                if len(comp_items) < 2:
+                    continue
+                min_off = min(off for _e, off in comp_items)
+                norm_items = [(e, off - min_off) for e, off in comp_items]
+                # Anchor node matches semantic_solve.py's first declaration in decls_by_key order
+                anchor_eid = norm_items[0][0]
+                for e_cand, _ in norm_items:
+                    if e_cand in ent_layout_info and any(
+                        isinstance(sc.value, StorageID) and sc.value.kind is StorageKind.EQUIVALENCE
+                        for sc in ent_layout_info[e_cand][0].storage.cases
+                    ):
+                        for sc in ent_layout_info[e_cand][0].storage.cases:
+                            if isinstance(sc.value, StorageID) and sc.value.kind is StorageKind.EQUIVALENCE:
+                                anchor_node = sc.value.declaration_node
+                                break
+                        break
+                else:
+                    anchor_node = anchor_eid.declaration_node
+                eq_storage_id = StorageID(scope_id, StorageKind.EQUIVALENCE, anchor_node)
+                eq_guard = ent_layout_info[anchor_eid][0].guard
+                eq_members: list[StorageMember] = []
+                eq_inits: list[GuardedValue[StorageAction]] = []
+                total_size = 0
+                max_align = 1
+                any_saved = False
+                is_mod_eq = scope_id.kind in (ScopeKind.MODULE, ScopeKind.SUBMODULE)
+                for e_mem, e_off in norm_items:
+                    bdecl_e, sz_gv_e, al_gv_e = ent_layout_info[e_mem]
+                    if not isinstance(sz_gv_e.cases[0].value, StaticByteExtent):
+                        dc.error("E_STORAGE_LAYOUT", f"EQUIVALENCE member {e_mem} must have static size")
+                        continue
+                    e_size = int(sz_gv_e.cases[0].value.byte_count)
+                    e_align = int(al_gv_e.cases[0].value)
+                    total_size = max(total_size, e_off + e_size)
+                    max_align = max(max_align, e_align)
+                    if any(rc.value.save for rc in bdecl_e.role.cases) or builder.solved_data_actions(e_mem):
+                        any_saved = True
+                    off_gv = make_guarded_value(
+                        arena,
+                        bdecl_e.guard,
+                        (GuardedCase(bdecl_e.guard, e_off, ()),),
+                        kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                        input_ids=(e_mem, eq_storage_id),
+                    )
+                    eq_members.append(
+                        StorageMember(
+                            entity=e_mem,
+                            guard=bdecl_e.guard,
+                            type=bdecl_e.type,
+                            shape=bdecl_e.shape,
+                            byte_size=sz_gv_e,
+                            byte_offset=off_gv,
+                            alignment=al_gv_e,
+                            alias_anchor=NoAliasAnchor() if e_mem == anchor_eid else anchor_eid,
+                        )
+                    )
+                    esz_e = _elem_byte_size_from_decl(bdecl_e, layouts_by_tid, int_w, real_w) or e_size
+                    eq_inits.extend(
+                        _adjusted_entity_data_actions(builder, arena, e_mem, bdecl_e, e_off, esz_e)
+                    )
+                    handled_entities.add(e_mem)
+
+                if not eq_members:
+                    continue
+                eq_lt = (
+                    StorageLifetime.MODULE
+                    if is_mod_eq
+                    else StorageLifetime.SAVED
+                    if any_saved
+                    else StorageLifetime.AUTOMATIC
+                )
+                builder.add_storage(
+                    StoragePlan(
+                        storage_id=eq_storage_id,
+                        owner=scope_id,
+                        guard=eq_guard,
+                        members=tuple(eq_members),
+                        lifetime=eq_lt,
+                        byte_size=make_guarded_value(
+                            arena,
+                            eq_guard,
+                            (GuardedCase(eq_guard, StaticByteExtent(total_size), ()),),
+                            kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                            input_ids=(eq_storage_id,),
+                        ),
+                        alignment=make_guarded_value(
+                            arena,
+                            eq_guard,
+                            (GuardedCase(eq_guard, max_align, ()),),
+                            kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                            input_ids=(eq_storage_id,),
+                        ),
+                        initialization=tuple(eq_inits),
+                    )
+                )
+
+            # Storage-associated FUNCTION/ENTRY result variables
+            unit = units_by_scope.get(scope_id)
+            if unit is not None and unit.unit_kind == "Function" and unit.entries:
+                res_eids: list[EntityID] = []
+                seen_res: set[EntityID] = set()
+                for rname in (unit.result_name, *(e.result_name for e in unit.entries)):
+                    reid = scope_var_entities.get((scope_id, rname))
+                    if reid is not None and reid in ent_layout_info and reid not in handled_entities and reid not in seen_res:
+                        seen_res.add(reid)
+                        res_eids.append(reid)
+                if len(res_eids) >= 2:
+                    primary_res = res_eids[0]
+                    res_storage_id = StorageID(scope_id, StorageKind.ENTRY_SHARED, primary_res.declaration_node)
+                    res_guard = ent_layout_info[primary_res][0].guard
+                    res_members: list[StorageMember] = []
+                    res_total = 0
+                    res_align = 1
+                    for reid in res_eids:
+                        bdecl_r, sz_gv_r, al_gv_r = ent_layout_info[reid]
+                        if isinstance(sz_gv_r.cases[0].value, StaticByteExtent):
+                            res_total = max(res_total, int(sz_gv_r.cases[0].value.byte_count))
+                        res_align = max(res_align, int(al_gv_r.cases[0].value))
+                        off_gv = make_guarded_value(
+                            arena,
+                            bdecl_r.guard,
+                            (GuardedCase(bdecl_r.guard, 0, ()),),
+                            kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                            input_ids=(reid, res_storage_id),
+                        )
+                        res_members.append(
+                            StorageMember(
+                                entity=reid,
+                                guard=bdecl_r.guard,
+                                type=bdecl_r.type,
+                                shape=bdecl_r.shape,
+                                byte_size=sz_gv_r,
+                                byte_offset=off_gv,
+                                alignment=al_gv_r,
+                                alias_anchor=NoAliasAnchor() if reid == primary_res else primary_res,
+                            )
+                        )
+                        handled_entities.add(reid)
+                    builder.add_storage(
+                        StoragePlan(
+                            storage_id=res_storage_id,
+                            owner=scope_id,
+                            guard=res_guard,
+                            members=tuple(res_members),
+                            lifetime=StorageLifetime.AUTOMATIC,
+                            byte_size=make_guarded_value(
+                                arena,
+                                res_guard,
+                                (GuardedCase(res_guard, StaticByteExtent(res_total), ()),),
+                                kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                                input_ids=(res_storage_id,),
+                            ),
+                            alignment=make_guarded_value(
+                                arena,
+                                res_guard,
+                                (GuardedCase(res_guard, res_align, ()),),
+                                kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                                input_ids=(res_storage_id,),
+                            ),
+                            initialization=(),
+                        )
+                    )
+
+        for eid, (bdecl, size_gv, align_gv) in ent_layout_info.items():
+            if eid in handled_entities:
+                continue
+            is_mod_storage = eid.scope.kind in (ScopeKind.MODULE, ScopeKind.SUBMODULE)
+            offset_gv = make_guarded_value(
+                arena,
+                bdecl.guard,
+                (GuardedCase(bdecl.guard, 0, ()),),
+                kind=CoverageEvidenceKind.PLAN_CONSTRUCTION,
+                input_ids=(eid,),
+            )
+            unit = units_by_scope.get(bdecl.owner)
+            is_entry_saved = (
+                unit is not None
+                and bool(unit.entries)
+                and any(c.value.save for c in bdecl.role.cases)
+            )
             storage_id = StorageID(
                 owner=bdecl.owner,
-                kind=StorageKind.MODULE if is_mod_storage else StorageKind.LOCAL,
+                kind=(
+                    StorageKind.MODULE
+                    if is_mod_storage
+                    else StorageKind.ENTRY_SHARED
+                    if is_entry_saved
+                    else StorageKind.LOCAL
+                ),
                 declaration_node=eid.declaration_node,
             )
             member = StorageMember(

@@ -54,6 +54,7 @@ class ScopeKind(Enum):
     MODULE = "module"
     SUBMODULE = "submodule"
     PROGRAM = "program"
+    BLOCK_DATA = "block_data"
     PROCEDURE = "procedure"
     INTERFACE = "interface"
     BLOCK = "block"

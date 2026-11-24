@@ -12,9 +12,12 @@ from src.hir.associations import (
 from src.hir.guards import Proof
 from src.hir.semantic_builder import (
     CellKey,
+    CollectedCommonBlockRecord,
     CollectedDataStmtRecord,
     CollectedDeclArm,
     CollectedDerivedTypeRecord,
+    CollectedEquivalenceGroupRecord,
+    CollectedEquivalenceItem,
     CollectedImplicitRule,
     CollectedInterfaceProcedure,
     CollectedInterfaceRecord,
@@ -689,6 +692,62 @@ class DeclarationCollectPass(Pass):
                         )
                     )
                     return
+                if tag == "Equivalence":
+                    eq_guard = builder.node_guard(child_id)
+                    for g_ord, grp in enumerate(source_field(child, "groups")):
+                        if not isinstance(grp, SourceSequenceValue):
+                            continue
+                        eq_items: list[CollectedEquivalenceItem] = []
+                        for item in grp.items:
+                            if not isinstance(item, SourceMappingValue):
+                                continue
+                            entries = {e.key: e.value for e in item.entries}
+                            name_v = entries.get("name")
+                            if not isinstance(name_v, SourceScalarValue) or not isinstance(name_v.value, str):
+                                continue
+                            vname = name_v.value.strip().lower()
+                            if not vname:
+                                continue
+                            idx_vals: list[int | NodeID] = []
+                            idx_v = entries.get("indices")
+                            if isinstance(idx_v, SourceSequenceValue):
+                                for sub in idx_v.items:
+                                    if isinstance(sub, SourceScalarValue) and isinstance(sub.value, int):
+                                        idx_vals.append(int(sub.value))
+                                    elif isinstance(sub, SourceChild):
+                                        idx_vals.append(sub.node_id)
+                            sub_s: int | NodeID | None = None
+                            sub_e: int | NodeID | None = None
+                            ss_v = entries.get("substr_start")
+                            if isinstance(ss_v, SourceScalarValue) and isinstance(ss_v.value, int):
+                                sub_s = int(ss_v.value)
+                            elif isinstance(ss_v, SourceChild):
+                                sub_s = ss_v.node_id
+                            se_v = entries.get("substr_end")
+                            if isinstance(se_v, SourceScalarValue) and isinstance(se_v.value, int):
+                                sub_e = int(se_v.value)
+                            elif isinstance(se_v, SourceChild):
+                                sub_e = se_v.node_id
+                            eq_items.append(
+                                CollectedEquivalenceItem(
+                                    var_name=vname,
+                                    index_values=tuple(idx_vals),
+                                    substr_start=sub_s,
+                                    substr_end=sub_e,
+                                )
+                            )
+                        if len(eq_items) >= 2:
+                            builder.add_equivalence_group(
+                                CollectedEquivalenceGroupRecord(
+                                    scope_id=target_scope,
+                                    node_id=child_id,
+                                    group_ordinal=g_ord,
+                                    items=tuple(eq_items),
+                                    guard=eq_guard,
+                                    origin=child.origin,
+                                )
+                            )
+                    return
                 if child.kind is not SourceNodeKind.DECLARATION:
                     return
                 tag = child.node_id.structural_path[1] if len(child.node_id.structural_path) > 1 else ""
@@ -1103,23 +1162,83 @@ class DeclarationCollectPass(Pass):
                     )
                     return
 
+                if var_type == "COMMON":
+                    cname = source_scalar_str(child, "common_name").strip().lower()
+                    cb_names: list[str] = []
+                    cb_nodes: list[NodeID] = []
+                    for pos, var_item in enumerate(source_field(child, "variables")):
+                        if not isinstance(var_item, SourceChild):
+                            continue
+                        var_node = builder.source_node(var_item.node_id)
+                        raw_name = source_scalar_str(var_node, "name").strip()
+                        var_name = raw_name.lower()
+                        if not var_name:
+                            continue
+                        cb_names.append(var_name)
+                        cb_nodes.append(var_item.node_id)
+                        dim_specs = source_decl_dimensions(var_node, child)
+                        if dim_specs:
+                            if not _validate_decl_dims(
+                                builder,
+                                dim_specs,
+                                var_item.node_id,
+                                raw_name,
+                                dc,
+                                is_dummy=var_name in dummy_set,
+                            ):
+                                continue
+                            key = (target_scope, var_name)
+                            if key in entity_counter:
+                                entity_id, _preferred = entity_counter[key]
+                            else:
+                                entity_id = EntityID(
+                                    kind=EntityKind.DATA,
+                                    scope=target_scope,
+                                    declaration_node=var_item.node_id,
+                                    item_position=pos,
+                                )
+                                entity_counter[key] = (entity_id, raw_name)
+                                builder.set_entity_name(entity_id, raw_name)
+                            arm = CollectedDeclArm(
+                                entity_id=entity_id,
+                                scope_id=target_scope,
+                                var_name=var_name,
+                                guard=builder.guard_arena().and_(
+                                    decl_guard, builder.node_guard(var_item.node_id)
+                                ),
+                                var_type="DIMENSION",
+                                kind_value=0,
+                                kind_name="",
+                                kind_selector_node=None,
+                                kind_selector_token="",
+                                is_parameter=False,
+                                initializer_node=None,
+                                decl_node_id=child_id,
+                                origin=var_node.origin,
+                                dim_specs=dim_specs,
+                            )
+                            builder.add_decl_arm(arm)
+                            builder.associate_node_record(var_item.node_id, entity_id)
+                    if cb_names:
+                        builder.add_common_block(
+                            CollectedCommonBlockRecord(
+                                block_name=cname,
+                                scope_id=target_scope,
+                                node_id=child_id,
+                                member_names=tuple(cb_names),
+                                member_nodes=tuple(cb_nodes),
+                                guard=decl_guard,
+                                origin=child.origin,
+                            )
+                        )
+                    return
+
                 if not _is_supported_decl_type(var_type):
                     family = _unsupported_family_for_type(var_type)
                     err = builder.mark_unsupported(
                         CellKey(child_id, family, "type"),
                         family,
                         f"declaration type '{var_type}' is not supported in M2",
-                        child_id,
-                    ).error
-                    dc.error("E_UNSUP", str(err))
-                    return
-
-                common_name = source_scalar_str(child, "common_name")
-                if common_name:
-                    err = builder.mark_unsupported(
-                        CellKey(child_id, "R3", "common"),
-                        "R3",
-                        "COMMON blocks are not supported in M2",
                         child_id,
                     ).error
                     dc.error("E_UNSUP", str(err))

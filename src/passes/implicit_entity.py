@@ -484,6 +484,35 @@ def _collect_designators_in_node(
         return
 
     if node.kind is SourceNodeKind.STATEMENT:
+        if tag == "Equivalence":
+            for grp in source_field(node, "groups"):
+                if not isinstance(grp, SourceSequenceValue):
+                    continue
+                for item in grp.items:
+                    if not isinstance(item, SourceMappingValue):
+                        continue
+                    entries = {e.key: e.value for e in item.entries}
+                    name_v = entries.get("name")
+                    if isinstance(name_v, SourceScalarValue) and isinstance(name_v.value, str):
+                        vname = name_v.value.strip()
+                        if vname and vname.lower() not in local_vars:
+                            out.append((node_id, vname))
+                    idx_v = entries.get("indices")
+                    if isinstance(idx_v, SourceSequenceValue):
+                        for sub in idx_v.items:
+                            if isinstance(sub, SourceChild):
+                                _collect_designators_in_node(
+                                    builder, sub.node_id, dc, out, seen,
+                                    known_names=known_names, local_vars=local_vars, in_array_ctor=False,
+                                )
+                    for skey in ("substr_start", "substr_end"):
+                        sv = entries.get(skey)
+                        if isinstance(sv, SourceChild):
+                            _collect_designators_in_node(
+                                builder, sv.node_id, dc, out, seen,
+                                known_names=known_names, local_vars=local_vars, in_array_ctor=False,
+                            )
+            return
         if tag == "DataStmt":
             from src.hir.semantic_builder import source_implied_do_all_parts as _sidap
             def _walk_data_tgt(tid: NodeID, active_locals: frozenset[str]) -> None:
@@ -757,9 +786,14 @@ class ImplicitEntityPass(Pass):
                         seen_nodes,
                         known_names=known_names,
                     )
+                    is_common_decl = source_scalar_str(child, "var_type").strip().upper() == "COMMON"
                     for var_item in source_field(child, "variables"):
                         if isinstance(var_item, SourceChild):
                             vnode = builder.source_node(var_item.node_id)
+                            if is_common_decl:
+                                vname = source_scalar_str(vnode, "name").strip()
+                                if vname:
+                                    designators.append((var_item.node_id, vname))
                             _collect_selector_designators(
                                 builder,
                                 source_single_field(vnode, "length_selector"),

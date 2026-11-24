@@ -26,6 +26,8 @@ from src.hir.semantic_plans import (
     LifecyclePlan,
     NamePlan,
     ProcedurePlan,
+    SaveEvidenceKind,
+    StorageAction,
     StoragePlan,
     TypeLayout,
 )
@@ -815,6 +817,30 @@ def source_implied_do_parts(
     return var_name, body_f.node_id, start_f.node_id, end_f.node_id, step_id
 
 
+def source_implied_do_all_parts(
+    node: SourceNode,
+) -> tuple[str, tuple[NodeID, ...], NodeID, NodeID, NodeID | None] | None:
+    """Decode a native or ast ImpliedDo into (var_name, body_ids, start, end, step)."""
+    st = node.node_id.structural_path
+    tag = str(st[1]) if len(st) > 1 else ""
+    if tag != "ImpliedDo":
+        return None
+    var_name = source_scalar_str(node, "var").strip()
+    body_ids = tuple(item.node_id for item in source_field(node, "body") if isinstance(item, SourceChild))
+    start_f = source_single_field(node, "start")
+    end_f = source_single_field(node, "end")
+    step_f = source_single_field(node, "step")
+    if (
+        not var_name
+        or not body_ids
+        or not isinstance(start_f, SourceChild)
+        or not isinstance(end_f, SourceChild)
+    ):
+        return None
+    step_id = step_f.node_id if isinstance(step_f, SourceChild) else None
+    return var_name, body_ids, start_f.node_id, end_f.node_id, step_id
+
+
 def make_guarded_value(
     arena: GuardArena,
     domain: GuardID,
@@ -1123,6 +1149,30 @@ class CollectedDeclArm:
     is_target: bool = False
     is_contiguous: bool = False
     char_len_deferred: bool = False
+    is_save: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class CollectedSaveStmtRecord:
+    """One standalone SAVE statement collected in a scope."""
+
+    scope_id: ScopeID
+    node_id: NodeID
+    var_names: tuple[str, ...]
+    common_names: tuple[str, ...]
+    is_bare: bool
+    guard: GuardID
+    origin: OriginID
+
+
+@dataclass(frozen=True, slots=True)
+class CollectedDataStmtRecord:
+    """One DATA statement collected in a scope."""
+
+    scope_id: ScopeID
+    node_id: NodeID
+    guard: GuardID
+    origin: OriginID
 
 
 def interface_type_str_to_expr(raw_type: str, char_len: int = 0) -> IntrinsicTypeExpr | None:
@@ -1269,6 +1319,10 @@ class SemanticBuilder:
     _storage: list[StoragePlan] = field(default_factory=list)
     _lifecycles: list[LifecyclePlan] = field(default_factory=list)
     _names: list[NamePlan] = field(default_factory=list)
+    _save_stmt_records: list[CollectedSaveStmtRecord] = field(default_factory=list)
+    _data_stmt_records: list[CollectedDataStmtRecord] = field(default_factory=list)
+    _solved_data_actions: dict[EntityID, tuple[GuardedValue[StorageAction], ...]] = field(default_factory=dict)
+    _save_evidence: dict[EntityID, tuple[GuardedValue[SaveEvidenceKind], ...]] = field(default_factory=dict)
     _exports: dict[PlanID, ExportPlan] = field(default_factory=dict)
     _call_overrides: dict[NodeID, ResolvedCallOverride] = field(default_factory=dict)
     _stage_tokens: list[StageToken] = field(default_factory=list)
@@ -1607,6 +1661,50 @@ class SemanticBuilder:
     def storage_plans(self) -> tuple[StoragePlan, ...]:
         self._require_open_read()
         return tuple(self._storage)
+
+    def add_save_stmt_record(self, rec: CollectedSaveStmtRecord) -> None:
+        self._require_open_write("entities")
+        self._save_stmt_records.append(rec)
+
+    def save_stmt_records(self) -> tuple[CollectedSaveStmtRecord, ...]:
+        self._require_open_read()
+        return tuple(self._save_stmt_records)
+
+    def save_stmt_records_in_scope(self, scope_id: ScopeID) -> tuple[CollectedSaveStmtRecord, ...]:
+        self._require_open_read()
+        return tuple(r for r in self._save_stmt_records if r.scope_id == scope_id)
+
+    def add_data_stmt_record(self, rec: CollectedDataStmtRecord) -> None:
+        self._require_open_write("entities")
+        self._data_stmt_records.append(rec)
+
+    def data_stmt_records(self) -> tuple[CollectedDataStmtRecord, ...]:
+        self._require_open_read()
+        return tuple(self._data_stmt_records)
+
+    def data_stmt_records_in_scope(self, scope_id: ScopeID) -> tuple[CollectedDataStmtRecord, ...]:
+        self._require_open_read()
+        return tuple(r for r in self._data_stmt_records if r.scope_id == scope_id)
+
+    def set_solved_data_actions(
+        self, entity_id: EntityID, actions: tuple[GuardedValue[StorageAction], ...]
+    ) -> None:
+        self._require_open_write("values")
+        self._solved_data_actions[entity_id] = actions
+
+    def solved_data_actions(self, entity_id: EntityID) -> tuple[GuardedValue[StorageAction], ...]:
+        self._require_open_read()
+        return self._solved_data_actions.get(entity_id, ())
+
+    def set_save_evidence(
+        self, entity_id: EntityID, evidence: tuple[GuardedValue[SaveEvidenceKind], ...]
+    ) -> None:
+        self._require_open_write("values")
+        self._save_evidence[entity_id] = evidence
+
+    def save_evidence(self, entity_id: EntityID) -> tuple[GuardedValue[SaveEvidenceKind], ...]:
+        self._require_open_read()
+        return self._save_evidence.get(entity_id, ())
 
     def add_lifecycle_plan(self, plan: LifecyclePlan) -> None:
         self._require_open_write("storage")

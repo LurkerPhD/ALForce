@@ -18,6 +18,7 @@ from src.hir.semantic_values import (
     ReferenceID,
     Role,
     ScopeID,
+    SemanticConstValue,
     StorageID,
     TypeID,
     TypeExpr,
@@ -161,6 +162,21 @@ class StorageActionKind(Enum):
     DATA_INITIALIZE = "data_initialize"
     BLOCK_DATA_INITIALIZE = "block_data_initialize"
     ALIAS = "alias"
+
+
+class SaveEvidenceKind(Enum):
+    EXPLICIT_ATTR = "explicit_attr"
+    EXPLICIT_STMT = "explicit_stmt"
+    BARE_SAVE = "bare_save"
+    DECL_INITIALIZER = "decl_initializer"
+    DATA_INITIALIZER = "data_initializer"
+    FNO_AUTOMATIC = "fno_automatic"
+
+
+class DataWriteKind(Enum):
+    VALUE = "value"
+    POINTER_TARGET = "pointer_target"
+    POINTER_NULL = "pointer_null"
 
 
 class Visibility(Enum):
@@ -473,6 +489,28 @@ class CallPlan:
 
 
 @dataclass(frozen=True, slots=True)
+class StaticByteExtent:
+    """Compile-time constant storage footprint in bytes (byte_count >= 0)."""
+
+    byte_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class DynamicByteExtent:
+    """Runtime-sized extent permitted only for automatic objects and assumed/explicit-expr dummies."""
+
+
+@dataclass(frozen=True, slots=True)
+class DescriptorByteExtent:
+    """Fixed-ABI descriptor slot footprint in bytes for allocatable/pointer/polymorphic entities."""
+
+    byte_count: int
+
+
+ByteExtent = StaticByteExtent | DynamicByteExtent | DescriptorByteExtent
+
+
+@dataclass(frozen=True, slots=True)
 class TypeLayout:
     type_id: TypeID
     guard: GuardID
@@ -481,7 +519,7 @@ class TypeLayout:
     bindings: tuple[GuardedValue[EntityID], ...]
     generics: tuple[GuardedValue[EntityID], ...]
     finals: tuple[GuardedValue[EntityID], ...]
-    size: GuardedValue[int]
+    size: GuardedValue[ByteExtent]
     alignment: GuardedValue[int]
 
 
@@ -499,7 +537,7 @@ class StorageMember:
     guard: GuardID
     type: GuardedValue[TypeExpr]
     shape: GuardedValue[ShapeState]
-    byte_size: GuardedValue[int]
+    byte_size: GuardedValue[ByteExtent]
     byte_offset: GuardedValue[int]
     alignment: GuardedValue[int]
     alias_anchor: EntityID | NoAliasAnchor
@@ -511,11 +549,73 @@ class NoAliasAnchor:
 
 
 @dataclass(frozen=True, slots=True)
+class DataSubscriptStep:
+    indices: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class DataComponentStep:
+    component: EntityID
+
+
+@dataclass(frozen=True, slots=True)
+class DataSubstringStep:
+    start: int
+    end: int
+
+
+DataDesignatorStep = DataSubscriptStep | DataComponentStep | DataSubstringStep
+
+
+@dataclass(frozen=True, slots=True)
+class DataTargetDesignator:
+    base_entity: EntityID
+    steps: tuple[DataDesignatorStep, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class NoDataConstValue:
+    """Explicitly marks a pointer DATA write with no constant value."""
+
+
+DataConstValueState = SemanticConstValue | NoDataConstValue
+
+
+@dataclass(frozen=True, slots=True)
+class NoDataTargetDesignator:
+    """Explicitly marks a value/null DATA write with no pointer target."""
+
+
+DataPointerTargetState = DataTargetDesignator | NoDataTargetDesignator
+
+
+@dataclass(frozen=True, slots=True)
+class NoGuardedLifetime:
+    """Explicitly marks a StoragePlan with no guarded lifetime table."""
+
+
+GuardedLifetimeState = GuardedValue[StorageLifetime] | NoGuardedLifetime
+
+
+@dataclass(frozen=True, slots=True)
+class DataWrite:
+    ordinal: int
+    target: DataTargetDesignator
+    target_type: TypeExpr
+    kind: DataWriteKind
+    const_value: DataConstValueState = NoDataConstValue()
+    pointer_target: DataPointerTargetState = NoDataTargetDesignator()
+    byte_offset: int = 0
+
+
+@dataclass(frozen=True, slots=True)
 class StorageAction:
     kind: StorageActionKind
     guard: GuardID
     entity: EntityID
     source: NodeID | PlanID
+    ordinal: int = 0
+    writes: tuple[DataWrite, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -525,9 +625,11 @@ class StoragePlan:
     guard: GuardID
     members: tuple[StorageMember, ...]
     lifetime: StorageLifetime
-    byte_size: GuardedValue[int]
+    byte_size: GuardedValue[ByteExtent]
     alignment: GuardedValue[int]
     initialization: tuple[GuardedValue[StorageAction], ...]
+    guarded_lifetime: GuardedLifetimeState = NoGuardedLifetime()
+    save_evidence: tuple[GuardedValue[SaveEvidenceKind], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

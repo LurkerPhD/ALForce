@@ -19,6 +19,7 @@ from src.cpp_ir.cpp_types import (
     is_complex_cpp_type,
 )
 from src.cpp_ir.expressions import (
+    CppArrayRef,
     CppBinaryOp,
     CppExpression,
     CppF2CAbiCall,
@@ -26,9 +27,12 @@ from src.cpp_ir.expressions import (
     CppFortranArrayRef,
     CppFunctionCall,
     CppInitializerList,
+    CppIifeExpr,
     CppLiteral,
     CppMemberAccess,
     CppMethodCall,
+    CppSliceRange,
+    CppSliceRef,
     CppStringLiteral,
     CppStaticCast,
     CppSubstringRef,
@@ -64,7 +68,24 @@ from src.hir.semantic_builder import (
     source_scalar_str,
     source_single_field,
 )
-from src.hir.semantic_plans import Initializer, NoInitializer, NoResult, NoShape, ProcedurePlan, ShapeForm, ShapeSpec
+from src.hir.semantic_plans import (
+    DataComponentStep,
+    DataSubscriptStep,
+    DataSubstringStep,
+    DataTargetDesignator,
+    DataWrite,
+    DataWriteKind,
+    Initializer,
+    NoDataConstValue,
+    NoGuardedLifetime,
+    NoInitializer,
+    NoResult,
+    NoShape,
+    ProcedurePlan,
+    ShapeForm,
+    ShapeSpec,
+    StorageLifetime,
+)
 from src.hir.semantic_values import (
     ConstArrayValue,
     DeferredCharacterLength,
@@ -81,6 +102,8 @@ from src.hir.semantic_values import (
     Role,
     SemanticConstValue,
     SpecificationCharacterLength,
+    StorageID,
+    StructureConstructor,
     TypeExpr,
     TypeID,
     UnlimitedPolymorphicTypeExpr,
@@ -120,6 +143,9 @@ class BoundLoweringState:
     select_counter: int = 0
     emitted_guards: dict[EntityID, GuardID] = field(default_factory=dict)
     non_ptr_shadows: frozenset[str] = frozenset()
+    hoisted_save_entities: Mapping[EntityID, str] = field(default_factory=dict)
+    is_module_scope: bool = False
+    data_init_counter: int = 0
 
 
 def lower_bound_body_item(
@@ -273,6 +299,7 @@ def _const_value_to_cpp(
     type_expr: TypeExpr,
     int_width: int,
     real_width: int,
+    program: BoundProgram | None = None,
 ) -> CppExpression:
     if isinstance(val, ConstArrayValue):
         return const_array_to_cpp(
@@ -283,6 +310,20 @@ def _const_value_to_cpp(
             lower_scalar_const_value,
             for_var_decl=True,
         )
+    if isinstance(val, StructureConstructor):
+        elems: list[CppExpression] = []
+        comp_types: dict[EntityID, TypeExpr] = {}
+        if program is not None and isinstance(type_expr, DerivedTypeExpr):
+            ly = next((tly for tly in program.layouts if tly.type_id == type_expr.type_id), None)
+            if ly is not None:
+                for m_gv in ly.members:
+                    if m_gv.cases and m_gv.cases[0].value.type.cases:
+                        mc = m_gv.cases[0].value
+                        comp_types[mc.entity] = mc.type.cases[0].value
+        for comp in val.components:
+            ct = comp_types.get(comp.component, type_expr)
+            elems.append(_const_value_to_cpp(comp.value, ct, int_width, real_width, program=program))
+        return CppInitializerList(elements=elems)
     return lower_scalar_const_value(val, type_expr, real_width)
 
 
@@ -345,6 +386,7 @@ def _make_cpp_var_decl(
     init_expr: CppExpression | None,
     is_param: bool,
     init_is_scalar_fill: bool = False,
+    is_static: bool = False,
 ) -> CppVarDecl:
     if isinstance(cpp_t, CppArrayType):
         has_custom_lb = any(lb != "1" for lb in cpp_t.lower_bounds)
@@ -352,6 +394,7 @@ def _make_cpp_var_decl(
             name=emitted_name,
             type=cpp_t,
             init_expr=init_expr,
+            is_static=is_static and not is_param,
             is_constexpr=False,
             is_const=(is_param and not has_custom_lb),
             init_is_scalar_fill=init_is_scalar_fill,
@@ -366,9 +409,34 @@ def _make_cpp_var_decl(
         name=emitted_name,
         type=cpp_t,
         init_expr=init_expr,
+        is_static=is_static and not is_param,
         is_constexpr=use_constexpr,
         is_const=use_const,
     )
+
+
+def _is_entity_saved_at_guard(
+    program: BoundProgram,
+    arena: GuardArena,
+    eid: EntityID,
+    guard: GuardID,
+) -> bool:
+    entity = program.entity(eid)
+    if not entity.declarations:
+        return False
+    bdecl = entity.declarations[0]
+    for sc in bdecl.storage.cases:
+        if isinstance(sc.value, StorageID) and arena.satisfiable(arena.and_(guard, sc.guard)) is not Proof.NO:
+            splan = program.storage_plan(sc.value)
+            if not isinstance(splan.guarded_lifetime, NoGuardedLifetime):
+                for lc in splan.guarded_lifetime.cases:
+                    if arena.satisfiable(arena.and_(guard, lc.guard)) is not Proof.NO:
+                        return lc.value is StorageLifetime.SAVED
+            return splan.lifetime is StorageLifetime.SAVED
+    for rc in bdecl.role.cases:
+        if arena.satisfiable(arena.and_(guard, rc.guard)) is not Proof.NO:
+            return rc.value.save
+    return False
 
 
 def _emit_guarded_var_decls(
@@ -376,35 +444,35 @@ def _emit_guarded_var_decls(
     arena: GuardArena,
     decl_node_id: NodeID,
     emitted_name: str,
-    entries: list[tuple[GuardID, CppType, CppExpression | None, bool]],
+    entries: list[tuple[GuardID, CppType, CppExpression | None, bool, bool]],
     is_param: bool,
 ) -> list[CppStatement]:
     distinct_keys = {
-        (_cpp_type_key(cpp_t), init_e.render() if init_e is not None else "", is_fill)
-        for _g, cpp_t, init_e, is_fill in entries
+        (_cpp_type_key(cpp_t), init_e.render() if init_e is not None else "", is_fill, is_st)
+        for _g, cpp_t, init_e, is_fill, is_st in entries
     }
     if len(distinct_keys) <= 1:
         return [
             _make_cpp_var_decl(
-                emitted_name, entries[0][1], entries[0][2], is_param, entries[0][3]
+                emitted_name, entries[0][1], entries[0][2], is_param, entries[0][3], entries[0][4]
             )
         ]
 
-    entry_guards = tuple(g for g, _t, _i, _f in entries)
+    entry_guards = tuple(g for g, _t, _i, _f, _s in entries)
     group = _matching_conditional_group(program, arena, entry_guards)
     stmts: list[CppStatement] = []
     if group is not None:
         origin, arms = group
         for arm_id, arm_guard in arms:
-            _mg, matched_type, matched_init, matched_fill = next(
-                (g, cpp_t, init_e, is_fill)
-                for g, cpp_t, init_e, is_fill in entries
+            _mg, matched_type, matched_init, matched_fill, matched_static = next(
+                (g, cpp_t, init_e, is_fill, is_st)
+                for g, cpp_t, init_e, is_fill, is_st in entries
                 if arena.equivalent(g, arm_guard) is Proof.YES
             )
             stmts.append(CppPreprocDirective(text=program.arm_directive(arm_id)))
             stmts.append(
                 _make_cpp_var_decl(
-                    emitted_name, matched_type, matched_init, is_param, matched_fill
+                    emitted_name, matched_type, matched_init, is_param, matched_fill, matched_static
                 )
             )
         stmts.append(CppPreprocDirective(text=program.end_directive(origin)))
@@ -425,8 +493,8 @@ def _emit_guarded_var_decls(
             return []
         if group_index == len(group_cover):
             leaf_keys = {
-                (_cpp_type_key(cpp_t), init_e.render() if init_e is not None else "", is_fill)
-                for _g, cpp_t, init_e, is_fill in (entries[idx] for idx in case_indices)
+                (_cpp_type_key(cpp_t), init_e.render() if init_e is not None else "", is_fill, is_st)
+                for _g, cpp_t, init_e, is_fill, is_st in (entries[idx] for idx in case_indices)
             }
             if len(leaf_keys) != 1:
                 raise UnsupportedConstructError(
@@ -434,8 +502,8 @@ def _emit_guarded_var_decls(
                     "source group product leaves overlapping declaration types",
                     node_id=decl_node_id,
                 )
-            _, cpp_t, init_e, is_fill = entries[case_indices[0]]
-            return [_make_cpp_var_decl(emitted_name, cpp_t, init_e, is_param, is_fill)]
+            _, cpp_t, init_e, is_fill, is_st = entries[case_indices[0]]
+            return [_make_cpp_var_decl(emitted_name, cpp_t, init_e, is_param, is_fill, is_st)]
 
         origin, arms, selected_arm_ids = group_cover[group_index]
         result: list[CppStatement] = []
@@ -464,7 +532,7 @@ def _lower_declaration(
     decl_node = program.node(decl_node_id)
     syntax = decl_node.syntax.source
     var_type = source_scalar_str(syntax, "var_type").strip().upper()
-    if var_type in ("IMPLICIT", "EXTERNAL"):
+    if var_type in ("IMPLICIT", "EXTERNAL", "SAVE"):
         return []
 
     stmts: list[CppStatement] = []
@@ -490,6 +558,15 @@ def _lower_declaration(
         ):
             continue
         emitted_name = program.names_for(eid)[0].emitted_name
+        if eid in state.hoisted_save_entities:
+            stmts.append(
+                CppVarDecl(
+                    name=emitted_name,
+                    type=CppReferenceType(pointee_type=CppFundamentalType("auto", 0)),
+                    init_expr=CppVariableRef(name=state.hoisted_save_entities[eid]),
+                )
+            )
+            continue
         var_guard = var_bnode.source_guard
         already_emitted = state.emitted_guards.get(eid, arena.false())
         emit_guard = arena.and_(var_guard, arena.not_(already_emitted))
@@ -536,7 +613,7 @@ def _lower_declaration(
             cached_init.append((resolved_init, is_scalar_fill))
             return resolved_init, is_scalar_fill
 
-        decl_entries: list[tuple[GuardID, CppType, CppExpression | None, bool]] = []
+        decl_entries: list[tuple[GuardID, CppType, CppExpression | None, bool, bool]] = []
         if is_param and const_gv is not None:
             active_consts = [
                 cc for cc in const_gv.cases
@@ -562,13 +639,14 @@ def _lower_declaration(
                                 (
                                     inter,
                                     cpp_t,
-                                    _const_value_to_cpp(cc.value, tc.value, int_width, real_width),
+                                    _const_value_to_cpp(cc.value, tc.value, int_width, real_width, program=program),
                                     isinstance(cpp_t, CppArrayType) and not isinstance(cc.value, ConstArrayValue),
+                                    False,
                                 )
                             )
                     if not matched_const:
                         ie, isf = _get_init_expr()
-                        decl_entries.append((ts_guard, cpp_t, ie, isinstance(cpp_t, CppArrayType) and isf))
+                        decl_entries.append((ts_guard, cpp_t, ie, isinstance(cpp_t, CppArrayType) and isf, False))
         else:
             init_expr, is_scalar_fill = _get_init_expr()
             decl_role = next(
@@ -586,6 +664,11 @@ def _lower_declaration(
                         continue
                     is_decl_alloc = bool(decl_role and decl_role.allocatable)
                     is_decl_ptr = bool(decl_role and decl_role.pointer)
+                    is_st_entry = (
+                        not is_param
+                        and not state.is_module_scope
+                        and _is_entity_saved_at_guard(program, arena, eid, ts_guard)
+                    )
                     use_init: CppExpression | None
                     if (
                         isinstance(tc.value, IntrinsicTypeExpr)
@@ -615,7 +698,7 @@ def _lower_declaration(
                         elif is_decl_ptr or is_decl_alloc:
                             use_init = None
                     decl_entries.append(
-                        (ts_guard, cpp_t, use_init, isinstance(cpp_t, CppArrayType) and is_scalar_fill)
+                        (ts_guard, cpp_t, use_init, isinstance(cpp_t, CppArrayType) and is_scalar_fill, is_st_entry)
                     )
 
         stmts.extend(
@@ -632,6 +715,7 @@ def lower_bound_implicit_decls(
     int_width: int,
     real_width: int,
     emitted_entities: set[EntityID],
+    state: BoundLoweringState | None = None,
 ) -> list[CppStatement]:
     """Emit CppVarDecls for implicit entities not covered by an explicit Declaration."""
     arena = GuardArena.from_snapshot(program.guard_domain)
@@ -655,7 +739,16 @@ def lower_bound_implicit_decls(
         ):
             pass
         emitted_name = program.names_for(eid)[0].emitted_name
-        entries: list[tuple[GuardID, CppType, CppExpression | None, bool]] = []
+        if state is not None and eid in state.hoisted_save_entities:
+            stmts.append(
+                CppVarDecl(
+                    name=emitted_name,
+                    type=CppReferenceType(pointee_type=CppFundamentalType("auto", 0)),
+                    init_expr=CppVariableRef(name=state.hoisted_save_entities[eid]),
+                )
+            )
+            continue
+        entries: list[tuple[GuardID, CppType, CppExpression | None, bool, bool]] = []
         for c in bdecl.type.cases:
             elem_cpp = _type_expr_to_cpp(c.value, int_width, real_width, program=program)
             for sc in bdecl.shape.cases:
@@ -667,7 +760,10 @@ def lower_bound_implicit_decls(
                     if isinstance(sc.value, ShapeSpec)
                     else elem_cpp
                 )
-                entries.append((inter, cpp_t, None, False))
+                is_st_entry = not (state is not None and state.is_module_scope) and _is_entity_saved_at_guard(
+                    program, arena, eid, inter
+                )
+                entries.append((inter, cpp_t, None, False, is_st_entry))
         if not entries:
             continue
         stmts.extend(
@@ -2280,6 +2376,7 @@ def lower_bound_stmt(
         "InterfaceBlock",
         "Subroutine",
         "Function",
+        "DataStmt",
     ):
         stmts = []
 
@@ -2308,3 +2405,158 @@ def lower_bound_stmt(
     if stmt_label > 0:
         return [CppLabel(label=stmt_label), *stmts]
     return stmts
+
+
+def _lower_data_designator_expr(
+    program: BoundProgram,
+    desig: DataTargetDesignator,
+    name_overrides: Mapping[EntityID, str] | None = None,
+) -> CppExpression:
+    base_eid = desig.base_entity
+    if name_overrides and base_eid in name_overrides:
+        expr: CppExpression = CppVariableRef(name=name_overrides[base_eid])
+    else:
+        np = program.names_for(base_eid)[0]
+        expr = CppVariableRef(name=np.emitted_name, module_name=np.module_name)
+
+    cur_type: TypeExpr | None = None
+    b_ent = program.entity(base_eid)
+    if b_ent.declarations and b_ent.declarations[0].type.cases:
+        cur_type = b_ent.declarations[0].type.cases[0].value
+        b_roles = b_ent.declarations[0].role.cases
+        if b_roles and b_roles[0].value.polymorphic and not desig.steps:
+            pass
+
+    for step in desig.steps:
+        if isinstance(step, DataSubscriptStep):
+            expr = CppFunctionCall(
+                name=expr.render(),
+                args=[CppLiteral(value=str(idx), lit_type="INTEGER") for idx in step.indices],
+            )
+        elif isinstance(step, DataComponentStep):
+            comp_name = program.names_for(step.component)[0].emitted_name
+            if isinstance(cur_type, DerivedTypeExpr):
+                cur_tid = cur_type.type_id
+                found_direct = False
+                ly = next((tly for tly in program.layouts if tly.type_id == cur_tid), None)
+                if ly is not None:
+                    for m_gv in ly.members:
+                        if m_gv.cases and m_gv.cases[0].value.entity == step.component:
+                            found_direct = True
+                            if m_gv.cases[0].value.type.cases:
+                                cur_type = m_gv.cases[0].value.type.cases[0].value
+                            break
+                    if not found_direct:
+                        for p_gv in ly.parent_types:
+                            if p_gv.cases:
+                                p_tid = p_gv.cases[0].value
+                                p_name = program.names_for(p_tid.defining_entity)[0].emitted_name
+                                p_ly = next((tly for tly in program.layouts if tly.type_id == p_tid), None)
+                                if p_ly is not None and any(
+                                    pm.cases and pm.cases[0].value.entity == step.component
+                                    for pm in p_ly.members
+                                ):
+                                    expr = CppMemberAccess(target=expr, member=p_name)
+                                    for pm in p_ly.members:
+                                        if pm.cases and pm.cases[0].value.entity == step.component and pm.cases[0].value.type.cases:
+                                            cur_type = pm.cases[0].value.type.cases[0].value
+                                            break
+                                    break
+            expr = CppMemberAccess(target=expr, member=comp_name)
+        elif isinstance(step, DataSubstringStep):
+            expr = CppSliceRef(
+                name=expr.render(),
+                slices=[
+                    CppSliceRange(
+                        kind="range",
+                        lo=str(step.start),
+                        hi=str(step.end),
+                    )
+                ],
+            )
+    return expr
+
+
+def lower_scope_data_initializations(
+    program: BoundProgram,
+    arena: GuardArena,
+    scope_id: object,
+    int_width: int,
+    real_width: int,
+    *,
+    name_overrides: Mapping[EntityID, str] | None = None,
+    wrap_static_once: bool = True,
+    init_id_suffix: str = "0",
+) -> list[CppStatement]:
+    """Lower all StoragePlan DATA_INITIALIZE actions in *scope_id*."""
+    from src.cpp_ir.expressions import CppAddrOf
+    from src.lowering.bound_guards import guarded_statements
+
+    collected: list[tuple[int, int, GuardID, DataWrite]] = []
+    for splan in program.storage:
+        if splan.owner != scope_id or not splan.initialization:
+            continue
+        for act_gv in splan.initialization:
+            for act_case in act_gv.cases:
+                if arena.satisfiable(act_case.guard) is Proof.NO:
+                    continue
+                act = act_case.value
+                for wr in act.writes:
+                    collected.append((act.ordinal, wr.ordinal, act_case.guard, wr))
+
+    if not collected:
+        return []
+
+    collected.sort(key=lambda item: (item[0], item[1]))
+    body_stmts: list[CppStatement] = []
+    for _aord, _word, wg, wr in collected:
+        lhs = _lower_data_designator_expr(program, wr.target, name_overrides=name_overrides)
+        if wr.kind is DataWriteKind.POINTER_NULL:
+            stmt: CppStatement = CppExprStmt(
+                expr_obj=CppBinaryOp(left=lhs, op=" = ", right=CppFunctionCall(name=runtime_name("NULL"), args=[], is_intrinsic=True))
+            )
+        elif wr.kind is DataWriteKind.POINTER_TARGET and isinstance(wr.pointer_target, DataTargetDesignator):
+            rhs_tgt = _lower_data_designator_expr(program, wr.pointer_target, name_overrides=name_overrides)
+            stmt = CppExprStmt(
+                expr_obj=CppBinaryOp(left=lhs, op=" = ", right=CppAddrOf(inner=rhs_tgt))
+            )
+        elif wr.kind is DataWriteKind.VALUE and not isinstance(wr.const_value, NoDataConstValue):
+            rhs_val = _const_value_to_cpp(
+                wr.const_value, wr.target_type, int_width, real_width, program=program
+            )
+            stmt = CppExprStmt(expr_obj=CppBinaryOp(left=lhs, op=" = ", right=rhs_val))
+        else:
+            continue
+
+        if wg == arena.true():
+            body_stmts.append(stmt)
+        else:
+            body_stmts.extend(
+                guarded_statements(
+                    program,
+                    arena,
+                    arena.true(),
+                    [(wg, [stmt]), (arena.not_(wg), [])],
+                )
+            )
+
+    if not body_stmts:
+        return []
+    if not wrap_static_once:
+        return body_stmts
+
+    flag_name = f"_f2c_data_init_{init_id_suffix}"
+    init_iife = CppIifeExpr(
+        stmts=[*body_stmts, CppReturn(value_expr=CppLiteral(value="true"))],
+        return_type=CppFundamentalType("bool", 1),
+    )
+    return [
+        CppVarDecl(
+            name=flag_name,
+            type=CppFundamentalType("bool", 1),
+            is_static=True,
+            is_const=True,
+            init_expr=init_iife,
+        ),
+        CppExprStmt(expr_obj=CppStaticCast(target_type="void", inner=CppVariableRef(name=flag_name))),
+    ]

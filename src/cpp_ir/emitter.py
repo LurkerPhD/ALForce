@@ -2963,6 +2963,9 @@ def _reference_type_text(t: CppReferenceType) -> str:
 def _emit_header_global_vars(tu: CppTranslationUnit, lines: List[str]) -> None:
     """Emit file-scope global variable declarations into the header."""
     for gv in tu.global_vars:
+        if gv.preproc_directive:
+            lines.append(gv.preproc_directive)
+            continue
         if gv.is_static and not gv.is_constexpr:
             continue
         if gv.is_constexpr_def:
@@ -3296,6 +3299,9 @@ def _emit_translation_header(tu: CppTranslationUnit, compiler: str, int_width: i
 
 def _emit_global_var(gv: CppGlobalVar, lines: List[str]) -> None:
     """Emit one file-scope global variable definition."""
+    if gv.preproc_directive:
+        lines.append(gv.preproc_directive)
+        return
     if gv.is_constexpr:
         return  # constexpr goes in header only
     # ── REFERENCE global (module storage association) ──

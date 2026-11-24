@@ -618,6 +618,7 @@ class CppGlobalVar:
     #: (an address cast into the shared storage), not a value literal.  Every
     #: other global keeps the ``init`` text form the existing call sites use.
     ref_init: Optional['CppExpression'] = None
+    preproc_directive: str = ""
 
 
 @dataclass

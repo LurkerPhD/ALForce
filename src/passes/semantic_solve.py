@@ -349,6 +349,7 @@ class SemanticSolvePass(Pass):
                             is_allocatable=arm.is_allocatable or attr.is_allocatable,
                             is_target=arm.is_target or attr.is_target,
                             is_contiguous=arm.is_contiguous or attr.is_contiguous,
+                            is_save=arm.is_save or attr.is_save,
                             dim_specs=attr.dim_specs or arm.dim_specs))
                 typed = refined
             builder.replace_decl_arms(scope_id, name, typed)
@@ -530,7 +531,7 @@ class SemanticSolvePass(Pass):
                 ]
                 cov = arena.or_(*(vg for vg, _vv, _vp in int_vals)) if int_vals else arena.false()
                 if arena.implies(active_g, cov) is not Proof.YES:
-                    if is_dummy and tcases:
+                    if (is_dummy or arm.scope_id.kind in (ScopeKind.PROCEDURE, ScopeKind.BLOCK)) and tcases:
                         remaining = arena.and_(active_g, arena.not_(cov))
                         return [*int_vals, (remaining, None, (arm.origin,))]
                     _emit_unsup(
@@ -551,7 +552,7 @@ class SemanticSolvePass(Pass):
                     if arena.implies(active_g, cov) is Proof.YES:
                         return [(g, value, provenance) for g, value, provenance in nk]
                 if (arm.scope_id, low_b) in decls_by_key:
-                    if is_dummy:
+                    if is_dummy or arm.scope_id.kind in (ScopeKind.PROCEDURE, ScopeKind.BLOCK):
                         return [(active_g, None, (arm.origin,))]
                     _emit_unsup(
                         CellKey(arm.decl_node_id, "R3", "dim_bound"),
@@ -1128,6 +1129,37 @@ class SemanticSolvePass(Pass):
                 builder.add_entity(BoundEntity(entity_id=mem.entity_id, declarations=builder.bound_declarations(mem.entity_id)))
                 builder.solve_cell(CellKey(mem.entity_id, "R2", "type"), m_type_gv, domain="types")
 
+        from pathlib import Path
+        from src.hir.semantic_plans import SaveEvidenceKind
+        from src.passes.infrastructure import flags_for_file
+        from src.passes.solve_data import collect_data_target_base_names, solve_scope_data_statements
+
+        save_stmt_var_guards: dict[tuple[ScopeID, str], list[GuardID]] = {}
+        bare_save_guards: dict[ScopeID, list[GuardID]] = {}
+        for srec in builder.save_stmt_records():
+            if srec.is_bare:
+                bare_save_guards.setdefault(srec.scope_id, []).append(srec.guard)
+            for s_vn in srec.var_names:
+                save_stmt_var_guards.setdefault((srec.scope_id, s_vn), []).append(srec.guard)
+
+        data_target_var_guards: dict[tuple[ScopeID, str], list[GuardID]] = {}
+        for drec in builder.data_stmt_records():
+            if builder.has_source_node(drec.node_id):
+                dnode = builder.source_node(drec.node_id)
+                for d_vn in collect_data_target_base_names(builder, dnode):
+                    data_target_var_guards.setdefault((drec.scope_id, d_vn), []).append(drec.guard)
+
+        fno_auto_scopes: set[ScopeID] = set()
+        for unit in builder.units():
+            if unit.unit_kind in ("Subroutine", "Function") and not unit.is_recursive:
+                fpath = str(unit.unit_scope.file_id.key[0]) if unit.unit_scope.file_id.key else ""
+                if (
+                    bool(ctx.fno_automatic)
+                    or (fpath and flags_for_file(ctx, fpath).fno_automatic)
+                    or (fpath and flags_for_file(ctx, Path(fpath).stem).fno_automatic)
+                ):
+                    fno_auto_scopes.add(unit.unit_scope)
+
         for (scope_id, var_name), arms in decls_by_key.items():
             if not arms:
                 continue
@@ -1152,32 +1184,103 @@ class SemanticSolvePass(Pass):
             role_cases: list[GuardedCase[Role]] = []
             init_cases: list[GuardedCase[Initializer | NoInitializer]] = []
             storage_cases: list[GuardedCase[StorageBinding]] = []
+            save_ev_cases: list[GuardedCase[SaveEvidenceKind]] = []
             arm_guards: list[GuardID] = []
+
+            shape_gv = evaluator.entity_shapes.get(eid)
+            if shape_gv is None:
+                shape_gv = _solve_entity_shape(eid, var_name, arms)
+                evaluator.entity_shapes[eid] = shape_gv
+
+            has_auto_shape = any(
+                isinstance(sc.value, ShapeSpec)
+                and any(not d.lower_value.cases or not d.upper_value.cases for d in sc.value.dimensions)
+                for sc in shape_gv.cases
+            )
+            arm_type_lists: list[list[GuardedCase[TypeExpr]]] = []
+            for arm in arms:
+                tcs = _solve_arm_type_cases(arm, scope_id, var_name, is_dummy or is_result)
+                arm_type_lists.append(tcs)
+                type_cases.extend(tcs)
+            has_auto_char = any(
+                isinstance(tc.value, IntrinsicTypeExpr)
+                and tc.value.category is IntrinsicCategory.CHARACTER
+                and isinstance(tc.value.character_length, SpecificationCharacterLength)
+                for tc in type_cases
+            )
+            is_auto_obj = has_auto_shape or has_auto_char
+            is_mod_or_sub = scope_id.kind in (ScopeKind.MODULE, ScopeKind.SUBMODULE)
+            st_kind = StorageKind.MODULE if is_mod_or_sub else StorageKind.LOCAL
 
             for arm in arms:
                 arm_guards.append(arm.guard)
-                role = Role(
-                    entity_kind=eid.kind,
-                    parameter=arm.is_parameter,
-                    statement_function=eid in stmt_func_entities,
-                    dummy=is_dummy,
-                    result=is_result,
-                    component=False,
-                    optional=arm.is_optional,
-                    value=arm.is_value,
-                    intent=IntentMode(arm.intent.lower()) if arm.intent else IntentMode.UNSPECIFIED,
-                    allocatable=arm.is_allocatable,
-                    pointer=arm.is_pointer,
-                    target=arm.is_target,
-                    polymorphic=normalize_derived_type_spelling(arm.var_type).upper().startswith("CLASS("),
-                    save=False,
-                    external=arm.is_external,
-                    intrinsic=False,
-                    contiguous=arm.is_contiguous,
-                    volatile=False,
-                    asynchronous=False,
+                eligible_save = not (
+                    arm.is_parameter
+                    or is_dummy
+                    or is_result
+                    or arm.is_external
+                    or is_mod_or_sub
+                    or eid in stmt_func_entities
                 )
-                role_cases.append(GuardedCase(arm.guard, role, (arm.origin,)))
+                ev_guards: list[tuple[GuardID, SaveEvidenceKind]] = []
+                if eligible_save:
+                    if arm.is_save:
+                        ev_guards.append((arm.guard, SaveEvidenceKind.EXPLICIT_ATTR))
+                    if arm.initializer_node is not None:
+                        ev_guards.append((arm.guard, SaveEvidenceKind.DECL_INITIALIZER))
+                    for sg in save_stmt_var_guards.get((scope_id, var_name), ()):
+                        ig = arena.and_(arm.guard, sg)
+                        if arena.satisfiable(ig) is not Proof.NO:
+                            ev_guards.append((ig, SaveEvidenceKind.EXPLICIT_STMT))
+                    for dg in data_target_var_guards.get((scope_id, var_name), ()):
+                        ig = arena.and_(arm.guard, dg)
+                        if arena.satisfiable(ig) is not Proof.NO:
+                            ev_guards.append((ig, SaveEvidenceKind.DATA_INITIALIZER))
+                    if not is_auto_obj:
+                        for bg in bare_save_guards.get(scope_id, ()):
+                            ig = arena.and_(arm.guard, bg)
+                            if arena.satisfiable(ig) is not Proof.NO:
+                                ev_guards.append((ig, SaveEvidenceKind.BARE_SAVE))
+                        if scope_id in fno_auto_scopes:
+                            ev_guards.append((arm.guard, SaveEvidenceKind.FNO_AUTOMATIC))
+
+                saved_guard = (
+                    arena.and_(arm.guard, arena.or_(*(eg for eg, _ek in ev_guards)))
+                    if ev_guards
+                    else arena.false()
+                )
+                unsaved_guard = arena.and_(arm.guard, arena.not_(saved_guard))
+
+                def _make_role(is_saved_flag: bool) -> Role:
+                    return Role(
+                        entity_kind=eid.kind,
+                        parameter=arm.is_parameter,
+                        statement_function=eid in stmt_func_entities,
+                        dummy=is_dummy,
+                        result=is_result,
+                        component=False,
+                        optional=arm.is_optional,
+                        value=arm.is_value,
+                        intent=IntentMode(arm.intent.lower()) if arm.intent else IntentMode.UNSPECIFIED,
+                        allocatable=arm.is_allocatable,
+                        pointer=arm.is_pointer,
+                        target=arm.is_target,
+                        polymorphic=normalize_derived_type_spelling(arm.var_type).upper().startswith("CLASS("),
+                        save=is_saved_flag,
+                        external=arm.is_external,
+                        intrinsic=False,
+                        contiguous=arm.is_contiguous,
+                        volatile=False,
+                        asynchronous=False,
+                    )
+
+                if arena.satisfiable(saved_guard) is not Proof.NO:
+                    role_cases.append(GuardedCase(saved_guard, _make_role(True), (arm.origin,)))
+                    for eg, ek in ev_guards:
+                        save_ev_cases.append(GuardedCase(eg, ek, (arm.origin,)))
+                if arena.satisfiable(unsaved_guard) is not Proof.NO:
+                    role_cases.append(GuardedCase(unsaved_guard, _make_role(False), (arm.origin,)))
+
                 init_val: Initializer | NoInitializer = (
                     Initializer((arm.initializer_node,))
                     if arm.initializer_node is not None
@@ -1186,16 +1289,29 @@ class SemanticSolvePass(Pass):
                 init_cases.append(GuardedCase(arm.guard, init_val, (arm.origin,)))
                 storage_val: StorageBinding = (
                     NoStorage()
-                    if arm.is_parameter or is_dummy
-                    else StorageID(scope_id, StorageKind.LOCAL, eid.declaration_node)
+                    if (
+                        arm.is_parameter
+                        or is_dummy
+                        or eid.kind in (EntityKind.PROCEDURE, EntityKind.SYNTHETIC, EntityKind.DERIVED_TYPE)
+                    )
+                    else StorageID(scope_id, st_kind, eid.declaration_node)
                 )
                 storage_cases.append(GuardedCase(arm.guard, storage_val, (arm.origin,)))
-                type_cases.extend(_solve_arm_type_cases(arm, scope_id, var_name, is_dummy or is_result))
 
-            shape_gv = evaluator.entity_shapes.get(eid)
-            if shape_gv is None:
-                shape_gv = _solve_entity_shape(eid, var_name, arms)
-                evaluator.entity_shapes[eid] = shape_gv
+            if save_ev_cases:
+                ev_domain = arena.or_(*(c.guard for c in save_ev_cases))
+                builder.set_save_evidence(
+                    eid,
+                    (
+                        make_guarded_value(
+                            arena,
+                            ev_domain,
+                            (save_ev_cases[0],),
+                            kind=CoverageEvidenceKind.SCOPE_RESOLUTION,
+                            input_ids=(eid,),
+                        ),
+                    ),
+                )
 
             domain = arena.or_(*arm_guards)
             type_gv = make_guarded_value(
@@ -3907,6 +4023,9 @@ class SemanticSolvePass(Pass):
                 if (arm.is_external or arm.is_intrinsic or arm.is_procedure) and arm.entity_id not in known_entities:
                     builder.add_entity(BoundEntity(entity_id=arm.entity_id, declarations=()))
                     known_entities.add(arm.entity_id)
+
+        for scope_id in builder.scopes():
+            solve_scope_data_statements(builder, arena, scope_id, evaluator, dc)
 
         for domain_name in ("entities", "references", "types", "values"):
             builder.freeze_domain(domain_name, stage_name="semantic-solve", completed_pass=self.name)

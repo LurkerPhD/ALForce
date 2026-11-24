@@ -7,10 +7,13 @@ from pathlib import Path
 from src.abi.calling import param_void_ptr_name
 from src.cpp_ir.emitter import emit_fwd_decl
 from src.cpp_ir.cpp_types import CppArrayType, CppFundamentalType
+from src.cpp_ir.expressions import CppIifeExpr, CppLiteral
 from src.cpp_ir.nodes import (
     CppExternBlock,
     CppFunction,
     CppGlobalVar,
+    CppPreprocDirective,
+    CppReturn,
     CppStatement,
     CppStructBinding,
     CppStructDef,
@@ -23,7 +26,7 @@ from src.hir.bound_program import BoundProgram
 from src.hir.guards import GuardArena
 from src.hir.semantic_builder import source_scalar_str, source_single_field
 from src.hir.semantic_values import DerivedTypeExpr, EntityID, EntityKind, FileID, NodeID, OperationID, Role, ScalarConstValue, ScopeKind
-from src.hir.semantic_plans import CallPlan, Initializer, LinkageKind, NoShape, ShapeSpec, TypeLayout
+from src.hir.semantic_plans import CallPlan, Initializer, LinkageKind, NoShape, ShapeSpec, StorageLifetime, TypeLayout
 from src.hir.source_model import (
     SourceUnitBodyPhase,
     SourceUnitBodySyntax,
@@ -36,7 +39,64 @@ from src.lowering.bound_stmt import (
     BoundLoweringState,
     lower_bound_body_item,
     lower_bound_implicit_decls,
+    lower_scope_data_initializations,
 )
+
+
+def _prune_and_collapse_global_vars(items: list[CppGlobalVar]) -> list[CppGlobalVar]:
+    """Prune empty #ifdef/#endif groups and collapse identical 2-arm module variable defs."""
+    stack: list[list[tuple[str, list[CppGlobalVar]]]] = []
+    root: list[CppGlobalVar] = []
+
+    def _emit_to_current(item: CppGlobalVar) -> None:
+        if stack:
+            stack[-1][-1][1].append(item)
+        else:
+            root.append(item)
+
+    def _gv_sig(gv: CppGlobalVar) -> tuple[object, ...]:
+        return (gv.name, gv.type, gv.is_extern, gv.is_static, gv.module_name, gv.init)
+
+    for item in items:
+        d = item.preproc_directive.strip()
+        if d.startswith("#if"):
+            stack.append([(item.preproc_directive, [])])
+        elif d.startswith(("#elif", "#else")) and stack:
+            stack[-1].append((item.preproc_directive, []))
+        elif d.startswith("#endif") and stack:
+            arms = stack.pop()
+            non_dir_arms = [
+                [x for x in arm_items if not x.preproc_directive]
+                for _dir_text, arm_items in arms
+            ]
+            if all(not nd for nd in non_dir_arms):
+                continue
+            if (
+                len(arms) == 2
+                and arms[1][0].strip().startswith("#else")
+                and len(arms[0][1]) == 1
+                and len(arms[1][1]) == 1
+                and not arms[0][1][0].preproc_directive
+                and not arms[1][1][0].preproc_directive
+                and _gv_sig(arms[0][1][0]) == _gv_sig(arms[1][1][0])
+            ):
+                _emit_to_current(arms[0][1][0])
+                continue
+            for dir_text, arm_items in arms:
+                _emit_to_current(CppGlobalVar(preproc_directive=dir_text, is_extern=False))
+                for sub in arm_items:
+                    _emit_to_current(sub)
+            _emit_to_current(item)
+        else:
+            _emit_to_current(item)
+
+    while stack:
+        arms = stack.pop()
+        for dir_text, arm_items in arms:
+            _emit_to_current(CppGlobalVar(preproc_directive=dir_text, is_extern=False))
+            for sub in arm_items:
+                _emit_to_current(sub)
+    return root
 
 
 def lower_bound_program(
@@ -68,8 +128,9 @@ def lower_bound_program(
                 has_module_unit = True
                 unit_syntax = bnode.syntax.source
                 mod_name = source_scalar_str(unit_syntax, "name", "").lower()
-                mod_state = BoundLoweringState(unit_name=mod_name, is_function=False)
+                mod_state = BoundLoweringState(unit_name=mod_name, is_function=False, is_module_scope=True)
                 mod_body = source_single_field(unit_syntax, "unit_body")
+                mod_gvs: list[CppGlobalVar] = []
                 if isinstance(mod_body, SourceUnitBodySyntax):
                     for body_item in mod_body.source_order:
                         if body_item.phase is SourceUnitBodyPhase.SPECIFICATION:
@@ -80,7 +141,14 @@ def lower_bound_program(
                                 state=mod_state,
                             )
                             for ms in mod_stmts:
-                                if isinstance(ms, CppVarDecl) and not ms.is_constexpr:
+                                if isinstance(ms, CppPreprocDirective):
+                                    mod_gvs.append(
+                                        CppGlobalVar(
+                                            preproc_directive=ms.text,
+                                            is_extern=False,
+                                        )
+                                    )
+                                elif isinstance(ms, CppVarDecl) and not ms.is_constexpr:
                                     gv_init = ms.init
                                     if not gv_init:
                                         if ms.init_expr is not None:
@@ -96,7 +164,7 @@ def lower_bound_program(
                                                 gv_init = rendered_init
                                         else:
                                             gv_init = "{}"
-                                    global_vars.append(
+                                    mod_gvs.append(
                                         CppGlobalVar(
                                             name=ms.name,
                                             type=ms.type,
@@ -106,13 +174,112 @@ def lower_bound_program(
                                             init=gv_init,
                                         )
                                     )
+                global_vars.extend(_prune_and_collapse_global_vars(mod_gvs))
+                mod_scope = next(
+                    (sp.owner for sp in program.storage if sp.owner.owner_node == root_id),
+                    None,
+                )
+                mod_data_stmts = (
+                    lower_scope_data_initializations(
+                        program, arena, mod_scope, int_width, real_width, wrap_static_once=False
+                    )
+                    if mod_scope is not None
+                    else []
+                )
+                if mod_data_stmts:
+                    mod_init_iife = CppIifeExpr(
+                        stmts=[*mod_data_stmts, CppReturn(value_expr=CppLiteral(value="true"))],
+                        return_type=CppFundamentalType("bool", 1),
+                        capture="",
+                    )
+                    global_vars.append(
+                        CppGlobalVar(
+                            name=f"_f2c_tu_data_init_{len(global_vars)}",
+                            type=CppFundamentalType("bool", 1),
+                            is_extern=False,
+                            is_static=True,
+                            init=mod_init_iife.render(),
+                        )
+                    )
                 continue
             proc = program.procedure_plan_for_node(root_id)
             if proc is not None:
                 if proc.linkage is LinkageKind.INTERNAL:
                     continue
-                functions.append(lower_bound_procedure(program, arena, root_id, proc,
-                                                       int_width, real_width, source_path))
+                hoisted_map: dict[EntityID, str] = {}
+                if proc.entry_entities:
+                    proc_lname = program.names_for(proc.procedure)[0].emitted_name
+                    for splan in program.storage:
+                        if splan.owner != proc.owner or splan.lifetime is not StorageLifetime.SAVED:
+                            continue
+                        if not splan.members:
+                            continue
+                        seid = splan.members[0].entity
+                        sent = program.entity(seid)
+                        if not sent.declarations:
+                            continue
+                        sbdecl = sent.declarations[0]
+                        if not sbdecl.type.cases:
+                            continue
+                        s_role = sbdecl.role.cases[0].value if sbdecl.role.cases else None
+                        s_shape = sbdecl.shape.cases[0].value if sbdecl.shape.cases else NoShape()
+                        s_cpp_t = decl_cpp_type(
+                            sbdecl.type.cases[0].value, s_shape, s_role, int_width, real_width, program=program
+                        )
+                        s_emitted = program.names_for(seid)[0].emitted_name
+                        h_name = f"_f2c_save_{proc_lname}_{s_emitted}"
+                        hoisted_map[seid] = h_name
+                        s_init = "{}"
+                        if sbdecl.initializer.cases and isinstance(sbdecl.initializer.cases[0].value, Initializer):
+                            inodes = sbdecl.initializer.cases[0].value.source_nodes
+                            if inodes and not (s_role and (s_role.pointer or s_role.allocatable)):
+                                s_init = lower_bound_expr(program, inodes[0], int_width, real_width).render()
+                        global_vars.append(
+                            CppGlobalVar(
+                                name=h_name,
+                                type=s_cpp_t,
+                                is_extern=False,
+                                is_static=True,
+                                init=s_init,
+                            )
+                        )
+                    if hoisted_map:
+                        entry_data_stmts = lower_scope_data_initializations(
+                            program,
+                            arena,
+                            proc.owner,
+                            int_width,
+                            real_width,
+                            name_overrides=hoisted_map,
+                            wrap_static_once=False,
+                        )
+                        if entry_data_stmts:
+                            entry_init_iife = CppIifeExpr(
+                                stmts=[*entry_data_stmts, CppReturn(value_expr=CppLiteral(value="true"))],
+                                return_type=CppFundamentalType("bool", 1),
+                                capture="",
+                            )
+                            global_vars.append(
+                                CppGlobalVar(
+                                    name=f"_f2c_tu_data_init_{len(global_vars)}",
+                                    type=CppFundamentalType("bool", 1),
+                                    is_extern=False,
+                                    is_static=True,
+                                    init=entry_init_iife.render(),
+                                )
+                            )
+                functions.append(
+                    lower_bound_procedure(
+                        program,
+                        arena,
+                        root_id,
+                        proc,
+                        int_width,
+                        real_width,
+                        source_path,
+                        hoisted_save_entities=hoisted_map,
+                    )
+                )
                 if proc.entry_entities:
                     from src.hir.source_model import SourceChild
                     from src.hir.semantic_builder import source_field as _sf
@@ -129,6 +296,7 @@ def lower_bound_program(
                                 program, arena, root_id, proc,
                                 int_width, real_width, source_path,
                                 entry_plan=ep, entry_index=e_idx, entry_name=ename,
+                                hoisted_save_entities=hoisted_map,
                             )
                         )
                 continue
@@ -173,7 +341,23 @@ def lower_bound_program(
                     )
 
             implicit_stmts = lower_bound_implicit_decls(
-                program, root_id, int_width, real_width, emitted_entities
+                program, root_id, int_width, real_width, emitted_entities, state=state
+            )
+            prog_scope = next(
+                (sp.owner for sp in program.storage if sp.owner.owner_node == root_id),
+                None,
+            )
+            prog_data_stmts = (
+                lower_scope_data_initializations(
+                    program,
+                    arena,
+                    prog_scope,
+                    int_width,
+                    real_width,
+                    init_id_suffix=unit_name or "main",
+                )
+                if prog_scope is not None
+                else []
             )
             from src.lowering.bound_call import lower_bound_stmt_func_decl
             from src.lowering.bound_guards import guarded_statements
@@ -194,7 +378,7 @@ def lower_bound_program(
                     name=unit_name,
                     return_type=CppFundamentalType(name="void", size=0),
                     params=[],
-                    body=[*spec_stmts, *implicit_stmts, *stmt_funcs, *internal_lambdas, *exec_stmts],
+                    body=[*spec_stmts, *implicit_stmts, *prog_data_stmts, *stmt_funcs, *internal_lambdas, *exec_stmts],
                     early_decls=[],
                     is_program=True,
                     source_file=source_path,

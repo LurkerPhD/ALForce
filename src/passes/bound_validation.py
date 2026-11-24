@@ -72,6 +72,8 @@ _FORBIDDEN_LEGACY_MODULE_PREFIXES = (
     "src.passes.type_decl_pass",
     "src.passes.operator_overload_resolve",
     "src.hir.finalize",
+    "src.passes.save_param_pass",
+    "src.passes.param_collect_pass",
 )
 
 
@@ -209,11 +211,76 @@ def validate_bound_program(
         for case in bref.targets.cases:
             program.entity(case.value)
 
+    from src.hir.semantic_plans import (
+        DataTargetDesignator,
+        DynamicByteExtent,
+        NoGuardedLifetime,
+        StaticByteExtent,
+        StorageLifetime,
+        StoragePlan,
+    )
+    from src.hir.semantic_values import EntityKind as _ValEntityKind, StorageID as _ValStorageID
+
     for layout in program.layouts:
         program.entity(layout.type_id.defining_entity)
         for member_gv in layout.members:
             for mc in member_gv.cases:
                 program.entity(mc.value.entity)
+        for gv in (layout.size, layout.alignment):
+            if (
+                not gv.cases
+                or arena.satisfiable(gv.missing) is not Proof.NO
+                or arena.satisfiable(gv.conflict) is not Proof.NO
+            ):
+                raise BoundValidationError(f"incomplete or conflicting type layout {layout.type_id}")
+        if layout.type_id.defining_entity.kind is _ValEntityKind.DERIVED_TYPE:
+            for sz_c in layout.size.cases:
+                if not isinstance(sz_c.value, StaticByteExtent):
+                    raise BoundValidationError(
+                        f"derived type layout {layout.type_id} requires StaticByteExtent, got {sz_c.value!r}"
+                    )
+
+    for splan in program.storage:
+        assert isinstance(splan, StoragePlan)
+        for mem in splan.members:
+            program.entity(mem.entity)
+        for gv in (splan.byte_size, splan.alignment):
+            if (
+                not gv.cases
+                or arena.satisfiable(gv.missing) is not Proof.NO
+                or arena.satisfiable(gv.conflict) is not Proof.NO
+            ):
+                raise BoundValidationError(f"incomplete or conflicting storage layout {splan.storage_id}")
+        if splan.lifetime in (StorageLifetime.MODULE, StorageLifetime.COMMON) or bool(splan.initialization):
+            for bc in splan.byte_size.cases:
+                if isinstance(bc.value, DynamicByteExtent):
+                    raise BoundValidationError(
+                        f"static/initialized storage {splan.storage_id} cannot have DynamicByteExtent"
+                    )
+        if not isinstance(splan.guarded_lifetime, NoGuardedLifetime):
+            for lt_c in splan.guarded_lifetime.cases:
+                if lt_c.value is StorageLifetime.AUTOMATIC:
+                    continue
+                for bc in splan.byte_size.cases:
+                    if isinstance(bc.value, DynamicByteExtent) and (
+                        arena.satisfiable(arena.and_(lt_c.guard, bc.guard)) is not Proof.NO
+                    ):
+                        raise BoundValidationError(
+                            f"non-automatic storage arm {splan.storage_id} cannot have DynamicByteExtent"
+                        )
+        for act_gv in splan.initialization:
+            for act_c in act_gv.cases:
+                program.entity(act_c.value.entity)
+                for wr in act_c.value.writes:
+                    program.entity(wr.target.base_entity)
+                    if isinstance(wr.pointer_target, DataTargetDesignator):
+                        program.entity(wr.pointer_target.base_entity)
+
+    for entity in program.entities:
+        for decl in entity.declarations:
+            for sc in decl.storage.cases:
+                if isinstance(sc.value, _ValStorageID):
+                    program.storage_plan(sc.value)
 
 
 def iter_post_seal_consumer_paths(src_root: Path) -> list[Path]:

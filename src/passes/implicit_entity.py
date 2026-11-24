@@ -484,6 +484,53 @@ def _collect_designators_in_node(
         return
 
     if node.kind is SourceNodeKind.STATEMENT:
+        if tag == "DataStmt":
+            from src.hir.semantic_builder import source_implied_do_all_parts as _sidap
+            def _walk_data_tgt(tid: NodeID, active_locals: frozenset[str]) -> None:
+                tn = builder.source_node(tid)
+                ttag = str(tn.node_id.structural_path[1]) if len(tn.node_id.structural_path) > 1 else ""
+                if ttag == "ImpliedDo":
+                    ido_all = _sidap(tn)
+                    if ido_all is not None:
+                        iv_name, body_ids, start_id, end_id, step_id = ido_all
+                        for cid in (start_id, end_id, step_id):
+                            if cid is not None:
+                                _collect_designators_in_node(
+                                    builder, cid, dc, out, seen,
+                                    known_names=known_names, local_vars=active_locals, in_array_ctor=False,
+                                )
+                        next_locals = active_locals | {iv_name.lower()}
+                        for bid in body_ids:
+                            _walk_data_tgt(bid, next_locals)
+                        return
+                _collect_designators_in_node(
+                    builder, tid, dc, out, seen,
+                    known_names=known_names, local_vars=active_locals, in_array_ctor=True,
+                )
+
+            for item in source_field(node, "targets"):
+                if isinstance(item, SourceChild):
+                    _walk_data_tgt(item.node_id, local_vars)
+            for item in source_field(node, "values"):
+                if isinstance(item, SourceChild):
+                    vn = builder.source_node(item.node_id)
+                    vtag = str(vn.node_id.structural_path[1]) if len(vn.node_id.structural_path) > 1 else ""
+                    if vtag == "DataRepeatCount":
+                        cname = source_scalar_str(vn, "count_name").strip()
+                        if cname and cname.lower() not in local_vars:
+                            out.append((item.node_id, cname))
+                        for vf in source_field(vn, "value"):
+                            if isinstance(vf, SourceChild):
+                                _collect_designators_in_node(
+                                    builder, vf.node_id, dc, out, seen,
+                                    known_names=known_names, local_vars=local_vars, in_array_ctor=False,
+                                )
+                    else:
+                        _collect_designators_in_node(
+                            builder, item.node_id, dc, out, seen,
+                            known_names=known_names, local_vars=local_vars, in_array_ctor=False,
+                        )
+            return
         if tag == "ASTNode" and source_scalar_int(node, "node_type", -1) in _SUPPORTED_ASTNODE_TYPES:
             return
         if tag == "Goto" and source_scalar_bool(node, "is_assigned", False):
@@ -768,6 +815,9 @@ class ImplicitEntityPass(Pass):
                 for arm in arms:
                     if arm.var_type in ("PARAMETER", "DIMENSION"):
                         designators.append((arm.decl_node_id, builder.entity_name(arm.entity_id)))
+            for srec in builder.save_stmt_records_in_scope(unit.unit_scope):
+                for vn in srec.var_names:
+                    designators.append((srec.node_id, vn))
             stmt_func_names = {sf.name for sf in builder.stmt_funcs() if sf.scope_id == unit.unit_scope}
             function_call_names: set[str] = set()
             # Discover calls independently of the designator walk: statement

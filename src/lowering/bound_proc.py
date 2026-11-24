@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 from src.abi.calling import (ARRAY_RESULT_PARAM_NAME, hidden_len_param_name,
                              hidden_present_param_name, param_void_ptr_name,
                              result_var_name)
@@ -30,6 +32,7 @@ from src.lowering.bound_stmt import (
     BoundLoweringState,
     lower_bound_body_item,
     lower_bound_implicit_decls,
+    lower_scope_data_initializations,
 )
 from src.type_mapping import (ARR_TEMPLATE, array_result_data_name, arr_type_name,
                               bind_c_interop_element_type, f2c_len_type_name,
@@ -96,7 +99,8 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                           _selected_guard: GuardID | None = None,
                           entry_plan: ProcedurePlan | None = None,
                           entry_index: int = -1,
-                          entry_name: str = '') -> CppFunction:
+                          entry_name: str = '',
+                          hoisted_save_entities: Mapping[EntityID, str] | None = None) -> CppFunction:
     """Lower one external procedure (or ENTRY point) from its sealed semantic plans."""
     unit = program.node(unit_node_id).syntax.source
     unit_name = entry_name or source_scalar_str(unit, 'name').lower()
@@ -548,7 +552,8 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
 
     state = BoundLoweringState(unit_name=unit_name, is_function=return_name is not None,
                                return_var_name=return_name, optional_bindings=optional,
-                               has_alternate_returns=bool(active_plan.alternate_return_count))
+                               has_alternate_returns=bool(active_plan.alternate_return_count),
+                               hoisted_save_entities=hoisted_save_entities or {})
     entry_start_map: dict[int, list[int]] = {}
     for e_idx, e_item in enumerate(source_field(unit, 'entries')):
         if not isinstance(e_item, SourceChild):
@@ -585,7 +590,19 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
             execution.insert(0, CppGoto(name=f'_f2c_entry_{entry_index}'))
     else:
         raise ValueError('procedure has no source-order body')
-    implicit = lower_bound_implicit_decls(program, unit_node_id, int_width, real_width, emitted)
+    implicit = lower_bound_implicit_decls(program, unit_node_id, int_width, real_width, emitted, state=state)
+    proc_data_stmts = (
+        []
+        if hoisted_save_entities
+        else lower_scope_data_initializations(
+            program,
+            arena,
+            active_plan.owner,
+            int_width,
+            real_width,
+            init_id_suffix=unit_name or "proc",
+        )
+    )
     from src.lowering.bound_call import lower_bound_stmt_func_decl
     stmt_funcs: list[CppStatement] = []
     for sf in program.stmt_func_plans_for_scope(active_plan.owner):
@@ -602,7 +619,7 @@ def lower_bound_procedure(program: BoundProgram, arena: GuardArena, unit_node_id
                        module_name=active_plan.module_name,
                        return_type=return_type, guarded_return_type=guarded_return_type, params=params,
                        body=[*scalar_bindings, *array_bindings, *result_bindings,
-                             *spec, *implicit, *stmt_funcs, *execution], early_decls=early,
+                             *spec, *implicit, *proc_data_stmts, *stmt_funcs, *execution], early_decls=early,
                        is_program=False, is_bind_c=is_bind_c,
                        source_file=source_path, source_unit=unit_name)
 

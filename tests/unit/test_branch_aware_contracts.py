@@ -256,6 +256,12 @@ def test_public_contracts_use_ids_and_guarded_typed_alternatives():
     member_type = typing.get_type_hints(TypeLayout)["members"]
     assert typing.get_origin(member_type) is tuple
     assert typing.get_origin(typing.get_args(member_type)[0]).__name__ == "GuardedValue"
+    from src.hir.semantic_plans import ByteExtent, DescriptorByteExtent, DynamicByteExtent, StaticByteExtent, StorageMember, StoragePlan
+    assert set(typing.get_args(ByteExtent)) == {StaticByteExtent, DynamicByteExtent, DescriptorByteExtent}
+    for field_owner, field_key in ((TypeLayout, "size"), (StorageMember, "byte_size"), (StoragePlan, "byte_size")):
+        f_hint = typing.get_type_hints(field_owner)[field_key]
+        assert typing.get_origin(f_hint).__name__ == "GuardedValue"
+        assert typing.get_args(f_hint) == (ByteExtent,)
     source_items = typing.get_type_hints(SourceField)["items"]
     assert typing.get_origin(source_items) is tuple
     assert typing.get_origin(typing.get_args(source_items)[0]) is types.UnionType

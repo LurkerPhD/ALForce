@@ -2467,6 +2467,184 @@ def test_m7c_extends_polymorphic_select_type_tbp_operator_final_runtime(tmp_path
     assert dut_out.stdout == ref_out.stdout, (dut_out.stdout, ref_out.stdout)
 
 
+def test_m8a_save_static_locals_fno_automatic_and_data_storage_plan(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+    from src.hir.semantic_plans import DynamicByteExtent, StaticByteExtent, StorageLifetime
+    from src.passes.pipeline_def import create_full_pipeline
+
+    src = REPO_ROOT / "tests" / "e2e_single" / "gap_branch_rebuild_save_data.F90"
+    ctx, result, _ = _run_bound_pipeline(src, fail_fast=False)
+    assert result.ok, result.diagnostics.errors()
+    program = ctx.bound_program
+    assert program is not None
+
+    saved_names = set()
+    data_init_names = set()
+    for splan in program.storage:
+        if not splan.members:
+            continue
+        eid = splan.members[0].entity
+        name = program.names_for(eid)[0].emitted_name.lower()
+        if splan.lifetime is StorageLifetime.SAVED:
+            saved_names.add(name)
+        if splan.initialization:
+            data_init_names.add(name)
+
+    assert {"attr_cnt", "init_cnt", "bare_cnt", "acc", "tgt", "k", "cbox"} <= saved_names
+    assert {"mod_tbl", "arr", "mat", "cs", "pt1", "pt2", "cbox", "ptr", "bare_cnt", "acc"} <= data_init_names
+
+    # Verify guarded TypeLayout and StoragePlan intersection for wide_box_t / narrow_box_t / cbox.
+    from src.hir.guards import GuardArena, Proof
+    assert ctx.guard_domain is not None
+    arena = GuardArena.from_snapshot(ctx.guard_domain)
+    cond_layouts = [
+        ly
+        for ly in program.layouts
+        if ly.members
+        and program.names_for(ly.type_id.defining_entity)[0].emitted_name.lower()
+        in {"wide_box_t", "narrow_box_t"}
+    ]
+    assert len(cond_layouts) == 2
+    assert {c.value for ly in cond_layouts for c in ly.size.cases} == {
+        StaticByteExtent(4),
+        StaticByteExtent(16),
+    }
+    assert {int(c.value) for ly in cond_layouts for c in ly.alignment.cases} == {4, 8}
+    for cond_ly in cond_layouts:
+        assert arena.satisfiable(cond_ly.size.missing) is Proof.NO
+        assert arena.satisfiable(cond_ly.size.conflict) is Proof.NO
+
+    cbox_plans = [
+        sp
+        for sp in program.storage
+        if sp.members and program.names_for(sp.members[0].entity)[0].emitted_name.lower() == "cbox"
+    ]
+    assert len(cbox_plans) == 1
+    assert {c.value for c in cbox_plans[0].byte_size.cases} == {StaticByteExtent(4), StaticByteExtent(16)}
+    assert {int(c.value) for c in cbox_plans[0].alignment.cases} == {4, 8}
+
+    # Verify unresolved/cyclic static layout fails cleanly instead of falling back to int_w.
+    bad_f90 = tmp_path / "bad_layout.f90"
+    bad_f90.write_text(
+        """program bad_layout
+  implicit none
+  type :: self_ref_t
+    type(self_ref_t) :: self_field
+  end type self_ref_t
+  type(self_ref_t) :: x
+end program bad_layout
+""",
+        encoding="utf-8",
+    )
+    _, res_bad, _ = _run_bound_pipeline(bad_f90, fail_fast=False)
+    assert not res_bad.ok, "cyclic static derived type layout must fail instead of falling back to int_w"
+
+    bad_save_f90 = tmp_path / "bad_save_auto.f90"
+    bad_save_f90.write_text(
+        """subroutine s_bad(n)
+  implicit none
+  integer, intent(in) :: n
+  integer, save :: bad_auto(n)
+  bad_auto(1) = 1
+end subroutine s_bad
+""",
+        encoding="utf-8",
+    )
+    _, res_bad_save, _ = _run_bound_pipeline(bad_save_f90, fail_fast=False)
+    assert not res_bad_save.ok, "SAVE automatic array must fail storage layout instead of DynamicByteExtent"
+
+    # Verify -fno-automatic (saveall=True) saves ordinary locals while keeping automatic arrays AUTOMATIC.
+    auto_f90 = tmp_path / "auto_fno.f90"
+    auto_f90.write_text(
+        """subroutine s(n, outv)
+  implicit none
+  integer, intent(in) :: n
+  integer, intent(out) :: outv
+  integer :: local_c
+  integer :: auto_arr(n)
+  local_c = local_c + 1
+  auto_arr(n) = local_c
+  outv = auto_arr(n)
+end subroutine
+program p
+  implicit none
+  integer :: v
+  call s(3, v)
+  call s(3, v)
+  print '(I0)', v
+end program
+""",
+        encoding="utf-8",
+    )
+    preproc = _build_preproc_file_record(
+        {"id": "auto_fno", "path": str(auto_f90), "flags": {}},
+        [str(tmp_path)],
+        "gfortran",
+    )
+    parsed = _parse_file_worker(preproc)
+    assert parsed["status"] == "ok"
+    ctx_auto = PassContext.from_config({
+        "int_width": 4,
+        "real_width": 4,
+        "name_suffix": "_",
+        "fortran_compiler": "gfortran",
+        "saveall": True,
+    })
+    res_auto = create_full_pipeline().run(ctx_auto, {"step": "parse", "files": [parsed]}, fail_fast=False)
+    assert res_auto.ok, res_auto.diagnostics.errors()
+    prog_auto = ctx_auto.bound_program
+    assert prog_auto is not None
+    lifetimes = {
+        prog_auto.names_for(sp.members[0].entity)[0].emitted_name.lower(): sp.lifetime
+        for sp in prog_auto.storage
+        if sp.members
+    }
+    byte_sizes = {
+        prog_auto.names_for(sp.members[0].entity)[0].emitted_name.lower(): [c.value for c in sp.byte_size.cases]
+        for sp in prog_auto.storage
+        if sp.members
+    }
+    assert lifetimes["local_c"] is StorageLifetime.SAVED
+    assert lifetimes["auto_arr"] is StorageLifetime.AUTOMATIC
+    assert byte_sizes["local_c"] == [StaticByteExtent(4)]
+    assert byte_sizes["auto_arr"] == [DynamicByteExtent()]
+
+    # Runtime parity vs gfortran for gap_branch_rebuild_save_data.F90
+    gfortran = shutil.which("gfortran")
+    gxx = shutil.which("g++")
+    if gfortran is None or gxx is None:
+        pytest.skip("gfortran or g++ not installed")
+    ref_exe = tmp_path / "ref"
+    subprocess.run([gfortran, str(src), "-o", str(ref_exe)], check=True, capture_output=True, text=True)
+    ref_out = subprocess.run([str(ref_exe)], capture_output=True, text=True, check=True)
+    cpp_path = tmp_path / "gap_branch_rebuild_save_data.cpp"
+    h_path = tmp_path / "gap_branch_rebuild_save_data.h"
+    cpp_path.write_text(ctx._emitted[str(src)]["cpp"], encoding="utf-8")
+    h_path.write_text(ctx._emitted[str(src)]["h"], encoding="utf-8")
+    dut_exe = tmp_path / "dut"
+    subprocess.run(
+        [
+            gxx,
+            "-std=c++17",
+            "-O3",
+            "-fno-strict-aliasing",
+            "-DF2C_NO_BLAS",
+            f"-I{tmp_path}",
+            f"-I{REPO_ROOT / 'src'}",
+            str(cpp_path),
+            "-lm",
+            "-o",
+            str(dut_exe),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    dut_out = subprocess.run([str(dut_exe)], capture_output=True, text=True, check=True)
+    assert dut_out.stdout == ref_out.stdout, (dut_out.stdout, ref_out.stdout)
+
+
 
 
 

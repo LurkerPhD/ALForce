@@ -7083,6 +7083,18 @@ class FortranParser(_ExprMixin):
             if self.match(TokenKind.DELIMITER, ","):
                 self.advance()
                 continue
+            if self.match(TokenKind.DELIMITER, ":"):
+                self.advance()
+                if self.match(TokenKind.DELIMITER, ":"):
+                    self.advance()
+                continue
+            if self.match(TokenKind.DELIMITER, "/") or self.match(TokenKind.OPERATOR, "/"):
+                self.advance()
+                if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                    self.advance()
+                if self.match(TokenKind.DELIMITER, "/") or self.match(TokenKind.OPERATOR, "/"):
+                    self.advance()
+                continue
             tok = self.peek()
             if tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                 self.advance()

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from src.hir.associations import (
     CollectedAccessibilityRecord,
     CollectedImportRecord,
@@ -10,11 +12,13 @@ from src.hir.associations import (
 from src.hir.guards import Proof
 from src.hir.semantic_builder import (
     CellKey,
+    CollectedDataStmtRecord,
     CollectedDeclArm,
     CollectedDerivedTypeRecord,
     CollectedImplicitRule,
     CollectedInterfaceProcedure,
     CollectedInterfaceRecord,
+    CollectedSaveStmtRecord,
     CollectedStmtFuncRecord,
     CollectedTypeBindingRecord,
     CollectedTypeMemberRecord,
@@ -41,6 +45,7 @@ from src.hir.source_model import (
     SourceNodeKind,
     SourceScalarValue,
     SourceSequenceValue,
+    SourceTextEvent,
     SourceToken,
     SourceTypeSelectorSyntax,
     SourceUnitBodySyntax,
@@ -80,6 +85,7 @@ _SUPPORTED_ATTRS = frozenset({
     "POINTER",
     "TARGET",
     "CONTIGUOUS",
+    "SAVE",
 })
 
 
@@ -667,6 +673,16 @@ class DeclarationCollectPass(Pass):
                 if child.kind is SourceNodeKind.INTERFACE_BLOCK or tag == "InterfaceBlock":
                     _collect_interface_block(builder, child, target_scope)
                     return
+                if tag == "DataStmt":
+                    builder.add_data_stmt_record(
+                        CollectedDataStmtRecord(
+                            scope_id=target_scope,
+                            node_id=child_id,
+                            guard=builder.node_guard(child_id),
+                            origin=child.origin,
+                        )
+                    )
+                    return
                 if child.kind is not SourceNodeKind.DECLARATION:
                     return
                 tag = child.node_id.structural_path[1] if len(child.node_id.structural_path) > 1 else ""
@@ -857,7 +873,7 @@ class DeclarationCollectPass(Pass):
                 is_attr_stmt = (
                     var_type in ("EXTERNAL", "INTRINSIC", "PROCEDURE") or (
                         var_type == "" and bool(attrs) and all(
-                            a in ("OPTIONAL", "VALUE", "EXTERNAL", "INTRINSIC", "INTENT(IN)", "INTENT(OUT)", "INTENT(INOUT)", "ALLOCATABLE", "POINTER", "TARGET", "CONTIGUOUS")
+                            a in ("OPTIONAL", "VALUE", "EXTERNAL", "INTRINSIC", "INTENT(IN)", "INTENT(OUT)", "INTENT(INOUT)", "ALLOCATABLE", "POINTER", "TARGET", "CONTIGUOUS", "SAVE")
                             for a in attrs))
                 )
                 if is_attr_stmt:
@@ -943,6 +959,7 @@ class DeclarationCollectPass(Pass):
                                 is_allocatable=is_alloc_flag,
                                 is_target=is_tgt_flag,
                                 is_contiguous=is_contig_flag,
+                                is_save="SAVE" in attrs,
                             )
                         )
                         builder.associate_node_record(var_item.node_id, entity_id)
@@ -1031,6 +1048,53 @@ class DeclarationCollectPass(Pass):
                         builder.add_decl_arm(arm)
                         builder.associate_node_record(var_item.node_id, entity_id)
                         builder.associate_node_record(child_id, entity_id)
+                    return
+
+                if var_type == "SAVE":
+                    save_vars: list[str] = []
+                    for var_item in source_field(child, "variables"):
+                        if isinstance(var_item, SourceChild) and builder.has_source_node(var_item.node_id):
+                            vname = source_scalar_str(builder.source_node(var_item.node_id), "name").strip().lower()
+                            if vname:
+                                save_vars.append(vname)
+                        elif isinstance(var_item, SourceMappingValue):
+                            name_entry = next(
+                                (e.value for e in var_item.entries if e.key == "name"),
+                                None,
+                            )
+                            if isinstance(name_entry, SourceScalarValue) and isinstance(name_entry.value, str):
+                                vname = name_entry.value.strip().lower()
+                                if vname:
+                                    save_vars.append(vname)
+                    common_names_list: list[str] = []
+                    s_line = child.origin.source_span.start_line
+                    e_line = max(s_line, child.origin.source_span.end_line)
+                    for sp_prog in builder.source_programs():
+                        for sf in sp_prog.files:
+                            if sf.file_id != child.origin.file_id:
+                                continue
+                            line_toks = [
+                                tok.spelling
+                                for ev in sf.events
+                                if isinstance(ev, SourceTextEvent)
+                                for tok in ev.tokens
+                                if s_line <= tok.origin.source_span.start_line <= e_line
+                            ]
+                            stmt_text = "".join(line_toks)
+                            for m_cb in re.finditer(r"/\s*([A-Za-z_][A-Za-z0-9_$]*)\s*/", stmt_text):
+                                common_names_list.append(m_cb.group(1).strip().lower())
+                    is_bare_save = not save_vars and not common_names_list
+                    builder.add_save_stmt_record(
+                        CollectedSaveStmtRecord(
+                            scope_id=target_scope,
+                            node_id=child_id,
+                            var_names=tuple(save_vars),
+                            common_names=tuple(common_names_list),
+                            is_bare=is_bare_save,
+                            guard=decl_guard,
+                            origin=child.origin,
+                        )
+                    )
                     return
 
                 if not _is_supported_decl_type(var_type):
@@ -1298,6 +1362,7 @@ class DeclarationCollectPass(Pass):
                         is_target="TARGET" in attrs,
                         is_contiguous="CONTIGUOUS" in attrs,
                         char_len_deferred=v_is_deferred,
+                        is_save="SAVE" in attrs,
                     )
                     builder.add_decl_arm(arm)
                     if "PUBLIC" in attrs:

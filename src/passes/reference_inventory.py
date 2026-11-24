@@ -211,6 +211,75 @@ def _collect_refs_recursive(
                         )
         return
 
+    if tag == "DataStmt":
+        from src.hir.semantic_builder import source_implied_do_all_parts as _sidap_ri
+
+        def _walk_data_target_refs(tid: NodeID, active_locals: frozenset[str]) -> None:
+            tn = builder.source_node(tid)
+            ttag = str(tn.node_id.structural_path[1]) if len(tn.node_id.structural_path) > 1 else ""
+            if ttag == "ImpliedDo":
+                ido_all = _sidap_ri(tn)
+                if ido_all is not None:
+                    iv_name, body_ids, start_id, end_id, step_id = ido_all
+                    for cid in (start_id, end_id, step_id):
+                        if cid is not None:
+                            _collect_refs_recursive(
+                                builder, scope_id, cid, dc, seen,
+                                decls_by_key=decls_by_key, local_vars=active_locals,
+                                in_array_ctor=False, is_write_ctx=False,
+                                stmt_func_dummies=stmt_func_dummies,
+                            )
+                    next_locals = active_locals | {iv_name.lower()}
+                    for bid in body_ids:
+                        _walk_data_target_refs(bid, next_locals)
+                    return
+            _collect_refs_recursive(
+                builder, scope_id, tid, dc, seen,
+                decls_by_key=decls_by_key, local_vars=active_locals,
+                in_array_ctor=True, is_write_ctx=True,
+                stmt_func_dummies=stmt_func_dummies,
+            )
+
+        for item in source_field(node, "targets"):
+            if isinstance(item, SourceChild):
+                _walk_data_target_refs(item.node_id, local_vars)
+        for item in source_field(node, "values"):
+            if isinstance(item, SourceChild):
+                vn = builder.source_node(item.node_id)
+                vtag = str(vn.node_id.structural_path[1]) if len(vn.node_id.structural_path) > 1 else ""
+                if vtag == "DataRepeatCount":
+                    cname = source_scalar_str(vn, "count_name").strip().lower()
+                    if cname and cname not in local_vars:
+                        ref_id = ReferenceID(owner=scope_id, node_id=item.node_id, field_path=("count_name",))
+                        builder.add_ref_record(
+                            CollectedRefRecord(
+                                reference_id=ref_id,
+                                scope_id=scope_id,
+                                node_id=item.node_id,
+                                name=cname,
+                                guard=builder.node_guard(item.node_id),
+                                origin=vn.origin,
+                                is_write=False,
+                            )
+                        )
+                        builder.associate_node_record(item.node_id, ref_id)
+                    for vf in source_field(vn, "value"):
+                        if isinstance(vf, SourceChild):
+                            _collect_refs_recursive(
+                                builder, scope_id, vf.node_id, dc, seen,
+                                decls_by_key=decls_by_key, local_vars=local_vars,
+                                in_array_ctor=False, is_write_ctx=False,
+                                stmt_func_dummies=stmt_func_dummies,
+                            )
+                else:
+                    _collect_refs_recursive(
+                        builder, scope_id, item.node_id, dc, seen,
+                        decls_by_key=decls_by_key, local_vars=local_vars,
+                        in_array_ctor=False, is_write_ctx=False,
+                        stmt_func_dummies=stmt_func_dummies,
+                    )
+        return
+
     if tag == "ArrayConstructor":
         next_in_ac = True
         next_local = local_vars

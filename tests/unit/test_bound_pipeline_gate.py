@@ -2690,3 +2690,40 @@ end program main
     cpp = ctx._emitted[str(src)]["cpp"]
     assert "make_pair" in cpp
     assert "dup_str" in cpp
+
+
+def test_m5e_m7_wave2_intrinsic_subs_char_star_func_and_poly_intrinsics(tmp_path: Path) -> None:
+    """Verify intrinsic subroutines, CHARACTER*(*) header return length, and derived-arg intrinsics."""
+    src = tmp_path / "wave2_gate.f90"
+    src.write_text(
+        """\
+character*(*) function maknam()
+  maknam = 'MAKNAM'
+end function maknam
+
+program main
+  implicit none
+  type :: box_t
+    integer :: v
+  end type box_t
+  character*8 :: maknam, s
+  type(box_t) :: arr(2)
+  type(box_t), allocatable :: packed(:)
+  real :: r, t
+  arr = [box_t(1), box_t(2)]
+  call random_number(r)
+  call cpu_time(t)
+  s = maknam()
+  packed = pack(arr, [ .true., .false. ])
+  print *, size(arr), size(packed), s
+end program main
+""",
+        encoding="utf-8",
+    )
+    ctx, res, _ = _run_bound_pipeline(src)
+    assert res.ok, res.diagnostics.errors()
+    cpp = ctx._emitted[str(src)]["cpp"]
+    assert "f2c::random_number" in cpp
+    assert "f2c::cpu_time" in cpp
+    assert "f2c::fstring<8>" in cpp
+    assert "_f2c_len__ret_maknam_" in cpp

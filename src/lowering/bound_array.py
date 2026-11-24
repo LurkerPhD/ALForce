@@ -1086,10 +1086,26 @@ def lower_array_or_elemental_call(
             ],
             is_intrinsic=True,
         )
+        eff_rank = max(1, res_rank)
         mat_call = CppTemplateInstantiation(
             template_name=ARR_TEMPLATE,
-            template_args=[ret_cpp_s, str(max(1, res_rank))],
-            ctor_args=[CppMethodCall(target=CppVariableRef(name=lead), method="dims"), ido_call],
+            template_args=[ret_cpp_s, str(eff_rank)],
+            ctor_args=[
+                CppTemplateInstantiation(
+                    template_name="std::array",
+                    template_args=["int", str(eff_rank)],
+                    ctor_args=[
+                        CppMethodCall(
+                            target=CppVariableRef(name=lead),
+                            method="extent",
+                            args=[CppLiteral(value=str(d), lit_type="INTEGER")],
+                        )
+                        for d in range(eff_rank)
+                    ],
+                    is_aggregate=True,
+                ),
+                ido_call,
+            ],
         )
         outer_body = CppLiteral(
             value=f"{' '.join(setup_stmts)} return {mat_call.render()};"

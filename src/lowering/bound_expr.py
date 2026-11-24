@@ -561,37 +561,77 @@ def lower_bound_expr(
         via_pointer = False
         if tgt_rank == 0:
             tgt_bnode = program.node(tgt_f.node_id)
-            tgt_ref_id = (
-                next((r for r in tgt_bnode.records if isinstance(r, ReferenceID)), None)
-                if isinstance(tgt_bnode.records, tuple)
-                else None
-            )
-            if tgt_ref_id is not None:
-                tgt_bref = program.reference(tgt_ref_id)
-                if tgt_bref.targets.cases:
-                    tgt_eid = tgt_bref.targets.cases[0].value
-                    tgt_decls = program.entity(tgt_eid).declarations
-                    if tgt_decls and tgt_decls[0].role.cases:
-                        tgt_role = tgt_decls[0].role.cases[0].value
-                        if (
-                            tgt_role.allocatable
-                            or tgt_role.pointer
-                            or (
-                                tgt_type.polymorphic
-                                and (tgt_role.dummy or tgt_role.polymorphic)
-                            )
-                        ) and (
-                            not isinstance(tgt_bnode.syntax.source.node_id.structural_path, tuple)
-                            or (
-                                str(tgt_bnode.syntax.source.node_id.structural_path[1]) == "Identifier"
-                                and source_scalar_str(tgt_bnode.syntax.source, "name").strip().lower() not in non_ptr_shadows
-                            )
-                            or (
-                                tgt_type.polymorphic
-                                and str(tgt_bnode.syntax.source.node_id.structural_path[1]) in ("ArrayRef", "FunctionCall")
-                            )
-                        ):
-                            via_pointer = True
+            tgt_spath = tgt_bnode.syntax.source.node_id.structural_path
+            tgt_tag = str(tgt_spath[1]) if isinstance(tgt_spath, tuple) and len(tgt_spath) > 1 else ""
+            if tgt_type.polymorphic:
+                if (
+                    tgt_tag == "Identifier"
+                    and source_scalar_str(tgt_bnode.syntax.source, "name").strip().lower() in non_ptr_shadows
+                ):
+                    via_pointer = False
+                else:
+                    via_pointer = True
+            elif tgt_tag == "Identifier":
+                tgt_ref_id = (
+                    next((r for r in tgt_bnode.records if isinstance(r, ReferenceID)), None)
+                    if isinstance(tgt_bnode.records, tuple)
+                    else None
+                )
+                if tgt_ref_id is not None:
+                    tgt_bref = program.reference(tgt_ref_id)
+                    if tgt_bref.targets.cases:
+                        tgt_eid = tgt_bref.targets.cases[0].value
+                        tgt_decls = program.entity(tgt_eid).declarations
+                        if tgt_decls and tgt_decls[0].role.cases:
+                            tgt_role = tgt_decls[0].role.cases[0].value
+                            if (
+                                (tgt_role.allocatable or tgt_role.pointer)
+                                and source_scalar_str(tgt_bnode.syntax.source, "name").strip().lower()
+                                not in non_ptr_shadows
+                            ):
+                                via_pointer = True
+            elif tgt_tag == "MemberAccess":
+                outer_tgt = source_single_field(tgt_bnode.syntax.source, "target")
+                outer_mname = source_scalar_str(tgt_bnode.syntax.source, "member").strip().lower()
+                if isinstance(outer_tgt, SourceChild) and outer_mname:
+                    outer_type = program.expr_type(outer_tgt.node_id)
+                    if isinstance(outer_type, DerivedTypeExpr):
+                        o_layout = program.type_layout(outer_type.type_id)
+                        o_comp = next(
+                            (
+                                mc.value
+                                for mgv in o_layout.members
+                                for mc in mgv.cases
+                                if source_scalar_str(
+                                    program.node(mc.value.entity.declaration_node).syntax.source, "name"
+                                ).strip().lower() == outer_mname
+                            ),
+                            None,
+                        )
+                        if o_comp is None and o_layout.parent_types:
+                            for p_gv in o_layout.parent_types:
+                                if not p_gv.cases:
+                                    continue
+                                p_layout = program.type_layout(p_gv.cases[0].value)
+                                o_comp = next(
+                                    (
+                                        mc.value
+                                        for mgv in p_layout.members
+                                        for mc in mgv.cases
+                                        if source_scalar_str(
+                                            program.node(mc.value.entity.declaration_node).syntax.source, "name"
+                                        ).strip().lower() == outer_mname
+                                    ),
+                                    None,
+                                )
+                                if o_comp is not None:
+                                    break
+                        if o_comp is not None:
+                            o_decls = program.entity(o_comp.entity).declarations
+                            if o_decls and o_decls[0].role.cases:
+                                o_role = o_decls[0].role.cases[0].value
+                                if o_role.allocatable or o_role.pointer or o_role.polymorphic:
+                                    via_pointer = True
         layout = program.type_layout(tgt_type.type_id)
         comp = next(
             (

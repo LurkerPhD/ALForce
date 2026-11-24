@@ -857,7 +857,21 @@ def _lower_elemental_loop_call(
                 init_expr=CppTemplateInstantiation(
                     template_name=ARR_TEMPLATE,
                     template_args=[elem_t_str, str(lead_rank)],
-                    ctor_args=[CppMethodCall(target=CppVariableRef(name=lead_var), method="dims")],
+                    ctor_args=[
+                        CppTemplateInstantiation(
+                            template_name="std::array",
+                            template_args=["int", str(lead_rank)],
+                            ctor_args=[
+                                CppMethodCall(
+                                    target=CppVariableRef(name=lead_var),
+                                    method="extent",
+                                    args=[CppLiteral(value=str(d), lit_type="INTEGER")],
+                                )
+                                for d in range(lead_rank)
+                            ],
+                            is_aggregate=True,
+                        )
+                    ],
                 ),
             )
         )
